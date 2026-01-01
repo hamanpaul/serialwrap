@@ -45,6 +45,21 @@ scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out /tmp
 - 確認換到新版：`serialwrap --version` 的指紋要與 `serialwrap daemon status` 的 `code_fingerprint` 相同；不同時 `serialwrap doctor` 的 `daemon_code_current` 會警告。細節見[規格](serialwrap-spec.md#87-程式碼指紋與升級後-daemon-換新碼build-fingerprint)。
 - 用 on-demand 搭配既有 TCP endpoint 的客戶端，請明確帶 `--on-demand` 以保留設定，見 [setup 與既有 TCP endpoint](setup-tcp-endpoint.md)。
 
+### 升級中斷後 setup 一直失敗
+
+升級或退回中斷後，安裝根會留下 `install-journal.json`，下一次 `serialwrap setup` 會依它自動復原。
+
+判斷方式：`setup`、`setup --rollback` 或重裝失敗，訊息含 `phase=install_recover`（JSON 的 `phase` 為 `install_recover`，並附 `journal_path` 與 `hint`，stderr 也會印出 `hint`），或 `serialwrap doctor` 的 `install_journal` 項目沒過。
+
+- journal 正常時，直接重跑 `serialwrap setup` 就會自動復原，**不要改名**。復原失敗但原因是 daemon 還在執行、逾時或權限不足時，排除後重跑同一個命令，journal 保留。
+- journal 損壞（例如斷電後內容變成全 0）、備份或快照對不上時，重跑也不會好，依序處理：
+  1. 把 `install-journal.json` 改名保留，例如 `install-journal.json.bad`。
+  2. 執行 `serialwrap setup`。
+  3. 啟動 daemon：監管模式用 `serialwrap service start`，on-demand 用 `serialwrap daemon start`。
+  4. 執行 `serialwrap doctor` 確認 `version_pairing` 正常；要繼續原本的升級，再用完整的安裝包執行一次 `setup`。
+- 已切換到新版才中斷時，先執行已安裝的 `serialwrap setup`（不是安裝包裡的），可以保留退回舊版的能力。
+- journal 被移走後若 systemd 的暫停設定（`90-serialwrap-update-hold.conf`）還在，`setup` 會自動移除並恢復開機啟動，輸出 `recovered_autostart_hold`（`action` 為 `orphan_released`），但不代為啟動服務；systemd-system 需加 `--with-sudo`。
+
 ### 從 0.3.x（pipx）升級
 
 步驟同上，不需要先動 pipx。setup 會接手 `~/.local/bin` 的 `serialwrap` 與 `serialwrapd` 入口。

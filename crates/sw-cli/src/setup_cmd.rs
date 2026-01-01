@@ -2272,7 +2272,8 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             .p
             .fs
             .exists(&install_root.root.join("install-journal.json"))
-        || crate::rollback::autostart_hold_involves_windows_task(ctx);
+        || crate::rollback::autostart_hold_involves_windows_task(ctx)
+        || crate::rollback::orphan_autostart_hold_mode(ctx).is_some();
     let mut install_lock = if needs_install_lock {
         match install_layout::install_lock(ctx, &install_root) {
             Ok(lock) => Some(lock),
@@ -2305,15 +2306,47 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             "recovered_journal",
             crate::rollback::recovery_value(recovery),
         );
-        return emit_error(ctx, &response, "setup", 2);
+        let (journal_path, hint) = crate::rollback::recovery_failure_hint(&install_root, recovery);
+        response.insert("journal_path", PyValue::Str(journal_path));
+        response.insert("hint", PyValue::Str(hint.clone()));
+        let rc = emit_error(ctx, &response, "setup", 2);
+        let _ = ctx.io.err_str(&format!("{hint}\n"));
+        return rc;
     }
-    let recovered_autostart_hold = match crate::rollback::recover_autostart_hold(ctx) {
+    let mut recovered_autostart_hold = match crate::rollback::recover_autostart_hold(ctx) {
         Ok(value) => value,
         Err(mut response) => {
             response.insert("phase", PyValue::Str("supervision_set_recover".into()));
             return emit_error(ctx, &response, "setup", 2);
         }
     };
+    // issue 506：journal 與 autostart-hold.json 都沒有紀錄，暫停設定卻還在（journal 被移走後的殘留）。
+    // 只在持有安裝鎖、而且上面兩個復原都沒有可處理的紀錄時才處理，取得鎖之後重新確認一次。
+    if install_lock.is_some() && recovered_journal.is_none() && recovered_autostart_hold.is_none() {
+        if let Some(mode) = crate::rollback::orphan_autostart_hold_mode(ctx) {
+            if mode == sw_pal::service_ctl::SupervisionMode::SystemdSystem && !flag(ns, "with_sudo") {
+                let _ = ctx.io.err_str(
+                    "serialwrap setup: 偵測到殘留的 systemd-system 暫停設定（上次升級或切換中斷後留下，服務不會被拉起）；\
+                     移除需要 root，請加上 --with-sudo 重跑 serialwrap setup\n",
+                );
+            } else {
+                match crate::rollback::release_orphan_autostart_hold(ctx, &mode, flag(ns, "with_sudo")) {
+                    Ok(recovered) => {
+                        let _ = ctx.io.err_str(&format!(
+                            "serialwrap setup: 偵測到上次升級或切換中斷後殘留的暫停設定（{}），已移除並恢復開機啟動；\
+                             服務沒有自動啟動，請執行 serialwrap service start\n",
+                            mode.as_str()
+                        ));
+                        recovered_autostart_hold = Some(recovered);
+                    }
+                    Err(mut response) => {
+                        response.insert("phase", PyValue::Str("supervision_set_recover".into()));
+                        return emit_error(ctx, &response, "setup", 2);
+                    }
+                }
+            }
+        }
+    }
     if flag(ns, "rollback") {
         let Some(lock) = install_lock.take() else {
             return missing_install_lock(ctx);

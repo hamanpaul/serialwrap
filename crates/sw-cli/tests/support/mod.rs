@@ -349,6 +349,67 @@ impl FsOps for EventFs {
     }
 }
 
+/// 計算 `autostart_hold_state` 查詢次數的監管替身外殼（其餘呼叫原樣轉給內層）。
+struct HoldStateCountingServiceCtl {
+    inner: Arc<dyn ServiceCtl>,
+    queries: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ServiceCtl for HoldStateCountingServiceCtl {
+    fn supported_modes(&self) -> Vec<SupervisionMode> {
+        self.inner.supported_modes()
+    }
+    fn action(&self, mode: &SupervisionMode, action: ServiceAction, with_sudo: bool) -> ServiceResult {
+        self.inner.action(mode, action, with_sudo)
+    }
+    fn action_named(&self, mode: &SupervisionMode, name: &str, action: ServiceAction, with_sudo: bool) -> ServiceResult {
+        self.inner.action_named(mode, name, action, with_sudo)
+    }
+    fn install(&self, def: &SupervisorDefinition, with_sudo: bool) -> Vec<CmdRecord> {
+        self.inner.install(def, with_sudo)
+    }
+    fn install_plan(&self, def: &SupervisorDefinition) -> Vec<Vec<String>> {
+        self.inner.install_plan(def)
+    }
+    fn uninstall(&self, mode: &SupervisionMode, with_sudo: bool) -> Vec<CmdRecord> {
+        self.inner.uninstall(mode, with_sudo)
+    }
+    fn uninstall_named(&self, mode: &SupervisionMode, name: &str, with_sudo: bool) -> Vec<CmdRecord> {
+        self.inner.uninstall_named(mode, name, with_sudo)
+    }
+    fn set_enabled(&self, mode: &SupervisionMode, enabled: bool, with_sudo: bool) -> Vec<CmdRecord> {
+        self.inner.set_enabled(mode, enabled, with_sudo)
+    }
+    fn query(&self, mode: &SupervisionMode) -> TaskQuery {
+        self.inner.query(mode)
+    }
+    fn query_named(&self, mode: &SupervisionMode, name: &str) -> TaskQuery {
+        self.inner.query_named(mode, name)
+    }
+    fn hard_stop(&self, mode: &SupervisionMode, with_sudo: bool) -> ServiceResult {
+        self.inner.hard_stop(mode, with_sudo)
+    }
+    fn hold_autostart(&self, mode: &SupervisionMode, with_sudo: bool) -> Result<AutostartHoldRecord, ServiceResult> {
+        self.inner.hold_autostart(mode, with_sudo)
+    }
+    fn release_autostart(&self, hold: &AutostartHoldRecord, restore_enabled: Option<bool>, with_sudo: bool) -> Result<Vec<CmdRecord>, ServiceResult> {
+        self.inner.release_autostart(hold, restore_enabled, with_sudo)
+    }
+    fn autostart_hold_state(&self, mode: &SupervisionMode) -> HoldState {
+        self.queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.autostart_hold_state(mode)
+    }
+    fn hold_autostart_named(&self, mode: &SupervisionMode, name: &str, with_sudo: bool) -> Result<AutostartHoldRecord, ServiceResult> {
+        self.inner.hold_autostart_named(mode, name, with_sudo)
+    }
+    fn query_enabled(&self, mode: &SupervisionMode) -> EnabledQuery {
+        self.inner.query_enabled(mode)
+    }
+    fn main_pid(&self, mode: &SupervisionMode) -> Result<Option<u32>, String> {
+        self.inner.main_pid(mode)
+    }
+}
+
 /// 在顯式 start 的 `/ENABLE` 與 `/Run` 呼叫點模擬另一個生命週期交易。
 /// 若它能取得 `.install.lock`，就立即寫入 switch hold，讓測試捕捉未序列化的空窗。
 struct InstallLockContenderServiceCtl {
@@ -607,6 +668,7 @@ pub struct TestEnv {
     legacy_linger_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
     path_lock_probe_results: Option<Arc<Mutex<Vec<bool>>>>,
     installed_entry_exe: bool,
+    hold_state_queries: Option<Arc<std::sync::atomic::AtomicUsize>>,
     instance_lock_override: Option<Arc<dyn sw_pal::lock::InstanceLockFactory>>,
     pub rpc_listen: Option<Arc<dyn sw_pal::traits::RpcListenerFactory>>,
 }
@@ -706,6 +768,7 @@ impl TestEnv {
             legacy_linger_ns: None,
             path_lock_probe_results: None,
             installed_entry_exe: false,
+            hold_state_queries: None,
             instance_lock_override: None,
             rpc_listen: if windows {
                 Some(Arc::new(MockRpcListenerFactory::allow_all()))
@@ -1752,6 +1815,19 @@ impl TestEnv {
         self
     }
 
+    /// 開始計算 `autostart_hold_state` 的查詢次數（`hold_state_queries` 讀取）。
+    pub fn with_hold_state_query_counter(mut self) -> Self {
+        self.hold_state_queries = Some(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        self
+    }
+
+    /// `autostart_hold_state` 目前被查詢的次數；沒有開啟計數時為 0。
+    pub fn hold_state_queries(&self) -> usize {
+        self.hold_state_queries
+            .as_ref()
+            .map_or(0, |queries| queries.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     pub fn with_installed_entry_exe(mut self) -> Self {
         self.installed_entry_exe = true;
         self.env = self.build_env();
@@ -2737,7 +2813,15 @@ impl TestEnv {
             b = b.tunnel(t.clone());
         }
         if let Some(s) = &self.service {
-            b = b.service(s.clone());
+            match &self.hold_state_queries {
+                Some(queries) => {
+                    b = b.service(Arc::new(HoldStateCountingServiceCtl {
+                        inner: s.clone(),
+                        queries: Arc::clone(queries),
+                    }));
+                }
+                None => b = b.service(s.clone()),
+            }
         } else if self.real_service {
             let service = self.real_service_ctl();
             if self.probe_install_lock_during_start {

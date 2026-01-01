@@ -2142,6 +2142,93 @@ fn report_value(report: &UpdateReport) -> PyValue {
     PyValue::Dict(value)
 }
 
+/// `recover_journal` 失敗且「重跑也不會好」的原因（journal 本身或它指向的備份、快照、設定已經無法信任）。
+const UNUSABLE_JOURNAL_REASONS: &[&str] = &[
+    "journal_corrupt",
+    "snapshot_missing",
+    "snapshot_mismatch",
+    "snapshot_incomplete",
+    "backup_incomplete",
+    "legacy_capture_mismatch",
+    "config_path_unknown",
+    "config_path_mismatch",
+    "config_state_unknown",
+    "config_ownership_unknown",
+];
+
+fn current_bundle_version_text(root: &InstallRoot) -> String {
+    install_layout::read_current(root)
+        .ok()
+        .flatten()
+        .map_or_else(|| "讀不到".to_string(), |current| current.bundle_version)
+}
+
+/// 安裝日誌無法自動復原時的處理步驟（setup 的 hint 與 doctor 的 fix 共用；只有使用者動手，程式不改名也不刪除）。
+pub(crate) fn unusable_journal_hint(root: &InstallRoot, journal: &Path, reason: &str) -> String {
+    format!(
+        "安裝日誌 {} 無法用來自動復原（{}），目前安裝的版本是 {}。處理步驟：\
+         1. 把這個檔案改名保留，例如 install-journal.json.bad。\
+         2. 執行 `serialwrap setup`。\
+         3. 啟動 daemon（監管模式用 `serialwrap service start`，on-demand 用 `serialwrap daemon start`）。\
+         4. 執行 `serialwrap doctor` 確認 version_pairing 正常；要繼續原本的升級，再用完整的安裝包執行一次 setup。",
+        journal.display(),
+        reason,
+        current_bundle_version_text(root),
+    )
+}
+
+/// `setup` 因 `recover_journal` 失敗而停住時，補在錯誤回應上的 `(journal_path, hint)`。
+pub(crate) fn recovery_failure_hint(root: &InstallRoot, report: &RecoveryReport) -> (String, String) {
+    let journal = root.root.join("install-journal.json");
+    let hint = match report.reason.as_deref() {
+        Some(reason) if UNUSABLE_JOURNAL_REASONS.contains(&reason) => unusable_journal_hint(root, &journal, reason),
+        _ => format!("排除上述原因後重跑同一個命令，安裝日誌保留在 {}。", journal.display()),
+    };
+    (journal.display().to_string(), hint)
+}
+
+/// doctor 用：journal 可解析（與復原用同一套欄位檢查）時回傳中斷的步驟，否則回傳原因。
+pub(crate) fn inspect_journal(ctx: &CliCtx<'_>, journal_path: &Path) -> Result<String, String> {
+    let bytes = ctx.p.fs.read(journal_path).map_err(|error| error.py_message)?;
+    let parsed = match pyjson::loads(&String::from_utf8_lossy(&bytes)) {
+        Ok(PyValue::Dict(value)) => value,
+        Ok(_) => return Err("install-journal.json 頂層必須為物件".into()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let step = parsed.get("step").and_then(as_str).unwrap_or("unknown").to_string();
+    parse_journal(&parsed).map(|_| step)
+}
+
+/// issue 506：沒有 journal、沒有 `autostart-hold.json`，但設定的監管模式是 systemd 而且暫停設定（drop-in）仍在。
+/// 升級與模式切換都會先寫好紀錄才暫停，所以這種狀態一定是殘留。其他監管模式不查詢服務。
+pub(crate) fn orphan_autostart_hold_mode(ctx: &CliCtx<'_>) -> Option<SupervisionMode> {
+    if autostart_hold_present(ctx).is_some() {
+        return None;
+    }
+    // 沒有 systemd 的機器不可能是 systemd 監管模式：先以環境能力過濾，避免多讀一次設定檔。
+    if !ctx.p.env.has_systemd() {
+        return None;
+    }
+    let mode = configured_mode_checked(ctx).ok()?;
+    if !matches!(mode, SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem) {
+        return None;
+    }
+    (ctx.p.service.autostart_hold_state(&mode) == HoldState::Held).then_some(mode)
+}
+
+/// 移除殘留的暫停設定並恢復開機啟動（沿用 hold 冪等取得紀錄再撤銷的做法）；不啟動服務。
+pub(crate) fn release_orphan_autostart_hold(ctx: &mut CliCtx<'_>, mode: &SupervisionMode, with_sudo: bool) -> Result<PyDict, PyDict> {
+    let fail = |error: sw_pal::service_ctl::ServiceResult, fallback: &str| {
+        internal_error_dict("supervision_set_recover", "autostart_release_failed", error.hint.as_deref().unwrap_or(fallback))
+    };
+    let hold = ctx.p.service.hold_autostart(mode, with_sudo).map_err(|error| fail(error, "無法取得殘留的自動啟動 hold"))?;
+    ctx.p.service.release_autostart(&hold, Some(true), with_sudo).map_err(|error| fail(error, "無法撤銷自動啟動 hold"))?;
+    let mut result = PyDict::new();
+    result.insert("action", PyValue::Str("orphan_released".into()));
+    result.insert("mode", PyValue::Str(mode.as_str().into()));
+    Ok(result)
+}
+
 pub(crate) fn recovery_value(report: &RecoveryReport) -> PyValue {
     PyValue::Dict(PyDict::from_pairs(vec![
         ("backup_used".into(), PyValue::Bool(report.backup_used)),
