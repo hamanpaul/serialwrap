@@ -195,10 +195,12 @@ fn is_forbidden_code_literal(s: &str) -> bool {
     }
     // 允許清單：環境變數名稱、INI DEFAULT 區段名稱、SERIALWRAP_*、SW_*、UNKNOWN_ERROR。
     // CARGO_PKG_VERSION 是編譯期套件中繼資料名稱；其餘允許值也不是 RPC 錯誤碼。
+    // REATTACH 是 session.recover 回應的 action 值，不是 RPC 錯誤碼。
     if s.starts_with("SERIALWRAP_")
         || s.starts_with("SW_")
         || s == "UNKNOWN_ERROR"
         || s == "CARGO_PKG_VERSION"
+        || s == "REATTACH"
         || matches!(
             s,
             "HOME"
@@ -371,6 +373,12 @@ fn package_version_build_variable_is_not_an_error_code() {
     assert!(!is_forbidden_code_literal("CARGO_PKG_VERSION"));
     assert!(!is_forbidden_code_literal("HOME"));
     assert!(!is_forbidden_code_literal("DEFAULT"));
+    assert!(is_forbidden_code_literal("SESSION_NOT_READY"));
+}
+
+#[test]
+fn reattach_action_value_is_not_an_error_code() {
+    assert!(!is_forbidden_code_literal("REATTACH"));
     assert!(is_forbidden_code_literal("SESSION_NOT_READY"));
 }
 
