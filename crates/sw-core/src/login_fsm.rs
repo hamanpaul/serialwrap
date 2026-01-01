@@ -644,9 +644,10 @@ fn wait_regex_from(
     timeout: Duration,
 ) -> Step<bool> {
     let re = compile_or_raise(pattern)?;
+    // issue 356（BC-26）：登入流程的等待先比清理後文字再比原文。
     match io
         .rx
-        .wait_for_regex_cancellable(&re, from, timeout, io.clock, io.cancel)
+        .wait_for_regex_cleaned_first_cancellable(&re, from, timeout, io.clock, io.cancel)
     {
         WaitOutcome::Matched => Ok(true),
         WaitOutcome::TimedOut => Ok(false),
