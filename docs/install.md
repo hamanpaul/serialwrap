@@ -57,6 +57,7 @@ scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out /tmp
   2. 執行 `serialwrap setup`。
   3. 啟動 daemon：監管模式用 `serialwrap service start`，on-demand 用 `serialwrap daemon start`。
   4. 執行 `serialwrap doctor` 確認 `version_pairing` 正常；要繼續原本的升級，再用完整的安裝包執行一次 `setup`。
+- 監管模式是 systemd-system 時，復原也要加 `--with-sudo`（撤銷暫停設定、停止與啟動服務都需要 root）；沒加時復原失敗的 `hint` 會提醒。
 - 已切換到新版才中斷時，先執行已安裝的 `serialwrap setup`（不是安裝包裡的），可以保留退回舊版的能力。
 - journal 被移走後若 systemd 的暫停設定（`90-serialwrap-update-hold.conf`）還在，`setup` 會自動移除並恢復開機啟動，輸出 `recovered_autostart_hold`（`action` 為 `orphan_released`），但不代為啟動服務；systemd-system 需加 `--with-sudo`。
 
@@ -99,7 +100,7 @@ serialwrap.exe doctor
 | 切換監管模式 | `serialwrap supervision-mode set <MODE>` |
 | 回到上一版安裝包 | `serialwrap setup --rollback` |
 
-退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。`~/.agents/skills/serialwrap` 若原本是你自己的目錄或連結，升級會把它換掉，退回時換回來；換不回去（例如原本連結的目標已不在）時保留目前內容並在 stderr 說明，版本照常退回。沒有完整備份（目錄內有連結、讀不到的檔案、檔名不是 UTF-8，或備份失敗）時，升級與重跑 `serialwrap setup` 都會保留原樣、不換成新版 skill，並在 stderr 說明；要改用新版時，把該目錄移走後再執行一次 `serialwrap setup`。只有升級到 1.0.0 之後的版本時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。切換版本之前失敗時會把原本的 daemon 啟動回來。
+退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。`~/.agents/skills/serialwrap` 若原本是你自己的目錄或連結，升級會把它換掉，退回時換回來；換不回去（例如原本連結的目標已不在）時保留目前內容並在 stderr 說明，版本照常退回。沒有完整備份（目錄內有連結、讀不到的檔案、檔名不是 UTF-8，或備份失敗）時，升級與重跑 `serialwrap setup` 都會保留原樣、不換成新版 skill，並在 stderr 說明；要改用新版時，把該目錄移走後再執行一次 `serialwrap setup`。重跑同版本的 `serialwrap setup` 時，你自己的連結（目標不是 data 目錄的 skill）會換成新版 skill，並在 stderr 說明原本連到哪裡；連結目標的內容不會更動，要換回去請自行重建連結。只有升級到 1.0.0 之後的版本時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。切換版本之前失敗時會把原本的 daemon 啟動回來。
 
 `<MODE>` 為 `on-demand`、`systemd-user`、`systemd-system`、`windows-task` 或 `windows-service`。多人共用的機器請先讀 [Agent 權限模型](rust-refactor/deploy/agent-permission-model.md)。
 
