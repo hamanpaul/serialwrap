@@ -464,6 +464,8 @@ impl Walk {
                 self.absorb("agent 命令".into(), fx);
             }
             85..=90 => self.finish_op(),
+            // issue 503：走訪本來就讓 com0com（沒有 human lease 的直接輸入者，見上面的連線分支）與 agent lease 隨機交錯；lease 開啟時
+            // 暫停他的輸入、結束時還原補送，由同一組「恰一次、順序不變、lease 期間不寫入」的檢查涵蓋。
             91..=93 if idle && self.lease.is_none() => {
                 self.h.clock.advance(secs(65));
                 let (opened, fx) = self.h.rpc_full(SessionRequest::InteractiveOpen {

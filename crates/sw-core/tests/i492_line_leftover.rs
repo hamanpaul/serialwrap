@@ -167,17 +167,17 @@ fn i492_half_line_typed_during_agent_lease_is_sent_with_the_rest() {
     typist.key(&h, b"rm x");
     close_lease(&h, lease);
     scan(&h);
-    assert!(txs(&h, from).is_empty(), "使用者沒有繼續打字，不主動送出半行");
+    // issue 503：沒有 human lease 的直接輸入者，lease 期間的字先暫存，lease 結束即補送恰一次。
+    assert_eq!(txs(&h, from).concat(), "rm x", "lease 結束時補送暫存的半行");
     typist.key(&h, b"yz\r");
     assert_eq!(txs(&h, from).concat(), "rm xyz\r");
     h.inject_rx(PROMPT);
     h.advance(secs(1));
-    let human = h.get_state()["interactive_session_id"].as_str().expect("補授的 human lease").to_string();
-    close_lease(&h, human);
+    // issue 503：輸入權還給原輸入者但不建立 human lease，下一行照 raw 直送。
     let from = tx_count(&h);
     typist.key(&h, b"uptime\r");
     h.advance(secs(1));
-    assert_eq!(txs(&h, from), ["uptime\n"], "行編輯器沒有殘留");
+    assert_eq!(txs(&h, from).concat(), "uptime\r", "行編輯器沒有殘留");
 }
 
 /// 第二個 console 打半行，第一個離線後由它接手。
@@ -405,7 +405,8 @@ fn i492_half_typed_password_stays_masked_after_the_prompt_closes() {
         }
         typist.key(&h, b"3tPW\r");
         h.advance(secs(1));
-        let expected = if takes_over { "s3cr3tPW\r" } else { "s3cr3tPW\n" };
+        // issue 503：輸入權在 lease 結束時還給原輸入者，兩種情況都直送。
+        let expected = "s3cr3tPW\r";
         assert_eq!(String::from_utf8_lossy(&h.dev.tx_since(from)), expected);
         assert_wal_has_none_of(&h, &["s3cr", "3tPW"]);
         // 下一行不再沿用密碼判定。
