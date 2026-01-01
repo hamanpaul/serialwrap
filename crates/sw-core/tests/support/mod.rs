@@ -1549,6 +1549,7 @@ impl EffectExecutor for RigExec {
                             client_lifetime,
                             label,
                             pair,
+                            close_generation: hub.close_generation(),
                         })
                         .is_ok()
                     {
