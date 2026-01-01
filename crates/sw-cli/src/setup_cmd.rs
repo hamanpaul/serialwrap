@@ -351,47 +351,129 @@ fn relink_skill(
             ))
         })?;
     }
-    match ctx
-        .p
-        .fs
-        .read_link(&dirs.agents_skill_link)
-        .map_err(io_error)?
-    {
-        Some(_) => ctx
-            .p
-            .fs
-            .remove_tree(&dirs.agents_skill_link)
-            .map_err(io_error)?,
-        None if ctx.p.fs.exists(&dirs.agents_skill_link) => {
-            if ctx.p.fs.is_dir(&dirs.agents_skill_link) {
-                ctx.p
-                    .fs
-                    .remove_tree(&dirs.agents_skill_link)
-                    .map_err(io_error)?;
-            } else {
-                ctx.p
-                    .fs
-                    .remove_file(&dirs.agents_skill_link)
-                    .map_err(io_error)?;
-            }
-        }
-        None => {}
-    }
-    let skill_link_kind = match ctx
-        .p
-        .fs
-        .symlink_or_copy_dir(&dirs.agents_skill_link, skill_dir)
-        .map_err(|error| {
-            SetupError::Io(format!(
-                "建立 skill link {} 失敗：{}",
-                dirs.agents_skill_link.display(),
-                error.py_message
-            ))
-        })? {
-        PalLinkKind::Symlink => LinkKind::Symlink,
-        PalLinkKind::Copied => LinkKind::Copied,
+    let fs = &*ctx.p.fs;
+    let mut kind = None;
+    let mut build = |stage: &Path| -> Result<(), String> {
+        kind = Some(
+            fs.symlink_or_copy_dir(stage, skill_dir)
+                .map_err(|error| error.py_message)?,
+        );
+        Ok(())
     };
-    Ok(skill_link_kind)
+    swap_skill_location(fs, &dirs.agents_skill_link, Some(&mut build)).map_err(|error| match error {
+        SwapError::Build(message) => SetupError::Io(format!(
+            "建立 skill link {} 失敗：{}",
+            dirs.agents_skill_link.display(),
+            message
+        )),
+        SwapError::Swap(message) => SetupError::Io(message),
+    })?;
+    Ok(match kind {
+        Some(PalLinkKind::Copied) => LinkKind::Copied,
+        _ => LinkKind::Symlink,
+    })
+}
+
+/// 換 skill 位置的失敗：`Build` 是建立待換內容失敗，`Swap` 是清理或改名失敗。
+pub(crate) enum SwapError {
+    Build(String),
+    Swap(String),
+}
+
+const SWAP_STAGE_NAME: &str = ".serialwrap.restore.tmp";
+const SWAP_ASIDE_NAME: &str = ".serialwrap.replaced.tmp";
+
+/// 不存在＝不是連結、也沒有檔案或目錄；目標不存在的連結算存在。
+fn swap_present(fs: &dyn sw_pal::traits::FsOps, path: &Path) -> Result<bool, String> {
+    match fs.read_link(path) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(fs.exists(path)),
+        Err(error) => Err(error.py_message),
+    }
+}
+
+fn swap_remove(fs: &dyn sw_pal::traits::FsOps, path: &Path) -> Result<(), String> {
+    let is_link = matches!(fs.read_link(path), Ok(Some(_)));
+    let result = if is_link || fs.is_dir(path) { fs.remove_tree(path) } else { fs.remove_file(path) };
+    result.map_err(|error| error.py_message)
+}
+
+/// 上次換 skill 位置中斷時留下的旁置：任何一條路處理 skill 位置（備份、判斷、讀現況）之前都要先呼叫。
+/// skill 位置不存在而旁置存在就改名放回去；兩者都在表示上次已換成功只是沒刪掉，直接刪除旁置。
+pub(crate) fn settle_interrupted_swap(fs: &dyn sw_pal::traits::FsOps, link: &Path) -> Result<(), String> {
+    let aside = link.with_file_name(SWAP_ASIDE_NAME);
+    let failed = |message: String| format!("無法處理上次中斷留下的 {}：{message}", aside.display());
+    // 上次中斷在第一次改名之前會留下待換；不論這次要不要換都先清，清不掉不算失敗。
+    let _ = swap_remove(fs, &link.with_file_name(SWAP_STAGE_NAME));
+    if !swap_present(fs, &aside).map_err(failed)? {
+        return Ok(());
+    }
+    if swap_present(fs, link).map_err(failed)? {
+        swap_remove(fs, &aside).map_err(failed)
+    } else {
+        fs.replace(&aside, link).map_err(|error| failed(error.py_message))
+    }
+}
+
+/// 換 skill 位置的唯一實作：先清掉殘留的待換 → 在待換位置建好新內容 → 現有內容改名成旁置 →
+/// 待換改名到 skill 位置 → 刪掉旁置（刪不掉不影響結果）。任何一步失敗都保留原本的內容，旁邊不留待換與旁置。
+/// `build` 為 `None` 表示換成「不存在」（沒有待換，只把現有內容移走）。
+pub(crate) fn swap_skill_location(
+    fs: &dyn sw_pal::traits::FsOps,
+    link: &Path,
+    build: Option<&mut dyn FnMut(&Path) -> Result<(), String>>,
+) -> Result<(), SwapError> {
+    let stage = link.with_file_name(SWAP_STAGE_NAME);
+    let aside = link.with_file_name(SWAP_ASIDE_NAME);
+    let clear_stage = || {
+        let _ = swap_remove(fs, &stage);
+    };
+    let stale = |message: String| SwapError::Swap(format!("無法清掉換 {} 用的殘留 {}：{message}", link.display(), stage.display()));
+    if swap_present(fs, &stage).map_err(stale)? {
+        swap_remove(fs, &stage).map_err(stale)?;
+    }
+    let placing = build.is_some();
+    if let Some(build) = build {
+        if let Err(message) = build(&stage) {
+            clear_stage();
+            return Err(SwapError::Build(message));
+        }
+    }
+    let moved_aside = match swap_present(fs, link) {
+        Ok(present) => present,
+        Err(message) => {
+            clear_stage();
+            return Err(SwapError::Swap(format!("無法讀取 {} 的現況：{message}", link.display())));
+        }
+    };
+    if moved_aside {
+        if let Err(error) = fs.replace(link, &aside) {
+            clear_stage();
+            return Err(SwapError::Swap(format!("無法把 {} 改名讓開：{}", link.display(), error.py_message)));
+        }
+    }
+    if placing {
+        if let Err(error) = fs.replace(&stage, link) {
+            clear_stage();
+            if moved_aside {
+                if let Err(back) = fs.replace(&aside, link) {
+                    return Err(SwapError::Swap(format!(
+                        "無法把新內容換到 {}：{}；而且無法把原本的內容改名回來（在 {}）：{}",
+                        link.display(),
+                        error.py_message,
+                        aside.display(),
+                        back.py_message
+                    )));
+                }
+            }
+            return Err(SwapError::Swap(format!("無法把新內容換到 {}：{}", link.display(), error.py_message)));
+        }
+    }
+    if moved_aside {
+        // 新的已就位；舊的刪不掉不影響結果，下一次處理這個位置時會先清掉。
+        let _ = swap_remove(fs, &aside);
+    }
+    Ok(())
 }
 
 /// 補上缺少的 profile 並遷移既有的；回傳 profile 目錄。
@@ -557,6 +639,10 @@ pub(crate) fn materialize_assets_with(
 
     let skill_dir = dirs.data.join("skill");
     let plain_policy = matches!(policy, SkillLinkPolicy::ReplaceWithoutUserContent);
+    // 上次中斷的換位置要先放回去（升級的備份階段已處理過），才讀現況與判斷有沒有使用者內容。
+    if plain_policy {
+        settle_interrupted_swap(&*ctx.p.fs, &dirs.agents_skill_link).map_err(SetupError::Io)?;
+    }
     // 判斷要在改寫 data 目錄的 skill 之前做：要和「這次改寫之前的內容」比對。
     let keep_reason = match policy {
         SkillLinkPolicy::Replace => None,
