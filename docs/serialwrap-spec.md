@@ -708,6 +708,10 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
    `error_code=DAEMON_ALREADY_RUNNING_ELSEWHERE`（訊息帶出兩個路徑與修復提示），
    `rc=2`、不 spawn。新增 CLI flag `--force-spawn` 可跳過此防線；與目標 `sock` 相同的既有
    daemon 不算衝突（既有冪等探測已經處理）。
+   同一個 socket 的舊 daemon 正在結束（行程還在、尚未釋放單一執行個體鎖，例如剛執行完
+   `daemon stop`）時，啟動前先等它結束再啟動（POSIX 最多 3 秒、Windows 最多 5 秒；等待期間
+   `health.ping` 回 ok 則視為 already_running）；等到上限仍在就照舊啟動、不拒絕，由 daemon
+   的單一執行個體鎖決定（issue 505）。
 
 **已知邊界**：`--force-spawn` 是使用者顯式的逃生門，不做進一步限制；`find_conflicting_daemon`
 在找到第一個 socket 不同的行程即回傳，多個既有 daemon 並存時只回報其中一個（診斷已足夠指向
