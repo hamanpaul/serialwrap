@@ -302,14 +302,14 @@ def test_attach_recover_last_error_field(p7, tmp_path):
 
     check("CREDENTIALS_UNRESOLVED", detail_nonnull=False)
     rc, r = p7.cli("session", "recover", "--selector", "COM0")
-    assert rc == 0, (rc, r)
+    assert rc == (2 if is_rust() else 0), (rc, r)
     assert (r["ok"], r["action"], r["recovered"], r["error_code"], r["last_error"]) == (
         True, "REPROBE", False, "SESSION_NOT_READY", "CREDENTIALS_UNRESOLVED"), r
     assert "last_error_detail" in r and r["last_error_detail"] is None, r
 
     (p7.tmp / "p7.env.unresolved").write_text("SW_P7_USER=root\nSW_P7_PASS=pw\n", encoding="utf-8")
     rc, r = p7.cli("session", "recover", "--selector", "COM0")
-    assert rc == 0, (rc, r)
+    assert rc == (2 if is_rust() else 0), (rc, r)
     assert (r["ok"], r["action"], r["recovered"], r["error_code"], r["last_error"]) == (
         True, "REPROBE", False, "SESSION_NOT_READY", "READY_NONCE_TIMEOUT"), r
     assert r["last_error_detail"] == r["session"]["last_error_detail"] and r["last_error_detail"], r

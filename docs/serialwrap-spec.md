@@ -851,7 +851,18 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
 - `log.tail_text`
 - `wal.range`
 
-> **`session.attach`／`session.recover` 回傳契約（SC-34）**：command-capable session 的 attach 未能達 `READY`，一般拒絕分支固定回 `ok:false`、頂層 `error_code=SESSION_NOT_READY`、`last_error` 與 `last_error_detail`（可為 null）；`FLASHING` 與 `RECOVERING` 仍分別回 `FLASHING_BUSY`、`SESSION_RECOVERING`。recover 的 REPROBE 未恢復時回 `ok:true`、`recovering:false`、`action=REPROBE`、`recovered:false`、`error_code=SESSION_NOT_READY`，並附頂層 `last_error`、`last_error_detail`。依 `last_error` 判斷後續處置；終態值不可盲目重試。CLI 對 attach 失敗回 exit code `2`。**attach 回 `ok:true` 的情形**：達 `READY`、`ATTACHING`（fresh attach 進行中／async accept）、`RELEASED`（裝置已 release／`released_by_id`，回 `released:true` + `recommended_action=device_attach`，需 `device attach` 重取）、`platform=passthrough`（不論 `ready_probe`，停 `ATTACHED` 即成功）。
+> **`session.attach`／`session.recover` 回傳契約（SC-34）**：command-capable session 的 attach 未能達 `READY`，一般拒絕分支固定回 `ok:false`、頂層 `error_code=SESSION_NOT_READY`、`last_error` 與 `last_error_detail`（可為 null）；`FLASHING` 與 `RECOVERING` 仍分別回 `FLASHING_BUSY`、`SESSION_RECOVERING`。recover 的 REPROBE 未恢復時回 `ok:true`、`recovering:false`、`action=REPROBE`、`recovered:false`、`error_code=SESSION_NOT_READY`，並附頂層 `last_error`、`last_error_detail`。依 `last_error` 判斷後續處置；終態值不可盲目重試。CLI 對 attach 失敗回 exit code `2`。**`session recover` 結束碼（issue 362，0.5.2 起，只改 CLI 結束碼，RPC 回應、stdout、stderr 不變）**：依序套用下表、第一個符合的列決定結束碼；`recovered`、`released` 只認布林值，欄位缺漏或型別不符視為不符合該列；未設 `ready_probe` 但非 passthrough 的 session 不例外。
+
+| 順序 | 條件 | 結束碼 |
+|---|---|---|
+| 1 | `ok` 不是 `true`（`FLASHING_BUSY`、`SESSION_NOT_READY`、`SESSION_RECOVERING`、`STATE_CHANGED`、`FORCE_RECOVER_TIMEOUT`、`PROMPT_TIMEOUT` 等） | 2 |
+| 2 | `ok:true`，且 `session` 為物件、`session.platform == "passthrough"`（含 REATTACH 與 released） | 0 |
+| 3 | `ok:true`，且 `recovered` 為布林 `false`（REPROBE 未恢復） | 2 |
+| 4 | `ok:true`，且 `action == "REATTACH"` | 2 |
+| 5 | `ok:true`，且 `released` 為布林 `true` | 2 |
+| 6 | 其餘 `ok:true`（`recovered:true` 的 REPROBE／FORCE_CLEAR_REATTACH、`PROMPT_TIMEOUT_RECOVERED`、`PROMPT_TIMEOUT_FORCE_RECOVERED`） | 0 |
+
+endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：達 `READY`、`ATTACHING`（fresh attach 進行中／async accept）、`RELEASED`（裝置已 release／`released_by_id`，回 `released:true` + `recommended_action=device_attach`，需 `device attach` 重取）、`platform=passthrough`（不論 `ready_probe`，停 `ATTACHED` 即成功）。
 
 ## 12. `minicom_router.sh` 行為
 

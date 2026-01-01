@@ -87,7 +87,7 @@
 6. **Windows 發佈 zip 自 0.5.1 起內含 com0com 3.0.0.0 選用元件**；預設不安裝，可用 `serialwrap setup --with-com0com` 安裝。只有 helper 需要 UAC 提權，元件仍屬實驗性，並附 GPLv2 授權與原始碼提供說明。
 7. **持續印 log 的 console 上，登入偶爾會停在 `ATTACHED`**
    - 使用以行尾錨定的 prompt 設定（如 `brcm-template`、`op3-template`）時，登入流程某一步的 prompt 若在數毫秒內就被板子的 log 接上，該步會等滿 `timeout_s` 後回報 `*_PROMPT_TIMEOUT`／`POST_LOGIN_CMD_TIMEOUT`／`READY_PROMPT_TIMEOUT`，session 停在 `ATTACHED`（human console 仍可接手）；log 持續時不會自動重探。rc.1 即有此行為（0.5.0 未驗證）。
-   - 處理方式：`serialwrap session recover --selector COMx`，以回傳的 `recovered:true` 與 `session list` 的 `state=READY` 確認；若回 `recovered:false`／`SESSION_NOT_READY`，表示這次重探又被 log 蓋掉、session 仍在 `ATTACHED`，此時結束碼仍為 0，請再執行一次。或讓 console 安靜 3 秒以上，之後會自動重探並在數秒內回到 `READY`。`session self-test` 只做診斷，不會恢復。
+   - 處理方式：`serialwrap session recover --selector COMx`，以回傳的 `recovered:true` 與 `session list` 的 `state=READY` 確認；若回 `recovered:false`／`SESSION_NOT_READY`，表示這次重探又被 log 蓋掉、session 仍在 `ATTACHED`，此時結束碼在 0.5.1 仍為 0，0.5.2 起回 2，請再執行一次。或讓 console 安靜 3 秒以上，之後會自動重探並在數秒內回到 `READY`。`session self-test` 只做診斷，不會恢復。
    - 與「0.5.1 不啟用 line 命令靜置觀察期」同屬非同步 log 的處理，排入 0.5.2。
 8. **人機仲裁閘門排在 0.5.2**：human 正在輸入時 agent 命令的排隊規則尚未加入。
 9. **detach 時延後的 human 輸入**（#355）：排在 0.5.2。
