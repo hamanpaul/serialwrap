@@ -215,6 +215,17 @@ fn i363_guard_background_ignores_quiet() {
         k += 1;
     }
     advance_tick(&h, Duration::from_nanos(t0 + 200_000_000 - h.clock.mono_ns()));
+    // inject_rx_reader_processed 只等資料進接收視窗，不等 actor 把資料派送進 capture；
+    // control／request 車道優先於 data 車道，故先等最後一筆雜訊確實進入 capture 再斷言。
+    let last_noise = noise(k - 1).trim_end().to_string();
+    h.wait_for("最後一筆雜訊進入 background capture", |h| {
+        let tail = h.request(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 200,
+        });
+        tail.get("ok") == Some(&PyValue::Bool(true)) && tail_text(&tail).contains(&last_noise)
+    });
     let tail = h.request(SessionRequest::ResultTail {
         cmd_id: id.clone(),
         from_chunk: 0,
