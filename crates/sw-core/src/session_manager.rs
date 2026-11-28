@@ -1091,10 +1091,20 @@ fn alias_claimed_by_other(
     registry: &AliasRegistry,
     alias: &str,
     sid: &str,
+    source: &str,
     by_id: &str,
 ) -> bool {
-    alias_taken(inner, alias, Some(sid))
-        || registry.conflicts_with_claim(alias, sid, by_id)
+    let requesting_yaml_target = source == "yaml-target";
+    let selector_conflict = selector_name_taken(inner, alias, Some(sid));
+    let live_alias_conflict = inner.sessions.values().any(|entry| {
+        entry.sid != sid
+            && entry.profile.alias == alias
+            && (requesting_yaml_target || entry.profile_source != "yaml-target")
+    });
+    selector_conflict
+        || live_alias_conflict
+        || (registry.conflicts_with_claim(alias, sid, by_id)
+            && (!registry.is_yaml_alias(alias) || requesting_yaml_target))
 }
 
 fn alias_conflict_response() -> PyDict {
@@ -7968,8 +7978,14 @@ impl SessionManager {
                 return Ok(not_found());
             };
             let registry = AliasRegistry::load(self.shared.model_snapshot().aliases);
-            let locked_conflict =
-                alias_claimed_by_other(&inner, &registry, alias, sid, &entry.profile.device_by_id);
+            let locked_conflict = alias_claimed_by_other(
+                &inner,
+                &registry,
+                alias,
+                sid,
+                &entry.profile_source,
+                &entry.profile.device_by_id,
+            );
             if locked_conflict {
                 drop(inner);
                 #[cfg(feature = "test-fakes")]
@@ -8029,6 +8045,7 @@ impl SessionManager {
             &latest_registry,
             alias,
             sid,
+            &entry.profile_source,
             &entry.profile.device_by_id,
         );
         let (latest_alias, row_updates) = if conflicts_now {
