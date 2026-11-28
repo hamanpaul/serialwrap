@@ -19,7 +19,7 @@ use sw_proto::pyre::PyRegex;
 use crate::drain::StopId;
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
-    spawn_tx_writer, EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop,
+    spawn_tx_writer_observed, EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop,
 };
 use crate::wal::{WalAppendReq, WalWriter};
 use crate::Mono;
@@ -43,9 +43,21 @@ struct RxWindow {
     watermark: (u64, u64),
     revision: u64,
     rate: VecDeque<(Mono, u64)>,
+    passive_epoch: Option<u64>,
+    passive_monitoring: bool,
+    passive_monitoring_generation: u64,
+    passive_rx_seq: u64,
+    passive_last_rx_mono: Option<Mono>,
+    passive_first_unanswered_tx_mono: Option<Mono>,
 }
 
 impl RxWindow {
+    fn reset_passive_evidence(&mut self) {
+        self.passive_rx_seq = 0;
+        self.passive_last_rx_mono = None;
+        self.passive_first_unanswered_tx_mono = None;
+    }
+
     fn text_from(&self, from: u64) -> &str {
         if from <= self.trimmed {
             return &self.text;
@@ -102,6 +114,13 @@ impl RxWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassiveTxStart {
+    epoch: u64,
+    monitoring_generation: u64,
+    rx_seq: u64,
+}
+
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
     inner: Mutex<RxWindow>,
@@ -129,6 +148,9 @@ pub struct RxShared {
     /// 測試觀察：regex 等待已檢查的最後一個 RX 絕對字元位置。
     #[cfg(feature = "test-fakes")]
     regex_wait_snapshot_end: AtomicU64,
+    /// 測試專用：writer 已走完被動 TX witness 結算（含不合資格結果）的次數。
+    #[cfg(feature = "test-fakes")]
+    passive_tx_finishes: AtomicU64,
 }
 
 impl RxShared {
@@ -152,6 +174,8 @@ impl RxShared {
             regex_wait_checks: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             regex_wait_snapshot_end: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            passive_tx_finishes: AtomicU64::new(0),
         })
     }
 
@@ -168,6 +192,11 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn regex_wait_snapshot_end_for_test(&self) -> u64 {
         self.regex_wait_snapshot_end.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn passive_tx_finish_count_for_test(&self) -> u64 {
+        self.passive_tx_finishes.load(Ordering::Acquire)
     }
 
     /// P8 Task 5：取消本 bridge 上進行中的檔案傳輸等待（watching_transfers 的 `RunCancel` 轉真）並喚醒等待者。
@@ -210,6 +239,27 @@ impl RxShared {
     }
 
     pub fn append(&self, data: &[u8], now: Mono, epoch: u64, rx_seq: u64) {
+        self.append_inner(data, now, epoch, rx_seq, true);
+    }
+
+    pub(crate) fn append_after_passive_observation(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+    ) {
+        self.append_inner(data, now, epoch, rx_seq, false);
+    }
+
+    fn append_inner(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+        record_passive_rx: bool,
+    ) {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.watermark = (epoch, rx_seq);
         window.revision = window.revision.saturating_add(1);
@@ -221,6 +271,9 @@ impl RxShared {
             window.cap_rate();
             window.text.push_str(&decode_utf8_replace(data));
             window.trim_to_limit();
+            if record_passive_rx {
+                Self::record_passive_rx_locked(&mut window, now, epoch);
+            }
         }
         drop(window);
         if !data.is_empty() {
@@ -234,6 +287,21 @@ impl RxShared {
             }
         }
         self.wake_all();
+    }
+
+    /// 原始 reader 已讀到非空 RX：只記錄被動診斷證據，供 WAL／observer 尚未返回時查詢。
+    pub(crate) fn observe_passive_rx(&self, now: Mono, epoch: u64) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        Self::record_passive_rx_locked(&mut window, now, epoch);
+    }
+
+    fn record_passive_rx_locked(window: &mut RxWindow, now: Mono, epoch: u64) {
+        if !window.passive_monitoring || window.passive_epoch != Some(epoch) {
+            return;
+        }
+        window.passive_rx_seq = window.passive_rx_seq.saturating_add(1);
+        window.passive_last_rx_mono = Some(now);
+        window.passive_first_unanswered_tx_mono = None;
     }
 
     pub fn watermark(&self) -> (u64, u64) {
@@ -328,6 +396,123 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .last_rx_mono
+    }
+
+    /// 新 bridge worker 啟動前固定被動診斷 epoch；在 SessionCore 進入監測狀態前不累積證據。
+    pub fn start_transport_epoch(&self, epoch: u64) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        window.passive_epoch = Some(epoch);
+        window.passive_monitoring = false;
+        window.passive_monitoring_generation = window
+            .passive_monitoring_generation
+            .saturating_add(1);
+        window.reset_passive_evidence();
+    }
+
+    /// SessionCore 進入有效 ATTACHED／READY 時啟動目前 epoch；同一 epoch 的重複狀態轉換不清除。
+    pub(crate) fn start_transport_monitoring(&self, epoch: u64) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_epoch != Some(epoch) || !window.passive_monitoring {
+            window.passive_epoch = Some(epoch);
+            window.passive_monitoring_generation = window
+                .passive_monitoring_generation
+                .saturating_add(1);
+            window.passive_monitoring = true;
+            window.reset_passive_evidence();
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn start_transport_monitoring_for_test(&self, epoch: u64) {
+        self.start_transport_monitoring(epoch);
+    }
+
+    /// 離開有效 ATTACHED／READY 時清掉當前 epoch 的全部被動證據並停止後續觀測。
+    pub(crate) fn stop_transport_monitoring(&self) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_monitoring {
+            window.passive_monitoring_generation = window
+                .passive_monitoring_generation
+                .saturating_add(1);
+        }
+        window.passive_monitoring = false;
+        window.reset_passive_evidence();
+    }
+
+    /// 只在真正交給 writer 且目前已有非空 RX 時建立 TX 開始時的 RX 序號。
+    pub(crate) fn begin_passive_tx(&self, epoch: u64) -> Option<PassiveTxStart> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_monitoring
+            && window.passive_epoch == Some(epoch)
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_first_unanswered_tx_mono.is_none())
+        .then_some(PassiveTxStart {
+            epoch,
+            monitoring_generation: window.passive_monitoring_generation,
+            rx_seq: window.passive_rx_seq,
+        })
+    }
+
+    /// 寫入已完成後，只有已確認 bytes、結果非 unknown／rejected、期間無 RX，才記首筆 witness。
+    pub(crate) fn finish_passive_tx(
+        &self,
+        started: PassiveTxStart,
+        confirmed_bytes: usize,
+        unknown: bool,
+        rejected: bool,
+        completed_mono: Mono,
+    ) {
+        if confirmed_bytes == 0 || unknown || rejected {
+            #[cfg(feature = "test-fakes")]
+            self.passive_tx_finishes.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_monitoring
+            && window.passive_epoch == Some(started.epoch)
+            && window.passive_monitoring_generation == started.monitoring_generation
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_rx_seq == started.rx_seq
+            && window.passive_first_unanswered_tx_mono.is_none()
+        {
+            window.passive_first_unanswered_tx_mono = Some(completed_mono);
+        }
+        drop(window);
+        #[cfg(feature = "test-fakes")]
+        self.passive_tx_finishes.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn passive_transport_snapshot(
+        &self,
+        epoch: u64,
+        now: Mono,
+    ) -> Option<crate::transport_stall::PassiveTransportInput> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_monitoring && window.passive_epoch == Some(epoch)).then_some(
+            crate::transport_stall::PassiveTransportInput {
+                last_rx_mono: window.passive_last_rx_mono,
+                first_unanswered_tx_mono: window.passive_first_unanswered_tx_mono,
+                now,
+            },
+        )
     }
 
     pub fn trimmed(&self) -> u64 {
@@ -535,6 +720,8 @@ fn spawn_reader_inner(
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
+                            let passive_now = ctx.clock.mono_ns();
+                            ctx.rx.observe_passive_rx(passive_now, ctx.epoch);
                             let wal_entry = ctx.wal.append(WalAppendReq {
                                 com: &ctx.com,
                                 dir: "RX",
@@ -569,7 +756,8 @@ fn spawn_reader_inner(
                             }
                             let now = ctx.clock.mono_ns();
                             rx_seq = rx_seq.saturating_add(1);
-                            ctx.rx.append(data, now, ctx.epoch, rx_seq);
+                            ctx.rx
+                                .append_after_passive_observation(data, now, ctx.epoch, rx_seq);
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }
@@ -735,6 +923,7 @@ impl IoWorker {
         let (reader, writer, waker, close) = handle.split();
         let cancel = CancelToken::new(waker.clone());
         let reader_stop = Arc::new(AtomicBool::new(false));
+        args.rx.start_transport_epoch(args.epoch);
         let reader = spawn_reader_observed(
             reader,
             ReaderCtx {
@@ -745,7 +934,7 @@ impl IoWorker {
                 sentinel: args.sentinel,
                 data: args.data,
                 control: args.control.clone(),
-                clock: args.clock,
+                clock: args.clock.clone(),
                 hub: args.hub,
             },
             reader_stop.clone(),
@@ -753,7 +942,7 @@ impl IoWorker {
         );
         let wal = args.wal.clone();
         let epoch = args.epoch;
-        let (tx, tx_stop, writer) = spawn_tx_writer(
+        let (tx, tx_stop, writer) = spawn_tx_writer_observed(
             args.com,
             writer,
             cancel.clone(),
@@ -761,6 +950,8 @@ impl IoWorker {
             args.wal,
             args.epoch,
             args.control,
+            args.rx,
+            args.clock,
         );
         IoWorker {
             tx,

@@ -624,7 +624,7 @@ Common classifications include `OK`, `SESSION_BUSY`,
 `SESSION_INTERACTIVE_BUSY`, `DEVICE_MISSING`,
 `DEVICE_REBOUND_REQUIRED`, `BRIDGE_DOWN`, `VTTY_STALE`,
 `TARGET_UNRESPONSIVE`, `LOGIN_REQUIRED`, `ATTACHED_NOT_READY`,
-`REBOOTING`, `HUMAN_INTERACTIVE_ACTIVE`, `PASSTHROUGH`,
+`REBOOTING`, `HUMAN_INTERACTIVE_ACTIVE`, `PASSTHROUGH`, `TRANSPORT_STALL`,
 `AUTOBOOT_QUIET` (#130 — a boot quiet window is active; wait for it to
 clear or expire, don't retry in a loop. Since #139 the same string is also
 returned as a retryable `error_code` when an agent submits
@@ -650,6 +650,32 @@ RX was seen for 30s+ and the probe got no echo at all: a suspected
 USB/usbip read-endpoint stall (`urb stopped: -32` in host dmesg) that
 serialwrap cannot self-heal — follow `last_error_detail` for the host-side
 USB re-enumeration command, and check dmesg before power-cycling the DUT.
+
+Rust 0.5.1 also provides an independent, passive `transport_health` observation
+for a live non-passthrough `ATTACHED` or `READY` bridge (BC-21 / #267).
+After that bridge generation has received at least one non-empty raw RX, 60
+seconds of silence adds `status: "rx_quiet"`. Independently, a qualifying TX
+must have completed with confirmed bytes, without an RX read during that
+write, and without an unknown outcome; 10 seconds after that observation
+without a subsequent RX makes the status `"stall_suspected"`. The TX may
+finish before the 60-second RX-silence threshold; the two thresholds are
+separate conditions, not a required sequence. Only if no higher-priority
+classification applies does self-test report `ok: true`,
+`classification: "TRANSPORT_STALL"`, and
+`recommended_action: "check_host_transport"` with the same snapshot in nested
+`session.transport_health` and top-level `transport_health`; it does not add
+`probe_ok` or transmit any diagnostic bytes. A terminal login error such as
+`CREDENTIALS_UNRESOLVED` remains unchanged, and quiet without a qualifying TX
+does not replace the normal self-test classification.
+
+This passive result always has `corroboration: "not_collected"`: TX without RX
+can also mean a powered-off or unresponsive target, so it is only a suspicion,
+not proof of a USB stall. A trusted busid is used for host-side manual recovery
+instructions when available; on Windows the hint refers to the device/USB
+connection and never emits Linux `sysfs` commands. RX recovery, a new bridge
+generation, or leaving the monitored `ATTACHED`/`READY` range clears the
+observation; re-entry starts with fresh evidence without clearing the original
+`last_error`, detail, reprobe data, or persistent state.
 
 Use `recover` for unhealthy sessions:
 
@@ -2828,7 +2854,8 @@ serialwrap session list
 2. `BRIDGE_DOWN` 且 session 為 `DETACHED`、`last_error` 為 `*_PROMPT_TIMEOUT`：裝置仍在位時 daemon 會重新走 attach/probe 路徑。
 3. `last_error=RX_FLOOD`（#153）：console 正被灌爆（session 的 `rx_bytes_last_10s` ≥20000）——**等排空、勿重建**。洪水停止、RX 閒置 3s 後 daemon 自動重探升 `READY`；以 `session list` 的 `rx_bytes_last_10s`／`rx_rate_bps` 觀測排空進度。
 4. `last_error=TRANSPORT_STALL`（#150）：TX 通、RX 凍（`last_rx_age_s` ≥30s 且 probe 全程連 echo 都無）——見下方「Transport stall 判讀與復原」，serialwrap 無法自復，需 host 層 USB re-enumeration。
-5. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
+5. `transport_health.status=stall_suspected`（Rust BC-21／issue 267）：沒有較高優先分類時，self-test 回 `TRANSPORT_STALL`／`check_host_transport`，但 `CREDENTIALS_UNRESOLVED` 等原終態不被覆寫；這只表示疑似，未收集 kernel 佐證。
+6. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
 
 `minicom_router.sh` 在偵測到這類狀態時會提示「DUT 可能仍在開機、serialwrap 正在自動重探」；若希望它阻塞等待 READY 後再開 minicom，可設 `MINICOM_WAIT_READY=1`。
 
@@ -2844,6 +2871,15 @@ WSL2＋usbip 環境偶發 USB read-endpoint stall：**TX 正常、RX 完全凍�
   3. usbip 環境亦可在 Windows 側 `usbipd detach`／`usbipd attach` 重掛。
   4. 裝置重新枚舉後 daemon 自動 re-attach；必要時 `serialwrap session attach --selector COM0`。
 - **誤判自癒**：TRANSPORT_STALL 不喪失自動重探資格——RX 一恢復，下一輪 probe 見到 echo 即回原分類或升 `READY`。
+
+Rust 0.5.1 另提供**不依賴 probe 的被動診斷（BC-21）**，避免帳密終態遮蔽長時間 RX 停流：
+
+- 有效非 passthrough `ATTACHED`／`READY` bridge 在目前世代曾收到非空原始 RX，靜默滿 60 秒時，session 的條件式欄位 `transport_health` 出現 `status=rx_quiet`。
+- `stall_suspected` 另要求一個獨立條件：既有 TX 真正完成 `Completed(n>0)`、結果不是 unknown、寫入期間 reader 沒讀到 RX，且完成觀測後再經 10 秒仍無 RX。60 秒 RX 靜默與 10 秒 TX 觀測窗互相獨立，TX 可先於 60 秒門檻完成。Rejected、NotSubmitted、unknown 不建立 witness；持續 TX 不延後第一筆未獲 RX 的期限。
+- 單純 `rx_quiet` 只加標記，不把 self-test 改成 STALL。只有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER、RX_FLOOD 等較高優先分類都未成立時，`session.self_test` 才回 `ok=true`、`classification=TRANSPORT_STALL`、`recommended_action=check_host_transport`，頂層與巢狀 session 帶同一診斷物件，不帶 `probe_ok`；判讀期間不主動送任何 bytes。
+- `corroboration=not_collected` 固定表示「僅疑似」；DUT 斷電、當機或程式停止回覆同樣可能造成這組觀測。Rust 不收集 kernel 日誌，也不宣稱已證實 USB STALL。
+- 有可信 busid 時，hint 才附該裝置的 Linux 人工重新列舉指引；Windows 提供裝置／USB 連線檢查，不輸出 Linux `/sys` 指令。
+- RX 恢復、bridge 世代更換或離開有效 `ATTACHED`／`READY` 監測範圍即清除診斷；重新進入後從新證據累積。原本的 `last_error`（含 `CREDENTIALS_UNRESOLVED`）、detail、reprobe 資料及 state.json 不受影響。該欄位缺席也不代表 transport 已通過健康驗證。
 
 ### 同機多開（two-reader）偵測（#101）
 

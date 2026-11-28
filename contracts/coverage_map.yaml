@@ -150,6 +150,31 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-21:
+    nodeids:
+    - cargo:sw-core::transport_health_i267::confirmed_tx_witness_uses_first_unanswered_write
+    - cargo:sw-core::transport_health_i267::human_agent_and_interactive_tx_share_passive_observation
+    - cargo:sw-core::transport_health_i267::leaving_monitoring_clears_evidence_and_reentry_starts_fresh
+    - cargo:sw-core::transport_health_i267::never_rx_and_new_epoch_do_not_inherit_stall
+    - cargo:sw-core::transport_health_i267::passive_hint_is_platform_specific
+    - cargo:sw-core::transport_health_i267::passive_threshold_boundaries
+    - cargo:sw-core::transport_health_i267::raw_rx_before_actor_dispatch_still_drives_rx_quiet
+    - cargo:sw-core::transport_health_i267::reader_observes_rx_before_blocked_wal_and_uses_read_time
+    - cargo:sw-core::transport_health_i267::ready_stall_classification_skips_probe
+    - cargo:sw-core::transport_health_i267::rx_read_during_tx_before_wal_finishes_does_not_create_witness
+    - cargo:sw-core::transport_health_i267::rx_resumption_clears_health_and_preserves_terminal
+    - cargo:sw-core::transport_health_i267::selftest_transport_priority_and_guards
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_bootloader_classification
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_quiet_classification
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_strict_human_lock
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_transport_safety_early_returns
+    - cargo:sw-core::transport_health_i267::terminal_errors_do_not_mask_passive_health
+    - cargo:sw-core::transport_health_i267::tx_outcome_eligibility_and_rx_during_write
+    - cargo:sw-daemon::transport_health_rpc_i267::credentials_terminal_exposes_rx_quiet_through_list_and_self_test
+    - cargo:sw-daemon::transport_health_rpc_i267::credentials_terminal_stall_is_visible_through_rpc_without_new_tx
+    - cargo:sw-daemon::transport_health_rpc_i267::normal_quiet_and_never_rx_are_not_reported_as_stall
+    - cargo:sw-daemon::transport_health_rpc_i267::rx_resumption_clears_health_and_rearms_without_changing_terminal
+    owner_phase: P7
   bc:BC-23:
     nodeids:
     - cargo:sw-core::tcp_console_lease::tcp_mirror_lifecycle_and_guards
@@ -2792,6 +2817,7 @@ l1_only_approvals:
   "bc:BC-09": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-09 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-21": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-21 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
