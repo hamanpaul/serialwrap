@@ -350,11 +350,10 @@ fn system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart() {
             .expect("daemon WAL path 為字串"),
     );
     let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
-    assert!(
-        wal_dirs_match(&expected_dir, actual_wal_dir),
-        "共用 WAL 路徑比對器必須確認 system config 複本重啟後目錄一致：expected={} actual={}",
-        expected_dir.display(),
-        actual_wal_dir.display()
+    assert_eq!(
+        actual_wal_dir,
+        expected_dir.as_path(),
+        "system config 複本重啟後 daemon WAL 目錄必須仍與原解析目錄完全相同"
     );
     rpc_once(&env.socket, STOP);
     assert_eq!(second.wait(LONG).code(), Some(0), "{}", second.stderr());
@@ -553,11 +552,10 @@ fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restar
             .expect("daemon WAL path 為字串"),
     );
     let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
-    assert!(
-        wal_dirs_match(&user_dir, actual_wal_dir),
-        "共用 WAL 路徑比對器必須確認改回 config 值後目錄一致：expected={} actual={}",
-        user_dir.display(),
-        actual_wal_dir.display()
+    assert_eq!(
+        actual_wal_dir,
+        user_dir.as_path(),
+        "改回 config 值後 daemon WAL 目錄必須完全相同"
     );
     let restored_config = fs::read_to_string(&copied_config).expect("改回 wal_dir 後讀取 user config");
     assert!(
@@ -596,31 +594,15 @@ fn daemon_and_doctor_in_different_working_directories_do_not_match_relative_wal_
         daemon_wal.join("raw.wal.ndjson").display().to_string(),
         "daemon status 必須回報依 daemon cwd 解析後的絕對 WAL 路徑"
     );
-    let actual_wal = PathBuf::from(actual_wal_path);
+    let actual_wal = PathBuf::from(&actual_wal_path);
     let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
-    assert!(
-        !wal_dirs_match(&doctor_wal, actual_wal_dir),
-        "不同工作目錄下的實體 WAL 目錄必須判為不一致：doctor={} daemon={}",
-        doctor_wal.display(),
-        actual_wal_dir.display()
+    assert_ne!(
+        actual_wal_dir,
+        doctor_wal.as_path(),
+        "不同工作目錄下 daemon 回報路徑不得指向 doctor cwd 的同名 WAL 目錄"
     );
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
-}
-
-fn wal_dirs_match(expected: &Path, actual: &Path) -> bool {
-    let flavor = match sw_pal::native().env.path_flavor() {
-        sw_pal::PalPathFlavor::Posix => sw_proto::pypath::PathFlavor::Posix,
-        sw_pal::PalPathFlavor::Windows => sw_proto::pypath::PathFlavor::Windows,
-    };
-    let comparable = |path: &Path| {
-        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        sw_proto::runtime_paths::normalize_wal_dir_for_compare(
-            flavor,
-            &resolved.to_string_lossy(),
-        )
-    };
-    comparable(expected) == comparable(actual)
 }
 
 fn replace_config_wal_dir(config_path: &Path, old: &str, new: &str) {
