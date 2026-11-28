@@ -751,6 +751,15 @@ fn assert_doctor_wal_dir(
 
 #[test]
 fn wal_dir_comparison_resolves_symlink_before_dotdot() {
+    assert_wal_dir_comparison_link_kind(false);
+}
+
+#[test]
+fn wal_dir_comparison_copy_fallback_matches_path() {
+    assert_wal_dir_comparison_link_kind(true);
+}
+
+fn assert_wal_dir_comparison_link_kind(force_copy: bool) {
     let t = TestEnv::posix();
     let root = t
         .config_dir()
@@ -769,21 +778,40 @@ fn wal_dir_comparison_resolves_symlink_before_dotdot() {
     fs::write(symlink_target.join("wal-path-oracle"), "config-symlink")
         .expect("寫入 symlink 路徑標記");
     fs::write(project.join("config.yaml"), "wal_dir: ../wal\n").expect("寫入 config.yaml");
-    let link_kind = t.with_cli_ctx(|ctx| {
-        ctx.p
-            .fs
-            .symlink_or_copy_dir(&config_link, &project)
-            .expect("建立 config 目錄 symlink／複本")
-    });
+    let link_kind = if force_copy {
+        fs::create_dir_all(&config_link).expect("建立 config 目錄複本");
+        fs::copy(
+            project.join("config.yaml"),
+            config_link.join("config.yaml"),
+        )
+        .expect("複製 config.yaml");
+        sw_pal::fs_ops::LinkKind::Copied
+    } else {
+        t.with_cli_ctx(|ctx| {
+            ctx.p
+                .fs
+                .symlink_or_copy_dir(&config_link, &project)
+                .expect("建立 config 目錄 symlink／複本")
+        })
+    };
+    let doctor_cwd_marker = fs::read_to_string(actual.join("wal-path-oracle"))
+        .expect("讀取 doctor cwd 候選目錄標記");
+    let config_symlink_marker = fs::read_to_string(symlink_target.join("wal-path-oracle"))
+        .expect("讀取 config symlink 候選目錄標記");
+    assert_ne!(
+        doctor_cwd_marker, config_symlink_marker,
+        "兩個候選目錄的 fixture 標記必須可區分"
+    );
     let config_path_marker = fs::read_to_string(config_link.join("../wal/wal-path-oracle"))
         .expect("以宿主檔案系統觀察 config symlink 與 .. 的解析結果");
     let daemon_path_marker = fs::read_to_string(actual.join("wal-path-oracle"))
         .expect("讀取 daemon 實際 WAL 目錄標記");
-    assert_ne!(
-        config_path_marker, daemon_path_marker,
-        "fixture 的兩個候選目錄必須提供可區分的檔案系統觀察值"
-    );
     let filesystem_match = config_path_marker == daemon_path_marker;
+    assert_eq!(
+        filesystem_match,
+        link_kind == sw_pal::fs_ops::LinkKind::Copied,
+        "symlink 需走到不同的 wal 目錄，複本的 `..` 則需與 daemon 目錄一致；link_kind={link_kind:?}"
+    );
     let t = t.with_var(
         "SERIALWRAP_CONFIG",
         &config_link.join("config.yaml").display().to_string(),

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pytest
 from bb_harness import (
     ab_env,
     cli_prefix,
+    daemon_prefix,
     is_rust,
     isolated_env,
     python_baseline_prefix,
@@ -48,6 +50,130 @@ _DAEMON_CODE_CURRENT_FIX = (
 def _assert_doctor_check_payload(actual: dict, expected: dict, context: str) -> None:
     """逐欄比對 doctor check 的完整外部 payload。"""
     assert actual == expected, f"{context}: doctor check payload mismatch"
+
+
+@pytest.mark.rust_only
+def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path: Path) -> None:
+    """以真 Rust daemon 與 CLI 驗證設定編輯、daemon 重啟及不同 cwd 下的 WAL 判定。"""
+    assert is_rust(), "此行程整合測試必須使用 Rust CLI 與 daemon artifact"
+    from bb_daemon import PyDaemon, _send_rpc
+
+    work = tmp_path / "i304"
+    work.mkdir()
+    env = isolated_env(work)
+    env["SERIALWRAP_WAL_DIR"] = ""
+    env["SERIALWRAP_TEST_DEVICE_ALLOWLIST"] = "COM250"
+    config_dir = Path(env["SERIALWRAP_CONFIG_DIR"])
+    config_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir = config_dir / "profiles"
+    profile_dir.mkdir()
+    config_path = config_dir / "config.yaml"
+    daemon_cwd = work / "daemon-cwd"
+    doctor_cwd = work / "doctor-cwd"
+    daemon_cwd.mkdir()
+    doctor_cwd.mkdir()
+    system_config = work / "system-config" / "config.yaml"
+    system_config.parent.mkdir()
+    system_config.write_text("wal_dir: archive/wal\n", encoding="utf-8")
+    env["SERIALWRAP_TEST_SYSTEM_CONFIG_PATH"] = str(system_config)
+    run_dir = Path(tempfile.mkdtemp(prefix="i304-", dir=os.environ.get("TMPDIR", "/tmp")))
+    env["SERIALWRAP_RUN_DIR"] = str(run_dir)
+    socket_path = run_dir / "d.sock"
+    lock_path = work / "daemon.lock"
+
+    def write_user_config(wal_dir: str) -> None:
+        config_path.write_text(
+            f"socket_path: {json.dumps(str(socket_path))}\nwal_dir: {json.dumps(wal_dir)}\n",
+            encoding="utf-8",
+        )
+
+    def doctor_wal_ok(cwd: Path, doctor_env: dict[str, str] | None = None) -> bool:
+        result = subprocess.run(
+            cli_prefix() + ["doctor"],
+            env=doctor_env or env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, f"doctor exit={result.returncode}: {result.stderr}"
+        payload = json.loads(result.stdout)
+        checks = [item for item in payload["checks"] if item.get("check") == "wal_dir"]
+        assert len(checks) == 1, checks
+        return bool(checks[0]["ok"])
+
+    def daemon_wal_dir() -> Path:
+        response = _send_rpc(str(socket_path), "health.status", {})
+        assert response and response.get("ok"), f"隔離 Rust daemon health.status 無回應：{response}"
+        wal_path = response.get("wal_path")
+        assert isinstance(wal_path, str) and wal_path, response
+        return Path(wal_path).parent.resolve()
+
+    def start_daemon(daemon_env: dict[str, str] | None = None) -> PyDaemon:
+        daemon = PyDaemon(
+            daemon_env or env,
+            profile_dir=profile_dir,
+            socket=str(socket_path),
+            lock=lock_path,
+            daemon_command=daemon_prefix(),
+            cwd=daemon_cwd,
+        )
+        daemon.start()
+        return daemon
+
+    active: PyDaemon | None = None
+    try:
+        # 情境一：daemon 從 system config 讀取相對 wal_dir，複製成 user config 後重啟；
+        # doctor 從另一個 cwd 讀同一份實際 config，並連到同一個實際 daemon。
+        active = start_daemon()
+        system_wal = (system_config.parent / "archive/wal").resolve()
+        assert daemon_wal_dir() == system_wal, "首次啟動必須以 system config 目錄解析相對 wal_dir"
+        assert doctor_wal_ok(doctor_cwd), "system config 首次啟動：wal_dir.ok 應為 true"
+        active.stop()
+        active = None
+        copied_config = config_path.read_text(encoding="utf-8")
+        assert any(
+            line.strip() == f"wal_dir: {system_wal}"
+            for line in copied_config.splitlines()
+        ), copied_config
+
+        active = start_daemon()
+        assert daemon_wal_dir() == system_wal, "複本重啟後真 daemon 必須維持原 WAL 路徑"
+        assert doctor_wal_ok(doctor_cwd), "system config 複本重啟後：wal_dir.ok 應為 true"
+        active.stop()
+        active = None
+
+        # 情境二：編輯複本為相對值並跨 daemon 重啟，再改回相同字串。
+        write_user_config("other/wal")
+        active = start_daemon()
+        edited_wal = (config_dir / "other/wal").resolve()
+        assert daemon_wal_dir() == edited_wal, "編輯後相對 wal_dir 必須以目前 user config 目錄為基準"
+        assert doctor_wal_ok(doctor_cwd), "config 編輯並重啟後：wal_dir.ok 應為 true"
+        active.stop()
+        active = None
+
+        write_user_config("archive/wal")
+        active = start_daemon()
+        restored_wal = (config_dir / "archive/wal").resolve()
+        assert daemon_wal_dir() == restored_wal, "改回原字串不得追溯 system config 的舊目錄"
+        assert doctor_wal_ok(doctor_cwd), "config 改回並重啟後：wal_dir.ok 應為 true"
+        active.stop()
+        active = None
+
+        # 情境三：daemon 與 doctor 在不同 cwd；同一個相對 env 值各自指向不同實體路徑。
+        daemon_env = dict(env)
+        daemon_env["SERIALWRAP_WAL_DIR"] = "wal"
+        active = start_daemon(daemon_env)
+        daemon_wal = (daemon_cwd / "wal").resolve()
+        doctor_wal = (doctor_cwd / "wal").resolve()
+        assert daemon_wal_dir() == daemon_wal, "health.status 必須回報依 daemon cwd 解析的實際路徑"
+        doctor_env = dict(daemon_env)
+        doctor_env["SERIALWRAP_WAL_DIR"] = str(doctor_wal)
+        assert not doctor_wal_ok(doctor_cwd, doctor_env), "不同 cwd 下的不同實體 WAL 目錄：wal_dir.ok 應為 false"
+    finally:
+        if active is not None:
+            active.stop()
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def _python_code_fingerprint(bundle_root: Path, full_oracle: bool) -> str:
