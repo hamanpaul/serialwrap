@@ -767,6 +767,8 @@ pub struct SessionCore {
     self_test_probes: SelfTestProbes,
     /// 最近一筆 RX 的 WAL seq（capture `last_seq`）。
     last_rx_wal_seq: u64,
+    /// 已由 actor 結算的最後一筆 RX watermark；Tick 需先確認 reader watermark 不超過此值。
+    last_rx_dispatched: (u64, u64),
     pending_release: Option<PendingRelease>,
     pending_auto_login: bool,
     shutdown_requested: bool,
@@ -1119,6 +1121,7 @@ impl SessionCore {
             force_poll_after_clear: Vec::new(),
             self_test_probes: SelfTestProbes::default(),
             last_rx_wal_seq: 0,
+            last_rx_dispatched: (0, 0),
             pending_release: None,
             pending_auto_login: false,
             shutdown_requested: false,
@@ -1707,11 +1710,13 @@ impl SessionCore {
             }
             MailboxItem::Data(DataEvent::UartRxChunk {
                 epoch,
-                rx_seq: _,
+                rx_seq,
                 wal_seq,
                 bytes,
             }) => {
-                effects.0.extend(self.rx_chunk(epoch, &bytes, wal_seq, now));
+                effects
+                    .0
+                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, now));
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
@@ -6272,7 +6277,15 @@ impl SessionCore {
         }
     }
 
-    fn rx_chunk(&mut self, epoch: u64, bytes: &[u8], wal_seq: u64, now: Mono) -> Vec<Effect> {
+    fn rx_chunk(
+        &mut self,
+        epoch: u64,
+        rx_seq: u64,
+        bytes: &[u8],
+        wal_seq: u64,
+        now: Mono,
+    ) -> Vec<Effect> {
+        self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
         if self.generations.conn_epoch != Some(epoch) || bytes.is_empty() {
             return Vec::new();
         }
@@ -6520,7 +6533,12 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
-        self.finalize_background_captures(now);
+        let rx = self.deps.rx.clone();
+        rx.with_watermark(|watermark| {
+            if self.last_rx_dispatched >= watermark {
+                self.finalize_background_captures(now);
+            }
+        });
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -8092,6 +8110,7 @@ impl SessionCore {
         cmd_id: &str,
         chunk: Option<String>,
         error_code: Option<&str>,
+        background: bool,
         now: Mono,
     ) {
         if cmd_id.is_empty() {
@@ -8109,6 +8128,9 @@ impl SessionCore {
         if let Some(capture) = self.background.get_mut(cmd_id) {
             capture.last_seq = current;
             capture.mark_terminal(now, error_code);
+            if !background {
+                capture.force_finalize();
+            }
         }
         self.sync_bg(cmd_id);
     }
@@ -8692,6 +8714,7 @@ impl SessionCore {
                     cmd_id,
                     Some(stdout.clone()),
                     Some("PROMPT_TIMEOUT_RECOVERED"),
+                    mode == "background",
                     now,
                 );
                 self.flush_queue();
@@ -8710,7 +8733,13 @@ impl SessionCore {
                 CmdOutcome::Result(self.human_timeout_promote(self.fg_cmd_timeout_s, now))
             }
             OpOutcome::PromptTimeout { stdout } => {
-                self.set_terminal_capture(cmd_id, Some(stdout), Some("PROMPT_TIMEOUT"), now);
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout),
+                    Some("PROMPT_TIMEOUT"),
+                    mode == "background",
+                    now,
+                );
                 if !self.is_passthrough() {
                     self.transition_to_attached("PROMPT_TIMEOUT", now);
                 }

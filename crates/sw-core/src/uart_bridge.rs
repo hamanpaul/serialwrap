@@ -243,6 +243,15 @@ impl RxShared {
             .watermark
     }
 
+    /// 在阻止 reader 更新 RX watermark 的區段內檢查收尾條件。
+    /// 回呼不可再次呼叫 `RxShared` 方法，以免重入同一把鎖。
+    pub fn with_watermark<T>(&self, f: impl FnOnce((u64, u64)) -> T) -> T {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let result = f(window.watermark);
+        drop(window);
+        result
+    }
+
     pub fn clear(&self) {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.trimmed = window
