@@ -7,3 +7,4 @@ scope: rust-command-completion
 - evidence 寫回與完成線性化共同驗證 snapshot revision、profile revision、RX watermark／epoch；clear、換 epoch、profile rebind 與接管後舊 evidence 不可復活。跨 TX 前綴遇 human 訊號時走既有 human partial、不互證學習；同一 snapshot 的 `human_in_flight > 0` 或 `tx_submit_pending` 也算在途訊號，在途消失後才由 revision 變動重新評估。前綴所在行首被修剪、或 prompt 與 echo 不在同一行時，不由該前綴恢復；這類與同一行連續 prompt 仍回保守 partial，已列為已知限制。tail candidate 為最後一行完整 profile match、已知 prompt suffix，或 profile 可辨識的純符號短 suffix。無 human 且完全沒有候選時保留 9af187ca timeout／recovery 與救援 TX；有候選但身分不足時回 `PROMPT_TIMEOUT`、`partial=true`、`NONE`、保留輸出、零救援。
 - 無 human 且無候選的 timeout，只有在 `timeout_recovery_keys` 設定相同時，結算與救援 TX 才與 9af187ca 基線逐位元組相同；預設鍵集合依 BC-09 為 `[CTRL_C]`。
 - human 交錯且無 echo 時維持既有 pending 線性化與一次性消耗規則；未改 `completion_regex`／producer、passthrough、登入、reboot／recover、檔案傳輸、Python、錯誤碼集合或案例分母。
+- Human TX guard 不變式違反只在 `test-fakes` build 下 panic；一般產品 build（包含 debug profile）仍只警告一次並使用後備 guard。

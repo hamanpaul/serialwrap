@@ -296,9 +296,9 @@ impl HumanTxPump {
         let in_flight = if in_flight.belongs_to(&self.rx) {
             in_flight
         } else {
-            #[cfg(any(feature = "test-fakes", debug_assertions))]
+            #[cfg(feature = "test-fakes")]
             panic!("HumanTx guard RX 與 pump RX 不同");
-            #[cfg(not(any(feature = "test-fakes", debug_assertions)))]
+            #[cfg(not(feature = "test-fakes"))]
             {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);

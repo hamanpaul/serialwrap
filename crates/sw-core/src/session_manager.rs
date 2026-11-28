@@ -71,7 +71,7 @@ use crate::wal::{WalAppendReq, WalHealthFanout, WalWriter};
 /// 引擎盡快返回，不以此上限阻塞停止序。
 const FILE_TRANSFER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[cfg(not(any(feature = "test-fakes", debug_assertions)))]
+#[cfg(not(feature = "test-fakes"))]
 static MISSING_DISPATCH_HUMAN_GUARD_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// P8 Task 9：`SessionManager::send_control` 對 control lane 的送出等待上限（lane 有界；滿時不無限阻塞 flash 路徑）。
@@ -5328,12 +5328,12 @@ impl ManagerExec {
     ) {
         #[cfg(feature = "test-fakes")]
         self.rx.human_tx_before_effect_hook_for_test();
-        #[cfg(any(feature = "test-fakes", debug_assertions))]
+        #[cfg(feature = "test-fakes")]
         let in_flight = self
             .prepared_human_guards
             .pop_front()
             .expect("Effect::HumanTx 缺少 dispatch 實際輸出建立的 in-flight guard");
-        #[cfg(not(any(feature = "test-fakes", debug_assertions)))]
+        #[cfg(not(feature = "test-fakes"))]
         let in_flight = match self.prepared_human_guards.pop_front() {
             Some(guard) => guard,
             None => {

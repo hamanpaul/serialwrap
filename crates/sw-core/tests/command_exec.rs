@@ -705,13 +705,39 @@ fn i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier() {
             let command = format!("printf R3_BARE_{index}");
             let stdout = format!("BARE {index}");
             expected_tx.extend_from_slice(format!("{command}\n").as_bytes());
+            let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
+            let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+            let matched_command = command.clone();
+            let matched_stdout = stdout.clone();
+            h.rx
+                .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+                    if snapshot.text.contains(matched_command.as_str())
+                        && snapshot.text.contains(matched_stdout.as_str())
+                    {
+                        matched_tx
+                            .send(snapshot.clone())
+                            .expect("R3 測試等待本次命令的完成 snapshot");
+                        resume_rx
+                            .recv()
+                            .expect("R3 測試釋放本次命令的完成判定");
+                    }
+                })));
             let id = h.submit_with(&command, |request| request.timeout_s = 0.2);
             wait_tx(&h, format!("{command}\n").as_bytes());
             h.inject_rx_processed(
                 format!("{command}\r\n{stdout}\r\nroot@t:/# ").as_bytes(),
             );
-            i294_r3_advance_until_done(&h, &id, &format!("{kind}: bare echo {index}"));
+            let accepted = matched_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{kind}: bare echo {index} 的完成 snapshot 未被接受"));
+            assert!(accepted.text.contains(&command), "{kind}: {accepted:?}");
+            assert!(accepted.text.contains(&stdout), "{kind}: {accepted:?}");
+            h.advance(Duration::from_millis(200));
+            resume_tx
+                .send(())
+                .expect("R3 測試應釋放已接受的完成 snapshot");
             let result = h.wait_done(&id);
+            h.rx.set_snapshot_wait_match_hook_for_test(None);
             assert_eq!(result["status"], PyValue::from("done"), "{kind}: {result:?}");
             assert_eq!(
                 result["stdout"],
@@ -4479,6 +4505,20 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
                 .send(())
                 .expect("completion waiter 已建立 operation deadline");
         })));
+    let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    let matched_prompt = format!("root@t:/{}# ", "e".repeat(2_000));
+    h.rx
+        .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+            if snapshot.text.contains("echo x") && snapshot.text.contains(&matched_prompt) {
+                matched_tx
+                    .send(snapshot.clone())
+                    .expect("R7 測試等待長 prompt 本次命令的完成 snapshot");
+                resume_rx
+                    .recv()
+                    .expect("R7 測試釋放長 prompt 完成判定");
+            }
+        })));
     let id = h.submit_with("echo x", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo x\n");
     deadline_started_rx
@@ -4493,9 +4533,18 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
     let changed_prompt = format!("root@t:/{}# ", "e".repeat(2_000));
     let raw = format!("\r\n{changed_prompt}echo x\r\nx\r\n{changed_prompt}");
     h.inject_rx_processed(raw.as_bytes());
+    let accepted = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("R7 evaluator 應先接受本次 long prompt completion snapshot");
+    assert!(accepted.text.contains("echo x"), "{accepted:?}");
+    assert!(accepted.text.ends_with(&changed_prompt), "{accepted:?}");
     h.advance(Duration::from_millis(200));
+    resume_tx
+        .send(())
+        .expect("R7 測試應釋放已接受的完成 snapshot");
 
     let result = h.wait_done(&id);
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "human_tx={human_tx}: {result:?}");
     assert_eq!(result["stdout"], PyValue::from("x"), "human_tx={human_tx}: {result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "human_tx={human_tx}: {result:?}");
@@ -10419,13 +10468,35 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
             .recv_timeout(Duration::from_secs(5))
             .expect("command completion waiter 已開始");
         let (checks_before, _) = rx.snapshot_wait_progress_for_test();
+        let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+        rx.set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+            if snapshot.text.contains("PENDING_RESULT") && snapshot.text.ends_with("root@t:/# ") {
+                matched_tx
+                    .send(snapshot.clone())
+                    .expect("R16 測試等待新 epoch human prompt 的完成 snapshot");
+                resume_rx
+                    .recv()
+                    .expect("R16 測試釋放新 epoch human prompt 的完成判定");
+            }
+        })));
         i1_r16_push_rx_and_wait(
             &rx,
             &device,
             b"PENDING_RESULT\r\nroot@t:/# ",
             checks_before,
         );
+        let accepted = matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R16 evaluator 應先接受本次 new epoch human prompt completion snapshot");
+        assert!(accepted.text.contains("PENDING_RESULT"), "{accepted:?}");
+        assert!(accepted.text.ends_with("root@t:/# "), "{accepted:?}");
+        timeout_entry.advance(&manager);
+        resume_tx
+            .send(())
+            .expect("R16 測試應釋放已接受的完成 snapshot");
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
+        rx.set_snapshot_wait_match_hook_for_test(None);
         if record.get("status") != Some(&PyValue::from("done"))
             || record.get("stdout") != Some(&PyValue::from("PENDING_RESULT"))
             || record.get("partial") != Some(&PyValue::Bool(false))
