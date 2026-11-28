@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
+pytestmark = [pytest.mark.process_rpc]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_DIR = REPO_ROOT / "tests" / "contract_blackbox"
@@ -37,6 +37,7 @@ def _stage1b_pytest_args() -> list[str]:
     return shlex.split(match.group("args"))
 
 
+@pytest.mark.core_portable
 def test_child_is_rust_round() -> None:
     """只在子行程（`SW_P4_CHILD=1`）執行；父行程略過。"""
     if os.environ.get("SW_P4_CHILD") != "1":
@@ -47,7 +48,8 @@ def test_child_is_rust_round() -> None:
     assert bb_harness.is_rust(), f"ab_label={bb_harness.ab_label()!r}"
 
 
-def test_ab_label_survives_root_conftest(tmp_path: Path) -> None:
+@pytest.mark.core_portable
+def test_ab_label_survives_root_conftest() -> None:
     env = dict(os.environ, SERIALWRAP_AB_LABEL="rust-1b", SW_P4_CHILD="1")
     res = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", CHILD_NODE],
@@ -61,6 +63,12 @@ def test_ab_label_survives_root_conftest(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stdout + res.stderr
     assert "1 passed" in res.stdout, res.stdout
 
+
+@pytest.mark.posix_only
+def test_stage1b_collection_and_l1_judge_keep_rust_daemon_node_out_of_python_round(
+    tmp_path: Path,
+) -> None:
+    """Stage 1B 的 Linux collection 保留 Rust daemon 案例但由 Python 輪精確排除。"""
     report_path = tmp_path / "stage1b-resource-report.json"
     collect_env = dict(os.environ)
     collect_env.pop("SW_P4_CHILD", None)
