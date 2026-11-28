@@ -568,7 +568,12 @@ def _read_git_index(repo: Path, commit: str, *, allow_missing: bool) -> dict[str
 
 
 def check_pr_history_append_only(repo: Path, base_ref: str, head_ref: str) -> bool:
-    """逐提交、逐父節點檢查 PR 範圍；回傳範圍內是否有提交改到索引。"""
+    """逐提交、逐父節點檢查 PR 範圍及目前 base；回傳範圍內是否有提交改到索引。
+
+    只要 PR 範圍內有提交修改索引，除了逐提交與 merge-base 比較，也會確認目前
+    ``base_ref`` 的每筆 entry 都以相同 ID 及完整 JSON 保留在 head；若 base 已前進，
+    PR 必須先合入 base 或 rebase。完全未改索引的 PR 範圍維持 no-op。
+    """
     root = Path(repo)
     shallow = _git_text(root, "rev-parse", "--is-shallow-repository")
     if shallow == "true":
@@ -606,6 +611,14 @@ def check_pr_history_append_only(repo: Path, base_ref: str, head_ref: str) -> bo
         violations = check_index_append_only(base_index, head_index)
         if violations:
             raise ValueError("merge-base 至 head 索引只增檢查失敗：" + "; ".join(violations))
+        current_base_index = _read_git_index(root, base, allow_missing=True)
+        violations = check_index_append_only(current_base_index, head_index)
+        if violations:
+            raise ValueError(
+                "目前 base 至 head 索引只增檢查失敗："
+                + "; ".join(violations)
+                + "；請先把 base 合入或 rebase"
+            )
     return touched
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import inspect
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -178,13 +179,21 @@ def _check_pr_range(repo: Path, base_ref: str, head_ref: str) -> None:
         evidence_index.check_pr_history_append_only(repo, base_ref, head_ref)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise HistoryGuardError(str(exc)) from exc
+    result = _run_pr_history_cli(repo, base_ref, head_ref)
+    if result.returncode:
+        detail = (result.stderr + result.stdout).decode("utf-8", errors="replace").strip()
+        raise HistoryGuardError(f"production CLI rejected PR history ({result.returncode}): {detail}")
+
+
+def _run_pr_history_cli(repo: Path, base_ref: str, head_ref: str) -> subprocess.CompletedProcess[bytes]:
+    """以 workflow 使用的正式 CLI 檢查暫存 Git 歷史。"""
     checkout = Path(__file__).resolve().parents[1]
     environment = dict(os.environ)
     current_pythonpath = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = (
         str(checkout) if not current_pythonpath else str(checkout) + os.pathsep + current_pythonpath
     )
-    result = subprocess.run(
+    return subprocess.run(
         [
             sys.executable,
             "-m",
@@ -201,9 +210,6 @@ def _check_pr_range(repo: Path, base_ref: str, head_ref: str) -> None:
         stderr=subprocess.PIPE,
         check=False,
     )
-    if result.returncode:
-        detail = (result.stderr + result.stdout).decode("utf-8", errors="replace").strip()
-        raise HistoryGuardError(f"production CLI rejected PR history ({result.returncode}): {detail}")
 
 
 def test_pr_history_helper_uses_production_guard_and_cli(tmp_path, monkeypatch):
@@ -248,6 +254,8 @@ def test_pr_workflow_always_checks_history_with_full_fetch(tmp_path):
     checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout.get("with", {}).get("fetch-depth") == 0
     guard = next(step for step in steps if "Stage 3 證據索引逐提交只增檢查" in step.get("name", ""))
+    setup_python = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
+    assert steps.index(guard) > steps.index(setup_python)
     assert guard.get("if") == "${{ github.event_name == 'pull_request' }}"
     env = guard.get("env", {})
     assert env.get("BASE_REF") == "origin/${{ github.base_ref }}"
@@ -375,6 +383,83 @@ def test_pr_ci_rejects_index_history_rewrite(tmp_path):
     head = _commit(repo, base, [fail, _row("5" * 20)], "append")
     _set_ref(repo, "refs/heads/pr", head)
     _check_pr_range(repo, base, "refs/heads/pr")
+
+
+def test_pr_ci_checks_current_base_index_entries(tmp_path):
+    """逐提交及 merge-base 檢查之外，也須保留目前 base 的索引列。"""
+    repo = _init_repo(tmp_path / "base-endpoint")
+    original = _row("e" * 20, summary="共同祖先既有 FAIL")
+    pr_entry = _row("f" * 20, summary="PR 新增 FAIL")
+    base_entry = _row("a" * 20, summary="base 後續新增 FAIL")
+    merge_base = _commit_tree(
+        repo,
+        {INDEX_PATH: _index_bytes([original]), "README.md": b"merge base\n"},
+        message="merge base",
+    )
+    base_head = _commit_tree(
+        repo,
+        {INDEX_PATH: _index_bytes([original, base_entry]), "README.md": b"base adds fail\n"},
+        parents=(merge_base,),
+        message="base adds fail",
+    )
+    pr_head = _commit_tree(
+        repo,
+        {INDEX_PATH: _index_bytes([original, pr_entry]), "README.md": b"pr adds fail\n"},
+        parents=(merge_base,),
+        message="pr adds fail without current base",
+    )
+    _set_ref(repo, "refs/heads/base", base_head)
+    _set_ref(repo, "refs/heads/pr", pr_head)
+
+    with pytest.raises(ValueError, match="請先把 base 合入或 rebase"):
+        evidence_index.check_pr_history_append_only(repo, "refs/heads/base", "refs/heads/pr")
+    rejected = _run_pr_history_cli(repo, "refs/heads/base", "refs/heads/pr")
+    assert rejected.returncode == 1
+    assert "請先把 base 合入或 rebase" in rejected.stderr.decode("utf-8", errors="replace")
+
+    merged_head = _commit_tree(
+        repo,
+        {
+            INDEX_PATH: _index_bytes([original, pr_entry, base_entry]),
+            "README.md": b"pr merges current base\n",
+        },
+        parents=(pr_head, base_head),
+        message="merge current base",
+    )
+    _set_ref(repo, "refs/heads/pr", merged_head, old=pr_head)
+    _check_pr_range(repo, "refs/heads/base", "refs/heads/pr")
+
+
+def test_pr_ci_without_index_change_ignores_later_base_index_entry(tmp_path):
+    """PR 範圍未改索引時，仍維持原本 no-op 行為。"""
+    repo = _init_repo(tmp_path / "base-endpoint-no-index-change")
+    merge_base = _commit_tree(
+        repo,
+        {INDEX_PATH: _index_bytes([]), "README.md": b"merge base\n"},
+        message="merge base",
+    )
+    base_head = _commit_tree(
+        repo,
+        {
+            INDEX_PATH: _index_bytes([_row("b" * 20, summary="base-only FAIL")]),
+            "README.md": b"base adds fail\n",
+        },
+        parents=(merge_base,),
+        message="base adds fail",
+    )
+    pr_head = _commit_tree(
+        repo,
+        {INDEX_PATH: _index_bytes([]), "README.md": b"pr documentation change\n"},
+        parents=(merge_base,),
+        message="pr changes documentation only",
+    )
+    _set_ref(repo, "refs/heads/base", base_head)
+    _set_ref(repo, "refs/heads/pr", pr_head)
+
+    assert evidence_index.check_pr_history_append_only(repo, "refs/heads/base", "refs/heads/pr") is False
+    result = _run_pr_history_cli(repo, "refs/heads/base", "refs/heads/pr")
+    assert result.returncode == 0
+    assert b"no index changes in PR commit range" in result.stdout
 
 
 @pytest.mark.parametrize("removed_kind", ["ordinary", "restricted"])
@@ -531,6 +616,7 @@ def test_pr_ci_index_base_fail_closed(tmp_path):
         object_dir = missing_repo / object_dir
     commit_object = object_dir / base[:2] / base[2:]
     assert commit_object.is_file()
+    os.chmod(commit_object, stat.S_IWRITE)
     commit_object.unlink()
     with pytest.raises(HistoryGuardError):
         _check_pr_range(missing_repo, base, head)

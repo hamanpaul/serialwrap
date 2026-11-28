@@ -23,8 +23,10 @@ from tools.stage3 import evidence_index
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
-# 本檔屬 memory_only；T1 的 revision 讀取明確注入固定 bytes 替身。
-evidence_index.DEFAULT_SOURCE_READER = fakes_evidence.read_seed_revision
+@pytest.fixture(autouse=True)
+def _use_seed_revision_reader(monkeypatch):
+    """本檔屬 memory_only，僅在測試期間注入固定 revision bytes 替身。"""
+    monkeypatch.setattr(evidence_index, "DEFAULT_SOURCE_READER", fakes_evidence.read_seed_revision)
 
 
 def _evidence_api():
