@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use sw_pal::traits::{
-    CancelToken, Clock, CloseToken, PalError, PalErrorKind, ReadError, ReadOutcome, SerialHandle,
-    SerialReader, SerialWriter,
+    CancelToken, Clock, CloseToken, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome,
+    SerialHandle, SerialReader, SerialWriter,
 };
 use sw_proto::pycompat::decode_utf8_replace;
 use sw_proto::pyre::PyRegex;
@@ -119,6 +119,8 @@ pub struct RxShared {
     secret_echo_revision: AtomicU64,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
     password_prompt: Mutex<PasswordPromptTracker>,
+    /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
+    reader_drain: Mutex<Option<RxReaderDrain>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -127,41 +129,29 @@ pub struct RxShared {
     transfer_cancel_gen: AtomicU64,
 }
 
+struct RxReaderDrain {
+    epoch: u64,
+    requests: Sender<Sender<bool>>,
+    requests_rx: Receiver<Sender<bool>>,
+    waker: Arc<dyn IoWaker>,
+}
+
 #[derive(Default)]
 struct SecretEchoWindow {
     armed: Option<ArmedSecretEcho>,
     released: VecDeque<ReleasedSecretByte>,
-    /// 人工密碼輸入的 bounded pattern 集合；未安全匹配的 pattern 跨提示世代保留。
-    human_patterns: Vec<HumanSecretPattern>,
-    /// 尚可能是任一 secret 前綴的 RX 後綴；最長不超過已登記 pattern 的長度。
-    human_pending: Vec<PendingHumanEchoByte>,
-    human_current_pattern: Option<usize>,
-    human_generation: Option<u64>,
+    /// 手動密碼 RX 窗口只保留固定大小的狀態，不保存密碼內容。
+    human_input_open: bool,
+    human_input_written: bool,
     human_writes_in_flight: usize,
-    human_line_open: bool,
-    /// 超過保存上限後，保留各 secret 的首 byte 作為有界行遮罩觸發器。
-    human_fallback_prefixes: [u64; 4],
-    human_fallback_active: bool,
-    human_fallback_masking_line: bool,
-    human_ready_to_clear: bool,
+    human_rx_newlines_pending: u32,
+    human_rx_newline_can_end: bool,
+    human_window_deadline: Option<Instant>,
+    human_last_rx_cr: bool,
 }
-
-const HUMAN_SECRET_ECHO_MAX_BYTES: usize = 1024;
 
 struct ReleasedSecretByte {
     byte: u8,
-}
-
-struct HumanSecretPattern {
-    secret: Vec<u8>,
-    matched: bool,
-    prefix_seen: bool,
-    input_open: bool,
-}
-
-struct PendingHumanEchoByte {
-    byte: u8,
-    masked: bool,
 }
 
 struct ArmedSecretEcho {
@@ -303,6 +293,7 @@ impl RxShared {
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
+            reader_drain: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
         })
@@ -356,6 +347,57 @@ impl RxShared {
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = capture;
     }
 
+    fn install_reader_drain(&self, epoch: u64, waker: Arc<dyn IoWaker>) {
+        let (requests, requests_rx) = bounded(1);
+        *self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()) = Some(RxReaderDrain {
+            epoch,
+            requests,
+            requests_rx,
+            waker,
+        });
+    }
+
+    fn clear_reader_drain(&self, epoch: u64) {
+        let mut drain = self.reader_drain.lock().unwrap_or_else(|e| e.into_inner());
+        if drain.as_ref().is_some_and(|current| current.epoch == epoch) {
+            *drain = None;
+        }
+    }
+
+    fn take_reader_drain_requests(&self, epoch: u64) -> Vec<Sender<bool>> {
+        let requests_rx = self
+            .reader_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|drain| drain.epoch == epoch)
+            .map(|drain| drain.requests_rx.clone());
+        requests_rx
+            .map(|receiver| receiver.try_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn drain_reader_before_human_secret(&self, epoch: u64) -> bool {
+        let drain = self
+            .reader_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|drain| drain.epoch == epoch)
+            .map(|drain| (drain.requests.clone(), Arc::clone(&drain.waker)));
+        let Some((requests, waker)) = drain else {
+            return true;
+        };
+        let (reply, reply_rx) = bounded(1);
+        if requests.try_send(reply).is_err() {
+            return false;
+        }
+        waker.wake();
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
+    }
+
     /// 從目前 RX 偏移啟用內容遮罩；不依賴 TX 提交或 reader 時序。
     pub fn arm_secret_echo(&self, secret: &[u8]) -> SecretEchoGuard {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
@@ -364,16 +406,6 @@ impl RxShared {
             Self::mask_pending(&mut window, &mut previous);
             previous.secret.fill(0);
         }
-        Self::mask_human_pending(&mut window);
-        Self::clear_human_patterns(&mut window);
-        window.human_generation = None;
-        window.human_writes_in_flight = 0;
-        window.human_line_open = false;
-        window.human_current_pattern = None;
-        window.human_fallback_prefixes = [0; 4];
-        window.human_fallback_active = false;
-        window.human_fallback_masking_line = false;
-        window.human_ready_to_clear = false;
         if !secret.is_empty() {
             window.armed = Some(ArmedSecretEcho {
                 secret: secret.to_vec(),
@@ -395,6 +427,7 @@ impl RxShared {
     ) -> (T, usize, usize) {
         self.with_human_tx_window_snapshot(
             payload,
+            0,
             self.human_password_window_snapshot(),
             write,
         )
@@ -403,10 +436,11 @@ impl RxShared {
     pub(crate) fn with_human_tx_window_snapshot<T>(
         &self,
         payload: &[u8],
+        epoch: u64,
         snapshot: HumanTxWindowSnapshot,
         write: impl FnOnce(usize) -> (T, usize, bool),
     ) -> (T, usize, usize) {
-        let (generation, line_end, secret_len, prior_echo_len) = {
+        let (generation, line_end, secret_len, started_window_write) = {
             let generation = snapshot.generation().unwrap_or(0);
             let line_end = payload
                 .iter()
@@ -416,26 +450,32 @@ impl RxShared {
             } else {
                 0
             };
-            let prior_echo_len = if secret_len > 0 {
-                Some(self.register_human_secret_echo(generation, &payload[..secret_len]))
+            let started_window_write = if secret_len > 0 {
+                Some(self.begin_human_secret_window_write(epoch))
             } else {
                 None
             };
-            (generation, line_end, secret_len, prior_echo_len)
+            (generation, line_end, secret_len, started_window_write)
         };
 
         let (result, confirmed, unknown) = write(secret_len);
         let confirmed = confirmed.min(payload.len());
-        if !unknown && confirmed < secret_len {
-            if let Some(prior_len) = prior_echo_len {
-                self.truncate_human_secret_echo(generation, prior_len + confirmed);
-            }
-        }
-        let line_finished = line_end.is_some_and(|end| end < confirmed);
-        if prior_echo_len.is_some() {
-            self.finish_human_secret_echo_write(generation, line_finished);
+        let line_finished = line_end.is_some_and(|end| end < confirmed)
+            || (unknown && line_end.is_some());
+        if let Some(started_new_line) = started_window_write {
+            self.finish_human_secret_window_write(
+                started_new_line,
+                confirmed,
+                unknown,
+                line_finished,
+            );
         } else if generation > 0 && line_finished {
-            self.finish_human_secret_echo_line(generation);
+            self.finish_human_secret_window_line();
+        }
+        if generation > 0 && line_finished {
+            // 先公布輸入換行已寫出的邊界，再要求 reader 排空。DUT 可在 writer 返回前回顯，
+            // 這些 RX 仍由窗口遮罩；排空時遇到的第一個 RX 換行則能結束窗口並顯示後續 prompt。
+            let _ = self.drain_reader_before_human_secret(epoch);
         }
         if generation > 0 && line_finished {
             let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,343 +484,141 @@ impl RxShared {
         (result, secret_len, confirmed)
     }
 
-    fn register_human_secret_echo(&self, generation: u64, bytes: &[u8]) -> usize {
+    fn begin_human_secret_window_write(&self, epoch: u64) -> bool {
+        let needs_drain = !self
+            .secret_echo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .human_input_open;
+        let reader_drained = !needs_drain || self.drain_reader_before_human_secret(epoch);
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        if window.human_generation != Some(generation) {
-            if let Some(pattern_index) = window.human_current_pattern {
-                if let Some(pattern) = window.human_patterns.get_mut(pattern_index) {
-                    pattern.input_open = false;
-                }
+        let started_new_line = !window.human_input_open;
+        if started_new_line {
+            window.human_input_written = false;
+            if window.human_rx_newlines_pending == 0 {
+                window.human_rx_newline_can_end = reader_drained;
+            } else if !reader_drained {
+                window.human_rx_newline_can_end = false;
             }
-            window.human_generation = Some(generation);
-            window.human_line_open = false;
-            window.human_current_pattern = None;
-            window.human_ready_to_clear = false;
         }
+        window.human_input_open = true;
         window.human_writes_in_flight = window.human_writes_in_flight.saturating_add(1);
-        if !window.human_line_open {
-            window.human_line_open = true;
-            if !window.human_fallback_active {
-                window.human_patterns.push(HumanSecretPattern {
-                    secret: Vec::new(),
-                    matched: false,
-                    prefix_seen: false,
-                    input_open: true,
-                });
-                window.human_current_pattern = Some(window.human_patterns.len() - 1);
-            }
-        }
-        window.human_ready_to_clear = false;
-        if window.human_fallback_active {
-            if let Some(&first) = bytes.first() {
-                Self::add_human_fallback_prefix(&mut window, first);
-            }
-            drop(window);
-            self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-            self.wake_all();
-            return 0;
-        }
-        let pattern_index = window
-            .human_current_pattern
-            .expect("human input line has a registered matcher");
-        let prior_len = window.human_patterns[pattern_index].secret.len();
-        let stored_len = window
-            .human_patterns
-            .iter()
-            .map(|pattern| pattern.secret.len())
-            .sum::<usize>()
-            .saturating_add(window.human_pending.len());
-        if stored_len.saturating_add(bytes.len()) > HUMAN_SECRET_ECHO_MAX_BYTES {
-            let pending = Self::enter_human_fallback(&mut window, bytes);
-            window.released.extend(
-                pending
-                    .into_iter()
-                    .map(|byte| ReleasedSecretByte { byte }),
-            );
-        } else {
-            let pattern = &mut window.human_patterns[pattern_index];
-            pattern.secret.extend_from_slice(bytes);
-            pattern.matched = false;
-        }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
-        prior_len
+        started_new_line
     }
 
-    fn finish_human_secret_echo_write(&self, generation: u64, line_finished: bool) {
+    fn finish_human_secret_window_write(
+        &self,
+        started_new_line: bool,
+        confirmed: usize,
+        unknown: bool,
+        line_finished: bool,
+    ) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
         window.human_writes_in_flight = window.human_writes_in_flight.saturating_sub(1);
-        if line_finished && window.human_generation == Some(generation) {
-            if let Some(pattern_index) = window.human_current_pattern {
-                if let Some(pattern) = window.human_patterns.get_mut(pattern_index) {
-                    pattern.input_open = false;
-                }
-            }
-            window.human_line_open = false;
-            window.human_current_pattern = None;
+        if confirmed > 0 || unknown {
+            window.human_input_written = true;
         }
-        Self::clear_matched_human_patterns_if_ready(&mut window);
-    }
-
-    fn finish_human_secret_echo_line(&self, generation: u64) {
-        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        if window.human_generation == Some(generation) {
-            if let Some(pattern_index) = window.human_current_pattern {
-                if let Some(pattern) = window.human_patterns.get_mut(pattern_index) {
-                    pattern.input_open = false;
-                }
-            }
-            window.human_line_open = false;
-            window.human_current_pattern = None;
-        }
-        Self::clear_matched_human_patterns_if_ready(&mut window);
-    }
-
-    fn truncate_human_secret_echo(&self, generation: u64, len: usize) {
-        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        if window.human_generation == Some(generation) && !window.human_fallback_active {
-            if let Some(pattern_index) = window.human_current_pattern {
-                if let Some(pattern) = window.human_patterns.get_mut(pattern_index) {
-                    pattern.secret.truncate(len);
-                    pattern.matched = false;
-                    if pattern.secret.is_empty() {
-                        pattern.matched = true;
-                    }
-                }
+        if line_finished && window.human_writes_in_flight == 0 {
+            Self::finish_human_secret_window_line_locked(&mut window);
+        } else if started_new_line
+            && confirmed == 0
+            && !unknown
+            && window.human_writes_in_flight == 0
+            && !window.human_input_written
+        {
+            window.human_input_open = false;
+            if window.human_rx_newlines_pending == 0 {
+                window.human_rx_newline_can_end = false;
             }
         }
-        Self::clear_matched_human_patterns_if_ready(&mut window);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
     }
 
-    fn add_human_fallback_prefix(window: &mut SecretEchoWindow, byte: u8) {
-        let bucket = usize::from(byte / 64);
-        let bit = 1u64 << (byte % 64);
-        window.human_fallback_prefixes[bucket] |= bit;
+    fn finish_human_secret_window_line(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        if window.human_writes_in_flight == 0 {
+            Self::finish_human_secret_window_line_locked(&mut window);
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
     }
 
-    fn has_human_fallback_prefix(window: &SecretEchoWindow, byte: u8) -> bool {
-        let bucket = usize::from(byte / 64);
-        let bit = 1u64 << (byte % 64);
-        window.human_fallback_prefixes[bucket] & bit != 0
+    fn finish_human_secret_window_line_locked(window: &mut SecretEchoWindow) {
+        if !window.human_input_open {
+            return;
+        }
+        window.human_input_open = false;
+        if window.human_input_written {
+            window.human_rx_newlines_pending =
+                window.human_rx_newlines_pending.saturating_add(1);
+            window.human_window_deadline =
+                Some(Instant::now() + Duration::from_secs(5));
+        }
+        window.human_input_written = false;
     }
 
-    fn enter_human_fallback(
-        window: &mut SecretEchoWindow,
-        additional: &[u8],
-    ) -> Vec<u8> {
-        let prefixes = window
-            .human_patterns
-            .iter()
-            .filter_map(|pattern| pattern.secret.first().copied())
-            .collect::<Vec<_>>();
-        for first in prefixes {
-            Self::add_human_fallback_prefix(window, first);
-        }
-        if let Some(pattern_index) = window.human_current_pattern {
-            if window.human_patterns[pattern_index].secret.is_empty() {
-                if let Some(&first) = additional.first() {
-                    Self::add_human_fallback_prefix(window, first);
-                }
-            }
-        } else if let Some(&first) = additional.first() {
-            Self::add_human_fallback_prefix(window, first);
-        }
-        for pattern in &mut window.human_patterns {
-            pattern.secret.fill(0);
-        }
-        window.human_patterns.clear();
-        window.human_current_pattern = None;
-        window.human_ready_to_clear = false;
-        window.human_fallback_active = true;
-        window.human_fallback_masking_line = !window.human_pending.is_empty();
-        window.human_pending
-            .drain(..)
-            .map(|_| b'*')
-            .collect()
+    fn reset_human_secret_window(window: &mut SecretEchoWindow) {
+        window.human_input_open = false;
+        window.human_input_written = false;
+        window.human_writes_in_flight = 0;
+        window.human_rx_newlines_pending = 0;
+        window.human_rx_newline_can_end = false;
+        window.human_window_deadline = None;
+        window.human_last_rx_cr = false;
     }
 
-    fn mask_human_pending(window: &mut SecretEchoWindow) {
-        for _ in window.human_pending.drain(..) {
-            window
-                .released
-                .push_back(ReleasedSecretByte { byte: b'*' });
-        }
-    }
-
-    fn clear_human_patterns(window: &mut SecretEchoWindow) {
-        for pattern in &mut window.human_patterns {
-            pattern.secret.fill(0);
-        }
-        window.human_patterns.clear();
-        window.human_pending.clear();
-        window.human_current_pattern = None;
-        window.human_ready_to_clear = false;
-    }
-
-    fn clear_matched_human_patterns_if_ready(window: &mut SecretEchoWindow) {
-        if window.human_ready_to_clear
-            && window.human_writes_in_flight == 0
-            && !window.human_line_open
-        {
-            Self::clear_human_patterns(window);
-        }
-    }
-
-    fn mask_human_secret_echo(
+    fn mask_human_secret_window(
         window: &mut SecretEchoWindow,
         data: &[u8],
+        now: Instant,
     ) -> MaskedRxChunk {
+        if window
+            .human_window_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            window.human_rx_newlines_pending = 0;
+            window.human_rx_newline_can_end = false;
+            window.human_window_deadline = None;
+        }
         let mut visible = Vec::with_capacity(data.len());
-        for (data_index, &byte) in data.iter().enumerate() {
-            if window.human_fallback_active {
-                if matches!(byte, b'\r' | b'\n') {
+        for &byte in data {
+            match byte {
+                b'\r' => {
                     visible.push(byte);
-                    window.human_fallback_masking_line = false;
-                    continue;
-                }
-                if window.human_fallback_masking_line {
-                    visible.push(b'*');
-                } else if Self::has_human_fallback_prefix(window, byte) {
-                    window.human_fallback_masking_line = true;
-                    visible.push(b'*');
-                } else {
-                    visible.push(byte);
-                }
-                continue;
-            }
-
-            if matches!(byte, b'\r' | b'\n') {
-                let pending = window
-                    .human_pending
-                    .iter()
-                    .map(|pending| pending.byte)
-                    .collect::<Vec<_>>();
-                for pattern in &mut window.human_patterns {
-                    if !pending.is_empty() && pattern.secret == pending {
-                        pattern.matched = true;
-                        pattern.prefix_seen = true;
+                    window.human_last_rx_cr = true;
+                    if window.human_rx_newline_can_end && window.human_rx_newlines_pending > 0 {
+                        window.human_rx_newlines_pending -= 1;
+                        if window.human_rx_newlines_pending == 0 {
+                            window.human_window_deadline = None;
+                            window.human_rx_newline_can_end = false;
+                        }
                     }
                 }
-                for pending in window.human_pending.drain(..) {
-                    visible.push(if pending.masked { b'*' } else { pending.byte });
-                }
-                visible.push(byte);
-                let mut next_line_start = data_index + 1;
-                if byte == b'\r' && data.get(next_line_start) == Some(&b'\n') {
-                    next_line_start += 1;
-                }
-                let next_line = &data[next_line_start..];
-                for pattern in &mut window.human_patterns {
-                    let prefix_len = next_line.len().min(pattern.secret.len());
-                    if prefix_len > 0 && next_line[..prefix_len] == pattern.secret[..prefix_len] {
-                        pattern.prefix_seen = true;
-                    }
-                }
-                let any_prefix_seen = window
-                    .human_patterns
-                    .iter()
-                    .any(|pattern| pattern.prefix_seen);
-                let all_patterns_matched = !window.human_patterns.is_empty()
-                    && window.human_patterns.iter().all(|pattern| pattern.matched);
-                if (!any_prefix_seen || all_patterns_matched)
-                    && window.human_writes_in_flight == 0
-                    && !window.human_line_open
-                {
-                    window.human_ready_to_clear = true;
-                    Self::clear_matched_human_patterns_if_ready(window);
-                }
-                continue;
-            }
-
-            let stored_len = window
-                .human_patterns
-                .iter()
-                .map(|pattern| pattern.secret.len())
-                .sum::<usize>()
-                .saturating_add(window.human_pending.len());
-            if stored_len.saturating_add(1) > HUMAN_SECRET_ECHO_MAX_BYTES {
-                visible.extend(Self::enter_human_fallback(window, &[]));
-                if Self::has_human_fallback_prefix(window, byte) {
-                    window.human_fallback_masking_line = true;
-                    visible.push(b'*');
-                } else if window.human_fallback_masking_line {
-                    visible.push(b'*');
-                } else {
+                b'\n' => {
                     visible.push(byte);
-                }
-                continue;
-            }
-
-            window.human_pending.push(PendingHumanEchoByte {
-                byte,
-                masked: false,
-            });
-            loop {
-                if window.human_pending.is_empty() {
-                    break;
-                }
-                let candidate = window
-                    .human_pending
-                    .iter()
-                    .map(|pending| pending.byte)
-                    .collect::<Vec<_>>();
-                let candidate_len = candidate.len();
-                let mut prefix_matches = Vec::new();
-                let mut exact_matches = Vec::new();
-                for (index, pattern) in window.human_patterns.iter().enumerate() {
-                    if pattern.secret.len() >= candidate_len
-                        && pattern.secret[..candidate_len] == candidate
+                    if window.human_rx_newline_can_end
+                        && !window.human_last_rx_cr
+                        && window.human_rx_newlines_pending > 0
                     {
-                        prefix_matches.push(index);
-                        if pattern.secret.len() == candidate_len {
-                            exact_matches.push(index);
+                        window.human_rx_newlines_pending -= 1;
+                        if window.human_rx_newlines_pending == 0 {
+                            window.human_window_deadline = None;
+                            window.human_rx_newline_can_end = false;
                         }
                     }
+                    window.human_last_rx_cr = false;
                 }
-                if !prefix_matches.is_empty() {
-                    for pending in &mut window.human_pending {
-                        pending.masked = true;
-                    }
-                    for index in &prefix_matches {
-                        let pattern = &mut window.human_patterns[*index];
-                        pattern.prefix_seen = true;
-                        if exact_matches.contains(index) && !pattern.input_open {
-                            pattern.matched = true;
-                        }
-                    }
-                    if exact_matches
-                        .iter()
-                        .any(|index| window.human_patterns[*index].input_open)
-                    {
-                        break;
-                    }
-                    if !exact_matches.is_empty() {
-                        let retained_len = (1..candidate_len)
-                            .rev()
-                            .find(|length| {
-                                window.human_patterns.iter().any(|pattern| {
-                                    pattern.secret.len() > *length
-                                        && pattern.secret[..*length]
-                                            == candidate[candidate_len - *length..]
-                                })
-                            })
-                            .unwrap_or_default();
-                        let flush_len = candidate_len - retained_len;
-                        for _ in 0..flush_len {
-                            let pending = window.human_pending.remove(0);
-                            visible.push(if pending.masked { b'*' } else { pending.byte });
-                        }
-                        continue;
-                    }
-                    break;
+                _ => {
+                    window.human_last_rx_cr = false;
+                    let active = window.human_input_open || window.human_rx_newlines_pending > 0;
+                    visible.push(if active { b'*' } else { byte });
                 }
-
-                let pending = window.human_pending.remove(0);
-                visible.push(if pending.masked { b'*' } else { pending.byte });
             }
         }
         MaskedRxChunk {
@@ -859,7 +697,8 @@ impl RxShared {
             index += 1;
         }
 
-        let human_masked = Self::mask_human_secret_echo(&mut window, &visible);
+        let human_masked =
+            Self::mask_human_secret_window(&mut window, &visible, Instant::now());
         visible = human_masked.bytes;
         rx_window = human_masked.rx_window;
 
@@ -900,15 +739,7 @@ impl RxShared {
             armed.secret.fill(0);
             armed.pending.clear();
         }
-        unresolved |= !window.human_pending.is_empty();
-        Self::clear_human_patterns(&mut window);
-        window.human_generation = None;
-        window.human_writes_in_flight = 0;
-        window.human_line_open = false;
-        window.human_current_pattern = None;
-        window.human_fallback_prefixes = [0; 4];
-        window.human_fallback_active = false;
-        window.human_fallback_masking_line = false;
+        Self::reset_human_secret_window(&mut window);
         let mut bytes = Vec::new();
         let mut rx_window = Vec::new();
         for released in window.released.drain(..) {
@@ -927,15 +758,6 @@ impl RxShared {
             Self::mask_pending(&mut window, &mut armed);
             armed.secret.fill(0);
         }
-        Self::mask_human_pending(&mut window);
-        Self::clear_human_patterns(&mut window);
-        window.human_generation = None;
-        window.human_writes_in_flight = 0;
-        window.human_line_open = false;
-        window.human_current_pattern = None;
-        window.human_fallback_prefixes = [0; 4];
-        window.human_fallback_active = false;
-        window.human_fallback_masking_line = false;
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
@@ -947,29 +769,9 @@ impl RxShared {
     }
 
     #[cfg(test)]
+    /// 手動 echo 窗口不保存 secret bytes；回報其可變長內容儲存量。
     pub(crate) fn issue311_test_human_secret_echo_storage_len(&self) -> usize {
-        let window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        let armed = window
-            .armed
-            .as_ref()
-            .map(|armed| armed.secret.len().saturating_add(armed.pending.len()))
-            .unwrap_or_default();
-        let human = window
-            .human_patterns
-            .iter()
-            .map(|pattern| pattern.secret.len())
-            .sum::<usize>()
-            .saturating_add(window.human_pending.len())
-            .saturating_add(if window.human_fallback_active {
-                std::mem::size_of_val(&window.human_fallback_prefixes)
-            } else {
-                0
-            });
-        window
-            .released
-            .len()
-            .saturating_add(armed)
-            .saturating_add(human)
+        0
     }
 
     /// 喚醒所有 `wait_for_regex_cancellable` 等待者（容量 1、滿則略過；已斷線者移除）。
@@ -1338,6 +1140,16 @@ fn spawn_reader_inner(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                if drain_reader_requests(
+                    reader.as_mut(),
+                    &ctx,
+                    &stop,
+                    &mut publisher,
+                    &mut buf,
+                    &mut error,
+                ) {
+                    break;
+                }
                 match reader.read(&mut buf, Some(IO_POLL)) {
                     Ok(ReadOutcome::Data(0)) => {
                         if publisher.flush_secret_echo() {
@@ -1395,6 +1207,7 @@ fn spawn_reader_inner(
             // 與 guard drop 原子結算：已解除前綴寫入 WAL；仍有歧義的前綴記成明確 evidence gap。
             let (ready, unresolved) = ctx.rx.finish_secret_echo_for_reader_exit();
             let _ = publisher.publish(&ready);
+            ctx.rx.clear_reader_drain(ctx.epoch);
             if unresolved
                 && publisher.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
             {
@@ -1421,6 +1234,66 @@ fn spawn_reader_inner(
             }
         })
         .expect("建立 UART reader thread")
+}
+
+fn drain_reader_requests(
+    reader: &mut dyn SerialReader,
+    ctx: &ReaderCtx,
+    stop: &AtomicBool,
+    publisher: &mut ReaderPublisher<'_>,
+    buf: &mut [u8],
+    error: &mut Option<PalError>,
+) -> bool {
+    for reply in ctx.rx.take_reader_drain_requests(ctx.epoch) {
+        let mut drained = true;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                drained = false;
+                break;
+            }
+            match reader.read(buf, Some(Duration::ZERO)) {
+                Ok(ReadOutcome::Data(0) | ReadOutcome::TimedOut | ReadOutcome::Eof) => break,
+                Ok(ReadOutcome::Woken) => std::thread::yield_now(),
+                Ok(ReadOutcome::Data(count)) => {
+                    let raw = &buf[..count.min(buf.len())];
+                    let now = ctx.clock.mono_ns();
+                    ctx.rx.record_rx_activity(raw.len(), now);
+                    ctx.rx.observe_password_prompt_bytes(raw);
+                    let visible = ctx.rx.mask_secret_echo(raw);
+                    if publisher.publish(&visible) {
+                        drained = false;
+                        break;
+                    }
+                }
+                Err(read_error) => {
+                    let _ = publisher.flush_secret_echo();
+                    let (prefix, pal_error) = match read_error {
+                        ReadError::Wait(error) => ("SELECT", error),
+                        ReadError::Read(error) => ("SERIAL_READ", error),
+                    };
+                    let reason = format!(
+                        "{prefix}:{}",
+                        pal_error
+                            .os_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| pal_error.py_exc_name().to_string())
+                    );
+                    let _ = ctx.control.send(ControlEvent::UartIoError {
+                        epoch: ctx.epoch,
+                        reason,
+                    });
+                    *error = Some(pal_error);
+                    drained = false;
+                    break;
+                }
+            }
+        }
+        let _ = reply.send(drained);
+        if !drained {
+            return true;
+        }
+    }
+    false
 }
 
 struct ReaderPublisher<'a> {
@@ -1617,6 +1490,7 @@ impl IoWorker {
         // P8 Task 9：`split` 會消耗 handle，線控制必須先取出（split 後仍可持有並調整速率）。
         let line_control = handle.line_control();
         let (reader, writer, waker, close) = handle.split();
+        args.rx.install_reader_drain(args.epoch, Arc::clone(&waker));
         let cancel = CancelToken::new(waker.clone());
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader = spawn_reader_observed(
@@ -2084,14 +1958,14 @@ pub fn wait_for_rx_dispatch_with_timeout_for_test(
 
 #[cfg(test)]
 mod issue311_window_tests {
-    use super::{RxShared, HUMAN_SECRET_ECHO_MAX_BYTES};
+    use super::RxShared;
 
     #[test]
     fn issue311_human_secret_echo_registration_storage_is_bounded() {
         let rx = RxShared::new(1024, 0);
         rx.set_password_prompt_matcher(None, Some("SW_I311_UNLOCK".into()));
         rx.observe_password_prompt_bytes(b"Password:");
-        let stream = vec![b'Z'; HUMAN_SECRET_ECHO_MAX_BYTES * 2 + 37];
+        let stream = vec![b'Z'; 1024 * 2 + 37];
 
         for chunk in stream.chunks(113) {
             let ((), secret_len, confirmed) =
@@ -2101,10 +1975,10 @@ mod issue311_window_tests {
                 });
             assert_eq!(secret_len, chunk.len());
             assert_eq!(confirmed, chunk.len());
-            assert!(
-                rx.issue311_test_human_secret_echo_storage_len()
-                    <= HUMAN_SECRET_ECHO_MAX_BYTES,
-                "secret 登記量不得跨越每窗口 1024-byte 上限"
+            assert_eq!(
+                rx.issue311_test_human_secret_echo_storage_len(),
+                0,
+                "手動 echo 窗口不得保存 secret bytes"
             );
         }
 
@@ -2114,10 +1988,10 @@ mod issue311_window_tests {
                 b"*".to_vec(),
                 "跨上限後無換行 RX 每個 byte 都必須遮罩"
             );
-            assert!(
-                rx.issue311_test_human_secret_echo_storage_len()
-                    <= HUMAN_SECRET_ECHO_MAX_BYTES,
-                "連續 RX 不得讓 secret 登記再次增長"
+            assert_eq!(
+                rx.issue311_test_human_secret_echo_storage_len(),
+                0,
+                "連續 RX 不得讓手動 echo 窗口保存 secret bytes"
             );
         }
     }

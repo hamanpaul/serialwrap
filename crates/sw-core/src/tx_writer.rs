@@ -1152,6 +1152,7 @@ impl TxWriter {
                             {
                                 rx.with_human_tx_window_snapshot(
                                     &job.payload,
+                                    self.epoch,
                                     snapshot,
                                     |_secret_len| {
                                         let result = self.writer.write_gated(

@@ -1057,6 +1057,10 @@ impl SerialReader for FakeSerialReader {
                 )));
             }
             if self.inner.rx_reads_held.load(Ordering::SeqCst) {
+                if timeout == Some(Duration::ZERO) {
+                    self.inner.woken.store(false, Ordering::SeqCst);
+                    return Ok(ReadOutcome::Woken);
+                }
                 let remaining = timeout
                     .map(|d| d.saturating_sub(start.elapsed()))
                     .unwrap_or(Duration::from_millis(1));

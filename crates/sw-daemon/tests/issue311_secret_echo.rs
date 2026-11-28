@@ -2718,18 +2718,20 @@ fn issue312_raw_password_input_is_meta_only_until_enter() {
             .wfs
             .contents(&rig.service.wal.wal_path())
             .expect("raw.wal.ndjson");
-        String::from_utf8_lossy(&bytes)
+        let rx_bytes = String::from_utf8_lossy(&bytes)
             .lines()
             .filter_map(|line| sw_proto::pyjson::loads(line).ok())
-            .any(|row| {
-                row.get("dir").and_then(PyValue::as_str) == Some("RX")
-                    && row
-                        .get("payload_b64")
-                        .and_then(PyValue::as_str)
-                        .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
-                        .as_deref()
-                        == Some(echo_wal.as_slice())
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .filter_map(|row| {
+                row.get("payload_b64")
+                    .and_then(PyValue::as_str)
+                    .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
             })
+            .flatten()
+            .collect::<Vec<_>>();
+        rx_bytes
+            .windows(echo_wal.len())
+            .any(|window| window == echo_wal)
     });
     wait_controlled_rx(
         &rig.device,
@@ -2904,6 +2906,9 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
     issue312_wait_tx(&rig.device, tx_start + b"before-line-312\n".len() + secret_tx.len(), "line-buffer password 送出");
     rig.service.settle();
     line_console.push_input(b"after-line-312\r");
+    support::wait_until("窗口結算後 line-buffer 一般輸入完成本地回顯", || {
+        String::from_utf8_lossy(&line_console.written()).contains("after-line-312")
+    });
     issue312_wait_tx(
         &rig.device,
         tx_start + b"before-line-312\n".len() + secret_tx.len() + b"after-line-312\n".len(),
@@ -3593,13 +3598,13 @@ fn issue312_buffered_crlf_cannot_revoke_human_echo_mask() {
     });
     let tx_start = rig.device.tx_len();
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
+    rig.device.release_rx_reads();
     issue312_wait_tx(
         &rig.device,
         tx_start + ISSUE312_HUMAN_SECRET.len() + 1,
         "reader 尚未消耗緩衝 CRLF 時送出 human password",
     );
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
-    rig.device.release_rx_reads();
     wait_controlled_rx(
         &rig.device,
         pending_rx_start + 2 + ISSUE312_HUMAN_SECRET.len() + 2,
@@ -3812,8 +3817,11 @@ fn issue312_raw_line_latches_prompt_seen_after_first_byte() {
         "提示窗口前已寫出的 TX prefix 應留在 WAL：{wal_payload:?}"
     );
     assert!(
-        String::from_utf8_lossy(&console.written()).contains(prefix),
-        "提示窗口外的 echo prefix 應照常送到 console"
+        console
+            .written()
+            .windows(secret.len())
+            .any(|bytes| bytes == vec![b'*'; secret.len()]),
+        "輸入窗口內的完整 echo（包括提示前已送出的同一行前綴）都應遮罩"
     );
 }
 
@@ -3894,19 +3902,24 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
     rig.service.settle();
 
     let tx_start = rig.device.tx_len();
+    rig.device.hold_rx_reads();
+    rig.device.push_rx(b"m\r\n");
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
+    rig.device.release_rx_reads();
     issue312_wait_tx(
         &rig.device,
         tx_start + ISSUE312_HUMAN_SECRET.len() + 1,
         "送出 human password 與 Enter",
     );
+    let echo_start = rx_start + b"\r\nPassword: ".len();
+    wait_controlled_rx(&rig.device, echo_start + 3, "reader 先排空密碼 TX 前已緩衝的前綴與 CRLF");
     rig.service.settle();
-    let echo = [b"m\r\n".as_slice(), ISSUE312_HUMAN_SECRET.as_bytes(), b"\r\n"].concat();
+    let echo = [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r\n"].concat();
     rig.device.push_rx(&echo);
     wait_controlled_rx(
         &rig.device,
-        rx_start + b"\r\nPassword: ".len() + echo.len(),
-        "同一 RX chunk 含部分前綴、CRLF 與真正 password echo",
+        echo_start + 3 + echo.len(),
+        "密碼窗口遮罩經過 CRLF barrier 後的真正 password echo",
     );
     rig.service.settle();
 
@@ -3941,17 +3954,19 @@ fn issue312_buffered_prefix_crlf_across_rx_chunks_keeps_echo_mask_armed() {
     rig.service.settle();
 
     let tx_start = rig.device.tx_len();
+    let echo_start = rx_start + b"\r\nPassword: ".len();
+    rig.device.push_rx(b"m");
+    wait_controlled_rx(&rig.device, echo_start + 1, "reader 先收到密碼 TX 前的前綴 byte");
+    rig.device.hold_rx_reads();
+    rig.device.push_rx(b"\r\n");
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
     issue312_wait_tx(
         &rig.device,
         tx_start + ISSUE312_HUMAN_SECRET.len() + 1,
-        "送出 human password 與 Enter",
+        "reader 暫停時先確認 password TX 已開始並建立遮罩窗口",
     );
+    rig.device.release_rx_reads();
     rig.service.settle();
-    let echo_start = rx_start + b"\r\nPassword: ".len();
-    rig.device.push_rx(b"m");
-    wait_controlled_rx(&rig.device, echo_start + 1, "reader 收到未決 echo 前綴");
-    rig.device.push_rx(b"\r\n");
     wait_controlled_rx(&rig.device, echo_start + 3, "reader 收到前綴後 CRLF");
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     wait_controlled_rx(

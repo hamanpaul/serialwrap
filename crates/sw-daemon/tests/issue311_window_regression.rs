@@ -189,21 +189,32 @@ fn wait_controlled_rx(
 }
 
 fn wait_event_rule_completed(rig: &WindowRig, rule_id: &str, expected: usize) {
-    support::wait_until_within("event sink 完成指定數量的遮罩輸出", Duration::from_secs(3), || {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
-        let Some(PyValue::List(rows)) = tail.get("entries") else {
-            return false;
-        };
-        let count = |event_type| {
-            rows.iter()
-                .filter(|row| {
-                    row.get("type").and_then(PyValue::as_str) == Some(event_type)
-                        && row.get("rule_id").and_then(PyValue::as_str) == Some(rule_id)
-                })
-                .count()
-        };
-        count("match_recorded") >= expected && count("fire_completed") >= expected
-    });
+        let complete = matches!(
+            tail.get("entries"),
+            Some(PyValue::List(rows)) if {
+                let count = |event_type| {
+                    rows.iter()
+                        .filter(|row| {
+                            row.get("type").and_then(PyValue::as_str) == Some(event_type)
+                                && row.get("rule_id").and_then(PyValue::as_str)
+                                    == Some(rule_id)
+                        })
+                        .count()
+                };
+                count("match_recorded") >= expected && count("fire_completed") >= expected
+            }
+        );
+        if complete {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("event sink 未完成 {rule_id} 的 {expected} 筆輸出：{tail:?}");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn wait_tx(rig: &WindowRig, expected: usize, label: &str) {
@@ -279,6 +290,17 @@ fn prompted_secret_rig() -> (
     sw_pal::fakes::console::FakeConsoleRef,
     String,
 ) {
+    prompted_secret_rig_with_probes(&[])
+}
+
+fn prompted_secret_rig_with_probes(
+    extra_probes: &[(&str, &str)],
+) -> (
+    WindowRig,
+    String,
+    sw_pal::fakes::console::FakeConsoleRef,
+    String,
+) {
     let rig = build_window_rig();
     let (client_id, console) = attach_console(&rig);
     let log = rig.service.call("session.log_start", r#"{"selector":"COM0"}"#);
@@ -290,6 +312,9 @@ fn prompted_secret_rig() -> (
         .to_string();
     install_event_probe(&rig, "racy-secret-plain", RAW_SECRET);
     install_event_probe(&rig, "racy-secret-masked", "***");
+    for (name, value) in extra_probes {
+        install_event_probe(&rig, name, value);
+    }
     let enabled = rig
         .service
         .call("event.com_enable", r#"{"selector":"COM0"}"#);
@@ -369,6 +394,30 @@ fn wait_secret_meta_count(rig: &WindowRig, client_id: &str, expected: usize) {
     assert_eq!(count, expected, "已寫 TX chunk 的 META 筆數必須精確：{source}");
 }
 
+fn wait_secret_meta_bytes(rig: &WindowRig, client_id: &str, expected: usize) {
+    let source = format!("human:{client_id}");
+    support::wait_until_within("長密碼每個已寫 secret chunk 都有 META", Duration::from_secs(3), || {
+        secret_meta_rows_for(rig, client_id)
+            .iter()
+            .filter_map(|row| {
+                row.get("meta")
+                    .and_then(|meta| meta.get("secret_len"))
+                    .and_then(PyValue::as_i64)
+            })
+            .sum::<i64>()
+            == expected as i64
+    });
+    let total = secret_meta_rows_for(rig, client_id)
+        .iter()
+        .filter_map(|row| {
+            row.get("meta")
+                .and_then(|meta| meta.get("secret_len"))
+                .and_then(PyValue::as_i64)
+        })
+        .sum::<i64>();
+    assert_eq!(total, expected as i64, "secret META 長度總和：{source}");
+}
+
 fn assert_secret_sinks_clear(
     rig: &WindowRig,
     console: &sw_pal::fakes::console::FakeConsoleRef,
@@ -399,6 +448,28 @@ fn assert_secret_sinks_clear(
     );
 }
 
+fn wait_event_rule_recorded(rig: &WindowRig, rule_id: &str, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
+        let recorded = matches!(
+            tail.get("entries"),
+            Some(PyValue::List(rows))
+                if rows.iter().filter(|row| {
+                    row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
+                        && row.get("rule_id").and_then(PyValue::as_str) == Some(rule_id)
+                }).count() >= expected
+        );
+        if recorded {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("event sink 未記錄 {rule_id} 的 {expected} 筆 match：{tail:?}");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn assert_human_echo_outputs(
     rig: &WindowRig,
     console: &sw_pal::fakes::console::FakeConsoleRef,
@@ -408,7 +479,8 @@ fn assert_human_echo_outputs(
     console_start: usize,
     log_start: usize,
     expected_rx: &[u8],
-    expected_log: &[u8],
+    expected_mirror: &[u8],
+    expected_log: Option<&[u8]>,
     masked_rule: &str,
     expected_masked_events: usize,
     plaintext_rules: &[&str],
@@ -431,7 +503,7 @@ fn assert_human_echo_outputs(
         .expect("raw.mirror.log");
     assert_eq!(
         &mirror[mirror_start..],
-        expected_rx,
+        expected_mirror,
         "raw.mirror.log 必須遮罩每筆 secret 並維持原始位元組順序"
     );
     assert_eq!(
@@ -439,12 +511,15 @@ fn assert_human_echo_outputs(
         expected_rx,
         "human console 必須遮罩每筆 secret 並維持原始位元組順序"
     );
-    let log = std::fs::read_to_string(Path::new(log_path)).expect("agent log");
-    assert_eq!(
-        &log.as_bytes()[log_start..],
-        expected_log,
-        "agent log 必須遮罩每筆 secret 並維持原始行序"
-    );
+    if let Some(expected_log) = expected_log {
+        wait_capture_len(rig, log_path, log_start + expected_log.len());
+        let log = std::fs::read_to_string(Path::new(log_path)).expect("agent log");
+        assert_eq!(
+            &log.as_bytes()[log_start..],
+            expected_log,
+            "agent log 必須遮罩每筆 secret 並維持原始行序"
+        );
+    }
 
     let event_tail = rig.service.call("event.tail", r#"{"n":-1}"#);
     let events = match event_tail.get("entries") {
@@ -514,6 +589,27 @@ fn wait_for_masked_echo(log_path: &str) {
         std::fs::read_to_string(Path::new(log_path))
             .is_ok_and(|text| text.contains("***"))
     });
+}
+
+fn wait_capture_len(rig: &WindowRig, log_path: &str, expected_len: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::metadata(Path::new(log_path))
+            .is_ok_and(|metadata| metadata.len() as usize >= expected_len)
+        {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let contents = std::fs::read(log_path).unwrap_or_default();
+            let status = rig.service.call("session.log_status", r#"{"selector":"COM0"}"#);
+            panic!(
+                "agent log 未達到 {expected_len} bytes；目前 {} bytes {:?}；log_status={status:?}",
+                contents.len(),
+                String::from_utf8_lossy(&contents)
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn submit_blocked_secret(rig: &WindowRig, console: &sw_pal::fakes::console::FakeConsoleRef) {
@@ -1028,14 +1124,16 @@ fn issue312_f7_interactive_actor_decision_survives_writer_window_open() {
 
 #[test]
 fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
-    let (rig, _client_id, console, log_path) = prompted_secret_rig();
-    install_event_probe(&rig, "partial-prefix-after-line", "X");
-    install_event_probe(&rig, "partial-prefix-mismatch", "Q");
+    let (rig, client_id, console, log_path) = prompted_secret_rig();
+    install_event_probe(&rig, "partial-prefix-after-line", "Access granted");
+    install_event_probe(&rig, "partial-prefix-mismatch", "root@t:/#");
+    install_event_probe(&rig, "partial-window-masked", "***");
     rig.device.set_loopback(false);
+    let tx_start = rig.device.tx_len();
     submit_blocked_secret(&rig, &console);
 
     let console_start = console.written().len();
-    let wal_start = decode_wal(&read_wal(&rig)).len();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
@@ -1054,38 +1152,34 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
         rx_start + prefix.len() + 2,
         "reader 收到部分 echo 後的行尾",
     );
-    rig.device.push_rx(b"X\r\n");
+    rig.device.release_block();
+    wait_tx(
+        &rig,
+        tx_start + RAW_SECRET.len() + 1,
+        "在途 secret 與輸入行尾完成寫入",
+    );
+    wait_secret_meta_count(&rig, &client_id, 1);
+
+    let ordinary_output = b"Access granted\r\n";
+    rig.device.push_rx(ordinary_output);
     wait_controlled_rx(
         &rig.device,
-        rx_start + prefix.len() + 5,
-        "reader 收到行尾後非 secret 前綴",
+        rx_start + prefix.len() + 2 + ordinary_output.len(),
+        "輸入行尾寫出後，下一個 DUT 行仍在窗口內",
     );
-    rig.device.push_rx(prefix);
-    rig.device.push_rx(b"Q\r\n");
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
     wait_controlled_rx(
         &rig.device,
-        rx_start + prefix.len() * 2 + 8,
-        "reader 收到未經行尾先失配的 secret 前綴",
+        rx_start + prefix.len() + 2 + ordinary_output.len() + next_prompt.len(),
+        "窗口內第一個 RX 換行後下一個 prompt 保持原文",
     );
-    support::wait_until_within("event 收到行尾後 X 與失配 Q", Duration::from_secs(3), || {
-        let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
-        matches!(
-            tail.get("entries"),
-            Some(PyValue::List(rows))
-                if rows.iter().any(|row| {
-                    row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
-                        && row.get("rule_id").and_then(PyValue::as_str)
-                            == Some("o.partial-prefix-after-line")
-                }) && rows.iter().any(|row| {
-                    row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
-                        && row.get("rule_id").and_then(PyValue::as_str)
-                            == Some("o.partial-prefix-mismatch")
-                })
-        )
-    });
+    wait_event_rule_recorded(&rig, "o.partial-window-masked", 2);
+    wait_event_rule_recorded(&rig, "o.partial-prefix-mismatch", 1);
+    rig.service.settle();
 
     let console_rx = console.written()[console_start..].to_vec();
-    let wal_rx = decode_wal(&read_wal(&rig))[wal_start..].to_vec();
+    let wal_rx = decode_rx_wal(&read_wal(&rig))[wal_start..].to_vec();
     let log_rx = std::fs::read_to_string(Path::new(&log_path))
         .expect("agent log")
         .as_bytes()[log_start..]
@@ -1097,8 +1191,8 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
             .filter(|row| {
                 row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
                     && matches!(
-                        row.get("matched_text").and_then(PyValue::as_str),
-                        Some("***" | "X" | "Q")
+                        row.get("rule_id").and_then(PyValue::as_str),
+                        Some("o.partial-window-masked" | "o.partial-prefix-mismatch")
                     )
             })
             .filter_map(|row| {
@@ -1109,11 +1203,31 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
             .collect::<Vec<_>>(),
         other => panic!("event.tail entries: {other:?}"),
     };
-    rig.device.release_block();
-    rig.service.settle();
+    let events = match event_tail.get("entries") {
+        Some(PyValue::List(rows)) => rows,
+        other => panic!("event.tail entries: {other:?}"),
+    };
+    assert!(
+        !events.iter().any(|row| {
+            row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
+                && row.get("rule_id").and_then(PyValue::as_str)
+                    == Some("o.partial-prefix-after-line")
+        }),
+        "窗口結束前的 Access granted 不得以明文觸發 event"
+    );
 
-    let expected = b"***\r\nX\r\n***Q\r\n".to_vec();
-    let expected_log = b"***\nX\n***Q\n".to_vec();
+    let expected = [
+        b"***\r\n".as_slice(),
+        vec![b'*'; ordinary_output.len() - 2].as_slice(),
+        b"\r\nroot@t:/# \r\n".as_slice(),
+    ]
+    .concat();
+    let expected_log = [
+        b"***\n".as_slice(),
+        vec![b'*'; ordinary_output.len() - 2].as_slice(),
+        b"\nroot@t:/# \n".as_slice(),
+    ]
+    .concat();
     assert_eq!(wal_rx, expected, "RX WAL 必須維持遮罩前綴、行尾、後續資料順序");
     assert_eq!(
         console_rx, expected,
@@ -1127,12 +1241,12 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
         event_matches,
         vec![
             "***".to_string(),
-            "X".to_string(),
             "***".to_string(),
-            "Q".to_string(),
+            "root@t:/#".to_string(),
         ],
-        "event sink 必須先看到遮罩前綴行，再看到失配後資料行"
+        "event sink 必須先看到兩段窗口遮罩輸出，再看到窗口外 prompt 原文"
     );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
 
 #[test]
@@ -1183,7 +1297,7 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
         rx_start + first_echo.len(),
         "第一筆超限 secret echo 與行尾已由 reader 消耗",
     );
-    wait_event_rule_completed(&rig, "o.overflow-secret-masked", 1);
+    wait_event_rule_recorded(&rig, "o.overflow-secret-masked", 1);
     let second_echo = [second.as_slice(), b"\r\n"].concat();
     rig.device.push_rx(&second_echo);
     wait_controlled_rx(
@@ -1191,7 +1305,7 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
         rx_start + first_echo.len() + second_echo.len(),
         "第一個行尾後仍須遮罩第二筆超限 secret echo",
     );
-    wait_event_rule_completed(&rig, "o.overflow-secret-masked", 2);
+    wait_event_rule_recorded(&rig, "o.overflow-secret-masked", 2);
     rig.service.settle();
 
     let expected_rx = [
@@ -1387,10 +1501,11 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     install_event_probe(&rig, "overflow-repaint-first-plain", &"A".repeat(16));
     install_event_probe(&rig, "overflow-repaint-second-plain", &"B".repeat(16));
     install_event_probe(&rig, "overflow-repaint-masked", "***");
+    install_event_probe(&rig, "overflow-repaint-output-plain", "Access granted");
 
     let first = vec![b'A'; SECRET_LEN];
     let second = vec![b'B'; SECRET_LEN];
-    let input = [first.as_slice(), b"\r", second.as_slice()].concat();
+    let input = [first.as_slice(), b"\r", second.as_slice(), b"\r"].concat();
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
     wait_tx(&rig, tx_start + input.len(), "超限窗口中的兩筆 secret 都已送入 UART");
@@ -1407,10 +1522,11 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
+    let ordinary_output = b"Access granted\r\n";
     let echoes = [
         [first.as_slice(), b"\r\n"].concat(),
-        [first.as_slice(), b"\r\n"].concat(),
         [second.as_slice(), b"\r\n"].concat(),
+        ordinary_output.to_vec(),
     ];
     let rx_start = rig.device.rx_bytes_read();
     let mut expected_read = rx_start;
@@ -1426,9 +1542,14 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     wait_for_mask_or_plain_event(
         &rig,
         "overflow-repaint-masked",
-        echoes.len(),
-        &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
+        2,
+        &[
+            "overflow-repaint-first-plain",
+            "overflow-repaint-second-plain",
+            "overflow-repaint-output-plain",
+        ],
     );
+    wait_event_rule_recorded(&rig, "o.overflow-repaint-output-plain", 1);
     rig.service.settle();
 
     let expected_rx = [
@@ -1436,8 +1557,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         b"\r\n".to_vec(),
         vec![b'*'; SECRET_LEN],
         b"\r\n".to_vec(),
-        vec![b'*'; SECRET_LEN],
-        b"\r\n".to_vec(),
+        ordinary_output.to_vec(),
     ]
     .concat();
     let expected_log = [
@@ -1445,8 +1565,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         b"\n".to_vec(),
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
-        vec![b'*'; SECRET_LEN],
-        b"\n".to_vec(),
+        b"Access granted\n".to_vec(),
     ]
     .concat();
     assert_human_echo_outputs(
@@ -1458,9 +1577,10 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         console_start,
         log_start,
         &expected_rx,
-        &expected_log,
+        &expected_rx,
+        Some(&expected_log),
         "overflow-repaint-masked",
-        echoes.len(),
+        2,
         &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
     );
     assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 2);
@@ -1520,7 +1640,8 @@ fn issue312_f7_queued_matcher_masks_later_secret_before_earlier_echo() {
         console_start,
         log_start,
         b"**\r\n*****\r\n*****\r\n",
-        b"**\n*****\n*****\n",
+        b"**\r\n*****\r\n*****\r\n",
+        Some(b"**\n*****\n*****\n"),
         "queued-reverse-masked",
         echoes.len(),
         &["queued-reverse-first-plain", "queued-reverse-second-plain"],
@@ -1622,7 +1743,8 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
         console_start,
         log_start,
         &expected_rx,
-        &expected_log,
+        &expected_rx,
+        Some(&expected_log),
         "generation-secret-masked",
         1,
         &["generation-old-secret-plain", "generation-new-secret-plain"],
@@ -1649,7 +1771,7 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
     );
 
     let progress = b"unblocked-input-123";
-    let visible_progress = progress;
+    let visible_progress = vec![b'*'; progress.len()];
     rig.device.push_rx(progress);
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut published_during_pause = false;
@@ -1674,7 +1796,7 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
 
     assert!(
         published_during_pause,
-        "TX writer 等待可寫期間，reader 不得被 password tracker 鎖停止發布：{:?}",
+        "TX writer 等待可寫期間，reader 仍須發布窗口遮罩後資料：{:?}",
         console.written()
     );
     assert!(
@@ -1769,45 +1891,27 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
     }
     console.push_input(b"\r");
     wait_tx(&rig, tx_start + secret.len() + 1, "secret stream 最後換行");
+    wait_secret_meta_count(&rig, &client_id, chunks.len());
 
     let console_start = console.written().len();
-    let wal_start = decode_wal(&read_wal(&rig)).len();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
-    let mut expected_rx = Vec::with_capacity(secret.len() + 2);
-    for (index, byte) in secret.iter().enumerate() {
-        rig.device.push_rx(&[*byte]);
-        expected_rx.push(b'*');
-        support::wait_until_within(
-            "over-cap echo 的每個 RX byte 經所有持久 sink",
-            Duration::from_secs(3),
-            || {
-                let console_bytes = console.written();
-                let wal_bytes = decode_wal(&read_wal(&rig));
-                let log_bytes = std::fs::read_to_string(Path::new(&log_path)).unwrap_or_default();
-                console_bytes.get(console_start..).is_some_and(|tail| tail == expected_rx)
-                    && wal_bytes.get(wal_start..).is_some_and(|tail| tail == expected_rx)
-                    && log_bytes
-                        .as_bytes()
-                        .get(log_start..)
-                        .is_some_and(|tail| tail == expected_rx)
-            },
-        );
-        let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
-        assert!(
-            !event_text.contains('Z'),
-            "event 在 RX byte {index} 前不得看到未遮罩 secret：{event_text}"
-        );
-    }
-    rig.device.push_rx(b"\r\n");
-    expected_rx.extend_from_slice(b"\r\n");
-    let mut expected_log = expected_rx[..secret.len()].to_vec();
-    expected_log.push(b'\n');
+    let echo = [secret.as_slice(), b"\r\n"].concat();
+    let echo_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&echo);
+    wait_controlled_rx(
+        &rig.device,
+        echo_start + echo.len(),
+        "超過 1024 bytes 的完整 secret echo 經過 reader",
+    );
+    let expected_rx = [vec![b'*'; secret.len()], b"\r\n".to_vec()].concat();
+    let expected_log = [vec![b'*'; secret.len()], b"\n".to_vec()].concat();
     let line_end_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let console_bytes = console.written();
-        let wal_bytes = decode_wal(&read_wal(&rig));
+        let wal_bytes = decode_rx_wal(&read_wal(&rig));
         let log_bytes = std::fs::read_to_string(Path::new(&log_path)).unwrap_or_default();
         let console_tail = console_bytes.get(console_start..);
         let wal_tail = wal_bytes.get(wal_start..);
@@ -1820,7 +1924,7 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         }
         assert!(
             Instant::now() < line_end_deadline,
-            "over-cap 行尾未同步到所有 sink：console_len={} WAL_len={} log_len={} expected_len={}",
+            "over-cap 完整 echo 未同步到所有 sink：console_len={} WAL_len={} log_len={} expected_len={}",
             console_tail.map_or(0, <[u8]>::len),
             wal_tail.map_or(0, <[u8]>::len),
             log_tail.map_or(0, <[u8]>::len),
@@ -1828,9 +1932,7 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         );
         thread::sleep(Duration::from_millis(2));
     }
-    support::wait_until_within("over-cap masked line 進 event", Duration::from_secs(3), || {
-        format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#)).contains("***")
-    });
+    wait_event_rule_recorded(&rig, "o.over-cap-secret-masked", 1);
 
     let rows = read_wal(&rig)
         .lines()
@@ -2040,8 +2142,12 @@ fn issue312_plain_raw_without_newline_has_immediate_tx_wal() {
     console.push_input(b"ordinary-open");
     wait_tx(&rig, tx_start + b"ordinary-open".len(), "普通未換行 raw TX 寫出");
 
+    let wal_path = rig.service.wal.wal_path();
     support::wait_until_within("普通未換行 raw TX 立即落 WAL", Duration::from_secs(1), || {
-        read_wal(&rig)
+        rig.service
+            .wfs
+            .contents(&wal_path)
+            .is_some_and(|bytes| String::from_utf8_lossy(&bytes)
             .lines()
             .filter_map(|line| sw_proto::pyjson::loads(line).ok())
             .any(|row| {
@@ -2052,7 +2158,7 @@ fn issue312_plain_raw_without_newline_has_immediate_tx_wal() {
                         .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
                         .as_deref()
                         == Some(b"ordinary-open".as_slice())
-            })
+            }))
     });
     rig.service.mgr.begin_shutdown();
     let wal_after_stop = read_wal(&rig);
@@ -2371,4 +2477,468 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
         "TX/RX 方向必須分開保護：TX 明文密碼={tx_leaks_secret}、提示前綴遺失={tx_lost_prompt_prefix}、TX WAL 不等於 prefix+CR={tx_wal_wrong}、RX sink 明文密碼={rx_leaks_secret}; TX={:?}; WAL={wal:?}; mirror={mirror:?}; event={event_text:?}; console={console_text:?}; agent_log={agent_log:?}",
         String::from_utf8_lossy(&human_tx)
     );
+}
+
+#[test]
+fn issue312_manual_window_masks_async_rx_until_next_newline() {
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("manual-window-async-plain", "Access granted"),
+        ("manual-window-async-masked", "***"),
+        ("manual-window-prompt-plain", "root@t:/#"),
+    ]);
+    rig.device.set_loopback(false);
+
+    let tx_start = rig.device.tx_len();
+    console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
+    wait_tx(
+        &rig,
+        tx_start + RAW_SECRET.len() + 1,
+        "手動密碼與換行已寫入 UART",
+    );
+    wait_secret_meta_count(&rig, &client_id, 1);
+
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+
+    let asynchronous_output = b"Access granted\r\n";
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(asynchronous_output);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + asynchronous_output.len(),
+        "密碼窗口內的 DUT 輸出已經 reader",
+    );
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + asynchronous_output.len() + next_prompt.len(),
+        "窗口結束後的下一個 prompt 已經 reader",
+    );
+    rig.service.settle();
+
+    let expected_rx = [
+        vec![b'*'; asynchronous_output.len() - 2],
+        b"\r\n".to_vec(),
+        next_prompt.to_vec(),
+    ]
+    .concat();
+    let expected_log = [
+        vec![b'*'; asynchronous_output.len() - 2],
+        b"\n".to_vec(),
+        b"root@t:/# \n".to_vec(),
+    ]
+    .concat();
+    assert_eq!(
+        &decode_rx_wal(&read_wal(&rig))[wal_start..],
+        expected_rx,
+        "RX WAL 必須遮罩窗口內非回顯資料、保留行尾，並發布窗口後 prompt"
+    );
+    assert_eq!(
+        &rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .expect("raw.mirror.log")[mirror_start..],
+        expected_rx,
+        "raw.mirror.log 必須維持遮罩後的 RX 位元組順序"
+    );
+    assert_eq!(
+        &console.written()[console_start..],
+        expected_rx,
+        "human console 必須維持遮罩後的 RX 位元組順序"
+    );
+    assert_eq!(
+        &std::fs::read_to_string(Path::new(&log_path))
+            .expect("agent log")
+            .as_bytes()[log_start..],
+        expected_log,
+        "agent log 必須維持遮罩後的 RX 行序"
+    );
+    wait_event_rule_recorded(&rig, "o.manual-window-async-masked", 1);
+    wait_event_rule_recorded(&rig, "o.manual-window-prompt-plain", 1);
+    let event_tail = rig.service.call("event.tail", r#"{"n":-1}"#);
+    let events = match event_tail.get("entries") {
+        Some(PyValue::List(events)) => events,
+        other => panic!("event.tail entries: {other:?}"),
+    };
+    assert!(
+        !events.iter().any(|event| {
+            event.get("type").and_then(PyValue::as_str) == Some("match_recorded")
+                && (event.get("rule_id").and_then(PyValue::as_str)
+                    == Some("o.manual-window-async-plain")
+                    || event
+                        .get("matched_text")
+                        .and_then(PyValue::as_str)
+                        .is_some_and(|text| text.contains("Access granted")))
+        }),
+        "event sink 不得收到窗口內非同步輸出明文：{events:?}"
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+}
+
+#[test]
+fn issue312_manual_window_masks_bytewise_echo_and_async_output() {
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("manual-bytewise-async-plain", "DUT diagnostic: ready"),
+        ("manual-bytewise-masked", "***"),
+        ("manual-bytewise-prompt", "root@t:/#"),
+    ]);
+    rig.device.set_loopback(false);
+
+    let tx_start = rig.device.tx_len();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+
+    for (index, byte) in RAW_SECRET.bytes().enumerate() {
+        console.push_input(&[byte]);
+        wait_tx(&rig, tx_start + index + 1, "raw secret 逐鍵送入 UART");
+        wait_secret_meta_count(&rig, &client_id, index + 1);
+        let rx_start = rig.device.rx_bytes_read();
+        rig.device.push_rx(&[byte]);
+        wait_controlled_rx(&rig.device, rx_start + 1, "DUT 逐鍵回顯進入 RX reader");
+    }
+    console.push_input(b"\r");
+    wait_tx(
+        &rig,
+        tx_start + RAW_SECRET.len() + 1,
+        "raw secret 輸入者換行寫入 UART",
+    );
+    support::wait_until_within("raw secret 換行 TX WAL 已結算", Duration::from_secs(3), || {
+        human_tx_payload(&rig, &client_id) == b"\r"
+    });
+
+    let asynchronous_suffix = b" DUT diagnostic: ready\r\n";
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(asynchronous_suffix);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + asynchronous_suffix.len(),
+        "第一個 RX 換行前的非同步輸出經過遮罩窗口",
+    );
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + asynchronous_suffix.len() + next_prompt.len(),
+        "遮罩窗口後的 prompt 經過 reader",
+    );
+    wait_event_rule_recorded(&rig, "o.manual-bytewise-masked", 1);
+    wait_event_rule_recorded(&rig, "o.manual-bytewise-prompt", 1);
+    rig.service.settle();
+
+    let expected_rx = [
+        vec![b'*'; RAW_SECRET.len() + asynchronous_suffix.len() - 2],
+        b"\r\n".to_vec(),
+        next_prompt.to_vec(),
+    ]
+    .concat();
+    let expected_log = [
+        vec![b'*'; RAW_SECRET.len() + asynchronous_suffix.len() - 2],
+        b"\n".to_vec(),
+        b"root@t:/# \n".to_vec(),
+    ]
+    .concat();
+    let expected_mirror = [
+        vec![b'*'; RAW_SECRET.len()],
+        b"\r".to_vec(),
+        vec![b'*'; asynchronous_suffix.len() - 2],
+        b"\r\n".to_vec(),
+        next_prompt.to_vec(),
+    ]
+    .concat();
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_mirror,
+        Some(&expected_log),
+        "manual-bytewise-masked",
+        1,
+        &["manual-bytewise-async-plain", "racy-secret-plain"],
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+}
+
+#[test]
+fn issue312_manual_window_masks_line_echo_and_preserves_next_prompt() {
+    let rig = build_window_rig_ready();
+    let (raw_client_id, raw_console) = attach_console(&rig);
+    let (line_client_id, line_console) = attach_console(&rig);
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{raw_client_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    let log = rig.service.call("session.log_start", r#"{"selector":"COM0"}"#);
+    assert_eq!(log.get("ok"), Some(&PyValue::Bool(true)), "{log:?}");
+    let log_path = log
+        .get("log_path")
+        .and_then(PyValue::as_str)
+        .expect("log_path")
+        .to_string();
+    install_event_probe(&rig, "manual-line-secret-plain", RAW_SECRET);
+    install_event_probe(&rig, "manual-line-async-plain", "DUT diagnostic: ready");
+    install_event_probe(&rig, "manual-line-masked", "***");
+    install_event_probe(&rig, "manual-line-prompt", "root@t:/#");
+    let enabled = rig
+        .service
+        .call("event.com_enable", r#"{"selector":"COM0"}"#);
+    assert_eq!(enabled.get("ok"), Some(&PyValue::Bool(true)), "{enabled:?}");
+
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "line-buffer 密碼提示已由 reader 消耗",
+    );
+    wait_console_contains(&line_console, b"Password: ", "line-buffer 輸入前提示 barrier");
+    rig.device.set_loopback(false);
+
+    let tx_start = rig.device.tx_len();
+    line_console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
+    wait_tx(
+        &rig,
+        tx_start + RAW_SECRET.len() + 1,
+        "line-buffer secret 與換行送入 UART",
+    );
+    wait_secret_meta_count(&rig, &line_client_id, 1);
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = line_console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+
+    let asynchronous_suffix = b" DUT diagnostic: ready\r\n";
+    let echo_line = [RAW_SECRET.as_bytes(), asynchronous_suffix].concat();
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&echo_line);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo_line.len(),
+        "整段回顯與窗口內非同步輸出經過 reader",
+    );
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo_line.len() + next_prompt.len(),
+        "line-buffer 窗口後的 prompt 經過 reader",
+    );
+    wait_event_rule_recorded(&rig, "o.manual-line-masked", 1);
+    wait_event_rule_recorded(&rig, "o.manual-line-prompt", 1);
+    rig.service.settle();
+
+    let expected_rx = [
+        vec![b'*'; RAW_SECRET.len() + asynchronous_suffix.len() - 2],
+        b"\r\n".to_vec(),
+        next_prompt.to_vec(),
+    ]
+    .concat();
+    assert_human_echo_outputs(
+        &rig,
+        &line_console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_rx,
+        None,
+        "manual-line-masked",
+        1,
+        &["manual-line-secret-plain", "manual-line-async-plain"],
+    );
+    assert_secret_sinks_clear(&rig, &line_console, &log_path, RAW_SECRET.as_bytes());
+    assert!(
+        !String::from_utf8_lossy(&raw_console.written()).contains(RAW_SECRET),
+        "其他 console 也不得收到 line-buffer 密碼明文"
+    );
+}
+
+#[test]
+fn issue312_manual_window_over_1024_echo_keeps_following_output_plain() {
+    const SECRET_LEN: usize = 1024 + 37;
+    let secret = vec![b'A'; SECRET_LEN];
+    let secret_prefix = "A".repeat(16);
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("manual-long-secret-plain", &secret_prefix),
+        ("manual-long-output-plain", "Access granted"),
+        ("manual-long-masked", "***"),
+        ("manual-long-prompt", "root@t:/#"),
+    ]);
+    rig.device.set_loopback(false);
+    let input = [secret.as_slice(), b"\r"].concat();
+    let tx_start = rig.device.tx_len();
+    console.push_input(&input);
+    wait_tx(&rig, tx_start + input.len(), "超過 1024 bytes 的手動密碼行已送出");
+    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let echo = [secret.as_slice(), b"\r\n"].concat();
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&echo);
+    wait_controlled_rx(&rig.device, rx_start + echo.len(), "超長密碼完整回顯經過 reader");
+    let ordinary_output = b"Access granted\r\n";
+    rig.device.push_rx(ordinary_output);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo.len() + ordinary_output.len(),
+        "回顯窗口結束後的一般輸出經過 reader",
+    );
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo.len() + ordinary_output.len() + next_prompt.len(),
+        "回顯窗口結束後的 prompt 經過 reader",
+    );
+    wait_event_rule_recorded(&rig, "o.manual-long-masked", 1);
+    wait_event_rule_recorded(&rig, "o.manual-long-output-plain", 1);
+    wait_event_rule_recorded(&rig, "o.manual-long-prompt", 1);
+    rig.service.settle();
+
+    let expected_rx = [
+        vec![b'*'; SECRET_LEN],
+        b"\r\n".to_vec(),
+        ordinary_output.to_vec(),
+        next_prompt.to_vec(),
+    ]
+    .concat();
+    let expected_log = [
+        vec![b'*'; SECRET_LEN],
+        b"\n".to_vec(),
+        b"Access granted\n".to_vec(),
+        b"root@t:/# \n".to_vec(),
+    ]
+    .concat();
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_rx,
+        Some(&expected_log),
+        "manual-long-masked",
+        1,
+        &["manual-long-secret-plain"],
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, &secret);
+}
+
+#[test]
+fn issue312_manual_window_expires_five_seconds_after_input_newline() {
+    const SECRET_LEN: usize = 1024 + 37;
+    let secret = vec![b'A'; SECRET_LEN];
+    let secret_prefix = "A".repeat(16);
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("manual-timeout-secret-plain", &secret_prefix),
+        ("manual-timeout-output-plain", "Access granted"),
+        ("manual-timeout-masked", "***"),
+        ("manual-timeout-prompt", "root@t:/#"),
+    ]);
+    rig.device.set_loopback(false);
+    let input = [secret.as_slice(), b"\r"].concat();
+    let tx_start = rig.device.tx_len();
+    console.push_input(&input);
+    wait_tx(&rig, tx_start + input.len(), "逾時測試的長密碼行已送出");
+    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    thread::sleep(Duration::from_millis(5_200));
+
+    let ordinary_output = b"Access granted\r\n";
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(ordinary_output);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + ordinary_output.len(),
+        "5 秒上限後一般輸出經過 reader",
+    );
+    let next_prompt = b"root@t:/# \r\n";
+    rig.device.push_rx(next_prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + ordinary_output.len() + next_prompt.len(),
+        "5 秒上限後 prompt 經過 reader",
+    );
+    wait_event_rule_recorded(&rig, "o.manual-timeout-output-plain", 1);
+    wait_event_rule_recorded(&rig, "o.manual-timeout-prompt", 1);
+    rig.service.settle();
+
+    let expected_rx = [ordinary_output.as_slice(), next_prompt].concat();
+    let expected_log = b"Access granted\nroot@t:/# \n";
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_rx,
+        Some(expected_log),
+        "manual-timeout-masked",
+        0,
+        &["manual-timeout-secret-plain"],
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, &secret);
 }
