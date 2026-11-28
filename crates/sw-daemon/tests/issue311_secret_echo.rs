@@ -3243,11 +3243,12 @@ fn issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx() {
         [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r", ordinary].concat(),
         "UART 上的 secret 與提示窗外一般 TX 位元組都不得改變"
     );
-    issue312_assert_secret_wal(
+    issue312_assert_secret_wal_chunks(
         &rig,
         ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
         &client_id,
-        &[b"\r".as_slice(), ordinary].concat(),
+        ordinary,
     );
     issue312_assert_all_sinks_masked(&rig, &[ISSUE312_HUMAN_SECRET], &[&console], &log_path);
 }
@@ -3464,7 +3465,13 @@ fn issue312_reader_actor_console_interleave_masks_raw_password_before_rx_deliver
         [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat(),
         "raw console 的 UART bytes 不得改變"
     );
-    issue312_assert_secret_wal(&rig, ISSUE312_HUMAN_SECRET, &client_id, b"\r");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
+        &client_id,
+        b"",
+    );
     issue312_assert_all_sinks_masked(&rig, &[ISSUE312_HUMAN_SECRET], &[&console], &log_path);
 }
 
@@ -3569,7 +3576,13 @@ fn issue312_invalid_utf8_before_password_prompt_does_not_disable_masking() {
         [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat(),
         "UART bytes 不得因 tracker 的 UTF-8 解碼改變"
     );
-    issue312_assert_secret_wal(&rig, ISSUE312_HUMAN_SECRET, &client_id, b"\r");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
+        &client_id,
+        b"",
+    );
     issue312_assert_all_sinks_masked(&rig, &[ISSUE312_HUMAN_SECRET], &[&console], &log_path);
 }
 
@@ -3618,7 +3631,13 @@ fn issue312_buffered_crlf_cannot_revoke_human_echo_mask() {
         [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat(),
         "UART bytes 不得因 reader 先消耗 CRLF 而改變"
     );
-    issue312_assert_secret_wal(&rig, ISSUE312_HUMAN_SECRET, &client_id, b"\r");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
+        &client_id,
+        b"",
+    );
     issue312_assert_all_sinks_masked(&rig, &[ISSUE312_HUMAN_SECRET], &[&console], &log_path);
 }
 
@@ -3682,9 +3701,9 @@ fn issue312_detaching_second_console_does_not_settle_raw_owner_secret() {
     issue312_assert_secret_wal_chunks(
         &rig,
         "first-part-second-part",
-        &[b"first-part-".len(), b"second-part".len()],
+        &[b"first-part-".len(), b"second-part".len() + 1],
         &owner_id,
-        b"\r",
+        b"",
     );
     issue312_assert_all_sinks_masked(
         &rig,
@@ -3801,9 +3820,9 @@ fn issue312_raw_line_latches_prompt_seen_after_first_byte() {
     issue312_assert_secret_wal_chunks(
         &rig,
         suffix,
-        &[suffix.len()],
+        &[suffix.len() + 1],
         &client_id,
-        &[prefix.as_bytes(), b"\r"].concat(),
+        prefix.as_bytes(),
     );
     let wal_contents = rig
         .service
@@ -3890,6 +3909,7 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
     let rig = build_issue312_human_rig(false);
     let log_path = start_log(&rig.service);
     let (client_id, console) = issue312_attach_console(&rig);
+    let (sync_client_id, sync_console) = issue312_attach_console(&rig);
     issue312_set_event_probes(&rig, &[ISSUE312_HUMAN_SECRET]);
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
@@ -3905,6 +3925,20 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
     rig.device.hold_rx_reads();
     rig.device.push_rx(b"m\r\n");
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
+    support::wait_until("console hub 已讀取 secret input 並排入 actor data lane", || {
+        console.input_pending() == 0
+    });
+    sync_console.hangup();
+    support::wait_until("actor 已依 data lane FIFO 消費 secret input 後的同步 EOF", || {
+        !matches!(
+            rig.service
+                .call("session.console_list", r#"{"selector":"COM0"}"#)
+                .get("consoles"),
+            Some(PyValue::List(rows)) if rows.iter().any(|row| {
+                row.get("client_id").and_then(PyValue::as_str) == Some(sync_client_id.as_str())
+            })
+        )
+    });
     rig.device.release_rx_reads();
     issue312_wait_tx(
         &rig.device,
@@ -3931,10 +3965,16 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
     issue312_assert_all_sinks_masked(
         &rig,
         &[ISSUE312_HUMAN_SECRET],
-        &[&console],
+        &[&console, &sync_console],
         &log_path,
     );
-    issue312_assert_secret_wal(&rig, ISSUE312_HUMAN_SECRET, &client_id, b"\r");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
+        &client_id,
+        b"",
+    );
 }
 
 #[test]
@@ -3987,7 +4027,13 @@ fn issue312_buffered_prefix_crlf_across_rx_chunks_keeps_echo_mask_armed() {
         &[&console],
         &log_path,
     );
-    issue312_assert_secret_wal(&rig, ISSUE312_HUMAN_SECRET, &client_id, b"\r");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_HUMAN_SECRET,
+        &[ISSUE312_HUMAN_SECRET.len() + 1],
+        &client_id,
+        b"",
+    );
 }
 
 #[test]

@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -86,6 +87,12 @@ struct RecordingRxObserver {
     chunks: Mutex<Vec<Vec<u8>>>,
 }
 
+struct IsolatedRxDrainBarrier {
+    entered: crossbeam_channel::Sender<()>,
+    release: crossbeam_channel::Receiver<()>,
+    armed: AtomicBool,
+}
+
 impl RecordingRxObserver {
     fn chunk_count(&self) -> usize {
         self.chunks.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -109,6 +116,35 @@ impl sw_core::uart_bridge::RxObserver for RecordingRxObserver {
     }
 }
 
+impl sw_core::uart_bridge::RxObserver for IsolatedRxDrainBarrier {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        if data == b"X" && self.armed.swap(false, Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            self.release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("測試釋放 reader drain barrier");
+        }
+    }
+}
+
+fn issue311_reader_drain_barrier() -> (
+    Arc<dyn sw_core::uart_bridge::RxObserver>,
+    crossbeam_channel::Receiver<()>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    (
+        Arc::new(IsolatedRxDrainBarrier {
+            entered: entered_tx,
+            release: release_rx,
+            armed: AtomicBool::new(true),
+        }),
+        entered_rx,
+        release_tx,
+    )
+}
+
 fn build_window_rig() -> WindowRig {
     build_window_rig_with_readiness(false)
 }
@@ -118,6 +154,13 @@ fn build_window_rig_ready() -> WindowRig {
 }
 
 fn build_window_rig_with_readiness(ready: bool) -> WindowRig {
+    build_window_rig_with_additional_observers(ready, Vec::new())
+}
+
+fn build_window_rig_with_additional_observers(
+    ready: bool,
+    additional_observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+) -> WindowRig {
     let event = event_rig();
     let log_dir = tempfile::tempdir().expect("agent log 目錄位於 TMPDIR");
     let profile = format!(
@@ -132,8 +175,9 @@ fn build_window_rig_with_readiness(ready: bool) -> WindowRig {
         support::install_shell_replies(&device);
     }
     let rx_observer = Arc::new(RecordingRxObserver::default());
-    let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
+    let mut observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
+    observers.extend(additional_observers);
     let service = ServiceRig::build_with_env_serial_console_observers(
         RigSpec {
             yaml: profile,
@@ -676,13 +720,13 @@ fn submit_blocked_secret(rig: &WindowRig, console: &sw_pal::fakes::console::Fake
     rig.device.wait_blocked();
 }
 
-fn assert_one_secret_meta(rig: &WindowRig, client_id: &str) {
+fn assert_one_secret_meta(rig: &WindowRig, client_id: &str, expected_len: usize) {
     let rows = wait_secret_meta(rig);
     assert_eq!(rows.len(), 1, "每個單一 secret chunk 恰有一筆 META：{rows:?}");
     let meta = rows[0].get("meta").expect("META 欄位");
     assert_eq!(
         meta.get("secret_len").and_then(PyValue::as_i64),
-        Some(RAW_SECRET.len() as i64)
+        Some(expected_len as i64)
     );
     assert_eq!(
         rows[0].get("source").and_then(PyValue::as_str),
@@ -704,7 +748,7 @@ fn issue312_in_flight_secret_disconnect_keeps_wal_meta() {
         )
     });
     rig.device.release_block();
-    assert_one_secret_meta(&rig, &client_id);
+    assert_one_secret_meta(&rig, &client_id, RAW_SECRET.len() + 1);
     wait_for_masked_echo(&log_path);
     assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
@@ -719,7 +763,7 @@ fn issue312_in_flight_secret_detach_keeps_wal_meta() {
     );
     assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
     rig.device.release_block();
-    assert_one_secret_meta(&rig, &client_id);
+    assert_one_secret_meta(&rig, &client_id, RAW_SECRET.len() + 1);
     wait_for_masked_echo(&log_path);
     assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
@@ -730,7 +774,7 @@ fn issue312_in_flight_secret_stop_keeps_wal_meta() {
     submit_blocked_secret(&rig, &console);
     rig.service.mgr.begin_shutdown();
     rig.device.release_block();
-    assert_one_secret_meta(&rig, &client_id);
+    assert_one_secret_meta(&rig, &client_id, RAW_SECRET.len() + 1);
     wait_for_masked_echo(&log_path);
     assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
@@ -774,7 +818,7 @@ fn issue312_line_buffer_loopback_masks_each_secret_echo_byte() {
         tx_start + RAW_SECRET.len() + 1,
         "line-buffer secret 寫出 UART",
     );
-    assert_one_secret_meta(&rig, &line_id);
+    assert_one_secret_meta(&rig, &line_id, RAW_SECRET.len());
     let echo_start = rig.device.rx_bytes_read();
     for (index, byte) in RAW_SECRET.bytes().chain(b"\r\n".iter().copied()).enumerate() {
         rig.device.push_rx(&[byte]);
@@ -1158,8 +1202,8 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
     assert_eq!(rig.device.tx_since(tx_start), expected_tx, "UART 保留兩行原始輸入");
     assert_eq!(
         human_tx_payload(&rig, &client_id),
-        b"\rstatus\r",
-        "TX WAL 只省略 secret bytes，普通 status 行必須保留"
+        b"status\r",
+        "TX WAL 省略密碼本文與其換行，普通 status 行必須保留"
     );
     let meta_rows = secret_meta_rows_for(&rig, &client_id);
     assert_eq!(meta_rows.len(), 1, "同一輸入只有第一行各有一筆 secret META：{meta_rows:?}");
@@ -1168,7 +1212,7 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
             .get("meta")
             .and_then(|meta| meta.get("secret_len"))
             .and_then(PyValue::as_i64),
-        Some(RAW_SECRET.len() as i64)
+        Some((RAW_SECRET.len() + 1) as i64)
     );
     assert_eq!(
         &decode_rx_wal(&read_wal(&rig))[wal_rx_start..],
@@ -1482,8 +1526,11 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
                 .and_then(PyValue::as_i64)
         })
         .collect::<Vec<_>>();
-    assert_eq!(meta_lengths, vec![SECRET_LEN as i64, SECRET_LEN as i64]);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+    assert_eq!(
+        meta_lengths,
+        vec![(SECRET_LEN + 1) as i64, SECRET_LEN as i64]
+    );
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
@@ -1612,8 +1659,8 @@ fn issue312_f7_queued_matcher_preserves_partial_secret_for_later_echo() {
                 .and_then(PyValue::as_i64)
         })
         .collect::<Vec<_>>();
-    assert_eq!(meta_lengths, vec![5, 5]);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+    assert_eq!(meta_lengths, vec![6, 5]);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
@@ -1853,7 +1900,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
     );
     assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 2);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r\r");
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
     assert_secret_sinks_clear(&rig, &console, &log_path, &first);
     assert_secret_sinks_clear(&rig, &console, &log_path, &second);
 }
@@ -1875,7 +1922,7 @@ fn issue312_f7_queued_matcher_masks_later_secret_before_earlier_echo() {
     console.push_input(b"bravo");
     wait_tx(&rig, tx_start + input.len(), "已分類 alpha 與 bravo 依序送入 UART");
     wait_secret_meta_count(&rig, &client_id, 2);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
@@ -1978,7 +2025,7 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
                     .and_then(PyValue::as_i64)
             })
             .collect::<Vec<_>>(),
-        vec![SECRET_LEN as i64, b"new-secret".len() as i64],
+        vec![(SECRET_LEN + 1) as i64, (b"new-secret".len() + 1) as i64],
         "兩個 prompt generation 都應維持 secret TX META"
     );
 
@@ -2782,7 +2829,7 @@ fn issue311_raw_same_chunk_stops_secret_tx_after_first_line() {
     let actual_rx_wal = decode_rx_wal(&read_wal(&rig))[wal_rx_start..].to_vec();
     assert_eq!(
         actual_tx_wal,
-        b"\rstatus\r",
+        b"status\r",
         "第一個行尾後的普通 TX 必須保留 WAL payload；META={meta_rows:?}; RX WAL={actual_rx_wal:?}"
     );
     assert_eq!(rig.device.tx_since(tx_start), input, "UART 原樣送出兩行");
@@ -2792,7 +2839,7 @@ fn issue311_raw_same_chunk_stops_secret_tx_after_first_line() {
             .get("meta")
             .and_then(|meta| meta.get("secret_len"))
             .and_then(PyValue::as_i64),
-        Some(RAW_SECRET.len() as i64)
+        Some((RAW_SECRET.len() + 1) as i64)
     );
     assert_eq!(actual_rx_wal, expected_rx, "RX WAL 只遮罩密碼 echo");
     assert_eq!(
@@ -2819,6 +2866,178 @@ fn issue311_raw_same_chunk_stops_secret_tx_after_first_line() {
     );
     wait_event_rule_completed(&rig, "o.same-chunk-status-plain", 1);
     assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+}
+
+#[test]
+fn issue311_raw_disconnect_after_uart_accept_keeps_entire_chunk_in_one_wal() {
+    let rig = build_window_rig();
+    let (client_id, console) = attach_console(&rig);
+    let input = b"a\rb\r";
+    let tx_start = rig.device.tx_len();
+    rig.device
+        .script_write(vec![FakeWriteStep::BlockForever]);
+    console.push_input(input);
+    rig.device.wait_blocked();
+    assert!(
+        !rig.device.tx_since(tx_start).is_empty(),
+        "UART 接受部分輸入後 writer 必須仍在回報前阻塞"
+    );
+
+    console.hangup();
+    support::wait_until_within("raw console 斷線已由 actor 處理", Duration::from_secs(3), || {
+        !matches!(
+            rig.service
+                .call("session.console_list", r#"{"selector":"COM0"}"#)
+                .get("consoles"),
+            Some(PyValue::List(rows))
+                if rows.iter().any(|row| row.get("client_id").and_then(PyValue::as_str) == Some(client_id.as_str()))
+        )
+    });
+    rig.device.release_block();
+    wait_tx(
+        &rig,
+        tx_start + input.len(),
+        "斷線前已作為單一 job 提交的 raw chunk 尾段仍送入 UART",
+    );
+    rig.service.settle();
+
+    let source = format!("human:{client_id}");
+    let wal = read_wal(&rig);
+    let rows = wal
+        .lines()
+        .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("TX")
+                && row.get("source").and_then(PyValue::as_str) == Some(source.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "一次普通 raw 輸入只寫一筆 TX WAL：{rows:?}");
+    let payload = rows[0]
+        .get("payload_b64")
+        .and_then(PyValue::as_str)
+        .and_then(|value| a2b_base64_lenient(value.as_bytes()).ok())
+        .expect("raw TX payload");
+    assert_eq!(payload, input, "單筆 TX WAL 保留整個 raw 輸入 chunk");
+}
+
+#[test]
+fn issue311_raw_same_chunk_records_secret_line_as_meta_and_command_as_tx() {
+    let (rig, client_id, console, _log_path) = prompted_secret_rig();
+    let input = [RAW_SECRET.as_bytes(), b"\rstatus\r"].concat();
+    let tx_start = rig.device.tx_len();
+    console.push_input(&input);
+    wait_tx(
+        &rig,
+        tx_start + input.len(),
+        "同一 raw chunk 的密碼行與普通命令完整送入 UART",
+    );
+    rig.service.settle();
+
+    assert_eq!(rig.device.tx_since(tx_start), input, "UART bytes 維持原始 chunk");
+    let source = format!("human:{client_id}");
+    let wal = read_wal(&rig);
+    let rows = wal
+        .lines()
+        .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+        .collect::<Vec<_>>();
+    let tx_rows = rows
+        .iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("TX")
+                && row.get("source").and_then(PyValue::as_str) == Some(source.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tx_rows.len(), 1, "同一輸入的普通後綴只產生一筆 TX WAL：{tx_rows:?}");
+    let tx_payload = tx_rows[0]
+        .get("payload_b64")
+        .and_then(PyValue::as_str)
+        .and_then(|value| a2b_base64_lenient(value.as_bytes()).ok())
+        .expect("普通 TX payload");
+    assert_eq!(tx_payload, b"status\r", "TX WAL 只保留密碼行之後的普通內容");
+
+    let meta_rows = secret_meta_rows_for(&rig, &client_id);
+    assert_eq!(meta_rows.len(), 1, "密碼行只產生一筆長度 META：{meta_rows:?}");
+    assert_eq!(
+        meta_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some((RAW_SECRET.len() + 1) as i64),
+        "密碼本文與其換行同屬 META 範圍"
+    );
+    assert!(!wal.contains(RAW_SECRET), "WAL 不得包含密碼本文：{wal}");
+}
+
+#[test]
+fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
+    let (barrier, entered, release) = issue311_reader_drain_barrier();
+    let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
+    let (client_id, console) = attach_console(&rig);
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "reader 收到 drain 交錯測試的 password prompt",
+    );
+    wait_console_contains(&console, b"Password: ", "console 收到 password prompt");
+
+    let tx_start = rig.device.tx_len();
+    let secret_input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    console.push_input(&secret_input);
+    wait_tx(
+        &rig,
+        tx_start + secret_input.len(),
+        "secret 與換行已由 UART 接受",
+    );
+    rig.device.push_rx(b"X");
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reader 在 drain 完成前停於受控 observer barrier");
+
+    let ordinary_input = b"status\r";
+    console.push_input(ordinary_input);
+    support::wait_until_within(
+        "console hub 已讀取 drain 等待期間的普通輸入",
+        Duration::from_secs(3),
+        || console.input_pending() == 0,
+    );
+    console.hangup();
+    support::wait_until_within(
+        "actor 依 data lane FIFO 消費普通輸入後的同步 EOF",
+        Duration::from_secs(3),
+        || {
+            !matches!(
+                rig.service
+                    .call("session.console_list", r#"{"selector":"COM0"}"#)
+                    .get("consoles"),
+                Some(PyValue::List(rows))
+                    if rows.iter().any(|row| row.get("client_id").and_then(PyValue::as_str) == Some(client_id.as_str()))
+            )
+        },
+    );
+    release.send(()).expect("釋放 reader drain barrier");
+    wait_tx(
+        &rig,
+        tx_start + secret_input.len() + ordinary_input.len(),
+        "排空等待期間接收的一般輸入仍完整送入 UART",
+    );
+    rig.service.settle();
+
+    assert_eq!(
+        human_tx_payload(&rig, &client_id),
+        ordinary_input,
+        "writer drain 等待期間接收的一般 raw 輸入保留原文 TX WAL"
+    );
+    let meta_rows = secret_meta_rows_for(&rig, &client_id);
+    assert_eq!(meta_rows.len(), 1, "普通輸入不得增加 secret META：{meta_rows:?}");
+    assert_eq!(
+        meta_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some((RAW_SECRET.len() + 1) as i64)
+    );
 }
 
 #[test]
@@ -3584,8 +3803,8 @@ fn issue312_manual_window_over_1024_echo_keeps_following_output_plain() {
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
     wait_tx(&rig, tx_start + input.len(), "超過 1024 bytes 的手動密碼行已送出");
-    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN + 1);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
 
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let mirror_start = rig
@@ -3669,8 +3888,8 @@ fn issue312_manual_window_expires_five_seconds_after_input_newline() {
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
     wait_tx(&rig, tx_start + input.len(), "逾時測試的長密碼行已送出");
-    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN);
-    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
+    wait_secret_meta_bytes(&rig, &client_id, SECRET_LEN + 1);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"");
 
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let mirror_start = rig

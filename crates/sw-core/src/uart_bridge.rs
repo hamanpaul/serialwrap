@@ -19,8 +19,8 @@ use sw_proto::pyre::PyRegex;
 use crate::drain::StopId;
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
-    spawn_tx_writer, EvidenceGap, Fence, HumanTxWindowSnapshot, TxLedger, TxWriterHandle,
-    TxWriterStop,
+    spawn_tx_writer, EvidenceGap, Fence, HumanSecretRange, HumanTxWindowSnapshot, TxLedger,
+    TxWriterHandle, TxWriterStop,
 };
 use crate::wal::{WalAppendReq, WalWriter};
 use crate::Mono;
@@ -429,6 +429,7 @@ impl RxShared {
             payload,
             0,
             self.human_password_window_snapshot(),
+            None,
             write,
         )
     }
@@ -438,30 +439,39 @@ impl RxShared {
         payload: &[u8],
         epoch: u64,
         snapshot: HumanTxWindowSnapshot,
+        classified_range: Option<HumanSecretRange>,
         write: impl FnOnce(usize) -> (T, usize, bool),
     ) -> (T, usize, usize) {
-        let (generation, line_end, secret_len, started_window_write) = {
+        let (generation, secret_range, started_window_write) = {
             let generation = snapshot.generation().unwrap_or(0);
-            let line_end = payload
-                .iter()
-                .position(|byte| matches!(byte, b'\r' | b'\n'));
-            let secret_len = if generation > 0 {
-                line_end.unwrap_or(payload.len())
+            let secret_range = if generation == 0 {
+                HumanSecretRange::default()
+            } else if let Some(range) = classified_range {
+                HumanSecretRange {
+                    secret_len: range.secret_len.min(payload.len()),
+                    line_end: range.line_end.filter(|end| *end <= payload.len()),
+                }
             } else {
-                0
+                let line_end = payload
+                    .iter()
+                    .position(|byte| matches!(byte, b'\r' | b'\n'));
+                HumanSecretRange {
+                    secret_len: line_end.unwrap_or(payload.len()),
+                    line_end: line_end.map(|end| end + 1),
+                }
             };
-            let started_window_write = if secret_len > 0 {
+            let started_window_write = if secret_range.secret_len > 0 {
                 Some(self.begin_human_secret_window_write(epoch))
             } else {
                 None
             };
-            (generation, line_end, secret_len, started_window_write)
+            (generation, secret_range, started_window_write)
         };
 
-        let (result, confirmed, unknown) = write(secret_len);
+        let (result, confirmed, unknown) = write(secret_range.secret_len);
         let confirmed = confirmed.min(payload.len());
-        let line_finished = line_end.is_some_and(|end| end < confirmed)
-            || (unknown && line_end.is_some());
+        let line_finished = secret_range.line_end.is_some_and(|end| end <= confirmed)
+            || (unknown && secret_range.line_end.is_some());
         if let Some(started_new_line) = started_window_write {
             self.finish_human_secret_window_write(
                 started_new_line,
@@ -473,15 +483,15 @@ impl RxShared {
             self.finish_human_secret_window_line();
         }
         if generation > 0 && line_finished {
+            let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.tx_consumed_generation = tracker.tx_consumed_generation.max(generation);
+        }
+        if generation > 0 && line_finished {
             // 先公布輸入換行已寫出的邊界，再要求 reader 排空。DUT 可在 writer 返回前回顯，
             // 這些 RX 仍由窗口遮罩；排空時遇到的第一個 RX 換行則能結束窗口並顯示後續 prompt。
             let _ = self.drain_reader_before_human_secret(epoch);
         }
-        if generation > 0 && line_finished {
-            let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.tx_consumed_generation = tracker.tx_consumed_generation.max(generation);
-        }
-        (result, secret_len, confirmed)
+        (result, secret_range.secret_len, confirmed)
     }
 
     fn begin_human_secret_window_write(&self, epoch: u64) -> bool {

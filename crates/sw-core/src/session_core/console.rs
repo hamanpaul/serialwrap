@@ -19,7 +19,7 @@ use crate::human_console::line_mode::human_console_mode;
 use crate::human_console::ownership::InputRoute;
 use crate::human_console::{ConsoleRecord, ConsoleScanSnapshot, ConsoleTransportKind, ReplayHold};
 use crate::human_console::line_editor::LineEditor;
-use crate::tx_writer::{SecretTx, TxClass, TxReport};
+use crate::tx_writer::{HumanSecretRange, SecretTx, TxClass, TxReport};
 
 /// D-19 限速表上限（超過時整批清空；只影響 WARNING 次數）。
 const DROP_WARN_KEYS_MAX: usize = 1024;
@@ -45,22 +45,27 @@ fn console_input_segment_end(bytes: &[u8], start: usize) -> usize {
     }
 }
 
-fn classified_raw_input_segments(
-    bytes: &[u8],
-    mut secret_tx: Option<SecretTx>,
-) -> Vec<(&[u8], Option<SecretTx>)> {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    while start < bytes.len() {
-        let end = console_input_segment_end(bytes, start);
-        let segment = &bytes[start..end];
-        segments.push((segment, secret_tx.clone()));
-        if segment.iter().any(|byte| matches!(byte, b'\r' | b'\n')) && secret_tx.is_some() {
-            secret_tx = Some(SecretTx::default());
-        }
-        start = end;
-    }
-    segments
+fn classify_raw_secret_range(bytes: &[u8], secret_tx: &mut SecretTx) {
+    let active = secret_tx
+        .window_snapshot
+        .and_then(|snapshot| snapshot.generation())
+        .is_some();
+    let line_end = bytes
+        .iter()
+        .any(|byte| matches!(byte, b'\r' | b'\n'))
+        .then(|| console_input_segment_end(bytes, 0));
+    let secret_len = if !active {
+        0
+    } else if let Some(end) = line_end {
+        let prefix_len = bytes[..end]
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(end);
+        if prefix_len == 0 { 0 } else { end }
+    } else {
+        bytes.len()
+    };
+    secret_tx.window_secret_range = Some(HumanSecretRange { secret_len, line_end });
 }
 
 impl SessionCore {
@@ -629,12 +634,14 @@ impl SessionCore {
             self.warn_drop(client_id, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
+        let mut secret_tx = SecretTx::from_human_window(
+            self.deps.rx.human_password_window_snapshot(),
+        );
+        classify_raw_secret_range(&bytes, &mut secret_tx);
+        let secret_tx = Some(secret_tx);
         if self.human.lane.is_busy_for(client_id) {
             // D-15(2)：同源順序
             let seq = self.human.lane.next_seq();
-            let secret_tx = Some(SecretTx::from_human_window(
-                self.deps.rx.human_password_window_snapshot(),
-            ));
             let tag = HumanTxTag {
                 seq,
                 client_id: client_id.to_string(),
@@ -654,9 +661,6 @@ impl SessionCore {
             );
             return fx;
         }
-        let secret_tx = Some(SecretTx::from_human_window(
-            self.deps.rx.human_password_window_snapshot(),
-        ));
         self.route_console_input(
             client_id,
             lifetime,
@@ -685,50 +689,46 @@ impl SessionCore {
             InputRoute::Raw { .. } => {
                 if self.human.deferred_len_for(client_id) > 0 {
                     let epoch = self.generations.input_epoch;
-                    let segments = classified_raw_input_segments(&bytes, secret_tx);
                     let outcome = self
                         .human
                         .deferred_mut()
-                        .append_with_secret_segments(
+                        .append_with_secret(
                             client_id,
                             lifetime,
                             input_epoch,
                             epoch,
-                            &segments,
+                            &bytes,
+                            secret_tx,
                         );
                     self.defer_outcome_warn(client_id, outcome, fx);
                     if self.immediate_replay_allowed(client_id) {
                         self.replay_client(client_id, fx);
                     }
                 } else {
-                    for (segment, segment_secret_tx) in
-                        classified_raw_input_segments(&bytes, secret_tx)
-                    {
-                        self.lane_submit(
-                            client_id,
-                            lifetime,
-                            input_epoch,
-                            TxClass::HumanRaw,
-                            None,
-                            segment_secret_tx,
-                            segment.to_vec(),
-                            fx,
-                        );
-                    }
+                    self.lane_submit(
+                        client_id,
+                        lifetime,
+                        input_epoch,
+                        TxClass::HumanRaw,
+                        None,
+                        secret_tx,
+                        bytes,
+                        fx,
+                    );
                 }
             }
             InputRoute::Defer => {
                 let epoch = self.generations.input_epoch;
-                let segments = classified_raw_input_segments(&bytes, secret_tx);
                 let outcome = self
                     .human
                     .deferred_mut()
-                    .append_with_secret_segments(
+                    .append_with_secret(
                         client_id,
                         lifetime,
                         input_epoch,
                         epoch,
-                        &segments,
+                        &bytes,
+                        secret_tx,
                     );
                 self.defer_outcome_warn(client_id, outcome, fx);
             }

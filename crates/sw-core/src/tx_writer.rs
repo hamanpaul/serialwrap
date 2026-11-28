@@ -91,6 +91,16 @@ pub struct SecretTx {
     pub echo_finish: bool,
     /// actor 接收當下的密碼窗口判定；後續 backlog、lease 與 writer 不得改寫。
     pub(crate) window_snapshot: Option<HumanTxWindowSnapshot>,
+    /// raw actor 輸入當下分類出的 secret WAL 範圍與首個行終止符位置。
+    pub(crate) window_secret_range: Option<HumanSecretRange>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HumanSecretRange {
+    /// 從 payload 開始要省略 TX WAL 並寫入 secret 長度 META 的 byte 數。
+    pub(crate) secret_len: usize,
+    /// 首個行終止符（含終止符）的結束 offset；無終止符時為 None。
+    pub(crate) line_end: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1154,6 +1164,10 @@ impl TxWriter {
                                     &job.payload,
                                     self.epoch,
                                     snapshot,
+                                    job.permit
+                                        .secret_tx
+                                        .as_ref()
+                                        .and_then(|secret| secret.window_secret_range),
                                     |_secret_len| {
                                         let result = self.writer.write_gated(
                                             &job.payload,
