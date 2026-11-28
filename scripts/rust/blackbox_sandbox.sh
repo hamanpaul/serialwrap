@@ -144,7 +144,12 @@ needs_ci_thin_pair() {
 
     probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/sw-ci-pair.XXXXXXXX")"
     report="$probe_dir/bundle-pair-collection.json"
-    mkdir -p "$probe_dir/home" "$probe_dir/xdg-config" "$probe_dir/xdg-state" "$probe_dir/xdg-cache"
+    mkdir -p \
+        "$probe_dir/home" \
+        "$probe_dir/xdg-config" \
+        "$probe_dir/xdg-state" \
+        "$probe_dir/xdg-cache" \
+        "$probe_dir/outputs"
     CI_THIN_COLLECT_COMMAND=()
     CI_THIN_COLLECT_ENV=(
         "HOME=$probe_dir/home"
@@ -153,6 +158,10 @@ needs_ci_thin_pair() {
         "XDG_CACHE_HOME=$probe_dir/xdg-cache"
         "PYTHONPATH=$REPO_ROOT/scripts/rust${PYTHONPATH:+:$PYTHONPATH}"
         "SW_CI_THIN_BUNDLE_PAIR_REPORT=$report"
+        "SW_CI_THIN_BUNDLE_PAIR_OUTPUT_DIR=$probe_dir/outputs"
+        "SW_RESOURCE_REPORT=$probe_dir/outputs/resource-report.json"
+        "COVERAGE_FILE=$probe_dir/outputs/.coverage"
+        "SERIALWRAP_COVERAGE_RUN_DIR=$probe_dir/outputs/contract-coverage"
     )
     CI_THIN_COLLECT_SAW_ENV=false
     if ! build_pytest_collect_invocation "$@"; then
@@ -166,8 +175,10 @@ needs_ci_thin_pair() {
             "${CI_THIN_COLLECT_COMMAND[@]}"
         )
     fi
-    if ! "${CI_THIN_COLLECT_COMMAND[@]}" \
-        >"$probe_dir/pytest.stdout" 2>"$probe_dir/pytest.stderr"; then
+    if ! (
+        cd "$REPO_ROOT"
+        "${CI_THIN_COLLECT_COMMAND[@]}"
+    ) >"$probe_dir/pytest.stdout" 2>"$probe_dir/pytest.stderr"; then
         rm -rf -- "$probe_dir"
         return 1
     fi

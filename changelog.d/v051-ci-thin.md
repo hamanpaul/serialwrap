@@ -16,3 +16,5 @@ console overflow 測試持續保留 16390-byte payload、2 秒零 RX 與 warning
 ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle；舊版由 HEAD 封存到指定 CARGO_TARGET_DIR 的隔離來源快照，只改快照內的 `VERSION`，不改寫目前 worktree 或其 Git 中繼資料。每次切換來源建置前僅清除共用 target 中的 `sw-proto`，避免沿用另一版來源內嵌的版本。準備器核對 CLI、manifest 與實際 daemon RPC 版本，並將 bundle 與 cargo artifacts 放在指定的 CARGO_TARGET_DIR 範圍內。
 
 黑箱沙箱入口先用相同 pytest 參數收集選取結果，只在被選 item 的 fixture closure 含 `update_bundles` 時預建雙版本 bundle；單檔、目錄與 nodeid 選取一致，marker 與 `--deselect` 完整排除後不建置。使用者自己的 collect-only 與收集失敗直接交回 pytest，不觸發預建。測試結束後預設回收自動建立的 bundle pair，並保留小型來源與 manifest 雜湊報告；只有 SW_G5_KEEP_BUNDLE_PAIR=1 才保留完整 pair。
+
+預收集與正式測試統一從 repo 根目錄解析 selector，並把 JUnit、resource report、coverage 與 pytest 輸出重導向到一次性探針目錄；預建失敗或正式 pytest 未啟動時，呼叫者的驗收檔不會被預收集覆寫。
