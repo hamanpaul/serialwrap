@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sw_core::arbiter::CommandRegistry;
-use sw_core::session_manager::{ManagerDeps, SessionManager};
+use sw_core::session_manager::{ManagerDeps, PersistObserver, SessionManager};
 use sw_core::state_store::{LoadedState, StateStore};
 use sw_core::wal::{WalConfig, WalWriter};
 use sw_daemon::service::{Service, ServiceDeps, TestAllowlist};
@@ -86,6 +86,22 @@ pub struct RigFs {
     /// 接續 `next_write_error` 之後的連續失敗（錯誤、剩餘次數）；模擬持續 ENOSPC。
     repeat_write_error: Mutex<Option<(PalError, usize)>>,
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+struct ReleaseCommitReceipt {
+    committed: crossbeam_channel::Sender<()>,
+}
+
+impl PersistObserver for ReleaseCommitReceipt {
+    fn before_release_commit(&self) -> Result<(), PalError> {
+        Ok(())
+    }
+
+    fn after_commit(&self, release: bool) {
+        if release {
+            let _ = self.committed.send(());
+        }
+    }
 }
 
 impl RigFs {
@@ -330,9 +346,35 @@ pub fn install_shell_replies(dev: &FakeDevice) {
                 .split("__READY__")
                 .nth(1)
                 .unwrap_or("")
-                .trim()
-                .to_string();
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect::<String>();
+            if let Some(marker_nonce) = text
+                .split_once("&& printf '\\n__SW_ST_%s_OK__\\n' '")
+                .and_then(|(_, rest)| rest.split('\'').next())
+            {
+                let expected = format!(
+                    "( echo __READY__{token} ) && printf '\\n__SW_ST_%s_OK__\\n' '{marker_nonce}'"
+                );
+                if token.len() == 8 && marker_nonce.len() == 32 && text.contains(&expected) {
+                    return format!(
+                        "__READY__{token}\r\n__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# "
+                    )
+                    .into_bytes();
+                }
+            }
             format!("__READY__{token}\r\nroot@t:/# ").into_bytes()
+        }),
+    );
+    dev.on_tx_match(
+        r"printf '__SW_ST_%s_OK__",
+        Box::new(|line: &[u8]| {
+            let text = String::from_utf8_lossy(line).into_owned();
+            let nonce = text
+                .split_once("printf '__SW_ST_%s_OK__\\n' '")
+                .and_then(|(_, rest)| rest.split('\'').next())
+                .expect("假 DUT 的 ready_probe 應帶 marker nonce");
+            format!("__SW_ST_{nonce}_OK__\r\nroot@t:/# ").into_bytes()
         }),
     );
 }
@@ -393,6 +435,18 @@ fn target_line(com: &str, by_id: &str) -> String {
 impl ServiceRig {
     pub fn build(spec: RigSpec) -> ServiceRig {
         ServiceRig::build_with_console(spec, None)
+    }
+
+    pub fn build_with_pty_console(spec: RigSpec) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_console(spec, Some(console))
     }
 
     /// 以指定環境變數建構 rig，供憑證與 console unlock 測試使用。
@@ -839,6 +893,34 @@ impl ServiceRig {
             self.fs.bytes(STATE_PATH),
             self.devices.values().map(FakeDevice::write_calls).sum(),
         )
+    }
+
+    pub fn release_commit_receipt(&self) -> crossbeam_channel::Receiver<()> {
+        let (committed, receipt) = crossbeam_channel::unbounded();
+        self.mgr
+            .set_persist_observer(Arc::new(ReleaseCommitReceipt { committed }));
+        receipt
+    }
+
+    pub fn wal_row_count_since(
+        &self,
+        after_seq: u64,
+        com: &str,
+        dir: &str,
+        source: &str,
+        payload_b64: &str,
+    ) -> usize {
+        self.wal
+            .tail_raw_with_meta(Some(i128::from(after_seq)), Some(com), 10_000)
+            .expect("讀 WAL")
+            .0
+            .iter()
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some(dir)
+                    && row.get("source").and_then(PyValue::as_str) == Some(source)
+                    && row.get("payload_b64").and_then(PyValue::as_str) == Some(payload_b64)
+            })
+            .count()
     }
 
     /// 等待背景寫入（state.json sticky 持久化、WAL META）穩定。

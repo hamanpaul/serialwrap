@@ -3,12 +3,12 @@
 //! T10 提供 reader thread、RX 視窗及哨兵 fan-out；IoWorker 的啟停與 TX 組裝由 T12 完成。
 
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{bounded, Sender};
 use sw_pal::traits::{
     CancelToken, Clock, CloseToken, PalError, PalErrorKind, ReadError, ReadOutcome, SerialHandle,
     SerialReader, SerialWriter,
@@ -16,13 +16,13 @@ use sw_pal::traits::{
 use sw_proto::pycompat::decode_utf8_replace;
 use sw_proto::pyre::PyRegex;
 
-use crate::Mono;
 use crate::drain::StopId;
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
-    EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop, spawn_tx_writer,
+    spawn_tx_writer_observed, EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop,
 };
 use crate::wal::{WalAppendReq, WalWriter};
+use crate::Mono;
 
 const IO_POLL: Duration = Duration::from_millis(200);
 const RX_RATE_WINDOW_NS: u64 = 10_000_000_000;
@@ -43,9 +43,21 @@ struct RxWindow {
     watermark: (u64, u64),
     revision: u64,
     rate: VecDeque<(Mono, u64)>,
+    passive_epoch: Option<u64>,
+    passive_monitoring: bool,
+    passive_monitoring_generation: u64,
+    passive_rx_seq: u64,
+    passive_last_rx_mono: Option<Mono>,
+    passive_first_unanswered_tx_mono: Option<Mono>,
 }
 
 impl RxWindow {
+    fn reset_passive_evidence(&mut self) {
+        self.passive_rx_seq = 0;
+        self.passive_last_rx_mono = None;
+        self.passive_first_unanswered_tx_mono = None;
+    }
+
     fn text_from(&self, from: u64) -> &str {
         if from <= self.trimmed {
             return &self.text;
@@ -102,6 +114,13 @@ impl RxWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassiveTxStart {
+    epoch: u64,
+    monitoring_generation: u64,
+    rx_seq: u64,
+}
+
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
     inner: Mutex<RxWindow>,
@@ -123,6 +142,15 @@ pub struct RxShared {
     /// 測試觀察：記錄 regex 等待入口，供 self-test nonce／prompt 等待的決定性同步。
     #[cfg(feature = "test-fakes")]
     regex_wait_starts: AtomicU64,
+    /// 測試觀察：regex 等待實際檢查 RX snapshot 的次數。
+    #[cfg(feature = "test-fakes")]
+    regex_wait_checks: AtomicU64,
+    /// 測試觀察：regex 等待已檢查的最後一個 RX 絕對字元位置。
+    #[cfg(feature = "test-fakes")]
+    regex_wait_snapshot_end: AtomicU64,
+    /// 測試專用：writer 已走完被動 TX witness 結算（含不合資格結果）的次數。
+    #[cfg(feature = "test-fakes")]
+    passive_tx_finishes: AtomicU64,
 }
 
 impl RxShared {
@@ -142,12 +170,33 @@ impl RxShared {
             shutdown_waits_cancelled: AtomicBool::new(false),
             #[cfg(feature = "test-fakes")]
             regex_wait_starts: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            regex_wait_checks: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            regex_wait_snapshot_end: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            passive_tx_finishes: AtomicU64::new(0),
         })
     }
 
     #[cfg(feature = "test-fakes")]
     pub fn regex_wait_starts_for_test(&self) -> u64 {
         self.regex_wait_starts.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn regex_wait_checks_for_test(&self) -> u64 {
+        self.regex_wait_checks.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn regex_wait_snapshot_end_for_test(&self) -> u64 {
+        self.regex_wait_snapshot_end.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn passive_tx_finish_count_for_test(&self) -> u64 {
+        self.passive_tx_finishes.load(Ordering::Acquire)
     }
 
     /// P8 Task 5：取消本 bridge 上進行中的檔案傳輸等待（watching_transfers 的 `RunCancel` 轉真）並喚醒等待者。
@@ -177,7 +226,10 @@ impl RxShared {
     /// 喚醒所有可取消的 regex 等待者（容量 1、滿則略過；已斷線者移除）。
     fn wake_all(&self) {
         self.changed.notify_all();
-        let mut wakers = self.wakers.lock().unwrap_or_else(|error| error.into_inner());
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         wakers.retain(|tx| {
             !matches!(
                 tx.try_send(()),
@@ -187,6 +239,27 @@ impl RxShared {
     }
 
     pub fn append(&self, data: &[u8], now: Mono, epoch: u64, rx_seq: u64) {
+        self.append_inner(data, now, epoch, rx_seq, true);
+    }
+
+    pub(crate) fn append_after_passive_observation(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+    ) {
+        self.append_inner(data, now, epoch, rx_seq, false);
+    }
+
+    fn append_inner(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+        record_passive_rx: bool,
+    ) {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.watermark = (epoch, rx_seq);
         window.revision = window.revision.saturating_add(1);
@@ -198,6 +271,9 @@ impl RxShared {
             window.cap_rate();
             window.text.push_str(&decode_utf8_replace(data));
             window.trim_to_limit();
+            if record_passive_rx {
+                Self::record_passive_rx_locked(&mut window, now, epoch);
+            }
         }
         drop(window);
         if !data.is_empty() {
@@ -211,6 +287,21 @@ impl RxShared {
             }
         }
         self.wake_all();
+    }
+
+    /// 原始 reader 已讀到非空 RX：只記錄被動診斷證據，供 WAL／observer 尚未返回時查詢。
+    pub(crate) fn observe_passive_rx(&self, now: Mono, epoch: u64) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        Self::record_passive_rx_locked(&mut window, now, epoch);
+    }
+
+    fn record_passive_rx_locked(window: &mut RxWindow, now: Mono, epoch: u64) {
+        if !window.passive_monitoring || window.passive_epoch != Some(epoch) {
+            return;
+        }
+        window.passive_rx_seq = window.passive_rx_seq.saturating_add(1);
+        window.passive_last_rx_mono = Some(now);
+        window.passive_first_unanswered_tx_mono = None;
     }
 
     pub fn watermark(&self) -> (u64, u64) {
@@ -305,6 +396,123 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .last_rx_mono
+    }
+
+    /// 新 bridge worker 啟動前固定被動診斷 epoch；在 SessionCore 進入監測狀態前不累積證據。
+    pub fn start_transport_epoch(&self, epoch: u64) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        window.passive_epoch = Some(epoch);
+        window.passive_monitoring = false;
+        window.passive_monitoring_generation = window
+            .passive_monitoring_generation
+            .saturating_add(1);
+        window.reset_passive_evidence();
+    }
+
+    /// SessionCore 進入有效 ATTACHED／READY 時啟動目前 epoch；同一 epoch 的重複狀態轉換不清除。
+    pub(crate) fn start_transport_monitoring(&self, epoch: u64) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_epoch != Some(epoch) || !window.passive_monitoring {
+            window.passive_epoch = Some(epoch);
+            window.passive_monitoring_generation = window
+                .passive_monitoring_generation
+                .saturating_add(1);
+            window.passive_monitoring = true;
+            window.reset_passive_evidence();
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn start_transport_monitoring_for_test(&self, epoch: u64) {
+        self.start_transport_monitoring(epoch);
+    }
+
+    /// 離開有效 ATTACHED／READY 時清掉當前 epoch 的全部被動證據並停止後續觀測。
+    pub(crate) fn stop_transport_monitoring(&self) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_monitoring {
+            window.passive_monitoring_generation = window
+                .passive_monitoring_generation
+                .saturating_add(1);
+        }
+        window.passive_monitoring = false;
+        window.reset_passive_evidence();
+    }
+
+    /// 只在真正交給 writer 且目前已有非空 RX 時建立 TX 開始時的 RX 序號。
+    pub(crate) fn begin_passive_tx(&self, epoch: u64) -> Option<PassiveTxStart> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_monitoring
+            && window.passive_epoch == Some(epoch)
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_first_unanswered_tx_mono.is_none())
+        .then_some(PassiveTxStart {
+            epoch,
+            monitoring_generation: window.passive_monitoring_generation,
+            rx_seq: window.passive_rx_seq,
+        })
+    }
+
+    /// 寫入已完成後，只有已確認 bytes、結果非 unknown／rejected、期間無 RX，才記首筆 witness。
+    pub(crate) fn finish_passive_tx(
+        &self,
+        started: PassiveTxStart,
+        confirmed_bytes: usize,
+        unknown: bool,
+        rejected: bool,
+        completed_mono: Mono,
+    ) {
+        if confirmed_bytes == 0 || unknown || rejected {
+            #[cfg(feature = "test-fakes")]
+            self.passive_tx_finishes.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_monitoring
+            && window.passive_epoch == Some(started.epoch)
+            && window.passive_monitoring_generation == started.monitoring_generation
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_rx_seq == started.rx_seq
+            && window.passive_first_unanswered_tx_mono.is_none()
+        {
+            window.passive_first_unanswered_tx_mono = Some(completed_mono);
+        }
+        drop(window);
+        #[cfg(feature = "test-fakes")]
+        self.passive_tx_finishes.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn passive_transport_snapshot(
+        &self,
+        epoch: u64,
+        now: Mono,
+    ) -> Option<crate::transport_stall::PassiveTransportInput> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_monitoring && window.passive_epoch == Some(epoch)).then_some(
+            crate::transport_stall::PassiveTransportInput {
+                last_rx_mono: window.passive_last_rx_mono,
+                first_unanswered_tx_mono: window.passive_first_unanswered_tx_mono,
+                now,
+            },
+        )
     }
 
     pub fn trimmed(&self) -> u64 {
@@ -512,6 +720,8 @@ fn spawn_reader_inner(
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
+                            let passive_now = ctx.clock.mono_ns();
+                            ctx.rx.observe_passive_rx(passive_now, ctx.epoch);
                             let wal_entry = ctx.wal.append(WalAppendReq {
                                 com: &ctx.com,
                                 dir: "RX",
@@ -546,7 +756,8 @@ fn spawn_reader_inner(
                             }
                             let now = ctx.clock.mono_ns();
                             rx_seq = rx_seq.saturating_add(1);
-                            ctx.rx.append(data, now, ctx.epoch, rx_seq);
+                            ctx.rx
+                                .append_after_passive_observation(data, now, ctx.epoch, rx_seq);
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }
@@ -712,6 +923,7 @@ impl IoWorker {
         let (reader, writer, waker, close) = handle.split();
         let cancel = CancelToken::new(waker.clone());
         let reader_stop = Arc::new(AtomicBool::new(false));
+        args.rx.start_transport_epoch(args.epoch);
         let reader = spawn_reader_observed(
             reader,
             ReaderCtx {
@@ -722,7 +934,7 @@ impl IoWorker {
                 sentinel: args.sentinel,
                 data: args.data,
                 control: args.control.clone(),
-                clock: args.clock,
+                clock: args.clock.clone(),
                 hub: args.hub,
             },
             reader_stop.clone(),
@@ -730,7 +942,7 @@ impl IoWorker {
         );
         let wal = args.wal.clone();
         let epoch = args.epoch;
-        let (tx, tx_stop, writer) = spawn_tx_writer(
+        let (tx, tx_stop, writer) = spawn_tx_writer_observed(
             args.com,
             writer,
             cancel.clone(),
@@ -738,6 +950,8 @@ impl IoWorker {
             args.wal,
             args.epoch,
             args.control,
+            args.rx,
+            args.clock,
         );
         IoWorker {
             tx,
@@ -765,7 +979,10 @@ impl IoWorker {
             fn is_alive(&self) -> bool {
                 false
             }
-            fn configure(&self, _cfg: &sw_pal::traits::SerialConfig) -> sw_pal::traits::PalResult<()> {
+            fn configure(
+                &self,
+                _cfg: &sw_pal::traits::SerialConfig,
+            ) -> sw_pal::traits::PalResult<()> {
                 Ok(())
             }
             fn close(self: Box<Self>) -> sw_pal::traits::CloseReceipt {
@@ -883,38 +1100,39 @@ impl IoWorker {
             .spawn(move || {
                 let writer_result = writer.join();
                 let reader_result = reader.join();
-                let (ledger, reader_exit, reader_rx_seq, close_receipt) = match (writer_result, reader_result) {
-                    (Ok((writer, ledger)), Ok(reader_exit)) => {
-                        let ReaderExit {
-                            reader,
-                            sentinel,
-                            error: _,
-                            rx_seq,
-                            unrecorded,
-                        } = reader_exit;
-                        drop(sentinel);
-                        drop(sentinel_keepalive);
-                        let close_receipt = close.close(reader, writer);
-                        (ledger, Some(unrecorded), Some(rx_seq), Some(close_receipt))
-                    }
-                    _ => {
-                        let error = PalError::plain(
-                            PalErrorKind::Io,
-                            "UART worker thread panicked before returning its handle",
-                        );
-                        let receipt = crate::drain::WorkerStoppedReceipt {
-                            epoch,
-                            stop_id,
-                            ledger: TxLedger::default(),
-                            unrecorded: Vec::new(),
-                            wal_error: Some(error.clone()),
-                            handle_closed: false,
-                            close_error: Some(error),
-                        };
-                        let _ = control.send(ControlEvent::WorkerStopped(receipt));
-                        return;
-                    }
-                };
+                let (ledger, reader_exit, reader_rx_seq, close_receipt) =
+                    match (writer_result, reader_result) {
+                        (Ok((writer, ledger)), Ok(reader_exit)) => {
+                            let ReaderExit {
+                                reader,
+                                sentinel,
+                                error: _,
+                                rx_seq,
+                                unrecorded,
+                            } = reader_exit;
+                            drop(sentinel);
+                            drop(sentinel_keepalive);
+                            let close_receipt = close.close(reader, writer);
+                            (ledger, Some(unrecorded), Some(rx_seq), Some(close_receipt))
+                        }
+                        _ => {
+                            let error = PalError::plain(
+                                PalErrorKind::Io,
+                                "UART worker thread panicked before returning its handle",
+                            );
+                            let receipt = crate::drain::WorkerStoppedReceipt {
+                                epoch,
+                                stop_id,
+                                ledger: TxLedger::default(),
+                                unrecorded: Vec::new(),
+                                wal_error: Some(error.clone()),
+                                handle_closed: false,
+                                close_error: Some(error),
+                            };
+                            let _ = control.send(ControlEvent::WorkerStopped(receipt));
+                            return;
+                        }
+                    };
 
                 let mut unrecorded = reader_exit.unwrap_or_default();
                 for gap in &ledger.unresolved_gaps {
@@ -1034,6 +1252,14 @@ pub enum WaitOutcome {
     Cancelled,
 }
 
+/// shutdown-cancellable regex 等待結果，match 結束位置以絕對 Unicode 字元座標表示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitMatchOutcome {
+    Matched { end: u64 },
+    TimedOut,
+    Cancelled,
+}
+
 impl RxShared {
     /// Python `wait_for_regex`（整窗或自絕對偏移 `from` 起）＋SC-30 取消：先比對、再看期限；未命中時以
     /// `Clock::wait_until_or_cancel` 等到期限或「RX／clear／取消」喚醒（P7 Task 3 先行實作）。
@@ -1058,7 +1284,10 @@ impl RxShared {
             }
             let (snapshot, revision) = {
                 let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-                (window.text_from(from.unwrap_or(0)).to_string(), window.revision)
+                (
+                    window.text_from(from.unwrap_or(0)).to_string(),
+                    window.revision,
+                )
             };
             if re.search(&snapshot).is_some() {
                 return WaitOutcome::Matched;
@@ -1089,15 +1318,62 @@ impl RxShared {
         timeout: Duration,
         clock: &dyn Clock,
     ) -> WaitOutcome {
+        match self.wait_for_regex_end_from_shutdown_cancellable(re, from, timeout, clock) {
+            WaitMatchOutcome::Matched { .. } => WaitOutcome::Matched,
+            WaitMatchOutcome::TimedOut => WaitOutcome::TimedOut,
+            WaitMatchOutcome::Cancelled => WaitOutcome::Cancelled,
+        }
+    }
+
+    /// 同 shutdown-cancellable 等待，但命中時回傳 match 結束的絕對 Unicode 字元位置。
+    pub fn wait_for_regex_end_from_shutdown_cancellable(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> WaitMatchOutcome {
+        self.wait_for_regex_end_after_from_shutdown_cancellable_inner(
+            re, from, None, timeout, clock,
+        )
+    }
+
+    /// 從絕對偏移等待 regex，並略過結尾未超過 `after_end` 的命中。
+    /// 搜尋保留 `from` 的原始上下文，供 prompt pattern 需要 marker 行界、但命中須延伸到 marker 後的情況使用。
+    pub fn wait_for_regex_end_after_from_shutdown_cancellable(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        after_end: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> WaitMatchOutcome {
+        self.wait_for_regex_end_after_from_shutdown_cancellable_inner(
+            re,
+            from,
+            Some(after_end),
+            timeout,
+            clock,
+        )
+    }
+
+    fn wait_for_regex_end_after_from_shutdown_cancellable_inner(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        after_end: Option<u64>,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> WaitMatchOutcome {
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
         if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-            return WaitOutcome::Cancelled;
+            return WaitMatchOutcome::Cancelled;
         }
         let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let deadline = clock.mono_ns().saturating_add(timeout_ns);
         if clock.mono_ns() >= deadline {
-            return WaitOutcome::TimedOut;
+            return WaitMatchOutcome::TimedOut;
         }
         let (wake_tx, wake_rx) = bounded(1);
         self.wakers
@@ -1107,33 +1383,68 @@ impl RxShared {
 
         loop {
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-                return WaitOutcome::Cancelled;
+                return WaitMatchOutcome::Cancelled;
             }
             if clock.mono_ns() >= deadline {
-                return WaitOutcome::TimedOut;
+                return WaitMatchOutcome::TimedOut;
             }
-            let (snapshot, revision) = {
+            let (snapshot, trimmed, revision) = {
                 let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-                (window.text_from(from).to_string(), window.revision)
+                (
+                    window.text_from(from).to_string(),
+                    window.trimmed,
+                    window.revision,
+                )
             };
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-                return WaitOutcome::Cancelled;
+                return WaitMatchOutcome::Cancelled;
             }
             if clock.mono_ns() >= deadline {
-                return WaitOutcome::TimedOut;
+                return WaitMatchOutcome::TimedOut;
             }
-            if re.search(&snapshot).is_some() {
+            let base = from.max(trimmed);
+            let found = if let Some(after_end) = after_end {
+                let snapshot_len = snapshot.chars().count();
+                let mut search_from = 0usize;
+                loop {
+                    match re.search_from(&snapshot, search_from) {
+                        Some(found) if base.saturating_add(found.end as u64) > after_end => {
+                            break Some(found);
+                        }
+                        Some(found) => {
+                            let next = found.start.saturating_add(1);
+                            if next > snapshot_len {
+                                break None;
+                            }
+                            search_from = next;
+                        }
+                        None => break None,
+                    }
+                }
+            } else {
+                re.search(&snapshot)
+            };
+            #[cfg(feature = "test-fakes")]
+            self.regex_wait_checks.fetch_add(1, Ordering::AcqRel);
+            #[cfg(feature = "test-fakes")]
+            self.regex_wait_snapshot_end.store(
+                base.saturating_add(snapshot.chars().count() as u64),
+                Ordering::Release,
+            );
+            if let Some(found) = found {
                 return if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-                    WaitOutcome::Cancelled
+                    WaitMatchOutcome::Cancelled
                 } else {
-                    WaitOutcome::Matched
+                    WaitMatchOutcome::Matched {
+                        end: base.saturating_add(found.end as u64),
+                    }
                 };
             }
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-                return WaitOutcome::Cancelled;
+                return WaitMatchOutcome::Cancelled;
             }
             if clock.mono_ns() >= deadline {
-                return WaitOutcome::TimedOut;
+                return WaitMatchOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}
             let changed = self
@@ -1186,17 +1497,15 @@ fn wait_for_rx_dispatch_with_timeout(
     let (reply, ack) = bounded(1);
     let expired = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + timeout;
-    if let Err(error) = safety
-        .send_timeout(
-            ControlEvent::DrainDataBarrier {
-                epoch,
-                rx_seq,
-                reply,
-                expired: expired.clone(),
-            },
-            deadline.saturating_duration_since(Instant::now()),
-        )
-    {
+    if let Err(error) = safety.send_timeout(
+        ControlEvent::DrainDataBarrier {
+            epoch,
+            rx_seq,
+            reply,
+            expired: expired.clone(),
+        },
+        deadline.saturating_duration_since(Instant::now()),
+    ) {
         expired.store(true, Ordering::Release);
         return Err(PalError::plain(
             PalErrorKind::Io,
@@ -1216,7 +1525,8 @@ fn wait_for_rx_dispatch_with_timeout(
             expired.store(true, Ordering::Release);
             Err(PalError::plain(
                 PalErrorKind::Io,
-                "RX drain barrier 等待逾時，capture 順序未確認：timed out waiting on channel".to_string(),
+                "RX drain barrier 等待逾時，capture 順序未確認：timed out waiting on channel"
+                    .to_string(),
             ))
         }
     }

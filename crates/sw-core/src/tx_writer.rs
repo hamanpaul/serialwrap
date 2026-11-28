@@ -11,13 +11,13 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender};
 use indexmap::IndexMap;
 use sw_pal::{
-    CancelToken, PalError, PalErrorKind, SerialWriter, SubmitGate, SubmitRevoked, SubmitStep,
+    CancelToken, Clock, PalError, PalErrorKind, SerialWriter, SubmitGate, SubmitRevoked, SubmitStep,
     TxOutcome, TxResult,
 };
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 use crate::mailbox::ControlEvent;
-use crate::uart_bridge::RunCancel;
+use crate::uart_bridge::{RunCancel, RxShared};
 use crate::wal::{WalAppend, WalAppendReq, WalHealthSink, WalWriter};
 
 /// 未結算 op 上限；滿時新 op 一律不提交（見 saturation）。
@@ -107,6 +107,8 @@ pub struct FenceState {
     pub replay_auth: Option<u64>,
     /// P7 Task 16-wire：SessionCore 發布的 `foreground_busy`（`BridgeQueries::active_cmd_id_for` 不經 actor mailbox 讀取）。
     pub foreground_busy: bool,
+    /// Self-test 的獨立提交授權；只有持有該 op 身分與世代的 probe 可通過 Fence。
+    pub self_test_probe_owner: Option<OpId>,
     /// 前景 reboot 命令的 op（#55）：其 Command TX 已提交（confirmed>0）或結果不明時，TxWriter 在記錄結果的同一次
     /// `Fence::with` 內設 `quiet_active`／`reconfirm_pending` 並清除本欄——對齊 Python `_handle_reboot_command` 在
     /// `_write_lock` 內 arm，下一個 TX job 的出列檢查前 quiet 已生效（審查 F14）。actor 之後只同步 `QuietState`／世代。
@@ -215,7 +217,13 @@ impl FenceState {
 /// TX fence：`0` 為 fence 狀態（OS 提交在其鎖內進行，見 [`FenceSubmitGate`]）；`1` 為 `handoff_frozen` 的不取鎖鏡像
 /// （每次 [`Fence::with`]／[`Fence::try_with`] 結束前於鎖內發布，見 [`Fence::handoff_frozen_published`]）；`4` 是 issue 282
 /// 待凍結時用來喚醒傳輸行持有者的軟旗標。
-pub struct Fence(Mutex<FenceState>, AtomicBool, AtomicBool, Mutex<()>, Mutex<Option<RunCancel>>);
+pub struct Fence(
+    Mutex<FenceState>,
+    AtomicBool,
+    AtomicBool,
+    Mutex<()>,
+    Mutex<Option<RunCancel>>,
+);
 
 #[cfg(test)]
 mod shutdown_publication_tests {
@@ -288,6 +296,7 @@ impl Fence {
                 input_epoch: 0,
                 replay_auth: None,
                 foreground_busy: false,
+                self_test_probe_owner: None,
                 reboot_arm_op: None,
                 flash_critical: false,
                 bridge_passthrough: false,
@@ -520,13 +529,27 @@ impl Fence {
                     return Err(FenceReject::WalUnhealthy);
                 }
             }
-            TxClass::SystemRecoverKey | TxClass::SelfTestProbe => {
-                // R5-F2：SelfTestProbe／救援鍵一律以 quiet_active 擋（console unlock 的 arm 也擋）。
+            TxClass::SystemRecoverKey => {
+                // R5-F2：救援鍵一律以 quiet_active 擋（console unlock 的 arm 也擋）。
                 if st.quiet_active {
                     return Err(FenceReject::Quiet);
                 }
                 if st.wal_unhealthy {
                     return Err(FenceReject::WalUnhealthy);
+                }
+            }
+            TxClass::SelfTestProbe => {
+                if st.quiet_active {
+                    return Err(FenceReject::Quiet);
+                }
+                if st.wal_unhealthy {
+                    return Err(FenceReject::WalUnhealthy);
+                }
+                if st.self_test_probe_owner != Some(p.op_id) || p.owner_gen != st.owner_gen {
+                    return Err(FenceReject::OwnerMismatch);
+                }
+                if p.fsm_gen != st.fsm_gen {
+                    return Err(FenceReject::FsmMismatch);
                 }
             }
             _ => {}
@@ -855,6 +878,8 @@ struct TxWriter {
     wal: Arc<WalWriter>,
     epoch: u64,
     control: Sender<ControlEvent>,
+    passive_rx: Option<Arc<RxShared>>,
+    clock: Option<Arc<dyn Clock>>,
     jobs: Receiver<TxJob>,
     settle: Receiver<OpId>,
     stop: Receiver<()>,
@@ -950,7 +975,8 @@ impl TxWriter {
                 op_id: Some(key.op_id),
                 dir: "TX",
                 len: buffer.len(),
-                error: error.unwrap_or_else(|| PalError::plain(PalErrorKind::Io, "WAL append failed")),
+                error: error
+                    .unwrap_or_else(|| PalError::plain(PalErrorKind::Io, "WAL append failed")),
             }),
             None => {}
         }
@@ -963,7 +989,10 @@ impl TxWriter {
             return;
         };
         let error = (!job.payload.is_empty()).then(|| {
-            PalError::plain(PalErrorKind::InvalidInput, "TX aggregate Finish 不得帶 payload（未提交）")
+            PalError::plain(
+                PalErrorKind::InvalidInput,
+                "TX aggregate Finish 不得帶 payload（未提交）",
+            )
         });
         let wal = self.write_aggregate(key, ledger);
         let outcome = if error.is_some() {
@@ -1077,6 +1106,10 @@ impl TxWriter {
                     Some(reason),
                 ),
                 Precheck::Admitted => {
+                    let passive_tx_start = self
+                        .passive_rx
+                        .as_ref()
+                        .and_then(|rx| rx.begin_passive_tx(self.epoch));
                     let gate = FenceSubmitGate {
                         fence: &self.fence,
                         permit: &job.permit,
@@ -1088,6 +1121,19 @@ impl TxWriter {
                     let (result, reject) =
                         reclassify_unsubmitted(result, gate.last_reject.get(), recheck);
                     gate.last_reject.set(reject);
+                    if let (Some(rx), Some(started)) =
+                        (self.passive_rx.as_ref(), passive_tx_start)
+                    {
+                        if let Some(clock) = self.clock.as_ref() {
+                            rx.finish_passive_tx(
+                                started,
+                                confirmed_bytes(&result.outcome),
+                                matches!(result.outcome, TxOutcome::Unknown { .. }),
+                                reject.is_some(),
+                                clock.mono_ns(),
+                            );
+                        }
+                    }
                     let submitted = confirmed_bytes(&result.outcome) > 0
                         || matches!(result.outcome, TxOutcome::Unknown { .. });
                     self.fence.with(|state| {
@@ -1383,6 +1429,64 @@ pub fn spawn_tx_writer(
     TxWriterStop,
     JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
 ) {
+    spawn_tx_writer_inner(
+        com,
+        writer,
+        cancel,
+        fence,
+        wal,
+        epoch,
+        control,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spawn_tx_writer_observed(
+    com: String,
+    writer: Box<dyn SerialWriter>,
+    cancel: CancelToken,
+    fence: Arc<Fence>,
+    wal: Arc<WalWriter>,
+    epoch: u64,
+    control: Sender<ControlEvent>,
+    passive_rx: Arc<RxShared>,
+    clock: Arc<dyn Clock>,
+) -> (
+    TxWriterHandle,
+    TxWriterStop,
+    JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
+) {
+    spawn_tx_writer_inner(
+        com,
+        writer,
+        cancel,
+        fence,
+        wal,
+        epoch,
+        control,
+        Some(passive_rx),
+        Some(clock),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tx_writer_inner(
+    com: String,
+    writer: Box<dyn SerialWriter>,
+    cancel: CancelToken,
+    fence: Arc<Fence>,
+    wal: Arc<WalWriter>,
+    epoch: u64,
+    control: Sender<ControlEvent>,
+    passive_rx: Option<Arc<RxShared>>,
+    clock: Option<Arc<dyn Clock>>,
+) -> (
+    TxWriterHandle,
+    TxWriterStop,
+    JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
+) {
     let (job_tx, job_rx) = crossbeam_channel::bounded(64);
     let (settle_tx, settle_rx) = crossbeam_channel::bounded(TX_SETTLE_QUEUE_MAX);
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
@@ -1402,6 +1506,8 @@ pub fn spawn_tx_writer(
         wal,
         epoch,
         control,
+        passive_rx,
+        clock,
         jobs: job_rx,
         settle: settle_rx,
         stop: stop_rx,

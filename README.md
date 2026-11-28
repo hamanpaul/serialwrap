@@ -278,6 +278,30 @@ loaded when it started (`code_fingerprint`) and where it loaded it from
 (`code_path`). If the two differ, the daemon is still running pre-upgrade code, and
 every other command prints a one-line warning on stderr (stdout JSON is unchanged);
 `serialwrap doctor` reports it as the advisory check `daemon_code_current`.
+Setup never overwrites an existing profile, so fields that a later release adds
+to the shipped templates are missing from an older live `profiles/default.yaml`;
+Rust 0.5.1 adds the Rust-only advisory doctor check `profile_template_fields`.
+It compares the shipped `profiles/default.yaml` with the single on-disk
+`PROFILE_DIR/default.yaml`, and checks only top-level key presence for templates
+present in both files; values and nested fields are not compared. Empty and
+`null` values count as present. Its structured status is `matched`,
+`missing_fields`, `not_materialized`, `unavailable`, or `no_common_templates`;
+the payload also reports `missing_fields`, `compared_templates`, and `reason`.
+An unavailable comparison sets this check's `ok` to false, while the advisory
+does not change the overall doctor result or exit code. This check does not
+report whether a running daemon has loaded or reloaded the file. OD-33 uses a
+version-controlled scenario policy selected before doctor runs and passes only
+when one comparable check has the exact expected missing-field mapping;
+unavailable results and every unexpected difference fail the upgrade gate.
+Under migration policy `p290-template-migration-v1`, setup adds only
+`timeout_recovery_keys: [CTRL_C]` to a managed `platform: prpl` template when
+that key is absent, including renamed templates. Existing values (including
+`null`) are preserved, and this field is inserted without rewriting other
+profile bytes. User profiles and system profiles are migrated before system
+assets are copied; setup reports successful insertions on stderr without
+changing its JSON response. A failed file remains byte-for-byte intact, and a
+later setup can continue. Downgrade retains the inserted field; older Python
+releases ignore it. Other platforms and targets are not migrated.
 When the systemd service is active and the fingerprints differ, `serialwrap setup`
 restarts the service for you and prints a `daemon_code` field with the result.
 For systemd-system, `setup` only lists `sudo systemctl restart serialwrap` in
@@ -456,10 +480,21 @@ human command authority.
 
 | Prefix | Class | On command timeout (no prompt came back) |
 |--------|-------|------------------------------------------|
-| `agent:<name>`, or any other string (`agent`, `codex`, ...) | agent | Sends CTRL-C, then CTRL-D, to get a prompt back — CTRL-D **logs out** a console sitting at a shell; no keys inside the boot quiet window |
+| `agent:<name>`, or any other string (`agent`, `codex`, ...) | agent | Uses the profile's `timeout_recovery_keys` in order (default `[CTRL_C]`); no keys inside the boot quiet window |
 | Bare RPC source `human` / `human:` | Normalized to `human:cli`; human per OD-74 | Sends **no keys**; command timeout promotes to an interactive lease; passes the human gate |
 | Explicit `human:<name>` (including `human:cli`) | Display class is human; agent per DF-02 | Agent timeout and boot quiet behavior; `source_class` does not grant permission |
 | `system`, `system:*` | reserved | Internal only (forced recovery, self-test, login probes); external callers get `SOURCE_RESERVED` |
+
+The recovery keys come from `timeout_recovery_keys` in the target or template.
+An omitted or `null` template value defaults to `[CTRL_C]`; an omitted or `null`
+target value inherits the template. An explicit list replaces the inherited
+list, and `[]` sends no recovery keys. The shipped `prpl-template` explicitly
+sets `[CTRL_C]`: Ctrl-D on a logged-in ash prompt is EOF and logs the console
+out. If no configured key restores the prompt, the command returns
+`PROMPT_TIMEOUT` and the session moves to `ATTACHED`. Any general recovery
+invalidates deferred human input, including when the list is empty. The same
+list is used by `session recover` on a `READY` session. Unknown names,
+duplicates or a non-list value fail profile loading.
 
 - Only the raw RPC values `human` and `human:` (no name) are **normalized to `human:cli`**
   and receive the OD-74 human gate and timeout behavior; successful responses carry `source`
@@ -600,7 +635,7 @@ ocp-mcu-upgrade -d "$XDG_RUNTIME_DIR/serialwrap/dev/ttyMCU" -b 115200 -t 8 -e -s
 
 ### Diagnostics and Recovery
 
-Start with:
+When the session state is uncertain, use these diagnostics:
 
 ```bash
 serialwrap session self-test --selector COM0
@@ -608,10 +643,20 @@ serialwrap doctor
 serialwrap daemon status
 ```
 
-Common classifications include `OK`, `DEVICE_MISSING`,
+`session self-test` is an optional, point-in-time diagnostic. It does not
+reserve the target for the next RPC. A busy response (`SESSION_BUSY` or
+`SESSION_INTERACTIVE_BUSY`) means no probe ran, not that the target is unhealthy.
+Wait for foreground work or a background capture to end, or let the next
+command end the capture under the existing rules. An executed Rust probe reports
+`probe_evidence` (`tx_complete`, `execution_marker`, `probe_rc_zero`, and
+`prompt_after_marker`); READY confirmation requires all four, including a prompt
+after the execution marker. See [Self-test behavior](docs/self-test.md).
+
+Common classifications include `OK`, `SESSION_BUSY`,
+`SESSION_INTERACTIVE_BUSY`, `DEVICE_MISSING`,
 `DEVICE_REBOUND_REQUIRED`, `BRIDGE_DOWN`, `VTTY_STALE`,
 `TARGET_UNRESPONSIVE`, `LOGIN_REQUIRED`, `ATTACHED_NOT_READY`,
-`REBOOTING`, `HUMAN_INTERACTIVE_ACTIVE`, `PASSTHROUGH`,
+`REBOOTING`, `HUMAN_INTERACTIVE_ACTIVE`, `PASSTHROUGH`, `TRANSPORT_STALL`,
 `AUTOBOOT_QUIET` (#130 — a boot quiet window is active; wait for it to
 clear or expire, don't retry in a loop. Since #139 the same string is also
 returned as a retryable `error_code` when an agent submits
@@ -637,6 +682,32 @@ RX was seen for 30s+ and the probe got no echo at all: a suspected
 USB/usbip read-endpoint stall (`urb stopped: -32` in host dmesg) that
 serialwrap cannot self-heal — follow `last_error_detail` for the host-side
 USB re-enumeration command, and check dmesg before power-cycling the DUT.
+
+Rust 0.5.1 also provides an independent, passive `transport_health` observation
+for a live non-passthrough `ATTACHED` or `READY` bridge (BC-21 / #267).
+After that bridge generation has received at least one non-empty raw RX, 60
+seconds of silence adds `status: "rx_quiet"`. Independently, a qualifying TX
+must have completed with confirmed bytes, without an RX read during that
+write, and without an unknown outcome; 10 seconds after that observation
+without a subsequent RX makes the status `"stall_suspected"`. The TX may
+finish before the 60-second RX-silence threshold; the two thresholds are
+separate conditions, not a required sequence. Only if no higher-priority
+classification applies does self-test report `ok: true`,
+`classification: "TRANSPORT_STALL"`, and
+`recommended_action: "check_host_transport"` with the same snapshot in nested
+`session.transport_health` and top-level `transport_health`; it does not add
+`probe_ok` or transmit any diagnostic bytes. A terminal login error such as
+`CREDENTIALS_UNRESOLVED` remains unchanged, and quiet without a qualifying TX
+does not replace the normal self-test classification.
+
+This passive result always has `corroboration: "not_collected"`: TX without RX
+can also mean a powered-off or unresponsive target, so it is only a suspicion,
+not proof of a USB stall. A trusted busid is used for host-side manual recovery
+instructions when available; on Windows the hint refers to the device/USB
+connection and never emits Linux `sysfs` commands. RX recovery, a new bridge
+generation, or leaving the monitored `ATTACHED`/`READY` range clears the
+observation; re-entry starts with fresh evidence without clearing the original
+`last_error`, detail, reprobe data, or persistent state.
 
 Use `recover` for unhealthy sessions:
 
@@ -754,7 +825,7 @@ no caller action required:
   (`attach_session`'s `ATTACHED`-branch probe and `recover_session`'s
   `ATTACHED`-branch reprobe share one probe entry point, gated at that single
   point), the forced CTRL_C/CTRL_D keystrokes sent after a command timeout,
-  and `session self-test`'s READY-branch nonce probe (reported back as
+  and `session self-test`'s READY-branch verified execution probe (reported back as
   classification `AUTOBOOT_QUIET`). The daemon waits passively on RX instead.
   `session list` exposes the remaining time as `boot_quiet_remaining_s`.
 - **Released** immediately when RX matches the session's `login_regex` /
@@ -785,7 +856,7 @@ no caller action required:
   side effects (previously those bytes landed in the autoboot countdown and
   the command died 10 s later as `PROMPT_TIMEOUT`). **Since #162 the gate is
   cleared only by an actual READY re-confirmation** (attach probe / reboot
-  recovery / a successful self-test nonce — note the 2 s prompt-return after
+  recovery / a self-test with complete execution evidence — note the 2 s prompt-return after
   a `reboot` command is **not** a confirmation point: prpl/OpenWrt's `reboot`
   is asynchronous, the shell reprints its prompt within milliseconds while
   the board really is rebooting): window expiry or an RX prompt match alone no longer
@@ -905,7 +976,27 @@ automatically, no `--endpoint` needed, #131). Each session exposes a human
 console as a loopback TCP listener that speaks **Telnet** — connect with
 TeraTerm (Service: Telnet) or PuTTY (Telnet) for char-at-a-time interaction
 with remote echo; the `host:port` is shown as `console_endpoint` in
-`session list`.
+`session list`. The first Telnet console holds raw ownership just like a
+`console-attach`ed minicom on Linux. In the Rust 0.5.1 daemon (BC-23), a
+session-layer mirror lease makes `self-test` report `human_attached` /
+`human_active`, applies idle soft-preempt and reprobe deferral, and preserves
+agent interactive arbitration. A default line `command.submit` with bare
+`--source human` finishes with `SESSION_INTERACTIVE_BUSY` and no UART write
+while that human lease exists. An explicit `session.interactive_close` for a still-registered TCP client's
+human lease, whether a mirror or regular lease, prevents sync from immediately
+recreating its mirror. Existing grant paths clear that revocation for the
+console's current lifetime and keep their pre-package lease representation;
+`interactive_open` remains a regular `Insert` lease without a mirror marker. Detach, EOF, stale pruning and release close-all clear revocation when
+the lifetime leaves the session console table, without waiting for EOF. During
+flash, handoff or release guards, TCP
+mirror leases are not created, replayed or promoted; existing mirror records
+are removed through the sync path while raw ownership and input routing follow
+the pre-package Rust behavior. After a guard opens, a TCP human may briefly
+have no mirror lease until the next sync, and agent commands follow the
+existing arbitration. PTY and Python behavior are unchanged. `file.push` and
+`file.pull` keep their agent execution policy and normal transfer gates (#275).
+This package verifies Linux native TCP with fake UART/WAL only; native Windows
+and TeraTerm smoke are scheduled separately.
 
 ```powershell
 serialwrap.exe daemon start        # spawns serialwrapd.exe detached, binds tcp loopback
@@ -2226,7 +2317,8 @@ serialwrap doctor                # 驗證環境
 - Windows bundle 的每次 `setup`／update 都依當下 User PATH 值與登錄型別重新計算順序，把固定安裝根的 `bin` 排在 PATH 最前，並排在其他含 `serialwrap.exe` 的目錄之前；保留其餘項目及登錄型別、舊 exe 且不改 System PATH。第一次實際調整前，會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，之後不覆寫；發生調整時 setup 會列出調整內容及紀錄檔位置。請關閉並重新開啟終端載入新 PATH。`setup --rollback` 只切換安裝檔案，User PATH 保持不變。PATH 寫入或環境廣播失敗時，bundle 安裝仍完成並回報 `user_path_update_failed`，請重新執行 `serialwrap setup`。
 
   要手動還原第一次調整前的 User PATH，請以 PowerShell 讀取安裝根下的 `user-path-original.json`，依 `present` 決定還原或移除 `HKCU\Environment\Path`，並依 `expandable` 將登錄型別設為 `REG_EXPAND_SZ` 或 `REG_SZ`。英文段落的 PowerShell 範例可直接套用；還原後請登出再登入 Windows，讓新行程載入原值。
-- **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。systemd 服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
+- **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
+- **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 或 `./install.sh --on-demand` 保存 endpoint；auto 安裝可能切換至 systemd，詳見[適用範圍與限制](docs/setup-tcp-endpoint.md)。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → 存在時的 `/etc/serialwrap/config.yaml`；系統設定檔唯讀，寫入落在 `SERIALWRAP_CONFIG` 或使用者設定檔。
 - 新建執行期目錄權限依 process umask 決定；Unix socket 維持 `0660`，可設定 `SERIALWRAP_SOCKET_GROUP` 指定 socket 群組。
@@ -2545,7 +2637,7 @@ broker 只認單獨一條的 reboot（`reboot`、`systemctl reboot`、`shutdown 
 
 **命令限制**：命令字串不得含有 `\n` 換行字元，否則回傳 `CMD_CONTAINS_NEWLINE`。命令長度（UTF-8 位元組）> 4 KB 回 warning（`CMD_LENGTH_WARNING`），> 16 KB 拒絕（`CMD_TOO_LONG`）；broker 對命令內容不做截斷。注意這是 **broker 對單一 `--cmd` 參數的上限**，與 **target 端 tty line buffer（常見 4096 bytes）的物理單行限制**是兩回事——即使 broker 接受，過長單行仍可能在 target 端被截斷；Rust daemon 的 session profile 設了 `max_console_line_chars` 時，超過的 `cmd submit` 改在提交時回 `CMD_TOO_LONG`（`limit` 為該 profile 的值；這個上限以 profile 設定為準，不在 `limits` 欄位中）。broker 的全域上限可由 `serialwrap daemon status` 回應的 `limits` 欄位執行期查詢（`max_submit_cmd_bytes`／`warn_submit_cmd_bytes`／`reject_error_code`／`newline_error_code`／`warning_code`／`newline_forbidden`），client 不需硬編碼（#129）。
 
-**長命令與期限**：`--cmd-timeout`（預設 10 秒）是命令在 broker 內的總期限，即使命令一直有輸出，到點仍進恢復流程（先送 Ctrl-C，比不到 prompt 再送 Ctrl-D；Ctrl-D 打在已登入的 shell 等於登出）。另有靜默上限 `min(--cmd-timeout, 30 秒)`：一個等待窗內完全沒有新 RX 即視為靜默，同樣進恢復流程。`--expected-duration` 只把總期限延長為 `max(--cmd-timeout, --expected-duration)`，**不延長靜默上限**，適合 `make`、`python -m unittest` 這類持續有輸出的長命令：
+**長命令與期限**：`--cmd-timeout`（預設 10 秒）是命令在 broker 內的總期限，即使命令一直有輸出，到點仍進恢復流程。profile 的 `timeout_recovery_keys` 決定送鍵順序；語言層預設為 `[CTRL_C]`，出貨的 `prpl-template` 也明列 `[CTRL_C]`。target 未設定或為 `null` 時繼承 template；template 未設定或為 `null` 時使用預設。明確設定 `[CTRL_C, CTRL_D]` 才會送 Ctrl-D（它在已登入 shell 等於登出）；`[]` 不送任何救援鍵。救援流程一律使 deferred human 輸入失效；若沒有救回 prompt，仍回 `PROMPT_TIMEOUT`、session 轉 `ATTACHED`。`READY` 時的 `session recover` 使用同一清單。另有靜默上限 `min(--cmd-timeout, 30 秒)`：一個等待窗內完全沒有新 RX 即視為靜默，同樣進恢復流程。`--expected-duration` 只把總期限延長為 `max(--cmd-timeout, --expected-duration)`，**不延長靜默上限**，適合 `make`、`python -m unittest` 這類持續有輸出的長命令：
 
 ```bash
 serialwrap cmd submit --selector COM0 --mode line --source agent:ci \
@@ -2591,7 +2683,7 @@ daemon 依 RPC 原始來源決定命令逾時（沒等到 prompt）時怎麼處�
 
 | 前綴 | 歸類 | 命令逾時時 |
 |------|------|-----------|
-| `agent:<名>`；`agent`、`codex` 等其他任何字串 | agent | 先送 CTRL-C、再送 CTRL-D 嘗試把 prompt 叫回來——停在 shell 的 console 會被 CTRL-D **登出**；boot quiet window 內不送按鍵 |
+| `agent:<名>`；`agent`、`codex` 等其他任何字串 | agent | 依 profile 的 `timeout_recovery_keys` 順序送鍵（預設只有 CTRL-C）；boot quiet window 內不送按鍵 |
 | RPC 原始來源恰為 bare `human`／`human:` | 正規化為 `human:cli`；依 OD-74 為 human | **不送任何按鍵**，命令逾時升級成 interactive lease；可通過 human gate |
 | 明寫 `human:<名>`（包括 `human:cli`） | 顯示分類為 human；依 DF-02 為 agent | 逾時與 boot quiet gate 照 agent 處理；`source_class` 不授權 |
 | `system`、`system:*` | 保留 | daemon 內部（強制恢復、self-test、登入探測）專用，外部呼叫回 `SOURCE_RESERVED` |
@@ -2764,9 +2856,19 @@ serialwrap session console-detach --selector COM0 --client-id <client_id>
 serialwrap session self-test --selector COM0
 ```
 
+Self-test 是可選的當下診斷，不會替下一個 RPC 保留 session 操作權。忙碌回應
+（`SESSION_BUSY` 或 `SESSION_INTERACTIVE_BUSY`）代表**未探測**，不代表故障：不送 probe、
+不更新 `last_probe_at`，也不確認 READY。等待前景工作或 background capture 結束；
+也可依既有規則提交下一個命令，讓 capture 結束。Rust 實際執行 probe 時會回傳
+`probe_evidence` 四個布林值：`tx_complete`、`execution_marker`、`probe_rc_zero`、
+`prompt_after_marker`。只有四項全真且 op、連線 epoch、證據世代仍有效，才可確認 READY；
+prompt 必須出現在執行標記之後。詳見 [Self-test 行為](docs/self-test.md)，包括 POSIX shell
+相容限制。
+
 常見 `classification`：
 
 - `OK`
+- `SESSION_BUSY`／`SESSION_INTERACTIVE_BUSY`（BC-13）：忙碌時未探測，等待即可；不要因此 recover。
 - `DEVICE_MISSING`
 - `DEVICE_REBOUND_REQUIRED`
 - `BRIDGE_DOWN`
@@ -2808,7 +2910,8 @@ serialwrap session list
 2. `BRIDGE_DOWN` 且 session 為 `DETACHED`、`last_error` 為 `*_PROMPT_TIMEOUT`：裝置仍在位時 daemon 會重新走 attach/probe 路徑。
 3. `last_error=RX_FLOOD`（#153）：console 正被灌爆（session 的 `rx_bytes_last_10s` ≥20000）——**等排空、勿重建**。洪水停止、RX 閒置 3s 後 daemon 自動重探升 `READY`；以 `session list` 的 `rx_bytes_last_10s`／`rx_rate_bps` 觀測排空進度。
 4. `last_error=TRANSPORT_STALL`（#150）：TX 通、RX 凍（`last_rx_age_s` ≥30s 且 probe 全程連 echo 都無）——見下方「Transport stall 判讀與復原」，serialwrap 無法自復，需 host 層 USB re-enumeration。
-5. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
+5. `transport_health.status=stall_suspected`（Rust BC-21／issue 267）：沒有較高優先分類時，self-test 回 `TRANSPORT_STALL`／`check_host_transport`，但 `CREDENTIALS_UNRESOLVED` 等原終態不被覆寫；這只表示疑似，未收集 kernel 佐證。
+6. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
 
 `minicom_router.sh` 在偵測到這類狀態時會提示「DUT 可能仍在開機、serialwrap 正在自動重探」；若希望它阻塞等待 READY 後再開 minicom，可設 `MINICOM_WAIT_READY=1`。
 
@@ -2824,6 +2927,15 @@ WSL2＋usbip 環境偶發 USB read-endpoint stall：**TX 正常、RX 完全凍�
   3. usbip 環境亦可在 Windows 側 `usbipd detach`／`usbipd attach` 重掛。
   4. 裝置重新枚舉後 daemon 自動 re-attach；必要時 `serialwrap session attach --selector COM0`。
 - **誤判自癒**：TRANSPORT_STALL 不喪失自動重探資格——RX 一恢復，下一輪 probe 見到 echo 即回原分類或升 `READY`。
+
+Rust 0.5.1 另提供**不依賴 probe 的被動診斷（BC-21）**，避免帳密終態遮蔽長時間 RX 停流：
+
+- 有效非 passthrough `ATTACHED`／`READY` bridge 在目前世代曾收到非空原始 RX，靜默滿 60 秒時，session 的條件式欄位 `transport_health` 出現 `status=rx_quiet`。
+- `stall_suspected` 另要求一個獨立條件：既有 TX 真正完成 `Completed(n>0)`、結果不是 unknown、寫入期間 reader 沒讀到 RX，且完成觀測後再經 10 秒仍無 RX。60 秒 RX 靜默與 10 秒 TX 觀測窗互相獨立，TX 可先於 60 秒門檻完成。Rejected、NotSubmitted、unknown 不建立 witness；持續 TX 不延後第一筆未獲 RX 的期限。
+- 單純 `rx_quiet` 只加標記，不把 self-test 改成 STALL。只有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER、RX_FLOOD 等較高優先分類都未成立時，`session.self_test` 才回 `ok=true`、`classification=TRANSPORT_STALL`、`recommended_action=check_host_transport`，頂層與巢狀 session 帶同一診斷物件，不帶 `probe_ok`；判讀期間不主動送任何 bytes。
+- `corroboration=not_collected` 固定表示「僅疑似」；DUT 斷電、當機或程式停止回覆同樣可能造成這組觀測。Rust 不收集 kernel 日誌，也不宣稱已證實 USB STALL。
+- 有可信 busid 時，hint 才附該裝置的 Linux 人工重新列舉指引；Windows 提供裝置／USB 連線檢查，不輸出 Linux `/sys` 指令。
+- RX 恢復、bridge 世代更換或離開有效 `ATTACHED`／`READY` 監測範圍即清除診斷；重新進入後從新證據累積。原本的 `last_error`（含 `CREDENTIALS_UNRESOLVED`）、detail、reprobe 資料及 state.json 不受影響。該欄位缺席也不代表 transport 已通過健康驗證。
 
 ### 同機多開（two-reader）偵測（#101）
 
@@ -2858,10 +2970,10 @@ serialwrap session recover --selector COM0
 recover 行為分成三種：
 
 1. `ATTACHED` 且 bridge 仍存活：先直接 re-probe 現有 bridge，成功就回 `READY`
-2. `READY`：走 `Ctrl-C` → `Ctrl-D`
+2. `READY`：依 profile 的 `timeout_recovery_keys` 順序送鍵（預設只有 `Ctrl-C`；`[]` 不送鍵）
 3. bridge 已不存在但裝置還在：直接 reattach
 
-若 `READY` 路徑中的 `Ctrl-C` / `Ctrl-D` 都救不回 prompt，session 會降級成 `ATTACHED`，保留 bridge 與 console，交由 human/minicom 接手。
+若清單內的鍵救不回 prompt，session 會降級成 `ATTACHED`，保留 bridge 與 console，交由 human/minicom 接手。進入 recovery 時 deferred human 輸入一律失效。
 
 recovery 把 session 降出 `READY`（或 session 重新 attach）時，佇列中**尚未啟動**的命令會以 `status=error`、`error_code: FLUSHED_BY_RECOVERY` 終結（#128）。此類命令**從未送進 UART**——client 收到即代表未執行，應於 session 回 `READY` 後重送；正在執行中（in-flight）的命令不受影響，仍由 worker 以真實結果終結。flush 同時立即釋放 per-session pending 額度，stale 佇列記錄不再永久佔額度、把 session 卡死在 `SESSION_QUEUE_FULL` 直到 daemon 重啟。
 
@@ -2890,10 +3002,10 @@ DUT 重開機時，U-Boot 的「`Hit any key to stop autoboot`」倒數窗只要
 - **觸發**：
   1. agent 送出 reboot 類指令**當下**即進入 quiet window（不等 banner——真板從 shutdown 訊息到 banner 可能間隔數秒，且 U-Boot 可能吃到 banner 前緩衝的 bytes）；
   2. RX 看到 boot banner（`U-Boot` 版本行、`Hit any key to stop autoboot` 倒數行）——涵蓋 **DUT 自行重開／斷電重開**的非計畫性情境。
-- **效果**：視窗內（預設 180s，`BOOT_QUIET_WINDOW_S`；實測目標板完整開機約 150s + 裕度）**gate 所有 `source=system` 的自動 probe TX**——reboot recovery 迴圈、readiness reprobe、attach probe（`attach_session` 的 ATTACHED 分支與 `recover_session` 的 ATTACHED 分支重探共用同一個 probe 入口，於此單點一起 gate）、命令逾時後的 CTRL_C/CTRL_D 強制按鍵、`session self-test` READY 分支的 nonce probe（回報 `AUTOBOOT_QUIET` 分類）全部改為純被動等 RX。`session list` 的 `boot_quiet_remaining_s` 欄位可觀測剩餘秒數。CTRL_C/CTRL_D 迴圈的 gate 是**逐 byte 重驗**的（兩個 byte 間隔最長 2s，恰好落在 autoboot 3s 倒數窗內，只在迴圈外評估一次會讓第二個 byte 打斷開機）；banner 偵測的比對窗為「舊 rolling tail 尾段＋**整個** RX chunk」，不截掉大 chunk 的開頭（實機 345/354 字元的 banner chunk 曾因截頭漏判）。
+- **效果**：視窗內（預設 180s，`BOOT_QUIET_WINDOW_S`；實測目標板完整開機約 150s + 裕度）**gate 所有 `source=system` 的自動 probe TX**——reboot recovery 迴圈、readiness reprobe、attach probe（`attach_session` 的 ATTACHED 分支與 `recover_session` 的 ATTACHED 分支重探共用同一個 probe 入口，於此單點一起 gate）、命令逾時後的 CTRL_C/CTRL_D 強制按鍵、`session self-test` READY 分支的驗證執行 probe（回報 `AUTOBOOT_QUIET` 分類）全部改為純被動等 RX。`session list` 的 `boot_quiet_remaining_s` 欄位可觀測剩餘秒數。CTRL_C/CTRL_D 迴圈的 gate 是**逐 byte 重驗**的（兩個 byte 間隔最長 2s，恰好落在 autoboot 3s 倒數窗內，只在迴圈外評估一次會讓第二個 byte 打斷開機）；banner 偵測的比對窗為「舊 rolling tail 尾段＋**整個** RX chunk」，不截掉大 chunk 的開頭（實機 345/354 字元的 banner chunk 曾因截頭漏判）。
 - **解除**：RX 匹配該 session 的 `login_regex` / `prompt_regex`，或 profile 選配的 `boot_done_regex`（開機完成訊號）**即刻解除**，recovery 立即恢復探測、自動回 `READY`；否則 180s 過期自動解除。出貨 `prpl-template` 把 `boot_done_regex` 設為 askconsole 的「`Please press Enter to activate this console`」——它不匹配前兩者，未設時只能等過期（實測 askconsole 在 U-Boot banner 後約 18s 出現，READY 卻要等滿 180s）。例外：若命中的尾行本身就是該 session 的 `bootloader_prompts`（如 U-Boot 自己的 `=> `），**不**視為開機完成、window 續留——避免寬鬆撰寫的 `prompt_regex`（如 `[>#]\s*$`）誤配 bootloader 自身 prompt，在板子仍卡在 bootloader 的最危險時刻誤解除。（#162：解除／過期只結束 **TX 靜默**維度；agent 顯式命令 gate 的解除另綁 READY 再確認，見下一點。）
 - **絕不 gate**：human console bytes、interactive lease TX。與 #114「刻意進 bootloader」的需求相容——human/lease 送鍵永遠放行。
-- **agent 顯式命令（#139 雙層 gate；#162 解除改綁 READY 再確認）**：本欄位仍**不會**降級 `session.state`，但 agent 顯式命令（`cmd submit`／`file push`／`file pull`）在「quiet 已 arm 且 session 尚未重新確認 `READY`」的過渡態（疑似板卡自發重開機、state 名義上停 `READY`）被 **`AUTOBOOT_QUIET`**（可重試）拒絕——submit-time 即時回錯（附 `retry_after_s`、不產生 cmd_id）、execute-time 第二層堵 queue race（`cmd status` 終態可觀測）；兩層皆零 UART 副作用（舊行為：bytes 落入 autoboot 倒數窗、10s 後以 `PROMPT_TIMEOUT` 吞掉）。**#162 起清空判定＝READY 再確認（nonce probe）**：任一 READY 確認點（attach probe／reboot recovery／self-test nonce 成功）落定才解除——**`reboot` 命令後 2s 內的 prompt 回顯不算確認點**（prpl/OpenWrt 的 `reboot` 非同步，shell 毫秒內就重印 prompt 但板子確實在重開，把它當 READY 實證會讓下一個 agent 命令落進正在 shutdown 的系統、逾時升級成 CTRL-C/CTRL-D 打在 autoboot 上）；quiet **過期或 RX prompt 解除不再直接放行**——prpl/OpenWrt askconsole 會停在「`Please press Enter to activate this console`」，既不匹配 `login_regex` 也不匹配 `prompt_regex`，若過期即放行，第一個 agent 命令的 `\n` 會觸發啟用、命令被 askfirst 吞掉、stdout 吃到啟用 banner（#162 根因）。quiet 結束後 reprobe 引擎會在 RX 靜默後自動補一輪確認 probe（`\n`＋nonce，**順帶消耗 askconsole 啟用 banner**），確認後 agent 命令永遠放行。過渡態可由 `session list` 的 `ready_reconfirm_pending` 欄位觀測；pending-only（quiet 已過期）拒絕的 `retry_after_s` 固定 `5.0`。**pending 有上限**（`READY_RECONFIRM_MAX_S`＝300s／`READY_RECONFIRM_MAX_ATTEMPTS`＝5，剩餘秒數見 `ready_reconfirm_remaining_s`）：逾越後四個 gate 一律改回**不可重試**的 `READY_UNCONFIRMED`（不帶 `retry_after_s`、帶 `recommended_action: "self_test"`，`ready_reconfirm_failed` 為 `true`）——避免呼叫端在一個永遠不可能成功的「可重試」錯誤上無界重試。刻意進 bootloader 請走 `interactive-open --allow-attached`（#114，不受 gate）。
+- **agent 顯式命令（#139 雙層 gate；#162 解除改綁 READY 再確認）**：本欄位仍**不會**降級 `session.state`，但 agent 顯式命令（`cmd submit`／`file push`／`file pull`）在「quiet 已 arm 且 session 尚未重新確認 `READY`」的過渡態（疑似板卡自發重開機、state 名義上停 `READY`）被 **`AUTOBOOT_QUIET`**（可重試）拒絕——submit-time 即時回錯（附 `retry_after_s`、不產生 cmd_id）、execute-time 第二層堵 queue race（`cmd status` 終態可觀測）；兩層皆零 UART 副作用（舊行為：bytes 落入 autoboot 倒數窗、10s 後以 `PROMPT_TIMEOUT` 吞掉）。**#162 起清空判定＝READY 再確認（nonce probe）**：任一 READY 確認點（attach probe／reboot recovery／self-test 的完整執行證據成立）落定才解除——**`reboot` 命令後 2s 內的 prompt 回顯不算確認點**（prpl/OpenWrt 的 `reboot` 非同步，shell 毫秒內就重印 prompt 但板子確實在重開，把它當 READY 實證會讓下一個 agent 命令落進正在 shutdown 的系統、逾時升級成 CTRL-C/CTRL-D 打在 autoboot 上）；quiet **過期或 RX prompt 解除不再直接放行**——prpl/OpenWrt askconsole 會停在「`Please press Enter to activate this console`」，既不匹配 `login_regex` 也不匹配 `prompt_regex`，若過期即放行，第一個 agent 命令的 `\n` 會觸發啟用、命令被 askfirst 吞掉、stdout 吃到啟用 banner（#162 根因）。quiet 結束後 reprobe 引擎會在 RX 靜默後自動補一輪確認 probe（`\n`＋nonce，**順帶消耗 askconsole 啟用 banner**），確認後 agent 命令永遠放行。過渡態可由 `session list` 的 `ready_reconfirm_pending` 欄位觀測；pending-only（quiet 已過期）拒絕的 `retry_after_s` 固定 `5.0`。**pending 有上限**（`READY_RECONFIRM_MAX_S`＝300s／`READY_RECONFIRM_MAX_ATTEMPTS`＝5，剩餘秒數見 `ready_reconfirm_remaining_s`）：逾越後四個 gate 一律改回**不可重試**的 `READY_UNCONFIRMED`（不帶 `retry_after_s`、帶 `recommended_action: "self_test"`，`ready_reconfirm_failed` 為 `true`）——避免呼叫端在一個永遠不可能成功的「可重試」錯誤上無界重試。刻意進 bootloader 請走 `interactive-open --allow-attached`（#114，不受 gate）。
 - 若板子仍卡在 bootloader（例如 human 手動打斷倒數），`prpl-template` 已補上 `bootloader_prompts`（`=> `、`U-Boot> `），可直接用 `interactive-open --allow-attached` 開 recovery lease 打 `boot` 脫困，不必再走 `device release` + 外部工具的迂迴流程。線上 `profiles/*.yaml` 若是舊版物化結果而缺此欄位（配置漂移），偵測會退回 `UBOOT_FALLBACK_PROMPTS`（`=> `／`U-Boot> `／`CFE> `）而非整條 no-op；漂移本身由 `serialwrap doctor` 的 advisory 檢查 `profile_bootloader_prompts` 指出。
 - **卡 bootloader 的可診斷終態（#162）**：readiness probe 失敗且 RX tail 尾行命中 bootloader prompt 時，session 的 `last_error` 改為 `BOOTLOADER_STUCK`、停止無效重探，`session self-test` 與 `session recover` 回 `classification: "BOOTLOADER"` ＋ `recommended_action: "recover_interactive"`——取代舊版「第 10 次靜默 exhausted、state/last_error 不變、不發事件」的無資訊放棄。
 
@@ -3021,7 +3133,7 @@ serialwrap wal current-seq
   - 後端自動依平台選擇，`SERIALWRAP_SERIAL_BACKEND`（`auto`／`posix`／`pyserial`）可覆寫；`pyserial` 為 Windows 後端執行期依賴（`pyproject` `sys_platform=='win32'`）。
 - **human console（PORT-2）**
   - **Linux/WSL**：PTY（minicom 開 `/dev/pts/N`），行為不變。
-  - **Windows**：無 PTY → `UARTBridge` 開 `127.0.0.1` TCP listener，且 listener 講 **Telnet**（#131：accept 即主動協商 WILL ECHO／WILL SGA／DO SGA／WILL BINARY，入向吞協商並把 NVT 的 CR NUL／CR LF 摺疊為單一 CR、出向逸出 0xFF）——**TeraTerm（TCP/IP, Service=Telnet）或 PuTTY（Telnet）**連入即得逐字元互動與遠端回顯（體驗同 ssh），沿用 raw ownership / suspend-resume coexistence / RX fan-out（agent 下命令期間連線不中斷）。raw（Service=Other／PuTTY Raw）仍可連作備援，惟連線瞬間會見到 12 bytes 協商 greeting、且 0xFF 依 telnet 語意處理。連線端點見 `session list` 每個 session 的 `console_endpoint` 欄位（#131），或 `session console-attach` 回傳的 `endpoint`（`protocol: "telnet"`）。
+  - **Windows**：無 PTY → `UARTBridge` 開 `127.0.0.1` TCP listener，且 listener 講 **Telnet**（#131：accept 即主動協商 WILL ECHO／WILL SGA／DO SGA／WILL BINARY，入向吞協商並把 NVT 的 CR NUL／CR LF 摺疊為單一 CR、出向逸出 0xFF）——**TeraTerm（TCP/IP, Service=Telnet）或 PuTTY（Telnet）**連入即得逐字元互動與遠端回顯（體驗同 ssh），沿用 raw ownership / suspend-resume coexistence / RX fan-out（agent 下命令期間連線不中斷）。raw（Service=Other／PuTTY Raw）仍可連作備援，惟連線瞬間會見到 12 bytes 協商 greeting、且 0xFF 依 telnet 語意處理。連線端點見 `session list` 每個 session 的 `console_endpoint` 欄位（#131），或 `session console-attach` 回傳的 `endpoint`（`protocol: "telnet"`）。**Rust 0.5.1（BC-23）**在 session 層鏡像 TCP raw owner 的 lease，令 `self-test` 回報 `human_attached`／`human_active`，並套用閒置 soft preempt、agent interactive 仲裁與 reprobe 暫緩；明確 `interactive_close` 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease），同步不會立即補回 mirror。self-heal、retained／stash 還原或 `interactive_open` 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；`interactive_open` 的普通 human lease 仍是 `Insert`，不帶 mirror 標記。detach、EOF、stale prune 與 release close-all 在 lifetime 離開 console table 時立即清除撤權，不必等待 EOF；已有 human lease 時，預設 line mode 的 bare `--source human` `command.submit` 終態為 `SESSION_INTERACTIVE_BUSY` 且零 UART TX。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease，既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放與 raw／line 輸入路由維持修前 Rust 基線；guard 開放至下一次同步之間 TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 與 Python 語意不變。`file.push`／`file.pull` 仍按 agent 路徑及既有傳輸 gate 執行。此包僅驗證 Linux native TCP listener 搭配 fake UART，Windows 原生與 Tera Term smoke 另行安排。
 - 真機驗證：Windows 對 CH340（`COM8`，TxRx 短接 loopback）實測序列埠 start/RX/TX/WAL/clean-stop 與 TCP console raw/雙向/agent coexistence/斷線偵測全數通過。
 - **Rust daemon 的 console 後端（Slice 2.2）**：依平台選擇——Linux/WSL 為 PTY、Windows 為 loopback Telnet listener；`SERIALWRAP_CONSOLE_BACKEND`（`auto`／`pty`／`tcp`，不分大小寫）可覆寫，Linux 上設 `tcp` 即走與 Windows 相同的 Telnet listener（每個 bridge 一個 `127.0.0.1` ephemeral port，recover／clear 後重新綁定），`session console-attach` 回 `{"client_id": null, "endpoint": "127.0.0.1:<port>", "transport": "tcp", "protocol": "telnet"}` 且不開 lease（OD-85），`session list` 每列都有 `console_endpoint`。listener 只綁 `127.0.0.1`：**同機任何本機使用者都能連線**（OD-12 信任範圍），請部署在單人工作站。選配 com0com Serial console 於 `config.yaml` 的 `windows.serial_console`（`{<DUT COM>: {console_port, peer_port}}`）設定；對應 DUT bridge 與 TCP listener 建立後，daemon 開啟 `console_port`，外接終端連接 `peer_port`。兩端埠自動排除於裝置列舉，格式錯誤時整個鍵忽略並寫一筆 WARNING。
 
