@@ -14,23 +14,23 @@
 # logging、detail 等描述欄位之模板字串逐字取自程式 format 字串；T16 以 contracts/daemon_logging.yaml 核對。
 # states 含 RECOVERING 者：值由 reboot 恢復迴圈（sw_core/session_manager.py:3441、3466、3432）經 ensure_ready 寫入時，state 仍為 RECOVERING；該迴圈成功收斂（:3454）的清除記為 operator:command.submit。
 schema_version: 1
-revision: 2
+revision: 3
 namespace: session_last_error
 values:
   - value: "ATTACH_FAILED:*"
     kind: dynamic_prefix
     reason_forms: ["<ExcClassName>"]
     reachable: true
-    meaning: "attach 過程中 bridge 啟動或 probe 拋出例外，session 回到 DETACHED；實際值為 ATTACH_FAILED:<例外類別名>"
-    agent_action: "確認 UART 裝置可開啟（權限與是否被其他程式占用）後以 session attach 重試；反覆發生時查看 daemon 日誌"
-    manual_recovery: "排除裝置權限或占用後，以 session attach 手動重試"
+    meaning: "Python 0.4.x 基線中，attach 過程的例外會使 session 回到 DETACHED，實際值為 ATTACH_FAILED:<例外類別名>。Rust 0.5.1 僅在裝置仍於清單、狀態為 DETACHED 且值精確等於 ATTACH_FAILED:FileNotFoundError 時自動重試；其他 ATTACH_FAILED 變體不因本項取得重試資格"
+    agent_action: "Rust 0.5.1 對仍在清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 的 DETACHED session，沿既有 reprobe 預算最多自動重試 10 次；耗盡後或其他錯誤時，以 session attach 或 session recover 人工介入。Python 0.4.x 不具此自動重試"
+    manual_recovery: "Rust 重試耗盡或錯誤不是 ATTACH_FAILED:FileNotFoundError 時，排除裝置問題後以 session attach 或 session recover 手動重試；有效人工介入會重置 reprobe 預算"
     logging: "無"
     detail: "null（無附帶 detail）"
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
     set_by: ["sw_core/session_manager.py:2749 (_attach_by_id)", "sw_core/session_manager.py:3166 (_attach_by_id_dynamic)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    cleared_by: ["auto:Python 0.4.x 裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "auto:Rust 0.5.1 僅在裝置仍於清單、DETACHED 且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 時，於重試開埠前清除@crates/sw-core/src/session_core.rs:6780", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_attach_failed_prefix"]

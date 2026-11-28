@@ -691,6 +691,19 @@ session last-error guidance for terminal values such as
 Temporary prompt or boot-window failures can be retried after checking session
 state and reprobe progress.
 
+For Rust 0.5.1, a detached session also retries an attach failure whose exact
+`last_error` is `ATTACH_FAILED:FileNotFoundError`, but only while the device
+remains in the manager's device list. The original failed attach is followed by
+at most 10 automatic retries using the shared session reprobe budget and its
+2/4/8/15-second backoff. Boot quiet, RX-idle, release, and other existing guards
+still apply; blocked checks do not consume attempts, and there is no separate
+hard deadline. `PermissionError`, `DeviceHeldError`, general `OSError`, and
+other attach failures are not eligible. When retries are exhausted, the error
+and `reprobe_exhausted` remain visible; use `session attach` or `session
+recover`. A successful transition to `READY`, or a valid manual `session
+attach`, `session recover`, or `device attach`, resets the shared budget. The
+Python 0.4.x behavior remains unchanged.
+
 #### Credential resolution (`CREDENTIALS_UNRESOLVED`, #140)
 
 When a profile declares a credential source (`user_env`, `pass_env`, or
@@ -2814,6 +2827,8 @@ prompt 必須出現在執行標記之後。詳見 [Self-test 行為](docs/self-t
 若 `session attach` 剛好撞上 DUT 開機窗，target 仍在噴 boot log 或 prompt 尚未出現，session 可能暫時停在非 `READY`：
 
 > **`session attach`／`session recover` 回傳契約（SC-34）**：command-capable session 的 attach 未能達 `READY`，一般拒絕分支固定回 `error_code=SESSION_NOT_READY`，並在頂層附 `last_error`、`last_error_detail`（可為 null）；`FLASHING` 與 `RECOVERING` 仍分別回 `FLASHING_BUSY`、`SESSION_RECOVERING`。recover 的 REPROBE 未恢復時回 `ok:true`、`recovering:false`、`action=REPROBE`、`recovered:false`、`error_code=SESSION_NOT_READY`，並附相同的頂層診斷欄位。依 `last_error` 判斷下一步：終態值（如 `CREDENTIALS_UNRESOLVED`、`BOOTLOADER_STUCK`）依 Session last_error 處置，不可盲目重試；暫時的 prompt／開機窗失敗則先查看 session 狀態及自動重探進度。CLI 對 attach 失敗仍以 exit code `2` 回報；`ok:true` 的 passthrough、`READY`、`ATTACHING`、`RELEASED` 等情形維持原行為。
+
+Rust 0.5.1 另有一種精確的 DETACHED 自動接回條件：裝置仍在 manager 清單中，且 `last_error` 完整等於 `ATTACH_FAILED:FileNotFoundError`。原始開埠失敗後最多再重試 10 次，沿用 session 共用的 `reprobe_attempts`、`next_reprobe_at`、`reprobe_exhausted` 與 2／4／8／15 秒退避；這不是硬性恢復期限。quiet、RX idle、release、boot evidence 與關閉／交接屏障仍有效，遭 guard 延後不會消耗次數。PermissionError、DeviceHeldError、一般 OSError 及其他近似錯誤不符合資格。耗盡後保留錯誤與 exhausted，請人工執行 `session attach` 或 `session recover`；有效人工 attach／recover／device.attach 與成功進入 READY 會重置共用預算。Python 0.4.x 凍結基線不變。
 >
 > **stderr 一行具體錯誤的完整形狀（#172）**：`serialwrap: {method 或 context} failed: {error_code}[: {message}][（hint: ...)]`——`error_code` 一定露出，`message`／`hint` 有值才追加在後。修正前 `_run_rpc` 有 `error_code` 時會把 `message` 短路丟掉（`SOCKET_ERROR` 的 `message` 正是 `str(OSError)`，是分辨 socket 路徑算錯／daemon 已死／權限不符的關鍵資訊），且 `daemon start`／`daemon stop`／`event`／`remote`／`setup`／`service` 等非 RPC 錯誤出口原本 exit 非零時 stderr 全空。只讀 stderr 的呼叫端（如 testpilot）現在能拿到完整原因，不再是冒號後空白的字面。
 
@@ -2829,6 +2844,7 @@ serialwrap session list
 3. `last_error=RX_FLOOD`（#153）：console 正被灌爆（session 的 `rx_bytes_last_10s` ≥20000）——**等排空、勿重建**。洪水停止、RX 閒置 3s 後 daemon 自動重探升 `READY`；以 `session list` 的 `rx_bytes_last_10s`／`rx_rate_bps` 觀測排空進度。
 4. `last_error=TRANSPORT_STALL`（#150）：TX 通、RX 凍（`last_rx_age_s` ≥30s 且 probe 全程連 echo 都無）——見下方「Transport stall 判讀與復原」，serialwrap 無法自復，需 host 層 USB re-enumeration。
 5. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
+6. `last_error=ATTACH_FAILED:FileNotFoundError`：Rust 0.5.1 只在 session 為 DETACHED 且裝置仍在清單中時自動重試；查看三個 reprobe 欄位。其他 `ATTACH_FAILED` 類別不會因本項自動重試，耗盡後請手動 attach／recover。
 
 `minicom_router.sh` 在偵測到這類狀態時會提示「DUT 可能仍在開機、serialwrap 正在自動重探」；若希望它阻塞等待 READY 後再開 minicom，可設 `MINICOM_WAIT_READY=1`。
 

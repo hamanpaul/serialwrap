@@ -30,6 +30,7 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 | `serialwrap_exe` | `~/.local/bin/serialwrap` | **pinned 部署版 CLI**。case 一律走此絕對路徑，不吃 venv PATH（#154 防線） |
 | `bench_lock_path` | Linux：`~/.local/state/serialwrap/bench.lock`；Windows：必填 | regression、reliability 與 wifi_llapi 共用的跨工具 bench lock |
 | `human_frontend` | `auto` | `auto` 在 POSIX 選 tmux/minicom，在 Windows 選 loopback Telnet；亦可指定 `tmux` 或 `telnet` |
+| `com0com_control_argv` | 未設定 | F4 issue 300 的 owner-provided helper argv；缺少時 `f4-usb-fast-reattach` 以 SKIP 結束，不算 PASS |
 | `cross_os_probe_argv` | `[]` | regression 根組態與 reliability 的 `serialwrap_reliability` 區段皆可設定；輸出須有 `sessions` 陣列，依實體 serial／`device_by_id` 比對，不依賴 COM 編號；持有時拒跑，無法確認時記錄守衛狀態（OD-10） |
 | `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則記 SKIP（`destructive_gated`） |
 | `boards` | COM0=prpl、COM1=bcm | bench 板卡（com／alias／serial／platform） |
@@ -46,6 +47,7 @@ doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 py
 - **版本 gate（#154）**：pinned CLI `--version` 與 daemon 版本（優先讀 `daemon status` 的 `version` 欄位；欄位缺席才落回讀 daemon pid 的 venv `importlib.metadata`）不一致 → 整場拒跑。
 - PATH 上解析到的 serialwrap 若與 pinned 不同版（如 venv stale client），記入 preflight notes（不擋——本 plugin 不使用它）。
 - **平台能力**：`platform_missing_caps` 會依目前平台與 pinned tool 路徑，把工具缺項交給 case `requires` 做能力式 SKIP；Windows 不以全域平台條件略過所有 case。選到 `human_frontend: telnet` 時不需要 tmux/minicom。
+- `com0com_control_argv` 必須是 argv 字串陣列，不經 shell 執行。helper 介面需接受 `disconnect|reconnect --dut-pair COM20:COM21 --console-pair COM22:COM23`，只切換指定 DUT 虛擬 pair 並保留 console pair。未觀察到同一裝置快照的 `ATTACH_FAILED:FileNotFoundError`、自動 reprobe 嘗試、READY 與後續命令完成時，case 不得回 PASS。
 
 ## 分診契約（serialwrap＝受測物）
 
@@ -64,7 +66,7 @@ doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 py
 | F1 命令契約 | #23 #27 #129 #19 #15 | limits 可查、`CMD_TOO_LONG`／`CMD_CONTAINS_NEWLINE` 拒收不卡死、近上限不登出、cmd_id 不消失 | 否 |
 | F2 背壓 | #81 #128 #156 #158 | `SESSION_QUEUE_FULL` backpressure、history/capture 淘汰、recovery flush 佇列、RX 視窗飽和跨界 prompt 不失效 | 否 |
 | F3 失敗可觀測性 | #94 #16 #124 | 失敗必有非空 `error_code`＋stderr、log tail 預設取最新、錯誤指名 selector | 否 |
-| F4 狀態語義 | #34 #26 #28 | activity 分類可區分、background result-tail 不漏不重、interactive 中 line cmd 行為明確 | 否 |
+| F4 狀態語義 | #34 #26 #28 #300 | activity 分類可區分、background result-tail 不漏不重、interactive 中 line cmd 行為明確；USB 短暫斷線後精確 FileNotFoundError 可由有界 retry 接回 | 部分（#300 使用 com0com COM20:COM21 DUT pair，需 owner 控制） |
 | F5 console 共存 | #78 #7 #8 #42 #11 #53；Stage 0 待補（`f5-deferred-dropped-after-reboot`，見下節） | raw ownership 多輪 suspend/resume 不丟、deferred 不丟鍵、對端消失回收、不掛 stale pts；reboot（上下文失效）後舊按鍵不回放（BC-02） | **部分（reboot case）** |
 | F6 RPC 不凍結 | #80 #52 | 長操作中 `daemon status` 往返不凍結、雙板互不餓死 | 否 |
 | F7 檔案傳輸 | #21 #32 #161 #166 #282（`f7-push-stop-midline-clean-restart`，見下方需擁有者實跑案例） | binary round-trip md5 一致、不靜默截斷；可用 base64 或 OpenSSL 搭配 md5sum，不因只缺 base64 就 SKIP；明確 `CHECKSUM_MISMATCH` 一律為 `FAIL/test/binary_roundtrip_mismatch`，不受工具探測值影響；`PULL_PARSE_FAILED`、`MOVE_FAILED`、逾時等未完成傳輸維持環境 `SKIP`；push 預設走 #161 echo-ACK 節流（echo 停滯獨立 reason_code `transfer_echo_stall`）；停機切在 echo-paced 半行時 DUT 輸入列清除、重啟不執行殘留命令 | **部分（#282 真板相容性）** |
@@ -87,6 +89,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
+| `f4-usb-fast-reattach` | F4 | 同一裝置快照下觀察 `DETACHED`／`ATTACH_FAILED:FileNotFoundError`，重接 COM20:COM21 後必須觀察 reprobe 次數增加、自動回 READY 並完成 `command.submit`；未命中 NotFound 窗口記 SKIP，不得算 PASS | TestPilot（`allow_destructive: true`，設定 `com0com_control_argv` helper 控制 COM20:COM21，保留 COM22:COM23）；以 `--case` 單獨執行 | BLOCKED-OWNER（需 owner／指定 com0com bench 實跑） |
 | `f10-release-drain-receipt` | F10 | `device release` 的 ok 回條只在 handle 關閉後送出（外部 `open(tty)` 成功時間 ≤ 回應時間，否則 FAIL `release_receipt_before_handle_close`） | TestPilot（`allow_destructive: true`）；非 root 執行 | BLOCKED-OWNER（Stage 0 bench） |
 | `f10-release-aborts-inflight-command` | F10 | 長命令在途時 release，`COMMAND_ABORTED_IN_FLIGHT`；同 cmd_id 的 TX 重複出現 → FAIL `resend_detected` | 同上 | BLOCKED-OWNER |
 | `f5-deferred-dropped-after-reboot` | F5 | agent 命令在途時鍵入的舊按鍵，於 reboot（上下文失效）後不回放；對照組（未 reboot）須回放，否則 SKIP `insufficient_evidence` | tmux＋minicom（`requires: tmux`），`destructive=True` | BLOCKED-OWNER |
