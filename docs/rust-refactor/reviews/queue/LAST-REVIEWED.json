@@ -43,7 +43,7 @@
   "fix/288-submit-console-line-limit": "48b519b",
   "fix/279-tcp-console-lease": "b8483d9",
   "fix/290-timeout-recovery-keys": "b1fb7e6",
-  "fix/inst4-install-upgrade": "c906408",
+  "fix/inst4-install-upgrade": "7fd094b",
   "fix/281-alias-persistence": "095965a",
   "feature/304-config-wal-dir": "27578a0",
   "fix/227-keep-bridge-on-login-failure": "bb1918c",
