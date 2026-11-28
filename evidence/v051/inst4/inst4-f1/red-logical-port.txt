@@ -4,7 +4,7 @@ TEST_SHA256: 99c93ee97ac866ea50899b1e1fec7f0bc84e89e764ebb1a88cc3e7706da67c11  c
 MUTATED_SOURCE_SHA256: 288eae500dd3824c00eb0f92fbf5db851206b27205317aafd2df1c67ecf17b6e  crates/sw-cli/src/setup_cmd.rs
 CONTROLLED_MUTATION: treat the blocked built-in port 48700 as bindable
 
-   Compiling sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+   Compiling sw-cli v0.5.0 (<worktree>/crates/sw-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.90s
      Running tests/mgmt_setup.rs (/srv/thala-e/serialwrap-cargo/v051-inst4/debug/deps/mgmt_setup-dd7a029c07b21a39)
 

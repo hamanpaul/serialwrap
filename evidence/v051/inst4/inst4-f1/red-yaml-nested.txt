@@ -28,7 +28,7 @@ SOURCE_SHA256: 202bdb4bc132866174e17016f3f3485e1068b73211c648141a8bfb4c1367c27a 
    Compiling sha2 v0.10.9
    Compiling yaml-rust2 v0.10.4
    Compiling indexmap v2.11.4
-   Compiling sw-pal v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-pal)
+   Compiling sw-pal v0.5.0 (<worktree>/crates/sw-pal)
    Compiling regex-automata v0.4.18
    Compiling rustix v1.1.5
    Compiling getrandom v0.3.4
@@ -38,8 +38,8 @@ SOURCE_SHA256: 202bdb4bc132866174e17016f3f3485e1068b73211c648141a8bfb4c1367c27a 
    Compiling fastrand v2.5.0
    Compiling tempfile v3.23.0
    Compiling fancy-regex v0.16.2
-   Compiling sw-proto v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-proto)
-   Compiling sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+   Compiling sw-proto v0.5.0 (<worktree>/crates/sw-proto)
+   Compiling sw-cli v0.5.0 (<worktree>/crates/sw-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 7.31s
      Running tests/endpoint_resolve.rs (/srv/thala-e/serialwrap-cargo/v051-inst4/debug/deps/endpoint_resolve-0978b8a343434053)
 

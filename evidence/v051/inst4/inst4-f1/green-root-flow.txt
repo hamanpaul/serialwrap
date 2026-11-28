@@ -2,7 +2,7 @@ COMMAND: heavy-slot serialwrap-v051-inst4 nice -n 10 cargo test -p sw-cli --feat
 HEAD: 646c04565343877646f842fa8f4705b887b59128
 TEST_SHA256 mgmt_setup: 6d8321a69c2c4a86575436c3c0355fb3cb9da46030ceed9b2b29fefc696efafc  crates/sw-cli/tests/mgmt_setup.rs
 SOURCE_SHA256 endpoint_resolve: 600506a5fa75b4c5a8e9dbe8a27a77eb1eedf001d991941ad445ee099f6dc87b  crates/sw-cli/src/endpoint_resolve.rs
-   Compiling sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+   Compiling sw-cli v0.5.0 (<worktree>/crates/sw-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.33s
      Running tests/mgmt_setup.rs (/srv/thala-e/serialwrap-cargo/v051-inst4/debug/deps/mgmt_setup-dd7a029c07b21a39)
 

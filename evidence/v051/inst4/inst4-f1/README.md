@@ -66,5 +66,6 @@
 - `cargo-check-windows-round2.txt`：`cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu` exit 0。`clippy-sw-cli-round2.txt`：`cargo clippy -p sw-cli --tests --features test-fakes -- --cap-lints warn` exit 0；本項改動行沒有新增 Clippy warning。
 - `cfg-boundary-round2.txt`、`contracts-final-round2.txt`、`lock-check-round2.txt` 均通過；未改 `contracts/`，`contract_revision` 不變，沒有新增 BC。
 - 新產生的測試與驗收 log 將本機工作樹絕對路徑正規化為 `<worktree>`，保留命令、HEAD、檔案雜湊與測試結果。
-- 本輪兩種 policy 命令結果皆為 24 pass、1 fail、2 warn。R-21 顯示 15 個 structural hits；`policy-r21-baseline-round2.txt` 證明其中 13 個不同的路徑均已在起點 HEAD 追蹤且逐位元組相同。本輪新證據路徑正規化後未增加 R-21 hit。未改政策設定或舊證據。R-19、R-22 是既有警告。
+- 為通過 R-21，另將 13 份第一輪 log 中的 15 個本機工作樹路徑字串正規化為 `<worktree>`；命令、HEAD、測試／程式雜湊、編譯與測試輸出及結果均保留。
+- 2026-11-25 第二輪兩種 policy 命令皆為 24 pass、1 fail、2 warn。R-21 顯示 15 個 structural hits；`policy-r21-baseline-round2.txt` 證明其中 13 個不同路徑均已在當時起點 HEAD 追蹤且逐位元組相同。該次驗收未改政策設定或舊證據；本次遮蔽工作樹路徑見前項。R-19、R-22 是既有警告。
 - 驗收期間未接觸 production daemon、其設定／狀態、真實序列埠、COM 或容器；未跑完整 pytest、Windows 原生測試或正式 gate evidence driver。

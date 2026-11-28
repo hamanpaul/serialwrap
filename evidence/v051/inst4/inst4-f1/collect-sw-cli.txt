@@ -4,7 +4,7 @@ TEST_SHA256: 99c93ee97ac866ea50899b1e1fec7f0bc84e89e764ebb1a88cc3e7706da67c11  c
 TEST_SHA256: 8d0390556f83f73bdeeb57f0d1a97fdc4db600418cef2e09e67222bea119b217  crates/sw-cli/tests/endpoint_resolve.rs
 SOURCE_SHA256: e65cc3ca7b2a8f6ca70f4c12456d3d47912c1eb4b484c94bf2654d8382bbf091  crates/sw-cli/src/rollback.rs
 SOURCE_SHA256: b4f9c4ff6f90577b41392cb06297b4029287c48e765547de09f427750f9e4d71  crates/sw-cli/src/endpoint_resolve.rs
-   Compiling sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+   Compiling sw-cli v0.5.0 (<worktree>/crates/sw-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 7.49s
      Running unittests src/lib.rs (/srv/thala-e/serialwrap-cargo/v051-inst4/debug/deps/sw_cli-c1bcd3da7d2a83f2)
 install_layout::embedded_stamp_tests::invalid_stamp_is_ignored: test

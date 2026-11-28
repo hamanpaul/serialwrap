@@ -274,7 +274,7 @@ warning: constant `RELEASE` is never used
 
 warning: `sw-daemon` (test "handoff_stop") generated 16 warnings
 warning: `sw-daemon` (test "daemon_process") generated 3 warnings
-    Checking sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+    Checking sw-cli v0.5.0 (<worktree>/crates/sw-cli)
 warning: fields `id` and `op` are never read
    --> crates/sw-proto/tests/common/mod.rs:113:9
     |

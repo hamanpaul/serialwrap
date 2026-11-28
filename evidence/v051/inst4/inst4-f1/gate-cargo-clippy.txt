@@ -2379,7 +2379,7 @@ warning: useless conversion to the same type: `&str`
     |
     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#useless_conversion
 
-    Checking sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-inst4/crates/sw-cli)
+    Checking sw-cli v0.5.0 (<worktree>/crates/sw-cli)
 warning: `sw-cli` (test "run_process") generated 11 warnings (10 duplicates) (run `cargo clippy --fix --test "run_process" -p sw-cli -- --cap-lints warn` to apply 1 suggestion)
 warning: `sw-cli` (test "mgmt_graceful_stop") generated 29 warnings (10 duplicates) (run `cargo clippy --fix --test "mgmt_graceful_stop" -p sw-cli -- --cap-lints warn` to apply 1 suggestion)
 warning: `sw-cli` (test "mgmt_supervision_switch") generated 12 warnings (10 duplicates) (run `cargo clippy --fix --test "mgmt_supervision_switch" -p sw-cli -- --cap-lints warn` to apply 2 suggestions)
