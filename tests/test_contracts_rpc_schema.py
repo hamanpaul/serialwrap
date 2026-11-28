@@ -204,7 +204,9 @@ def test_session_public_order_matches_runtime():
     # 依平台決定期望集合，而非一律剔除，否則 Windows 原生執行會誤判。
     from sw_core.uart_io import _pty_available
 
-    conditional_absent = {"console_endpoint"} if _pty_available() else set()
+    conditional_absent = {"transport_health"}
+    if _pty_available():
+        conditional_absent.add("console_endpoint")
     filtered_order = [k for k in order if k not in conditional_absent and k not in pending_fields]
     assert runtime_keys == filtered_order
 
@@ -279,6 +281,73 @@ def test_python_alias_list_actual_response_validates_rpc_schema(tmp_path: Path, 
         jsonschema.validate(instance=response, schema=result_schema)
     finally:
         svc.stop()
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_i267_transport_stall_is_session_self_test_branch():
+    """BC-21 分支必須附於 session.self_test，且可驗證真回應形狀與鍵序。"""
+    import jsonschema
+    from sw_core.session_manager import SessionRuntime
+    from sw_core.config import SessionProfile
+
+    schema = _schema()
+    self_test = schema["x-methods"]["session.self_test"]["result"]
+    branch = next(
+        (
+            item
+            for item in self_test["oneOf"]
+            if item.get("x-branch") == "TRANSPORT_STALL"
+        ),
+        None,
+    )
+    assert branch is not None
+    assert not any(
+        item.get("x-branch") == "TRANSPORT_STALL"
+        for item in schema["x-methods"]["session.recover"]["result"]["oneOf"]
+    )
+
+    health = {
+        "status": "stall_suspected",
+        "evidence": ["rx_silence", "confirmed_tx_without_rx"],
+        "rx_age_s": 60.0,
+        "tx_wait_s": 10.0,
+        "bridge_generation": 1,
+        "busid": "1-3",
+        "corroboration": "not_collected",
+        "hint": "疑似 transport stall，未收集 kernel 佐證",
+    }
+    prof = SessionProfile(
+        profile_name="p",
+        com="COM0",
+        act_no=1,
+        alias="test",
+        device_by_id="usb-test",
+        platform="shell",
+    )
+    session = SessionRuntime(session_id="p:COM0", profile=prof).to_public_dict()
+    session["state"] = "ATTACHED"
+    session["bridge_generation"] = 1
+    session["transport_health"] = health
+    response = {
+        "ok": True,
+        "classification": "TRANSPORT_STALL",
+        "session": session,
+        "attached_real_path": "/dev/ttyUSB0",
+        "current_real_path": "/dev/ttyUSB0",
+        "attached_vtty": None,
+        "bridge_generation": 1,
+        "transport_health": health,
+        "recommended_action": "check_host_transport",
+        "interactive_owner": None,
+        "human_attached": False,
+        "human_active": False,
+        "recovery_mode": False,
+        "command_capable": False,
+    }
+    resolver = jsonschema.RefResolver.from_schema(schema)
+    jsonschema.validate(instance=response, schema=branch, resolver=resolver)
+    assert list(response) == branch["x-order"]
 
 
 @pytest.mark.core_portable

@@ -13679,6 +13679,7 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
     let sid = r.mgr.resolve("COM0").unwrap();
     let initial = r.session("COM0").unwrap();
     let writes_before = r.fs.writes();
+    let release_commit = r.release_commit_receipt();
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
     let (go_tx, go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
@@ -13762,6 +13763,9 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
         dev.close_count() == closes + 1 && !dev.is_open()
             && r.mgr.retired_drains_for_test(&sid).is_empty()
     });
+    release_commit
+        .recv_timeout(Duration::from_secs(5))
+        .expect("該次 release 持久化未回報提交完成");
     let session = r.session("COM0").unwrap();
     assert_eq!(s(&session, "state"), "RELEASED", "遲到成功必須完成在途 release");
     assert_eq!(session.get("drain_stalled"), Some(&PyValue::Bool(false)));

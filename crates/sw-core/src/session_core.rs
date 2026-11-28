@@ -347,6 +347,12 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：查詢 retired drains 的 epoch 列表。
     #[cfg(feature = "test-fakes")]
     RetiredDrainsForTest,
+    /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
+    #[cfg(feature = "test-fakes")]
+    SetUsbBusidForTest(Option<String>),
+    /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
+    #[cfg(feature = "test-fakes")]
+    PassiveTransportSnapshotForTest,
 }
 
 /// `SessionCore::on_event` 的輸出效果；由 actor executor 執行（sans-IO）。
@@ -1826,6 +1832,69 @@ impl SessionCore {
         PyValue::Dict(d)
     }
 
+    fn passive_transport_health(&self, now: Mono) -> Option<PyValue> {
+        if self.recovering
+            || self.stop.is_some()
+            || self.is_passthrough()
+            || !matches!(self.state, SessionState::Attached | SessionState::Ready)
+        {
+            return None;
+        }
+        let epoch = self.generations.conn_epoch?;
+        let input = self.deps.rx.passive_transport_snapshot(epoch, now)?;
+        let health = crate::transport_stall::classify_passive_transport(input)?;
+        let busid = if health.status
+            == crate::transport_stall::PassiveTransportStatus::StallSuspected
+        {
+            self.open_real_path
+                .as_deref()
+                .or(self.attached_real_path.as_deref())
+                .or(self.known_real_path.as_deref())
+                .and_then(|path| self.usb.usb_busid(path))
+        } else {
+            None
+        };
+        let hint = crate::transport_stall::passive_transport_hint(
+            health,
+            busid.as_deref(),
+            self.path_flavor == sw_pal::PalPathFlavor::Windows,
+        );
+        let evidence = match health.status {
+            crate::transport_stall::PassiveTransportStatus::RxQuiet => {
+                vec![PyValue::from("rx_silence")]
+            }
+            crate::transport_stall::PassiveTransportStatus::StallSuspected => vec![
+                PyValue::from("rx_silence"),
+                PyValue::from("confirmed_tx_without_rx"),
+            ],
+        };
+        let mut out = PyDict::new();
+        out.insert("status", PyValue::from(health.status.as_str()));
+        out.insert("evidence", PyValue::from(evidence));
+        out.insert(
+            "rx_age_s",
+            PyValue::Float(py_round(health.rx_age_s, 1)),
+        );
+        out.insert(
+            "tx_wait_s",
+            health
+                .tx_wait_s
+                .map(|wait| PyValue::Float(py_round(wait, 1)))
+                .unwrap_or(PyValue::Null),
+        );
+        out.insert(
+            "bridge_generation",
+            py_int(self.generations.bridge_generation as i128),
+        );
+        out.insert("busid", option_string(busid.as_deref()));
+        out.insert(
+            "corroboration",
+            PyValue::from("not_collected"),
+        );
+        out.insert("hint", PyValue::from(hint));
+        Some(PyValue::Dict(out))
+    }
+
     /// 02 §6.1 欄位順序的 `SessionPublic`＋SC-04 兩欄。
     pub fn public(&self, now: Mono, ctx: &PublicCtx) -> PyDict {
         let (rx_bytes, rx_rate) = if self.generations.conn_epoch.is_some() {
@@ -1911,6 +1980,9 @@ impl SessionCore {
             "bridge_generation",
             py_int(self.generations.bridge_generation as i128),
         );
+        if let Some(health) = self.passive_transport_health(now) {
+            out.insert("transport_health", health);
+        }
         out.insert("recovering", PyValue::from(self.recovering));
         out.insert(
             "interactive_session_id",
@@ -2966,6 +3038,15 @@ impl SessionCore {
             self.quiet_since = None;
         }
         self.state = state;
+        if !self.is_passthrough()
+            && matches!(self.state, SessionState::Attached | SessionState::Ready)
+        {
+            if let Some(epoch) = self.generations.conn_epoch {
+                self.deps.rx.start_transport_monitoring(epoch);
+            }
+        } else {
+            self.deps.rx.stop_transport_monitoring();
+        }
         self.sync_tcp_console_lease(now);
     }
 
@@ -3720,6 +3801,29 @@ impl SessionCore {
             SessionRequest::ForceStateForTest(state) => {
                 self.set_state(state, now);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::SetUsbBusidForTest(busid) => {
+                self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::PassiveTransportSnapshotForTest => {
+                let snapshot = self
+                    .generations
+                    .conn_epoch
+                    .and_then(|epoch| self.deps.rx.passive_transport_snapshot(epoch, now));
+                vec![Effect::Reply(
+                    reply,
+                    Ok(pydict! {
+                        "monitoring" => PyValue::from(snapshot.is_some()),
+                        "tx_finish_count" => py_int(self.deps.rx.passive_tx_finish_count_for_test() as i128),
+                        "first_unanswered_tx_mono" => snapshot
+                            .and_then(|input| input.first_unanswered_tx_mono)
+                            .map(|value| py_int(value as i128))
+                            .unwrap_or(PyValue::Null),
+                    }),
+                )]
             }
             SessionRequest::InteractiveSend {
                 interactive_id,
@@ -9566,6 +9670,14 @@ impl SessionCore {
     pub(crate) fn self_test_pre_probe(&self, ctx: &SelfTestCtx) -> Result<PyDict, NeedProbe> {
         let now = ctx.now;
         let session = self.session_value(now);
+        let transport_stall = match &session {
+            PyValue::Dict(session) => session.get("transport_health").filter(|health| {
+                matches!(health, PyValue::Dict(health)
+                    if health.get("status").and_then(PyValue::as_str) == Some("stall_suspected"))
+            }),
+            _ => None,
+        }
+        .cloned();
         if self.state == SessionState::Released {
             let (pids, unknown) = match &ctx.holder {
                 Some(holder) => (holder.pids.clone(), holder.holder_unknown),
@@ -9737,6 +9849,26 @@ impl SessionCore {
                     {
                         extra.push(("rx_bytes_last_10s", py_int(flood as i128)));
                         ("RX_FLOOD", "wait")
+                    } else if let Some(health) = transport_stall.as_ref() {
+                        if self.quiet.quiet_active(now)
+                            || self.quiet.boot_evidence_wait_active(now)
+                        {
+                            ("AUTOBOOT_QUIET", "wait")
+                        } else if self.self_test_busy(now) {
+                            let classification = if self
+                                .lease
+                                .as_ref()
+                                .is_some_and(|lease| !lease.is_human() && !lease.expired(now))
+                            {
+                                "SESSION_INTERACTIVE_BUSY"
+                            } else {
+                                "SESSION_BUSY"
+                            };
+                            (classification, "wait")
+                        } else {
+                            extra.push(("transport_health", health.clone()));
+                            ("TRANSPORT_STALL", "check_host_transport")
+                        }
                     } else {
                         ("ATTACHED_NOT_READY", "console_attach")
                     }
@@ -9748,8 +9880,14 @@ impl SessionCore {
                 "session" => session.clone(),
             };
             Self::extend_pairs(&mut out, bridge_keys());
+            let transport_first = classification == "TRANSPORT_STALL";
+            if transport_first {
+                Self::extend_pairs(&mut out, extra.clone());
+            }
             out.insert("recommended_action", PyValue::from(action));
-            Self::extend_pairs(&mut out, extra);
+            if !transport_first {
+                Self::extend_pairs(&mut out, extra);
+            }
             Self::extend_pairs(&mut out, lease_ctx.clone());
             return Ok(out);
         }
@@ -9757,6 +9895,11 @@ impl SessionCore {
         // （self-test gate 不豁免），非同步 reboot 的證據等待（G8，#243）同樣不送 nonce probe。
         if self.quiet.quiet_active(now) || self.quiet.boot_evidence_wait_active(now) {
             return Ok(simple("AUTOBOOT_QUIET", "wait", Vec::new()));
+        }
+        if let Some(health) = transport_stall.filter(|_| !self.self_test_busy(now)) {
+            let mut extra = bridge_keys();
+            extra.push(("transport_health", health));
+            return Ok(simple("TRANSPORT_STALL", "check_host_transport", extra));
         }
         Err(NeedProbe {
             probe: String::new(),

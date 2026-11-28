@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 21,
+  "x-catalog-revision": 22,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -62,6 +62,83 @@
     "FLUSHED_BY_SHUTDOWN": "AdmissionGate 已凍結後，有副作用 RPC 在任何副作用前遭拒；reason:\"handoff_frozen\""
   },
   "$defs": {
+    "TransportHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-order": [
+        "status",
+        "evidence",
+        "rx_age_s",
+        "tx_wait_s",
+        "bridge_generation",
+        "busid",
+        "corroboration",
+        "hint"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "rx_quiet",
+            "stall_suspected"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "rx_silence",
+              "confirmed_tx_without_rx"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "x-note": "rx_quiet 僅有 rx_silence；stall_suspected 另有 confirmed_tx_without_rx"
+        },
+        "rx_age_s": {
+          "type": "number",
+          "minimum": 60,
+          "x-unit": "s"
+        },
+        "tx_wait_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "x-note": "rx_quiet 為 null；stall_suspected 為首筆有效、未獲 RX 的已確認 TX 完成後等待秒數"
+        },
+        "bridge_generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "busid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-note": "僅由可信 UsbTopology 解析到同裝置 busid 時在疑似停流附值；本輪不做 kernel 佐證"
+        },
+        "corroboration": {
+          "type": "string",
+          "const": "not_collected",
+          "x-note": "本輪只回疑似；不可解讀為已證實 USB STALL"
+        },
+        "hint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "evidence",
+        "rx_age_s",
+        "tx_wait_s",
+        "bridge_generation",
+        "busid",
+        "corroboration",
+        "hint"
+      ]
+    },
     "SessionPublic": {
       "type": "object",
       "x-order": [
@@ -82,6 +159,7 @@
         "vtty",
         "attached_real_path",
         "bridge_generation",
+        "transport_health",
         "recovering",
         "interactive_session_id",
         "foreground_busy",
@@ -211,6 +289,10 @@
         },
         "bridge_generation": {
           "type": "integer"
+        },
+        "transport_health": {
+          "$ref": "#/$defs/TransportHealth",
+          "x-conditional": "僅非 passthrough 的有效 ATTACHED／READY bridge；同世代曾收非空 RX 且靜默至少 60 秒。欄位缺席不代表已驗證 transport 正常"
         },
         "recovering": {
           "type": "boolean"
@@ -6678,6 +6760,105 @@
           },
           {
             "type": "object",
+            "x-branch": "TRANSPORT_STALL",
+            "x-order": [
+              "ok",
+              "classification",
+              "session",
+              "attached_real_path",
+              "current_real_path",
+              "attached_vtty",
+              "bridge_generation",
+              "transport_health",
+              "recommended_action",
+              "interactive_owner",
+              "human_attached",
+              "human_active",
+              "recovery_mode",
+              "command_capable"
+            ],
+            "properties": {
+              "ok": {
+                "type": "boolean",
+                "const": true
+              },
+              "classification": {
+                "type": "string",
+                "const": "TRANSPORT_STALL"
+              },
+              "session": {
+                "$ref": "#/$defs/SessionPublic"
+              },
+              "attached_real_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_real_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "attached_vtty": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bridge_generation": {
+                "type": "integer"
+              },
+              "transport_health": {
+                "$ref": "#/$defs/TransportHealth",
+                "x-note": "與巢狀 session.transport_health 使用同一次觀測快照"
+              },
+              "recommended_action": {
+                "type": "string",
+                "const": "check_host_transport"
+              },
+              "interactive_owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "human_attached": {
+                "type": "boolean",
+                "x-updated-by": "請求當下由 lease.owner 是否以 human: 開頭判定"
+              },
+              "human_active": {
+                "type": "boolean",
+                "x-unit": "s（判定窗 HUMAN_ACTIVE_WINDOW_S=60.0）",
+                "x-updated-by": "請求當下由最後 human 輸入時間判定"
+              },
+              "recovery_mode": {
+                "type": "boolean"
+              },
+              "command_capable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ok",
+              "classification",
+              "session",
+              "attached_real_path",
+              "current_real_path",
+              "attached_vtty",
+              "bridge_generation",
+              "transport_health",
+              "recommended_action",
+              "interactive_owner",
+              "human_attached",
+              "human_active",
+              "recovery_mode",
+              "command_capable"
+            ]
+          },
+          {
+            "type": "object",
             "x-branch": "RELEASED",
             "x-order": [
               "ok",
@@ -8103,7 +8284,7 @@
           "what": "Python 0.4.x 送 ready_probe（${nonce} 換成 uuid4 前 8 碼）；Rust 0.5.1 送 POSIX shell 執行框架（source system:self_test），執行標記不在 TX；TX 非冪等",
           "when": "on_success",
           "idempotent": false,
-          "x-condition": "僅於未命中早退分類（SESSION_NOT_FOUND／RELEASED／SESSION_RECOVERING／HUMAN_INTERACTIVE_ACTIVE／DEVICE_MISSING／DEVICE_REBOUND_REQUIRED／BRIDGE_DOWN／VTTY_STALE／AUTOBOOT_QUIET）時才送出；Rust SESSION_BUSY／SESSION_INTERACTIVE_BUSY 分支被動回覆且零 probe TX",
+          "x-condition": "僅於未命中早退分類（SESSION_NOT_FOUND／RELEASED／TRANSPORT_STALL／SESSION_RECOVERING／HUMAN_INTERACTIVE_ACTIVE／DEVICE_MISSING／DEVICE_REBOUND_REQUIRED／BRIDGE_DOWN／VTTY_STALE／AUTOBOOT_QUIET）時才送出；Rust SESSION_BUSY／SESSION_INTERACTIVE_BUSY 與 TRANSPORT_STALL 分支被動回覆且零 probe TX",
           "x-uart-tx": "possible"
         },
         {

@@ -364,6 +364,60 @@ impl CoreHarness {
             .expect("目前沒有 bridge epoch")
     }
 
+    /// 經目前真 `IoWorker` 的 TxWriter 排入測試 job，回覆由呼叫端決定性等待。
+    pub fn worker_tx_start(
+        &self,
+        op: u64,
+        class: sw_core::tx_writer::TxClass,
+        log: bool,
+        payload: &[u8],
+    ) -> (TxWriterHandle, Receiver<sw_core::tx_writer::TxReport>) {
+        let epoch = self.epoch();
+        let worker = self
+            .workers
+            .get(&epoch)
+            .expect("目前 bridge epoch 應有 IoWorker");
+        let permit = sw_core::tx_writer::TxPermit {
+            op_id: sw_core::tx_writer::OpId(op),
+            epoch,
+            owner_gen: self.core.generations().owner_gen,
+            fsm_gen: self.core.generations().fsm_gen,
+            class,
+            source: "agent:i267".into(),
+            cmd_id: None,
+            log,
+            input_epoch: Some(self.fence.with(|state| state.input_epoch)),
+            replay_hold: None,
+            probe_id: None,
+        };
+        let (reply, report) = bounded(1);
+        let handle = worker.tx().clone();
+        handle
+            .jobs
+            .send(sw_core::tx_writer::TxJob {
+                permit,
+                payload: payload.to_vec(),
+                reply,
+                aggregate: None,
+            })
+            .expect("writer job 應可送出");
+        (handle, report)
+    }
+
+    /// 經目前真 `IoWorker` 的 TxWriter 提交測試 job；供被動健康證據鎖定實際 writer 接線。
+    pub fn worker_tx_report(
+        &self,
+        op: u64,
+        class: sw_core::tx_writer::TxClass,
+        log: bool,
+        payload: &[u8],
+    ) -> sw_core::tx_writer::TxReport {
+        let (handle, report) = self.worker_tx_start(op, class, log, payload);
+        handle
+            .wait_report(&report)
+            .expect("writer 應回傳 TxReport")
+    }
+
     /// 同時推進 wall（SystemTime 跳動）與 FakeClock 的 wall；mono 不動（Review Focus 4）。
     pub fn jump_wall_us(&mut self, delta_us: i64) {
         let next = self.wall_us.load(Ordering::SeqCst) + delta_us;
