@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,8 +76,37 @@ fn event_rig() -> EventRig {
 struct WindowRig {
     service: ServiceRig,
     device: sw_pal::fakes::serial::FakeDevice,
+    rx_observer: Arc<RecordingRxObserver>,
     _event: EventRig,
     _log_dir: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct RecordingRxObserver {
+    chunks: Mutex<Vec<Vec<u8>>>,
+}
+
+impl RecordingRxObserver {
+    fn chunk_count(&self) -> usize {
+        self.chunks.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn chunk_is(&self, index: usize, expected: &[u8]) -> bool {
+        self.chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index)
+            .is_some_and(|chunk| chunk == expected)
+    }
+}
+
+impl sw_core::uart_bridge::RxObserver for RecordingRxObserver {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        self.chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(data.to_vec());
+    }
 }
 
 fn build_window_rig() -> WindowRig {
@@ -102,7 +131,9 @@ fn build_window_rig_with_readiness(ready: bool) -> WindowRig {
     if ready {
         support::install_shell_replies(&device);
     }
-    let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> = vec![event.engine.clone()];
+    let rx_observer = Arc::new(RecordingRxObserver::default());
+    let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
+        vec![event.engine.clone(), rx_observer.clone()];
     let service = ServiceRig::build_with_env_serial_console_observers(
         RigSpec {
             yaml: profile,
@@ -120,6 +151,7 @@ fn build_window_rig_with_readiness(ready: bool) -> WindowRig {
     WindowRig {
         service,
         device,
+        rx_observer,
         _event: event,
         _log_dir: log_dir,
     }
@@ -1297,7 +1329,7 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
         rx_start + first_echo.len(),
         "第一筆超限 secret echo 與行尾已由 reader 消耗",
     );
-    wait_event_rule_recorded(&rig, "o.overflow-secret-masked", 1);
+    wait_event_rule_completed(&rig, "o.overflow-secret-masked", 1);
     let second_echo = [second.as_slice(), b"\r\n"].concat();
     rig.device.push_rx(&second_echo);
     wait_controlled_rx(
@@ -1305,7 +1337,7 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
         rx_start + first_echo.len() + second_echo.len(),
         "第一個行尾後仍須遮罩第二筆超限 secret echo",
     );
-    wait_event_rule_recorded(&rig, "o.overflow-secret-masked", 2);
+    wait_event_rule_completed(&rig, "o.overflow-secret-masked", 2);
     rig.service.settle();
 
     let expected_rx = [
@@ -1754,38 +1786,93 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
 
 #[test]
 fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
-    let (rig, _client_id, console, _log_path) = prompted_secret_rig();
+    let first_line = b"unblocked-input-123";
+    let first_line_masked = "*".repeat(first_line.len());
+    let (rig, _client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("blocked-progress-plain", "unblocked-input-123"),
+        ("blocked-progress-masked", &first_line_masked),
+    ]);
     rig.device
-        .script_write(vec![FakeWriteStep::AcceptThenWouldBlock(3)]);
+        .script_write(vec![FakeWriteStep::AcceptThenWouldBlock(0)]);
 
     let tx_start = rig.device.tx_len();
     console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
     assert!(
         rig.device.wait_paused(Duration::from_secs(3)),
-        "human TX 應在接受前綴後停在 would-block"
+        "human TX 應在 0 bytes 已送出時停在 would-block"
     );
     assert_eq!(
         rig.device.tx_since(tx_start),
-        RAW_SECRET.as_bytes()[..3],
-        "would-block 前只能確認前三個 bytes"
+        b"",
+        "would-block 期間不得已送出任何 secret byte"
     );
 
-    let progress = b"unblocked-input-123";
-    let visible_progress = vec![b'*'; progress.len()];
-    rig.device.push_rx(progress);
-    let deadline = Instant::now() + Duration::from_millis(500);
-    let mut published_during_pause = false;
-    while Instant::now() < deadline {
-        if console
-            .written()
-            .windows(visible_progress.len())
-            .any(|window| window == visible_progress)
-        {
-            published_during_pause = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
+    let second_line = b"later-output";
+    let progress = [
+        first_line.as_slice(),
+        b"\r\n".as_slice(),
+        second_line.as_slice(),
+        b"\r\n".as_slice(),
+    ]
+    .concat();
+    let expected_rx = [
+        vec![b'*'; first_line.len()],
+        b"\r\n".to_vec(),
+        vec![b'*'; second_line.len()],
+        b"\r\n".to_vec(),
+    ]
+    .concat();
+    let expected_log = [
+        vec![b'*'; first_line.len()],
+        b"\n".to_vec(),
+        vec![b'*'; second_line.len()],
+        b"\n".to_vec(),
+    ]
+    .concat();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&progress);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + progress.len(),
+        "0-byte would-block 期間 reader 消費完所有 DUT 輸出",
+    );
+    assert_eq!(
+        rig.device.rx_bytes_read(),
+        rx_start + progress.len(),
+        "reader 消費的 RX byte 數必須與 DUT 輸入相同"
+    );
+    wait_event_rule_completed(&rig, "o.blocked-progress-masked", 1);
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_rx,
+        Some(&expected_log),
+        "blocked-progress-masked",
+        1,
+        &["blocked-progress-plain"],
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        b"",
+        "DUT RX 前進期間 secret TX 仍須維持 0 bytes"
+    );
 
     let manager = rig.service.mgr.clone();
     let stop = thread::spawn(move || manager.shutdown(Duration::from_secs(3)));
@@ -1795,14 +1882,165 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
     }
 
     assert!(
-        published_during_pause,
-        "TX writer 等待可寫期間，reader 仍須發布窗口遮罩後資料：{:?}",
-        console.written()
+        rig.device.rx_bytes_read() >= rx_start + progress.len(),
+        "TX writer 等待可寫期間，reader 必須持續前進"
     );
     assert!(
         drained.iter().all(|(_, ok)| *ok),
         "TX would-block 後 shutdown 應收斂：{drained:?}"
     );
+}
+
+#[test]
+fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
+    let access_content = b"Access granted: DUT is ready";
+    let masked_access_probe = "*".repeat(access_content.len());
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("interleave-access-plain", "Access granted"),
+        ("interleave-access-masked", &masked_access_probe),
+        ("interleave-prompt-plain", "root@t:/#"),
+        ("interleave-general-plain", "ordinary-output"),
+    ]);
+    rig.device.set_loopback(false);
+    rig.device
+        .script_write(vec![FakeWriteStep::AcceptThenWouldBlock(RAW_SECRET.len() + 1)]);
+
+    let tx_start = rig.device.tx_len();
+    let tx = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    console.push_input(&tx);
+    assert!(
+        rig.device.wait_paused(Duration::from_secs(3)),
+        "writer 應在 UART 已接受 secret 與換行後、write_gated 返回前暫停"
+    );
+    wait_tx(
+        &rig,
+        tx_start + tx.len(),
+        "受控交錯點確認 UART 已接受 secret 與換行",
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        tx,
+        "writer 暫停時 UART 應已接受完整 secret TX 與 CR"
+    );
+
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let first_echo = [vec![b'*'; RAW_SECRET.len()], b"\r\n".to_vec()].concat();
+    let first_echo_log = [vec![b'*'; RAW_SECRET.len()], b"\n".to_vec()].concat();
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&[RAW_SECRET.as_bytes(), b"\r\n"].concat());
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + RAW_SECRET.len() + 2,
+        "writer 尚未返回時 reader 已處理密碼回顯行尾",
+    );
+    support::wait_until_within("writer 未返回時 echo 已進入四個 RX 出口", Duration::from_secs(3), || {
+        let wal = decode_rx_wal(&read_wal(&rig));
+        let mirror = rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .unwrap_or_default();
+        let console_bytes = console.written();
+        let log = std::fs::read_to_string(Path::new(&log_path)).unwrap_or_default();
+        wal.get(wal_start..) == Some(first_echo.as_slice())
+            && mirror.get(mirror_start..) == Some(first_echo.as_slice())
+            && console_bytes.get(console_start..) == Some(first_echo.as_slice())
+            && log.as_bytes().get(log_start..) == Some(first_echo_log.as_slice())
+    });
+    wait_event_rule_completed(&rig, "o.racy-secret-masked", 1);
+    assert!(
+        rig.device.wait_paused(Duration::from_millis(1)),
+        "writer 必須仍停在 UART 寫出後、write_gated 返回前"
+    );
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &first_echo,
+        &first_echo,
+        Some(&first_echo_log),
+        "racy-secret-masked",
+        1,
+        &["racy-secret-plain", "interleave-access-plain"],
+    );
+
+    rig.device.release_pause();
+    wait_tx(&rig, tx_start + tx.len(), "解除 pause 後 secret writer 返回");
+    wait_secret_meta_count(&rig, &client_id, 1);
+
+    let follow_wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let follow_mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let follow_console_start = console.written().len();
+    let follow_log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let extra_masked = [access_content.as_slice(), b"\r\n".as_slice()].concat();
+    let prompt_and_output = b"root@t:/#\r\nordinary-output\r\n";
+    let echo_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&extra_masked);
+    wait_controlled_rx(
+        &rig.device,
+        echo_start + extra_masked.len(),
+        "writer 返回後僅多遮一行一般輸出",
+    );
+    wait_event_rule_completed(&rig, "o.interleave-access-masked", 1);
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(prompt_and_output);
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + prompt_and_output.len(),
+        "多遮一行結束後 prompt 與一般輸出經 reader",
+    );
+    rig.service.settle();
+
+    let expected_follow_rx = [
+        vec![b'*'; access_content.len()],
+        b"\r\n".to_vec(),
+        prompt_and_output.to_vec(),
+    ]
+    .concat();
+    let expected_log = [
+        vec![b'*'; access_content.len()],
+        b"\n".to_vec(),
+        b"root@t:/#\nordinary-output\n".to_vec(),
+    ]
+    .concat();
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        follow_wal_start,
+        follow_mirror_start,
+        follow_console_start,
+        follow_log_start,
+        &expected_follow_rx,
+        &expected_follow_rx,
+        Some(&expected_log),
+        "interleave-access-masked",
+        1,
+        &["interleave-access-plain"],
+    );
+    wait_event_rule_completed(&rig, "o.interleave-prompt-plain", 1);
+    wait_event_rule_completed(&rig, "o.interleave-general-plain", 1);
 }
 
 #[test]
@@ -1892,32 +2130,148 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
     console.push_input(b"\r");
     wait_tx(&rig, tx_start + secret.len() + 1, "secret stream 最後換行");
     wait_secret_meta_count(&rig, &client_id, chunks.len());
+    rig.service.settle();
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
-    let echo = [secret.as_slice(), b"\r\n"].concat();
     let echo_start = rig.device.rx_bytes_read();
-    rig.device.push_rx(&echo);
-    wait_controlled_rx(
-        &rig.device,
-        echo_start + echo.len(),
-        "超過 1024 bytes 的完整 secret echo 經過 reader",
-    );
-    let expected_rx = [vec![b'*'; secret.len()], b"\r\n".to_vec()].concat();
+    let observer_start = rig.rx_observer.chunk_count();
+    let wal_file_start = read_wal(&rig).len();
+    let mut wal_cursor = wal_file_start;
+    let mut observed_wal_rx = Vec::with_capacity(secret.len());
+    let mut expected_rx = Vec::with_capacity(secret.len() + 2);
+    for (index, byte) in secret.iter().enumerate() {
+        rig.device.push_rx(&[*byte]);
+        expected_rx.push(b'*');
+        support::wait_until_within(
+            "over-cap 每個 echo byte 逐步到達四個 RX sink 與 EventEngine",
+            Duration::from_secs(3),
+            || {
+                let console_bytes = console.written();
+                let wal = read_wal(&rig);
+                if let Some(appended) = wal.as_bytes().get(wal_cursor..) {
+                    let appended_rx = decode_rx_wal(
+                        std::str::from_utf8(appended).expect("WAL UTF-8"),
+                    );
+                    if !appended_rx.is_empty() {
+                        observed_wal_rx.extend_from_slice(&appended_rx);
+                        wal_cursor = wal.len();
+                    }
+                }
+                let mirror_bytes = rig
+                    .service
+                    .wfs
+                    .contents(&rig.service.wal.mirror_path())
+                    .unwrap_or_default();
+                let log_bytes = std::fs::read_to_string(Path::new(&log_path))
+                    .unwrap_or_default();
+                let expected_log_prefix = expected_rx.as_slice();
+                console_bytes.get(console_start..) == Some(expected_rx.as_slice())
+                    && observed_wal_rx == expected_rx
+                    && mirror_bytes.get(mirror_start..) == Some(expected_rx.as_slice())
+                    && log_bytes.as_bytes().get(log_start..) == Some(expected_log_prefix)
+                    && rig.rx_observer.chunk_count() > observer_start + index
+            },
+        );
+        assert_eq!(
+            rig.device.rx_bytes_read(),
+            echo_start + index + 1,
+            "over-cap reader 必須逐 byte 按序消費 RX"
+        );
+        let console_bytes = console.written();
+        let mirror_bytes = rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .expect("raw.mirror.log");
+        let log_bytes = std::fs::read_to_string(Path::new(&log_path)).expect("agent log");
+        assert_eq!(
+            console_bytes.get(console_start..),
+            Some(expected_rx.as_slice()),
+            "console 在 RX byte {index} 必須只有依序遮罩的前綴"
+        );
+        assert_eq!(
+            observed_wal_rx,
+            expected_rx,
+            "WAL 在 RX byte {index} 必須只有依序遮罩的前綴"
+        );
+        assert_eq!(
+            mirror_bytes.get(mirror_start..),
+            Some(expected_rx.as_slice()),
+            "mirror 在 RX byte {index} 必須只有依序遮罩的前綴"
+        );
+        assert_eq!(
+            log_bytes.as_bytes().get(log_start..),
+            Some(expected_rx.as_slice()),
+            "agent log 在 RX byte {index} 必須只有依序遮罩的前綴"
+        );
+        assert!(
+            rig.rx_observer.chunk_is(observer_start + index, b"*"),
+            "EventEngine 處理後送往下一個 observer 的 over-cap RX byte {index} 必須已遮罩"
+        );
+    }
+    rig.device.push_rx(b"\r\n");
+    expected_rx.extend_from_slice(b"\r\n");
     let expected_log = [vec![b'*'; secret.len()], b"\n".to_vec()].concat();
+    support::wait_until_within(
+        "over-cap 完整 echo 逐 byte 同步到四個 RX 出口",
+        Duration::from_secs(3),
+        || {
+            console.written().get(console_start..) == Some(expected_rx.as_slice())
+                && decode_rx_wal(&read_wal(&rig)).get(wal_start..)
+                    == Some(expected_rx.as_slice())
+                && rig
+                    .service
+                    .wfs
+                    .contents(&rig.service.wal.mirror_path())
+                    .is_some_and(|bytes| {
+                        bytes.get(mirror_start..) == Some(expected_rx.as_slice())
+                    })
+                && std::fs::read_to_string(Path::new(&log_path)).is_ok_and(|log| {
+                    log.as_bytes().get(log_start..) == Some(expected_log.as_slice())
+                })
+        },
+    );
+    let console_bytes = console.written();
+    let wal_bytes = decode_rx_wal(&read_wal(&rig));
+    let mirror_bytes = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log");
+    let log_bytes = std::fs::read_to_string(Path::new(&log_path)).expect("agent log");
+    for index in 0..secret.len() {
+        assert_eq!(console_bytes[console_start + index], b'*', "console byte {index}");
+        assert_eq!(wal_bytes[wal_start + index], b'*', "WAL byte {index}");
+        assert_eq!(mirror_bytes[mirror_start + index], b'*', "mirror byte {index}");
+        assert_eq!(log_bytes.as_bytes()[log_start + index], b'*', "agent log byte {index}");
+    }
     let line_end_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let console_bytes = console.written();
         let wal_bytes = decode_rx_wal(&read_wal(&rig));
+        let mirror_bytes = rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .unwrap_or_default();
         let log_bytes = std::fs::read_to_string(Path::new(&log_path)).unwrap_or_default();
         let console_tail = console_bytes.get(console_start..);
         let wal_tail = wal_bytes.get(wal_start..);
+        let mirror_tail = mirror_bytes.get(mirror_start..);
         let log_tail = log_bytes.as_bytes().get(log_start..);
         if console_tail == Some(expected_rx.as_slice())
             && wal_tail == Some(expected_rx.as_slice())
+            && mirror_tail == Some(expected_rx.as_slice())
             && log_tail == Some(expected_log.as_slice())
         {
             break;
@@ -1932,7 +2286,12 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         );
         thread::sleep(Duration::from_millis(2));
     }
-    wait_event_rule_recorded(&rig, "o.over-cap-secret-masked", 1);
+    wait_event_rule_completed(&rig, "o.over-cap-secret-masked", 1);
+    let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
+    assert!(
+        !event_text.contains('Z'),
+        "over-cap 完整 event 不得包含任何明文 secret byte：{event_text}"
+    );
 
     let rows = read_wal(&rig)
         .lines()
