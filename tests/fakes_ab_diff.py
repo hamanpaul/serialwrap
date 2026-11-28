@@ -216,7 +216,7 @@
    ``integrity_problems`` 有對應診斷、``integrity`` 必為 false，並因此令
    ``ok`` 為 false。
 
-7. B11 暫定觀測範圍：候選規則只允許忽略邏輯命令為 ``daemon status`` 或
+7. B11 擁有者追認的觀測範圍：規則只允許忽略邏輯命令為 ``daemon status`` 或
    ``health.status``、CLI ``rc == 0`` 且 stdout JSON ``ok is true`` 的回應中最上層
    ``foreign_holders`` 掃描快照。空 map 可忽略；非空 map 必須每一項的鍵都是以
    ``/dev/`` 開頭的絕對裝置路徑字串、值是非 bool 整數，且等於回應頂層 ``pid``，
@@ -233,14 +233,14 @@
    ``holders`` 與 ``holders_status="unknown"``。之後 service 仍可把
    ``unknown_holder_devices()`` 的項目合併進 map；Windows 裝置來源使用
    ``\\\\.\\COMx`` 路徑，這些鍵不符合 ``/dev/`` 條件。因此在目前 Windows 原生
-   daemon 輸出路徑中，這條候選規則不會忽略任何非空 map。此結論來自上述程式路徑，
+   daemon 輸出路徑中，這條追認規則不會忽略任何非空 map。此結論來自上述程式路徑，
    未以 Windows 原生執行驗證。
 
    通用 volatile key 刪除與 instance-root 替換不進入 ``foreign_holders`` 子樹。
    命令不符、非成功回應、巢狀同名欄位、危險 holder、``holder_unknown`` 及任何安全
    invariant 都必須保留；外來 PID 或 unknown 欄位即使位於成功 status 回應最上層
-   也須保留差異。將整個欄位無條件刪除會掩蓋這些差異。此項未經獨立審查或擁有者
-   追認，不得凍結為 approved normalization。
+   也須保留差異。將整個欄位無條件刪除會掩蓋這些差異。此規則已由擁有者追認，並登錄於
+   ``contracts/ab_normalization.yaml`` 的 ``b11_foreign_holders_self_snapshot``。
 
 8. ``differences[]`` 每列含 ``verified: bool``，只依該差異實際引用的來源與身分判定。
    ``value``、``rc``、``argv`` 引用 CLI 原始觀測，須核實兩側 run／case 身分，以及兩側

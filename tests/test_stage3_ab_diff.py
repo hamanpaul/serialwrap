@@ -2303,3 +2303,217 @@ def test_r3_cli_artifact_sha_mismatch_unverifies_cli_differences(
     difference = next(row for row in result["differences"] if row["kind"] == kind)
     assert difference["verified"] is False
     assert result["integrity"]["b"] is False
+
+
+def _b11_pair_result(
+    tmp_path: Path,
+    *,
+    a_response: dict,
+    b_response: dict,
+    a_argv: list[str] | None = None,
+    b_argv: list[str] | None = None,
+    a_rc: int = 0,
+    b_rc: int = 0,
+):
+    case_id = "b11-foreign-holders"
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    fakes.write_run(a_dir, case_id, side="a", calls=[_call(a_argv or ["daemon", "status"], a_response, rc=a_rc)])
+    fakes.write_run(b_dir, case_id, side="b", calls=[_call(b_argv or ["daemon", "status"], b_response, rc=b_rc)])
+    return _diff(a_dir, b_dir, {case_id})
+
+
+def _assert_b11_foreign_holders_difference(result):
+    assert any("foreign_holders" in row["path"] for row in result["differences"])
+    assert result["ok"] is False
+
+
+def test_b11_contract_key_matches_owner_ratified_rule():
+    rules = yaml.safe_load(RULES_PATH.read_bytes())
+
+    assert rules["b11_foreign_holders_self_snapshot"] == {
+        "commands": [["daemon", "status"], ["health.status"]],
+        "require_rc": 0,
+        "require_ok": True,
+        "key": "foreign_holders",
+        "device_prefix": "/dev/",
+        "value": "response_top_level_pid",
+    }
+    assert rules["approved_revision"] == 4
+
+
+@pytest.mark.parametrize("argv", [["daemon", "status"], ["health.status"]], ids=["daemon-status", "health-status"])
+@pytest.mark.parametrize("empty", [True, False], ids=["empty-map", "self-pid-map"])
+def test_b11_owner_ratified_status_snapshots_are_ignored(tmp_path: Path, argv: list[str], empty: bool):
+    a_response = {"ok": True, "pid": 4101}
+    b_response = {"ok": True, "pid": 4202}
+    if empty:
+        b_response["foreign_holders"] = {}
+    else:
+        a_response["foreign_holders"] = {"/dev/pts/7": 4101}
+        b_response["foreign_holders"] = {"/dev/pts/8": 4202}
+
+    result = _b11_pair_result(
+        tmp_path,
+        a_response=a_response,
+        b_response=b_response,
+        a_argv=argv,
+        b_argv=argv,
+    )
+
+    assert result["differences"] == []
+    assert result["ok"] is True
+
+
+@pytest.mark.parametrize("argv", [["session", "list"], ["device", "status"]], ids=["session-list", "device-status"])
+def test_b11_other_commands_keep_foreign_holders_difference(tmp_path: Path, argv: list[str]):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response={"ok": True, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        a_argv=argv,
+        b_argv=argv,
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+def test_b11_nonzero_rc_keeps_foreign_holders_difference(tmp_path: Path):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response={"ok": True, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        b_rc=1,
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+@pytest.mark.parametrize(
+    "b_response",
+    [
+        {"ok": False, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        {"pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        {"ok": 1, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        {"ok": "true", "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+        {"ok": None, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202}},
+    ],
+    ids=["false", "missing", "integer", "string", "null"],
+)
+def test_b11_ok_must_be_exactly_true_to_ignore_foreign_holders(tmp_path: Path, b_response: dict):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response=b_response,
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+@pytest.mark.parametrize(
+    "holder_key",
+    ["relative/tty0", "holder_unknown", "device"],
+    ids=["relative-path", "holder-unknown-key", "device-key"],
+)
+def test_b11_only_dev_prefixed_holder_keys_are_ignored(tmp_path: Path, holder_key: str):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {}},
+        b_response={"ok": True, "pid": 4202, "foreign_holders": {holder_key: 4202}},
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+@pytest.mark.parametrize(
+    "holder_pid",
+    [4199, "4202", True, None],
+    ids=["different-from-response-pid", "string", "bool", "null"],
+)
+def test_b11_holder_value_must_be_response_top_level_integer_pid(tmp_path: Path, holder_pid):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response={"ok": True, "pid": 4202, "foreign_holders": {"/dev/pts/8": holder_pid}},
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+@pytest.mark.parametrize("response_pid", ["4202", True, None], ids=["string", "bool", "null"])
+def test_b11_response_pid_must_be_integer_for_nonempty_snapshot(tmp_path: Path, response_pid):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response={"ok": True, "pid": response_pid, "foreign_holders": {"/dev/pts/8": 4202}},
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+def test_b11_missing_response_pid_keeps_nonempty_snapshot_difference(tmp_path: Path):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101}},
+        b_response={"ok": True, "foreign_holders": {"/dev/pts/8": 4202}},
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+def test_b11_nested_same_name_field_remains_strict(tmp_path: Path):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={
+            "ok": True, "pid": 4101, "foreign_holders": {"/dev/pts/7": 4101},
+            "metadata": {"foreign_holders": {"origin": "A"}},
+        },
+        b_response={
+            "ok": True, "pid": 4202, "foreign_holders": {"/dev/pts/8": 4202},
+            "metadata": {"foreign_holders": {"origin": "B"}},
+        },
+    )
+
+    assert any("metadata.foreign_holders" in row["path"] for row in result["differences"])
+    assert result["ok"] is False
+
+
+def test_b11_error_response_keeps_foreign_holders_difference(tmp_path: Path):
+    result = _b11_pair_result(
+        tmp_path,
+        a_response={"ok": False, "pid": 4101, "foreign_holders": {}},
+        b_response={"ok": False, "pid": 4202, "foreign_holders": {"fixture-device": 4202}},
+        a_rc=1,
+        b_rc=1,
+    )
+
+    _assert_b11_foreign_holders_difference(result)
+
+
+@pytest.mark.parametrize("invalidity", ["missing", "commands", "require-rc", "extra-field"])
+def test_b11_load_rules_and_diff_reject_missing_or_invalid_rule(tmp_path: Path, invalidity: str):
+    from tools.stage3.ab_diff import load_rules
+    from tools.stage3.reason_codes import HarnessError
+
+    rules = yaml.safe_load(RULES_PATH.read_bytes())
+    b11 = rules.get("b11_foreign_holders_self_snapshot")
+    if invalidity == "missing":
+        rules.pop("b11_foreign_holders_self_snapshot", None)
+    elif invalidity == "commands":
+        b11["commands"] = "daemon status"
+    elif invalidity == "require-rc":
+        b11["require_rc"] = True
+    else:
+        b11["unrecognized"] = "extra"
+    rules_path = tmp_path / "ab_normalization.yaml"
+    rules_path.write_text(yaml.safe_dump(rules, sort_keys=False), encoding="utf-8")
+
+    with pytest.raises(HarnessError) as loaded:
+        load_rules(rules_path)
+    assert loaded.value.code == "HARNESS_COMPARATOR_ERROR"
+
+    with pytest.raises(HarnessError) as diffed:
+        diff_l15(
+            tmp_path / "a", tmp_path / "b", registered={}, case_changes={},
+            required_case_ids=set(), rules_path=rules_path,
+        )
+    assert diffed.value.code == "HARNESS_COMPARATOR_ERROR"
