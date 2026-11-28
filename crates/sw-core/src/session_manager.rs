@@ -260,6 +260,9 @@ struct Entry {
     io: Arc<SessionIo>,
     /// 與 executor 共用的各 epoch IoWorker（P8 Task 9：`tx_for`／`line_control_for` 以 Fence 的 `active_epoch` 取值）。
     workers: Arc<Mutex<HashMap<u64, IoWorker>>>,
+    /// 只供 test-fakes 等待讀取與 actor RX dispatch 收斂。
+    #[cfg(feature = "test-fakes")]
+    rx: Arc<RxShared>,
     /// P6 ConsoleHub；只供 `test-fakes` 驗證 ring 上限與丟棄診斷。
     #[cfg(feature = "test-fakes")]
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
@@ -2263,6 +2266,8 @@ impl Shared {
             ..Default::default()
         });
         let workers: Arc<Mutex<HashMap<u64, IoWorker>>> = Arc::new(Mutex::new(HashMap::new()));
+        #[cfg(feature = "test-fakes")]
+        let rx_for_entry = rx.clone();
         {
             // self-test 的外部觀測（Python `bridge.snapshot()` 與 RELEASED 的 `/proc` holder 掃描）。
             let snapshot_workers = workers.clone();
@@ -2339,6 +2344,8 @@ impl Shared {
                 fence,
                 io,
                 workers,
+                #[cfg(feature = "test-fakes")]
+                rx: rx_for_entry,
                 #[cfg(feature = "test-fakes")]
                 hub: hub_for_entry,
                 #[cfg(feature = "test-fakes")]
@@ -7826,6 +7833,46 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn background_capture_active_for_test(&self, cmd_id: &str) -> Option<bool> {
         self.shared.bg_index.active_for_test(cmd_id)
+    }
+
+    /// 只供測試（test-fakes）：暫停下一次 reader read，等待目前 RX watermark 已完成 actor dispatch。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_for_rx_dispatch_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let Some(sid) = self.resolve(selector) else {
+            return false;
+        };
+        let (rx, probe) = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.sessions.get(&sid) else {
+                return false;
+            };
+            (entry.rx.clone(), entry.actor.probe.clone())
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let settled = rx.try_with_reader_quiescent_for_test(|watermark| {
+                if watermark.1 == 0 {
+                    return true;
+                }
+                while Instant::now() < deadline {
+                    if probe
+                        .last_rx_dispatched()
+                        .is_some_and(|dispatched| dispatched >= watermark)
+                    {
+                        return true;
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            });
+            match settled {
+                Some(result) => return result,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 
     /// 以注入的 `Clock` 產生 ISO 時間字串（service 層 `command.cancel` 的 `done_at`；Python `now_iso()`）。

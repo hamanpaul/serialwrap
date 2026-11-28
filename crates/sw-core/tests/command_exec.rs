@@ -3507,6 +3507,102 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
 }
 
 #[test]
+fn i309_background_capture_excludes_rx_received_after_quiet_deadline() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 1.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-received-at-cutoff";
+    let reply = format!("{command}\r\nCOMMAND-RX\r\nroot@t:/# ");
+    h.dev
+        .on_tx_reply(format!("{command}\n").as_bytes(), reply.as_bytes());
+    let id = h.submit_with(command, |req| req.mode = "background".to_string());
+    assert_eq!(h.wait_done(&id)["status"], PyValue::from("done"));
+
+    let initial = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(initial["status"], PyValue::from("active"));
+    let initial_last_seq = initial["last_seq"].clone();
+    let initial_watermark = h.rx.watermark();
+    let data_before = h.actor_probe().data_items();
+
+    let pause = h.pause_before_event("Request");
+    let barrier = h.request_async(SessionRequest::GetState);
+    pause
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已停在 GetState dispatch 屏障");
+
+    h.clock.advance(Duration::from_millis(200));
+    h.dev.push_rx(b"BEFORE-CUTOFF-RX\r\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.rx.watermark() <= initial_watermark || h.data_backlog() == 0 {
+        assert!(Instant::now() < deadline, "截止前 RX 尚未入列");
+        std::thread::yield_now();
+    }
+    let before_cutoff_watermark = h.rx.watermark();
+
+    h.clock.advance(Duration::from_millis(4_800));
+    h.dev.push_rx(b"AFTER-CUTOFF-RX\r\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.rx.watermark() <= before_cutoff_watermark || h.data_backlog() < 2 {
+        assert!(Instant::now() < deadline, "截止後 RX 尚未入列");
+        std::thread::yield_now();
+    }
+    let after_cutoff_watermark = h.rx.watermark();
+
+    pause.resume.try_send(()).expect("解除 actor dispatch 屏障");
+    barrier
+        .recv_timeout(Duration::from_secs(5))
+        .expect("GetState 屏障已回覆")
+        .expect("GetState RPC 成功");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items()
+        < data_before + (after_cutoff_watermark.1 - initial_watermark.1)
+    {
+        assert!(Instant::now() < deadline, "actor 尚未處理截止前後 RX");
+        std::thread::yield_now();
+    }
+
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id,
+        from_chunk: 0,
+        limit: 10,
+    });
+    let chunks = match &tail["chunks"] {
+        PyValue::List(chunks) => chunks,
+        other => panic!("result-tail chunks 應為 list：{other:?}"),
+    };
+    let text = chunks
+        .iter()
+        .map(|chunk| chunk.as_str().expect("capture chunk 為文字"))
+        .collect::<String>();
+    let seq_for = |payload: &[u8]| {
+        h.wal_all_rows()
+            .into_iter()
+            .find(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("RX") && b64(row) == payload
+            })
+            .and_then(|row| row.get("seq").cloned())
+            .expect("WAL 已記錄指定 RX seq")
+    };
+    let before_cutoff_seq = seq_for(b"BEFORE-CUTOFF-RX\r\n");
+    let after_cutoff_seq = seq_for(b"AFTER-CUTOFF-RX\r\n");
+
+    assert!(text.contains("BEFORE-CUTOFF-RX"), "截止前 RX 必須保留：{tail:?}");
+    assert!(!text.contains("AFTER-CUTOFF-RX"), "截止後 RX 不得收入 capture：{tail:?}");
+    assert_eq!(tail["status"], PyValue::from("done"));
+    assert_ne!(tail["last_seq"], initial_last_seq);
+    assert_eq!(tail["last_seq"], before_cutoff_seq);
+    assert_ne!(tail["last_seq"], after_cutoff_seq);
+}
+
+#[test]
 fn passthrough_timeout_no_rescue_keys_no_downgrade() {
     // #94（Python oracle tests/test_p1oc_sc35_commands.py）：逾時不送救援鍵、不轉 ATTACHED、不 force recover、不 flush。
     let h = passthrough_ready(OTHERS_PASSTHROUGH_PROFILE);

@@ -259,6 +259,7 @@ fn rx_is_in_wal_before_actor_sees_it_with_exact_seq() {
     let rx = RxShared::new(131_072, 1);
     let port = fake_port();
     let stop = Arc::new(AtomicBool::new(false));
+    let expected_received_at = clock.mono_ns();
     let worker = spawn_reader(
         port.reader,
         reader_ctx(wal, Arc::clone(&rx), None, data_tx, control_tx, clock),
@@ -273,11 +274,12 @@ fn rx_is_in_wal_before_actor_sees_it_with_exact_seq() {
         DataEvent::UartRxChunk {
             epoch,
             rx_seq,
+            received_at,
             wal_seq,
             bytes,
         } => assert_eq!(
-            (epoch, rx_seq, wal_seq, bytes.as_slice()),
-            (3, 1, 2, &b"login: "[..])
+            (epoch, rx_seq, received_at, wal_seq, bytes.as_slice()),
+            (3, 1, expected_received_at, 2, &b"login: "[..])
         ),
         other => panic!("reader 只應送出 UartRxChunk：{other:?}"),
     }

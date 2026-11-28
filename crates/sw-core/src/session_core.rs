@@ -1714,12 +1714,13 @@ impl SessionCore {
             MailboxItem::Data(DataEvent::UartRxChunk {
                 epoch,
                 rx_seq,
+                received_at,
                 wal_seq,
                 bytes,
             }) => {
                 effects
                     .0
-                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, now));
+                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
@@ -6288,15 +6289,19 @@ impl SessionCore {
         rx_seq: u64,
         bytes: &[u8],
         wal_seq: u64,
+        received_at: Mono,
         now: Mono,
     ) -> Vec<Effect> {
         self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
         if self.generations.conn_epoch != Some(epoch) {
             return Vec::new();
         }
+        // RX data lane 依 reader 順序派送。以當前 chunk 的接收時間先封口已超過 quiet window 的 capture，
+        // 即使 actor 此時才從佇列取出事件，也不能把截止後的資料併入 capture。
+        self.finalize_background_captures(received_at);
         if bytes.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(now);
+                self.finalize_due_background_captures(received_at);
             }
             return Vec::new();
         }
@@ -6312,23 +6317,23 @@ impl SessionCore {
                 self.quiet_since = Some(now);
             }
             if !chunk.is_empty() {
-                self.capture_rx(&chunk, wal_seq, now);
+                self.capture_rx(&chunk, wal_seq, received_at);
             }
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(now);
+                self.finalize_due_background_captures(received_at);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(now);
+                self.finalize_due_background_captures(received_at);
             }
             return Vec::new();
         }
         let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
-        self.capture_rx(&chunk, wal_seq, now);
+        self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
-            self.finalize_due_background_captures(now);
+            self.finalize_due_background_captures(received_at);
         }
         match transition {
             QuietTransition::Armed => {

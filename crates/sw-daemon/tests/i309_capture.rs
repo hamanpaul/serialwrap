@@ -116,12 +116,18 @@ fn i309_chunks(tail: &PyDict) -> String {
     })
 }
 
-fn i309_actor_state_barrier(rig: &ServiceRig) {
-    // FakeClock 推進後以 actor RPC 屏障等待自主 Tick，不使用固定 sleep。
-    let first = rig.call("session.get_state", r#"{"selector":"COM0"}"#);
-    assert_eq!(first.get("ok"), Some(&PyValue::Bool(true)));
-    let second = rig.call("session.get_state", r#"{"selector":"COM0"}"#);
-    assert_eq!(second.get("ok"), Some(&PyValue::Bool(true)));
+fn i309_wait_reader_settled(rig: &ServiceRig) {
+    assert!(
+        rig.mgr
+            .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)),
+        "reader watermark 須先完成 actor dispatch，才可推進 FakeClock"
+    );
+}
+
+fn i309_wait_actor_finalized(rig: &ServiceRig, cmd_id: &str) {
+    wait_until(&format!("actor 自主完成 capture {cmd_id}"), || {
+        rig.mgr.background_capture_active_for_test(cmd_id) == Some(false)
+    });
 }
 
 #[test]
@@ -130,6 +136,7 @@ fn silent_running_query_does_not_close_and_late_rx_is_kept() {
     let dev = rig.device(REAL_A).clone();
     let cmd_id = i309_start_running(&rig, &dev, "i309-silent");
 
+    i309_wait_reader_settled(&rig);
     rig.clock.advance(QUIET_WINDOW_PLUS);
     let after_silence = i309_tail(&rig, &cmd_id);
     assert_eq!(
@@ -140,6 +147,7 @@ fn silent_running_query_does_not_close_and_late_rx_is_kept() {
     assert!(i309_chunks(&after_silence).contains("EARLY"));
 
     i309_finish_with_late_output(&rig, &dev, &cmd_id);
+    i309_wait_reader_settled(&rig);
     let after_terminal = i309_tail(&rig, &cmd_id);
     assert_eq!(
         i309_status(&after_terminal),
@@ -149,7 +157,7 @@ fn silent_running_query_does_not_close_and_late_rx_is_kept() {
     assert!(i309_chunks(&after_terminal).contains("LATE"));
 
     rig.clock.advance(QUIET_WINDOW_PLUS);
-    i309_actor_state_barrier(&rig);
+    i309_wait_actor_finalized(&rig, &cmd_id);
     assert_eq!(
         rig.mgr.background_capture_active_for_test(&cmd_id),
         Some(false),
@@ -192,8 +200,9 @@ fn fast_background_completion_preserves_issue159_output() {
     i309_wait_command_status(&rig, &cmd_id, "done");
     i309_wait_rx_at_change(&rig, &before_rx);
 
+    i309_wait_reader_settled(&rig);
     rig.clock.advance(QUIET_WINDOW_PLUS);
-    i309_actor_state_barrier(&rig);
+    i309_wait_actor_finalized(&rig, &cmd_id);
     let tail = i309_tail(&rig, &cmd_id);
     assert_eq!(i309_status(&tail), "done", "{tail:?}");
     let actual = i309_chunks(&tail);
@@ -216,6 +225,7 @@ fn i309_final_bytes_with_polling(poll: bool) -> String {
     let rig = i309_rig();
     let dev = rig.device(REAL_A).clone();
     let cmd_id = i309_start_running(&rig, &dev, "i309-poll");
+    i309_wait_reader_settled(&rig);
 
     if poll {
         let initial = i309_tail(&rig, &cmd_id);
@@ -232,7 +242,8 @@ fn i309_final_bytes_with_polling(poll: bool) -> String {
         assert_eq!(i309_status(&second_poll_after_quiet), "active");
     } else {
         rig.clock.advance(QUIET_WINDOW_PLUS + QUIET_WINDOW_PLUS);
-        i309_actor_state_barrier(&rig);
+        let first = rig.call("session.get_state", r#"{"selector":"COM0"}"#);
+        assert_eq!(first.get("ok"), Some(&PyValue::Bool(true)));
         assert_eq!(
             rig.mgr.background_capture_active_for_test(&cmd_id),
             Some(true),
@@ -241,8 +252,9 @@ fn i309_final_bytes_with_polling(poll: bool) -> String {
     }
 
     i309_finish_with_late_output(&rig, &dev, &cmd_id);
+    i309_wait_reader_settled(&rig);
     rig.clock.advance(QUIET_WINDOW_PLUS);
-    i309_actor_state_barrier(&rig);
+    i309_wait_actor_finalized(&rig, &cmd_id);
     assert_eq!(
         rig.mgr.background_capture_active_for_test(&cmd_id),
         Some(false),
@@ -272,8 +284,10 @@ fn unpolled_capture_finalizes_after_terminal_quiet_window() {
     let dev = rig.device(REAL_A).clone();
     let cmd_id = i309_start_running(&rig, &dev, "i309-no-poll");
 
+    i309_wait_reader_settled(&rig);
     rig.clock.advance(QUIET_WINDOW_PLUS);
-    i309_actor_state_barrier(&rig);
+    let state = rig.call("session.get_state", r#"{"selector":"COM0"}"#);
+    assert_eq!(state.get("ok"), Some(&PyValue::Bool(true)));
     assert_eq!(
         rig.mgr.background_capture_active_for_test(&cmd_id),
         Some(true),
@@ -281,8 +295,9 @@ fn unpolled_capture_finalizes_after_terminal_quiet_window() {
     );
 
     i309_finish_with_late_output(&rig, &dev, &cmd_id);
+    i309_wait_reader_settled(&rig);
     rig.clock.advance(QUIET_WINDOW_PLUS);
-    i309_actor_state_barrier(&rig);
+    i309_wait_actor_finalized(&rig, &cmd_id);
     assert_eq!(
         rig.mgr.background_capture_active_for_test(&cmd_id),
         Some(false),

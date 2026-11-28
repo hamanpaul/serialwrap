@@ -601,6 +601,7 @@ impl CoreHarness {
         let ev = DataEvent::UartRxChunk {
             epoch,
             rx_seq: self.rx_seq,
+            received_at: self.clock.mono_ns(),
             wal_seq: self.wal_seq,
             bytes: bytes.to_vec(),
         };

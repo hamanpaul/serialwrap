@@ -1079,6 +1079,7 @@ fn stale_rx_chunk_no_state_effect() {
     let effs = h.data(DataEvent::UartRxChunk {
         epoch: old,
         rx_seq: 1,
+        received_at: 0,
         wal_seq: 1,
         bytes: b"U-Boot 2024.01\r\n".to_vec(),
     });

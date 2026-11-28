@@ -331,11 +331,13 @@ fn clone_data(e: &DataEvent) -> DataEvent {
         DataEvent::UartRxChunk {
             epoch,
             rx_seq,
+            received_at,
             wal_seq,
             bytes,
         } => DataEvent::UartRxChunk {
             epoch: *epoch,
             rx_seq: *rx_seq,
+            received_at: *received_at,
             wal_seq: *wal_seq,
             bytes: bytes.clone(),
         },

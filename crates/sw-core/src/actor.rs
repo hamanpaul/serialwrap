@@ -55,6 +55,7 @@ pub struct ActorLatencyProbe {
 struct ProbeInner {
     data_items: u64,
     op_finished: u64,
+    last_rx_dispatched: Option<(u64, u64)>,
     /// 最近處理的 data item 之開始時刻（單調 ns；上限 `PROBE_LOG_MAX`），timer／tick 見證數用。
     data_started: std::collections::VecDeque<u64>,
     log: std::collections::VecDeque<ProbeEntry>,
@@ -107,6 +108,14 @@ impl ActorLatencyProbe {
             .data_items
     }
 
+    /// 已完成 dispatch 的最後一筆 UART RX watermark。
+    pub fn last_rx_dispatched(&self) -> Option<(u64, u64)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_rx_dispatched
+    }
+
     /// actor 已完成分派的 `OpFinished` 事件數。
     pub fn op_finished_count(&self) -> u64 {
         self.inner
@@ -127,9 +136,14 @@ impl ActorLatencyProbe {
             .collect()
     }
 
-    fn after_data(&self, started_ns: u64) {
+    fn after_data(&self, started_ns: u64, rx_mark: Option<(u64, u64)>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.data_items += 1;
+        if let Some(rx_mark) = rx_mark {
+            if g.last_rx_dispatched.map_or(true, |last| last < rx_mark) {
+                g.last_rx_dispatched = Some(rx_mark);
+            }
+        }
         if g.data_started.len() >= PROBE_LOG_MAX {
             g.data_started.pop_front();
         }
@@ -698,7 +712,7 @@ pub fn try_spawn_actor_with_reaper(
                 }
                 #[cfg(feature = "test-fakes")]
                 if label.is_none() {
-                    thread_probe.after_data(data_started);
+                    thread_probe.after_data(data_started, data_mark);
                 }
                 if done {
                     break;

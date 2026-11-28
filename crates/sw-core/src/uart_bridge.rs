@@ -328,6 +328,29 @@ impl RxShared {
         Some(result)
     }
 
+    /// 測試用：暫停下一次 read，並在不排程產品 finalize 的情況下觀察目前 RX dispatch 水位。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn try_with_reader_quiescent_for_test<T>(
+        &self,
+        f: impl FnOnce((u64, u64)) -> T,
+    ) -> Option<T> {
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if gate.finalizing || gate.in_flight > 0 {
+            return None;
+        }
+        gate.finalizing = true;
+        drop(gate);
+
+        let release_gate = RxReaderFinalizeGate { rx: self };
+        let watermark = self.watermark();
+        let result = f(watermark);
+        drop(release_gate);
+        Some(result)
+    }
+
     /// 停止 bridge 時解除尚未完成的非阻塞收尾預約，讓 reader 能觀察 stop 並退出。
     pub(crate) fn cancel_pending_reader_finalize(&self) {
         let mut gate = self
@@ -763,6 +786,7 @@ fn spawn_reader_inner(
                     }
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
+                        let received_at = ctx.clock.mono_ns();
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
                             let wal_entry = ctx.wal.append(WalAppendReq {
                                 com: &ctx.com,
@@ -797,9 +821,8 @@ fn spawn_reader_inner(
                                     obs.on_rx(&ctx.com, data, wal_entry.seq)
                                 }));
                             }
-                            let now = ctx.clock.mono_ns();
                             rx_seq = rx_seq.saturating_add(1);
-                            ctx.rx.append(data, now, ctx.epoch, rx_seq);
+                            ctx.rx.append(data, received_at, ctx.epoch, rx_seq);
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }
@@ -820,6 +843,7 @@ fn spawn_reader_inner(
                             let mut event = DataEvent::UartRxChunk {
                                 epoch: ctx.epoch,
                                 rx_seq,
+                                received_at,
                                 wal_seq: wal_entry.seq,
                                 bytes: data.to_vec(),
                             };
