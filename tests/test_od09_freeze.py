@@ -122,6 +122,13 @@ def _seed_candidate_history(env) -> bytes:
     return history
 
 
+def _candidate_history_anchor_kwargs() -> dict[str, object]:
+    """回傳已核對的 OD-109 歷史錨點，供相容介面測試明確傳入。"""
+    history = _candidate_history_bytes()
+    records = len([line for line in history.split(b"\n") if line.strip()])
+    return {"history_sha256": hashlib.sha256(history).hexdigest(), "history_records": records}
+
+
 def _make_proposal(env):
     od09 = _od09()
     return od09.propose(env.linux_stats, env.windows_stats, baseline_gates=env.baseline_gates,
@@ -174,7 +181,7 @@ def _assert_freeze_invalid(env, proposal, *, detail_path: str | None = None):
 def test_stage0_chain_without_later_phases(tmp_path):
     """R4-F2：端到端鏈只使用 P2 交付物。"""
     script = textwrap.dedent(f"""
-        import importlib.abc, json, sys
+        import hashlib, importlib.abc, json, sys
         BLOCKED = ("tools.stage3", "sw_core")
         class _Block(importlib.abc.MetaPathFinder):
             def find_spec(self, name, path=None, target=None):
@@ -194,9 +201,12 @@ def test_stage0_chain_without_later_phases(tmp_path):
         od09_freeze.freeze(env.acceptance, prop, decision_id="OD-09-F1", approved_by="owner", overrides={{}},
                            stage0_index=env.stage0_index, evidence_root=env.evidence_root, ledger_path=env.ledger,
                            addenda_path=env.addenda, now=fakes_od09.ts(20, 9))
-        env.ledger.write_bytes((Path({str(ROOT)!r}) / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes())
+        history = (Path({str(ROOT)!r}) / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+        env.ledger.write_bytes(history)
         od09_freeze.register_candidate_start(env.acceptance, item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
-                                             run_id="s1b-1", started_at=fakes_od09.ts(21, 0), ledger_path=env.ledger)
+                                             run_id="s1b-1", started_at=fakes_od09.ts(21, 0), ledger_path=env.ledger,
+                                             history_sha256=hashlib.sha256(history).hexdigest(),
+                                             history_records=len([line for line in history.split(b"\\n") if line.strip()]))
         run = fakes_od09.longrun_case(Path({str(tmp_path)!r}) / "cand", platform="windows", started_at=fakes_od09.ts(21, 0))
         baseline = fakes_od09.rerun_baseline_gate(env, platform="windows")
         out = gate.evaluate(run.inputs(mode="candidate", acceptance_path=env.acceptance, baseline=baseline))
@@ -281,6 +291,7 @@ def test_register_candidate_refused_before_freeze(tmp_path):
             run_id="s1b-1",
             started_at=fakes_od09.ts(21, 0),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert error.value.code == "HARNESS_OD09_NOT_FROZEN"
     assert sorted(error.value.detail) == sorted(
@@ -751,6 +762,7 @@ def test_register_candidate_after_freeze_appends(tmp_path):
         run_id="s1b-1",
         started_at=fakes_od09.ts(21, 0),
         ledger_path=env.ledger,
+        **_candidate_history_anchor_kwargs(),
     )
     ledger_bytes = env.ledger.read_bytes()
     rows = [json.loads(line) for line in ledger_bytes.decode("utf-8").split("\n") if line]
@@ -771,6 +783,7 @@ def test_register_candidate_after_freeze_appends(tmp_path):
             run_id="s1b-too-early",
             started_at=fakes_od09.ts(20, 8),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert error.value.code == "HARNESS_OD09_NOT_FROZEN"
     assert env.ledger.read_bytes() == before
@@ -806,6 +819,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
         run_id="duplicate",
         started_at=fakes_od09.ts(21, 0),
         ledger_path=env.ledger,
+        **_candidate_history_anchor_kwargs(),
     )
     before = env.ledger.read_bytes()
     with pytest.raises(ValueError):
@@ -816,6 +830,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
             run_id="duplicate",
             started_at=fakes_od09.ts(21, 1),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert env.ledger.read_bytes() == before
 
@@ -901,6 +916,7 @@ def test_history_with_retired_s3_id_does_not_allow_new_registration(tmp_path):
             run_id="new-s3-run-after-retirement",
             started_at=fakes_od09.ts(21, 11),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert env.ledger.read_bytes() == before
 
@@ -921,6 +937,7 @@ def test_register_candidate_rejects_truncated_history_before_append(tmp_path):
             run_id="after-truncated-history",
             started_at=fakes_od09.ts(21, 11),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert env.ledger.read_bytes() == before
 
@@ -945,6 +962,7 @@ def test_register_candidate_rejects_wrong_historical_prefix(tmp_path):
             run_id="after-wrong-history",
             started_at=fakes_od09.ts(21, 11),
             ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
         )
     assert env.ledger.read_bytes() == before
 
@@ -965,6 +983,7 @@ def test_register_candidate_flushes_and_fsyncs_append(tmp_path, monkeypatch):
         run_id="fsynced-candidate",
         started_at=fakes_od09.ts(21, 11),
         ledger_path=env.ledger,
+        **_candidate_history_anchor_kwargs(),
     )
     assert len(calls) == 1
 
@@ -1326,6 +1345,7 @@ def test_register_candidate_concurrent_duplicate_run_id_rejected(tmp_path):
     env = _new_env(tmp_path)
     _freeze(env)
     history = _seed_candidate_history(env)
+    history_anchor = _candidate_history_anchor_kwargs()
     go = tmp_path / "go"
     script = textwrap.dedent(f"""
         import sys, time
@@ -1339,6 +1359,7 @@ def test_register_candidate_concurrent_duplicate_run_id_rejected(tmp_path):
             od09_freeze.register_candidate_start(
                 Path({str(env.acceptance)!r}), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
                 run_id="dup", started_at={fakes_od09.ts(21, 0)!r}, ledger_path=Path({str(env.ledger)!r}),
+                history_sha256={history_anchor['history_sha256']!r}, history_records={history_anchor['history_records']!r},
             )
             print("ok")
         except ValueError:

@@ -55,6 +55,22 @@ def _write_ledger(path: Path, rows: list[dict]) -> Path:
     return path
 
 
+def _legacy_history_anchor_kwargs() -> dict[str, object]:
+    """提供 BO-P9-12 已驗證的 OD-109 歷史錨點。"""
+    path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    raw = path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    records = len([line for line in raw.split(b"\n") if line.strip()])
+    return {"history_sha256": _LEGACY_CANDIDATE_HISTORY_SHA256, "history_records": records}
+
+
+def _ledger_anchor_kwargs(path: Path) -> dict[str, object]:
+    """為隔離帳本提供測試呼叫端明確攜帶的前綴錨點。"""
+    raw = path.read_bytes()
+    records = len([line for line in raw.split(b"\n") if line.strip()])
+    return {"history_sha256": hashlib.sha256(raw).hexdigest(), "history_records": records}
+
+
 def _candidate_row(*, run_id: str, started_at: str, item_id: str = "S1B-L3-MIXED-48H-WINDOWS") -> dict:
     return {
         "acceptance_revision": "2026-11-21.1",
@@ -174,6 +190,7 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
         run_id="s1b-after-legacy-history",
         started_at=fakes_od09.ts(21, 11),
         ledger_path=env.ledger,
+        **_legacy_history_anchor_kwargs(),
     )
 
     consumer = _consumer()
@@ -182,9 +199,12 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
         acceptance_path=env.acceptance,
         index=_empty_index(),
         ledger_path=env.ledger,
+        **_legacy_history_anchor_kwargs(),
     )
     assert derived.result == "PASS"
-    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=env.ledger) == _LEGACY_EARLIEST_START
+    assert consumer.earliest_candidate_start(
+        _empty_index(), ledger_path=env.ledger, **_legacy_history_anchor_kwargs()
+    ) == _LEGACY_EARLIEST_START
     assert derived.started_at == fakes_od09.ts(20, 9)
 
 
@@ -262,10 +282,13 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
         run_id="same-source-check",
         started_at=fakes_od09.ts(21, 11),
         ledger_path=env.ledger,
+        **_legacy_history_anchor_kwargs(),
     )
     consumer = _consumer()
     index = _empty_index()
-    expected_start = consumer.earliest_candidate_start(index, ledger_path=env.ledger)
+    expected_start = consumer.earliest_candidate_start(
+        index, ledger_path=env.ledger, **_legacy_history_anchor_kwargs()
+    )
     observed = []
     original_check = od09_freeze.check_frozen_before
 
@@ -279,6 +302,7 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
         acceptance_path=env.acceptance,
         index=index,
         ledger_path=env.ledger,
+        **_legacy_history_anchor_kwargs(),
     )
     assert derived.result == "PASS"
     assert observed == [(env.acceptance, expected_start)]
@@ -311,7 +335,9 @@ def test_earliest_candidate_start_rejects_malformed_ledger(tmp_path):
     ledger = tmp_path / "candidate_longrun_starts.ndjson"
     ledger.write_bytes(b"{bad\n")
     with pytest.raises(HarnessError) as exc_info:
-        _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger)
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+        )
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
 
@@ -350,7 +376,9 @@ def test_earliest_candidate_start_reads_legacy_id_but_does_not_reclassify_it(tmp
             ),
         ],
     )
-    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=ledger) == "2026-11-21T09:00:00+00:00"
+    assert consumer.earliest_candidate_start(
+        _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+    ) == "2026-11-21T09:00:00+00:00"
 
 
 def test_non_candidate_s3_index_entry_is_ignored_by_timeline(tmp_path):
@@ -362,7 +390,7 @@ def test_non_candidate_s3_index_entry_is_ignored_by_timeline(tmp_path):
         platform="linux",
         started_at="2026-11-19T00:00:00+00:00",
     )
-    assert consumer.earliest_candidate_start(index, ledger_path=ledger) is None
+    assert consumer.earliest_candidate_start(index, ledger_path=ledger, **_ledger_anchor_kwargs(ledger)) is None
 
 
 def test_earliest_candidate_start_returns_earliest_instant_across_sources(tmp_path):
@@ -379,7 +407,9 @@ def test_earliest_candidate_start_returns_earliest_instant_across_sources(tmp_pa
         platform="linux",
         started_at="2026-11-21T01:00:00+00:00",
     )
-    assert consumer.earliest_candidate_start(index, ledger_path=ledger) == "2026-11-21T08:00:00+08:00"
+    assert consumer.earliest_candidate_start(
+        index, ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+    ) == "2026-11-21T08:00:00+08:00"
 
 
 def test_earliest_candidate_start_rejects_naive_timestamp(tmp_path):
@@ -390,7 +420,9 @@ def test_earliest_candidate_start_rejects_naive_timestamp(tmp_path):
         [_candidate_row(run_id="naive", started_at="2026-11-21T00:00:00")],
     )
     with pytest.raises(HarnessError) as exc_info:
-        _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger)
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+        )
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
 
@@ -400,7 +432,9 @@ def test_ledger_unicode_line_separator_is_not_a_record_boundary(tmp_path, separa
     ledger = tmp_path / "candidate_longrun_starts.ndjson"
     row = _candidate_row(run_id=f"line{separator}separator", started_at=_LEGACY_EARLIEST_START)
     ledger.write_bytes(_json_bytes(row) + b"\n")
-    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=ledger) == _LEGACY_EARLIEST_START
+    assert consumer.earliest_candidate_start(
+        _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+    ) == _LEGACY_EARLIEST_START
 
 
 @pytest.mark.parametrize(
@@ -531,8 +565,11 @@ def test_existing_od109_freeze_report_sha_and_history_are_verified(tmp_path):
         acceptance_path=acceptance_path,
         index=_empty_index(),
         ledger_path=ledger_path,
+        **_legacy_history_anchor_kwargs(),
     )
     assert derived.result == "PASS"
     assert derived.files == (report,)
     assert derived.started_at == frozen_at
-    assert _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger_path) == _LEGACY_EARLIEST_START
+    assert _consumer().earliest_candidate_start(
+        _empty_index(), ledger_path=ledger_path, **_legacy_history_anchor_kwargs()
+    ) == _LEGACY_EARLIEST_START
