@@ -32,6 +32,18 @@ fn health_status(pid: u32, version: &str, wal_healthy: bool) -> String {
     format!(r#"{{"ok":true,"pid":{pid},"version":"{version}","wal":{{"healthy":{wal_healthy}}}}}"#)
 }
 
+fn assert_setup_retry_commands(output: &str, executable: &str) {
+    let quoted_executable = format!("\"{executable}\"");
+    assert!(
+        output.contains(&format!("PowerShell：& {quoted_executable} setup")),
+        "重試提示須提供 PowerShell 可直接執行的安裝版路徑：{output}"
+    );
+    assert!(
+        output.contains(&format!("cmd.exe：{quoted_executable} setup")),
+        "重試提示須提供 cmd.exe 可直接執行的安裝版路徑：{output}"
+    );
+}
+
 fn assert_back_to_original(t: &TestEnv, cfg0: &[u8], cur0: &[u8]) {
     assert_eq!(
         std::fs::read(t.root().current_file).unwrap(),
@@ -2631,6 +2643,20 @@ fn inst4_rollback_preserves_user_path_edits_made_after_update() {
         "連續更新後受管 bin 只能出現一次"
     );
     assert_eq!(std::fs::read(&backup_path).unwrap(), original_backup);
+
+    let path_before_rollback = t.registry().current_user_path().expect("rollback 前 PATH");
+    let writes_before_rollback = t.registry().user_path_writes();
+    let broadcasts_before_rollback = t.registry().environment_broadcast_count();
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "使用者編輯 PATH 後 rollback 應成功：{rollback_out}");
+    assert_eq!(json(&rollback_out)["rollback"]["to_version"], "0.4.1");
+    assert_eq!(
+        t.registry().current_user_path(),
+        Some(path_before_rollback),
+        "rollback 前後 User PATH 與登錄型別必須完全不變"
+    );
+    assert_eq!(t.registry().user_path_writes(), writes_before_rollback);
+    assert_eq!(t.registry().environment_broadcast_count(), broadcasts_before_rollback);
 }
 
 #[test]
@@ -2700,6 +2726,11 @@ fn inst4_same_setup_retries_failed_path_broadcast() {
     let t = t.with_installed_entry_exe();
     let (retry_rc, retry_out, retry_err) = t.run(&["setup"]);
     assert_eq!(retry_rc, 0, "重試應完成廣播：{retry_out}");
+    assert!(retry_err.contains("請關閉並重新開啟終端"), "重試成功須提醒重新開啟終端：{retry_err}");
+    assert!(
+        retry_err.contains(&old_bin.display().to_string()),
+        "重試成功須列出排到後面的舊安裝路徑：{retry_err}"
+    );
     assert!(
         retry_err.contains("user-path-original.json"),
         "重試成功須列出原始 PATH 記錄檔位置：{retry_err}"
@@ -2736,6 +2767,8 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
     assert_eq!(write_rc, 2, "PATH 寫入故障應回報可重試失敗：{write_out}");
     assert_eq!(json(&write_out)["update"]["reason"], "user_path_update_failed");
     assert!(write_err.contains("請重新執行 serialwrap setup"), "{write_err}");
+    let installed_executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&write_err, &installed_executable);
     assert!(
         !t.root().root.join("install-journal.json").exists(),
         "PATH 寫入失敗後安裝已完成，不得留下待復原 journal"
@@ -2748,7 +2781,7 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
         CURRENT_VERSION,
         "PATH 寫入失敗不應回退已安裝的 bundle"
     );
-    let edited_after_write_failure = format!("{initial_path};C:\\Tools");
+    let edited_after_write_failure = "C:\\Windows\\System32;C:\\Tools".to_string();
     t.registry().seed_user_path(Some(
         sw_pal::device_source::windows_model::UserPathValue {
             value: edited_after_write_failure.clone(),
@@ -2756,6 +2789,11 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
         },
     ));
     let t = t.with_installed_entry_exe();
+    t.registry().fail_next_environment_broadcast();
+    let (setup_retry_rc, setup_retry_out, setup_retry_err) = t.run(&["setup"]);
+    assert_eq!(setup_retry_rc, 2, "安裝版 setup 的廣播故障應可重試：{setup_retry_out}");
+    assert_eq!(json(&setup_retry_out)["reason"], "user_path_update_failed");
+    assert_setup_retry_commands(&setup_retry_err, &installed_executable);
     let (write_retry_rc, write_retry_out, write_retry_err) = t.run(&["setup"]);
     assert_eq!(write_retry_rc, 0, "重跑 setup 應能完成 PATH 調整：{write_retry_out}");
     let final_path = t.registry().current_user_path().expect("重跑後 PATH");
