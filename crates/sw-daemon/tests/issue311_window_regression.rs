@@ -1892,6 +1892,95 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
 }
 
 #[test]
+fn issue312_partial_write_would_block_keeps_rx_and_shutdown_moving() {
+    let progress_line = b"partial-write-progress";
+    let masked_probe = "*".repeat(progress_line.len());
+    let (rig, _client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("partial-progress-plain", "partial-write-progress"),
+        ("partial-progress-masked", &masked_probe),
+    ]);
+    rig.device.set_loopback(false);
+    rig.device
+        .script_write(vec![FakeWriteStep::AcceptThenWouldBlock(3)]);
+
+    let tx_start = rig.device.tx_len();
+    console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
+    assert!(
+        rig.device.wait_paused(Duration::from_secs(3)),
+        "human TX 應在接受前綴後停在 would-block"
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        &RAW_SECRET.as_bytes()[..3],
+        "would-block 前只能確認前三個 secret bytes"
+    );
+
+    let progress = [progress_line.as_slice(), b"\r\n".as_slice()].concat();
+    let expected_rx = [vec![b'*'; progress_line.len()], b"\r\n".to_vec()].concat();
+    let expected_log = [vec![b'*'; progress_line.len()], b"\n".to_vec()].concat();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&progress);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + progress.len(),
+        "部分 TX would-block 期間 reader 消費完整 DUT 輸出",
+    );
+    assert_eq!(
+        rig.device.rx_bytes_read(),
+        rx_start + progress.len(),
+        "部分 TX would-block 期間 reader 必須消費相同數量的 RX bytes"
+    );
+    wait_event_rule_completed(&rig, "o.partial-progress-masked", 1);
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        wal_start,
+        mirror_start,
+        console_start,
+        log_start,
+        &expected_rx,
+        &expected_rx,
+        Some(&expected_log),
+        "partial-progress-masked",
+        1,
+        &["partial-progress-plain"],
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        &RAW_SECRET.as_bytes()[..3],
+        "RX 前進期間 writer 仍須停在已接受的前三個 secret bytes"
+    );
+
+    let manager = rig.service.mgr.clone();
+    let stop = thread::spawn(move || manager.shutdown(Duration::from_secs(3)));
+    let drained = stop.join().expect("shutdown thread 不應 panic");
+    if !drained.iter().all(|(_, ok)| *ok) {
+        rig.device.release_pause();
+    }
+    assert_eq!(
+        rig.device.rx_bytes_read(),
+        rx_start + progress.len(),
+        "shutdown 前 reader 已完整前進"
+    );
+    assert!(
+        drained.iter().all(|(_, ok)| *ok),
+        "部分 TX would-block 時、手動解除 pause 前 shutdown 應收斂：{drained:?}"
+    );
+}
+
+#[test]
 fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
     let access_content = b"Access granted: DUT is ready";
     let masked_access_probe = "*".repeat(access_content.len());
@@ -2217,6 +2306,11 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         assert!(
             rig.rx_observer.chunk_is(observer_start + index, b"*"),
             "EventEngine 處理後送往下一個 observer 的 over-cap RX byte {index} 必須已遮罩"
+        );
+        let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
+        assert!(
+            !event_text.contains('Z'),
+            "over-cap RX byte {index} 的 EventEngine event.tail 不得含明文 secret：{event_text}"
         );
     }
     rig.device.push_rx(b"\r\n");
