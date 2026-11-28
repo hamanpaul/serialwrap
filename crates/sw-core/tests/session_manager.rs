@@ -645,7 +645,7 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
         let (open_enter_tx, open_enter_rx) = crossbeam_channel::bounded(1);
         let (open_resume_tx, open_resume_rx) = crossbeam_channel::bounded(1);
         let _resume_open = ResumeOnDrop(open_resume_tx.clone());
-        let token = if before_take {
+        let (token, state_at_pre_take_cancel) = if before_take {
             let (close_enter_tx, close_enter_rx) = crossbeam_channel::bounded(1);
             let (close_resume_tx, close_resume_rx) = crossbeam_channel::bounded(1);
             let _resume_close = ResumeOnDrop(close_resume_tx.clone());
@@ -683,7 +683,7 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 Some("sticky")
             );
 
-            std::thread::scope(|scope| {
+            let cancelled_state = std::thread::scope(|scope| {
                 let manager = &m;
                 let retarget = scope.spawn(move || {
                     manager.retarget_by_id_no_wait(BY_ID, NEW_REAL);
@@ -702,13 +702,17 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                     "pre-take 舊路徑已關閉：{terminal:?}"
                 );
                 assert_eq!(m.serial.open_attempts(NEW_REAL), 0);
-                open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
+                // close receipt 先送出 DeviceDetached；open worker 仍停在 pre-take，避免 BridgeOpened 搶先發布後續狀態。
                 close_resume_tx
                     .send(())
                     .expect("放行 pre-take close receipt");
                 retarget.join().expect("pre-take 改指執行緒");
+                m.wait_state("COM0", "RECOVERING");
+                let state = m.state_of("COM0");
+                open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
+                state
             });
-            token
+            (token, Some(cancelled_state))
         } else {
             m.mgr
                 .set_open_bridge_post_take_hook_for_test(Box::new(move || {
@@ -740,6 +744,8 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             m.retarget_by_id_no_wait(BY_ID, NEW_REAL);
             old_device.pause_next_close();
             let _release_close = ReleasePauseOnDrop(old_device.clone());
+            // open worker 仍停在 post-take；先確認 actor 已公開 DeviceDetached 對應的 RECOVERING。
+            m.wait_state("COM0", "RECOVERING");
             open_resume_tx.send(()).expect("放行 post-take 開埠 worker");
             assert!(
                 old_device.wait_paused(RPC),
@@ -753,7 +759,7 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                     matches!(terminal.handle, sw_core::custody::TerminalHandle::Closed)
                 })
             });
-            token
+            (token, None)
         };
 
         assert!(
@@ -776,13 +782,12 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
         } else {
             "DETACHED"
         };
-        wait_until("取消後 actor 公開 RECOVERING／DETACHED 終態", || {
-            matches!(
-                m.state_of("COM0").as_deref(),
-                Some("RECOVERING" | "DETACHED")
-            )
-        });
-        let state = m.state_of("COM0");
+        let state = if before_take {
+            state_at_pre_take_cancel.expect("pre-take 應先公開取消狀態")
+        } else {
+            m.wait_state("COM0", expected_state);
+            m.state_of("COM0")
+        };
         assert!(
             matches!(state.as_deref(), Some("RECOVERING" | "DETACHED")),
             "取消後維持 Python 基線的 RECOVERING／DETACHED 狀態：{state:?}"
