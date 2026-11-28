@@ -26,14 +26,48 @@ needs_ci_thin_pair() {
     local executable="$1"
     local base="${executable##*/}"
     local marker_expression=""
+    local keyword_expression=""
     local value
     local selector
-    local candidate
+    local pair_spec
+    local pair_node
+    local pair_file
+    local pair_test
+    local pair_markers
+    local selector_path
+    local selector_node
+    local canonical_path
+    local deselect_path
+    local deselect_node
+    local ignored_path
+    local selected
     local filtered
-    local selected=false
     local -a selectors=()
     local -a deselected=()
     local -a ignored=()
+    local -a pair_nodes=(
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_rollback_ab_isolated|rust_only posix_pty pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_busy_l15_zero_tx|rust_only posix_pty pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_file_push_after_last_probe_l15|rust_only posix_pty pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_revert_new_daemon_push_not_aborted_l15|rust_only posix_pty pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_push_after_freeze_zero_tx_l15|rust_only posix_pty pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_background_triggers_zero_tx_in_drain_window_l15|rust_only posix_pty process_rpc pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_update.py::test_update_systemd_exit1_not_relaunched_l15|rust_only posix_pty supervisor_runtime"
+        "tests/contract_blackbox/test_cli_mgmt_l15.py::test_autostart_l15_tx_once|rust_only process_rpc"
+        "tests/contract_blackbox/test_cli_mgmt_l15.py::test_update_busy_l15_zero_tx|rust_only case pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_l15.py::test_update_file_push_after_last_probe_l15|rust_only case pidns_rig"
+        "tests/contract_blackbox/test_cli_mgmt_l15.py::test_update_push_after_freeze_zero_tx_l15|rust_only case pidns_rig"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_push[before_probe]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_push[after_probe]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[rollback]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[update]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[rollback-after-probe]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_flashing|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_flashing[rollback]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_flashing[update]|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_interactive_send|posix_pty process_rpc"
+        "tests/contract_blackbox/test_s24_update_rollback.py::test_supervision_set_force_refuses_while_push|posix_pty process_rpc"
+    )
 
     case "$base" in
         nice)
@@ -89,6 +123,7 @@ needs_ci_thin_pair() {
                 [[ "$#" -gt 0 ]] || break
                 case "$value" in
                     -m) marker_expression="$1" ;;
+                    -k) keyword_expression="$1" ;;
                     --deselect) deselected+=("$1") ;;
                     --ignore|--ignore-glob) ignored+=("$1") ;;
                 esac
@@ -97,6 +132,11 @@ needs_ci_thin_pair() {
             --deselect=*) deselected+=("${value#*=}") ;;
             --ignore=*|--ignore-glob=*) ignored+=("${value#*=}") ;;
             -m=*) marker_expression="${value#*=}" ;;
+            -k=*|--keyword=*) keyword_expression="${value#*=}" ;;
+            --)
+                selectors+=("$@")
+                break
+                ;;
             -*) ;;
             *) selectors+=("$value") ;;
         esac
@@ -110,37 +150,139 @@ needs_ci_thin_pair() {
     fi
 
     if [[ "${#selectors[@]}" -eq 0 ]]; then
-        selectors=("tests")
+        selectors=(".")
     fi
-    for candidate in \
-        tests/contract_blackbox/test_cli_mgmt_update.py \
-        tests/contract_blackbox/test_s24_update_rollback.py \
-        tests/contract_blackbox/test_cli_mgmt_l15.py; do
+
+    normalize_path() {
+        local path="${1//\\//}"
+        if [[ "$path" != /* ]]; then
+            path="$REPO_ROOT/$path"
+        fi
+        path="$(realpath -m -- "$path")"
+        if [[ "$path" == "$REPO_ROOT" ]]; then
+            printf '.\n'
+        elif [[ "$path" == "$REPO_ROOT/"* ]]; then
+            printf '%s\n' "${path#"$REPO_ROOT"/}"
+        else
+            printf '%s\n' "$path"
+        fi
+    }
+
+    keyword_matches() {
+        local expression="$1"
+        local node_id="$2"
+        local status
+        [[ -z "$expression" ]] && return 0
+        if python3 - "$expression" "$node_id" <<'PY' >/dev/null 2>&1
+import sys
+try:
+    from _pytest.mark.expression import Expression
+    expression = Expression.compile(sys.argv[1])
+except Exception:
+    # 讓 pytest 自己回報無效的 -k 語法；準備階段採保守策略。
+    raise SystemExit(0)
+searchable = sys.argv[2].lower()
+raise SystemExit(0 if expression.evaluate(lambda term: term.lower() in searchable) else 1)
+PY
+        then
+            return 0
+        else
+            status=$?
+            [[ "$status" -eq 1 ]] && return 1
+            return 0
+        fi
+    }
+
+    marker_matches() {
+        local expression="$1"
+        local marker_names="$2"
+        local status
+        [[ -z "$expression" ]] && return 0
+        if python3 - "$expression" "$marker_names" <<'PY' >/dev/null 2>&1
+import sys
+try:
+    from _pytest.mark.expression import Expression
+    expression = Expression.compile(sys.argv[1])
+except Exception:
+    # 讓 pytest 自己回報無效的 -m 語法；準備階段採保守策略。
+    raise SystemExit(0)
+markers = set(sys.argv[2].split())
+raise SystemExit(0 if expression.evaluate(lambda term: term in markers) else 1)
+PY
+        then
+            return 0
+        else
+            status=$?
+            [[ "$status" -eq 1 ]] && return 1
+            return 0
+        fi
+    }
+
+    for pair_spec in "${pair_nodes[@]}"; do
+        pair_node="${pair_spec%%|*}"
+        pair_markers="${pair_spec#*|}"
+        pair_file="${pair_node%%::*}"
+        pair_test="${pair_node#*::}"
+        selected=false
         filtered=false
         for selector in "${selectors[@]}"; do
             selector="${selector//\\//}"
-            selector="${selector#./}"
-            selector="${selector%%::*}"
-            selector="${selector%/}"
-            if [[ "$selector" == "$REPO_ROOT/"* ]]; then
-                selector="${selector#"$REPO_ROOT"/}"
+            selector_node=""
+            selector_path="$selector"
+            if [[ "$selector" == *::* ]]; then
+                selector_path="${selector%%::*}"
+                selector_node="${selector#*::}"
             fi
-            if [[ "$selector" == tests || "$selector" == tests/contract_blackbox || "$candidate" == $selector ]]; then
+            canonical_path="$(normalize_path "$selector_path")"
+            if [[ "$canonical_path" == . || "$pair_file" == "$canonical_path"/* ]]; then
                 selected=true
                 break
             fi
-            selected=false
+            if [[ "$canonical_path" == "$pair_file" ]]; then
+                if [[ -z "$selector_node" || "$pair_test" == "$selector_node"* || "$selector_node" == "$pair_test"* ]]; then
+                    selected=true
+                    break
+                fi
+            fi
         done
         if [[ "$selected" != true ]]; then
             continue
         fi
-        for value in "${deselected[@]}" "${ignored[@]}"; do
+
+        pair_node="$pair_file::$pair_test"
+        # 目標檔案都帶 posix_only，三檔中會用 pair 的節點也都帶 posix_pty。
+        if ! keyword_matches "$keyword_expression" "$pair_node $pair_markers posix_only posix_pty"; then
+            continue
+        fi
+        if ! marker_matches "$marker_expression" "$pair_markers posix_only posix_pty"; then
+            continue
+        fi
+        for value in "${deselected[@]}"; do
             value="${value//\\//}"
-            value="${value#./}"
-            if [[ "$value" == "$REPO_ROOT/"* ]]; then
-                value="${value#"$REPO_ROOT"/}"
+            deselect_node=""
+            deselect_path="$value"
+            if [[ "$value" == *::* ]]; then
+                deselect_path="${value%%::*}"
+                deselect_node="${value#*::}"
             fi
-            if [[ "$value" != *::* && ( "$value" == "$candidate" || "$value" == tests || "$value" == tests/contract_blackbox ) ]]; then
+            canonical_path="$(normalize_path "$deselect_path")"
+            if [[ -z "$deselect_node" ]]; then
+                if [[ "$pair_file" == "$canonical_path"/* || "$pair_file" == "$canonical_path" ]]; then
+                    filtered=true
+                    break
+                fi
+            elif [[ "$canonical_path" == "$pair_file" && "$pair_test" == "$deselect_node"* ]]; then
+                filtered=true
+                break
+            fi
+        done
+        if [[ "$filtered" == true ]]; then
+            continue
+        fi
+        for value in "${ignored[@]}"; do
+            value="${value//\\//}"
+            ignored_path="$(normalize_path "$value")"
+            if [[ "$pair_file" == "$ignored_path" || "$pair_file" == "$ignored_path"/* || "$pair_file" == $ignored_path ]]; then
                 filtered=true
                 break
             fi

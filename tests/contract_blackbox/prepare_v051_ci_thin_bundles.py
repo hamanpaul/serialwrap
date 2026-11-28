@@ -6,9 +6,11 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -182,8 +184,64 @@ def _build_bundle(repo: Path, target: Path, output: Path) -> list[str]:
     return command
 
 
+def _make_old_source_snapshot(
+    repo: Path,
+    out_root: Path,
+    head: str,
+    env: dict[str, str],
+) -> tuple[Path, Path, str, str]:
+    """從 HEAD 封存來源，為 mkbundle 提供唯讀 revision metadata，不建立 Git worktree。"""
+    archive_path = out_root / "source-old.tar"
+    source_root = out_root / "source-old"
+    _run(
+        ["git", "archive", "--format=tar", f"--output={archive_path}", head],
+        cwd=repo,
+        env=env,
+    )
+    source_root.mkdir()
+    with tarfile.open(archive_path, "r:") as archive:
+        archive.extractall(source_root, filter="data")
+    archive_sha256 = _sha256_file(archive_path)
+    archive_path.unlink()
+
+    contract_revision = _run(
+        ["git", "rev-parse", f"{head}:contracts"],
+        cwd=repo,
+        env=env,
+    ).strip()
+    if not contract_revision:
+        raise RuntimeError("無法讀取來源 contract revision")
+    version_path = source_root / "VERSION"
+    version_path.write_text(f"{OLD_VERSION}\n", encoding="utf-8")
+
+    git_shim_dir = out_root / "git-bin"
+    git_shim_dir.mkdir()
+    git_shim = git_shim_dir / "git"
+    source_literal = shlex.quote(str(source_root))
+    head_literal = shlex.quote(head)
+    contracts_literal = shlex.quote(contract_revision)
+    git_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "if [[ \"$#\" -eq 4 && \"$1\" == -C && \\\n"
+        f"      \"$2\" == {source_literal} && \"$3\" == rev-parse ]]; then\n"
+        "  case \"$4\" in\n"
+        f"    HEAD) printf '%s\\n' {head_literal} ;;\n"
+        f"    HEAD:contracts) printf '%s\\n' {contracts_literal} ;;\n"
+        "    *) exit 64 ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf 'bundle source git query is unsupported: %s\\n' \"$*\" >&2\n"
+        "exit 64\n",
+        encoding="utf-8",
+    )
+    git_shim.chmod(0o755)
+    return source_root, git_shim_dir, contract_revision, archive_sha256
+
+
 def prepare_pair(out_root: Path) -> dict[str, Any]:
-    """從同一個乾淨 HEAD 建 0.4.1／目前版，不建立額外 worktree。"""
+    """從同一個乾淨 HEAD 建 0.4.1／目前版；舊版來源只存在於 artifact 快照。"""
     target = cargo_target_dir()
     out_root = out_root.resolve()
     if not _inside(out_root, target) or out_root == target:
@@ -208,8 +266,14 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     source_sha256 = _source_fingerprints()
     old_bundle = out_root / "bundle-old"
     new_bundle = out_root / "bundle-new"
+    old_source, git_shim_dir, contract_revision, old_source_archive_sha256 = _make_old_source_snapshot(
+        ROOT,
+        out_root,
+        head,
+        env,
+    )
     old_build_command = [
-        "bash", str(ROOT / "scripts" / "rust" / "mkbundle.sh"),
+        "bash", str(old_source / "scripts" / "rust" / "mkbundle.sh"),
         "--dev", "--stage", "2", "--version-override", OLD_VERSION, "--out", str(old_bundle),
     ]
 
@@ -217,15 +281,12 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     old_env["CARGO_TARGET_DIR"] = str(target)
     old_env["CARGO_INCREMENTAL"] = "0"
     old_env["CARGO_BUILD_JOBS"] = "6"
-    try:
-        # sw-proto 在編譯期以 include_str!("../../../VERSION") 嵌入 daemon 版本；
-        # --version-override 只控制 bundle metadata，不能單獨產生舊版 daemon。
-        version_path.write_text(f"{OLD_VERSION}\n", encoding="utf-8")
-        _run(old_build_command, cwd=ROOT, env=old_env)
-    finally:
-        version_path.write_bytes(original_version)
+    old_env["PATH"] = f"{git_shim_dir}{os.pathsep}{old_env.get('PATH', '')}"
+    # 舊版來源是 HEAD 的隔離快照，只有快照內 VERSION 改為 0.4.1；SIGTERM 或建置失敗
+    # 都不會改寫目前 worktree，也不會與其他工作競爭 VERSION。
+    _run(old_build_command, cwd=old_source, env=old_env)
     if version_path.read_bytes() != original_version:
-        raise RuntimeError("準備舊版 bundle 後 VERSION 未還原")
+        raise RuntimeError("準備舊版 bundle 期間目前 worktree 的 VERSION 發生變動")
 
     new_build_command = _build_bundle(ROOT, target, new_bundle)
     if version_path.read_bytes() != original_version:
@@ -254,7 +315,16 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
         "new_version": current_version,
         "old_build_command": old_build_command,
         "new_build_command": new_build_command,
-        "old_build_source": "同一個 HEAD；建置期間暫換 VERSION 並以 --version-override 指定舊版，完成後還原原始位元組",
+        "old_build_source": {
+            "base_head": head,
+            "source_root": str(old_source),
+            "source_archive_sha256": old_source_archive_sha256,
+            "version": OLD_VERSION,
+            "version_sha256": _sha256_file(old_source / "VERSION"),
+            "checkout_version_sha256": hashlib.sha256(original_version).hexdigest(),
+            "git_revision": head,
+            "contract_revision": contract_revision,
+        },
         "old": old_info,
         "new": new_info,
     }

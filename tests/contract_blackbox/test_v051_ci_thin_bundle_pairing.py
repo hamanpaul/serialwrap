@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tarfile
 
 import pytest
 
@@ -53,7 +55,7 @@ def test_stale_current_release_pointer_is_rejected(tmp_path, monkeypatch):
 
 
 def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, monkeypatch):
-    """舊版 daemon 由目前 checkout 建置，且失敗時還原 VERSION。"""
+    """舊版 daemon 由 HEAD 的隔離快照建置，不改寫目前 checkout 的 VERSION。"""
     from pathlib import Path
 
     source = tmp_path / "source"
@@ -71,7 +73,6 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("0.5.1\n" if path.name == "VERSION" else "fixture\n", encoding="utf-8")
-
     monkeypatch.setattr(bundle_prep, "ROOT", source)
     monkeypatch.setattr(
         bundle_prep,
@@ -87,8 +88,22 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
         commands.append((list(command), cwd))
         if command == ["git", "rev-parse", "HEAD"]:
             return "clean-commit\n"
+        elif command == ["git", "rev-parse", "clean-commit:contracts"]:
+            return "contract-tree\n"
+        elif command[:2] == ["git", "archive"]:
+            archive_path = Path(next(value.split("=", 1)[1] for value in command if value.startswith("--output=")))
+            with tarfile.open(archive_path, "w") as archive:
+                for path in paths:
+                    archive.add(path, arcname=path.relative_to(source).as_posix())
         elif "--version-override" in command:
-            assert (source / "VERSION").read_bytes() == b"0.4.1\n"
+            isolated_source = Path(cwd)
+            assert isolated_source != source
+            assert isolated_source.is_relative_to(target)
+            assert not (isolated_source / ".git").exists()
+            assert (isolated_source / "VERSION").read_bytes() == b"0.4.1\n"
+            assert (source / "VERSION").read_bytes() == b"0.5.1\n"
+            shim_path = Path(env["PATH"].split(os.pathsep)[0]) / "git"
+            assert shim_path.is_file() and os.access(shim_path, os.X_OK)
             if fail_old_build:
                 raise RuntimeError("fixture old build failed")
         elif "--out" in command:
@@ -115,7 +130,13 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     old_command = report["old_build_command"]
     assert "--version-override" in old_command
     assert old_command[old_command.index("--version-override") + 1] == "0.4.1"
-    assert Path(old_command[1]) == source / "scripts" / "rust" / "mkbundle.sh"
+    old_source = Path(old_command[1]).parents[2]
+    assert old_source.is_relative_to(target)
+    assert Path(old_command[1]) == old_source / "scripts" / "rust" / "mkbundle.sh"
+    assert Path(old_command[1]) != source / "scripts" / "rust" / "mkbundle.sh"
+    assert report["old_build_source"]["git_revision"] == "clean-commit"
+    assert report["old_build_source"]["contract_revision"] == "contract-tree"
+    assert len(report["old_build_source"]["source_archive_sha256"]) == 64
     assert not any(command[:2] == ["git", "worktree"] for command, _cwd in commands)
     assert (source / "VERSION").read_text(encoding="utf-8") == "0.5.1\n"
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -101,15 +103,118 @@ def _run_sandbox(
     [
         "tests",
         "tests/contract_blackbox",
+        ".",
+        "tests/..",
+        "@repo-root",
+        PAIR_FILES[0] + "::test_update_rollback_ab_isolated",
         PAIR_FILES[0],
         PAIR_FILES[1],
         PAIR_FILES[2],
     ],
-    ids=["tests-dir", "blackbox-dir", "update-file", "rollback-file", "l15-file"],
+    ids=[
+        "tests-dir", "blackbox-dir", "repo-root", "repo-root-alias", "absolute-repo-root",
+        "update-node", "update-file", "rollback-file", "l15-file",
+    ],
 )
 def test_directory_and_pair_file_selection_prepares_bundle_pair(sandbox_probe, selector):
+    script = sandbox_probe[0]
+    if selector == "@repo-root":
+        selector = str(script.parents[2])
     result, _script, _env, prep_count, capture = _run_sandbox(
         sandbox_probe, "python3", "-m", "pytest", "-q", selector
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert prep_count.read_text(encoding="utf-8").splitlines() == ["prepared"]
+    assert capture.read_text(encoding="utf-8").splitlines()[-1] == "pair-present"
+
+
+@pytest.mark.parametrize(
+    ("selector", "extra_args"),
+    [
+        (PAIR_FILES[0] + "::test_fresh_install_blackbox", ()),
+        (
+            PAIR_FILES[0] + "::test_update_rollback_ab_isolated",
+            ("--deselect", PAIR_FILES[0] + "::test_update_rollback_ab_isolated"),
+        ),
+        (
+            PAIR_FILES[1] + "::test_rollback_force_refuses_while_flashing[update]",
+            (
+                "--deselect",
+                PAIR_FILES[1] + "::test_rollback_force_refuses_while_flashing[update]",
+            ),
+        ),
+    ],
+    ids=["single-bundle-node", "deselected-pair-node", "deselected-parameterized-pair-node"],
+)
+def test_node_selection_without_selected_pair_does_not_prepare(sandbox_probe, selector, extra_args):
+    result, _script, _env, prep_count, capture = _run_sandbox(
+        sandbox_probe, "pytest", "-q", *extra_args, selector
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not prep_count.exists()
+    assert capture.read_text(encoding="utf-8").splitlines()[-1] == "pair-absent"
+
+
+@pytest.mark.parametrize(
+    ("selector", "keyword"),
+    [
+        (PAIR_FILES[0] + "::test_update_rollback_ab_isolated", "rust_only"),
+        (PAIR_FILES[1] + "::test_rollback_refuses_while_push[before_probe]", "posix_pty"),
+        (PAIR_FILES[2] + "::test_update_busy_l15_zero_tx", "case"),
+    ],
+    ids=["rust-only-marker", "resource-marker", "case-marker"],
+)
+def test_keyword_marker_selection_prepares_bundle_pair(sandbox_probe, selector, keyword):
+    result, _script, _env, prep_count, capture = _run_sandbox(
+        sandbox_probe, "pytest", "-q", "-k", keyword, selector
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert prep_count.read_text(encoding="utf-8").splitlines() == ["prepared"]
+    assert capture.read_text(encoding="utf-8").splitlines()[-1] == "pair-present"
+
+
+@pytest.mark.parametrize(
+    ("selector", "markexpr"),
+    [
+        (PAIR_FILES[0] + "::test_update_rollback_ab_isolated", "rust_only"),
+        (PAIR_FILES[1] + "::test_rollback_refuses_while_push[before_probe]", "posix_pty"),
+        (PAIR_FILES[2] + "::test_update_busy_l15_zero_tx", "case"),
+    ],
+    ids=["rust-only-marker", "resource-marker", "case-marker"],
+)
+def test_marker_expression_selection_prepares_bundle_pair(sandbox_probe, selector, markexpr):
+    result, _script, _env, prep_count, capture = _run_sandbox(
+        sandbox_probe, "pytest", "-q", "-m", markexpr, selector
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert prep_count.read_text(encoding="utf-8").splitlines() == ["prepared"]
+    assert capture.read_text(encoding="utf-8").splitlines()[-1] == "pair-present"
+
+
+@pytest.mark.parametrize(
+    ("path", "deselected_node"),
+    [
+        (PAIR_FILES[0], "test_fresh_install_blackbox"),
+        (PAIR_FILES[1], "test_rollback_force_refuses_while_flashing[update]"),
+    ],
+    ids=["single-bundle-node", "one-parameterized-pair-case"],
+)
+def test_partial_node_deselect_keeps_remaining_pair_nodes_prepared(
+    sandbox_probe,
+    path,
+    deselected_node,
+):
+    result, _script, _env, prep_count, capture = _run_sandbox(
+        sandbox_probe,
+        "pytest",
+        "-q",
+        "--deselect",
+        f"{path}::{deselected_node}",
+        path,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -145,8 +250,13 @@ def test_collect_only_does_not_prepare_bundle_pair(sandbox_probe):
         ("python3", "-c", "print('tests/contract_blackbox/test_cli_mgmt_update.py')"),
         ("pytest", "-q", "tests/contract_blackbox/test_blackbox_sandbox_pair.py"),
         ("pytest", "-q", "-m", "memory_only", PAIR_FILES[0]),
+        ("pytest", "-q", "-m", "rust_only and not posix_only", PAIR_FILES[0]),
+        ("pytest", "-q", "-k", "fresh_install", PAIR_FILES[0]),
     ],
-    ids=["deselected-module", "filename-is-not-test-selection", "unrelated-node", "memory-only"],
+    ids=[
+        "deselected-module", "filename-is-not-test-selection", "unrelated-node",
+        "memory-only", "marker-no-pair", "keyword-no-pair",
+    ],
 )
 def test_deselected_or_non_pair_commands_do_not_prepare_bundle_pair(sandbox_probe, command):
     result, _script, _env, prep_count, capture = _run_sandbox(sandbox_probe, *command)
@@ -195,3 +305,59 @@ def test_explicit_keep_retains_automatic_pair(sandbox_probe):
     assert state == "pair-present"
     assert Path(old_bundle).is_dir()
     assert Path(new_bundle).is_dir()
+
+
+def test_sigterm_during_old_bundle_build_leaves_checkout_version_unchanged(tmp_path: Path):
+    """舊版建置被終止時，舊版來源只能改寫隔離快照中的 VERSION。"""
+    import prepare_v051_ci_thin_bundles as bundle_prep
+
+    source = tmp_path / "source"
+    target = tmp_path / "cargo-target"
+    output = target / "pair"
+    paths = [
+        source / "VERSION",
+        source / "scripts" / "rust" / "mkbundle.sh",
+        source / "scripts" / "rust" / "blackbox_sandbox.sh",
+        source / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py",
+        source / "tests" / "contract_blackbox" / "bb_l15.py",
+        source / "tests" / "contract_blackbox" / "test_cli_mgmt_update.py",
+        source / "tests" / "contract_blackbox" / "test_v051_ci_thin_bundle_pairing.py",
+    ]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("0.5.1\n" if path.name == "VERSION" else "fixture\n", encoding="utf-8")
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            bundle_prep.ROOT = source
+            bundle_prep.__file__ = str(source / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py")
+            bundle_prep.cargo_target_dir = lambda: target
+
+            def fake_run(command, *, cwd, env, timeout=900):
+                if command == ["git", "rev-parse", "HEAD"]:
+                    return "source-head\n"
+                if command == ["git", "rev-parse", "source-head:contracts"]:
+                    return "contract-tree\n"
+                if command[:3] == ["git", "status", "--porcelain"]:
+                    return ""
+                if command[:2] == ["git", "archive"]:
+                    archive_path = Path(next(value.split("=", 1)[1] for value in command if value.startswith("--output=")))
+                    with tarfile.open(archive_path, "w") as archive:
+                        for path in paths:
+                            archive.add(path, arcname=path.relative_to(source).as_posix())
+                    return ""
+                if "--version-override" in command:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return ""
+
+            bundle_prep._run = fake_run
+            bundle_prep.prepare_pair(output)
+        except BaseException as error:
+            os.write(2, f"SIGTERM probe child failed before signal: {error!r}\n".encode())
+            os._exit(97)
+        os._exit(0)
+
+    _waited, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
+    assert (source / "VERSION").read_bytes() == b"0.5.1\n"
