@@ -32,16 +32,76 @@ fn health_status(pid: u32, version: &str, wal_healthy: bool) -> String {
     format!(r#"{{"ok":true,"pid":{pid},"version":"{version}","wal":{{"healthy":{wal_healthy}}}}}"#)
 }
 
+fn parse_powershell_single_quoted_command(line: &str) -> (String, String) {
+    let encoded = line
+        .strip_prefix("& '")
+        .expect("重試提示須以 PowerShell 單引號字面值開頭");
+    let mut chars = encoded.chars().peekable();
+    let mut value = String::new();
+    loop {
+        match chars.next().expect("PowerShell 路徑缺少結尾單引號") {
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                value.push('\'');
+            }
+            '\'' => return (value, chars.collect()),
+            character => value.push(character),
+        }
+    }
+}
+
+fn assert_retry_command(output: &str, executable: &str, verb: &str) {
+    let command_line = output
+        .lines()
+        .find(|line| line.starts_with("& '"))
+        .unwrap_or_else(|| panic!("重試提示須提供 PowerShell 字面值命令：{output}"));
+    let (parsed_executable, suffix) = parse_powershell_single_quoted_command(command_line);
+    assert_eq!(
+        parsed_executable, executable,
+        "PowerShell 解析後路徑必須逐字相同：{output}"
+    );
+    assert_eq!(
+        suffix,
+        format!(" {verb}"),
+        "重試命令應只接指定子命令：{output}"
+    );
+    assert!(
+        output.lines().any(|line| line == executable),
+        "重試提示須另起一行原樣列出完整路徑：{output}"
+    );
+    assert!(output.contains("PowerShell："), "重試提示須標明 PowerShell：{output}");
+    assert!(
+        !output.contains("cmd.exe"),
+        "重試提示不得提供 cmd.exe 形式：{output}"
+    );
+}
+
 fn assert_setup_retry_commands(output: &str, executable: &str) {
-    let quoted_executable = format!("\"{executable}\"");
-    assert!(
-        output.contains(&format!("PowerShell：& {quoted_executable} setup")),
-        "重試提示須提供 PowerShell 可直接執行的安裝版路徑：{output}"
-    );
-    assert!(
-        output.contains(&format!("cmd.exe：{quoted_executable} setup")),
-        "重試提示須提供 cmd.exe 可直接執行的安裝版路徑：{output}"
-    );
+    assert_retry_command(output, executable, "setup");
+}
+
+#[test]
+fn inst4_powershell_retry_command_preserves_shell_special_path() {
+    let bin = std::env::temp_dir()
+        .join("Alice $team $(1+1) `tick` \"double\" 'single'")
+        .join("bin");
+    let executable_path = bin.join("serialwrap.exe");
+    let executable = std::path::absolute(&executable_path)
+        .unwrap()
+        .display()
+        .to_string();
+    let root = sw_cli::install_layout::InstallRoot {
+        root: bin.parent().unwrap().to_path_buf(),
+        versions: bin.parent().unwrap().join("versions"),
+        bin,
+        backups: std::env::temp_dir().join("backups"),
+        supervisor: std::env::temp_dir().join("supervisor"),
+        current_file: std::env::temp_dir().join("current-release.json"),
+        entry_style: sw_cli::install_layout::EntryStyle::Copy,
+        entry_names: vec!["serialwrap.exe".into(), "serialwrapd.exe".into()],
+    };
+    let output = sw_cli::user_path::setup_retry_commands(&root);
+    assert_setup_retry_commands(&output, &executable);
 }
 
 fn assert_back_to_original(t: &TestEnv, cfg0: &[u8], cur0: &[u8]) {
@@ -2714,6 +2774,8 @@ fn inst4_same_setup_retries_failed_path_broadcast() {
     assert_eq!(first_rc, 2, "首次廣播故障應回報失敗：{first_out}");
     assert_eq!(json(&first_out)["update"]["reason"], "user_path_update_failed");
     assert!(first_err.contains("請重新執行 serialwrap setup"), "{first_err}");
+    let installed_executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&first_err, &installed_executable);
     assert_eq!(t.registry().environment_broadcast_count(), 0);
     let updated_path = t.registry().current_user_path().expect("寫入成功後 PATH 已更新");
     let edited_path = format!("{};C:\\Tools", updated_path.value);
@@ -2781,7 +2843,7 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
         CURRENT_VERSION,
         "PATH 寫入失敗不應回退已安裝的 bundle"
     );
-    let edited_after_write_failure = "C:\\Windows\\System32;C:\\Tools".to_string();
+    let edited_after_write_failure = format!("{initial_path};C:\\Tools");
     t.registry().seed_user_path(Some(
         sw_pal::device_source::windows_model::UserPathValue {
             value: edited_after_write_failure.clone(),
@@ -2789,16 +2851,23 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
         },
     ));
     let t = t.with_installed_entry_exe();
-    t.registry().fail_next_environment_broadcast();
-    let (setup_retry_rc, setup_retry_out, setup_retry_err) = t.run(&["setup"]);
-    assert_eq!(setup_retry_rc, 2, "安裝版 setup 的廣播故障應可重試：{setup_retry_out}");
-    assert_eq!(json(&setup_retry_out)["reason"], "user_path_update_failed");
-    assert_setup_retry_commands(&setup_retry_err, &installed_executable);
     let (write_retry_rc, write_retry_out, write_retry_err) = t.run(&["setup"]);
     assert_eq!(write_retry_rc, 0, "重跑 setup 應能完成 PATH 調整：{write_retry_out}");
     let final_path = t.registry().current_user_path().expect("重跑後 PATH");
     assert!(final_path.value.starts_with(&t.root().bin.to_string_lossy().to_string()));
+    assert!(
+        final_path.value.contains(&initial_path),
+        "重試須保留舊安裝路徑：{}",
+        final_path.value
+    );
     assert!(final_path.value.contains("C:\\Tools"));
+    let old_position = final_path.value.find(&initial_path).expect("舊安裝路徑保留");
+    let user_item_position = final_path.value.find("C:\\Tools").expect("使用者新增項目保留");
+    assert!(
+        old_position < user_item_position,
+        "重試不得改變舊路徑與使用者項目的相對順序：{}",
+        final_path.value
+    );
     assert!(!final_path.expandable, "重跑須保留 REG_SZ 型別");
     assert!(write_retry_err.contains("user-path-original.json"));
     let backup_path = t.root().root.join("user-path-original.json");
@@ -2820,6 +2889,62 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
     assert_eq!(t.registry().user_path_writes(), writes_before_rollback);
     assert_eq!(t.registry().environment_broadcast_count(), broadcasts_before_rollback);
     assert_eq!(std::fs::read(&backup_path).unwrap(), backup_bytes);
+}
+
+#[test]
+fn inst4_setup_path_failure_has_literal_retry_command() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed(CURRENT_VERSION)
+        .with_current(CURRENT_VERSION, None)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4344)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_installed_entry_exe();
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_user_path_write();
+
+    let (rc, out, err) = t.run(&["setup"]);
+    assert_eq!(rc, 2, "安裝版 setup 的 PATH 寫入故障應回報可重試失敗：{out}");
+    assert_eq!(json(&out)["reason"], "user_path_update_failed");
+    let executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&err, &executable);
+}
+
+#[test]
+fn inst4_user_path_adds_bundle_without_legacy_path() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4345)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let user_path = "C:\\Windows\\System32;C:\\Tools";
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_path.into(),
+            expandable: false,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "沒有舊版 PATH 項目時更新仍須成功：{out}");
+    let path = t.registry().current_user_path().expect("更新後 PATH");
+    assert_eq!(
+        path.value,
+        format!("{};{user_path}", t.root().bin.display()),
+        "沒有舊版時受管目錄排第一，並保留使用者原有項目"
+    );
+    assert!(!path.expandable, "須保留 REG_SZ 型別");
 }
 
 #[test]

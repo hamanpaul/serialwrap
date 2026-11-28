@@ -169,8 +169,8 @@ pub fn setup_retry_commands(root: &InstallRoot) -> String {
         .unwrap_or(executable_path)
         .display()
         .to_string();
-    let quoted_executable = format!("\"{executable}\"");
-    format!("PowerShell：& {quoted_executable} setup；cmd.exe：{quoted_executable} setup")
+    let powershell_literal = executable.replace('\'', "''");
+    format!("PowerShell：\n& '{powershell_literal}' setup\n{executable}")
 }
 
 fn path_probes(ctx: &CliCtx<'_>, original: Option<&str>) -> Vec<PathProbe> {
