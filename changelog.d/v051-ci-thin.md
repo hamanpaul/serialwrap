@@ -18,3 +18,5 @@ ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle�
 黑箱沙箱入口先用相同 pytest 參數收集選取結果，只在被選 item 的 fixture closure 含 `update_bundles` 時預建雙版本 bundle；單檔、目錄與 nodeid 選取一致，marker 與 `--deselect` 完整排除後不建置。使用者自己的 collect-only 與收集失敗直接交回 pytest，不觸發預建。測試結束後預設回收自動建立的 bundle pair，並保留小型來源與 manifest 雜湊報告；只有 SW_G5_KEEP_BUNDLE_PAIR=1 才保留完整 pair。
 
 預收集與正式測試統一從 repo 根目錄解析 selector，並把 JUnit、resource report、coverage 與 pytest 輸出重導向到一次性探針目錄；預建失敗或正式 pytest 未啟動時，呼叫者的驗收檔不會被預收集覆寫。
+
+預收集外掛在 pytest-cov 初始化 controller 前改寫覆蓋報告參數，並隔離 pytest 設定檔中的 `log_file`；即使建置器隨後失敗，原有 XML 報告與日誌仍保持不變。

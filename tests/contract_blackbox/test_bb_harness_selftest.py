@@ -602,6 +602,7 @@ def test_ci_sandbox_pair_collection_runs_from_repo_root(tmp_path: Path):
 @pytest.mark.posix_only
 def test_ci_sandbox_pair_collection_preserves_reports_before_prepare_failure(tmp_path: Path):
     """預收集不得在尚未啟動正式 pytest 前覆寫呼叫者的驗收輸出。"""
+    import importlib.util
     import subprocess
 
     root, script, child_env, _python_log, build_log, bwrap_log = (
@@ -610,10 +611,16 @@ def test_ci_sandbox_pair_collection_preserves_reports_before_prepare_failure(tmp
     selector = "tests/contract_blackbox/test_s24_update_rollback.py"
     reports = {
         "junit": tmp_path / "caller-junit.xml",
+        "pytest-log": tmp_path / "caller-pytest.log",
         "resource": tmp_path / "caller-resource.json",
         "coverage": tmp_path / "caller-coverage.data",
         "coverage-plugin": tmp_path / "caller-coverage-run" / "probe-report.json",
+        "pytest-cov-xml": tmp_path / "caller-coverage.xml",
     }
+    (root / "pytest.ini").write_text(
+        "[pytest]\n" f"log_file = {reports['pytest-log']}\n",
+        encoding="utf-8",
+    )
     for report in reports.values():
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text("caller-report\n", encoding="utf-8")
@@ -626,7 +633,7 @@ def test_ci_sandbox_pair_collection_preserves_reports_before_prepare_failure(tmp
         }
     )
 
-    result = subprocess.run(
+    commands = [
         [
             "bash",
             str(script),
@@ -638,27 +645,54 @@ def test_ci_sandbox_pair_collection_preserves_reports_before_prepare_failure(tmp
             "report_output_probe_plugin",
             f"--junitxml={reports['junit']}",
             selector,
-        ],
-        env=child_env,
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+        ]
+    ]
+    if importlib.util.find_spec("pytest_cov") is not None:
+        commands.append(
+            [
+                "bash",
+                str(script),
+                "python3",
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "pytest_cov.plugin",
+                "--cov=tests",
+                f"--cov-report=xml:{reports['pytest-cov-xml']}",
+                selector,
+            ]
+        )
 
-    output = result.stdout + result.stderr
-    assert result.returncode == 23, output
-    assert "prepare=yes" in result.stdout, output
-    assert build_log.read_text(encoding="utf-8").splitlines() == ["prepare"]
+    results = [
+        subprocess.run(
+            command,
+            env=child_env,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        for command in commands
+    ]
+
+    output = "\n".join(result.stdout + result.stderr for result in results)
+    assert all(result.returncode == 23 for result in results), output
+    assert all("prepare=yes" in result.stdout for result in results), output
+    assert build_log.read_text(encoding="utf-8").splitlines() == [
+        "prepare" for _ in commands
+    ]
     assert not bwrap_log.exists()
     assert {
         name: report.read_text(encoding="utf-8")
         for name, report in reports.items()
     } == {
         "junit": "caller-report\n",
+        "pytest-log": "caller-report\n",
         "resource": "caller-report\n",
         "coverage": "caller-report\n",
         "coverage-plugin": "caller-report\n",
+        "pytest-cov-xml": "caller-report\n",
     }
 
 
