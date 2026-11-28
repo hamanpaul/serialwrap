@@ -13,6 +13,6 @@ P7 coverage 在 Python A 輪的 rust-only 節點已由 selector 精確 deselect 
 
 console overflow 測試持續保留 16390-byte payload、2 秒零 RX 與 warning 斷言；ownership 異常先記錄，待 DUT TX、WAL、stderr 與 attach/detach 回應都擷取後才判 FAIL，並以受控 ownership 交錯鎖定診斷完整性。hosted Windows bridge 測試容忍狀態檔原子替換瞬間的 `PermissionError` 後重試同一等待上限。
 
-ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle；舊版由 HEAD 封存到指定 CARGO_TARGET_DIR 的隔離來源快照，只改快照內的 `VERSION`，不改寫目前 worktree 或其 Git 中繼資料。新版建置前僅清除共用 target 中的 `sw-proto`，避免沿用舊快照內嵌的版本。準備器核對 CLI、manifest 與實際 daemon RPC 版本，並將 bundle 與 cargo artifacts 放在指定的 CARGO_TARGET_DIR 範圍內。
+ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle；舊版由 HEAD 封存到指定 CARGO_TARGET_DIR 的隔離來源快照，只改快照內的 `VERSION`，不改寫目前 worktree 或其 Git 中繼資料。每次切換來源建置前僅清除共用 target 中的 `sw-proto`，避免沿用另一版來源內嵌的版本。準備器核對 CLI、manifest 與實際 daemon RPC 版本，並將 bundle 與 cargo artifacts 放在指定的 CARGO_TARGET_DIR 範圍內。
 
 黑箱沙箱入口依 pytest 選取的 node 與 `-k`／`-m` 條件，為 repo 根目錄、tests/、contract_blackbox 目錄及會呼叫 `update_bundles()` 的更新／回滾節點預先準備雙版本 bundle；collect-only、`--deselect`／marker 完整排除與不需 pair 的節點不觸發建置。測試結束後預設回收自動建立的 bundle pair，並保留小型來源與 manifest 雜湊報告；只有 SW_G5_KEEP_BUNDLE_PAIR=1 才保留完整 pair。

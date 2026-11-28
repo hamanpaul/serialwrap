@@ -130,15 +130,20 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
 
     report = bundle_prep.prepare_pair(output)
 
-    clean_index = next(
+    clean_indexes = [
         index for index, (command, _cwd) in enumerate(commands)
         if command == ["cargo", "clean", "-p", "sw-proto"]
+    ]
+    old_build_index = next(
+        index for index, (command, _cwd) in enumerate(commands)
+        if "--version-override" in command
     )
     current_build_index = next(
         index for index, (command, _cwd) in enumerate(commands)
         if command == ["mock-current-build"]
     )
-    assert clean_index < current_build_index
+    assert len(clean_indexes) >= 2
+    assert clean_indexes[0] < old_build_index < clean_indexes[1] < current_build_index
 
     old_command = report["old_build_command"]
     assert "--version-override" in old_command
