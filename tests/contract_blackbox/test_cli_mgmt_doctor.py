@@ -87,7 +87,14 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
             encoding="utf-8",
         )
 
-    def doctor_wal_ok(cwd: Path, doctor_env: dict[str, str] | None = None) -> bool:
+    def doctor_wal_ok(
+        cwd: Path,
+        expected_daemon_wal: Path,
+        *,
+        expected_ok: bool = True,
+        expected_shell_wal: Path | None = None,
+        doctor_env: dict[str, str] | None = None,
+    ) -> bool:
         result = subprocess.run(
             cli_prefix() + ["doctor"],
             env=doctor_env or env,
@@ -98,9 +105,27 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         )
         assert result.returncode == 0, f"doctor exit={result.returncode}: {result.stderr}"
         payload = json.loads(result.stdout)
+        endpoint_checks = [
+            item for item in payload["checks"] if item.get("check") == "endpoint_reachable"
+        ]
+        assert len(endpoint_checks) == 1, endpoint_checks
+        assert endpoint_checks[0]["ok"] is True, (
+            "doctor 必須連到隔離 Rust daemon；"
+            f"endpoint_reachable={endpoint_checks[0]}"
+        )
         checks = [item for item in payload["checks"] if item.get("check") == "wal_dir"]
         assert len(checks) == 1, checks
-        return bool(checks[0]["ok"])
+        check = checks[0]
+        assert check["ok"] is expected_ok, check
+        daemon_detail = f"daemon 實際生效 WAL_DIR={expected_daemon_wal}"
+        if expected_ok:
+            assert check["detail"] == daemon_detail, check
+        else:
+            assert expected_shell_wal is not None
+            assert check["detail"] == (
+                f"{daemon_detail}，與 shell SERIALWRAP_WAL_DIR={expected_shell_wal} 不一致"
+            ), check
+        return check["ok"]
 
     def daemon_wal_dir() -> Path:
         response = _send_rpc(str(socket_path), "health.status", {})
@@ -128,7 +153,9 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         active = start_daemon()
         system_wal = (system_config.parent / "archive/wal").resolve()
         assert daemon_wal_dir() == system_wal, "首次啟動必須以 system config 目錄解析相對 wal_dir"
-        assert doctor_wal_ok(doctor_cwd), "system config 首次啟動：wal_dir.ok 應為 true"
+        assert doctor_wal_ok(doctor_cwd, system_wal), (
+            "system config 首次啟動：doctor 必須讀到 daemon WAL 路徑且 wal_dir.ok 應為 true"
+        )
         active.stop()
         active = None
         copied_config = config_path.read_text(encoding="utf-8")
@@ -139,7 +166,9 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
 
         active = start_daemon()
         assert daemon_wal_dir() == system_wal, "複本重啟後真 daemon 必須維持原 WAL 路徑"
-        assert doctor_wal_ok(doctor_cwd), "system config 複本重啟後：wal_dir.ok 應為 true"
+        assert doctor_wal_ok(doctor_cwd, system_wal), (
+            "system config 複本重啟後：doctor 必須讀到 daemon WAL 路徑且 wal_dir.ok 應為 true"
+        )
         active.stop()
         active = None
 
@@ -148,7 +177,9 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         active = start_daemon()
         edited_wal = (config_dir / "other/wal").resolve()
         assert daemon_wal_dir() == edited_wal, "編輯後相對 wal_dir 必須以目前 user config 目錄為基準"
-        assert doctor_wal_ok(doctor_cwd), "config 編輯並重啟後：wal_dir.ok 應為 true"
+        assert doctor_wal_ok(doctor_cwd, edited_wal), (
+            "config 編輯並重啟後：doctor 必須讀到 daemon WAL 路徑且 wal_dir.ok 應為 true"
+        )
         active.stop()
         active = None
 
@@ -156,7 +187,9 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         active = start_daemon()
         restored_wal = (config_dir / "archive/wal").resolve()
         assert daemon_wal_dir() == restored_wal, "改回原字串不得追溯 system config 的舊目錄"
-        assert doctor_wal_ok(doctor_cwd), "config 改回並重啟後：wal_dir.ok 應為 true"
+        assert doctor_wal_ok(doctor_cwd, restored_wal), (
+            "config 改回並重啟後：doctor 必須讀到 daemon WAL 路徑且 wal_dir.ok 應為 true"
+        )
         active.stop()
         active = None
 
@@ -169,7 +202,13 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         assert daemon_wal_dir() == daemon_wal, "health.status 必須回報依 daemon cwd 解析的實際路徑"
         doctor_env = dict(daemon_env)
         doctor_env["SERIALWRAP_WAL_DIR"] = str(doctor_wal)
-        assert not doctor_wal_ok(doctor_cwd, doctor_env), "不同 cwd 下的不同實體 WAL 目錄：wal_dir.ok 應為 false"
+        assert not doctor_wal_ok(
+            doctor_cwd,
+            daemon_wal,
+            expected_ok=False,
+            expected_shell_wal=doctor_wal,
+            doctor_env=doctor_env,
+        ), "不同 cwd 下的不同實體 WAL 目錄：wal_dir.ok 應為 false"
     finally:
         if active is not None:
             active.stop()
