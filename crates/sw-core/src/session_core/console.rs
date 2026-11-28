@@ -35,11 +35,32 @@ fn console_input_segment_end(bytes: &[u8], start: usize) -> usize {
         return bytes.len();
     };
     let end = start + relative_end + 1;
-    if bytes[end - 1] == b'\r' && bytes.get(end) == Some(&b'\n') {
+    if matches!(
+        (bytes[end - 1], bytes.get(end)),
+        (b'\r', Some(&b'\n')) | (b'\n', Some(&b'\r'))
+    ) {
         end + 1
     } else {
         end
     }
+}
+
+fn classified_raw_input_segments(
+    bytes: &[u8],
+    mut secret_tx: Option<SecretTx>,
+) -> Vec<(&[u8], Option<SecretTx>)> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = console_input_segment_end(bytes, start);
+        let segment = &bytes[start..end];
+        segments.push((segment, secret_tx.clone()));
+        if segment.iter().any(|byte| matches!(byte, b'\r' | b'\n')) && secret_tx.is_some() {
+            secret_tx = Some(SecretTx::default());
+        }
+        start = end;
+    }
+    segments
 }
 
 impl SessionCore {
@@ -664,51 +685,50 @@ impl SessionCore {
             InputRoute::Raw { .. } => {
                 if self.human.deferred_len_for(client_id) > 0 {
                     let epoch = self.generations.input_epoch;
+                    let segments = classified_raw_input_segments(&bytes, secret_tx);
                     let outcome = self
                         .human
                         .deferred_mut()
-                        .append_with_secret(
+                        .append_with_secret_segments(
                             client_id,
                             lifetime,
                             input_epoch,
                             epoch,
-                            &bytes,
-                            secret_tx.clone(),
+                            &segments,
                         );
                     self.defer_outcome_warn(client_id, outcome, fx);
                     if self.immediate_replay_allowed(client_id) {
                         self.replay_client(client_id, fx);
                     }
                 } else {
-                    let mut start = 0;
-                    while start < bytes.len() {
-                        let end = console_input_segment_end(&bytes, start);
+                    for (segment, segment_secret_tx) in
+                        classified_raw_input_segments(&bytes, secret_tx)
+                    {
                         self.lane_submit(
                             client_id,
                             lifetime,
                             input_epoch,
                             TxClass::HumanRaw,
                             None,
-                            secret_tx.clone(),
-                            bytes[start..end].to_vec(),
+                            segment_secret_tx,
+                            segment.to_vec(),
                             fx,
                         );
-                        start = end;
                     }
                 }
             }
             InputRoute::Defer => {
                 let epoch = self.generations.input_epoch;
+                let segments = classified_raw_input_segments(&bytes, secret_tx);
                 let outcome = self
                     .human
                     .deferred_mut()
-                    .append_with_secret(
+                    .append_with_secret_segments(
                         client_id,
                         lifetime,
                         input_epoch,
                         epoch,
-                        &bytes,
-                        secret_tx,
+                        &segments,
                     );
                 self.defer_outcome_warn(client_id, outcome, fx);
             }

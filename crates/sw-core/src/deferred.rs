@@ -156,6 +156,24 @@ impl DeferredBuffer {
         bytes: &[u8],
         secret_tx: Option<SecretTx>,
     ) -> DeferOutcome {
+        self.append_with_secret_segments(
+            client_id,
+            client_lifetime,
+            input_epoch,
+            current_epoch,
+            &[(bytes, secret_tx)],
+        )
+    }
+
+    /// 單一 actor 輸入以多個分類 span 附加；容量檢查仍以整筆輸入原子處理。
+    pub(crate) fn append_with_secret_segments(
+        &mut self,
+        client_id: &str,
+        client_lifetime: u64,
+        input_epoch: u64,
+        current_epoch: u64,
+        segments: &[(&[u8], Option<SecretTx>)],
+    ) -> DeferOutcome {
         if input_epoch != current_epoch {
             return DeferOutcome::StaleEpoch;
         }
@@ -177,28 +195,35 @@ impl DeferredBuffer {
                 spans: Vec::new(),
             };
         }
-        let merged = e.bytes.len() + bytes.len();
+        let incoming_len = segments
+            .iter()
+            .fold(0usize, |len, (bytes, _)| len.saturating_add(bytes.len()));
+        let merged = e.bytes.len().saturating_add(incoming_len);
         if merged > self.cap {
             self.entries.shift_remove(client_id); // P1 T09 規則 1：刪除整個 entry
             return DeferOutcome::Overflowed { dropped: merged };
         }
-        if bytes.is_empty() {
+        if incoming_len == 0 {
             return DeferOutcome::Appended { len: e.bytes.len() };
         }
-        if let Some(last) = e
-            .spans
-            .last_mut()
-            .filter(|span| classified_spans_can_merge(&span.secret_tx, &secret_tx))
-        {
-            last.len = last.len.saturating_add(bytes.len());
-        } else {
-            e.spans.push(DeferredSpan {
-                start: e.bytes.len(),
-                len: bytes.len(),
-                secret_tx,
-            });
+
+        for (bytes, secret_tx) in segments.iter().filter(|(bytes, _)| !bytes.is_empty()) {
+            let start = e.bytes.len();
+            if let Some(last) = e
+                .spans
+                .last_mut()
+                .filter(|span| classified_spans_can_merge(&span.secret_tx, secret_tx))
+            {
+                last.len = last.len.saturating_add(bytes.len());
+            } else {
+                e.spans.push(DeferredSpan {
+                    start,
+                    len: bytes.len(),
+                    secret_tx: secret_tx.clone(),
+                });
+            }
+            e.bytes.extend_from_slice(bytes);
         }
-        e.bytes.extend_from_slice(bytes);
         DeferOutcome::Appended { len: e.bytes.len() }
     }
 

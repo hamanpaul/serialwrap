@@ -192,6 +192,44 @@ fn line_input_echo_then_submit_order() {
 }
 
 #[test]
+fn issue311_line_console_folds_lfcr_within_chunk_and_keeps_split_chunk_behavior() {
+    let mut same_chunk = ready_with_tcp(&["owner", "line"]);
+    same_chunk.input("line", b"x\n\r");
+    let same_chunk_rows = same_chunk
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(same_chunk_rows.len(), 1, "同一輸入 chunk 的 LFCR 只提交一行");
+    assert_eq!(same_chunk_rows[0]["command"], PyValue::from("x"));
+
+    let mut crlf = ready_with_tcp(&["owner", "line"]);
+    crlf.input("line", b"z\r\n");
+    let crlf_rows = crlf
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(crlf_rows.len(), 1, "同一輸入 chunk 的 CRLF 維持單一行尾");
+    assert_eq!(crlf_rows[0]["command"], PyValue::from("z"));
+
+    let mut split_chunks = ready_with_tcp(&["owner", "line"]);
+    split_chunks.input("line", b"y\n");
+    split_chunks.input("line", b"\r");
+    let split_chunk_rows = split_chunks
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(split_chunk_rows.len(), 2, "分屬兩個輸入 chunk 的行尾維持既有行為");
+    assert_eq!(split_chunk_rows[0]["command"], PyValue::from("y"));
+    assert_eq!(split_chunk_rows[1]["command"], PyValue::from(""));
+}
+
+#[test]
 fn line_rejected_logs_warning_zero_tx() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_attached(None);

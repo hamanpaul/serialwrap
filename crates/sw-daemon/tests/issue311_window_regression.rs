@@ -254,6 +254,31 @@ fn wait_tx(rig: &WindowRig, expected: usize, label: &str) {
     assert_eq!(rig.device.tx_len(), expected, "{label} 不得多送 UART bytes");
 }
 
+fn push_next_password_prompt(
+    rig: &WindowRig,
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+) {
+    let prompt = b"\r\nPassword: ";
+    let rx_start = rig.device.rx_bytes_read();
+    let console_start = console.written().len();
+    rig.device.push_rx(prompt);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + prompt.len(),
+        "reader 收到下一個 Password prompt",
+    );
+    support::wait_until_within(
+        "console 收到下一個 Password prompt",
+        Duration::from_secs(3),
+        || {
+            console
+                .written()
+                .get(console_start..)
+                .is_some_and(|tail| tail.ends_with(b"Password: "))
+        },
+    );
+}
+
 fn read_wal(rig: &WindowRig) -> String {
     String::from_utf8(
         rig.service
@@ -1030,6 +1055,152 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
 }
 
 #[test]
+fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
+    let rig = build_window_rig_ready();
+    let (client_id, console) = attach_console(&rig);
+    let log = rig.service.call("session.log_start", r#"{"selector":"COM0"}"#);
+    assert_eq!(log.get("ok"), Some(&PyValue::Bool(true)), "{log:?}");
+    let log_path = log
+        .get("log_path")
+        .and_then(PyValue::as_str)
+        .expect("log_path")
+        .to_string();
+    install_event_probe(&rig, "same-chunk-status-plain", "status");
+    let enabled = rig
+        .service
+        .call("event.com_enable", r#"{"selector":"COM0"}"#);
+    assert_eq!(enabled.get("ok"), Some(&PyValue::Bool(true)), "{enabled:?}");
+    rig.device.clear_replies();
+    rig.device.set_loopback(false);
+
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "reader 在 deferred 輸入前開啟密碼窗口",
+    );
+    wait_console_contains(&console, b"Password: ", "console 收到密碼提示");
+
+    let tx_start = rig.device.tx_len();
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"hold","source":"agent:issue311-deferred","timeout_s":30}"#,
+    );
+    let cmd_id = submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("前景命令 cmd_id");
+    support::wait_until_within("前景命令佔住 human admission", Duration::from_secs(3), || {
+        let state = rig
+            .service
+            .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+        matches!(
+            state.get("command").and_then(|row| row.get("status")).and_then(PyValue::as_str),
+            Some("running")
+        )
+    });
+    wait_tx(&rig, tx_start + b"hold\n".len(), "前景命令先送出 UART");
+
+    let input = [RAW_SECRET.as_bytes(), b"\rstatus\r"].concat();
+    console.push_input(&input);
+    thread::sleep(Duration::from_millis(100));
+
+    let prompt_rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"root@t:/# ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_rx_start + b"root@t:/# ".len(),
+        "完成前景命令並開始 deferred replay",
+    );
+    wait_console_contains(&console, b"root@t:/# ", "完成 prompt 到達 console");
+    let expected_tx = [b"hold\n".as_slice(), input.as_slice()].concat();
+    wait_tx(
+        &rig,
+        tx_start + expected_tx.len(),
+        "同一個 deferred chunk 依 secret／普通行送入 UART",
+    );
+    support::wait_until_within("前景命令完成", Duration::from_secs(3), || {
+        let state = rig
+            .service
+            .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+        matches!(
+            state.get("command").and_then(|row| row.get("status")).and_then(PyValue::as_str),
+            Some("done")
+        )
+    });
+    rig.service.settle();
+
+    let echo = [RAW_SECRET.as_bytes(), b"\r\nstatus\r\n"].concat();
+    let rx_start = rig.device.rx_bytes_read();
+    let wal_rx_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    rig.device.push_rx(&echo);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo.len(),
+        "reader 收到 deferred 密碼回顯及後續普通行",
+    );
+    wait_event_rule_completed(&rig, "o.same-chunk-status-plain", 1);
+    rig.service.settle();
+
+    let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r\nstatus\r\n".to_vec()].concat();
+    let expected_log = [vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat();
+    assert_eq!(rig.device.tx_since(tx_start), expected_tx, "UART 保留兩行原始輸入");
+    assert_eq!(
+        human_tx_payload(&rig, &client_id),
+        b"\rstatus\r",
+        "TX WAL 只省略 secret bytes，普通 status 行必須保留"
+    );
+    let meta_rows = secret_meta_rows_for(&rig, &client_id);
+    assert_eq!(meta_rows.len(), 1, "同一輸入只有第一行各有一筆 secret META：{meta_rows:?}");
+    assert_eq!(
+        meta_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some(RAW_SECRET.len() as i64)
+    );
+    assert_eq!(
+        &decode_rx_wal(&read_wal(&rig))[wal_rx_start..],
+        expected_rx,
+        "RX WAL 遮罩密碼行並原文發布後續普通行"
+    );
+    assert_eq!(
+        &rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .expect("raw.mirror.log")[mirror_start..],
+        expected_rx,
+        "RX mirror 遮罩密碼行並原文發布後續普通行"
+    );
+    assert_eq!(
+        &console.written()[console_start..],
+        expected_rx,
+        "human console 遮罩密碼行並原文發布後續普通行"
+    );
+    wait_capture_len(&rig, &log_path, log_start + expected_log.len());
+    assert_eq!(
+        &std::fs::read_to_string(Path::new(&log_path))
+            .expect("agent log")
+            .as_bytes()[log_start..],
+        expected_log,
+        "agent log 遮罩密碼行並原文發布後續普通行"
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+}
+
+#[test]
 fn issue312_f7_raw_actor_decision_survives_writer_window_open() {
     let rig = build_window_rig_ready();
     let (client_id, console) = attach_console(&rig);
@@ -1295,7 +1466,12 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
     let second = vec![b'B'; SECRET_LEN];
     let input = [first.as_slice(), b"\r", second.as_slice()].concat();
     let tx_start = rig.device.tx_len();
-    console.push_input(&input);
+    let first_line = [first.as_slice(), b"\r"].concat();
+    console.push_input(&first_line);
+    wait_tx(&rig, tx_start + first_line.len(), "第一筆已分類 secret 送入 UART");
+    wait_secret_meta_count(&rig, &client_id, 1);
+    push_next_password_prompt(&rig, &console);
+    console.push_input(&second);
     wait_tx(&rig, tx_start + input.len(), "兩筆已分類 secret 依序送入 UART");
     wait_secret_meta_count(&rig, &client_id, 2);
     let meta_lengths = secret_meta_rows_for(&rig, &client_id)
@@ -1421,7 +1597,11 @@ fn issue312_f7_queued_matcher_preserves_partial_secret_for_later_echo() {
 
     let input = b"alpha\rbravo";
     let tx_start = rig.device.tx_len();
-    console.push_input(input);
+    console.push_input(b"alpha\r");
+    wait_tx(&rig, tx_start + b"alpha\r".len(), "第一筆已分類 secret 送入 UART");
+    wait_secret_meta_count(&rig, &client_id, 1);
+    push_next_password_prompt(&rig, &console);
+    console.push_input(b"bravo");
     wait_tx(&rig, tx_start + input.len(), "已分類 alpha 與 bravo 依序送入 UART");
     wait_secret_meta_count(&rig, &client_id, 2);
     let meta_lengths = secret_meta_rows_for(&rig, &client_id)
@@ -1541,7 +1721,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
     wait_tx(&rig, tx_start + input.len(), "超限窗口中的兩筆 secret 都已送入 UART");
-    wait_secret_meta_count(&rig, &client_id, 2);
+    wait_secret_meta_count(&rig, &client_id, 1);
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
@@ -1574,7 +1754,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     wait_for_mask_or_plain_event(
         &rig,
         "overflow-repaint-masked",
-        2,
+        1,
         &[
             "overflow-repaint-first-plain",
             "overflow-repaint-second-plain",
@@ -1587,7 +1767,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     let expected_rx = [
         vec![b'*'; SECRET_LEN],
         b"\r\n".to_vec(),
-        vec![b'*'; SECRET_LEN],
+        second.clone(),
         b"\r\n".to_vec(),
         ordinary_output.to_vec(),
     ]
@@ -1595,7 +1775,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     let expected_log = [
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
-        vec![b'*'; SECRET_LEN],
+        second.clone(),
         b"\n".to_vec(),
         b"Access granted\n".to_vec(),
     ]
@@ -1612,10 +1792,16 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         &expected_rx,
         Some(&expected_log),
         "overflow-repaint-masked",
-        2,
-        &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
+        1,
+        &["overflow-repaint-first-plain"],
     );
-    assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 2);
+    assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 1);
+    assert_eq!(
+        human_tx_payload(&rig, &client_id),
+        [b"\r".as_slice(), second.as_slice(), b"\r"].concat()
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, &first);
+    wait_event_rule_recorded(&rig, "o.overflow-repaint-second-plain", 1);
 }
 
 #[test]
@@ -1628,9 +1814,14 @@ fn issue312_f7_queued_matcher_masks_later_secret_before_earlier_echo() {
 
     let input = b"alpha\rbravo";
     let tx_start = rig.device.tx_len();
-    console.push_input(input);
+    console.push_input(b"alpha\r");
+    wait_tx(&rig, tx_start + b"alpha\r".len(), "第一筆已分類 secret 送入 UART");
+    wait_secret_meta_count(&rig, &client_id, 1);
+    push_next_password_prompt(&rig, &console);
+    console.push_input(b"bravo");
     wait_tx(&rig, tx_start + input.len(), "已分類 alpha 與 bravo 依序送入 UART");
     wait_secret_meta_count(&rig, &client_id, 2);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"\r");
 
     let console_start = console.written().len();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
@@ -2491,6 +2682,89 @@ fn issue312_echo_registration_clears_after_newline_without_echo_prefix() {
         "已清除 echo matcher 後的 RX prefix 應進入 WAL：{wal}"
     );
     assert_secret_sinks_clear(&rig, &console, &log_path, secret.as_bytes());
+}
+
+#[test]
+fn issue311_raw_same_chunk_stops_secret_tx_after_first_line() {
+    let (rig, client_id, console, log_path) = prompted_secret_rig();
+    install_event_probe(&rig, "same-chunk-status-plain", "status");
+    rig.device.set_loopback(false);
+
+    let tx_start = rig.device.tx_len();
+    let input = [RAW_SECRET.as_bytes(), b"\rstatus\r"].concat();
+    console.push_input(&input);
+    wait_tx(
+        &rig,
+        tx_start + input.len(),
+        "同一個 raw chunk 的密碼行與普通行送入 UART",
+    );
+    rig.service.settle();
+
+    let rx_start = rig.device.rx_bytes_read();
+    let wal_rx_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let echo = [RAW_SECRET.as_bytes(), b"\r\nstatus\r\n"].concat();
+    rig.device.push_rx(&echo);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo.len(),
+        "reader 收到兩行 RX echo",
+    );
+    rig.service.settle();
+
+    let actual_tx_wal = human_tx_payload(&rig, &client_id);
+    let meta_rows = secret_meta_rows_for(&rig, &client_id);
+    let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r\nstatus\r\n".to_vec()].concat();
+    let expected_log = [vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat();
+    let actual_rx_wal = decode_rx_wal(&read_wal(&rig))[wal_rx_start..].to_vec();
+    assert_eq!(
+        actual_tx_wal,
+        b"\rstatus\r",
+        "第一個行尾後的普通 TX 必須保留 WAL payload；META={meta_rows:?}; RX WAL={actual_rx_wal:?}"
+    );
+    assert_eq!(rig.device.tx_since(tx_start), input, "UART 原樣送出兩行");
+    assert_eq!(meta_rows.len(), 1, "只有密碼行寫 secret META：{meta_rows:?}");
+    assert_eq!(
+        meta_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some(RAW_SECRET.len() as i64)
+    );
+    assert_eq!(actual_rx_wal, expected_rx, "RX WAL 只遮罩密碼 echo");
+    assert_eq!(
+        &rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.mirror_path())
+            .expect("raw.mirror.log")[mirror_start..],
+        expected_rx,
+        "RX mirror 只遮罩密碼 echo"
+    );
+    assert_eq!(
+        &console.written()[console_start..],
+        expected_rx,
+        "human console 只遮罩密碼 echo"
+    );
+    wait_capture_len(&rig, &log_path, log_start + expected_log.len());
+    assert_eq!(
+        &std::fs::read_to_string(Path::new(&log_path))
+            .expect("agent log")
+            .as_bytes()[log_start..],
+        expected_log,
+        "agent log 只遮罩密碼 echo"
+    );
+    wait_event_rule_completed(&rig, "o.same-chunk-status-plain", 1);
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
 
 #[test]
