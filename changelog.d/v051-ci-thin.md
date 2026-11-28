@@ -21,4 +21,4 @@ ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle�
 
 預收集外掛在 pytest-cov 初始化 controller 前改寫覆蓋報告參數，並隔離 pytest 設定檔中的 `log_file`；即使建置器隨後失敗，原有 XML 報告與日誌仍保持不變。
 
-sticky retarget 取消測試以既有 close／open hook 固定 actor 的取消事件發布點：pre-take 先確認 `RECOVERING`，post-take 收尾後再確認 `DETACHED`；避免 `BridgeOpened` 與 `DeviceDetached` 的採樣競態，同時保留取消後新路徑不得重開的斷言。
+sticky retarget 取消測試以既有 close／open hook 固定 actor 的取消事件順序：兩個窗口都先精確確認 `RECOVERING`，再放行 open worker，並在作業與 actor 完成後重新讀取公開的 `DETACHED` 終態；避免以發布前快照取代終態，同時保留取消後新路徑零開埠斷言。
