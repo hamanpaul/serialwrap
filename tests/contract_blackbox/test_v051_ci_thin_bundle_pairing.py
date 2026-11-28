@@ -95,6 +95,8 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
             with tarfile.open(archive_path, "w") as archive:
                 for path in paths:
                     archive.add(path, arcname=path.relative_to(source).as_posix())
+        elif command == ["cargo", "clean", "-p", "sw-proto"]:
+            assert env["CARGO_TARGET_DIR"] == str(target)
         elif "--version-override" in command:
             isolated_source = Path(cwd)
             assert isolated_source != source
@@ -111,6 +113,7 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
         return ""
 
     def fake_build(repo, cargo_target, bundle_out):
+        commands.append((["mock-current-build"], repo))
         bundle_out.mkdir(parents=True, exist_ok=True)
         return ["mock-current-build", str(repo), str(cargo_target), str(bundle_out)]
 
@@ -126,6 +129,16 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     )
 
     report = bundle_prep.prepare_pair(output)
+
+    clean_index = next(
+        index for index, (command, _cwd) in enumerate(commands)
+        if command == ["cargo", "clean", "-p", "sw-proto"]
+    )
+    current_build_index = next(
+        index for index, (command, _cwd) in enumerate(commands)
+        if command == ["mock-current-build"]
+    )
+    assert clean_index < current_build_index
 
     old_command = report["old_build_command"]
     assert "--version-override" in old_command

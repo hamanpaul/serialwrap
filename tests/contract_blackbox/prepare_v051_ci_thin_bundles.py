@@ -288,6 +288,17 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     if version_path.read_bytes() != original_version:
         raise RuntimeError("準備舊版 bundle 期間目前 worktree 的 VERSION 發生變動")
 
+    # 舊快照與目前來源共用 CARGO_TARGET_DIR；sw-proto 以 include_str! 內嵌 VERSION，
+    # 建新版前清除該 crate，避免 Cargo 重用舊快照的 0.4.1 編譯結果。
+    current_build_env = dict(env)
+    current_build_env.update(
+        {
+            "CARGO_TARGET_DIR": str(target),
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_BUILD_JOBS": "6",
+        }
+    )
+    _run(["cargo", "clean", "-p", "sw-proto"], cwd=ROOT, env=current_build_env)
     new_build_command = _build_bundle(ROOT, target, new_bundle)
     if version_path.read_bytes() != original_version:
         raise RuntimeError("新版 bundle 建置期間 VERSION 發生變動")
