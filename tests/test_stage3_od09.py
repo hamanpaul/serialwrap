@@ -183,7 +183,7 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
     history = history_path.read_bytes()
     assert hashlib.sha256(history).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
     env.ledger.write_bytes(history)
-    od09_freeze.register_candidate_start(
+    registration = od09_freeze.register_candidate_start(
         env.acceptance,
         item_id="S1B-L3-MIXED-48H-WINDOWS",
         platform="windows",
@@ -192,6 +192,10 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
         ledger_path=env.ledger,
         **_legacy_history_anchor_kwargs(),
     )
+    registration_anchor = {
+        "history_sha256": registration["ledger_checkpoint"]["sha256"],
+        "history_records": registration["ledger_checkpoint"]["records"],
+    }
 
     consumer = _consumer()
     derived = consumer.derive_freeze_report(
@@ -199,11 +203,11 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
         acceptance_path=env.acceptance,
         index=_empty_index(),
         ledger_path=env.ledger,
-        **_legacy_history_anchor_kwargs(),
+        **registration_anchor,
     )
     assert derived.result == "PASS"
     assert consumer.earliest_candidate_start(
-        _empty_index(), ledger_path=env.ledger, **_legacy_history_anchor_kwargs()
+        _empty_index(), ledger_path=env.ledger, **registration_anchor
     ) == _LEGACY_EARLIEST_START
     assert derived.started_at == fakes_od09.ts(20, 9)
 
@@ -221,6 +225,7 @@ def test_derive_fail_when_candidate_entry_predates_freeze(tmp_path):
         acceptance_path=env.acceptance,
         index=index,
         ledger_path=env.ledger,
+        **_ledger_anchor_kwargs(env.ledger),
     )
     assert derived.result == "FAIL"
     assert sorted(derived.detail) == sorted(
@@ -243,6 +248,7 @@ def test_derive_invalid_when_acceptance_changed_after_report(tmp_path):
             acceptance_path=env.acceptance,
             index=_empty_index(),
             ledger_path=env.ledger,
+            **_ledger_anchor_kwargs(env.ledger),
         )
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
@@ -262,6 +268,7 @@ def test_derive_pass_without_candidates_uses_no_candidate_sentinel(tmp_path, mon
         acceptance_path=env.acceptance,
         index=_empty_index(),
         ledger_path=env.ledger,
+        **_ledger_anchor_kwargs(env.ledger),
     )
     assert derived.result == "PASS"
     assert observed == [(env.acceptance, "9999-12-31T00:00:00+00:00")]
@@ -275,7 +282,7 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
     _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
     history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
     env.ledger.write_bytes(history)
-    od09_freeze.register_candidate_start(
+    registration = od09_freeze.register_candidate_start(
         env.acceptance,
         item_id="S1B-L3-MIXED-48H-WINDOWS",
         platform="windows",
@@ -284,10 +291,14 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
         ledger_path=env.ledger,
         **_legacy_history_anchor_kwargs(),
     )
+    registration_anchor = {
+        "history_sha256": registration["ledger_checkpoint"]["sha256"],
+        "history_records": registration["ledger_checkpoint"]["records"],
+    }
     consumer = _consumer()
     index = _empty_index()
     expected_start = consumer.earliest_candidate_start(
-        index, ledger_path=env.ledger, **_legacy_history_anchor_kwargs()
+        index, ledger_path=env.ledger, **registration_anchor
     )
     observed = []
     original_check = od09_freeze.check_frozen_before
@@ -302,7 +313,7 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
         acceptance_path=env.acceptance,
         index=index,
         ledger_path=env.ledger,
-        **_legacy_history_anchor_kwargs(),
+        **registration_anchor,
     )
     assert derived.result == "PASS"
     assert observed == [(env.acceptance, expected_start)]
@@ -324,6 +335,7 @@ def test_derive_fail_when_report_claims_frozen_but_values_null(tmp_path):
         acceptance_path=env.acceptance,
         index=_empty_index(),
         ledger_path=env.ledger,
+        **_ledger_anchor_kwargs(env.ledger),
     )
     assert derived.result == "FAIL"
     assert "comparison_uncertainty.per_platform.windows.max_reruns missing" in derived.detail
@@ -379,6 +391,94 @@ def test_earliest_candidate_start_reads_legacy_id_but_does_not_reclassify_it(tmp
     assert consumer.earliest_candidate_start(
         _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
     ) == "2026-11-21T09:00:00+00:00"
+
+
+def test_earliest_candidate_start_rejects_uncheckpointed_appended_tail(tmp_path):
+    """舊檢查點不能默認涵蓋其後新增的完整列。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(
+        history + _json_bytes(_candidate_row(run_id="uncheckpointed-earlier", started_at="2026-11-20T00:00:00+00:00")) + b"\n"
+    )
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, **_legacy_history_anchor_kwargs()
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_earliest_candidate_start_rejects_truncated_earlier_record_from_timeline(tmp_path):
+    """最早開跑列被整行刪除後，consumer 不得改用剩餘歷史翻轉凍結時序結果。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    earlier = _candidate_row(run_id="earlier-than-freeze", started_at=fakes_od09.ts(20, 8))
+    env.ledger.write_bytes(history + _json_bytes(earlier) + b"\n")
+    complete_checkpoint = _ledger_anchor_kwargs(env.ledger)
+    consumer = _consumer()
+    before_truncation = consumer.derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=_empty_index(),
+        ledger_path=env.ledger,
+        **complete_checkpoint,
+    )
+    assert before_truncation.result == "FAIL"
+
+    env.ledger.write_bytes(history)
+    with pytest.raises(HarnessError) as exc_info:
+        consumer.derive_freeze_report(
+            report,
+            acceptance_path=env.acceptance,
+            index=_empty_index(),
+            ledger_path=env.ledger,
+            **complete_checkpoint,
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_earliest_candidate_start_rejects_replaced_appended_record(tmp_path):
+    """已確認 checkpoint 中的追加列遭替換時，consumer 必須拒收。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    appended = _candidate_row(run_id="confirmed-appended-run", started_at="2026-11-22T00:00:00+00:00")
+    ledger.write_bytes(history + _json_bytes(appended) + b"\n")
+    confirmed_checkpoint = _ledger_anchor_kwargs(ledger)
+    appended["started_at"] = "2026-11-20T00:00:00+00:00"
+    ledger.write_bytes(history + _json_bytes(appended) + b"\n")
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, **confirmed_checkpoint
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+@pytest.mark.parametrize("duplicate_scope", ["historical-and-appended", "two-appended"])
+def test_earliest_candidate_start_rejects_duplicate_run_ids_in_ledger(tmp_path, duplicate_scope):
+    """consumer 與 P2 共用解析器，歷史及追加區域內的 run_id 均不得重複。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    rows = [json.loads(line) for line in history.decode("utf-8").splitlines() if line]
+    if duplicate_scope == "historical-and-appended":
+        appended_rows = [rows[0]]
+    else:
+        first = _candidate_row(run_id="duplicate-appended-run", started_at="2026-11-22T00:00:00+00:00")
+        second = _candidate_row(run_id="duplicate-appended-run", started_at="2026-11-22T01:00:00+00:00")
+        appended_rows = [first, second]
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    ledger.write_bytes(history + b"".join(_json_bytes(row) + b"\n" for row in appended_rows))
+    checkpoint = _ledger_anchor_kwargs(ledger)
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, **checkpoint
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
 
 def test_non_candidate_s3_index_entry_is_ignored_by_timeline(tmp_path):
@@ -459,6 +559,7 @@ def test_derive_rejects_malformed_freeze_report(tmp_path, report_bytes):
             acceptance_path=env.acceptance,
             index=_empty_index(),
             ledger_path=env.ledger,
+            **_ledger_anchor_kwargs(env.ledger),
         )
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
@@ -484,6 +585,7 @@ def test_derive_rejects_report_not_bound_to_live_acceptance(tmp_path, mutation):
             acceptance_path=env.acceptance,
             index=_empty_index(),
             ledger_path=env.ledger,
+            **_ledger_anchor_kwargs(env.ledger),
         )
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 

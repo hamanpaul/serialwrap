@@ -50,13 +50,27 @@ python3 -m realhw.acceptance.od09_freeze check --acceptance realhw/acceptance/lo
 
 ## 候選長跑開跑登記
 
-每一個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 之前，必須先登記。登記會檢查凍結時點早於 `--started-at`，並把紀錄 append 到 `realhw/acceptance/candidate_longrun_starts.ndjson`。未凍結者拒絕（`HARNESS_OD09_NOT_FROZEN`，exit 5），ledger 不變。適用項目限於 `S1B-L3-MIXED-48H-WINDOWS`、`S24-L3-LRMIXED-48H-LINUX`、`S24-L3-LRMIXED-48H-WINDOWS`、`S3-L3-AB-48H-LINUX`、`S3-L3-AB-48H-WINDOWS`：
+每一個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 之前，必須先登記。新登記只適用於 `S1B-L3-MIXED-48H-WINDOWS`、`S24-L3-LRMIXED-48H-LINUX`、`S24-L3-LRMIXED-48H-WINDOWS`；兩個已退役 S3 長跑 ID 僅保留在既有歷史中，不得再用來新登記。未凍結者拒絕（`HARNESS_OD09_NOT_FROZEN`，exit 5），ledger 不變。
+
+正式追加帳本固定放在 checkout 外的 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson`。第一次初始化時，將 repo 內 OD-109 的完整兩筆歷史原樣複製到該位置；不得以空檔取代歷史，也不得在後續登記時重複複製或重設 ledger。OD-109 初始可信檢查點為 SHA-256 `f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5`、筆數 `2`。每次成功登記後，CLI JSON 的 `ledger_checkpoint.sha256` 與 `ledger_checkpoint.records` 會成為下一次 registration、T15 consumer 與 T14B ingest 共用的最新完整帳本檢查點；把這兩個值連同 ledger 路徑保存到 checkout 外的 manifest 或 run context。不得沿用舊檢查點登記或消費已有新追加列的 ledger。
 
 ```bash
-python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance realhw/acceptance/longrun_acceptance.yaml --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT"
+ACCEPTANCE=realhw/acceptance/longrun_acceptance.yaml
+OD09_LEDGER="${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson"
+mkdir -p "$(dirname "$OD09_LEDGER")"
+if [ ! -e "$OD09_LEDGER" ]; then
+  cp realhw/acceptance/candidate_longrun_starts.ndjson "$OD09_LEDGER"
+  OD09_HISTORY_SHA256="f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
+  OD09_HISTORY_RECORDS=2
+  test "$(sha256sum "$OD09_LEDGER" | cut -d' ' -f1)" = "$OD09_HISTORY_SHA256"
+  test "$(wc -l < "$OD09_LEDGER")" -eq "$OD09_HISTORY_RECORDS"
+fi
+: "${OD09_HISTORY_SHA256:?從初始 OD-109 檢查點或 T6／T14B run context 載入 SHA-256}"
+: "${OD09_HISTORY_RECORDS:?從初始 OD-109 檢查點或 T6／T14B run context 載入筆數}"
+python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance "$ACCEPTANCE" --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT" --ledger "$OD09_LEDGER" --history-sha256 "$OD09_HISTORY_SHA256" --history-records "$OD09_HISTORY_RECORDS"
 ```
 
-未登記的長跑仍會被 gate 的 `pre_frozen` 判定為 BLOCKED（凍結晚於 `meta.started_at_utc`），因此登記是開跑前的第二道防線，不得省略。
+首次複製後須確認兩筆與指定 SHA 相符；若目標路徑已存在，必須從 T6／T14B run context 載入該 ledger 最新一次成功回傳的檢查點，不能套用初始 OD-109 檢查點。成功 JSON 形狀為 `{"ok":true,"record":{...},"ledger_checkpoint":{"sha256":"<小寫 SHA-256>","records":<整數>}}`；保存新的 `sha256` 與 `records` 後才能再次登記。未登記的長跑仍會被 gate 的 `pre_frozen` 判定為 BLOCKED（凍結晚於 `meta.started_at_utc`），因此登記是開跑前的第二道防線，不得省略。
 
 ## 注意事項
 

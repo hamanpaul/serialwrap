@@ -129,6 +129,15 @@ def _candidate_history_anchor_kwargs() -> dict[str, object]:
     return {"history_sha256": hashlib.sha256(history).hexdigest(), "history_records": records}
 
 
+def _checkpoint_kwargs(checkpoint: dict[str, object]) -> dict[str, object]:
+    """把 registration 回傳的完整帳本檢查點轉成下一次呼叫的引數。"""
+    return {"history_sha256": checkpoint["sha256"], "history_records": checkpoint["records"]}
+
+
+def _empty_ledger_checkpoint_kwargs() -> dict[str, object]:
+    return {"history_sha256": hashlib.sha256(b"").hexdigest(), "history_records": 0}
+
+
 def _make_proposal(env):
     od09 = _od09()
     return od09.propose(env.linux_stats, env.windows_stats, baseline_gates=env.baseline_gates,
@@ -755,7 +764,7 @@ def test_register_candidate_after_freeze_appends(tmp_path):
     _freeze(env)
     history = _seed_candidate_history(env)
     od09 = _od09()
-    record = od09.register_candidate_start(
+    registration = od09.register_candidate_start(
         env.acceptance,
         item_id="S1B-L3-MIXED-48H-WINDOWS",
         platform="windows",
@@ -764,6 +773,8 @@ def test_register_candidate_after_freeze_appends(tmp_path):
         ledger_path=env.ledger,
         **_candidate_history_anchor_kwargs(),
     )
+    record = registration["record"]
+    checkpoint = registration["ledger_checkpoint"]
     ledger_bytes = env.ledger.read_bytes()
     rows = [json.loads(line) for line in ledger_bytes.decode("utf-8").split("\n") if line]
     acceptance = _load_yaml(env.acceptance)
@@ -772,6 +783,10 @@ def test_register_candidate_after_freeze_appends(tmp_path):
     assert len(rows) == 3
     assert rows[:2] == [json.loads(line) for line in history.decode("utf-8").split("\n") if line]
     assert rows[2] == record
+    assert checkpoint == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+        "records": 3,
+    }
     assert record["acceptance_revision"] == acceptance["revision"]
     assert record["acceptance_sha256"] == hashlib.sha256(env.acceptance.read_bytes()).hexdigest()
     before = env.ledger.read_bytes()
@@ -783,10 +798,92 @@ def test_register_candidate_after_freeze_appends(tmp_path):
             run_id="s1b-too-early",
             started_at=fakes_od09.ts(20, 8),
             ledger_path=env.ledger,
-            **_candidate_history_anchor_kwargs(),
+            **_checkpoint_kwargs(checkpoint),
         )
     assert error.value.code == "HARNESS_OD09_NOT_FROZEN"
     assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_uncheckpointed_tail(tmp_path):
+    """前一檢查點之後已追加紀錄時，不得沿用舊檢查點繼續登記。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    _seed_candidate_history(env)
+    initial_checkpoint = _candidate_history_anchor_kwargs()
+    od09 = _od09()
+    od09.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="first-checkpointed-run",
+        started_at=fakes_od09.ts(21, 0),
+        ledger_path=env.ledger,
+        **initial_checkpoint,
+    )
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError):
+        od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="second-run-with-stale-checkpoint",
+            started_at=fakes_od09.ts(21, 1),
+            ledger_path=env.ledger,
+            **initial_checkpoint,
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_reused_run_id_after_truncated_append(tmp_path):
+    """追加紀錄被整行截掉後，呼叫端保存的最新檢查點仍須阻止重用 run_id。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    registration = _od09().register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="truncated-run-id",
+        started_at=fakes_od09.ts(21, 0),
+        ledger_path=env.ledger,
+        **_candidate_history_anchor_kwargs(),
+    )
+    latest_checkpoint = registration["ledger_checkpoint"]
+    env.ledger.write_bytes(history)
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="truncated-run-id",
+            started_at=fakes_od09.ts(21, 1),
+            ledger_path=env.ledger,
+            **_checkpoint_kwargs(latest_checkpoint),
+        )
+    assert env.ledger.read_bytes() == history
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("empty_anchor", [False, True], ids=["without-anchor", "empty-prefix-anchor"])
+def test_register_candidate_rejects_missing_ledger_without_creating_it(tmp_path, empty_anchor):
+    """不存在的正式帳本不得被 registration 當成空檔建立。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    env.ledger.unlink()
+    kwargs = _empty_ledger_checkpoint_kwargs() if empty_anchor else {}
+    with pytest.raises((OSError, ValueError)):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id=f"missing-ledger-{empty_anchor}",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=env.ledger,
+            **kwargs,
+        )
+    assert not env.ledger.exists()
 
 
 @pytest.mark.memory_only
@@ -812,7 +909,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
         assert env.ledger.read_bytes() == before
 
     _seed_candidate_history(env)
-    od09.register_candidate_start(
+    registration = od09.register_candidate_start(
         env.acceptance,
         item_id="S1B-L3-MIXED-48H-WINDOWS",
         platform="windows",
@@ -821,6 +918,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
         ledger_path=env.ledger,
         **_candidate_history_anchor_kwargs(),
     )
+    checkpoint = registration["ledger_checkpoint"]
     before = env.ledger.read_bytes()
     with pytest.raises(ValueError):
         od09.register_candidate_start(
@@ -830,7 +928,60 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
             run_id="duplicate",
             started_at=fakes_od09.ts(21, 1),
             ledger_path=env.ledger,
-            **_candidate_history_anchor_kwargs(),
+            **_checkpoint_kwargs(checkpoint),
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("duplicate_scope", ["historical-and-appended", "two-appended"])
+def test_register_candidate_rejects_duplicate_run_ids_already_in_ledger(tmp_path, duplicate_scope):
+    """既有 ledger 的歷史／追加列之間出現重複 run_id 時，registration 必須拒收。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    rows = [json.loads(line) for line in history.decode("utf-8").splitlines() if line]
+    if duplicate_scope == "historical-and-appended":
+        duplicate_rows = [rows[0]]
+    else:
+        duplicate_rows = [
+            {
+                "acceptance_revision": "2026-11-21.1",
+                "acceptance_sha256": "e647d9080b8d19c66e78d9aff3e9d4379a2db6aaa3a2f278704d28389be5efe7",
+                "item_id": "S1B-L3-MIXED-48H-WINDOWS",
+                "platform": "windows",
+                "run_id": "duplicate-appended-run",
+                "started_at": fakes_od09.ts(21, 0),
+            },
+            {
+                "acceptance_revision": "2026-11-21.1",
+                "acceptance_sha256": "e647d9080b8d19c66e78d9aff3e9d4379a2db6aaa3a2f278704d28389be5efe7",
+                "item_id": "S1B-L3-MIXED-48H-WINDOWS",
+                "platform": "windows",
+                "run_id": "duplicate-appended-run",
+                "started_at": fakes_od09.ts(21, 1),
+            },
+        ]
+    env.ledger.write_bytes(
+        history + b"".join(
+            (json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            for row in duplicate_rows
+        )
+    )
+    anchor = {
+        "history_sha256": hashlib.sha256(env.ledger.read_bytes()).hexdigest(),
+        "history_records": len(rows) + len(duplicate_rows),
+    }
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError, match="run_id"):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="new-unique-run",
+            started_at=fakes_od09.ts(21, 2),
+            ledger_path=env.ledger,
+            **anchor,
         )
     assert env.ledger.read_bytes() == before
 
@@ -1019,6 +1170,7 @@ def test_od09_cli_exit_codes(tmp_path, capsys):
         "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
         "--run-id", "blocked", "--started-at", fakes_od09.ts(21, 0),
         "--ledger", str(un_frozen.ledger),
+        "--history-sha256", hashlib.sha256(b"").hexdigest(), "--history-records", "0",
     ]) == 5
     output = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert output["reason_code"] == "HARNESS_OD09_NOT_FROZEN"
@@ -1037,6 +1189,11 @@ def test_od09_procedure_doc():
     assert "Stage 0 出口" in text
     assert "register-candidate" in text
     assert "python3 -m tools.stage3 od09" not in text
+    assert "S3-L3-AB-48H-LINUX" not in text
+    assert "S3-L3-AB-48H-WINDOWS" not in text
+    assert "checkout 外" in text
+    assert "ledger_checkpoint.sha256" in text
+    assert "ledger_checkpoint.records" in text
 
     od09 = _od09()
     parser = od09.build_parser()
@@ -1053,9 +1210,20 @@ def test_od09_procedure_doc():
         stripped = line.strip()
         if in_bash and stripped.startswith("python3 -m realhw.acceptance.od09_freeze "):
             words = shlex.split(stripped)
+            words = ["2" if word == "$OD09_HISTORY_RECORDS" else word for word in words]
             parser.parse_args(words[3:])
             commands.append(words[3])
     assert set(commands) >= {"stats", "propose", "freeze", "check", "register-candidate"}
+
+    plan_05 = (ROOT / "docs" / "rust-refactor" / "plans" / "05-stage1b-rust-cli-mgmt.md").read_text(
+        encoding="utf-8"
+    )
+    plan_09 = (ROOT / "docs" / "rust-refactor" / "plans" / "09-slice24-transfer-flash.md").read_text(
+        encoding="utf-8"
+    )
+    replacement_ref = "現行程序見 `procedures/od09-deferred-freeze.md`"
+    assert replacement_ref + "；本段登記命令已不適用。" in plan_05
+    assert replacement_ref + "；本表第 8 列登記命令已不適用。" in plan_09
 
 
 def _doc_bash_lines() -> list[str]:
@@ -1073,6 +1241,56 @@ def _doc_bash_lines() -> list[str]:
         if in_bash:
             lines.append(line.strip())
     return lines
+
+
+@pytest.mark.process_rpc
+def test_od09_runbook_registration_example_executes_with_nonempty_history(tmp_path):
+    """現行 runbook 登記範例以非空 OD-109 歷史實際執行並回傳完整檢查點。"""
+    import os
+
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    initial_anchor = _candidate_history_anchor_kwargs()
+    run_started_at = fakes_od09.ts(22, 0)
+    command = next(
+        line for line in _doc_bash_lines()
+        if line.startswith("python3 -m realhw.acceptance.od09_freeze register-candidate ")
+    )
+    words = shlex.split(command)
+    assert "--ledger" in words
+    assert "--history-sha256" in words
+    assert "--history-records" in words
+    substitutions = {
+        "$ACCEPTANCE": str(env.acceptance),
+        "$OD09_LEDGER": str(env.ledger),
+        "$OD09_HISTORY_SHA256": str(initial_anchor["history_sha256"]),
+        "$OD09_HISTORY_RECORDS": str(initial_anchor["history_records"]),
+        "$RUN_ID": "runbook-example-run",
+        "$RUN_STARTED_AT": run_started_at,
+    }
+    args = [substitutions.get(word, word) for word in words[3:]]
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    result = subprocess.run(
+        [sys.executable, "-m", "realhw.acceptance.od09_freeze", *args],
+        cwd=ROOT,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    output = json.loads(result.stdout)
+    assert output["ok"] is True
+    assert output["record"]["run_id"] == "runbook-example-run"
+    assert output["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(env.ledger.read_bytes()).hexdigest(),
+        "records": 3,
+    }
+    assert env.ledger.read_bytes().startswith(history)
 
 
 @pytest.mark.memory_only

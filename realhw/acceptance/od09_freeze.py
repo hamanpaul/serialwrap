@@ -12,6 +12,10 @@
   register-candidate 候選長跑開跑前登記（append-only ledger）；未凍結者拒絕
 
 本模組可 import yaml 與 `realhw.acceptance.gate`；不得 import 後續階段的模組，也不得讀取後續階段才產生的證據清單。
+
+候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 在持鎖時驗證整份
+ledger 與檢查點相符後才追加，並回傳更新後的檢查點；CLI JSON 以 `ledger_checkpoint: {sha256, records}` 輸出。
+正式帳本位置與檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。
 """
 
 from __future__ import annotations
@@ -167,42 +171,52 @@ def _ledger_lines(ledger_path: Path) -> list[str]:
     return [line for line in raw.decode("utf-8", errors="replace").split("\n") if line.strip()]
 
 
-def _verify_history_prefix(raw: bytes, *, history_sha256: str | None,
-                           history_records: int | None) -> None:
-    """以呼叫端的 SHA-256 與筆數核對不可變歷史前綴，不限制其後追加的列。"""
-    if history_sha256 is None and history_records is None:
-        return
+def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
+                          history_records: int | None) -> list[dict[str, Any]]:
+    """唯讀解析候選 ledger，並驗證呼叫端提供的完整帳本檢查點。
+
+    `history_sha256` 是目前完整 ledger 原始 bytes 的 SHA-256，`history_records` 是其中完整 NDJSON 紀錄筆數；
+    不接受檢查點之後存在未確認的尾段。首次使用 OD-109 歷史時，呼叫端應提供既有兩筆歷史的 SHA 與筆數；
+    registration 成功後則保存其回傳的 `ledger_checkpoint`，供下一次 registration 與 T15／T14B consumer 共用。
+    檢查點及 checkout 外正式帳本位置由 T6／T14B 透過 manifest 或 run context 保存。本函式不建立或修改檔案。
+
+    缺檔、非 UTF-8、缺尾端 LF、檢查點不符、格式錯誤或重複 `run_id` 均以例外拒收。舊 S3 item ID 不在此
+    過濾，因歷史列仍須保留並參與時序計算。
+    """
+    raw = Path(ledger_path).read_bytes()
+    if raw and not raw.endswith(b"\n"):
+        raise ValueError("候選開跑 ledger 缺少尾端 LF，拒絕接受可能遭截短的帳本")
     if (not isinstance(history_sha256, str) or len(history_sha256) != 64
             or any(char not in "0123456789abcdef" for char in history_sha256)
             or not isinstance(history_records, int) or isinstance(history_records, bool) or history_records < 0):
-        raise ValueError("歷史錨點必須同時包含小寫 SHA-256 與非負筆數")
-    if raw and not raw.endswith(b"\n"):
-        raise ValueError("候選開跑 ledger 缺少尾端 LF，拒絕接續截短帳本")
+        raise ValueError("完整帳本檢查點必須同時包含小寫 SHA-256 與非負筆數")
+    if _sha256_bytes(raw) != history_sha256:
+        raise ValueError("候選開跑 ledger 完整帳本 SHA-256 不符，拒絕未錨定的尾段或錯帳本")
+
     lines = raw.split(b"\n")[:-1] if raw else []
-    record_positions = [position for position, line in enumerate(lines) if line.strip()]
-    if len(record_positions) < history_records:
-        raise ValueError("候選開跑 ledger 歷史筆數不足，拒絕錯帳本或截短帳本")
-    if history_records == 0:
-        prefix = b""
-    else:
-        prefix = b"\n".join(lines[:record_positions[history_records - 1] + 1]) + b"\n"
-    if _sha256_bytes(prefix) != history_sha256:
-        raise ValueError("候選開跑 ledger 歷史前綴 SHA-256 不符，拒絕錯帳本")
+    records = [line for line in lines if line.strip()]
+    if len(records) != history_records:
+        raise ValueError("候選開跑 ledger 完整帳本筆數不符，拒絕截短或錯帳本")
 
-
-def _registration_ledger_lines(ledger_path: Path, *, history_sha256: str | None,
-                               history_records: int | None) -> list[str]:
-    """讀取登記帳本原始位元組，先驗證錨點與行界，再回傳非空白 NDJSON 列。"""
-    try:
-        raw = Path(ledger_path).read_bytes()
-    except FileNotFoundError:
-        raw = b""
-    if raw and not raw.endswith(b"\n"):
-        raise ValueError("候選開跑 ledger 缺少尾端 LF，拒絕接續截短帳本")
-    if raw and history_sha256 is None and history_records is None:
-        raise ValueError("非空候選開跑 ledger 必須提供歷史前綴錨點")
-    _verify_history_prefix(raw, history_sha256=history_sha256, history_records=history_records)
-    return [line for line in raw.decode("utf-8").split("\n") if line.strip()]
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for number, raw_line in enumerate(lines, start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"ledger 第 {number} 行無法解析，拒絕接受：{exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"ledger 第 {number} 行不是 JSON 物件")
+        run_id = row.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError(f"ledger 第 {number} 行缺少有效 run_id")
+        if run_id in seen:
+            raise ValueError(f"ledger 第 {number} 行 run_id 重複：{run_id}")
+        seen.add(run_id)
+        rows.append(row)
+    return rows
 
 
 @contextlib.contextmanager
@@ -807,33 +821,33 @@ def check_frozen_before(acceptance_path: Path, run_started_at: str) -> list[str]
 
 def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: str, run_id: str, started_at: str,
                              ledger_path: Path = LEDGER_PATH, history_sha256: str | None = None,
-                             history_records: int | None = None) -> dict:
-    """候選長跑開跑前登記。未凍結者拒絕（ledger 不變）；成功則 append 一行。
+                             history_records: int | None = None) -> dict[str, Any]:
+    """候選長跑開跑前登記；成功回傳 `record` 與更新後的 `ledger_checkpoint`。
 
-    呼叫端可提供既有歷史前綴 SHA-256 與筆數，拒絕錯帳本或截短帳本；正式呼叫須由 T6／T14B 傳入同一份錨點。
-    查重、錨點核對、凍結檢查與 append 在同一把 ledger 鎖內完成，併發登記不會寫入重複的 run_id。
+    `history_sha256`／`history_records` 必須精確核對 append 前完整 ledger 的 bytes 與紀錄筆數。首次使用 OD-109
+    歷史時以既有 SHA 與兩筆為第一個檢查點；成功後回傳格式為
+    `{"record": {...}, "ledger_checkpoint": {"sha256": "<小寫 SHA-256>", "records": <整數>}}`，
+    呼叫端須保存新檢查點並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的
+    `record`、`ledger_checkpoint` 欄位。
+
+    缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。查重、檢查點核對、
+    凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。正式帳本位置及檢查點保存由 T6／T14B
+    透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。
     """
     if item_id not in CANDIDATE_LONGRUN_ITEMS:
         raise ValueError(f"未知候選長跑項目：{item_id}")
     if CANDIDATE_LONGRUN_ITEMS[item_id] != platform:
         raise ValueError(f"{item_id} 只能登記於 {CANDIDATE_LONGRUN_ITEMS[item_id]}，不得登記於 {platform}")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("run_id 必須是非空字串")
     _require_iso(started_at, name="started_at")
     ledger_path = Path(ledger_path)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with _ledger_lock(ledger_path):
-        seen: set[str] = set()
-        for number, line in enumerate(
-            _registration_ledger_lines(
-                ledger_path, history_sha256=history_sha256, history_records=history_records
-            ),
-            start=1,
-        ):
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError) as exc:
-                raise ValueError(f"ledger 第 {number} 行無法解析，拒絕登記：{exc}") from exc
-            if isinstance(row, dict):
-                seen.add(str(row.get("run_id")))
+        existing_rows = read_candidate_ledger(
+            ledger_path, history_sha256=history_sha256, history_records=history_records
+        )
+        seen = {str(row["run_id"]) for row in existing_rows}
         if run_id in seen:
             raise ValueError(f"run_id 已登記：{run_id}")
 
@@ -855,7 +869,12 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
             stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())
-    return record
+        new_ledger_sha256 = _sha256_file(ledger_path)
+        new_ledger_records = len(existing_rows) + 1
+    return {
+        "record": record,
+        "ledger_checkpoint": {"sha256": new_ledger_sha256, "records": new_ledger_records},
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -984,10 +1003,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if violations else 0
 
         if args.command == "register-candidate":
-            record = register_candidate_start(args.acceptance, item_id=args.item, platform=args.platform,
-                                              run_id=args.run_id, started_at=args.started_at, ledger_path=args.ledger,
-                                              history_sha256=args.history_sha256, history_records=args.history_records)
-            _emit({"ok": True, "record": record})
+            registration = register_candidate_start(args.acceptance, item_id=args.item, platform=args.platform,
+                                                   run_id=args.run_id, started_at=args.started_at,
+                                                   ledger_path=args.ledger, history_sha256=args.history_sha256,
+                                                   history_records=args.history_records)
+            _emit({"ok": True, **registration})
             return 0
     except Od09Error as exc:
         _emit({"ok": False, "reason_code": exc.code, "detail": exc.detail})

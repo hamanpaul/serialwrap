@@ -10,16 +10,16 @@
 本模組只 import P2 的唯讀符號與 `check_frozen_before`，不得 import 寫入端。缺漏的輸入（ledger 不存在、
 索引無 `entries`）一律拒收，不視為「無候選」（fail closed，與 P2 `freeze` 的 ledger 缺漏處理一致）。
 
-正式呼叫須明確提供 ledger 路徑與凍結歷史錨點（前綴 SHA-256 與筆數）；T6／T14B 負責由 manifest 或 run context
-提供 checkout 外的正式帳本位置與錨點。本模組不選擇正式帳本位置，也不在 checkout 內建立正式帳本。
+正式呼叫須明確提供 ledger 路徑與完整帳本檢查點（SHA-256 與筆數）。檢查點涵蓋 ledger 目前全部完整紀錄；
+追加後 registration 回傳新的 `ledger_checkpoint`，呼叫端須保存並供 T15／T14B consumer 共用。T6／T14B 負責由
+manifest 或 run context 提供 checkout 外的正式帳本位置與最新檢查點。本模組不選擇正式帳本位置，也不在 checkout
+內建立正式帳本。
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -34,7 +34,6 @@ from tools.stage3.reason_codes import HarnessError
 # 索引與 ledger 皆無候選開跑時的替代時刻：只驗「已凍結且欄位無 null」（Task 14B 規格）。
 NO_CANDIDATE_TS: str = "9999-12-31T00:00:00+00:00"
 _CHECK_PREFIX: tuple[str, str] = ("od09", "check")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _invalid(detail: str) -> HarnessError:
@@ -54,59 +53,17 @@ def _parse_started(row: Any, *, where: str) -> datetime:
         raise _invalid(f"{where} started_at 無法解析：{exc}") from exc
 
 
-def _verify_history_anchor(raw: bytes, *, history_sha256: str | None,
-                           history_records: int | None, where: str) -> None:
-    """核對呼叫端提供的完整歷史前綴錨點；非空帳本不可省略錨點。"""
-    if raw and not raw.endswith(b"\n"):
-        raise _invalid(f"{where} 缺少尾端 LF，帳本可能遭截短")
-    if raw and history_sha256 is None and history_records is None:
-        raise _invalid(f"非空 {where} 必須提供歷史前綴錨點")
-    if history_sha256 is None and history_records is None:
-        return
-    if (not isinstance(history_sha256, str) or not _SHA256.fullmatch(history_sha256)
-            or not isinstance(history_records, int) or isinstance(history_records, bool) or history_records < 0):
-        raise _invalid(f"{where} 歷史錨點必須同時包含小寫 SHA-256 與非負筆數")
-    lines = raw.split(b"\n")[:-1] if raw else []
-    record_positions = [position for position, line in enumerate(lines) if line.strip()]
-    if len(record_positions) < history_records:
-        raise _invalid(f"{where} 歷史筆數不足，帳本可能遭截短")
-    if history_records == 0:
-        prefix = b""
-    else:
-        prefix = b"\n".join(lines[:record_positions[history_records - 1] + 1]) + b"\n"
-    actual_sha256 = hashlib.sha256(prefix).hexdigest()
-    if actual_sha256 != history_sha256:
-        raise _invalid(f"{where} 歷史前綴 SHA-256 不符")
-
-
 def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
                    history_records: int | None) -> list[datetime]:
-    """讀取 P2 候選開跑 ledger 每一行的 `started_at`。
-
-    ledger 路徑由呼叫端提供；檔案不存在、為目錄、權限不足、非 UTF-8 或歷史錨點不符一律拒收，
-    不得當成「無候選」而略過時序守門。只以 LF 切行：`ensure_ascii=False` 的 JSON 可能含 U+2028／U+2029／U+0085，
-    `str.splitlines()` 會把它們誤切成合法紀錄的兩半。
-    """
-    path = Path(ledger_path)
+    """透過 P2 唯讀解析器核對完整檢查點，並解析每列 `started_at`。"""
     try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise _invalid(f"候選開跑 ledger 無法讀取（不存在、非一般檔或權限不足），無法核對時序：{path.name}：{exc}") from exc
-    _verify_history_anchor(
-        raw, history_sha256=history_sha256, history_records=history_records, where="候選開跑 ledger"
-    )
-    try:
-        lines = raw.decode("utf-8").split("\n")
-    except UnicodeDecodeError as exc:
-        raise _invalid(f"候選開跑 ledger 無法以 UTF-8 讀取：{path.name}：{exc}") from exc
+        rows = od09_freeze.read_candidate_ledger(
+            Path(ledger_path), history_sha256=history_sha256, history_records=history_records
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _invalid(f"候選開跑 ledger 無法核對：{Path(ledger_path).name}：{exc}") from exc
     starts: list[datetime] = []
-    for number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError) as exc:
-            raise _invalid(f"候選開跑 ledger 第 {number} 行無法解析：{exc}") from exc
+    for number, row in enumerate(rows, start=1):
         starts.append(_parse_started(row, where=f"候選開跑 ledger 第 {number} 行"))
     return starts
 
@@ -135,8 +92,8 @@ def earliest_candidate_start(index: dict, *, ledger_path: Path,
     """回傳 P2 候選開跑 ledger 與索引候選 entry 中最早的 `started_at`；皆無則 None。
 
     以時刻（而非字串）比較取最小值；回傳值保留來源的時區偏移（例如 `+08:00` 維持原樣），`Z` 已先轉為 `+00:00`。
-    呼叫端可傳入歷史前綴的 SHA-256 與筆數核對帳本；正式呼叫須提供此錨點。ledger 缺漏或無法讀取、
-    錨點不符、不可解析的行、索引缺 `entries`、或候選 entry 的 `started_at` 無效 → `HARNESS_EVIDENCE_INGEST_INVALID`。
+    呼叫端須傳入涵蓋 ledger 全部完整紀錄的 SHA-256 與筆數；檢查點不符、追加尾段未確認、ledger 缺漏或無法讀取、
+    重複 run_id、不可解析的行、索引缺 `entries`、或候選 entry 的 `started_at` 無效 → `HARNESS_EVIDENCE_INGEST_INVALID`。
     """
     starts = _ledger_starts(
         Path(ledger_path), history_sha256=history_sha256, history_records=history_records
