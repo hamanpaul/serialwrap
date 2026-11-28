@@ -92,7 +92,7 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         expected_daemon_wal: Path,
         *,
         expected_ok: bool = True,
-        expected_shell_wal: Path | None = None,
+        expected_shell_override: str | None = None,
         doctor_env: dict[str, str] | None = None,
     ) -> bool:
         result = subprocess.run(
@@ -121,9 +121,9 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         if expected_ok:
             assert check["detail"] == daemon_detail, check
         else:
-            assert expected_shell_wal is not None
+            assert expected_shell_override is not None
             assert check["detail"] == (
-                f"{daemon_detail}，與 shell SERIALWRAP_WAL_DIR={expected_shell_wal} 不一致"
+                f"{daemon_detail}，與 shell SERIALWRAP_WAL_DIR={expected_shell_override} 不一致"
             ), check
         return check["ok"]
 
@@ -193,20 +193,26 @@ def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path:
         active.stop()
         active = None
 
-        # 情境三：daemon 與 doctor 在不同 cwd；同一個相對 env 值各自指向不同實體路徑。
+        # 情境三：daemon 與 doctor 在不同 cwd；兩邊使用同一相對 env 值但指向不同實體路徑。
         daemon_env = dict(env)
-        daemon_env["SERIALWRAP_WAL_DIR"] = "wal"
+        relative_wal = "wal"
+        daemon_env["SERIALWRAP_WAL_DIR"] = relative_wal
         active = start_daemon(daemon_env)
         daemon_wal = (daemon_cwd / "wal").resolve()
         doctor_wal = (doctor_cwd / "wal").resolve()
+        assert daemon_wal != doctor_wal, "不同 cwd 下的同一相對 WAL_DIR 必須解析為不同實體路徑"
         assert daemon_wal_dir() == daemon_wal, "health.status 必須回報依 daemon cwd 解析的實際路徑"
         doctor_env = dict(daemon_env)
-        doctor_env["SERIALWRAP_WAL_DIR"] = str(doctor_wal)
+        assert (
+            daemon_env["SERIALWRAP_WAL_DIR"]
+            == doctor_env["SERIALWRAP_WAL_DIR"]
+            == relative_wal
+        ), "daemon 與 doctor 必須使用相同的相對 SERIALWRAP_WAL_DIR 字串"
         assert not doctor_wal_ok(
             doctor_cwd,
             daemon_wal,
             expected_ok=False,
-            expected_shell_wal=doctor_wal,
+            expected_shell_override=relative_wal,
             doctor_env=doctor_env,
         ), "不同 cwd 下的不同實體 WAL 目錄：wal_dir.ok 應為 false"
     finally:
