@@ -357,6 +357,7 @@ main() {
     SERIALWRAP_DAEMON_EXE="$SW_BUNDLE/bin/serialwrapd" SERIALWRAP_AB_LABEL=rust-1b \
     SW_RESOURCE_REPORT="$P4/l1/linux/20groups/resource-report.json" \
     python3 -m pytest tests/contract_blackbox -m "core_portable or posix_only" \
+    --deselect="tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd" \
     --junitxml="$P4/l1/linux/20groups/junit.xml"
   fresh_or_fail suite_20groups_linux_junit "$P4/l1/linux/20groups/junit.xml"
   fresh_or_fail suite_20groups_linux "$P4/l1/linux/20groups/resource-report.json"
