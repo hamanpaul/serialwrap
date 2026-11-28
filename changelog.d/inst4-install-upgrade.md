@@ -12,3 +12,5 @@ Windows 本機管理動作統一解析 endpoint；setup 在內建 TCP 埠不可�
 更新安全檢查仍以 `SESSION_BUSY` 拒絕，但會列出所有忙碌 session、各自的原因與建議處置。bundle 內未列入 manifest 的 `__pycache__/*.pyc` 改列驗證警告；manifest 內檔案的修改或缺少及其他未宣告檔案仍會失敗。bundle Python 呼叫停用 bytecode 寫入。Windows setup、service start 與 daemon start 啟動的 daemon 不繼承呼叫端標準串流。Windows bundle setup/update 依當下的 HKCU User PATH 與登錄型別重新計算排序，把目前安裝 `bin` 排在 PATH 最前及舊 serialwrap 安裝之前；第一次實際調整前只記錄一次原始值與登錄型別於安裝根 `user-path-original.json`，發生調整時 setup 輸出調整及紀錄檔位置，並廣播 `WM_SETTINGCHANGE`。不改 System PATH、不刪除舊 exe。
 
 User PATH 不再有版本交易快照或 pending 狀態；每次 setup/update 都從當下值重算，失敗時回報 `user_path_update_failed` 並提示重跑 setup，bundle 安裝保持完成。rollback 不修改 User PATH；需要還原時由使用者依安裝根 `user-path-original.json` 手動恢復原始值與登錄型別。未列入 manifest 的 bytecode 警告只涵蓋直接位於 `__pycache__` 的 `.pyc`，巢狀路徑仍判失敗。
+
+User PATH 寫入或廣播失敗時，重試提示附上安裝版 `serialwrap.exe` 的絕對路徑，並同時提供 PowerShell 與 cmd.exe 可直接執行的帶引號命令，避免舊 PATH 遮蔽重試入口。

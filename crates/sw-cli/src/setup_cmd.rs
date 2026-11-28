@@ -2429,8 +2429,7 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
         }
         Ok(None) => {}
         Err(error) => {
-            let record_path = crate::user_path::user_path_record_path(&install_root);
-            mark_setup_user_path_failure(ctx, &mut response, &error, &record_path);
+            mark_setup_user_path_failure(ctx, &mut response, &error, &install_root);
             path_failed = true;
         }
     }
@@ -2484,10 +2483,12 @@ fn mark_setup_user_path_failure(
     ctx: &mut CliCtx<'_>,
     response: &mut PyDict,
     error: &str,
-    record_path: &std::path::Path,
+    root: &crate::install_layout::InstallRoot,
 ) {
+    let record_path = crate::user_path::user_path_record_path(root);
+    let retry_commands = crate::user_path::setup_retry_commands(root);
     let message = format!(
-        "setup 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；首次調整前的 User PATH 記錄位置（若已建立）：{}",
+        "setup 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；若目前終端 PATH 尚未更新，請直接執行安裝版：{retry_commands}。首次調整前的 User PATH 記錄位置（若已建立）：{}",
         record_path.display()
     );
     let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));

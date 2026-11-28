@@ -2416,8 +2416,9 @@ fn mark_user_path_report_failure(
     error: &str,
 ) {
     let record_path = crate::user_path::user_path_record_path(root);
+    let retry_commands = crate::user_path::setup_retry_commands(root);
     let message = format!(
-        "bundle 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；首次調整前的 User PATH 記錄位置（若已建立）：{}",
+        "bundle 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；若目前終端 PATH 尚未更新，請直接執行安裝版：{retry_commands}。首次調整前的 User PATH 記錄位置（若已建立）：{}",
         record_path.display()
     );
     let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));

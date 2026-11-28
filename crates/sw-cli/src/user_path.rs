@@ -162,6 +162,17 @@ pub fn user_path_record_path(root: &InstallRoot) -> PathBuf {
     root.root.join(PATH_RECORD_NAME)
 }
 
+/// 產生不依賴目前 PATH 的 Windows setup 重試命令。
+pub fn setup_retry_commands(root: &InstallRoot) -> String {
+    let executable_path = root.bin.join("serialwrap.exe");
+    let executable = std::path::absolute(&executable_path)
+        .unwrap_or(executable_path)
+        .display()
+        .to_string();
+    let quoted_executable = format!("\"{executable}\"");
+    format!("PowerShell：& {quoted_executable} setup；cmd.exe：{quoted_executable} setup")
+}
+
 fn path_probes(ctx: &CliCtx<'_>, original: Option<&str>) -> Vec<PathProbe> {
     original
         .map(|value| {
