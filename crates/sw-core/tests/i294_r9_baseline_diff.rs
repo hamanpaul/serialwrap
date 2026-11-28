@@ -76,6 +76,20 @@ fn inject_and_wait_for_rx(h: &ActorRig, bytes: &[u8]) {
     h.wait_for("RX reader 已追加 recovery bytes", |rig| rig.rx.snapshot_len() >= end);
 }
 
+fn inject_and_wait_for_recovery_snapshot(h: &ActorRig, bytes: &[u8], marker: &str) {
+    let expected_end = h
+        .rx
+        .snapshot_len()
+        .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
+    let checks_before = h.rx.regex_wait_checks_for_test();
+    inject_and_wait_for_rx(h, bytes);
+    h.wait_for("recovery waiter 已檢查本回合 RX snapshot", |rig| {
+        rig.rx.regex_wait_checks_for_test() > checks_before
+            && rig.rx.regex_wait_snapshot_end_for_test() >= expected_end
+            && rig.rx.snapshot_from(0).text.contains(marker)
+    });
+}
+
 fn tail_text(h: &ActorRig, id: &str) -> (PyValue, Vec<u8>) {
     let tail = h.request(SessionRequest::ResultTail {
         cmd_id: id.to_string(),
@@ -118,16 +132,27 @@ fn run_timeout_case(echo_found: bool, recovery_succeeds: bool, quiet_timeout: bo
     h.wait_for("期限前輸出由 RX reader 追加", |rig| {
         rig.rx.snapshot_len() >= rx_before + early.len() as u64
     });
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.contains("before\r\n")
+            && (!echo_found || snapshot.text.contains(command))
+    });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定本次 R9 baseline early-output snapshot");
+    assert!(evaluated.contains("before\r\n"), "{evaluated:?}");
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 R9 baseline early-output snapshot");
 
     if recovery_succeeds {
         wait_until_tx(&h, b"\x03");
-        inject_and_wait_for_rx(&h, b"late\r\n^C\r\nroot@t:/# ");
+        inject_and_wait_for_recovery_snapshot(&h, b"late\r\n^C\r\nroot@t:/# ", "late");
     } else {
         wait_until_tx(&h, b"\x03");
-        inject_and_wait_for_rx(&h, b"late-c\r\n");
+        inject_and_wait_for_recovery_snapshot(&h, b"late-c\r\n", "late-c");
         h.advance(Duration::from_millis(250));
         wait_until_tx(&h, b"\x04");
-        inject_and_wait_for_rx(&h, b"late-d\r\n");
+        inject_and_wait_for_recovery_snapshot(&h, b"late-d\r\n", "late-d");
         h.advance(Duration::from_millis(250));
     }
     wait_until_done(&h, &id);
@@ -217,8 +242,12 @@ fn i294_r9_default_timeout_recovery_matches_bc09_without_extra_tx() {
     h.wait_for("期限前輸出由 RX reader 追加", |rig| {
         rig.rx.snapshot_len() >= rx_before + b"before\r\n".len() as u64
     });
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("before\r\n")
+    });
+    assert!(evaluated.contains("before\r\n"), "{evaluated:?}");
     wait_until_tx(&h, b"\x03");
-    inject_and_wait_for_rx(&h, b"late-c\r\n");
+    inject_and_wait_for_recovery_snapshot(&h, b"late-c\r\n", "late-c");
     wait_until_done(&h, &id);
 
     let record = h.command_get(&id);

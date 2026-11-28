@@ -385,7 +385,13 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool) {
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf EVIDENCE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf EVIDENCE\n");
-    h.inject_rx_processed(
+    let matched_rejected = rejected_literal.to_string();
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains("printf EVIDENCE")
+                && snapshot.text.ends_with(&matched_rejected)
+        });
+    h.inject_rx_reader_processed(
         format!("printf EVIDENCE\r\n{rejected_literal}").as_bytes(),
     );
     assert_eq!(
@@ -393,13 +399,18 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool) {
         PyValue::from("running"),
         "nonce echo／舊 prompt／非同步輸出不得建立 prompt evidence: response={response}, fragmented={fragmented}"
     );
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "READY evidence 反例 timeout",
-        |h| is_done(h, &id),
-    );
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定本次 EVIDENCE 負例 snapshot 不匹配");
+    assert!(evaluated.contains("printf EVIDENCE") && evaluated.ends_with(rejected_literal));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 EVIDENCE 負例 snapshot");
+    advance_until(&h, Duration::from_millis(100), "EVIDENCE timeout", |rig| {
+        is_done(rig, &id)
+    });
     let result = h.wait_done(&id);
+    h.advance(Duration::from_millis(200));
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -440,16 +451,26 @@ fn i294_r2_run_liveness_sequence(h: &ActorRig, label: &str) {
         ),
     ];
     for (index, (command, raw, stdout)) in cases.into_iter().enumerate() {
+        let matched_stdout = stdout.to_string();
+        let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
+            snapshot.text.contains(&matched_stdout)
+                && snapshot.text.ends_with("root@t:/# ")
+        });
         let id = h.submit_with(command, |request| request.timeout_s = 0.2);
         wait_tx(h, format!("{command}\n").as_bytes());
-        h.inject_rx_processed(raw.as_bytes());
-        advance_until(
-            h,
-            Duration::from_millis(200),
-            &format!("{label}: liveness command {index}"),
-            |h| is_done(h, &id),
-        );
+        h.inject_rx_reader_processed(raw.as_bytes());
+        let matched = matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{label}: command {index} completion snapshot 未被接受"));
+        assert!(matched.contains(stdout), "{label}: {matched:?}");
+        assert!(matched.ends_with("root@t:/# "), "{label}: {matched:?}");
+        resume_tx
+            .send(())
+            .expect("釋放已接受的 liveness completion snapshot");
+        h.wait_for("liveness 命令已結算", |rig| is_done(rig, &id));
         let result = h.wait_done(&id);
+        h.advance(Duration::from_millis(200));
+        h.rx.set_snapshot_wait_match_hook_for_test(None);
         assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
         assert_eq!(result["stdout"], PyValue::from(stdout), "{label}: {result:?}");
         assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
@@ -523,49 +544,72 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", prompt_regex);
     let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
     let tx_count = h.wal_tx_payloads().len();
+    let matched_prompt = prompt.to_string();
 
+    let ready_prompt = matched_prompt.clone();
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
+        snapshot.text.contains("printf R2_READY")
+            && snapshot.text.contains("READY")
+            && snapshot.text.ends_with(&ready_prompt)
+    });
     let ready = h.submit_with("printf R2_READY", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R2_READY\n");
-    h.inject_rx_processed(
+    h.inject_rx_reader_processed(
         format!("printf R2_READY\r\nREADY{prompt}").as_bytes(),
     );
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "READY arrow evidence completion",
-        |h| is_done(h, &ready),
-    );
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("READY arrow 本次命令的完成 snapshot");
+    assert!(matched.contains("printf R2_READY") && matched.ends_with(prompt), "{matched:?}");
+    resume_tx.send(()).expect("釋放 READY arrow completion snapshot");
+    h.wait_for("READY arrow 命令已結算", |rig| is_done(rig, &ready));
     let result = h.wait_done(&ready);
+    h.advance(Duration::from_millis(200));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("READY"), "{result:?}");
 
     h.rx.clear();
     h.inject_rx_reader_processed(b"\r\n");
+    let echo_prompt = matched_prompt.clone();
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
+        snapshot.text.contains("printf R2_ECHO")
+            && snapshot.text.contains("ECHO")
+            && snapshot.text.ends_with(&echo_prompt)
+    });
     let echo = h.submit_with("printf R2_ECHO", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R2_ECHO\n");
-    h.inject_rx_processed(
+    h.inject_rx_reader_processed(
         format!("{prompt}printf R2_ECHO\r\nECHO\r\n{prompt}").as_bytes(),
     );
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "echo arrow evidence completion",
-        |h| is_done(h, &echo),
-    );
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("echo arrow 本次命令的完成 snapshot");
+    assert!(matched.contains("printf R2_ECHO") && matched.ends_with(prompt), "{matched:?}");
+    resume_tx.send(()).expect("釋放 echo arrow completion snapshot");
+    h.wait_for("echo arrow 命令已結算", |rig| is_done(rig, &echo));
     let result = h.wait_done(&echo);
+    h.advance(Duration::from_millis(200));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("ECHO"), "{result:?}");
 
+    let no_echo_prompt = matched_prompt.clone();
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
+        snapshot.text.contains("NO ECHO") && snapshot.text.ends_with(&no_echo_prompt)
+    });
     let no_echo = h.submit_with("printf R2_NO_ECHO", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R2_NO_ECHO\n");
-    h.inject_rx_processed(format!("NO ECHO\r\n{prompt}").as_bytes());
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "no-echo arrow completion",
-        |h| is_done(h, &no_echo),
-    );
+    h.inject_rx_reader_processed(format!("NO ECHO\r\n{prompt}").as_bytes());
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no-echo arrow 本次命令的完成 snapshot");
+    assert!(matched.contains("NO ECHO") && matched.ends_with(prompt), "{matched:?}");
+    resume_tx.send(()).expect("釋放 no-echo arrow completion snapshot");
+    h.wait_for("no-echo arrow 命令已結算", |rig| is_done(rig, &no_echo));
     let result = h.wait_done(&no_echo);
+    h.advance(Duration::from_millis(200));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("NO ECHO"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -592,12 +636,33 @@ fn i294_r2_path_arrow_output_never_completes_or_becomes_evidence() {
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf R2_PATH", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R2_PATH\n");
-    h.inject_rx_processed(b"printf R2_PATH\r\nPath => ");
     let (checks, end) = h.rx.snapshot_wait_progress_for_test();
-    h.clock.advance(Duration::from_millis(51));
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, |snapshot| {
+            snapshot.text.contains("printf R2_PATH") && snapshot.text.ends_with("Path => ")
+        });
+    h.inject_rx_reader_processed(b"printf R2_PATH\r\nPath => ");
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定本次 Path => snapshot 不匹配");
+    assert!(evaluated.contains("printf R2_PATH") && evaluated.ends_with("Path => "));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 Path => 負例 snapshot");
     assert!(
         h.rx
             .wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+        "Path => 負例 snapshot 已完成 evaluator 檢查"
+    );
+    let (checks_after_evaluation, end_after_evaluation) = h.rx.snapshot_wait_progress_for_test();
+    h.clock.advance(Duration::from_millis(51));
+    assert!(
+        h.rx
+            .wait_for_snapshot_wait_progress_for_test(
+                checks_after_evaluation,
+                end_after_evaluation,
+                Duration::from_secs(5),
+            ),
         "Path => 片段後 evaluator 應已跨過 poll 間隔"
     );
     assert_eq!(
@@ -605,12 +670,9 @@ fn i294_r2_path_arrow_output_never_completes_or_becomes_evidence() {
         PyValue::from("running"),
         "Path => 命令輸出不得提前完成"
     );
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "Path => ambiguity timeout",
-        |h| is_done(h, &id),
-    );
+    advance_until(&h, Duration::from_millis(200), "Path => ambiguity timeout", |h| {
+        is_done(h, &id)
+    });
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
@@ -732,11 +794,12 @@ fn i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier() {
                 .unwrap_or_else(|_| panic!("{kind}: bare echo {index} 的完成 snapshot 未被接受"));
             assert!(accepted.text.contains(&command), "{kind}: {accepted:?}");
             assert!(accepted.text.contains(&stdout), "{kind}: {accepted:?}");
-            h.advance(Duration::from_millis(200));
             resume_tx
                 .send(())
                 .expect("R3 測試應釋放已接受的完成 snapshot");
+            h.wait_for("R3 bare echo 命令已結算", |rig| is_done(rig, &id));
             let result = h.wait_done(&id);
+            h.advance(Duration::from_millis(200));
             h.rx.set_snapshot_wait_match_hook_for_test(None);
             assert_eq!(result["status"], PyValue::from("done"), "{kind}: {result:?}");
             assert_eq!(
@@ -771,9 +834,29 @@ fn i294_r3_cross_boundary_prefix_yields_to_human_path() {
         wait_tx(&h, b"printf R3_HUMAN_PREFIX\n");
         h.rx
             .record_human_tx_for_test(b"echo R3_HUMAN\n", &*h.clock);
-        h.inject_rx_processed(
+        let rx_revision_before = h.rx.snapshot_from(0).revision;
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+                snapshot.revision > rx_revision_before
+                    && snapshot.text.contains("HUMAN PREFIX")
+                    && snapshot.text.ends_with("root@t:/# ")
+            });
+        h.inject_rx_reader_processed(
             b"printf R3_HUMAN_PREFIX\r\nHUMAN PREFIX\r\nroot@t:/# ",
         );
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "evaluator 已判定 human prefix 不匹配本次 completion: window={:?}, progress={:?}",
+                    h.rx.snapshot_from(0).text,
+                    h.rx.snapshot_wait_progress_for_test()
+                )
+            });
+        assert!(evaluated.contains("printf R3_HUMAN_PREFIX") && evaluated.ends_with("root@t:/# "));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已判定的 human prefix snapshot");
         assert_eq!(
             h.command_get(&id)["status"],
             PyValue::from("running"),
@@ -818,9 +901,22 @@ fn i294_r3_contiguous_prompt_prefix_must_not_replace_evidence_with_suffix() {
             h.rx
                 .record_human_tx_for_test(b"echo R3_HUMAN\n", &*h.clock);
         }
-        h.inject_rx_processed(
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, |snapshot| {
+                snapshot.text.contains("printf R3_CONTIGUOUS")
+                    && snapshot.text.contains("OUT")
+                    && snapshot.text.ends_with("root@t:/new# ")
+            });
+        h.inject_rx_reader_processed(
             b"root@t:/# root@t:/new# printf R3_CONTIGUOUS\r\nOUT\r\nroot@t:/new# ",
         );
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("evaluator 已判定連續 prompt snapshot 不匹配");
+        assert!(evaluated.contains("printf R3_CONTIGUOUS") && evaluated.ends_with("root@t:/new# "));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已判定的連續 prompt snapshot");
         assert_eq!(
             h.command_get(&id)["status"],
             PyValue::from("running"),
@@ -868,6 +964,11 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(kind: &str, human_tx_seen: bo
     let stale = entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("R3 evaluator 已辨識新 prompt evidence");
+    assert!(
+        stale.text.contains("cd /new") && stale.text.ends_with("root@new:/# "),
+        "R3 prompt evidence hook 必須屬於本次命令 snapshot：{:?}",
+        stale.text
+    );
     assert!(stale.prompt_evidence.is_some(), "R3 READY 應先提供舊 evidence");
     match kind {
         "clear" => h.rx.clear(),
@@ -899,7 +1000,20 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(kind: &str, human_tx_seen: bo
         h.rx
             .record_human_tx_for_test(b"echo R3_HUMAN\n", &*h.clock);
     }
-    h.inject_rx_processed(b"printf R3_STALE\r\nSTAL Eroot@new:/# ");
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, |snapshot| {
+            snapshot.text.contains("printf R3_STALE")
+                && snapshot.text.contains("STAL E")
+                && snapshot.text.ends_with("root@new:/# ")
+        });
+    h.inject_rx_reader_processed(b"printf R3_STALE\r\nSTAL Eroot@new:/# ");
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定 stale evidence 後續 snapshot 不匹配");
+    assert!(evaluated.contains("printf R3_STALE") && evaluated.ends_with("root@new:/# "));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 stale evidence snapshot");
     assert_eq!(
         h.command_get(&second)["status"],
         PyValue::from("running"),
@@ -969,7 +1083,20 @@ fn i294_r3_long_prefix_with_different_tail_never_completes_or_learns() {
             h.rx
                 .record_human_tx_for_test(b"echo R3_HUMAN\n", &*h.clock);
         }
-        h.inject_rx_processed(b"printf R3_LONG\r\nOUT\r\nroot@t:/different# ");
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, |snapshot| {
+                snapshot.text.contains("printf R3_LONG")
+                    && snapshot.text.contains("OUT")
+                    && snapshot.text.ends_with("root@t:/different# ")
+            });
+        h.inject_rx_reader_processed(b"printf R3_LONG\r\nOUT\r\nroot@t:/different# ");
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("evaluator 已判定長前綴負例 snapshot 不匹配");
+        assert!(evaluated.contains("printf R3_LONG") && evaluated.ends_with("root@t:/different# "));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已判定的長前綴負例 snapshot");
         assert_eq!(
             h.command_get(&id)["status"],
             PyValue::from("running"),
@@ -1004,7 +1131,27 @@ fn i294_r3_trimmed_echo_prefix_line_start_never_mutually_confirms() {
             h.rx
                 .record_human_tx_for_test(b"echo R3_HUMAN\n", &*h.clock);
         }
-        h.inject_rx_processed(b"printf R3_TRIM\r\nOUT\r\nroot@t:/different# ");
+        let rx_revision_before = h.rx.snapshot_from(0).revision;
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+                snapshot.revision > rx_revision_before
+                    && snapshot.text.contains("OUT")
+                    && snapshot.text.ends_with("root@t:/different# ")
+            });
+        h.inject_rx_reader_processed(b"printf R3_TRIM\r\nOUT\r\nroot@t:/different# ");
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "evaluator 已判定 trimmed prefix 負例 snapshot 不匹配: window={:?}, progress={:?}",
+                    h.rx.snapshot_from(0).text,
+                    h.rx.snapshot_wait_progress_for_test()
+                )
+            });
+        assert!(evaluated.contains("OUT") && evaluated.ends_with("root@t:/different# "));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已判定的 trimmed prefix snapshot");
         assert!(
             h.rx.snapshot_from(0).trimmed_before_from,
             "R3 測試必須確實修剪跨 TX 前綴所在行首"
@@ -1087,6 +1234,18 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
         h.rx.snapshot_len(),
         Duration::from_secs(5),
     );
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.contains(command)
+            && snapshot.text.contains("GUARDED")
+            && snapshot.text.ends_with("root@t:/# ")
+    });
+    let evaluated_snapshot = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("R4 completion snapshot 已通過一致性檢查");
+    assert!(
+        evaluated_snapshot.contains(command) && evaluated_snapshot.ends_with("root@t:/# "),
+        "{evaluated_snapshot:?}"
+    );
     let snapshot = h.rx.snapshot_from(0);
     assert!(
         evaluated,
@@ -1105,12 +1264,10 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
         "human guard 在途的跨 TX 前綴不得寫回 evidence"
     );
 
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "R4 human 交錯後原命令 timeout",
-        |h| is_done(h, &id),
-    );
+    h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 R4 human snapshot");
     let first = h.wait_done(&id);
     assert_eq!(first["status"], PyValue::from("error"), "{first:?}");
     assert_eq!(first["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{first:?}");
@@ -1172,17 +1329,22 @@ fn i294_r1_no_echo_known_prompt_requires_true_last_line_start() {
         "無 echo 的 stdout 片段不能完成"
     );
     h.inject_rx_processed(b"root@t:/# ");
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.ends_with("root@t:/# ")
+    });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no-echo inline prompt snapshot 已通過一致性檢查");
+    assert!(evaluated.ends_with("root@t:/# "), "{evaluated:?}");
     assert_eq!(
         h.command_get(&id)["status"],
         PyValue::from("running"),
         "無 echo 的同行已知 prompt suffix 不得當作行首 prompt"
     );
-    advance_until(
-        &h,
-        Duration::from_millis(200),
-        "no-echo inline prompt timeout",
-        |h| is_done(h, &id),
-    );
+    h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 no-echo inline prompt snapshot");
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
@@ -1224,6 +1386,20 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
                 b"no candidate\r\n".to_vec()
             };
             h.inject_rx_processed(&raw);
+            let matched_command = command.clone();
+            let (evaluated_rx, resume_evaluation_tx) =
+                pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+                snapshot.text.contains("no candidate")
+                    && (!echo_found || snapshot.text.contains(&matched_command))
+            });
+            let evaluated = evaluated_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("無候選輸出 snapshot 已通過一致性檢查");
+            assert!(evaluated.contains("no candidate"), "{label}: {evaluated:?}");
+            h.advance(Duration::from_millis(if silence_entry { 1_001 } else { 201 }));
+            resume_evaluation_tx
+                .send(())
+                .expect("釋放已接受的無候選 snapshot");
             advance_until(
                 &h,
                 Duration::from_millis(100),
@@ -1260,15 +1436,26 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
             }
         });
         wait_tx(&h, format!("{command}\n").as_bytes());
-        h.inject_rx_processed(
-            format!("{command}\r\ncandidate root@new:/# ")
-                .as_bytes(),
-        );
+        h.inject_rx_processed(format!("{command}\r\ncandidate root@new:/# ").as_bytes());
+        let matched_command = command.clone();
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains(&matched_command)
+                && snapshot.text.ends_with("candidate root@new:/# ")
+        });
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("歧義候選 snapshot 已通過一致性檢查");
+        assert!(evaluated.ends_with("candidate root@new:/# "), "{evaluated:?}");
         assert_eq!(
             h.command_get(&id)["status"],
             PyValue::from("running"),
             "歧義候選不得在尾端提前完成"
         );
+        h.advance(Duration::from_millis(if silence_entry { 1_001 } else { 201 }));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已接受的歧義候選 snapshot");
         advance_until(
             &h,
             Duration::from_millis(100),
@@ -1313,6 +1500,11 @@ fn i294_r1_prompt_evidence_barrier(kind: &str) {
     let stale = entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("evaluator 已辨識新 prompt evidence");
+    assert!(
+        stale.text.contains("cd /new") && stale.text.ends_with("root@new:/# "),
+        "prompt evidence hook 必須屬於本次命令 snapshot：{:?}",
+        stale.text
+    );
     assert!(stale.prompt_evidence.is_some(), "READY 應已提供舊 evidence");
     match kind {
         "clear" => h.rx.clear(),
@@ -1351,6 +1543,15 @@ fn i294_r1_prompt_evidence_barrier(kind: &str) {
     h.inject_rx_processed(
         b"printf AFTER_BARRIER\r\nAFTER\r\nroot@new:/# ",
     );
+    let evaluated = wait_for_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.contains("printf AFTER_BARRIER")
+            && snapshot.text.contains("AFTER")
+            && snapshot.text.ends_with("root@new:/# ")
+    });
+    assert!(
+        evaluated.contains("printf AFTER_BARRIER") && evaluated.ends_with("root@new:/# "),
+        "{kind}: {evaluated:?}"
+    );
     assert_eq!(
         h.command_get(&second)["status"],
         PyValue::from("running"),
@@ -1388,14 +1589,21 @@ fn i294_r1_exact_router_arrow_prompt_supports_ready_echo_and_no_echo() {
 
     let ready = h.submit_with("printf READY", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf READY\n");
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, |snapshot| {
+        snapshot.text.contains("printf READY")
+            && snapshot.text.contains("READY")
+            && snapshot.text.ends_with("router=> ")
+    });
     h.inject_rx_processed(b"printf READY\r\nREADY\r\nrouter=> ");
-    advance_until(
-        &h,
-        Duration::from_millis(50),
-        "router READY evidence",
-        |h| is_done(h, &ready),
-    );
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("router READY 本次命令的完成 snapshot");
+    assert!(matched.contains("printf READY") && matched.ends_with("router=> "), "{matched:?}");
+    resume_tx.send(()).expect("釋放 router READY completion snapshot");
+    h.wait_for("router READY 命令已結算", |rig| is_done(rig, &ready));
     let result = h.wait_done(&ready);
+    h.advance(Duration::from_millis(50));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("READY"));
 
@@ -1403,27 +1611,39 @@ fn i294_r1_exact_router_arrow_prompt_supports_ready_echo_and_no_echo() {
     h.inject_rx_reader_processed(b"\r\n");
     let echo = h.submit_with("printf ECHO", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf ECHO\n");
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, |snapshot| {
+        snapshot.text.contains("printf ECHO")
+            && snapshot.text.contains("ECHO")
+            && snapshot.text.ends_with("router=> ")
+    });
     h.inject_rx_processed(b"router=> printf ECHO\r\nECHO\r\nrouter=> ");
-    advance_until(
-        &h,
-        Duration::from_millis(50),
-        "router complete echo evidence",
-        |h| is_done(h, &echo),
-    );
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("router echo 本次命令的完成 snapshot");
+    assert!(matched.contains("printf ECHO") && matched.ends_with("router=> "), "{matched:?}");
+    resume_tx.send(()).expect("釋放 router echo completion snapshot");
+    h.wait_for("router echo 命令已結算", |rig| is_done(rig, &echo));
     let result = h.wait_done(&echo);
+    h.advance(Duration::from_millis(50));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("ECHO"));
 
     let no_echo = h.submit_with("printf NO_ECHO", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf NO_ECHO\n");
+    let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, |snapshot| {
+        snapshot.text.contains("NO ECHO") && snapshot.text.ends_with("router=> ")
+    });
     h.inject_rx_processed(b"NO ECHO\r\nrouter=> ");
-    advance_until(
-        &h,
-        Duration::from_millis(50),
-        "router no-echo evidence",
-        |h| is_done(h, &no_echo),
-    );
+    let matched = matched_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("router no-echo 本次命令的完成 snapshot");
+    assert!(matched.contains("NO ECHO") && matched.ends_with("router=> "), "{matched:?}");
+    resume_tx.send(()).expect("釋放 router no-echo completion snapshot");
+    h.wait_for("router no-echo 命令已結算", |rig| is_done(rig, &no_echo));
     let result = h.wait_done(&no_echo);
+    h.advance(Duration::from_millis(50));
+    h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("NO ECHO"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -1440,13 +1660,18 @@ fn i294_r1_path_arrow_output_cannot_become_echo_prefix_evidence() {
     let id = h.submit_with("printf PATH", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf PATH\n");
     h.inject_rx_processed(b"printf PATH\r\nPath => ");
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("printf PATH") && snapshot.text.ends_with("Path => ")
+    });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Path => snapshot 已通過一致性檢查");
+    assert!(evaluated.contains("printf PATH") && evaluated.ends_with("Path => "), "{evaluated:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
-    advance_until(
-        &h,
-        Duration::from_millis(100),
-        "Path arrow output ambiguity",
-        |h| is_done(h, &id),
-    );
+    h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 Path => snapshot");
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -1907,8 +2132,18 @@ fn i294_incomplete_human_reply_still_makes_no_echo_command_partial() {
         PyValue::from("running"),
         "human 回應尚無 prompt 時，不可由無 echo agent prompt 降階完成"
     );
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("AGENT") && snapshot.text.ends_with("root@t:/# ")
+    });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("AGENT partial snapshot 已通過一致性檢查");
+    assert!(evaluated.contains("AGENT") && evaluated.ends_with("root@t:/# "), "{evaluated:?}");
 
-    h.advance(Duration::from_millis(200));
+    h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 AGENT partial snapshot");
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("error"));
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"));
@@ -2275,7 +2510,16 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
         h.rx.snapshot_len(),
         Duration::from_secs(5),
     ));
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, |snapshot| snapshot.text.is_empty());
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("NO_OUTPUT 空 snapshot 已通過一致性檢查");
+    assert!(evaluated.is_empty(), "NO_OUTPUT command 的空 snapshot: {evaluated:?}");
     h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 NO_OUTPUT snapshot");
     deadline_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("等待器已取得逾時 snapshot");
@@ -2321,10 +2565,19 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
             h.rx.snapshot_len(),
             Duration::from_secs(5),
         ));
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, |snapshot| snapshot.text.is_empty());
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("HUMAN_PENDING 空 snapshot 已通過一致性檢查");
+        assert!(evaluated.is_empty(), "HUMAN_PENDING command 的空 snapshot: {evaluated:?}");
         if pending_before_deadline {
             h.rx.set_tx_submit_pending_for_test(true);
         }
         h.advance(Duration::from_millis(201));
+        resume_evaluation_tx
+            .send(())
+            .expect("釋放已接受的 HUMAN_PENDING snapshot");
         deadline_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("deadline snapshot 已建立；第一輪在途、第二輪在截止後啟動");
@@ -2395,9 +2648,7 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         .expect("命令已到第一個 snapshot wait barrier");
     wait_tx(&h, b"printf R9_SILENCE\n");
 
-    if pending_submit {
-        h.rx.set_tx_submit_pending_for_test(true);
-    } else {
+    if !pending_submit {
         h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*h.clock);
         assert!(h.rx.human_tx_state().generation > 0);
     }
@@ -2413,11 +2664,27 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         rx_before + partial.len() as u64,
         Duration::from_secs(5),
     ));
+    let matched_command = command.to_string();
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains("partial output")
+                && (!echo_found || snapshot.text.contains(&matched_command))
+        });
     release_first_wait_tx
         .send(())
         .expect("釋放第一個 snapshot wait");
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定本次 R9 partial snapshot");
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
+    if pending_submit {
+        h.rx.set_tx_submit_pending_for_test(true);
+    }
 
     h.clock.advance(Duration::from_secs(30));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的第一個 R9 partial snapshot");
     h.send_control(ControlEvent::Tick);
     let _ = h.get_state();
     first_timeout_rx
@@ -2438,10 +2705,33 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
     second_wait_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("RX 改變後重新開始第二個靜默 chunk");
-    release_second_wait_tx
-        .send(())
-        .expect("釋放第二個靜默 chunk");
-    h.clock.advance(Duration::from_secs(30));
+    if pending_submit {
+        // pending submit 令 evaluator 依設計略過 snapshot；第一個已匹配 partial snapshot 仍是本命令的狀態屏障。
+        assert!(evaluated.contains("partial output"));
+        assert!(!echo_found || evaluated.contains(command));
+        release_second_wait_tx
+            .send(())
+            .expect("釋放 pending submit 下的第二個靜默 chunk");
+        h.clock.advance(Duration::from_secs(30));
+    } else {
+        let second_command = command.to_string();
+        let (second_evaluated_rx, resume_second_evaluation_tx) =
+            pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+                snapshot.text.contains("partial output")
+                    && (!echo_found || snapshot.text.contains(&second_command))
+            });
+        release_second_wait_tx
+            .send(())
+            .expect("釋放第二個靜默 chunk");
+        let second_evaluated = second_evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("evaluator 已判定本次 R9 第二個 partial snapshot");
+        assert!(second_evaluated.contains("partial output"), "{second_evaluated:?}");
+        h.clock.advance(Duration::from_secs(30));
+        resume_second_evaluation_tx
+            .send(())
+            .expect("釋放已判定的第二個 R9 partial snapshot");
+    }
     h.send_control(ControlEvent::Tick);
     let _ = h.get_state();
     second_timeout_rx
@@ -2642,6 +2932,12 @@ fn i294_r10_run_silence_submit_race(
             .send(())
             .expect("completion wait deadline 已建立");
     })));
+    let matched_command = command.to_string();
+    let (accepted_rx, resume_accepted_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains("partial output")
+                && (!echo_found || snapshot.text.contains(&matched_command))
+        });
 
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
@@ -2652,6 +2948,13 @@ fn i294_r10_run_silence_submit_race(
     wait_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("command 已建立 quiet cutoff 的 snapshot wait");
+    let evaluated = accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已接受本次 R10 命令的 partial snapshot");
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
+    resume_accepted_tx
+        .send(())
+        .expect("釋放已接受的 R10 partial snapshot");
     let command_started_at = h.clock.mono_ns();
 
     match point {
@@ -2781,6 +3084,12 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
     h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
         wait_started_tx.send(()).expect("completion wait 已開始");
     })));
+    let matched_command = command.to_string();
+    let (accepted_rx, resume_accepted_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains(&matched_command)
+                && snapshot.text.contains("partial output")
+        });
     let (decision_tx, decision_rx) = crossbeam_channel::bounded(1);
     let (release_decision_tx, release_decision_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -2800,6 +3109,13 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
     wait_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("command quiet deadline 已建立");
+    let evaluated = accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已接受本次 R10 rescue-order partial snapshot");
+    assert!(evaluated.contains(command) && evaluated.contains("partial output"), "{evaluated:?}");
+    resume_accepted_tx
+        .send(())
+        .expect("釋放已接受的 R10 rescue-order snapshot");
     let (enqueue_order_tx, enqueue_order_rx) = crossbeam_channel::unbounded();
     h.tx_handle().set_enqueue_hook_for_test(Some(Arc::new(move |class, op_id| {
         enqueue_order_tx
@@ -2931,15 +3247,55 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
     let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"cat\n");
 
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| snapshot.text.is_empty());
+    assert!(evaluated.is_empty(), "cat command 的空 timeout snapshot: {evaluated:?}");
     i294_r10_advance_clock(&h, Duration::from_secs(2));
     let result = h.wait_done(&id);
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
     assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
     assert_eq!(state_of(&h), "ATTACHED");
+    let tx_since = tx_rows(&h).into_iter().skip(tx_count).collect::<Vec<_>>();
+    let unexpected_sources = tx_since
+        .iter()
+        .filter_map(|row| row.get("source").and_then(PyValue::as_str))
+        .filter(|source| !matches!(*source, "agent" | "system:recover" | "system"))
+        .collect::<Vec<_>>();
+    assert!(unexpected_sources.is_empty(), "非預期 TX source：{unexpected_sources:?}");
+    let recovery_tx = tx_since
+        .iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("system:recover"))
+        .map(b64)
+        .collect::<Vec<_>>();
+    let expected_recovery_tx = h
+        .timeout_recovery_keys()
+        .iter()
+        .map(|key| key.payload().to_vec())
+        .collect::<Vec<_>>();
+    assert!(expected_recovery_tx.is_empty());
+    assert_eq!(recovery_tx, expected_recovery_tx);
+    let command_and_recovery_tx = tx_since
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("source").and_then(PyValue::as_str),
+                Some("agent" | "system:recover")
+            )
+        })
+        .flat_map(b64)
+        .collect::<Vec<_>>();
     assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
+        command_and_recovery_tx,
         b"cat\n",
         "空 timeout_recovery_keys 必須走 recovery 且不得送救援鍵"
+    );
+    let reprobe_tx = tx_since
+        .iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("system"))
+        .map(b64)
+        .collect::<Vec<_>>();
+    assert!(
+        reprobe_tx.iter().all(|payload| payload == b"\n"),
+        "ATTACHED reprobe 的 system 來源只可送 LF：{reprobe_tx:?}"
     );
     h.wait_for("空救援鍵清單釋放 timeout rescue guard", |rig| {
         rig.rx.timeout_rescue_gate_available_for_test()
@@ -2948,10 +3304,44 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
     let console = h.attach_pty_console("i294-r20-empty-recovery-human");
     console.push_input(b"echo AFTER_EMPTY\n");
     wait_tx(&h, b"echo AFTER_EMPTY\n");
+    let tx_since = tx_rows(&h).into_iter().skip(tx_count).collect::<Vec<_>>();
+    let unexpected_sources = tx_since
+        .iter()
+        .filter_map(|row| row.get("source").and_then(PyValue::as_str))
+        .filter(|source| {
+            !matches!(*source, "agent" | "system:recover" | "system")
+                && !source.starts_with("human:")
+        })
+        .collect::<Vec<_>>();
+    assert!(unexpected_sources.is_empty(), "非預期 TX source：{unexpected_sources:?}");
+    let command_recovery_and_human_tx = tx_since
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("source").and_then(PyValue::as_str),
+                Some("agent" | "system:recover")
+            ) || row
+                .get("source")
+                .and_then(PyValue::as_str)
+                .is_some_and(|source| source.starts_with("human:"))
+        })
+        .flat_map(b64)
+        .collect::<Vec<_>>();
     assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
+        command_recovery_and_human_tx,
         b"cat\necho AFTER_EMPTY\n",
         "空清單 recovery 收尾後 human submit 必須能送達"
+    );
+    let reprobe_tx = tx_rows(&h)
+        .into_iter()
+        .skip(tx_count)
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("TX"))
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("system"))
+        .map(|row| b64(&row))
+        .collect::<Vec<_>>();
+    assert!(
+        reprobe_tx.iter().all(|payload| payload == b"\n"),
+        "ATTACHED reprobe 的 system 來源只可送 LF：{reprobe_tx:?}"
     );
 }
 
@@ -2971,6 +3361,8 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
     h.tx_handle().set_enqueue_hook_for_test(Some(Arc::new(move |class, op_id| {
         enqueue_tx.send((class, op_id)).expect("記錄 rescue 與 human enqueue 次序");
     })));
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| snapshot.text.is_empty());
+    assert!(evaluated.is_empty(), "cat command 的空 timeout snapshot: {evaluated:?}");
     i294_r10_advance_clock(&h, Duration::from_secs(2));
     h.dev.wait_blocked();
 
@@ -3262,6 +3654,11 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
         .expect("HumanLine 已在 writer 滿載時讓出 rescue gate");
     assert_eq!(h.rx.human_in_flight_for_test(), 1, "HumanLine guard 在容量等待期間仍在途");
     assert_eq!(h.rx.human_submit_start_count_for_test(), 0, "滿載時尚未記錄成功 enqueue");
+    let matched_command = command.to_string();
+    let evaluated = wait_for_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.contains(&matched_command) && snapshot.text.contains("partial output")
+    });
+    assert!(evaluated.contains(command) && evaluated.contains("partial output"), "{evaluated:?}");
 
     match timeout_entry {
         I294R11TimeoutEntry::Silence => h.clock.advance(Duration::from_secs(31)),
@@ -3530,6 +3927,19 @@ fn i294_r11_run_timeout_case(
     wait_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("命令 TX 後 completion waiter 已建立");
+    let matched_command = command.to_string();
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.text.contains("partial output")
+                && (!echo_found || snapshot.text.contains(&matched_command))
+        });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已判定本次 R11 partial snapshot");
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 R11 partial snapshot");
     match timeout_entry {
         I294R11TimeoutEntry::Silence => i294_r10_advance_clock(&h, Duration::from_secs(31)),
         I294R11TimeoutEntry::OperationDeadline => {
@@ -3698,10 +4108,23 @@ fn i294_r12_run_pump_timeout_case(
     deadline_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("operation deadline 已建立，現在才推進假時鐘");
+    let matched_command = command.to_string();
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+        snapshot.text.contains("partial output")
+            && (!echo_found || snapshot.text.contains(&matched_command))
+    });
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已接受本次 R12 partial snapshot");
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
     match timeout_entry {
         I294R12TimeoutEntry::Silence => h.advance(Duration::from_secs(3)),
         I294R12TimeoutEntry::OperationDeadline => h.advance(Duration::from_millis(201)),
     }
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已接受的 R12 partial snapshot");
 
     let result = h.wait_done(&id);
     let expected_stdout = if echo_found {
@@ -3724,9 +4147,31 @@ fn i294_r12_run_pump_timeout_case(
         "human job 在途時 timeout 不可送救援 TX"
     );
 
+    let pump_submissions_before_replay = h.rx.human_pump_submissions_for_test();
+    let (replay_effect_tx, replay_effect_rx) = crossbeam_channel::bounded(1);
+    let (release_replay_tx, release_replay_rx) = crossbeam_channel::bounded(1);
+    h.rx
+        .set_human_tx_before_effect_hook_for_test(Some(Arc::new(move || {
+            replay_effect_tx
+                .send(())
+                .expect("命令收尾後 human replay effect 到達 barrier");
+            release_replay_rx
+                .recv()
+                .expect("釋放命令收尾後的 human replay effect");
+        })));
     release_pump_tx.send(()).expect("釋放 human pump");
     h.rx.set_human_pump_before_take_hook_for_test(None);
     h.rx.set_human_pump_after_take_hook_for_test(None);
+    replay_effect_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timeout 收尾後 human replay effect 已進入 actor");
+    release_replay_tx
+        .send(())
+        .expect("釋放已辨識的 human replay effect");
+    h.wait_for("human replay writer report 後 guard 清零", |rig| {
+        rig.rx.human_pump_submissions_for_test() > pump_submissions_before_replay
+            && rig.rx.human_in_flight_for_test() == 0
+    });
     h.wait_for("human writer report 收尾後 guard 清零", |rig| {
         rig.rx.human_in_flight_for_test() == 0
     });
@@ -3834,6 +4279,10 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
     h.wait_for("命令已收到無 prompt 的部分輸出", |rig| {
         rig.rx.text_from(0).contains("partial output")
     });
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("partial output")
+    });
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
 
     let (dispatch_entered_tx, dispatch_entered_rx) = crossbeam_channel::bounded(1);
     let (release_dispatch_tx, release_dispatch_rx) = crossbeam_channel::bounded(1);
@@ -4031,6 +4480,12 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
             i294_r13_wait_without_actor_rpc(&h, "OpRunner 已收到無 prompt 的部分輸出", |rig| {
                 rig.rx.text_from(0).contains("partial output")
             });
+            let matched_command = command.to_string();
+            let evaluated = wait_for_snapshot_accepted(&h.rx, move |snapshot| {
+                snapshot.text.contains("partial output")
+                    && (!echo_found || snapshot.text.contains(&matched_command))
+            });
+            assert!(evaluated.contains("partial output"), "{evaluated:?}");
 
             let (decision_attempt_tx, decision_attempt_rx) = crossbeam_channel::bounded(1);
             let (decision_read_tx, decision_read_rx) = crossbeam_channel::bounded(1);
@@ -4152,6 +4607,10 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
     wait_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("timeout worker 已進入 completion wait");
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("partial output")
+    });
+    assert!(evaluated.contains("partial output"), "{evaluated:?}");
 
     let (gate_event_tx, gate_event_rx) = crossbeam_channel::unbounded();
     h.rx
@@ -4381,24 +4840,43 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
     deadline_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
-    if pending_submit {
-        h.rx.set_tx_submit_pending_for_test(true);
-    } else {
+    if !pending_submit {
         h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*h.clock);
         assert!(h.rx.human_tx_state().generation > 0);
     }
     let raw = b"printf R9_DEADLINE\r\npartial output\r\n";
+    let rx_revision_before = h.rx.snapshot_from(0).revision;
+    let (evaluated_rx, resume_evaluation_tx) =
+        pause_on_snapshot_accepted(&h.rx, move |snapshot| {
+            snapshot.revision > rx_revision_before
+                && snapshot.text.contains("printf R9_DEADLINE")
+                && snapshot.text.contains("partial output")
+        });
+    let rx_before = h.rx.total_bytes();
+    h.inject_rx_reader_processed(raw);
     if pending_submit {
-        let before = h.rx.total_bytes();
-        h.dev.push_rx(raw);
         assert!(h.rx.wait_for_reader_bytes_for_test(
-            before + raw.len() as u64,
+            rx_before + raw.len() as u64,
             Duration::from_secs(5),
         ));
-    } else {
-        h.inject_rx_processed(raw);
+    }
+    let evaluated = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            panic!(
+                "evaluator 已判定本次 R9 deadline partial snapshot: window={:?}, progress={:?}",
+                h.rx.snapshot_from(0).text,
+                h.rx.snapshot_wait_progress_for_test()
+            )
+        });
+    assert!(evaluated.contains("partial output"));
+    if pending_submit {
+        h.rx.set_tx_submit_pending_for_test(true);
     }
     h.advance(Duration::from_millis(201));
+    resume_evaluation_tx
+        .send(())
+        .expect("釋放已判定的 R9 deadline partial snapshot");
     let result = h.wait_done(&id);
     if pending_submit {
         h.rx.set_tx_submit_pending_for_test(false);
@@ -4730,6 +5208,10 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
         .expect("推進假時鐘前 operation deadline 已建立");
     h.inject_rx(b"root@t:/# ");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.ends_with("root@t:/# ")
+    });
+    assert!(evaluated.ends_with("root@t:/# "), "{evaluated:?}");
 
     h.advance(Duration::from_millis(200));
     let rec = h.wait_done(&id);
@@ -4770,6 +5252,10 @@ fn i294_raw_half_line_does_not_anchor_agent_echo() {
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
     h.inject_rx(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("echo AGENT") && snapshot.text.ends_with("root@t:/# ")
+    });
+    assert!(evaluated.contains("echo AGENT") && evaluated.ends_with("root@t:/# "), "{evaluated:?}");
     h.advance(Duration::from_millis(200));
 
     let rec = h.wait_done(&id);
@@ -4809,6 +5295,10 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
     h.inject_rx(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
+    let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("echo AGENT") && snapshot.text.ends_with("root@t:/# ")
+    });
+    assert!(evaluated.contains("echo AGENT") && evaluated.ends_with("root@t:/# "), "{evaluated:?}");
     h.advance(Duration::from_millis(200));
     let first_result = h.wait_done(&first);
     assert_eq!(first_result["partial"], PyValue::Bool(true));
@@ -4872,13 +5362,24 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
 
     let command = format!("echo {} {}", "x".repeat(40), "y".repeat(40));
     let cut = 5 + 40 + 1;
+    let command_prefix = command[..cut].to_owned();
+    let command_suffix = command[cut..].to_owned();
     let tx_count = h.wal_tx_payloads().len();
     let (completion_matched_tx, completion_matched_rx) = crossbeam_channel::bounded(1);
-    h.rx.set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |_| {
-        completion_matched_tx
-            .send(())
-            .expect("completion evaluator 已判定完整 echo 與 prompt");
-    })));
+    let rx_watermark_before = h.rx.snapshot_from(0).watermark.1;
+    h.rx
+        .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+            if snapshot.watermark.1 > rx_watermark_before
+                && snapshot.text.contains(&command_prefix)
+                && snapshot.text.contains(&command_suffix)
+                && snapshot.text.contains("OUT")
+                && snapshot.text.ends_with("root@t:/# ")
+            {
+                completion_matched_tx
+                    .send(snapshot.text.clone())
+                    .expect("completion evaluator 已判定本次命令的 echo、stdout 與 prompt");
+            }
+        })));
     let id = h.submit_with(&command, |r| r.timeout_s = 0.2);
     wait_tx(&h, format!("{command}\n").as_bytes());
     let raw = format!(
@@ -4887,9 +5388,21 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
         &command[cut..]
     );
     h.inject_rx_processed(raw.as_bytes());
-    completion_matched_rx
+    let matched = completion_matched_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("operation deadline 已建立，且完成判定先於假時鐘推進");
+        .unwrap_or_else(|_| {
+            panic!(
+                "operation deadline 已建立，且完成判定先於假時鐘推進: window={:?}, progress={:?}",
+                h.rx.snapshot_from(0).text,
+                h.rx.snapshot_wait_progress_for_test()
+            )
+        });
+    assert!(
+        matched.contains(&command[..cut])
+            && matched.contains(&command[cut..])
+            && matched.contains("OUT")
+            && matched.ends_with("root@t:/# ")
+    );
     h.advance(Duration::from_millis(200));
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"));
@@ -5365,7 +5878,55 @@ fn both_keys_fail_prompt_timeout_to_attached() {
     assert_eq!(rec["error_code"], PyValue::from("PROMPT_TIMEOUT"));
     assert_eq!(rec["partial"], PyValue::Bool(true));
     assert_eq!(rec["recovery_action"], PyValue::from("NONE"));
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"cat\n\x03\x04".to_vec());
+    let tx_since = tx_rows(&h).into_iter().skip(tx_count).collect::<Vec<_>>();
+    let unexpected_sources = tx_since
+        .iter()
+        .filter_map(|row| row.get("source").and_then(PyValue::as_str))
+        .filter(|source| !matches!(*source, "agent" | "system:recover" | "system"))
+        .collect::<Vec<_>>();
+    assert!(unexpected_sources.is_empty(), "非預期 TX source：{unexpected_sources:?}");
+    let agent_tx = tx_since
+        .iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("agent"))
+        .map(b64)
+        .collect::<Vec<_>>();
+    let recovery_tx = tx_since
+        .iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("system:recover"))
+        .map(b64)
+        .collect::<Vec<_>>();
+    let expected_recovery_tx = h
+        .timeout_recovery_keys()
+        .iter()
+        .map(|key| key.payload().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(expected_recovery_tx, [b"\x03".to_vec(), b"\x04".to_vec()]);
+    assert_eq!(agent_tx, [b"cat\n".to_vec()]);
+    assert_eq!(recovery_tx, expected_recovery_tx);
+    let command_and_recovery_tx = tx_since
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.get("source").and_then(PyValue::as_str),
+                Some("agent" | "system:recover")
+            )
+        })
+        .flat_map(b64)
+        .collect::<Vec<_>>();
+    let mut expected_command_and_recovery_tx = b"cat\n".to_vec();
+    for key in &expected_recovery_tx {
+        expected_command_and_recovery_tx.extend_from_slice(key);
+    }
+    assert_eq!(command_and_recovery_tx, expected_command_and_recovery_tx);
+    let reprobe_tx = tx_since
+        .iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("system"))
+        .map(b64)
+        .collect::<Vec<_>>();
+    assert!(
+        reprobe_tx.iter().all(|payload| payload == b"\n"),
+        "LoginProbe 的 system 來源只可送 reprobe LF，不可送救援鍵：{reprobe_tx:?}"
+    );
     let s = h.get_state();
     assert_eq!(s["state"], PyValue::from("ATTACHED"));
     assert_eq!(s["last_error"], PyValue::from("PROMPT_TIMEOUT"));
@@ -10171,6 +10732,45 @@ fn i294_r17_push_actor_rx_and_wait(h: &ActorRig, bytes: &[u8]) {
     );
 }
 
+fn i294_r17_push_actor_rx_and_wait_accepted(h: &ActorRig, bytes: &[u8]) {
+    let expected = String::from_utf8_lossy(bytes).into_owned();
+    let prompt = expected
+        .rsplit("\r\n")
+        .next()
+        .expect("測試 RX 包含完整 prompt")
+        .to_owned();
+    let rx = Arc::clone(&h.rx);
+    let rx_revision_before = rx.snapshot_from(0).revision;
+    let prompt_match = prompt.clone();
+    let (accepted_rx, resume_tx) = pause_on_snapshot_accepted(&rx, move |snapshot| {
+        snapshot.revision > rx_revision_before && snapshot.text.ends_with(&prompt_match)
+    });
+    h.inject_rx_reader_processed(bytes);
+    let accepted = accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluator 已接受本次 human prompt snapshot");
+    assert!(accepted.ends_with(&prompt), "{accepted:?}");
+    resume_tx
+        .send(())
+        .expect("釋放已接受的 human prompt snapshot");
+}
+
+fn i294_wait_command_snapshot_accepted(h: &ActorRig, id: &str) -> String {
+    assert_eq!(
+        h.command_get(id)["status"],
+        PyValue::from("running"),
+        "唯一執行中的本次命令仍等待 evaluator snapshot"
+    );
+    let accepted = wait_for_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.is_empty() || snapshot.text.ends_with("root@t:/# ")
+    });
+    assert!(
+        accepted.is_empty() || accepted.ends_with("root@t:/# "),
+        "本次 command waiter 的 timeout snapshot 必須是空輸出或完整 prompt：{accepted:?}"
+    );
+    accepted
+}
+
 fn i294_r17_assert_timeout_partial(record: &PyDict) {
     assert_eq!(record.get("status"), Some(&PyValue::from("error")), "{record:?}");
     assert_eq!(record.get("error_code"), Some(&PyValue::from("PROMPT_TIMEOUT")), "{record:?}");
@@ -10287,6 +10887,19 @@ fn i1_r16_push_rx_and_wait(
     );
 }
 
+fn i1_r16_push_rx_reader_and_wait(
+    rx: &sw_core::uart_bridge::RxShared,
+    device: &sw_pal::fakes::serial::FakeDevice,
+    data: &[u8],
+) {
+    let expected_bytes = rx.total_bytes().saturating_add(data.len() as u64);
+    device.push_rx(data);
+    assert!(
+        rx.wait_for_reader_bytes_for_test(expected_bytes, Duration::from_secs(5)),
+        "RX reader 已追加指定 bytes"
+    );
+}
+
 fn i1_r16_wait_for_command_tx(manager: &ManagerRig, command: &str) {
     let payload = format!("{command}\n").into_bytes();
     wait_until("i294 R16 command TX", || {
@@ -10357,14 +10970,29 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("command completion waiter 已開始");
-        let (checks_before, _) = rx.snapshot_wait_progress_for_test();
-        i1_r16_push_rx_and_wait(
+        let (matched_rx, resume_tx) = pause_on_snapshot_match(&rx, |snapshot| {
+            snapshot.text.contains("SETTLED_RESULT") && snapshot.text.ends_with("root@t:/# ")
+        });
+        i1_r16_push_rx_reader_and_wait(
             &rx,
             &device,
             b"SETTLED_RESULT\r\nroot@t:/# ",
-            checks_before,
         );
+        let matched = matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R16 evaluator 已接受本次 SETTLED_RESULT prompt snapshot");
+        assert!(matched.contains("SETTLED_RESULT") && matched.ends_with("root@t:/# "));
+        resume_tx
+            .send(())
+            .expect("釋放已接受的 R16 settled completion snapshot");
+        wait_until("R16 settled command 已在 deadline 前結算", || {
+            manager.reg.get(&cmd_id).is_some_and(|record| {
+                record.get("status") == Some(&PyValue::from("done"))
+            })
+        });
+        timeout_entry.advance(&manager);
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
+        rx.set_snapshot_wait_match_hook_for_test(None);
         if record.get("status") != Some(&PyValue::from("done"))
             || record.get("stdout") != Some(&PyValue::from("SETTLED_RESULT"))
             || record.get("partial") != Some(&PyValue::Bool(false))
@@ -10405,13 +11033,31 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
             .recv_timeout(Duration::from_secs(5))
             .expect("command completion waiter 已開始");
         rx.record_human_tx_for_test(b"echo R16_WINDOW\n", &*manager.clock);
-        let (checks_before, _) = rx.snapshot_wait_progress_for_test();
-        i1_r16_push_rx_and_wait(
+        let rx_revision_before = rx.snapshot_from(0).revision;
+        let (evaluated_rx, resume_evaluation_tx) =
+            pause_on_snapshot_accepted(&rx, move |snapshot| {
+                snapshot.revision > rx_revision_before
+                    && snapshot.text.contains("R16_WINDOW")
+                    && snapshot.text.ends_with("root@t:/# ")
+            });
+        i1_r16_push_rx_reader_and_wait(
             &rx,
             &device,
             b"echo R16_WINDOW\r\nR16_WINDOW\r\nroot@t:/# ",
-            checks_before,
         );
+        let evaluated = evaluated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "R16 evaluator 已接受本次 human window prompt snapshot: window={:?}, progress={:?}",
+                    rx.snapshot_from(0).text,
+                    rx.snapshot_wait_progress_for_test()
+                )
+            });
+        assert!(evaluated.contains("R16_WINDOW") && evaluated.ends_with("root@t:/# "));
+        resume_evaluation_tx
+            .send(())
+        .expect("釋放已接受的 R16 human window snapshot");
         let after_prompt = manager.reg.get(&cmd_id).expect("command record");
         if after_prompt.get("status") != Some(&PyValue::from("running")) {
             mismatches.push(format!(
@@ -10467,7 +11113,6 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("command completion waiter 已開始");
-        let (checks_before, _) = rx.snapshot_wait_progress_for_test();
         let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
         let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
         rx.set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
@@ -10480,21 +11125,25 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
                     .expect("R16 測試釋放新 epoch human prompt 的完成判定");
             }
         })));
-        i1_r16_push_rx_and_wait(
+        i1_r16_push_rx_reader_and_wait(
             &rx,
             &device,
             b"PENDING_RESULT\r\nroot@t:/# ",
-            checks_before,
         );
         let accepted = matched_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("R16 evaluator 應先接受本次 new epoch human prompt completion snapshot");
         assert!(accepted.text.contains("PENDING_RESULT"), "{accepted:?}");
         assert!(accepted.text.ends_with("root@t:/# "), "{accepted:?}");
-        timeout_entry.advance(&manager);
         resume_tx
             .send(())
             .expect("R16 測試應釋放已接受的完成 snapshot");
+        wait_until("R16 new epoch human prompt command 已在 deadline 前結算", || {
+            manager.reg.get(&cmd_id).is_some_and(|record| {
+                record.get("status") == Some(&PyValue::from("done"))
+            })
+        });
+        timeout_entry.advance(&manager);
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
         rx.set_snapshot_wait_match_hook_for_test(None);
         if record.get("status") != Some(&PyValue::from("done"))
@@ -10563,7 +11212,7 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 "printf R17_AGENT",
                 timeout_entry,
             );
-            i294_r17_push_actor_rx_and_wait(&h, b"R17_HUMAN\r\nroot@t:/# ");
+            i294_r17_push_actor_rx_and_wait_accepted(&h, b"R17_HUMAN\r\nroot@t:/# ");
             let before_timeout = h.command_get(&id);
             assert_eq!(
                 before_timeout.get("status"),
@@ -10577,21 +11226,33 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 .expect("指定 timeout 入口已到期");
             let second_wait = if timeout_entry == I294R17TimeoutEntry::Silence {
                 let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+                let (evaluated_rx, resume_evaluation_tx) =
+                    pause_on_snapshot_accepted(&h.rx, |snapshot| {
+                        snapshot.text.contains("R17_HUMAN")
+                            && snapshot.text.ends_with("root@t:/# ")
+                    });
                 h.rx
                     .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
                         entered_tx.send(()).expect("RX 活動後重新開始靜默窗口");
                     })));
-                Some(entered_rx)
+                Some((entered_rx, evaluated_rx, resume_evaluation_tx))
             } else {
                 None
             };
             release_timeout_tx
                 .send(())
                 .expect("釋放指定 timeout 入口");
-            if let Some(second_wait) = second_wait {
+            if let Some((second_wait, evaluated_rx, resume_evaluation_tx)) = second_wait {
                 second_wait
                     .recv_timeout(Duration::from_secs(5))
                     .expect("RX 活動後已開始新的靜默窗口");
+                let evaluated = evaluated_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("第二個靜默 waiter 已評估本回合 human prompt");
+                assert!(evaluated.contains("R17_HUMAN") && evaluated.ends_with("root@t:/# "));
+                resume_evaluation_tx
+                    .send(())
+                    .expect("釋放第二個靜默 waiter 的 human prompt snapshot");
                 timeout_entry.advance_actor(&h);
             }
             let record = h.wait_done(&id);
@@ -10728,6 +11389,7 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
                 .expect("釋放 timeout barrier");
         })));
     let id = i294_r17_submit_no_echo_actor(&h, "printf R18_NO_ECHO", timeout_entry);
+    i294_wait_command_snapshot_accepted(&h, &id);
     timeout_entry.advance_actor(&h);
     timeout_seen_rx
         .recv_timeout(Duration::from_secs(5))
@@ -11304,6 +11966,11 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
             b"R17_HUMAN\r\nroot@prpl:/# ",
             checks_before,
         );
+        let evaluated = wait_for_snapshot_accepted(&rx, |snapshot| {
+            snapshot.text.contains("R17_HUMAN")
+                && snapshot.text.ends_with("root@prpl:/# ")
+        });
+        assert!(evaluated.contains("R17_HUMAN") && evaluated.ends_with("root@prpl:/# "));
         let record = manager.reg.get(&cmd_id).expect("command record");
         assert_eq!(
             record.get("status"),
@@ -11430,13 +12097,23 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
             I1R16TimeoutEntry::OperationDeadline,
         );
         i1_r16_wait_for_command_tx(&manager, &command);
-        let (checks_before, _) = new_rx.snapshot_wait_progress_for_test();
-        i1_r16_push_rx_and_wait(
+        let expected_stdout = format!("R17_RECONNECTED_{index}");
+        let matched_stdout = expected_stdout.clone();
+        let (matched_rx, resume_tx) = pause_on_snapshot_match(&new_rx, move |snapshot| {
+            snapshot.text.contains(&matched_stdout) && snapshot.text.ends_with("root@t:/# ")
+        });
+        i1_r16_push_rx_reader_and_wait(
             &new_rx,
             &new_device,
             format!("R17_RECONNECTED_{index}\r\nroot@t:/# ").as_bytes(),
-            checks_before,
         );
+        let matched = matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R17 reconnect evaluator 已接受本次輸出與 prompt snapshot");
+        assert!(matched.contains(&expected_stdout) && matched.ends_with("root@t:/# "));
+        resume_tx
+            .send(())
+            .expect("釋放已接受的 R17 reconnect completion snapshot");
         let record = i1_r16_finish_if_running(
             &manager,
             &new_rx,
@@ -11598,6 +12275,7 @@ fn i294_r19_run_three_no_echo_commands(
     let mut mismatches = Vec::new();
     let tx_count = h.wal_tx_payloads().len();
     let first_id = i294_r17_submit_no_echo_actor(h, "true", timeout_entry);
+    i294_wait_command_snapshot_accepted(h, &first_id);
     timeout_entry.advance_actor(h);
     let first = h.wait_done(&first_id);
     if !i294_r19_assert_timeout_partial(&first) {
@@ -11753,6 +12431,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             rig.rx.human_in_flight_for_test() == 0
                 && rig.rx.human_submit_start_count_for_test() > start_count
         });
+        i294_wait_command_snapshot_accepted(&h, &first_id);
         timeout_entry.advance_actor(&h);
         let first = h.wait_done(&first_id);
         if !i294_r19_assert_timeout_partial(&first) || !h.rx.human_tx_state().pending_human {
@@ -11762,6 +12441,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
         }
 
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
+        i294_wait_command_snapshot_accepted(&h, &second_id);
         timeout_entry.advance_actor(&h);
         let second = h.wait_done(&second_id);
         if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
@@ -11842,6 +12522,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             "尚未入 writer queue 時沒有新 submit 起點"
         );
 
+        i294_wait_command_snapshot_accepted(&h, &first_id);
         timeout_entry.advance_actor(&h);
         let first = h.wait_done(&first_id);
         if !i294_r19_assert_timeout_partial(&first) || !h.rx.human_tx_state().pending_human {
@@ -11867,6 +12548,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         });
 
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
+        i294_wait_command_snapshot_accepted(&h, &second_id);
         timeout_entry.advance_actor(&h);
         let second = h.wait_done(&second_id);
         if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
@@ -11918,6 +12600,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             } else {
                 h.rx.set_human_timeout_decision_hook_for_test(Some(hook));
             }
+            i294_wait_command_snapshot_accepted(&h, &first_id);
             timeout_entry.advance_actor(&h);
             decision_seen_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -12003,6 +12686,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             }
 
             let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
+            i294_wait_command_snapshot_accepted(&h, &second_id);
             timeout_entry.advance_actor(&h);
             let second = h.wait_done(&second_id);
             if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {

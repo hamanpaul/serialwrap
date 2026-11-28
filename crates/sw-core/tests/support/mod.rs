@@ -41,7 +41,7 @@ use sw_core::session_core::{
 };
 use sw_core::state_store::StateDelta;
 use sw_core::tx_writer::{Fence, TxLedger, TxLedgerGauge, TxWriterContext, TxWriterHandle};
-use sw_core::uart_bridge::{IoWorker, IoWorkerArgs, RxShared};
+use sw_core::uart_bridge::{IoWorker, IoWorkerArgs, RxShared, RxSnapshot};
 use sw_core::wal::{WalAppendReq, WalConfig, WalHealthFanout, WalWriter};
 use sw_core::Mono;
 use sw_pal::fakes::clock::FakeClock;
@@ -56,6 +56,142 @@ use sw_proto::config_types::{load_profiles, ProfileFs, SessionProfile};
 use sw_proto::pycompat::{PyErr, PyOsError};
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 use sw_proto::pypath::PathFlavor;
+
+/// 在 evaluator 判定符合條件的成功 snapshot 後暫停，供測試安排 FakeClock deadline。
+pub fn pause_on_snapshot_match(
+    rx: &Arc<RxShared>,
+    matches: impl Fn(&RxSnapshot) -> bool + Send + Sync + 'static,
+) -> (Receiver<String>, Sender<()>) {
+    let (matched_tx, matched_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    rx.set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+        if matches(snapshot) {
+            matched_tx
+                .send(snapshot.text.clone())
+                .expect("測試仍等待完成 snapshot");
+            resume_rx.recv().expect("測試釋放完成 snapshot");
+        }
+    })));
+    (matched_rx, resume_tx)
+}
+
+struct SnapshotEvaluationWatch {
+    rx: Arc<RxShared>,
+    matches: Arc<dyn Fn(&RxSnapshot) -> bool + Send + Sync>,
+    matched_tx: Sender<String>,
+    resume_rx: Receiver<()>,
+}
+
+impl SnapshotEvaluationWatch {
+    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(&RxSnapshot) + Send + Sync> {
+        let watch = Arc::clone(self);
+        Arc::new(move |snapshot| {
+            if (watch.matches)(snapshot) {
+                watch
+                    .matched_tx
+                    .send(snapshot.text.clone())
+                    .expect("測試仍等待已評估的 snapshot");
+                watch
+                    .resume_rx
+                    .recv()
+                    .expect("測試釋放已評估的 snapshot");
+            } else {
+                watch
+                    .rx
+                    .set_snapshot_wait_evaluated_hook_for_test(Some(watch.hook()));
+            }
+        })
+    }
+}
+
+struct SnapshotAcceptedWatch {
+    rx: Arc<RxShared>,
+    matches: Arc<dyn Fn(&RxSnapshot) -> bool + Send + Sync>,
+    matched_tx: Sender<String>,
+    resume_rx: Receiver<()>,
+}
+
+impl SnapshotAcceptedWatch {
+    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(&RxSnapshot) + Send + Sync> {
+        let watch = Arc::clone(self);
+        Arc::new(move |snapshot| {
+            if (watch.matches)(snapshot) {
+                watch
+                    .matched_tx
+                    .send(snapshot.text.clone())
+                    .expect("測試仍等待已接受的 snapshot");
+                watch
+                    .resume_rx
+                    .recv()
+                    .expect("測試釋放已接受的 snapshot");
+            } else {
+                watch
+                    .rx
+                    .set_snapshot_wait_accepted_hook_for_test(Some(watch.hook()));
+            }
+        })
+    }
+}
+
+/// 等待 snapshot 通過 evaluator 與 revision／human 狀態檢查後暫停。
+pub fn pause_on_snapshot_accepted(
+    rx: &Arc<RxShared>,
+    matches: impl Fn(&RxSnapshot) -> bool + Send + Sync + 'static,
+) -> (Receiver<String>, Sender<()>) {
+    let (matched_tx, matched_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let watch = Arc::new(SnapshotAcceptedWatch {
+        rx: Arc::clone(rx),
+        matches: Arc::new(matches),
+        matched_tx,
+        resume_rx,
+    });
+    rx.set_snapshot_wait_accepted_hook_for_test(Some(watch.hook()));
+    (matched_rx, resume_tx)
+}
+
+/// 等 evaluator 接受符合條件的 snapshot，釋放 waiter 後回傳該 snapshot 文字。
+pub fn wait_for_snapshot_accepted(
+    rx: &Arc<RxShared>,
+    matches: impl Fn(&RxSnapshot) -> bool + Send + Sync + 'static,
+) -> String {
+    let (accepted_rx, resume_tx) = pause_on_snapshot_accepted(rx, matches);
+    let text = accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("等待 evaluator 接受指定 snapshot");
+    resume_tx.send(()).expect("釋放已接受的 evaluator snapshot");
+    text
+}
+
+/// 觀察到符合條件的 evaluator snapshot 已判定後暫停；不符合的 snapshot 會重新掛上觀察器。
+pub fn pause_on_snapshot_evaluated(
+    rx: &Arc<RxShared>,
+    matches: impl Fn(&RxSnapshot) -> bool + Send + Sync + 'static,
+) -> (Receiver<String>, Sender<()>) {
+    let (matched_tx, matched_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let watch = Arc::new(SnapshotEvaluationWatch {
+        rx: Arc::clone(rx),
+        matches: Arc::new(matches),
+        matched_tx,
+        resume_rx,
+    });
+    rx.set_snapshot_wait_evaluated_hook_for_test(Some(watch.hook()));
+    (matched_rx, resume_tx)
+}
+
+/// 等 evaluator 判定符合條件的 snapshot，立即釋放 waiter 並回傳該 snapshot 文字。
+pub fn wait_for_snapshot_evaluated(
+    rx: &Arc<RxShared>,
+    matches: impl Fn(&RxSnapshot) -> bool + Send + Sync + 'static,
+) -> String {
+    let (evaluated_rx, resume_tx) = pause_on_snapshot_evaluated(rx, matches);
+    let text = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("等待 evaluator 判定指定 snapshot");
+    resume_tx.send(()).expect("釋放已判定的 evaluator snapshot");
+    text
+}
 
 /// 測試用 profile 目錄（只存在於記憶體 ProfileFs）。
 const PROFILE_DIR: &str = "/fake/profiles";

@@ -463,6 +463,9 @@ pub struct RxShared {
     /// 測試交錯：predicate 已依 snapshot 完成評估、等待器尚未重取 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_evaluated_hook: Mutex<Option<SnapshotWaitHook>>,
+    /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
+    #[cfg(feature = "test-fakes")]
+    snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
     /// 測試交錯：evaluator 已辨識新 prompt、證據寫回與完成 stale recheck 前暫停。
     #[cfg(feature = "test-fakes")]
     prompt_evidence_before_write_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -547,6 +550,8 @@ impl RxShared {
             snapshot_wait_enter_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_evaluated_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             prompt_evidence_before_write_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1280,6 +1285,17 @@ impl RxShared {
     ) {
         *self
             .snapshot_wait_evaluated_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_snapshot_wait_accepted_hook_for_test(
+        &self,
+        hook: Option<SnapshotWaitHook>,
+    ) {
+        *self
+            .snapshot_wait_accepted_hook
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
@@ -2037,12 +2053,12 @@ impl RxShared {
             let value = matches(&snapshot);
             #[cfg(feature = "test-fakes")]
             {
-                if let Some(hook) = self
+                let evaluated_hook = self
                     .snapshot_wait_evaluated_hook
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .take()
-                {
+                    .take();
+                if let Some(hook) = evaluated_hook {
                     hook(&snapshot);
                 }
                 let _human = self
@@ -2088,9 +2104,19 @@ impl RxShared {
                 drop(human);
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            let accepted_hook = self
+                .snapshot_wait_accepted_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
             if let Some(value) = value {
                 drop(window);
                 drop(human);
+                #[cfg(feature = "test-fakes")]
+                if let Some(hook) = accepted_hook {
+                    hook(&snapshot);
+                }
                 #[cfg(feature = "test-fakes")]
                 if let Some(hook) = self
                     .snapshot_wait_match_hook
@@ -2105,6 +2131,15 @@ impl RxShared {
             let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
             drop(human);
+            #[cfg(feature = "test-fakes")]
+            let window = match accepted_hook {
+                Some(hook) => {
+                    drop(window);
+                    hook(&snapshot);
+                    self.inner.lock().unwrap_or_else(|error| error.into_inner())
+                }
+                None => window,
+            };
             let (next, _) = self
                 .changed
                 .wait_timeout(window, wait_for)
@@ -2176,6 +2211,26 @@ impl RxShared {
     {
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "test-fakes")]
+        let regex_wait_base = AtomicU64::new(0);
+        #[cfg(feature = "test-fakes")]
+        let matches = {
+            let matches = matches;
+            let regex_wait_checks = &self.regex_wait_checks;
+            let regex_wait_snapshot_end = &self.regex_wait_snapshot_end;
+            let regex_wait_base = &regex_wait_base;
+            move |snapshot: &str| {
+                let matched = matches(snapshot);
+                regex_wait_checks.fetch_add(1, Ordering::AcqRel);
+                regex_wait_snapshot_end.store(
+                    regex_wait_base
+                        .load(Ordering::Acquire)
+                        .saturating_add(snapshot.chars().count() as u64),
+                    Ordering::Release,
+                );
+                matched
+            }
+        };
         let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let deadline = clock.mono_ns().saturating_add(timeout_ns);
         if clock.mono_ns() >= deadline {
@@ -2185,6 +2240,8 @@ impl RxShared {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         while clock.mono_ns() < deadline {
             let snapshot = window.text_from(from).to_string();
+            #[cfg(feature = "test-fakes")]
+            regex_wait_base.store(from.max(window.trimmed), Ordering::Release);
             let watermark = window.watermark;
             let revision = window.revision;
             drop(window);
