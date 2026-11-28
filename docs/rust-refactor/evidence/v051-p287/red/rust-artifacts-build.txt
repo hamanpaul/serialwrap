@@ -1,5 +1,0 @@
-COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 cargo build -p sw-daemon -p sw-cli --features test-fakes
-HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
-   Compiling sw-cli v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-cli)
-   Compiling sw-daemon v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-daemon)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.45s
