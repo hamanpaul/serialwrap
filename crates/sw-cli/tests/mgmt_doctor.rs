@@ -760,7 +760,11 @@ fn wal_dir_comparison_copy_fallback_matches_path() {
 }
 
 fn assert_wal_dir_comparison_link_kind(force_copy: bool) {
-    let t = TestEnv::posix();
+    let path_flavor = sw_pal::native().caps.path_flavor;
+    let t = match path_flavor {
+        sw_pal::PalPathFlavor::Posix => TestEnv::posix(),
+        sw_pal::PalPathFlavor::Windows => TestEnv::windows(),
+    };
     let root = t
         .config_dir()
         .parent()
@@ -807,10 +811,14 @@ fn assert_wal_dir_comparison_link_kind(force_copy: bool) {
     let daemon_path_marker = fs::read_to_string(actual.join("wal-path-oracle"))
         .expect("讀取 daemon 實際 WAL 目錄標記");
     let filesystem_match = config_path_marker == daemon_path_marker;
+    let expected_filesystem_match = match path_flavor {
+        sw_pal::PalPathFlavor::Posix => link_kind == sw_pal::fs_ops::LinkKind::Copied,
+        sw_pal::PalPathFlavor::Windows => true,
+    };
     assert_eq!(
         filesystem_match,
-        link_kind == sw_pal::fs_ops::LinkKind::Copied,
-        "symlink 需走到不同的 wal 目錄，複本的 `..` 則需與 daemon 目錄一致；link_kind={link_kind:?}"
+        expected_filesystem_match,
+        "oracle 結果需符合宿主平台路徑語意；path_flavor={path_flavor:?} link_kind={link_kind:?}"
     );
     let t = t.with_var(
         "SERIALWRAP_CONFIG",
