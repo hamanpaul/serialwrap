@@ -183,7 +183,7 @@ def _build_bundle(repo: Path, target: Path, output: Path) -> list[str]:
 
 
 def prepare_pair(out_root: Path) -> dict[str, Any]:
-    """從 HEAD 暫時 worktree 建舊版，從原 worktree 建目前版。"""
+    """從同一個乾淨 HEAD 建 0.4.1／目前版，不建立額外 worktree。"""
     target = cargo_target_dir()
     out_root = out_root.resolve()
     if not _inside(out_root, target) or out_root == target:
@@ -206,78 +206,55 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     if source_status:
         raise RuntimeError(f"雙版本 bundle 必須由乾淨來源建置：{source_status}")
     source_sha256 = _source_fingerprints()
-    old_source = out_root / "old-source"
     old_bundle = out_root / "bundle-old"
     new_bundle = out_root / "bundle-new"
-    add_command = ["git", "worktree", "add", "--detach", str(old_source), head]
-    _run(add_command, cwd=ROOT, env=env)
-    old_version_path = old_source / "VERSION"
-    old_original_version = old_version_path.read_bytes()
-    remove_command = ["git", "worktree", "remove", str(old_source)]
     old_build_command = [
-        "bash", str(old_source / "scripts" / "rust" / "mkbundle.sh"),
-        "--dev", "--stage", "2", "--out", str(old_bundle),
+        "bash", str(ROOT / "scripts" / "rust" / "mkbundle.sh"),
+        "--dev", "--stage", "2", "--version-override", OLD_VERSION, "--out", str(old_bundle),
     ]
 
-    try:
-        old_version_path.write_text(f"{OLD_VERSION}\n", encoding="utf-8")
-        try:
-            old_env = dict(env)
-            old_env["CARGO_TARGET_DIR"] = str(target)
-            old_env["CARGO_INCREMENTAL"] = "0"
-            old_env["CARGO_BUILD_JOBS"] = "6"
-            _run(old_build_command, cwd=old_source, env=old_env)
-        finally:
-            old_version_path.write_bytes(old_original_version)
+    old_env = dict(env)
+    old_env["CARGO_TARGET_DIR"] = str(target)
+    old_env["CARGO_INCREMENTAL"] = "0"
+    old_env["CARGO_BUILD_JOBS"] = "6"
+    _run(old_build_command, cwd=ROOT, env=old_env)
+    if version_path.read_bytes() != original_version:
+        raise RuntimeError("準備舊版 bundle 後 VERSION 發生變動")
 
-        old_status = _run(
-            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=old_source, env=env
-        )
-        if old_status:
-            raise RuntimeError(f"暫時 worktree 還原 VERSION 後仍非乾淨：{old_status}")
-        _run(remove_command, cwd=ROOT, env=env)
+    new_build_command = _build_bundle(ROOT, target, new_bundle)
+    if version_path.read_bytes() != original_version:
+        raise RuntimeError("新版 bundle 建置期間 VERSION 發生變動")
+    final_status = _run(
+        ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, env=env
+    ).splitlines()
+    if final_status:
+        raise RuntimeError(f"雙版本 bundle 建置後來源 worktree 不乾淨：{final_status}")
 
-        if version_path.read_bytes() != original_version:
-            raise RuntimeError("原 worktree 的 VERSION 在準備舊版後發生變動")
-        new_build_command = _build_bundle(ROOT, target, new_bundle)
-        if version_path.read_bytes() != original_version:
-            raise RuntimeError("原 worktree 的 VERSION 在新版建置期間發生變動")
-
-        old_info = verify_bundle(old_bundle, OLD_VERSION, target_dir=target)
-        new_info = verify_bundle(new_bundle, current_version, target_dir=target)
-        report = {
-            "head": head,
-            "source_status": source_status,
-            "source_sha256": source_sha256,
-            "environment": {
-                "CARGO_TARGET_DIR": str(target),
-                "CARGO_INCREMENTAL": "0",
-                "CARGO_BUILD_JOBS": "6",
-                "TMPDIR": os.environ.get("TMPDIR"),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "daemon_probe": "SERIALWRAP_* cleared; HOME and XDG roots temporary",
-            },
-            "old_version": OLD_VERSION,
-            "new_version": current_version,
-            "old_build_command": old_build_command,
-            "new_build_command": new_build_command,
-            "worktree_add_command": add_command,
-            "worktree_remove_command": remove_command,
-            "old": old_info,
-            "new": new_info,
-        }
-        report_path = out_root / "bundle-pair.json"
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return report
-    finally:
-        if old_source.exists():
-            old_version_path.write_bytes(old_original_version)
-            status = _run(
-                ["git", "status", "--porcelain", "--untracked-files=all"], cwd=old_source, env=env
-            )
-            if status:
-                raise RuntimeError(f"不刪除非乾淨暫時 worktree：{status}")
-            _run(remove_command, cwd=ROOT, env=env)
+    old_info = verify_bundle(old_bundle, OLD_VERSION, target_dir=target)
+    new_info = verify_bundle(new_bundle, current_version, target_dir=target)
+    report = {
+        "head": head,
+        "source_status": source_status,
+        "source_sha256": source_sha256,
+        "environment": {
+            "CARGO_TARGET_DIR": str(target),
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_BUILD_JOBS": "6",
+            "TMPDIR": os.environ.get("TMPDIR"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "daemon_probe": "SERIALWRAP_* cleared; HOME and XDG roots temporary",
+        },
+        "old_version": OLD_VERSION,
+        "new_version": current_version,
+        "old_build_command": old_build_command,
+        "new_build_command": new_build_command,
+        "old_build_source": "同一個 HEAD；以 --version-override 指定舊版",
+        "old": old_info,
+        "new": new_info,
+    }
+    report_path = out_root / "bundle-pair.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:

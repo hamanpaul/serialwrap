@@ -50,3 +50,65 @@ def test_stale_current_release_pointer_is_rejected(tmp_path, monkeypatch):
 
     with pytest.raises(AssertionError, match="current-release.*版本"):
         bundle_prep.verify_bundle(bundle, expected, target_dir=tmp_path)
+
+
+def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, monkeypatch):
+    """pair 建置須只使用目前 checkout，舊版差異由 mkbundle 版本覆寫產生。"""
+    from pathlib import Path
+
+    source = tmp_path / "source"
+    target = tmp_path / "cargo-target"
+    output = target / "pair"
+    paths = [
+        source / "VERSION",
+        source / "scripts" / "rust" / "mkbundle.sh",
+        source / "scripts" / "rust" / "blackbox_sandbox.sh",
+        source / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py",
+        source / "tests" / "contract_blackbox" / "bb_l15.py",
+        source / "tests" / "contract_blackbox" / "test_cli_mgmt_update.py",
+        source / "tests" / "contract_blackbox" / "test_v051_ci_thin_bundle_pairing.py",
+    ]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("0.5.1\n" if path.name == "VERSION" else "fixture\n", encoding="utf-8")
+
+    monkeypatch.setattr(bundle_prep, "ROOT", source)
+    monkeypatch.setattr(
+        bundle_prep,
+        "__file__",
+        str(source / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py"),
+    )
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    commands = []
+
+    def fake_run(command, *, cwd, env, timeout=900):
+        commands.append((list(command), cwd))
+        if command == ["git", "rev-parse", "HEAD"]:
+            return "clean-commit\n"
+        elif "--out" in command:
+            Path(command[command.index("--out") + 1]).mkdir(parents=True, exist_ok=True)
+        return ""
+
+    def fake_build(repo, cargo_target, bundle_out):
+        bundle_out.mkdir(parents=True, exist_ok=True)
+        return ["mock-current-build", str(repo), str(cargo_target), str(bundle_out)]
+
+    monkeypatch.setattr(bundle_prep, "_run", fake_run)
+    monkeypatch.setattr(bundle_prep, "_build_bundle", fake_build)
+    monkeypatch.setattr(
+        bundle_prep,
+        "verify_bundle",
+        lambda bundle, expected, *, target_dir=None: {
+            "bundle": str(bundle),
+            "manifest_sha256": f"{expected}-manifest",
+        },
+    )
+
+    report = bundle_prep.prepare_pair(output)
+
+    old_command = report["old_build_command"]
+    assert "--version-override" in old_command
+    assert old_command[old_command.index("--version-override") + 1] == "0.4.1"
+    assert Path(old_command[1]) == source / "scripts" / "rust" / "mkbundle.sh"
+    assert not any(command[:2] == ["git", "worktree"] for command, _cwd in commands)
+    assert (source / "VERSION").read_text(encoding="utf-8") == "0.5.1\n"
