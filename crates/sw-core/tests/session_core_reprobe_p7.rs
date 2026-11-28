@@ -789,6 +789,22 @@ fn df27_failed_login_drains_then_retries_to_ready() {
     assert_eq!(h.core.state(), SessionState::Attached, "CoreHarness 不得用合成 Ready 代替 nonce 驗證");
     assert_eq!(h.core.generations().bridge_generation, 1);
     df27_actor_nonce_handshake();
+
+    // ActorRig 上方已實跑錯誤／缺少／正確 nonce 對照；此原始 CoreHarness 繼續完成同一重試歷程，
+    // 鎖定成功後的狀態清理，避免 nonce 對照取代原本的 cleanup 斷言。
+    h.feed(ControlEvent::LoginFinished {
+        epoch: ready_epoch,
+        fsm_gen: ready_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    let ready = h.public();
+    assert_eq!(ready["state"], PyValue::from("READY"));
+    assert_eq!(ready["last_error"], PyValue::Null);
+    assert_eq!(ready["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(ready["next_reprobe_at"], PyValue::Null);
+    assert_eq!(ready["reprobe_exhausted"], PyValue::Bool(false));
+    assert_eq!(ready["bridge_generation"], PyValue::from(1));
 }
 
 #[test]

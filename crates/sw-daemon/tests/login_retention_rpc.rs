@@ -2,19 +2,21 @@
 #![cfg(feature = "test-fakes")]
 mod support;
 
-use std::sync::Arc;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use support::*;
+use sw_core::mailbox::ControlEvent;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::FakeSerialBackend;
 use sw_pal::traits::SerialBackend;
 use sw_proto::pyjson::PyValue;
 
 const PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: 'login: ?$'\n    password_regex: 'Password: ?$'\n    user_env: SW_USER\n    pass_env: SW_PASS\n    ready_probe: 'echo __BC20_READY__${nonce}'\n    timeout_s: 0.15\n";
-const RETENTION_TCP_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __TCP_READY__${nonce}'\n    timeout_s: 0.15\n";
+const RETENTION_TCP_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __TCP_READY__${nonce}'\n    timeout_s: 5.0\n";
 const PASSTHROUGH_PROFILE: &str = "profiles:\n  t:\n    platform: passthrough\n    prompt_regex: '(?m)^MCU> '\n    ready_probe: ''\n";
 const TELNET_GREETING: &[u8] = &[0xff, 0xfb, 0x01, 0xff, 0xfb, 0x03, 0xff, 0xfd, 0x03, 0xff, 0xfb, 0x00];
 
@@ -166,6 +168,15 @@ fn console_count_is(rig: &ServiceRig, expected: usize) -> bool {
         .is_some_and(|rows| rows.len() == expected)
 }
 
+fn tcp_console_has_human_owner(rig: &ServiceRig) -> bool {
+    rig.call("session.console_list", r#"{"selector":"COM0"}"#)
+        .get("consoles")
+        .and_then(PyValue::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("interactive_owner"))
+        == Some(&PyValue::Bool(true))
+}
+
 #[test]
 fn bc20_rpc_tcp_accept_replacement_after_initial_failure() {
     let backend = FakeSerialBackend::new();
@@ -221,6 +232,140 @@ fn bc20_rpc_tcp_accept_replacement_after_initial_failure() {
     assert_eq!(dev.open_count(), 1, "TCP 換人沿用原 handle");
     assert_eq!(dev.close_count(), 0, "TCP 換人期間沒有 drain");
     assert!(dev.tx_since(tx_before_b).contains(&b'B'), "B 的 lease bytes 到達原 UART bridge");
+}
+
+#[test]
+fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner() {
+    const A_MARK: &[u8] = b"__A_LOGIN_ONLY__\n";
+    const B_MARK: &[u8] = b"__B_LOGIN_ONLY__\n";
+
+    let backend = FakeSerialBackend::new();
+    let dev = backend.add_device(REAL_A);
+    let blank_probe_count = Arc::new(AtomicUsize::new(0));
+    dev.on_tx_match(
+        "^$",
+        Box::new({
+            let blank_probe_count = blank_probe_count.clone();
+            move |_| match blank_probe_count.fetch_add(1, Ordering::SeqCst) {
+                // 初次 attach 的正式 prompt probe 失敗，留在 ATTACHED 並保留 bridge。
+                0 => Vec::new(),
+                // 自動重探在同一 bridge 上看見 prompt，接著進入受控 ready nonce probe。
+                _ => b"root@t:/# ".to_vec(),
+            }
+        }),
+    );
+    let (probe_entered_tx, probe_entered_rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    dev.on_tx_match(
+        r"__TCP_READY__[0-9a-f]+",
+        Box::new(move |line: &[u8]| {
+            // 不阻塞 actor 的 UART TX；只擷取真實 nonce 命令，讓 FSM 等待測試稍後注入的 RX。
+            probe_entered_tx
+                .send(line.to_vec())
+                .expect("通知自動重探已送出");
+            Vec::new()
+        }),
+    );
+    let spec = RigSpec {
+        yaml: format!(
+            "{RETENTION_TCP_PROFILE}targets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
+        ),
+        devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: Vec::new(),
+    };
+    let serial_backend: Arc<dyn SerialBackend> = backend;
+    let rig = ServiceRig::build_with_native_tcp_console_and_serial_backend(
+        spec,
+        Arc::new(FakeEnv::default()),
+        serial_backend,
+    );
+    rig.wait_state("COM0", "ATTACHED");
+    let initial = rig.session("COM0").expect("初次 prompt failure 後保留 session");
+    assert_eq!(initial["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
+    assert_eq!(initial["bridge_generation"], PyValue::from(1));
+
+    let attached = rig.call("session.console_attach", r#"{"selector":"COM0","label":"probe owner"}"#);
+    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
+    let endpoint = text(&attached["endpoint"]).to_string();
+    let tx_mark = dev.tx_len();
+
+    // 以 DeviceWatcher 的正式 Tick control event 進入 ATTACHED 自動重探，避免同步 Recover RPC 持有測試呼叫端。
+    rig.clock.advance(Duration::from_secs(4));
+    assert!(rig.mgr.send_control("COM0", ControlEvent::Tick), "送出自動重探 Tick");
+    let probe_line = probe_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ATTACHED 自動 nonce probe 應進入受控在途點");
+    let probe_text = String::from_utf8_lossy(&probe_line);
+    let nonce = probe_text
+        .split("__TCP_READY__")
+        .nth(1)
+        .unwrap_or("")
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>();
+    assert!(!nonce.is_empty(), "在途 TX 應包含 readiness nonce：{probe_text:?}");
+    let probe_tx = dev.tx_since(tx_mark);
+    assert!(
+        probe_tx.windows(b"__TCP_READY__".len()).any(|w| w == b"__TCP_READY__"),
+        "在途 TX 應是實際 ready nonce probe：{probe_tx:?}"
+    );
+
+    let mut a = tcp_console_connect(&endpoint);
+    tcp_console_greet(&mut a);
+    wait_until("A 在自動重探期間經 TCP accept", || console_count_is(&rig, 1));
+    let a_state = rig.session("COM0").expect("A accept 後查 session");
+    assert_eq!(a_state["state"], PyValue::from("ATTACHED"));
+    assert_eq!(a_state["bridge_generation"], initial["bridge_generation"]);
+    assert!(tcp_console_has_human_owner(&rig), "真實 accept 應授予 A raw human lease");
+    a.write_all(A_MARK).expect("A 傳送 deferred bytes");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(tcp_console_has_human_owner(&rig), "A 傳送 deferred bytes 後 owner 仍由真實 TCP lease 持有");
+    assert!(!dev.tx_since(tx_mark).windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 在 probe 中不得 TX");
+    a.shutdown(Shutdown::Both).expect("probe 中關閉 A socket");
+    drop(a);
+    wait_until("A EOF 在 probe 中移除舊 owner", || console_count_is(&rig, 0));
+
+    let mut b = tcp_console_connect(&endpoint);
+    tcp_console_greet(&mut b);
+    wait_until("B 在同一 probe 期間經 accept 換人", || console_count_is(&rig, 1));
+    let b_state = rig.session("COM0").expect("B accept 後查 session");
+    assert_eq!(b_state["state"], PyValue::from("ATTACHED"));
+    assert_eq!(b_state["bridge_generation"], initial["bridge_generation"]);
+    assert!(tcp_console_has_human_owner(&rig), "B 的真實 accept 應授予新 raw human lease");
+    b.write_all(B_MARK).expect("B 傳送 deferred bytes");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(tcp_console_has_human_owner(&rig), "B 傳送 deferred bytes 後 owner 由 B 持有");
+
+    let during_probe = dev.tx_since(tx_mark);
+    assert!(!during_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 不得交錯登入 TX");
+    assert!(!during_probe.windows(B_MARK.len()).any(|w| w == B_MARK), "B bytes 在 probe 結束前不得 TX");
+    dev.push_rx(format!("__TCP_READY__{nonce}\r\nroot@t:/# ").as_bytes());
+
+    rig.wait_state("COM0", "READY");
+    wait_until("只有仍連線的 B deferred bytes 回放", || {
+        dev.tx_since(tx_mark).windows(B_MARK.len()).any(|w| w == B_MARK)
+    });
+    let after_probe = dev.tx_since(tx_mark);
+    let nonce_at = after_probe
+        .windows(b"__TCP_READY__".len())
+        .position(|w| w == b"__TCP_READY__")
+        .expect("原 bridge 上送出 nonce probe");
+    let b_at = after_probe
+        .windows(B_MARK.len())
+        .position(|w| w == B_MARK)
+        .expect("B 的 deferred payload 回放到 UART");
+    assert!(nonce_at < b_at, "B bytes 必須在 nonce probe 完成後回放");
+    assert!(!after_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A EOF 後 deferred bytes 必須丟棄");
+
+    let ready = rig.session("COM0").expect("READY session");
+    assert_eq!(ready["bridge_generation"], initial["bridge_generation"]);
+    assert_eq!(ready["last_error"], PyValue::Null);
+    assert_eq!(dev.open_count(), 1, "probe 中 accept／換人沿用同一 UART handle");
+    assert_eq!(dev.close_count(), 0, "probe 中 accept／換人不 drain bridge");
+    b.shutdown(Shutdown::Both).expect("關閉 B socket");
+    drop(b);
+    wait_until("B EOF 後移除 console", || console_count_is(&rig, 0));
 }
 
 fn passthrough_spec() -> RigSpec {
