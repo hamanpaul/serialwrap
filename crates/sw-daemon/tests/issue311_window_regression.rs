@@ -1717,27 +1717,88 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
 
     let first = vec![b'A'; SECRET_LEN];
     let second = vec![b'B'; SECRET_LEN];
-    let input = [first.as_slice(), b"\r", second.as_slice(), b"\r"].concat();
+    let first_line = [first.as_slice(), b"\r"].concat();
+    let second_line = [second.as_slice(), b"\r"].concat();
+    let input = [first_line.as_slice(), second_line.as_slice()].concat();
     let tx_start = rig.device.tx_len();
-    console.push_input(&input);
-    wait_tx(&rig, tx_start + input.len(), "超限窗口中的兩筆 secret 都已送入 UART");
+    console.push_input(&first_line);
+    wait_tx(
+        &rig,
+        tx_start + first_line.len(),
+        "第一筆超限 secret 已送入 UART",
+    );
     wait_secret_meta_count(&rig, &client_id, 1);
 
-    let console_start = console.written().len();
-    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
-    let mirror_start = rig
+    let first_console_start = console.written().len();
+    let first_wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let first_mirror_start = rig
         .service
         .wfs
         .contents(&rig.service.wal.mirror_path())
         .expect("raw.mirror.log")
         .len();
-    let log_start = std::fs::read_to_string(Path::new(&log_path))
+    let first_log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let first_echo = [first.as_slice(), b"\r\n"].concat();
+    let first_rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(&first_echo);
+    wait_controlled_rx(
+        &rig.device,
+        first_rx_start + first_echo.len(),
+        "reader 收到第一筆超限 secret echo 與行尾",
+    );
+    wait_event_rule_completed(&rig, "o.overflow-repaint-masked", 1);
+    rig.service.settle();
+
+    let first_expected_rx = [vec![b'*'; SECRET_LEN], b"\r\n".to_vec()].concat();
+    let first_expected_log = [vec![b'*'; SECRET_LEN], b"\n".to_vec()].concat();
+    assert_human_echo_outputs(
+        &rig,
+        &console,
+        &log_path,
+        first_wal_start,
+        first_mirror_start,
+        first_console_start,
+        first_log_start,
+        &first_expected_rx,
+        &first_expected_rx,
+        Some(&first_expected_log),
+        "overflow-repaint-masked",
+        1,
+        &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
+    );
+
+    push_next_password_prompt(&rig, &console);
+    console.push_input(&second_line);
+    wait_tx(
+        &rig,
+        tx_start + input.len(),
+        "第二筆超限 secret 已送入 UART",
+    );
+    wait_secret_meta_count(&rig, &client_id, 2);
+
+    let prompt_log_len = b"\nPassword: ".len();
+    wait_capture_len(
+        &rig,
+        &log_path,
+        first_log_start + first_expected_log.len() + prompt_log_len,
+    );
+    let second_console_start = console.written().len();
+    let second_wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let second_mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let second_log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
     let ordinary_output = b"Access granted\r\n";
+    let second_echo = [second.as_slice(), b"\r\n"].concat();
     let echoes = [
-        [first.as_slice(), b"\r\n"].concat(),
-        [second.as_slice(), b"\r\n"].concat(),
+        second_echo,
         ordinary_output.to_vec(),
     ];
     let rx_start = rig.device.rx_bytes_read();
@@ -1748,13 +1809,13 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         wait_controlled_rx(
             &rig.device,
             expected_read,
-            "reader 收到重繪與後續 secret echo",
+            "reader 收到第二筆 secret echo 與後續一般輸出",
         );
     }
     wait_for_mask_or_plain_event(
         &rig,
         "overflow-repaint-masked",
-        1,
+        2,
         &[
             "overflow-repaint-first-plain",
             "overflow-repaint-second-plain",
@@ -1767,15 +1828,11 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     let expected_rx = [
         vec![b'*'; SECRET_LEN],
         b"\r\n".to_vec(),
-        second.clone(),
-        b"\r\n".to_vec(),
         ordinary_output.to_vec(),
     ]
     .concat();
     let expected_log = [
         vec![b'*'; SECRET_LEN],
-        b"\n".to_vec(),
-        second.clone(),
         b"\n".to_vec(),
         b"Access granted\n".to_vec(),
     ]
@@ -1784,24 +1841,21 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         &rig,
         &console,
         &log_path,
-        wal_start,
-        mirror_start,
-        console_start,
-        log_start,
+        second_wal_start,
+        second_mirror_start,
+        second_console_start,
+        second_log_start,
         &expected_rx,
         &expected_rx,
         Some(&expected_log),
         "overflow-repaint-masked",
-        1,
-        &["overflow-repaint-first-plain"],
+        2,
+        &["overflow-repaint-first-plain", "overflow-repaint-second-plain"],
     );
-    assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 1);
-    assert_eq!(
-        human_tx_payload(&rig, &client_id),
-        [b"\r".as_slice(), second.as_slice(), b"\r"].concat()
-    );
+    assert_eq!(secret_meta_rows_for(&rig, &client_id).len(), 2);
+    assert_eq!(human_tx_payload(&rig, &client_id), b"\r\r");
     assert_secret_sinks_clear(&rig, &console, &log_path, &first);
-    wait_event_rule_recorded(&rig, "o.overflow-repaint-second-plain", 1);
+    assert_secret_sinks_clear(&rig, &console, &log_path, &second);
 }
 
 #[test]
