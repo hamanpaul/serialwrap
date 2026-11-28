@@ -38,7 +38,11 @@ impl std::ops::Index<&str> for Row {
 }
 
 pub fn golden_rows(name: &str) -> Vec<Row> {
-    let path = super::repo_path(&format!("contracts/golden/p7/{name}.ndjson"));
+    golden_rows_at(&format!("contracts/golden/p7/{name}.ndjson"))
+}
+
+pub fn golden_rows_at(relative_path: &str) -> Vec<Row> {
+    let path = super::repo_path(relative_path);
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("讀取 {}：{e}", path.display()));
     text.lines()

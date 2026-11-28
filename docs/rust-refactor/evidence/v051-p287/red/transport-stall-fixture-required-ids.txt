@@ -1,0 +1,25 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 cargo test -p sw-core --features test-fakes --test transport_stall never_rx_golden_table_and_hint_text -- --exact --nocapture --test-threads=1
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+0099867e0775ab96511c4f4f196e4954f4923e3b820db256084ab028d15420dd  crates/sw-core/tests/transport_stall.rs
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  contracts/golden/v051/p287_never_rx.ndjson
+   Compiling sw-core v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running tests/transport_stall.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/transport_stall-7f24f5f2e33e7c12)
+
+running 1 test
+test never_rx_golden_table_and_hint_text ... 
+thread 'never_rx_golden_table_and_hint_text' (2928567) panicked at crates/sw-core/tests/transport_stall.rs:115:5:
+assertion `left == right` failed: BC-11 fixture 必須保留全部必要案例 ID
+  left: {}
+ right: {"p287:hint:01", "p287:hint:02", "p287:hint:03", "p287:predicate:01", "p287:predicate:02", "p287:predicate:03", "p287:predicate:04", "p287:predicate:05", "p287:predicate:06", "p287:predicate:07", "p287:raw-counter:01", "p287:raw-counter:02", "p287:raw-counter:03", "p287:raw-counter:04", "p287:raw-counter:05", "p287:raw-counter:06", "p287:raw-counter:07", "p287:raw-counter:08", "p287:raw-counter:09"}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    never_rx_golden_table_and_hint_text
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p sw-core --test transport_stall`

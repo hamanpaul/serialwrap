@@ -1,0 +1,7 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 scripts/rust/mkbundle.sh --dev --stage 2 --profile debug --out <CARGO_TARGET_DIR>/p287-dev-bundle
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+8637c7ce0088f849cbe11075a0545e2836d3518caf8d6460908334bd4b782ad7  scripts/rust/mkbundle.sh
+b0042edb9cd9dd405c5f17038d11134ad8af7d9193523d9e7a8c346b9568a588  crates/sw-core/src/session_core.rs
+73490baac7b8fee26c503eb02a96ae68f055c798da9578cbcdb8a9f6980a9f68  crates/sw-core/src/transport_stall.rs
+BUILD OUTPUT:
+/home/paul_chen/.cache/serialwrap-cargo/v051-p287/p287-dev-bundle

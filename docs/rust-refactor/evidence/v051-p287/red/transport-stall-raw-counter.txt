@@ -1,0 +1,63 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 cargo test -p sw-core --features test-fakes --test transport_stall never_rx_requires_zero_raw_counters -- --exact --nocapture --test-threads=1
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+3241ea5f6449b32455ab62095182d0730265242a9e150f28a2bc7fb0470cc31e  crates/sw-core/tests/transport_stall.rs
+2226e82af8ac9000559e44de2d65f365bb3cf174ec8642702c66562de4258b9b  crates/sw-core/tests/common/p7.rs
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.186
+   Compiling memchr v2.8.3
+   Compiling crossbeam-utils v0.8.23
+   Compiling foldhash v0.1.5
+   Compiling hashbrown v0.15.5
+   Compiling generic-array v0.14.7
+   Compiling crc32fast v1.5.0
+   Compiling regex-syntax v0.8.11
+   Compiling aho-corasick v1.1.5
+   Compiling bit-vec v0.8.0
+   Compiling hashlink v0.10.0
+   Compiling bit-set v0.8.0
+   Compiling getrandom v0.3.4
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling rustix v1.1.5
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling arraydeque v0.5.1
+   Compiling hashbrown v0.16.1
+   Compiling equivalent v1.0.2
+   Compiling sha2 v0.10.9
+   Compiling yaml-rust2 v0.10.4
+   Compiling crossbeam-channel v0.5.15
+   Compiling indexmap v2.11.4
+   Compiling bitflags v2.13.2
+   Compiling regex-automata v0.4.18
+   Compiling linux-raw-sys v0.12.1
+   Compiling sw-pal v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-pal)
+   Compiling md-5 v0.10.6
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
+   Compiling tempfile v3.23.0
+   Compiling fancy-regex v0.16.2
+   Compiling sw-proto v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-proto)
+   Compiling sw-core v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.29s
+     Running tests/transport_stall.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/transport_stall-7f24f5f2e33e7c12)
+
+running 1 test
+test never_rx_requires_zero_raw_counters ... 
+thread 'never_rx_requires_zero_raw_counters' (21348) panicked at crates/sw-core/tests/transport_stall.rs:121:5:
+assertion `left == right` failed: nonzero equal counters are not zero RX
+  left: Some("自 attach 起未收到任何 RX，probe 期間連 echo 都沒有：先分收發方向再動作，不要反覆 recover、換 profile 或重裝。常見原因：DUT 未上電或 console 不在這個埠；DUT TX 到轉接器 RX 的線或 GND 未接好；host 端 USB 路徑異常（dmesg 查 `urb stopped: -32` 或 usbip 斷線）。baud 不符時通常仍收得到亂碼位元組，不會是零 RX。")
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    never_rx_requires_zero_raw_counters
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p sw-core --test transport_stall`

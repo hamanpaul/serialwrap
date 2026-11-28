@@ -55,11 +55,11 @@ pub fn never_rx_hint(real_path: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "自 attach 起未收到任何 RX{place}，probe 期間連 echo 都沒有：先分收發方向再動作，\
-         不要反覆 recover、換 profile 或重裝。常見原因：DUT 未上電或 console 不在這個埠；\
-         DUT TX 到轉接器 RX 的線或 GND 未接好；host 端 USB 路徑異常\
-         （dmesg 查 `urb stopped: -32` 或 usbip 斷線）。baud 不符時通常仍收得到亂碼位元組，\
-         不會是零 RX。"
+        "自 attach 起未收到任何 RX 位元組{place}；本次 probe 的 host TX 寫入已完成，\
+         但未觀察到 DUT TX 回傳位元組。請分別檢查 host TX → DUT RX、DUT TX → host RX 與共地，\
+         也檢查 DUT 電源、console 埠和鮑率設定。零 RX 無法單獨判定接線、鮑率或 USB 問題；\
+         host 已完成寫入不代表 DUT 已收到。Linux／WSL 可另查 dmesg 的 USB／usbip 錯誤；\
+         Windows 可檢查裝置與 USB 連線狀態。"
     )
 }
 
@@ -112,6 +112,37 @@ pub fn refine_probe_failure(
     rx_tail_4096: &str,
     com: &str,
 ) -> Refined {
+    refine_probe_failure_with_evidence(
+        err,
+        rx_before,
+        rx_after,
+        last_rx_mono,
+        now,
+        real_path,
+        usb,
+        already_warned,
+        rx_tail_4096,
+        com,
+        true,
+    )
+}
+
+/// 以呼叫端保存的原始 outcome 判斷是否真的有 probe 失敗。
+/// `probe_failed_after_tx` 僅授權 never-RX detail；STALL 與 login RX tail 沿用原優先序。
+#[allow(clippy::too_many_arguments)]
+pub fn refine_probe_failure_with_evidence(
+    err: String,
+    rx_before: Option<u64>,
+    rx_after: Option<u64>,
+    last_rx_mono: Option<Mono>,
+    now: Mono,
+    real_path: Option<&str>,
+    usb: &dyn UsbTopology,
+    already_warned: bool,
+    rx_tail_4096: &str,
+    com: &str,
+    probe_failed_after_tx: bool,
+) -> Refined {
     let (Some(before), Some(after)) = (rx_before, rx_after) else {
         return Refined {
             err,
@@ -127,7 +158,11 @@ pub fn refine_probe_failure(
         // PROMPT_UNAVAILABLE 帶 `never_rx_hint`（last_error 不變、不寫 WAL META、不加 log）；其餘 None。
         let detail = if LOGIN_FSM_DETAIL_ERRORS.contains(&err.as_str()) {
             rx_tail_detail(rx_tail_4096)
-        } else if is_never_rx_probe_failure(&err, rx_delta, last_rx_mono) {
+        } else if probe_failed_after_tx
+            && before == 0
+            && after == 0
+            && is_never_rx_probe_failure(&err, rx_delta, last_rx_mono)
+        {
             Some(never_rx_hint(real_path))
         } else {
             None

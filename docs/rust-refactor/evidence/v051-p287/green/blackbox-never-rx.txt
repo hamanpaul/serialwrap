@@ -1,0 +1,6 @@
+COMMAND: SW_BUNDLE=<CARGO_TARGET_DIR>/p287-dev-bundle SERIALWRAP_CLI_EXE=<bundle>/bin/serialwrap SERIALWRAP_DAEMON_EXE=<bundle>/bin/serialwrapd SERIALWRAP_AB_LABEL=rust-p287 heavy-slot serialwrap-v051-p287 nice -n 10 python3 -m pytest -q --confcutdir=tests/contract_blackbox tests/contract_blackbox/test_bb_never_rx.py
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+61289f43d5617b18f0b650ffe0a2bb77eb8e6e6a2913102908dfb44bd70d43b9  tests/contract_blackbox/test_bb_never_rx.py
+4c0be1d13e44fa8c37337a8e8651905406f6b63323625730539b32df89b6c436  tests/contract_blackbox/p7_profiles/probe_shell.yaml
+..                                                                       [100%]
+2 passed in 6.72s

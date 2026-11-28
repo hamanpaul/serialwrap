@@ -988,6 +988,59 @@ fn login_error_detail_carries_rx_tail() {
 }
 
 #[test]
+fn p287_refused_probe_does_not_add_never_rx_detail() {
+    use sw_core::login_fsm::LoginAbort;
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.attach_device();
+    let effects = h.bridge_ok();
+    let (epoch, fsm_gen) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartLogin { epoch, fsm_gen, .. } => Some((*epoch, *fsm_gen)),
+            _ => None,
+        })
+        .expect("attach 應已建立 login run");
+
+    // Aborted 表示 probe TX 在寫入前遭取消或拒絕；TX 與 raw RX 都必須為零。
+    assert_eq!(h.fake_device.write_calls(), 0);
+    assert_eq!(h.fake_device.tx_len(), 0);
+    assert_eq!(h.rx.total_bytes(), 0);
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Aborted(LoginAbort::Cancelled),
+        after_rx_seq: None,
+    });
+
+    let state = h.public();
+    assert_eq!(pget(&state, "state"), PyValue::from("ATTACHED"));
+    assert_eq!(pget(&state, "last_error"), PyValue::from("PROMPT_UNAVAILABLE"));
+    assert_eq!(pget(&state, "last_error_detail"), PyValue::Null);
+    assert_eq!(h.fake_device.write_calls(), 0);
+    assert_eq!(h.fake_device.tx_len(), 0);
+}
+
+#[test]
+fn p287_rx_then_success_clears_never_rx_detail() {
+    let rig = ActorRig::new(SHELL_PROFILE).attach();
+    rig.wait_state("ATTACHED");
+    let failed = rig.get_state();
+    assert_eq!(pget(&failed, "last_error"), PyValue::from("PROMPT_UNAVAILABLE"));
+    assert!(pget(&failed, "last_error_detail").as_str().is_some());
+
+    // 清除先前 probe 的 TX 緩衝，避免替身把舊換行當成新 probe；之後以真 actor 再探回 READY。
+    let _ = rig.dev.take_tx();
+    install_shell_replies(&rig.dev);
+    let _ = rig.request(SessionRequest::SessionAttach);
+    rig.wait_state("READY");
+
+    let recovered = rig.get_state();
+    assert_eq!(pget(&recovered, "last_error"), PyValue::Null);
+    assert_eq!(pget(&recovered, "last_error_detail"), PyValue::Null);
+}
+
+#[test]
 fn disk_full_blocks_login_probe_but_not_agent_cmd() {
     // Review Focus 3：WAL 寫入持續失敗 → 登入 probe 被 fence（WalUnhealthy）拒絕，agent 命令仍照常寫出。
     // Python `attach_session` 只在 ATTACHED 分支 probe（READY 回 `_attach_state_result`、不 probe），

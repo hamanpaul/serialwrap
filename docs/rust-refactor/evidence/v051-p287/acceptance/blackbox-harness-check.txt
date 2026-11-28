@@ -1,0 +1,5 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 python3 -m pytest -q --confcutdir=tests/contract_blackbox tests/contract_blackbox/test_p7_login.py::test_platform_matrix[shell]
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+c35faf9fb5e3fa4d25cbd6ba02034e596316e7b6a1acab3f20daf7b92154597d  tests/contract_blackbox/test_p7_login.py
+.                                                                        [100%]
+1 passed in 10.23s

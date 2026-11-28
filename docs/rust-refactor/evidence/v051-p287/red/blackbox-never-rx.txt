@@ -1,0 +1,89 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 python3 -m pytest -q --confcutdir=tests/contract_blackbox tests/contract_blackbox/test_bb_never_rx.py
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+8415ead516a2c46f162c1667790d9dda5dad721e3753170f18168ad4d1ee3261  tests/contract_blackbox/test_bb_never_rx.py
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_________________ test_silent_attach_surfaces_direction_detail _________________
+
+p7 = <bb_p7.P7Rig object at 0x7ec3faf14b90>
+tmp_path = PosixPath('/tmp/pytest-of-paul_chen/pytest-3/test_silent_attach_surfaces_di0')
+
+    def test_silent_attach_surfaces_direction_detail(p7, tmp_path):
+        """真 PTY 從 daemon 啟動前即靜默；證明 TX、零 RX、detail、RPC 回應與無 STALL META。"""
+        target = FakeTarget(
+            tmp_path / "silent",
+            login_steps=[{"expect": "__never__", "respond": ""}],
+        )
+        tx_mark = target.rx_mark()
+        p7.start("shell", [target])
+>       initial = _wait_attached_probe_failure(p7)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract_blackbox/test_bb_never_rx.py:56: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/contract_blackbox/test_bb_never_rx.py:39: in _wait_attached_probe_failure
+    row = wait_state(p7.env, "COM0", "ATTACHED", timeout_s=40.0)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+env = {'AI_AGENT': 'claude-code_2-1-332_agent', 'BR': 'fix/287-never-rx-probe-detail', 'BUILD_LOG_PATH': '/home/paul_chen/arc_prj/b-log', 'CLAUDECODE': '1', ...}
+sel = 'COM0', want = 'ATTACHED', timeout_s = 40.0
+
+    def wait_state(env: Mapping[str, str], sel: str, want: str, timeout_s: float = 30.0) -> dict:
+        """輪詢 ``session list`` 至 ``sel``（COM／alias／session_id）進入 ``want``；逾時 ``AssertionError``。"""
+        deadline = time.monotonic() + timeout_s
+        last: dict | None = None
+        while time.monotonic() < deadline:
+            last = _session_row(env, sel)
+            if last is not None and last.get("state") == want:
+                return last
+            time.sleep(0.2)
+>       raise AssertionError(f"{sel} 未於 {timeout_s}s 內進入 {want}；最後狀態 {last!r}")
+E       AssertionError: COM0 未於 40.0s 內進入 ATTACHED；最後狀態 {'act_no': 1, 'activity_classification': 'offline', 'alias': 'p7-shell+1', 'attached_real_path': '/dev/pts/12', 'boot_evidence_wait_remaining_s': None, 'boot_quiet_remaining_s': None, 'bridge_generation': 0, 'capture': None, 'com': 'COM0', 'command_capable': True, 'console_count': 1, 'detached_at': '2026-11-28T16:26:05.170991+00:00', 'device_by_id': '/tmp/pytest-of-paul_chen/pytest-3/test_silent_attach_surfaces_di0/p7/env/by-id/usb-FAKE_TARGET_0-if00', 'drain_stalled': False, 'drain_timeout_epoch': None, 'fg_cmd_expected_duration_s': None, 'foreground_busy': False, 'idle_for_ms': 18977, 'interactive_session_id': None, 'last_error': None, 'last_error_detail': None, 'last_probe_at': None, 'last_ready_at': None, 'last_rx_age_s': None, 'last_rx_at': None, 'last_state_change_at': '2026-11-28T16:26:06.133924+00:00', 'last_tx_age_s': 19.0, 'last_tx_at': '2026-11-28T16:26:06.153669+00:00', 'next_reprobe_at': 13426.29884377, 'outstanding_commands': 0, 'platform': 'shell', 'profile': 'p7-shell', 'profile_source': 'yaml-target', 'ready_reconfirm_failed': False, 'ready_reconfirm_pending': False, 'ready_reconfirm_remaining_s': None, 'recovering': False, 'released_at': None, 'released_by': None, 'released_reason': None, 'reprobe_attempts': 1, 'reprobe_exhausted': False, 'rx_bytes_last_10s': 0, 'rx_rate_bps': 0, 'session_id': 'p7-shell:COM0', 'state': 'ATTACHING', 'vtty': '/dev/pts/15'}
+
+tests/contract_blackbox/bb_p7.py:76: AssertionError
+________________ test_rx_without_prompt_does_not_claim_never_rx ________________
+
+p7 = <bb_p7.P7Rig object at 0x7ec3faf1bfe0>
+tmp_path = PosixPath('/tmp/pytest-of-paul_chen/pytest-3/test_rx_without_prompt_does_no0')
+
+    def test_rx_without_prompt_does_not_claim_never_rx(p7, tmp_path):
+        """真 PTY 回傳一個非 prompt raw byte；即使登入 probe 失敗也不得稱為 never-RX。"""
+        target = FakeTarget(
+            tmp_path / "noise",
+            login_steps=[
+                {"expect": "", "respond": "\x00"},
+                {"expect": "__never__", "respond": ""},
+            ],
+        )
+        p7.start("shell", [target])
+>       row = _wait_attached_probe_failure(p7)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract_blackbox/test_bb_never_rx.py:93: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/contract_blackbox/test_bb_never_rx.py:39: in _wait_attached_probe_failure
+    row = wait_state(p7.env, "COM0", "ATTACHED", timeout_s=40.0)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+env = {'AI_AGENT': 'claude-code_2-1-332_agent', 'BR': 'fix/287-never-rx-probe-detail', 'BUILD_LOG_PATH': '/home/paul_chen/arc_prj/b-log', 'CLAUDECODE': '1', ...}
+sel = 'COM0', want = 'ATTACHED', timeout_s = 40.0
+
+    def wait_state(env: Mapping[str, str], sel: str, want: str, timeout_s: float = 30.0) -> dict:
+        """輪詢 ``session list`` 至 ``sel``（COM／alias／session_id）進入 ``want``；逾時 ``AssertionError``。"""
+        deadline = time.monotonic() + timeout_s
+        last: dict | None = None
+        while time.monotonic() < deadline:
+            last = _session_row(env, sel)
+            if last is not None and last.get("state") == want:
+                return last
+            time.sleep(0.2)
+>       raise AssertionError(f"{sel} 未於 {timeout_s}s 內進入 {want}；最後狀態 {last!r}")
+E       AssertionError: COM0 未於 40.0s 內進入 ATTACHED；最後狀態 {'act_no': 1, 'activity_classification': 'offline', 'alias': 'p7-shell+1', 'attached_real_path': '/dev/pts/12', 'boot_evidence_wait_remaining_s': None, 'boot_quiet_remaining_s': None, 'bridge_generation': 0, 'capture': None, 'com': 'COM0', 'command_capable': True, 'console_count': 1, 'detached_at': '2026-11-28T16:26:45.502275+00:00', 'device_by_id': '/tmp/pytest-of-paul_chen/pytest-3/test_rx_without_prompt_does_no0/p7/env/by-id/usb-FAKE_TARGET_0-if00', 'drain_stalled': False, 'drain_timeout_epoch': None, 'fg_cmd_expected_duration_s': None, 'foreground_busy': False, 'idle_for_ms': 18859, 'interactive_session_id': None, 'last_error': None, 'last_error_detail': None, 'last_probe_at': None, 'last_ready_at': None, 'last_rx_age_s': 18.9, 'last_rx_at': '2026-11-28T16:26:46.506420+00:00', 'last_state_change_at': '2026-11-28T16:26:46.471153+00:00', 'last_tx_age_s': 18.9, 'last_tx_at': '2026-11-28T16:26:46.488902+00:00', 'next_reprobe_at': 13466.636092989, 'outstanding_commands': 0, 'platform': 'shell', 'profile': 'p7-shell', 'profile_source': 'yaml-target', 'ready_reconfirm_failed': False, 'ready_reconfirm_pending': False, 'ready_reconfirm_remaining_s': None, 'recovering': False, 'released_at': None, 'released_by': None, 'released_reason': None, 'reprobe_attempts': 1, 'reprobe_exhausted': False, 'rx_bytes_last_10s': 0, 'rx_rate_bps': 0, 'session_id': 'p7-shell:COM0', 'state': 'ATTACHING', 'vtty': '/dev/pts/15'}
+
+tests/contract_blackbox/bb_p7.py:76: AssertionError
+=========================== short test summary info ============================
+FAILED tests/contract_blackbox/test_bb_never_rx.py::test_silent_attach_surfaces_direction_detail
+FAILED tests/contract_blackbox/test_bb_never_rx.py::test_rx_without_prompt_does_not_claim_never_rx
+2 failed in 80.60s (0:01:20)

@@ -1,0 +1,25 @@
+COMMAND: heavy-slot serialwrap-v051-p287 nice -n 10 cargo test -p sw-core --features test-fakes --test login_quiet p287_refused_probe_does_not_add_never_rx_detail -- --exact --nocapture --test-threads=1
+HEAD: 00472d969360ab9ddc9dc4457e576aaa28423998
+3ccf10a477e73d691572bfc1f98972d662fe00ca42a95181754103816c502e2e  crates/sw-core/tests/login_quiet.rs
+2226e82af8ac9000559e44de2d65f365bb3cf174ec8642702c66562de4258b9b  crates/sw-core/tests/common/p7.rs
+   Compiling sw-core v0.5.0 (/home/paul_chen/prj_pri/serialwrap-worktrees/v051-p287/crates/sw-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
+     Running tests/login_quiet.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/login_quiet-26959b814cb827fe)
+
+running 1 test
+test p287_refused_probe_does_not_add_never_rx_detail ... 
+thread 'p287_refused_probe_does_not_add_never_rx_detail' (26314) panicked at crates/sw-core/tests/login_quiet.rs:1019:5:
+assertion `left == right` failed
+  left: Str("自 attach 起未收到任何 RX（/fake/tty-A），probe 期間連 echo 都沒有：先分收發方向再動作，不要反覆 recover、換 profile 或重裝。常見原因：DUT 未上電或 console 不在這個埠；DUT TX 到轉接器 RX 的線或 GND 未接好；host 端 USB 路徑異常（dmesg 查 `urb stopped: -32` 或 usbip 斷線）。baud 不符時通常仍收得到亂碼位元組，不會是零 RX。")
+ right: Null
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    p287_refused_probe_does_not_add_never_rx_detail
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p sw-core --test login_quiet`

@@ -1,0 +1,3033 @@
+warning: field `op` is never read
+   --> crates/sw-proto/tests/common/mod.rs:114:9
+    |
+112 | pub struct Row {
+    |            --- field in this struct
+113 |     pub id: String,
+114 |     pub op: String,
+    |         ^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `unhex_pub` is never used
+   --> crates/sw-proto/tests/common/mod.rs:127:8
+    |
+127 | pub fn unhex_pub(s: &str) -> Vec<u8> {
+    |        ^^^^^^^^^
+
+warning: function `oserror_from_case` is never used
+   --> crates/sw-proto/tests/common/mod.rs:154:8
+    |
+154 | pub fn oserror_from_case(s: &str) -> sw_proto::pycompat::PyOsError {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `pypath_dispatch` is never used
+   --> crates/sw-proto/tests/common/mod.rs:192:8
+    |
+192 | pub fn pypath_dispatch(
+    |        ^^^^^^^^^^^^^^^
+
+warning: struct `Row` is never constructed
+   --> crates/sw-proto/tests/common/mod.rs:112:12
+    |
+112 | pub struct Row {
+    |            ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `golden` is never used
+   --> crates/sw-proto/tests/common/mod.rs:132:8
+    |
+132 | pub fn golden(name: &str) -> Vec<Row> {
+    |        ^^^^^^
+
+warning: `sw-proto` (test "runtime_paths_golden") generated 4 warnings
+warning: `sw-proto` (test "constants_sync") generated 5 warnings (3 duplicates)
+warning: unused import: `sw_pal::fakes::service::ServiceModelState`
+  --> crates/sw-cli/tests/support/mod.rs:21:9
+   |
+21 | pub use sw_pal::fakes::service::ServiceModelState;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `super::*`
+    --> crates/sw-cli/tests/support/mod.rs:2636:9
+     |
+2636 |     use super::*;
+     |         ^^^^^^^^
+
+warning: unused import: `crate::json_val as json`
+    --> crates/sw-cli/tests/support/mod.rs:2644:13
+     |
+2644 |     pub use crate::json_val as json;
+     |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `sw-cli` (test "update_guard") generated 3 warnings (run `cargo fix --test "update_guard" -p sw-cli` to apply 3 suggestions)
+warning: `sw-cli` (test "rollback_entry_symlink") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "support_selftest") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_legacy_handoff") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "rollback_holders_p7") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_graceful_stop") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_doctor") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_setup") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_connect") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_supervision_switch") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "run_process") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_update") generated 2 warnings (2 duplicates)
+warning: `sw-cli` (test "mgmt_remote") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_layout") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_com0com") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_service") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "service_wintask") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_daemon") generated 3 warnings (3 duplicates)
+warning: `sw-cli` (test "mgmt_terminal") generated 3 warnings (3 duplicates)
+warning: `sw-proto` (test "yaml11_golden") generated 4 warnings (4 duplicates)
+warning: `sw-proto` (test "wal_types_golden") generated 4 warnings (4 duplicates)
+warning: function `unhex_pub` is never used
+   --> crates/sw-proto/tests/common/mod.rs:127:8
+    |
+127 | pub fn unhex_pub(s: &str) -> Vec<u8> {
+    |        ^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `id` and `op` are never read
+   --> crates/sw-proto/tests/common/mod.rs:113:9
+    |
+112 | pub struct Row {
+    |            --- fields in this struct
+113 |     pub id: String,
+    |         ^^
+114 |     pub op: String,
+    |         ^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `sw-proto` (test "pyjson_golden") generated 3 warnings (2 duplicates)
+warning: `sw-proto` (test "endpoint_golden") generated 4 warnings (4 duplicates)
+warning: `sw-proto` (test "config_types_golden") generated 4 warnings (3 duplicates)
+warning: `sw-proto` (test "release_manifest") generated 5 warnings (5 duplicates)
+warning: `sw-proto` (test "error_codes_sync") generated 5 warnings (5 duplicates)
+warning: `sw-proto` (test "rpc_types") generated 5 warnings (5 duplicates)
+warning: `sw-proto` (test "redos") generated 5 warnings (5 duplicates)
+warning: `sw-proto` (test "pyre_golden") generated 3 warnings (3 duplicates)
+warning: unused import: `sw_pal::lock::InstanceLockFactory`
+  --> crates/sw-pal/tests/fakes_selftest.rs:70:9
+   |
+70 |     use sw_pal::lock::InstanceLockFactory;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `RpcListenerFactory`
+  --> crates/sw-pal/tests/fakes_selftest.rs:71:72
+   |
+71 |     use sw_pal::traits::{DeviceSelection, EndpointSpec, ListenOptions, RpcListenerFactory, SignalWait};
+   |                                                                        ^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `sw_pal::console_pty::ConsoleTransportFactory`
+  --> crates/sw-pal/tests/fakes_selftest.rs:69:9
+   |
+69 |     use sw_pal::console_pty::ConsoleTransportFactory;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `SignalWait`
+  --> crates/sw-pal/tests/fakes_selftest.rs:71:92
+   |
+71 |     use sw_pal::traits::{DeviceSelection, EndpointSpec, ListenOptions, RpcListenerFactory, SignalWait};
+   |                                                                                            ^^^^^^^^^^
+
+warning: `sw-pal` (test "fakes_selftest") generated 4 warnings
+warning: unused import: `sw_pal::traits::ProcScan`
+   --> crates/sw-pal/tests/proc_holders_namespace.rs:379:9
+    |
+379 |     use sw_pal::traits::ProcScan;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `sw-pal` (test "proc_holders_namespace") generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src/lib.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_cli-1a022e8970cadd9b)
+
+running 4 tests
+test install_layout::embedded_stamp_tests::invalid_stamp_is_ignored ... ok
+test install_layout::embedded_stamp_tests::placeholder_is_not_a_fingerprint ... ok
+test install_layout::embedded_stamp_tests::twelve_hex_is_the_embedded_fingerprint ... ok
+test remote_tunnel::tests::posix_os_error_includes_python_filename ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serialwrap-0844e75b594a4699)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/argparse_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/argparse_golden-d0ee1d132cb48650)
+
+running 3 tests
+test help_width_rules ... ok
+test stage1b_group_help_goldens_match_python_at_every_width ... ok
+test native_paths_match_python_3_12_golden ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/argparse_synth.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/argparse_synth-dcabcfb82665f92c)
+
+running 1 test
+test test_argparse_synth_all_cases ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/argv_taint.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/argv_taint-a3377d4f1600579b)
+
+running 6 tests
+test display_renders_escapes_as_backslashreplace_text ... ok
+test encode_decode_round_trip_preserves_escapes ... ok
+test invalid_argv_is_tainted_wherever_it_sits ... ok
+test repr_renders_escapes_as_python_surrogate_text ... ok
+test repr_matches_plain_repr_without_escapes ... ok
+test valid_argv_is_unchanged_and_untainted ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli_spec_schema.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/cli_spec_schema-a0d906c7437605d3)
+
+running 1 test
+test cli_spec_matches_schema ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli_trace.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/cli_trace-e5a345b5abc45276)
+
+running 6 tests
+test trace_line_exact ... ok
+test trace_line_ok_response ... ok
+test test_cli_trace_describe_trace_endpoint ... ok
+test test_cli_trace_trace_enabled ... ok
+test test_cli_trace_resolve_cli_trace_level ... ok
+test test_cli_trace_parse_log_level ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/client_retry.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/client_retry-f52b4bad62d519db)
+
+running 29 tests
+test big_retries_saturates ... ok
+test elapsed_ms ... ok
+test backoff_caps_at_5s ... ok
+test errno_from_last_main_attempt ... ok
+test etimedout_is_timeout ... ok
+test empty_response ... ok
+test invalid_response_not_transient ... ok
+test invalid_timeout_crashes_only_after_endpoint_parse ... ok
+test no_af_unix_message ... ok
+test no_id_check ... ok
+test non_json_is_invalid_response ... ok
+test negative_retries_one_attempt ... ok
+test non_transient_no_retry ... ok
+test probe_deadline ... ok
+test probe_bool_counts ... ok
+test probe_only_sends_health_methods ... ok
+test probe_unreachable ... ok
+test recv_timeout ... ok
+test response_cap ... ok
+test split_chunks_and_trailing ... ok
+test strip_vertical_tab ... ok
+test tcp_resolution_precedes_timeout_validation ... ok
+test timeout_conversion_matches_python_nanosecond_rounding_and_limit ... ok
+test non_whitelist_never_retries ... ok
+test utf8_replace ... ok
+test timeout_enrich_reachable_busy_int_only ... ok
+test whitelist_method_retries_socket_error_with_backoff ... ok
+test whitespace_line_empty ... ok
+test large_response_ok ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running tests/delegate_resolve.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/delegate_resolve-5e05101762672179)
+
+running 6 tests
+test invalid_current_release_is_reported ... ok
+test current_release_resolves_manifest_without_parent_components ... ok
+test directory_delegate_entry_is_reported ... ok
+test missing_delegate_entry_is_reported ... ok
+test run_delegate_increments_depth_and_executes_once_with_three_environment_values ... ok
+test invalid_manifest_is_reported ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/delegate_route.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/delegate_route-8d72fb663d54e948)
+
+running 4 tests
+test argv_sha_stable ... ok
+test classify_table ... ok
+test non_utf8_tokens ... ok
+test recursion_rules ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/emitted_codes.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/emitted_codes-ce1eb05470ae83b3)
+
+running 14 tests
+test emitted_code_extractor_ignores_associated_methods ... ok
+test error_resp_type_enforcement_and_execution ... ok
+test negative_self_test_block_comment_marker_inside_string_does_not_hide_code ... ok
+test negative_self_test_const_string_forwarding_fails ... ok
+test negative_self_test_char_literal_quote_does_not_open_string ... ok
+test negative_self_test_lifetime_does_not_hide_error_code_use ... ok
+test negative_self_test_lifetime_does_not_hide_following_string_literal ... ok
+test negative_self_test_undocumented_error_code_fails ... ok
+test negative_self_test_line_comment_marker_inside_string_does_not_hide_code ... ok
+test negative_self_test_unknown_code_string_literal_fails ... ok
+test package_version_build_variable_is_not_an_error_code ... ok
+test emitted_codes_output_uses_cargo_directory_instead_of_data_root ... ok
+test no_forbidden_uppercase_string_literals_in_sw_cli_src ... ok
+test extracted_emitted_codes_documented_and_written_to_target ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/endpoint_resolve.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/endpoint_resolve-b2ac7c0dfba69371)
+
+running 37 tests
+test bench_missing_file ... ok
+test bench_bad_json ... ok
+test bench_bad_utf8 ... ok
+test bench_benches_not_object ... ok
+test bench_nested_format ... ok
+test bench_non_loopback ... ok
+test bench_state_is_dir ... ok
+test bench_ok ... ok
+test bench_unix_value ... ok
+test bench_not_object ... ok
+test bogus_backend_uses_platform ... ok
+test config_alive ... ok
+test config_broken_yaml ... ok
+test config_dangling_canonical_dead ... ok
+test config_dangling_same_value ... ok
+test config_dangling_fallback ... ok
+test empty_endpoint_alive_true ... ok
+test empty_endpoint_falls_through ... ok
+test endpoint_wins ... ok
+test explicit_empty_socket ... ok
+test no_af_unix_unix_dead ... ok
+test posix_ignores_serialwrap_endpoint ... ok
+test print_error_writes_stdout_json_and_stderr_line ... ok
+test sc09_explicit_blank_ignored ... ok
+test sc09_explicit_config_env ... ok
+test sc09_explicit_missing_is_empty ... ok
+test config_tcp_not_probed_posix ... ok
+test sc09_system_fallback ... ok
+test socket_equal_default_is_still_explicit ... ok
+test sc09_user_beats_system ... ok
+test win_backend_custom_port ... ok
+test system_config_path_override_is_used_by_cli ... ok
+test win_backend_default_tcp ... ok
+test win_backend_probes_tcp ... ok
+test config_int_socket_path ... ok
+test config_zero_socket_path ... ok
+test config_dangling_system ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_add_document.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_add_document-d2629faa50fac5dc)
+
+running 17 tests
+test add_lone_surrogate_connect_failure_reports_socket_error_first ... ok
+test add_keeps_nul_in_key_and_value_on_the_wire ... ok
+test add_keeps_key_order_nan_and_non_ascii_on_the_wire ... ok
+test add_document_errors_match_python_text_and_send_nothing ... ok
+test add_integer_digit_limit_matches_python_boundary ... ok
+test add_legal_key_resembling_surrogate_escape_is_sent ... ok
+test add_paired_surrogate_escape_is_sent_as_one_code_point ... ok
+test add_lone_surrogate_surviving_duplicate_key_is_rejected ... ok
+test argv_non_utf8_is_rejected_before_send_with_python_range_text ... ok
+test add_lone_surrogate_key_colliding_with_legal_key_is_rejected ... ok
+test add_lone_surrogate_in_document_fails_after_connect_without_sending ... ok
+test add_sends_non_object_document_unchanged ... ok
+test add_legal_content_resembling_surrogate_escape_keeps_python_position ... ok
+test argv_single_surrogate_uses_code_point_text ... ok
+test argv_three_surrogate_run_uses_range ... ok
+test add_overwritten_lone_surrogate_by_duplicate_key_is_sent ... ok
+test stdout_write_failure_follows_python_except_path ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_cmd.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_cmd-767bfbd5f28d0709)
+
+running 2 tests
+test event_cmd_method_table_matches ... ok
+test event_params_and_dispatch_fail_until_implemented ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_params.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_params-341271ddc2d53182)
+
+running 9 tests
+test show_sends_rule_id ... ok
+test reload_sends_empty_params ... ok
+test rm_sends_rule_id ... ok
+test rm_keeps_valid_utf8_argv_unchanged ... ok
+test reset_sends_rule_id_or_selector_with_the_other_null ... ok
+test status_sends_selector_or_null ... ok
+test list_sends_selector_and_owner_with_nulls_when_absent ... ok
+test enable_and_disable_send_selector ... ok
+test tail_defaults_and_explicit_values ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/expect_reboot_parity.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/expect_reboot_parity-2d84bdb64bc93660)
+
+running 1 test
+test interactive_rejection_matches_python_cli_baseline_byte_for_byte ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mgmt_com0com.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_com0com-da0252e755ba0036)
+
+running 23 tests
+test manifest_com0com_component_optional ... ok
+test malformed_com0com_helper_fields_rejected ... ok
+test spawn_elevated_unsupported_on_posix ... ok
+test bundle_without_component_verifies ... ok
+test bundle_helper_sha_mismatch_rejected ... ok
+test rollback_rejects_com0com_flags ... ok
+test bundle_component_sha_mismatch_rejected ... ok
+test version_pairing_checks_optional_component_and_helper_digests ... ok
+test remove_uses_installed_bundle_ignoring_manifest_override ... ok
+test tampered_optional_payload_blocks_install_and_remove_before_elevation ... ok
+test component_absent_with_flag ... ok
+test helper_failure_reported ... ok
+test standalone_remove_failure_is_nonzero ... ok
+test uac_declined_keeps_base_ok ... ok
+test plain_setup_reports_existing_pair_without_elevation ... ok
+test registry_probe_error_does_not_skip_elevated_install ... ok
+test experimental_stderr_line ... ok
+test existing_pair_not_reinstalled ... ok
+test remove_com0com_plan ... ok
+test with_com0com_elevates_exactly_helper ... ok
+test update_reports_existing_pair_even_when_new_bundle_omits_component ... ok
+test rollback_does_not_touch_driver ... ok
+test base_install_never_elevates ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/mgmt_connect.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_connect-f0b2265732f93bb2)
+
+running 17 tests
+test bench_state_writer_helper ... ok
+test benches_status_tunnels_from_error_shapes ... ok
+test bench_state_lock_held_refuses_write ... ok
+test connect_missing_code_json_boundary ... ok
+test connect_invalid_config_extra_key ... ok
+test benches_sorted_with_alive ... ok
+test connect_close_refuses_mismatched_identity ... ok
+test connect_target_requires_user_at_host ... ok
+test connect_unknown_code ... ok
+test connect_close_still_active ... ok
+test windows_connect_supported ... ok
+test connect_close_clears_memory ... ok
+test connect_remember_failure_rolls_back ... ok
+test connect_nested_state_preserved ... ok
+test connect_open_remembers_flat_endpoint ... ok
+test bench_state_concurrent_writers_keep_all_entries ... ok
+test bench_state_lock_cross_process ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/mgmt_daemon.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_daemon-96482dcacc3730dd)
+
+running 70 tests
+test autostart_not_for_explicit_endpoint ... ok
+test autostart_connect_timeout_no_resend ... ok
+test autostart_permission_denied_no_resend ... ok
+test autostart_not_for_daemon_stop ... ok
+test autostart_disabled_on_posix_caps ... ok
+test autostart_concurrent_second_cli_reuses_daemon ... ok
+test no_autostart_or_resend_after_send_phase_failure ... ok
+test autostart_not_for_daemon_status ... ok
+test autostart_failure_reports_stderr ... ok
+test autostart_not_for_timeout ... ok
+test autostart_only_when_request_never_sent ... ok
+test autostart_nested_start_already_running_without_pid_is_reused ... ok
+test autostart_loser_daemon_exited_but_healthy_is_success ... ok
+test autostart_rechecks_install_journal_after_waiting_for_lock ... ok
+test restart_keeps_nested_start_stderr ... ok
+test start_already_running ... ok
+test start_conflict_detects_module_form_daemon ... ok
+test start_binary_not_found ... ok
+test restart_waits_for_process_when_ping_is_already_down ... ok
+test autostart_waits_on_update_hold_lock ... ok
+test restart_on_demand_stop_wait_start ... ok
+test restart_on_demand_timeout_is_p1_shape ... ok
+test restart_on_demand_output_matches_p1_shape ... ok
+test p277_nested_autostart_passes_held_lock_to_windows_task_start ... ok
+test p277_nested_autostart_waits_for_windows_task_daemon_readiness ... ok
+test start_conflict_normalization_expands_user_home ... ok
+test start_conflict_unknown_socket_hint ... ok
+test start_endpoint_socket_mismatch_invalid_args ... ok
+test p277_daemon_start_rechecks_journal_after_transaction_wait ... ok
+test restart_supervised_systemd_equals_service_restart ... ok
+test start_daemon_exited ... ok
+test start_endpoint_loopback_allowed_windows ... ok
+test p277_nested_autostart_fails_when_windows_task_daemon_never_becomes_ready ... ok
+test start_env_file_non_utf8_value_preserved ... ok
+test start_endpoint_rejected_posix ... ok
+test autostart_suppressed_while_install_journal_present ... ok
+test start_foreground_returns_child_rc ... ok
+test restart_on_demand_not_running_wraps_start ... ok
+test start_env_file_win_simple_parse ... ok
+test start_manifest_relative_path_returns_absolute_launcher ... ok
+test start_env_file_source_failure ... ok
+test autostart_resend_carries_original_command_params ... ok
+test start_locate_honors_release_manifest_env ... ok
+test start_scan_failure_is_no_conflict ... ok
+test start_posix_endpoint_rejection_precedes_socket_mismatch ... ok
+test p277_daemon_start_rechecks_mode_after_transaction_wait ... ok
+test start_success_omits_empty_warnings ... ok
+test start_preserves_non_string_supervision_mode_json_type ... ok
+test start_refuses_other_daemon_on_different_socket_without_stderr_mirror ... ok
+test start_not_ready_posix_15_attempts ... ok
+test start_windows_python_launcher_uses_manifest_runtime ... ok
+test start_not_ready_windows_50_attempts ... ok
+test start_treats_normalized_same_socket_as_no_conflict ... ok
+test start_unknown_mode_routes_no_systemd ... ok
+test stop_bench_unremembered_exit1 ... ok
+test start_locate_order_sibling_then_runtime ... ok
+test start_force_spawn_skips_precheck ... ok
+test start_windows_python_launcher_without_runtime_does_not_fall_through ... ok
+test start_success_includes_warnings_and_env_files ... ok
+test start_routes_systemd_user_to_service ... ok
+test start_env_files_default_list ... ok
+test start_routes_windows_task_to_schtasks ... ok
+test stop_empty_endpoint_routes_systemd_like_python ... ok
+test stop_unknown_systemd_prefix_preserves_no_systemd_route ... ok
+test wait_gone_launcher_child_still_alive_blocks ... ok
+test stop_rpc_timeout_fixed_2s_no_retries ... ok
+test wait_gone_zombie_counts_as_gone ... ok
+test p277_daemon_start_preserves_non_serializable_mode_after_transaction_wait ... ok
+test stop_routes_supervised_unless_explicit_target ... ok
+test p277_daemon_start_preserves_interrupted_update_hold ... ok
+
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/mgmt_doctor.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_doctor-3f707e0e5ab48dd2)
+
+running 37 tests
+test endpoint_reachable_unreachable ... ok
+test doctor_exit_always_zero ... ok
+test devices_linux_counts_dangling ... ok
+test bootloader_prompts_not_materialized ... ok
+test other_installs_multi_versions_differ ... ok
+test endpoint_reachable_no_daemons ... ok
+test other_installs_single ... ok
+test devices_windows_registry_error ... ok
+test python_runtime_missing_manifest ... ok
+test endpoint_reachable_tcp_always_alive_posix ... ok
+test doctor_ignores_timeout_and_retries ... ok
+test devices_windows_excluded_suffix ... ok
+test linux_check_order_and_advisory_stamp ... ok
+test pyyaml_import_failure_is_not_installed_with_fix ... ok
+test python_runtime_nonzero_rc_is_unrunnable ... ok
+test version_pairing_invalid_manifest ... ok
+test version_pairing_invalid_code_fingerprint_uses_its_own_key ... ok
+test version_pairing_schema_version_float_one_is_valid ... ok
+test version_pairing_parse_only_optional_field_key ... ok
+test bootloader_prompts_drift ... ok
+test overall_ok_ignores_advisory_failures_only ... ok
+test version_pairing_mismatch_detail ... ok
+test version_pairing_daemon_down_is_unreachable ... ok
+test single_daemon_multi_open ... ok
+test wal_dir_mismatch ... ok
+test runtime_timeout_is_unrunnable_not_not_installed ... ok
+test s1m241_doctor_code_mismatch_is_advisory ... ok
+test version_pairing_unreadable_manifest ... ok
+test wal_writable_unhealthy_reasons ... ok
+test runtime_path_outside_bundle_is_not_executed ... ok
+test wal_writable_recreated_suffix ... ok
+test windows_check_order ... ok
+test runtime_spawn_error_is_unrunnable_not_not_installed ... ok
+test windows_pyserial_import_failure_is_not_installed_with_fix ... ok
+test windows_stage2_bundle_does_not_require_pyserial_and_keeps_version_pairing ... ok
+test s1m241_doctor_code_current_uses_resolved_endpoint ... ok
+test s1m241_doctor_daemon_code_current_matrix ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/mgmt_graceful_stop.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_graceful_stop-81f66625ac49a90d)
+
+running 23 tests
+test capture_identity_requires_process_scan_evidence ... ok
+test graceful_handoff_lock_timeout_reports_timeout ... ok
+test graceful_handoff_hold_failure_sends_no_stop ... ok
+test graceful_handoff_gone_requires_process_scan_confirmation ... ok
+test graceful_handoff_process_scan_failure_is_not_released ... ok
+test handoff_wait_does_not_call_any_pid_a_relaunch_when_identity_is_unknown ... ok
+test graceful_handoff_hold_prevents_restart_on_failure_relaunch ... ok
+test graceful_handoff_rejection_returns_hold_context ... ok
+test graceful_handoff_relaunched_instance_rehandoff_no_hard_stop ... ok
+test graceful_handoff_relaunch_loop_capped ... ok
+test graceful_handoff_marks_first_link_when_identity_changes_during_hold ... ok
+test graceful_handoff_relaunched_busy_is_refused ... ok
+test on_demand_handoff_persistent_ping_recv_timeout_keeps_grant_limit ... ok
+test on_demand_handoff_exit_wait_is_bounded_from_listener_close ... ok
+test on_demand_handoff_single_ping_recv_timeout_does_not_start_exit_wait ... ok
+test on_demand_handoff_still_answering_keeps_grant_limit ... ok
+test windows_service_plain_stop_requires_sudo_before_sc_config ... ok
+test windows_task_restart_aborts_when_daemon_never_exits ... ok
+test windows_task_stop_sends_daemon_stop_before_end ... ok
+test on_demand_handoff_waits_for_granted_instance_ordered_shutdown ... ok
+test graceful_handoff_rejects_incomplete_or_invalid_grants ... ok
+test graceful_handoff_hard_stop_only_same_identity ... ok
+test graceful_handoff_holds_before_any_stop_rpc ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/mgmt_layout.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_layout-31bd81a672661b6a)
+
+running 45 tests
+test classify_exe_three_cases ... ok
+test install_root_env_override ... ok
+test install_root_posix_default_is_data_dir ... ok
+test install_root_windows_default ... ok
+test mkbundle_respects_cargo_target_dir_override ... ignored, 由 tests/test_rust_mkbundle.py 驅動；需要 POSIX bash
+test install_lock_creates_missing_root_for_first_install ... ok
+test manifest_optional_metadata_rejects_non_strings ... ok
+test current_release_roundtrip_and_unknown_keys ... ok
+test install_lock_second_updater_times_out_without_changes ... ok
+test install_lock_error_uses_clean_pal_message ... ok
+test real_mkbundle_dev_output_verifies ... ignored, 由 tests/test_rust_release_manifest_schema.py 驅動；實測 mkbundle 產物
+test cleanup_old_entries_removes_only_generated_entry_backups ... ok
+test pairing_exact_all_ok ... ok
+test pairing_item_matches_p1_shape ... ok
+test pairing_reports_daemon_version_mismatch ... ok
+test locate_manifest_dev_exe_does_not_adopt_unrelated_default_install ... ok
+test switch_failure_reports_revert_failure ... ok
+test posix_symlink_switch_atomic ... ok
+test pairing_item_rejects_non_exact_rule ... ok
+test switch_entries_rejects_relative_version_dir_without_mutation ... ok
+test revert_entries_attempts_remaining_entries_after_one_failure ... ok
+test pairing_rejects_component_paths_outside_bundle ... ok
+test stage_version_rejects_non_semver_path_components ... ok
+test pairing_daemon_absent_skips_daemon_field ... ok
+test switch_entries_validates_all_sources_before_touching_existing_entries ... ok
+test pairing_undeclared_digest_never_matches_missing_evidence ... ok
+test pairing_item_respects_symlink_or_copy_package_directories ... ok
+test windows_switch_running_exe_rename ... ignored, BLOCKED-OWNER: 原生 Windows 執行中 exe 改名（擁有者 host；scripts/rust/win-test.sh --package sw-cli -- mgmt_layout）
+test task_xml_template_hash_is_golden_and_includes_working_directory_slot ... ok
+test windows_install_root_override_preserves_absolute_host_path ... ok
+test windows_copy_switch_keeps_old_and_writes_new ... ok
+test switch_failure_mid_way_restores_previous_entries ... ok
+test tree_sha256_matches_python_reference ... ok
+test switch_entries_rejects_non_regular_source_before_mutation ... ok
+test verify_bundle_checks_declared_and_undeclared_python_bytecode ... ok
+test verify_bundle_errors_do_not_include_pal_debug_structs ... ok
+test locate_manifest_env_override_first ... ok
+test verify_windows_bundle_fixture_uses_native_temp_paths ... ok
+test verify_bundle_detects_tree_tamper ... ok
+test verify_bundle_rejects_missing_digest_and_component_paths_that_escape ... ok
+test verify_bundle_rejects_windows_drive_component_paths ... ok
+test stage_version_verification_error_caps_rendered_diffs ... ok
+test stage_version_existing_corrupt_refused ... ok
+test stage_version_refuses_missing_malformed_or_mismatched_existing_manifest ... ok
+test stage_version_idempotent ... ok
+
+test result: ok. 42 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+     Running tests/mgmt_legacy_handoff.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_legacy_handoff-d8fcb7bbf4be0137)
+
+running 45 tests
+test d3_2_supervisor_running_without_rpc_daemon_fails_closed ... ok
+test d3_2_foreign_socket_daemon_without_rpc_fails_closed ... ok
+test legacy_b_unknown_version_fails_closed ... ok
+test legacy_b_native_exe_in_bundle_path_fails_closed ... ok
+test legacy_c_flashing_at_precheck_refuses_without_stop ... ok
+test legacy_b_python_script_under_versions_fails_closed ... ok
+test legacy_b_version_not_below_040_fails_closed ... ok
+test legacy_d5_timeout_reports_daemon_scan_failure ... ok
+test d8_disabled_running_unit_stays_disabled_after_refusal ... ok
+test legacy_d5_timeout_reports_last_stability_break ... ok
+test legacy_c_session_busy_at_precheck_refuses_without_stop ... ok
+test legacy_d5_2_reused_pid_of_uninspectable_process_blocks ... ok
+test legacy_l_crash_points_are_separate_from_frozen_list ... ok
+test legacy_d5_2_uninspectable_process_appearing_after_stop_blocks ... ok
+test legacy_d5_2_partial_without_uninspectable_list_does_not_pass ... ok
+test legacy_h_other_same_uid_daemon_fails_closed_before_stop ... ok
+test legacy_a_systemd_user_main_pid_uses_systemctl_stop ... ok
+test legacy_e_relaunch_loop_after_three_stops ... ok
+test legacy_d5_2_uninspectable_same_uid_process_is_reported_not_blocking ... ok
+test legacy_i_systemd_system_fixed_socket_detected_for_update_and_install ... ok
+test d8_disabled_running_unit_stays_disabled_after_update ... ok
+test s1x_c1_supervision_switch_detects_systemd_system_daemon_on_fixed_socket ... ok
+test legacy_d_never_exits_is_pending_without_restart ... ok
+test legacy_a_on_demand_install_stops_with_rpc_and_setup_starts_new_daemon ... ok
+test legacy_f_pre_switch_failure_releases_hold_without_restart ... ok
+test legacy_l_first_install_recover_still_rejects_unknown_daemon_without_capture ... ok
+test legacy_d5_2_preexisting_setuid_uninspectable_process_is_reported_not_blocking ... ok
+test s1x_c1_first_install_detects_systemd_system_daemon_on_fixed_socket ... ok
+test s1x_c1_update_detects_systemd_system_daemon_on_fixed_socket ... ok
+test legacy_d3_4_foreign_service_cgroup_fails_closed_before_stop ... ok
+test legacy_d5_2_before_stop_snapshot_failure_admits_nothing ... ok
+test legacy_e_single_relaunch_is_restopped ... ok
+test legacy_d5_2_setuid_uninspectable_process_appearing_after_stop_blocks ... ok
+test legacy_f_post_switch_failure_restores_install_without_restart ... ok
+test legacy_h_other_uid_daemon_is_noted_not_blocking ... ok
+test legacy_spec_gap5_recover_restore_failure_lists_unrestored_items ... ok
+test legacy_g_main_pid_mismatch_uses_rpc_stop ... ok
+test legacy_k_relaunch_inside_stability_window_is_not_stopped ... ok
+test legacy_d5_2_other_holder_scan_failures_still_block_until_limit ... ok
+test legacy_spec_gap5_restore_failure_lists_unrestored_items ... ok
+test s1_4baca8c_2_cross_mode_crash_after_start_stops_target_instance_first ... ok
+test legacy_l_first_install_crash_loop_recovers_without_current ... ok
+test s1_f3c66b4_2_recover_reinterrupted_after_target_hold_completes ... ok
+test legacy_l_crash_loop_recover_journal ... ok
+test legacy_d3_4_session_scope_cgroup_is_not_external ... ok
+
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+     Running tests/mgmt_remote.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_remote-503a39291ed2b65d)
+
+running 32 tests
+test bind_loopback_only_cases ... ok
+test autossh_prefix ... ok
+test connect_argv_default_dest ... ok
+test open_local_on_expose_invalid_args ... ok
+test parse_target_errors ... ok
+test posix_expose_argv_is_byte_exact ... ok
+test close_terminate_error_marks_error ... ok
+test close_dead_pid_not_signalled ... ok
+test open_already_running_same_identity ... ok
+test open_conflict_different_identity ... ok
+test open_role_probe_preserves_merged_stdout_stderr_order ... ok
+test open_local_validation_matches_python_order_and_big_integer ... ok
+test open_r_and_l_invalid_args ... ok
+test registry_write_disk_stable ... ok
+test open_role_probe_unverified_no_retry ... ok
+test open_spawn_failed_reports_tail ... ok
+test open_role_probe_runner_error_fails_and_cleans_up ... ok
+test open_spawn_failed_empty_tail_uses_error_code_as_message ... ok
+test registry_reads_python_written_pgid_null ... ok
+test remote_stop_is_alias_of_close ... ok
+test windows_argv_drops_control_master_but_identity_unchanged ... ok
+test status_prunes_dead_and_lists_orphan ... ok
+test open_starting_when_deadline_exceeded ... ok
+test remote_close_empty_selector_closes_nothing ... ok
+test windows_connect_ready_via_ping ... ok
+test remote_ssh_resolution_precedes_endpoint_and_registry ... ok
+test windows_expose_probe_rc_nonzero_is_not_ready ... ok
+test windows_expose_wildcard_bind_fails_closed ... ok
+test windows_state_matches_p1_schema ... ok
+test windows_expose_probe_before_forward_ready_retries ... ok
+test windows_role_probe_tcp_uses_new_connection ... ok
+test windows_wildcard_probe_retains_error_state_when_terminate_fails ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/mgmt_service.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_service-a405875d616adb22)
+
+running 28 tests
+test p277_enable_failure_releases_lifecycle_locks ... ok
+test p277_service_start_rechecks_journal_after_transaction_wait ... ok
+test service_invalid_action_argparse_exit2 ... ok
+test service_bad_yaml_json_internal_error ... ok
+test p277_start_install_lock_contention_skips_supervisor ... ok
+test service_bad_constructor_tag_reports_line_and_column ... ok
+test p277_service_start_waits_for_update_lock_then_checks_journal ... ok
+test config_save_never_writes_system_fallback ... ok
+test p277_start_serializes_hold_creation_after_check ... ok
+test p277_service_start_waits_for_switch_lock_then_checks_hold ... ok
+test service_non_string_mode_bool_keys_match_python_json ... ok
+test service_windows_task_start_keeps_disabled_under_autostart_hold ... ok
+test service_systemd_system_start_needs_sudo ... ok
+test p277_start_entries_wait_for_autostart_lock ... ok
+test p277_service_start_reports_switch_hold ... ok
+test service_systemd_user_status_passthrough ... ok
+test p277_service_start_rechecks_mode_after_transaction_wait ... ok
+test supervision_mode_bad_yaml_is_one_stderr_line_exit1 ... ok
+test service_on_demand_prints_no_systemd_and_mirrors_stderr ... ok
+test supervision_mode_prints_plain_text_unvalidated ... ok
+test service_non_string_mode_null_key_matches_python_json ... ok
+test service_windows_task_start_runs_schtasks ... ok
+test supervision_mode_bad_yaml_summary_has_problem_line_and_column ... ok
+test service_non_string_mode_mixed_keys_reports_internal_error_json ... ok
+test service_windows_task_start_enable_failure_skips_run ... ok
+test service_non_string_mode_date_reports_internal_error_json ... ok
+test p277_service_start_preserves_non_serializable_mode_after_transaction_wait ... ok
+test p277_service_start_preserves_interrupted_update_hold ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/mgmt_setup.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_setup-488c6ce0dfcb508d)
+
+running 67 tests
+test assets_embedded_sha256_match_repo ... ok
+test legacy_detect_shape ... ok
+test flashing_busy_before_materialize ... ok
+test plain_setup_waits_for_existing_install_lock_holder ... ok
+test p277_supervision_switch_waits_for_install_lock_before_hold ... ok
+test materialize_removes_legacy_mcp_link_only_when_matching ... ok
+test reconcile_stops_old_matrix ... ok
+test out_of_system_without_sudo_blocks ... ok
+test materialize_skill_always_refreshed_and_linked ... ok
+test reconcile_setup_path_unchanged_plain_stop ... ok
+test reconcile_aborts_when_old_daemon_never_exits ... ok
+test on_demand_to_systemd_user_stops_waits_then_starts ... ok
+test materialize_wrappers_posix_only ... ok
+test preserve_remote_tcp_socket_on_demand ... ok
+test plain_setup_does_not_create_install_lock ... ok
+test reconcile_waits_on_status_pid_not_unrelated_socketless_daemon ... ok
+test reconcile_timeout_keeps_wsl_pending_sudo_commands ... ok
+test materialize_profiles_not_overwritten_without_force ... ok
+test df10_system_state_migration_target ... ok
+test reconcile_handed_off_never_sends_daemon_stop ... ok
+test s1m241_assessment_matching_ping_is_reported_once ... ok
+test s1m241_assessment_is_omitted_without_installed_fingerprint ... ok
+test s1m241_assessment_is_omitted_when_initial_ping_is_unreachable ... ok
+test s1m241_assessment_is_omitted_when_manifest_is_missing ... ok
+test s1m241_assessment_stale_systemd_restarts_and_verifies ... ok
+test s1m241_failure_after_mismatch_preserves_python_stderr_and_exit_zero ... ok
+test s1m241_assessment_restart_after_unreachable_is_reported ... ok
+test s1m241_setup_assessment_matrix ... ok
+test s1m241_failure_restart_error_preserves_python_hint_without_postcheck ... ok
+test s1m241_assessment_stale_systemd_restart_failure_is_reported ... ok
+test s1m241_failure_after_unreachable_preserves_python_stderr_and_exit_zero ... ok
+test setup_bad_config_yaml_reports_internal_error_before_side_effects ... ok
+test s1m241_assessment_stale_systemd_pending_sudo_is_reported ... ok
+test s1m_c1_verify_reresolves_endpoint_each_poll ... ok
+test s1m_c1_verify_uses_socket_rewritten_by_reconcile ... ok
+test s1m_c1_explicit_socket_overrides_reconciled_config ... ok
+test setup_rollback_stub_is_rejected_before_side_effects ... ok
+test s1m241_reconcile_restart_outcomes ... ok
+test s1m241_failure_retries_unreachable_then_reports_match ... ok
+test s1m241_reconcile_restart_after_refresh ... ok
+test setup_fails_closed_when_old_daemon_scan_fails ... ok
+test s1m241_verify_restart_fingerprint ... ok
+test setup_continues_after_linger_command_failure ... ok
+test supervision_set_bad_words ... ok
+test s1m241_setup_stale_daemon_without_fingerprint_is_restarted ... ok
+test s1m241_setup_system_scope_with_sudo_restarts_after_enable ... ok
+test s1m241_setup_stale_service_is_restarted_and_verified ... ok
+test same_mode_systemd_user_enables_without_start ... ok
+test setup_waits_for_matching_process_when_on_demand_ping_is_down ... ok
+test s1m241_skips_no_restart_flag ... ok
+test s1m241_setup_active_requires_exact_active ... ok
+test user_flag_on_windows_invalid_args ... ok
+test supervision_set_invalid_mode_no_probe ... ok
+test system_without_sudo_pending_only ... ok
+test s1m_c1_setup_verify_polls_reconciled_socket ... ok
+test system_with_sudo_unit_content ... ok
+test s1m241_setup_restart_decision_order ... ok
+test wsl_systemd_target_with_sudo_installs ... ok
+test windows_task_to_on_demand_end_only_after_timeout ... ok
+test s1m241_skips_flashing_without_force_before_materialize ... ok
+test wslconf_merge_matches_configparser_golden ... ok
+test s1m241_skips_no_restart_flag_preserves_mode_transition ... ok
+test windows_service_target_pending_only ... ok
+test wsl_without_sudo_never_runs_sudo_install ... ok
+test windows_task_to_on_demand_graceful_stop_order ... ok
+test windows_default_target_is_windows_task ... ok
+test s1m241_skips_decision_priority ... ok
+
+test result: ok. 67 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/mgmt_supervision_switch.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_supervision_switch-1f2d88528435fcdd)
+
+running 31 tests
+test s1mx6_config_state_override_matrix ... ok
+test s1mx6e_passwd_home_refuses_process_home - should panic ... ok
+test p277_windows_task_hold_recovery_waits_for_install_transaction ... ok
+test p277_windows_task_switch_waits_for_install_transaction ... ok
+test supervision_set_force_refuses_flashing ... ok
+test supervision_set_procscan_failure_refuses ... ok
+test supervision_set_recover_ambiguous_state_refuses ... ok
+test supervision_set_hold_record_write_failure_no_side_effects ... ok
+test supervision_set_ping_down_process_alive_refuses ... ok
+test supervision_set_same_mode_or_pending_only_never_hands_off ... ok
+test supervision_set_probe_bad_response_refuses ... ok
+test supervision_set_probe_failure_has_no_side_effects ... ok
+test supervision_set_refuses_interactive_or_recovering_or_command ... ok
+test supervision_set_flash_races_handoff_refused ... ok
+test s1mx6_supervision_home_precedes_passwd ... ok
+test supervision_set_no_daemon_switches_without_stop_rpc ... ok
+test supervision_set_release_failure_keeps_hold_record ... ok
+test supervision_set_no_daemon_precheck_relaunch_flash_refused ... ok
+test supervision_set_idle_uses_handoff_not_daemon_stop ... ok
+test supervision_set_file_push_after_probe_handoff_refused ... ok
+test supervision_set_crash_after_hold_recovers_on_next_setup ... ok
+test supervision_set_handoff_recv_timeout_no_hard_stop ... ok
+test supervision_set_handoff_unsupported_refuses_without_stop ... ok
+test supervision_set_timeout_after_grant_exit1 ... ok
+test p277_windows_task_switch_releases_install_lock_after_success_and_refusal ... ok
+test supervision_set_relaunched_busy_releases_hold ... ok
+test supervision_set_systemd_exit1_after_handoff_not_relaunched ... ok
+test s1mx6b2_real_systemd_hold_plan_matches_written_path ... ok
+test s1mx6_unit_hold_ignores_xdg ... ok
+test supervision_set_timeout_does_not_leave_orphan_hold ... ok
+test supervision_set_force_idle_same_result_as_without ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/mgmt_terminal.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_terminal-bf2767bb3e012563)
+
+running 5 tests
+test delegated_groups_empty ... ok
+test delegate_mechanism_still_guards_recursion ... ok
+test console_attach_long_timeout_floor ... ok
+test console_attach_label_omitted_when_empty ... ok
+test console_attach_windows_endpoint_passthrough ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mgmt_update.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mgmt_update-a1b4615faded24f0)
+
+running 95 tests
+test crash_points_cover_every_journal_step ... ok
+test journal_write_failure_aborts_before_effect ... ok
+test journal_persists_original_snapshot_before_disable ... ok
+test fresh_install_materializes_profiles_and_sets_windows_task ... ok
+test rollback_force_does_not_override_file_transfer ... ok
+test journal_recovery_failure_keeps_journal_and_skips_op ... ok
+test journal_recovery_restarts_original_on_demand_daemon_after_stop ... ok
+test rollback_force_does_not_override_flashing ... ok
+test rollback_refuses_incompatible_state_schema ... ok
+test journal_recovery_keeps_journal_when_tty_holder_remains ... ok
+test journal_recovery_with_unverifiable_backup_keeps_journal ... ok
+test rollback_without_previous_is_unavailable ... ok
+test journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects ... ok
+test revert_handoff_recv_timeout_no_hard_stop ... ok
+test revert_handoff_unsupported_new_daemon_keeps_journal ... ok
+test revert_new_daemon_rpc_down_process_alive_defers ... ok
+test rollback_cross_mode_windows_task_to_on_demand ... ok
+test journal_recovery_backup_started_never_uses_partial_backup ... ok
+test revert_deferred_on_demand_recovery_waits_for_new_daemon_ordered_shutdown ... ok
+test journal_recovery_releases_persistent_systemd_hold ... ok
+test pairing_failure_after_switch_reverts_to_complete_previous ... ok
+test revert_deferred_releases_hold ... ok
+test revert_rehands_daemon_that_appears_after_registration_restore ... ok
+test journal_recovery_refuses_while_new_daemon_flashing ... ok
+test update_busy_background_command ... ok
+test revert_rehold_before_new_daemon_handoff ... ok
+test revert_refuses_while_new_daemon_pushing ... ok
+test rollback_cross_mode_failure_recovers_current ... ok
+test update_busy_interactive_lease ... ok
+test update_busy_recovering ... ok
+test update_flashing_busy ... ok
+test update_force_does_not_override_file_transfer ... ok
+test journal_recovery_release_failure_keeps_journal ... ok
+test update_force_does_not_override_flashing ... ok
+test update_busy_appears_after_disable_aborts ... ok
+test rollback_reregisters_previous_task ... ok
+test update_busy_handoff_releases_hold ... ok
+test rollback_not_cli_only ... ok
+test rollback_keeps_current_state_same_schema ... ok
+test update_force_does_not_override_interactive_or_recovering ... ok
+test update_force_does_not_skip_identity_or_probe ... ok
+test update_file_push_after_last_probe ... ok
+test update_flash_races_prepare ... ok
+test rollback_revert_refuses_while_previous_daemon_pushing ... ok
+test update_lock_contention_no_side_effects ... ok
+test update_lock_contention_does_not_recover_residual_journal ... ok
+test update_identity_unknown_blocks ... ok
+test switch_never_starts_before_backup_committed ... ok
+test update_handoff_malformed_grant_refuses ... ok
+test systemd_rollback_daemon_reload_after_unit_restore ... ok
+test update_force_recheck_after_disable_still_aborts ... ok
+test update_accepts_ready_and_released_sessions_together ... ok
+test update_refuses_incompatible_state_schema ... ok
+test update_handoff_recv_timeout_no_hard_stop ... ok
+test update_handoff_unsupported_daemon_refuses_without_stop ... ok
+test journal_recovery_after_crash_mid_switch ... ok
+test update_hold_failure_sends_no_stop_rpc ... ok
+test update_hard_stop_never_targets_relaunched_identity ... ok
+test update_refuses_while_file_transfer_in_progress ... ok
+test update_backup_contains_required_files ... ok
+test update_journal_persists_systemd_hold_plan_before_hold_side_effect ... ok
+test update_old_daemon_never_exits_aborts_without_switch ... ok
+test update_rpc_down_child_holds_com_blocks ... ok
+test update_safety_probe_timeout_refuses ... ok
+test update_safety_malformed_session_list_refuses ... ok
+test s1mx6b2_real_systemd_update_hold_recovers_only_owned_dropin ... ok
+test update_relaunch_loop_aborts_without_switch ... ok
+test update_systemd_system_hold_needs_sudo ... ok
+test update_happy_path_steps_in_order ... ok
+test update_verify_failed_no_side_effects ... ok
+test update_instance_before_start_rehandoff ... ok
+test journal_recovery_restores_original_enabled_and_running_windows_task ... ok
+test update_no_daemon_still_holds_until_switch ... ok
+test update_on_demand_not_running_skips_daemon_start ... ok
+test update_on_demand_holds_autostart_lock_until_new_daemon_started ... ok
+test update_never_sends_plain_daemon_stop ... ok
+test update_relaunched_instance_during_backup_rehandoff_refuses_flash ... ok
+test update_materializes_assets_preserving_profiles ... ok
+test rollback_twice_rolls_forward ... ok
+test update_relaunched_instance_rehandoff_ok_continues ... ok
+test update_tty_still_held_posix_aborts ... ok
+test update_revert_keeps_journal_when_previous_tty_holder_remains ... ok
+test update_force_idle_same_result_as_without ... ok
+test update_systemd_exit1_after_handoff_not_relaunched ... ok
+test s1mx6_unit_snapshot_restore_ignores_xdg ... ok
+test update_windows_task_exit1_after_handoff_not_relaunched ... ok
+test update_windows_task_graceful_before_switch ... ok
+test update_start_failure_writes_failure_json ... ok
+test update_released_session_auto_attached_reverts ... ok
+test update_smoke_failure_reverts ... ok
+test update_version_ok_but_health_fails_reverts ... ok
+test update_wal_unhealthy_reverts ... ok
+test update_release_then_rollback_keeps_released ... ok
+test update_interrupt_injection_every_point_releases_hold ... ok
+test update_interrupt_injection_every_point_recovers_to_previous ... ok
+
+test result: ok. 95 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+     Running tests/output_format.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/output_format-535302a269a32e94)
+
+running 27 tests
+test bool_hint ... ok
+test code_and_message ... ok
+test crlf ... ok
+test embedded_newline_escaped ... ok
+test empty_strings_skipped ... ok
+test falsy_code_uses_message ... ok
+test list_message_repr ... ok
+test int_code_str ... ok
+test hint_fullwidth ... ok
+test message_only ... ok
+test mirror_err_on_ok_false ... ok
+test mirror_err_on_ok_true ... ok
+test nan_inf ... ok
+test nothing ... ok
+test print_internal_error_behavior ... ok
+test s1m241_fingerprint_warning_checks_when_daemon_version_is_invalid ... ok
+test s1m241_fingerprint_warning_precedence ... ok
+test s1m241_fingerprint_warning_same_fingerprint_is_silent ... ok
+test s1m241_fingerprint_warning_skips_unavailable_fingerprints ... ok
+test s1m241_fingerprint_warning_skips_missing_cli_fingerprint ... ok
+test s1m241_fingerprint_warning_uses_crlf ... ok
+test s1m241_fingerprint_warning_when_versions_match ... ok
+test sorted_nested ... ok
+test warn_version_mismatch_different ... ok
+test warn_version_mismatch_same ... ok
+test warn_version_mismatch_unknown_cli ... ok
+test warn_version_mismatch_whitespace_or_missing ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/parser_mgmt.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/parser_mgmt-3d534814e742e317)
+
+running 5 tests
+test setup_rollback_and_user_mutually_exclusive ... ok
+test s1m241_setup_no_restart_defaults_and_help ... ok
+test supervision_mode_words_nargs_star ... ok
+test supervision_mode_help_matches_rust_only_golden ... ok
+test setup_help_matches_rust_only_golden ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/profile_checks.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/profile_checks-5c0f559a6ab43eb3)
+
+running 12 tests
+test bad_inline_flag_l_is_reported_as_re_error ... ok
+test ascii_and_unicode_flags_are_the_uncaught_value_error_case ... ok
+test prompt_overflow_wins_over_later_login_value_error ... ok
+test login_value_error_wins_over_later_bootloader_overflow ... ok
+test sample_read_failure_returns_error_code_without_cli_failure ... ok
+test reported_re_error_keeps_exit_zero_and_error_field ... ok
+test boot_done_value_error_wins_over_later_bootloader_overflow ... ok
+test password_value_error_wins_over_later_boot_done_overflow ... ok
+test boot_done_regex_is_reported_like_python ... ok
+test class_range_error_precedes_unterminated_and_later_escape ... ok
+test trailing_lone_backslash_error_precedes_earlier_token_errors ... ok
+test boot_done_regex_unset_reports_empty_pattern ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/profile_cmd.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/profile_cmd-ac4b3f6263676c8b)
+
+running 4 tests
+test empty_pattern_not_matched ... ok
+test invalid_regex_reports_python_message ... ok
+test matched_line_is_full_line ... ok
+test bootloader_uses_last_nonblank_line ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rollback_entry_symlink.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rollback_entry_symlink-026c4faf5909e59c)
+
+running 1 test
+test on_demand_rollback_spawns_through_symlink_entry ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/rollback_holders_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rollback_holders_p7-f74420cc9e432c0a)
+
+running 1 test
+test update_confirm_released_stays_fail_closed_when_multi_open_scan_says_ok ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/rpc_params.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rpc_params-1d05206faeefb4db)
+
+running 4 tests
+test json_boundary_quirks ... ok
+test cmd_submit_expect_reboot_is_only_transmitted_when_true ... ok
+test long_timeout_floor ... ok
+test params_wire_exact ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/run_process.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/run_process-a821ef182b754f4f)
+
+running 6 tests
+test test_run_process_flush_fail ... ok
+test s1m241_fingerprint_warning_preserves_response_stdout_and_exit_code ... ok
+test test_run_process_write_fail ... ok
+test test_run_process_panic ... ok
+test s1m241_version_uses_manifest_fingerprint ... ok
+test s1m241_version_fingerprint_falls_back_without_manifest_or_field ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/service_wintask.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/service_wintask-3aec9931b9d70cf5)
+
+running 8 tests
+test systemd_modes_unchanged ... ok
+test stop_daemon_unreachable_task_not_running_no_end ... ok
+test stop_daemon_unreachable_task_query_failed_reports_failure ... ok
+test stop_sends_rpc_before_end ... ok
+test restart_is_graceful_stop_then_run ... ok
+test stop_daemon_unreachable_task_running_ends ... ok
+test daemon_stop_cli_routes_to_service_in_wintask ... ok
+test stop_wait_timeout_then_end ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/skill_cmd.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/skill_cmd-97a551931bbf3bc2)
+
+running 2 tests
+test skill_assets_match_fs ... ok
+test skill_default_windows_outputs_skill_windows ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/source_policy_parity.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/source_policy_parity-c2b2d22a38058b07)
+
+running 7 tests
+test source_policy_python_strip_handles_empty_input_and_bare_human ... ok
+test source_check_matches_python_normalization_and_classification ... ok
+test bare_human_remains_accepted_and_is_normalized_by_the_daemon ... ok
+test reserved_source_prefix_uses_python_casefold_and_preserves_raw_value ... ok
+test reserved_source_is_rejected_at_each_python_cli_entry_point ... ok
+test submit_checks_completion_then_source_then_expect_reboot ... ok
+test python_strip_controls_reject_reserved_sources_at_each_cli_entry_point ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/support_selftest.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/support_selftest-b1f677e4344628fc)
+
+running 7 tests
+test system_config_dir_is_isolated ... ok
+test spawn_gate_and_journal_reads ... ok
+test daemon_alive_then_gone_flips_on_nth_poll ... ok
+test isolated_endpoints_stay_distinct ... ok
+test unconfigured_fake_panics_with_name ... ok
+test real_fs_fake_performs_real_operations ... ok
+test event_order_merges_by_clock_then_sequence ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/text_io.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/text_io-fade52bf84362c0a)
+
+running 6 tests
+test crlf_small_output_defers_error_to_flush ... ok
+test err_str_crlf_single_write_then_flush ... ok
+test crlf_print_json_is_single_translated_write ... ok
+test crlf_8192_boundary_fails_at_write_time ... ok
+test merged_stream_order_crlf_8190_matches_python ... ok
+test mirror_err_crlf_is_single_write ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/update_guard.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/update_guard-344edeaa7535834d)
+
+running 16 tests
+test setup_guard_message_unchanged ... ok
+test guard_flashing_blocks_rollback ... ok
+test guard_ping_socket_error_other_than_refused_refuses ... ok
+test guard_process_alive_rpc_down_refuses ... ok
+test guard_ping_timeout_refuses ... ok
+test guard_foreground_blocks_rollback ... ok
+test guard_malformed_response_refuses ... ok
+test guard_rpc_timeout_refuses ... ok
+test guard_interactive_lease_blocks_rollback ... ok
+test guard_connect_timeout_with_foreign_daemon_reports_held_pid ... ok
+test scoped_update_without_scope_still_rejects_foreign_daemons ... ok
+test guard_force_recheck_after_disable_still_refuses ... ok
+test guard_background_capture_alone_does_not_block ... ok
+test guard_daemon_absent_passes ... ok
+test guard_daemon_absent_force_same_as_without ... ok
+test guard_force_does_not_override ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running unittests src/main.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_com0com_helper-a80cd589b91d5460)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_core-67d39eabf0527a81)
+
+running 6 tests
+test event_engine::schema::tests::float_to_int_matches_python_exact_digits ... ok
+test file_transfer::op_port::tests::kill_line_payload_respects_enabled_and_disabled_setting ... ok
+test tx_writer::shutdown_publication_tests::settling_shutdown_publishes_only_after_acquiring_fence_state_lock ... ok
+test session_manager::shutdown_line_settle_tests::line_settle_wait_returns_when_line_closes ... ok
+test session_manager::shutdown_line_settle_tests::line_settle_wait_forces_freeze_after_budget ... ok
+test session_manager::shutdown_line_settle_tests::line_settle_wait_shares_one_deadline ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running tests/actor_liveness.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/actor_liveness-533ed311d5f403cd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/admission.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/admission-49ac01d73210ea37)
+
+running 13 tests
+test flash_ticket_or_flag_reports_flashing ... ok
+test busy_rows_group_by_com_with_sorted_ops_and_flags ... ok
+test idle_freeze_rejects_admit_and_repeat_returns_same_token ... ok
+test reason_does_not_change_freeze_semantics ... ok
+test registry_admission::frozen_submit_validation_precedes_admission ... ok
+test registry_admission::human_console_submit_is_admission_exempt ... ok
+test registry_admission::set_admission_only_once ... ok
+test registry_admission::rpc_submit_holds_ticket_until_terminal ... ok
+test shutdown_freeze_is_never_thawed_by_handoff ... ok
+test thaw_only_undoes_freeze_created_by_freeze_if_idle ... ok
+test tickets_carry_kind_com_and_increasing_seq ... ok
+test registry_admission::rejected_after_admission_releases_ticket ... ok
+test gate_admit_vs_freeze_linearizable ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.49s
+
+     Running tests/arbiter.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/arbiter-3d967c7f38bb3381)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/capture_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/capture_p7-bd95800cc9d80665)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/command_exec.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/command_exec-0ae6bd2e006c4796)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/console_echo_latency.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/console_echo_latency-f30438cced1a4e40)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/console_hub.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/console_hub-41cc8e890c304838)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/console_line_limit.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/console_line_limit-147dc8639b8b4e78)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/custody.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/custody-6bdaef16d134d0e0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/deferred_bc02.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/deferred_bc02-814369309fd46a49)
+
+running 18 tests
+test dead_client_not_replayed ... ok
+test empty_append_noop ... ok
+test entry_epoch_mismatch_not_replayed ... ok
+test invalidate_reason_strings ... ok
+test invalidate_then_replay_sends_nothing_old ... ok
+test lifetime_mismatch_not_replayed ... ok
+test exact_cap_kept ... ok
+test new_lifetime_replaces_old_entry ... ok
+test new_epoch_replaces_old_entry ... ok
+test remove_client_keeps_others_order ... ok
+test overflow_deletes_whole_entry_then_new_bytes_kept ... ok
+test replay_preserves_first_insert_order_and_source ... ok
+test restore_front_drops_stale_epoch ... ok
+test overflow_isolated_per_client ... ok
+test restore_front_precedes_newer_bytes_and_clients ... ok
+test stale_epoch_bytes_never_enter_buffer ... ok
+test restore_front_overflow_deletes_entry ... ok
+test take_replay_for_only_that_client ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/drain_release.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/drain_release-8432ccaecc2c5856)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/drain_release_e2e.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/drain_release_e2e-ad6a8c785b841d39)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_dispatcher.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_dispatcher-6bfd509877cd7494)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_engine.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_engine-a75538ea41242d6f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_line_buffer.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_line_buffer-92bfbdf05fd7cb7a)
+
+running 3 tests
+test oversized_without_newline_cuts_one_chunk_per_feed ... ok
+test exactly_16384_byte_line_not_truncated_16385_is ... ok
+test line_buffer_matches_python_golden ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/event_matcher.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_matcher-1e1b9acdf17965d6)
+
+running 18 tests
+test cooldown_from_last_fire ... ok
+test cooldown_big_int_exact_not_saturated ... ok
+test max_fires_zero_never ... ok
+test matcher_exception_converges_and_stop_warns_after_2s ... ok
+test evaluate_panic_is_contained ... ok
+test groups_none_for_unparticipating ... ok
+test regex_input_capped_4096_chars ... ok
+test scope_active_foreground_string ... ok
+test unknown_pattern_kind_is_value_error ... ok
+test contains_flags_i ... ok
+test queue_overflow_drops_oldest_and_emits_event_dropped ... ok
+test multiple_rules_fire_same_line ... ok
+test groups_zero_width_optional_capture_keeps_index ... ok
+test groups_zero_width_zero_max_and_lookaround_body ... ok
+test selector_filter_com_name_only ... ok
+test replace_rules_failure_keeps_old_compiled ... ok
+test gate_order_and_debug_skipped ... ok
+test stop_join_2s_warning ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+
+     Running tests/event_schema.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_schema-eaaf597e1e2902d2)
+
+running 15 tests
+test contains_with_bad_flag_is_rejected_df08 ... ok
+test big_ints_beyond_i128_accepted ... ok
+test flags_from_string_ism_only ... ok
+test cooldown_python_int ... ok
+test handler_exactly_one ... ok
+test max_fires_bool_passes ... ok
+test name_re_allows_trailing_newline ... ok
+test name_re_constant_matches_python ... ok
+test raw_preserves_unknown_keys ... ok
+test rule_id_must_equal_derived ... ok
+test schema_version_python_eq ... ok
+test truthiness_flags ... ok
+test regex_len_512_chars ... ok
+test redos_rejects_a_plus_b_plus ... ok
+test every_python_validation_outcome_matches ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/event_scope_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_scope_p7-6eb333bc39eac496)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_store.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_store-2ace810a4a94c5b0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/expect_reboot_chained.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/expect_reboot_chained-5b31edfa7e9f3489)
+
+running 1 test
+test chained_reboot_segment_matches_python_for_40_commands ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/fence_human_raw.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/fence_human_raw-26a1b255486be586)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/file_transfer_engine.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/file_transfer_engine-ceb90920a362ca34)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/file_transfer_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/file_transfer_golden-8d0004c15da53d5d)
+
+running 4 tests
+test b64encode_has_no_trailing_newline ... ok
+test split_chunks_empty_file_yields_one_empty_chunk ... ok
+test chunk_template_lengths_match_inventory ... ok
+test every_golden_row_matches_python ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/human_line_mode.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/human_line_mode-1933ad2eca745140)
+
+running 18 tests
+test as_str_matches_python ... ok
+test basename_used ... ok
+test empty_is_line ... ok
+test env_assignments_skipped ... ok
+test double_dash_skipped ... ok
+test env_cmd_skipped ... ok
+test exec_prefix_skipped ... ok
+test ls_is_line ... ok
+test sudo_value_opt_skipped ... ok
+test sudo_vim_is_interactive ... ok
+test unclosed_quote_falls_back_to_split ... ok
+test vim_is_interactive ... ok
+test windows_backslash_path_is_interactive ... ok
+test windows_drive_relative_is_interactive ... ok
+test windows_forward_slash_still_splits ... ok
+test windows_prefix_basename_skips_sudo_and_env ... ok
+test golden_matches_python ... ok
+test golden_windows_matches_python_ntpath ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/human_tx_lane.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/human_tx_lane-8743212f7485d991)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/io_worker.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/io_worker-c563f945f5502ca6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lease_p6.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/lease_p6-f08941ad806f8c9f)
+
+running 7 tests
+test human_client_id_strips_prefix ... ok
+test is_human_by_owner_prefix ... ok
+test lease_context_never_contains_suspended_human ... ok
+test lease_state_default_is_empty ... ok
+test lease_context_shapes ... ok
+test new_lease_p6_fields_default ... ok
+test post_close_defaults ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/lease_selftest.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/lease_selftest-08728eefab8b6a44)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/line_editor.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/line_editor-fa9bb2d0c1245b32)
+
+running 20 tests
+test backspace_deletes_one_utf8_char_and_echoes ... ok
+test backspace_on_empty_no_echo ... ok
+test backspace_resets_terminator_fold ... ok
+test control_bytes_buffered_not_echoed ... ok
+test cr_and_lf_in_separate_chunks_emit_extra_empty_line ... ok
+test cr_cr_gives_empty_second_line ... ok
+test byte_16386_discards_whole_line_until_terminator ... ok
+test crlf_within_one_chunk_is_one_line ... ok
+test discarding_does_not_echo ... ok
+test exactly_16385_bytes_is_submitted_for_arbiter_to_reject ... ok
+test invalid_utf8_line_decoded_with_replace ... ok
+test lfcr_folds ... ok
+test pop_continuation_only_buffer ... ok
+test tab_echoed ... ok
+test overflow_without_terminator_still_warns ... ok
+test overflow_warning_at_trigger_byte ... ok
+test overflow_across_chunks_warns_once ... ok
+test two_overflows_in_one_chunk_warn_twice ... ok
+test golden_warn_count_matches_python ... ok
+test golden_matches_python ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/login_fsm_full.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/login_fsm_full-5aafdbe62937f35c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/login_quiet.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/login_quiet-9f343bca3cfac0d5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mailbox.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mailbox-b79af5eec1190248)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mcu_patterns_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/mcu_patterns_golden-da3622e579755f63)
+
+running 2 tests
+test default_registry_matches_python_default ... ok
+test golden_rows_match_python ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/out_ring.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/out_ring-4edbfa20284348ce)
+
+running 13 tests
+test clear_display_keeps_control ... ok
+test control_bytes_tracks_unwritten ... ok
+test control_items_are_never_dropped ... ok
+test drop_of_older_only_stays_dropped_oldest ... ok
+test drop_oldest_keeps_newest_within_cap ... ok
+test dropped_total_accumulates ... ok
+test fifo_order_mixed ... ok
+test older_dropped_before_newest_still_reports_newest ... ok
+test oversized_raw_item_keeps_tail ... ok
+test partially_written_front_is_protected ... ok
+test partially_written_front_drops_newest_reported ... ok
+test one_mib_flood_bounded ... ok
+test oversized_escaped_item_never_starts_inside_iac_pair ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ownership.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/ownership-ad7b60d14b0fffc7)
+
+running 23 tests
+test deep_nesting_balanced ... ok
+test deferred_flushed_only_on_outermost_resume ... ok
+test detach_suspended_owner_abandons_suspend_but_drop_does_not ... ok
+test extra_unbalanced_resume_is_noop ... ok
+test human_owner_during_admission_block_goes_pending ... ok
+test nested_double_suspend_resume_restores_owner ... ok
+test promote_pending_agent_owner_kept ... ok
+test promote_pending_human_requires_client ... ok
+test prune_clears_owner_only ... ok
+test reset_for_stop_keeps_flash ... ok
+test resume_promotes_pending_when_no_suspended_owner ... ok
+test route_flash_drops ... ok
+test route_owner_with_admission_blocked_defers ... ok
+test route_raw_updates_last_human_input_only_on_raw ... ok
+test route_suspended_human_defers ... ok
+test set_owner_none_clears_pending ... ok
+test set_owner_reports_change_only_when_owner_differs ... ok
+test single_suspend_resume_restores_owner ... ok
+test tcp_accept_during_admission_sets_pending_once ... ok
+test tcp_accept_during_suspend_becomes_suspended_owner ... ok
+test tcp_accept_first_gets_owner ... ok
+test tcp_accept_with_existing_owner_is_line ... ok
+test try_grant_refuses_when_pending_or_flash ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p7_skeleton.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/p7_skeleton-521255528ae95fba)
+
+running 3 tests
+test mono_secs_round_trip ... ok
+test p7_pal_and_proto_items_are_reachable ... ok
+test p7_public_items_are_reachable ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/p8_upstream_interfaces.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/p8_upstream_interfaces-26d0470489349144)
+
+running 1 test
+test compiles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/quiet_gate_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/quiet_gate_p7-757b5b175081e58b)
+
+running 10 tests
+test agent_gate_active_expires_first ... ok
+test execute_time_quiet_has_retry_after_s ... ok
+test wp56_wait_boundaries_and_clearers ... ok
+test console_unlock_profile_is_not_probe_blocked ... ok
+test wp56_banner_releases_wait_without_extending_reconfirm ... ok
+test hint_constant_matches_limits_and_golden ... ok
+test wp56_ready_reconfirm_exhaustion_is_not_held_by_wait ... ok
+test wp56_existing_bridge_gate_combines_wait_with_quiet ... ok
+test gate_responses_are_byte_identical_to_python ... ok
+test rx_sequences_match_python_golden ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/recover_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/recover_p7-1c1f2cdd2e39996f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/repo_path.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/repo_path-8408c03f7f1f011f)
+
+running 1 test
+test repo_path_prefers_sw_test_data_dir ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/reprobe.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/reprobe-8843e797fba8fe2e)
+
+running 11 tests
+test backoff_schedule_2_4_8_15_15_until_exhausted_at_10 ... ok
+test df27_post_login_timeout_is_reprobe_eligible ... ok
+test reprobe_eligibility_attached_and_detached ... ok
+test rx_not_idle_for_3s_and_single_flight ... ok
+test wp56_probe_planning_resumes_at_grace_expiry ... ok
+test bootloader_evidence_falls_back_to_uboot_prompts ... ok
+test wp56_still_valid_recheck_blocks_probe_when_wait_starts_after_collection ... ok
+test wp56_wait_does_not_burn_reprobe_attempts ... ok
+test target_still_valid_matches_python_golden_for_every_early_return ... ok
+test df27_post_login_timeout_obeys_reprobe_guards ... ok
+test prepare_decisions_match_python_golden ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/rescue.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rescue-4d558c27b89e687b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rx_observer_wiring.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rx_observer_wiring-1f585ead0acd0109)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rx_reader.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rx_reader-d5a21c75c13a9aaa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/self_test_safety.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/self_test_safety-ce640477299cfe56)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_auth_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_auth_golden-1689ed34bf563dfa)
+
+running 3 tests
+test debug_output_redacts_secrets ... ok
+test parse_env_file_matches_python_golden ... ok
+test resolve_session_auth_matches_python_golden_including_warnings ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core-244e3dbb685004fa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_console.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_console-81d2723b74a3b56d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_lease.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_lease-485767ac0356c077)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_login.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_login-ab22336dccec8e6d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_login_exc_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_login_exc_p7-cf9a05d192265baf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_quiet_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_quiet_p7-6c99c605241872a3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_core_reprobe_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_core_reprobe_p7-8485faef9efce281)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_manager.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_manager-e0f09d6b229a6982)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/shutdown_pending_waits.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/shutdown_pending_waits-57b2798dc3bcaa67)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/slice21_prereqs.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/slice21_prereqs-a90a60ba5b3b6d8b)
+
+running 1 test
+test prereq_symbols_exist ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/state_store.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/state_store-f64a0c7cf2404286)
+
+running 30 tests
+test alias_unassign_missing_false ... ok
+test alias_list_sorted_with_alias_key ... ok
+test alias_set_overwrites_in_place ... ok
+test dynamic_released_rows_retained_across_snapshots ... ok
+test corrupt_json_renamed_and_empty_state ... ok
+test corrupt_non_utf8_renamed ... ok
+test double_bom_state_json_warning_matches_python ... ok
+test materialized_row_wins_over_loaded ... ok
+test model_deltas_update_sections ... ok
+test missing_file_is_default ... ok
+test non_dict_json_is_empty_without_backup ... ok
+test python_bytes_roundtrip_exactly ... ok
+test profile_pins_and_detected_strip_tolerance ... ok
+test unreleased_removes_row ... ok
+test tolerant_fields ... ok
+test unknown_keys_dropped_on_save ... ok
+test lone_surrogate_state_json_loads_and_reproduces_python_encode_error ... ok
+test unreadable_is_state_load_error_and_file_untouched ... ok
+test state_json_line_ending_follows_python_text_mode ... ok
+test aliases_not_dict_fails_startup_like_python ... ok
+test non_dict_json_not_backed_up ... ok
+test utf16_and_utf32_state_json_load_like_python ... ok
+test utf16_utf32_decode_error_text_matches_python ... ok
+test commit_failure_returns_error ... ok
+test commit_file_mode_0600_and_trailing_newline ... ok
+test async_commit_reports_failure_then_retry_succeeds ... ok
+test released_materialize_failure_keeps_block ... ok
+test tmp_residue_ignored ... ok
+test p4_atomic_write_semantics ... ok
+test startup_always_rewrites_state_json ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/telnet_filter.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/telnet_filter-4329e535c615f94d)
+
+running 42 tests
+test bare_lf_passthrough ... ok
+test consecutive_crs_all_emitted ... ok
+test cr_emitted_immediately_at_chunk_end ... ok
+test cr_lf_folds_to_cr ... ok
+test cr_nul_folds_to_cr ... ok
+test cr_then_iac_iac_is_cr_ff ... ok
+test cr_then_iac_negotiation ... ok
+test cr_then_lf_across_boundary_swallows_lf ... ok
+test cr_then_nul_across_boundary_swallows_nul ... ok
+test dense_ff_buffer ... ok
+test do_acks_of_greeting_get_no_reply_binary ... ok
+test do_acks_of_greeting_get_no_reply_echo ... ok
+test do_acks_of_greeting_get_no_reply_sga ... ok
+test do_unsupported_option_gets_wont ... ok
+test dont_echo_gets_wont_once_only ... ok
+test escapes_ff ... ok
+test greeting_bytes ... ok
+test iac_iac_split_across_feeds ... ok
+test high_bytes_passthrough ... ok
+test iac_iac_unescapes_to_single_ff ... ok
+test interleaved_data_negotiation_cr ... ok
+test ip_is_not_ctrl_c ... ok
+test negotiation_split_across_feeds ... ok
+test no_ff_returns_same_object ... ok
+test nop_and_ayt_swallowed ... ok
+test per_client_state_isolated ... ok
+test plain_ascii ... ok
+test putty_opening_burst ... ok
+test sb_spanning_three_reads ... ok
+test sb_swallowed_entirely ... ok
+test sb_with_escaped_iac_inside ... ok
+test unsolicited_will_gets_dont_echo ... ok
+test unsolicited_will_gets_dont_naws ... ok
+test unsolicited_will_gets_dont_ttype ... ok
+test will_binary_refused_to_keep_nvt_inbound ... ok
+test will_sga_ack_gets_no_reply ... ok
+test golden_tamper_is_detected ... ok
+test wont_gets_no_reply ... ok
+test xorshift_nonzero_seed_is_reproducible ... ok
+test xorshift_zero_seed_does_not_stall ... ok
+test chunking_is_invisible ... ok
+test golden_matches_python_byte_for_byte ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/transport_stall.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/transport_stall-5557ef58379ed79b)
+
+running 13 tests
+test flood_value_not_in_detail_set_and_never_rx_is_not_stall ... ok
+test login_detail_attached_when_not_flipped ... ok
+test never_rx_hint_describes_observation_without_diagnosing_cause ... ok
+test never_rx_requires_zero_raw_counters ... ok
+test refine_attaches_never_rx_hint_only_for_prompt_unavailable_without_any_rx ... ok
+test hint_text_is_byte_identical ... ok
+test never_rx_golden_table_and_hint_text ... ok
+test refine_regressing_rx_counter_is_not_zero_rx ... ok
+test refinable_and_classify_golden_table ... ok
+test refine_flips_only_when_zero_rx_and_frozen_30s_and_warns_once ... ok
+test refine_without_real_path_uses_dash_and_generic_hint ... ok
+test rx_before_none_returns_err_without_detail ... ok
+test wal_meta_rx_age_rounded ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/transport_stall_wiring_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/transport_stall_wiring_p7-4bdd30abc0146572)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/tx_writer.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/tx_writer-bc025220ad044088)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wal_writer.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/wal_writer-3f9824a0673f3def)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_daemon-0c8bc6558568944b)
+
+running 12 tests
+test code_identity::tests::absent_executable_or_manifest_has_no_fingerprint_or_path ... ok
+test code_identity::tests::manifest_fingerprint_is_captured_once_with_bundle_root ... ok
+test code_identity::tests::missing_manifest_fingerprint_stays_unknown_without_fallback ... ok
+test code_identity::tests::unreadable_manifest_keeps_fingerprint_unknown ... ok
+test daemon_main::tests::negative_numbers_are_values_not_options ... ok
+test daemon_main::tests::help_matches_argparse_at_default_width ... ok
+test daemon_main::tests::usage_wraps_like_argparse ... ok
+test daemon_main::tests::yaml_exception_names_follow_pyyaml_classes ... ok
+test framing::tests::send_timeout_retry_follows_pal_retryability ... ok
+test framing::tests::trim_matches_python_strip ... ok
+test launcher::tests::current_release_rejects_parent_traversal ... ok
+test launcher::tests::current_release_resolves_manifest_from_memfs ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serialwrapd-718b691c587a4f8d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cap_windows_com_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/cap_windows_com_p7-9d2097b76cfc8754)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/daemon_process.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/daemon_process-f6688b1dbb2c686c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/deferred_methods.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/deferred_methods-6cb04c009b27cc8d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dispatch.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/dispatch-58c5e9491e040be1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_lifecycle.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_lifecycle-4596ee844bfec2c0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/event_rpc.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/event_rpc-9163b809357ce2c2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/framing.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/framing-b4434458c7bb9346)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/health_multi_open_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/health_multi_open_p7-92aaa17249d27d0f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/launcher.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/launcher-958c66101f5e55f5)
+
+running 18 tests
+test cap_windows_native__launcher_gui_subsystem ... ignored, 原生 Windows 專用（PE Subsystem 與無 console 啟動）；由 windows_native capability gate 執行
+test cap_windows_native__launcher_parent_kill_kills_child ... ignored, 原生 Windows 專用（Job Object kill-on-close）；由 windows_native capability gate 執行
+test launcher_argv_preserves_shell_argument_containing_slash ... ok
+test launcher_argv_matches_multi_open_rule2 ... ok
+test launcher_argv_python_entry_absolute_and_tail_preserved ... ok
+test launcher_rejects_bare_program_that_would_search_path ... ok
+test dispatch_to_rust_daemon_for_dev_build_and_rust_manifest ... ok
+test manifest_absent_false_when_manifest_unreadable ... ok
+test manifest_absent_false_when_pointer_exists_but_target_missing ... ok
+test manifest_absent_true_only_for_dev_build_without_pointer_or_manifest ... ok
+test manifest_absent_false_when_manifest_present_for_python_and_rust ... ok
+test executable_file_busy_retries_until_spawn_succeeds ... ok
+test launcher_process_start_error_names_program_without_manifest_label ... ok
+test launcher_exit_code_passthrough ... ok
+test launcher_posix_exec_replaces_process ... ok
+test launcher_current_release_pointer_selects_version_manifest ... ok
+test launcher_rejects_rust_implementation_in_stage1 ... ok
+test launcher_manifest_errors_do_not_expose_debug_variant ... ok
+
+test result: ok. 16 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/restart_after_commit.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/restart_after_commit-73b1038f850e7fea)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rpc_console.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rpc_console-646d165f28c78b7b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/self_test_safety.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/self_test_safety-721f20e23817ea24)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/serial_console_excludes.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serial_console_excludes-0763fe2d7f1778a3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/session_rpc_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/session_rpc_p7-aa8c4e594343a349)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/windows_console_native.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/windows_console_native-b996e33b8fe7bb88)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_pal-06ba22b7fa374566)
+
+running 61 tests
+test com0com::tests::lists_complete_pairs_from_registry_without_setupc ... ok
+test com0com::tests::ignores_malformed_or_incomplete_setupc_rows ... ok
+test com0com::tests::setupc_command_uses_payload_directory_and_noninteractive_wait_args ... ok
+test com0com::tests::registry_errors_are_returned_for_caller_to_handle ... ok
+test com0com::tests::validates_com_port_names ... ok
+test com0com::tests::parses_complete_com0com_pairs ... ok
+test console_pty::posix::tests::cap_posix_pty__new_slave_speed_not_b0 ... ignored, cap:posix_pty
+test console_pty::posix::tests::cap_posix_pty__zero_timeout_reads_ready_data_and_wake ... ignored, cap:posix_pty
+test console_pty::posix::tests::external_peer_held_paths_fail_closed_when_unknown ... ok
+test osstr::tests::os_string_from_bytes_preserves_invalid_posix_bytes ... ok
+test rpc_transport::posix::review_regression_tests::clamped_poll_timeout_does_not_finish_a_later_deadline ... ok
+test rpc_transport::posix::review_regression_tests::expired_send_deadline_returns_timeout ... ok
+test fs_ops::posix::tests::atomic_write_temp_file_is_close_on_exec ... ok
+test rpc_transport::posix::review_regression_tests::only_einprogress_is_treated_as_pending_connect ... ok
+test rpc_transport::tests::py_repr_matches_python ... ok
+test serial::posix::tests::cap_posix_pty__dropping_close_token_keeps_reader_fd_open ... ignored, cap:posix_pty
+test serial::posix::tests::cap_posix_pty__zero_timeout_reads_ready_data_and_wake ... ignored, cap:posix_pty
+test serial::posix::tests::accept_unverified_warning_matches_python_template ... ok
+test serial::posix::tests::close_sequence_close_fd_failure ... ok
+test serial::posix::tests::close_sequence_nxcl_hangup_errno_is_cleared ... ok
+test serial::posix::tests::close_sequence_nxcl_other_errno_still_closes ... ok
+test serial::posix::tests::close_sequence_order_nxcl_before_close ... ok
+test serial::posix::tests::debug_tx_write_count_tracks_raw_syscall ... ok
+test serial::posix::tests::holder_scan_missing_proc_root_is_permission ... ok
+test serial::posix::tests::holder_unknown_only_when_no_pids ... ok
+test serial::posix::tests::mirror_with_never_writes_b0_in_either_direction ... ok
+test serial::posix::tests::holder_scan_unreadable_proc_is_unknown ... ok
+test serial::posix::tests::holder_scan_excludes_self_and_matches_rdev ... ok
+test serial::posix::tests::holder_scan_permission ... ok
+test serial::posix::tests::invalid_serial_fd_is_a_poll_wait_error ... ok
+test serial::posix::tests::mirror_with_writes_slave_speeds_to_serial ... ok
+test serial::posix::tests::poll_rc_negative_is_wait_error_not_read_error ... ok
+test serial::posix::tests::serial_read_eio_is_an_error_not_eof ... ok
+test serial::posix::tests::termios_bits_7e2 ... ok
+test serial::posix::tests::termios_bits_8n1_rtscts ... ok
+test serial::posix::tests::open_failure_after_excl_runs_nxcl_before_close ... ok
+test serial::posix::tests::mirror_with_tcgetattr_failure_uses_fallback_else_ignored ... ok
+test serial::posix::tests::termios_odd ... ok
+test serial::posix::tests::post_lock_holder_verdict_matrix ... ok
+test serial::posix::tests::unknown_baud_falls_back_115200 ... ok
+test serial::posix::tests::vmin_vtime_untouched ... ok
+test serial::posix::tests::wp59_open_partial_other_uid_has_no_warning ... ok
+test serial::posix::tests::write_retries_eintr_without_losing_result ... ok
+test serial::posix::tests::xonxoff_ignored_on_posix ... ok
+test signal::posix::tests::failed_signal_thread_spawn_restores_previous_mask ... ok
+test signal::posix::tests::repeated_stop_signal_only_logs ... ok
+test sysenv::posix::tests::retry_buffer_grows_after_erange ... ok
+test traits::pal_error_ctor_tests::cancelled_uses_cancelled_kind_and_ecanceled_code ... ok
+test traits::pal_error_ctor_tests::from_errno_keeps_code_and_maps_python_exception_names ... ok
+test traits::pal_error_ctor_tests::invalid_uses_invalid_input_kind_and_einval_code ... ok
+test traits::pal_error_ctor_tests::not_found_keeps_py_message_and_maps_to_file_not_found ... ok
+test traits::pal_error_ctor_tests::timed_out_without_code_maps_to_timeout_error ... ok
+test wal_fs::posix::tests::link_eperm_with_absent_destination_falls_back_to_rename ... ok
+test wal_fs::posix::tests::atomic_einval_falls_back_to_hard_link_then_unlink ... ok
+test wal_fs::posix::tests::link_eperm_with_existing_destination_returns_exists_for_suffix ... ok
+test wal_fs::posix::tests::source_unlink_failure_rolls_back_the_created_destination_link ... ok
+test tty_identity::tests::same_tty_table ... ok
+test sysenv::posix::tests::retry_buffer_stops_at_one_megabyte ... ok
+test wal_fs::posix::tests::writes_initiate_async_writeback_every_chunk ... ok
+test sysenv::posix::tests::merged_runner_preserves_stdout_and_stderr_write_order ... ok
+test conformance::pty_fd_tests::pty_pair_fds_are_not_inherited_by_spawned_children ... ok
+
+test result: ok. 57 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/com0com.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/com0com-4877f3797594b861)
+
+running 5 tests
+test ignores_malformed_or_incomplete_setupc_rows ... ok
+test lists_complete_pairs_from_registry_without_setupc ... ok
+test parses_complete_com0com_pairs ... ok
+test registry_errors_are_returned_for_caller_to_handle ... ok
+test validates_com_port_names ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/console_conformance.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/console_conformance-3013f97f53fb3386)
+
+running 34 tests
+test cap_posix_pty__external_close_does_not_eof_master ... ignored, cap:posix_pty
+test cap_posix_pty__has_external_peer_semantics ... ignored, cap:posix_pty
+test cap_posix_pty__held_slave_paths_sees_external_holder ... ignored, cap:posix_pty
+test cap_posix_pty__mux_mixed_pty_and_tcp ... ignored, cap:posix_pty
+test cap_posix_pty__native_console_suite ... ignored, cap:posix_pty
+test cap_posix_pty__pty_slave_is_raw_and_master_nonblocking ... ignored, cap:posix_pty
+test cap_posix_pty__try_write_full_returns_zero ... ignored, cap:posix_pty
+test cap_windows_com__console_com0com_exclusive ... ignored, cap:windows_com
+test cap_windows_com__console_com0com_no_modem_forward ... ignored, cap:windows_com
+test cap_windows_com__console_com0com_roundtrip ... ignored, cap:windows_com
+test com0com_unsupported_on_posix ... ok
+test console_reaper_counts_same_inode_pts ... ok
+test console_reaper_counts_non_devpts_mknod_alias ... ok
+test console_reaper_missing_proc_returns_none ... ok
+test console_reaper_does_not_stat_non_dev_links ... ok
+test console_reaper_ignores_other_namespace_same_name_pts ... ok
+test console_reaper_skips_dev_link_without_identity ... ok
+test fake_io_modes_and_refs ... ok
+test listener_readable_reports_acceptable ... ok
+test mux_reports_readable_and_hangup ... ok
+test mux_handle_from_foreign_pal_rejected ... ok
+test select_console_kind_table ... ok
+test tcp_accept_sets_nodelay_and_label_shape ... ok
+test tcp_accepted_socket_has_nodelay ... ok
+test tcp_console_binds_loopback_ephemeral_and_peer_eof ... ok
+test tcp_listener_reuseaddr ... ok
+test winsock_error_message_format ... ok
+test tcp_try_write_never_blocks ... ok
+test tcp_wouldblock_maps_to_zero ... ok
+test windows_console_backends_have_no_panicking_stubs ... ok
+test mux_waker_wakes_wait ... ok
+test d01_symlink_scan_detects_planted_violation ... ok
+test fake_console_suite ... ok
+test mux_write_interest_toggles ... ok
+
+test result: ok. 24 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/device_source.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/device_source-f16d6243308a82d5)
+
+running 26 tests
+test bluetooth_double_exclusion_keeps_enumeration_order ... ok
+test bt_cache_ttl_5s ... ok
+test bt_ports_walk_recursive_portname ... ok
+test serialcomm_missing_key_is_empty ... ok
+test allowlist_does_not_let_by_path_replace_deduplicated_by_id ... ok
+test allowlist_filters_by_id_exactly ... ok
+test watcher_diff_appends_changed_after_added_and_removed ... ok
+test native_device_factory_prefers_by_id_for_shared_real_path ... ok
+test scan_skips_missing_dirs_and_includes_regular_files ... ok
+test native_device_factory_uses_selection_and_exact_allowlist ... ok
+test by_id_wins_over_by_path_for_same_tty_and_sorted_names ... ok
+test watcher_initial_scan_returns_snapshot_or_source_error ... ok
+test watcher_reports_device_removed_after_initial_scan ... ok
+test windows_allowlist_cannot_resurrect_excluded_com ... ok
+test windows_allowlist_matches_complete_com_name ... ok
+test watcher_uses_initial_snapshot_as_baseline ... ok
+test windows_scan_applies_bthenum_exclude_coms_and_bthmodem ... ok
+test windows_scan_maps_real_path ... ok
+test watcher_stop_interrupts_full_event_queue ... ok
+test watcher_delta_not_lost_when_consumer_rejects ... ok
+test watcher_scan_failure_does_not_stop_thread ... ok
+test watcher_tick_panic_isolated ... ok
+test watcher_poll_wait_uses_fake_clock_and_stop_interrupts_it ... ok
+test watcher_emits_delta_only_when_changed ... ok
+test watcher_stop_is_bounded_when_scan_is_slow ... ok
+test watcher_stop_bounded_2s ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s
+
+     Running tests/exec_delegate.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/exec_delegate-0616ea46ecbcb643)
+
+running 4 tests
+test cap_interactive_desktop__exec_or_wait_ctrl_c ... ignored, cap:interactive_desktop
+test exec_or_wait_reports_missing_program ... ok
+test exec_or_wait_propagates_exit_code_and_env ... ok
+test delegate_ready_rejects_child_stopped_before_exec ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/fakes_selftest.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/fakes_selftest-c2dbd7c2d2501b3d)
+
+running 36 tests
+test clock_advance_saturates_at_max ... ok
+test block_until_cancel_returns_bytes_before_cancel ... ok
+test deny_access_maps_to_access_denied ... ok
+test drop_without_close_clears_open ... ok
+test close_requires_reader_and_writer_and_counts_once ... ok
+test block_forever_release_during_submit_window_is_not_lost ... ok
+test fail_close_reports_error ... ok
+test fail_close_leaves_held ... ok
+test fake_clock_subscribe_notified_on_advance ... ok
+test fake_clock_sleep_wakes_on_advance_and_wall_jump_keeps_mono ... ok
+test fake_platform_unconfigured_component_panics_not_real_os ... ok
+test fake_sysenv_records_calls_and_scripted_rc ... ok
+test fake_writer_revoking_gate_never_submits ... ok
+test fake_writer_revoking_gate_with_error_and_unknown ... ok
+test mem_stream_roundtrip ... ok
+test mem_stream_write_to_closed_peer_fails ... ok
+test on_tx_match_echoes_nonce ... ok
+test on_tx_match_panics_on_unsupported_regex ... ok
+test fake_revoke_after_partial_stops_tail ... ok
+test p3_alias_still_compiles ... ok
+test removed_device_read_errors ... ok
+test second_open_while_held_is_held_with_unknown_holder ... ok
+test unknown_step_reports_unknown ... ok
+test wal_fs_non_writable_dir_prevents_file_creation ... ok
+test wal_fs_partial_write_reports_sent_and_keeps_prefix ... ok
+test unconfigured_native_components_panic_not_real_os ... ok
+test partial_write_then_error_reports_confirmed_bytes_only ... ok
+test wal_fs_pending_delete_with_external_reader ... ok
+test pause_next_close_holds_close_until_released ... ok
+test wal_fs_external_unlink_keeps_handle ... ok
+test wal_fs_pause_after_write_is_visible_and_one_shot ... ok
+test reader_woken_by_waker ... ok
+test block_until_cancel_then_unknown_reports_unknown_after_cancel ... ok
+test on_tx_match_handles_chunked_write_and_no_premature_reply ... ok
+test on_tx_reply_pushes_rx_once ... ok
+test pause_must_not_succeed_without_release ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.51s
+
+     Running tests/flash_pty.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/flash_pty-80f9a3c6c988206f)
+
+running 16 tests
+test fake_console_clone_writer_try_write_eagain_is_ok_zero ... ok
+test fake_console_factory_records_flash_ops ... ok
+test cloned_console_factory_shares_flash_state ... ok
+test flash_console_io_preserves_mux_and_writer_behavior ... ok
+test line_control_survives_split_and_handle_delegates ... ok
+test mirror_falls_back_when_slave_speed_unset ... ok
+test mirror_never_writes_b0_to_serial ... ok
+test posix_pty::cap_posix_pty__clone_writer_try_write_eagain_is_ok_zero ... ignored, cap:posix_pty
+test posix_pty::cap_posix_pty__create_pty_preserves_kernel_default_speed ... ignored, cap:posix_pty
+test posix_pty::cap_posix_pty__tty_setraw_matches_cpython_setraw ... ignored, cap:posix_pty
+test posix_pty::cap_posix_pty__wait_readable_woken_by_waker ... ignored, cap:posix_pty
+test mirror_writes_nonzero_slave_speed ... ok
+test link_refuses_to_replace_directory ... ok
+test link_replaces_existing_symlink_and_makedirs ... ok
+test windows_flash_caps_unsupported ... ok
+test fake_wait_readable_woken_ready_timeout ... ok
+
+test result: ok. 12 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/fs_lock.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/fs_lock-f79b37e95a0e18d3)
+
+running 13 tests
+test cross_process_lock_holder_helper ... ok
+test copy_preserving_copies_file_contents ... ok
+test copy_preserving_and_copy_tree_accept_readonly_files ... ok
+test file_lock_nonblocking_contention_wouldblock ... ok
+test copy_tree_follows_source_file_symlinks_and_rejects_existing_destination ... ok
+test realfs_copy_tree_matches_native_destination_and_symlink_contract ... ok
+test symlink_or_copy_dir_replaces_real_dir ... ok
+test symlink_or_copy_dir_creates_missing_link_parent ... ok
+test copy_tree_and_remove_tree ... ok
+test write_mkdirs_replace_and_remove_file_operate_on_paths ... ok
+test read_link_set_mode_sync_dir_and_symlink_file_follow_contract ... ok
+test atomic_write_uses_expected_modes_and_removes_failed_temp_files ... ok
+test file_lock_cross_process ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+     Running tests/fs_ops_p7.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/fs_ops_p7-223a07dca6edff7b)
+
+running 8 tests
+test file_io_timeout_preserves_errno_strerror_and_full_filename ... ok
+test file_size_none_when_missing ... ok
+test open_append_error_message_has_quoted_path ... ok
+test mkdirs_exist_ok ... ok
+test remove_file_if_exists_missing_is_false ... ok
+test create_truncate_text_uses_platform_newline ... ok
+test create_truncate_overwrites_stale_tmp ... ok
+test open_append_appends_and_creates ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/fs_read.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/fs_read-272bf43909de28d2)
+
+running 5 tests
+test exists_and_is_dir_follow_os_path_semantics ... ok
+test exists_follows_symlinks_like_os_path_exists ... ok
+test read_missing_file_is_not_found ... ok
+test list_dir_returns_entry_names ... ok
+test read_returns_file_bytes_unchanged ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/handler_spawner.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/handler_spawner-d36d360168da11f2)
+
+running 17 tests
+test native_abort_terminates_tree ... ok
+test native_child_signal_mask_is_empty_even_if_spawner_blocks_term ... ok
+test native_cmd_shell_quotes ... ok
+test native_env_order_is_spec_order ... ok
+test native_huge_timeout_overflow_is_python_like ... ok
+test native_completes ... ok
+test native_env_cleared ... ok
+test native_huge_timeout_overflow_keeps_pipes_open ... ok
+test native_inherits_only_stdio ... ok
+test native_spawn_failure ... ok
+test native_spawn_enoexec_is_python_like ... ok
+test native_tail_bounded ... ok
+test native_timeout_kills_background_job_when_spawner_blocks_term ... ok
+test native_timeout_kills_tree ... ok
+test py_communicate_timeout_overflow_threshold ... ok
+test py_returncode_matches_python_popen ... ok
+test shell_argv_and_env_keys_by_platform ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.89s
+
+     Running tests/holder_shape.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/holder_shape-5b8614b3658f4e58)
+
+running 10 tests
+test wp59_health_scan_keeps_fd_dir_permission_classification ... ok
+test wp59_identified_holder_is_retained_with_other_uid_fd_dir_denial ... ok
+test wp59_other_uid_denial_and_other_io_error_are_unknown_in_any_order ... ok
+test wp59_open_accepts_partial_other_uid_without_warning ... ok
+test wp59_other_uid_fd_dir_unlistable_is_partial_not_unknown ... ok
+test wp59_other_uid_unreadable_fd_is_partial_not_unknown ... ok
+test wp59_same_uid_and_other_uid_fd_dir_denials_are_permission_in_any_order ... ok
+test wp59_unknown_owner_fd_dir_unlistable_stays_permission ... ok
+test wp59_same_uid_unreadable_fd_stays_permission ... ok
+test wp59_unknown_owner_unreadable_fd_stays_permission ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/legacy_supervision.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/legacy_supervision-b9d3a55e4dd300f8)
+
+running 29 tests
+test cgroup_classification_distinguishes_foreign_service_units ... ok
+test fake_proc_cgroup_is_scriptable ... ok
+test fake_proc_details_follow_liveness ... ok
+test fake_service_main_pid_and_enabled_are_scriptable ... ok
+test holder_scan_partial_requires_non_empty_uninspectable_list ... ok
+test is_enabled_mapping_distinguishes_disabled_masked_and_static ... ok
+test non_systemd_backends_do_not_claim_enabled_or_main_pid ... ok
+test posix_proc_details_reads_ppid_uid_exe_argv_and_start_ticks ... ok
+test posix_proc_cgroup_reads_proc_pid_cgroup ... ok
+test posix_serialwrapd_holder_scan_keeps_permission_for_uninspectable_daemon ... ok
+test posix_uart_holder_scan_covers_any_same_uid_process_and_skips_other_uids ... ok
+test posix_uart_holder_scan_mixed_fd_entry_permission_denied_still_blocks ... ok
+test posix_uart_holder_scan_process_exiting_during_scan_is_not_a_failure ... ok
+test posix_uart_holder_scan_partial_still_lists_readable_holder ... ok
+test posix_uart_holder_scan_reports_setuid_uninspectable_process_as_partial ... ok
+test python_daemon_script_detection ... ok
+test posix_uart_holder_scan_reports_uninspectable_same_uid_processes_as_partial ... ok
+test posix_uart_holder_scan_target_permission_denied_still_blocks ... ok
+test python_interpreter_detection ... ok
+test systemd_system_query_enabled_and_main_pid_never_use_sudo ... ok
+test systemd_main_pid_zero_means_no_main_process ... ok
+test uninspectable_snapshot_matches_pid_and_start_ticks_and_fails_closed ... ok
+test posix_uart_holder_scan_uninspectable_process_with_unknown_uid_still_blocks ... ok
+test systemd_query_enabled_uses_is_enabled_not_is_active ... ok
+test posix_uart_holder_scan_vanished_target_is_not_a_failure ... ok
+test posix_uart_holder_scan_unknown_error_still_blocks ... ok
+test posix_uart_holder_scan_treats_all_fd_entries_denied_as_uninspectable ... ok
+test uninspectable_snapshot_from_failed_scan_admits_nothing ... ok
+test posix_uart_holder_scan_mixed_uid_uninspectable_process_still_blocks ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/lock.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/lock-c0a7d02a9e1e6aac)
+
+running 14 tests
+test live_socket_under_other_lock_path_is_already_running_even_via_unix_url ... ok
+test signal_extra_channel_stops_wait ... ok
+test socket_probe_preserves_symlink_parent_resolution_order ... ok
+test normalize_for_compare_cases ... ok
+test dangling_socket_symlink_is_not_unlinked ... ok
+test stale_socket_is_unlinked_then_acquired ... ok
+test lock_file_mode_0600 ... ok
+test second_acquire_same_lock_is_already_running_and_pid_written ... ok
+test lock_conformance_suite ... ok
+test posix_threads_spawned_after_install_inherit_mask ... ok
+test socket_probe_eacces_is_socket_unavailable ... ok
+test posix_sigterm_stops_wait_in_child ... ok
+test lock_path_alias_matches_python_home_expansion_and_unix_url ... ok
+test lock_conformance_suite_survives_concurrent_spawns ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.87s
+
+     Running tests/oserror_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/oserror_golden-669f00c3d8d59bea)
+
+running 5 tests
+test errno_names_match_golden ... ok
+test file_enoent_matches_golden ... ok
+test file_eacces_matches_golden ... ok
+test file_isdir_matches_golden ... ok
+test listdir_enoent_matches_golden ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/osstr.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/osstr-dae2544158c6a785)
+
+running 4 tests
+test invalid_bytes_become_surrogateescape_code_points ... ok
+test join_restores_original_bytes_exactly ... ok
+test join_of_text_only_matches_utf8 ... ok
+test valid_utf8_is_single_text_piece ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/proc_holders_namespace.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/proc_holders_namespace-e042ca2872baef7c)
+
+running 21 tests
+test alias_link_same_inode_counts ... ok
+test devpts_equal_rdev_different_inode_not_holder ... ok
+test exclude_pid_and_non_numeric_entries_skipped ... ok
+test fd_dir_listdir_errors_permission_then_unknown ... ok
+test fd_stat_not_found_skipped ... ok
+test fd_stat_permission_sets_permission_status ... ok
+test foreign_namespace_same_string_not_holder ... ok
+test holder_found_with_partial_permission_is_not_unknown ... ok
+test mixed_foreign_and_true_holder_reports_only_true ... ok
+test multi_open_foreign_namespace_same_string_not_reported ... ok
+test multi_open_non_devpts_mknod_alias_reported_under_caller_path ... ok
+test multi_open_same_inode_reported_under_caller_path ... ok
+test multi_open_tty_stat_failure_skips_tty_and_fd_dir_errors_classified ... ok
+test non_devpts_char_device_equal_rdev_is_alias_holder ... ok
+test proc_listdir_error_is_permission ... ok
+test same_inode_holder_still_counts ... ok
+test same_name_pts_other_devpts_not_holder ... ok
+test same_tty_matrix ... ok
+test posix_proc_scan_tty_holders_matches_alias_by_inode ... ok
+test target_stat_oserror_is_holder_unknown ... ok
+test target_stat_permission_error_is_holder_unknown_permission ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/proc_scan.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/proc_scan-1166c13d972fae9e)
+
+running 29 tests
+test extract_socket_equals_form_and_trailing_flag ... ok
+test identity_alive_detects_pid_reuse ... ok
+test is_serialwrapd_rule1_basename ... ok
+test is_serialwrapd_rule2_py_suffix_anywhere ... ok
+test is_serialwrapd_rule3_requires_slash ... ok
+test is_serialwrapd_rule4_module_form ... ok
+test incomplete_proc_stat_is_conservatively_alive ... ok
+test is_serialwrapd_windows_exe_case_insensitive ... ok
+test launcher_parent_cycle_does_not_merge_processes ... ok
+test missing_proc_stat_is_not_alive ... ok
+test posix_multi_open_holder_scan_skips_unstatable_target_like_detect_multi_open ... ok
+test pid_and_identity_alive_handle_non_utf8_comm_and_matching_ticks ... ok
+test pid_alive_false_for_zombie ... ok
+test posix_scan_missing_root_is_scan_failure ... ok
+test posix_tty_holder_scan_reports_permission_status ... ok
+test posix_scan_reads_fake_proc_root_sorted_by_pid ... ok
+test posix_tty_holder_scan_ignores_unrelated_tty_file ... ok
+test posix_tty_holder_scan_reports_unknown_on_unreadable_fd_tree ... ok
+test posix_tty_holder_scan_reports_matching_pid_and_ok_status ... ok
+test posix_tty_holder_scan_reports_unknown_when_target_unstatable ... ok
+test reused_launcher_pid_does_not_swallow_launcher_child ... ok
+test windows_launcher_only_counts_one ... ok
+test windows_launcher_and_python_child_count_as_one_daemon ... ok
+test unreadable_proc_stat_is_conservatively_alive ... ok
+test reused_parent_pid_does_not_swallow_child ... ok
+test windows_pyinstaller_onefile_pair_counts_as_one_daemon ... ok
+test windows_launcher_with_unknown_creation_time_is_kept_without_ticks ... ok
+test windows_unreadable_launcher_cmdline_kept_as_unknown_socket ... ok
+test pid_alive_self_true_and_reaped_false ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/process_ctl.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/process_ctl-618cf4a6b903c596)
+
+running 7 tests
+test call_foreground_returns_exit_code ... ok
+test call_foreground_returns_negative_signal_status ... ok
+test spawn_daemon_poll_preserves_signal_exit_status ... ok
+test spawn_daemon_detached_new_session ... ok
+test poll_treats_echild_as_exited_when_sigchld_is_ignored ... ok
+test spawn_daemon_closes_inherited_non_cloexec_fds_in_both_modes ... ok
+test spawn_daemon_poll_is_nonblocking_and_returns_exit_code ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/process_tunnel.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/process_tunnel-71aac21a49e4840c)
+
+running 11 tests
+test alive_false_after_pid_reuse_ticks_mismatch ... ok
+test posix_rejects_invalid_pid_and_process_group_values ... ok
+test supports_control_master_by_platform ... ok
+test stderr_tail_returns_last_500_bytes_decoded ... ok
+test posix_spawn_detached_reports_missing_and_non_executable_programs ... ok
+test posix_spawn_detached_does_not_inherit_non_cloexec_parent_fds ... ok
+test posix_alive_is_false_after_child_exits ... ok
+test posix_alive_is_true_for_a_running_child ... ok
+test spawn_detached_no_pipes_stdout_to_log ... ok
+test posix_terminate_escalates_and_waits_for_term_ignoring_group ... ok
+test posix_terminate_kills_whole_group_including_grandchild ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/registry_view.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/registry_view-abf3358669faf580)
+
+running 4 tests
+test exclude_bluetooth_deduplicates_after_bluetooth_filtering ... ok
+test exclude_bluetooth_matches_python_rules_and_keeps_order ... ok
+test read_bt_ports_reads_fake_registry_values_and_swallows_errors ... ok
+test registry_view_posix_unsupported ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/review_regressions.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/review_regressions-210393c8a74c5b25)
+
+running 1 test
+test scripted_delay_advances_fake_clock_then_returns_reply ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rpc_client_conformance.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rpc_client_conformance-c2810804e6451640)
+
+running 7 tests
+test unix_enoent_matches_python_message ... ok
+test unix_path_too_long_has_no_errno ... ok
+test unix_len_107_vs_108 ... ok
+test unix_fixture_rows_match_python ... ok
+test recv_times_out_per_call ... ok
+test resolve_tcp_gai_matches_python ... ok
+test tcp_refused_and_gai_and_timeout0_match_python ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests/rpc_listener.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rpc_listener-71a53884900b822c)
+
+running 9 tests
+test tcp_non_loopback_rejected_verbatim ... ok
+test tcp_loopback_accepts ... ok
+test uds_close_removes_socket ... ok
+test uds_existing_file_unlinked ... ok
+test uds_missing_parent_not_created ... ok
+test uds_existing_socket_unlinked ... ok
+test uds_mode_0660_baseline ... ok
+test rpc_listener_conformance_suite ... ok
+test uds_accept_is_bounded ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/select.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/select-9299bda1f0571c03)
+
+running 1 test
+test select_backend_matches_platform_backends ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/serial_posix.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serial_posix-bf74113504f827ff)
+
+running 19 tests
+test cap_posix_pty__accept_unverified_registers_unknown_holder_device ... ignored, cap:posix_pty
+test cap_posix_pty__blocked_write_cancel_returns_partial_completed ... ignored, cap:posix_pty
+test cap_posix_pty__conformance_suite ... ignored, cap:posix_pty
+test cap_posix_pty__external_plain_open_after_tiocexcl_is_ebusy ... ignored, cap:posix_pty
+test cap_posix_pty__external_plain_open_before_daemon_is_held ... ignored, cap:posix_pty
+test cap_posix_pty__native_attach_spawn_process_tunnel ... ignored, cap:posix_pty
+test cap_posix_pty__native_attach_spawn_sysenv ... ignored, cap:posix_pty
+test cap_posix_pty__open_failure_after_tiocexcl_clears_excl ... ignored, cap:posix_pty
+test cap_posix_pty__own_child_inherited_tty_is_not_foreign_holder ... ignored, cap:posix_pty
+test cap_posix_pty__probe_close_reopen_with_master_open ... ignored, cap:posix_pty
+test cap_posix_pty__reader_woken_within_50ms ... ignored, cap:posix_pty
+test cap_posix_pty__second_open_in_process_is_held ... ignored, cap:posix_pty
+test cap_posix_pty__wp59_partial_scan_not_registered_unknown ... ignored, cap:posix_pty
+test conflict_holder_unknown_when_no_pids ... ok
+test plain_holder_child ... ignored, helper:plain_holder_child
+test flock_eacces_is_held ... ok
+test open_errno_maps_like_python ... ok
+test serial_backend_env_values ... ok
+test fakes_conformance_suite ... ok
+
+test result: ok. 5 passed; 0 failed; 14 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+     Running tests/serial_posix_process.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serial_posix_process-25d1c2f291fd5393)
+
+running 7 tests
+test cap_posix_pty__concurrent_wake_reaches_reader_and_writer ... ignored, cap:posix_pty
+test cap_posix_pty__fd_not_inherited_by_child ... ignored, cap:posix_pty
+test cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open ... ignored, cap:posix_pty
+test cap_posix_pty__release_then_external_plain_open_succeeds ... ignored, cap:posix_pty
+test cap_posix_pty__second_process_open_is_held ... ignored, cap:posix_pty
+test cap_posix_pty__two_symlinks_same_tty_is_held ... ignored, cap:posix_pty
+test cap_sys_admin__tiocexcl_bypass_documented ... ignored, cap:posix_pty
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/serial_windows.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serial_windows-7f2dc21c43e4522e)
+
+running 9 tests
+test access_denied_is_not_a_holder_claim ... ok
+test comm_timeouts_follow_pyserial_constants ... ok
+test dcb_flags_clear_inherited_error_and_null_modes ... ok
+test dcb_matches_pyserial_defaults_rtscts ... ok
+test device_name_normalization ... ok
+test missing_com_error_code_maps_to_not_found ... ok
+test overlapped_completion_mapping ... ok
+test read_chunk_drains_bytes_waiting_after_the_first_byte ... ok
+test read_wait_and_operation_errors_keep_distinct_sources ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/service_ctl.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/service_ctl-71fa5e3a4f8bcc7e)
+
+running 48 tests
+test cap_supervisor_runtime__systemd_hold_blocks_restart_on_failure ... ignored, cap:supervisor_runtime
+test on_demand_hold_is_noop_record ... ok
+test composite_service_ctl_dispatches_and_rejects_unsupported_modes ... ok
+test on_demand_returns_no_systemd_shape ... ok
+test shell_join_split_windows_roundtrip_golden ... ok
+test supervision_controllers_set_enabled_and_uninstall_use_expected_argv ... ok
+test supervision_mode_parse_roundtrip ... ok
+test systemd_install_register_held_never_enables_or_starts ... ok
+test systemd_query_maps_is_active ... ok
+test systemd_hold_verify_mismatch_reverts_and_fails ... ok
+test systemd_system_privileged_without_sudo_returns_needs_sudo_and_runs_nothing ... ok
+test systemd_system_hold_rollback_rmdirs_dropin_dir_best_effort ... ok
+test systemd_hold_over_existing_dropin_does_not_record_post_hold_values ... ok
+test systemd_system_release_rmdirs_dropin_dir_ignoring_non_empty ... ok
+test systemd_home_and_staging_paths_prefer_home_over_passwd_home ... ok
+test systemd_system_start_with_sudo_prefixes_sudo ... ok
+test systemd_system_hold_without_sudo_needs_sudo ... ok
+test systemd_release_removes_dropin_and_restores ... ok
+test systemd_system_status_never_uses_sudo ... ok
+test systemd_user_hold_rollback_removes_empty_dropin_dir ... ok
+test systemd_user_start_runs_user_scope ... ok
+test task_xml_disabled_for_update_hold ... ok
+test task_xml_escapes_ampersand_in_path ... ok
+test systemd_user_hold_writes_dropin_reload_disable_verify ... ok
+test task_xml_is_byte_exact_golden ... ok
+test windows_service_hold_state_uses_return_code_not_error_text ... ok
+test task_xml_omits_empty_working_directory ... ok
+test windows_service_install_never_executes ... ok
+test windows_service_install_plan_register_held_is_disabled_and_not_started ... ok
+test unknown_mode_foo_returns_no_systemd ... ok
+test windows_service_named_hold_release_restores_the_same_service ... ok
+test windows_service_query_parses_state_code ... ok
+test systemd_user_release_removes_empty_dropin_dir_but_keeps_foreign_dropins ... ok
+test windows_service_start_without_sudo_needs_sudo ... ok
+test windows_task_named_hold_release_uses_the_registered_name ... ok
+test windows_task_query_failure_is_never_stopped ... ok
+test windows_task_install_register_held_writes_disabled_xml ... ok
+test windows_task_hold_is_disable_and_release_restores ... ok
+test windows_task_query_object_not_found ... ok
+test windows_task_query_ready_is_not_running ... ok
+test windows_task_set_enabled_false ... ok
+test windows_task_start_status_hard_stop_argv ... ok
+test windows_task_hold_state_parses_utf16_bom_and_ansi_xml ... ok
+test windows_task_stop_and_restart_are_not_composed_in_pal ... ok
+test windows_task_install_write_failures_report_nonzero_without_running_create ... ok
+test s1mx6b2_systemd_user_hold_root_matches_home_unit ... ok
+test windows_task_hold_rolls_back_when_running_or_query_is_ambiguous ... ok
+test windows_task_install_writes_xml_then_creates_task ... ok
+
+test result: ok. 47 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/slice21_additions.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/slice21_additions-293de7f799fb4408)
+
+running 6 tests
+test fake_clock_exposes_t0c_wall_values ... ok
+test native_clock_local_offset_is_bounded ... ok
+test native_clock_wall_time_tracks_system_clock ... ok
+test unix_stream_implements_rpc_server_stream ... ok
+test tcp_stream_implements_rpc_server_stream ... ok
+test native_clock_sleep_advances_monotonic_clock ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sysenv.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sysenv-5b8564542377ed5e)
+
+running 11 tests
+test errno_name_known_code ... ok
+test current_exe_matches_std ... ok
+test pid_matches_current_process ... ok
+test stdout_is_terminal_matches_std_io ... ok
+test realpath_resolves_symlinks ... ok
+test sysenv_test_system_config_path_overrides ... ok
+test system_config_dir_is_platform_constant ... ok
+test terminal_columns_ignores_columns_env ... ok
+test vars_survive_non_utf8_values ... ok
+test var_reads_process_environment ... ok
+test native_sysenv_spawn_pause_is_reached_and_released ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/sysenv_mgmt.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sysenv_mgmt-c905481b20a14fb2)
+
+running 17 tests
+test has_systemd_false_when_dir_absent ... ok
+test run_invalid_utf8_error_spans_match_python_goldens ... ok
+test run_invalid_utf8_is_decode_error_like_python ... ok
+test run_missing_exe_is_notfound_with_py_message ... ok
+test run_raw_preserves_nul_bytes_and_crlf ... ok
+test run_timeout_covers_pipe_drain_after_parent_exit ... ok
+test run_raw_replaces_env ... ok
+test run_timeout_covers_pipe_drain_after_parent_is_killed ... ok
+test run_timeout_returns_minus1_timeout ... ok
+test run_universal_newlines_matches_python_golden ... ok
+test user_identity_posix_prefers_user_env ... ok
+test which_all_dedups_in_path_order ... ok
+test which_all_empty_path_returns_empty ... ok
+test which_all_keeps_distinct_candidate_strings ... ok
+test which_all_skips_non_executable_posix ... ok
+test which_treats_empty_path_entries_as_current_directory ... ok
+test which_uses_default_path_when_path_is_unset ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+     Running tests/usb_topology.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/usb_topology-035f16d7b0300c2c)
+
+running 3 tests
+test busid_follows_dangling_device_symlink ... ok
+test busid_resolves_existing_prefix_when_device_link_missing ... ok
+test busid_from_sysfs_tempdir ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wal_fs.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/wal_fs-24081ae0fca7f869)
+
+running 4 tests
+test posix_dir_writable_respects_real_permissions ... ok
+test fake_conformance ... ok
+test posix_rlimit_fsize_partial_write_reports_sent ... ok
+test native_conformance ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/wintask_runtime.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/wintask_runtime-80023ab707b0e680)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wintask_staging.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/wintask_staging-e658c278c3bfd3da)
+
+running 19 tests
+test batch_runs_staging_daemon_on_test_port_only ... ok
+test batch_clears_inherited_env_then_isolates_every_dir ... ok
+test config_excludes_every_registry_com_and_allowlists_com250 ... ok
+test harness_argv_scopes_cli_to_staging_and_test_port ... ok
+test harness_output_parses_formal_stop_report ... ok
+test registry_query_failure_is_fail_closed ... ok
+test pick_free_port_never_returns_production_port ... ok
+test simulated_batch_env_drops_inherited_serialwrap_vars ... ok
+test staging_pid_match_uses_full_exe_path_only ... ok
+test support_json_parser_reads_health_status ... ok
+test staging_refuses_production_port - should panic ... ok
+test task_name_guard_only_accepts_test_names ... ok
+test support_xml_parser_reads_task_xml_by_element_path ... ok
+test win_runner_forwards_schtasks_authorization ... ok
+test wal_test_record_evidence_requires_the_staging_daemon_record ... ok
+test runtime_test_only_uses_named_task_apis ... ok
+test wal_without_records_is_insufficient_evidence ... ok
+test support_wal_tail_detects_torn_and_crc_mismatch ... ok
+test cleanup_ends_delayed_start_task_before_deleting_it ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running unittests src/lib.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/sw_proto-f3caabd2f7d3e1f0)
+
+running 56 tests
+test pycompat::tests::char_and_byte_index_conversion ... ok
+test pycompat::tests::isdigit_recorded_cases ... ok
+test pycompat::tests::embedded_tables_equal_cpython_golden ... ok
+test pycompat::tests::py_truthy_matches_python_bool ... ok
+test pycompat::tests::repr_str_separator_escapes_recorded_cases ... ok
+test pycompat::tests::sha256_hex_known_vectors ... ok
+test pycompat::tests::splitlines_and_universal_newlines_recorded_cases ... ok
+test endpoint::tests::port_digit_limit_counts_leading_zeros_like_python ... ok
+test pycompat::tests::strip_and_bytes_strip_recorded_cases ... ok
+test pyfmt::tests::repr_nested_containers_recorded_cases ... ok
+test pyjson::tests::big_int_representation ... ok
+test pyjson::tests::allow_nan_false_panics - should panic ... ok
+test pycompat::tests::int_digit_limit_matches_cpython ... ok
+test pyjson::tests::illegal_unicode_escapes_rejected ... ok
+test pyjson::tests::repr_float_ties_to_even ... ok
+test pyjson::tests::del_escape_with_ensure_ascii ... ok
+test pypath::tests::expanduser_win_homepath_branch_and_no_env ... ok
+test pypath::tests::expanduser_win_missing_username_matches_cpython ... ok
+test pypath::tests::expanduser_win_with_username_matches_cpython ... ok
+test pypath::tests::windows_drive_is_char_indexed_for_multibyte_first_char ... ok
+test pypath::tests::normpath_windows_c_impl_difference_recorded_nc04 ... ok
+test pyre::review_regression_tests::group_names_use_python_identifier_and_repr_rules ... ok
+test pyre::review_regression_tests::conditional_groups_validate_branch_count_and_forward_references_after_parse ... ok
+test pyfmt::tests::repr_deep_nesting_does_not_overflow ... ok
+test pyre::review_regression_tests::incomplete_hex_escapes_match_cpython_text_and_position ... ok
+test pyre::review_regression_tests::numeric_escapes_follow_python_octal_and_backreference_limits ... ok
+test pyre::review_regression_tests::lookbehind_rejects_references_to_groups_defined_inside_it ... ok
+test pyre::review_regression_tests::empty_lower_bound_brace_repeat_is_unbounded ... ok
+test pyre::review_regression_tests::comments_are_transparent_to_repeat_attachment ... ok
+test pyre::review_regression_tests::oversized_empty_capable_repeat_uses_cli_and_daemon_validation_contracts ... ok
+test pyre::review_regression_tests::rust_parse_depth_matches_python_oracle_measurement ... ok
+test pyre::review_regression_tests::only_unescaped_hyphen_forms_character_ranges ... ok
+test pyre::review_regression_tests::template_flag_and_surrogates_are_not_misclassified ... ok
+test pyre::review_regression_tests::scoped_flags_keep_their_group_boundary ... ok
+test pyre::review_regression_tests::ignorecase_uses_python_ascii_and_unicode_folding ... ok
+test pyre::review_regression_tests::zero_width_escape_atoms_cannot_be_repeated ... ok
+test runtime_paths::daemon_dirs_tests::daemon_dirs_windows_home_matches_ntpath_precedence ... ok
+test pyre::review_regression_tests::unicode_character_names_do_not_guess_and_cover_unicode_15_names ... ok
+test pyre::review_regression_tests::inline_flag_syntax_and_scoped_ascii_overrides_match_python ... ok
+test pyre::review_regression_tests::search_from_clamps_positions_to_python_string_length ... ok
+test runtime_paths::tests::exact_snapshot_is_case_sensitive_and_last_duplicate_wins ... ok
+test yaml11::tests::test_binary_decode_stops_at_padding ... ok
+test yaml11::tests::test_py_repr_bytes_formatting ... ok
+test yaml11::tests::test_valid_yaml_block_scalars_and_regexes ... ok
+test yaml11::tests::test_relax_flow_indent_and_lone_dash ... ok
+test runtime_paths::tests::windows_without_home_env_keeps_tilde_like_python ... ok
+test yaml11::tests::test_pairs_and_non_specific_tag ... ok
+test pyre::review_regression_tests::possessive_repeat_boundaries_match_python_for_simple_alternatives ... ok
+test yaml11::tests::test_big_integers_radix ... ok
+test runtime_paths::tests::fold_upper_snapshot_is_case_insensitive ... ok
+test pyre::review_regression_tests::oversized_repeats_are_never_approximated ... ok
+test yaml11::tests::test_big_int_map_key_equality ... ok
+test pyre::review_regression_tests::possessive_repeats_do_not_backtrack_between_iterations ... ok
+test pyre::review_regression_tests::python_category_complements_and_unicode_15_tables_are_used ... ok
+test yaml11::tests::test_deep_nesting_and_alias_bomb_bounded ... ok
+test pycompat::tests::predicates_match_cpython_for_every_codepoint ... ok
+
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+     Running tests/bench_registry.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/bench_registry-a6e8cdb227ba7796)
+
+running 20 tests
+test resolve_unknown_code_is_rejected ... ok
+test bench_code_empty_is_rejected ... ok
+test root_not_object_is_rejected ... ok
+test local_port_not_integer_is_rejected ... ok
+test bench_code_not_string_is_rejected ... ok
+test bench_entry_not_object_is_rejected ... ok
+test benches_not_object_is_rejected ... ok
+test autossh_not_bool_is_rejected ... ok
+test ssh_opts_not_string_array_is_rejected ... ok
+test missing_required_entry_fields_are_rejected_sorted ... ok
+test local_port_out_of_range_is_rejected ... ok
+test remote_socket_empty_is_rejected ... ok
+test remote_socket_not_string_is_rejected ... ok
+test strings_strip_python_control_whitespace ... ok
+test extra_entry_fields_are_rejected_sorted ... ok
+test target_empty_is_rejected ... ok
+test target_not_string_is_rejected ... ok
+test yaml_syntax_errors_keep_internal_error_classification ... ok
+test unknown_root_keys_are_rejected_sorted ... ok
+test target_not_user_at_host_is_rejected ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/config_types_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/config_types_golden-20a58ec37b3de5b3)
+
+running 2 tests
+test runtime_config_semantics ... ok
+test load_profiles_golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/constants_slice22.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/constants_slice22-ccde4bc73ed77101)
+
+running 1 test
+test slice22_constants_match_python_baseline ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/constants_sync.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/constants_sync-a79ca0d145113dab)
+
+running 1 test
+test test_constants_sync_with_golden ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/endpoint_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/endpoint_golden-117d893fae2a6368)
+
+running 2 tests
+test test_is_loopback_tcp ... ok
+test test_endpoint_golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/error_codes_sync.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/error_codes_sync-fd88a3cad1e38be9)
+
+running 3 tests
+test cli_codes_used_by_p3_exist_with_cli_interface ... ok
+test credentials_unresolved_is_not_an_rpc_error_code_variant ... ok
+test every_yaml_code_has_variant_and_meta_in_order ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/expect_reboot_chained_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/expect_reboot_chained_golden-395c1f58e0482dc1)
+
+running 1 test
+test shlex_punctuation_matches_python_for_chained_reboot_cases ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/pycompat_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/pycompat_golden-b53bc05ae05b01d5)
+
+running 4 tests
+test py_repr_float_forwards_to_pyjson ... ok
+test pypath_posix_golden ... ok
+test pypath_windows_golden ... ok
+test pycompat_golden ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/pyjson_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/pyjson_golden-daae21c483983021)
+
+running 9 tests
+test duplicate_key_keeps_first_position_last_value ... ok
+test keep_lone_surrogates_flag_follows_duplicate_key_overwrite ... ok
+test keep_lone_surrogates_keys_distinguish_legal_content_from_surrogates ... ok
+test depth_limit_is_iterative_and_bounded ... ok
+test keep_lone_surrogates_escapes_and_flags ... ok
+test lone_surrogate_becomes_replacement ... ok
+test rpc_early_exact_bytes ... ok
+test non_finite_repr_vs_dumps ... ok
+test golden_cases ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/pyre_escape_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/pyre_escape_golden-bbc7f045f4e6b737)
+
+running 2 tests
+test handwritten_cases ... ok
+test golden_matches_python ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/pyre_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/pyre_golden-90cd62e61424e05f)
+
+running 4 tests
+test completion_none_is_valid_and_empty_invalid ... ok
+test search_reports_code_point_offsets ... ok
+test residuals_file_hygiene ... ok
+test golden_compile_search_completion ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/redos.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/redos-6b5e5dd276f71a21)
+
+running 4 tests
+test from_rule_flags_maps_ism_and_rejects_others ... ok
+test nested_fixed_repeat_score_saturates_and_stays_suspicious ... ok
+test redos_golden_error_messages_match_python ... ok
+test redos_golden ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/release_manifest.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/release_manifest-2e990e6720ae896f)
+
+running 12 tests
+test test_parse_current_release ... ok
+test test_parse_manifest_entry_contains_number ... ok
+test s1m241_manifest_fingerprint_optional ... ok
+test test_parse_manifest_entry_empty_list ... ok
+test test_parse_manifest_invalid_json ... ok
+test test_parse_manifest_fixture_normal ... ok
+test test_parse_manifest_rejects_missing_or_non_exact_pairing_rule ... ok
+test test_parse_manifest_missing_entry ... ok
+test test_parse_manifest_schema_version_2 ... ok
+test test_parse_manifest_schema_version_float_one_matches_python ... ok
+test test_schema_contract_present ... ok
+test test_version_line_and_package_sync ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rpc_types.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/rpc_types-ba164d4e37eeb109)
+
+running 4 tests
+test known_has_55_unique ... ok
+test long_timeout_is_exactly_4 ... ok
+test retry_whitelist_is_exactly_11 ... ok
+test known_equals_p0_rpc_schema_methods ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/runtime_config_write.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/runtime_config_write-18a6397fd0d20c90)
+
+running 3 tests
+test yaml_error_summary_is_single_line_problem_with_position ... ok
+test runtime_config_set_mode_keeps_other_keys ... ok
+test runtime_config_to_yaml_matches_pyyaml_golden ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/runtime_paths_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/runtime_paths_golden-5a74fe31cb8ae7f2)
+
+running 6 tests
+test events_log_path_env_override ... ok
+test test_bench_state_path ... ok
+test test_resolve_config_path_sc09 ... ok
+test test_benches_yaml_path ... ok
+test posix ... ok
+test windows ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/serial_console_config.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/serial_console_config-c7a7ef5933087c01)
+
+running 3 tests
+test serial_console_mapping_parsed_in_order ... ok
+test serial_console_absent_is_none ... ok
+test serial_console_bad_shape_is_err ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/shlex_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/shlex_golden-c5e00dfb9fa1f79d)
+
+running 2 tests
+test handwritten_cases ... ok
+test golden_matches_python ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/slice21_additions.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/slice21_additions-623763c5f6530c61)
+
+running 6 tests
+test crc32_hex_matches_zlib ... ok
+test daemon_dirs_defaults ... ok
+test params_coercion_golden ... ok
+test pyerr_value_error_has_python_message ... ok
+test pycompat_golden ... ok
+test runtime_config_accessors ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/source_policy_parity.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/source_policy_parity-934bc77b16878b07)
+
+running 1 test
+test source_policy_proto_public_api_matches_python ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/wal_types_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/wal_types_golden-516259bd6e43ce16)
+
+running 2 tests
+test test_wal_recreated_meta ... ok
+test test_wal_record_to_line_golden ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/yaml11_golden.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/yaml11_golden-2c9f3b7ffa2591ed)
+
+running 1 test
+test yaml11_golden ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/yaml_emit.rs (/home/paul_chen/.cache/serialwrap-cargo/v051-p287/debug/deps/yaml_emit-db0cb0e97f9e3324)
+
+running 5 tests
+test root_binary_has_no_document_end_marker ... ok
+test non_string_scalar_mapping_keys_are_sorted ... ok
+test boolean_float_and_timestamp_mapping_keys_are_sorted ... ok
+test nested_sequence_mapping_round_trips_without_extra_sequence ... ok
+test yaml_emit_matches_pyyaml_golden ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests sw_cli
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sw_core
+
+running 4 tests
+test crates/sw-core/src/flash_endpoint/holder_watch.rs - flash_endpoint::holder_watch (line 20) - compile ... ok
+test crates/sw-core/src/flash_endpoint/holder_watch.rs - flash_endpoint::holder_watch (line 39) - compile ... ok
+test crates/sw-core/src/flash_endpoint/holder_watch.rs - flash_endpoint::holder_watch (line 10) - compile fail ... ok
+test crates/sw-core/src/flash_endpoint/holder_watch.rs - flash_endpoint::holder_watch (line 30) - compile fail ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests sw_daemon
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sw_pal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sw_proto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
