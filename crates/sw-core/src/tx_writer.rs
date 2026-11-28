@@ -1106,7 +1106,7 @@ impl TxWriter {
                     Some(reason),
                 ),
                 Precheck::Admitted => {
-                    let passive_rx_seq = self
+                    let passive_tx_start = self
                         .passive_rx
                         .as_ref()
                         .and_then(|rx| rx.begin_passive_tx(self.epoch));
@@ -1121,13 +1121,12 @@ impl TxWriter {
                     let (result, reject) =
                         reclassify_unsubmitted(result, gate.last_reject.get(), recheck);
                     gate.last_reject.set(reject);
-                    if let (Some(rx), Some(rx_seq)) =
-                        (self.passive_rx.as_ref(), passive_rx_seq)
+                    if let (Some(rx), Some(started)) =
+                        (self.passive_rx.as_ref(), passive_tx_start)
                     {
                         if let Some(clock) = self.clock.as_ref() {
                             rx.finish_passive_tx(
-                                self.epoch,
-                                rx_seq,
+                                started,
                                 confirmed_bytes(&result.outcome),
                                 matches!(result.outcome, TxOutcome::Unknown { .. }),
                                 reject.is_some(),

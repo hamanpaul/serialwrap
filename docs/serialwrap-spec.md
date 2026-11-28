@@ -519,7 +519,7 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 
 `session.self_test` 對指定 session 做唯讀 readiness 診斷，回傳裝置/bridge/target 的健康分類（如 `OK` / `DEVICE_MISSING` / `BRIDGE_DOWN` / `BOOTLOADER` / `ATTACHED_NOT_READY` / `TRANSPORT_STALL` 等），並隨回應帶上 lease/handoff context（如 `human_active`、`recovery_mode`、`command_capable`、RELEASED 可收回性）。
 
-Rust 0.5.1 的 BC-21 另以目前 bridge 世代的非空原始 RX 與已確認 `Completed(n>0)` TX 建立條件式 `session.transport_health`：靜默滿 60 秒為 `rx_quiet`；第一筆未獲 RX 的有效 TX 完成後再滿 10 秒為 `stall_suspected`。後者讓 self-test 在不送 probe、不改 `last_error`／state 的情況下回 `TRANSPORT_STALL`／`check_host_transport`。`corroboration=not_collected` 表示僅疑似；RX 恢復或世代更換立即清除，Windows 提示不含 Linux sysfs 復原命令。無有效 TX 的長靜默僅加標記，不改分類。
+Rust 0.5.1 的 BC-21 另以目前 bridge 世代的非空原始 RX 與已確認 `Completed(n>0)` TX 建立條件式 `session.transport_health`。RX 靜默至少 60 秒與第一筆未獲 RX 的有效 TX 完成觀測至少 10 秒是兩個獨立條件；兩者同時成立才為 `stall_suspected`，TX 不必發生在 60 秒之後。只有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER、RX_FLOOD 等較高優先分類均未成立時，self-test 才在不送 probe、不改 `last_error`／state 的情況下回 `TRANSPORT_STALL`／`check_host_transport`。`corroboration=not_collected` 表示僅疑似；RX 恢復、世代更換或離開監測狀態立即清除，重新進入後由新證據開始，Windows 提示不含 Linux sysfs 復原命令。無有效 TX 的長靜默僅加標記，不改分類。
 
 > self_test 的完整輸出分類、欄位定義、判斷順序、collaborative monitoring（預設 `strict_human_lock=false` 與 probe 期間 suspend/resume）、`BOOTLOADER`/`command_capable`/RELEASED handoff 等逐項行為，canonical 規格見 [`openspec/specs/session-selftest/spec.md`](../openspec/specs/session-selftest/spec.md)（#51 / #54 / #55）。本概覽不再追蹤這些細節。
 

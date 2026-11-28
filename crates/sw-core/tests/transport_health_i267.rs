@@ -3,15 +3,19 @@
 
 mod support;
 
-use std::time::Duration;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use support::{CoreHarness, CRED_PROFILE, PASSTHROUGH_PROFILE, SHELL_PROFILE};
-use sw_core::session_core::SessionRequest;
+use sw_core::mailbox::ControlEvent;
+use sw_core::self_test::SelfTestProbes;
+use sw_core::session_core::{SessionRequest, SessionState};
 use sw_core::transport_stall::*;
 use sw_core::tx_writer::TxClass;
+use sw_core::uart_bridge::WorkerSnapshot;
 use sw_pal::fakes::serial::FakeWriteStep;
-use sw_pal::traits::Clock;
-use sw_pal::traits::{PalError, PalErrorKind, TxOutcome};
+use sw_pal::traits::{Clock, PalError, PalErrorKind, TxOutcome};
 use sw_proto::pyjson::{PyDict, PyValue};
 
 fn dict<'a>(value: &'a PyValue, where_: &str) -> &'a PyDict {
@@ -76,6 +80,255 @@ fn confirmed_human_tx(h: &CoreHarness, op: u64, payload: &[u8]) {
     );
 }
 
+fn stalled_harness(ready: bool, rx: &[u8]) -> CoreHarness {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    if ready {
+        h.to_ready();
+    } else {
+        h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    }
+    h.rx.append(rx, h.clock.mono_ns(), h.epoch(), 1);
+    confirmed_human_tx(&h, 451 + u64::from(ready), b"x");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(
+        health(&h.public())["status"],
+        PyValue::from("stall_suspected"),
+        "優先序測試必須先建立真 passive witness"
+    );
+    h
+}
+
+fn assert_priority_without_tx(
+    h: &mut CoreHarness,
+    strict_human_lock: bool,
+    classification: &str,
+    action: &str,
+) {
+    let side_effects = (
+        h.fake_device.tx_len(),
+        h.fake_device.write_calls(),
+        h.fake_device.os_submits(),
+        h.wal.current_seq(),
+    );
+    let result = h
+        .rpc(SessionRequest::SelfTest {
+            timeout_s: 2.0,
+            strict_human_lock,
+        })
+        .expect("優先 self-test 分類");
+    assert_eq!(result["classification"], PyValue::from(classification));
+    assert_eq!(result["recommended_action"], PyValue::from(action));
+    assert!(
+        result.get("probe_ok").is_none(),
+        "{classification} 不得送 self-test probe"
+    );
+    assert_eq!(
+        (
+            h.fake_device.tx_len(),
+            h.fake_device.write_calls(),
+            h.fake_device.os_submits(),
+            h.wal.current_seq(),
+        ),
+        side_effects,
+        "{classification} 不得增加 UART／WAL TX"
+    );
+}
+
+fn set_self_test_bridge_health(h: &mut CoreHarness, serial_alive: bool, vtty_alive: bool) {
+    h.core.set_self_test_probes(SelfTestProbes {
+        bridge_snapshot: Some(Arc::new(move |_epoch| {
+            Some(WorkerSnapshot {
+                running: true,
+                serial_alive,
+            })
+        })),
+        vtty_alive: Some(Arc::new(move || Some(vtty_alive))),
+        ..Default::default()
+    });
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ready() {
+        assert!(Instant::now() < deadline, "等待 {what} 逾時");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn reader_observes_rx_before_blocked_wal_and_uses_read_time() {
+    let mut h = attached_with_raw_rx("CREDENTIALS_UNRESOLVED");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(health(&h.public())["status"], PyValue::from("rx_quiet"));
+
+    let pause = h
+        .wfs
+        .pause_after_next_write(Path::new("/fake/wal/raw.wal.ndjson"));
+    let read_at = h.clock.mono_ns();
+    h.fake_device.push_rx(b"RX while WAL is blocked\n");
+    assert!(
+        pause.wait_paused(Duration::from_secs(2)),
+        "reader 應在 RX WAL append 後抵達測試閘門"
+    );
+
+    assert!(
+        h.public().get("transport_health").is_none(),
+        "reader 已讀到非空 RX 時，WAL 尚未返回也須立即清除舊診斷"
+    );
+    let snapshot = h
+        .rx
+        .passive_transport_snapshot(h.epoch(), h.clock.mono_ns())
+        .expect("目前 epoch 的被動觀測");
+    assert_eq!(
+        snapshot.last_rx_mono,
+        Some(read_at),
+        "RX 時間應取 read 回傳當下"
+    );
+
+    h.advance(Duration::from_secs(5));
+    pause.release();
+    wait_until("reader 完成下游 dispatch", || {
+        h.drain_data_lane_for_test() > 0
+    });
+    assert_eq!(
+        h.rx
+            .passive_transport_snapshot(h.epoch(), h.clock.mono_ns())
+            .unwrap()
+            .last_rx_mono,
+        Some(read_at),
+        "WAL 完成時間不得覆寫原始 RX 時間"
+    );
+}
+
+#[test]
+fn rx_read_during_tx_before_wal_finishes_does_not_create_witness() {
+    let h = attached_with_raw_rx("CREDENTIALS_UNRESOLVED");
+    h.fake_device
+        .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    let finish_before = h.rx.passive_tx_finish_count_for_test();
+    let (tx, report) = h.worker_tx_start(51, TxClass::HumanRaw, true, b"x");
+    assert!(h.fake_device.wait_paused(Duration::from_secs(2)));
+
+    let pause = h
+        .wfs
+        .pause_after_next_write(Path::new("/fake/wal/raw.wal.ndjson"));
+    h.fake_device.push_rx(b"reply read before RX WAL finishes\n");
+    assert!(
+        pause.wait_paused(Duration::from_secs(2)),
+        "reader 應停在 RX WAL 完成前"
+    );
+
+    h.fake_device.release_pause();
+    wait_until("writer 完成 passive TX 結算", || {
+        h.rx.passive_tx_finish_count_for_test() > finish_before
+    });
+    assert_eq!(
+        h.rx
+            .passive_transport_snapshot(h.epoch(), h.clock.mono_ns())
+            .unwrap()
+            .first_unanswered_tx_mono,
+        None,
+        "TX 進行期間 reader 已讀到 RX，不得建立 unanswered witness"
+    );
+
+    pause.release();
+    let report = tx.wait_report(&report).expect("writer report");
+    assert!(matches!(report.result.outcome, TxOutcome::Completed(1)));
+}
+
+#[test]
+fn leaving_monitoring_clears_evidence_and_reentry_starts_fresh() {
+    for ready in [false, true] {
+        let mut with_old_witness = if ready {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            h
+        } else {
+            attached_with_raw_rx("CREDENTIALS_UNRESOLVED")
+        };
+        if ready {
+            with_old_witness.rx.append(
+                b"last READY RX",
+                with_old_witness.clock.mono_ns(),
+                with_old_witness.epoch(),
+                1,
+            );
+        }
+        confirmed_human_tx(&with_old_witness, 61, b"x");
+        with_old_witness.advance(Duration::from_secs(60));
+        assert_eq!(
+            health(&with_old_witness.public())["status"],
+            PyValue::from("stall_suspected")
+        );
+        let epoch = with_old_witness.epoch();
+        with_old_witness.force_state(SessionState::Recovering);
+        with_old_witness.advance(Duration::from_secs(30));
+        with_old_witness.force_state(SessionState::Attached);
+        assert_eq!(with_old_witness.epoch(), epoch, "受控測試須沿用同一 bridge");
+        assert!(
+            with_old_witness.public().get("transport_health").is_none(),
+            "監測外的無 RX 逾時不得讓舊 witness 在重新 ATTACHED 後復活"
+        );
+        with_old_witness.advance(Duration::from_secs(60));
+        assert!(
+            with_old_witness.public().get("transport_health").is_none(),
+            "重新進入監測後須從新證據累積"
+        );
+
+        let mut outside_tx = if ready {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            h.rx
+                .append(b"last READY RX", h.clock.mono_ns(), h.epoch(), 1);
+            h
+        } else {
+            attached_with_raw_rx("CREDENTIALS_UNRESOLVED")
+        };
+        let epoch = outside_tx.epoch();
+        outside_tx.force_state(SessionState::Recovering);
+        confirmed_human_tx(&outside_tx, 62, b"r");
+        outside_tx.force_state(SessionState::Attached);
+        assert_eq!(outside_tx.epoch(), epoch, "受控測試須沿用同一 bridge");
+        outside_tx.advance(Duration::from_secs(60));
+        assert!(
+            outside_tx.public().get("transport_health").is_none(),
+            "RECOVERING 期間的 TX 不得在重新 ATTACHED 後建立診斷"
+        );
+
+        let mut late_finish = if ready {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            h.rx
+                .append(b"last READY RX", h.clock.mono_ns(), h.epoch(), 1);
+            h
+        } else {
+            attached_with_raw_rx("CREDENTIALS_UNRESOLVED")
+        };
+        late_finish
+            .fake_device
+            .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+        let finish_before = late_finish.rx.passive_tx_finish_count_for_test();
+        let (tx, report) =
+            late_finish.worker_tx_start(63, TxClass::HumanRaw, false, b"late");
+        assert!(late_finish
+            .fake_device
+            .wait_paused(Duration::from_secs(2)));
+        late_finish.force_state(SessionState::Recovering);
+        late_finish.force_state(SessionState::Attached);
+        late_finish.fake_device.release_pause();
+        wait_until("跨監測邊界 TX 結算完成", || {
+            late_finish.rx.passive_tx_finish_count_for_test() > finish_before
+        });
+        let report = tx.wait_report(&report).expect("晚到 writer report");
+        assert!(matches!(report.result.outcome, TxOutcome::Completed(4)));
+        late_finish.advance(Duration::from_secs(60));
+        assert!(
+            late_finish.public().get("transport_health").is_none(),
+            "監測前開始、離開後才完成的 TX 不得沿用舊 token"
+        );
+    }
+}
+
 #[test]
 fn passive_threshold_boundaries() {
     let rx = 20_000_000_000;
@@ -131,6 +384,7 @@ fn never_rx_and_new_epoch_do_not_inherit_stall() {
 
     let epoch = h.epoch();
     h.rx.start_transport_epoch(epoch + 1);
+    h.rx.start_transport_monitoring_for_test(epoch + 1);
     h.rx.append(
         b"late old-epoch RX",
         h.clock.mono_ns(),
@@ -426,6 +680,85 @@ fn selftest_transport_priority_and_guards() {
         .expect("busy self-test");
     assert_eq!(result["classification"], PyValue::from("SESSION_BUSY"));
     assert_eq!(result.get("probe_ok"), None);
+}
+
+#[test]
+fn stall_witness_does_not_preempt_quiet_classification() {
+    for ready in [false, true] {
+        let mut h = stalled_harness(ready, b"last RX");
+        let quiet_until = h.clock.mono_ns().saturating_add(1_000_000_000);
+        h.core.set_boot_quiet_until_for_test(quiet_until);
+        assert_priority_without_tx(&mut h, false, "AUTOBOOT_QUIET", "wait");
+    }
+}
+
+#[test]
+fn stall_witness_does_not_preempt_strict_human_lock() {
+    for ready in [false, true] {
+        let mut h = stalled_harness(true, b"last RX");
+        let opened = h
+            .rpc(SessionRequest::InteractiveOpen {
+                owner: "human:priority".into(),
+                timeout_s: 60.0,
+                command: String::new(),
+                allow_attached: false,
+            })
+            .expect("human lease");
+        assert_eq!(
+            opened["ok"],
+            PyValue::Bool(true),
+            "state ready={ready}: {opened:?}"
+        );
+        if !ready {
+            h.force_state(SessionState::Attached);
+        }
+        assert_priority_without_tx(
+            &mut h,
+            true,
+            "HUMAN_INTERACTIVE_ACTIVE",
+            "wait_or_detach_console",
+        );
+    }
+}
+
+#[test]
+fn stall_witness_does_not_preempt_transport_safety_early_returns() {
+    for ready in [false, true] {
+        let mut missing = stalled_harness(ready, b"last RX");
+        missing.feed(ControlEvent::DeviceMissing);
+        assert_priority_without_tx(
+            &mut missing,
+            false,
+            "DEVICE_MISSING",
+            "check_cable_or_bind",
+        );
+
+        let mut rebound = stalled_harness(ready, b"last RX");
+        rebound.feed(ControlEvent::DeviceAttached {
+            by_id: support::DEVICE_BY_ID.into(),
+            real_path: "/fake/tty-B".into(),
+        });
+        assert_priority_without_tx(
+            &mut rebound,
+            false,
+            "DEVICE_REBOUND_REQUIRED",
+            "reattach",
+        );
+
+        let mut bridge = stalled_harness(ready, b"last RX");
+        set_self_test_bridge_health(&mut bridge, false, true);
+        assert_priority_without_tx(&mut bridge, false, "BRIDGE_DOWN", "recover");
+
+        let mut vtty = stalled_harness(ready, b"last RX");
+        set_self_test_bridge_health(&mut vtty, true, false);
+        assert_priority_without_tx(&mut vtty, false, "VTTY_STALE", "console_attach");
+    }
+}
+
+#[test]
+fn stall_witness_does_not_preempt_bootloader_classification() {
+    let mut h = stalled_harness(false, b"\r\n=> ");
+    assert_priority_without_tx(&mut h, false, "BOOTLOADER", "recover_interactive");
 }
 
 #[test]

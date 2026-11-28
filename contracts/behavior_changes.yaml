@@ -306,7 +306,7 @@ changes:
     status: "IMPLEMENTED"
     approval:
       owner: "hamanpaul"
-      date: "2026-11-28"
+      date: "2026-11-24"
       decision_ref: "OD-111"
       basis: "owner_decision"
     owner_confirmation: "not_required"
@@ -323,8 +323,8 @@ changes:
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc21-passive-rx-quiet", "bc21-confirmed-tx-stall-suspected", "bc21-terminal-error-and-selftest", "bc21-transport-recovery-clear"]
-    compatibility_impact: "Python 0.4.x 凍結行為及既有 TRANSPORT_STALL probe 精煉不變；Rust 0.5.1 對非 passthrough 的有效 ATTACHED／READY bridge，以目前世代 reader 已觀測的非空 RX 與 writer 已確認 Completed(n>0) TX 建立暫態、僅存數值與時間、不保存 payload 的被動 transport_health。曾有 RX 且靜默至少 60 秒時輸出 rx_quiet；首筆未獲 RX 的有效 TX 完成後再滿 10 秒且 RX 仍靜默時輸出 stall_suspected。Rejected、NotSubmitted、Unknown 結果不建立 witness；TX 期間已有 RX 不建立；持續 TX 不延後第一筆 witness；RX 恢復或 bridge epoch 更換清除診斷。session.list 與 self-test 巢狀 session 使用同一查詢快照；疑似時 self-test 改回 ok=true、classification=TRANSPORT_STALL、recommended_action=check_host_transport，附同一 transport_health、不附 probe_ok，且不送 bytes。corroboration 固定 not_collected，不宣稱已證實 USB STALL；可信 busid 僅用於人工 host 復原指引，Windows 不輸出 Linux sysfs 指令。既有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER 與 RX_FLOOD 優先序保留；CREDENTIALS_UNRESOLVED 等 last_error／detail、state、重探資料與 state.json 不被覆寫，也不新增 probe、錯誤碼、通知、kernel 日誌、USB reset 或設定。"
-    approval_conditions: "依 OD-111、OD-112 的 2026-11-24 i267 定案，保留 probe 30 秒 golden 與帳密終態 gate；只用 reader 原始非空 RX、writer 已確認非 unknown TX 與 bridge epoch 證據；60／10 秒門檻採包含端點；無 TX 的靜默只標 rx_quiet、不改 self-test 為 STALL；RX 恢復／世代交替即清；疑似分支零副作用且不宣稱 kernel 佐證；全部新 Cargo 節點登 L1，Python golden 與比較器不變。"
+    compatibility_impact: "Python 0.4.x 凍結行為及既有 TRANSPORT_STALL probe 精煉不變；Rust 0.5.1 對非 passthrough 的有效 ATTACHED／READY bridge，以目前世代 reader 於 WAL／observer 前已觀測的非空 RX 與 writer 已確認 Completed(n>0) TX 建立暫態、僅存數值與時間、不保存 payload 的被動 transport_health。曾有 RX 且靜默至少 60 秒時輸出 rx_quiet；首筆未獲 RX 的有效 TX 完成後再滿 10 秒且 RX 仍靜默時輸出 stall_suspected；60／10 秒為獨立條件。Rejected、NotSubmitted、Unknown 結果不建立 witness；TX 期間 reader 已讀到 RX 時不建立；持續 TX 不延後第一筆 witness；RX 恢復、bridge epoch 更換或離開 ATTACHED／READY 監測範圍清除診斷，重新進入後從新證據累積。session.list 與 self-test 巢狀 session 使用同一查詢快照；沒有較高優先分類時，疑似才由 self-test 改回 ok=true、classification=TRANSPORT_STALL、recommended_action=check_host_transport，附同一 transport_health、不附 probe_ok，且不送 bytes。corroboration 固定 not_collected，不宣稱已證實 USB STALL；可信 busid 僅用於人工 host 復原指引，Windows 不輸出 Linux sysfs 指令。既有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER 與 RX_FLOOD 優先序保留；CREDENTIALS_UNRESOLVED 等 last_error／detail、state、重探資料與 state.json 不被覆寫，也不新增 probe、錯誤碼、通知、kernel 日誌、USB reset 或設定。"
+    approval_conditions: "依 OD-111、OD-112 的 2026-11-24 i267 定案，保留 probe 30 秒 golden 與帳密終態 gate；只用 reader 原始非空 RX、writer 已確認非 unknown TX 與 bridge epoch 證據；reader 觀測早於 WAL／observer；60／10 秒採獨立且包含端點的條件；無 TX 的靜默只標 rx_quiet、不改 self-test 為 STALL；RX 恢復／世代交替／退出監測狀態即清，重新進入由新證據開始；疑似分支零副作用、保留較高優先分類且不宣稱 kernel 佐證；全部新 Cargo 節點登 L1，Python golden 與比較器不變。"
     related_decisions: ["OD-111", "OD-112"]
   - id: "BC-23"
     kind: "BC"

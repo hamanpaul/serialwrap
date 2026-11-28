@@ -33,6 +33,42 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     panic!("等待 {what} 逾時");
 }
 
+fn passive_snapshot(rig: &ServiceRig) -> PyDict {
+    rig.mgr
+        .passive_transport_snapshot_for_test("COM0")
+        .expect("passive snapshot")
+}
+
+fn human_tx_wal_rows(rig: &ServiceRig, payload_b64: &str) -> usize {
+    rig.wal
+        .tail_raw_with_meta(None, Some("COM0"), 10_000)
+        .expect("讀 WAL")
+        .0
+        .iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("TX")
+                && row
+                    .get("source")
+                    .and_then(PyValue::as_str)
+                    .is_some_and(|source| source.starts_with("human:"))
+                && row.get("payload_b64").and_then(PyValue::as_str) == Some(payload_b64)
+        })
+        .count()
+}
+
+fn wait_for_passive_tx_barriers(
+    rig: &ServiceRig,
+    finish_before: i64,
+    payload_b64: &str,
+) {
+    wait_for("passive witness 與 TX WAL 雙屏障", || {
+        let snapshot = passive_snapshot(rig);
+        snapshot["tx_finish_count"].as_i64().unwrap_or(0) > finish_before
+            && !snapshot["first_unanswered_tx_mono"].is_null()
+            && human_tx_wal_rows(rig, payload_b64) == 1
+    });
+}
+
 fn cred_attached() -> ServiceRig {
     let rig = ServiceRig::build(RigSpec {
         yaml: CRED_SHELL.to_string(),
@@ -79,9 +115,11 @@ fn stalled_terminal_console() -> (ServiceRig, FakeConsoleRef) {
         .find(|(path, _)| path == vtty)
         .expect("console factory 應有 vtty")
         .1;
-    let before = rig.device(REAL_A).tx_len();
+    let finish_before = passive_snapshot(&rig)["tx_finish_count"]
+        .as_i64()
+        .expect("tx finish count");
     io.push_input(b"x");
-    wait_for("human raw TX 完成", || rig.device(REAL_A).tx_len() > before);
+    wait_for_passive_tx_barriers(&rig, finish_before, "eA==");
     rig.clock.advance(Duration::from_secs(60));
     rig.mgr.on_tick();
     (rig, io)
@@ -240,11 +278,11 @@ fn rx_resumption_clears_health_and_rearms_without_changing_terminal() {
         "RX 恢復後查詢不得新增副作用"
     );
 
-    let before = rig.device(REAL_A).tx_len();
+    let finish_before = passive_snapshot(&rig)["tx_finish_count"]
+        .as_i64()
+        .expect("tx finish count");
     io.push_input(b"y");
-    wait_for("human TX 重新建立 witness", || {
-        rig.device(REAL_A).tx_len() > before
-    });
+    wait_for_passive_tx_barriers(&rig, finish_before, "eQ==");
     rig.clock.advance(Duration::from_secs(60));
     rig.mgr.on_tick();
     let again = rig.session("COM0").expect("COM0");

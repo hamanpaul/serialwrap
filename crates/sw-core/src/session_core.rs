@@ -350,6 +350,9 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
     #[cfg(feature = "test-fakes")]
     SetUsbBusidForTest(Option<String>),
+    /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
+    #[cfg(feature = "test-fakes")]
+    PassiveTransportSnapshotForTest,
 }
 
 /// `SessionCore::on_event` 的輸出效果；由 actor executor 執行（sans-IO）。
@@ -3035,6 +3038,15 @@ impl SessionCore {
             self.quiet_since = None;
         }
         self.state = state;
+        if !self.is_passthrough()
+            && matches!(self.state, SessionState::Attached | SessionState::Ready)
+        {
+            if let Some(epoch) = self.generations.conn_epoch {
+                self.deps.rx.start_transport_monitoring(epoch);
+            }
+        } else {
+            self.deps.rx.stop_transport_monitoring();
+        }
         self.sync_tcp_console_lease(now);
     }
 
@@ -3794,6 +3806,24 @@ impl SessionCore {
             SessionRequest::SetUsbBusidForTest(busid) => {
                 self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::PassiveTransportSnapshotForTest => {
+                let snapshot = self
+                    .generations
+                    .conn_epoch
+                    .and_then(|epoch| self.deps.rx.passive_transport_snapshot(epoch, now));
+                vec![Effect::Reply(
+                    reply,
+                    Ok(pydict! {
+                        "monitoring" => PyValue::from(snapshot.is_some()),
+                        "tx_finish_count" => py_int(self.deps.rx.passive_tx_finish_count_for_test() as i128),
+                        "first_unanswered_tx_mono" => snapshot
+                            .and_then(|input| input.first_unanswered_tx_mono)
+                            .map(|value| py_int(value as i128))
+                            .unwrap_or(PyValue::Null),
+                    }),
+                )]
             }
             SessionRequest::InteractiveSend {
                 interactive_id,

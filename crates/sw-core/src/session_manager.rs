@@ -9092,6 +9092,19 @@ impl SessionManager {
         }
     }
 
+    /// 只供測試（test-fakes）：同步查詢 passive transport witness 與 writer 結算計數。
+    #[cfg(feature = "test-fakes")]
+    pub fn passive_transport_snapshot_for_test(&self, selector: &str) -> Option<PyDict> {
+        let sid = self.resolve(selector)?;
+        self.shared
+            .request(
+                &sid,
+                SessionRequest::PassiveTransportSnapshotForTest,
+                QUERY_TIMEOUT,
+            )
+            .ok()
+    }
+
     /// 只供測試（test-fakes）：覆寫 actor 公開查詢期限。
     #[cfg(feature = "test-fakes")]
     pub fn set_query_timeout_for_test(&self, timeout: Duration) {
