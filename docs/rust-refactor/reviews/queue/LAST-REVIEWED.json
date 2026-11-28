@@ -45,5 +45,5 @@
   "fix/290-timeout-recovery-keys": "b1fb7e6",
   "fix/inst4-install-upgrade": "0eebfb4",
   "fix/281-alias-persistence": "095965a",
-  "feature/304-config-wal-dir": "591e7a4"
+  "feature/304-config-wal-dir": "f354eff"
 }
