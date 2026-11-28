@@ -1107,11 +1107,12 @@ fn alias_claimed_by_other(
         entry.sid != sid
             && entry.profile_source == "yaml-target"
             && entry.configured_yaml_alias.as_deref() == Some(alias)
+            && registry.has_active_session_claim(alias, &entry.sid)
     });
     selector_conflict
         || live_alias_conflict
         || (registry.conflicts_with_claim(alias, sid, by_id)
-            && (!(registry.is_yaml_alias(alias) || yaml_alias_owner) || requesting_yaml_target))
+            && (!yaml_alias_owner || requesting_yaml_target))
 }
 
 fn alias_conflict_response() -> PyDict {

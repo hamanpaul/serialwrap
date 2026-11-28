@@ -88,6 +88,13 @@ impl AliasRegistry {
             .is_some_and(|row| is_active(row) && source(row) == Some(SOURCE_YAML))
     }
 
+    /// alias 列是否仍由指定 session 持有活動 claim。
+    pub fn has_active_session_claim(&self, alias: &str, sid: &str) -> bool {
+        self.rows.get(alias).is_some_and(|row| {
+            is_active(row) && row.get("session_id").and_then(PyValue::as_str) == Some(sid)
+        })
+    }
+
     /// alias 列是否仍是該名稱的有效設定；舊列沒有 active 欄時視為有效。
     pub fn is_active_alias(&self, alias: &str) -> bool {
         self.rows.get(alias).is_some_and(is_active)

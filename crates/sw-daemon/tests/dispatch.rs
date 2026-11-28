@@ -4409,6 +4409,96 @@ fn issue281_yaml_runtime_alias_conflict_rejects_dynamic_owner() {
     );
 }
 
+/// YAML 原始名稱被另一個 YAML session 接手後，dynamic alias.set 仍須拒絕 registry 的執行期 owner。
+#[test]
+fn issue281_yaml_alias_handoff_rejects_other_registry_owner() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: original-name, device_by_id: {BY_ID_A}}}\n  - {{com: COM1, profile: t, act_no: 2, alias: other-name, device_by_id: {BY_ID_B}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+            (support::BY_ID_C.into(), "/fake/tty-C".into()),
+        ],
+        explicit_target_count: 2,
+        allowlist: None,
+        wait_ready: vec!["COM0".into(), "COM1".into()],
+    });
+    wait_until("dynamic COM2 session", || rig.session("COM2").is_some());
+    let yaml_a_sid = s(&rig.session("COM0").expect("YAML COM0 session"), "session_id").to_string();
+    let yaml_b_sid = s(&rig.session("COM1").expect("YAML COM1 session"), "session_id").to_string();
+    let dynamic_sid = s(&rig.session("COM2").expect("dynamic COM2 session"), "session_id").to_string();
+
+    let yaml_a_rename = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_a_sid}","alias":"temporary-name"}}"#),
+    );
+    assert_eq!(yaml_a_rename.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_a_rename));
+    let unassign = rig.call("alias.unassign", r#"{"alias":"original-name"}"#);
+    assert_eq!(unassign.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&unassign));
+
+    let yaml_b_claim = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_b_sid}","alias":"original-name"}}"#),
+    );
+    assert_eq!(yaml_b_claim.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_b_claim));
+    let yaml_b_rename = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_b_sid}","alias":"second-runtime-name"}}"#),
+    );
+    assert_eq!(yaml_b_rename.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_b_rename));
+
+    let aliases_before = rig.call("alias.list", "{}");
+    let handed_off = i281_alias_from_list(&aliases_before, "original-name")
+        .expect("YAML COM1 接手的 registry 列");
+    assert_eq!(
+        handed_off.get("session_id").and_then(PyValue::as_str),
+        Some(yaml_b_sid.as_str()),
+        "原名稱的 registry owner 應是接手後又改名的 YAML COM1"
+    );
+
+    let rejected = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"original-name"}}"#),
+    );
+
+    assert_eq!(
+        rejected.get("ok"),
+        Some(&PyValue::Bool(false)),
+        "registry owner 換手後，YAML 原名例外不得豁免 dynamic requester：{}",
+        j(&rejected)
+    );
+    assert_eq!(
+        rejected.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "接手後仍由另一個 session 持有的名稱須拒絕：{}",
+        j(&rejected)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("temporary-name")),
+        "拒絕 dynamic requester 後，原 YAML session 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM1").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("second-runtime-name")),
+        "拒絕 dynamic requester 後，registry owner 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM2").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+3")),
+        "拒絕 dynamic requester 後，自動 alias 必須保留"
+    );
+    assert_eq!(
+        rig.call("alias.list", "{}"),
+        aliases_before,
+        "拒絕 dynamic requester 後，alias registry 必須保持不變"
+    );
+}
+
 /// 歷史 nodeid 保留：dynamic session 對 YAML 已持有名稱呼叫 alias.set 仍成功並標記衝突。
 #[test]
 fn issue281_alias_set_rejects_yaml_owner_from_dynamic_session() {
