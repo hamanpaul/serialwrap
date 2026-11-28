@@ -377,7 +377,11 @@ skips unlock profiles. Supply `SMART4R_CONSOLE_UNLOCK` to the daemon environment
 or a private `env_file`; YAML stores only `console_unlock_env` and
 `console_unlock_idle_s: 5`. Attach and reboot recovery wait for five seconds of
 actual RX silence before probing, skip the secret when a shell prompt is already
-available, and reject a CFE prompt. A standalone nonce output confirms READY;
+available, and reject a CFE prompt. In Rust 0.5.1, a missing unlock secret is
+handled by passively checking the current shell prompt; if no prompt is visible,
+the session stays at `CREDENTIALS_UNRESOLVED` with zero TX and sends no blank
+line. If Enter is needed to show the prompt, send it from the human console and
+run attach/recover again. Python 0.4.x behavior is unchanged. A standalone nonce output confirms READY;
 the unlock TX is excluded from WAL. The exact command
 `echo b > /proc/sysrq-trigger` also enters reboot recovery. Existing profiles
 retain their boot quiet behavior. See [Smart4 console lock](docs/smart4-console-lock.md)
@@ -704,6 +708,14 @@ emits a one-time log + WAL warning naming the **actual resolved absolute
 `env_file` path** and the reason (`env_file_missing` / `env_file_unreadable` /
 `key_absent`) — never the credential values. Profiles that declare no credential
 source (passwordless/auto-login) are unaffected.
+
+Rust 0.5.1 has a narrow exception for a missing `console_unlock_env`: if the
+current shell prompt is visible, a manual attach/recover passively waits for RX
+idle, re-checks the prompt, then uses the existing nonce READY check without
+sending a secret. With no current prompt, it remains at
+`CREDENTIALS_UNRESOLVED` with zero TX, sends no blank line, and does not retry
+when later RX arrives. If Enter is needed to display the prompt, send it from
+the human console, then run attach/recover manually. Python 0.4.x is unchanged.
 
 Key gotcha — where the file must live: a relative `env_file` in a profile YAML
 resolves against the **daemon's profile directory**, not your XDG
@@ -2271,6 +2283,10 @@ target 或 pin 綁定實體 UART；動態偵測會跳過解鎖 profile。解鎖�
 也會進入 reboot recovery。其他 profile 保留既有 boot quiet 行為。部署與時序證據
 見 [Smart4 console lock](docs/smart4-console-lock.md)。
 
+Rust 0.5.1 缺少 unlock secret 時只被動確認目前 shell prompt；若 prompt 不可見，
+維持 `CREDENTIALS_UNRESOLVED` 且零 TX，不送空行。若需 Enter 喚出 prompt，先由
+human console 送 Enter，再手動 attach/recover。Python 0.4.x 行為不變。
+
 **targets 區段為可選**：若省略或留空，daemon 會在偵測到新 UART 裝置時，自動使用 `detect_template()` 比對各 template 的 `prompt_regex` / `login_regex`，匹配成功即動態建立 session；全不匹配則 fallback 到 passthrough。已有 explicit binding 的裝置仍走原本路徑，不受影響。
 
 ### session pin / unpin（動態裝置 profile 持久化，#95）
@@ -2806,6 +2822,8 @@ prompt 必須出現在執行標記之後。詳見 [Self-test 行為](docs/self-t
 ### 帳密解析終態 `CREDENTIALS_UNRESOLVED`（#140）
 
 當 profile **宣告了帳密來源**（`user_env`／`pass_env`／`env_file` 任一）但解析為空——`env_file` 缺失／不可讀／缺 key，且 `os.environ` 也沒補齊——daemon **不再**對 `Login:`／`Password:` 送空字串、陷入靜默的 `Login incorrect` 迴圈。改為：session 進入終態 `last_error=CREDENTIALS_UNRESOLVED`（與「板子只是尚未手動登入」的 `LOGIN_REQUIRED` 明確區分）、**不自動重探**，並輸出一次性 log + WAL 警告，內含 **env_file 實際解析的絕對路徑**與原因（`env_file_missing`／`env_file_unreadable`／`key_absent`），**絕不含帳密值**。未宣告帳密來源（passwordless／auto-login）者行為完全不變。
+
+Rust 0.5.1 對 `console_unlock_env` 缺值有一項限定例外：若目前 shell prompt 已可見，手動 attach/recover 會被動等待 RX 靜默、重驗 prompt，再沿用既有 nonce READY 驗證，不送 secret。沒有目前 prompt 時仍維持 `CREDENTIALS_UNRESOLVED`、零 TX，不送空行，後續 RX 也不會自動重探；若需要 Enter 喚出 prompt，先由 human console 送 Enter，再手動 attach/recover。Python 0.4.x 行為不變。
 
 **關鍵排查點——帳密檔要放哪**：profile YAML 內的**相對** `env_file` 是**相對 daemon 的 profile-dir** 解析，**不是**你的 XDG `~/.config/serialwrap/profiles/`。systemd-system 安裝的 profile-dir 為 `/etc/serialwrap/profiles/`；pipx/XDG 安裝才是 `~/.config/serialwrap/profiles/`。警告訊息印出的絕對路徑就是 daemon 實際查找的位置——把帳密檔放到那裡。**恢復**：把帳密補到正確路徑後，手動 `serialwrap session attach`（或 `session recover`）重新解析即可；daemon 重啟後也會重讀 `env_file`。此為明確終態、不會自動重試（避免反覆送空帳密），故補帳密後**必須**手動 attach/recover 或重啟 daemon 才會重試。
 

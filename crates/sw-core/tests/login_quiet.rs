@@ -1355,6 +1355,7 @@ fn start_login_plan(effs: &[Effect]) -> Option<&'static str> {
         Effect::StartLogin { plan, .. } => Some(match plan {
             LoginPlan::Probe => "Probe",
             LoginPlan::EnsureReady { .. } => "EnsureReady",
+            LoginPlan::VerifyUnlockedConsole { .. } => "VerifyUnlockedConsole",
             LoginPlan::None => "None",
             LoginPlan::CredentialsUnresolved { .. } => "CredentialsUnresolved",
         }),

@@ -150,6 +150,21 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-19:
+    nodeids:
+    - cargo:sw-core::login_fsm_full::bc19_plan_missing_unlock_observes_console
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_visible_prompt_ready
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_unproven_zero_tx
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_requires_nonce
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_idle_and_cancel_zero_tx
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_honors_finalize_config
+    - cargo:sw-core::session_core_login::bc19_missing_unlock_terminal_keeps_bridge
+    - cargo:sw-core::session_core_login::bc19_reboot_recovery_uses_console_observation
+    - cargo:sw-core::session_core_login::bc19_stale_console_observation_cannot_set_ready
+    - cargo:sw-daemon::session_rpc_p7::bc19_attach_without_unlock_executes_command
+    - cargo:sw-daemon::session_rpc_p7::bc19_recover_without_unlock_executes_command
+    - cargo:sw-daemon::session_rpc_p7::bc19_locked_without_unlock_stays_terminal_zero_tx
+    owner_phase: P7
   bc:BC-23:
     nodeids:
     - cargo:sw-core::tcp_console_lease::tcp_mirror_lifecycle_and_guards
@@ -2271,6 +2286,7 @@ entries:
   last_error:CREDENTIALS_UNRESOLVED:
     nodeids:
     - cargo:sw-core::login_fsm_full::console_unlock_idle_timeout_and_bootloader
+    - cargo:sw-core::session_core_login::bc19_missing_unlock_terminal_keeps_bridge
     owner_phase: P0
   last_error:DEVICE_NOT_FOUND:
     nodeids:
@@ -2792,6 +2808,7 @@ l1_only_approvals:
   "bc:BC-09": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-09 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-19": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-19 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

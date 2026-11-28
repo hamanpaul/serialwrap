@@ -15,10 +15,12 @@ use sw_core::mailbox::ControlEvent;
 use sw_core::op_runner::OpOutcome;
 use sw_core::session_core::{Effect, SessionRequest, SessionState};
 use sw_core::uart_bridge::RunCancel;
+use sw_pal::traits::Clock;
 use sw_proto::pyjson::PyValue;
 
 const BANNER: &[u8] = b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n";
 const UNLOCK_PROFILE: &str = "profiles:\n  c:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    console_unlock_env: SW_T_UNLOCK\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: c, act_no: 1, alias: c+1, device_by_id: /s/by-id/usb-A}\n";
+const GENERAL_CREDENTIALS_PROFILE: &str = "profiles:\n  c:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: ''\n    password_regex: '$^'\n    ready_probe: 'echo __READY__${nonce}'\n    user_env: SW_T_USER\n    pass_env: SW_T_PASS\n    env_file: /nonexistent/i268.env\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: c, act_no: 1, alias: c+1, device_by_id: /s/by-id/usb-A}\n";
 
 fn start_login(effs: &[Effect]) -> Option<(u64, u64)> {
     effs.iter().find_map(|e| match e {
@@ -156,6 +158,212 @@ fn console_unlock_banner_does_not_cancel_run() {
     assert_eq!(h.core.state(), SessionState::Attaching);
     finish(&mut h, epoch, gen, LoginOutcome::Ready);
     assert_eq!(h.core.state(), SessionState::Ready);
+}
+
+#[test]
+fn bc19_missing_unlock_terminal_keeps_bridge() {
+    let mut h = CoreHarness::new(UNLOCK_PROFILE);
+    h.attach_device();
+    let fx = h.bridge_ok();
+    let (epoch, gen) = start_login(&fx).expect("console unlock 使用登入 run");
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+
+    let effects = finish(
+        &mut h,
+        epoch,
+        gen,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: "/s21.env".into(),
+        },
+    );
+    assert_eq!(h.core.state(), SessionState::Attached);
+    assert_ne!(h.core.generations().bridge_generation, 0, "保留已開啟的 bridge");
+    assert_eq!(h.public()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(h.public()["last_error_detail"], PyValue::Null);
+    assert_eq!(effects.len(), 2, "一次 META 與一次 WARNING，沒有 LoginFailed stop");
+    assert!(matches!(&effects[0], Effect::WalMeta { .. }));
+    assert!(matches!(&effects[1], Effect::Warn(_)));
+    assert!(finish(
+        &mut h,
+        epoch,
+        gen,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: "/s21.env".into(),
+        },
+    )
+    .is_empty(), "過期／重複完成事件不得再次告警");
+
+    // 自動重探也必須把被動觀察的無證據結果收斂成掛橋終態，且終態不再排下一次重探。
+    let mut reprobe = CoreHarness::new(UNLOCK_PROFILE);
+    reprobe.to_attached(Some("PROMPT_UNAVAILABLE"));
+    let fx = advance_collect(&mut reprobe, 4);
+    let (reprobe_epoch, reprobe_gen) = start_login(&fx).expect("排定自動重探");
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+    finish(
+        &mut reprobe,
+        reprobe_epoch,
+        reprobe_gen,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: "/s21.env".into(),
+        },
+    );
+    assert_eq!(reprobe.core.state(), SessionState::Attached);
+    assert_eq!(reprobe.public()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(reprobe.public()["last_error_detail"], PyValue::Null);
+    assert!(start_login(&advance_collect(&mut reprobe, 20)).is_none());
+
+    let mut bootloader = CoreHarness::new(UNLOCK_PROFILE);
+    bootloader.to_attached(Some("PROMPT_UNAVAILABLE"));
+    let fx = advance_collect(&mut bootloader, 4);
+    let (boot_epoch, boot_gen) = start_login(&fx).expect("排定第二次自動重探");
+    let now = bootloader.clock.mono_ns();
+    bootloader.rx.append(b"\r\n=> ", now, boot_epoch, 99_999);
+    finish(
+        &mut bootloader,
+        boot_epoch,
+        boot_gen,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: "/s21.env".into(),
+        },
+    );
+    assert_eq!(bootloader.core.state(), SessionState::Attached);
+    assert_eq!(bootloader.public()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(bootloader.public()["last_error_detail"], PyValue::Null);
+}
+
+#[test]
+fn bc19_reboot_recovery_uses_console_observation() {
+    let start_reboot = |h: &mut CoreHarness| {
+        h.to_ready();
+        let started = h.start_foreground_command("reboot");
+        let epoch = h.epoch();
+        h.feed(ControlEvent::UartTxCompleted {
+            epoch,
+            op_id: started.op_id,
+            confirmed_bytes: 7,
+            unknown: false,
+        });
+        let mut effects = h.feed(ControlEvent::OpFinished {
+            op_id: started.op_id,
+            epoch,
+            outcome: OpOutcome::RebootExpected,
+            after_rx_seq: None,
+        });
+        assert_eq!(h.core.state(), SessionState::Recovering);
+        effects.extend(h.rx(b"\r\nroot@t:/# "));
+        effects.extend(advance_collect(h, 2));
+        let (epoch, gen) = start_login(&effects).expect("reboot recovery 啟動登入 run");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StartLogin {
+                plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+                ..
+            }
+        )), "reboot recovery 必須採用缺 secret 觀察計畫");
+        (epoch, gen)
+    };
+
+    let mut ready = CoreHarness::new(UNLOCK_PROFILE);
+    let (epoch, gen) = start_reboot(&mut ready);
+    finish(&mut ready, epoch, gen, LoginOutcome::Ready);
+    assert_eq!(ready.core.state(), SessionState::Ready, "READY 驗證成功才清除 gate");
+    assert_eq!(ready.public()["last_error"], PyValue::Null);
+
+    let mut locked = CoreHarness::new(UNLOCK_PROFILE);
+    let (epoch, gen) = start_reboot(&mut locked);
+    finish(
+        &mut locked,
+        epoch,
+        gen,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: String::new(),
+        },
+    );
+    assert_eq!(locked.core.state(), SessionState::Attached);
+    assert_eq!(locked.public()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(locked.public()["last_error_detail"], PyValue::Null);
+
+    // 一般帳密缺失仍走原 reboot recovery gate，即使 login_regex 沒設定也不可落入 EnsureReady。
+    let mut general_profile = profile_from_yaml(GENERAL_CREDENTIALS_PROFILE);
+    general_profile.template.login_regex.clear();
+    let mut general = CoreHarness::new_with_profile(general_profile);
+    general.set_env("SW_T_USER", "root");
+    general.set_env("SW_T_PASS", "pw");
+    general.to_ready();
+    general
+        .env
+        .vars
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let started = general.start_foreground_command("reboot");
+    let epoch = general.epoch();
+    general.feed(ControlEvent::UartTxCompleted {
+        epoch,
+        op_id: started.op_id,
+        confirmed_bytes: 7,
+        unknown: false,
+    });
+    let mut effects = general.feed(ControlEvent::OpFinished {
+        op_id: started.op_id,
+        epoch,
+        outcome: OpOutcome::RebootExpected,
+        after_rx_seq: None,
+    });
+    assert_eq!(general.core.state(), SessionState::Recovering);
+    effects.extend(general.rx(b"\r\nroot@t:/# "));
+    effects.extend(advance_collect(&mut general, 2));
+    assert!(start_login(&effects).is_none(), "一般未解析帳密必須在 recovery gate 終止");
+    assert_eq!(general.core.state(), SessionState::Attached);
+    assert_eq!(general.public()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(general.public()["last_error_detail"], PyValue::Null);
+}
+
+#[test]
+fn bc19_stale_console_observation_cannot_set_ready() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
+    let (first, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
+    let (epoch, gen1) = start_login(&fx).expect("第一個觀察 run");
+    h.rx(BANNER);
+    assert!(first.try_recv().is_ok(), "取消時先結束舊 waiter");
+    h.rx(b"\r\nroot@t:/# ");
+    let (second, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
+    let (_, gen2) = start_login(&fx).expect("新觀察 run");
+    assert!(gen2 > gen1);
+
+    assert!(finish(
+        &mut h,
+        epoch,
+        gen1,
+        LoginOutcome::CredentialsUnresolved {
+            reason: "key_absent",
+            env_file: String::new(),
+        },
+    )
+    .is_empty(), "舊世代的缺 secret 結果不得污染新 run");
+    assert_eq!(h.public()["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
+    assert!(second.try_recv().is_err(), "舊結果不得回覆新 waiter");
+    finish(&mut h, epoch, gen2, LoginOutcome::Ready);
+    assert_eq!(h.core.state(), SessionState::Ready);
+    assert_eq!(second.try_recv().expect("新 waiter").expect("ok")["ok"], PyValue::Bool(true));
 }
 
 #[test]

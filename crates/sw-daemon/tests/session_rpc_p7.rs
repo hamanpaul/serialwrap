@@ -169,6 +169,67 @@ fn cred_attached() -> ServiceRig {
     rig
 }
 
+const CRED_UNLOCK: &str = "profiles:\n  c:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce} && true'\n    console_unlock_env: SW_T_UNLOCK\n    console_unlock_idle_s: 0.01\n    timeout_s: 3.0\ntargets:\n  - {com: COM0, profile: c, device_by_id: /s/by-id/usb-A}\n";
+
+fn unlock_attached() -> ServiceRig {
+    let rig = ServiceRig::build(RigSpec {
+        yaml: CRED_UNLOCK.to_string(),
+        devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec![],
+    });
+    rig.wait_state("COM0", "ATTACHED");
+    assert_eq!(rig.session("COM0").unwrap()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    rig
+}
+
+fn inject_visible_unlock_prompt(rig: &ServiceRig) {
+    rig.device(REAL_A).push_rx(b"\r\nroot@t:/# ");
+    wait_until("visible console prompt reaches session RX", || {
+        rig.session("COM0")
+            .and_then(|session| session.get("rx_bytes_last_10s").and_then(PyValue::as_i64))
+            .is_some_and(|bytes| bytes > 0)
+    });
+}
+
+fn assert_rpc_command_completes(rig: &ServiceRig, command: &str) {
+    let device = rig.device(REAL_A);
+    device.on_tx_reply(
+        format!("{command}\n").as_bytes(),
+        b"\r\nbc19-rpc-command\r\nroot@t:/# ",
+    );
+    let tx_mark = device.tx_len();
+    let submit = rig.call(
+        "command.submit",
+        &format!(r#"{{"selector":"COM0","cmd":"{command}","mode":"foreground","timeout_s":5}}"#),
+    );
+    assert_eq!(submit.get("ok"), Some(&PyValue::Bool(true)));
+    let command_id = submit
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("command.submit 回傳 cmd_id")
+        .to_string();
+    let mut record = PyDict::default();
+    wait_until("command.get 回報命令完成", || {
+        let response = rig.call("command.get", &format!(r#"{{"cmd_id":"{command_id}"}}"#));
+        if let Some(PyValue::Dict(command)) = response.get("command") {
+            record = command.clone();
+            !matches!(record.get("done_at"), None | Some(PyValue::Null))
+        } else {
+            false
+        }
+    });
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")));
+    let sent = device.tx_since(tx_mark);
+    assert!(
+        sent.windows(command.len() + 1)
+            .any(|window| window == format!("{command}\n").as_bytes()),
+        "RPC command must reach FakeDevice: {:?}",
+        String::from_utf8_lossy(&sent)
+    );
+}
+
 fn credentials_metas(rig: &ServiceRig) -> usize {
     let r = rig.call("log.tail_raw", r#"{"selector":"COM0","limit":500}"#);
     match &r["records"] {
@@ -217,4 +278,43 @@ fn attach_resets_credentials_warned() {
     assert_eq!(before, 1, "首次 attach 告警一次");
     rig.call("session.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(credentials_metas(&rig), before + 1);
+}
+
+#[test]
+fn bc19_attach_without_unlock_executes_command() {
+    let rig = unlock_attached();
+    inject_visible_unlock_prompt(&rig);
+    let response = rig.call("session.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("READY"));
+    assert_rpc_command_completes(&rig, "echo bc19-attach");
+}
+
+#[test]
+fn bc19_recover_without_unlock_executes_command() {
+    let rig = unlock_attached();
+    inject_visible_unlock_prompt(&rig);
+    let response = rig.call("session.recover", r#"{"selector":"COM0"}"#);
+    assert_eq!(response.get("action"), Some(&PyValue::from("REPROBE")), "{response:?}");
+    assert_eq!(response.get("recovered"), Some(&PyValue::Bool(true)), "{response:?}");
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("READY"));
+    assert_rpc_command_completes(&rig, "echo bc19-recover");
+}
+
+#[test]
+fn bc19_locked_without_unlock_stays_terminal_zero_tx() {
+    let rig = unlock_attached();
+    let device = rig.device(REAL_A);
+    let tx_before = device.tx_len();
+    let attach = rig.call("session.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attach.get("error_code"), Some(&PyValue::from("SESSION_NOT_READY")));
+    assert_eq!(attach.get("last_error"), Some(&PyValue::from("CREDENTIALS_UNRESOLVED")));
+    let recover = rig.call("session.recover", r#"{"selector":"COM0"}"#);
+    assert_eq!(recover.get("action"), Some(&PyValue::from("REPROBE")));
+    assert_eq!(recover.get("recovered"), Some(&PyValue::Bool(false)));
+    rig.clock.advance(Duration::from_secs(30));
+    rig.mgr.on_tick();
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("ATTACHED"));
+    assert_eq!(rig.session("COM0").unwrap()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(device.tx_len(), tx_before, "locked終態維持零 TX，也不自動重探");
 }

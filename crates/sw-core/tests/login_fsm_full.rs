@@ -400,6 +400,51 @@ fn choose_login_plan_passthrough_is_none() {
 }
 
 #[test]
+fn bc19_plan_missing_unlock_observes_console() {
+    let profile = smart4r();
+    let auth_resolution = AuthResolution {
+        reason: "env_file_missing",
+        env_file_path: Some("/s21.env".into()),
+    };
+    let (plan, error) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), auth_resolution.clone()),
+        false,
+    );
+    assert!(matches!(
+        plan,
+        LoginPlan::VerifyUnlockedConsole {
+            reason: "env_file_missing",
+            ref env_file,
+        } if env_file == "/s21.env"
+    ));
+    assert_eq!(error, None);
+
+    let mut regular_login = prpl();
+    regular_login.template.login_regex = "(?m)^login: ?$".into();
+    regular_login.template.user_env = Some("SW_USER".into());
+    regular_login.template.pass_env = Some("SW_PASS".into());
+    let (plan, error) = choose_login_plan(
+        &regular_login,
+        false,
+        (SessionAuth::default(), auth_resolution.clone()),
+        false,
+    );
+    assert!(matches!(plan, LoginPlan::CredentialsUnresolved { .. }));
+    assert_eq!(error, Some("CREDENTIALS_UNRESOLVED"));
+
+    let (plan, error) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), auth_resolution),
+        true,
+    );
+    assert!(matches!(plan, LoginPlan::None), "quiet gate 不變");
+    assert_eq!(error, Some("PROMPT_UNAVAILABLE"));
+}
+
+#[test]
 fn is_prompt_timeout_error_suffix() {
     for e in ["BCM_PROMPT_TIMEOUT", "SHELL_PROMPT_TIMEOUT", "LOGIN_PROMPT_TIMEOUT"] {
         assert!(is_prompt_timeout_error(e), "{e}");
@@ -590,6 +635,189 @@ fn console_unlock_idle_timeout_and_bootloader() {
         LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into())
     );
     assert_eq!(rig.tx_attempts(), 0);
+}
+
+#[test]
+fn bc19_missing_unlock_visible_prompt_ready() {
+    let profile = smart4r();
+    let nonce = "0a1b2c3d";
+    let rig = LoginRig::new()
+        .initial_rx(S4R)
+        .idle_s(5.0)
+        .on_prefix("echo __READY__", &format!("\r\n__READY__{nonce}{S4R}"))
+        .nonces(&[nonce])
+        .build();
+
+    assert_eq!(
+        ensure_ready(&rig.io(), &profile, &SessionAuth::default(), &empty_env()),
+        LoginOutcome::Ready
+    );
+    assert_eq!(rig.tx_attempts(), 1, "只送既有 READY nonce probe");
+    assert_eq!(rig.sent_sources(), ["system"]);
+    assert_eq!(rig.sent_payload(0), format!("echo __READY__{nonce}\n").as_bytes());
+}
+
+#[test]
+fn bc19_missing_unlock_unproven_zero_tx() {
+    let mut login_profile = smart4r();
+    login_profile.template.login_regex = "(?m)^login: ?$".into();
+    login_profile.template.password_regex = "(?m)^Password: ?$".into();
+    for (rx, profile, auth) in [
+        (String::new(), smart4r(), SessionAuth::default()),
+        (
+            format!("{S4R}\r\nbooting services\r\n"),
+            smart4r(),
+            SessionAuth::default(),
+        ),
+        ("debug: waiting for shell\r\n".into(), smart4r(), SessionAuth::default()),
+        ("CFE> ".into(), smart4r(), SessionAuth::default()),
+        ("login: ".into(), login_profile.clone(), SessionAuth::default()),
+        (
+            "Password: ".into(),
+            login_profile.clone(),
+            SessionAuth {
+                console_unlock: Some(String::new()),
+                ..SessionAuth::default()
+            },
+        ),
+    ] {
+        let rig = LoginRig::new().initial_rx(&rx).build();
+        assert_eq!(
+            ensure_ready(&rig.io(), &profile, &auth, &empty_env()),
+            LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()),
+            "目前 RX 尾行不得當作已解鎖證據：{rx:?}"
+        );
+        assert_eq!(rig.tx_attempts(), 0, "缺證據零 TX：{rx:?}");
+        assert_eq!(rig.virtual_elapsed_s(), 0.0, "缺證據立即返回：{rx:?}");
+    }
+}
+
+#[test]
+fn bc19_missing_unlock_requires_nonce() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 0.0;
+    profile.template.timeout_s = 1.0;
+    let nonce = "0a1b2c3d";
+    for (rx, error) in [
+        (format!("echo __READY__{nonce}\r\n"), "READY_NONCE_TIMEOUT"),
+        (
+            format!("__READY__deadbeef{S4R}"),
+            "READY_NONCE_TIMEOUT",
+        ),
+        (format!("__READY__{nonce}\r\n"), "READY_PROMPT_TIMEOUT"),
+    ] {
+        let rig = LoginRig::new()
+            .initial_rx(S4R)
+            .on_prefix("echo __READY__", &rx)
+            .nonces(&[nonce])
+            .build();
+        assert_eq!(
+            ensure_ready(&rig.io(), &profile, &SessionAuth::default(), &empty_env()),
+            LoginOutcome::Failed(error.into()),
+            "RX 必須證明 nonce 與 prompt：{rx:?}"
+        );
+        assert_eq!(rig.sent_sources(), ["system"]);
+        assert_eq!(rig.tx_attempts(), 1, "不得在驗證失敗後補送 secret");
+    }
+}
+
+#[test]
+fn bc19_missing_unlock_idle_and_cancel_zero_tx() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 5.0;
+    profile.template.timeout_s = 2.0;
+    let idle = LoginRig::new()
+        .initial_rx(S4R)
+        .idle_s(0.0)
+        .build();
+    assert_eq!(
+        ensure_ready(&idle.io(), &profile, &SessionAuth::default(), &empty_env()),
+        LoginOutcome::Failed("CONSOLE_UNLOCK_IDLE_TIMEOUT".into())
+    );
+    assert_eq!(idle.tx_attempts(), 0, "idle timeout 不得送驗證命令");
+
+    profile.template.timeout_s = 10.0;
+    let cancelled = LoginRig::new()
+        .initial_rx(S4R)
+        .cancel_at(1.0)
+        .build();
+    assert_eq!(
+        ensure_ready(
+            &cancelled.io(),
+            &profile,
+            &SessionAuth::default(),
+            &empty_env()
+        ),
+        LoginOutcome::Aborted(LoginAbort::Cancelled)
+    );
+    assert_eq!(cancelled.tx_attempts(), 0, "取消後不得送驗證命令");
+
+    let mut login_profile = smart4r();
+    login_profile.template.login_regex = "(?m)^login: ?$".into();
+    login_profile.template.password_regex = "(?m)^Password: ?$".into();
+    for (mut changed_profile, changed_tail) in [
+        (smart4r(), "\r\ndebug: boot continues\r\n"),
+        (smart4r(), "\r\nCFE> "),
+        (login_profile.clone(), "\r\nlogin: "),
+        (login_profile, "\r\nPassword: "),
+    ] {
+        changed_profile.template.console_unlock_idle_s = 5.0;
+        changed_profile.template.timeout_s = 12.0;
+        let changed = LoginRig::new()
+            .initial_rx(S4R)
+            .rx_after(2.0, changed_tail)
+            .build();
+        assert_eq!(
+            ensure_ready(
+                &changed.io(),
+                &changed_profile,
+                &SessionAuth::default(),
+                &empty_env()
+            ),
+            LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()),
+            "idle 等待期間尾行變成不合格狀態時不得繼續 READY 驗證：{changed_tail:?}"
+        );
+        assert_eq!(changed.tx_attempts(), 0, "尾行改變後必須零 TX：{changed_tail:?}");
+    }
+}
+
+#[test]
+fn bc19_missing_unlock_honors_finalize_config() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 0.0;
+    profile.template.post_login_cmd = "cd /tmp".into();
+    profile.template.ready_probe = "echo __BC19_READY__${nonce}".into();
+    let nonce = "0a1b2c3d";
+    let rig = LoginRig::new()
+        .initial_rx(S4R)
+        .on_eq("cd /tmp", S4R)
+        .on_prefix(
+            "echo __BC19_READY__",
+            &format!("\r\n__BC19_READY__{nonce}{S4R}"),
+        )
+        .nonces(&[nonce])
+        .build();
+    let resolution = AuthResolution {
+        reason: "key_absent",
+        env_file_path: None,
+    };
+    let (plan, synthesized) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), resolution),
+        false,
+    );
+    assert!(matches!(&plan, LoginPlan::VerifyUnlockedConsole { .. }));
+    assert_eq!(synthesized, None);
+    assert_eq!(
+        run_login_plan(&rig.io(), &profile, &plan, &empty_env()),
+        Some(LoginOutcome::Ready)
+    );
+    assert_eq!(
+        rig.sent_payloads(),
+        [b"cd /tmp\n".to_vec(), format!("echo __BC19_READY__{nonce}\n").into_bytes()]
+    );
+    assert_eq!(rig.sent_sources(), ["system", "system"]);
 }
 
 #[test]
