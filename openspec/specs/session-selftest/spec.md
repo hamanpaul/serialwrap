@@ -211,6 +211,36 @@ provenance 與唯讀偵測結果：
 - **WHEN** session 綁定的 profile `ready_probe` 非空
 - **THEN** result 含 `command_capable == True`
 
+### Requirement: Rust self_test SHALL expose passive transport suspicion without masking terminal login errors
+
+Rust 0.5.1（BC-21）在非 passthrough、有效 `ATTACHED` 或 `READY` bridge 中，SHALL 以目前 bridge epoch reader 已見的非空原始 RX 與 writer 的已確認 TX 建立查詢時診斷。診斷資料 SHALL 只包含數值與 monotonic 時間，不保存 payload，且 SHALL NOT 送 probe、console bytes 或任何 UART TX。
+
+目前 epoch 曾收到非空 RX 並連續靜默至少 60 秒時，`session.list` 與 self-test 巢狀 session SHALL 條件式包含 `transport_health.status == "rx_quiet"`；這個狀態只表示 RX 靜默，SHALL NOT 單獨改變 self-test classification。若既有 TX 為 `Completed(n>0)`、結果不是 unknown、完成期間沒有 RX，且完成觀測後再經至少 10 秒仍無 RX，`status` SHALL 為 `stall_suspected`。Rejected、NotSubmitted、Unknown SHALL NOT 建立 witness；連續 TX SHALL NOT 延後第一筆未獲 RX witness 的期限。
+
+只有 `stall_suspected` 且沒有更高優先序的安全／busy／quiet／passthrough／bootloader／RX_FLOOD 分類時，self-test SHALL 回 `ok=true`、`classification="TRANSPORT_STALL"`、`recommended_action="check_host_transport"`，頂層 `transport_health` 與巢狀 session 使用同一快照，且 SHALL NOT 回 `probe_ok`。結果 SHALL 保留原 `last_error`、`last_error_detail`、state、reprobe 資料與 `state.json`；`CREDENTIALS_UNRESOLVED` 等登入終態 SHALL 保持不變。
+
+`corroboration` SHALL 固定為 `not_collected`，不得把被動觀測表述成已證實 USB STALL。只有可信 busid 才能附該裝置的人工作業提示；Windows SHALL NOT 輸出 Linux `/sys`／sudo 指令。RX 恢復或 bridge epoch 更換 SHALL 立即清除 `transport_health`；欄位缺席不代表 transport 已通過健康驗證。
+
+#### Scenario: terminal credentials error remains visible while transport is suspected
+
+- **WHEN** session 為 `ATTACHED`、`last_error="CREDENTIALS_UNRESOLVED"`，且同世代曾有 RX、60 秒靜默與有效 TX 後 10 秒仍無 RX
+- **THEN** session 保留原帳密終態與 detail/state/reprobe 資料
+- **AND** `session.list` 顯示 `stall_suspected`，self-test 回 `TRANSPORT_STALL`／`check_host_transport`
+- **AND** 診斷本身的 UART bytes、write、OS submit、WAL TX 與 state 寫入數量不增加
+
+#### Scenario: quiet without qualifying TX is not reported as a stall
+
+- **WHEN** session 有過非空 RX 且已靜默 60 秒
+- **AND** 沒有確認完成、非 unknown、完成期間零 RX 的 TX witness
+- **THEN** `transport_health.status` 為 `rx_quiet`
+- **AND** self-test 保留既有分類，不回 `TRANSPORT_STALL`
+
+#### Scenario: RX recovery clears passive observation
+
+- **WHEN** 非空原始 RX 在 actor dispatch 前已到 `RxShared`
+- **THEN** 原 `stall_suspected`／`rx_quiet` 立即由下一次查詢清除
+- **AND** 原登入終態與重探資料維持不變
+
 ### Requirement: Rust TCP raw ownership SHALL participate in self-test and reprobe through its lease mirror
 
 Rust 0.5.1（BC-23）中，存活的 TCP/Telnet raw owner SHALL 以 session-layer mirror lease 參與 `self-test` 的 `interactive_owner`、`human_attached` 與 `human_active` 計算。`human_active` 依最後一次真實 TCP raw input 的 60 秒視窗判定；鏡像 lifetime 為內部欄位，不改變 RPC schema。

@@ -9080,6 +9080,18 @@ impl SessionManager {
         }
     }
 
+    /// 只供測試（test-fakes）：覆寫指定 session 的 USB busid 解析結果。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_usb_busid_for_test(&self, selector: &str, busid: Option<&str>) {
+        if let Some(sid) = self.resolve(selector) {
+            let _ = self.shared.request(
+                &sid,
+                SessionRequest::SetUsbBusidForTest(busid.map(str::to_string)),
+                QUERY_TIMEOUT,
+            );
+        }
+    }
+
     /// 只供測試（test-fakes）：覆寫 actor 公開查詢期限。
     #[cfg(feature = "test-fakes")]
     pub fn set_query_timeout_for_test(&self, timeout: Duration) {

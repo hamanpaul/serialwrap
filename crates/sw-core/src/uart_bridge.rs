@@ -19,7 +19,7 @@ use sw_proto::pyre::PyRegex;
 use crate::drain::StopId;
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
-    spawn_tx_writer, EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop,
+    spawn_tx_writer_observed, EvidenceGap, Fence, TxLedger, TxWriterHandle, TxWriterStop,
 };
 use crate::wal::{WalAppendReq, WalWriter};
 use crate::Mono;
@@ -43,6 +43,10 @@ struct RxWindow {
     watermark: (u64, u64),
     revision: u64,
     rate: VecDeque<(Mono, u64)>,
+    passive_epoch: Option<u64>,
+    passive_rx_seq: u64,
+    passive_last_rx_mono: Option<Mono>,
+    passive_first_unanswered_tx_mono: Option<Mono>,
 }
 
 impl RxWindow {
@@ -221,6 +225,11 @@ impl RxShared {
             window.cap_rate();
             window.text.push_str(&decode_utf8_replace(data));
             window.trim_to_limit();
+            if window.passive_epoch == Some(epoch) {
+                window.passive_rx_seq = window.passive_rx_seq.saturating_add(1);
+                window.passive_last_rx_mono = Some(now);
+                window.passive_first_unanswered_tx_mono = None;
+            }
         }
         drop(window);
         if !data.is_empty() {
@@ -328,6 +337,74 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .last_rx_mono
+    }
+
+    /// 新 bridge worker 啟動前固定被動診斷 epoch；同一 `RxShared` 若被重用，舊證據全部清除。
+    pub fn start_transport_epoch(&self, epoch: u64) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        window.passive_epoch = Some(epoch);
+        window.passive_rx_seq = 0;
+        window.passive_last_rx_mono = None;
+        window.passive_first_unanswered_tx_mono = None;
+    }
+
+    /// 只在真正交給 writer 且目前已有非空 RX 時建立 TX 開始時的 RX 序號。
+    pub(crate) fn begin_passive_tx(&self, epoch: u64) -> Option<u64> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_epoch == Some(epoch)
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_first_unanswered_tx_mono.is_none())
+        .then_some(window.passive_rx_seq)
+    }
+
+    /// 寫入已完成後，只有已確認 bytes、結果非 unknown／rejected、期間無 RX，才記首筆 witness。
+    pub(crate) fn finish_passive_tx(
+        &self,
+        epoch: u64,
+        rx_seq_before: u64,
+        confirmed_bytes: usize,
+        unknown: bool,
+        rejected: bool,
+        completed_mono: Mono,
+    ) {
+        if confirmed_bytes == 0 || unknown || rejected {
+            return;
+        }
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if window.passive_epoch == Some(epoch)
+            && window.passive_last_rx_mono.is_some()
+            && window.passive_rx_seq == rx_seq_before
+            && window.passive_first_unanswered_tx_mono.is_none()
+        {
+            window.passive_first_unanswered_tx_mono = Some(completed_mono);
+        }
+    }
+
+    pub fn passive_transport_snapshot(
+        &self,
+        epoch: u64,
+        now: Mono,
+    ) -> Option<crate::transport_stall::PassiveTransportInput> {
+        let window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (window.passive_epoch == Some(epoch)).then_some(
+            crate::transport_stall::PassiveTransportInput {
+                last_rx_mono: window.passive_last_rx_mono,
+                first_unanswered_tx_mono: window.passive_first_unanswered_tx_mono,
+                now,
+            },
+        )
     }
 
     pub fn trimmed(&self) -> u64 {
@@ -735,6 +812,7 @@ impl IoWorker {
         let (reader, writer, waker, close) = handle.split();
         let cancel = CancelToken::new(waker.clone());
         let reader_stop = Arc::new(AtomicBool::new(false));
+        args.rx.start_transport_epoch(args.epoch);
         let reader = spawn_reader_observed(
             reader,
             ReaderCtx {
@@ -745,7 +823,7 @@ impl IoWorker {
                 sentinel: args.sentinel,
                 data: args.data,
                 control: args.control.clone(),
-                clock: args.clock,
+                clock: args.clock.clone(),
                 hub: args.hub,
             },
             reader_stop.clone(),
@@ -753,7 +831,7 @@ impl IoWorker {
         );
         let wal = args.wal.clone();
         let epoch = args.epoch;
-        let (tx, tx_stop, writer) = spawn_tx_writer(
+        let (tx, tx_stop, writer) = spawn_tx_writer_observed(
             args.com,
             writer,
             cancel.clone(),
@@ -761,6 +839,8 @@ impl IoWorker {
             args.wal,
             args.epoch,
             args.control,
+            args.rx,
+            args.clock,
         );
         IoWorker {
             tx,

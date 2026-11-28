@@ -421,6 +421,18 @@ impl ServiceRig {
         ServiceRig::build_with_console(spec, None)
     }
 
+    pub fn build_with_pty_console(spec: RigSpec) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_console(spec, Some(console))
+    }
+
     /// 以指定環境變數建構 rig，供憑證與 console unlock 測試使用。
     pub fn build_with_env(spec: RigSpec, env: Arc<FakeEnv>) -> ServiceRig {
         ServiceRig::build_with_code_identity(

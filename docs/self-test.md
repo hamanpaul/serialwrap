@@ -20,6 +20,19 @@ Rust self-test 在下列情況被動回覆，不送 UART probe、不 suspend hum
 
 明示 Recover 仍可受理。若 Recover 介入正在進行的 self-test，舊 probe 的證據會失效；晚到結果不能確認新狀態或清除新 pending。正常成功或失敗會配對結算本次 human suspend，並依原規則回放 deferred human bytes；Shutdown Phase 1 立即回覆 `FLUSHED_BY_SHUTDOWN`，晚到結果不再回覆或回放。
 
+## 終態 last_error 下：被動 transport 診斷
+
+Rust 0.5.1（BC-21）不把 `CREDENTIALS_UNRESOLVED` 等終態登入結果與 transport 健康綁成單一判斷。非 passthrough 的有效 `ATTACHED`／`READY` bridge，只要目前世代曾由 reader 收到非空原始 RX，`session.list` 的條件式 `transport_health` 就能在之後 60 秒無 RX 時回：
+
+- `status: "rx_quiet"`：只有 `rx_silence` 證據；`tx_wait_s: null`。self-test 保留既有分類，不能只因靜默宣稱 STALL。
+- `status: "stall_suspected"`：另有第一筆已確認 `Completed(n>0)`、非 unknown、完成期間沒有 RX 的 TX，且完成觀測後 10 秒仍無 RX。Rejected、NotSubmitted、Unknown 不建立 witness，持續 TX 不延後第一筆 witness。
+
+疑似分支先保留 `RELEASED`／device／bridge／vtty、strict human lock、bootloader、`RX_FLOOD`、busy 與 quiet 等既有優先序。實際命中後回 `ok: true`、`classification: "TRANSPORT_STALL"`、`recommended_action: "check_host_transport"`，巢狀 `session.transport_health` 與頂層物件來自同一次快照，不附 `probe_ok`，也不送 probe、console bytes 或其他 UART TX。
+
+診斷只保存數值與 monotonic 時間，不保存 payload，亦不改 `last_error`、`last_error_detail`、state、reprobe／重探資格、WAL TX 或 `state.json`。RX 恢復與 bridge 世代更換立即清除；欄位缺席不代表已通過 transport 健康驗證。
+
+`corroboration` 本輪固定為 `not_collected`。DUT 斷電、當機、停止回覆或 echo 關閉都可能造成相同觀測，因此不得宣稱已證實 USB STALL。只有可信 busid 的 POSIX 裝置才提供人工 authorized toggle 指引，且操作前仍須以 host 證據核對；Windows 提示只涵蓋裝置／USB 連線，不輸出 Linux `/sys` 命令。
+
 ## 執行 probe 時：驗證命令確實執行
 
 只有沒有命中忙碌或其他既有前置分類時，Rust 才以一次 actor 仲裁取得 probe 的 foreground slot、pending 身分與 Fence 授權。probe 結束前其他前景命令不能插入；提交時 Fence 會再核對目前的 probe op owner。

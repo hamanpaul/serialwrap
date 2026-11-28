@@ -11,13 +11,13 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender};
 use indexmap::IndexMap;
 use sw_pal::{
-    CancelToken, PalError, PalErrorKind, SerialWriter, SubmitGate, SubmitRevoked, SubmitStep,
+    CancelToken, Clock, PalError, PalErrorKind, SerialWriter, SubmitGate, SubmitRevoked, SubmitStep,
     TxOutcome, TxResult,
 };
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 use crate::mailbox::ControlEvent;
-use crate::uart_bridge::RunCancel;
+use crate::uart_bridge::{RunCancel, RxShared};
 use crate::wal::{WalAppend, WalAppendReq, WalHealthSink, WalWriter};
 
 /// 未結算 op 上限；滿時新 op 一律不提交（見 saturation）。
@@ -878,6 +878,8 @@ struct TxWriter {
     wal: Arc<WalWriter>,
     epoch: u64,
     control: Sender<ControlEvent>,
+    passive_rx: Option<Arc<RxShared>>,
+    clock: Option<Arc<dyn Clock>>,
     jobs: Receiver<TxJob>,
     settle: Receiver<OpId>,
     stop: Receiver<()>,
@@ -1104,6 +1106,10 @@ impl TxWriter {
                     Some(reason),
                 ),
                 Precheck::Admitted => {
+                    let passive_rx_seq = self
+                        .passive_rx
+                        .as_ref()
+                        .and_then(|rx| rx.begin_passive_tx(self.epoch));
                     let gate = FenceSubmitGate {
                         fence: &self.fence,
                         permit: &job.permit,
@@ -1115,6 +1121,20 @@ impl TxWriter {
                     let (result, reject) =
                         reclassify_unsubmitted(result, gate.last_reject.get(), recheck);
                     gate.last_reject.set(reject);
+                    if let (Some(rx), Some(rx_seq)) =
+                        (self.passive_rx.as_ref(), passive_rx_seq)
+                    {
+                        if let Some(clock) = self.clock.as_ref() {
+                            rx.finish_passive_tx(
+                                self.epoch,
+                                rx_seq,
+                                confirmed_bytes(&result.outcome),
+                                matches!(result.outcome, TxOutcome::Unknown { .. }),
+                                reject.is_some(),
+                                clock.mono_ns(),
+                            );
+                        }
+                    }
                     let submitted = confirmed_bytes(&result.outcome) > 0
                         || matches!(result.outcome, TxOutcome::Unknown { .. });
                     self.fence.with(|state| {
@@ -1410,6 +1430,64 @@ pub fn spawn_tx_writer(
     TxWriterStop,
     JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
 ) {
+    spawn_tx_writer_inner(
+        com,
+        writer,
+        cancel,
+        fence,
+        wal,
+        epoch,
+        control,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spawn_tx_writer_observed(
+    com: String,
+    writer: Box<dyn SerialWriter>,
+    cancel: CancelToken,
+    fence: Arc<Fence>,
+    wal: Arc<WalWriter>,
+    epoch: u64,
+    control: Sender<ControlEvent>,
+    passive_rx: Arc<RxShared>,
+    clock: Arc<dyn Clock>,
+) -> (
+    TxWriterHandle,
+    TxWriterStop,
+    JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
+) {
+    spawn_tx_writer_inner(
+        com,
+        writer,
+        cancel,
+        fence,
+        wal,
+        epoch,
+        control,
+        Some(passive_rx),
+        Some(clock),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tx_writer_inner(
+    com: String,
+    writer: Box<dyn SerialWriter>,
+    cancel: CancelToken,
+    fence: Arc<Fence>,
+    wal: Arc<WalWriter>,
+    epoch: u64,
+    control: Sender<ControlEvent>,
+    passive_rx: Option<Arc<RxShared>>,
+    clock: Option<Arc<dyn Clock>>,
+) -> (
+    TxWriterHandle,
+    TxWriterStop,
+    JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
+) {
     let (job_tx, job_rx) = crossbeam_channel::bounded(64);
     let (settle_tx, settle_rx) = crossbeam_channel::bounded(TX_SETTLE_QUEUE_MAX);
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
@@ -1429,6 +1507,8 @@ pub fn spawn_tx_writer(
         wal,
         epoch,
         control,
+        passive_rx,
+        clock,
         jobs: job_rx,
         settle: settle_rx,
         stop: stop_rx,

@@ -517,7 +517,9 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 
 ### 9.1 `session.self_test`
 
-`session.self_test` 對指定 session 做唯讀 readiness 診斷，回傳裝置/bridge/target 的健康分類（如 `OK` / `DEVICE_MISSING` / `BRIDGE_DOWN` / `BOOTLOADER` / `ATTACHED_NOT_READY` 等），並隨回應帶上 lease/handoff context（如 `human_active`、`recovery_mode`、`command_capable`、RELEASED 可收回性）。
+`session.self_test` 對指定 session 做唯讀 readiness 診斷，回傳裝置/bridge/target 的健康分類（如 `OK` / `DEVICE_MISSING` / `BRIDGE_DOWN` / `BOOTLOADER` / `ATTACHED_NOT_READY` / `TRANSPORT_STALL` 等），並隨回應帶上 lease/handoff context（如 `human_active`、`recovery_mode`、`command_capable`、RELEASED 可收回性）。
+
+Rust 0.5.1 的 BC-21 另以目前 bridge 世代的非空原始 RX 與已確認 `Completed(n>0)` TX 建立條件式 `session.transport_health`：靜默滿 60 秒為 `rx_quiet`；第一筆未獲 RX 的有效 TX 完成後再滿 10 秒為 `stall_suspected`。後者讓 self-test 在不送 probe、不改 `last_error`／state 的情況下回 `TRANSPORT_STALL`／`check_host_transport`。`corroboration=not_collected` 表示僅疑似；RX 恢復或世代更換立即清除，Windows 提示不含 Linux sysfs 復原命令。無有效 TX 的長靜默僅加標記，不改分類。
 
 > self_test 的完整輸出分類、欄位定義、判斷順序、collaborative monitoring（預設 `strict_human_lock=false` 與 probe 期間 suspend/resume）、`BOOTLOADER`/`command_capable`/RELEASED handoff 等逐項行為，canonical 規格見 [`openspec/specs/session-selftest/spec.md`](../openspec/specs/session-selftest/spec.md)（#51 / #54 / #55）。本概覽不再追蹤這些細節。
 
