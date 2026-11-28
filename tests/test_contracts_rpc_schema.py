@@ -777,6 +777,7 @@ _PRECEDENCE_TRIGGER: dict[str, dict[str, Any]] = {
 
 _NOT_SERVICE_TESTABLE: dict[str, str] = {
     "alias.set": "Rust 0.5.1 的 INVALID_ARGS 僅由 manager 在有效 session 的 selector claim 衝突時產生；凍結 Python 基線沒有此錯誤，錄製替身無法同時模擬 manager 的 SESSION_NOT_FOUND 優先序，Rust 端由 issue281 並行 alias.set 測試覆蓋",
+    "alias.unassign": "BC-18 依 OD-111 只交付 Rust；凍結 Python service 不實作新增的 rust_only error_order。SESSION_NOT_FOUND 優先於替代 alias 衝突的交錯由 cargo:sw-daemon::dispatch::issue281_alias_unassign_priority_session_not_found_precedes_invalid_args 覆蓋。INVALID_ARGS 與 ALIAS_NOT_FOUND 的重疊目前不可達：Rust 僅在 alias 已存在且 live 的替代名稱衝突分支回 INVALID_ARGS，僅在 alias 不存在分支回 ALIAS_NOT_FOUND，待編排者／擁有者裁決",
     "command.cancel": "CMD_NOT_FOUND 與 CMD_NOT_CANCELABLE 同出於單一 arbiter 呼叫的內部判定，無法由替身同時造成，留待 P2 整合測試",
     "result.tail": "cmd_id 分支（CMD_NOT_FOUND）與 com/selector 分支（SESSION_NOT_FOUND）互斥，同一請求不會同時成立",
     "daemon.handoff_stop": "交接 method 由 daemon 層處理，不經 service._dispatch",

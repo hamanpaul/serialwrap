@@ -5606,6 +5606,68 @@ fn issue281_unassign_race_errors_are_declared_in_rpc_schema() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// issue 281：alias.unassign 同時遇到目標退休與替代 alias 衝突時，SESSION_NOT_FOUND 優先於 INVALID_ARGS。
+#[test]
+fn issue281_alias_unassign_priority_session_not_found_precedes_invalid_args() {
+    let rig = wp510_b_placeholder_rig();
+    let other = i281_session_by_device(&rig, BY_ID_A).expect("BY_ID_A session");
+    let other_sid = s(&other, "session_id").to_string();
+    let target_sid = WP510_PLACEHOLDER_SID.to_string();
+    let mgr = rig.mgr.clone();
+    let weak_svc = Arc::downgrade(&rig.svc);
+    rig.mgr
+        .set_alias_unassign_pre_commit_hook_for_test(Box::new(move || {
+            let Some(svc) = weak_svc.upgrade() else {
+                panic!("ServiceRig RPC service 應仍存在");
+            };
+            let state_params = sw_proto::pyjson::loads(&format!(
+                r#"{{"selector":"{target_sid}"}}"#
+            ))
+            .expect("session.get_state 參數");
+            let replacement = svc
+                .rpc("session.get_state", state_params.as_dict_ref().expect("object"))
+                .expect("讀取 unassign 已套用的替代 alias");
+            let replacement_alias = replacement
+                .get("session")
+                .and_then(PyValue::as_dict_ref)
+                .and_then(|session| session.get("alias"))
+                .and_then(PyValue::as_str)
+                .expect("替代 alias")
+                .to_string();
+            mgr.set_live_alias_for_test(&other_sid, &replacement_alias);
+            assert_eq!(
+                mgr.resolve(&replacement_alias).as_deref(),
+                Some(other_sid.as_str()),
+                "替代 alias 必須同時被另一個 live session 持有"
+            );
+
+            let attach_params = sw_proto::pyjson::loads(&format!(
+                r#"{{"selector":"{target_sid}"}}"#
+            ))
+            .expect("device.attach 參數");
+            let retired = svc
+                .rpc("device.attach", attach_params.as_dict_ref().expect("object"))
+                .expect("device.attach RPC");
+            assert_eq!(
+                retired.get("ok"),
+                Some(&PyValue::Bool(true)),
+                "device.attach 應在提交前退休 placeholder：{}",
+                j(&retired)
+            );
+        }));
+
+    let response = rig.call(
+        "alias.unassign",
+        &format!(r#"{{"alias":"{WP510_PLACEHOLDER_ALIAS}"}}"#),
+    );
+    assert_eq!(
+        response.get("error_code").and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "目標已退休與替代 alias 衝突同時成立時，退休錯誤優先：{}",
+        j(&response)
+    );
+}
+
 /// issue 281：真實 Rust alias.list RPC 回應須通過其 JSON Schema result 驗證。
 #[test]
 fn issue281_rust_alias_list_actual_response_validates_rpc_schema() {
