@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 25
+revision: 26
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -316,7 +316,7 @@ changes:
       python: null
       rust:
         stage: "stage-1b"
-    approved_at_revision: 25
+    approved_at_revision: 26
     spec_refs: ["issue-304", "v051.md i304", "v051.md i304 2026-11-26 複本解析裁決"]
     reconciliation_refs: ["issue-304"]
     scope: "rust_only"
@@ -325,6 +325,32 @@ changes:
     case_ids: ["bc17-config-wal-dir"]
     compatibility_impact: "Rust daemon 的 WAL 目錄改依 `SERIALWRAP_WAL_DIR` > `config.yaml` 頂層 `wal_dir` > `<state_dir>/wal` 解析；shell、on-demand、systemd-user、systemd-system 與 Windows 工作排程共用同一規則。config 的相對路徑以目前實際讀取的 config.yaml 所在目錄為基準，`~` 依平台展開。daemon 複製 system fallback 至新建的 user config 時，會在複製當下依 system config 所在目錄解析相對 `wal_dir`，並將絕對路徑寫入 user config；Windows drive-relative 值依該磁碟的原生目前目錄解析，複製時同樣固化完整絕對路徑；含 `~` 的值先依平台展開，原本的絕對路徑字串保持不變。使用者之後編輯 config 時，相對值依目前 user config 所在目錄解析，不追溯 system config。config 不寫入 wal_dir 來源紀錄或內部鍵，其他既有鍵原樣保留。解析與 doctor 比對不得在 symlink 解析前以字串 `normpath` 消去 `..`。`daemon status` 的 `wal_path` 即實際 WAL writer 路徑，doctor 的 `wal_dir` 以同一解析結果比對並將修正建議指向 config.yaml；setup、supervision-mode set、update／rollback 只更新既有管理鍵而保留 wal_dir。目錄建立或寫入失敗沿用既有 WAL 健康／啟動失敗，不新增錯誤碼。"
     approval_conditions: "依 OD-111、OD-112 與 v051 i304 2026-11-26 複本解析裁決：只改 Rust，不改 Python、WAL 格式或 wal_dir 以外的既有設定值；環境變數保有最高優先序；複製 system fallback 時將相對 wal_dir 解析成絕對路徑寫入新 user config，Windows drive-relative 值按該磁碟原生目前目錄解析後固化，並展開含 `~` 的值，原絕對路徑維持原字串；使用者後續編輯的相對值以目前 config 所在目錄為基準；不得寫入或辨識 wal_dir 來源中繼資料；symlink 與 `..` 依檔案系統語意處理；所有監管入口均經同一 daemon 啟動路徑。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-21"
+    kind: "BC"
+    title: "Rust 終態 session 的被動 RX 停流診斷"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 25
+    spec_refs: ["issue-267", "openspec/specs/session-selftest/spec.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc21-passive-rx-quiet", "bc21-confirmed-tx-stall-suspected", "bc21-terminal-error-and-selftest", "bc21-transport-recovery-clear"]
+    compatibility_impact: "Python 0.4.x 凍結行為及既有 TRANSPORT_STALL probe 精煉不變；Rust 0.5.1 對非 passthrough 的有效 ATTACHED／READY bridge，以目前世代 reader 於 WAL／observer 前已觀測的非空 RX 與 writer 已確認 Completed(n>0) TX 建立暫態、僅存數值與時間、不保存 payload 的被動 transport_health。曾有 RX 且靜默至少 60 秒時輸出 rx_quiet；首筆未獲 RX 的有效 TX 完成後再滿 10 秒且 RX 仍靜默時輸出 stall_suspected；60／10 秒為獨立條件。Rejected、NotSubmitted、Unknown 結果不建立 witness；TX 期間 reader 已讀到 RX 時不建立；持續 TX 不延後第一筆 witness；RX 恢復、bridge epoch 更換或離開 ATTACHED／READY 監測範圍清除診斷，重新進入後從新證據累積。session.list 與 self-test 巢狀 session 使用同一查詢快照；沒有較高優先分類時，疑似才由 self-test 改回 ok=true、classification=TRANSPORT_STALL、recommended_action=check_host_transport，附同一 transport_health、不附 probe_ok，且不送 bytes。corroboration 固定 not_collected，不宣稱已證實 USB STALL；可信 busid 僅用於人工 host 復原指引，Windows 不輸出 Linux sysfs 指令。既有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER 與 RX_FLOOD 優先序保留；CREDENTIALS_UNRESOLVED 等 last_error／detail、state、重探資料與 state.json 不被覆寫，也不新增 probe、錯誤碼、通知、kernel 日誌、USB reset 或設定。"
+    approval_conditions: "依 OD-111、OD-112 的 2026-11-24 i267 定案，保留 probe 30 秒 golden 與帳密終態 gate；只用 reader 原始非空 RX、writer 已確認非 unknown TX 與 bridge epoch 證據；reader 觀測早於 WAL／observer；60／10 秒採獨立且包含端點的條件；無 TX 的靜默只標 rx_quiet、不改 self-test 為 STALL；RX 恢復／世代交替／退出監測狀態即清，重新進入由新證據開始；疑似分支零副作用、保留較高優先分類且不宣稱 kernel 佐證；全部新 Cargo 節點登 L1，Python golden 與比較器不變。"
     related_decisions: ["OD-111", "OD-112"]
   - id: "BC-23"
     kind: "BC"
