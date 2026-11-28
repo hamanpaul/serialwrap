@@ -53,6 +53,7 @@ def _assert_doctor_check_payload(actual: dict, expected: dict, context: str) -> 
 
 
 @pytest.mark.rust_only
+@pytest.mark.rust_daemon_only
 def test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd(tmp_path: Path) -> None:
     """以真 Rust daemon 與 CLI 驗證設定編輯、daemon 重啟及不同 cwd 下的 WAL 判定。"""
     assert is_rust(), "此行程整合測試必須使用 Rust CLI 與 daemon artifact"

@@ -121,7 +121,7 @@ def test_l1_items_have_frozen_nodeid_sets():   # R5-F3，failing-first：L1 出�
     assert RUST_DAEMON_DOCTOR_NODEID not in lock["s1b_20groups"]["linux"]["nodeids"]
     assert RUST_DAEMON_DOCTOR_NODEID in lock["s3_release_contract"]["linux"]["nodeids"]
     driver = (ROOT / "scripts/rust/stage1_exit_driver.sh").read_text(encoding="utf-8")
-    assert f'--deselect="{RUST_DAEMON_DOCTOR_NODEID}"' in driver
+    assert f'--deselect="{RUST_DAEMON_DOCTOR_NODEID}"' not in driver
 
 
 def test_reason_codes_cover_sources_and_do_not_collide():
