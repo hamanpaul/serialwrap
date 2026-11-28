@@ -683,39 +683,58 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 Some("sticky")
             );
 
-            std::thread::scope(|scope| {
-                let manager = &m;
-                let retarget = scope.spawn(move || {
-                    manager.retarget_by_id_no_wait(BY_ID, NEW_REAL);
+            let (state_at_idle, open_attempts_at_idle, events_at_idle) =
+                std::thread::scope(|scope| {
+                    let manager = &m;
+                    let retarget = scope.spawn(move || {
+                        manager.retarget_by_id_no_wait(BY_ID, NEW_REAL);
+                    });
+                    assert!(
+                        close_enter_rx.recv_timeout(RPC).is_ok(),
+                        "pre-take 改指應完成舊 handle close 並停在回條通知前：{:?}",
+                        m.events()
+                    );
+                    let terminal = m
+                        .mgr
+                        .terminal_for_test(token)
+                        .expect("pre-take close 前應登記終態");
+                    assert!(
+                        matches!(terminal.handle, sw_core::custody::TerminalHandle::Closed),
+                        "pre-take 舊路徑已關閉：{terminal:?}"
+                    );
+                    assert_eq!(m.serial.open_attempts(NEW_REAL), 0);
+                    // 先通知 actor 收斂取消；OpenBridge 仍停在 pre-take，讓 RECOVERING 取樣不受回條競態影響。
+                    close_resume_tx
+                        .send(())
+                        .expect("放行 pre-take close receipt");
+                    retarget.join().expect("pre-take 改指執行緒");
+                    m.wait_state("COM0", "RECOVERING");
+                    assert!(
+                        m.mgr
+                            .wait_attach_idle_for_test(BY_ID, Duration::from_secs(5)),
+                        "pre-take manager attach worker 應收尾：{:?}",
+                        m.events()
+                    );
+                    let state = m.state_of("COM0");
+                    let open_attempts = m.serial.open_attempts(NEW_REAL);
+                    let events = m.events();
+                    assert_eq!(
+                        state.as_deref(),
+                        Some("RECOVERING"),
+                        "pre-take manager worker idle 後仍精確維持 RECOVERING：{events:?}"
+                    );
+                    open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
+                    (state, open_attempts, events)
                 });
-                assert!(
-                    close_enter_rx.recv_timeout(RPC).is_ok(),
-                    "pre-take 改指應完成舊 handle close 並停在回條通知前：{:?}",
-                    m.events()
-                );
-                let terminal = m
-                    .mgr
-                    .terminal_for_test(token)
-                    .expect("pre-take close 前應登記終態");
-                assert!(
-                    matches!(terminal.handle, sw_core::custody::TerminalHandle::Closed),
-                    "pre-take 舊路徑已關閉：{terminal:?}"
-                );
-                assert_eq!(m.serial.open_attempts(NEW_REAL), 0);
-                // close receipt 先送出 DeviceDetached；open worker 仍停在 pre-take，避免 BridgeOpened 搶先發布後續狀態。
-                close_resume_tx
-                    .send(())
-                    .expect("放行 pre-take close receipt");
-                retarget.join().expect("pre-take 改指執行緒");
-                m.wait_state("COM0", "RECOVERING");
-                assert_eq!(
-                    m.state_of("COM0").as_deref(),
-                    Some("RECOVERING"),
-                    "pre-take 取消事件應先公開 RECOVERING：{:?}",
-                    m.events()
-                );
-                open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
-            });
+            eprintln!(
+                "sticky_cancelled_checkpoint window=pre-take state={:?} new_open_attempts={} events={events_at_idle:?}",
+                state_at_idle,
+                open_attempts_at_idle
+            );
+            assert_eq!(
+                open_attempts_at_idle, 0,
+                "pre-take 取消窗口不得開啟新路徑：{events_at_idle:?}"
+            );
             token
         } else {
             m.mgr
