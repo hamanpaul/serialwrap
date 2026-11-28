@@ -644,11 +644,9 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
 
         let (open_enter_tx, open_enter_rx) = crossbeam_channel::bounded(1);
         let (open_resume_tx, open_resume_rx) = crossbeam_channel::bounded(1);
-        let _resume_open = ResumeOnDrop(open_resume_tx.clone());
         let token = if before_take {
             let (close_enter_tx, close_enter_rx) = crossbeam_channel::bounded(1);
             let (close_resume_tx, close_resume_rx) = crossbeam_channel::bounded(1);
-            let _resume_close = ResumeOnDrop(close_resume_tx.clone());
             m.mgr.set_custody_close_pre_notify_hook_for_test(
                 BY_ID,
                 Box::new(move || {
@@ -688,6 +686,9 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 opens_before_actor_barrier,
                 events_before_actor_barrier,
             ) = std::thread::scope(|scope| {
+                // scope closure unwind 時先放行兩個 hook，之後 scope 才 join retarget。
+                let _resume_open = ResumeOnDrop(open_resume_tx.clone());
+                let _resume_close = ResumeOnDrop(close_resume_tx.clone());
                 let manager = &m;
                 let retarget = scope.spawn(move || {
                     manager.retarget_by_id_no_wait(BY_ID, NEW_REAL);
@@ -757,6 +758,7 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             );
             token
         } else {
+            let _resume_open = ResumeOnDrop(open_resume_tx.clone());
             m.mgr
                 .set_open_bridge_post_take_hook_for_test(Box::new(move || {
                     let _ = open_enter_tx.send(());
