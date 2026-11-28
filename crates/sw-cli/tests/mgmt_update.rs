@@ -2527,7 +2527,21 @@ fn update_release_then_rollback_keeps_released() {
         "stderr 必須列出排到後面的舊安裝路徑：{update_err}"
     );
     assert_eq!(t.registry().environment_broadcast_count(), 1);
-    assert!(t.root().root.join("user-path-backup.json").exists());
+    let path_backup = t.root().root.join("user-path-original.json");
+    let path_backup_before_rollback = std::fs::read(&path_backup).expect("首次 PATH 紀錄");
+    assert!(update_err.contains("user-path-original.json"));
+    assert_eq!(
+        sw_cli::user_path::restore_path_backup(
+            std::str::from_utf8(&path_backup_before_rollback).unwrap()
+        )
+        .unwrap(),
+        Some(sw_pal::device_source::windows_model::UserPathValue {
+            value: original_user_path.clone(),
+            expandable: true,
+        }),
+        "PATH 紀錄須保留原字串與 REG_EXPAND_SZ 型別"
+    );
+    let path_before_rollback = path_after_update.clone();
     let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
     assert_eq!(rollback_rc, 0, "{rollback_out}");
     assert_eq!(json(&rollback_out)["rollback"]["to_version"], "0.4.0");
@@ -2535,14 +2549,11 @@ fn update_release_then_rollback_keeps_released() {
     assert_eq!(std::fs::read(t.state_dir().join("state.json")).unwrap(), released_state);
     assert_eq!(
         t.registry().current_user_path(),
-        Some(sw_pal::device_source::windows_model::UserPathValue {
-            value: original_user_path,
-            expandable: true,
-        }),
-        "rollback 還原原 PATH 字串及登錄型別"
+        Some(path_before_rollback),
+        "rollback 前後 User PATH 與登錄型別必須完全不變"
     );
-    assert_eq!(t.registry().environment_broadcast_count(), 2);
-    assert!(!t.root().root.join("user-path-backup.json").exists());
+    assert_eq!(t.registry().environment_broadcast_count(), 1);
+    assert_eq!(std::fs::read(&path_backup).unwrap(), path_backup_before_rollback);
 }
 
 #[test]
@@ -2551,10 +2562,10 @@ fn inst4_rollback_preserves_user_path_edits_made_after_update() {
         .with_install_root()
         .with_installed("0.4.0")
         .with_current("0.4.0", None)
-        .with_bundle(CURRENT_VERSION)
-        .with_supervisor_state("windows-task", true, true)
+        .with_bundle("0.4.1")
+        .with_supervisor_state("on-demand", true, true)
         .with_idle_daemon(TestEnv::win_endpoint(), 4242)
-        .with_new_daemon_reporting_version(CURRENT_VERSION);
+        .with_new_daemon_reporting_version("0.4.1");
     let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
     t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
     let original = format!("%USERPROFILE%\\bin;{};C:\\Windows", old_bin.display());
@@ -2569,23 +2580,57 @@ fn inst4_rollback_preserves_user_path_edits_made_after_update() {
     assert_eq!(update_rc, 0, "{update_out}");
     let updated = t.registry().current_user_path().expect("更新後 PATH");
     let user_edit = format!("{};C:\\Tools", updated.value);
+    let shared_root = t.root();
+    let shared_install_root = t.install_root();
+    let backup_path = shared_root.root.join("user-path-original.json");
+    let original_backup = std::fs::read(&backup_path).expect("首次調整前的 PATH 紀錄");
+
     t.registry().seed_user_path(Some(
         sw_pal::device_source::windows_model::UserPathValue {
-            value: user_edit,
+            value: user_edit.clone(),
+            expandable: true,
+        },
+    ));
+    let shared_install_root_text = shared_install_root.to_string_lossy().into_owned();
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.1")
+        .with_current("0.4.1", Some("0.4.0"))
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4243)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_var("SERIALWRAP_INSTALL_ROOT", &shared_install_root_text);
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_edit.clone(),
             expandable: true,
         },
     ));
 
-    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
-    assert_eq!(rollback_rc, 0, "{rollback_out}");
-    assert_eq!(
-        t.registry().current_user_path(),
-        Some(sw_pal::device_source::windows_model::UserPathValue {
-            value: format!("{original};C:\\Tools"),
-            expandable: true,
-        }),
-        "rollback 應撤銷本次加入的 bundle 路徑並保留使用者後續加入的項目"
+    let (second_update_rc, second_update_out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(second_update_rc, 0, "{second_update_out}");
+    assert_eq!(json(&second_update_out)["update"]["to_version"], CURRENT_VERSION);
+    let after_second_update = t.registry().current_user_path().expect("第二次更新後 PATH");
+    assert_eq!(after_second_update.value, user_edit);
+    assert!(
+        after_second_update
+            .value
+            .starts_with(&shared_root.bin.to_string_lossy().to_string()),
+        "受管 bin 必須排第一：{}",
+        after_second_update.value
     );
+    assert!(after_second_update.value.contains("C:\\Tools"));
+    assert_eq!(
+        after_second_update
+            .value
+            .split(';')
+            .filter(|entry| entry.eq_ignore_ascii_case(&shared_root.bin.to_string_lossy()))
+            .count(),
+        1,
+        "連續更新後受管 bin 只能出現一次"
+    );
+    assert_eq!(std::fs::read(&backup_path).unwrap(), original_backup);
 }
 
 #[test]
@@ -2613,8 +2658,8 @@ fn inst4_path_write_stays_under_install_lock() {
     let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
     assert_eq!(rollback_rc, 0, "{rollback_out}");
     assert!(
-        t.path_lock_probe_results() == [false, false],
-        "更新與回滾的 PATH 寫入期間另一個行程都不得取得安裝鎖：{:?}",
+        t.path_lock_probe_results() == [false],
+        "只有 setup 更新會寫入 PATH，且寫入期間另一個行程不得取得安裝鎖：{:?}",
         t.path_lock_probe_results()
     );
 }
@@ -2639,22 +2684,104 @@ fn inst4_same_setup_retries_failed_path_broadcast() {
     ));
     t.registry().fail_next_environment_broadcast();
 
-    let (first_rc, first_out, _) = t.run_from_bundle(&["setup"]);
+    let (first_rc, first_out, first_err) = t.run_from_bundle(&["setup"]);
     assert_eq!(first_rc, 2, "首次廣播故障應回報失敗：{first_out}");
+    assert_eq!(json(&first_out)["update"]["reason"], "user_path_update_failed");
+    assert!(first_err.contains("請重新執行 serialwrap setup"), "{first_err}");
     assert_eq!(t.registry().environment_broadcast_count(), 0);
+    let updated_path = t.registry().current_user_path().expect("寫入成功後 PATH 已更新");
+    let edited_path = format!("{};C:\\Tools", updated_path.value);
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: edited_path.clone(),
+            expandable: true,
+        },
+    ));
     let t = t.with_installed_entry_exe();
     let (retry_rc, retry_out, retry_err) = t.run(&["setup"]);
     assert_eq!(retry_rc, 0, "重試應完成廣播：{retry_out}");
     assert!(
-        retry_err.contains("已更新目前使用者 PATH")
-            && retry_err.contains(&old_bin.display().to_string()),
-        "成功重試應說明重開終端並列出排到後面的舊路徑：{retry_err}"
+        retry_err.contains("user-path-original.json"),
+        "重試成功須列出原始 PATH 記錄檔位置：{retry_err}"
     );
+    assert_eq!(t.registry().current_user_path().unwrap().value, edited_path);
     assert_eq!(
         t.registry().environment_broadcast_count(),
         1,
-        "重試不得因 PATH 已寫入而略過必要廣播"
+        "重試須重新廣播，且保留廣播失敗後的使用者編輯"
     );
+}
+
+#[test]
+fn inst4_path_write_failure_retries_without_transaction_snapshot() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4343)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let failed_write_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&failed_write_bin.join("serialwrap.exe"), b"legacy executable");
+    let initial_path = failed_write_bin.display().to_string();
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: initial_path.clone(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_user_path_write();
+    let (write_rc, write_out, write_err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(write_rc, 2, "PATH 寫入故障應回報可重試失敗：{write_out}");
+    assert_eq!(json(&write_out)["update"]["reason"], "user_path_update_failed");
+    assert!(write_err.contains("請重新執行 serialwrap setup"), "{write_err}");
+    assert!(
+        !t.root().root.join("install-journal.json").exists(),
+        "PATH 寫入失敗後安裝已完成，不得留下待復原 journal"
+    );
+    assert!(std::fs::read_to_string(t.root().root.join("user-path-original.json"))
+        .unwrap()
+        .contains(&initial_path));
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        CURRENT_VERSION,
+        "PATH 寫入失敗不應回退已安裝的 bundle"
+    );
+    let edited_after_write_failure = format!("{initial_path};C:\\Tools");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: edited_after_write_failure.clone(),
+            expandable: false,
+        },
+    ));
+    let t = t.with_installed_entry_exe();
+    let (write_retry_rc, write_retry_out, write_retry_err) = t.run(&["setup"]);
+    assert_eq!(write_retry_rc, 0, "重跑 setup 應能完成 PATH 調整：{write_retry_out}");
+    let final_path = t.registry().current_user_path().expect("重跑後 PATH");
+    assert!(final_path.value.starts_with(&t.root().bin.to_string_lossy().to_string()));
+    assert!(final_path.value.contains("C:\\Tools"));
+    assert!(!final_path.expandable, "重跑須保留 REG_SZ 型別");
+    assert!(write_retry_err.contains("user-path-original.json"));
+    let backup_path = t.root().root.join("user-path-original.json");
+    let backup_bytes = std::fs::read(&backup_path).unwrap();
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        CURRENT_VERSION,
+        "重跑只完成 PATH 調整，不切換已安裝版本"
+    );
+
+    let path_before_rollback = t.registry().current_user_path().unwrap();
+    let writes_before_rollback = t.registry().user_path_writes();
+    let broadcasts_before_rollback = t.registry().environment_broadcast_count();
+    t.registry().fail_next_user_path_write();
+    t.registry().fail_next_environment_broadcast();
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "rollback 不應依賴 PATH 的寫入或廣播：{rollback_out}");
+    assert_eq!(t.registry().current_user_path(), Some(path_before_rollback));
+    assert_eq!(t.registry().user_path_writes(), writes_before_rollback);
+    assert_eq!(t.registry().environment_broadcast_count(), broadcasts_before_rollback);
+    assert_eq!(std::fs::read(&backup_path).unwrap(), backup_bytes);
 }
 
 #[test]

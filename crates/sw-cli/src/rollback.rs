@@ -2387,49 +2387,21 @@ fn execute_change_with_restore(
         Ok(detail) => {
             add_step(&mut report, StepName::StartAndVerify, true, detail);
             crash_if("start_and_verify:after_effect");
-            let mut path_ok = true;
-            let mut finalize_path_restore = false;
-            if op == "rollback" {
-                match crate::user_path::restore_user_path(ctx, &root) {
-                    Ok(true) => {
-                        finalize_path_restore = true;
-                        let _ = ctx.io.err_str(
-                            "serialwrap: 已完成目前使用者 PATH 的回滾處理，並保留升級後的使用者編輯；請關閉並重新開啟終端。\n",
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        mark_user_path_report_failure(ctx, &mut report, op, &error);
-                        path_ok = false;
-                    }
-                }
-            } else {
-                let transaction_id = journal.backup_dir.as_deref();
-                match crate::user_path::ensure_user_path_for_transaction(
-                    ctx,
-                    &root,
-                    transaction_id,
-                ) {
-                    Ok(Some(shadowed)) => {
+            clear_journal(ctx, &root, &journal);
+            report.ok = true;
+            if op != "rollback" {
+                match crate::user_path::ensure_user_path(ctx, &root) {
+                    Ok(Some(update)) => {
                         let _ = ctx
                             .io
-                            .err_str(&crate::setup_cmd::format_user_path_update(&shadowed));
+                            .err_str(&crate::setup_cmd::format_user_path_update(&update));
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        mark_user_path_report_failure(ctx, &mut report, op, &error);
-                        path_ok = false;
+                        mark_user_path_report_failure(ctx, &mut report, &root, &error);
                     }
                 }
             }
-            clear_journal(ctx, &root, &journal);
-            if finalize_path_restore {
-                if let Err(error) = crate::user_path::finalize_user_path_restore(ctx, &root) {
-                    mark_user_path_report_failure(ctx, &mut report, op, &error);
-                    path_ok = false;
-                }
-            }
-            report.ok = path_ok;
             drop(lock);
             report
         }
@@ -2440,18 +2412,18 @@ fn execute_change_with_restore(
 fn mark_user_path_report_failure(
     ctx: &mut CliCtx<'_>,
     report: &mut UpdateReport,
-    op: &str,
+    root: &InstallRoot,
     error: &str,
 ) {
-    let message = format!("bundle 已處理，但無法更新目前使用者 PATH：{error}");
+    let record_path = crate::user_path::user_path_record_path(root);
+    let message = format!(
+        "bundle 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；首次調整前的 User PATH 記錄位置（若已建立）：{}",
+        record_path.display()
+    );
     let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));
     report.ok = false;
     report.error_code = Some(ErrorCode::InternalError.as_str());
-    report.phase = Some(if op == "rollback" {
-        "rollback_user_path"
-    } else {
-        "setup_user_path"
-    });
+    report.phase = Some("setup_user_path");
     report.reason = Some("user_path_update_failed".into());
     report.message = Some(message);
     report.detail.insert("user_path_error", PyValue::Str(error.into()));
@@ -3815,21 +3787,6 @@ fn finish_recovery(
     backup_used: bool,
     restored: PyDict,
 ) -> Option<RecoveryReport> {
-    if let Err(message) = crate::user_path::recover_install_transaction_path(
-        ctx,
-        root,
-        &journal.op,
-        journal.from.as_deref(),
-        &journal.to,
-        journal.backup_dir.as_deref(),
-    ) {
-        return Some(recovery_error(
-            journal.step.as_str(),
-            ErrorCode::InternalError.as_str(),
-            "user_path_recovery_failed",
-            message,
-        ));
-    }
     if ctx.p.fs.exists(journal_path) {
         if let Err(error) = ctx.p.fs.remove_file(journal_path) {
             return Some(recovery_error(journal.step.as_str(), ErrorCode::InternalError.as_str(), "journal_cleanup_failed", error.py_message));

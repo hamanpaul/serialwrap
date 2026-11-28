@@ -19,6 +19,7 @@ pub struct FakeRegistry {
     user_path_writes: Mutex<Vec<Option<UserPathValue>>>,
     environment_broadcasts: Mutex<usize>,
     broadcast_failures: Mutex<usize>,
+    user_path_write_failures: Mutex<usize>,
     on_user_path_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -37,6 +38,7 @@ impl FakeRegistry {
             user_path_writes: Mutex::new(Vec::new()),
             environment_broadcasts: Mutex::new(0),
             broadcast_failures: Mutex::new(0),
+            user_path_write_failures: Mutex::new(0),
             on_user_path_write: Mutex::new(None),
         })
     }
@@ -100,6 +102,14 @@ impl FakeRegistry {
     pub fn fail_next_environment_broadcast(&self) {
         *self
             .broadcast_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) += 1;
+    }
+
+    /// 下一次 User PATH 寫入回錯，供安裝重試測試使用。
+    pub fn fail_next_user_path_write(&self) {
+        *self
+            .user_path_write_failures
             .lock()
             .unwrap_or_else(|error| error.into_inner()) += 1;
     }
@@ -198,6 +208,18 @@ impl RegistryView for FakeRegistry {
 
     fn set_user_path(&self, value: Option<&UserPathValue>) -> PalResult<()> {
         self.check()?;
+        let mut failures = self
+            .user_path_write_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(PalError::plain(
+                PalErrorKind::Io,
+                "fake User PATH write failure",
+            ));
+        }
+        drop(failures);
         let value = value.cloned();
         *self.user_path.lock().unwrap_or_else(|error| error.into_inner()) = value.clone();
         self.user_path_writes

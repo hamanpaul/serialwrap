@@ -36,7 +36,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 - update、rollback 與 supervision-mode set 會保留已選定的 `socket_path`。
 - 查 Windows 保留埠：`netsh int ipv4 show excludedportrange protocol=tcp`。daemon 執行期 bind 失敗不會自動換埠；依提示調整 `socket_path` 或 `SERIALWRAP_TCP_PORT` 後再啟動。
 - setup 的 health ping 若逾時，會檢查 singleton lock；鎖仍持有時視為 daemon 執行中並阻止啟動第二個 daemon，鎖可取得並釋放才視為未執行。
-- Windows bundle setup／update 成功後會把目前安裝的 `bin` 排在使用者 PATH 中所有其他含 `serialwrap.exe` 的目錄之前；保留舊 exe、不改系統 PATH，stderr 會列出舊安裝路徑。請關閉並重新開啟終端載入新 PATH；rollback 時若 PATH 已被後續編輯，只移除本次加入的 bundle 路徑並保留其他變更。
+- Windows bundle 每次 setup／update 都依當下 User PATH 與登錄型別重新計算，把固定安裝根的 `bin` 排在 PATH 最前及其他含 `serialwrap.exe` 的目錄之前；保留其餘項目、舊 exe 及登錄型別，不改 System PATH。第一次實際調整前會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，後續不覆寫；發生調整時 setup 會輸出調整內容及紀錄檔位置。PATH 寫入或環境廣播失敗時 bundle 安裝仍完成，回報 `user_path_update_failed` 並提示重跑 `serialwrap setup`。`setup --rollback` 不修改 User PATH；手動還原方式見 README 的 Windows 升級說明。
 
 ## 標準執行順序（Agent 必須遵守）
 1. 健康檢查：`serialwrap daemon status`。

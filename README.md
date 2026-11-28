@@ -226,13 +226,35 @@ daemon that was already stopped: start it with `serialwrap service start`
 When an old pipx install is detected, the installer prints a hint that you may
 run `pipx uninstall serialwrap`; it never removes it automatically.
 
-On Windows, a successful bundle `setup` moves the current install's `bin`
-directory ahead of older directories that contain `serialwrap.exe` in the
-current user's PATH. It keeps the old executables and does not change the
-system PATH. Read setup's stderr for the old paths it moved behind, then close
-and reopen terminals so they load the updated PATH. `setup --rollback` restores
-the saved PATH when it has not changed since the update; if you edited it later,
-rollback removes only the bundle path it added and preserves your edits.
+On Windows, each bundle `setup` or update recalculates the order from the current
+User PATH value and registry type, placing the fixed install-root `bin` first,
+ahead of other directories that contain `serialwrap.exe`, while preserving the other
+entries and the current registry type. When it adjusts PATH, setup reports the
+change and the record at `<install-root>\user-path-original.json`; before the
+first PATH adjustment, that file records the original value and registry type
+and is never overwritten.
+`setup --rollback` changes the installed files but leaves User PATH unchanged.
+If a PATH write or environment broadcast fails, the bundle installation remains
+complete and setup reports `user_path_update_failed`; rerun `serialwrap setup`.
+
+To restore the recorded User PATH manually, run this in PowerShell, replacing
+`<install-root>` with the installation root. The record preserves whether the
+registry value was absent and whether it used `REG_EXPAND_SZ` or `REG_SZ`:
+
+```powershell
+$backup = Get-Content '<install-root>\user-path-original.json' -Raw | ConvertFrom-Json
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($backup.present) {
+  $kind = if ($backup.expandable) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+  $key.SetValue('Path', [string]$backup.value, $kind)
+} else {
+  $key.DeleteValue('Path', $false)
+}
+$key.Close()
+```
+
+Sign out of Windows and sign in again to load the restored value in new
+processes.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade ...`, use `cmd submit --expect-reboot` (RPC
@@ -2201,7 +2223,9 @@ serialwrap doctor                # 驗證環境
 - 本機開發安裝：先由 checkout 建 bundle 再安裝——`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`；單純 `./install.sh` 安裝的是已發佈的 release，不是 checkout。
 - 升級前先關閉所有透過 serialwrap 附加的互動 console；session 忙碌時 `setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。
 - 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
-- Windows bundle 的 `setup` 成功後會把目前安裝的 `bin` 排在使用者 PATH 中其他含 `serialwrap.exe` 的目錄之前，保留舊 exe 且不改系統 PATH；stderr 會列出排在後面的舊路徑。請關閉並重新開啟終端以載入新 PATH；若升級後未再修改 PATH，`setup --rollback` 會還原交易前保存的值；若後來有編輯，只移除本次加入的 bundle 路徑並保留其他變更。
+- Windows bundle 的每次 `setup`／update 都依當下 User PATH 值與登錄型別重新計算順序，把固定安裝根的 `bin` 排在 PATH 最前，並排在其他含 `serialwrap.exe` 的目錄之前；保留其餘項目及登錄型別、舊 exe 且不改 System PATH。第一次實際調整前，會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，之後不覆寫；發生調整時 setup 會列出調整內容及紀錄檔位置。請關閉並重新開啟終端載入新 PATH。`setup --rollback` 只切換安裝檔案，User PATH 保持不變。PATH 寫入或環境廣播失敗時，bundle 安裝仍完成並回報 `user_path_update_failed`，請重新執行 `serialwrap setup`。
+
+  要手動還原第一次調整前的 User PATH，請以 PowerShell 讀取安裝根下的 `user-path-original.json`，依 `present` 決定還原或移除 `HKCU\Environment\Path`，並依 `expandable` 將登錄型別設為 `REG_EXPAND_SZ` 或 `REG_SZ`。英文段落的 PowerShell 範例可直接套用；還原後請登出再登入 Windows，讓新行程載入原值。
 - **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。systemd 服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 或 `./install.sh --on-demand` 保存 endpoint；auto 安裝可能切換至 systemd，詳見[適用範圍與限制](docs/setup-tcp-endpoint.md)。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → 存在時的 `/etc/serialwrap/config.yaml`；系統設定檔唯讀，寫入落在 `SERIALWRAP_CONFIG` 或使用者設定檔。

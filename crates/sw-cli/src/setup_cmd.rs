@@ -2424,12 +2424,13 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     );
     let mut path_failed = false;
     match crate::user_path::ensure_user_path(ctx, &install_root) {
-        Ok(Some(shadowed)) => {
-            let _ = ctx.io.err_str(&format_user_path_update(&shadowed));
+        Ok(Some(update)) => {
+            let _ = ctx.io.err_str(&format_user_path_update(&update));
         }
         Ok(None) => {}
         Err(error) => {
-            mark_setup_user_path_failure(ctx, &mut response, &error);
+            let record_path = crate::user_path::user_path_record_path(&install_root);
+            mark_setup_user_path_failure(ctx, &mut response, &error, &record_path);
             path_failed = true;
         }
     }
@@ -2458,13 +2459,19 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     if path_failed { 2 } else { 0 }
 }
 
-pub(crate) fn format_user_path_update(shadowed: &[String]) -> String {
-    let mut message = String::from(
-        "serialwrap: 已更新目前使用者 PATH；請關閉並重新開啟終端以載入新路徑。\n",
+pub(crate) fn format_user_path_update(update: &crate::user_path::UserPathUpdate) -> String {
+    let summary = if update.changed {
+        "已更新目前使用者 PATH"
+    } else {
+        "目前使用者 PATH 順序已符合設定，已重新廣播環境變更"
+    };
+    let mut message = format!(
+        "serialwrap: {summary}；請關閉並重新開啟終端以載入新路徑。\nserialwrap: 首次調整前的 User PATH 與登錄型別紀錄：{}\n",
+        update.record_path.display(),
     );
-    if !shadowed.is_empty() {
+    if !update.shadowed.is_empty() {
         message.push_str("serialwrap: 以下舊安裝路徑已排在目前 bundle 之後：\n");
-        for path in shadowed {
+        for path in &update.shadowed {
             message.push_str("  ");
             message.push_str(path);
             message.push('\n');
@@ -2473,8 +2480,16 @@ pub(crate) fn format_user_path_update(shadowed: &[String]) -> String {
     message
 }
 
-fn mark_setup_user_path_failure(ctx: &mut CliCtx<'_>, response: &mut PyDict, error: &str) {
-    let message = format!("setup 已完成，但無法更新目前使用者 PATH：{error}");
+fn mark_setup_user_path_failure(
+    ctx: &mut CliCtx<'_>,
+    response: &mut PyDict,
+    error: &str,
+    record_path: &std::path::Path,
+) {
+    let message = format!(
+        "setup 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；首次調整前的 User PATH 記錄位置（若已建立）：{}",
+        record_path.display()
+    );
     let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));
     response.insert("ok", PyValue::Bool(false));
     response.insert("error_code", PyValue::Str(ErrorCode::InternalError.as_str().into()));
