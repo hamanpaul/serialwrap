@@ -4276,6 +4276,66 @@ fn issue281_alias_conflict_keeps_first_materialized_and_marks_conflict() {
     assert_eq!(alias_row.get("conflict"), Some(&PyValue::Bool(true)));
 }
 
+/// YAML owner 重設自己的名稱後，dynamic alias.set 仍須依 YAML 衝突裁決成功並標記衝突。
+#[test]
+fn issue281_yaml_alias_reassertion_still_allows_dynamic_conflict() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid = s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic_sid = s(&rig.session("COM1").expect("dynamic session"), "session_id").to_string();
+
+    let yaml_reassertion = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_sid}","alias":"claimed-name"}}"#),
+    );
+    assert_eq!(
+        yaml_reassertion.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML owner 重設自己的 alias 應成功：{}",
+        j(&yaml_reassertion)
+    );
+
+    let dynamic_assignment = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"claimed-name"}}"#),
+    );
+
+    assert_eq!(
+        dynamic_assignment.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML 已持有名稱時 dynamic alias.set 應成功：{}",
+        j(&dynamic_assignment)
+    );
+    let dynamic_alias = rig
+        .session("COM1")
+        .and_then(|session| session.get("alias").cloned());
+    assert_eq!(dynamic_alias, Some(PyValue::from("t+2")));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"claimed-name"}"#)
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(yaml_sid.as_str())
+    );
+    let alias = i281_alias_from_list(&rig.call("alias.list", "{}"), "claimed-name")
+        .expect("YAML alias 衝突列應保留");
+    assert_eq!(alias.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
 /// 歷史 nodeid 保留：dynamic session 對 YAML 已持有名稱呼叫 alias.set 仍成功並標記衝突。
 #[test]
 fn issue281_alias_set_rejects_yaml_owner_from_dynamic_session() {

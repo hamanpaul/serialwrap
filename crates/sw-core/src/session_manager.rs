@@ -1101,10 +1101,15 @@ fn alias_claimed_by_other(
             && entry.profile.alias == alias
             && (requesting_yaml_target || entry.profile_source != "yaml-target")
     });
+    let yaml_alias_owner = inner.sessions.values().any(|entry| {
+        entry.sid != sid
+            && entry.profile_source == "yaml-target"
+            && entry.profile.alias == alias
+    });
     selector_conflict
         || live_alias_conflict
         || (registry.conflicts_with_claim(alias, sid, by_id)
-            && (!registry.is_yaml_alias(alias) || requesting_yaml_target))
+            && (!(registry.is_yaml_alias(alias) || yaml_alias_owner) || requesting_yaml_target))
 }
 
 fn alias_conflict_response() -> PyDict {
