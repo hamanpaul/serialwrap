@@ -11,9 +11,10 @@ use std::time::Duration;
 use support::*;
 use sw_core::login_fsm::LoginOutcome;
 use sw_core::mailbox::ControlEvent;
-use sw_core::session_core::{Effect, SessionState};
+use sw_core::session_core::{Effect, SessionRequest, SessionState};
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::PyValue;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PRPL_PROFILE: &str = "profiles:\n  r:\n    platform: prpl\n    prompt_regex: '(?m)^root@prplOS:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: r, act_no: 1, alias: r+1, device_by_id: /s/by-id/usb-A}\n";
 
@@ -162,7 +163,7 @@ fn ready_pending_schedules_confirm_probe_and_failure_counts_reconfirm_attempt() 
 
 #[test]
 fn detached_timeout_error_reattaches() {
-    // DETACHED＋SHELL/PRPL_PROMPT_TIMEOUT、裝置在 → ATTACHING＋OpenBridge（`_prepare_reprobe_locked` attach 分支）。
+    // 未列入 BC-20 保留集合但仍符合逾時重探分類的錯誤，裝置在 → DETACHED 後 ATTACHING＋OpenBridge。
     let mut h = CoreHarness::new(PRPL_PROFILE);
     h.feed(ControlEvent::DeviceAttached {
         by_id: DEVICE_BY_ID.into(),
@@ -174,7 +175,7 @@ fn detached_timeout_error_reattaches() {
     h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen: gen,
-        result: LoginOutcome::Failed("PRPL_PROMPT_TIMEOUT".into()),
+        result: LoginOutcome::Failed("CUSTOM_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
     let (stop_epoch, stop) = h.pending_stop();
@@ -580,7 +581,7 @@ fn wp510_review7_detached_reprobe_attach_blocked_by_unconfirmed_close() {
     h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen: gen,
-        result: LoginOutcome::Failed("PRPL_PROMPT_TIMEOUT".into()),
+        result: LoginOutcome::Failed("CUSTOM_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
     let (stop_epoch, stop) = h.pending_stop();
@@ -604,6 +605,8 @@ fn wp510_review7_detached_reprobe_attach_blocked_by_unconfirmed_close() {
 // 依 RX idle 與 2／4／8／15 s 退避、共用最多 10 次預算；最後完成 ready nonce 驗證才回 READY。Python 斷言維持原樣。
 
 const DF27_PROFILE: &str = "profiles:\n  b:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
+const DF27_D6_PROFILE: &str = "profiles:\n  b:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
+const D6_NONCE_ACTOR_PROFILE: &str = "profiles:\n  b:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
 const DF27: &str = "POST_LOGIN_CMD_TIMEOUT";
 const SEC: u64 = 1_000_000_000;
 
@@ -651,6 +654,67 @@ fn df27_fail_probe(h: &mut CoreHarness, epoch: u64, gen: u64, ctx: &str) {
     assert_eq!(h.public()["last_error"], PyValue::from(DF27), "{ctx}");
 }
 
+/// 由真登入 FSM 驗證 nonce＋prompt；錯 nonce 與缺 nonce 都必須留在原 bridge 的 ATTACHED。
+fn df27_actor_nonce_handshake() {
+    let rig = ActorRig::new(D6_NONCE_ACTOR_PROFILE);
+    rig.dev.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    let response_index = AtomicUsize::new(0);
+    rig.dev.on_tx_match(
+        r"__READY__[0-9a-f]+",
+        Box::new(move |line: &[u8]| {
+            let text = String::from_utf8_lossy(line).into_owned();
+            let nonce = text
+                .split("__READY__")
+                .nth(1)
+                .unwrap_or("")
+                .chars()
+                .take_while(|ch| ch.is_ascii_hexdigit())
+                .collect::<String>();
+            match response_index.fetch_add(1, Ordering::SeqCst) {
+                0 => b"__READY__deadbeef\r\nroot@t:/# ".to_vec(),
+                1 => b"root@t:/# ".to_vec(),
+                _ => format!("__READY__{nonce}\r\nroot@t:/# ").into_bytes(),
+            }
+        }),
+    );
+    let rig = rig.attach();
+    rig.wait_state("ATTACHED");
+    let initial = rig.get_state();
+    assert_eq!(initial.get("last_error"), Some(&PyValue::from("READY_NONCE_TIMEOUT")));
+    assert_eq!(initial.get("bridge_generation"), Some(&PyValue::from(1)));
+    assert_eq!(rig.dev.open_count(), 1, "nonce 失敗保留原 UART handle");
+    assert_eq!(rig.dev.close_count(), 0, "nonce 失敗不關閉 bridge");
+
+    let before_rejected_agent = rig.dev.tx_len();
+    let rejected = rig.request(SessionRequest::Submit(agent_submit("echo must-not-tx")));
+    assert_eq!(rejected.get("error_code"), Some(&PyValue::from("SESSION_NOT_READY")));
+    assert_eq!(rig.dev.tx_len(), before_rejected_agent, "拒絕 agent 命令須零 TX");
+
+    let recovered = rig.request(SessionRequest::Recover {
+        timeout_s: 5.0,
+        force: false,
+    });
+    assert_eq!(recovered.get("ok"), Some(&PyValue::Bool(true)), "缺少 nonce 的 probe：{recovered:?}");
+    let after = rig.get_state();
+    assert_eq!(after.get("state"), Some(&PyValue::from("ATTACHED")), "缺少 nonce 時不得 READY");
+    assert_eq!(after.get("last_error"), Some(&PyValue::from("READY_NONCE_TIMEOUT")));
+    assert_eq!(after.get("bridge_generation"), initial.get("bridge_generation"));
+    assert_eq!(rig.dev.open_count(), 1, "缺少 nonce 時沿用原 handle");
+    assert_eq!(rig.dev.close_count(), 0, "缺少 nonce 時不 drain bridge");
+
+    let recovered = rig.request(SessionRequest::Recover {
+        timeout_s: 5.0,
+        force: false,
+    });
+    assert_eq!(recovered.get("ok"), Some(&PyValue::Bool(true)), "正確 nonce probe：{recovered:?}");
+    let ready = rig.get_state();
+    assert_eq!(ready.get("state"), Some(&PyValue::from("READY")));
+    assert_eq!(ready.get("last_error"), Some(&PyValue::Null));
+    assert_eq!(ready.get("bridge_generation"), initial.get("bridge_generation"));
+    assert_eq!(rig.dev.open_count(), 1, "nonce 成功仍沿用原 handle");
+    assert_eq!(rig.dev.close_count(), 0, "nonce 成功前後沒有 drain");
+}
+
 /// 推進至同一 bridge 上的第一次自動 probe，回傳秒數、epoch 與 generation。
 fn df27_secs_until_probe(h: &mut CoreHarness, max_s: u64, ctx: &str) -> (u64, u64, u64) {
     for s in 1..=max_s {
@@ -668,7 +732,7 @@ fn df27_secs_until_probe(h: &mut CoreHarness, max_s: u64, ctx: &str) -> (u64, u6
 
 #[test]
 fn df27_failed_login_drains_then_retries_to_ready() {
-    let mut h = CoreHarness::new(DF27_PROFILE);
+    let mut h = CoreHarness::new(DF27_D6_PROFILE);
     h.attach_device();
     let fx = h.bridge_ok();
     let (epoch, gen) = start_login(&fx).expect("首次 attach 起登入");
@@ -720,18 +784,11 @@ fn df27_failed_login_drains_then_retries_to_ready() {
     assert_eq!(df27_open_count(&fx), 0, "登入在途不得重開橋");
     assert!(start_login(&fx).is_none(), "登入在途不得另起登入");
     df27_assert_submit_rejected(&mut h, "登入在途");
-    h.feed(ControlEvent::LoginFinished {
-        epoch: ready_epoch,
-        fsm_gen: ready_gen,
-        result: LoginOutcome::Ready,
-        after_rx_seq: None,
-    });
-    let p = h.public();
-    assert_eq!(p["state"], PyValue::from("READY"));
-    assert_eq!(p["last_error"], PyValue::Null);
-    assert_eq!(p["reprobe_attempts"], PyValue::from(0), "READY 後重置 attempts");
-    assert_eq!(p["next_reprobe_at"], PyValue::Null, "READY 後清 backoff");
-    assert_eq!(p["reprobe_exhausted"], PyValue::Bool(false));
+    assert_eq!(ready_epoch, epoch, "等待實際 nonce FSM 時仍為原 bridge epoch");
+    assert_eq!(ready_gen, h.core.generations().fsm_gen, "最後一次 readiness run 世代仍有效");
+    assert_eq!(h.core.state(), SessionState::Attached, "CoreHarness 不得用合成 Ready 代替 nonce 驗證");
+    assert_eq!(h.core.generations().bridge_generation, 1);
+    df27_actor_nonce_handshake();
 }
 
 #[test]

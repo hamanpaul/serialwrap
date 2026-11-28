@@ -10,7 +10,7 @@ use sw_core::human_console::ConsoleTransportKind;
 use sw_core::login_fsm::LoginOutcome;
 use sw_core::mailbox::{ControlEvent, DetachReason};
 use sw_core::session_core::{Effect, SessionRequest, SessionState};
-use sw_core::tx_writer::{Fence, FenceReject, OpId, TxClass, TxPermit};
+use sw_core::tx_writer::{Fence, OpId, TxClass, TxPermit};
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::PyValue;
 
@@ -51,6 +51,30 @@ fn next_probe(harness: &mut CoreHarness, max_seconds: u64, context: &str) -> (u6
         }
     }
     panic!("{context}：{max_seconds} 秒內沒有 readiness probe");
+}
+
+fn human_raw_rejection(
+    harness: &CoreHarness,
+    epoch: u64,
+    fsm_gen: u64,
+    op_id: u64,
+) -> Option<String> {
+    let permit = TxPermit {
+        op_id: OpId(op_id),
+        epoch,
+        owner_gen: harness.fence.with(|f| f.owner_gen),
+        fsm_gen,
+        class: TxClass::HumanRaw,
+        source: "human:probe-guard-test".into(),
+        cmd_id: None,
+        log: true,
+        input_epoch: Some(harness.core.generations().input_epoch),
+        replay_hold: None,
+        probe_id: None,
+    };
+    harness
+        .fence
+        .with(|f| Fence::admit(f, &permit).err().map(|error| format!("{error:?}")))
 }
 
 fn retained_failure(harness: &mut CoreHarness, epoch: u64, fsm_gen: u64, error: &str) {
@@ -96,9 +120,10 @@ fn bc20_attach_readiness_failure_keeps_bridge() {
         if error == "LOGIN_PROMPT_TIMEOUT" {
             assert_eq!(harness.public()["last_error_detail"], PyValue::from("diagnostic tail"));
         }
-        assert!(
-            harness.fence.with(|f| f.login_probe_guard.is_none()),
-            "run 收尾後應解除其 TX guard"
+        assert_eq!(
+            human_raw_rejection(&harness, epoch, fsm_gen, 800),
+            None,
+            "run 收尾後 human TX guard 應解除"
         );
     }
 }
@@ -218,7 +243,11 @@ fn bc20_late_login_result_preserves_lifecycle() {
     });
     assert_eq!(harness.core.state(), SessionState::Released);
     assert!(!late.iter().any(|effect| matches!(effect, Effect::Notify(_))));
-    assert!(harness.fence.with(|f| f.login_probe_guard.is_none()));
+    assert_eq!(
+        human_raw_rejection(&harness, epoch, fsm_gen, 799).as_deref(),
+        Some("Frozen"),
+        "release 已凍結原 bridge"
+    );
 
     // 拔除先於完成事件：舊 attach run 不得重新採納 bridge。
     let (mut harness, epoch, fsm_gen) = initial_attach();
@@ -254,9 +283,18 @@ fn bc20_late_login_result_preserves_lifecycle() {
     });
     assert_eq!(harness.core.state(), state_after_shutdown);
 
-    // 生命週期已進入 FLASHING 時，既有 attach run 的晚到結果不得覆寫狀態。
-    let (mut harness, epoch, fsm_gen) = initial_attach();
-    harness.force_state(SessionState::Flashing);
+    // 經實際 ProbeStart／Matched 接管進 FLASHING；晚到 readiness 結果不得覆寫狀態。
+    let mut harness = CoreHarness::new(PASSTHROUGH_PROFILE);
+    harness.to_attached(None);
+    let epoch = harness.epoch();
+    let fsm_gen = harness.core.generations().fsm_gen;
+    let tx_before_flash = harness.tx_order();
+    let (probe, probe_effects) = support::flash_core::kit::probe_start_fx(&mut harness, 702);
+    assert_eq!(probe.expect("FlashSyncProbeStart 應授權").epoch, epoch);
+    assert!(probe_effects.is_empty(), "probe 授權不開埠、不 drain");
+    let (matched, matched_effects) = support::flash_core::kit::matched_fx(&mut harness, 702);
+    matched.expect("FlashSyncMatched 應由同一 probe 接管");
+    assert!(matched_effects.is_empty(), "flash 接管不開埠、不 drain");
     harness.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
@@ -264,6 +302,62 @@ fn bc20_late_login_result_preserves_lifecycle() {
         after_rx_seq: None,
     });
     assert_eq!(harness.core.state(), SessionState::Flashing);
+    assert_eq!(harness.epoch(), epoch, "flash 接管沿用原 bridge epoch");
+    assert_eq!(harness.core.generations().bridge_generation, 1);
+    assert_eq!(harness.tx_order(), tx_before_flash, "flash 接管與晚到結果皆零 UART TX");
+}
+
+#[test]
+fn bc20_old_epoch_result_cannot_release_new_bridge_probe_guard() {
+    let mut harness = CoreHarness::new(SHELL_PROFILE);
+    harness.attach_device();
+    let first_effects = harness.bridge_ok();
+    let (old_epoch, old_fsm_gen) = start_login(&first_effects).expect("第一個 bridge 啟動 readiness run");
+
+    let detached = harness.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: DetachReason::Removed,
+    });
+    assert!(detached.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. })));
+    let (stop_epoch, stop_id) = harness.pending_stop();
+    harness.receipt(stop_epoch, stop_id).feed();
+    assert_eq!(harness.core.state(), SessionState::Detached);
+
+    harness.attach_device();
+    let second_effects = harness.bridge_ok();
+    let (new_epoch, new_fsm_gen) = start_login(&second_effects).expect("重接 bridge 啟動新 readiness run");
+    assert_ne!(new_epoch, old_epoch, "重接必須建立新 epoch");
+    assert_eq!(harness.core.state(), SessionState::Attaching);
+    let bridge_generation_before_stale_result = harness.core.generations().bridge_generation;
+    let tx_before_stale_result = harness.tx_order();
+    let opens_before_stale_result = harness.fake_device.open_count();
+    let closes_before_stale_result = harness.fake_device.close_count();
+
+    let late = harness.feed(ControlEvent::LoginFinished {
+        epoch: old_epoch,
+        fsm_gen: old_fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    assert_eq!(harness.core.state(), SessionState::Attaching, "舊 run 不得改寫新 bridge 狀態");
+    assert_eq!(harness.epoch(), new_epoch, "新 bridge epoch 必須保留");
+    assert_eq!(
+        harness.core.generations().bridge_generation,
+        bridge_generation_before_stale_result,
+        "舊結果不得改變新 bridge generation"
+    );
+    assert!(
+        !late.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. } | Effect::OpenBridge { .. } | Effect::Notify(_))),
+        "舊 epoch 結果不得解除、排空或重開新 bridge"
+    );
+    assert_eq!(
+        human_raw_rejection(&harness, new_epoch, new_fsm_gen, 801).as_deref(),
+        Some("LoginProbeActive"),
+        "舊 epoch 結果不得解除新 readiness run 的 human guard"
+    );
+    assert_eq!(harness.tx_order(), tx_before_stale_result, "舊結果不得產生 TX");
+    assert_eq!(harness.fake_device.open_count(), opens_before_stale_result);
+    assert_eq!(harness.fake_device.close_count(), closes_before_stale_result);
 }
 
 #[test]
@@ -318,25 +412,9 @@ fn bc20_console_join_during_probe_defers_tx() {
     let mut harness = CoreHarness::new(SHELL_PROFILE);
     harness.to_attached(Some("PROMPT_UNAVAILABLE"));
     let (epoch, fsm_gen) = start_login(&harness.advance(Duration::from_secs(4))).expect("開始自動 probe");
-    let key = harness.fence.with(|f| f.login_probe_guard);
-    assert_eq!(key, Some((epoch, fsm_gen)));
-
-    let permit = TxPermit {
-        op_id: OpId(901),
-        epoch,
-        owner_gen: harness.fence.with(|f| f.owner_gen),
-        fsm_gen,
-        class: TxClass::HumanRaw,
-        source: "human:join".into(),
-        cmd_id: None,
-        log: true,
-        input_epoch: Some(harness.core.generations().input_epoch),
-        replay_hold: None,
-        probe_id: None,
-    };
     assert_eq!(
-        harness.fence.with(|f| Fence::admit(f, &permit)),
-        Err(FenceReject::LoginProbeActive)
+        human_raw_rejection(&harness, epoch, fsm_gen, 901).as_deref(),
+        Some("LoginProbeActive")
     );
 
     harness.connect_stream_console("join", ConsoleTransportKind::TcpTelnet);
@@ -356,7 +434,11 @@ fn bc20_console_join_during_probe_defers_tx() {
     assert_eq!(harness.core.state(), SessionState::Attached);
     assert!(done.iter().any(|effect| matches!(effect, Effect::HumanTx { payload, .. } if payload == b"manual-login\r")));
     assert_eq!(harness.deferred_len("join"), 0);
-    assert!(harness.fence.with(|f| f.login_probe_guard.is_none()));
+    assert_eq!(
+        human_raw_rejection(&harness, epoch, fsm_gen, 902),
+        None,
+        "run 收尾後 deferred human TX 可提交"
+    );
 }
 
 #[test]
@@ -374,7 +456,10 @@ fn bc20_stale_run_cannot_release_new_human_guard() {
     let (new_epoch, new_gen) = start_login(&effects).expect("等待者應起新的手動 probe");
     assert_eq!(new_epoch, old_epoch);
     assert_ne!(new_gen, old_gen);
-    assert_eq!(harness.fence.with(|f| f.login_probe_guard), Some((new_epoch, new_gen)));
+    assert_eq!(
+        human_raw_rejection(&harness, new_epoch, new_gen, 903).as_deref(),
+        Some("LoginProbeActive")
+    );
 
     harness.feed(ControlEvent::LoginFinished {
         epoch: old_epoch,
@@ -383,7 +468,11 @@ fn bc20_stale_run_cannot_release_new_human_guard() {
         after_rx_seq: None,
     });
     assert_eq!(harness.core.state(), SessionState::Attached);
-    assert_eq!(harness.fence.with(|f| f.login_probe_guard), Some((new_epoch, new_gen)));
+    assert_eq!(
+        human_raw_rejection(&harness, new_epoch, new_gen, 904).as_deref(),
+        Some("LoginProbeActive"),
+        "舊世代結果不得清除新世代 guard"
+    );
 
     harness.feed(ControlEvent::LoginFinished {
         epoch: new_epoch,
@@ -392,7 +481,7 @@ fn bc20_stale_run_cannot_release_new_human_guard() {
         after_rx_seq: None,
     });
     assert_eq!(harness.core.state(), SessionState::Ready);
-    assert!(harness.fence.with(|f| f.login_probe_guard.is_none()));
+    assert_eq!(human_raw_rejection(&harness, new_epoch, new_gen, 905), None);
 }
 
 #[test]
@@ -415,8 +504,8 @@ fn bc20_interactive_rescue_tx_is_blocked_during_probe() {
             probe_id: None,
         };
         assert_eq!(
-            active_probe.fence.with(|f| Fence::admit(f, &permit)),
-            Err(FenceReject::LoginProbeActive),
+            active_probe.fence.with(|f| Fence::admit(f, &permit)).err().map(|error| format!("{error:?}")),
+            Some("LoginProbeActive".into()),
             "non-human {class:?} TX must not interleave with LoginProbe"
         );
     }

@@ -1142,20 +1142,35 @@ fn login_failure_detaches_after_receipt() {
     h.bridge_ok();
     let epoch = h.epoch();
     let fsm_gen = h.core.generations().fsm_gen;
-    h.feed(ControlEvent::LoginFinished {
+    let effects = h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
         result: LoginOutcome::Failed("LOGIN_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
-    let (stop_epoch, stop) = h.pending_stop();
-    h.receipt(stop_epoch, stop).feed();
-    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.core.state(), SessionState::Attached);
+    assert_eq!(h.epoch(), epoch, "BC-20：保留原 bridge epoch");
+    assert_eq!(h.core.generations().bridge_generation, 1);
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(h.public()["next_reprobe_at"], PyValue::Null);
+    assert!(
+        !effects.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. } | Effect::OpenBridge { .. })),
+        "核准 readiness 失敗不得排空或重開 bridge"
+    );
     assert_eq!(
         h.public()["last_error"],
         PyValue::from("LOGIN_PROMPT_TIMEOUT")
     );
-    assert_eq!(h.public()["bridge_generation"], PyValue::from(0));
+    assert_eq!(h.public()["bridge_generation"], PyValue::from(1));
+
+    let tx_before_agent = h.tx_order();
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo must-wait")));
+    assert_eq!(reply.expect("submit 回覆")["error_code"], PyValue::from("SESSION_NOT_READY"));
+    assert!(
+        !effects.iter().any(|effect| matches!(effect, Effect::StartOp { .. } | Effect::HumanTx { .. })),
+        "ATTACHED 的 agent 命令不得出列或轉送"
+    );
+    assert_eq!(h.tx_order(), tx_before_agent, "拒絕 agent 命令必須零 TX");
 }
 
 #[test]
@@ -2744,7 +2759,7 @@ fn g15_attached_with_reprobe_history() -> (CoreHarness, PyValue) {
 }
 
 /// 無 bridge 版：DETACHED、裝置在場、attempts=1 且 `next_reprobe_at` 非 null。
-/// 1. 開埠成功 → 登入 `SHELL_PROMPT_TIMEOUT` 終態 → drain → DETACHED（`detached_at` 寫入）。
+/// 1. 開埠成功 → 未列入 BC-20 保留集合的 `CUSTOM_PROMPT_TIMEOUT` → drain → DETACHED（`detached_at` 寫入）。
 /// 2. tick：DETACHED＋逾時類錯誤 → `_prepare_reprobe_locked` attach 分支記一次 attempt（設 `next_reprobe_at`）並開埠。
 /// 3. 開埠失敗 → DETACHED（`detached_at` 再寫一次，即本 fixture 的舊值），沒有 bridge。
 fn g15_detached_with_reprobe_history() -> (CoreHarness, PyValue) {
@@ -2755,7 +2770,7 @@ fn g15_detached_with_reprobe_history() -> (CoreHarness, PyValue) {
     h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
-        result: LoginOutcome::Failed("SHELL_PROMPT_TIMEOUT".into()),
+        result: LoginOutcome::Failed("CUSTOM_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
     let (stop_epoch, stop) = h.pending_stop();

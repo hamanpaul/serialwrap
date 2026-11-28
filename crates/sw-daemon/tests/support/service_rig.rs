@@ -665,6 +665,31 @@ impl ServiceRig {
         )
     }
 
+    /// 以原生 loopback TCP console、指定 FakeSerialBackend 與測試環境建構 rig。
+    pub fn build_with_native_tcp_console_and_serial_backend(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+    ) -> ServiceRig {
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()),
+            native_tcp: true,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity(
+            spec,
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+        )
+    }
+
     fn build_with_code_identity(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
