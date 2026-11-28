@@ -4336,6 +4336,79 @@ fn issue281_yaml_alias_reassertion_still_allows_dynamic_conflict() {
     assert_eq!(alias.get("conflict"), Some(&PyValue::Bool(true)));
 }
 
+/// YAML session 改設執行期 alias 後，dynamic session 不得把 registry owner 衝突當作 YAML 原名例外。
+#[test]
+fn issue281_yaml_runtime_alias_conflict_rejects_dynamic_owner() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: configured-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid =
+        s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic_sid =
+        s(&rig.session("COM1").expect("dynamic session"), "session_id").to_string();
+
+    let yaml_alias = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_sid}","alias":"runtime-name"}}"#),
+    );
+    assert_eq!(
+        yaml_alias.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&yaml_alias)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("runtime-name"))
+    );
+    let aliases_before = rig.call("alias.list", "{}");
+
+    let dynamic_alias = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"runtime-name"}}"#),
+    );
+
+    assert_eq!(
+        dynamic_alias.get("ok"),
+        Some(&PyValue::Bool(false)),
+        "{}",
+        j(&dynamic_alias)
+    );
+    assert_eq!(
+        dynamic_alias.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "YAML session 執行期改設的 alias 仍是 registry owner 衝突：{}",
+        j(&dynamic_alias)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("runtime-name")),
+        "拒絕第二位 owner 後，YAML session 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM1").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+2")),
+        "拒絕衝突後，dynamic session 的自動 alias 必須保留"
+    );
+    assert_eq!(
+        rig.call("alias.list", "{}"),
+        aliases_before,
+        "拒絕第二位 owner 後，alias registry 必須保持不變"
+    );
+}
+
 /// 歷史 nodeid 保留：dynamic session 對 YAML 已持有名稱呼叫 alias.set 仍成功並標記衝突。
 #[test]
 fn issue281_alias_set_rejects_yaml_owner_from_dynamic_session() {

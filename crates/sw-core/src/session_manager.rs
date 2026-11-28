@@ -251,6 +251,8 @@ struct Entry {
     actor_id: crate::custody::ActorId,
     profile: SessionProfile,
     profile_source: String,
+    /// YAML target 原始配置的 alias；執行期 alias.set 不得改變此來源判斷。
+    configured_yaml_alias: Option<String>,
     /// 與 actor 同步的綁定世代；保管 release 等待者以此使改綁前的送達快照失效。
     binding_generation: u64,
     /// OD-63：原 template 已不存在的 RELEASED session 佔位；不對外公開、不寫入 state.json。
@@ -1104,7 +1106,7 @@ fn alias_claimed_by_other(
     let yaml_alias_owner = inner.sessions.values().any(|entry| {
         entry.sid != sid
             && entry.profile_source == "yaml-target"
-            && entry.profile.alias == alias
+            && entry.configured_yaml_alias.as_deref() == Some(alias)
     });
     selector_conflict
         || live_alias_conflict
@@ -2444,6 +2446,8 @@ impl Shared {
         .map(Arc::new);
         #[cfg(feature = "test-fakes")]
         let hub_for_entry = hub.clone();
+        let configured_yaml_alias =
+            (profile_source == "yaml-target").then(|| profile.alias.clone());
         let serial_console_port = self
             .windows_serial_console
             .as_ref()
@@ -2525,6 +2529,7 @@ impl Shared {
                 actor_id,
                 profile,
                 profile_source: profile_source.to_string(),
+                configured_yaml_alias,
                 binding_generation: 0,
                 released_placeholder,
                 actor: Arc::new(actor),
