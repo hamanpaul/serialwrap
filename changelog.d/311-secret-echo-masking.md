@@ -7,4 +7,4 @@ scope: daemon
 - i311-f6：line-buffer 的模式與 secret 分類共用出列當下的 password generation 快照，實際被當作 secret 的文字一律以一般 line 模式送出；先入列的普通 `vim` 仍可在 secret 窗口結束後建立 lease，反向排隊亦不得因文字開啟 lease。tracker 鎖只在分類與窗口狀態更新的短區段持有，TX would-block 時 RX reader、cancel 與 shutdown 仍可前進。raw 模式每個接收 chunk 各有一筆判定與 META，line-buffer 每次出列整行判定一次。
 - i311-f7：human secret 分類改在 actor 接收當下只判定一次；line mode 出列與 raw chunk、backlog、deferred replay、interactive lease、TxWriter 與 WAL/META 共用同一判定，writer 不再依提交當下窗口重新分類。deferred 合併與撤銷後 restore 保留每筆 actor 輸入邊界；手動密碼 RX 出口依 BC-16 窗口規則共用同一遮罩與位元組順序。issue 311 自動登入維持原有單一 pattern 的內容遮罩。
 - i311-f10：line-buffer 在同一輸入 chunk 內將相鄰 LFCR 與 CRLF 摺成單一行尾，跨 chunk 行為維持原狀；raw 與 deferred replay 在同一輸入的首個行尾後清除 secret TX 分類，後續一般命令保留 TX WAL payload，且不重新開啟 RX 遮罩窗口。BC-16 與其已知限制不變。
-- i311-f11：raw 輸入 chunk 維持單一 TX job；actor 將 secret 範圍帶到 writer，由 writer 將首個密碼行及其行尾記為長度 META、後續一般內容記為 TX WAL，直接送出與 deferred replay 共用此分段。writer 確認密碼行尾後先發布提示世代已消耗，再等待 reader 排空。
+- i311-f11：raw 輸入 chunk 維持單一 TX job；actor 將 secret 範圍帶到 writer，由 writer 將首個密碼行及其完整 CRLF／LFCR 行尾記為長度 META、後續一般內容記為 TX WAL，直接送出與 deferred replay 共用此分段。writer 確認第一個行終止 byte 後先發布提示世代已消耗，再等待 reader 排空。

@@ -50,20 +50,18 @@ fn classify_raw_secret_range(bytes: &[u8], secret_tx: &mut SecretTx) {
         .window_snapshot
         .and_then(|snapshot| snapshot.generation())
         .is_some();
-    let line_end = bytes
+    let first_line_byte = bytes
         .iter()
-        .any(|byte| matches!(byte, b'\r' | b'\n'))
-        .then(|| console_input_segment_end(bytes, 0));
+        .position(|byte| matches!(byte, b'\r' | b'\n'));
+    let line_end = first_line_byte.map(|offset| offset + 1);
     let secret_len = if !active {
         0
-    } else if let Some(end) = line_end {
-        let prefix_len = bytes[..end]
-            .iter()
-            .position(|byte| matches!(byte, b'\r' | b'\n'))
-            .unwrap_or(end);
-        if prefix_len == 0 { 0 } else { end }
     } else {
-        bytes.len()
+        match first_line_byte {
+            Some(0) => 0,
+            Some(_) => console_input_segment_end(bytes, 0),
+            None => bytes.len(),
+        }
     };
     secret_tx.window_secret_range = Some(HumanSecretRange { secret_len, line_end });
 }

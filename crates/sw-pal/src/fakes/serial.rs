@@ -319,6 +319,7 @@ pub(crate) struct FakeDeviceInner {
     writes: AtomicUsize,
     os_submits: AtomicUsize,
     rx_bytes_read: AtomicUsize,
+    zero_timeout_reads: AtomicUsize,
     rx_reads_held: AtomicBool,
     blocked_release: AtomicBool,
     /// P6 Task 6：`BlockForever` 正在 gate 外阻塞（`wait_blocked` 讀取）。
@@ -365,6 +366,7 @@ impl FakeDeviceInner {
             writes: AtomicUsize::new(0),
             os_submits: AtomicUsize::new(0),
             rx_bytes_read: AtomicUsize::new(0),
+            zero_timeout_reads: AtomicUsize::new(0),
             rx_reads_held: AtomicBool::new(false),
             blocked_release: AtomicBool::new(false),
             blocked_now: AtomicBool::new(false),
@@ -683,6 +685,23 @@ impl FakeDevice {
     /// Fake reader 已從 RX queue 消耗的 byte 數，供測試逐次確認讀取邊界。
     pub fn rx_bytes_read(&self) -> usize {
         self.inner.rx_bytes_read.load(Ordering::SeqCst)
+    }
+
+    /// `Duration::ZERO` 的 reader 呼叫數；受控排空測試用來確認 writer 已送出 drain request。
+    pub fn zero_timeout_read_count(&self) -> usize {
+        self.inner.zero_timeout_reads.load(Ordering::SeqCst)
+    }
+
+    /// 等待 reader 開始下一個 zero-timeout drain read。
+    pub fn wait_for_zero_timeout_read_after(&self, previous: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.zero_timeout_read_count() <= previous {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Fake reader 尚未消耗的 RX queue 長度，供受控 buffer 交錯測試使用。
@@ -1046,6 +1065,9 @@ impl SerialReader for FakeSerialReader {
         buf: &mut [u8],
         timeout: Option<Duration>,
     ) -> Result<ReadOutcome, ReadError> {
+        if timeout == Some(Duration::ZERO) {
+            self.inner.zero_timeout_reads.fetch_add(1, Ordering::SeqCst);
+        }
         let start = std::time::Instant::now();
         let mut guard = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {

@@ -2920,6 +2920,164 @@ fn issue311_raw_disconnect_after_uart_accept_keeps_entire_chunk_in_one_wal() {
     assert_eq!(payload, input, "單筆 TX WAL 保留整個 raw 輸入 chunk");
 }
 
+fn run_issue311_partial_line_end_during_secret_write(
+    deferred: bool,
+    line_ending: &[u8],
+    label: &str,
+) {
+    let rig = if deferred {
+        build_window_rig_ready()
+    } else {
+        build_window_rig()
+    };
+    let (client_id, console) = attach_console(&rig);
+    rig.device.clear_replies();
+    rig.device.set_loopback(false);
+
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "受控部分行尾測試收到 password prompt",
+    );
+    wait_console_contains(&console, b"Password: ", "console 收到 password prompt");
+
+    let tx_start = rig.device.tx_len();
+    let mut expected_prefix = Vec::new();
+    if deferred {
+        let submitted = rig.service.call(
+            "command.submit",
+            r#"{"selector":"COM0","cmd":"hold","source":"agent:issue311-paired-ending","timeout_s":30}"#,
+        );
+        let cmd_id = submitted
+            .get("cmd_id")
+            .and_then(PyValue::as_str)
+            .expect("佔住 admission 的 command id")
+            .to_string();
+        support::wait_until_within("前景命令佔住 human admission", Duration::from_secs(3), || {
+            let state = rig
+                .service
+                .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+            matches!(
+                state.get("command").and_then(|row| row.get("status")).and_then(PyValue::as_str),
+                Some("running")
+            )
+        });
+        wait_tx(&rig, tx_start + b"hold\n".len(), "前景命令先送入 UART");
+        expected_prefix.extend_from_slice(b"hold\n");
+    }
+
+    let secret_input = [RAW_SECRET.as_bytes(), line_ending].concat();
+    let accepted_secret_len = RAW_SECRET.len() + 1;
+    if deferred {
+        console.push_input(&secret_input);
+        support::wait_until_within(
+            "console hub 已讀取 deferred secret 輸入",
+            Duration::from_secs(3),
+            || console.input_pending() == 0,
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    rig.device.script_write(vec![FakeWriteStep::AcceptThenErrorPause(
+        accepted_secret_len,
+        sw_pal::traits::PalError::io(5, "i311 受控第一個行終止符部分寫入"),
+    )]);
+
+    if deferred {
+        let command_prompt_start = rig.device.rx_bytes_read();
+        rig.device.push_rx(b"root@t:/# ");
+        wait_controlled_rx(
+            &rig.device,
+            command_prompt_start + b"root@t:/# ".len(),
+            "前景命令完成並開始 deferred replay",
+        );
+        wait_console_contains(&console, b"root@t:/# ", "完成 prompt 到達 console");
+    } else {
+        console.push_input(&secret_input);
+    }
+
+    assert!(
+        rig.device.wait_paused(Duration::from_secs(3)),
+        "{label} writer 應在 UART 接受第一個行終止符後暫停"
+    );
+    let zero_timeout_reads_before = rig.device.zero_timeout_read_count();
+    rig.device.hold_rx_reads();
+    rig.device.release_pause();
+    let drain_waiting_before_ordinary_input = rig.device.wait_for_zero_timeout_read_after(
+        zero_timeout_reads_before,
+        Duration::from_secs(3),
+    );
+
+    let ordinary_input = b"status\r";
+    console.push_input(ordinary_input);
+    support::wait_until_within(
+        "console hub 已讀取 drain 交錯期間的普通輸入",
+        Duration::from_secs(3),
+        || console.input_pending() == 0,
+    );
+    rig.device.release_rx_reads();
+
+    let expected_tx = [
+        expected_prefix.as_slice(),
+        &secret_input[..accepted_secret_len],
+        ordinary_input,
+    ]
+    .concat();
+    wait_tx(
+        &rig,
+        tx_start + expected_tx.len(),
+        "第一個行終止符部分寫入後的普通命令仍送入 UART",
+    );
+    rig.service.settle();
+
+    assert_eq!(
+        human_tx_payload(&rig, &client_id),
+        ordinary_input,
+        "{label} 第一個行終止符已由 UART 接受後，一般輸入仍保留 TX WAL payload"
+    );
+    assert!(
+        drain_waiting_before_ordinary_input,
+        "{label} 一般輸入前 reader 必須已收到 drain request 且尚未回覆"
+    );
+    assert_eq!(rig.device.tx_since(tx_start), expected_tx, "{label} UART bytes");
+    let meta_rows = secret_meta_rows_for(&rig, &client_id);
+    assert_eq!(meta_rows.len(), 1, "{label} secret 行恰有一筆 META：{meta_rows:?}");
+    assert_eq!(
+        meta_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some(accepted_secret_len as i64),
+        "只確認到第一個行終止符時，META 長度應限於已確認前綴"
+    );
+}
+
+#[test]
+fn issue311_raw_crlf_partial_write_consumes_first_terminator() {
+    run_issue311_partial_line_end_during_secret_write(false, b"\r\n", "raw CRLF");
+}
+
+#[test]
+fn issue311_raw_lfcr_partial_write_consumes_first_terminator() {
+    run_issue311_partial_line_end_during_secret_write(false, b"\n\r", "raw LFCR");
+}
+
+#[test]
+fn issue311_deferred_crlf_partial_write_consumes_first_terminator() {
+    run_issue311_partial_line_end_during_secret_write(true, b"\r\n", "deferred CRLF");
+}
+
+#[test]
+fn issue311_deferred_lfcr_partial_write_consumes_first_terminator() {
+    run_issue311_partial_line_end_during_secret_write(true, b"\n\r", "deferred LFCR");
+}
+
+#[test]
+fn issue311_raw_secret_generation_is_consumed_before_reader_drain_reply() {
+    run_issue311_partial_line_end_during_secret_write(false, b"\r", "raw drain ordering");
+}
+
 #[test]
 fn issue311_raw_same_chunk_records_secret_line_as_meta_and_command_as_tx() {
     let (rig, client_id, console, _log_path) = prompted_secret_rig();
