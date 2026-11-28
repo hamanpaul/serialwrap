@@ -31,6 +31,22 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _source_fingerprints() -> dict[str, str]:
+    """回報建置器、隔離入口與正式更新測試的執行時雜湊。"""
+    paths = (
+        Path(__file__).resolve(),
+        ROOT / "scripts" / "rust" / "blackbox_sandbox.sh",
+        ROOT / "tests" / "contract_blackbox" / "bb_l15.py",
+        ROOT / "tests" / "contract_blackbox" / "test_cli_mgmt_update.py",
+        ROOT / "tests" / "contract_blackbox" / "test_v051_ci_thin_bundle_pairing.py",
+    )
+    return {path.relative_to(ROOT).as_posix(): _sha256_file(path) for path in paths}
+
+
 def _run(command: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 900) -> str:
     result = subprocess.run(
         command,
@@ -56,6 +72,24 @@ def verify_bundle(bundle: Path, expected_version: str, *, target_dir: Path | Non
     repo = ROOT.resolve()
     if not (_inside(bundle, repo) or _inside(bundle, target)):
         raise AssertionError(f"bundle 必須位於本 worktree 或 CARGO_TARGET_DIR：{bundle}")
+
+    current_release_path = bundle / "bin" / "current-release.json"
+    current_release_version: str | None = None
+    if current_release_path.is_file():
+        try:
+            current_release = json.loads(current_release_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AssertionError(f"current-release.json 不可讀：{current_release_path}: {exc}") from exc
+        current_release_version = (
+            current_release.get("bundle_version") if isinstance(current_release, dict) else None
+        )
+        if not isinstance(current_release_version, str) or not current_release_version:
+            raise AssertionError(f"current-release.json 缺少 bundle_version：{current_release_path}")
+        if current_release_version != expected_version:
+            raise AssertionError(
+                f"current-release 版本應為 {expected_version}，實際為 {current_release_version}："
+                f"{current_release_path}"
+            )
 
     version_root = bundle / "versions" / expected_version
     manifest_path = version_root / "release-manifest.json"
@@ -128,6 +162,7 @@ def verify_bundle(bundle: Path, expected_version: str, *, target_dir: Path | Non
         "bundle": str(bundle),
         "manifest": str(manifest_path),
         "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "current_release_version": current_release_version,
         "cli_version": expected_version,
         "daemon_rpc_version": daemon_version,
     }
@@ -165,6 +200,12 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     head = _run(["git", "rev-parse", "HEAD"], cwd=ROOT, env=env).strip()
+    source_status = _run(
+        ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, env=env
+    ).splitlines()
+    if source_status:
+        raise RuntimeError(f"雙版本 bundle 必須由乾淨來源建置：{source_status}")
+    source_sha256 = _source_fingerprints()
     old_source = out_root / "old-source"
     old_bundle = out_root / "bundle-old"
     new_bundle = out_root / "bundle-new"
@@ -206,6 +247,16 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
         new_info = verify_bundle(new_bundle, current_version, target_dir=target)
         report = {
             "head": head,
+            "source_status": source_status,
+            "source_sha256": source_sha256,
+            "environment": {
+                "CARGO_TARGET_DIR": str(target),
+                "CARGO_INCREMENTAL": "0",
+                "CARGO_BUILD_JOBS": "6",
+                "TMPDIR": os.environ.get("TMPDIR"),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "daemon_probe": "SERIALWRAP_* cleared; HOME and XDG roots temporary",
+            },
             "old_version": OLD_VERSION,
             "new_version": current_version,
             "old_build_command": old_build_command,

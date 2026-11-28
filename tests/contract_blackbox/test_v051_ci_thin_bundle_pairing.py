@@ -1,0 +1,52 @@
+"""ci-thin 雙版本 bundle manifest 指標的回歸測試。"""
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+
+import prepare_v051_ci_thin_bundles as bundle_prep
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+
+
+def test_stale_current_release_pointer_is_rejected(tmp_path, monkeypatch):
+    """current-release.json 指向錯版時，即使版本目錄內容正確也必須拒絕。"""
+    expected = "0.4.1"
+    bundle = tmp_path / "bundle"
+    version_root = bundle / "versions" / expected
+    cli = bundle / "bin" / "serialwrap"
+    daemon = version_root / "bin" / "serialwrapd"
+    cli.parent.mkdir(parents=True)
+    daemon.parent.mkdir(parents=True)
+    cli.write_text("stub cli\n", encoding="utf-8")
+    daemon.write_text("stub daemon\n", encoding="utf-8")
+    manifest = {
+        "bundle_version": expected,
+        "components": {
+            "cli": {"version": expected},
+            "daemon": {"version": expected},
+        },
+        "pairing": {
+            "rule": "exact",
+            "cli_version": expected,
+            "daemon_version": expected,
+        },
+    }
+    (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (bundle / "bin" / "current-release.json").write_text(
+        json.dumps({"bundle_version": "0.5.0"}), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(bundle_prep.os, "access", lambda _path, _mode: True)
+
+    def fake_run(command, **_kwargs):
+        if command[0] == str(cli):
+            return subprocess.CompletedProcess(command, 0, f"serialwrap {expected}\n", "")
+        return subprocess.CompletedProcess(command, 0, f"{expected}\n", "")
+
+    monkeypatch.setattr(bundle_prep.subprocess, "run", fake_run)
+
+    with pytest.raises(AssertionError, match="current-release.*版本"):
+        bundle_prep.verify_bundle(bundle, expected, target_dir=tmp_path)
