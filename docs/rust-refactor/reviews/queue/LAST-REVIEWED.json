@@ -49,6 +49,6 @@
   "fix/227-keep-bridge-on-login-failure": "9d03b1e",
   "fix/287-never-rx-probe-detail": "782c329",
   "fix/268-console-unlock-prompt": "edc05e2",
-  "fix/309-capture-read-finalize": "d215c4d",
+  "fix/309-capture-read-finalize": "82d97db",
   "fix/300-attach-failed-retry": "0114db9"
 }
