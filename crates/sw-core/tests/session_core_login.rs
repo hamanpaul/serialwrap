@@ -338,32 +338,100 @@ fn bc19_reboot_recovery_uses_console_observation() {
 
 #[test]
 fn bc19_stale_console_observation_cannot_set_ready() {
-    let mut h = CoreHarness::new(SHELL_PROFILE);
-    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
-    let (first, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
-    let (epoch, gen1) = start_login(&fx).expect("第一個觀察 run");
-    h.rx(BANNER);
-    assert!(first.try_recv().is_ok(), "取消時先結束舊 waiter");
-    h.rx(b"\r\nroot@t:/# ");
-    let (second, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
-    let (_, gen2) = start_login(&fx).expect("新觀察 run");
-    assert!(gen2 > gen1);
-
-    assert!(finish(
-        &mut h,
+    // 同 epoch：舊缺 secret 觀察先取消收尾，再開始第二個真正的 VerifyUnlockedConsole。
+    let mut same_epoch = CoreHarness::new(UNLOCK_PROFILE);
+    same_epoch.to_attached(Some("CREDENTIALS_UNRESOLVED"));
+    let (old_waiter, fx) = same_epoch.rpc_deferred(SessionRequest::SessionAttach);
+    let (epoch, gen1) = start_login(&fx).expect("第一個缺 secret 觀察 run");
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+    finish(
+        &mut same_epoch,
         epoch,
         gen1,
-        LoginOutcome::CredentialsUnresolved {
-            reason: "key_absent",
-            env_file: String::new(),
-        },
-    )
-    .is_empty(), "舊世代的缺 secret 結果不得污染新 run");
-    assert_eq!(h.public()["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
-    assert!(second.try_recv().is_err(), "舊結果不得回覆新 waiter");
-    finish(&mut h, epoch, gen2, LoginOutcome::Ready);
-    assert_eq!(h.core.state(), SessionState::Ready);
-    assert_eq!(second.try_recv().expect("新 waiter").expect("ok")["ok"], PyValue::Bool(true));
+        LoginOutcome::Aborted(sw_core::login_fsm::LoginAbort::Cancelled),
+    );
+    assert!(old_waiter.try_recv().is_ok(), "舊 run 結束時先結算舊 waiter");
+
+    let (new_waiter, fx) = same_epoch.rpc_deferred(SessionRequest::SessionAttach);
+    let (_, gen2) = start_login(&fx).expect("第二個缺 secret 觀察 run");
+    assert!(gen2 > gen1);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+    assert!(finish(&mut same_epoch, epoch, gen1, LoginOutcome::Ready).is_empty());
+    assert_eq!(same_epoch.core.state(), SessionState::Attached, "舊 fsm_gen 不得推 READY");
+    assert!(new_waiter.try_recv().is_err(), "舊 fsm_gen 不得回覆新 waiter");
+    finish(&mut same_epoch, epoch, gen2, LoginOutcome::Ready);
+    assert_eq!(same_epoch.core.state(), SessionState::Ready);
+    assert_eq!(
+        new_waiter.try_recv().expect("新 waiter").expect("ok")["ok"],
+        PyValue::Bool(true)
+    );
+
+    // 新 epoch：用同一個缺 secret 計畫開新 bridge，舊 bridge 的 Ready 不得污染新 waiter。
+    let mut new_epoch = CoreHarness::new(UNLOCK_PROFILE);
+    new_epoch.to_attached(Some("CREDENTIALS_UNRESOLVED"));
+    let old_epoch = new_epoch.epoch();
+    let (old_waiter, fx) = new_epoch.rpc_deferred(SessionRequest::SessionAttach);
+    let (observed_epoch, old_gen) = start_login(&fx).expect("舊 bridge 缺 secret 觀察 run");
+    assert_eq!(observed_epoch, old_epoch);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+    new_epoch.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    let (stop_epoch, stop_id) = new_epoch.pending_stop();
+    new_epoch.receipt(stop_epoch, stop_id).feed();
+    assert_eq!(new_epoch.core.state(), SessionState::Detached);
+    assert!(old_waiter.try_recv().is_ok(), "舊 bridge 關閉時結算舊 waiter");
+
+    new_epoch.attach_device();
+    let fx = new_epoch.bridge_ok();
+    let (current_epoch, attach_gen) = start_login(&fx).expect("新 bridge 初次 attach run");
+    assert_ne!(current_epoch, old_epoch);
+    finish(
+        &mut new_epoch,
+        current_epoch,
+        attach_gen,
+        LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+    );
+    assert_eq!(new_epoch.core.state(), SessionState::Attached);
+
+    let (new_waiter, fx) = new_epoch.rpc_deferred(SessionRequest::SessionAttach);
+    let (reprobe_epoch, new_gen) = start_login(&fx).expect("新 bridge 缺 secret 觀察 run");
+    assert_eq!(reprobe_epoch, current_epoch);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        Effect::StartLogin {
+            plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            ..
+        }
+    )));
+    assert!(finish(&mut new_epoch, old_epoch, old_gen, LoginOutcome::Ready).is_empty());
+    assert_eq!(new_epoch.core.state(), SessionState::Attached, "舊 epoch 不得推 READY");
+    assert!(new_waiter.try_recv().is_err(), "舊 epoch 不得回覆新 waiter");
+    finish(&mut new_epoch, current_epoch, new_gen, LoginOutcome::Ready);
+    assert_eq!(new_epoch.core.state(), SessionState::Ready);
+    assert_eq!(
+        new_waiter.try_recv().expect("新 bridge waiter").expect("ok")["ok"],
+        PyValue::Bool(true)
+    );
 }
 
 #[test]

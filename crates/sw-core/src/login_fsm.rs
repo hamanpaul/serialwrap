@@ -793,9 +793,18 @@ fn current_unlock_prompt(tail: &str, p: &SessionProfile) -> Result<bool, LoginOu
     if console_at_bootloader(tail, &p.template.bootloader_prompts)? {
         return Ok(false);
     }
-    let line = console_tail_line(tail);
+    let line = passive_console_tail_line(tail);
     if matches_login_or_password(&line, p) {
         return Ok(false);
     }
     search_or_raise(&p.template.prompt_regex, &line)
+}
+
+/// 缺 secret 的被動觀察保留尾端換行：已結束的歷史 prompt 不代表目前仍停在 prompt 行。
+fn passive_console_tail_line(rx_tail: &str) -> String {
+    let cleaned = clean_text(rx_tail);
+    if rx_tail.ends_with('\r') || cleaned.ends_with('\n') {
+        return String::new();
+    }
+    cleaned.rsplit('\n').next().unwrap_or("").to_string()
 }
