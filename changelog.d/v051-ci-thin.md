@@ -20,3 +20,5 @@ ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle�
 預收集與正式測試統一從 repo 根目錄解析 selector，並把 JUnit、resource report、coverage 與 pytest 輸出重導向到一次性探針目錄；預建失敗或正式 pytest 未啟動時，呼叫者的驗收檔不會被預收集覆寫。
 
 預收集外掛在 pytest-cov 初始化 controller 前改寫覆蓋報告參數，並隔離 pytest 設定檔中的 `log_file`；即使建置器隨後失敗，原有 XML 報告與日誌仍保持不變。
+
+sticky retarget 取消測試在 manager 的在途 attach 收尾後，另等待 actor 公開 `RECOVERING`／`DETACHED`；避免尚未 dispatch 的 `ATTACHING` 被誤判為最終狀態，同時保留取消後新路徑不得重開的斷言。

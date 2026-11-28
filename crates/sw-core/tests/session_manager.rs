@@ -771,12 +771,18 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             "舊路徑必須以 close receipt 確認關閉：{terminal:?}"
         );
         assert_eq!(old_device.close_count(), 1, "舊路徑只關閉一次");
-        let state = m.state_of("COM0");
         let expected_state = if before_take {
             "RECOVERING"
         } else {
             "DETACHED"
         };
+        wait_until("取消後 actor 公開 RECOVERING／DETACHED 終態", || {
+            matches!(
+                m.state_of("COM0").as_deref(),
+                Some("RECOVERING" | "DETACHED")
+            )
+        });
+        let state = m.state_of("COM0");
         assert!(
             matches!(state.as_deref(), Some("RECOVERING" | "DETACHED")),
             "取消後維持 Python 基線的 RECOVERING／DETACHED 狀態：{state:?}"
