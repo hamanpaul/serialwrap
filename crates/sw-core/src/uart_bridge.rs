@@ -49,6 +49,9 @@ struct RxWindow {
 struct RxReaderGate {
     in_flight: usize,
     finalizing: bool,
+    finalize_pending: bool,
+    finalize_wake_sent: bool,
+    reader_tick: Option<Sender<ControlEvent>>,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -205,6 +208,62 @@ impl RxShared {
         gate.finalizing && gate.in_flight > 0
     }
 
+    #[cfg(feature = "test-fakes")]
+    pub fn reader_finalize_pending_for_test(&self) -> bool {
+        self.reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .finalize_pending
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_for_reader_idle_for_test(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while gate.in_flight > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self
+                .reader_gate_changed
+                .wait_timeout(gate, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            gate = next;
+            if result.timed_out() && gate.in_flight > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_for_reader_finalize_for_test(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while gate.finalizing {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self
+                .reader_gate_changed
+                .wait_timeout(gate, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            gate = next;
+            if result.timed_out() && gate.finalizing {
+                return false;
+            }
+        }
+        true
+    }
+
     fn pause_after_wal_before_watermark_for_test(&self, data: &[u8]) {
         #[cfg(feature = "test-fakes")]
         {
@@ -236,32 +295,49 @@ impl RxShared {
         RxReaderInFlight { rx: self }
     }
 
-    /// 封口時阻止新 read，並等待既有 read 完成其 WAL 與 watermark 發布。
-    pub(crate) fn with_reader_quiescent<T>(&self, f: impl FnOnce((u64, u64)) -> T) -> T {
+    fn set_reader_tick_sender(&self, sender: Sender<ControlEvent>) {
+        self.reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reader_tick = Some(sender);
+    }
+
+    /// reader 有在途 read 時先封住下一筆 read，讓 actor 稍後重試，不在 actor 執行緒等待 I/O。
+    pub(crate) fn try_with_reader_quiescent<T>(
+        &self,
+        f: impl FnOnce((u64, u64)) -> T,
+    ) -> Option<T> {
         let mut gate = self
             .reader_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        while gate.finalizing {
-            gate = self
-                .reader_gate_changed
-                .wait(gate)
-                .unwrap_or_else(|error| error.into_inner());
-        }
         gate.finalizing = true;
-        while gate.in_flight > 0 {
-            gate = self
-                .reader_gate_changed
-                .wait(gate)
-                .unwrap_or_else(|error| error.into_inner());
+        if gate.in_flight > 0 {
+            gate.finalize_pending = true;
+            gate.finalize_wake_sent = false;
+            return None;
         }
+        gate.finalize_pending = false;
+        gate.finalize_wake_sent = false;
         drop(gate);
 
         let release_gate = RxReaderFinalizeGate { rx: self };
         let watermark = self.watermark();
         let result = f(watermark);
         drop(release_gate);
-        result
+        Some(result)
+    }
+
+    /// 停止 bridge 時解除尚未完成的非阻塞收尾預約，讓 reader 能觀察 stop 並退出。
+    pub(crate) fn cancel_pending_reader_finalize(&self) {
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.finalizing = false;
+        gate.finalize_pending = false;
+        gate.finalize_wake_sent = false;
+        self.reader_gate_changed.notify_all();
     }
 
     /// P8 Task 5：取消本 bridge 上進行中的檔案傳輸等待（watching_transfers 的 `RunCancel` 轉真）並喚醒等待者。
@@ -544,7 +620,20 @@ impl Drop for RxReaderInFlight<'_> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         gate.in_flight = gate.in_flight.saturating_sub(1);
+        let wake_actor = if gate.in_flight == 0
+            && gate.finalize_pending
+            && !gate.finalize_wake_sent
+        {
+            gate.finalize_wake_sent = true;
+            gate.reader_tick.clone()
+        } else {
+            None
+        };
         self.rx.reader_gate_changed.notify_all();
+        drop(gate);
+        if let Some(sender) = wake_actor {
+            let _ = sender.send(ControlEvent::Tick);
+        }
     }
 }
 
@@ -560,6 +649,8 @@ impl Drop for RxReaderFinalizeGate<'_> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         gate.finalizing = false;
+        gate.finalize_pending = false;
+        gate.finalize_wake_sent = false;
         self.rx.reader_gate_changed.notify_all();
     }
 }
@@ -648,6 +739,7 @@ fn spawn_reader_inner(
     warning_sink: Arc<dyn Fn(&str) + Send + Sync>,
     observers: Vec<Arc<dyn RxObserver>>,
 ) -> std::thread::JoinHandle<ReaderExit> {
+    ctx.rx.set_reader_tick_sender(ctx.control.clone());
     std::thread::Builder::new()
         .name(format!("serialwrap-rx-{}-{}", ctx.com, ctx.epoch))
         .spawn(move || {
@@ -670,7 +762,6 @@ fn spawn_reader_inner(
                         drain_sentinel_input(&mut sentinel);
                     }
                     Ok(ReadOutcome::Data(count)) => {
-                        let mut read_in_flight = Some(read_in_flight);
                         let data = &buf[..count.min(buf.len())];
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
                             let wal_entry = ctx.wal.append(WalAppendReq {
@@ -709,7 +800,6 @@ fn spawn_reader_inner(
                             let now = ctx.clock.mono_ns();
                             rx_seq = rx_seq.saturating_add(1);
                             ctx.rx.append(data, now, ctx.epoch, rx_seq);
-                            drop(read_in_flight.take());
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }

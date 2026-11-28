@@ -657,6 +657,19 @@ impl CoreHarness {
         drained
     }
 
+    /// 消化 reader 在途閘門完成後的 RX 與重試 Tick；sans-IO harness 沒有 actor 執行緒代收該 Tick。
+    pub fn settle_pending_reader_finalize_for_test(&mut self) {
+        if !self.rx.reader_finalize_pending_for_test() {
+            return;
+        }
+        assert!(
+            self.rx.wait_for_reader_idle_for_test(RIG_WAIT),
+            "reader 在途 RX 應於測試期限內結束"
+        );
+        self.drain_data_lane_for_test();
+        self.deliver(MailboxItem::Control(ControlEvent::Tick));
+    }
+
     /// 送入事件並處理效果：Reply 立即送回、Schedule 內部排程，其餘回傳。
     fn deliver(&mut self, item: MailboxItem) -> Vec<Effect> {
         let mut rest = Vec::new();

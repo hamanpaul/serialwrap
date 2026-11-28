@@ -413,6 +413,12 @@ fn background_capture_busy_self_test_is_passive() {
     assert_eq!(after_state["last_probe_at"], before_state["last_probe_at"]);
 
     h.advance(Duration::from_millis(2_100));
+    assert!(
+        h.rx
+            .wait_for_reader_finalize_for_test(Duration::from_secs(5)),
+        "reader 結束在途 read 後應喚醒 actor 收尾"
+    );
+    let _ = h.get_state();
     let completed_capture = h.request(SessionRequest::ResultTail {
         cmd_id,
         from_chunk: 0,

@@ -50,6 +50,16 @@ fn is_done(h: &ActorRig, id: &str) -> bool {
         .is_some_and(|v| !v.is_null())
 }
 
+/// 等待 reader 在途閘門喚醒 actor 並完成已到期 capture 的收尾。
+fn settle_pending_capture_finalize(h: &ActorRig) {
+    assert!(
+        h.rx
+            .wait_for_reader_finalize_for_test(Duration::from_secs(5)),
+        "reader 結束在途 read 後應喚醒 actor 收尾"
+    );
+    let _ = h.get_state();
+}
+
 /// 以小步推進 FakeClock（每步投遞 Tick 並讓出實時），直到條件成立（真實時間 10 s 上限）。
 fn advance_until(
     h: &ActorRig,
@@ -700,6 +710,7 @@ fn background_capture_lifecycle() {
     assert!(joined.contains("line1"), "capture 應累積 RX：{joined:?}");
     // quiet_window 2.0 s 後 maybe_finalize → done。
     h.advance(Duration::from_millis(2_100));
+    settle_pending_capture_finalize(&h);
     let tail = h.request(SessionRequest::ResultTail {
         cmd_id: id.clone(),
         from_chunk: 0,
@@ -772,6 +783,7 @@ fn bg_capture_count_evicts_finished_over_64() {
     }
     // quiet window 過後讀取一次 → 全部 finalize（done）。
     h.advance(Duration::from_secs(3));
+    h.settle_pending_reader_finalize_for_test();
     for id in &ids {
         let r = h
             .rpc(SessionRequest::ResultTail {
@@ -823,6 +835,7 @@ fn evict_removes_session_background_cmd_ids() {
         ids.push(harness_bg_done(&mut h, &format!("bg {i}")));
     }
     h.advance(Duration::from_secs(3));
+    h.settle_pending_reader_finalize_for_test();
     for id in &ids {
         let _ = h.rpc(SessionRequest::ResultTail {
             cmd_id: id.clone(),
@@ -848,6 +861,7 @@ fn bg_capture_marked_done_on_finish() {
     let id = h.submit_with("bgcmd", |r| r.mode = "bg".into());
     h.wait_done(&id);
     h.advance(Duration::from_secs(3));
+    settle_pending_capture_finalize(&h);
     let r = h.request(SessionRequest::ResultTail {
         cmd_id: id,
         from_chunk: 0,
@@ -3301,11 +3315,23 @@ fn i309_background_capture_waits_for_queued_rx_before_finalizing() {
     assert_eq!(tail["last_seq"], late_rx_seq);
 
     h.advance(Duration::from_secs(2));
-    let final_tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
+    let mut final_tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
         from_chunk: 0,
         limit: 10,
     });
+    if final_tail["status"] != PyValue::from("done") {
+        assert!(
+            h.rx
+                .wait_for_reader_finalize_for_test(Duration::from_secs(5)),
+            "reader 結束在途 read 後應喚醒 actor 收尾"
+        );
+        final_tail = h.request(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 10,
+        });
+    }
     assert_eq!(final_tail["status"], PyValue::from("done"));
     assert_eq!(final_tail["last_seq"], late_rx_seq);
 }
@@ -3376,32 +3402,35 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
         from_chunk: 0,
         limit: 10,
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut tick_tail_before_release = None;
-    let mut tick_waited_for_reader = false;
-    loop {
-        if h.rx.reader_finalize_waiting_for_test() {
-            tick_waited_for_reader = true;
-            break;
-        }
-        if let Ok(response) = tick_tail_rx.try_recv() {
-            tick_tail_before_release = Some(response.expect("result-tail RPC 成功"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "Tick 未開始收尾決策");
-        std::thread::yield_now();
-    }
-    let tick_status = tick_tail_before_release
-        .as_ref()
-        .map(|tail| tail["status"].clone());
+    let (shutdown_gate_tx, shutdown_gate_rx) = bounded(1);
+    h.send_control(ControlEvent::ShutdownGate {
+        reply: shutdown_gate_tx,
+    });
+    let tick_tail_before_release = tick_tail_rx
+        .recv_timeout(Duration::from_secs(1))
+        .ok()
+        .and_then(Result::ok);
+    let shutdown_gate_before_release = shutdown_gate_rx
+        .recv_timeout(Duration::from_secs(1))
+        .ok()
+        .and_then(Result::ok);
     resume_tx.send(()).expect("解除 reader 的受控暫停");
-    let tick_tail = match tick_tail_before_release {
+    let tick_tail = match tick_tail_before_release.clone() {
         Some(tail) => tail,
         None => tick_tail_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reader 結算後 Tick 與 result-tail 完成")
             .expect("result-tail RPC 成功"),
     };
+    let _shutdown_gate = shutdown_gate_before_release
+        .clone()
+        .or_else(|| {
+            shutdown_gate_rx
+                .recv_timeout(Duration::from_secs(5))
+                .ok()
+                .and_then(Result::ok)
+        })
+        .expect("reader 解除後 ShutdownGate 完成");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while h.actor_probe().data_items() <= initial_data_items {
@@ -3422,8 +3451,17 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
         .map(|chunk| chunk.as_str().expect("capture chunk 為文字"))
         .collect::<String>();
     assert!(
-        tick_waited_for_reader || tick_status.as_ref() == Some(&PyValue::from("active")),
-        "截止時的 Tick 不得在 reader 接收中封口：{tick_tail:?}"
+        tick_tail_before_release.is_some(),
+        "reader 暫停期間 result-tail 必須仍可由 actor 回覆"
+    );
+    assert!(
+        shutdown_gate_before_release.is_some(),
+        "reader 暫停期間 ShutdownGate 必須仍可由 actor 回覆"
+    );
+    assert_eq!(
+        tick_tail["status"],
+        PyValue::from("active"),
+        "截止時的 Tick 不得在 reader 接收中封口"
     );
     assert!(text.contains("LATE-INFLIGHT-RX"), "capture 遺漏 late RX：{tail:?}");
     assert_ne!(tail["last_seq"], initial_last_seq);
@@ -3444,11 +3482,23 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
     );
     h.clock.advance(Duration::from_millis(200));
     h.send_control(ControlEvent::Tick);
-    let after_extended_deadline = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
+    let mut after_extended_deadline = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
         from_chunk: 0,
         limit: 10,
     });
+    if after_extended_deadline["status"] != PyValue::from("done") {
+        assert!(
+            h.rx
+                .wait_for_reader_finalize_for_test(Duration::from_secs(5)),
+            "reader 結束在途 read 後應喚醒 actor 收尾"
+        );
+        after_extended_deadline = h.request(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 10,
+        });
+    }
     assert_eq!(after_extended_deadline["status"], PyValue::from("done"));
     assert_eq!(
         after_extended_deadline["last_seq"],

@@ -769,6 +769,8 @@ pub struct SessionCore {
     last_rx_wal_seq: u64,
     /// 已由 actor 結算的最後一筆 RX watermark；Tick 需先確認 reader watermark 不超過此值。
     last_rx_dispatched: (u64, u64),
+    /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
+    capture_finalize_pending: bool,
     pending_release: Option<PendingRelease>,
     pending_auto_login: bool,
     shutdown_requested: bool,
@@ -1122,6 +1124,7 @@ impl SessionCore {
             self_test_probes: SelfTestProbes::default(),
             last_rx_wal_seq: 0,
             last_rx_dispatched: (0, 0),
+            capture_finalize_pending: false,
             pending_release: None,
             pending_auto_login: false,
             shutdown_requested: false,
@@ -2109,6 +2112,8 @@ impl SessionCore {
     /// Two-Phase Drain 第一階段的發起點（Task 12；SC-04、arch §5.5）：`kind` 與 `waiter` 凍結簽章（P6 07 計畫依此呼叫）。
     pub fn begin_stop(&mut self, kind: StopKind, waiter: Option<Reply>, now: Mono) -> Effects {
         let mut effects = Effects(Vec::new());
+        self.capture_finalize_pending = false;
+        self.deps.rx.cancel_pending_reader_finalize();
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
         }
@@ -6286,7 +6291,13 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
-        if self.generations.conn_epoch != Some(epoch) || bytes.is_empty() {
+        if self.generations.conn_epoch != Some(epoch) {
+            return Vec::new();
+        }
+        if bytes.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(now);
+            }
             return Vec::new();
         }
         self.last_rx_mono = now;
@@ -6303,13 +6314,22 @@ impl SessionCore {
             if !chunk.is_empty() {
                 self.capture_rx(&chunk, wal_seq, now);
             }
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(now);
+            }
             return Vec::new();
         }
         if chunk.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(now);
+            }
             return Vec::new();
         }
         let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
         self.capture_rx(&chunk, wal_seq, now);
+        if self.capture_finalize_pending {
+            self.finalize_due_background_captures(now);
+        }
         match transition {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
@@ -6533,20 +6553,7 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
-        let capture_due = self.background.values().any(|capture| {
-            capture.status == "active"
-                && capture.command_terminal
-                && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
-                    >= capture.quiet_window_s
-        });
-        if capture_due {
-            let rx = self.deps.rx.clone();
-            rx.with_reader_quiescent(|watermark| {
-                if self.last_rx_dispatched >= watermark {
-                    self.finalize_background_captures(now);
-                }
-            });
-        }
+        self.finalize_due_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -8110,6 +8117,41 @@ impl SessionCore {
             }
             self.sync_bg(&id);
         }
+    }
+
+    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
+    fn finalize_due_background_captures(&mut self, now: Mono) {
+        let capture_due = self.background.values().any(|capture| {
+            capture.status == "active"
+                && capture.command_terminal
+                && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
+                    >= capture.quiet_window_s
+        });
+        if !capture_due && !self.capture_finalize_pending {
+            return;
+        }
+
+        let rx = self.deps.rx.clone();
+        let attempt = rx.try_with_reader_quiescent(|watermark| {
+            let capture_due = self.background.values().any(|capture| {
+                capture.status == "active"
+                    && capture.command_terminal
+                    && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
+                        >= capture.quiet_window_s
+            });
+            if !capture_due {
+                return None;
+            }
+            if self.last_rx_dispatched < watermark {
+                return Some(false);
+            }
+            self.finalize_background_captures(now);
+            Some(true)
+        });
+        self.capture_finalize_pending = match attempt {
+            None | Some(Some(false)) => true,
+            Some(None) | Some(Some(true)) => false,
+        };
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。

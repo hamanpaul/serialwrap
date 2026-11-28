@@ -5420,6 +5420,9 @@ fn global_bg_capture_eviction_reaches_owner_session_via_manager() {
     // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
     let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }
@@ -5503,6 +5506,9 @@ fn global_bg_capture_eviction_owner_routing_ignores_alias_collision() {
     // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
     let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }
