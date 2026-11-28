@@ -717,7 +717,7 @@ fn daemon_runtime(ctx: &CliCtx, state: &ManifestState) -> Result<String, String>
     }
 }
 
-/// `-I -c <code>` 的執行結果；區分「有執行但 rc≠0」、「無法執行或逾時」（對應 07 §7.3 不同的 detail）。
+/// `-I -B -c <code>` 的執行結果；區分「有執行但 rc≠0」、「無法執行或逾時」（對應 07 §7.3 不同的 detail）。
 enum RuntimeRun {
     /// rc 0：stdout 去尾端空白。
     Output(String),
@@ -727,11 +727,12 @@ enum RuntimeRun {
     Unrunnable(String),
 }
 
-/// 以 daemon runtime 執行 `-I -c <code>`（5 s）。
+/// 以 daemon runtime 執行 `-I -B -c <code>`（5 s），避免診斷時在 bundle 留下 pyc。
 fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
     let argv = vec![
         runtime.to_string(),
         "-I".to_string(),
+        "-B".to_string(),
         "-c".to_string(),
         code.to_string(),
     ];

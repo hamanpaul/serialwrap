@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::collections::BTreeMap;
 
-use crate::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
+use crate::device_source::windows_model::{RegistryView, UserPathValue, SERIALCOMM_KEY};
 use crate::traits::{PalError, PalErrorKind, PalResult};
 
 /// BTHENUM 根鍵（與 `windows_model::read_bt_ports` 的遞迴路徑一致）。
@@ -15,6 +15,10 @@ pub struct FakeRegistry {
     bt_ports: Vec<String>,
     com0com_ports: Mutex<BTreeMap<String, String>>,
     failing: Mutex<bool>,
+    hklm_failing: Mutex<bool>,
+    user_path: Mutex<Option<UserPathValue>>,
+    user_path_writes: Mutex<Vec<Option<UserPathValue>>>,
+    environment_broadcasts: Mutex<usize>,
 }
 
 impl FakeRegistry {
@@ -27,6 +31,10 @@ impl FakeRegistry {
             bt_ports: bt.iter().map(|s| s.to_string()).collect(),
             com0com_ports: Mutex::new(BTreeMap::new()),
             failing: Mutex::new(false),
+            hklm_failing: Mutex::new(false),
+            user_path: Mutex::new(None),
+            user_path_writes: Mutex::new(Vec::new()),
+            environment_broadcasts: Mutex::new(0),
         })
     }
 
@@ -48,9 +56,59 @@ impl FakeRegistry {
         *self.failing.lock().unwrap_or_else(|e| e.into_inner()) = true;
     }
 
+    /// 只讓 HKLM 硬體與服務登錄查詢失敗，不影響 HKCU 使用者環境值。
+    pub fn fail_hklm_queries(&self) {
+        *self
+            .hklm_failing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+    }
+
+    /// 設定隔離測試中的既有 HKCU\\Environment\\Path 值。
+    pub fn seed_user_path(&self, value: Option<UserPathValue>) {
+        *self.user_path.lock().unwrap_or_else(|error| error.into_inner()) = value;
+    }
+
+    /// 讀取假登錄目前的使用者 PATH。
+    pub fn current_user_path(&self) -> Option<UserPathValue> {
+        self.user_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 假登錄累計收到的 PATH 寫入。
+    pub fn user_path_writes(&self) -> Vec<Option<UserPathValue>> {
+        self.user_path_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 假登錄累計收到的環境變更廣播。
+    pub fn environment_broadcast_count(&self) -> usize {
+        *self
+            .environment_broadcasts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn check(&self) -> PalResult<()> {
         if *self.failing.lock().unwrap_or_else(|e| e.into_inner()) {
             Err(PalError::plain(PalErrorKind::Io, "fake registry failure"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_hklm(&self) -> PalResult<()> {
+        self.check()?;
+        if *self
+            .hklm_failing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            Err(PalError::plain(PalErrorKind::Io, "fake HKLM registry failure"))
         } else {
             Ok(())
         }
@@ -59,7 +117,7 @@ impl FakeRegistry {
 
 impl RegistryView for FakeRegistry {
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
-        self.check()?;
+        self.check_hklm()?;
         if key == SERIALCOMM_KEY {
             Ok(self.serialcomm.clone())
         } else {
@@ -68,7 +126,7 @@ impl RegistryView for FakeRegistry {
     }
 
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
-        self.check()?;
+        self.check_hklm()?;
         if key == BTHENUM_ROOT {
             Ok((0..self.bt_ports.len())
                 .map(|i| format!("DEV{i}"))
@@ -87,7 +145,7 @@ impl RegistryView for FakeRegistry {
     }
 
     fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
-        self.check()?;
+        self.check_hklm()?;
         if name == "PortName" {
             let prefix = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\com0com\\Parameters\\";
             if let Some(endpoint) = key.strip_prefix(prefix) {
@@ -112,5 +170,31 @@ impl RegistryView for FakeRegistry {
         } else {
             Ok(None)
         }
+    }
+
+    fn user_path(&self) -> PalResult<Option<UserPathValue>> {
+        self.check()?;
+        Ok(self.current_user_path())
+    }
+
+    fn set_user_path(&self, value: Option<&UserPathValue>) -> PalResult<()> {
+        self.check()?;
+        let value = value.cloned();
+        *self.user_path.lock().unwrap_or_else(|error| error.into_inner()) = value.clone();
+        self.user_path_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(value);
+        Ok(())
+    }
+
+    fn broadcast_environment_change(&self) -> PalResult<()> {
+        self.check()?;
+        let mut count = self
+            .environment_broadcasts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *count += 1;
+        Ok(())
     }
 }

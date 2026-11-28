@@ -28,6 +28,7 @@ pub mod rollback;
 pub mod setup_cmd;
 pub mod state_migrate;
 pub mod supervisor_defs;
+pub mod user_path;
 mod tree_digest;
 pub mod wslconf;
 /// P8 Task 13：windows-task 實跑測試的正式停止路徑 harness（只在 `test-fakes` 建置）。

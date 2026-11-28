@@ -93,6 +93,16 @@ entries:
     - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_empty_value_with_comment_without_panic
     - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_flow_mapping_without_invalid_yaml
     - cargo:sw-pal::rpc_listener::tcp_loopback_accepts_127_0_0_2
+    - cargo:sw-cli::mgmt_update::update_refusal_lists_all_busy_sessions_with_reasons_and_suggestions
+    - cargo:sw-cli::mgmt_update::update_allows_unlisted_bundle_pycache_and_reports_warning
+    - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
+    - cargo:sw-cli::mgmt_doctor::doctor_bundle_python_probes_disable_bytecode_writes
+    - cargo:sw-cli::delegate_resolve::resolves_bundle_python_entry_adding_no_bytecode_flag
+    - cargo:sw-cli::sw_cli::user_path::tests::bundle_path_moves_ahead_of_old_install_and_keeps_unrelated_entries
+    - cargo:sw-cli::sw_cli::user_path::tests::path_reorder_is_idempotent_and_only_deduplicates_same_directory
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_exact_value_and_registry_kind
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_absent_registry_value
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
     owner_phase: P4
   bc:DF-01:
     nodeids:

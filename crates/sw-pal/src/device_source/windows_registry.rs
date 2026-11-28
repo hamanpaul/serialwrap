@@ -1,12 +1,17 @@
 //! Windows 原生登錄讀取。
 
-use crate::device_source::windows_model::RegistryView;
-use crate::traits::{windows_win32_error, PalResult};
+use crate::device_source::windows_model::{RegistryView, UserPathValue};
+use crate::traits::{windows_win32_error, PalError, PalErrorKind, PalResult};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
-    HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_SETTINGCHANGE,
 };
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -133,6 +138,102 @@ impl RegistryView for WinRegistryView {
         }
         Ok(decode_registry_string(&data))
     }
+
+    fn user_path(&self) -> PalResult<Option<UserPathValue>> {
+        let handle = match open_user_environment(false) {
+            Ok(handle) => handle,
+            Err(code) if is_missing(code) => return Ok(None),
+            Err(code) => return Err(windows_win32_error(code)),
+        };
+        let Some((value_type, data)) = query_value(handle.0, "Path")? else {
+            return Ok(None);
+        };
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Err(PalError::plain(
+                PalErrorKind::InvalidInput,
+                "HKCU\\Environment\\Path 不是 REG_SZ 或 REG_EXPAND_SZ",
+            ));
+        }
+        let Some(value) = decode_registry_string(&data) else {
+            return Err(PalError::plain(
+                PalErrorKind::InvalidInput,
+                "無法解碼 HKCU\\Environment\\Path",
+            ));
+        };
+        Ok(Some(UserPathValue {
+            value,
+            expandable: value_type == REG_EXPAND_SZ,
+        }))
+    }
+
+    fn set_user_path(&self, value: Option<&UserPathValue>) -> PalResult<()> {
+        let handle = match open_user_environment(true) {
+            Ok(handle) => handle,
+            Err(code) if is_missing(code) && value.is_none() => return Ok(()),
+            Err(code) => return Err(windows_win32_error(code)),
+        };
+        let name = wide_null("Path");
+        let Some(value) = value else {
+            // SAFETY: handle 為 HKCU\\Environment 的 KEY_SET_VALUE 控制代碼。
+            let result = unsafe { RegDeleteValueW(handle.0, name.as_ptr()) };
+            return if is_missing(result) {
+                Ok(())
+            } else if result == 0 {
+                Ok(())
+            } else {
+                Err(windows_win32_error(result))
+            };
+        };
+        let value_type = if value.expandable { REG_EXPAND_SZ } else { REG_SZ };
+        let mut data: Vec<u16> = OsStr::new(&value.value).encode_wide().collect();
+        data.push(0);
+        // SAFETY: 名稱與 UTF-16 資料都有 NUL 結尾；控制代碼具 KEY_SET_VALUE 權限。
+        let result = unsafe {
+            RegSetValueExW(
+                handle.0,
+                name.as_ptr(),
+                0,
+                value_type,
+                data.as_ptr().cast(),
+                (data.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(windows_win32_error(result))
+        }
+    }
+
+    fn broadcast_environment_change(&self) -> PalResult<()> {
+        let environment = wide_null("Environment");
+        let mut result = 0usize;
+        // SAFETY: HWND_BROADCAST 不解參考目標；字串在呼叫期間有效且以 NUL 結尾。
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                environment.as_ptr() as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                5_000,
+                &mut result,
+            )
+        };
+        if sent != 0 {
+            Ok(())
+        } else {
+            let code = unsafe { GetLastError() };
+            Err(if code == 0 {
+                PalError::plain(
+                    PalErrorKind::TimedOut,
+                    "WM_SETTINGCHANGE Environment 廣播逾時",
+                )
+            } else {
+                windows_win32_error(code)
+            })
+        }
+    }
 }
 
 struct RegistryHandle(HKEY);
@@ -165,6 +266,94 @@ fn open_key(key: &str) -> Result<RegistryHandle, u32> {
     } else {
         Err(result)
     }
+}
+
+fn open_user_environment(write: bool) -> Result<RegistryHandle, u32> {
+    let relative = wide_null("Environment");
+    let mut handle = std::ptr::null_mut();
+    if write {
+        let mut disposition = 0u32;
+        // SAFETY: 路徑以 NUL 結尾，輸出控制代碼與 disposition 皆有效。
+        let result = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                relative.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut handle,
+                &mut disposition,
+            )
+        };
+        if result == 0 {
+            Ok(RegistryHandle(handle))
+        } else {
+            Err(result)
+        }
+    } else {
+        // SAFETY: 路徑以 NUL 結尾，handle 是有效的輸出位置。
+        let result = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                relative.as_ptr(),
+                0,
+                KEY_READ,
+                &mut handle,
+            )
+        };
+        if result == 0 {
+            Ok(RegistryHandle(handle))
+        } else {
+            Err(result)
+        }
+    }
+}
+
+fn query_value(handle: HKEY, name: &str) -> PalResult<Option<(u32, Vec<u8>)>> {
+    let name_wide = wide_null(name);
+    let mut value_type = 0u32;
+    let mut byte_len = 0u32;
+    // SAFETY: 值名稱以 NUL 結尾；data 為 null 時只查詢所需位元組數。
+    let result = unsafe {
+        RegQueryValueExW(
+            handle,
+            name_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if is_missing(result) {
+        return Ok(None);
+    }
+    if result != 0 {
+        return Err(windows_win32_error(result));
+    }
+    let mut data = vec![0u8; byte_len as usize];
+    if byte_len > 0 {
+        // SAFETY: data 的大小符合探測呼叫回報的需求。
+        let result = unsafe {
+            RegQueryValueExW(
+                handle,
+                name_wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                data.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if is_missing(result) {
+            return Ok(None);
+        }
+        if result != 0 {
+            return Err(windows_win32_error(result));
+        }
+    }
+    data.truncate(byte_len as usize);
+    Ok(Some((value_type, data)))
 }
 
 fn strip_hklm(key: &str) -> Option<&str> {

@@ -1949,6 +1949,17 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             lock,
         );
         add_left_installed_report(ctx, &mut report);
+        if report.ok {
+            match crate::user_path::restore_user_path(ctx, &install_root) {
+                Ok(true) => {
+                    let _ = ctx.io.err_str(
+                        "serialwrap: 已還原安裝前的目前使用者 PATH；請關閉並重新開啟終端。\n",
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => mark_user_path_failure(ctx, &mut report, "rollback", &error),
+            }
+        }
         return crate::rollback::emit_update_report(
             ctx,
             &report,
@@ -2004,6 +2015,15 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
                     add_optional_install_result(ctx, &mut report);
                 } else if report.ok {
                     add_installed_com0com_status(ctx, &mut report);
+                }
+                if report.ok {
+                    match crate::user_path::ensure_user_path(ctx, &install_root) {
+                        Ok(Some(shadowed)) => {
+                            let _ = ctx.io.err_str(&format_user_path_update(&shadowed));
+                        }
+                        Ok(None) => {}
+                        Err(error) => mark_user_path_failure(ctx, &mut report, "setup", &error),
+                    }
                 }
                 return crate::rollback::emit_update_report(
                     ctx,
@@ -2443,6 +2463,62 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     if !pending.is_empty() {
         response.insert("pending_sudo", PyValue::List(pending));
     }
+    let mut path_failed = false;
+    match crate::user_path::ensure_user_path(ctx, &install_root) {
+        Ok(Some(shadowed)) => {
+            let _ = ctx.io.err_str(&format_user_path_update(&shadowed));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            mark_setup_user_path_failure(ctx, &mut response, &error);
+            path_failed = true;
+        }
+    }
     let _ = output::print_json(&mut ctx.io, &response);
-    0
+    if path_failed { 2 } else { 0 }
+}
+
+fn format_user_path_update(shadowed: &[String]) -> String {
+    let mut message = String::from(
+        "serialwrap: 已更新目前使用者 PATH；請關閉並重新開啟終端以載入新路徑。\n",
+    );
+    if !shadowed.is_empty() {
+        message.push_str("serialwrap: 以下舊安裝路徑已排在目前 bundle 之後：\n");
+        for path in shadowed {
+            message.push_str("  ");
+            message.push_str(path);
+            message.push('\n');
+        }
+    }
+    message
+}
+
+fn mark_user_path_failure(
+    ctx: &mut CliCtx<'_>,
+    report: &mut crate::rollback::UpdateReport,
+    phase: &'static str,
+    error: &str,
+) {
+    let message = format!("bundle 已處理，但無法更新目前使用者 PATH：{error}");
+    let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));
+    report.ok = false;
+    report.error_code = Some(ErrorCode::InternalError.as_str());
+    report.phase = Some(if phase == "rollback" {
+        "rollback_user_path"
+    } else {
+        "setup_user_path"
+    });
+    report.reason = Some("user_path_update_failed".into());
+    report.message = Some(message.clone());
+    report.detail.insert("user_path_error", PyValue::Str(error.into()));
+}
+
+fn mark_setup_user_path_failure(ctx: &mut CliCtx<'_>, response: &mut PyDict, error: &str) {
+    let message = format!("setup 已完成，但無法更新目前使用者 PATH：{error}");
+    let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));
+    response.insert("ok", PyValue::Bool(false));
+    response.insert("error_code", PyValue::Str(ErrorCode::InternalError.as_str().into()));
+    response.insert("phase", PyValue::Str("setup_user_path".into()));
+    response.insert("reason", PyValue::Str("user_path_update_failed".into()));
+    response.insert("message", PyValue::Str(message));
 }

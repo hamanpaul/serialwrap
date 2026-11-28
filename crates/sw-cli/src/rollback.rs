@@ -300,7 +300,9 @@ fn busy_session(value: &PyValue) -> Result<Option<PyValue>, ()> {
             _ => None,
         }).is_some_and(|value| value > 0)
     {
-        return Ok(Some(value.clone()));
+        let mut busy = session.clone();
+        busy.insert("reasons", PyValue::List(busy_session_reasons(session)));
+        return Ok(Some(PyValue::Dict(busy)));
     }
     let Some(PyValue::Bool(foreground_busy)) = session.get("foreground_busy") else { return Err(()); };
     let Some(PyValue::Bool(recovering)) = session.get("recovering") else { return Err(()); };
@@ -318,7 +320,83 @@ fn busy_session(value: &PyValue) -> Result<Option<PyValue>, ()> {
         || state.eq_ignore_ascii_case("flashing")
         || outstanding != 0
         || !matches!(interactive, PyValue::Null);
-    Ok(busy.then(|| PyValue::Dict(session.clone())))
+    Ok(busy.then(|| {
+        let mut busy = session.clone();
+        busy.insert("reasons", PyValue::List(busy_session_reasons(session)));
+        PyValue::Dict(busy)
+    }))
+}
+
+fn busy_session_reasons(session: &PyDict) -> Vec<PyValue> {
+    let mut reasons = Vec::new();
+    let mut append = |reason: &'static str, suggestion: &'static str| {
+        let mut detail = PyDict::new();
+        detail.insert("reason", PyValue::Str(reason.into()));
+        detail.insert("suggestion", PyValue::Str(suggestion.into()));
+        reasons.push(PyValue::Dict(detail));
+    };
+    if session
+        .get("interactive_session_id")
+        .is_some_and(|value| !matches!(value, PyValue::Null))
+    {
+        append(
+            "interactive_console",
+            "先關閉此 session 的互動 console，再重新執行升級。",
+        );
+    }
+    if session.get("foreground_busy") == Some(&PyValue::Bool(true))
+        || session
+            .get("outstanding_commands")
+            .and_then(|value| match value {
+                PyValue::Int(PyInt::Small(number)) => u64::try_from(*number).ok(),
+                PyValue::Int(PyInt::Big(number)) => number.parse::<u64>().ok(),
+                _ => None,
+            })
+            .is_some_and(|value| value > 0)
+    {
+        append(
+            "command_in_flight",
+            "等待在途命令完成，確認命令佇列清空後再執行升級。",
+        );
+    }
+    if session.get("recovering") == Some(&PyValue::Bool(true))
+        || session
+            .get("state")
+            .and_then(as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("recovering"))
+    {
+        append(
+            "session_recovering",
+            "等待 session 復原完成，再重新執行升級。",
+        );
+    }
+    if session
+        .get("state")
+        .and_then(as_str)
+        .is_some_and(|state| state.eq_ignore_ascii_case("flashing"))
+    {
+        append(
+            "session_flashing",
+            "等待韌體燒錄完成，再重新執行升級。",
+        );
+    }
+    reasons
+}
+
+fn unknown_busy_session(value: &PyValue) -> PyValue {
+    let mut detail = match value {
+        PyValue::Dict(session) => session.clone(),
+        other => PyDict::from_pairs(vec![("session".into(), other.clone())]),
+    };
+    let mut reason = PyDict::new();
+    reason.insert("reason", PyValue::Str("session_state_unavailable".into()));
+    reason.insert(
+        "suggestion",
+        PyValue::Str("確認 daemon 的 session.list 回應後再執行升級。".into()),
+    );
+    detail.insert("reasons", PyValue::List(vec![PyValue::Dict(reason)]));
+    detail.insert("busy_state", PyValue::Str("unknown".into()));
+    PyValue::Dict(detail)
 }
 
 /// 與目前行程同 uid 的 serialwrapd（uid 取不到者保守視為同 uid）。
@@ -663,16 +741,21 @@ pub fn safety_check(
         Some(PyValue::List(values)) => values,
         _ => return Err(invalid_probe("session.list")),
     };
+    let mut busy_sessions = Vec::new();
     for session in sessions {
         match busy_session(session) {
-            Ok(Some(busy)) => {
-                let mut detail = PyDict::new();
-                detail.insert("busy", PyValue::List(vec![busy]));
-                return Err((ErrorCode::SessionBusy.as_str(), detail));
-            }
+            Ok(Some(busy)) => busy_sessions.push(busy),
             Ok(None) => {}
+            Err(()) if !busy_sessions.is_empty() => {
+                busy_sessions.push(unknown_busy_session(session));
+            }
             Err(()) => return Err(invalid_probe("session.list")),
         }
+    }
+    if !busy_sessions.is_empty() {
+        let mut detail = PyDict::new();
+        detail.insert("busy", PyValue::List(busy_sessions));
+        return Err((ErrorCode::SessionBusy.as_str(), detail));
     }
 
     let id = crate::commands::daemon_cmd::capture_daemon_identity_public(ctx, endpoint);
@@ -1691,12 +1774,15 @@ fn execute_change_with_restore(
         fail_report(&mut report, StepName::Verify, failure(ErrorCode::InvalidArgs, verify_phase, Some("manifest_invalid"), Some("release manifest 沒有父目錄".into())));
         return report;
     };
-    if let Err(diffs) = install_layout::verify_bundle(ctx, bundle_dir, &manifest) {
-        let mut detail = PyDict::new();
-        detail.insert("diffs", diffs_value(&diffs));
-        fail_report(&mut report, StepName::Verify, OpFailure { code: ErrorCode::ChecksumVerifyFailed.as_str(), phase: verify_phase, reason: None, message: None, detail });
-        return report;
-    }
+    let verify_warnings = match install_layout::verify_bundle_with_warnings(ctx, bundle_dir, &manifest) {
+        Ok(warnings) => warnings,
+        Err(diffs) => {
+            let mut detail = PyDict::new();
+            detail.insert("diffs", diffs_value(&diffs));
+            fail_report(&mut report, StepName::Verify, OpFailure { code: ErrorCode::ChecksumVerifyFailed.as_str(), phase: verify_phase, reason: None, message: None, detail });
+            return report;
+        }
+    };
 
     let mut journal = Journal {
         op: op.to_string(), from: from.clone(), to: manifest.bundle_version.clone(), step: JournalStep::Lock,
@@ -1723,6 +1809,12 @@ fn execute_change_with_restore(
     let mut verify_detail = PyDict::new();
     verify_detail.insert("manifest", str_value(manifest_path.display().to_string()));
     verify_detail.insert("version_dir", str_value(version_dir.display().to_string()));
+    if !verify_warnings.is_empty() {
+        verify_detail.insert(
+            "warnings",
+            PyValue::List(verify_warnings.into_iter().map(str_value).collect()),
+        );
+    }
     add_step(&mut report, StepName::Verify, true, verify_detail);
     crash_if("verify:after_effect");
 

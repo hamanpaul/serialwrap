@@ -213,7 +213,9 @@ scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle
 
 #### Upgrading from 0.3.x (pipx)
 
-Run the new `install.sh` directly; no pipx step is needed. You can upgrade
+Before upgrading, close every interactive console attached through serialwrap;
+`setup` refuses with `SESSION_BUSY` while any session is busy and reports each
+session's cause and suggested action. Run the new `install.sh` directly; no pipx step is needed. You can upgrade
 while the 0.3.x daemon is still running by passing the current supervision
 mode explicitly (`--user`, `--system --with-sudo`, or `--on-demand`). Stopping
 first with `serialwrap daemon stop` is also fine, but setup does not start a
@@ -223,6 +225,13 @@ daemon that was already stopped: start it with `serialwrap service start`
 `serialwrapd` entries and keeps `config.yaml`, profiles and `state.json`.
 When an old pipx install is detected, the installer prints a hint that you may
 run `pipx uninstall serialwrap`; it never removes it automatically.
+
+On Windows, a successful bundle `setup` moves the current install's `bin`
+directory ahead of older directories that contain `serialwrap.exe` in the
+current user's PATH. It keeps the old executables and does not change the
+system PATH. Read setup's stderr for the old paths it moved behind, then close
+and reopen terminals so they load the updated PATH. `setup --rollback` restores
+the PATH value saved before the install.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade ...`, use `cmd submit --expect-reboot` (RPC
@@ -2189,7 +2198,9 @@ serialwrap doctor                # 驗證環境
 - `install.sh [--version X.Y.Z] [--bundle <目錄或 .tar.gz>] [--] [setup 參數...]`：未給 `--bundle` 時從 [GitHub releases](https://github.com/hamanpaul/serialwrap/releases) 下載 `serialwrap-<版本>-linux-x86_64.tar.gz` 與 `SHA256SUMS`（未給 `--version` 取最新 release），雜湊不符或 `SHA256SUMS` 缺列即失敗、不執行 setup；解到暫存目錄後執行 `bin/serialwrap setup`，回傳 setup 的 exit code。`--` 之後的參數（以及 `--user`、`--on-demand` 等未知選項）原樣轉給 setup。Python wheel 仍隨 release 發佈，但標準安裝流程不再使用 pipx。
 - 離線安裝：把 release tarball 帶到目標機（請自行以 `sha256sum -c --ignore-missing SHA256SUMS` 驗證；`--bundle` 不下載也不檢查 `SHA256SUMS`），執行 `./install.sh --bundle serialwrap-0.4.1-linux-x86_64.tar.gz`；`--bundle` 也接受已解開的 bundle 目錄。
 - 本機開發安裝：先由 checkout 建 bundle 再安裝——`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`；單純 `./install.sh` 安裝的是已發佈的 release，不是 checkout。
+- 升級前先關閉所有透過 serialwrap 附加的互動 console；session 忙碌時 `setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。
 - 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
+- Windows bundle 的 `setup` 成功後會把目前安裝的 `bin` 排在使用者 PATH 中其他含 `serialwrap.exe` 的目錄之前，保留舊 exe 且不改系統 PATH；stderr 會列出排在後面的舊路徑。請關閉並重新開啟終端以載入新 PATH；`setup --rollback` 會還原安裝前保存的使用者 PATH。
 - **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。systemd 服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 或 `./install.sh --on-demand` 保存 endpoint；auto 安裝可能切換至 systemd，詳見[適用範圍與限制](docs/setup-tcp-endpoint.md)。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → 存在時的 `/etc/serialwrap/config.yaml`；系統設定檔唯讀，寫入落在 `SERIALWRAP_CONFIG` 或使用者設定檔。

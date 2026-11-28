@@ -700,7 +700,12 @@ fn safe_sum_path(flavor: PathFlavor, relative: &str) -> bool {
         .any(|component| component == ".." || component.is_empty())
 }
 
-fn verify_sha256_sums(ctx: &Ctx<'_>, dir: &Path, diffs: &mut Vec<PairingDiff>) {
+fn verify_sha256_sums(
+    ctx: &Ctx<'_>,
+    dir: &Path,
+    diffs: &mut Vec<PairingDiff>,
+    warnings: &mut Vec<String>,
+) {
     let sums_path = dir.join(CHECKSUM_FILE_NAME);
     let bytes = match ctx.p.fs.read(&sums_path) {
         Ok(bytes) => bytes,
@@ -779,6 +784,9 @@ fn verify_sha256_sums(ctx: &Ctx<'_>, dir: &Path, diffs: &mut Vec<PairingDiff>) {
 
     for relative in &actual_set {
         match declared.get(relative) {
+            None if is_unlisted_python_cache_bytecode(relative) => {
+                warnings.push(format!("未列入 SHA256SUMS 的 Python bytecode：{relative}"));
+            }
             None => add_pairing_diff(
                 diffs,
                 format!("sha256:{relative}"),
@@ -809,6 +817,16 @@ fn verify_sha256_sums(ctx: &Ctx<'_>, dir: &Path, diffs: &mut Vec<PairingDiff>) {
             );
         }
     }
+}
+
+fn is_unlisted_python_cache_bytecode(relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/");
+    let mut components = normalized.rsplit('/');
+    let Some(filename) = components.next() else {
+        return false;
+    };
+    filename.to_ascii_lowercase().ends_with(".pyc")
+        && components.any(|component| component.eq_ignore_ascii_case("__pycache__"))
 }
 
 /// 驗證 bundle 目錄：component 檔案與程式樹摘要，以及 `SHA256SUMS`。
@@ -860,12 +878,13 @@ fn verify_manifest_matches(
     }
 }
 
-pub fn verify_bundle(
+pub fn verify_bundle_with_warnings(
     ctx: &Ctx<'_>,
     dir: &Path,
     m: &ReleaseManifest,
-) -> Result<(), Vec<PairingDiff>> {
+) -> Result<Vec<String>, Vec<PairingDiff>> {
     let mut diffs = Vec::new();
+    let mut warnings = Vec::new();
     verify_manifest_matches(ctx, dir, m, &mut diffs);
     for (path_field, hash_field, fallback, field) in [
         (
@@ -990,12 +1009,20 @@ pub fn verify_bundle(
         ),
     }
 
-    verify_sha256_sums(ctx, dir, &mut diffs);
+    verify_sha256_sums(ctx, dir, &mut diffs, &mut warnings);
     if diffs.is_empty() {
-        Ok(())
+        Ok(warnings)
     } else {
         Err(diffs)
     }
+}
+
+pub fn verify_bundle(
+    ctx: &Ctx<'_>,
+    dir: &Path,
+    m: &ReleaseManifest,
+) -> Result<(), Vec<PairingDiff>> {
+    verify_bundle_with_warnings(ctx, dir, m).map(|_| ())
 }
 
 fn parse_error(path: &Path, message: impl Into<String>) -> LayoutError {

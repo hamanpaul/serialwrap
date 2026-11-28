@@ -26,6 +26,10 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 - 目標 session 必須是 `READY`（或對 console-only profile 為 `ATTACHED`，見下方 command_capable）。
 - profile 與 target 已綁定（`session bind` + `session attach` 至少完成一次）。
 
+## 安裝與升級前
+- 升級前先關閉所有透過 serialwrap 附加的互動 console。`setup` 遇到忙碌 session 仍回 `SESSION_BUSY`，並在 detail 列出所有可辨識的忙碌 session、原因與建議處置；等待在途命令完成後再重試。
+- 升級或安裝期間不要讓互動 console 繼續連線；升級完成後再重新附加。
+
 ## Windows 安裝、升級與本機 endpoint
 - Windows 上 `setup` 與升級在啟動 daemon 前先確認 RPC 埠可 bind。管理動作依序使用明確 `--endpoint`／`--socket`、`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的 `socket_path`、內建預設；TCP endpoint 必須是 loopback。
 - 只有內建預設 `48700` 無法 bind 時，setup 才由低到高試 `48701` 至 `49151`，並將選中的 endpoint 寫回 `socket_path`，使排程工作與 daemon 共用同一埠。config 或環境變數指定的埠不會被自動更換；setup 會失敗並提供修正提示。

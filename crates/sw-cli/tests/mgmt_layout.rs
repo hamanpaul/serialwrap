@@ -737,15 +737,22 @@ fn verify_bundle_checks_declared_and_undeclared_python_bytecode() {
     assert!(diffs
         .iter()
         .any(|d| d.field == "sha256:py/sw_core/__pycache__/cli.cpython-312.pyc"));
+    t.write_file(&pyc, b"compiled cli\n");
 
     t.write_file(
         &bundle.join("py/sw_core/__pycache__/undeclared.pyc"),
         b"extra",
     );
-    let diffs = verify_bundle(&ctx, &bundle, &m).expect_err("未宣告 pyc 必須失敗");
+    verify_bundle(&ctx, &bundle, &m).expect("未宣告 __pycache__ bytecode 應為警告，不得阻擋驗證");
+
+    t.write_file(
+        &bundle.join("py/sw_core/__pycache__/unexpected.data"),
+        b"not bytecode",
+    );
+    let diffs = verify_bundle(&ctx, &bundle, &m).expect_err("未宣告非 pyc 檔案仍必須失敗");
     assert!(diffs
         .iter()
-        .any(|d| d.field == "sha256:py/sw_core/__pycache__/undeclared.pyc"));
+        .any(|d| d.field == "sha256:py/sw_core/__pycache__/unexpected.data"));
 }
 
 #[test]

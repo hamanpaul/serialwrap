@@ -5,6 +5,81 @@ use std::time::{Duration, Instant};
 use sw_pal::native_client;
 use sw_pal::traits::{ChildHandle, ProcessCtl};
 
+/// Windows native-only：以 pipe 作為 caller 三個標準串流，確認 detached daemon 不會繼承它們。
+#[cfg(windows)]
+#[test]
+fn spawn_daemon_detached_standard_handles_are_isolated() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    const HELPER_ENV: &str = "SW_TEST_DETACHED_STDIO_ROLE";
+    match std::env::var(HELPER_ENV).as_deref() {
+        Ok("daemon") => {
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: 僅查詢目前測試子行程的標準 handle，GetFileType 不取得所有權。
+                let handle = unsafe { GetStdHandle(id) };
+                assert!(!handle.is_null() && handle != INVALID_HANDLE_VALUE);
+                assert_eq!(unsafe { GetFileType(handle) }, FILE_TYPE_CHAR);
+            }
+        }
+        Ok("caller") => {
+            let platform = native_client();
+            let exe = std::env::current_exe().expect("測試執行檔路徑");
+            let argv = [
+                exe.display().to_string(),
+                "--exact".into(),
+                "spawn_daemon_detached_standard_handles_are_isolated".into(),
+                "--nocapture".into(),
+            ];
+            let child = platform
+                .process
+                .spawn_daemon(
+                    &argv,
+                    &[(HELPER_ENV.into(), "daemon".into())],
+                    true,
+                )
+                .expect("啟動 stdio probe daemon");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = platform.process.poll(&child) {
+                    assert_eq!(status, 0, "daemon 的標準 handle 應全部為 NUL");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "stdio probe daemon 未在期限內結束");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        _ => {
+            let exe = std::env::current_exe().expect("測試執行檔路徑");
+            let mut child = Command::new(exe)
+                .args([
+                    "--exact",
+                    "spawn_daemon_detached_standard_handles_are_isolated",
+                    "--nocapture",
+                ])
+                .env(HELPER_ENV, "caller")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("啟動 stdio probe caller");
+            drop(child.stdin.take());
+            let output = child.wait_with_output().expect("等待 stdio probe caller");
+            assert!(
+                output.status.success(),
+                "nested test failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn spawn_daemon_detached_new_session() {

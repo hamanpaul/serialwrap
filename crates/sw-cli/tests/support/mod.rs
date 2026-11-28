@@ -882,13 +882,13 @@ impl TestEnv {
         let rt = runtime.as_str();
         let mut env = self;
         if !skip.contains(&sw_cli::doctor_cmd::PY_VERSION_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PY_VERSION_CODE], 0, &format!("{pyver}\n"), "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PY_VERSION_CODE], 0, &format!("{pyver}\n"), "");
         }
         if !skip.contains(&sw_cli::doctor_cmd::PYYAML_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PYYAML_CODE], 0, "6.0.1\n", "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYYAML_CODE], 0, "6.0.1\n", "");
         }
         if !skip.contains(&sw_cli::doctor_cmd::PYSERIAL_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE], 0, "3.5\n", "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE], 0, "3.5\n", "");
         }
         env
     }

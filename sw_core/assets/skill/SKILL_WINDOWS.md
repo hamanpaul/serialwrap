@@ -35,6 +35,8 @@ Windows 版 doctor 檢查：`python`／`pyyaml`／`pyserial`／exe 是否在 PAT
 
 安裝新版本或升級時，從該版 bundle 的 `versions\<版本>\bin\serialwrap.exe`
 執行 `setup`。setup 會先確認 RPC 埠可 bind，再寫入設定與監管工作。
+升級前先關閉所有透過 serialwrap 附加的互動 console；只要有忙碌 session，setup
+仍回 `SESSION_BUSY`，並列出各 session 的原因與建議處置。
 本機管理 endpoint 優先序為明確 `--endpoint`／`--socket`、
 `SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的
 `socket_path`、內建預設；TCP endpoint 僅接受 loopback。若只有內建預設
@@ -44,6 +46,11 @@ Windows 版 doctor 檢查：`python`／`pyyaml`／`pyserial`／exe 是否在 PAT
 `netsh int ipv4 show excludedportrange protocol=tcp` 查詢保留區間；依 setup
 提示修改 `socket_path` 或 `SERIALWRAP_TCP_PORT` 後重試。update、rollback 與
 supervision-mode set 會保留已選定的 `socket_path`。
+
+bundle `setup`／update 成功後會調整 HKCU 使用者 `Path`，讓目前安裝的 `bin`
+排在所有其他含 `serialwrap.exe` 的目錄之前；不改系統 PATH，也不刪除舊安裝或
+舊 exe。安裝前的使用者 PATH 會保存供 `setup --rollback` 還原。stderr 會列出
+排在後面的舊安裝路徑；請關閉並重新開啟終端，讓新 PATH 生效。
 
 ## 2. 啟動 daemon
 
