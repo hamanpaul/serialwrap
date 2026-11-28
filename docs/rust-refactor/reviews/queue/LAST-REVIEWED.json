@@ -46,5 +46,6 @@
   "fix/inst4-install-upgrade": "1025a1e",
   "fix/281-alias-persistence": "095965a",
   "feature/304-config-wal-dir": "2d8dfac",
-  "fix/227-keep-bridge-on-login-failure": "c9524fd"
+  "fix/227-keep-bridge-on-login-failure": "c9524fd",
+  "fix/287-never-rx-probe-detail": "1065532"
 }
