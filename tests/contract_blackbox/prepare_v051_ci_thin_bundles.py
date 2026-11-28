@@ -217,9 +217,15 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     old_env["CARGO_TARGET_DIR"] = str(target)
     old_env["CARGO_INCREMENTAL"] = "0"
     old_env["CARGO_BUILD_JOBS"] = "6"
-    _run(old_build_command, cwd=ROOT, env=old_env)
+    try:
+        # sw-proto 在編譯期以 include_str!("../../../VERSION") 嵌入 daemon 版本；
+        # --version-override 只控制 bundle metadata，不能單獨產生舊版 daemon。
+        version_path.write_text(f"{OLD_VERSION}\n", encoding="utf-8")
+        _run(old_build_command, cwd=ROOT, env=old_env)
+    finally:
+        version_path.write_bytes(original_version)
     if version_path.read_bytes() != original_version:
-        raise RuntimeError("準備舊版 bundle 後 VERSION 發生變動")
+        raise RuntimeError("準備舊版 bundle 後 VERSION 未還原")
 
     new_build_command = _build_bundle(ROOT, target, new_bundle)
     if version_path.read_bytes() != original_version:
@@ -248,7 +254,7 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
         "new_version": current_version,
         "old_build_command": old_build_command,
         "new_build_command": new_build_command,
-        "old_build_source": "同一個 HEAD；以 --version-override 指定舊版",
+        "old_build_source": "同一個 HEAD；建置期間暫換 VERSION 並以 --version-override 指定舊版，完成後還原原始位元組",
         "old": old_info,
         "new": new_info,
     }

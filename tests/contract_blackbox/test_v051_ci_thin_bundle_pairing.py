@@ -53,7 +53,7 @@ def test_stale_current_release_pointer_is_rejected(tmp_path, monkeypatch):
 
 
 def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, monkeypatch):
-    """pair 建置須只使用目前 checkout，舊版差異由 mkbundle 版本覆寫產生。"""
+    """舊版 daemon 由目前 checkout 建置，且失敗時還原 VERSION。"""
     from pathlib import Path
 
     source = tmp_path / "source"
@@ -80,11 +80,17 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     )
     monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
     commands = []
+    fail_old_build = False
 
     def fake_run(command, *, cwd, env, timeout=900):
+        nonlocal fail_old_build
         commands.append((list(command), cwd))
         if command == ["git", "rev-parse", "HEAD"]:
             return "clean-commit\n"
+        elif "--version-override" in command:
+            assert (source / "VERSION").read_bytes() == b"0.4.1\n"
+            if fail_old_build:
+                raise RuntimeError("fixture old build failed")
         elif "--out" in command:
             Path(command[command.index("--out") + 1]).mkdir(parents=True, exist_ok=True)
         return ""
@@ -111,4 +117,9 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     assert old_command[old_command.index("--version-override") + 1] == "0.4.1"
     assert Path(old_command[1]) == source / "scripts" / "rust" / "mkbundle.sh"
     assert not any(command[:2] == ["git", "worktree"] for command, _cwd in commands)
+    assert (source / "VERSION").read_text(encoding="utf-8") == "0.5.1\n"
+
+    fail_old_build = True
+    with pytest.raises(RuntimeError, match="fixture old build failed"):
+        bundle_prep.prepare_pair(target / "failed-pair")
     assert (source / "VERSION").read_text(encoding="utf-8") == "0.5.1\n"
