@@ -717,7 +717,7 @@ fn background_capture_truncates_head_keeps_one() {
     cap.add_chunk("tail", BG_CAPTURE_MAX_BYTES);
     assert_eq!(cap.chunks.len(), 1);
     assert_eq!(cap.dropped_chunks, 1);
-    let r = cap.result(0, 200, 0).expect("result");
+    let r = cap.result(0, 200).expect("result");
     assert_eq!(
         r["lost"],
         PyValue::Bool(true),
@@ -727,7 +727,7 @@ fn background_capture_truncates_head_keeps_one() {
         r["next_chunk"],
         PyValue::Int(sw_proto::pyjson::PyInt::Small(2))
     );
-    let r = cap.result(1, 200, 0).expect("result");
+    let r = cap.result(1, 200).expect("result");
     assert_eq!(r["lost"], PyValue::Bool(false));
     assert_eq!(r["chunks"], PyValue::List(vec![PyValue::from("tail")]));
 }
@@ -841,7 +841,7 @@ fn evict_removes_session_background_cmd_ids() {
 
 #[test]
 fn bg_capture_marked_done_on_finish() {
-    // #45 D-43：背景 capture 結束（quiet window 後讀取）設 done；line 逾時的 terminal capture 設 error。
+    // #45 D-43／issue 309：背景 capture 在命令終態後 quiet window 到期由 actor 設 done；line 逾時亦同。
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"bgcmd\n", b"bgcmd\r\nx\r\nroot@t:/# ");
     let id = h.submit_with("bgcmd", |r| r.mode = "bg".into());
@@ -992,10 +992,10 @@ fn result_tail_negative_limit_exception() {
         cap.add_chunk(c, BG_CAPTURE_MAX_BYTES);
     }
     assert!(
-        cap.result(0, -1, 0).is_err(),
+        cap.result(0, -1).is_err(),
         "start + limit < 0 → islice ValueError"
     );
-    let r = cap.result(3, -1, 0).expect("start 3、stop 2 → 空");
+    let r = cap.result(3, -1).expect("start 3、stop 2 → 空");
     assert_eq!(r["ok"], PyValue::Bool(true));
     assert_eq!(r["chunks"], PyValue::List(vec![]));
     assert_eq!(
@@ -3200,6 +3200,13 @@ fn passthrough_unusable_prompt_timeout_no_recovery() {
         tail["chunks"],
         PyValue::List(vec![PyValue::from(clean_text("ls\r\nfoo\r\n"))])
     );
+    assert_eq!(tail["status"], PyValue::from("active"));
+    h.advance(Duration::from_secs(2));
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
     assert_eq!(tail["status"], PyValue::from("error"));
     assert_eq!(h.dev.take_tx(), b"ls\n".to_vec(), "不含 \\x03／\\x04");
     let s = h.get_state();

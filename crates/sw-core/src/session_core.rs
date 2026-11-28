@@ -3746,12 +3746,8 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                match self.background.get_mut(&cmd_id) {
-                    Some(capture) => {
-                        let result = capture.result(from_chunk, limit, now);
-                        self.sync_bg(&cmd_id);
-                        result
-                    }
+                match self.background.get(&cmd_id) {
+                    Some(capture) => capture.result(from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -3763,7 +3759,7 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                self.result_tail(&cmd_id, from_chunk, limit, now),
+                self.result_tail(&cmd_id, from_chunk, limit),
             )],
             // 其餘請求已於 `handle_request` 分派（GetState、Activity、Submit、Release 系列、AcceptCustody 等）。
             _ => vec![Effect::Reply(
@@ -6524,6 +6520,7 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
+        self.finalize_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -7872,7 +7869,7 @@ impl SessionCore {
             if mode != "background" {
                 for id in self.background_cmd_ids.clone() {
                     if let Some(capture) = self.background.get_mut(&id) {
-                        capture.status = "done";
+                        capture.force_finalize();
                     }
                     self.sync_bg(&id);
                 }
@@ -8078,6 +8075,17 @@ impl SessionCore {
         }
     }
 
+    /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
+    fn finalize_background_captures(&mut self, now: Mono) {
+        let ids: Vec<String> = self.background.keys().cloned().collect();
+        for id in ids {
+            if let Some(capture) = self.background.get_mut(&id) {
+                capture.maybe_finalize(now);
+            }
+            self.sync_bg(&id);
+        }
+    }
+
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。
     fn set_terminal_capture(
         &mut self,
@@ -8100,13 +8108,7 @@ impl SessionCore {
         let current = self.deps.wal.current_seq();
         if let Some(capture) = self.background.get_mut(cmd_id) {
             capture.last_seq = current;
-            capture.last_activity = now;
-            capture.status = if error_code.is_some() {
-                "error"
-            } else {
-                "done"
-            };
-            capture.error_code = error_code.map(str::to_string);
+            capture.mark_terminal(now, error_code);
         }
         self.sync_bg(cmd_id);
     }
@@ -8127,17 +8129,9 @@ impl SessionCore {
         // agent log 改由 reader 端 `CaptureObserver` 同步寫入（P7 Task 10；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     }
 
-    fn result_tail(
-        &mut self,
-        cmd_id: &str,
-        from_chunk: i128,
-        limit: i128,
-        now: Mono,
-    ) -> Result<PyDict, PyErr> {
-        if let Some(capture) = self.background.get_mut(cmd_id) {
-            let result = capture.result(from_chunk, limit, now);
-            self.sync_bg(cmd_id);
-            return result;
+    fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+        if let Some(capture) = self.background.get(cmd_id) {
+            return capture.result(from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -8151,7 +8145,7 @@ impl SessionCore {
         self.stop_log_capture();
         for id in std::mem::take(&mut self.background_cmd_ids) {
             if let Some(capture) = self.background.get_mut(&id) {
-                capture.status = "done";
+                capture.force_finalize();
             }
             self.sync_bg(&id);
         }
@@ -8758,6 +8752,12 @@ impl SessionCore {
             }
             _ => CmdOutcome::SendFailed,
         };
+        if mode == "background" {
+            if let Some(capture) = self.background.get_mut(cmd_id) {
+                capture.mark_terminal(now, None);
+            }
+            self.sync_bg(cmd_id);
+        }
         self.deps
             .registry
             .complete(cmd_id, result, &self.wall_iso());

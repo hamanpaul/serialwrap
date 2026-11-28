@@ -428,6 +428,13 @@ serialwrap cmd submit --selector COM0 --mode background --source agent:bg --cmd 
 serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 200
 ```
 
+The capture stays active while the command is running, even after a quiet
+window. Once the command is terminal, the actor closes it after
+`quiet_window_s` has elapsed since the later of command completion and the
+most recent RX. `command.result_tail` is read-only, so polling does not change
+that timing. Starting another foreground or interactive command, or detaching
+the session, still closes it immediately.
+
 `interactive` is for full-screen or key-driven workflows:
 
 ```bash
@@ -2575,7 +2582,7 @@ serialwrap cmd status --cmd-id <cmd_id>
 serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 200
 ```
 
-`background` capture 會在 quiet window 到期，或新的前景/互動命令開始時封口。
+`background` capture 在命令終態後，才會從命令完成與其後最後一次 RX 的較晚時點起算 quiet window，屆期由 actor 封口；命令執行期間即使靜默超過 quiet window 也會維持 active。`command.result_tail` 是純讀取，不影響收尾時機。新的前景／互動命令開始或 session detach 時仍會立即封口。
 
 若命令在 prompt timeout 路徑失敗，`cmd result-tail` 仍會保留 terminal `status` / `error_code`，並盡量回傳已緩衝的 partial chunk，不再直接掉成 `CMD_NOT_FOUND`。
 

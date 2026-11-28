@@ -7822,6 +7822,12 @@ impl SessionManager {
         self.pump();
     }
 
+    /// 只供測試（test-fakes）：讀取 capture 是否仍 active，不經 result-tail 查詢。
+    #[cfg(feature = "test-fakes")]
+    pub fn background_capture_active_for_test(&self, cmd_id: &str) -> Option<bool> {
+        self.shared.bg_index.active_for_test(cmd_id)
+    }
+
     /// 以注入的 `Clock` 產生 ISO 時間字串（service 層 `command.cancel` 的 `done_at`；Python `now_iso()`）。
     pub fn now_iso(&self) -> String {
         self.shared.now_iso()
