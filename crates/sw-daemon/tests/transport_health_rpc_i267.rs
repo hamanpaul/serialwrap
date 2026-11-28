@@ -56,6 +56,23 @@ fn human_tx_wal_rows(rig: &ServiceRig, payload_b64: &str) -> usize {
         .count()
 }
 
+fn rx_wal_rows(rig: &ServiceRig, payload_b64: &str) -> usize {
+    rig.wal
+        .tail_raw_with_meta(None, Some("COM0"), 10_000)
+        .expect("讀 WAL")
+        .0
+        .iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("RX")
+                && row
+                    .get("source")
+                    .and_then(PyValue::as_str)
+                    .is_some_and(|source| source == "device")
+                && row.get("payload_b64").and_then(PyValue::as_str) == Some(payload_b64)
+        })
+        .count()
+}
+
 fn wait_for_passive_tx_barriers(
     rig: &ServiceRig,
     finish_before: i64,
@@ -247,10 +264,20 @@ fn credentials_terminal_stall_is_visible_through_rpc_without_new_tx() {
 #[test]
 fn rx_resumption_clears_health_and_rearms_without_changing_terminal() {
     let (rig, io) = stalled_terminal_console();
+    let last_rx_before_restore = rig.session("COM0").expect("COM0")["last_rx_at"]
+        .as_str()
+        .expect("stall 前應已有 last_rx_at")
+        .to_owned();
     rig.device(REAL_A).push_rx(b"RX restored\n");
     wait_for("RX 恢復清除診斷", || {
         rig.session("COM0")
             .is_some_and(|session| session.get("transport_health").is_none())
+    });
+    wait_for("RX 恢復 WAL 與 actor 收尾", || {
+        rx_wal_rows(&rig, "UlggcmVzdG9yZWQK") == 1
+            && rig.session("COM0").is_some_and(|session| {
+                session["last_rx_at"].as_str() != Some(last_rx_before_restore.as_str())
+            })
     });
     let after_restore = rig.session("COM0").expect("COM0");
     assert_eq!(
