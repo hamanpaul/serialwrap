@@ -49,5 +49,5 @@
   "fix/227-keep-bridge-on-login-failure": "bb1918c",
   "fix/287-never-rx-probe-detail": "782c329",
   "fix/268-console-unlock-prompt": "edc05e2",
-  "fix/309-capture-read-finalize": "575e7c0"
+  "fix/309-capture-read-finalize": "d215c4d"
 }
