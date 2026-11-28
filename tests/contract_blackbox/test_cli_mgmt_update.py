@@ -1057,6 +1057,11 @@ def test_update_rollback_ab_isolated(tmp_path: Path, env: dict[str, str]) -> Non
         update = run_cli(new_cli, ["setup", "--on-demand"], env, timeout_s=180.0)
         assert update.returncode == 0, update.stdout + update.stderr
         assert installed_version(env) == NEW_BUNDLE_VERSION
+        updated_status = rpc(env, "health.status")
+        assert (
+            updated_status.get("ok") is True
+            and updated_status.get("version") == NEW_BUNDLE_VERSION
+        ), updated_status
         after_update_pid = daemon_pid(env)
         assert after_update_pid != before_pid
         assert wait_session(env)["state"] == "READY"

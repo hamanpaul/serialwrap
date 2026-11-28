@@ -12,3 +12,5 @@ P7 coverage 在 Python A 輪的 rust-only 節點已由 selector 精確 deselect 
 補強 update 黑箱證據：僅掛入拋棄式 daemon 的 `opendir/closedir` trace，記錄 `opendir` 入口時間、PID、watcher TID、同一目錄 handle 與 link 狀態；掃描必須在 bridge 控制呼叫完成後開始。排空窗口使用啟動 CLI 子行程前的 monotonic 下界，並在 pause marker 後加入 150 ms observer 延遲驗證截止時間不被推後。舊版與新版 bundle 以各自版本輸入建置，rig 核對 manifest、版本與實際 executable。
 
 console overflow 測試持續保留 16390-byte payload、2 秒零 RX 與 warning 斷言；ownership 異常先記錄，待 DUT TX、WAL、stderr 與 attach/detach 回應都擷取後才判 FAIL，並以受控 ownership 交錯鎖定診斷完整性。hosted Windows bridge 測試容忍狀態檔原子替換瞬間的 `PermissionError` 後重試同一等待上限。
+
+ci-thin 雙版本更新驗收改由隔離暫時 worktree 建置 0.4.1 bundle，並從原 worktree 建置目前版；準備器核對 CLI、manifest 與實際 daemon RPC 版本，並將來源 worktree、bundle 與 cargo artifacts 放在指定的 CARGO_TARGET_DIR 範圍內。
