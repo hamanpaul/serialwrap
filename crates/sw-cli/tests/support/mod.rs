@@ -479,6 +479,8 @@ pub struct TestEnv {
     groups: Vec<String>,
     /// OD-48：0.3.x daemon 替身在停止後仍存活的時間（`u64::MAX`＝永不結束）。
     legacy_linger_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
+    path_lock_probe_results: Option<Arc<Mutex<Vec<bool>>>>,
+    installed_entry_exe: bool,
     pub rpc_listen: Option<Arc<dyn sw_pal::traits::RpcListenerFactory>>,
 }
 
@@ -560,6 +562,8 @@ impl TestEnv {
             instance_appears: None,
             groups: Vec::new(),
             legacy_linger_ns: None,
+            path_lock_probe_results: None,
+            installed_entry_exe: false,
             rpc_listen: if windows {
                 Some(Arc::new(MockRpcListenerFactory::allow_all()))
             } else {
@@ -647,10 +651,15 @@ impl TestEnv {
     }
 
     fn build_env(&self) -> Arc<FakeSysEnv> {
+        let current_exe = if self.installed_entry_exe {
+            self.install_root().join("bin").join("serialwrap.exe")
+        } else {
+            self.bundle_dir().join("bin").join("serialwrap")
+        };
         let mut b = FakeSysEnv::builder()
             .home(&self.home())
             .system_config_dir(&self.system_config_dir())
-            .current_exe(&self.bundle_dir().join("bin").join("serialwrap"))
+            .current_exe(&current_exe)
             .user_identity("tester");
         for (k, v) in self.default_vars() {
             b = b.var(&k, &v);
@@ -1531,6 +1540,35 @@ impl TestEnv {
     pub fn with_install_lock_contender_during_start(mut self) -> Self {
         self.probe_install_lock_during_start = true;
         self
+    }
+
+    /// 在 HKCU PATH 寫入時嘗試取得同一安裝鎖；更新交易持鎖時探針必須拿不到。
+    pub fn with_install_lock_probe_on_path_write(mut self) -> Self {
+        let path = self.install_root().join(".install.lock");
+        let fs = Arc::clone(&self.fs);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let result = Arc::clone(&results);
+        self.registry().on_user_path_write(Arc::new(move || {
+            result
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(fs.file_lock_exclusive(&path, false).is_ok());
+        }));
+        self.path_lock_probe_results = Some(results);
+        self
+    }
+
+    pub fn with_installed_entry_exe(mut self) -> Self {
+        self.installed_entry_exe = true;
+        self.env = self.build_env();
+        self
+    }
+
+    pub fn path_lock_probe_results(&self) -> Vec<bool> {
+        self.path_lock_probe_results
+            .as_ref()
+            .map(|probe| probe.lock().unwrap_or_else(|error| error.into_inner()).clone())
+            .unwrap_or_default()
     }
 
     /// start 結束後競爭安裝鎖；成功時在鎖內建立 switch hold，供交易排序回歸驗證。

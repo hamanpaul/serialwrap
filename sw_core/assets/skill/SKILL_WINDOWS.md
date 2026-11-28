@@ -49,7 +49,8 @@ supervision-mode set 會保留已選定的 `socket_path`。
 
 bundle `setup`／update 成功後會調整 HKCU 使用者 `Path`，讓目前安裝的 `bin`
 排在所有其他含 `serialwrap.exe` 的目錄之前；不改系統 PATH，也不刪除舊安裝或
-舊 exe。安裝前的使用者 PATH 會保存供 `setup --rollback` 還原。stderr 會列出
+舊 exe。安裝交易前的使用者 PATH 會保存供 `setup --rollback` 還原；若升級後
+又編輯 PATH，回滾只移除本次加入的 bundle `bin` 並保留其他變更。stderr 會列出
 排在後面的舊安裝路徑；請關閉並重新開啟終端，讓新 PATH 生效。
 
 ## 2. 啟動 daemon

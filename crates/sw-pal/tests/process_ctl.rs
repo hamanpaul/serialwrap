@@ -10,6 +10,7 @@ use sw_pal::traits::{ChildHandle, ProcessCtl};
 #[test]
 fn spawn_daemon_detached_standard_handles_are_isolated() {
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
@@ -18,6 +19,9 @@ fn spawn_daemon_detached_standard_handles_are_isolated() {
     };
 
     const HELPER_ENV: &str = "SW_TEST_DETACHED_STDIO_ROLE";
+    const RELEASE_ENV: &str = "SW_TEST_DETACHED_STDIO_RELEASE";
+    const PID_ENV: &str = "SW_TEST_DETACHED_STDIO_PID_FILE";
+    const DONE_ENV: &str = "SW_TEST_DETACHED_STDIO_DONE_FILE";
     match std::env::var(HELPER_ENV).as_deref() {
         Ok("daemon") => {
             for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
@@ -26,6 +30,24 @@ fn spawn_daemon_detached_standard_handles_are_isolated() {
                 assert!(!handle.is_null() && handle != INVALID_HANDLE_VALUE);
                 assert_eq!(unsafe { GetFileType(handle) }, FILE_TYPE_CHAR);
             }
+            std::fs::write(
+                std::env::var_os(PID_ENV).expect("daemon PID file path"),
+                std::process::id().to_string(),
+            )
+            .expect("daemon PID 檔寫入失敗");
+            let release = std::path::PathBuf::from(
+                std::env::var_os(RELEASE_ENV).expect("daemon release path"),
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !release.exists() {
+                assert!(Instant::now() < deadline, "測試未釋放存活中的 daemon");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(
+                std::env::var_os(DONE_ENV).expect("daemon done file path"),
+                b"done",
+            )
+            .expect("daemon done 檔寫入失敗");
         }
         Ok("caller") => {
             let platform = native_client();
@@ -40,21 +62,31 @@ fn spawn_daemon_detached_standard_handles_are_isolated() {
                 .process
                 .spawn_daemon(
                     &argv,
-                    &[(HELPER_ENV.into(), "daemon".into())],
+                    &[
+                        (HELPER_ENV.into(), "daemon".into()),
+                        (
+                            RELEASE_ENV.into(),
+                            std::env::var_os(RELEASE_ENV).expect("caller release path"),
+                        ),
+                        (
+                            PID_ENV.into(),
+                            std::env::var_os(PID_ENV).expect("caller PID file path"),
+                        ),
+                        (
+                            DONE_ENV.into(),
+                            std::env::var_os(DONE_ENV).expect("caller done file path"),
+                        ),
+                    ],
                     true,
                 )
                 .expect("啟動 stdio probe daemon");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Some(status) = platform.process.poll(&child) {
-                    assert_eq!(status, 0, "daemon 的標準 handle 應全部為 NUL");
-                    break;
-                }
-                assert!(Instant::now() < deadline, "stdio probe daemon 未在期限內結束");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            drop(child);
         }
         _ => {
+            let temp = tempfile::tempdir().expect("stdio probe 暫存目錄");
+            let release = temp.path().join("release-daemon");
+            let pid_file = temp.path().join("daemon.pid");
+            let done_file = temp.path().join("daemon.done");
             let exe = std::env::current_exe().expect("測試執行檔路徑");
             let mut child = Command::new(exe)
                 .args([
@@ -63,19 +95,75 @@ fn spawn_daemon_detached_standard_handles_are_isolated() {
                     "--nocapture",
                 ])
                 .env(HELPER_ENV, "caller")
+                .env(RELEASE_ENV, &release)
+                .env(PID_ENV, &pid_file)
+                .env(DONE_ENV, &done_file)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("啟動 stdio probe caller");
             drop(child.stdin.take());
-            let output = child.wait_with_output().expect("等待 stdio probe caller");
+            let (stdout_tx, stdout_rx) = mpsc::channel();
+            let mut stdout = child.stdout.take().expect("caller stdout pipe");
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = std::io::Read::read_to_end(&mut stdout, &mut bytes);
+                let _ = stdout_tx.send(result.map(|_| bytes));
+            });
+            let (stderr_tx, stderr_rx) = mpsc::channel();
+            let mut stderr = child.stderr.take().expect("caller stderr pipe");
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = std::io::Read::read_to_end(&mut stderr, &mut bytes);
+                let _ = stderr_tx.send(result.map(|_| bytes));
+            });
+
+            let caller_deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("讀取 caller 狀態") {
+                    break Some(status);
+                }
+                if Instant::now() >= caller_deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let pid_deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file.exists() && Instant::now() < pid_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let daemon_started = pid_file.exists();
+            let stdout_eof_while_daemon_alive = stdout_rx
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok_and(|result| result.is_ok());
+            let stderr_eof_while_daemon_alive = stderr_rx
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok_and(|result| result.is_ok());
+            std::fs::write(&release, b"release").expect("釋放 daemon");
+            let done_deadline = Instant::now() + Duration::from_secs(5);
+            while !done_file.exists() && Instant::now() < done_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let daemon_pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok());
+
             assert!(
-                output.status.success(),
-                "nested test failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                status.is_some_and(|status| status.success()),
+                "nested caller did not exit: status={status:?}"
             );
+            assert!(daemon_started, "daemon did not stay alive for the pipe check");
+            assert!(
+                stdout_eof_while_daemon_alive,
+                "caller stdout must reach EOF while detached daemon is alive"
+            );
+            assert!(
+                stderr_eof_while_daemon_alive,
+                "caller stderr must reach EOF while detached daemon is alive"
+            );
+            assert!(daemon_pid.is_some(), "daemon PID must be recorded before release");
+            assert!(done_file.exists(), "detached daemon must exit after release");
         }
     }
 }

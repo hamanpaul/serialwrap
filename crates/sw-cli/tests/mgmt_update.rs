@@ -2546,6 +2546,146 @@ fn update_release_then_rollback_keeps_released() {
 }
 
 #[test]
+fn inst4_rollback_preserves_user_path_edits_made_after_update() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    let original = format!("%USERPROFILE%\\bin;{};C:\\Windows", old_bin.display());
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: original.clone(),
+            expandable: true,
+        },
+    ));
+
+    let (update_rc, update_out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(update_rc, 0, "{update_out}");
+    let updated = t.registry().current_user_path().expect("更新後 PATH");
+    let user_edit = format!("{};C:\\Tools", updated.value);
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_edit,
+            expandable: true,
+        },
+    ));
+
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "{rollback_out}");
+    assert_eq!(
+        t.registry().current_user_path(),
+        Some(sw_pal::device_source::windows_model::UserPathValue {
+            value: format!("{original};C:\\Tools"),
+            expandable: true,
+        }),
+        "rollback 應撤銷本次加入的 bundle 路徑並保留使用者後續加入的項目"
+    );
+}
+
+#[test]
+fn inst4_path_write_stays_under_install_lock() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_install_lock_probe_on_path_write();
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "{out}");
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "{rollback_out}");
+    assert!(
+        t.path_lock_probe_results() == [false, false],
+        "更新與回滾的 PATH 寫入期間另一個行程都不得取得安裝鎖：{:?}",
+        t.path_lock_probe_results()
+    );
+}
+
+#[test]
+fn inst4_same_setup_retries_failed_path_broadcast() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_environment_broadcast();
+
+    let (first_rc, first_out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(first_rc, 2, "首次廣播故障應回報失敗：{first_out}");
+    assert_eq!(t.registry().environment_broadcast_count(), 0);
+    let t = t.with_installed_entry_exe();
+    let (retry_rc, retry_out, retry_err) = t.run(&["setup"]);
+    assert_eq!(retry_rc, 0, "重試應完成廣播：{retry_out}");
+    assert!(
+        retry_err.contains("已更新目前使用者 PATH")
+            && retry_err.contains(&old_bin.display().to_string()),
+        "成功重試應說明重開終端並列出排到後面的舊路徑：{retry_err}"
+    );
+    assert_eq!(
+        t.registry().environment_broadcast_count(),
+        1,
+        "重試不得因 PATH 已寫入而略過必要廣播"
+    );
+}
+
+#[test]
+fn inst4_user_path_environment_alias_is_not_added_twice() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let original = r"%SERIALWRAP_INSTALL_ROOT%\bin;C:\Tools";
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: original.into(),
+            expandable: true,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        t.registry().current_user_path().unwrap().value,
+        original,
+        "展開後與 bundle bin 等價的 PATH 項目應保留原字串，不得重複新增"
+    );
+    assert!(t.registry().user_path_writes().is_empty());
+}
+
+#[test]
 fn rollback_refuses_incompatible_state_schema() {
     let t = TestEnv::windows()
         .with_install_root()

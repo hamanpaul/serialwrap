@@ -826,7 +826,9 @@ fn is_unlisted_python_cache_bytecode(relative: &str) -> bool {
         return false;
     };
     filename.to_ascii_lowercase().ends_with(".pyc")
-        && components.any(|component| component.eq_ignore_ascii_case("__pycache__"))
+        && components
+            .next()
+            .is_some_and(|parent| parent.eq_ignore_ascii_case("__pycache__"))
 }
 
 /// 驗證 bundle 目錄：component 檔案與程式樹摘要，以及 `SHA256SUMS`。

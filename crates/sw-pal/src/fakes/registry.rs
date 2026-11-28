@@ -1,6 +1,6 @@
 //! 假 `RegistryView`（feature `test-fakes`）：`SERIALCOMM` 與 BTHENUM 藍牙埠登錄值可注入。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::collections::BTreeMap;
 
 use crate::device_source::windows_model::{RegistryView, UserPathValue, SERIALCOMM_KEY};
@@ -9,7 +9,6 @@ use crate::traits::{PalError, PalErrorKind, PalResult};
 /// BTHENUM 根鍵（與 `windows_model::read_bt_ports` 的遞迴路徑一致）。
 const BTHENUM_ROOT: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\BTHENUM";
 
-#[derive(Debug)]
 pub struct FakeRegistry {
     serialcomm: Vec<(String, String)>,
     bt_ports: Vec<String>,
@@ -19,6 +18,8 @@ pub struct FakeRegistry {
     user_path: Mutex<Option<UserPathValue>>,
     user_path_writes: Mutex<Vec<Option<UserPathValue>>>,
     environment_broadcasts: Mutex<usize>,
+    broadcast_failures: Mutex<usize>,
+    on_user_path_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeRegistry {
@@ -35,6 +36,8 @@ impl FakeRegistry {
             user_path: Mutex::new(None),
             user_path_writes: Mutex::new(Vec::new()),
             environment_broadcasts: Mutex::new(0),
+            broadcast_failures: Mutex::new(0),
+            on_user_path_write: Mutex::new(None),
         })
     }
 
@@ -91,6 +94,22 @@ impl FakeRegistry {
             .environment_broadcasts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 下一次環境變更廣播回錯，供回歸測試驗證重試。
+    pub fn fail_next_environment_broadcast(&self) {
+        *self
+            .broadcast_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) += 1;
+    }
+
+    /// 在使用者 PATH 寫入後執行受控探針。
+    pub fn on_user_path_write(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .on_user_path_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(callback);
     }
 
     fn check(&self) -> PalResult<()> {
@@ -185,11 +204,31 @@ impl RegistryView for FakeRegistry {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(value);
+        let callback = self
+            .on_user_path_write
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
         Ok(())
     }
 
     fn broadcast_environment_change(&self) -> PalResult<()> {
         self.check()?;
+        let mut failures = self
+            .broadcast_failures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(PalError::plain(
+                PalErrorKind::Io,
+                "fake environment broadcast failure",
+            ));
+        }
+        drop(failures);
         let mut count = self
             .environment_broadcasts
             .lock()
