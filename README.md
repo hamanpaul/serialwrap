@@ -691,6 +691,16 @@ session last-error guidance for terminal values such as
 Temporary prompt or boot-window failures can be retried after checking session
 state and reprobe progress.
 
+Rust 0.5.1 (BC-20) keeps the existing bridge in `ATTACHED` after an approved
+initial login/readiness failure, with `last_error` and `last_error_detail`
+available and RX still flowing. Attach a human console through the broker to
+finish manual login; agent commands remain rejected with `SESSION_NOT_READY`
+and zero UART TX until a later non-force `session recover` validates the
+configured nonce and prompt. This does not declare a stalled or flooded
+transport healthy. Open, UART I/O, device-removal, unknown, and raised failures
+keep their existing stop behavior. Python 0.4.x remains unchanged. See
+[Login-failure console recovery](docs/login-failure-console-recovery.md).
+
 #### Credential resolution (`CREDENTIALS_UNRESOLVED`, #140)
 
 When a profile declares a credential source (`user_env`, `pass_env`, or
@@ -2868,6 +2878,10 @@ serialwrap daemon status   # multi_open / foreign_holders 欄位
 
 - `serialwrap doctor` 的 `endpoint_reachable` 檢查：無 `serialwrapd` 行程在跑時為 advisory ok（on-demand 模式尚未啟動不是異常）；有行程在跑但本 client 解析到的 endpoint 連不上時判定 `not ok`，`detail` 同時列出本 client 解析到的路徑（含來源：`config.yaml` 或平台預設）與實際執行中 daemon 綁定的路徑。
 - `serialwrap daemon start` 的 on-demand spawn 防線：spawn 新 daemon 前先掃 `/proc`，若已有 `serialwrapd` 綁在與本次目標不同的 socket，預設拒絕（`error_code=DAEMON_ALREADY_RUNNING_ELSEWHERE`），避免同一批裝置被兩個 daemon 同時開啟（two-reader）；確認要另起一個獨立 daemon 才加 `--force-spawn`。同一個 socket 的既有冪等探測（已有健康 daemon 時 no-op）不受影響。
+
+### 自動登入／readiness 失敗後的人工 console（Rust 0.5.1／BC-20）
+
+初次 attach 遇到核准的登入／readiness 錯誤，且 bridge 仍有效時，Rust 0.5.1 會保留原 bridge 並停在 `ATTACHED`；`last_error`／`last_error_detail` 保留診斷，RX 仍會經 broker 傳到 console。這只表示 bridge 尚可供人工介入，不代表 UART transport 健康或 session 已 `READY`。可先用 `serialwrap session console-attach --selector COM0` 手動登入，再以**非 force** 的 `serialwrap session recover --selector COM0` 重新驗證；只有設定的 nonce 與 prompt 都成功後才會進入 `READY`。等待期間 agent 命令仍回 `SESSION_NOT_READY` 且零 TX。重探沿用既有資格、human-active 閒置窗、退避與共同預算；帳密終態錯誤不因此新增自動重試。開埠／UART I/O 失敗、拔除、未知失敗與例外仍走既有停止流程；Python 0.4.x baseline 不變。詳細錯誤分類與操作見[登入失敗後的 console recovery](docs/login-failure-console-recovery.md)。
 
 ### Recover
 

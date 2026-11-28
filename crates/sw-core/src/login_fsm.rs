@@ -47,7 +47,7 @@ pub enum LoginOutcome {
     Ready,
     /// probe 失敗：停 ATTACHED，內含 last_error。
     NotReady(String),
-    /// `ensure_ready` 失敗：attach 路徑 → drain（`LoginFailed`），既有 bridge 路徑 → ATTACHED。
+    /// `ensure_ready` readiness 失敗：依精確錯誤分類由呼叫端決定是否保留 bridge。
     Failed(String),
     /// P7 Task 3：TX 被拒（quiet／較新 login run：Python `_login_tx_refused` 為真）或取消，之後零 TX。
     Aborted(LoginAbort),
@@ -66,6 +66,32 @@ pub enum LoginAbort {
     Cancelled,
     /// 保留給收斂表（08 Task 7）；merge P5 F16 後 login FSM 對部分寫出／結果不明改回 `Raised`（帶 `str(exc)`）。
     TxIncomplete,
+}
+
+/// BC-20：初次 attach 的這些 readiness 終態保留已開啟的 bridge，讓 human console 能手動處理。
+/// I/O、未知失敗與 `Raised` 不屬於此集合，仍走既有停止流程。
+pub(crate) fn retains_bridge_after_attach_failure(error: &str) -> bool {
+    matches!(
+        error,
+        "PROMPT_UNAVAILABLE"
+            | "LOGIN_REQUIRED"
+            | "LOGIN_PROMPT_TIMEOUT"
+            | "BCM_PROMPT_TIMEOUT"
+            | "SHELL_PROMPT_TIMEOUT"
+            | "PRPL_PROMPT_TIMEOUT"
+            | "POST_LOGIN_CMD_TIMEOUT"
+            | "READY_NONCE_TIMEOUT"
+            | "READY_PROMPT_TIMEOUT"
+            | "LOGIN_USER_REQUIRED"
+            | "PASS_ENV_REQUIRED"
+            | "PASS_ENV_MISSING"
+            | "CREDENTIALS_UNRESOLVED"
+            | "CONSOLE_UNLOCK_IDLE_TIMEOUT"
+            | "CONSOLE_UNLOCK_BOOTLOADER"
+            | "CONSOLE_UNLOCK_PROMPT_TIMEOUT"
+            | "RX_FLOOD"
+            | "TRANSPORT_STALL"
+    )
 }
 
 /// 登入 FSM 所需的 I/O 注入點（TX 經 TxWriter；測試以閉包替身）。

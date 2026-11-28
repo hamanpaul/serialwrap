@@ -133,6 +133,8 @@ pub struct FenceState {
     pub transfer_line: Option<OpId>,
     /// issue 282：停機凍結等待持有中的傳輸行收尾。
     pub shutdown_freeze_pending: bool,
+    /// BC-20：目前登入／readiness probe 的身分；與 bridge epoch、FSM 世代綁定。
+    pub login_probe_guard: Option<(u64, u64)>,
 }
 
 /// P8 Task 14：[`Fence::freeze_for_handoff`] 的結果。
@@ -205,6 +207,8 @@ pub enum FenceReject {
     InputStale,
     /// P6 增補 #4（07 D-22）：HumanReplay 的 `replay_hold` 不等於 `replay_auth`（已被撤銷）。
     ReplayRevoked,
+    /// BC-20：human TX 與同一 bridge 上的自動登入／readiness probe 互斥。
+    LoginProbeActive,
 }
 
 impl FenceState {
@@ -304,6 +308,7 @@ impl Fence {
                 retired_drains_pending: false,
                 transfer_line: None,
                 shutdown_freeze_pending: false,
+                login_probe_guard: None,
             }),
             AtomicBool::new(false),
             AtomicBool::new(false),
@@ -494,6 +499,23 @@ impl Fence {
         }
         if st.cancelled.contains(&p.op_id) {
             return Err(FenceReject::Cancelled);
+        }
+
+        let interactive_lease_tx = matches!(p.class, TxClass::LeaseOwner | TxClass::InteractiveOpenCmd);
+        let human_console_tx = p.source.starts_with("human:")
+            && matches!(
+                p.class,
+                TxClass::HumanRaw | TxClass::HumanReplay | TxClass::HumanLine
+            );
+        if st.login_probe_guard.is_some_and(|(epoch, _)| epoch == p.epoch)
+            && (interactive_lease_tx || human_console_tx)
+        {
+            return Err(FenceReject::LoginProbeActive);
+        }
+        if matches!(p.class, TxClass::LoginProbe | TxClass::ReadyReconfirm)
+            && st.login_probe_guard.is_some_and(|key| key != (p.epoch, p.fsm_gen))
+        {
+            return Err(FenceReject::FsmMismatch);
         }
 
         // P8 Task 8（09 計畫 Fence 規則表）：FlashProbe 只在同一 probe（`permit.probe_id == Some(id)`）的 `Probe(id)`

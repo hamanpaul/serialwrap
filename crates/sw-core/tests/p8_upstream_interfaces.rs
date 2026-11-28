@@ -9,7 +9,7 @@
 //!   已合入整合線的 P8 Task（T2／T3／T4／T7）的 Produces 同樣屬 P8 自身產物，不在本檔核對（由 `check_p8_prereqs.py` 以一般列追蹤）。
 //! - P8 之後的 Task 會擴充的 struct／enum（`TxJob`、`TxPermit`、`OpSpec`、`SessionRequest`、`ControlEvent`）一律以 `..`
 //!   或 `_ =>` 容許追加；P8 不擴充的 enum（`TxClass`、`FlashMode`、`FenceReject`、`OpenFailure`、`WaitOutcome`）以
-//!   無萬用分支的 match 鎖住完整 variant 集合（計畫「計畫與實際不符」#2：FenceReject 共 12 個 variant、用實名）。
+//!   無萬用分支的 match 鎖住完整 variant 集合（計畫「計畫與實際不符」#2：FenceReject 共 13 個 variant、用實名）。
 //! - sw-cli（`graceful_stop`、`rollback::safety_check`）與 sw-daemon（`ServiceRig`）不是 sw-core 的依賴，
 //!   改由 `check_p8_prereqs.py` 以檔案正規式核對（依賴方向不得反轉，`check_dep_direction.py`）。
 //! - 測試支援 `support::{CoreHarness, ActorRig}` 依賴 `test-fakes` feature 才編得過，而本檔須在
@@ -99,7 +99,7 @@ fn flash_mode_variants(m: FlashMode) -> Option<u64> {
     }
 }
 
-/// P5 06 T9＋P6 07 D-03／D-22：FenceReject 共 12 個 variant；計畫的 `StaleFsmGen` 實名為 `FsmMismatch`（DIFFERS #2）。
+/// P5 06 T9＋P6 07 D-03／D-22＋BC-20：FenceReject 共 13 個 variant；計畫的 `StaleFsmGen` 實名為 `FsmMismatch`（DIFFERS #2）。
 fn fence_reject_variants(r: FenceReject) -> &'static str {
     match r {
         FenceReject::StaleEpoch => "stale_epoch",
@@ -114,6 +114,7 @@ fn fence_reject_variants(r: FenceReject) -> &'static str {
         FenceReject::HumanAdmissionClosed => "human_admission_closed",
         FenceReject::InputStale => "input_stale",
         FenceReject::ReplayRevoked => "replay_revoked",
+        FenceReject::LoginProbeActive => "login_probe_active",
     }
 }
 

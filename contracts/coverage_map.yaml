@@ -150,6 +150,25 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-20:
+    nodeids:
+    - cargo:sw-core::session_core::login_failed_detach_does_not_bump
+    - cargo:sw-core::session_core_login_retention::bc20_attach_readiness_failure_keeps_bridge
+    - cargo:sw-core::session_core_login_retention::bc20_retained_bridge_rejects_agent_until_ready
+    - cargo:sw-core::session_core_login_retention::bc20_unknown_failure_and_raised_keep_legacy_stop
+    - cargo:sw-core::session_core_login_retention::bc20_io_error_wins_before_or_after_login_failure
+    - cargo:sw-core::session_core_login_retention::bc20_late_login_result_preserves_lifecycle
+    - cargo:sw-core::session_core_login_retention::bc20_retry_budget_survives_retention_and_exhaustion
+    - cargo:sw-core::session_core_login_retention::bc20_terminal_login_error_has_no_auto_retry
+    - cargo:sw-core::session_core_login_retention::bc20_human_active_blocks_auto_probe_without_charge
+    - cargo:sw-core::session_core_login_retention::bc20_console_join_during_probe_defers_tx
+    - cargo:sw-core::session_core_login_retention::bc20_stale_run_cannot_release_new_human_guard
+    - cargo:sw-core::session_core_login_retention::bc20_interactive_rescue_tx_is_blocked_during_probe
+    - cargo:sw-core::session_core_login_retention::bc20_deferred_replay_holds_agent_until_settled
+    - cargo:sw-core::session_core_reprobe_p7::df27_failed_login_drains_then_retries_to_ready
+    - cargo:sw-daemon::login_retention_rpc::bc20_explicit_login_timeout_console_rx_and_manual_recovery
+    - cargo:sw-daemon::login_retention_rpc::bc20_dynamic_login_timeout_console_rx_and_manual_recovery
+    owner_phase: P7
   bc:BC-23:
     nodeids:
     - cargo:sw-core::tcp_console_lease::tcp_mirror_lifecycle_and_guards
@@ -2792,6 +2811,7 @@ l1_only_approvals:
   "bc:BC-09": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-09 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-20": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-20 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

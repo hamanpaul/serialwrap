@@ -600,9 +600,8 @@ fn wp510_review7_detached_reprobe_attach_blocked_by_unconfirmed_close() {
 // ── OD-81／DF-27（docs/rust-refactor/reviews/rulings/s2.md「OD-81」）：登入後命令逾時的完整重探生命週期。
 // Python 基線：attach 登入（`_attach_by_id` 的 ensure_ready）回 `POST_LOGIN_CMD_TIMEOUT`（`origin/main:sw_core/login_fsm.py:174`）
 // → 關 bridge、DETACHED；`_is_reprobe_prompt_error`（`origin/main:sw_core/session_manager.py:2112-2136`）不含此碼 → 永不重探。
-// 擁有者裁決 Rust 改為沿用既有退避重探（Python 依 OD-75 不改）：drain 收尾後才 DETACHED、tick 依 RX idle／backoff
-// 重新開橋（真正開橋才記一次 attempt，2／4／8／15 s 上限）、登入在途與 drain 未完成不重複開橋、最後成功回 READY 並重置進度；
-// 期間被拒的 agent 請求不得產生任何 TX。
+// OD-81 仍要求 Rust 沿用既有退避重探；BC-20 取代「先 drain、DETACHED、重開 bridge」描述，改為原 bridge 上 probe，
+// 依 RX idle 與 2／4／8／15 s 退避、共用最多 10 次預算；最後完成 ready nonce 驗證才回 READY。Python 斷言維持原樣。
 
 const DF27_PROFILE: &str = "profiles:\n  b:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
 const DF27: &str = "POST_LOGIN_CMD_TIMEOUT";
@@ -634,10 +633,8 @@ fn df27_assert_submit_rejected(h: &mut CoreHarness, ctx: &str) {
     assert!(!df27_has_tx(&fx), "{ctx}：被拒的 agent 請求不得產生 TX 效果");
 }
 
-/// 開橋成功 → attach 登入起跑 → 立即回 `Failed(POST_LOGIN_CMD_TIMEOUT)`；回傳 drain 的 (epoch, stop_id)。
-fn df27_open_and_fail(h: &mut CoreHarness, ctx: &str) -> (u64, sw_core::drain::StopId) {
-    let fx = h.bridge_ok();
-    let (epoch, gen) = start_login(&fx).unwrap_or_else(|| panic!("{ctx}：開橋後應起 attach 登入"));
+/// 原 bridge 上的自動 probe 回 `Failed(POST_LOGIN_CMD_TIMEOUT)`，保留 epoch 與 generation。
+fn df27_fail_probe(h: &mut CoreHarness, epoch: u64, gen: u64, ctx: &str) {
     let fx = h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen: gen,
@@ -645,30 +642,28 @@ fn df27_open_and_fail(h: &mut CoreHarness, ctx: &str) -> (u64, sw_core::drain::S
         after_rx_seq: None,
     });
     assert!(
-        fx.iter().any(|e| matches!(e, Effect::BeginDrain { .. })),
-        "{ctx}：attach 登入失敗須先 drain（不得直接 DETACHED／READY）"
+        !fx.iter().any(|e| matches!(e, Effect::BeginDrain { .. } | Effect::OpenBridge { .. })),
+        "{ctx}：readiness 失敗必須保留原 bridge，不 drain／重新開埠"
     );
-    assert_ne!(h.core.state(), SessionState::Ready, "{ctx}：失敗不得升 READY");
-    assert_ne!(h.core.state(), SessionState::Detached, "{ctx}：drain 未完成前不得 DETACHED");
+    assert_eq!(h.core.state(), SessionState::Attached, "{ctx}：失敗應精確停 ATTACHED");
+    assert_eq!(h.epoch(), epoch, "{ctx}：epoch 不變");
+    assert_eq!(h.core.generations().bridge_generation, 1, "{ctx}：原 bridge 只採納一次");
     assert_eq!(h.public()["last_error"], PyValue::from(DF27), "{ctx}");
-    h.pending_stop()
 }
 
-/// 推進至第一次 OpenBridge，回傳經過的秒數；`max_s` 內未開橋則 panic。開橋前每一秒都不得有 TX。
-fn df27_secs_until_open(h: &mut CoreHarness, max_s: u64, ctx: &str) -> u64 {
+/// 推進至同一 bridge 上的第一次自動 probe，回傳秒數、epoch 與 generation。
+fn df27_secs_until_probe(h: &mut CoreHarness, max_s: u64, ctx: &str) -> (u64, u64, u64) {
     for s in 1..=max_s {
         let fx = h.advance(Duration::from_secs(1));
         assert!(
-            !fx.iter().any(|e| matches!(e, Effect::StartLogin { .. } | Effect::StartOp { .. })),
-            "{ctx}：DETACHED 等待重探期間不得 TX"
+            !fx.iter().any(|e| matches!(e, Effect::OpenBridge { .. } | Effect::StartOp { .. })),
+            "{ctx}：保留 bridge 的等待期間不得重開埠或送 agent TX"
         );
-        match df27_open_count(&fx) {
-            0 => continue,
-            1 => return s,
-            n => panic!("{ctx}：同一 tick 開橋 {n} 次"),
+        if let Some((epoch, gen)) = start_login(&fx) {
+            return (s, epoch, gen);
         }
     }
-    panic!("{ctx}：{max_s} s 內未重新開橋（DF-27：POST_LOGIN_CMD_TIMEOUT 應依退避重探）");
+    panic!("{ctx}：{max_s} s 內未在原 bridge 上重新 probe");
 }
 
 #[test]
@@ -681,81 +676,53 @@ fn df27_failed_login_drains_then_retries_to_ready() {
     let t0 = h.clock.mono_ns();
     h.rx.append(b"sh\r\n", t0, epoch, 9_001);
     h.rx(b"sh\r\n");
-    let fx = h.feed(ControlEvent::LoginFinished {
-        epoch,
-        fsm_gen: gen,
-        result: LoginOutcome::Failed(DF27.into()),
-        after_rx_seq: None,
-    });
-    assert!(
-        fx.iter().any(|e| matches!(e, Effect::BeginDrain { .. })),
-        "attach 登入失敗 → 先 drain（`StopKind::LoginFailed`）"
-    );
-    assert_ne!(h.core.state(), SessionState::Detached, "stop receipt 前不得 DETACHED");
-    assert_ne!(h.core.state(), SessionState::Ready);
-    df27_assert_submit_rejected(&mut h, "首次失敗 drain 中");
-
-    // stop receipt 完成 → DETACHED，錯誤碼保留、尚未計任何 attempt。
-    let (stop_epoch, stop) = h.pending_stop();
-    h.receipt(stop_epoch, stop).feed();
+    df27_fail_probe(&mut h, epoch, gen, "初次 attach 失敗");
     let p = h.public();
-    assert_eq!(p["state"], PyValue::from("DETACHED"));
     assert_eq!(p["last_error"], PyValue::from(DF27));
     assert_eq!(p["reprobe_attempts"], PyValue::from(0));
     assert_eq!(p["next_reprobe_at"], PyValue::Null);
-    df27_assert_submit_rejected(&mut h, "DETACHED");
+    assert_eq!(p["state"], PyValue::from("ATTACHED"));
+    df27_assert_submit_rejected(&mut h, "保留 bridge 的 ATTACHED");
 
-    // 首次重試：依既有 RX idle（≥3 s，`REPROBE_RX_IDLE_S`）語意，於最後一筆 RX 後第一個合格 tick 開橋，不多加固定等待。
-    let waited = df27_secs_until_open(&mut h, 30, "首次重試");
+    // 首次重試：依既有 RX idle（≥3 s，`REPROBE_RX_IDLE_S`）語意，在最後一筆 RX 後第一個合格 tick probe 原橋。
+    let (waited, probe_epoch, probe_gen) = df27_secs_until_probe(&mut h, 30, "首次重試");
     assert_eq!(h.clock.mono_ns(), t0 + 3 * SEC, "首次重試應落在 RX idle 3 s 的第一個 tick（等了 {waited} s）");
+    assert_eq!(probe_epoch, epoch);
     let p = h.public();
-    assert_eq!(p["state"], PyValue::from("ATTACHING"));
-    assert_eq!(p["last_error"], PyValue::Null, "重新 attach 時清 last_error（`_prepare_reprobe_locked`）");
-    assert_eq!(p["reprobe_attempts"], PyValue::from(1), "真正開橋一次才記一次 attempt");
-    df27_assert_submit_rejected(&mut h, "開橋在途");
-
-    // 開橋在途：tick 不得重複開橋。
+    assert_eq!(p["state"], PyValue::from("ATTACHED"));
+    assert_eq!(p["last_error"], PyValue::from(DF27));
+    assert_eq!(p["reprobe_attempts"], PyValue::from(0), "啟動 probe 不計失敗次數");
+    assert_eq!(p["bridge_generation"], PyValue::from(1));
+    df27_assert_submit_rejected(&mut h, "probe 在途");
     let fx = advance_collect(&mut h, 5);
-    assert_eq!(df27_open_count(&fx), 0, "開橋在途不得重複開橋");
-    let a1 = h.clock.mono_ns() - 5 * SEC;
+    assert!(start_login(&fx).is_none(), "probe 在途不得另起登入");
+    assert_eq!(df27_open_count(&fx), 0, "probe 在途不得重開橋");
 
-    // 第 1 次重試失敗，drain 刻意延到退避期限（a1+2 s）之後：drain 未完成前不得開橋。
-    let (stop_epoch, stop) = df27_open_and_fail(&mut h, "第 1 次重試");
-    let fx = advance_collect(&mut h, 2);
-    assert_eq!(df27_open_count(&fx), 0, "drain 未完成不得重新開橋");
-    assert!(h.clock.mono_ns() >= a1 + 2 * SEC);
-    df27_assert_submit_rejected(&mut h, "第 1 次重試 drain 中");
-    h.receipt(stop_epoch, stop).feed();
-    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
-    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1), "drain 收尾不計 attempt");
-    // 期限已過且 RX 早已閒置 → 下一個 tick 開橋。
-    assert_eq!(df27_secs_until_open(&mut h, 30, "第 2 次重試"), 1);
-    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(2));
-
-    // 第 2、3、4 次重試皆立即失敗並即時收尾：開橋間隔依序為 backoff 4／8／15 s（2 s 一段已於上方以期限驗證）。
-    for (attempt, gap) in [(3i64, 4u64), (4, 8), (5, 15)] {
+    // 連續失敗沿原 bridge 記一次 attempt；後續間隔仍是 2／4／8／15 秒。
+    df27_fail_probe(&mut h, probe_epoch, probe_gen, "第 1 次原橋 probe");
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
+    for (attempt, gap) in [(2i64, 2u64), (3, 4), (4, 8)] {
         let ctx = format!("第 {attempt} 次重試");
-        let (stop_epoch, stop) = df27_open_and_fail(&mut h, &ctx);
-        h.receipt(stop_epoch, stop).feed();
-        assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "{ctx}");
-        assert_eq!(
-            df27_secs_until_open(&mut h, 30, &ctx),
-            gap,
-            "{ctx}：開橋間隔應為退避 {gap} s"
-        );
+        let (waited, next_epoch, next_gen) = df27_secs_until_probe(&mut h, 30, &ctx);
+        assert_eq!(waited, gap, "{ctx}：原橋 probe 間隔應為退避 {gap} s");
+        assert_eq!(next_epoch, epoch, "{ctx}：不重開 bridge");
+        assert_eq!(h.public()["reprobe_attempts"], PyValue::from(attempt - 1));
+        df27_fail_probe(&mut h, next_epoch, next_gen, &ctx);
         assert_eq!(h.public()["reprobe_attempts"], PyValue::from(attempt), "{ctx}");
     }
 
-    // 最後一次：登入在途期間 tick 不得重開橋、不得起第二個登入；之後成功 → READY 並重置進度。
-    let fx = h.bridge_ok();
-    let (epoch, gen) = start_login(&fx).expect("最後一次開橋起登入");
+    // 最後一次：沿用原 bridge，登入在途期間不重開、不起第二個登入；nonce 驗證成功後才 READY。
+    let (waited, ready_epoch, ready_gen) = df27_secs_until_probe(&mut h, 30, "最後一次重試");
+    assert_eq!(waited, 15, "最後一次 probe 間隔應保留 15 s 上限");
+    assert_eq!(ready_epoch, epoch);
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(4));
     let fx = advance_collect(&mut h, 20);
-    assert_eq!(df27_open_count(&fx), 0, "登入在途不得重複開橋");
+    assert_eq!(df27_open_count(&fx), 0, "登入在途不得重開橋");
     assert!(start_login(&fx).is_none(), "登入在途不得另起登入");
     df27_assert_submit_rejected(&mut h, "登入在途");
     h.feed(ControlEvent::LoginFinished {
-        epoch,
-        fsm_gen: gen,
+        epoch: ready_epoch,
+        fsm_gen: ready_gen,
         result: LoginOutcome::Ready,
         after_rx_seq: None,
     });

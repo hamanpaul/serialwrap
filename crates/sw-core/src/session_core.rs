@@ -5902,6 +5902,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::Attach,
@@ -6026,6 +6027,30 @@ impl SessionCore {
         }
     }
 
+    /// BC-20：限制同一 bridge 上的人類 TX，憑證綁定登入 run、epoch 與 FSM 世代。
+    fn begin_login_probe_guard(&self, epoch: u64, fsm_gen: u64) {
+        self.deps
+            .fence
+            .with(|f| f.login_probe_guard = Some((epoch, fsm_gen)));
+    }
+
+    /// 僅由相同 run 收回保護；舊完成事件不得解除較新的 run。
+    fn finish_login_probe_guard(&mut self, epoch: u64, fsm_gen: u64, now: Mono) -> Vec<Effect> {
+        let released = self.deps.fence.with(|f| {
+            if f.login_probe_guard == Some((epoch, fsm_gen)) {
+                f.login_probe_guard = None;
+                true
+            } else {
+                false
+            }
+        });
+        if released {
+            self.route_login_probe_deferred(now)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn login_finished(
         &mut self,
         epoch: u64,
@@ -6057,7 +6082,7 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|run| run.epoch == epoch && run.kind == LoginRunKind::RebootRecovery)
         {
-            return self.reboot_login_finished(epoch, result, now);
+            return self.reboot_login_finished(epoch, fsm_gen, result, now);
         }
         let reprobe = self
             .login_run
@@ -6086,6 +6111,7 @@ impl SessionCore {
                 for (reply, kind) in waiters {
                     effects.extend(self.reprobe_existing_bridge(reply, kind, now));
                 }
+                effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
                 return effects;
             }
         }
@@ -6093,7 +6119,7 @@ impl SessionCore {
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
             if self.state != SessionState::Attached {
-                return Vec::new();
+                return self.finish_login_probe_guard(epoch, fsm_gen, now);
             }
         } else if self.state != SessionState::Attaching
             || !self.login_run.as_ref().is_some_and(|run| {
@@ -6102,7 +6128,7 @@ impl SessionCore {
         {
             // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
             // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
-            return Vec::new();
+            return self.finish_login_probe_guard(epoch, fsm_gen, now);
         }
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
@@ -6160,11 +6186,17 @@ impl SessionCore {
             }
             crate::login_fsm::LoginOutcome::Failed(error) => {
                 let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let retain_bridge = !reprobe
+                    && crate::login_fsm::retains_bridge_after_attach_failure(&error);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
                     // `_probe_existing_bridge`：ensure_ready 失敗仍停 ATTACHED（不 drain）。
                     self.last_probe_at = Some(self.wall_iso());
+                    self.set_state(SessionState::Attached, now);
+                } else if retain_bridge {
+                    // BC-20：只保留核准的 readiness 終態；有效初次 attach run 已核對 epoch，沿用同一 bridge。
+                    self.adopt_bridge(now);
                     self.set_state(SessionState::Attached, now);
                 } else {
                     // `_attach_by_id`：ensure_ready 失敗 → 關 bridge、DETACHED（05 T5）。
@@ -6177,6 +6209,7 @@ impl SessionCore {
         for (waiter, kind) in waiters {
             effects.extend(self.reprobe_reply(waiter, kind, now));
         }
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
     }
 
@@ -6243,6 +6276,14 @@ impl SessionCore {
             }
             return self.reprobe_reply(reply, kind, now);
         }
+        if self.foreground.is_some()
+            || self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+        {
+            // 不以 LoginProbe 與尚未結算的人類寫入／回放競爭。
+            return self.reprobe_reply(reply, kind, now);
+        }
         // `_begin_login_run_locked`：新登入世代，舊 run 的 TX 由 fence FsmMismatch 撤銷。
         self.begin_login_generation(now);
         let (plan, _) = self.choose_plan(false, false);
@@ -6261,6 +6302,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::Reprobe,
@@ -6382,7 +6424,9 @@ impl SessionCore {
         let refused = LoginOutcome::Aborted(LoginAbort::Refused(FenceReject::Quiet));
         match kind {
             LoginRunKind::AutoReprobe => self.auto_reprobe_finished(epoch, run_gen, refused, now),
-            LoginRunKind::RebootRecovery => self.reboot_login_finished(epoch, refused, now),
+            LoginRunKind::RebootRecovery => {
+                self.reboot_login_finished(epoch, run_gen, refused, now)
+            }
             LoginRunKind::Attach | LoginRunKind::Reprobe => {
                 let run = self.login_run.take().expect("已確認 login run 存在");
                 if run.kind == LoginRunKind::Attach && self.state == SessionState::Attaching {
@@ -6396,6 +6440,7 @@ impl SessionCore {
                 for (waiter, waiter_kind) in run.waiters {
                     effects.extend(self.reprobe_reply(waiter, waiter_kind, now));
                 }
+                effects.extend(self.finish_login_probe_guard(epoch, run_gen, now));
                 effects
             }
         }
@@ -6499,6 +6544,11 @@ impl SessionCore {
         let Some(run) = self.login_run.take() else {
             return Vec::new();
         };
+        self.deps.fence.with(|f| {
+            if f.login_probe_guard == Some((run.epoch, run.fsm_gen)) {
+                f.login_probe_guard = None;
+            }
+        });
         match run.kind {
             LoginRunKind::AutoReprobe => self.reprobe.inflight = false,
             LoginRunKind::RebootRecovery => {
@@ -6592,6 +6642,13 @@ impl SessionCore {
             return Vec::new();
         }
         self.sync_tcp_console_lease(now);
+        if self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+        {
+            // 尚有人類 TX／回放未結算時，不排入自動 probe，也不提前移動退避期限。
+            return Vec::new();
+        }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
@@ -6729,6 +6786,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::AutoReprobe,
@@ -6777,6 +6835,7 @@ impl SessionCore {
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));
         }
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
     }
 
@@ -7569,6 +7628,10 @@ impl SessionCore {
                 reply,
                 Ok(self.selector_error("SESSION_NOT_READY")),
             )];
+        }
+        if self.state == SessionState::Attached && self.login_run.is_some() {
+            // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
+            return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
         }
         // P6 Task 7：READY／ATTACHED 分支（human lease、soft preempt stash、救援、#56）見 `lease_p6.rs`。
         let result = match self.interactive_open_branches(&owner, timeout_s, allow_attached, now) {
@@ -9165,6 +9228,7 @@ impl SessionCore {
         }
         self.begin_login_generation(now);
         self.login_rx_before = Some(self.deps.rx.total_bytes());
+        self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
         self.login_run = Some(LoginRun {
             epoch,
             kind: LoginRunKind::RebootRecovery,
@@ -9181,12 +9245,13 @@ impl SessionCore {
     fn reboot_login_finished(
         &mut self,
         epoch: u64,
+        fsm_gen: u64,
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
     ) -> Vec<Effect> {
         self.login_run = None;
         if self.generations.conn_epoch != Some(epoch) || self.state != SessionState::Recovering {
-            return Vec::new();
+            return self.finish_login_probe_guard(epoch, fsm_gen, now);
         }
         // `_spawn_reboot_recovery`：TX 例外／其他例外 → RECOVERY_ERROR＋WARNING、續迴圈；quiet／新世代撤銷 → continue。
         if let Some((exc, _)) = login_exception(&result) {
@@ -9196,7 +9261,7 @@ impl SessionCore {
                 "TxIncompleteError" | "TxUnknownError" | "WalUnavailableError"
             );
             self.set_last_error(Some("RECOVERY_ERROR".into()), None);
-            return vec![Effect::Warn(if tx_exception {
+            let mut effects = vec![Effect::Warn(if tx_exception {
                 format!(
                     "reboot-recovery ensure_ready TX 例外（session={}）",
                     self.sid
@@ -9207,8 +9272,10 @@ impl SessionCore {
                     self.sid
                 )
             })];
+            effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+            return effects;
         }
-        match result {
+        let mut effects = match result {
             crate::login_fsm::LoginOutcome::Ready => {
                 self.set_state(SessionState::Ready, now);
                 self.confirm_ready();
@@ -9232,7 +9299,9 @@ impl SessionCore {
             // quiet／新世代撤銷（`_login_tx_refused`）：continue，不記錯（例外已於上方收斂）。
             crate::login_fsm::LoginOutcome::Aborted(_)
             | crate::login_fsm::LoginOutcome::Raised { .. } => Vec::new(),
-        }
+        };
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+        effects
     }
 
     fn finish_reboot_recovery_timeout(&mut self, now: Mono) -> Vec<Effect> {
