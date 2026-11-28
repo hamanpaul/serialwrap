@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::bounded;
 use support::*;
 use sw_core::capture::{BG_CAPTURE_MAX_BYTES, BackgroundCapture};
 use sw_core::mailbox::{ControlEvent, OpenFailure};
@@ -3307,6 +3308,152 @@ fn i309_background_capture_waits_for_queued_rx_before_finalizing() {
     });
     assert_eq!(final_tail["status"], PyValue::from("done"));
     assert_eq!(final_tail["last_seq"], late_rx_seq);
+}
+
+#[test]
+fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 1.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-inflight-race";
+    let reply = format!("{command}\r\nEARLY-RX\r\nroot@t:/# ");
+    h.dev
+        .on_tx_reply(format!("{command}\n").as_bytes(), reply.as_bytes());
+    let id = h.submit_with(command, |req| req.mode = "background".to_string());
+    assert_eq!(h.wait_done(&id)["status"], PyValue::from("done"));
+
+    let initial = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(initial["status"], PyValue::from("active"));
+    let initial_last_seq = initial["last_seq"].clone();
+    let initial_data_items = h.actor_probe().data_items();
+    let late_bytes = b"LATE-INFLIGHT-RX\r\n";
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx
+        .set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
+            if data
+                .windows(b"LATE-INFLIGHT-RX".len())
+                .any(|window| window == b"LATE-INFLIGHT-RX")
+            {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+    h.clock.advance(Duration::from_millis(900));
+    h.dev.push_rx(late_bytes);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已在 WAL 寫入後、watermark 發布前暫停");
+    let late_rx_row = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(row) = h.wal_all_rows().into_iter().find(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("RX")
+                    && b64(row) == late_bytes
+            }) {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "WAL 尚未記錄受控的 late RX");
+            std::thread::yield_now();
+        }
+    };
+    let late_rx_seq = late_rx_row
+        .get("seq")
+        .cloned()
+        .expect("WAL 已記錄 late RX seq");
+
+    h.clock.advance(Duration::from_millis(100));
+    h.send_control(ControlEvent::Tick);
+    let tick_tail_rx = h.request_async(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut tick_tail_before_release = None;
+    let mut tick_waited_for_reader = false;
+    loop {
+        if h.rx.reader_finalize_waiting_for_test() {
+            tick_waited_for_reader = true;
+            break;
+        }
+        if let Ok(response) = tick_tail_rx.try_recv() {
+            tick_tail_before_release = Some(response.expect("result-tail RPC 成功"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "Tick 未開始收尾決策");
+        std::thread::yield_now();
+    }
+    let tick_status = tick_tail_before_release
+        .as_ref()
+        .map(|tail| tail["status"].clone());
+    resume_tx.send(()).expect("解除 reader 的受控暫停");
+    let tick_tail = match tick_tail_before_release {
+        Some(tail) => tail,
+        None => tick_tail_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader 結算後 Tick 與 result-tail 完成")
+            .expect("result-tail RPC 成功"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items() <= initial_data_items {
+        assert!(Instant::now() < deadline, "actor 尚未結算 late RX");
+        std::thread::yield_now();
+    }
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    let chunks = match &tail["chunks"] {
+        PyValue::List(chunks) => chunks,
+        other => panic!("result-tail chunks 應為 list：{other:?}"),
+    };
+    let text = chunks
+        .iter()
+        .map(|chunk| chunk.as_str().expect("capture chunk 為文字"))
+        .collect::<String>();
+    assert!(
+        tick_waited_for_reader || tick_status.as_ref() == Some(&PyValue::from("active")),
+        "截止時的 Tick 不得在 reader 接收中封口：{tick_tail:?}"
+    );
+    assert!(text.contains("LATE-INFLIGHT-RX"), "capture 遺漏 late RX：{tail:?}");
+    assert_ne!(tail["last_seq"], initial_last_seq);
+    assert_eq!(tail["last_seq"], PyValue::from(late_rx_seq.as_i64().unwrap()));
+    assert_eq!(tail["status"], PyValue::from("active"));
+
+    h.clock.advance(Duration::from_millis(900));
+    h.send_control(ControlEvent::Tick);
+    let before_extended_deadline = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(
+        before_extended_deadline["status"],
+        PyValue::from("active"),
+        "late RX 必須把 quiet window 延長至其接收時間後 1 秒"
+    );
+    h.clock.advance(Duration::from_millis(200));
+    h.send_control(ControlEvent::Tick);
+    let after_extended_deadline = h.request(SessionRequest::ResultTail {
+        cmd_id: id,
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(after_extended_deadline["status"], PyValue::from("done"));
+    assert_eq!(
+        after_extended_deadline["last_seq"],
+        PyValue::from(late_rx_seq.as_i64().unwrap())
+    );
 }
 
 #[test]

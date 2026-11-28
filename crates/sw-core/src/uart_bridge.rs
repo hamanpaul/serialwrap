@@ -45,6 +45,15 @@ struct RxWindow {
     rate: VecDeque<(Mono, u64)>,
 }
 
+#[derive(Default)]
+struct RxReaderGate {
+    in_flight: usize,
+    finalizing: bool,
+}
+
+#[cfg(feature = "test-fakes")]
+pub type BeforeWatermarkHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 impl RxWindow {
     fn text_from(&self, from: u64) -> &str {
         if from <= self.trimmed {
@@ -106,12 +115,17 @@ impl RxWindow {
 pub struct RxShared {
     inner: Mutex<RxWindow>,
     changed: Condvar,
+    /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
+    reader_gate: Mutex<RxReaderGate>,
+    reader_gate_changed: Condvar,
     /// P7 Task 3：`wait_for_regex_cancellable` 的喚醒通道（append／clear／`RunCancel::trigger` 時 `try_send`）。
     wakers: Mutex<Vec<Sender<()>>>,
     /// P7 Task 3：測試替身固定 `rx_stats` 的 bytes（`ScriptedBridge.rx_stats`）；`u64::MAX` 為未設定。
     stats_override: AtomicU64,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
+    #[cfg(feature = "test-fakes")]
+    before_watermark_hook: Mutex<Option<BeforeWatermarkHook>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -140,9 +154,13 @@ impl RxShared {
                 ..RxWindow::default()
             }),
             changed: Condvar::new(),
+            reader_gate: Mutex::new(RxReaderGate::default()),
+            reader_gate_changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
             capture: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            before_watermark_hook: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
@@ -168,6 +186,82 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn regex_wait_snapshot_end_for_test(&self) -> u64 {
         self.regex_wait_snapshot_end.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_watermark_hook_for_test(&self, hook: Option<BeforeWatermarkHook>) {
+        *self
+            .before_watermark_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn reader_finalize_waiting_for_test(&self) -> bool {
+        let gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.finalizing && gate.in_flight > 0
+    }
+
+    fn pause_after_wal_before_watermark_for_test(&self, data: &[u8]) {
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = self
+                .before_watermark_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook(data);
+            }
+        }
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = data;
+    }
+
+    fn begin_reader_read(&self) -> RxReaderInFlight<'_> {
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while gate.finalizing {
+            gate = self
+                .reader_gate_changed
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        gate.in_flight = gate.in_flight.saturating_add(1);
+        RxReaderInFlight { rx: self }
+    }
+
+    /// 封口時阻止新 read，並等待既有 read 完成其 WAL 與 watermark 發布。
+    pub(crate) fn with_reader_quiescent<T>(&self, f: impl FnOnce((u64, u64)) -> T) -> T {
+        let mut gate = self
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while gate.finalizing {
+            gate = self
+                .reader_gate_changed
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        gate.finalizing = true;
+        while gate.in_flight > 0 {
+            gate = self
+                .reader_gate_changed
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        drop(gate);
+
+        let release_gate = RxReaderFinalizeGate { rx: self };
+        let watermark = self.watermark();
+        let result = f(watermark);
+        drop(release_gate);
+        result
     }
 
     /// P8 Task 5：取消本 bridge 上進行中的檔案傳輸等待（watching_transfers 的 `RunCancel` 轉真）並喚醒等待者。
@@ -438,6 +532,38 @@ impl RxShared {
     }
 }
 
+struct RxReaderInFlight<'a> {
+    rx: &'a RxShared,
+}
+
+impl Drop for RxReaderInFlight<'_> {
+    fn drop(&mut self) {
+        let mut gate = self
+            .rx
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.in_flight = gate.in_flight.saturating_sub(1);
+        self.rx.reader_gate_changed.notify_all();
+    }
+}
+
+struct RxReaderFinalizeGate<'a> {
+    rx: &'a RxShared,
+}
+
+impl Drop for RxReaderFinalizeGate<'_> {
+    fn drop(&mut self) {
+        let mut gate = self
+            .rx
+            .reader_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.finalizing = false;
+        self.rx.reader_gate_changed.notify_all();
+    }
+}
+
 /// 命中當下（同一把鎖）的 watermark；`OpFinished`／`LoginFinished` 的 `after_rx_seq` 一律取此值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxMatch {
@@ -536,12 +662,15 @@ fn spawn_reader_inner(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                let read_in_flight = ctx.rx.begin_reader_read();
                 match reader.read(&mut buf, Some(IO_POLL)) {
                     Ok(ReadOutcome::Data(0)) => {
+                        drop(read_in_flight);
                         ctx.clock.sleep(IO_POLL);
                         drain_sentinel_input(&mut sentinel);
                     }
                     Ok(ReadOutcome::Data(count)) => {
+                        let mut read_in_flight = Some(read_in_flight);
                         let data = &buf[..count.min(buf.len())];
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
                             let wal_entry = ctx.wal.append(WalAppendReq {
@@ -553,6 +682,7 @@ fn spawn_reader_inner(
                                 loss_flag: false,
                                 meta: None,
                             });
+                            ctx.rx.pause_after_wal_before_watermark_for_test(data);
                             if wal_entry.loss_flag {
                                 let message = ctx
                                     .wal
@@ -579,6 +709,7 @@ fn spawn_reader_inner(
                             let now = ctx.clock.mono_ns();
                             rx_seq = rx_seq.saturating_add(1);
                             ctx.rx.append(data, now, ctx.epoch, rx_seq);
+                            drop(read_in_flight.take());
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }
@@ -617,17 +748,23 @@ fn spawn_reader_inner(
                                 }
                             }
                         }));
+                        drop(read_in_flight);
                         match should_stop {
                             Ok(true) => break,
                             Ok(false) => queued_rx_seq = rx_seq,
                             Err(_) => warn_rx_handler_panic(&ctx.com, warning_sink.as_ref()),
                         }
                     }
-                    Ok(ReadOutcome::Eof) => ctx.clock.sleep(IO_POLL),
+                    Ok(ReadOutcome::Eof) => {
+                        drop(read_in_flight);
+                        ctx.clock.sleep(IO_POLL);
+                    }
                     Ok(ReadOutcome::Woken | ReadOutcome::TimedOut) => {
+                        drop(read_in_flight);
                         drain_sentinel_input(&mut sentinel);
                     }
                     Err(read_error) => {
+                        drop(read_in_flight);
                         let (prefix, pal_error) = match read_error {
                             ReadError::Wait(error) => ("SELECT", error),
                             ReadError::Read(error) => ("SERIAL_READ", error),

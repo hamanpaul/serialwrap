@@ -6533,12 +6533,20 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
-        let rx = self.deps.rx.clone();
-        rx.with_watermark(|watermark| {
-            if self.last_rx_dispatched >= watermark {
-                self.finalize_background_captures(now);
-            }
+        let capture_due = self.background.values().any(|capture| {
+            capture.status == "active"
+                && capture.command_terminal
+                && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
+                    >= capture.quiet_window_s
         });
+        if capture_due {
+            let rx = self.deps.rx.clone();
+            rx.with_reader_quiescent(|watermark| {
+                if self.last_rx_dispatched >= watermark {
+                    self.finalize_background_captures(now);
+                }
+            });
+        }
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
