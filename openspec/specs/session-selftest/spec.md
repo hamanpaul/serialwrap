@@ -211,3 +211,71 @@ provenance 與唯讀偵測結果：
 - **WHEN** session 綁定的 profile `ready_probe` 非空
 - **THEN** result 含 `command_capable == True`
 
+### Requirement: Rust self_test SHALL expose passive transport suspicion without masking terminal login errors
+
+Rust 0.5.1（BC-21）在非 passthrough、有效 `ATTACHED` 或 `READY` bridge 中，SHALL 以目前 bridge epoch reader 已見的非空原始 RX 與 writer 的已確認 TX 建立查詢時診斷。診斷資料 SHALL 只包含數值與 monotonic 時間，不保存 payload，且 SHALL NOT 送 probe、console bytes 或任何 UART TX。
+
+reader 確認讀到非空原始 RX 後，SHALL 在 WAL append 與 observer 之前、以不跨越這兩者的短臨界區記錄目前 epoch 的 RX 時間與序號並清除 TX witness；原有 WAL、observer 與下游資料流順序 SHALL 保持不變。writer SHALL 以此提早記錄的序號判斷 TX 期間是否已有 RX。
+
+目前 epoch 曾收到非空 RX 並連續靜默至少 60 秒時，`session.list` 與 self-test 巢狀 session SHALL 條件式包含 `transport_health.status == "rx_quiet"`；這個狀態只表示 RX 靜默，SHALL NOT 單獨改變 self-test classification。若既有 TX 為 `Completed(n>0)`、結果不是 unknown、完成期間 reader 沒有讀到 RX，且完成觀測後再經至少 10 秒仍無 RX，`status` SHALL 為 `stall_suspected`。60 秒與 10 秒是獨立條件，SHALL NOT 要求 TX 發生在 60 秒之後。Rejected、NotSubmitted、Unknown SHALL NOT 建立 witness；連續 TX SHALL NOT 延後第一筆未獲 RX witness 的期限。
+
+只有 `stall_suspected` 且沒有更高優先序的安全／busy／quiet／passthrough／bootloader／RX_FLOOD 分類時，self-test SHALL 回 `ok=true`、`classification="TRANSPORT_STALL"`、`recommended_action="check_host_transport"`，頂層 `transport_health` 與巢狀 session 使用同一快照，且 SHALL NOT 回 `probe_ok`。結果 SHALL 保留原 `last_error`、`last_error_detail`、state、reprobe 資料與 `state.json`；`CREDENTIALS_UNRESOLVED` 等登入終態 SHALL 保持不變。
+
+`corroboration` SHALL 固定為 `not_collected`，不得把被動觀測表述成已證實 USB STALL。只有可信 busid 才能附該裝置的人工作業提示；Windows SHALL NOT 輸出 Linux `/sys`／sudo 指令。RX 恢復、bridge epoch 更換或離開有效 `ATTACHED`／`READY` 監測範圍 SHALL 立即清除 `transport_health`；監測期間外的 TX／RX SHALL NOT 在重新進入後被沿用，重新進入 SHALL 從新證據累積。欄位缺席不代表 transport 已通過健康驗證。
+
+#### Scenario: terminal credentials error remains visible while transport is suspected
+
+- **WHEN** session 為 `ATTACHED`、`last_error="CREDENTIALS_UNRESOLVED"`，且同世代曾有 RX、60 秒靜默與有效 TX 後 10 秒仍無 RX
+- **THEN** session 保留原帳密終態與 detail/state/reprobe 資料
+- **AND** `session.list` 顯示 `stall_suspected`，self-test 回 `TRANSPORT_STALL`／`check_host_transport`
+- **AND** 診斷本身的 UART bytes、write、OS submit、WAL TX 與 state 寫入數量不增加
+
+#### Scenario: quiet without qualifying TX is not reported as a stall
+
+- **WHEN** session 有過非空 RX 且已靜默 60 秒
+- **AND** 沒有確認完成、非 unknown、完成期間零 RX 的 TX witness
+- **THEN** `transport_health.status` 為 `rx_quiet`
+- **AND** self-test 保留既有分類，不回 `TRANSPORT_STALL`
+
+#### Scenario: RX recovery clears passive observation
+
+- **WHEN** 非空原始 RX 在 actor dispatch 前已到 `RxShared`
+- **THEN** 原 `stall_suspected`／`rx_quiet` 立即由下一次查詢清除
+- **AND** 原登入終態與重探資料維持不變
+
+### Requirement: Rust TCP raw ownership SHALL participate in self-test and reprobe through its lease mirror
+
+Rust 0.5.1（BC-23）中，存活的 TCP/Telnet raw owner SHALL 以 session-layer mirror lease 參與 `self-test` 的 `interactive_owner`、`human_attached` 與 `human_active` 計算。`human_active` 依最後一次真實 TCP raw input 的 60 秒視窗判定；鏡像 lifetime 為內部欄位，不改變 RPC schema。
+
+人類活動窗內，readiness reprobe SHALL 暫緩。self-test、lease refresh 或 agent command 在途期間不得因 raw owner 被 suspend 而拆除 mirror；agent 完成後 deferred input SHALL 只回放一次。
+
+上述 self-test 與 reprobe mirror 行為適用於 guard 開放期間。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記會在同步路徑撤除。guard 剛開放至下一次 sync 之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。此例外期間 raw ownership、admission、suspend／resume、deferred input、回放與 raw／line 輸入路由 SHALL 維持修前 Rust 基線；guard 開放時仍適用上述 mirror 驗收。
+
+#### Scenario: TCP raw owner appears in self-test context
+
+- **WHEN** READY 或 ATTACHED session 有存活 TCP/Telnet raw owner並已建立 mirror lease
+- **AND** mirror guard 開放
+- **AND** 呼叫 `session.self_test`
+- **THEN** result 回報該 human 的 `interactive_owner` 與 `human_attached == true`
+- **AND** 最後一次真實鍵入在 60 秒內時 `human_active == true`
+
+#### Scenario: guard closed removes mirror bookkeeping
+
+- **WHEN** guard 關閉期間的既有同步路徑處理存活 TCP raw owner
+- **THEN** 同步路徑撤除既有 mirror 簿記，guard 剛開放至下一次 sync 之間 TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行
+- **AND** raw ownership、suspend／resume、deferred input、回放及 raw／line 路由維持修前 Rust 基線
+
+#### Scenario: recent TCP input defers readiness reprobe
+
+- **WHEN** TCP raw owner 最近 60 秒內有真實輸入，session 處於允許 reprobe 的狀態
+- **THEN** 自動 reprobe 尊重 human activity window，不啟動 login probe
+- **AND** 超過活動窗後再依既有 reprobe 排程判定
+
+#### Scenario: self-test and refresh during an agent command preserve the mirror
+
+- **WHEN** agent command 已 suspend TCP raw owner，human bytes 正在 deferred buffer
+- **AND** 呼叫 `session.self_test` 或 interactive refresh
+- **AND** mirror guard 開放
+- **THEN** TCP mirror lease 不被拆除，agent command 的 TX 仲裁不變
+- **AND** command 結束後 deferred bytes 恰回放一次
+

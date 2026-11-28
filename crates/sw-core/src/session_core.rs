@@ -347,6 +347,12 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：查詢 retired drains 的 epoch 列表。
     #[cfg(feature = "test-fakes")]
     RetiredDrainsForTest,
+    /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
+    #[cfg(feature = "test-fakes")]
+    SetUsbBusidForTest(Option<String>),
+    /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
+    #[cfg(feature = "test-fakes")]
+    PassiveTransportSnapshotForTest,
 }
 
 /// `SessionCore::on_event` 的輸出效果；由 actor executor 執行（sans-IO）。
@@ -736,6 +742,9 @@ pub struct SessionCore {
     released_reason: PyValue,
     /// agent Interactive Lease（P5-T14；`interactive_session_id` 由此導出）。
     lease: Option<InteractiveLease>,
+    /// p279：明確 close／detach 撤權的 TCP client lifetime；只供 mirror lease 簿記判斷。
+    /// Recovery／Clear 等保留既有 client lifetime 的 drain 不清此集合；EOF 或新 accept 才結算。
+    tcp_mirror_revocations: HashSet<(String, u64)>,
     /// 已到期 lease 的 tombstone（每 session FIFO 16，#54）。
     tombstones: Tombstones,
     /// 前景 op 的待辦（以 op_id 索引；回覆與狀態副作用於 `OpFinished` 套用）。
@@ -776,7 +785,7 @@ pub struct SessionCore {
     /// P6：human console 狀態（ownership、line editor、DeferredBuffer、human TX lane、回放保留）。
     human: crate::human_console::HumanConsoleState,
     /// P6 增補 #11：drain Phase 1 時的 human lease owner 與 timeout（05 §3.1 第 1 步）。
-    retained_human: Option<(String, f64)>,
+    retained_human: Option<(String, f64, Option<u64>)>,
     /// P6 Task 6：目前前景命令的 admission（`fg_finish` 依此 resume）。
     fg_adm: Option<FgAdmission>,
     /// P6 增補 #12：self-test suspend 的世代（drain Phase 1 重設 ownership 時遞增）；各 probe 的 suspend 旗標
@@ -1100,6 +1109,7 @@ impl SessionCore {
             released_at: None,
             released_reason: PyValue::Null,
             lease: None,
+            tcp_mirror_revocations: HashSet::new(),
             tombstones: Tombstones::new(),
             pending_ops: HashMap::new(),
             background: IndexMap::new(),
@@ -1367,6 +1377,7 @@ impl SessionCore {
                 | MailboxItem::Control(ControlEvent::FlashProbeReleased { .. })
                 | MailboxItem::Control(ControlEvent::FlashSyncMatched { .. })
                 | MailboxItem::Control(ControlEvent::FlashHolderGone { .. })
+                | MailboxItem::Control(ControlEvent::RecoveryStart { .. })
         )
     }
 
@@ -1385,6 +1396,7 @@ impl SessionCore {
                     | ControlEvent::WorkerStopped(_)
                     | ControlEvent::WorkerDrainTimeout { .. }
                     | ControlEvent::ShutdownFlushWaiters
+                    | ControlEvent::RecoveryStart { .. }
                     // S2-PAR-wp510r R3（設計 §3.1.7）：帳本紀錄的關閉終態（Pending 延後、Permanent 處理）。
                     | ControlEvent::CustodyTerminal { .. }
                     // S2-PAR-wp510r R4（設計 §3.1.7）：W6 的 offer 通知（Pending 延後、Permanent 只關閉）。
@@ -1493,6 +1505,9 @@ impl SessionCore {
                 MailboxItem::Control(ControlEvent::ShutdownGate { reply }) => {
                     self.flush_shutdown_queue();
                     effects.push(Effect::Reply(reply, Ok(pydict! { "ok" => true })));
+                }
+                MailboxItem::Control(ControlEvent::RecoveryStart { reply, .. }) => {
+                    let _ = reply.try_send(false);
                 }
                 _ => {}
             }
@@ -1659,6 +1674,22 @@ impl SessionCore {
                     .0
                     .extend(self.op_finished(op_id, epoch, outcome, now));
             }
+            MailboxItem::Control(ControlEvent::RecoveryStart {
+                op_id,
+                epoch,
+                reply,
+            }) => {
+                let current = !self.retired
+                    && !self.shutdown_requested
+                    && self.stop.is_none()
+                    && self.pending_open_stop.is_none()
+                    && self.generations.conn_epoch == Some(epoch)
+                    && self.pending_ops.contains_key(&op_id);
+                if current {
+                    self.invalidate_input(InvalidateReason::Recovery, &mut effects.0);
+                }
+                let _ = reply.try_send(current);
+            }
             MailboxItem::Control(ControlEvent::LoginFinished {
                 epoch,
                 fsm_gen,
@@ -1801,6 +1832,69 @@ impl SessionCore {
         PyValue::Dict(d)
     }
 
+    fn passive_transport_health(&self, now: Mono) -> Option<PyValue> {
+        if self.recovering
+            || self.stop.is_some()
+            || self.is_passthrough()
+            || !matches!(self.state, SessionState::Attached | SessionState::Ready)
+        {
+            return None;
+        }
+        let epoch = self.generations.conn_epoch?;
+        let input = self.deps.rx.passive_transport_snapshot(epoch, now)?;
+        let health = crate::transport_stall::classify_passive_transport(input)?;
+        let busid = if health.status
+            == crate::transport_stall::PassiveTransportStatus::StallSuspected
+        {
+            self.open_real_path
+                .as_deref()
+                .or(self.attached_real_path.as_deref())
+                .or(self.known_real_path.as_deref())
+                .and_then(|path| self.usb.usb_busid(path))
+        } else {
+            None
+        };
+        let hint = crate::transport_stall::passive_transport_hint(
+            health,
+            busid.as_deref(),
+            self.path_flavor == sw_pal::PalPathFlavor::Windows,
+        );
+        let evidence = match health.status {
+            crate::transport_stall::PassiveTransportStatus::RxQuiet => {
+                vec![PyValue::from("rx_silence")]
+            }
+            crate::transport_stall::PassiveTransportStatus::StallSuspected => vec![
+                PyValue::from("rx_silence"),
+                PyValue::from("confirmed_tx_without_rx"),
+            ],
+        };
+        let mut out = PyDict::new();
+        out.insert("status", PyValue::from(health.status.as_str()));
+        out.insert("evidence", PyValue::from(evidence));
+        out.insert(
+            "rx_age_s",
+            PyValue::Float(py_round(health.rx_age_s, 1)),
+        );
+        out.insert(
+            "tx_wait_s",
+            health
+                .tx_wait_s
+                .map(|wait| PyValue::Float(py_round(wait, 1)))
+                .unwrap_or(PyValue::Null),
+        );
+        out.insert(
+            "bridge_generation",
+            py_int(self.generations.bridge_generation as i128),
+        );
+        out.insert("busid", option_string(busid.as_deref()));
+        out.insert(
+            "corroboration",
+            PyValue::from("not_collected"),
+        );
+        out.insert("hint", PyValue::from(hint));
+        Some(PyValue::Dict(out))
+    }
+
     /// 02 §6.1 欄位順序的 `SessionPublic`＋SC-04 兩欄。
     pub fn public(&self, now: Mono, ctx: &PublicCtx) -> PyDict {
         let (rx_bytes, rx_rate) = if self.generations.conn_epoch.is_some() {
@@ -1886,6 +1980,9 @@ impl SessionCore {
             "bridge_generation",
             py_int(self.generations.bridge_generation as i128),
         );
+        if let Some(health) = self.passive_transport_health(now) {
+            out.insert("transport_health", health);
+        }
         out.insert("recovering", PyValue::from(self.recovering));
         out.insert(
             "interactive_session_id",
@@ -2941,6 +3038,16 @@ impl SessionCore {
             self.quiet_since = None;
         }
         self.state = state;
+        if !self.is_passthrough()
+            && matches!(self.state, SessionState::Attached | SessionState::Ready)
+        {
+            if let Some(epoch) = self.generations.conn_epoch {
+                self.deps.rx.start_transport_monitoring(epoch);
+            }
+        } else {
+            self.deps.rx.stop_transport_monitoring();
+        }
+        self.sync_tcp_console_lease(now);
     }
 
     fn set_last_error(&mut self, error: Option<String>, detail: Option<String>) {
@@ -3694,6 +3801,29 @@ impl SessionCore {
             SessionRequest::ForceStateForTest(state) => {
                 self.set_state(state, now);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::SetUsbBusidForTest(busid) => {
+                self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::PassiveTransportSnapshotForTest => {
+                let snapshot = self
+                    .generations
+                    .conn_epoch
+                    .and_then(|epoch| self.deps.rx.passive_transport_snapshot(epoch, now));
+                vec![Effect::Reply(
+                    reply,
+                    Ok(pydict! {
+                        "monitoring" => PyValue::from(snapshot.is_some()),
+                        "tx_finish_count" => py_int(self.deps.rx.passive_tx_finish_count_for_test() as i128),
+                        "first_unanswered_tx_mono" => snapshot
+                            .and_then(|input| input.first_unanswered_tx_mono)
+                            .map(|value| py_int(value as i128))
+                            .unwrap_or(PyValue::Null),
+                    }),
+                )]
             }
             SessionRequest::InteractiveSend {
                 interactive_id,
@@ -6573,6 +6703,7 @@ impl SessionCore {
         {
             return Vec::new();
         }
+        self.sync_tcp_console_lease(now);
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
@@ -7456,15 +7587,23 @@ impl SessionCore {
     // ---------------- lease ----------------
 
     /// 開新 lease：owner_gen 遞增（舊 LeaseOwner job 由 fence `OwnerMismatch` 撤銷）。
-    fn open_lease(
+    fn open_lease(&mut self, owner: &str, timeout_s: f64, recovery_mode: bool, now: Mono) -> String {
+        self.open_lease_with_tcp_mirror(owner, timeout_s, recovery_mode, now, None)
+    }
+
+    /// 開啟保留的 lease；TCP mirror 沿用原 client lifetime，LeaseIndex 仍在 Reply 前發布。
+    fn open_lease_with_tcp_mirror(
         &mut self,
         owner: &str,
         timeout_s: f64,
         recovery_mode: bool,
         now: Mono,
+        mirror_client_lifetime: Option<u64>,
     ) -> String {
+        // 既有授權路徑重授仍登記的 TCP client 時清除撤權；marker 仍只取呼叫端傳入值。
+        self.clear_tcp_mirror_revocation_for_human_owner(owner);
         let id = self.next_uuid();
-        let lease = InteractiveLease::new(
+        let mut lease = InteractiveLease::new(
             id.clone(),
             owner.to_string(),
             self.wall_iso(),
@@ -7472,13 +7611,17 @@ impl SessionCore {
             now,
             recovery_mode,
         );
+        lease.mirror_client_lifetime = mirror_client_lifetime;
         self.lease = Some(lease);
         self.bump_owner_gen();
         // P6：`_open_interactive_locked` → `bridge.set_interactive_owner(owner)`；全域 LeaseIndex 先於 Reply（07 Task 7）。
         self.human_set_owner(Some(owner));
-        self.lease_index(LeaseIndexOp::Insert {
-            interactive_id: id.clone(),
-        });
+        let index = if mirror_client_lifetime.is_some() {
+            LeaseIndexOp::InsertTcpMirror { interactive_id: id.clone() }
+        } else {
+            LeaseIndexOp::Insert { interactive_id: id.clone() }
+        };
+        self.lease_index(index);
         id
     }
 
@@ -7713,6 +7856,9 @@ impl SessionCore {
     fn interactive_close(&mut self, interactive_id: &str) -> PyDict {
         if !self.lease_matches(interactive_id) {
             return self.lease_lookup_error(interactive_id);
+        }
+        if let Some(lease) = self.lease.as_ref().cloned() {
+            self.mark_tcp_mirror_revoked_for_lease(&lease);
         }
         self.close_lease(false);
         pydict! { "ok" => true, "interactive_id" => interactive_id }
@@ -9537,6 +9683,14 @@ impl SessionCore {
     pub(crate) fn self_test_pre_probe(&self, ctx: &SelfTestCtx) -> Result<PyDict, NeedProbe> {
         let now = ctx.now;
         let session = self.session_value(now);
+        let transport_stall = match &session {
+            PyValue::Dict(session) => session.get("transport_health").filter(|health| {
+                matches!(health, PyValue::Dict(health)
+                    if health.get("status").and_then(PyValue::as_str) == Some("stall_suspected"))
+            }),
+            _ => None,
+        }
+        .cloned();
         if self.state == SessionState::Released {
             let (pids, unknown) = match &ctx.holder {
                 Some(holder) => (holder.pids.clone(), holder.holder_unknown),
@@ -9708,6 +9862,26 @@ impl SessionCore {
                     {
                         extra.push(("rx_bytes_last_10s", py_int(flood as i128)));
                         ("RX_FLOOD", "wait")
+                    } else if let Some(health) = transport_stall.as_ref() {
+                        if self.quiet.quiet_active(now)
+                            || self.quiet.boot_evidence_wait_active(now)
+                        {
+                            ("AUTOBOOT_QUIET", "wait")
+                        } else if self.self_test_busy(now) {
+                            let classification = if self
+                                .lease
+                                .as_ref()
+                                .is_some_and(|lease| !lease.is_human() && !lease.expired(now))
+                            {
+                                "SESSION_INTERACTIVE_BUSY"
+                            } else {
+                                "SESSION_BUSY"
+                            };
+                            (classification, "wait")
+                        } else {
+                            extra.push(("transport_health", health.clone()));
+                            ("TRANSPORT_STALL", "check_host_transport")
+                        }
                     } else {
                         ("ATTACHED_NOT_READY", "console_attach")
                     }
@@ -9719,8 +9893,14 @@ impl SessionCore {
                 "session" => session.clone(),
             };
             Self::extend_pairs(&mut out, bridge_keys());
+            let transport_first = classification == "TRANSPORT_STALL";
+            if transport_first {
+                Self::extend_pairs(&mut out, extra.clone());
+            }
             out.insert("recommended_action", PyValue::from(action));
-            Self::extend_pairs(&mut out, extra);
+            if !transport_first {
+                Self::extend_pairs(&mut out, extra);
+            }
             Self::extend_pairs(&mut out, lease_ctx.clone());
             return Ok(out);
         }
@@ -9728,6 +9908,11 @@ impl SessionCore {
         // （self-test gate 不豁免），非同步 reboot 的證據等待（G8，#243）同樣不送 nonce probe。
         if self.quiet.quiet_active(now) || self.quiet.boot_evidence_wait_active(now) {
             return Ok(simple("AUTOBOOT_QUIET", "wait", Vec::new()));
+        }
+        if let Some(health) = transport_stall.filter(|_| !self.self_test_busy(now)) {
+            let mut extra = bridge_keys();
+            extra.push(("transport_health", health));
+            return Ok(simple("TRANSPORT_STALL", "check_host_transport", extra));
         }
         Err(NeedProbe {
             probe: String::new(),
@@ -10096,6 +10281,8 @@ pub struct PtyInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseIndexOp {
     Insert { interactive_id: String },
+    /// p279：索引仍可解析一般 RPC，但供 daemon 交接摘要辨識不應發布 Lease admission flag 的 TCP mirror。
+    InsertTcpMirror { interactive_id: String },
     Remove { interactive_id: String },
 }
 

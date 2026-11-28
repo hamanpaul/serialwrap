@@ -12,6 +12,99 @@ use crate::Mono;
 
 /// `TRANSPORT_STALL_MIN_RX_AGE_S`（30 s）。
 const TRANSPORT_STALL_MIN_RX_AGE_NS: Mono = 30_000_000_000;
+pub const PASSIVE_RX_QUIET_NS: Mono = 60_000_000_000;
+pub const PASSIVE_TX_WAIT_NS: Mono = 10_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassiveTransportStatus {
+    RxQuiet,
+    StallSuspected,
+}
+
+impl PassiveTransportStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RxQuiet => "rx_quiet",
+            Self::StallSuspected => "stall_suspected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassiveTransportInput {
+    pub last_rx_mono: Option<Mono>,
+    pub first_unanswered_tx_mono: Option<Mono>,
+    pub now: Mono,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassiveTransportHealth {
+    pub status: PassiveTransportStatus,
+    pub rx_age_s: f64,
+    pub tx_wait_s: Option<f64>,
+}
+
+/// 被動診斷：曾有 RX 且靜默 ≥ 60 秒才標記；確認 TX 後再等待 ≥ 10 秒且仍無 RX，才升為疑似停流。
+pub fn classify_passive_transport(
+    input: PassiveTransportInput,
+) -> Option<PassiveTransportHealth> {
+    let last_rx = input.last_rx_mono?;
+    if input.now < last_rx || input.now.saturating_sub(last_rx) < PASSIVE_RX_QUIET_NS {
+        return None;
+    }
+    let rx_age_s = input.now.saturating_sub(last_rx) as f64 / 1_000_000_000.0;
+    let tx_wait_s = input.first_unanswered_tx_mono.and_then(|tx| {
+        if input.now < tx || input.now.saturating_sub(tx) < PASSIVE_TX_WAIT_NS {
+            return None;
+        }
+        Some(input.now.saturating_sub(tx) as f64 / 1_000_000_000.0)
+    });
+    Some(PassiveTransportHealth {
+        status: if tx_wait_s.is_some() {
+            PassiveTransportStatus::StallSuspected
+        } else {
+            PassiveTransportStatus::RxQuiet
+        },
+        rx_age_s,
+        tx_wait_s,
+    })
+}
+
+/// BC-21 的被動提示：未做 kernel／USB 佐證；Windows 不輸出 Linux `sysfs` 復原指令。
+pub fn passive_transport_hint(
+    health: PassiveTransportHealth,
+    busid: Option<&str>,
+    windows: bool,
+) -> String {
+    let rx_age = py_repr_float(py_round(health.rx_age_s, 1));
+    match health.status {
+        PassiveTransportStatus::RxQuiet => format!(
+            "本 bridge 世代已連續 {rx_age} 秒無 RX；尚未有已滿 10 秒觀測窗的有效確認 TX witness，僅標記 RX 靜默，未宣稱 transport 故障。"
+        ),
+        PassiveTransportStatus::StallSuspected => {
+            let tx_wait = py_repr_float(py_round(health.tx_wait_s.unwrap_or(0.0), 1));
+            let base = format!(
+                "觀測到本 bridge 世代 {rx_age} 秒無 RX，既有已確認 TX 完成後 {tx_wait} 秒仍無 RX；\
+                 疑似 transport stall，但未收集 kernel／USB 佐證，尚未證實故障原因。亦可能是 DUT 斷電、當機或程式停止回覆。"
+            );
+            if windows {
+                return format!(
+                    "{base} 請先檢查 DUT 電源、COM 裝置與 USB 連線；需要復原時以 Windows 裝置管理方式重新連接裝置。"
+                );
+            }
+            match busid.filter(|busid| !busid.is_empty()) {
+                Some(busid) => format!(
+                    "{base} 請先以 dmesg 核對 host USB／usbip 證據，再視情況人工執行：sudo sh -c \
+                     'echo 0 > /sys/bus/usb/devices/{busid}/authorized; echo 1 > /sys/bus/usb/devices/{busid}/authorized'\
+                     （usbip 環境亦可 detach/attach 後重新連接）。"
+                ),
+                None => format!(
+                    "{base} 請先以 dmesg 核對 host USB／usbip 證據，並依實際裝置身分選擇人工重新列舉方式。"
+                ),
+            }
+        }
+    }
+}
 
 /// `PROMPT_UNAVAILABLE`、`LOGIN_PROMPT_TIMEOUT`、`*_PROMPT_TIMEOUT`。
 pub fn is_transport_refinable_error(err: &str) -> bool {
