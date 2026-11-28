@@ -9,13 +9,14 @@
   propose           依固定公式由兩平台基線統計產生凍結提案
   freeze            一次凍結兩平台延後項，改寫門檻檔並附加 owner-decisions addenda
   check             檢查門檻檔於指定 run 起點是否已凍結且欄位完整
+  init-candidate-ledger 一次性複製 OD-109 歷史並排他建立完整檢查點
   register-candidate 候選長跑開跑前登記（append-only ledger）；未凍結者拒絕
 
 本模組可 import yaml 與 `realhw.acceptance.gate`；不得 import 後續階段的模組，也不得讀取後續階段才產生的證據清單。
 
-候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 在持鎖時驗證整份
-ledger 與檢查點相符後才追加，並回傳更新後的檢查點；CLI JSON 以 `ledger_checkpoint: {sha256, records}` 輸出。
-正式帳本位置與檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。
+候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 可使用檢查點 JSON 檔或
+明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；檢查點檔模式會原子更新檢查點。正式帳本位置與
+檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import math
 import os
 import statistics
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -43,6 +45,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ACCEPTANCE = Path(__file__).with_name("longrun_acceptance.yaml")
 LEDGER_PATH = REPO_ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
 CHECKER_PATH = REPO_ROOT / "tests" / "acceptance" / "check_evidence_index.py"
+INITIAL_LEDGER_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
+INITIAL_LEDGER_RECORDS = 2
 
 DEFERRED_KEYS: tuple[str, ...] = ("resources", "min_effective_load", "comparison_uncertainty")
 PLATFORMS: tuple[str, ...] = ("linux", "windows")
@@ -143,6 +147,20 @@ def _require_iso(value: str, *, name: str) -> dt.datetime:
     return parsed
 
 
+def _require_aware_iso(value: str, *, name: str) -> dt.datetime:
+    """需要寫入候選 ledger 的時刻必須明確帶時區；回傳解析值但保留呼叫端原字串寫入。"""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} 必須是含時區的 ISO 8601 時間：{value!r}")
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"{name} 必須是含時區的 ISO 8601 時間：{value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{name} 必須是含時區的 ISO 8601 時間：{value!r}")
+    return parsed
+
+
 def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -214,9 +232,135 @@ def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
             raise ValueError(f"ledger 第 {number} 行缺少有效 run_id")
         if run_id in seen:
             raise ValueError(f"ledger 第 {number} 行 run_id 重複：{run_id}")
+        _require_aware_iso(row.get("started_at"), name=f"ledger 第 {number} 行 started_at")
         seen.add(run_id)
         rows.append(row)
     return rows
+
+
+def _path_identity(path: Path) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _checkpoint_document(ledger_path: Path, sha256: str, records: int) -> dict[str, Any]:
+    return {
+        "format_version": 1,
+        "ledger_path": str(Path(ledger_path).resolve()),
+        "sha256": sha256,
+        "records": records,
+    }
+
+
+def _checkpoint_bytes(ledger_path: Path, sha256: str, records: int) -> bytes:
+    return (_canon(_checkpoint_document(ledger_path, sha256, records)) + b"\n")
+
+
+def read_candidate_checkpoint(checkpoint_file: Path, *, ledger_path: Path) -> dict[str, Any]:
+    """唯讀載入完整帳本檢查點，並確認檔案記錄的帳本路徑與呼叫端相同。
+
+    檢查點 JSON 格式為 `{"format_version":1,"ledger_path":"<絕對路徑>","sha256":"<小寫 SHA-256>","records":N}`。
+    此函式只驗證檢查點結構與帳本身分；呼叫 `read_candidate_ledger` 的 consumer 仍須驗證整本帳本。
+    """
+    checkpoint_path = Path(checkpoint_file)
+    try:
+        raw = checkpoint_path.read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"候選開跑檢查點無法解析：{checkpoint_path.name}：{exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("候選開跑檢查點必須是 JSON 物件")
+    sha256 = doc.get("sha256")
+    records = doc.get("records")
+    checkpoint_ledger = doc.get("ledger_path")
+    if isinstance(doc.get("format_version"), bool) or doc.get("format_version") != 1:
+        raise ValueError("候選開跑檢查點 format_version 必須為 1")
+    if (not isinstance(sha256, str) or len(sha256) != 64
+            or any(char not in "0123456789abcdef" for char in sha256)):
+        raise ValueError("候選開跑檢查點 sha256 必須是小寫 SHA-256")
+    if not isinstance(records, int) or isinstance(records, bool) or records < 0:
+        raise ValueError("候選開跑檢查點 records 必須是非負整數")
+    if (not isinstance(checkpoint_ledger, str) or not Path(checkpoint_ledger).is_absolute()
+            or _path_identity(Path(checkpoint_ledger)) != _path_identity(ledger_path)):
+        raise ValueError("候選開跑檢查點 ledger_path 與指定帳本不符")
+    return {"sha256": sha256, "records": records}
+
+
+def _write_exclusive_bytes(path: Path, raw: bytes) -> None:
+    path = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(Path(path), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str, Any]:
+    """一次性以 bytes 複製 OD-109 歷史並排他建立完整檢查點，任一目的檔存在即拒收。
+
+    初始來源必須仍符合 `INITIAL_LEDGER_SHA256` 與 `INITIAL_LEDGER_RECORDS`。帳本與 JSON 檢查點皆以
+    `O_EXCL` 建立並 fsync；檢查點含 format_version、ledger_path、sha256、records。正式路徑由 T6／T14B
+    決定。若程序在兩檔建立之間中斷，保留已建立檔案並停止重試；不得覆寫或回到初始檢查點。
+    """
+    ledger_path = Path(ledger_path)
+    checkpoint_file = Path(checkpoint_file)
+    if _path_identity(ledger_path) == _path_identity(checkpoint_file):
+        raise ValueError("ledger 與 checkpoint-file 必須是不同路徑")
+    if ledger_path.exists() or ledger_path.is_symlink() or checkpoint_file.exists() or checkpoint_file.is_symlink():
+        raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
+
+    raw = LEDGER_PATH.read_bytes()
+    rows = read_candidate_ledger(
+        LEDGER_PATH,
+        history_sha256=INITIAL_LEDGER_SHA256,
+        history_records=INITIAL_LEDGER_RECORDS,
+    )
+    if len(rows) != INITIAL_LEDGER_RECORDS or _sha256_bytes(raw) != INITIAL_LEDGER_SHA256:
+        raise ValueError("repo 內 OD-109 初始歷史 SHA 或筆數不符；拒絕初始化")
+
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+    _write_exclusive_bytes(ledger_path, raw)
+    _fsync_directory(ledger_path.parent)
+    _write_exclusive_bytes(
+        checkpoint_file,
+        _checkpoint_bytes(ledger_path, INITIAL_LEDGER_SHA256, INITIAL_LEDGER_RECORDS),
+    )
+    _fsync_directory(checkpoint_file.parent)
+    return {
+        "ledger_checkpoint": {"sha256": INITIAL_LEDGER_SHA256, "records": INITIAL_LEDGER_RECORDS}
+    }
+
+
+def _replace_checkpoint(checkpoint_file: Path, ledger_path: Path, sha256: str, records: int) -> None:
+    checkpoint_file = Path(checkpoint_file)
+    checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{checkpoint_file.name}.", suffix=".tmp",
+                                              dir=checkpoint_file.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(_checkpoint_bytes(ledger_path, sha256, records))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, checkpoint_file)
+        _fsync_directory(checkpoint_file.parent)
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 @contextlib.contextmanager
@@ -821,18 +965,21 @@ def check_frozen_before(acceptance_path: Path, run_started_at: str) -> list[str]
 
 def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: str, run_id: str, started_at: str,
                              ledger_path: Path = LEDGER_PATH, history_sha256: str | None = None,
-                             history_records: int | None = None) -> dict[str, Any]:
+                             history_records: int | None = None,
+                             checkpoint_file: Path | None = None) -> dict[str, Any]:
     """候選長跑開跑前登記；成功回傳 `record` 與更新後的 `ledger_checkpoint`。
 
-    `history_sha256`／`history_records` 必須精確核對 append 前完整 ledger 的 bytes 與紀錄筆數。首次使用 OD-109
-    歷史時以既有 SHA 與兩筆為第一個檢查點；成功後回傳格式為
+    `checkpoint_file` 與 `history_sha256`／`history_records` 二擇一。檢查點檔為 JSON，含 format_version、
+    ledger_path（絕對路徑）、sha256 與 records；在 ledger 鎖內讀取並核對帳本全文後才追加。舊的明確 SHA／筆數
+    介面保留。首次使用 OD-109 歷史時以既有 SHA 與兩筆為第一個檢查點；成功後回傳格式為
     `{"record": {...}, "ledger_checkpoint": {"sha256": "<小寫 SHA-256>", "records": <整數>}}`，
-    呼叫端須保存新檢查點並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的
-    `record`、`ledger_checkpoint` 欄位。
+    檢查點模式會在 append fsync 後，以同目錄 tmp、fsync 與 `os.replace` 原子更新檢查點。呼叫端須保存新檢查點
+    並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
 
     缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。查重、檢查點核對、
     凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。正式帳本位置及檢查點保存由 T6／T14B
-    透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。
+    透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。寫入 ledger 的 `started_at`
+    必須是含時區 ISO 8601；原字串原樣寫入。`now`、`run_started_at` 等其他 P2 參數維持原解析語意。
     """
     if item_id not in CANDIDATE_LONGRUN_ITEMS:
         raise ValueError(f"未知候選長跑項目：{item_id}")
@@ -840,10 +987,21 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
         raise ValueError(f"{item_id} 只能登記於 {CANDIDATE_LONGRUN_ITEMS[item_id]}，不得登記於 {platform}")
     if not isinstance(run_id, str) or not run_id.strip():
         raise ValueError("run_id 必須是非空字串")
-    _require_iso(started_at, name="started_at")
+    _require_aware_iso(started_at, name="started_at")
     ledger_path = Path(ledger_path)
+    checkpoint_path = Path(checkpoint_file) if checkpoint_file is not None else None
+    has_sha = history_sha256 is not None
+    has_records = history_records is not None
+    if checkpoint_path is not None and (has_sha or has_records):
+        raise ValueError("--checkpoint-file 與 --history-sha256／--history-records 必須二擇一")
+    if checkpoint_path is None and has_sha != has_records:
+        raise ValueError("--history-sha256 與 --history-records 必須同時提供")
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with _ledger_lock(ledger_path):
+        if checkpoint_path is not None:
+            checkpoint = read_candidate_checkpoint(checkpoint_path, ledger_path=ledger_path)
+            history_sha256 = checkpoint["sha256"]
+            history_records = checkpoint["records"]
         existing_rows = read_candidate_ledger(
             ledger_path, history_sha256=history_sha256, history_records=history_records
         )
@@ -871,6 +1029,8 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
             os.fsync(stream.fileno())
         new_ledger_sha256 = _sha256_file(ledger_path)
         new_ledger_records = len(existing_rows) + 1
+        if checkpoint_path is not None:
+            _replace_checkpoint(checkpoint_path, ledger_path, new_ledger_sha256, new_ledger_records)
     return {
         "record": record,
         "ledger_checkpoint": {"sha256": new_ledger_sha256, "records": new_ledger_records},
@@ -936,6 +1096,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--acceptance", required=True, type=Path)
     p_check.add_argument("--run-started-at", required=True)
 
+    p_init = sub.add_parser("init-candidate-ledger", help="一次性建立 OD-109 候選帳本與初始檢查點")
+    p_init.add_argument("--ledger", required=True, type=Path)
+    p_init.add_argument("--checkpoint-file", required=True, type=Path)
+
     p_register = sub.add_parser("register-candidate", help="候選長跑開跑前登記")
     p_register.add_argument("--acceptance", required=True, type=Path)
     p_register.add_argument("--item", required=True)
@@ -945,6 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_register.add_argument("--ledger", type=Path, default=LEDGER_PATH)
     p_register.add_argument("--history-sha256")
     p_register.add_argument("--history-records", type=int)
+    p_register.add_argument("--checkpoint-file", type=Path)
     return parser
 
 
@@ -1002,11 +1167,17 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": not violations, "violations": violations})
             return 1 if violations else 0
 
+        if args.command == "init-candidate-ledger":
+            initialized = init_candidate_ledger(args.ledger, args.checkpoint_file)
+            _emit({"ok": True, "checkpoint_file": str(args.checkpoint_file), **initialized})
+            return 0
+
         if args.command == "register-candidate":
             registration = register_candidate_start(args.acceptance, item_id=args.item, platform=args.platform,
                                                    run_id=args.run_id, started_at=args.started_at,
                                                    ledger_path=args.ledger, history_sha256=args.history_sha256,
-                                                   history_records=args.history_records)
+                                                   history_records=args.history_records,
+                                                   checkpoint_file=args.checkpoint_file)
             _emit({"ok": True, **registration})
             return 0
     except Od09Error as exc:

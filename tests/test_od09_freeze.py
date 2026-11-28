@@ -138,6 +138,27 @@ def _empty_ledger_checkpoint_kwargs() -> dict[str, object]:
     return {"history_sha256": hashlib.sha256(b"").hexdigest(), "history_records": 0}
 
 
+def _run_od09_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
+    import os
+
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    return subprocess.run(
+        [sys.executable, "-m", "realhw.acceptance.od09_freeze", *(str(arg) for arg in args)],
+        cwd=ROOT,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+def _cli_json(result: subprocess.CompletedProcess[str]) -> dict:
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
 def _make_proposal(env):
     od09 = _od09()
     return od09.propose(env.linux_stats, env.windows_stats, baseline_gates=env.baseline_gates,
@@ -804,6 +825,251 @@ def test_register_candidate_after_freeze_appends(tmp_path):
     assert env.ledger.read_bytes() == before
 
 
+@pytest.mark.process_rpc
+def test_candidate_checkpoint_cli_lifecycle_and_fail_closed(tmp_path):
+    """CLI 初始化與兩次登記更新檢查點；遺失、過期、重複與崩潰尾段一律拒收。"""
+    env = _new_env(tmp_path / "normal")
+    _freeze(env)
+    ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.checkpoint.json"
+    init = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert init.returncode == 0, init.stderr
+    initial_doc = _cli_json(init)
+    initial_checkpoint_bytes = checkpoint.read_bytes()
+    initial_checkpoint = json.loads(initial_checkpoint_bytes)
+    source_history = _candidate_history_bytes()
+    assert ledger.read_bytes() == source_history
+    assert initial_doc["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(source_history).hexdigest(),
+        "records": 2,
+    }
+    assert initial_checkpoint["ledger_path"] == str(ledger.resolve())
+    assert initial_checkpoint["sha256"] == initial_doc["ledger_checkpoint"]["sha256"]
+    assert initial_checkpoint["records"] == initial_doc["ledger_checkpoint"]["records"]
+
+    def register(run_id: str, started_at: str, checkpoint_path: Path = checkpoint):
+        return _run_od09_cli(
+            "register-candidate", "--acceptance", env.acceptance,
+            "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+            "--run-id", run_id, "--started-at", started_at,
+            "--ledger", ledger, "--checkpoint-file", checkpoint_path,
+        )
+
+    first = register("checkpoint-run-1", "2026-11-22T07:08:09+08:00")
+    assert first.returncode == 0, first.stderr
+    first_doc = _cli_json(first)
+    first_checkpoint_bytes = checkpoint.read_bytes()
+    first_checkpoint = json.loads(first_checkpoint_bytes)
+    assert first_doc["ledger_checkpoint"]["records"] == 3
+    assert first_checkpoint["sha256"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
+    assert first_checkpoint["records"] == 3
+    assert first_doc["record"]["started_at"] == "2026-11-22T07:08:09+08:00"
+
+    second = register("checkpoint-run-2", "2026-11-22T08:09:10+08:00")
+    assert second.returncode == 0, second.stderr
+    second_doc = _cli_json(second)
+    second_checkpoint_bytes = checkpoint.read_bytes()
+    second_checkpoint = json.loads(second_checkpoint_bytes)
+    assert second_doc["ledger_checkpoint"]["records"] == 4
+    assert second_checkpoint["sha256"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
+    assert second_checkpoint["records"] == 4
+    assert second_checkpoint_bytes != first_checkpoint_bytes != initial_checkpoint_bytes
+
+    checkpoint_before = checkpoint.read_bytes()
+    ledger_before = ledger.read_bytes()
+    both_groups = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "both-checkpoint-groups", "--started-at", "2026-11-22T09:10:11+00:00",
+        "--ledger", ledger, "--checkpoint-file", checkpoint,
+        "--history-sha256", second_checkpoint["sha256"],
+        "--history-records", str(second_checkpoint["records"]),
+    )
+    assert both_groups.returncode != 0
+    neither_group = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "neither-checkpoint-group", "--started-at", "2026-11-22T09:10:11+00:00",
+        "--ledger", ledger,
+    )
+    assert neither_group.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    other_ledger = tmp_path / "other" / "candidate_longrun_starts.ndjson"
+    other_checkpoint = tmp_path / "other" / "candidate_longrun_starts.checkpoint.json"
+    other_init = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", other_ledger, "--checkpoint-file", other_checkpoint
+    )
+    assert other_init.returncode == 0, other_init.stderr
+    wrong_ledger_checkpoint = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "wrong-ledger-checkpoint", "--started-at", "2026-11-22T09:10:11+00:00",
+        "--ledger", ledger, "--checkpoint-file", other_checkpoint,
+    )
+    assert wrong_ledger_checkpoint.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    from tools.stage3 import od09_consume
+
+    assert od09_consume.earliest_candidate_start(
+        {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
+    ) == "2026-11-21T10:46:00+00:00"
+
+    ledger_before = ledger.read_bytes()
+    checkpoint_before = checkpoint.read_bytes()
+    naive = register("naive-run", "2026-11-22T09:10:11")
+    assert naive.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    duplicate = register("checkpoint-run-1", "2026-11-22T10:11:12+00:00")
+    assert duplicate.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    stale_checkpoint = tmp_path / "managed" / "stale.checkpoint.json"
+    stale_checkpoint.write_bytes(initial_checkpoint_bytes)
+    stale = register("stale-checkpoint-run", "2026-11-22T10:11:12+00:00", stale_checkpoint)
+    assert stale.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    checkpoint_before_loss = checkpoint.read_bytes()
+    ledger.unlink()
+    missing_register = register("missing-ledger-run", "2026-11-22T10:11:12+00:00")
+    assert missing_register.returncode != 0
+    assert not ledger.exists()
+    missing_init = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert missing_init.returncode != 0
+    assert not ledger.exists()
+    assert checkpoint.read_bytes() == checkpoint_before_loss
+
+
+@pytest.mark.process_rpc
+def test_candidate_checkpoint_cli_refuses_existing_files_and_unanchored_tail(tmp_path):
+    """初始化採排他建立；帳本已有未錨定尾段時 registration fail closed。"""
+    existing_ledger = tmp_path / "existing-ledger.ndjson"
+    existing_checkpoint = tmp_path / "existing-checkpoint.json"
+    existing_ledger.write_bytes(b"ledger sentinel\n")
+    ledger_before = existing_ledger.read_bytes()
+    rejected = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", existing_ledger,
+        "--checkpoint-file", existing_checkpoint,
+    )
+    assert rejected.returncode != 0
+    assert existing_ledger.read_bytes() == ledger_before
+    assert not existing_checkpoint.exists()
+
+    existing_ledger.unlink()
+    existing_checkpoint.write_bytes(b"checkpoint sentinel\n")
+    checkpoint_before = existing_checkpoint.read_bytes()
+    rejected = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", existing_ledger,
+        "--checkpoint-file", existing_checkpoint,
+    )
+    assert rejected.returncode != 0
+    assert not existing_ledger.exists()
+    assert existing_checkpoint.read_bytes() == checkpoint_before
+
+    env = _new_env(tmp_path / "crash")
+    _freeze(env)
+    ledger = tmp_path / "crash-managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "crash-managed" / "candidate_longrun_starts.checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    checkpoint_before_tail = checkpoint.read_bytes()
+    row = {
+        "acceptance_revision": "2026-11-21.1",
+        "acceptance_sha256": "e647d9080b8d19c66e78d9aff3e9d4379a2db6aaa3a2f278704d28389be5efe7",
+        "item_id": "S1B-L3-MIXED-48H-WINDOWS",
+        "platform": "windows",
+        "run_id": "crash-window-unanchored-run",
+        "started_at": "2026-11-22T00:00:00+00:00",
+    }
+    with ledger.open("ab") as stream:
+        stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
+        stream.flush()
+    ledger_before_reject = ledger.read_bytes()
+    rejected = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "after-crash-window", "--started-at", "2026-11-22T01:00:00+00:00",
+        "--ledger", ledger, "--checkpoint-file", checkpoint,
+    )
+    assert rejected.returncode != 0
+    assert ledger.read_bytes() == ledger_before_reject
+    assert checkpoint.read_bytes() == checkpoint_before_tail
+
+
+@pytest.mark.process_rpc
+def test_timezone_registration_is_consumable_and_naive_attempt_is_atomic(tmp_path):
+    """帶時區的真實 CLI 登記可交由 consumer 讀取；naive 登記不改帳本或檢查點。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    registered = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "timezone-integration-run", "--started-at", "2026-11-22T12:34:56+08:00",
+        "--ledger", ledger, "--checkpoint-file", checkpoint,
+    )
+    assert registered.returncode == 0, registered.stderr
+    registration = _cli_json(registered)
+    assert registration["record"]["started_at"] == "2026-11-22T12:34:56+08:00"
+    from tools.stage3 import od09_consume
+
+    assert od09_consume.earliest_candidate_start(
+        {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
+    ) == "2026-11-21T10:46:00+00:00"
+
+    ledger_before = ledger.read_bytes()
+    checkpoint_before = checkpoint.read_bytes()
+    rejected = _run_od09_cli(
+        "register-candidate", "--acceptance", env.acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "naive-integration-run", "--started-at", "2026-11-22T13:00:00",
+        "--ledger", ledger, "--checkpoint-file", checkpoint,
+    )
+    assert rejected.returncode != 0
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_naive_started_at_without_write(tmp_path):
+    """registration 不得把無時區 started_at 寫入帳本。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    ledger_before = env.ledger.read_bytes()
+    od09 = _od09()
+    with pytest.raises(ValueError):
+        od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="naive-started-at",
+            started_at="2026-11-22T12:34:56",
+            ledger_path=env.ledger,
+            **_candidate_history_anchor_kwargs(),
+        )
+    assert env.ledger.read_bytes() == ledger_before == history
+
+
 @pytest.mark.memory_only
 def test_register_candidate_rejects_uncheckpointed_tail(tmp_path):
     """前一檢查點之後已追加紀錄時，不得沿用舊檢查點繼續登記。"""
@@ -1194,6 +1460,10 @@ def test_od09_procedure_doc():
     assert "checkout 外" in text
     assert "ledger_checkpoint.sha256" in text
     assert "ledger_checkpoint.records" in text
+    assert not any(
+        line.startswith(("if ", "cp ", "mkdir ", "test "))
+        for line in _doc_bash_lines()
+    )
 
     od09 = _od09()
     parser = od09.build_parser()
@@ -1245,52 +1515,65 @@ def _doc_bash_lines() -> list[str]:
 
 @pytest.mark.process_rpc
 def test_od09_runbook_registration_example_executes_with_nonempty_history(tmp_path):
-    """現行 runbook 登記範例以非空 OD-109 歷史實際執行並回傳完整檢查點。"""
+    """現行 runbook 的初始化與登記兩個命令以 CLI 子程序實際執行。"""
     import os
 
     env = _new_env(tmp_path)
     _freeze(env)
-    history = _seed_candidate_history(env)
-    initial_anchor = _candidate_history_anchor_kwargs()
+    ledger = tmp_path / "runbook" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "runbook" / "candidate_longrun_starts.checkpoint.json"
     run_started_at = fakes_od09.ts(22, 0)
-    command = next(
+    init_command = next(
+        line for line in _doc_bash_lines()
+        if line.startswith("python3 -m realhw.acceptance.od09_freeze init-candidate-ledger ")
+    )
+    register_command = next(
         line for line in _doc_bash_lines()
         if line.startswith("python3 -m realhw.acceptance.od09_freeze register-candidate ")
     )
-    words = shlex.split(command)
-    assert "--ledger" in words
-    assert "--history-sha256" in words
-    assert "--history-records" in words
+    init_words = shlex.split(init_command)
+    register_words = shlex.split(register_command)
+    assert "--checkpoint-file" in init_words
+    assert "--checkpoint-file" in register_words
+    assert "--history-sha256" not in register_words
+    assert "--history-records" not in register_words
     substitutions = {
         "$ACCEPTANCE": str(env.acceptance),
-        "$OD09_LEDGER": str(env.ledger),
-        "$OD09_HISTORY_SHA256": str(initial_anchor["history_sha256"]),
-        "$OD09_HISTORY_RECORDS": str(initial_anchor["history_records"]),
+        "$OD09_LEDGER": str(ledger),
+        "$OD09_CHECKPOINT": str(checkpoint),
         "$RUN_ID": "runbook-example-run",
         "$RUN_STARTED_AT": run_started_at,
     }
-    args = [substitutions.get(word, word) for word in words[3:]]
     child_env = os.environ.copy()
     existing_pythonpath = child_env.get("PYTHONPATH")
     child_env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    init_args = [substitutions.get(word, word) for word in init_words[3:]]
+    init_result = subprocess.run(
+        [sys.executable, "-m", "realhw.acceptance.od09_freeze", *init_args],
+        cwd=ROOT, env=child_env, capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert init_result.returncode == 0, init_result.stderr
+    init_output = json.loads(init_result.stdout)
+    assert init_output["ledger_checkpoint"] == {"sha256": _LEGACY_CANDIDATE_HISTORY_SHA256, "records": 2}
+
+    register_args = [substitutions.get(word, word) for word in register_words[3:]]
     result = subprocess.run(
-        [sys.executable, "-m", "realhw.acceptance.od09_freeze", *args],
-        cwd=ROOT,
-        env=child_env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
+        [sys.executable, "-m", "realhw.acceptance.od09_freeze", *register_args],
+        cwd=ROOT, env=child_env, capture_output=True, text=True, check=False, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
     assert output["ok"] is True
     assert output["record"]["run_id"] == "runbook-example-run"
     assert output["ledger_checkpoint"] == {
-        "sha256": hashlib.sha256(env.ledger.read_bytes()).hexdigest(),
+        "sha256": hashlib.sha256(ledger.read_bytes()).hexdigest(),
         "records": 3,
     }
-    assert env.ledger.read_bytes().startswith(history)
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert checkpoint_doc["ledger_path"] == str(ledger.resolve())
+    assert checkpoint_doc["sha256"] == output["ledger_checkpoint"]["sha256"]
+    assert checkpoint_doc["records"] == output["ledger_checkpoint"]["records"]
+    assert ledger.read_bytes().startswith(_candidate_history_bytes())
 
 
 @pytest.mark.memory_only

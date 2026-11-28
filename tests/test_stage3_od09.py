@@ -82,9 +82,10 @@ def _candidate_row(*, run_id: str, started_at: str, item_id: str = "S1B-L3-MIXED
     }
 
 
-def _freeze_p2_fixture(tmp_path: Path):
+def _freeze_p2_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """只透過 P2 freeze 建立隔離凍結檔與報告，正式 repo 檔案不作寫入。"""
     import fakes_od09
+    import yaml
 
     from realhw.acceptance import od09_freeze
 
@@ -107,9 +108,50 @@ def _freeze_p2_fixture(tmp_path: Path):
         addenda_path=env.addenda,
         now=fakes_od09.ts(20, 9),
     )
-    report = tmp_path / "od09-freeze.json"
+    report = env.repo / "evidence" / "stage0" / "od09" / "od09-freeze.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
     report.write_bytes(_json_bytes(report_doc))
+    index_doc = yaml.safe_load(env.stage0_index.read_bytes().decode("utf-8"))
+    freeze_entry = next(item for item in index_doc["items"] if item["id"] == "S0-OD09-DEFERRED-FROZEN")
+    freeze_entry["artifact_path"] = "evidence/stage0/od09/od09-freeze.json"
+    freeze_entry["sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+    env.stage0_index.write_bytes(yaml.safe_dump(index_doc, sort_keys=False, allow_unicode=True).encode("utf-8"))
+    consumer = _consumer()
+    monkeypatch.setattr(consumer, "STAGE0_INDEX_PATH", env.stage0_index)
+    monkeypatch.setattr(consumer, "STAGE0_EVIDENCE_ROOT", env.repo)
     return od09_freeze, fakes_od09, env, report, report_doc
+
+
+def _patch_report_trust(monkeypatch: pytest.MonkeyPatch, index_path: Path, evidence_root: Path) -> None:
+    consumer = _consumer()
+    monkeypatch.setattr(consumer, "STAGE0_INDEX_PATH", index_path)
+    monkeypatch.setattr(consumer, "STAGE0_EVIDENCE_ROOT", evidence_root)
+
+
+def _refresh_fixture_report_sha(env, report: Path) -> None:
+    import yaml
+
+    index_doc = yaml.safe_load(env.stage0_index.read_bytes().decode("utf-8"))
+    freeze_entry = next(item for item in index_doc["items"] if item["id"] == "S0-OD09-DEFERRED-FROZEN")
+    freeze_entry["sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+    env.stage0_index.write_bytes(yaml.safe_dump(index_doc, sort_keys=False, allow_unicode=True).encode("utf-8"))
+
+
+def _copy_trusted_freeze_report(tmp_path: Path):
+    import yaml
+
+    original = ROOT / "evidence" / "stage0" / "od09" / "od09-freeze.json"
+    report = tmp_path / "evidence" / "stage0" / "od09" / "od09-freeze.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_bytes(original.read_bytes())
+    index_path = tmp_path / "tests" / "acceptance" / "stage0_evidence_index.yaml"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_doc = yaml.safe_load((ROOT / "tests" / "acceptance" / "stage0_evidence_index.yaml").read_bytes())
+    entry = next(item for item in index_doc["items"] if item["id"] == "S0-OD09-DEFERRED-FROZEN")
+    entry["artifact_path"] = "evidence/stage0/od09/od09-freeze.json"
+    entry["sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
+    index_path.write_bytes(yaml.safe_dump(index_doc, sort_keys=False, allow_unicode=True).encode("utf-8"))
+    return report, index_path, tmp_path
 
 
 def test_p9_has_no_od09_writer():
@@ -177,8 +219,8 @@ def test_stage3_non_longrun_exit_catalog_has_zero_candidate_registration_scope()
     assert "S3-L3-AB-48H-WINDOWS" not in _EXPECTED_CANDIDATE_LONGRUN_ITEMS
 
 
-def test_derive_pass_after_stage0_freeze(tmp_path):
-    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+def test_derive_pass_after_stage0_freeze(tmp_path, monkeypatch):
+    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     history_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
     history = history_path.read_bytes()
     assert hashlib.sha256(history).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
@@ -212,8 +254,8 @@ def test_derive_pass_after_stage0_freeze(tmp_path):
     assert derived.started_at == fakes_od09.ts(20, 9)
 
 
-def test_derive_fail_when_candidate_entry_predates_freeze(tmp_path):
-    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+def test_derive_fail_when_candidate_entry_predates_freeze(tmp_path, monkeypatch):
+    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     consumer = _consumer()
     index = _index_with_entry(
         "S1B-L3-MIXED-48H-WINDOWS",
@@ -233,12 +275,12 @@ def test_derive_fail_when_candidate_entry_predates_freeze(tmp_path):
     )
 
 
-def test_derive_invalid_when_acceptance_changed_after_report(tmp_path):
+def test_derive_invalid_when_acceptance_changed_after_report(tmp_path, monkeypatch):
     import yaml
 
     from tools.stage3.reason_codes import HarnessError
 
-    _, _, env, report, _ = _freeze_p2_fixture(tmp_path)
+    _, _, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     acceptance = yaml.safe_load(env.acceptance.read_bytes().decode("utf-8"))
     acceptance["thresholds"]["resources"]["per_platform"]["windows"]["rss_peak_kb"] += 1
     env.acceptance.write_bytes(yaml.safe_dump(acceptance, sort_keys=False, allow_unicode=True).encode("utf-8"))
@@ -256,7 +298,7 @@ def test_derive_invalid_when_acceptance_changed_after_report(tmp_path):
 def test_derive_pass_without_candidates_uses_no_candidate_sentinel(tmp_path, monkeypatch):
     from realhw.acceptance import od09_freeze
 
-    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path, monkeypatch)
     observed = []
     monkeypatch.setattr(
         od09_freeze,
@@ -279,7 +321,7 @@ def test_derive_pass_without_candidates_uses_no_candidate_sentinel(tmp_path, mon
 def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch):
     from realhw.acceptance import od09_freeze
 
-    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
     env.ledger.write_bytes(history)
     registration = od09_freeze.register_candidate_start(
@@ -319,16 +361,17 @@ def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch
     assert observed == [(env.acceptance, expected_start)]
 
 
-def test_derive_fail_when_report_claims_frozen_but_values_null(tmp_path):
+def test_derive_fail_when_report_claims_frozen_but_values_null(tmp_path, monkeypatch):
     import yaml
 
-    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path, monkeypatch)
     acceptance = yaml.safe_load(env.acceptance.read_bytes().decode("utf-8"))
     acceptance["thresholds"]["comparison_uncertainty"]["per_platform"]["windows"]["max_reruns"] = None
     acceptance_bytes = yaml.safe_dump(acceptance, sort_keys=False, allow_unicode=True).encode("utf-8")
     env.acceptance.write_bytes(acceptance_bytes)
     report_doc["acceptance_sha256"] = hashlib.sha256(acceptance_bytes).hexdigest()
     report.write_bytes(_json_bytes(report_doc))
+    _refresh_fixture_report_sha(env, report)
 
     derived = _consumer().derive_freeze_report(
         report,
@@ -409,11 +452,11 @@ def test_earliest_candidate_start_rejects_uncheckpointed_appended_tail(tmp_path)
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
 
-def test_earliest_candidate_start_rejects_truncated_earlier_record_from_timeline(tmp_path):
+def test_earliest_candidate_start_rejects_truncated_earlier_record_from_timeline(tmp_path, monkeypatch):
     """最早開跑列被整行刪除後，consumer 不得改用剩餘歷史翻轉凍結時序結果。"""
     from tools.stage3.reason_codes import HarnessError
 
-    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
     earlier = _candidate_row(run_id="earlier-than-freeze", started_at=fakes_od09.ts(20, 8))
     env.ledger.write_bytes(history + _json_bytes(earlier) + b"\n")
@@ -548,11 +591,12 @@ def test_ledger_unicode_line_separator_is_not_a_record_boundary(tmp_path, separa
         b'{"acceptance_sha256": "' + b"a" * 64 + b'", "frozen_at": "2026-11-20T09:00:00"}',
     ],
 )
-def test_derive_rejects_malformed_freeze_report(tmp_path, report_bytes):
+def test_derive_rejects_malformed_freeze_report(tmp_path, report_bytes, monkeypatch):
     from tools.stage3.reason_codes import HarnessError
 
-    _, _, env, report, _ = _freeze_p2_fixture(tmp_path)
+    _, _, env, report, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
     report.write_bytes(report_bytes)
+    _refresh_fixture_report_sha(env, report)
     with pytest.raises(HarnessError) as exc_info:
         _consumer().derive_freeze_report(
             report,
@@ -568,10 +612,10 @@ def test_derive_rejects_malformed_freeze_report(tmp_path, report_bytes):
     "mutation",
     ["revision", "thresholds", "frozen_at"],
 )
-def test_derive_rejects_report_not_bound_to_live_acceptance(tmp_path, mutation):
+def test_derive_rejects_report_not_bound_to_live_acceptance(tmp_path, mutation, monkeypatch):
     from tools.stage3.reason_codes import HarnessError
 
-    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path, monkeypatch)
     if mutation == "revision":
         report_doc["revision"] = "forged-revision"
     elif mutation == "thresholds":
@@ -579,6 +623,7 @@ def test_derive_rejects_report_not_bound_to_live_acceptance(tmp_path, mutation):
     else:
         report_doc["frozen_at"] = "2026-11-20T09:01:00+00:00"
     report.write_bytes(_json_bytes(report_doc))
+    _refresh_fixture_report_sha(env, report)
     with pytest.raises(HarnessError) as exc_info:
         _consumer().derive_freeze_report(
             report,
@@ -667,6 +712,7 @@ def test_existing_od109_freeze_report_sha_and_history_are_verified(tmp_path):
         acceptance_path=acceptance_path,
         index=_empty_index(),
         ledger_path=ledger_path,
+        expected_report_sha256=indexed["sha256"],
         **_legacy_history_anchor_kwargs(),
     )
     assert derived.result == "PASS"
@@ -675,3 +721,77 @@ def test_existing_od109_freeze_report_sha_and_history_are_verified(tmp_path):
     assert _consumer().earliest_candidate_start(
         _empty_index(), ledger_path=ledger_path, **_legacy_history_anchor_kwargs()
     ) == _LEGACY_EARLIEST_START
+
+
+@pytest.mark.parametrize("mutation", ["thresholds", "baseline_evidence", "whitespace"])
+def test_derive_rejects_freeze_report_bytes_changed_after_stage0_index(tmp_path, mutation, monkeypatch):
+    """Stage 0 登錄的是原報告 bytes；內容或空白遭改動都不得導出 PASS。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    report, index_path, evidence_root = _copy_trusted_freeze_report(tmp_path)
+    original_doc = json.loads(report.read_bytes())
+    acceptance_sha = original_doc["acceptance_sha256"]
+    if mutation == "thresholds":
+        original_doc["thresholds"]["resources"]["per_platform"]["windows"]["rss_peak_kb"] += 1
+        report.write_bytes(_json_bytes(original_doc))
+    elif mutation == "baseline_evidence":
+        original_doc["baseline_evidence"] = {}
+        report.write_bytes(_json_bytes(original_doc))
+    else:
+        report.write_bytes(report.read_bytes() + b" ")
+    assert json.loads(report.read_bytes())["acceptance_sha256"] == acceptance_sha
+
+    _patch_report_trust(monkeypatch, index_path, evidence_root)
+    ledger_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    try:
+        derived = _consumer().derive_freeze_report(
+            report,
+            acceptance_path=ROOT / "realhw" / "acceptance" / "longrun_acceptance.yaml",
+            index=_empty_index(),
+            ledger_path=ledger_path,
+            **_legacy_history_anchor_kwargs(),
+        )
+    except HarnessError as exc:
+        assert exc.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    else:
+        assert derived.result != "PASS"
+
+
+def test_derive_rejects_wrong_expected_freeze_report_sha(tmp_path):
+    from tools.stage3.reason_codes import HarnessError
+
+    report = ROOT / "evidence" / "stage0" / "od09" / "od09-freeze.json"
+    ledger_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().derive_freeze_report(
+            report,
+            acceptance_path=ROOT / "realhw" / "acceptance" / "longrun_acceptance.yaml",
+            index=_empty_index(),
+            ledger_path=ledger_path,
+            expected_report_sha256="0" * 64,
+            **_legacy_history_anchor_kwargs(),
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_derive_rejects_stage0_artifact_path_mismatch(tmp_path, monkeypatch):
+    import yaml
+
+    from tools.stage3.reason_codes import HarnessError
+
+    report, index_path, evidence_root = _copy_trusted_freeze_report(tmp_path)
+    index_doc = yaml.safe_load(index_path.read_bytes())
+    entry = next(item for item in index_doc["items"] if item["id"] == "S0-OD09-DEFERRED-FROZEN")
+    entry["artifact_path"] = "evidence/stage0/od09/another-report.json"
+    index_path.write_bytes(yaml.safe_dump(index_doc, sort_keys=False, allow_unicode=True).encode("utf-8"))
+    _patch_report_trust(monkeypatch, index_path, evidence_root)
+    ledger_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().derive_freeze_report(
+            report,
+            acceptance_path=ROOT / "realhw" / "acceptance" / "longrun_acceptance.yaml",
+            index=_empty_index(),
+            ledger_path=ledger_path,
+            **_legacy_history_anchor_kwargs(),
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"

@@ -14,11 +14,15 @@
 追加後 registration 回傳新的 `ledger_checkpoint`，呼叫端須保存並供 T15／T14B consumer 共用。T6／T14B 負責由
 manifest 或 run context 提供 checkout 外的正式帳本位置與最新檢查點。本模組不選擇正式帳本位置，也不在 checkout
 內建立正式帳本。
+
+凍結報告本身必須先以 bytes 核對 Stage 0 索引 `S0-OD09-DEFERRED-FROZEN` 的 `artifact_path` 與 SHA-256，
+再解析報告或導出 verdict。T14B ingest 必須以同一 Stage 0 來源與相同預期 SHA 核對原始報告。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +38,10 @@ from tools.stage3.reason_codes import HarnessError
 # 索引與 ledger 皆無候選開跑時的替代時刻：只驗「已凍結且欄位無 null」（Task 14B 規格）。
 NO_CANDIDATE_TS: str = "9999-12-31T00:00:00+00:00"
 _CHECK_PREFIX: tuple[str, str] = ("od09", "check")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+STAGE0_INDEX_PATH = REPO_ROOT / "tests" / "acceptance" / "stage0_evidence_index.yaml"
+STAGE0_EVIDENCE_ROOT = REPO_ROOT
+_FROZEN_REPORT_ITEM_ID = "S0-OD09-DEFERRED-FROZEN"
 
 
 def _invalid(detail: str) -> HarnessError:
@@ -54,9 +62,15 @@ def _parse_started(row: Any, *, where: str) -> datetime:
 
 
 def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
-                   history_records: int | None) -> list[datetime]:
+                   history_records: int | None, checkpoint_file: Path | None = None) -> list[datetime]:
     """透過 P2 唯讀解析器核對完整檢查點，並解析每列 `started_at`。"""
     try:
+        if checkpoint_file is not None:
+            if history_sha256 is not None or history_records is not None:
+                raise ValueError("--checkpoint-file 與歷史 SHA／筆數必須二擇一")
+            checkpoint = od09_freeze.read_candidate_checkpoint(checkpoint_file, ledger_path=ledger_path)
+            history_sha256 = checkpoint["sha256"]
+            history_records = checkpoint["records"]
         rows = od09_freeze.read_candidate_ledger(
             Path(ledger_path), history_sha256=history_sha256, history_records=history_records
         )
@@ -88,7 +102,8 @@ def _index_candidate_starts(index: Mapping[str, Any]) -> list[datetime]:
 
 def earliest_candidate_start(index: dict, *, ledger_path: Path,
                              history_sha256: str | None = None,
-                             history_records: int | None = None) -> str | None:
+                             history_records: int | None = None,
+                             checkpoint_file: Path | None = None) -> str | None:
     """回傳 P2 候選開跑 ledger 與索引候選 entry 中最早的 `started_at`；皆無則 None。
 
     以時刻（而非字串）比較取最小值；回傳值保留來源的時區偏移（例如 `+08:00` 維持原樣），`Z` 已先轉為 `+00:00`。
@@ -96,17 +111,68 @@ def earliest_candidate_start(index: dict, *, ledger_path: Path,
     重複 run_id、不可解析的行、索引缺 `entries`、或候選 entry 的 `started_at` 無效 → `HARNESS_EVIDENCE_INGEST_INVALID`。
     """
     starts = _ledger_starts(
-        Path(ledger_path), history_sha256=history_sha256, history_records=history_records
+        Path(ledger_path), history_sha256=history_sha256, history_records=history_records,
+        checkpoint_file=checkpoint_file,
     ) + _index_candidate_starts(index)
     if not starts:
         return None
     return min(starts).isoformat()
 
 
-def _load_report(report_path: Path) -> dict[str, Any]:
-    """讀取 P2 `freeze --out` 報告並檢查 Task 15 會用到的必要鍵。"""
+def _read_trusted_report_bytes(
+    report_path: Path,
+    *,
+    expected_report_sha256: str | None,
+) -> bytes:
+    """先讀取原報告 bytes，再核對 Stage 0 凍結 entry 路徑與 SHA-256。"""
     try:
-        doc = json.loads(report_path.read_bytes().decode("utf-8"))
+        raw = Path(report_path).read_bytes()
+    except OSError as exc:
+        raise _invalid(f"OD-09 凍結報告無法讀取：{Path(report_path).name}：{exc}") from exc
+    try:
+        index_doc = yaml.safe_load(STAGE0_INDEX_PATH.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
+        raise _invalid(f"Stage 0 證據索引無法讀取：{STAGE0_INDEX_PATH.name}：{exc}") from exc
+    if not isinstance(index_doc, Mapping) or not isinstance(index_doc.get("items"), list):
+        raise _invalid("Stage 0 證據索引缺少 items 陣列")
+    matches = [item for item in index_doc["items"]
+               if isinstance(item, Mapping) and item.get("id") == _FROZEN_REPORT_ITEM_ID]
+    if len(matches) != 1:
+        raise _invalid(f"Stage 0 證據索引必須恰有一筆 {_FROZEN_REPORT_ITEM_ID}")
+    entry = matches[0]
+    artifact_path = entry.get("artifact_path")
+    trusted_sha = entry.get("sha256")
+    if entry.get("status") != "present":
+        raise _invalid("Stage 0 OD-09 凍結報告 entry 不是 present")
+    if (not isinstance(artifact_path, str) or not artifact_path or "\\" in artifact_path
+            or artifact_path.startswith("/") or ":" in artifact_path
+            or any(part in ("", ".", "..") for part in artifact_path.split("/"))):
+        raise _invalid("Stage 0 OD-09 凍結報告 artifact_path 必須是安全的相對路徑")
+    if (not isinstance(trusted_sha, str) or len(trusted_sha) != 64
+            or any(char not in "0123456789abcdef" for char in trusted_sha)):
+        raise _invalid("Stage 0 OD-09 凍結報告 sha256 必須是小寫 SHA-256")
+    root = STAGE0_EVIDENCE_ROOT.resolve()
+    indexed_path = (root / Path(artifact_path)).resolve()
+    actual_path = Path(report_path).resolve()
+    try:
+        indexed_path.relative_to(root)
+    except ValueError as exc:
+        raise _invalid("Stage 0 OD-09 凍結報告 artifact_path 超出 evidence root") from exc
+    if indexed_path != actual_path:
+        raise _invalid("OD-09 凍結報告實際路徑與 Stage 0 artifact_path 不符")
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if actual_sha != trusted_sha:
+        raise _invalid("OD-09 凍結報告原始 bytes SHA-256 與 Stage 0 索引不符")
+    if expected_report_sha256 is not None and expected_report_sha256 != trusted_sha:
+        raise _invalid("呼叫端預期的 OD-09 凍結報告 SHA-256 與 Stage 0 索引不符")
+    return raw
+
+
+def _load_report(report_path: Path, *, raw_bytes: bytes | None = None) -> dict[str, Any]:
+    """解析已核對原始 bytes 的 P2 `freeze --out` 報告並檢查必要鍵。"""
+    try:
+        raw = Path(report_path).read_bytes() if raw_bytes is None else raw_bytes
+        doc = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise _invalid(f"OD-09 凍結報告無法解析：{report_path.name}：{exc}") from exc
     if not isinstance(doc, dict):
@@ -176,9 +242,13 @@ def _check_report_binds_acceptance(report: Mapping[str, Any], acceptance_path: P
 
 def derive_freeze_report(report_path: Path, *, acceptance_path: Path, index: dict,
                          ledger_path: Path, history_sha256: str | None = None,
-                         history_records: int | None = None) -> Derived:
+                         history_records: int | None = None,
+                         checkpoint_file: Path | None = None,
+                         expected_report_sha256: str | None = None) -> Derived:
     """Task 14B `od09-freeze` kind 的唯一實作。
 
+    導出前先讀取報告原始 bytes，並核對 Stage 0 `S0-OD09-DEFERRED-FROZEN` entry 的 artifact_path 與 sha256；
+    T14B ingest 應使用相同來源，且可傳入 `expected_report_sha256` 要求呼叫端與 Stage 0 SHA 同時相符。
     - 報告 `acceptance_sha256` 不等於現行 acceptance 的 sha256（凍結後又被改動）→ `HARNESS_EVIDENCE_INGEST_INVALID`；
     - 三個延後項皆已凍結時，報告的 `revision`、`thresholds` 鍵集合與 `frozen_at` 必須與現行 acceptance 一致，否則同樣 INVALID；
     - `ts = earliest_candidate_start(...)`，無候選時為 `NO_CANDIDATE_TS`；
@@ -187,7 +257,11 @@ def derive_freeze_report(report_path: Path, *, acceptance_path: Path, index: dic
     """
     report_path = Path(report_path)
     acceptance_path = Path(acceptance_path)
-    report = _load_report(report_path)
+    raw_report = _read_trusted_report_bytes(
+        report_path,
+        expected_report_sha256=expected_report_sha256,
+    )
+    report = _load_report(report_path, raw_bytes=raw_report)
     try:
         actual_sha = jsonio.sha256_file(acceptance_path)
     except OSError as exc:
@@ -199,6 +273,7 @@ def derive_freeze_report(report_path: Path, *, acceptance_path: Path, index: dic
     ts = earliest_candidate_start(
         index, ledger_path=ledger_path,
         history_sha256=history_sha256, history_records=history_records,
+        checkpoint_file=checkpoint_file,
     ) or NO_CANDIDATE_TS
     violations = od09_freeze.check_frozen_before(acceptance_path, ts)
 

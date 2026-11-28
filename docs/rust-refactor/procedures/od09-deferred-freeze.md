@@ -52,25 +52,31 @@ python3 -m realhw.acceptance.od09_freeze check --acceptance realhw/acceptance/lo
 
 每一個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 之前，必須先登記。新登記只適用於 `S1B-L3-MIXED-48H-WINDOWS`、`S24-L3-LRMIXED-48H-LINUX`、`S24-L3-LRMIXED-48H-WINDOWS`；兩個已退役 S3 長跑 ID 僅保留在既有歷史中，不得再用來新登記。未凍結者拒絕（`HARNESS_OD09_NOT_FROZEN`，exit 5），ledger 不變。
 
-正式追加帳本固定放在 checkout 外的 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson`。第一次初始化時，將 repo 內 OD-109 的完整兩筆歷史原樣複製到該位置；不得以空檔取代歷史，也不得在後續登記時重複複製或重設 ledger。OD-109 初始可信檢查點為 SHA-256 `f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5`、筆數 `2`。每次成功登記後，CLI JSON 的 `ledger_checkpoint.sha256` 與 `ledger_checkpoint.records` 會成為下一次 registration、T15 consumer 與 T14B ingest 共用的最新完整帳本檢查點；把這兩個值連同 ledger 路徑保存到 checkout 外的 manifest 或 run context。不得沿用舊檢查點登記或消費已有新追加列的 ledger。
+正式追加帳本與 JSON 檢查點都放在 checkout 外。預設路徑分別為 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson` 與同目錄的 `candidate_longrun_starts.checkpoint.json`。T6／T14B 負責決定並保存正式路徑及最新檢查點；本程序範例使用上述預設路徑。
+執行下列命令前，由操作環境提供 `OD09_LEDGER`、`OD09_CHECKPOINT`、`ACCEPTANCE`、`RUN_ID` 與含時區的 `RUN_STARTED_AT`。
+
+### 一次性初始化
+
+只在尚未建立正式帳本與檢查點時執行一次。工具會先以 bytes 核對 repo 內 `candidate_longrun_starts.ndjson` 是否符合 OD-109 初始 SHA-256 `f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5` 與 2 筆歷史，再以排他建立複製帳本及檢查點，並 fsync 兩檔。帳本或檢查點任一已存在都會拒絕，不覆寫任何檔案。
 
 ```bash
-ACCEPTANCE=realhw/acceptance/longrun_acceptance.yaml
-OD09_LEDGER="${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson"
-mkdir -p "$(dirname "$OD09_LEDGER")"
-if [ ! -e "$OD09_LEDGER" ]; then
-  cp realhw/acceptance/candidate_longrun_starts.ndjson "$OD09_LEDGER"
-  OD09_HISTORY_SHA256="f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
-  OD09_HISTORY_RECORDS=2
-  test "$(sha256sum "$OD09_LEDGER" | cut -d' ' -f1)" = "$OD09_HISTORY_SHA256"
-  test "$(wc -l < "$OD09_LEDGER")" -eq "$OD09_HISTORY_RECORDS"
-fi
-: "${OD09_HISTORY_SHA256:?從初始 OD-109 檢查點或 T6／T14B run context 載入 SHA-256}"
-: "${OD09_HISTORY_RECORDS:?從初始 OD-109 檢查點或 T6／T14B run context 載入筆數}"
-python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance "$ACCEPTANCE" --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT" --ledger "$OD09_LEDGER" --history-sha256 "$OD09_HISTORY_SHA256" --history-records "$OD09_HISTORY_RECORDS"
+python3 -m realhw.acceptance.od09_freeze init-candidate-ledger --ledger "$OD09_LEDGER" --checkpoint-file "$OD09_CHECKPOINT"
 ```
 
-首次複製後須確認兩筆與指定 SHA 相符；若目標路徑已存在，必須從 T6／T14B run context 載入該 ledger 最新一次成功回傳的檢查點，不能套用初始 OD-109 檢查點。成功 JSON 形狀為 `{"ok":true,"record":{...},"ledger_checkpoint":{"sha256":"<小寫 SHA-256>","records":<整數>}}`；保存新的 `sha256` 與 `records` 後才能再次登記。未登記的長跑仍會被 gate 的 `pre_frozen` 判定為 BLOCKED（凍結晚於 `meta.started_at_utc`），因此登記是開跑前的第二道防線，不得省略。
+檢查點 JSON 欄位為 `format_version`（固定 `1`）、`ledger_path`（初始化時解析的絕對帳本路徑）、`sha256`（目前完整帳本 bytes 的小寫 SHA-256）及 `records`（完整 NDJSON 筆數）。檢查點與帳本路徑綁定；搬移帳本時不得沿用舊檢查點。檢查點所在位置與如何從 manifest／run context 提供仍是 T6／T14B 交接事項。
+若初始化在兩檔建立完成前中斷，留下的檔案會使重跑拒絕；停止登記與消費，保留現場並從可信備份成對復原，不要只刪除其中一檔後重試。
+
+### 日常登記
+
+每次長跑都用同一對帳本與檢查點路徑。成功後工具會先 fsync 追加列，再用同目錄暫存檔、fsync 與原子替換更新檢查點。CLI JSON 的 `ledger_checkpoint.sha256` 與 `ledger_checkpoint.records` 是新檢查點；已寫入的檢查點檔亦含相同值。`started_at` 必須是含時區的 ISO 8601 時間，工具原樣保存輸入字串。
+
+```bash
+python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance "$ACCEPTANCE" --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT" --ledger "$OD09_LEDGER" --checkpoint-file "$OD09_CHECKPOINT"
+```
+
+不得以舊檢查點登記或消費已有新追加列的 ledger。帳本遺失但檢查點仍在時，停止登記與消費，從可信備份成對復原帳本及檢查點；初始化會因檢查點已存在而拒絕，不能退回初始兩筆歷史。若程序在帳本追加並 fsync 後、檢查點原子更新前中斷，下次登記會因全文 SHA／筆數不符而拒絕。此時先停止操作並保留兩檔，人工比對檢查點涵蓋的完整帳本、未錨定尾段、CLI 登記回執與 run context 中的 run ID、時間及 acceptance SHA；只在確認尾段完整且唯一對應成功登記後，依可信備份與擁有者核對程序恢復一致的帳本／檢查點。若無法證明，從可信備份成對復原，不得手動重設成 OD-109 初始檢查點。
+
+未登記的長跑仍會被 gate 的 `pre_frozen` 判定為 BLOCKED（凍結晚於 `meta.started_at_utc`），因此登記是開跑前的第二道防線，不得省略。
 
 ## 注意事項
 
