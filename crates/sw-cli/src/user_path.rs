@@ -15,6 +15,9 @@ pub struct PathPlan {
 
 pub type UserPathValue = RegistryPathValue;
 
+/// PowerShell 單引號字面值中會終止字串的五種字元。
+pub const POWERSHELL_SINGLE_QUOTE_CHARS: [char; 5] = ['\'', '‘', '’', '‚', '‛'];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathProbe {
     /// 已展開環境變數、去除外層引號並正規化分隔符後的目錄身分。
@@ -162,6 +165,17 @@ pub fn user_path_record_path(root: &InstallRoot) -> PathBuf {
     root.root.join(PATH_RECORD_NAME)
 }
 
+fn escape_powershell_single_quoted_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if POWERSHELL_SINGLE_QUOTE_CHARS.contains(&character) {
+            escaped.push(character);
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 /// 產生不依賴目前 PATH 的 Windows setup 重試命令。
 pub fn setup_retry_commands(root: &InstallRoot) -> String {
     let executable_path = root.bin.join("serialwrap.exe");
@@ -169,10 +183,7 @@ pub fn setup_retry_commands(root: &InstallRoot) -> String {
         .unwrap_or(executable_path)
         .display()
         .to_string();
-    let powershell_literal = executable
-        .replace('\'', "''")
-        .replace('‘', "‘‘")
-        .replace('’', "’’");
+    let powershell_literal = escape_powershell_single_quoted_literal(&executable);
     format!("PowerShell：\n& '{powershell_literal}' setup\n{executable}")
 }
 

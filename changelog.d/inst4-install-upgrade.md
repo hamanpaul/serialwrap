@@ -13,4 +13,4 @@ Windows 本機管理動作統一解析 endpoint；setup 在內建 TCP 埠不可�
 
 User PATH 不再有版本交易快照或 pending 狀態；每次 setup/update 都從當下值重算，失敗時回報 `user_path_update_failed` 並提示重跑 setup，bundle 安裝保持完成。rollback 不修改 User PATH；需要還原時由使用者依安裝根 `user-path-original.json` 手動恢復原始值與登錄型別。未列入 manifest 的 bytecode 警告只涵蓋直接位於 `__pycache__` 的 `.pyc`，巢狀路徑仍判失敗。
 
-User PATH 寫入或廣播失敗時，重試提示只提供可直接貼入 PowerShell 的單引號字面值命令；路徑中的 ASCII 單引號與彎單引號（‘、’）會成對跳脫，並另起一行原樣列出完整安裝路徑，避免特殊字元被 shell 解讀或舊 PATH 遮蔽重試入口。
+User PATH 寫入或廣播失敗時，重試提示只提供可直接貼入 PowerShell 的單引號字面值命令；路徑中的五種 PowerShell 單引號字元（U+0027、U+2018、U+2019、U+201A、U+201B）都以相同字元成對跳脫，並另起一行原樣列出完整安裝路徑，避免特殊字元被 shell 解讀或舊 PATH 遮蔽重試入口。

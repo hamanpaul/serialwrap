@@ -451,6 +451,7 @@ impl sw_pal::traits::RpcListenerFactory for MockRpcListenerFactory {
 
 pub struct TestEnv {
     tmp_dir: tempfile::TempDir,
+    install_root_override: Option<PathBuf>,
     windows: bool,
     ops: Vec<EnvOp>,
     env: Arc<FakeSysEnv>,
@@ -536,6 +537,7 @@ impl TestEnv {
         let event_fs = EventFs::wrap(real_fs());
         let mut t = Self {
             tmp_dir,
+            install_root_override: None,
             windows,
             ops: Vec::new(),
             env: FakeSysEnv::builder().build(),
@@ -1393,6 +1395,14 @@ impl TestEnv {
         self
     }
 
+    /// 把安裝根放在指定的暫存目錄元件下，供 Windows 路徑字元回歸使用。
+    pub fn with_install_root_component(mut self, component: &str) -> Self {
+        self.install_root_override = Some(self.tmp_dir.path().join(component).join("install"));
+        std::fs::create_dir_all(self.install_root()).expect("測試安裝根建立失敗");
+        self.env = self.build_env();
+        self
+    }
+
     /// 建立目前版本與 current 檔；POSIX 寫 `<root>/current-release.json`，Windows 寫 `<root>/bin/current-release.json`。
     pub fn with_current(self, v: &str, prev: Option<&str>) -> Self {
         let root = self.root();
@@ -2196,7 +2206,9 @@ impl TestEnv {
     }
 
     pub fn install_root(&self) -> PathBuf {
-        self.tmp_dir.path().join("install")
+        self.install_root_override
+            .clone()
+            .unwrap_or_else(|| self.tmp_dir.path().join("install"))
     }
 
     pub fn root(&self) -> sw_cli::install_layout::InstallRoot {

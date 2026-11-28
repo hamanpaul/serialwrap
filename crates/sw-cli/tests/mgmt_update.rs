@@ -38,7 +38,9 @@ fn parse_powershell_single_quoted_command(line: &str) -> (String, String) {
         .expect("重試提示須以 PowerShell 單引號字面值開頭");
     let mut chars = encoded.chars().peekable();
     let mut value = String::new();
-    let is_single_quote = |character| matches!(character, '\'' | '‘' | '’');
+    let is_single_quote = |character| {
+        sw_cli::user_path::POWERSHELL_SINGLE_QUOTE_CHARS.contains(&character)
+    };
     loop {
         let character = chars.next().expect("PowerShell 路徑缺少結尾單引號");
         if is_single_quote(character) {
@@ -87,7 +89,7 @@ fn assert_setup_retry_commands(output: &str, executable: &str) {
 #[test]
 fn inst4_powershell_retry_command_preserves_shell_special_path() {
     let bin = std::env::temp_dir()
-        .join("Alice $team $(1+1) `tick` \"double\" 'single' ‘smart’ %TEMP%")
+        .join("Alice $team $(1+1) `tick` \"double\" 'single' ‘smart’ ‚low‚ ‛top‛ ‘‚ %TEMP%")
         .join("bin");
     let executable_path = bin.join("serialwrap.exe");
     let executable = std::path::absolute(&executable_path)
@@ -2812,6 +2814,7 @@ fn inst4_same_setup_retries_failed_path_broadcast() {
 #[test]
 fn inst4_path_write_failure_retries_without_transaction_snapshot() {
     let t = TestEnv::windows()
+        .with_install_root_component("Alice-'‘-’‚‛-‘‚")
         .with_install_root()
         .with_installed("0.4.0")
         .with_current("0.4.0", None)
@@ -2898,6 +2901,7 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
 #[test]
 fn inst4_setup_path_failure_has_literal_retry_command() {
     let t = TestEnv::windows()
+        .with_install_root_component("Alice-'‘-’‚‛-‘‚")
         .with_install_root()
         .with_installed(CURRENT_VERSION)
         .with_current(CURRENT_VERSION, None)
