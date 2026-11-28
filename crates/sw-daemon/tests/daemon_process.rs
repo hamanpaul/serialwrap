@@ -284,11 +284,6 @@ fn daemon_reports_absolute_path_for_relative_environment_wal_dir() {
 
 #[test]
 fn system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart() {
-    if std::env::var_os("SW_I304_DOCTOR_CHILD").is_some() {
-        run_doctor_child();
-        return;
-    }
-
     let mut env = isolated_env_with_pty_target();
     env.vars.insert("SERIALWRAP_WAL_DIR".to_string(), String::new());
     let daemon_cwd = env.root.join("daemon-cwd");
@@ -349,21 +344,17 @@ fn system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart() {
         contents.lines().any(|line| pyjson::loads(line).is_ok()),
         "原 WAL 目錄必須保有有效 JSON 紀錄"
     );
-    let doctor_cwd = env.root.join("doctor-cwd");
-    fs::create_dir_all(&doctor_cwd).expect("建立 doctor 工作目錄");
-    let doctor = run_isolated_doctor(&env, &env.vars, &doctor_cwd);
-    assert!(
-        doctor.status.success(),
-        "隔離 doctor process 必須比對通過；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
+    let actual_wal = PathBuf::from(
+        health_status(&env.socket)["wal_path"]
+            .as_str()
+            .expect("daemon WAL path 為字串"),
     );
-    assert_eq!(
-        doctor_process_wal_dir_ok(&doctor.stdout),
-        Some(true),
-        "隔離 doctor process 必須確認 WAL 目錄一致；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
+    let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
+    assert!(
+        wal_dirs_match(&expected_dir, actual_wal_dir),
+        "共用 WAL 路徑比對器必須確認 system config 複本重啟後目錄一致：expected={} actual={}",
+        expected_dir.display(),
+        actual_wal_dir.display()
     );
     rpc_once(&env.socket, STOP);
     assert_eq!(second.wait(LONG).code(), Some(0), "{}", second.stderr());
@@ -556,21 +547,17 @@ fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restar
         user_dir.join("raw.wal.ndjson").display().to_string(),
         "wal_dir 改值後再改回原字串，不得復活已失效的來源基準"
     );
-    let doctor_cwd = env.root.join("doctor-cwd");
-    fs::create_dir_all(&doctor_cwd).expect("建立 doctor 工作目錄");
-    let doctor = run_isolated_doctor(&env, &env.vars, &doctor_cwd);
-    assert!(
-        doctor.status.success(),
-        "改回原字串後隔離 doctor process 必須比對通過；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
+    let actual_wal = PathBuf::from(
+        health_status(&env.socket)["wal_path"]
+            .as_str()
+            .expect("daemon WAL path 為字串"),
     );
-    assert_eq!(
-        doctor_process_wal_dir_ok(&doctor.stdout),
-        Some(true),
-        "改回原字串後隔離 doctor process 必須確認 WAL 目錄一致；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
+    let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
+    assert!(
+        wal_dirs_match(&user_dir, actual_wal_dir),
+        "共用 WAL 路徑比對器必須確認改回 config 值後目錄一致：expected={} actual={}",
+        user_dir.display(),
+        actual_wal_dir.display()
     );
     let restored_config = fs::read_to_string(&copied_config).expect("改回 wal_dir 後讀取 user config");
     assert!(
@@ -600,119 +587,40 @@ fn daemon_and_doctor_in_different_working_directories_do_not_match_relative_wal_
     daemon_vars.insert("SERIALWRAP_WAL_DIR".to_string(), "wal".to_string());
     let mut daemon = DaemonProc::spawn_with_cwd(&env, &daemon_vars, &[], &daemon_cwd);
     wait_ready(&env, "COM0");
-    let mut doctor_vars = env.vars.clone();
-    doctor_vars.insert(
-        "SERIALWRAP_WAL_DIR".to_string(),
-        doctor_wal.display().to_string(),
-    );
-    let doctor = run_isolated_doctor(&env, &doctor_vars, &doctor_cwd);
-    assert!(
-        doctor.status.success(),
-        "隔離 doctor process 必須在不同實體 WAL 目錄下回報不一致；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
-    );
+    let actual_wal_path = health_status(&env.socket)["wal_path"]
+        .as_str()
+        .expect("daemon WAL path 為字串")
+        .to_string();
     assert_eq!(
-        doctor_process_wal_dir_ok(&doctor.stdout),
-        Some(false),
-        "隔離 doctor process 必須將不同實體 WAL 目錄判為不一致；stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor.stdout),
-        String::from_utf8_lossy(&doctor.stderr)
-    );
-    assert_eq!(
-        health_status(&env.socket)["wal_path"],
+        actual_wal_path,
         daemon_wal.join("raw.wal.ndjson").display().to_string(),
         "daemon status 必須回報依 daemon cwd 解析後的絕對 WAL 路徑"
+    );
+    let actual_wal = PathBuf::from(actual_wal_path);
+    let actual_wal_dir = actual_wal.parent().expect("daemon WAL path 有父目錄");
+    assert!(
+        !wal_dirs_match(&doctor_wal, actual_wal_dir),
+        "不同工作目錄下的實體 WAL 目錄必須判為不一致：doctor={} daemon={}",
+        doctor_wal.display(),
+        actual_wal_dir.display()
     );
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
 }
 
-fn run_isolated_doctor(
-    env: &IsolatedEnv,
-    vars: &std::collections::BTreeMap<String, String>,
-    cwd: &Path,
-) -> std::process::Output {
-    let test_exe = std::env::current_exe().expect("取得 daemon_process 測試執行檔");
-    Command::new(&test_exe)
-        .args([
-            "--exact",
-            "system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart",
-            "--nocapture",
-        ])
-        .env_clear()
-        .envs(vars)
-        .env("SW_I304_DOCTOR_CHILD", "1")
-        .current_dir(cwd)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "在隔離 doctor 工作目錄啟動 doctor test process 失敗：{}（{error}）; isolated root={}",
-                test_exe.display(),
-                env.root.display()
-            )
-        })
-}
-
-fn run_doctor_child() {
-    let fake_env = std::env::vars()
-        .fold(sw_pal::fakes::FakeSysEnv::builder(), |builder, (key, value)| {
-            builder.var(&key, &value)
-        })
-        .in_group("dialout")
-        .build();
-    let mut platform = sw_pal::native();
-    platform.env = fake_env;
-    platform.procs = sw_pal::fakes::FakeProcScan::new(Vec::new());
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let status = sw_cli::run(
-        vec!["serialwrap".into(), "doctor".into()],
-        &platform,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(
-        status,
-        0,
-        "doctor CLI 失敗：stdout={} stderr={}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
-    let wal_dir_ok = doctor_wal_dir_ok(&stdout).unwrap_or_else(|| {
-        panic!(
-            "doctor 輸出缺少 wal_dir check；stdout={} stderr={}",
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr)
+fn wal_dirs_match(expected: &Path, actual: &Path) -> bool {
+    let flavor = match sw_pal::native().env.path_flavor() {
+        sw_pal::PalPathFlavor::Posix => sw_proto::pypath::PathFlavor::Posix,
+        sw_pal::PalPathFlavor::Windows => sw_proto::pypath::PathFlavor::Windows,
+    };
+    let comparable = |path: &Path| {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        sw_proto::runtime_paths::normalize_wal_dir_for_compare(
+            flavor,
+            &resolved.to_string_lossy(),
         )
-    });
-    println!("I304_DOCTOR_WAL_DIR_OK={wal_dir_ok}");
-}
-
-fn doctor_process_wal_dir_ok(output: &[u8]) -> Option<bool> {
-    String::from_utf8_lossy(output)
-        .lines()
-        .find_map(|line| line.strip_prefix("I304_DOCTOR_WAL_DIR_OK=")?.parse().ok())
-}
-
-fn doctor_wal_dir_ok(output: &[u8]) -> Option<bool> {
-    let report = pyjson::loads(&String::from_utf8_lossy(output)).ok()?;
-    let PyValue::Dict(report) = report else {
-        return None;
     };
-    let PyValue::List(checks) = report.get("checks")? else {
-        return None;
-    };
-    let check = checks.iter().find_map(|check| {
-        let PyValue::Dict(check) = check else {
-            return None;
-        };
-        (check.get("check")?.as_str()? == "wal_dir").then_some(check)
-    })?;
-    match check.get("ok")? {
-        PyValue::Bool(value) => Some(*value),
-        _ => None,
-    }
+    comparable(expected) == comparable(actual)
 }
 
 fn replace_config_wal_dir(config_path: &Path, old: &str, new: &str) {

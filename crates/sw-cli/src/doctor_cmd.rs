@@ -1126,10 +1126,7 @@ fn check_daemon_endpoint(ctx: &CliCtx) -> Check {
 }
 
 fn comparable_wal_path(flavor: PathFlavor, path: &str) -> String {
-    match flavor {
-        PathFlavor::Posix => path.to_string(),
-        PathFlavor::Windows => path.replace('/', "\\").to_lowercase(),
-    }
+    sw_proto::runtime_paths::normalize_wal_dir_for_compare(flavor, path)
 }
 
 fn wal_dirs_match(ctx: &CliCtx, flavor: PathFlavor, expected: &str, daemon: &str) -> bool {

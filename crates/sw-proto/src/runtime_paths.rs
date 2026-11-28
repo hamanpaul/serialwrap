@@ -221,6 +221,24 @@ pub fn resolve_wal_dir(
         .unwrap_or_else(|| pypath::join(f, state_dir, &["wal"]))
 }
 
+/// 正規化已解析的 WAL 路徑供跨平台比對；不消去 `.`／`..`，避免改變 symlink 解析順序。
+pub fn normalize_wal_dir_for_compare(flavor: PathFlavor, path: &str) -> String {
+    if flavor == PathFlavor::Posix {
+        return path.to_string();
+    }
+
+    let path = path.replace('/', "\\");
+    let folded = path.to_ascii_lowercase();
+    let path = if folded.starts_with(r"\\?\unc\") {
+        format!(r"\\{}", &path[8..])
+    } else if folded.starts_with(r"\\?\") {
+        path[4..].to_string()
+    } else {
+        path
+    };
+    path.to_lowercase()
+}
+
 /// `_xdg(name, fallback_rel)`：`os.environ.get(name) or os.path.join(expanduser("~"), fallback_rel)`；空字串視為未設且不 expanduser。
 fn xdg(
     env: &EnvSnapshot,

@@ -316,7 +316,6 @@ name = "sw-daemon"
 version = "0.5.0"
 dependencies = [
  "crossbeam-channel",
- "sw-cli",
  "sw-core",
  "sw-pal",
  "sw-proto",

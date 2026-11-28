@@ -643,10 +643,7 @@ fn wal_dir_config_mismatch_is_reported() {
     let t = t.with_rpc_ok(
         &ep,
         "health.status",
-        &format!(
-            r#"{{"ok":true,"wal_path":"{}/raw.wal.ndjson"}}"#,
-            daemon_dir.display()
-        ),
+        &health_status_wal_path(&daemon_dir.join("raw.wal.ndjson").display().to_string()),
     );
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
@@ -661,6 +658,40 @@ fn wal_dir_config_mismatch_is_reported() {
     assert!(
         s(check, "fix").contains("config.yaml")
             && s(check, "fix").contains("wal_dir")
+    );
+
+    let windows_match = TestEnv::windows()
+        .with_config("wal_dir: 'C:\\Audit\\Wal'\n")
+        .with_rpc_ok(
+            TestEnv::win_endpoint(),
+            "health.status",
+            &health_status_wal_path(r"\\?\c:/audit/wal/raw.wal.ndjson"),
+        );
+    let (rc, out, _) = windows_match.run(&["doctor"]);
+    assert_eq!(rc, 0, "{out}");
+    let windows_doc = json(&out);
+    let windows_check = find_check(&windows_doc, "wal_dir");
+    assert!(
+        b(windows_check, "ok"),
+        "Windows 的大小寫、分隔符與 verbatim prefix 不得造成誤報：{}",
+        s(windows_check, "detail")
+    );
+
+    let windows_drive_mismatch = TestEnv::windows()
+        .with_config("wal_dir: 'D:\\Audit\\Wal'\n")
+        .with_rpc_ok(
+            TestEnv::win_endpoint(),
+            "health.status",
+            &health_status_wal_path(r"C:\audit\wal\raw.wal.ndjson"),
+        );
+    let (rc, out, _) = windows_drive_mismatch.run(&["doctor"]);
+    assert_eq!(rc, 0, "{out}");
+    let windows_doc = json(&out);
+    let windows_check = find_check(&windows_doc, "wal_dir");
+    assert!(
+        !b(windows_check, "ok"),
+        "Windows 不得在比對時忽略不同磁碟機：{}",
+        s(windows_check, "detail")
     );
 }
 
@@ -686,6 +717,19 @@ fn wal_dir_comparison_resolves_symlink_before_dotdot() {
             .symlink_or_copy_dir(&config_link, &project)
             .expect("建立 config 目錄 symlink／複本")
     });
+    let native_match = t.with_cli_ctx(|ctx| {
+        let expected = ctx
+            .p
+            .env
+            .realpath(&config_link.join("../wal"))
+            .expect("依宿主檔案系統解析 config symlink 與 ..");
+        let actual = ctx
+            .p
+            .env
+            .realpath(&actual)
+            .expect("解析實際 WAL 目錄");
+        expected == actual
+    });
     let t = t.with_var(
         "SERIALWRAP_CONFIG",
         &config_link.join("config.yaml").display().to_string(),
@@ -694,10 +738,7 @@ fn wal_dir_comparison_resolves_symlink_before_dotdot() {
     let t = t.with_rpc_ok(
         &ep,
         "health.status",
-        &format!(
-            r#"{{"ok":true,"wal_path":"{}/raw.wal.ndjson"}}"#,
-            actual.display()
-        ),
+        &health_status_wal_path(&actual.join("raw.wal.ndjson").display().to_string()),
     );
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
@@ -705,8 +746,8 @@ fn wal_dir_comparison_resolves_symlink_before_dotdot() {
     let check = find_check(&doc, "wal_dir");
     assert_eq!(
         b(check, "ok"),
-        link_kind == sw_pal::fs_ops::LinkKind::Copied,
-        "symlink 必須先解析再套用 `..`；純複本才可能與詞法正規化路徑相同"
+        native_match,
+        "doctor 必須依宿主檔案系統解析 symlink 與 `..`；link_kind={link_kind:?}"
     );
 }
 

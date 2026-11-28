@@ -1043,7 +1043,7 @@ fn autostart_not_for_daemon_status() {
     let live = live.with_rpc_ok(
         &endpoint,
         "health.status",
-        &format!(r#"{{"ok":true,"wal_path":"{expected}"}}"#),
+        &health_status_wal_path(&expected),
     );
     let (rc, out, _) = live.run(&["daemon", "status"]);
     assert_eq!(rc, 0, "{out}");
