@@ -765,6 +765,11 @@ fn dispatch(
     panic_count: &mut u8,
     feedback: &mut std::collections::VecDeque<ControlEvent>,
 ) -> bool {
+    #[cfg(feature = "test-fakes")]
+    let data_barrier_reply = match &item {
+        MailboxItem::Data(DataEvent::TestBarrier { reply }) => Some(reply.clone()),
+        _ => None,
+    };
     let (reply, event_name) = match &item {
         MailboxItem::Control(ControlEvent::Request { reply, .. })
         | MailboxItem::Control(ControlEvent::ShutdownGate { reply })
@@ -861,6 +866,8 @@ fn dispatch(
                 | TimerEvent::DrainTimeout { .. }
                 | TimerEvent::BindWaitTimeout { .. },
             )) => true,
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Data(DataEvent::TestBarrier { .. }) => false,
             MailboxItem::Data(
                 DataEvent::UartRxChunk { .. }
                 | DataEvent::ConsoleInputBytes { .. }
@@ -906,6 +913,10 @@ fn dispatch(
                 } else {
                     exec.execute_with_feedback(effect, control, safety, feedback);
                 }
+            }
+            #[cfg(feature = "test-fakes")]
+            if let Some(reply) = data_barrier_reply {
+                let _ = reply.try_send(());
             }
         }
         Err(payload) => {

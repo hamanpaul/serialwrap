@@ -113,6 +113,12 @@ pub struct HubStatus {
     /// 測試用：已成功送入 session data lane 的 TCP／console human input bytes。
     #[cfg(feature = "test-fakes")]
     pub console_input_bytes_enqueued: AtomicU64,
+    /// 測試用：actor 已提交至 human TX pump 的工作數。
+    #[cfg(feature = "test-fakes")]
+    pub human_tx_pump_submitted: AtomicU64,
+    /// 測試用：human TX pump 已收到 TxWriter 結果的工作數。
+    #[cfg(feature = "test-fakes")]
+    pub human_tx_pump_completed: AtomicU64,
     /// hub 的 `pending` 長度（測試與診斷）。
     pub pending: AtomicU64,
     /// 最近的 WARNING（上限 `HUB_WARNINGS_MAX`，同時寫 stderr）。
@@ -150,6 +156,10 @@ impl HubStatus {
             open_com0com_enqueued: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             console_input_bytes_enqueued: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            human_tx_pump_submitted: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            human_tx_pump_completed: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             warnings: Mutex::new(VecDeque::new()),
             ring_display: Mutex::new(HashMap::new()),

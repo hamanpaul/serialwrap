@@ -4,6 +4,9 @@
 //! `HUMAN_TX_BACKLOG_MAX_BYTES`）。actor 對 pump 只 `try_send`（容量 1），pump thread 可阻塞送 TxWriter。
 
 use std::collections::VecDeque;
+#[cfg(feature = "test-fakes")]
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
@@ -11,6 +14,7 @@ use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
 
 use crate::mailbox::ControlEvent;
+use crate::human_console::hub::HubStatus;
 use crate::tx_writer::{TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 
 /// 一筆 human TX job 的識別（結算時以 `HumanTxCompleted { tag, .. }` 帶回）。
@@ -224,6 +228,17 @@ fn not_submitted(permit: &TxPermit) -> TxReport {
 
 impl HumanTxPump {
     pub fn spawn(com: &str, tx: TxWriterHandle, control: Sender<ControlEvent>) -> HumanTxPump {
+        Self::spawn_with_progress(com, tx, control, None)
+    }
+
+    pub fn spawn_with_progress(
+        com: &str,
+        tx: TxWriterHandle,
+        control: Sender<ControlEvent>,
+        progress: Option<Arc<HubStatus>>,
+    ) -> HumanTxPump {
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = progress;
         let (sender, receiver) = bounded::<PumpItem>(1);
         let join = std::thread::Builder::new()
             .name(format!("serialwrap-human-tx-{com}"))
@@ -242,6 +257,12 @@ impl HumanTxPump {
                             .unwrap_or_else(|| not_submitted(&permit)),
                         Err(_) => not_submitted(&permit),
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status
+                            .human_tx_pump_completed
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
                     if control
                         .send(ControlEvent::HumanTxCompleted { tag, report })
                         .is_err()

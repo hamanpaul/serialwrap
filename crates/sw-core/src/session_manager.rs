@@ -5292,10 +5292,11 @@ impl ManagerExec {
         let epoch = permit.epoch;
         if !self.pumps.contains_key(&epoch) {
             if let Some(worker) = lock(&self.workers).get(&epoch) {
-                let pump = crate::human_console::human_tx::HumanTxPump::spawn(
+                let pump = crate::human_console::human_tx::HumanTxPump::spawn_with_progress(
                     &self.com(),
                     worker.tx().clone(),
                     control.clone(),
+                    self.hub.as_ref().map(|hub| hub.status.clone()),
                 );
                 self.pumps.insert(epoch, pump);
             }
@@ -5306,6 +5307,14 @@ impl ManagerExec {
                 .is_err(),
             None => true,
         };
+        #[cfg(feature = "test-fakes")]
+        if !refused {
+            if let Some(hub) = &self.hub {
+                hub.status
+                    .human_tx_pump_submitted
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+        }
         if refused {
             if self.pumps.contains_key(&epoch) {
                 // core 保證同時最多一筆在途；PumpFull 屬不變式違反（07 Task 6 Step 3 第 9 點）。
@@ -7171,6 +7180,31 @@ impl SessionManager {
         let inner = lock(&self.shared.inner);
         let entry = inner.resolve(selector)?;
         entry.hub.clone()
+    }
+
+    /// `test-fakes`：在 data lane 尾端放入屏障，等 actor 處理此前的資料與同步 effects。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_data_lane_barrier_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let actor = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            entry.actor.clone()
+        };
+        let (reply, ack) = crossbeam_channel::bounded(1);
+        let deadline = Instant::now() + timeout;
+        if actor
+            .data
+            .send_timeout(
+                DataEvent::TestBarrier { reply },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        ack.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
     }
 
     /// `{by_id, real_path}`，依 by_id 排序。

@@ -668,6 +668,15 @@ impl FakeDevice {
         s.extend(steps);
     }
 
+    /// 丟棄尚未消耗的寫入腳本，供受控暫停測試在實際 TX 前清理。
+    pub fn clear_write_script(&self) {
+        self.inner
+            .steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// P6 Task 9：loopback——之後確認寫出的每個 byte 立即回送為 RX。
     pub fn set_loopback(&self, on: bool) {
         let tx_len = self

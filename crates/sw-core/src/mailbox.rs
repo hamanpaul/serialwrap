@@ -40,6 +40,9 @@ pub enum DataEvent {
     ConsoleInputBytes { client_id: String, client_lifetime: u64, input_epoch: u64, bytes: Vec<u8> },
     /// P6 增補 #7（07 D-17(3)）：與同 client 輸入走同一條 data lane，不得超車尚未處理的輸入。
     ConsoleDisconnected { client_id: String, client_lifetime: u64 },
+    /// 測試用：確認此前排入 data lane 的事件及其 effects 已由 actor 處理。
+    #[cfg(feature = "test-fakes")]
+    TestBarrier { reply: Sender<()> },
 }
 
 /// 控制 lane 事件。

@@ -11,7 +11,7 @@ use std::time::Duration;
 use support::*;
 use sw_core::mailbox::ControlEvent;
 use sw_pal::fakes::env::FakeEnv;
-use sw_pal::fakes::serial::FakeSerialBackend;
+use sw_pal::fakes::serial::{FakeSerialBackend, FakeWriteStep};
 use sw_pal::traits::SerialBackend;
 use sw_proto::pyjson::PyValue;
 
@@ -186,22 +186,34 @@ fn tcp_console_input_bytes_enqueued(rig: &ServiceRig) -> u64 {
         .load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn rx_bytes_last_10s(rig: &ServiceRig) -> i64 {
-    rig.session("COM0")
-        .expect("COM0 session")["rx_bytes_last_10s"]
-        .as_i64()
-        .expect("rx_bytes_last_10s 應為整數")
+fn wait_actor_data_barrier(rig: &ServiceRig, stage: &str) {
+    assert!(
+        rig.mgr
+            .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)),
+        "{stage}：actor 必須完成先前已入 data lane 的事件與同步 effects"
+    );
 }
 
-fn push_rx_barrier(
-    rig: &ServiceRig,
-    dev: &sw_pal::fakes::serial::FakeDevice,
-    marker: &[u8],
-    what: &str,
-) {
-    let before = rx_bytes_last_10s(rig);
-    dev.push_rx(marker);
-    wait_until(what, || rx_bytes_last_10s(rig) >= before + marker.len() as i64);
+fn human_tx_pump_progress(rig: &ServiceRig) -> (u64, u64) {
+    let hub = rig
+        .mgr
+        .console_hub_for_test("COM0")
+        .expect("COM0 ConsoleHub");
+    (
+        hub.status
+            .human_tx_pump_submitted
+            .load(Ordering::Acquire),
+        hub.status
+            .human_tx_pump_completed
+            .load(Ordering::Acquire),
+    )
+}
+
+fn wait_human_tx_pump_settled(rig: &ServiceRig, stage: &str) {
+    wait_until(stage, || {
+        let (submitted, completed) = human_tx_pump_progress(rig);
+        submitted == completed
+    });
 }
 
 fn assert_no_human_tx_since_probe(
@@ -363,24 +375,16 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     wait_until("A 第一個 byte 已由 daemon 收入 session data lane", || {
         tcp_console_input_bytes_enqueued(&rig) == input_before_a + 1
     });
-    push_rx_barrier(
-        &rig,
-        &dev,
-        b"__A_FIRST_BYTE_BARRIER__",
-        "A 第一個 byte 已先由 actor 處理",
-    );
+    wait_actor_data_barrier(&rig, "A 第一個 byte 已由 actor 處理");
+    wait_human_tx_pump_settled(&rig, "A 第一個 byte 可能產生的 writer 工作已結算");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 第一個 byte 已入 daemon");
 
     a.write_all(&A_MARK[1..]).expect("A 傳送其餘 deferred bytes");
     wait_until("A 全部 bytes 已由 daemon 收入 session data lane", || {
         tcp_console_input_bytes_enqueued(&rig) == input_before_a + A_MARK.len() as u64
     });
-    push_rx_barrier(
-        &rig,
-        &dev,
-        b"__A_REMAINDER_BARRIER__",
-        "A 其餘 bytes 已先由 actor 處理",
-    );
+    wait_actor_data_barrier(&rig, "A 其餘 bytes 已由 actor 處理");
+    wait_human_tx_pump_settled(&rig, "A 其餘 bytes 可能產生的 writer 工作已結算");
     assert!(tcp_console_has_human_owner(&rig), "A 傳送 deferred bytes 後 owner 仍由真實 TCP lease 持有");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 完整輸入已入 daemon");
     a.shutdown(Shutdown::Both).expect("probe 中關閉 A socket");
@@ -400,26 +404,23 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     wait_until("B 第一個 byte 已由 daemon 收入 session data lane", || {
         tcp_console_input_bytes_enqueued(&rig) == input_before_b + 1
     });
-    push_rx_barrier(
-        &rig,
-        &dev,
-        b"__B_FIRST_BYTE_BARRIER__",
-        "B 第一個 byte 已先由 actor 處理",
-    );
+    wait_actor_data_barrier(&rig, "B 第一個 byte 已由 actor 處理");
+    wait_human_tx_pump_settled(&rig, "B 第一個 byte 可能產生的 writer 工作已結算");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 第一個 byte 已入 daemon");
 
+    // 若回歸錯誤路由了 B 輸入，先讓 writer 停在 UART submit 前；稍後在 probe 仍未完成時放行並核對結算結果。
+    dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
     b.write_all(&B_MARK[1..]).expect("B 傳送其餘 deferred bytes");
     wait_until("B 全部 bytes 已由 daemon 收入 session data lane", || {
         tcp_console_input_bytes_enqueued(&rig) == input_before_b + B_MARK.len() as u64
     });
-    push_rx_barrier(
-        &rig,
-        &dev,
-        b"__B_REMAINDER_BARRIER__",
-        "B 其餘 bytes 已先由 actor 處理",
-    );
+    wait_actor_data_barrier(&rig, "B 其餘 bytes 已由 actor 處理");
     assert!(tcp_console_has_human_owner(&rig), "B 傳送 deferred bytes 後 owner 由 B 持有");
-    assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 完整輸入已入 daemon");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 完整輸入已由 actor 處理、writer 可能尚未結算");
+    dev.release_pause();
+    wait_human_tx_pump_settled(&rig, "B 輸入可能產生的 writer 工作已完成 UART 結算");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "B writer 結算後且 nonce probe 仍未完成");
+    dev.clear_write_script();
 
     let during_probe = dev.tx_since(tx_mark);
     assert!(!during_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 不得交錯登入 TX");

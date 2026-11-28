@@ -1736,6 +1736,8 @@ impl SessionCore {
                     .0
                     .extend(self.console_disconnected(&client_id, client_lifetime));
             }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Data(DataEvent::TestBarrier { .. }) => {}
             MailboxItem::Control(ControlEvent::ConsoleConnected {
                 client_id,
                 client_lifetime,
