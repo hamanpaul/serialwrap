@@ -45,7 +45,7 @@
   "fix/290-timeout-recovery-keys": "b1fb7e6",
   "fix/inst4-install-upgrade": "c906408",
   "fix/281-alias-persistence": "095965a",
-  "feature/304-config-wal-dir": "2d8dfac",
+  "feature/304-config-wal-dir": "27578a0",
   "fix/227-keep-bridge-on-login-failure": "bb1918c",
   "fix/287-never-rx-probe-detail": "e8c895e",
   "fix/268-console-unlock-prompt": "2c1559b",
