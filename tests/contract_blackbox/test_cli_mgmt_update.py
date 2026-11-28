@@ -1044,6 +1044,7 @@ def test_fresh_install_blackbox(tmp_path: Path) -> None:
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.pidns_rig
 def test_update_rollback_ab_isolated(tmp_path: Path, env: dict[str, str]) -> None:
@@ -1077,6 +1078,7 @@ def test_update_rollback_ab_isolated(tmp_path: Path, env: dict[str, str]) -> Non
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.pidns_rig
 def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
@@ -1122,6 +1124,7 @@ def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.pidns_rig
 def test_update_file_push_after_last_probe_l15(tmp_path: Path, env: dict[str, str]) -> None:
@@ -1178,6 +1181,7 @@ def test_update_file_push_after_last_probe_l15(tmp_path: Path, env: dict[str, st
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.pidns_rig
 def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, str]) -> None:
@@ -1251,6 +1255,7 @@ def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, s
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.pidns_rig
 def test_update_push_after_freeze_zero_tx_l15(tmp_path: Path, env: dict[str, str]) -> None:
@@ -1296,6 +1301,7 @@ def test_update_push_after_freeze_zero_tx_l15(tmp_path: Path, env: dict[str, str
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
 @pytest.mark.pidns_rig
@@ -1504,6 +1510,7 @@ def test_update_background_triggers_zero_tx_in_drain_window_l15(tmp_path: Path, 
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.posix_pty
 @pytest.mark.supervisor_runtime
 def test_update_systemd_exit1_not_relaunched_l15(tmp_path: Path, env: dict[str, str]) -> None:

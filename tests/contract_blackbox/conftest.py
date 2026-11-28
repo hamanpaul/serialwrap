@@ -183,6 +183,13 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
             pytest.skip("rust-only contract")
 
 
+@pytest.fixture(scope="session")
+def update_bundles() -> tuple[Path, Path]:
+    from bb_l15 import update_bundles as prepare_update_bundles
+
+    return prepare_update_bundles()
+
+
 @pytest.fixture
 def env(tmp_path: Path) -> dict[str, str]:
     from bb_harness import isolated_env
