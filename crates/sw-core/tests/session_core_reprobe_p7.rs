@@ -163,6 +163,7 @@ fn ready_pending_schedules_confirm_probe_and_failure_counts_reconfirm_attempt() 
 
 #[test]
 fn detached_timeout_error_reattaches() {
+    // BC-20 之後，Rust 正式路徑無法到達這個前置；本節點以注入方式驗證防禦性處理。
     // 未列入 BC-20 保留集合但仍符合逾時重探分類的錯誤，裝置在 → DETACHED 後 ATTACHING＋OpenBridge。
     let mut h = CoreHarness::new(PRPL_PROFILE);
     h.feed(ControlEvent::DeviceAttached {
@@ -569,6 +570,7 @@ fn wp56_unlock_profile_wait_is_not_exempt() {
 /// wp510 第 13 項：DETACHED 逾時類失敗的自動 attach 遇未確認關閉的 by_id。Python `_prepare_reprobe_locked` 已設
 /// ATTACHING＋last_error=None 並記 attempt（`origin/main:sw_core/session_manager.py:2248-2252`），`reconcile_readiness`
 /// 的 `_spawn_attach` 因 `_draining_by_ids` 早退、不開埠（`:2513-2515`、`:4113-4114`）。
+// BC-20 之後，Rust 正式路徑無法到達這個前置；本節點以注入方式驗證防禦性處理。
 #[test]
 fn wp510_review7_detached_reprobe_attach_blocked_by_unconfirmed_close() {
     let mut h = CoreHarness::new(PRPL_PROFILE);

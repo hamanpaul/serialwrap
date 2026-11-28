@@ -110,6 +110,9 @@ pub struct HubStatus {
     /// 測試用：累計送入 hub queue 的 com0com 開埠命令。
     #[cfg(feature = "test-fakes")]
     pub open_com0com_enqueued: AtomicU64,
+    /// 測試用：已成功送入 session data lane 的 TCP／console human input bytes。
+    #[cfg(feature = "test-fakes")]
+    pub console_input_bytes_enqueued: AtomicU64,
     /// hub 的 `pending` 長度（測試與診斷）。
     pub pending: AtomicU64,
     /// 最近的 WARNING（上限 `HUB_WARNINGS_MAX`，同時寫 stderr）。
@@ -145,6 +148,8 @@ impl HubStatus {
             loops: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             open_com0com_enqueued: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            console_input_bytes_enqueued: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             warnings: Mutex::new(VecDeque::new()),
             ring_display: Mutex::new(HashMap::new()),
@@ -1053,10 +1058,24 @@ impl Hub {
     fn flush_pending(&mut self) {
         while let Some(front) = self.pending.pop_front() {
             let result = match front {
-                Pending::Data(ev) => self.data.try_send(ev).map_err(|e| match e {
-                    TrySendError::Full(ev) => Some(Pending::Data(ev)),
-                    TrySendError::Disconnected(_) => None,
-                }),
+                Pending::Data(ev) => {
+                    #[cfg(feature = "test-fakes")]
+                    let console_input_bytes = match &ev {
+                        DataEvent::ConsoleInputBytes { bytes, .. } => bytes.len() as u64,
+                        _ => 0,
+                    };
+                    let result = self.data.try_send(ev).map_err(|e| match e {
+                        TrySendError::Full(ev) => Some(Pending::Data(ev)),
+                        TrySendError::Disconnected(_) => None,
+                    });
+                    #[cfg(feature = "test-fakes")]
+                    if result.is_ok() && console_input_bytes > 0 {
+                        self.status
+                            .console_input_bytes_enqueued
+                            .fetch_add(console_input_bytes, Ordering::AcqRel);
+                    }
+                    result
+                }
                 Pending::Control(ev) => self.control.try_send(ev).map_err(|e| match e {
                     TrySendError::Full(ev) => Some(Pending::Control(ev)),
                     TrySendError::Disconnected(_) => None,

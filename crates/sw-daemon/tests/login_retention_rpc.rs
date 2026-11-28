@@ -177,6 +177,45 @@ fn tcp_console_has_human_owner(rig: &ServiceRig) -> bool {
         == Some(&PyValue::Bool(true))
 }
 
+fn tcp_console_input_bytes_enqueued(rig: &ServiceRig) -> u64 {
+    rig.mgr
+        .console_hub_for_test("COM0")
+        .expect("COM0 ConsoleHub")
+        .status
+        .console_input_bytes_enqueued
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn rx_bytes_last_10s(rig: &ServiceRig) -> i64 {
+    rig.session("COM0")
+        .expect("COM0 session")["rx_bytes_last_10s"]
+        .as_i64()
+        .expect("rx_bytes_last_10s 應為整數")
+}
+
+fn push_rx_barrier(
+    rig: &ServiceRig,
+    dev: &sw_pal::fakes::serial::FakeDevice,
+    marker: &[u8],
+    what: &str,
+) {
+    let before = rx_bytes_last_10s(rig);
+    dev.push_rx(marker);
+    wait_until(what, || rx_bytes_last_10s(rig) >= before + marker.len() as i64);
+}
+
+fn assert_no_human_tx_since_probe(
+    dev: &sw_pal::fakes::serial::FakeDevice,
+    probe_tx_end: usize,
+    stage: &str,
+) {
+    let leaked = dev.tx_since(probe_tx_end);
+    assert!(
+        leaked.is_empty(),
+        "{stage}：readiness probe 完成前不得寫入任何 human byte，實際外洩={leaked:?}"
+    );
+}
+
 #[test]
 fn bc20_rpc_tcp_accept_replacement_after_initial_failure() {
     let backend = FakeSerialBackend::new();
@@ -310,6 +349,7 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
         probe_tx.windows(b"__TCP_READY__".len()).any(|w| w == b"__TCP_READY__"),
         "在途 TX 應是實際 ready nonce probe：{probe_tx:?}"
     );
+    let probe_tx_end = dev.tx_len();
 
     let mut a = tcp_console_connect(&endpoint);
     tcp_console_greet(&mut a);
@@ -318,13 +358,35 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     assert_eq!(a_state["state"], PyValue::from("ATTACHED"));
     assert_eq!(a_state["bridge_generation"], initial["bridge_generation"]);
     assert!(tcp_console_has_human_owner(&rig), "真實 accept 應授予 A raw human lease");
-    a.write_all(A_MARK).expect("A 傳送 deferred bytes");
-    std::thread::sleep(Duration::from_millis(50));
+    let input_before_a = tcp_console_input_bytes_enqueued(&rig);
+    a.write_all(&A_MARK[..1]).expect("A 傳送第一個 deferred byte");
+    wait_until("A 第一個 byte 已由 daemon 收入 session data lane", || {
+        tcp_console_input_bytes_enqueued(&rig) == input_before_a + 1
+    });
+    push_rx_barrier(
+        &rig,
+        &dev,
+        b"__A_FIRST_BYTE_BARRIER__",
+        "A 第一個 byte 已先由 actor 處理",
+    );
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 第一個 byte 已入 daemon");
+
+    a.write_all(&A_MARK[1..]).expect("A 傳送其餘 deferred bytes");
+    wait_until("A 全部 bytes 已由 daemon 收入 session data lane", || {
+        tcp_console_input_bytes_enqueued(&rig) == input_before_a + A_MARK.len() as u64
+    });
+    push_rx_barrier(
+        &rig,
+        &dev,
+        b"__A_REMAINDER_BARRIER__",
+        "A 其餘 bytes 已先由 actor 處理",
+    );
     assert!(tcp_console_has_human_owner(&rig), "A 傳送 deferred bytes 後 owner 仍由真實 TCP lease 持有");
-    assert!(!dev.tx_since(tx_mark).windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 在 probe 中不得 TX");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 完整輸入已入 daemon");
     a.shutdown(Shutdown::Both).expect("probe 中關閉 A socket");
     drop(a);
     wait_until("A EOF 在 probe 中移除舊 owner", || console_count_is(&rig, 0));
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "A EOF 後");
 
     let mut b = tcp_console_connect(&endpoint);
     tcp_console_greet(&mut b);
@@ -333,9 +395,31 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     assert_eq!(b_state["state"], PyValue::from("ATTACHED"));
     assert_eq!(b_state["bridge_generation"], initial["bridge_generation"]);
     assert!(tcp_console_has_human_owner(&rig), "B 的真實 accept 應授予新 raw human lease");
-    b.write_all(B_MARK).expect("B 傳送 deferred bytes");
-    std::thread::sleep(Duration::from_millis(50));
+    let input_before_b = tcp_console_input_bytes_enqueued(&rig);
+    b.write_all(&B_MARK[..1]).expect("B 傳送第一個 deferred byte");
+    wait_until("B 第一個 byte 已由 daemon 收入 session data lane", || {
+        tcp_console_input_bytes_enqueued(&rig) == input_before_b + 1
+    });
+    push_rx_barrier(
+        &rig,
+        &dev,
+        b"__B_FIRST_BYTE_BARRIER__",
+        "B 第一個 byte 已先由 actor 處理",
+    );
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 第一個 byte 已入 daemon");
+
+    b.write_all(&B_MARK[1..]).expect("B 傳送其餘 deferred bytes");
+    wait_until("B 全部 bytes 已由 daemon 收入 session data lane", || {
+        tcp_console_input_bytes_enqueued(&rig) == input_before_b + B_MARK.len() as u64
+    });
+    push_rx_barrier(
+        &rig,
+        &dev,
+        b"__B_REMAINDER_BARRIER__",
+        "B 其餘 bytes 已先由 actor 處理",
+    );
     assert!(tcp_console_has_human_owner(&rig), "B 傳送 deferred bytes 後 owner 由 B 持有");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 完整輸入已入 daemon");
 
     let during_probe = dev.tx_since(tx_mark);
     assert!(!during_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 不得交錯登入 TX");
