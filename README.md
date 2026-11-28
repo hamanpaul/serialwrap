@@ -14,6 +14,8 @@
 
 ## English
 
+![serialwrap overview — from raw TTY to a managed, shareable UART broker, with human-in-the-loop collaboration and full state/WAL traceability](docs/images/serialwrap-en.png)
+
 `serialwrap` is a broker that lets several AI agents and several human consoles
 share one UART. The `serialwrapd` daemon is the only process that opens the real
 device; the `serialwrap` CLI and the `serialwrap-minicom` wrapper are thin
@@ -112,7 +114,7 @@ serialwrap cmd status --cmd-id <cmd_id>
 serialwrap-minicom COM0          # human console through the broker
 ```
 
-- Do not open the tty directly (`minicom -D /dev/ttyUSBx`). The daemon holds it exclusively, and a second reader gets `DEVICE_STILL_HELD`. Use `serialwrap-minicom` or `session console-attach`.
+- Do not open the tty directly (`minicom -D /dev/ttyUSBx`): while the daemon holds the device it keeps an exclusive lock, so a direct open fails or fights the daemon for the tty. Use `serialwrap-minicom` or `session console-attach`, or hand the device to an external tool with `device release`.
 - Bind with `/dev/serial/by-id/` paths. When several boards use the same USB-serial chip, they share a by-id value; use `/dev/serial/by-path/` instead. Never bind `/dev/ttyUSB*`.
 - `serialwrap skill` prints the full agent operating guide. Every command group has `--help`; the main ones are reproduced under [CLI help](#cli-help命令說明).
 
@@ -178,7 +180,7 @@ workstations and trusted relays (OD-12).
 The bench runs only `cloudflared`; the agent side uses `serialwrap remote -L`
 with a `cloudflared access ssh` ProxyCommand. Step by step: [previous README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#實例以-cloudflare-當-reachability-provider雙-nat不自養-relay).
 
-#### Bench codes
+#### Bench codes: `connect <code>` instead of the long line
 
 `serialwrap connect <code>` opens the tunnel for a bench listed in
 `~/.config/serialwrap/benches.yaml`, `serialwrap --bench <code> ...` addresses it,
@@ -217,7 +219,7 @@ Most documents under `docs/` are in Traditional Chinese.
 | Architecture | [GitHub Pages](https://hamanpaul.github.io/serialwrap/architecture/architecture.html), [docs/architecture/README.md](docs/architecture/README.md) |
 | Self-test | [docs/self-test.md](docs/self-test.md) |
 | Command completion, explicit reboot | [docs/command-completion.md](docs/command-completion.md), [docs/expect-reboot.md](docs/expect-reboot.md) |
-| File transfer, event triggers, heartbeat | [docs/design-file-transfer.md](docs/design-file-transfer.md), [docs/design-event-trigger.md](docs/design-event-trigger.md), [docs/design-heartbeat-keepalive.md](docs/design-heartbeat-keepalive.md) |
+| File transfer, event triggers, heartbeat | [docs/design-file-transfer.md](docs/design-file-transfer.md), [docs/design-event-trigger.md](docs/design-event-trigger.md) ([plan](docs/plan-event-trigger.md)), [docs/design-heartbeat-keepalive.md](docs/design-heartbeat-keepalive.md) |
 | Smart4 console lock | [docs/smart4-console-lock.md](docs/smart4-console-lock.md) |
 | Setup and TCP endpoints | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows install, update, rollback | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
@@ -243,6 +245,8 @@ Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/s
 ---
 
 ## 繁體中文
+
+![serialwrap 總覽——從 raw TTY 到受控共享的 UART broker，human-in-the-loop 協作與完整的狀態／WAL 可追溯](docs/images/serialwrap-tw.png)
 
 `serialwrap` 是讓多個 AI agent 與多個 human console 共用同一條 UART 的 broker。只有 `serialwrapd` daemon 會開啟實體裝置；`serialwrap` CLI 與 `serialwrap-minicom` wrapper 都是它的 RPC 薄客戶端。寫入單一排隊、所有 console 看到同樣的原始輸出、命令結果可擷取、所有流量寫進 WAL，而且不會在 target 的輸入流注入任何東西。
 
@@ -311,7 +315,7 @@ serialwrap cmd status --cmd-id <cmd_id>
 serialwrap-minicom COM0          # 經 broker 開 human console
 ```
 
-- 不要直接開 tty（`minicom -D /dev/ttyUSBx`）。daemon 獨占該裝置，第二個 reader 會拿到 `DEVICE_STILL_HELD`。請用 `serialwrap-minicom` 或 `session console-attach`。
+- 不要直接開 tty（`minicom -D /dev/ttyUSBx`）：daemon 持有裝置時會獨占鎖住，直接開啟會失敗或與 daemon 搶 tty。請用 `serialwrap-minicom` 或 `session console-attach`，要交給外部工具則用 `device release`。
 - 用 `/dev/serial/by-id/` 路徑綁定。多塊板子用同款 USB-serial 晶片時 by-id 會相同，改用 `/dev/serial/by-path/`。不要綁 `/dev/ttyUSB*`。
 - `serialwrap skill` 印出完整的 agent 操作指南。每個命令群組都有 `--help`，主要幾個收錄在[命令說明](#cli-help命令說明)。
 
@@ -398,7 +402,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 | 架構 | [GitHub Pages](https://hamanpaul.github.io/serialwrap/architecture/architecture.html)、[docs/architecture/README.md](docs/architecture/README.md) |
 | Self-test | [docs/self-test.md](docs/self-test.md) |
 | 命令完成條件、明示 reboot | [docs/command-completion.md](docs/command-completion.md)、[docs/expect-reboot.md](docs/expect-reboot.md) |
-| 檔案傳輸、event trigger、heartbeat | [docs/design-file-transfer.md](docs/design-file-transfer.md)、[docs/design-event-trigger.md](docs/design-event-trigger.md)、[docs/design-heartbeat-keepalive.md](docs/design-heartbeat-keepalive.md) |
+| 檔案傳輸、event trigger、heartbeat | [docs/design-file-transfer.md](docs/design-file-transfer.md)、[docs/design-event-trigger.md](docs/design-event-trigger.md)（[實作計畫](docs/plan-event-trigger.md)）、[docs/design-heartbeat-keepalive.md](docs/design-heartbeat-keepalive.md) |
 | Smart4 console lock | [docs/smart4-console-lock.md](docs/smart4-console-lock.md) |
 | setup 與既有 TCP endpoint | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows 安裝、更新與回滾 | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
