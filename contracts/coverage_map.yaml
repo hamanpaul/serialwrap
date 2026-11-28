@@ -66,6 +66,15 @@ entries:
     - cargo:sw-core::console_line_limit::rpc_submit_uses_profile_after_set_profile
     - cargo:sw-core::console_line_limit::zero_or_negative_line_limit_rejects_nonempty_command
     owner_phase: P5
+  bc:BC-11:
+    nodeids:
+    - cargo:sw-core::login_quiet::p287_refused_probe_does_not_add_never_rx_detail
+    - cargo:sw-core::login_quiet::p287_rx_then_success_clears_never_rx_detail
+    - cargo:sw-core::transport_stall::never_rx_golden_table_and_hint_text
+    - cargo:sw-core::transport_stall::never_rx_hint_describes_observation_without_diagnosing_cause
+    - cargo:sw-core::transport_stall::never_rx_requires_zero_raw_counters
+    - cargo:sw-core::transport_stall::refine_attaches_never_rx_hint_only_for_prompt_unavailable_without_any_rx
+    owner_phase: P7
   bc:BC-13:
     nodeids:
     - cargo:sw-core::rx_reader::shutdown_wait_match_reports_timeout_and_cancellation
@@ -2717,6 +2726,7 @@ l1_only_approvals:
   "bc:BC-06": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-06 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-07": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-07 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-11": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-11 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

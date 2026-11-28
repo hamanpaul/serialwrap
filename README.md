@@ -616,9 +616,14 @@ USB/usbip read-endpoint stall (`urb stopped: -32` in host dmesg) that
 serialwrap cannot self-heal — follow `last_error_detail` for the host-side
 USB re-enumeration command, and check dmesg before power-cycling the DUT.
 A session that has never received any RX since attach stays
-`PROMPT_UNAVAILABLE` (it is not a stall), but when the probe also got zero RX
-its `last_error_detail` says so and lists what to check first: DUT power and
-port, the DUT TX → adapter RX wire and ground, and the host USB path.
+`PROMPT_UNAVAILABLE` (it is not a stall). Rust 0.5.1 (BC-11) fills
+`last_error_detail` only when a real probe was sent and failed, the raw RX
+counters before and after it were both zero, and the session has no RX
+history. The hint covers both TX/RX directions, ground, DUT power, console
+port, baud, and host USB checks; zero RX alone does not identify the cause,
+and a completed host write does not prove the DUT received it. A cancelled or
+refused probe gets no hint. The frozen Python 0.4.x daemon continues to return
+`null` for this detail.
 
 Use `recover` for unhealthy sessions:
 
@@ -2793,7 +2798,7 @@ WSL2＋usbip 環境偶發 USB read-endpoint stall：**TX 正常、RX 完全凍�
   3. usbip 環境亦可在 Windows 側 `usbipd detach`／`usbipd attach` 重掛。
   4. 裝置重新枚舉後 daemon 自動 re-attach；必要時 `serialwrap session attach --selector COM0`。
 - **誤判自癒**：TRANSPORT_STALL 不喪失自動重探資格——RX 一恢復，下一輪 probe 見到 echo 即回原分類或升 `READY`。
-- **自 attach 起從未有 RX**：不歸成 TRANSPORT_STALL（更常是線沒接、DUT 沒上電或埠不對），`last_error` 維持 `PROMPT_UNAVAILABLE`；probe 期間也零 RX 時，`last_error_detail` 附分收發方向的提示（DUT 電源與埠、DUT TX 到轉接器 RX 與 GND、host 端 USB 路徑）。baud 不符通常仍收得到亂碼位元組，不會是零 RX。
+- **Rust 0.5.1 的 Rust-only 差異（BC-11）**：自 attach 起無 RX 歷史、真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零時，`last_error` 維持 `PROMPT_UNAVAILABLE`，`last_error_detail` 提供收發方向、共地、DUT 電源與 console 埠、鮑率及 host USB 檢查提示。零 RX 本身不能判定原因；host 寫入完成也不代表 DUT 已收到。取消或 TX 拒絕不附提示。Python 0.4.x 基線的 `last_error_detail` 維持 `null`。
 
 ### 同機多開（two-reader）偵測（#101）
 
