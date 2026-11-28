@@ -800,11 +800,13 @@ fn current_unlock_prompt(tail: &str, p: &SessionProfile) -> Result<bool, LoginOu
     search_or_raise(&p.template.prompt_regex, &line)
 }
 
-/// 缺 secret 的被動觀察保留尾端換行：已結束的歷史 prompt 不代表目前仍停在 prompt 行。
+/// 缺 secret 的被動觀察先依原始 RX 切出目前行，再於該行清理 ANSI 與編輯控制字元；
+/// backspace/delete 不得移除已結束行的換行，歷史 prompt 因此不會成為目前 prompt。
 fn passive_console_tail_line(rx_tail: &str) -> String {
-    let cleaned = clean_text(rx_tail);
-    if rx_tail.ends_with('\r') || cleaned.ends_with('\n') {
-        return String::new();
-    }
-    cleaned.rsplit('\n').next().unwrap_or("").to_string()
+    let line_start = rx_tail
+        .char_indices()
+        .rev()
+        .find_map(|(index, ch)| matches!(ch, '\r' | '\n').then_some(index + ch.len_utf8()))
+        .unwrap_or(0);
+    clean_text(&rx_tail[line_start..])
 }

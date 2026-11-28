@@ -673,6 +673,13 @@ fn bc19_missing_unlock_unproven_zero_tx() {
         (format!("{S4R}\r\n"), smart4r(), SessionAuth::default()),
         (format!("{S4R}\r\n\r\n"), smart4r(), SessionAuth::default()),
         (format!("{S4R}\r"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n\x08"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n\x7f"), smart4r(), SessionAuth::default()),
+        (
+            format!("{S4R}\r\n\x1b[31m\x08"),
+            smart4r(),
+            SessionAuth::default(),
+        ),
         (
             format!("{S4R}\r\nbooting services\r\n"),
             smart4r(),
@@ -780,9 +787,13 @@ fn bc19_missing_unlock_idle_and_cancel_zero_tx() {
     let mut login_profile = smart4r();
     login_profile.template.login_regex = "(?m)^login: ?$".into();
     login_profile.template.password_regex = "(?m)^Password: ?$".into();
+    let mut failures = Vec::new();
     for (mut changed_profile, changed_tail) in [
         (smart4r(), "\r\ndebug: boot continues\r\n"),
         (smart4r(), "\r\nCFE> "),
+        (smart4r(), "\r\n\x08"),
+        (smart4r(), "\r\n\x7f"),
+        (smart4r(), "\r\n\x1b[31m\x08"),
         (login_profile.clone(), "\r\nlogin: "),
         (login_profile, "\r\nPassword: "),
     ] {
@@ -792,18 +803,25 @@ fn bc19_missing_unlock_idle_and_cancel_zero_tx() {
             .initial_rx(S4R)
             .rx_after(2.0, changed_tail)
             .build();
-        assert_eq!(
-            ensure_ready(
-                &changed.io(),
-                &changed_profile,
-                &SessionAuth::default(),
-                &empty_env()
-            ),
-            LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()),
-            "idle 等待期間尾行變成不合格狀態時不得繼續 READY 驗證：{changed_tail:?}"
+        let outcome = ensure_ready(
+            &changed.io(),
+            &changed_profile,
+            &SessionAuth::default(),
+            &empty_env(),
         );
-        assert_eq!(changed.tx_attempts(), 0, "尾行改變後必須零 TX：{changed_tail:?}");
+        if outcome != LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()) {
+            failures.push(format!(
+                "idle 等待期間尾行變成不合格狀態：{changed_tail:?}，結果={outcome:?}"
+            ));
+        }
+        if changed.tx_attempts() != 0 {
+            failures.push(format!(
+                "idle 等待期間尾行改變後必須零 TX：{changed_tail:?}，TX={}",
+                changed.tx_attempts()
+            ));
+        }
     }
+    assert!(failures.is_empty(), "idle 等待期間尾行判定錯誤：{failures:#?}");
 }
 
 #[test]
