@@ -38,14 +38,18 @@ fn parse_powershell_single_quoted_command(line: &str) -> (String, String) {
         .expect("重試提示須以 PowerShell 單引號字面值開頭");
     let mut chars = encoded.chars().peekable();
     let mut value = String::new();
+    let is_single_quote = |character| matches!(character, '\'' | '‘' | '’');
     loop {
-        match chars.next().expect("PowerShell 路徑缺少結尾單引號") {
-            '\'' if chars.peek() == Some(&'\'') => {
+        let character = chars.next().expect("PowerShell 路徑缺少結尾單引號");
+        if is_single_quote(character) {
+            if chars.peek() == Some(&character) {
                 chars.next();
-                value.push('\'');
+                value.push(character);
+            } else {
+                return (value, chars.collect());
             }
-            '\'' => return (value, chars.collect()),
-            character => value.push(character),
+        } else {
+            value.push(character);
         }
     }
 }
@@ -83,7 +87,7 @@ fn assert_setup_retry_commands(output: &str, executable: &str) {
 #[test]
 fn inst4_powershell_retry_command_preserves_shell_special_path() {
     let bin = std::env::temp_dir()
-        .join("Alice $team $(1+1) `tick` \"double\" 'single'")
+        .join("Alice $team $(1+1) `tick` \"double\" 'single' ‘smart’ %TEMP%")
         .join("bin");
     let executable_path = bin.join("serialwrap.exe");
     let executable = std::path::absolute(&executable_path)

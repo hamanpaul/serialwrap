@@ -169,7 +169,10 @@ pub fn setup_retry_commands(root: &InstallRoot) -> String {
         .unwrap_or(executable_path)
         .display()
         .to_string();
-    let powershell_literal = executable.replace('\'', "''");
+    let powershell_literal = executable
+        .replace('\'', "''")
+        .replace('‘', "‘‘")
+        .replace('’', "’’");
     format!("PowerShell：\n& '{powershell_literal}' setup\n{executable}")
 }
 
