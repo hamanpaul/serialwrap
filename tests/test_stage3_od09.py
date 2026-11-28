@@ -1,0 +1,538 @@
+"""OD-09 凍結結果的 Stage 3 唯讀消費契約測試。"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+
+_EXPECTED_CANDIDATE_LONGRUN_ITEMS = {
+    "S1B-L3-MIXED-48H-WINDOWS": "windows",
+    "S24-L3-LRMIXED-48H-LINUX": "linux",
+    "S24-L3-LRMIXED-48H-WINDOWS": "windows",
+}
+_LEGACY_CANDIDATE_HISTORY_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
+_LEGACY_EARLIEST_START = "2026-11-21T10:46:00+00:00"
+
+
+def _consumer():
+    from tools.stage3 import od09_consume
+
+    return od09_consume
+
+
+def _empty_index() -> dict:
+    return {"entries": []}
+
+
+def _index_with_entry(item_id: str, *, platform: str, started_at: str) -> dict:
+    return {
+        "entries": [
+            {
+                "entry_id": "e" * 20,
+                "item_id": item_id,
+                "platform": platform,
+                "started_at": started_at,
+            }
+        ]
+    }
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def _write_ledger(path: Path, rows: list[dict]) -> Path:
+    path.write_bytes(b"".join(_json_bytes(row) + b"\n" for row in rows))
+    return path
+
+
+def _candidate_row(*, run_id: str, started_at: str, item_id: str = "S1B-L3-MIXED-48H-WINDOWS") -> dict:
+    return {
+        "acceptance_revision": "2026-11-21.1",
+        "acceptance_sha256": "e647d9080b8d19c66e78d9aff3e9d4379a2db6aaa3a2f278704d28389be5efe7",
+        "item_id": item_id,
+        "platform": "windows" if item_id.endswith("WINDOWS") else "linux",
+        "run_id": run_id,
+        "started_at": started_at,
+    }
+
+
+def _freeze_p2_fixture(tmp_path: Path):
+    """只透過 P2 freeze 建立隔離凍結檔與報告，正式 repo 檔案不作寫入。"""
+    import fakes_od09
+
+    from realhw.acceptance import od09_freeze
+
+    env = fakes_od09.od09_env(tmp_path)
+    proposal = od09_freeze.propose(
+        env.linux_stats,
+        env.windows_stats,
+        baseline_gates=env.baseline_gates,
+        generated_at=fakes_od09.ts(20, 8),
+    )
+    report_doc = od09_freeze.freeze(
+        env.acceptance,
+        proposal,
+        decision_id="OD-09-F1",
+        approved_by="owner",
+        overrides={},
+        stage0_index=env.stage0_index,
+        evidence_root=env.evidence_root,
+        ledger_path=env.ledger,
+        addenda_path=env.addenda,
+        now=fakes_od09.ts(20, 9),
+    )
+    report = tmp_path / "od09-freeze.json"
+    report.write_bytes(_json_bytes(report_doc))
+    return od09_freeze, fakes_od09, env, report, report_doc
+
+
+def test_p9_has_no_od09_writer():
+    """R4-F2：Stage 3 不另建 OD-09 freeze／propose／registration 寫入端。"""
+    stage3_root = ROOT / "tools" / "stage3"
+    assert not (stage3_root / "od09_freeze.py").exists()
+    for path in stage3_root.rglob("*.py"):
+        source = path.read_bytes().decode("utf-8")
+        assert not (
+            "longrun_acceptance" in source
+            and any(token in source for token in ("safe_dump", "atomic_write_text", "write_text"))
+        ), path
+        assert "def freeze(" not in source
+        assert "def propose(" not in source
+        assert "def register_candidate_start(" not in source
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "realhw.acceptance.od09_freeze":
+                assert not {alias.name for alias in node.names} & {
+                    "freeze", "propose", "register_candidate_start"
+                }, path
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in {"freeze", "propose", "register_candidate_start"}, path
+
+
+def test_p2_od09_api_consumed():
+    from realhw.acceptance import od09_freeze
+
+    catalog = json.loads((ROOT / "tests" / "acceptance" / "stage_exits.json").read_bytes())
+    by_id = {item["item_id"]: item for item in catalog["items"]}
+    candidate_items = {
+        item_id: item["platform"]
+        for item_id, item in by_id.items()
+        if item["candidate_longrun"]
+    }
+    assert dict(od09_freeze.CANDIDATE_LONGRUN_ITEMS) == _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+    assert candidate_items == _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+    for item_id in (*od09_freeze.BASELINE_ITEMS.values(), od09_freeze.FREEZE_ITEM):
+        assert by_id[item_id]["stage"] == "0"
+    assert by_id[od09_freeze.FREEZE_ITEM]["evidence_kind"] == "od09-freeze"
+    codes = json.loads((ROOT / "tools" / "stage3" / "stage3_reason_codes.json").read_bytes())["codes"]
+    assert set(od09_freeze.OD09_CODES) <= set(codes)
+
+
+def test_od09_freeze_exit_ids_keep_t14_interface():
+    """T14 的 S0／S3 凍結出口 ID 與 kind 保持相容，S3 不成為候選長跑。"""
+    catalog = json.loads((ROOT / "tests" / "acceptance" / "stage_exits.json").read_bytes())
+    by_id = {item["item_id"]: item for item in catalog["items"]}
+    for item_id, stage in (("S0-OD09-DEFERRED-FROZEN", "0"), ("S3-OD09-ALL-FROZEN", "3")):
+        item = by_id[item_id]
+        assert item["stage"] == stage
+        assert item["evidence_kind"] == "od09-freeze"
+        assert item["candidate_longrun"] is False
+        assert item["release_requirement"] == "required"
+    assert by_id["S3-OD09-ALL-FROZEN"]["platform"] == "both"
+
+
+def test_stage3_non_longrun_exit_catalog_has_zero_candidate_registration_scope():
+    """T15 範圍：所有 Stage 3 出口均非候選長跑，舊 S3 長跑 ID 不在新登記分母。"""
+    catalog = json.loads((ROOT / "tests" / "acceptance" / "stage_exits.json").read_bytes())
+    stage3 = [item for item in catalog["items"] if item["stage"] == "3"]
+    assert stage3
+    assert not [item["item_id"] for item in stage3 if item["candidate_longrun"]]
+    assert "S3-L3-AB-48H-LINUX" not in _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+    assert "S3-L3-AB-48H-WINDOWS" not in _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+
+
+def test_derive_pass_after_stage0_freeze(tmp_path):
+    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    history_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    history = history_path.read_bytes()
+    assert hashlib.sha256(history).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    env.ledger.write_bytes(history)
+    od09_freeze.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="s1b-after-legacy-history",
+        started_at=fakes_od09.ts(21, 11),
+        ledger_path=env.ledger,
+    )
+
+    consumer = _consumer()
+    derived = consumer.derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=_empty_index(),
+        ledger_path=env.ledger,
+    )
+    assert derived.result == "PASS"
+    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=env.ledger) == _LEGACY_EARLIEST_START
+    assert derived.started_at == fakes_od09.ts(20, 9)
+
+
+def test_derive_fail_when_candidate_entry_predates_freeze(tmp_path):
+    od09_freeze, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    consumer = _consumer()
+    index = _index_with_entry(
+        "S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        started_at=fakes_od09.ts(20, 8),
+    )
+    derived = consumer.derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=index,
+        ledger_path=env.ledger,
+    )
+    assert derived.result == "FAIL"
+    assert sorted(derived.detail) == sorted(
+        f"{key} frozen after run start" for key in od09_freeze.DEFERRED_KEYS
+    )
+
+
+def test_derive_invalid_when_acceptance_changed_after_report(tmp_path):
+    import yaml
+
+    from tools.stage3.reason_codes import HarnessError
+
+    _, _, env, report, _ = _freeze_p2_fixture(tmp_path)
+    acceptance = yaml.safe_load(env.acceptance.read_bytes().decode("utf-8"))
+    acceptance["thresholds"]["resources"]["per_platform"]["windows"]["rss_peak_kb"] += 1
+    env.acceptance.write_bytes(yaml.safe_dump(acceptance, sort_keys=False, allow_unicode=True).encode("utf-8"))
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().derive_freeze_report(
+            report,
+            acceptance_path=env.acceptance,
+            index=_empty_index(),
+            ledger_path=env.ledger,
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_derive_pass_without_candidates_uses_no_candidate_sentinel(tmp_path, monkeypatch):
+    from realhw.acceptance import od09_freeze
+
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    observed = []
+    monkeypatch.setattr(
+        od09_freeze,
+        "check_frozen_before",
+        lambda acceptance_path, started_at: observed.append((acceptance_path, started_at)) or [],
+    )
+    derived = _consumer().derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=_empty_index(),
+        ledger_path=env.ledger,
+    )
+    assert derived.result == "PASS"
+    assert observed == [(env.acceptance, "9999-12-31T00:00:00+00:00")]
+    assert derived.started_at == report_doc["frozen_at"]
+    assert derived.files == (report,)
+
+
+def test_derive_and_timeline_use_the_same_candidate_source(tmp_path, monkeypatch):
+    from realhw.acceptance import od09_freeze
+
+    _, fakes_od09, env, report, _ = _freeze_p2_fixture(tmp_path)
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    env.ledger.write_bytes(history)
+    od09_freeze.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="same-source-check",
+        started_at=fakes_od09.ts(21, 11),
+        ledger_path=env.ledger,
+    )
+    consumer = _consumer()
+    index = _empty_index()
+    expected_start = consumer.earliest_candidate_start(index, ledger_path=env.ledger)
+    observed = []
+    original_check = od09_freeze.check_frozen_before
+
+    def check_frozen_before(acceptance_path, started_at):
+        observed.append((acceptance_path, started_at))
+        return original_check(acceptance_path, started_at)
+
+    monkeypatch.setattr(od09_freeze, "check_frozen_before", check_frozen_before)
+    derived = consumer.derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=index,
+        ledger_path=env.ledger,
+    )
+    assert derived.result == "PASS"
+    assert observed == [(env.acceptance, expected_start)]
+
+
+def test_derive_fail_when_report_claims_frozen_but_values_null(tmp_path):
+    import yaml
+
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    acceptance = yaml.safe_load(env.acceptance.read_bytes().decode("utf-8"))
+    acceptance["thresholds"]["comparison_uncertainty"]["per_platform"]["windows"]["max_reruns"] = None
+    acceptance_bytes = yaml.safe_dump(acceptance, sort_keys=False, allow_unicode=True).encode("utf-8")
+    env.acceptance.write_bytes(acceptance_bytes)
+    report_doc["acceptance_sha256"] = hashlib.sha256(acceptance_bytes).hexdigest()
+    report.write_bytes(_json_bytes(report_doc))
+
+    derived = _consumer().derive_freeze_report(
+        report,
+        acceptance_path=env.acceptance,
+        index=_empty_index(),
+        ledger_path=env.ledger,
+    )
+    assert derived.result == "FAIL"
+    assert "comparison_uncertainty.per_platform.windows.max_reruns missing" in derived.detail
+
+
+def test_earliest_candidate_start_rejects_malformed_ledger(tmp_path):
+    from tools.stage3.reason_codes import HarnessError
+
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    ledger.write_bytes(b"{bad\n")
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger)
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_earliest_candidate_start_rejects_missing_ledger_and_index_entries(tmp_path):
+    from tools.stage3.reason_codes import HarnessError
+
+    consumer = _consumer()
+    with pytest.raises(HarnessError) as missing:
+        consumer.earliest_candidate_start(
+            _empty_index(), ledger_path=tmp_path / "missing-candidate-ledger.ndjson"
+        )
+    assert missing.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+    empty_ledger = tmp_path / "empty.ndjson"
+    empty_ledger.write_bytes(b"")
+    with pytest.raises(HarnessError) as index_error:
+        consumer.earliest_candidate_start({}, ledger_path=empty_ledger)
+    assert index_error.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_earliest_candidate_start_reads_legacy_id_but_does_not_reclassify_it(tmp_path):
+    """舊 S3 ID 的歷史列仍計入 earliest start；候選清單的退役規則只限制新登記。"""
+    consumer = _consumer()
+    ledger = _write_ledger(
+        tmp_path / "candidate_longrun_starts.ndjson",
+        [
+            _candidate_row(
+                item_id="S3-L3-AB-48H-LINUX",
+                run_id="legacy-s3-linux",
+                started_at="2026-11-21T09:00:00+00:00",
+            ),
+            _candidate_row(
+                item_id="S24-L3-LRMIXED-48H-WINDOWS",
+                run_id="legacy-s24-windows",
+                started_at=_LEGACY_EARLIEST_START,
+            ),
+        ],
+    )
+    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=ledger) == "2026-11-21T09:00:00+00:00"
+
+
+def test_non_candidate_s3_index_entry_is_ignored_by_timeline(tmp_path):
+    consumer = _consumer()
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    ledger.write_bytes(b"")
+    index = _index_with_entry(
+        "S3-L3-AB-48H-LINUX",
+        platform="linux",
+        started_at="2026-11-19T00:00:00+00:00",
+    )
+    assert consumer.earliest_candidate_start(index, ledger_path=ledger) is None
+
+
+def test_earliest_candidate_start_returns_earliest_instant_across_sources(tmp_path):
+    consumer = _consumer()
+    ledger = _write_ledger(
+        tmp_path / "candidate_longrun_starts.ndjson",
+        [
+            _candidate_row(run_id="later", started_at="2026-11-22T01:00:00+00:00"),
+            _candidate_row(run_id="earliest", started_at="2026-11-21T08:00:00+08:00"),
+        ],
+    )
+    index = _index_with_entry(
+        "S24-L3-LRMIXED-48H-LINUX",
+        platform="linux",
+        started_at="2026-11-21T01:00:00+00:00",
+    )
+    assert consumer.earliest_candidate_start(index, ledger_path=ledger) == "2026-11-21T08:00:00+08:00"
+
+
+def test_earliest_candidate_start_rejects_naive_timestamp(tmp_path):
+    from tools.stage3.reason_codes import HarnessError
+
+    ledger = _write_ledger(
+        tmp_path / "candidate_longrun_starts.ndjson",
+        [_candidate_row(run_id="naive", started_at="2026-11-21T00:00:00")],
+    )
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger)
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029"])
+def test_ledger_unicode_line_separator_is_not_a_record_boundary(tmp_path, separator):
+    consumer = _consumer()
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    row = _candidate_row(run_id=f"line{separator}separator", started_at=_LEGACY_EARLIEST_START)
+    ledger.write_bytes(_json_bytes(row) + b"\n")
+    assert consumer.earliest_candidate_start(_empty_index(), ledger_path=ledger) == _LEGACY_EARLIEST_START
+
+
+@pytest.mark.parametrize(
+    "report_bytes",
+    [
+        b"{bad",
+        b"[]",
+        b"{}",
+        b'{"acceptance_sha256": 7, "frozen_at": "2026-11-20T09:00:00+00:00"}',
+        b'{"acceptance_sha256": "' + b"a" * 64 + b'"}',
+        b'{"acceptance_sha256": "' + b"a" * 64 + b'", "frozen_at": "2026-11-20T09:00:00"}',
+    ],
+)
+def test_derive_rejects_malformed_freeze_report(tmp_path, report_bytes):
+    from tools.stage3.reason_codes import HarnessError
+
+    _, _, env, report, _ = _freeze_p2_fixture(tmp_path)
+    report.write_bytes(report_bytes)
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().derive_freeze_report(
+            report,
+            acceptance_path=env.acceptance,
+            index=_empty_index(),
+            ledger_path=env.ledger,
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["revision", "thresholds", "frozen_at"],
+)
+def test_derive_rejects_report_not_bound_to_live_acceptance(tmp_path, mutation):
+    from tools.stage3.reason_codes import HarnessError
+
+    _, _, env, report, report_doc = _freeze_p2_fixture(tmp_path)
+    if mutation == "revision":
+        report_doc["revision"] = "forged-revision"
+    elif mutation == "thresholds":
+        report_doc["thresholds"] = {"resources": {"status": "frozen"}}
+    else:
+        report_doc["frozen_at"] = "2026-11-20T09:01:00+00:00"
+    report.write_bytes(_json_bytes(report_doc))
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().derive_freeze_report(
+            report,
+            acceptance_path=env.acceptance,
+            index=_empty_index(),
+            ledger_path=env.ledger,
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+def test_od09_check_delegates_to_p2(monkeypatch, tmp_path, capsys):
+    from realhw.acceptance import od09_freeze
+
+    acceptance = tmp_path / "longrun_acceptance.yaml"
+    run_started_at = "2026-11-21T00:00:00+00:00"
+    calls = []
+
+    def check_frozen_before(path, started_at):
+        calls.append((path, started_at))
+        return [] if len(calls) == 1 else ["violation"]
+
+    monkeypatch.setattr(od09_freeze, "check_frozen_before", check_frozen_before)
+    consumer = _consumer()
+    argv = ["--acceptance", str(acceptance), "--run-started-at", run_started_at]
+    assert consumer.check_main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"result": "PASS", "violations": []}
+    assert consumer.check_main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"result": "FAIL", "violations": ["violation"]}
+    assert calls == [(acceptance, run_started_at), (acceptance, run_started_at)]
+
+
+def test_od09_check_missing_acceptance_fails_closed(capsys, tmp_path):
+    rc = _consumer().check_main(
+        [
+            "--acceptance",
+            str(tmp_path / "missing-longrun-acceptance.yaml"),
+            "--run-started-at",
+            "2026-11-21T00:00:00+00:00",
+        ]
+    )
+    assert rc == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["result"] == "FAIL"
+    assert output["violations"] and "acceptance unreadable" in output["violations"][0]
+
+
+def test_od09_check_rejects_malformed_timestamp(tmp_path):
+    consumer = _consumer()
+    with pytest.raises(ValueError, match="含時區的 ISO 8601"):
+        consumer.check_main(
+            ["--acceptance", str(tmp_path / "acceptance.yaml"), "--run-started-at", "2026-11-21T00:00:00"]
+        )
+
+
+def test_existing_od109_freeze_report_sha_and_history_are_verified(tmp_path):
+    import yaml
+
+    report = ROOT / "evidence" / "stage0" / "od09" / "od09-freeze.json"
+    acceptance_path = ROOT / "realhw" / "acceptance" / "longrun_acceptance.yaml"
+    ledger_path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    stage0_index = yaml.safe_load(
+        (ROOT / "tests" / "acceptance" / "stage0_evidence_index.yaml").read_bytes().decode("utf-8")
+    )
+    indexed = next(item for item in stage0_index["items"] if item["id"] == "S0-OD09-DEFERRED-FROZEN")
+    report_bytes = report.read_bytes()
+    report_doc = json.loads(report_bytes)
+    acceptance_bytes = acceptance_path.read_bytes()
+    ledger_bytes = ledger_path.read_bytes()
+    acceptance = yaml.safe_load(acceptance_bytes.decode("utf-8"))
+    history = [json.loads(line) for line in ledger_bytes.decode("utf-8").split("\n") if line]
+    frozen_at = report_doc["frozen_at"]
+
+    assert hashlib.sha256(report_bytes).hexdigest() == indexed["sha256"]
+    assert report_doc["acceptance_sha256"] == hashlib.sha256(acceptance_bytes).hexdigest()
+    assert report_doc["revision"] == acceptance["revision"]
+    assert all(acceptance["thresholds"][key]["frozen_at"] == frozen_at for key in (
+        "resources", "min_effective_load", "comparison_uncertainty"
+    ))
+    assert hashlib.sha256(ledger_bytes).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    assert min(datetime.fromisoformat(row["started_at"]) for row in history).isoformat() == _LEGACY_EARLIEST_START
+    assert all(datetime.fromisoformat(row["started_at"]) > datetime.fromisoformat(frozen_at) for row in history)
+
+    derived = _consumer().derive_freeze_report(
+        report,
+        acceptance_path=acceptance_path,
+        index=_empty_index(),
+        ledger_path=ledger_path,
+    )
+    assert derived.result == "PASS"
+    assert derived.files == (report,)
+    assert derived.started_at == frozen_at
+    assert _consumer().earliest_candidate_start(_empty_index(), ledger_path=ledger_path) == _LEGACY_EARLIEST_START

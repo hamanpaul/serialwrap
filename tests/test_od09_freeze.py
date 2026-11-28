@@ -22,6 +22,13 @@ import fakes_od09
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = [pytest.mark.core_portable]
 
+_LEGACY_CANDIDATE_HISTORY_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
+_EXPECTED_CANDIDATE_LONGRUN_ITEMS = {
+    "S1B-L3-MIXED-48H-WINDOWS": "windows",
+    "S24-L3-LRMIXED-48H-LINUX": "linux",
+    "S24-L3-LRMIXED-48H-WINDOWS": "windows",
+}
+
 
 def _od09():
     from realhw.acceptance import od09_freeze
@@ -99,6 +106,22 @@ def _new_env(tmp_path: Path, **kwargs):
     return fakes_od09.od09_env(tmp_path, **kwargs)
 
 
+def _candidate_history_bytes() -> bytes:
+    """讀取 OD-109 前既有的完整候選開跑歷史，不在測試中重建或改寫它。"""
+    path = ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+    raw = path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    assert raw.endswith(b"\n")
+    return raw
+
+
+def _seed_candidate_history(env) -> bytes:
+    """在隔離帳本前置完整歷史，模擬以原歷史為前綴建立的追加帳本。"""
+    history = _candidate_history_bytes()
+    env.ledger.write_bytes(history)
+    return history
+
+
 def _make_proposal(env):
     od09 = _od09()
     return od09.propose(env.linux_stats, env.windows_stats, baseline_gates=env.baseline_gates,
@@ -171,6 +194,7 @@ def test_stage0_chain_without_later_phases(tmp_path):
         od09_freeze.freeze(env.acceptance, prop, decision_id="OD-09-F1", approved_by="owner", overrides={{}},
                            stage0_index=env.stage0_index, evidence_root=env.evidence_root, ledger_path=env.ledger,
                            addenda_path=env.addenda, now=fakes_od09.ts(20, 9))
+        env.ledger.write_bytes((Path({str(ROOT)!r}) / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes())
         od09_freeze.register_candidate_start(env.acceptance, item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
                                              run_id="s1b-1", started_at=fakes_od09.ts(21, 0), ledger_path=env.ledger)
         run = fakes_od09.longrun_case(Path({str(tmp_path)!r}) / "cand", platform="windows", started_at=fakes_od09.ts(21, 0))
@@ -247,6 +271,7 @@ def test_freeze_refused_after_candidate_registered(tmp_path):
 @pytest.mark.memory_only
 def test_register_candidate_refused_before_freeze(tmp_path):
     env = _new_env(tmp_path)
+    history = _seed_candidate_history(env)
     od09 = _od09()
     with pytest.raises(od09.Od09Error) as error:
         od09.register_candidate_start(
@@ -261,7 +286,7 @@ def test_register_candidate_refused_before_freeze(tmp_path):
     assert sorted(error.value.detail) == sorted(
         f"{key} not frozen" for key in od09.DEFERRED_KEYS
     )
-    assert env.ledger.read_bytes() == b""
+    assert env.ledger.read_bytes() == history
 
 
 @pytest.mark.memory_only
@@ -717,6 +742,7 @@ def test_check_frozen_before_rejects_null_values(tmp_path):
 def test_register_candidate_after_freeze_appends(tmp_path):
     env = _new_env(tmp_path)
     _freeze(env)
+    history = _seed_candidate_history(env)
     od09 = _od09()
     record = od09.register_candidate_start(
         env.acceptance,
@@ -726,10 +752,14 @@ def test_register_candidate_after_freeze_appends(tmp_path):
         started_at=fakes_od09.ts(21, 0),
         ledger_path=env.ledger,
     )
-    rows = [json.loads(line) for line in env.ledger.read_text(encoding="utf-8").splitlines()]
+    ledger_bytes = env.ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.decode("utf-8").split("\n") if line]
     acceptance = _load_yaml(env.acceptance)
-    assert len(rows) == 1
-    assert rows[0] == record
+    assert ledger_bytes.startswith(history)
+    assert hashlib.sha256(ledger_bytes[:len(history)]).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    assert len(rows) == 3
+    assert rows[:2] == [json.loads(line) for line in history.decode("utf-8").split("\n") if line]
+    assert rows[2] == record
     assert record["acceptance_revision"] == acceptance["revision"]
     assert record["acceptance_sha256"] == hashlib.sha256(env.acceptance.read_bytes()).hexdigest()
     before = env.ledger.read_bytes()
@@ -753,6 +783,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
     od09 = _od09()
     for item_id, platform, run_id in (
         ("S0-L3-P0P1", "linux", "bad-item"),
+        ("S3-L3-AB-48H-UNKNOWN", "linux", "unknown-s3"),
         ("S1B-L3-MIXED-48H-WINDOWS", "linux", "bad-platform"),
     ):
         before = env.ledger.read_bytes()
@@ -767,6 +798,7 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
             )
         assert env.ledger.read_bytes() == before
 
+    _seed_candidate_history(env)
     od09.register_candidate_start(
         env.acceptance,
         item_id="S1B-L3-MIXED-48H-WINDOWS",
@@ -786,6 +818,155 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
             ledger_path=env.ledger,
         )
     assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    ("item_id", "platform"),
+    [
+        ("S3-L3-AB-48H-LINUX", "linux"),
+        ("S3-L3-AB-48H-WINDOWS", "windows"),
+    ],
+)
+def test_register_candidate_rejects_retired_s3_items(tmp_path, item_id, platform):
+    env = _new_env(tmp_path)
+    _freeze(env)
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id=item_id,
+            platform=platform,
+            run_id=f"retired-{platform}-new-run",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=env.ledger,
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_candidate_longrun_items_match_stage_exits_and_keep_only_stage1b_and_24():
+    """OD-113 的唯一新候選集合為既有 Stage 1B 與 2.4，與出口目錄一致。"""
+    od09 = _od09()
+    catalog = json.loads((ROOT / "tests" / "acceptance" / "stage_exits.json").read_bytes())
+    catalog_items = {
+        item["item_id"]: item["platform"]
+        for item in catalog["items"]
+        if item["candidate_longrun"]
+    }
+    assert dict(od09.CANDIDATE_LONGRUN_ITEMS) == _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+    assert catalog_items == _EXPECTED_CANDIDATE_LONGRUN_ITEMS
+
+
+@pytest.mark.memory_only
+def test_candidate_longrun_history_sha_and_earliest_start_are_preserved():
+    """P2 候選清單收斂不得改寫 OD-109 ledger 的 SHA、逐筆歷史或 earliest start。"""
+    from datetime import datetime
+
+    raw = _candidate_history_bytes()
+    rows = [json.loads(line) for line in raw.decode("utf-8").split("\n") if line]
+    starts = [datetime.fromisoformat(row["started_at"]) for row in rows]
+    assert {row["item_id"] for row in rows} == {
+        "S24-L3-LRMIXED-48H-LINUX",
+        "S24-L3-LRMIXED-48H-WINDOWS",
+    }
+    assert len(rows) == 2
+    assert min(starts).isoformat() == "2026-11-21T10:46:00+00:00"
+
+
+@pytest.mark.memory_only
+def test_history_with_retired_s3_id_does_not_allow_new_registration(tmp_path):
+    """讀到歷史中的舊 S3 ID，不代表它仍可作為一次新的候選登記。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    historical_s3 = {
+        "acceptance_revision": "2026-11-21.1",
+        "acceptance_sha256": "e647d9080b8d19c66e78d9aff3e9d4379a2db6aaa3a2f278704d28389be5efe7",
+        "item_id": "S3-L3-AB-48H-LINUX",
+        "platform": "linux",
+        "run_id": "legacy-s3-linux-rc1",
+        "started_at": "2026-11-21T10:47:00+00:00",
+    }
+    env.ledger.write_bytes(
+        history
+        + (json.dumps(historical_s3, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    )
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S3-L3-AB-48H-LINUX",
+            platform="linux",
+            run_id="new-s3-run-after-retirement",
+            started_at=fakes_od09.ts(21, 11),
+            ledger_path=env.ledger,
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_truncated_history_before_append(tmp_path):
+    """缺少尾端 LF 的歷史帳本視為截短，拒絕 append 以免破壞 NDJSON 前綴。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    history = _seed_candidate_history(env)
+    env.ledger.write_bytes(history[:-1])
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="after-truncated-history",
+            started_at=fakes_od09.ts(21, 11),
+            ledger_path=env.ledger,
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_wrong_historical_prefix(tmp_path):
+    """合法 NDJSON 若與凍結歷史錨點不同，仍屬錯帳本，不得接續登記。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    rows = [json.loads(line) for line in _candidate_history_bytes().decode("utf-8").split("\n") if line]
+    rows[0]["run_id"] = "substituted-history-run"
+    wrong_prefix = (
+        "".join(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for row in rows)
+    ).encode("utf-8")
+    env.ledger.write_bytes(wrong_prefix)
+    before = env.ledger.read_bytes()
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="after-wrong-history",
+            started_at=fakes_od09.ts(21, 11),
+            ledger_path=env.ledger,
+        )
+    assert env.ledger.read_bytes() == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_flushes_and_fsyncs_append(tmp_path, monkeypatch):
+    """每次候選帳本 append 都必須 flush 後 fsync，確保已回報登記落盤。"""
+    env = _new_env(tmp_path)
+    _freeze(env)
+    _seed_candidate_history(env)
+    od09 = _od09()
+    calls = []
+    monkeypatch.setattr(od09.os, "fsync", lambda fd: calls.append(fd))
+    od09.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="fsynced-candidate",
+        started_at=fakes_od09.ts(21, 11),
+        ledger_path=env.ledger,
+    )
+    assert len(calls) == 1
 
 
 @pytest.mark.memory_only
@@ -1144,6 +1325,7 @@ def test_register_candidate_concurrent_duplicate_run_id_rejected(tmp_path):
     """兩個程序同時以同一 run_id 登記：ledger 鎖須使恰有一筆成功，另一筆回報重複。"""
     env = _new_env(tmp_path)
     _freeze(env)
+    history = _seed_candidate_history(env)
     go = tmp_path / "go"
     script = textwrap.dedent(f"""
         import sys, time
@@ -1166,11 +1348,14 @@ def test_register_candidate_concurrent_duplicate_run_id_rejected(tmp_path):
         subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for _ in range(2)
     ]
-    go.write_text("go", encoding="utf-8")
+    go.write_bytes(b"go")
     outputs = []
     for proc in procs:
         stdout, stderr = proc.communicate(timeout=120)
         assert proc.returncode == 0, stderr
         outputs.append(stdout.strip())
     assert sorted(outputs) == ["duplicate", "ok"]
-    assert len(env.ledger.read_text(encoding="utf-8").splitlines()) == 1
+    ledger_bytes = env.ledger.read_bytes()
+    assert ledger_bytes.startswith(history)
+    assert hashlib.sha256(ledger_bytes[:len(history)]).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
+    assert len([line for line in ledger_bytes.split(b"\n") if line]) == 3
