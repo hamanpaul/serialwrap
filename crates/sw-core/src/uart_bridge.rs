@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
@@ -52,6 +52,47 @@ struct RxReaderGate {
     finalize_pending: bool,
     finalize_wake_sent: bool,
     reader_tick: Option<Sender<ControlEvent>>,
+}
+
+#[derive(Default)]
+struct RxPublication {
+    issued_seq: u64,
+    published_seq: u64,
+    received_at: Option<Mono>,
+    wal_seq: u64,
+}
+
+/// 同一 UART RX 的接收序號、接收時間與 WAL 序號一起發布。
+pub(crate) struct RxPublicationGuard<'a> {
+    rx: &'a RxShared,
+    publication: MutexGuard<'a, RxPublication>,
+}
+
+impl RxPublicationGuard<'_> {
+    pub(crate) fn next_sequence(&mut self) -> u64 {
+        let seq = self
+            .publication
+            .issued_seq
+            .checked_add(1)
+            .expect("RX 接收序號已耗盡");
+        self.publication.issued_seq = seq;
+        self.rx.received_seq.store(seq, Ordering::SeqCst);
+        seq
+    }
+
+    pub(crate) fn publish(&mut self, seq: u64, received_at: Mono, wal_seq: u64) {
+        debug_assert_eq!(seq, self.publication.issued_seq);
+        self.publication.published_seq = seq;
+        self.publication.received_at = Some(received_at);
+        self.publication.wal_seq = wal_seq;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalReceiveSnapshot {
+    pub receive_seq: u64,
+    pub last_received_at: Option<Mono>,
+    pub wal_seq: u64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -127,6 +168,8 @@ pub struct RxShared {
     stats_override: AtomicU64,
     /// reader 收到 RX 時發出的單調序號；終態以此和 RX 接收事件共同排序。
     received_seq: AtomicU64,
+    /// 將 reader 的時間、接收序號、WAL 序號與 actor 終態快照線性化。
+    receive_publication: Mutex<RxPublication>,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
     #[cfg(feature = "test-fakes")]
@@ -134,7 +177,11 @@ pub struct RxShared {
     #[cfg(feature = "test-fakes")]
     before_wal_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
+    before_receive_sequence_hook: Mutex<Option<BeforeWatermarkHook>>,
+    #[cfg(feature = "test-fakes")]
     before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "test-fakes")]
+    after_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -168,13 +215,18 @@ impl RxShared {
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
             received_seq: AtomicU64::new(0),
+            receive_publication: Mutex::new(RxPublication::default()),
             capture: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_watermark_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_wal_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            before_receive_sequence_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             before_terminal_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            after_terminal_snapshot_hook: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
@@ -219,6 +271,14 @@ impl RxShared {
     }
 
     #[cfg(feature = "test-fakes")]
+    pub fn set_before_receive_sequence_hook_for_test(&self, hook: Option<BeforeWatermarkHook>) {
+        *self
+            .before_receive_sequence_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
     pub fn set_before_terminal_snapshot_hook_for_test(
         &self,
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -230,11 +290,32 @@ impl RxShared {
     }
 
     #[cfg(feature = "test-fakes")]
+    pub fn set_after_terminal_snapshot_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .after_terminal_snapshot_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
     pub fn received_sequence_for_test(&self) -> u64 {
         self.received_seq.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn terminal_receive_sequence_snapshot(&self) -> u64 {
+    pub(crate) fn lock_receive_publication(&self) -> RxPublicationGuard<'_> {
+        RxPublicationGuard {
+            rx: self,
+            publication: self
+                .receive_publication
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        }
+    }
+
+    pub(crate) fn terminal_receive_snapshot(&self, wal: &WalWriter) -> TerminalReceiveSnapshot {
         #[cfg(feature = "test-fakes")]
         {
             let hook = self
@@ -246,17 +327,29 @@ impl RxShared {
                 hook();
             }
         }
-        self.received_seq.load(Ordering::SeqCst)
-    }
 
-    pub(crate) fn next_receive_sequence(&self) -> u64 {
-        self.received_seq
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1))
-            .map(|previous| previous + 1)
-            .expect("RX 接收序號已耗盡")
+        let snapshot = {
+            let publication = self
+                .receive_publication
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            TerminalReceiveSnapshot {
+                receive_seq: publication.published_seq,
+                last_received_at: publication.received_at,
+                wal_seq: wal.current_seq().max(publication.wal_seq),
+            }
+        };
+        self.pause_after_terminal_snapshot_for_test();
+        snapshot
     }
 
     pub(crate) fn observe_received_sequence(&self, seq: u64) {
+        let mut publication = self
+            .receive_publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        publication.issued_seq = publication.issued_seq.max(seq);
+        publication.published_seq = publication.published_seq.max(seq);
         self.received_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
@@ -355,6 +448,36 @@ impl RxShared {
         }
         #[cfg(not(feature = "test-fakes"))]
         let _ = data;
+    }
+
+    fn pause_before_receive_sequence_for_test(&self, data: &[u8]) {
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = self
+                .before_receive_sequence_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook(data);
+            }
+        }
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = data;
+    }
+
+    fn pause_after_terminal_snapshot_for_test(&self) {
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = self
+                .after_terminal_snapshot_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     fn begin_reader_read(&self) -> RxReaderInFlight<'_> {
@@ -862,10 +985,12 @@ fn spawn_reader_inner(
                     }
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
-                        let received_at = ctx.clock.mono_ns();
                         let mut rx_seq = 0u64;
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
-                            rx_seq = ctx.rx.next_receive_sequence();
+                            let mut publication = ctx.rx.lock_receive_publication();
+                            let received_at = ctx.clock.mono_ns();
+                            ctx.rx.pause_before_receive_sequence_for_test(data);
+                            rx_seq = publication.next_sequence();
                             ctx.rx.pause_before_wal_for_test(data);
                             let wal_entry = ctx.wal.append(WalAppendReq {
                                 com: &ctx.com,
@@ -876,6 +1001,8 @@ fn spawn_reader_inner(
                                 loss_flag: false,
                                 meta: None,
                             });
+                            publication.publish(rx_seq, received_at, wal_entry.seq);
+                            drop(publication);
                             ctx.rx.pause_after_wal_before_watermark_for_test(data);
                             if wal_entry.loss_flag {
                                 let message = ctx

@@ -215,10 +215,28 @@ impl BackgroundCapture {
 
     /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。
     pub fn is_due_before_rx(&self, now: Mono, receive_seq: u64) -> bool {
-        self.is_due_at(now)
-            && self
-                .terminal_receive_seq
-                .is_none_or(|terminal_receive_seq| receive_seq > terminal_receive_seq)
+        if self.status != "active" || !self.command_terminal {
+            return false;
+        }
+        let Some(terminal_receive_seq) = self.terminal_receive_seq else {
+            return false;
+        };
+        if receive_seq <= terminal_receive_seq {
+            return false;
+        }
+        self.quiet_window_s == 0.0 || self.is_due_at(now)
+    }
+
+    /// 終態後 RX 在零秒窗口以接收序號直接封口；其他窗口仍以接收時間判斷期限。
+    pub fn finalize_before_rx(&mut self, now: Mono, receive_seq: u64) {
+        if !self.is_due_before_rx(now, receive_seq) {
+            return;
+        }
+        if self.quiet_window_s == 0.0 {
+            self.finalize(now, true);
+        } else {
+            self.maybe_finalize(now);
+        }
     }
 
     /// session 結束或下一個非 background 命令開始時立即收尾。

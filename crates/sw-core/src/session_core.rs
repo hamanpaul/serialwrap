@@ -8118,9 +8118,9 @@ impl SessionCore {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
-                let due_before_rx =
-                    before_rx_seq.is_none_or(|receive_seq| capture.is_due_before_rx(now, receive_seq));
-                if due_before_rx {
+                if let Some(receive_seq) = before_rx_seq {
+                    capture.finalize_before_rx(now, receive_seq);
+                } else {
                     capture.maybe_finalize(now);
                 }
             }
@@ -8179,11 +8179,15 @@ impl SessionCore {
                 }
             }
         }
-        let terminal_receive_seq = self.deps.rx.terminal_receive_sequence_snapshot();
-        let current = self.deps.wal.current_seq();
+        let terminal = self.deps.rx.terminal_receive_snapshot(&self.deps.wal);
         if let Some(capture) = self.background.get_mut(cmd_id) {
-            capture.last_seq = current;
-            capture.mark_terminal(now, error_code, terminal_receive_seq);
+            if !capture.command_terminal {
+                capture.last_seq = capture.last_seq.max(terminal.wal_seq);
+                let terminal_at = terminal
+                    .last_received_at
+                    .map_or(now, |received_at| now.max(received_at));
+                capture.mark_terminal(terminal_at, error_code, terminal.receive_seq);
+            }
             if !background {
                 capture.force_finalize();
             }
@@ -8839,9 +8843,15 @@ impl SessionCore {
             _ => CmdOutcome::SendFailed,
         };
         if mode == "background" {
-            let terminal_receive_seq = self.deps.rx.terminal_receive_sequence_snapshot();
+            let terminal = self.deps.rx.terminal_receive_snapshot(&self.deps.wal);
             if let Some(capture) = self.background.get_mut(cmd_id) {
-                capture.mark_terminal(now, None, terminal_receive_seq);
+                if !capture.command_terminal {
+                    capture.last_seq = capture.last_seq.max(terminal.wal_seq);
+                    let terminal_at = terminal
+                        .last_received_at
+                        .map_or(now, |received_at| now.max(received_at));
+                    capture.mark_terminal(terminal_at, None, terminal.receive_seq);
+                }
             }
             self.sync_bg(cmd_id);
         }
