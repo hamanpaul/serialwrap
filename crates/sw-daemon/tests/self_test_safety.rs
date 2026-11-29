@@ -522,21 +522,22 @@ fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
 
 #[test]
 fn rpc_newline_prefixed_prompt_after_marker_confirms_ready() {
-    let rig = Arc::new(ready_newline_prompt_rig());
+    let rig = ready_newline_prompt_rig();
     let dev = rig.device(REAL_A);
     dev.clear_replies();
-    let rx_before = rx_window_bytes(&rig);
     let tx_start = dev.tx_len();
-    let rpc_rig = Arc::clone(&rig);
-    let handle = thread::spawn(move || {
-        rpc_rig.call(
-            "session.self_test",
-            r#"{"selector":"COM0","timeout_s":0.5}"#,
-        )
-    });
-    wait_for("自訂換行 prompt 的 RPC probe TX", || {
-        dev.tx_len() > tx_start
-    });
+    dev.on_tx_match(
+        r"__SW_ST_",
+        Box::new(|line: &[u8]| {
+            let tx_text = String::from_utf8_lossy(line);
+            let marker_nonce = framework_marker_nonce_from_tx(&tx_text);
+            format!("__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# ").into_bytes()
+        }),
+    );
+    let reply = rig.call(
+        "session.self_test",
+        r#"{"selector":"COM0","timeout_s":0.5}"#,
+    );
     let tx = dev.tx_since(tx_start);
     let tx_text = String::from_utf8_lossy(&tx);
     let nonce = tx_text
@@ -554,18 +555,6 @@ fn rpc_newline_prefixed_prompt_after_marker_confirms_ready() {
         "框架 marker nonce 應獨立產生：{tx_text:?}"
     );
 
-    let response = format!("__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# ").into_bytes();
-    push_rpc_rx_and_wait(
-        &rig,
-        dev,
-        &response,
-        rx_before,
-        "RPC reader 已處理 marker 與 newline-prefixed prompt",
-    );
-    if !handle.is_finished() {
-        advance_clock_until(&rig, &handle, "newline-prefixed RPC prompt");
-    }
-    let reply = handle.join().unwrap();
     assert_eq!(reply["probe_ok"], PyValue::Bool(true), "{reply:?}");
     assert_eq!(
         reply["probe_evidence"],
