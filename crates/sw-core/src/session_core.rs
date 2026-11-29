@@ -6296,9 +6296,9 @@ impl SessionCore {
         if self.generations.conn_epoch != Some(epoch) {
             return Vec::new();
         }
-        // RX data lane 依 reader 順序派送。以當前 chunk 的接收時間先封口已超過 quiet window 的 capture，
-        // 即使 actor 此時才從佇列取出事件，也不能把截止後的資料併入 capture。
-        self.finalize_background_captures(received_at);
+        // RX data lane 依 reader 順序派送。先以接收時間封口已超過 quiet window 的 capture；
+        // 時間值相同時，再用終態 WAL 序號區分終態前已記錄的 RX 與終態後資料。
+        self.finalize_background_captures(received_at, Some(wal_seq));
         if bytes.is_empty() {
             if self.capture_finalize_pending {
                 self.finalize_due_background_captures(received_at);
@@ -8114,11 +8114,15 @@ impl SessionCore {
     }
 
     /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
-    fn finalize_background_captures(&mut self, now: Mono) {
+    fn finalize_background_captures(&mut self, now: Mono, before_rx_wal_seq: Option<u64>) {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
-                capture.maybe_finalize(now);
+                let due_before_rx = before_rx_wal_seq
+                    .is_none_or(|wal_seq| capture.is_due_before_rx(now, wal_seq));
+                if due_before_rx {
+                    capture.maybe_finalize(now);
+                }
             }
             self.sync_bg(&id);
         }
@@ -8146,7 +8150,7 @@ impl SessionCore {
             if self.last_rx_dispatched < watermark {
                 return Some(false);
             }
-            self.finalize_background_captures(now);
+            self.finalize_background_captures(now, None);
             Some(true)
         });
         self.capture_finalize_pending = match attempt {
@@ -8178,7 +8182,7 @@ impl SessionCore {
         let current = self.deps.wal.current_seq();
         if let Some(capture) = self.background.get_mut(cmd_id) {
             capture.last_seq = current;
-            capture.mark_terminal(now, error_code);
+            capture.mark_terminal(now, error_code, current);
             if !background {
                 capture.force_finalize();
             }
@@ -8835,7 +8839,7 @@ impl SessionCore {
         };
         if mode == "background" {
             if let Some(capture) = self.background.get_mut(cmd_id) {
-                capture.mark_terminal(now, None);
+                capture.mark_terminal(now, None, self.deps.wal.current_seq());
             }
             self.sync_bg(cmd_id);
         }

@@ -3617,6 +3617,112 @@ fn i309_zero_quiet_window_keeps_rx_received_before_terminal_while_watermark_is_p
 }
 
 #[test]
+fn i309_zero_quiet_window_keeps_rx_with_terminal_timestamp_while_watermark_is_paused() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 0.0\n",
+    );
+    assert_eq!(profile_of(&profile).template.quiet_window_s, 0.0);
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-zero-quiet-window-same-time";
+    let finished_pause = h.pause_before_event("OpFinished");
+    let id = h.submit_with(command, |req| {
+        req.mode = "background".to_string();
+        req.timeout_s = 0.0;
+    });
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    finished_pause
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已暫停在 OpFinished 分派前");
+
+    let rx_bytes = b"RX-SAME-TIME-BEFORE-TERMINAL\r\n";
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx
+        .set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
+            if data
+                .windows(b"RX-SAME-TIME-BEFORE-TERMINAL".len())
+                .any(|window| window == b"RX-SAME-TIME-BEFORE-TERMINAL")
+            {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+
+    h.dev.push_rx(rx_bytes);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已在 WAL 寫入後、watermark 發布前暫停");
+    let received_at = h.clock.mono_ns();
+    let rx_wal_seq = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(row) = h.wal_all_rows().into_iter().find(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("RX") && b64(row) == rx_bytes
+            }) {
+                break row
+                    .get("seq")
+                    .and_then(PyValue::as_i64)
+                    .expect("WAL 已記錄 RX seq");
+            }
+            assert!(Instant::now() < deadline, "WAL 尚未記錄受控 RX");
+            std::thread::yield_now();
+        }
+    };
+
+    finished_pause.resume.send(()).expect("解除 actor 的受控暫停");
+    let command_result = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), received_at, "OpFinished 與 RX 使用同一單調時間");
+    assert_ne!(command_result["done_at"], PyValue::Null, "OpFinished 已處理");
+    let terminal_tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(terminal_tail["status"], PyValue::from("active"));
+
+    let data_before_release = h.actor_probe().data_items();
+    resume_tx.send(()).expect("解除 reader 的受控暫停");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items() <= data_before_release {
+        assert!(Instant::now() < deadline, "actor 尚未 dispatch 受控 RX");
+        std::thread::yield_now();
+    }
+
+    let included_tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 10,
+    });
+    let chunks = match &included_tail["chunks"] {
+        PyValue::List(chunks) => chunks,
+        other => panic!("result-tail chunks 應為 list：{other:?}"),
+    };
+    let text = chunks
+        .iter()
+        .map(|chunk| chunk.as_str().expect("capture chunk 為文字"))
+        .collect::<String>();
+    assert!(
+        text.contains("RX-SAME-TIME-BEFORE-TERMINAL"),
+        "與 OpFinished 同一時間、但在終態前已記錄的 RX 必須保留：{included_tail:?}"
+    );
+    assert_eq!(included_tail["last_seq"], PyValue::from(rx_wal_seq));
+    assert_eq!(included_tail["status"], PyValue::from("active"));
+
+    h.advance(Duration::from_millis(1));
+    settle_pending_capture_finalize(&h);
+    let terminal_capture = h.request(SessionRequest::ResultTail {
+        cmd_id: id,
+        from_chunk: 0,
+        limit: 10,
+    });
+    assert_eq!(terminal_capture["status"], PyValue::from("error"));
+    assert_eq!(terminal_capture["last_seq"], PyValue::from(rx_wal_seq));
+}
+
+#[test]
 fn i309_background_capture_excludes_rx_received_after_quiet_deadline() {
     let profile = SHELL_PROFILE.replace(
         "    timeout_s: 2.0\n",
