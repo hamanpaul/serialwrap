@@ -6292,13 +6292,13 @@ impl SessionCore {
         received_at: Mono,
         now: Mono,
     ) -> Vec<Effect> {
+        self.deps.rx.observe_received_sequence(rx_seq);
         self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
         if self.generations.conn_epoch != Some(epoch) {
             return Vec::new();
         }
-        // RX data lane 依 reader 順序派送。先以接收時間封口已超過 quiet window 的 capture；
-        // 時間值相同時，再用終態 WAL 序號區分終態前已記錄的 RX 與終態後資料。
-        self.finalize_background_captures(received_at, Some(wal_seq));
+        // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
+        self.finalize_background_captures(received_at, Some(rx_seq));
         if bytes.is_empty() {
             if self.capture_finalize_pending {
                 self.finalize_due_background_captures(received_at);
@@ -8114,12 +8114,12 @@ impl SessionCore {
     }
 
     /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
-    fn finalize_background_captures(&mut self, now: Mono, before_rx_wal_seq: Option<u64>) {
+    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>) {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
-                let due_before_rx = before_rx_wal_seq
-                    .is_none_or(|wal_seq| capture.is_due_before_rx(now, wal_seq));
+                let due_before_rx =
+                    before_rx_seq.is_none_or(|receive_seq| capture.is_due_before_rx(now, receive_seq));
                 if due_before_rx {
                     capture.maybe_finalize(now);
                 }
@@ -8179,10 +8179,11 @@ impl SessionCore {
                 }
             }
         }
+        let terminal_receive_seq = self.deps.rx.terminal_receive_sequence_snapshot();
         let current = self.deps.wal.current_seq();
         if let Some(capture) = self.background.get_mut(cmd_id) {
             capture.last_seq = current;
-            capture.mark_terminal(now, error_code, current);
+            capture.mark_terminal(now, error_code, terminal_receive_seq);
             if !background {
                 capture.force_finalize();
             }
@@ -8838,8 +8839,9 @@ impl SessionCore {
             _ => CmdOutcome::SendFailed,
         };
         if mode == "background" {
+            let terminal_receive_seq = self.deps.rx.terminal_receive_sequence_snapshot();
             if let Some(capture) = self.background.get_mut(cmd_id) {
-                capture.mark_terminal(now, None, self.deps.wal.current_seq());
+                capture.mark_terminal(now, None, terminal_receive_seq);
             }
             self.sync_bg(cmd_id);
         }

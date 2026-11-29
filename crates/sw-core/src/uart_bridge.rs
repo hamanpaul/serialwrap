@@ -125,10 +125,16 @@ pub struct RxShared {
     wakers: Mutex<Vec<Sender<()>>>,
     /// P7 Task 3：測試替身固定 `rx_stats` 的 bytes（`ScriptedBridge.rx_stats`）；`u64::MAX` 為未設定。
     stats_override: AtomicU64,
+    /// reader 收到 RX 時發出的單調序號；終態以此和 RX 接收事件共同排序。
+    received_seq: AtomicU64,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
     #[cfg(feature = "test-fakes")]
     before_watermark_hook: Mutex<Option<BeforeWatermarkHook>>,
+    #[cfg(feature = "test-fakes")]
+    before_wal_hook: Mutex<Option<BeforeWatermarkHook>>,
+    #[cfg(feature = "test-fakes")]
+    before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -161,9 +167,14 @@ impl RxShared {
             reader_gate_changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
+            received_seq: AtomicU64::new(0),
             capture: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_watermark_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            before_wal_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            before_terminal_snapshot_hook: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
@@ -197,6 +208,56 @@ impl RxShared {
             .before_watermark_hook
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_wal_hook_for_test(&self, hook: Option<BeforeWatermarkHook>) {
+        *self
+            .before_wal_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_terminal_snapshot_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .before_terminal_snapshot_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn received_sequence_for_test(&self) -> u64 {
+        self.received_seq.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn terminal_receive_sequence_snapshot(&self) -> u64 {
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = self
+                .before_terminal_snapshot_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.received_seq.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn next_receive_sequence(&self) -> u64 {
+        self.received_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1))
+            .map(|previous| previous + 1)
+            .expect("RX 接收序號已耗盡")
+    }
+
+    pub(crate) fn observe_received_sequence(&self, seq: u64) {
+        self.received_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
     #[cfg(feature = "test-fakes")]
@@ -269,6 +330,22 @@ impl RxShared {
         {
             let hook = self
                 .before_watermark_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook(data);
+            }
+        }
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = data;
+    }
+
+    fn pause_before_wal_for_test(&self, data: &[u8]) {
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = self
+                .before_wal_hook
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
@@ -767,7 +844,6 @@ fn spawn_reader_inner(
         .name(format!("serialwrap-rx-{}-{}", ctx.com, ctx.epoch))
         .spawn(move || {
             let mut sentinel = ctx.sentinel;
-            let mut rx_seq = 0u64;
             let mut queued_rx_seq = 0u64;
             let mut buf = [0u8; 8192];
             let mut error = None;
@@ -787,7 +863,10 @@ fn spawn_reader_inner(
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
                         let received_at = ctx.clock.mono_ns();
+                        let mut rx_seq = 0u64;
                         let should_stop = catch_unwind(AssertUnwindSafe(|| {
+                            rx_seq = ctx.rx.next_receive_sequence();
+                            ctx.rx.pause_before_wal_for_test(data);
                             let wal_entry = ctx.wal.append(WalAppendReq {
                                 com: &ctx.com,
                                 dir: "RX",
@@ -821,7 +900,6 @@ fn spawn_reader_inner(
                                     obs.on_rx(&ctx.com, data, wal_entry.seq)
                                 }));
                             }
-                            rx_seq = rx_seq.saturating_add(1);
                             ctx.rx.append(data, received_at, ctx.epoch, rx_seq);
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();

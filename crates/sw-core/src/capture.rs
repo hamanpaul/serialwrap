@@ -135,8 +135,8 @@ pub struct BackgroundCapture {
     /// command.submit 的 op 已進入終態；終態後仍保留 quiet window 接收尾端 RX。
     pub command_terminal: bool,
     pub last_activity: Mono,
-    /// OpFinished 時 WAL 已記錄的最高序號；同時間但更早寫入 WAL 的 RX 仍須先收入 capture。
-    pub terminal_wal_seq: Option<u64>,
+    /// 終態處理時 reader 已發出的最後接收序號；較小或相等的 RX 必須先收入 capture。
+    pub terminal_receive_seq: Option<u64>,
     /// chunks 在記憶體的累計大小（字元數；Python `len(str)`）。
     pub total_bytes: usize,
     /// 因環形上限丟棄的最舊 chunk 數（result cursor 對齊）。
@@ -168,7 +168,7 @@ impl BackgroundCapture {
             error_code: None,
             command_terminal: false,
             last_activity: now,
-            terminal_wal_seq: None,
+            terminal_receive_seq: None,
             total_bytes: 0,
             dropped_chunks: 0,
             seq_no,
@@ -191,13 +191,13 @@ impl BackgroundCapture {
     }
 
     /// 命令終態後重新計算尾端 quiet window，錯誤碼保留至 capture 收尾。
-    pub fn mark_terminal(&mut self, now: Mono, error_code: Option<&str>, wal_seq: u64) {
+    pub fn mark_terminal(&mut self, now: Mono, error_code: Option<&str>, receive_seq: u64) {
         if self.status != "active" {
             return;
         }
         self.command_terminal = true;
         self.last_activity = now;
-        self.terminal_wal_seq = Some(wal_seq);
+        self.terminal_receive_seq = Some(receive_seq);
         if let Some(error_code) = error_code {
             self.error_code = Some(error_code.to_string());
         }
@@ -213,12 +213,12 @@ impl BackgroundCapture {
         self.status == "active" && self.command_terminal && self.quiet_elapsed(now)
     }
 
-    /// 處理 RX 前檢查期限；終態時已寫入 WAL 的 RX 序號不晚於終態，必須先收進 capture。
-    pub fn is_due_before_rx(&self, now: Mono, wal_seq: u64) -> bool {
+    /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。
+    pub fn is_due_before_rx(&self, now: Mono, receive_seq: u64) -> bool {
         self.is_due_at(now)
             && self
-                .terminal_wal_seq
-                .is_none_or(|terminal_wal_seq| wal_seq > terminal_wal_seq)
+                .terminal_receive_seq
+                .is_none_or(|terminal_receive_seq| receive_seq > terminal_receive_seq)
     }
 
     /// session 結束或下一個非 background 命令開始時立即收尾。

@@ -61,6 +61,49 @@ fn settle_pending_capture_finalize(h: &ActorRig) {
     let _ = h.get_state();
 }
 
+fn i309_tail_text(tail: &PyDict) -> String {
+    let PyValue::List(chunks) = &tail["chunks"] else {
+        panic!("result-tail chunks 應為 list：{tail:?}");
+    };
+    chunks
+        .iter()
+        .map(|chunk| chunk.as_str().expect("capture chunk 為文字"))
+        .collect()
+}
+
+fn i309_rx_wal_seq(h: &ActorRig, payload: &[u8]) -> i64 {
+    h.wal_all_rows()
+        .into_iter()
+        .find(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX") && b64(row) == payload)
+        .and_then(|row| row.get("seq").and_then(PyValue::as_i64))
+        .expect("WAL 已記錄指定 RX seq")
+}
+
+fn i309_tail_after_reader_dispatch(
+    h: &ActorRig,
+    cmd_id: &str,
+    data_before: u64,
+) -> PyDict {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items() <= data_before || h.data_backlog() > 0 {
+        assert!(Instant::now() < deadline, "actor 尚未 dispatch 受控 RX");
+        std::thread::yield_now();
+    }
+    // 以一個明確 Tick 驅動無輪詢收尾，再用 GetState 作為 actor FIFO 屏障。
+    h.send_control(ControlEvent::Tick);
+    let _ = h.get_state();
+    assert!(
+        h.rx
+            .wait_for_reader_finalize_for_test(Duration::from_secs(5)),
+        "reader 在途階段結束後應完成非阻塞收尾"
+    );
+    h.request(SessionRequest::ResultTail {
+        cmd_id: cmd_id.to_string(),
+        from_chunk: 0,
+        limit: 10,
+    })
+}
+
 /// 以小步推進 FakeClock（每步投遞 Tick 並讓出實時），直到條件成立（真實時間 10 s 上限）。
 fn advance_until(
     h: &ActorRig,
@@ -3720,6 +3763,185 @@ fn i309_zero_quiet_window_keeps_rx_with_terminal_timestamp_while_watermark_is_pa
     });
     assert_eq!(terminal_capture["status"], PyValue::from("error"));
     assert_eq!(terminal_capture["last_seq"], PyValue::from(rx_wal_seq));
+}
+
+#[test]
+fn i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snapshot() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 0.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-receipt-seq-before-wal";
+    let finished_pause = h.pause_before_event("OpFinished");
+    let id = h.submit_with(command, |req| {
+        req.mode = "background".to_string();
+        req.timeout_s = 0.0;
+    });
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    finished_pause
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已停在 OpFinished 分派前");
+
+    let rx_bytes = b"RX-SEQ-BEFORE-WAL-AND-TERMINAL\r\n";
+    let sequence_before_rx = h.rx.received_sequence_for_test();
+    let data_before = h.actor_probe().data_items();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx
+        .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+            if data == rx_bytes {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+    h.dev.push_rx(rx_bytes);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已在接收後、WAL append 前暫停");
+    let sequence_before_wal = h.rx.received_sequence_for_test();
+
+    finished_pause
+        .resume
+        .send(())
+        .expect("解除 actor 的 OpFinished 屏障");
+    let command_result = h.wait_done(&id);
+    assert_ne!(command_result["done_at"], PyValue::Null, "命令已進入終態");
+    resume_tx.send(()).expect("解除 reader 的 WAL 屏障");
+
+    let tail = i309_tail_after_reader_dispatch(&h, &id, data_before);
+    let text = i309_tail_text(&tail);
+    let rx_wal_seq = i309_rx_wal_seq(&h, rx_bytes);
+    assert!(text.contains("RX-SEQ-BEFORE-WAL-AND-TERMINAL"), "RX 遺失：{tail:?}");
+    assert_eq!(tail["last_seq"], PyValue::from(rx_wal_seq));
+    assert_eq!(tail["status"], PyValue::from("error"));
+    assert_eq!(sequence_before_wal, sequence_before_rx + 1);
+}
+
+#[test]
+fn i309_zero_quiet_window_uses_rx_sequence_snapshot_after_terminal_time() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 0.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-terminal-time-before-rx-snapshot";
+    let finished_pause = h.pause_before_event("OpFinished");
+    let id = h.submit_with(command, |req| {
+        req.mode = "background".to_string();
+        req.timeout_s = 0.0;
+    });
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    finished_pause
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已停在 OpFinished 分派前");
+
+    let (terminal_entered_tx, terminal_entered_rx) = bounded(1);
+    let (terminal_resume_tx, terminal_resume_rx) = bounded(1);
+    h.rx
+        .set_before_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
+            let _ = terminal_entered_tx.send(());
+            let _ = terminal_resume_rx.recv_timeout(Duration::from_secs(5));
+        })));
+    finished_pause
+        .resume
+        .send(())
+        .expect("解除 actor 的 OpFinished 分派屏障");
+    terminal_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已取得終態時間並停在接收序號快照前");
+    let terminal_at = h.clock.mono_ns();
+    h.clock.advance(Duration::from_millis(1));
+
+    let rx_bytes = b"RX-AFTER-TERMINAL-TIME-BEFORE-SNAPSHOT\r\n";
+    let sequence_before_rx = h.rx.received_sequence_for_test();
+    let data_before = h.actor_probe().data_items();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx
+        .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+            if data == rx_bytes {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+    h.dev.push_rx(rx_bytes);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已取得 RX 序號並在 WAL append 前暫停");
+    let sequence_before_snapshot = h.rx.received_sequence_for_test();
+    assert!(h.clock.mono_ns() > terminal_at, "受控 RX 時間晚於終態時間");
+
+    terminal_resume_tx
+        .send(())
+        .expect("解除 actor 的終態序號快照屏障");
+    let command_result = h.wait_done(&id);
+    assert_ne!(command_result["done_at"], PyValue::Null, "命令已進入終態");
+    resume_tx.send(()).expect("解除 reader 的 WAL 屏障");
+
+    let tail = i309_tail_after_reader_dispatch(&h, &id, data_before);
+    let text = i309_tail_text(&tail);
+    let rx_wal_seq = i309_rx_wal_seq(&h, rx_bytes);
+    assert!(text.contains("RX-AFTER-TERMINAL-TIME-BEFORE-SNAPSHOT"), "RX 遺失：{tail:?}");
+    assert_eq!(tail["last_seq"], PyValue::from(rx_wal_seq));
+    assert_eq!(tail["status"], PyValue::from("error"));
+    assert_eq!(sequence_before_snapshot, sequence_before_rx + 1);
+}
+
+#[test]
+fn i309_zero_quiet_window_excludes_same_time_rx_issued_after_terminal_snapshot() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 0.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-same-time-after-terminal-snapshot";
+    let id = h.submit_with(command, |req| {
+        req.mode = "background".to_string();
+        req.timeout_s = 0.0;
+    });
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    let command_result = h.wait_done(&id);
+    assert_ne!(command_result["done_at"], PyValue::Null, "命令已進入終態");
+    let terminal_last_seq = h
+        .wal_all_rows()
+        .into_iter()
+        .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
+        .max()
+        .expect("終態前 WAL 已有序號");
+    let terminal_at = h.clock.mono_ns();
+
+    let rx_bytes = b"RX-SAME-TIME-AFTER-TERMINAL-SNAPSHOT\r\n";
+    let sequence_before_rx = h.rx.received_sequence_for_test();
+    let data_before = h.actor_probe().data_items();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx
+        .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+            if data == rx_bytes {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+    h.dev.push_rx(rx_bytes);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已在接收後、WAL append 前暫停");
+    let sequence_after_terminal = h.rx.received_sequence_for_test();
+    assert_eq!(h.clock.mono_ns(), terminal_at, "受控 RX 與終態時間相同");
+    resume_tx.send(()).expect("解除 reader 的 WAL 屏障");
+
+    let tail = i309_tail_after_reader_dispatch(&h, &id, data_before);
+    let text = i309_tail_text(&tail);
+    assert!(!text.contains("RX-SAME-TIME-AFTER-TERMINAL-SNAPSHOT"), "終態後 RX 不得收入：{tail:?}");
+    assert_eq!(tail["last_seq"], PyValue::from(terminal_last_seq));
+    assert_eq!(tail["status"], PyValue::from("error"));
+    assert_eq!(sequence_after_terminal, sequence_before_rx + 1);
 }
 
 #[test]
