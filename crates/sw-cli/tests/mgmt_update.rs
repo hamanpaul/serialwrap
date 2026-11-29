@@ -2553,11 +2553,12 @@ fn inst4_f9_external_config_created_before_restore_start_is_rejected() {
 
     let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
 
+    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "外部新建 config 的交錯必須在驗證前實際注入");
+    eprintln!("已注入外部 config：{}", t.config_rewrite_target().unwrap().display());
     assert_eq!(rc, 2, "更新失敗須維持失敗狀態：{out}");
     let report = json(&out);
     assert!(!b(&dict(&report, "update"), "reverted"), "外部新建 config 不得被當成合法不存在狀態：{out}");
     assert!(b(&dict(&report, "update"), "revert_pending"), "外部新建 config 必須 fail closed 並保留 journal：{out}");
-    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "外部新建 config 的交錯必須在驗證前實際注入");
     assert_eq!(std::fs::read(t.config_path()).unwrap(), external_config, "外部 config 不得被覆寫");
     assert!(t.journal_json().is_some(), "驗證拒絕後必須保留 journal");
     assert_eq!(t.process().spawn_count(), 1, "拒絕外部 config 後不得啟動舊 daemon");
