@@ -11,7 +11,9 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import textwrap
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -134,6 +136,14 @@ def _seed_checkpointed_candidate_history(env, checkpoint: Path) -> bytes:
     """建立完整 OD-109 歷史與涵蓋全文的檢查點。"""
     history = _seed_candidate_history(env)
     checkpoint.write_bytes(_checkpoint_bytes_for(env.ledger, history))
+    return history
+
+
+def _seed_checkpointed_history_at(ledger: Path, checkpoint: Path) -> bytes:
+    """在指定隔離路徑建立完整 OD-109 歷史與檢查點。"""
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
     return history
 
 
@@ -4088,3 +4098,273 @@ def test_registration_same_run_id_concurrent_keeps_one_complete_result(tmp_path)
     assert ledger.read_bytes() == expected_ledger
     assert record["run_id"] == "same-r3-run-id"
     assert _cli_json(successful[0])["ledger_checkpoint"]["records"] == 3
+
+
+@pytest.mark.memory_only
+def test_registration_retries_windows_checkpoint_sharing_violation(tmp_path, monkeypatch):
+    """Windows checkpoint sharing conflict 以有限指數退避重試後可成功更新。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _seed_checkpointed_history_at(ledger, checkpoint)
+    before_records = len([line for line in history.splitlines() if line.strip()])
+    od09 = _od09()
+    monkeypatch.setattr(od09, "_is_windows_platform", lambda: True, raising=False)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    original_replace = od09.os.replace
+    attempts = 0
+
+    def fail_twice_then_replace(source, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            error = PermissionError(13, "sharing violation")
+            error.winerror = 32
+            raise error
+        return original_replace(source, target)
+
+    monkeypatch.setattr(od09.os, "replace", fail_twice_then_replace)
+    result = od09.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="r9-retry-success",
+        started_at="2026-11-22T12:34:56+00:00",
+        ledger_path=ledger,
+        checkpoint_file=checkpoint,
+    )
+
+    ledger_bytes = ledger.read_bytes()
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    assert attempts == 3
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == before_records + 1
+    assert rows[-1]["run_id"] == "r9-retry-success"
+    assert result["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+        "records": len(rows),
+    }
+    assert checkpoint_doc["sha256"] == result["ledger_checkpoint"]["sha256"]
+    assert checkpoint_doc["records"] == result["ledger_checkpoint"]["records"]
+
+
+@pytest.mark.memory_only
+def test_registration_exhausted_windows_checkpoint_retries_preserves_crash_window(tmp_path, monkeypatch):
+    """替換重試耗盡會保留追加列、舊檢查點與明確的崩潰窗口資訊。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _seed_checkpointed_history_at(ledger, checkpoint)
+    old_checkpoint = checkpoint.read_bytes()
+    od09 = _od09()
+    monkeypatch.setattr(od09, "_is_windows_platform", lambda: True, raising=False)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    attempts = 0
+
+    def always_sharing_violation(_source, _target):
+        nonlocal attempts
+        attempts += 1
+        error = PermissionError(13, "sharing violation")
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(od09.os, "replace", always_sharing_violation)
+    run_id = "r9-retry-exhausted"
+    with pytest.raises(ValueError) as error:
+        od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id=run_id,
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    ledger_bytes = ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    new_sha256 = hashlib.sha256(ledger_bytes).hexdigest()
+    new_records = len(rows)
+    message = str(error.value)
+    assert attempts == od09.CHECKPOINT_REPLACE_MAX_ATTEMPTS
+    assert ledger_bytes.startswith(history)
+    assert rows[-1]["run_id"] == run_id
+    assert "帳本已追加並 fsync，但檢查點未更新" in message
+    assert f"sha256={new_sha256}" in message
+    assert f"records={new_records}" in message
+    assert f"run_id={run_id}" in message
+    assert "runbook 的崩潰窗口程序" in message
+    assert checkpoint.read_bytes() == old_checkpoint
+    assert not list(directory.glob("*.tmp"))
+    assert not list(directory.glob(".*.tmp"))
+
+    with pytest.raises(ValueError, match="完整帳本 SHA-256 不符"):
+        od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r9-after-exhaustion",
+            started_at="2026-11-22T13:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+    assert ledger.read_bytes() == ledger_bytes
+    assert checkpoint.read_bytes() == old_checkpoint
+
+
+@pytest.mark.process_rpc
+def test_registration_retries_while_parent_holds_checkpoint_open(tmp_path):
+    """父程序一般 open() 持有檢查點時，子程序等待釋放後完成登記。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _seed_checkpointed_history_at(ledger, checkpoint)
+    old_size = len(history)
+    held_checkpoint = checkpoint.open("rb")
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "realhw.acceptance.od09_freeze",
+            *_candidate_cli_args(
+                env.acceptance,
+                ledger,
+                checkpoint,
+                run_id="r9-held-checkpoint-handle",
+            ),
+        ],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    observed_append = False
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if ledger.stat().st_size > old_size:
+                observed_append = True
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.01)
+    finally:
+        held_checkpoint.close()
+    stdout, stderr = process.communicate(timeout=120)
+
+    assert observed_append, stderr or stdout
+    assert process.returncode == 0, stderr
+    ledger_bytes = ledger.read_bytes()
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 3
+    assert [row["run_id"] for row in rows].count("r9-held-checkpoint-handle") == 1
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+    assert checkpoint_doc["records"] == len(rows)
+    assert _cli_json(subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr))[
+        "ledger_checkpoint"
+    ] == {"sha256": checkpoint_doc["sha256"], "records": checkpoint_doc["records"]}
+
+
+@pytest.mark.memory_only
+def test_consumer_checkpoint_read_interleaves_with_completed_registration(tmp_path, monkeypatch):
+    """consumer 讀取期間另一筆登記完成替換時，只接受完整的新舊檢查點並有界重讀。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _seed_checkpointed_history_at(ledger, checkpoint)
+    old_checkpoint = checkpoint.read_bytes()
+    od09 = _od09()
+    original_read = od09._read_verified_bytes
+    original_checkpoint_read = od09.read_candidate_checkpoint_with_snapshots
+    consumer_paused = threading.Event()
+    continue_consumer = threading.Event()
+    consumer_reads: list[bytes] = []
+    consumer_checkpoints: list[dict[str, object]] = []
+    result: dict[str, object] = {}
+    failures: list[BaseException] = []
+
+    def interleaved_read(snapshot, *, label):
+        raw = original_read(snapshot, label=label)
+        if label == "候選開跑 checkpoint-file" and threading.current_thread().name == "r9-consumer":
+            consumer_reads.append(raw)
+            if len(consumer_reads) == 1:
+                consumer_paused.set()
+                if not continue_consumer.wait(timeout=30):
+                    raise AssertionError("consumer 等待登記交錯逾時")
+        return raw
+
+    def record_consumer_checkpoint(*args, **kwargs):
+        value = original_checkpoint_read(*args, **kwargs)
+        if threading.current_thread().name == "r9-consumer":
+            consumer_checkpoints.append(value[0])
+        return value
+
+    monkeypatch.setattr(od09, "_read_verified_bytes", interleaved_read)
+    monkeypatch.setattr(
+        od09, "read_candidate_checkpoint_with_snapshots", record_consumer_checkpoint
+    )
+
+    def consume():
+        try:
+            from tools.stage3 import od09_consume
+
+            result["earliest"] = od09_consume.earliest_candidate_start(
+                {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    reader = threading.Thread(target=consume, name="r9-consumer")
+    reader.start()
+    try:
+        assert consumer_paused.wait(timeout=30), "consumer 未完成檢查點 bytes 讀取"
+        registration = od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r9-consumer-interleave",
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+        continue_consumer.set()
+    finally:
+        continue_consumer.set()
+        reader.join(timeout=30)
+
+    assert not reader.is_alive()
+    assert failures == []
+    assert result["earliest"] == "2026-11-21T10:46:00+00:00"
+    new_checkpoint = checkpoint.read_bytes()
+    final_ledger = ledger.read_bytes()
+    assert len(consumer_reads) <= od09.CHECKPOINT_READ_MAX_ATTEMPTS
+    assert consumer_reads == [old_checkpoint, new_checkpoint]
+    assert all(raw in {old_checkpoint, new_checkpoint} for raw in consumer_reads)
+    assert len(consumer_checkpoints) == 1
+    assert consumer_checkpoints[0] == registration["ledger_checkpoint"]
+    assert registration["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(final_ledger).hexdigest(),
+        "records": 3,
+    }
+    assert final_ledger.startswith(history)

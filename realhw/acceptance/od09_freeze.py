@@ -41,6 +41,7 @@ import secrets
 import statistics
 import stat
 import sys
+import time
 from dataclasses import asdict, dataclass, replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -57,6 +58,10 @@ LEDGER_LOCK_SUFFIX = ".lock"
 CHECKPOINT_SUFFIX = ".od09-checkpoint.json"
 CHECKPOINT_READ_MAX_ATTEMPTS = 8
 CHECKPOINT_TEMP_SUFFIX = ".tmp"
+# 最多 7 次替換；6 次退避等待合計 4.7 秒，之後不再重試。
+CHECKPOINT_REPLACE_MAX_ATTEMPTS = 7
+CHECKPOINT_REPLACE_INITIAL_BACKOFF_S = 0.1
+CHECKPOINT_REPLACE_MAX_BACKOFF_S = 1.6
 CHECKER_PATH = REPO_ROOT / "tests" / "acceptance" / "check_evidence_index.py"
 INITIAL_LEDGER_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
 INITIAL_LEDGER_RECORDS = 2
@@ -148,6 +153,11 @@ def _canon(value: Any) -> bytes:
 
 def _sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def _is_windows_platform() -> bool:
+    """回報目前平台，並讓可攜測試注入 Windows sharing violation。"""
+    return os.name == "nt"
 
 
 def _ledger_prefix_for_records(raw: bytes, records: int) -> bytes:
@@ -1038,6 +1048,7 @@ def _replace_checkpoint(
     ledger_path: Path,
     sha256: str,
     records: int,
+    run_id: str,
     *,
     snapshots: CandidatePathSnapshots,
 ) -> _FileSnapshot:
@@ -1057,9 +1068,26 @@ def _replace_checkpoint(
             checkpoint_file,
             _checkpoint_bytes(ledger_path, sha256, records),
         )
-        _revalidate_candidate_paths(snapshots)
-        _revalidate_snapshot(temp_snapshot, label="候選開跑 checkpoint 暫存檔")
-        os.replace(temp_path, checkpoint_file)
+        backoff_s = CHECKPOINT_REPLACE_INITIAL_BACKOFF_S
+        for attempt in range(CHECKPOINT_REPLACE_MAX_ATTEMPTS):
+            # 每次替換（含重試）前，都依 R6 規則重新核對 checkpoint 與本次建立的 tmp 身分。
+            _revalidate_candidate_paths(snapshots)
+            _revalidate_snapshot(temp_snapshot, label="候選開跑 checkpoint 暫存檔")
+            try:
+                os.replace(temp_path, checkpoint_file)
+                break
+            except PermissionError as exc:
+                retryable = _is_windows_platform() and getattr(exc, "winerror", None) in (5, 32)
+                if not retryable:
+                    raise
+                if attempt + 1 >= CHECKPOINT_REPLACE_MAX_ATTEMPTS:
+                    raise ValueError(
+                        "帳本已追加並 fsync，但檢查點未更新；"
+                        f"新檢查點 sha256={sha256} records={records}；"
+                        f"run_id={run_id}；須依 runbook 的崩潰窗口程序處理"
+                    ) from exc
+                time.sleep(backoff_s)
+                backoff_s = min(backoff_s * 2, CHECKPOINT_REPLACE_MAX_BACKOFF_S)
         updated = _snapshot_file_path(
             checkpoint_file,
             allow_missing=False,
@@ -1729,6 +1757,7 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     casefold 比對。檢查點原子更新以 O_EXCL 建立同目錄唯一 `.tmp` 暫存檔，僅以 `os.replace` 取代檢查點，替換前核對
     檢查點仍為快照中的 inode、tmp 仍為本次建立的 inode。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或
     重複 run_id 均拒絕且不追加。查重、檢查點核對、凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。
+    Windows 的 `os.replace` 若回報共享／存取衝突（winerror 5 或 32），會在鎖內指數退避最多嘗試 7 次（含首次，最多重試 6 次），退避等待合計至多 4.7 秒；用盡後保留已 fsync 的帳本列與舊檢查點，回報新 SHA、筆數及 run_id，並清理本次仍由工具持有的暫存檔。
     正式帳本位置及檢查點保存由 T6／T14B
     透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。寫入 ledger 的 `started_at`
     必須是含時區 ISO 8601；原字串原樣寫入。`now`、`run_started_at` 等其他 P2 參數維持原解析語意。
@@ -1817,6 +1846,7 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
                 ledger_path,
                 new_ledger_sha256,
                 new_ledger_records,
+                run_id,
                 snapshots=snapshots,
             )
             snapshots = dataclass_replace(snapshots, checkpoint=updated_checkpoint)

@@ -83,7 +83,7 @@ python3 -m realhw.acceptance.od09_freeze init-candidate-ledger --ledger "$OD09_L
 python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance "$ACCEPTANCE" --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT" --ledger "$OD09_LEDGER" --checkpoint-file "$OD09_CHECKPOINT"
 ```
 
-不得以舊檢查點登記或消費已有新追加列的 ledger。帳本遺失但檢查點仍在時，停止登記與消費，從可信備份成對復原帳本及檢查點；初始化會因檢查點已存在而拒絕，不能退回初始兩筆歷史。若程序在帳本追加並 fsync 後、檢查點原子更新前中斷，下次登記會因全文 SHA／筆數不符而拒絕。此時先停止操作並保留兩檔，人工比對檢查點涵蓋的完整帳本、未錨定尾段、CLI 登記回執與 run context 中的 run ID、時間及 acceptance SHA；只在確認尾段完整且唯一對應成功登記後，依可信備份與擁有者核對程序恢復一致的帳本／檢查點。若無法證明，從可信備份成對復原，不得手動重設成 OD-109 初始檢查點。
+不得以舊檢查點登記或消費已有新追加列的 ledger。帳本遺失但檢查點仍在時，停止登記與消費，從可信備份成對復原帳本及檢查點；初始化會因檢查點已存在而拒絕，不能退回初始兩筆歷史。若程序在帳本追加並 fsync 後、檢查點原子更新前中斷，下次登記會因全文 SHA／筆數不符而拒絕。Windows 上若檢查點替換遇到共享或存取衝突（winerror 為 5 或 32），工具會在鎖內以指數退避最多嘗試 7 次（含首次，最多重試 6 次），退避等待總和最多 4.7 秒；用盡後錯誤會列出新檢查點 SHA-256、筆數與 run_id，並依本段崩潰窗口程序處理。此時帳本追加列已 fsync、檢查點仍是舊版；工具會刪除身分仍確認屬於本次建立的暫存檔，但不得刪除帳本中的追加列。先停止操作並保留帳本與檢查點，人工比對檢查點涵蓋的完整帳本、未錨定尾段、CLI 登記回執與 run context 中的 run ID、時間及 acceptance SHA；只在確認尾段完整且唯一對應成功登記後，依可信備份與擁有者核對程序恢復一致的帳本／檢查點。若無法證明，從可信備份成對復原，不得手動重設成 OD-109 初始檢查點。
 
 未登記的長跑仍會被 gate 的 `pre_frozen` 判定為 BLOCKED（凍結晚於 `meta.started_at_utc`），因此登記是開跑前的第二道防線，不得省略。
 
