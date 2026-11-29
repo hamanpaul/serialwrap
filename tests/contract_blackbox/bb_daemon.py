@@ -166,6 +166,7 @@ class PyDaemon:
         lock: Path,
         daemon_command: Sequence[str] | None = None,
         handoff_only_stop: bool = False,
+        cwd: Path | None = None,
     ) -> None:
         self.env = dict(env)
         self.profile_dir = Path(profile_dir)
@@ -173,6 +174,7 @@ class PyDaemon:
         self.lock = Path(lock)
         self.daemon_command = list(daemon_command) if daemon_command is not None else None
         self.handoff_only_stop = handoff_only_stop
+        self.cwd = Path(cwd) if cwd is not None else None
         self.workdir = self.lock.parent
         self.proc: subprocess.Popen | None = None
         self._pids: list[int] = []
@@ -195,6 +197,7 @@ class PyDaemon:
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_file,
                 start_new_session=(os.name == "posix"),
+                cwd=self.cwd,
             )
 
         # 立即記錄 pid 到 pidlog（即使未達 ready 亦可供釋放檢查追蹤）
