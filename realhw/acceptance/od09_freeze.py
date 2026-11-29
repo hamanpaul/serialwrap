@@ -15,13 +15,15 @@
 本模組可 import yaml 與 `realhw.acceptance.gate`；不得 import 後續階段的模組，也不得讀取後續階段才產生的證據清單。
 
 候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 可使用檢查點 JSON 檔或
-明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；檢查點檔模式會原子更新檢查點。正式帳本位置與
+明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；等待鎖期間 ledger inode 必須穩定，檢查點若前進則
+須以舊檢查點涵蓋的完整前綴證明連續。檢查點檔模式會原子更新檢查點。正式帳本位置與
 檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。帳本、sidecar 鎖、檢查點與
 暫存檔都必須位於非連結路徑，且是 `st_nlink == 1` 的獨立一般檔案。偵測到符號連結、Windows reparse point、硬連結、
 inode 替換或父目錄身分變更時一律拒收。帳本檔名以 `.ndjson` 結尾，sidecar 鎖為 `<ledger>.lock`，
 檢查點檔名以 `.od09-checkpoint.json` 結尾；路徑輸入名稱與 resolve 後名稱都須符合規則，後綴以 casefold 比對。
 檢查點原子更新使用同目錄內唯一且以 `.tmp` 結尾的 O_EXCL 暫存檔，只以 `os.replace` 取代檢查點本身。
-路徑 API 的最後一次身分核對與系統呼叫之間仍有短暫 TOCTOU 窗口；完整封閉惡意並發父目錄替換需 dirfd／openat 等目錄 handle 操作，Windows 沒有完全等價的 Python 介面，本模組以逐階 lstat 與操作前後快照拒收可觀測變更。
+本工具防護合作呼叫併發登記、意外損壞／回退、路徑別名與崩潰窗口；不防有帳本目錄寫入權且刻意抓時機操作的攻擊者，包含持鎖期間鎖檔 ABA、最後驗證後替換 tmp、或閒置時成對換回舊 ledger／檢查點。未簽章檢查點與目錄內鎖無法抵抗能直接改寫帳本的攻擊者；防線是 T6／T14B 提供的 checkout 外可信 run context 檢查點，以及 T14 evidence index 只增檢查與 hosted 端重驗。
+路徑 API 的最後一次身分核對與系統呼叫之間仍有短暫 TOCTOU 窗口；完整封閉父目錄替換需 dirfd／openat 等目錄 handle 操作，Windows 沒有完全等價的 Python 介面，本模組以逐階 lstat 與操作前後快照拒收可觀測變更。
 """
 
 from __future__ import annotations
@@ -145,6 +147,22 @@ def _canon(value: Any) -> bytes:
 
 def _sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def _ledger_prefix_for_records(raw: bytes, records: int) -> bytes:
+    """取前 N 筆完整 NDJSON 記錄及其後空白行，保留檢查點原始位元組邊界。"""
+    offset = 0
+    seen = 0
+    while offset < len(raw):
+        newline = raw.find(b"\n", offset)
+        end = len(raw) if newline < 0 else newline + 1
+        line_end = end if newline < 0 else newline
+        if raw[offset:line_end].strip():
+            if seen == records:
+                return raw[:offset]
+            seen += 1
+        offset = end
+    return raw
 
 
 def _sha256_file(path: Path) -> str:
@@ -445,6 +463,8 @@ def _revalidate_candidate_paths(snapshots: CandidatePathSnapshots) -> None:
 def _replace_lock_snapshot(
     snapshots: CandidatePathSnapshots,
     lock_id: tuple[int, int],
+    *,
+    checkpoint_anchor: Mapping[str, Any] | None = None,
 ) -> CandidatePathSnapshots:
     current_lock = _snapshot_file_path(snapshots.lock.path, allow_missing=False, label="候選開跑鎖檔")
     if current_lock.parent_ids != snapshots.lock.parent_ids:
@@ -460,8 +480,8 @@ def _replace_lock_snapshot(
     )
     if current_ledger.parent_ids != snapshots.ledger.parent_ids:
         raise ValueError("候選開跑 ledger 父目錄身分在等待鎖期間改變，拒絕接受")
-    if snapshots.ledger.file_id is not None and current_ledger.file_id is None:
-        raise ValueError("候選開跑 ledger 在等待鎖期間消失，拒絕接受")
+    if current_ledger.file_id != snapshots.ledger.file_id:
+        raise ValueError("候選開跑 ledger 在等待鎖期間檔案身分改變，拒絕接受")
     current_checkpoint = None
     if snapshots.checkpoint is not None:
         current_checkpoint = _snapshot_file_path(
@@ -476,6 +496,26 @@ def _replace_lock_snapshot(
     refreshed = CandidatePathSnapshots(current_ledger, current_lock, current_checkpoint)
     if current_checkpoint is not None:
         _revalidate_candidate_paths(refreshed)
+        if checkpoint_anchor is None:
+            if snapshots.checkpoint is not None and current_checkpoint.file_id != snapshots.checkpoint.file_id:
+                raise ValueError("候選開跑 checkpoint-file 在等待鎖期間改變且沒有可驗證的舊檢查點，拒絕接受")
+        else:
+            previous_records = checkpoint_anchor.get("records")
+            previous_sha256 = checkpoint_anchor.get("sha256")
+            if (not isinstance(previous_records, int) or isinstance(previous_records, bool)
+                    or previous_records < 0 or not isinstance(previous_sha256, str)):
+                raise ValueError("候選開跑等待鎖前檢查點無效，拒絕接受")
+            current_checkpoint_doc = read_candidate_checkpoint(
+                current_checkpoint.path,
+                ledger_path=current_ledger.path,
+                _snapshots=refreshed,
+            )
+            if current_checkpoint_doc["records"] < previous_records:
+                raise ValueError("候選開跑 checkpoint-file 筆數在等待鎖期間回退，拒絕接受")
+            ledger_raw = _read_verified_bytes(current_ledger, label="候選開跑 ledger")
+            prefix = _ledger_prefix_for_records(ledger_raw, previous_records)
+            if _sha256_bytes(prefix) != previous_sha256:
+                raise ValueError("候選開跑 ledger 前綴與等待鎖前檢查點不符，拒絕接受")
     return refreshed
 
 
@@ -1572,7 +1612,8 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     介面保留。首次使用 OD-109 歷史時以既有 SHA 與兩筆為第一個檢查點；成功後回傳格式為
     `{"record": {...}, "ledger_checkpoint": {"sha256": "<小寫 SHA-256>", "records": <整數>}}`，
     檢查點模式會在 append fsync 後，以同目錄 tmp、fsync 與 `os.replace` 原子更新檢查點。呼叫端須保存新檢查點
-    並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
+    並供下一次 registration 及 T15／T14B consumer 使用。若呼叫在等待鎖期間看到 ledger inode 改變，或檢查點無法以舊
+    檢查點涵蓋的完整帳本前綴證明只向前推進，便拒收。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
 
     ledger、sidecar 鎖與 checkpoint-file 都必須位於非連結路徑，且各自是 `st_nlink == 1` 的獨立一般檔案。
     開啟鎖、帳本或檢查點時不跟隨符號連結／reparse point，並以 lstat、fstat、路徑及父目錄 inode 快照核對；
@@ -1607,12 +1648,22 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
         )
         ledger_path = snapshots.ledger.path
         checkpoint_path = snapshots.checkpoint.path if snapshots.checkpoint is not None else None
+        checkpoint_anchor = read_candidate_checkpoint(
+            checkpoint_path,
+            ledger_path=ledger_path,
+            _snapshots=snapshots,
+        )
     else:
         ledger_path = _resolve_ledger_path(ledger_path, allow_missing=False)
         checkpoint_path = None
+        checkpoint_anchor = None
         snapshots = capture_candidate_path_snapshots(ledger_path, allow_missing_ledger=False)
     with _ledger_lock(ledger_path) as lock_id:
-        snapshots = _replace_lock_snapshot(snapshots, lock_id)
+        snapshots = _replace_lock_snapshot(
+            snapshots,
+            lock_id,
+            checkpoint_anchor=checkpoint_anchor,
+        )
         _revalidate_candidate_paths(snapshots)
         if checkpoint_path is not None:
             checkpoint = read_candidate_checkpoint(

@@ -55,7 +55,13 @@ python3 -m realhw.acceptance.od09_freeze check --acceptance realhw/acceptance/lo
 正式追加帳本與 JSON 檢查點都放在 checkout 外。預設路徑分別為 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson` 與同目錄的 `candidate_longrun_starts.od09-checkpoint.json`。T6／T14B 負責決定並保存正式路徑及最新檢查點；本程序範例使用上述預設路徑。
 帳本檔名必須以 `.ndjson` 結尾，sidecar 鎖使用 `<帳本>.lock`，檢查點檔名必須以專用後綴 `.od09-checkpoint.json` 結尾。程式會以 `casefold()` 比對後綴，並同時檢查呼叫端路徑及 `resolve()` 後的實際路徑；不符時會在取得鎖或讀寫檔案前拒絕。帳本、鎖檔與檢查點都必須位於非連結路徑，且各自是 `st_nlink == 1` 的獨立一般檔案；檢查點暫存檔使用同目錄內唯一的 `.tmp` 名稱，建立時排他且不得有連結別名。工具以 no-follow 開啟並用 `lstat`／`fstat` 核對路徑、檔案與父目錄身分；偵測到 symlink、Windows reparse point、硬連結或操作期間 inode／父目錄替換時一律拒收。
 
-路徑型檔案 API 在最後一次身分核對與系統呼叫之間仍有短暫 TOCTOU 窗口。完整封閉惡意並發父目錄替換需 dirfd／openat 等目錄 handle 操作；Windows 沒有完全等價的 Python 介面。本工具逐階檢查路徑元件，並在鎖後、讀寫前及檢查點替換前重驗快照，拒收可觀測的替換。
+#### 帳本威脅模型與已知限制
+
+帳本鎖與檢查點用於序列化多個合作工具呼叫，並拒絕意外損壞、截短、前綴改變、錯帳本、過期檢查點、路徑別名及崩潰窗口。等待鎖期間 ledger inode 必須保持不變；若另一個合作登記先完成、使檢查點原子換成新 inode，工具會確認新筆數不小於舊筆數，且目前帳本前 N 筆（N 為等待前檢查點的筆數）的 SHA-256 等於舊檢查點 SHA，再以新檢查點核對帳本全文。無法證明連續前進就拒收。
+
+不在此目錄內鎖定防護範圍的是：可寫入帳本目錄且刻意抓時機改名或替換檔案的攻擊者，例如持鎖時暫時改名鎖檔再改回（ABA）、在最後一次驗證後且 `os.replace` 前替換 tmp，或沒有登記進行時把帳本與檢查點整對換回舊版。此攻擊者本就能直接改寫帳本並重算未簽章檢查點，目錄內鎖無法建立可信錨點。此類防線由 T6／T14B 提供 checkout 外可信 run context 中的檢查點，並由 T14 evidence index 的只增檢查與 hosted 端重驗補足。
+
+路徑型檔案 API 在最後一次身分核對與系統呼叫之間仍有短暫 TOCTOU 窗口，包含父目錄在該間隔被替換。完整封閉需 dirfd／openat 等目錄 handle 操作；Windows 沒有完全等價的 Python 介面。本工具逐階檢查路徑元件，並在鎖後、讀寫前及檢查點替換前重驗快照，拒收可觀測的連結或身分變更，但不宣稱封閉此窗口。
 執行下列命令前，由操作環境提供 `OD09_LEDGER`、`OD09_CHECKPOINT`、`ACCEPTANCE`、`RUN_ID` 與含時區的 `RUN_STARTED_AT`。
 
 ### 一次性初始化

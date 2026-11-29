@@ -3310,3 +3310,406 @@ def test_checkpoint_lock_collision_three_process_interleaving_fails_closed(tmp_p
         checkpoint=legal_checkpoint,
         history=history,
     )
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    "replacement_mode",
+    ["same-ledger-new-inode", "restore-pre-registration-pair"],
+)
+def test_registration_rejects_ledger_replaced_while_waiting_for_lock(
+    tmp_path, replacement_mode
+):
+    """等待 sidecar 鎖期間替換帳本或回復帳本／檢查點，登記必須拒收。"""
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / replacement_mode
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+
+    history = _candidate_history_bytes()
+    if replacement_mode == "restore-pre-registration-pair":
+        before_registration_ledger = ledger.read_bytes()
+        before_registration_checkpoint = checkpoint.read_bytes()
+        prior = _run_od09_cli(*_candidate_cli_args(
+            env.acceptance, ledger, checkpoint, run_id="r7-repeated"
+        ))
+        assert prior.returncode == 0, prior.stderr
+        assert _cli_json(prior)["ledger_checkpoint"]["records"] == 3
+        run_id = "r7-repeated"
+    else:
+        before_registration_ledger = ledger.read_bytes()
+        before_registration_checkpoint = checkpoint.read_bytes()
+        run_id = "r7-wait-ledger-replacement"
+
+    ledger_before_wait = ledger.read_bytes()
+    checkpoint_before_wait = checkpoint.read_bytes()
+    ledger_inode_before_wait = ledger.stat().st_ino
+    checkpoint_inode_before_wait = checkpoint.stat().st_ino
+    lock = ledger.with_name(ledger.name + ".lock")
+    events = tmp_path / "wait-lock-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import json
+        import os
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        acceptance, ledger_name, checkpoint_name, lock_name, event_name, run_id = sys.argv[1:]
+        ledger = Path(ledger_name)
+        checkpoint = Path(checkpoint_name)
+        lock = Path(lock_name)
+        events = Path(event_name)
+        original_open = os.open
+
+        def observed_open(path, *args, **kwargs):
+            descriptor = original_open(path, *args, **kwargs)
+            if Path(path) == lock:
+                (events / "lock-opened").write_bytes(b"ready")
+            return descriptor
+
+        od09_freeze.os.open = observed_open
+        try:
+            result = od09_freeze.register_candidate_start(
+                Path(acceptance), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
+                run_id=run_id, started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=ledger, checkpoint_file=checkpoint,
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+
+    lock_holder_script = textwrap.dedent("""
+        import os
+        import sys
+        import time
+        from pathlib import Path
+
+        lock = Path(sys.argv[1])
+        events = Path(sys.argv[2])
+        handle = lock.open("r+b")
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        (events / "lock-held").write_bytes(b"held")
+        while not (events / "release-lock").exists():
+            time.sleep(0.01)
+        if os.name == "nt":
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    """)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", lock_holder_script, str(lock), str(events)],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    process = None
+    try:
+        deadline = time.monotonic() + 30
+        while not (events / "lock-held").exists():
+            if time.monotonic() >= deadline or holder.poll() is not None:
+                raise AssertionError("外部程序未取得 sidecar 鎖")
+            time.sleep(0.01)
+        process = subprocess.Popen(
+            [
+                sys.executable, "-c", script, str(env.acceptance), str(ledger),
+                str(checkpoint), str(lock), str(events), run_id,
+            ],
+            cwd=ROOT,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 30
+        while not (events / "lock-opened").exists():
+            if time.monotonic() >= deadline or process.poll() is not None:
+                raise AssertionError("子程序未完成等待鎖的就緒屏障")
+            time.sleep(0.01)
+
+        replacement_ledger = directory / "replacement.ndjson"
+        replacement_ledger.write_bytes(
+            before_registration_ledger
+            if replacement_mode == "restore-pre-registration-pair"
+            else ledger_before_wait
+        )
+        os.replace(replacement_ledger, ledger)
+        if replacement_mode == "restore-pre-registration-pair":
+            replacement_checkpoint = directory / "replacement.od09-checkpoint.json"
+            replacement_checkpoint.write_bytes(before_registration_checkpoint)
+            os.replace(replacement_checkpoint, checkpoint)
+    finally:
+        (events / "release-lock").write_bytes(b"release")
+        if holder.poll() is None:
+            holder.communicate(timeout=60)
+        if process is not None and process.poll() is None:
+            try:
+                process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+
+    assert process is not None
+    stdout, stderr = process.communicate(timeout=60)
+    assert process.returncode == 0, stderr
+    outcome = json.loads(stdout.strip().splitlines()[-1])
+    assert outcome["ok"] is False
+    assert "ledger" in outcome["error"] or "檢查點" in outcome["error"]
+
+    resulting_ledger = ledger.read_bytes()
+    resulting_checkpoint = checkpoint.read_bytes()
+    rows = [json.loads(line) for line in resulting_ledger.splitlines() if line]
+    assert len(rows) == 2
+    assert run_id not in {row["run_id"] for row in rows}
+    if replacement_mode == "restore-pre-registration-pair":
+        assert resulting_ledger == before_registration_ledger == history
+        assert resulting_checkpoint == before_registration_checkpoint
+        expected_checkpoint = json.loads(before_registration_checkpoint)
+        assert expected_checkpoint["records"] == 2
+        assert expected_checkpoint["sha256"] == hashlib.sha256(resulting_ledger).hexdigest()
+    else:
+        assert resulting_ledger == ledger_before_wait == history
+        assert resulting_checkpoint == checkpoint_before_wait
+        expected_checkpoint = json.loads(checkpoint_before_wait)
+        assert expected_checkpoint["records"] == 2
+        assert expected_checkpoint["sha256"] == hashlib.sha256(resulting_ledger).hexdigest()
+    assert ledger.stat().st_ino != ledger_inode_before_wait
+    if replacement_mode == "restore-pre-registration-pair":
+        assert checkpoint.stat().st_ino != checkpoint_inode_before_wait
+    else:
+        assert checkpoint.stat().st_ino == checkpoint_inode_before_wait
+
+
+@pytest.mark.process_rpc
+def test_registration_distinct_run_ids_advance_checkpoint_sequentially(tmp_path):
+    """不同 run_id 依序登記時，兩次回執與檢查點都須沿完整帳本前進。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    history = _candidate_history_bytes()
+
+    results = []
+    for index, run_id in enumerate(("r7-distinct-one", "r7-distinct-two"), start=1):
+        result = _run_od09_cli(*_candidate_cli_args(
+            env.acceptance, ledger, checkpoint, run_id=run_id
+        ))
+        assert result.returncode == 0, result.stderr
+        response = _cli_json(result)
+        assert response["record"]["run_id"] == run_id
+        assert response["ledger_checkpoint"]["records"] == index + 2
+        results.append(response)
+
+    ledger_bytes = ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 4
+    assert [row["run_id"] for row in rows[-2:]] == ["r7-distinct-one", "r7-distinct-two"]
+    assert [item["ledger_checkpoint"]["records"] for item in results] == [3, 4]
+    assert checkpoint_doc["records"] == 4
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+    assert results[-1]["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+        "records": len(rows),
+    }
+
+
+@pytest.mark.process_rpc
+def test_registration_accepts_forward_checkpoint_for_distinct_run_id_waiter(tmp_path):
+    """等待鎖者須接受前一筆合法登記的連續檢查點前進。"""
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    history = _candidate_history_bytes()
+    events = tmp_path / "forward-checkpoint-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import json
+        import os
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        role, acceptance_name, ledger_name, checkpoint_name, events_name = sys.argv[1:]
+        ledger = Path(ledger_name)
+        checkpoint = Path(checkpoint_name)
+        events = Path(events_name)
+
+        def wait_file(name):
+            deadline = time.monotonic() + 30
+            while not (events / name).exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("go-file 屏障逾時：" + name)
+                time.sleep(0.01)
+
+        if role == "first":
+            original_read = od09_freeze.read_candidate_ledger
+            def held_after_read(*args, **kwargs):
+                rows = original_read(*args, **kwargs)
+                (events / "first-holds-lock").write_bytes(b"held")
+                wait_file("release-first")
+                return rows
+            od09_freeze.read_candidate_ledger = held_after_read
+        else:
+            original_open = os.open
+            lock = ledger.with_name(ledger.name + ".lock")
+            def observed_open(path, *args, **kwargs):
+                descriptor = original_open(path, *args, **kwargs)
+                if Path(path) == lock:
+                    (events / "second-opened-lock").write_bytes(b"opened")
+                return descriptor
+            od09_freeze.os.open = observed_open
+
+        wait_file("go-" + role)
+        try:
+            result = od09_freeze.register_candidate_start(
+                Path(acceptance_name), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
+                run_id="r7-forward-" + role, started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=ledger, checkpoint_file=checkpoint,
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+
+    def launch(role):
+        return subprocess.Popen(
+            [
+                sys.executable, "-c", script, role, str(env.acceptance),
+                str(ledger), str(checkpoint), str(events),
+            ],
+            cwd=ROOT,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    first = launch("first")
+    second = None
+    try:
+        (events / "go-first").write_bytes(b"go")
+        deadline = time.monotonic() + 30
+        while not (events / "first-holds-lock").exists():
+            if time.monotonic() >= deadline or first.poll() is not None:
+                raise AssertionError("第一個登記未到達持鎖屏障")
+            time.sleep(0.01)
+        second = launch("second")
+        (events / "go-second").write_bytes(b"go")
+        deadline = time.monotonic() + 30
+        while not (events / "second-opened-lock").exists():
+            if time.monotonic() >= deadline or second.poll() is not None:
+                raise AssertionError("第二個登記未完成等待鎖前快照")
+            time.sleep(0.01)
+        (events / "release-first").write_bytes(b"release")
+        outcomes = []
+        for process in (first, second):
+            stdout, stderr = process.communicate(timeout=60)
+            assert process.returncode == 0, stderr
+            outcomes.append(json.loads(stdout.strip().splitlines()[-1]))
+    finally:
+        (events / "release-first").write_bytes(b"release")
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    assert [outcome["ok"] for outcome in outcomes] == [True, True]
+    first_result, second_result = [outcome["result"] for outcome in outcomes]
+    assert first_result["record"]["run_id"] == "r7-forward-first"
+    assert second_result["record"]["run_id"] == "r7-forward-second"
+    assert first_result["ledger_checkpoint"]["records"] == 3
+    assert second_result["ledger_checkpoint"]["records"] == 4
+    ledger_bytes = ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 4
+    assert [row["run_id"] for row in rows[-2:]] == ["r7-forward-first", "r7-forward-second"]
+    assert checkpoint_doc["records"] == 4
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+    assert second_result["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+        "records": len(rows),
+    }
+
+
+@pytest.mark.process_rpc
+def test_registration_same_run_id_concurrent_keeps_one_complete_result(tmp_path):
+    """同 run_id 的跨程序競爭最多成功一次，回執筆數與完整帳本一致。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    history = _candidate_history_bytes()
+    barrier = tmp_path / "same-run-barrier"
+    barrier.mkdir()
+    results = _run_concurrent_candidate_cli(
+        barrier,
+        [
+            (_candidate_cli_args(env.acceptance, ledger, checkpoint, run_id="same-r3-run-id"), tmp_path),
+            (_candidate_cli_args(env.acceptance, ledger, checkpoint, run_id="same-r3-run-id"), tmp_path),
+        ],
+    )
+    _assert_single_candidate_registration(
+        results, ledger=ledger, checkpoint=checkpoint, history=history
+    )
+    successful = [result for result in results if result.returncode == 0]
+    failed = [result for result in results if result.returncode != 0]
+    assert len(successful) == 1
+    assert len(failed) == 1
+    record = _cli_json(successful[0])["record"]
+    expected_ledger = history + (
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
+    assert ledger.read_bytes() == expected_ledger
+    assert record["run_id"] == "same-r3-run-id"
+    assert _cli_json(successful[0])["ledger_checkpoint"]["records"] == 3
