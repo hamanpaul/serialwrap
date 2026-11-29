@@ -511,6 +511,12 @@ fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restar
         );
         chmod(&copied_config, "444");
     }
+    // 改變 daemon endpoint，讓唯讀 user config 確實需要寫回；endpoint 相同時應略過重寫。
+    let changed_endpoint = env.run_dir.join("serialwrapd-updated.sock");
+    env.endpoint = changed_endpoint.display().to_string();
+    env.socket = changed_endpoint;
+    env.vars
+        .insert("SERIALWRAP_ENDPOINT".to_string(), env.endpoint.clone());
     let mut second = DaemonProc::spawn(&env, &[]);
     wait_ready(&env, "COM0");
     assert_eq!(
