@@ -42,6 +42,30 @@ fn io_error_then_not_found() -> CoreHarness {
     h
 }
 
+fn passthrough_io_error_then_not_found() -> CoreHarness {
+    let mut h = CoreHarness::new(PASSTHROUGH_PROFILE);
+    h.to_attached(None);
+    h.advance(Duration::from_secs(31));
+    assert_eq!(h.core.state(), SessionState::Ready, "passthrough 靜默後應為 READY");
+
+    h.fake_device.remove();
+    h.feed(ControlEvent::UartIoError {
+        epoch: h.epoch(),
+        reason: "SERIAL_READ:5".into(),
+    });
+    let (epoch, stop) = h.pending_stop();
+    let effects = h.receipt(epoch, stop).feed();
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::NotFound),
+    });
+    assert_eq!(h.core.state(), SessionState::Detached);
+    assert_eq!(h.public()["last_error"], PyValue::from(NOT_FOUND));
+    h.add_serial_device(REAL_PATH);
+    h
+}
+
 #[test]
 fn i300_io_error_not_found_retries_without_device_delta() {
     let mut h = io_error_then_not_found();
@@ -164,6 +188,71 @@ fn i300_retry_success_uses_login_and_ready_resets_progress() {
     assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
     assert_eq!(h.public()["next_reprobe_at"], PyValue::Null);
     assert_eq!(h.public()["reprobe_exhausted"], PyValue::Bool(false));
+}
+
+#[test]
+fn i300_passthrough_quiet_ready_resets_budget_for_next_disconnect() {
+    let mut h = passthrough_io_error_then_not_found();
+    let delays = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15];
+    let mut recovered_device = None;
+
+    for (index, delay) in delays.into_iter().enumerate() {
+        let attempt = index + 1;
+        if delay > 1 {
+            let before_due = h.advance(Duration::from_secs(delay - 1));
+            assert!(
+                !before_due.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+                "第 {attempt} 次重試不得早於既有退避 {delay} 秒"
+            );
+        }
+        let effects = h.advance(Duration::from_secs(1));
+        assert!(
+            effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)),
+            "第 {attempt} 次重試應在退避到期後開啟同一路徑"
+        );
+        assert_eq!(h.public()["reprobe_attempts"], PyValue::from(attempt as i64));
+
+        if attempt < 10 {
+            h.feed(ControlEvent::BridgeOpened {
+                epoch_hint: 0,
+                result: Err(OpenFailure::NotFound),
+            });
+            assert_eq!(h.core.state(), SessionState::Detached);
+        } else {
+            recovered_device = Some(h.add_serial_device(REAL_PATH));
+            let effects = h.bridge_ok();
+            assert!(!effects.iter().any(|effect| matches!(effect, Effect::StartLogin { .. })));
+            assert_eq!(h.core.state(), SessionState::Attached);
+        }
+    }
+
+    h.advance(Duration::from_secs(31));
+    assert_eq!(h.core.state(), SessionState::Ready, "第十次開埠成功後 passthrough 靜默升 READY");
+
+    recovered_device.expect("第十次自動重試須成功開埠").remove();
+    h.feed(ControlEvent::UartIoError {
+        epoch: h.epoch(),
+        reason: "SERIAL_READ:5".into(),
+    });
+    let (epoch, stop) = h.pending_stop();
+    let effects = h.receipt(epoch, stop).feed();
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::NotFound),
+    });
+    assert_eq!(h.core.state(), SessionState::Detached);
+    assert_eq!(h.public()["last_error"], PyValue::from(NOT_FOUND));
+    h.add_serial_device(REAL_PATH);
+
+    let effects = h.advance(Duration::from_secs(60));
+    assert!(
+        effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)),
+        "passthrough READY 後再次讀取錯誤與 FileNotFoundError，裝置仍在 manager 快照中，應重新自動重試；session={:?}",
+        h.public()
+    );
+    assert_eq!(h.core.state(), SessionState::Attaching);
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
 }
 
 #[test]

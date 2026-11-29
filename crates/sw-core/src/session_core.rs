@@ -6677,6 +6677,7 @@ impl SessionCore {
                 now.saturating_sub(since) as f64 / 1_000_000_000.0 >= PASSTHROUGH_READY_QUIET_S
             })
         {
+            self.reset_reprobe_progress();
             self.set_last_error(None, None);
             self.set_state(SessionState::Ready, now);
             self.last_ready_at = Some(self.wall_iso());
