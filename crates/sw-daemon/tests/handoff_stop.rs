@@ -1431,6 +1431,48 @@ fn handoff_then_successor_never_double_held() {
     assert!(path_holders(&env.pty_slave).is_empty(), "隔離繼任者清理後 UART 不得有 holder");
 }
 
+#[test]
+fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
+    let cargo_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    assert!(
+        cargo_tmp.is_absolute(),
+        "Cargo 提供的測試暫存目錄必須是絕對路徑：{}",
+        cargo_tmp.display()
+    );
+
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+        if target_dir.is_relative() {
+            let test_cwd = std::env::current_dir().expect("取得 integration test 工作目錄");
+            let workspace_root = test_cwd
+                .ancestors()
+                .find(|directory| directory.join("crates/sw-daemon/Cargo.toml").is_file())
+                .expect("由 crate manifest 找到 workspace 根目錄");
+            assert_ne!(workspace_root, test_cwd, "測試工作目錄須與 Cargo workspace 根目錄不同");
+            let resolved_target = workspace_root
+                .join(target_dir)
+                .canonicalize()
+                .expect("解析 Cargo 依 workspace 根目錄解析的相對 target");
+            let resolved_tmp = cargo_tmp.canonicalize().expect("解析 Cargo 測試暫存目錄");
+            assert!(
+                resolved_tmp.starts_with(&resolved_target),
+                "Cargo 測試暫存目錄必須位於實際 target 內：tmp={} target={}",
+                resolved_tmp.display(),
+                resolved_target.display()
+            );
+        }
+    }
+
+    let expected = cargo_tmp.join("s2-par/gpz/i4/handoff-stop");
+    let actual = handoff_cli::artifact_dir_path();
+    assert_eq!(
+        actual, expected,
+        "handoff 證據目錄必須使用 Cargo 提供的絕對測試暫存目錄"
+    );
+    let created = handoff_cli::artifact_dir();
+    assert_eq!(created, expected);
+    assert!(created.is_dir(), "handoff 證據目錄必須建立於 Cargo target 下");
+}
+
 /// 正式建置忽略測試範圍變數；外部 daemon 仍須使 update 在安全檢查階段 fail-closed。
 #[test]
 fn default_cli_update_scope_cannot_bypass_foreign_daemon() {
