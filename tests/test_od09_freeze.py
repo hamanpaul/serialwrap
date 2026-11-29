@@ -31,6 +31,16 @@ _EXPECTED_CANDIDATE_LONGRUN_ITEMS = {
     "S24-L3-LRMIXED-48H-LINUX": "linux",
     "S24-L3-LRMIXED-48H-WINDOWS": "windows",
 }
+_OD09_TEMPLATE_FACTORY = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _prepare_od09_env_template(tmp_path_factory):
+    """先建一份唯讀基底；每個測試仍使用自己的完整檔案副本。"""
+    global _OD09_TEMPLATE_FACTORY
+
+    _OD09_TEMPLATE_FACTORY = tmp_path_factory
+    fakes_od09.od09_env_template(tmp_path_factory)
 
 
 def _od09():
@@ -106,7 +116,8 @@ def _sync_baseline_references(env, proposal: dict) -> None:
 
 
 def _new_env(tmp_path: Path, **kwargs):
-    return fakes_od09.od09_env(tmp_path, **kwargs)
+    template_root, template_env = fakes_od09.od09_env_template(_OD09_TEMPLATE_FACTORY, **kwargs)
+    return fakes_od09.clone_od09_env(template_root, template_env, tmp_path)
 
 
 def _candidate_history_bytes() -> bytes:

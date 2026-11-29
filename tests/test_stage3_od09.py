@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -22,6 +23,9 @@ _EXPECTED_CANDIDATE_LONGRUN_ITEMS = {
 }
 _LEGACY_CANDIDATE_HISTORY_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
 _LEGACY_EARLIEST_START = "2026-11-21T10:46:00+00:00"
+_FROZEN_TEMPLATE_ROOT = None
+_FROZEN_TEMPLATE_ENV = None
+_FROZEN_TEMPLATE_REPORT_DOC = None
 
 
 def _consumer():
@@ -103,14 +107,12 @@ def _candidate_row(*, run_id: str, started_at: str, item_id: str = "S1B-L3-MIXED
     }
 
 
-def _freeze_p2_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """只透過 P2 freeze 建立隔離凍結檔與報告，正式 repo 檔案不作寫入。"""
+def _prepare_frozen_p2_fixture(env):
+    """只透過 P2 freeze 建立凍結模板，正式 repo 檔案不作寫入。"""
     import fakes_od09
     import yaml
-
     from realhw.acceptance import od09_freeze
 
-    env = fakes_od09.od09_env(tmp_path)
     proposal = od09_freeze.propose(
         env.linux_stats,
         env.windows_stats,
@@ -137,10 +139,33 @@ def _freeze_p2_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     freeze_entry["artifact_path"] = "evidence/stage0/od09/od09-freeze.json"
     freeze_entry["sha256"] = hashlib.sha256(report.read_bytes()).hexdigest()
     env.stage0_index.write_bytes(yaml.safe_dump(index_doc, sort_keys=False, allow_unicode=True).encode("utf-8"))
+    return report, report_doc
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _prepare_frozen_p2_template(tmp_path_factory):
+    """以共用凍結模板作來源；每支測試都複製成獨立 repo。"""
+    global _FROZEN_TEMPLATE_ROOT, _FROZEN_TEMPLATE_ENV, _FROZEN_TEMPLATE_REPORT_DOC
+
+    import fakes_od09
+
+    base_root, base_env = fakes_od09.od09_env_template(tmp_path_factory)
+    _FROZEN_TEMPLATE_ROOT = tmp_path_factory.mktemp("od09-frozen-template")
+    _FROZEN_TEMPLATE_ENV = fakes_od09.clone_od09_env(base_root, base_env, _FROZEN_TEMPLATE_ROOT)
+    _, _FROZEN_TEMPLATE_REPORT_DOC = _prepare_frozen_p2_fixture(_FROZEN_TEMPLATE_ENV)
+
+
+def _freeze_p2_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """複製凍結後的唯讀模板，回傳此測試專屬的 Stage 0 repo。"""
+    import fakes_od09
+    from realhw.acceptance import od09_freeze
+
+    env = fakes_od09.clone_od09_env(_FROZEN_TEMPLATE_ROOT, _FROZEN_TEMPLATE_ENV, tmp_path)
+    report = env.repo / "evidence" / "stage0" / "od09" / "od09-freeze.json"
     consumer = _consumer()
     monkeypatch.setattr(consumer, "STAGE0_INDEX_PATH", env.stage0_index)
     monkeypatch.setattr(consumer, "STAGE0_EVIDENCE_ROOT", env.repo)
-    return od09_freeze, fakes_od09, env, report, report_doc
+    return od09_freeze, fakes_od09, env, report, copy.deepcopy(_FROZEN_TEMPLATE_REPORT_DOC)
 
 
 def _patch_report_trust(monkeypatch: pytest.MonkeyPatch, index_path: Path, evidence_root: Path) -> None:
