@@ -83,10 +83,22 @@ fn rx_window_bytes(rig: &ServiceRig) -> u64 {
         .expect("READY session 應回報 RX bytes")
 }
 
+fn rx_snapshot_len(rig: &ServiceRig) -> u64 {
+    let sid = rig.mgr.resolve("COM0").expect("COM0 session id");
+    let (rx, _, _, _) = rig
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor RX snapshot");
+    rx.snapshot_len()
+}
+
 fn push_rpc_rx_and_wait(rig: &ServiceRig, dev: &FakeDevice, bytes: &[u8], before: u64, what: &str) {
-    let expected = before + bytes.len() as u64;
+    let expected_activity = before + bytes.len() as u64;
+    let expected_snapshot = rx_snapshot_len(rig) + bytes.len() as u64;
     dev.push_rx(bytes);
-    wait_for(what, || rx_window_bytes(rig) >= expected);
+    wait_for(what, || {
+        rx_window_bytes(rig) >= expected_activity && rx_snapshot_len(rig) >= expected_snapshot
+    });
 }
 
 fn ready_reconfirm_pending_rig() -> ServiceRig {
