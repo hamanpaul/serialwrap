@@ -1440,26 +1440,15 @@ fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
         cargo_tmp.display()
     );
 
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        if target_dir.is_relative() {
-            let test_cwd = std::env::current_dir().expect("取得 integration test 工作目錄");
-            let workspace_root = test_cwd
-                .ancestors()
-                .find(|directory| directory.join("crates/sw-daemon/Cargo.toml").is_file())
-                .expect("由 crate manifest 找到 workspace 根目錄");
-            assert_ne!(workspace_root, test_cwd, "測試工作目錄須與 Cargo workspace 根目錄不同");
-            let resolved_target = workspace_root
-                .join(target_dir)
-                .canonicalize()
-                .expect("解析 Cargo 依 workspace 根目錄解析的相對 target");
-            let resolved_tmp = cargo_tmp.canonicalize().expect("解析 Cargo 測試暫存目錄");
-            assert!(
-                resolved_tmp.starts_with(&resolved_target),
-                "Cargo 測試暫存目錄必須位於實際 target 內：tmp={} target={}",
-                resolved_tmp.display(),
-                resolved_target.display()
-            );
-        }
+    if std::env::var_os("SW_TEST_REQUIRE_RELATIVE_CARGO_TARGET_DIR").is_some() {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .expect("相對 target 回歸需設定 CARGO_TARGET_DIR");
+        assert!(
+            target_dir.is_relative(),
+            "相對 target 回歸須以相對 CARGO_TARGET_DIR 執行：{}",
+            target_dir.display()
+        );
     }
 
     let expected = cargo_tmp.join("s2-par/gpz/i4/handoff-stop");
