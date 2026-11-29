@@ -51,5 +51,5 @@
   "fix/268-console-unlock-prompt": "edc05e2",
   "fix/309-capture-read-finalize": "213e94f",
   "fix/300-attach-failed-retry": "8545e76",
-  "feature/v051-batch-3": "4adb558"
+  "feature/v051-batch-3": "d9dd822"
 }
