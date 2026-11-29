@@ -723,6 +723,7 @@ fn rpc_self_test_busy_has_zero_probe_tx() {
         let rig = Arc::new(ServiceRig::ready_shell());
         let dev = rig.device(REAL_A);
         let tx_start = dev.tx_len();
+        let wal_tx_start = tx_records(&rig);
         let wal_start = rig.wal.current_seq();
         let rpc_rig = Arc::clone(&rig);
         let handle = thread::spawn(move || {
@@ -738,6 +739,7 @@ fn rpc_self_test_busy_has_zero_probe_tx() {
                 "Aw==",
             ) > 0
         });
+        wait_for("Recover 救援鍵 WAL", || tx_records(&rig) > wal_tx_start);
         let before = tx_snapshot(&rig, dev);
         let reply = rig.call("session.self_test", r#"{"selector":"COM0"}"#);
         assert_busy(&reply);
