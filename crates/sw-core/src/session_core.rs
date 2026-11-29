@@ -1319,6 +1319,15 @@ impl SessionCore {
         self.dispatch_with_handoff(ev, now)
     }
 
+    /// 測試用（`test-fakes`）：快照 actor 持有的 human TX lane 是否已清空。
+    #[cfg(feature = "test-fakes")]
+    pub fn human_tx_lane_snapshot_for_test(&self) -> (bool, bool) {
+        (
+            self.human.lane.backlog_is_empty(),
+            self.human.lane.in_flight().is_none(),
+        )
+    }
+
     fn dispatch_with_handoff(&mut self, ev: MailboxItem, now: Mono) -> Effects {
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => {
@@ -1761,6 +1770,14 @@ impl SessionCore {
             }
             MailboxItem::Control(ControlEvent::HumanTxCompleted { tag, report }) => {
                 effects.0.extend(self.human_tx_completed(tag, report, now));
+            }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) => {
+                let _ = reply.try_send(crate::mailbox::HumanLaneSnapshot::default());
+            }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(ControlEvent::TestHumanLaneSeed { reply, .. }) => {
+                let _ = reply.try_send(false);
             }
             // P8 Task 8 FLASHING 仲裁（`session_core/flash.rs`）。
             MailboxItem::Control(ControlEvent::FlashSyncProbeStart { probe_id, reply }) => {

@@ -119,6 +119,15 @@ pub struct HubStatus {
     /// 測試用：human TX pump 已收到 TxWriter 結果的工作數。
     #[cfg(feature = "test-fakes")]
     pub human_tx_pump_completed: AtomicU64,
+    /// 測試用：actor 已產生的 human TX 效果數（包含 pump 拒收時直接回報的工作）。
+    #[cfg(feature = "test-fakes")]
+    pub human_tx_effects_issued: AtomicU64,
+    /// 測試用：pump 尚未送出完成回報的在途工作數。
+    #[cfg(feature = "test-fakes")]
+    pub human_tx_pump_in_flight: AtomicU64,
+    /// 測試用：pump 已交給 writer、尚未收到 TxReport 的 human TX 數。
+    #[cfg(feature = "test-fakes")]
+    pub human_tx_writer_in_flight: AtomicU64,
     /// hub 的 `pending` 長度（測試與診斷）。
     pub pending: AtomicU64,
     /// 最近的 WARNING（上限 `HUB_WARNINGS_MAX`，同時寫 stderr）。
@@ -160,6 +169,12 @@ impl HubStatus {
             human_tx_pump_submitted: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             human_tx_pump_completed: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            human_tx_effects_issued: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            human_tx_pump_in_flight: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            human_tx_writer_in_flight: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             warnings: Mutex::new(VecDeque::new()),
             ring_display: Mutex::new(HashMap::new()),

@@ -244,6 +244,10 @@ impl HumanTxPump {
             .name(format!("serialwrap-human-tx-{com}"))
             .spawn(move || {
                 while let Ok((tag, permit, payload)) = receiver.recv() {
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_pump_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let (reply, report_rx) = bounded::<TxReport>(1);
                     let job = TxJob {
                         permit: permit.clone(),
@@ -251,6 +255,10 @@ impl HumanTxPump {
                         reply,
                         aggregate: None,
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let report = match tx.jobs.send(job) {
                         Ok(()) => tx
                             .wait_report(&report_rx)
@@ -259,14 +267,19 @@ impl HumanTxPump {
                     };
                     #[cfg(feature = "test-fakes")]
                     if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_sub(1, Ordering::AcqRel);
                         status
                             .human_tx_pump_completed
                             .fetch_add(1, Ordering::AcqRel);
                     }
-                    if control
+                    let sent = control
                         .send(ControlEvent::HumanTxCompleted { tag, report })
-                        .is_err()
-                    {
+                        .is_ok();
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_pump_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if !sent {
                         break;
                     }
                 }

@@ -91,6 +91,45 @@ impl SessionCore {
         &mut self.human
     }
 
+    /// `test-fakes`：建立一筆在途 human TX 與一筆同源 backlog，供完成回報交錯測試使用。
+    #[cfg(feature = "test-fakes")]
+    pub fn seed_human_lane_for_test(
+        &mut self,
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+    ) -> Option<Vec<Effect>> {
+        let client_id = self.human.primary_client_id.clone()?;
+        let client_lifetime = self.human.consoles.get(&client_id)?.client_lifetime;
+        let input_epoch = self.generations.input_epoch;
+        let mut effects = Vec::new();
+        let first_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id: client_id.clone(),
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: first.len(),
+        };
+        self.emit_human_tx(first_tag, None, first, &mut effects);
+        let backlog_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id,
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: backlog.len(),
+        };
+        self.push_backlog(
+            BacklogItem {
+                tag: backlog_tag,
+                payload: backlog,
+                kind: BacklogKind::Input,
+            },
+            &mut effects,
+        );
+        Some(effects)
+    }
+
     /// 測試用：DeferredBuffer 附加（D-02：產品路徑不得直接操作 deferred）。
     #[cfg(feature = "test-fakes")]
     pub fn seed_deferred_for_test(&mut self, client_id: &str, bytes: &[u8]) {

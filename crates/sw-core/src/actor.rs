@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 #[cfg(feature = "test-fakes")]
 use crossbeam_channel::{bounded, Receiver};
+#[cfg(feature = "test-fakes")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use sw_pal::traits::Clock;
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
@@ -48,6 +50,7 @@ pub struct ActorHandle {
 #[derive(Default)]
 pub struct ActorLatencyProbe {
     inner: std::sync::Mutex<ProbeInner>,
+    human_tx_completed_handled: AtomicU64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -113,6 +116,11 @@ impl ActorLatencyProbe {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .op_finished
+    }
+
+    /// 測試用：actor 完成處理的 `HumanTxCompleted` 數，包含該事件產生效果的執行。
+    pub fn human_tx_completed_handled(&self) -> u64 {
+        self.human_tx_completed_handled.load(Ordering::Acquire)
     }
 
     /// 指定標籤的紀錄（`Release`、`CancelQueued`、`LeaseExpiry`、`Shutdown`、`WorkerStopped`、`Request`、`Timer`、`Tick`、`Control`）。
@@ -221,6 +229,7 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
         MailboxItem::Control(ControlEvent::RecoveryStart { .. }) => Some("RecoveryStart"),
         MailboxItem::Control(ControlEvent::WorkerStopped(_)) => Some("WorkerStopped"),
         MailboxItem::Control(ControlEvent::OpFinished { .. }) => Some("OpFinished"),
+        MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }) => Some("HumanTxCompleted"),
         #[cfg(feature = "test-fakes")]
         MailboxItem::Control(ControlEvent::ArmPanic { .. }) => Some("ArmPanic"),
         MailboxItem::Control(_) => Some("Control"),
@@ -641,6 +650,35 @@ pub fn try_spawn_actor_with_reaper(
                     continue;
                 };
                 #[cfg(feature = "test-fakes")]
+                if let MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) = &item {
+                    let lane = core.human_tx_lane_snapshot_for_test();
+                    let snapshot = crate::mailbox::HumanLaneSnapshot {
+                        mailbox_empty: !mailbox.has_pending_for_test(),
+                        backlog_empty: lane.0,
+                        lane_in_flight_empty: lane.1,
+                    };
+                    let _ = reply.try_send(snapshot);
+                    continue;
+                }
+                #[cfg(feature = "test-fakes")]
+                if let MailboxItem::Control(ControlEvent::TestHumanLaneSeed {
+                    first,
+                    backlog,
+                    reply,
+                }) = &item
+                {
+                    let seeded = core.seed_human_lane_for_test(first.clone(), backlog.clone());
+                    if let Some(effects) = seeded {
+                        for effect in effects {
+                            exec.execute(effect, &thread_control, &thread_safety);
+                        }
+                        let _ = reply.try_send(true);
+                    } else {
+                        let _ = reply.try_send(false);
+                    }
+                    continue;
+                }
+                #[cfg(feature = "test-fakes")]
                 if let MailboxItem::Control(ControlEvent::ArmPanic { count }) = &item {
                     core.arm_panic_on_next_events(*count);
                     continue;
@@ -650,6 +688,9 @@ pub fn try_spawn_actor_with_reaper(
                 #[cfg(feature = "test-fakes")]
                 let is_op_finished =
                     matches!(&item, MailboxItem::Control(ControlEvent::OpFinished { .. }));
+                #[cfg(feature = "test-fakes")]
+                let is_human_tx_completed =
+                    matches!(&item, MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }));
                 #[cfg(feature = "test-fakes")]
                 let pause_label = probe_pause_label(&item);
                 #[cfg(feature = "test-fakes")]
@@ -690,6 +731,12 @@ pub fn try_spawn_actor_with_reaper(
                 #[cfg(feature = "test-fakes")]
                 if is_op_finished {
                     thread_probe.after_op_finished();
+                }
+                #[cfg(feature = "test-fakes")]
+                if is_human_tx_completed {
+                    thread_probe
+                        .human_tx_completed_handled
+                        .fetch_add(1, Ordering::AcqRel);
                 }
                 if let Some(mark) = data_mark {
                     // 依賴事件只會在 current epoch 時判定；保留舊 epoch 的 dispatch watermark，
@@ -783,6 +830,14 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::ConsoleConnected { .. }) => (None, "ConsoleConnected"),
         MailboxItem::Control(ControlEvent::ConsoleScan { .. }) => (None, "ConsoleScan"),
         MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }) => (None, "HumanTxCompleted"),
+        #[cfg(feature = "test-fakes")]
+        MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { .. }) => {
+            (None, "TestHumanLaneSnapshot")
+        }
+        #[cfg(feature = "test-fakes")]
+        MailboxItem::Control(ControlEvent::TestHumanLaneSeed { .. }) => {
+            (None, "TestHumanLaneSeed")
+        }
         MailboxItem::Control(ControlEvent::DeviceAttached { .. }) => (None, "DeviceAttached"),
         MailboxItem::Control(ControlEvent::DeviceAttachedRetry { .. }) => {
             (None, "DeviceAttachedRetry")
@@ -896,6 +951,11 @@ fn dispatch(
                     | TimerEvent::LeaseExpiry { .. }
                     | TimerEvent::ForceRecoverPoll { .. },
                 ),
+            ) => false,
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(
+                ControlEvent::TestHumanLaneSnapshot { .. }
+                | ControlEvent::TestHumanLaneSeed { .. },
             ) => false,
             #[cfg(feature = "test-fakes")]
             MailboxItem::Control(ControlEvent::ArmPanic { .. }) => false,

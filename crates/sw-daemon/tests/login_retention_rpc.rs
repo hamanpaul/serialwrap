@@ -209,6 +209,14 @@ fn human_tx_pump_progress(rig: &ServiceRig) -> (u64, u64) {
     )
 }
 
+fn wait_human_tx_lane_quiescent(rig: &ServiceRig, stage: &str) {
+    assert!(
+        rig.mgr
+            .wait_human_tx_lane_quiescent_for_test("COM0", Duration::from_secs(5)),
+        "{stage}：actor mailbox、human backlog、pump 與 writer 必須在期限內完全靜止"
+    );
+}
+
 fn wait_human_tx_pump_settled(rig: &ServiceRig, stage: &str) {
     wait_until(stage, || {
         let (submitted, completed) = human_tx_pump_progress(rig);
@@ -376,7 +384,7 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
         tcp_console_input_bytes_enqueued(&rig) == input_before_a + 1
     });
     wait_actor_data_barrier(&rig, "A 第一個 byte 已由 actor 處理");
-    wait_human_tx_pump_settled(&rig, "A 第一個 byte 可能產生的 writer 工作已結算");
+    wait_human_tx_lane_quiescent(&rig, "A 第一個 byte 可能產生的 writer 工作已結算");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 第一個 byte 已入 daemon");
 
     a.write_all(&A_MARK[1..]).expect("A 傳送其餘 deferred bytes");
@@ -384,7 +392,7 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
         tcp_console_input_bytes_enqueued(&rig) == input_before_a + A_MARK.len() as u64
     });
     wait_actor_data_barrier(&rig, "A 其餘 bytes 已由 actor 處理");
-    wait_human_tx_pump_settled(&rig, "A 其餘 bytes 可能產生的 writer 工作已結算");
+    wait_human_tx_lane_quiescent(&rig, "A 其餘 bytes 可能產生的 writer 工作已結算");
     assert!(tcp_console_has_human_owner(&rig), "A 傳送 deferred bytes 後 owner 仍由真實 TCP lease 持有");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "A 完整輸入已入 daemon");
     a.shutdown(Shutdown::Both).expect("probe 中關閉 A socket");
@@ -405,8 +413,35 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
         tcp_console_input_bytes_enqueued(&rig) == input_before_b + 1
     });
     wait_actor_data_barrier(&rig, "B 第一個 byte 已由 actor 處理");
-    wait_human_tx_pump_settled(&rig, "B 第一個 byte 可能產生的 writer 工作已結算");
+    wait_human_tx_lane_quiescent(&rig, "B 第一個 byte 可能產生的 writer 工作已結算");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 第一個 byte 已入 daemon");
+
+    // 受控重現完成回報與 backlog：先讓 writer 因 probe fence 回報未提交，再暫停 actor 收取 HumanTxCompleted。
+    let (completion_entered, completion_release) = rig
+        .mgr
+        .pause_next_human_tx_completed_for_test("COM0")
+        .expect("COM0 actor 完成事件延遲鉤子");
+    assert!(rig.mgr.seed_human_tx_lane_for_test(
+        "COM0",
+        b"__I227_FIRST__".to_vec(),
+        b"__I227_BACKLOG__".to_vec(),
+        Duration::from_secs(5),
+    ));
+    completion_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已取出 HumanTxCompleted 並停在 dispatch 前");
+    wait_human_tx_pump_settled(&rig, "受控交錯中 pump 已收到 writer 結果");
+    let (submitted, completed) = human_tx_pump_progress(&rig);
+    assert_eq!(submitted, completed, "舊 pump 計數此時已相等");
+    assert!(
+        !rig
+            .mgr
+            .wait_human_tx_lane_quiescent_for_test("COM0", Duration::from_millis(40)),
+        "完成事件尚未處理且 backlog 尚未結算時，human lane 屏障不得放行"
+    );
+    completion_release.send(()).expect("放行 HumanTxCompleted dispatch");
+    wait_human_tx_lane_quiescent(&rig, "完成回報及其 backlog 衍生工作已完整結算");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "受控完成回報與 backlog 收斂後");
 
     // 若回歸錯誤路由了 B 輸入，先讓 writer 停在 UART submit 前；稍後在 probe 仍未完成時放行並核對結算結果。
     dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
@@ -418,13 +453,15 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     assert!(tcp_console_has_human_owner(&rig), "B 傳送 deferred bytes 後 owner 由 B 持有");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "B 完整輸入已由 actor 處理、writer 可能尚未結算");
     dev.release_pause();
-    wait_human_tx_pump_settled(&rig, "B 輸入可能產生的 writer 工作已完成 UART 結算");
+    wait_human_tx_lane_quiescent(&rig, "B 輸入可能產生的 writer 工作已完成 UART 結算");
     assert_no_human_tx_since_probe(&dev, probe_tx_end, "B writer 結算後且 nonce probe 仍未完成");
     dev.clear_write_script();
 
     let during_probe = dev.tx_since(tx_mark);
     assert!(!during_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A bytes 不得交錯登入 TX");
     assert!(!during_probe.windows(B_MARK.len()).any(|w| w == B_MARK), "B bytes 在 probe 結束前不得 TX");
+    wait_human_tx_lane_quiescent(&rig, "放行 nonce 回應前的第二次 human lane 靜止屏障");
+    assert_no_human_tx_since_probe(&dev, probe_tx_end, "放行 nonce 回應前再次核對 TX 邊界");
     dev.push_rx(format!("__TCP_READY__{nonce}\r\nroot@t:/# ").as_bytes());
 
     rig.wait_state("COM0", "READY");

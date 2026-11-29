@@ -5289,6 +5289,12 @@ impl ManagerExec {
         payload: Vec<u8>,
         control: &Sender<ControlEvent>,
     ) {
+        #[cfg(feature = "test-fakes")]
+        if let Some(hub) = &self.hub {
+            hub.status
+                .human_tx_effects_issued
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let epoch = permit.epoch;
         if !self.pumps.contains_key(&epoch) {
             if let Some(worker) = lock(&self.workers).get(&epoch) {
@@ -7180,6 +7186,113 @@ impl SessionManager {
         let inner = lock(&self.shared.inner);
         let entry = inner.resolve(selector)?;
         entry.hub.clone()
+    }
+
+    /// `test-fakes`：暫停下一個 human TX 完成事件進入 core 前，供交錯測試控制回報時序。
+    #[cfg(feature = "test-fakes")]
+    pub fn pause_next_human_tx_completed_for_test(
+        &self,
+        selector: &str,
+    ) -> Option<(crossbeam_channel::Receiver<()>, Sender<()>)> {
+        let inner = lock(&self.shared.inner);
+        let entry = inner.resolve(selector)?;
+        Some(entry.actor.probe.pause_before_next("HumanTxCompleted"))
+    }
+
+    /// `test-fakes`：透過 session actor 建立一筆在途 human TX 及一筆 backlog。
+    #[cfg(feature = "test-fakes")]
+    pub fn seed_human_tx_lane_for_test(
+        &self,
+        selector: &str,
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+        timeout: Duration,
+    ) -> bool {
+        let control = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            entry.actor.control.clone()
+        };
+        let deadline = Instant::now() + timeout;
+        let (reply, response) = crossbeam_channel::bounded(1);
+        if control
+            .send_timeout(
+                ControlEvent::TestHumanLaneSeed {
+                    first,
+                    backlog,
+                    reply,
+                },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        response
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(false)
+    }
+
+    /// `test-fakes`：等待 actor mailbox、human backlog、pump 與 writer 的 human TX 工作全部結算。
+    /// 有限期限內未能確認完整靜止時回傳 `false`。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_human_tx_lane_quiescent_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let (control, probe, status) = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            let Some(hub) = &entry.hub else {
+                return false;
+            };
+            (
+                entry.actor.control.clone(),
+                entry.actor.probe.clone(),
+                hub.status.clone(),
+            )
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (reply, response) = crossbeam_channel::bounded(1);
+            if control
+                .send_timeout(
+                    ControlEvent::TestHumanLaneSnapshot { reply },
+                    remaining,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(snapshot) = response.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                return false;
+            };
+            let effects = status.human_tx_effects_issued.load(Ordering::Acquire);
+            let handled = probe.human_tx_completed_handled();
+            let pump_submitted = status.human_tx_pump_submitted.load(Ordering::Acquire);
+            let pump_completed = status.human_tx_pump_completed.load(Ordering::Acquire);
+            let pump_in_flight = status.human_tx_pump_in_flight.load(Ordering::Acquire);
+            let writer_in_flight = status.human_tx_writer_in_flight.load(Ordering::Acquire);
+            if snapshot.mailbox_empty
+                && snapshot.backlog_empty
+                && snapshot.lane_in_flight_empty
+                && effects == handled
+                && pump_submitted == pump_completed
+                && pump_in_flight == 0
+                && writer_in_flight == 0
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// `test-fakes`：在 data lane 尾端放入屏障，等 actor 處理此前的資料與同步 effects。
