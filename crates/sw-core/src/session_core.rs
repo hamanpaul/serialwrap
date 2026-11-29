@@ -4202,6 +4202,12 @@ impl SessionCore {
                 self.custody_opening = self.open_real_path.is_some();
             }
         }
+        if self.open_real_path.is_some() && self.pending_not_found_retry.is_some() {
+            // i300 重試開埠在途時，bind 必須取消該世代並等其終態；遲到成功只排空舊 handle，之後才提交新綁定。
+            self.pending_bind = Some(by_id);
+            self.pending_bind_persist = persist;
+            return self.begin_stop(StopKind::Bind, Some(reply), now).0;
+        }
         if let Some(token) = self.external_attach {
             // 保管在途（出生即接管、`AcceptCustody`；設計 §3.1.4 bind「一律等到終態」）：取消本 session 的帳本紀錄並等到
             // 終態，上限 3000 ms（Python `bind_session` 取消作業後等 `done`，確認關閉才遞迴 bind，
@@ -4919,6 +4925,15 @@ impl SessionCore {
                     .map(|reply| (reply, false))
                     .collect(),
             );
+        }
+        if pending.kind == StopKind::Bind {
+            self.open_real_path = None;
+            let target = self
+                .pending_bind
+                .take()
+                .expect("i300 bind 收尾需保留待提交的目標綁定");
+            let persist = std::mem::take(&mut self.pending_bind_persist);
+            return self.apply_bind(target, now, pending.waiters, persist);
         }
         self.attached_real_path = None;
         self.generations.conn_epoch = None;

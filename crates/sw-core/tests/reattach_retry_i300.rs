@@ -70,6 +70,39 @@ fn waiting_retry() -> CoreHarness {
     h
 }
 
+fn exhausted_retry() -> CoreHarness {
+    let mut h = io_error_then_not_found();
+    let delays = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15];
+    for delay in delays {
+        if delay > 1 {
+            h.advance(Duration::from_secs(delay - 1));
+        }
+        let effects = h.advance(Duration::from_secs(1));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Err(OpenFailure::NotFound),
+        });
+    }
+    assert_eq!(h.public()["reprobe_exhausted"], PyValue::Bool(true));
+    h
+}
+
+fn retry_open_inflight() -> CoreHarness {
+    let mut h = waiting_retry();
+    let effects = h.advance(Duration::from_secs(2));
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::OpenBridge { .. }))
+            .count(),
+        1,
+        "到期時只應有一個重試開埠"
+    );
+    assert_eq!(h.core.state(), SessionState::Attaching);
+    h
+}
+
 #[test]
 fn i300_not_found_backoff_exhausts_after_ten_attempts() {
     let mut h = io_error_then_not_found();
@@ -112,6 +145,13 @@ fn i300_retry_success_uses_login_and_ready_resets_progress() {
 
     let effects = h.bridge_ok();
     assert!(effects.iter().any(|effect| matches!(effect, Effect::StartLogin { .. })));
+    let while_login_is_inflight = h.advance(Duration::from_secs(1));
+    assert!(
+        !while_login_is_inflight
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "重試開埠後的 login 在途期間不得再開第二個 handle"
+    );
     let epoch = h.epoch();
     let fsm_gen = h.core.generations().fsm_gen;
     h.feed(ControlEvent::LoginFinished {
@@ -168,6 +208,59 @@ fn i300_manual_attach_and_recover_replace_waiting_retry() {
     assert!(effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
     assert_eq!(device_attached.public()["reprobe_attempts"], PyValue::from(0));
     assert_eq!(device_attached.public()["next_reprobe_at"], PyValue::Null);
+
+    let mut exhausted_attach = exhausted_retry();
+    let (_reply, effects) = exhausted_attach.rpc_deferred(SessionRequest::SessionAttach);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::OpenBridge { .. }))
+            .count(),
+        1,
+        "耗盡後有效的 session.attach 應立即接手一次"
+    );
+    assert_eq!(exhausted_attach.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(exhausted_attach.public()["reprobe_exhausted"], PyValue::Bool(false));
+
+    let mut exhausted_recover = exhausted_retry();
+    let (_reply, effects) = exhausted_recover.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::OpenBridge { .. }))
+            .count(),
+        1,
+        "耗盡後有效的 recover 應立即接手一次"
+    );
+    assert_eq!(exhausted_recover.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(exhausted_recover.public()["reprobe_exhausted"], PyValue::Bool(false));
+
+    let mut attach_inflight = retry_open_inflight();
+    let (_reply, first) = attach_inflight.rpc_deferred(SessionRequest::SessionAttach);
+    assert!(
+        !first.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "自動重試開埠在途時，session.attach 必須沿用既有作業"
+    );
+    let (_reply, second) = attach_inflight.rpc_deferred(SessionRequest::SessionAttach);
+    assert!(
+        !second.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "重複 session.attach 不得建立第二個 handle"
+    );
+    assert_eq!(attach_inflight.public()["reprobe_attempts"], PyValue::from(0));
+
+    let mut recover_inflight = retry_open_inflight();
+    let (_reply, effects) = recover_inflight.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "自動重試開埠在途時，recover 必須沿用既有作業"
+    );
+    assert_eq!(recover_inflight.public()["reprobe_attempts"], PyValue::from(0));
 }
 
 #[test]
@@ -195,6 +288,52 @@ fn i300_release_and_shutdown_cancel_retry_and_late_open() {
     });
     assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
     assert!(!shutdown.advance(Duration::from_secs(60)).iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+
+    let mut release_inflight = retry_open_inflight();
+    let (release_reply, release_effects) = release_inflight.rpc_deferred(SessionRequest::Release {
+        source: "test".into(),
+        reason: PyValue::Null,
+    });
+    assert!(!release_effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert!(release_reply.try_recv().is_err(), "開埠尚未收斂前 release 不得提前回覆");
+    let opened = release_inflight.opened_bridge(REAL_PATH);
+    let opened_epoch = opened.epoch;
+    let late = release_inflight.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(
+        late.iter().any(|effect| matches!(effect, Effect::BeginDrain { epoch, .. } if *epoch == opened_epoch)),
+        "release 中遲到成功的 handle 必須進入 drain"
+    );
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    let (epoch, stop) = release_inflight.pending_stop();
+    release_inflight.receipt(epoch, stop).handle_closed(true).feed();
+    let release_result = release_reply.try_recv().expect("遲到 handle 關閉後 release 回覆").unwrap();
+    assert_eq!(release_result["ok"], PyValue::Bool(true));
+    assert_eq!(release_inflight.public()["state"], PyValue::from("RELEASED"));
+    assert!(!release_inflight.advance(Duration::from_secs(60)).iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+
+    let mut shutdown_inflight = retry_open_inflight();
+    let (shutdown_reply_tx, shutdown_reply_rx) = crossbeam_channel::bounded(1);
+    shutdown_inflight.feed(ControlEvent::Shutdown {
+        reply: shutdown_reply_tx,
+    });
+    let opened = shutdown_inflight.opened_bridge(REAL_PATH);
+    let opened_epoch = opened.epoch;
+    let late = shutdown_inflight.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(
+        late.iter().any(|effect| matches!(effect, Effect::BeginDrain { epoch, .. } if *epoch == opened_epoch)),
+        "shutdown 中遲到成功的 handle 必須進入 drain"
+    );
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    let (epoch, stop) = shutdown_inflight.pending_stop();
+    shutdown_inflight.receipt(epoch, stop).handle_closed(true).feed();
+    assert!(shutdown_reply_rx.try_recv().is_ok(), "遲到 handle 關閉後 shutdown 完成");
+    assert!(!shutdown_inflight.advance(Duration::from_secs(60)).iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
 }
 
 #[test]
@@ -242,6 +381,43 @@ fn i300_hotplug_rebind_clear_and_bind_invalidate_old_retry() {
         real_path: "/fake/tty-B".into(),
     });
     assert!(new_device.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == "/fake/tty-B")));
+
+    let mut removed_inflight = retry_open_inflight();
+    removed_inflight.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    let opened = removed_inflight.opened_bridge(REAL_PATH);
+    let late = removed_inflight.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+    let (epoch, stop) = removed_inflight.pending_stop();
+    removed_inflight.receipt(epoch, stop).handle_closed(true).feed();
+    let later = removed_inflight.advance(Duration::from_secs(60));
+    assert!(!later.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+
+    let mut bind_inflight = retry_open_inflight();
+    let (reply, bind_effects) = bind_inflight.rpc_deferred(SessionRequest::Bind {
+        by_id: "/s/by-id/usb-C".into(),
+    });
+    assert!(!bind_effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    let opened = bind_inflight.opened_bridge(REAL_PATH);
+    let late = bind_inflight.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+    assert!(late.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. })));
+    let (epoch, stop) = bind_inflight.pending_stop();
+    bind_inflight.receipt(epoch, stop).handle_closed(true).feed();
+    for commit in bind_inflight.pending_state_commit_ids() {
+        bind_inflight.complete_state_commit(commit);
+    }
+    let bind_result = reply.try_recv().expect("bind 提交後回覆").expect("bind 成功");
+    assert_eq!(bind_result["ok"], PyValue::Bool(true));
+    assert_eq!(bind_inflight.public()["device_by_id"], PyValue::from("/s/by-id/usb-C"));
 }
 
 #[test]
@@ -273,4 +449,26 @@ fn i300_close_barriers_and_frozen_admission_prevent_open() {
     assert!(!effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
     assert_eq!(frozen.public()["reprobe_attempts"], PyValue::from(1));
     assert_eq!(frozen.public()["last_error"], PyValue::from(NOT_FOUND));
+
+    let mut retired = waiting_retry();
+    let stale_open = retired.opened_bridge(REAL_PATH);
+    let stale_epoch = stale_open.epoch;
+    let effects = retired.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(stale_open),
+    });
+    assert!(
+        effects.iter().any(|effect| matches!(effect, Effect::BeginDrain { epoch, .. } if *epoch == stale_epoch)),
+        "舊世代遲到成功須登記並關閉 retired handle"
+    );
+    let retired_list = retired.rpc(SessionRequest::RetiredDrainsForTest).unwrap();
+    assert!(matches!(retired_list.get("epochs"), Some(PyValue::List(epochs)) if !epochs.is_empty()));
+    let blocked = retired.advance(Duration::from_secs(2));
+    assert!(!blocked.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert_eq!(retired.public()["reprobe_attempts"], PyValue::from(1));
+    let (epoch, stop) = retired.pending_stop();
+    retired.receipt(epoch, stop).handle_closed(true).feed();
+    let after_receipt = retired.advance(Duration::from_secs(1));
+    assert!(after_receipt.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+
 }
