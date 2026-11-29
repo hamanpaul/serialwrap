@@ -426,6 +426,7 @@ mod tests {
             source: "human:i294-r12".into(),
             cmd_id: None,
             log: false,
+            secret_tx: None,
             input_epoch: Some(0),
             replay_hold: None,
             probe_id: None,
