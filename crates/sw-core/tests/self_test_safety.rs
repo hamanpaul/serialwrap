@@ -1548,6 +1548,7 @@ fn stale_probe_cannot_confirm_new_generation() {
         outcome: OpOutcome::Recovered {
             key: "ready",
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });

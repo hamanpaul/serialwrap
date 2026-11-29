@@ -1026,6 +1026,7 @@ fn recover_side_op_does_not_resume_self_test_suspend() {
         outcome: OpOutcome::Recovered {
             key: "CTRL_C",
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });

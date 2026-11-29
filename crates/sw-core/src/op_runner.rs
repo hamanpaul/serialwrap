@@ -79,10 +79,12 @@ pub enum OpOutcome {
     Recovered {
         key: &'static str,
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     /// 未完成且救援未成功（或 passthrough 無完成條件）；`stdout` 為 `clean_text(pre_offset 起 RX)`。
     PromptTimeout {
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     ToAttached {
         reason: &'static str,
@@ -149,6 +151,8 @@ fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
         .spawn(move || {
             for (grant, spec) in rx.iter() {
                 let outcome = execute(&ctx, &grant, spec);
+                #[cfg(feature = "test-fakes")]
+                ctx.rx.pause_before_op_finished_watermark_for_test();
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
                 let _ = ctx.control.send(ControlEvent::OpFinished {
                     op_id: grant.op_id,
@@ -841,8 +845,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             // ＝RPC 依原始 source 判定的 `trusted_human` OR line editor 的 `HumanConsole`（rulings s2 D5），永不看
             // source 字首；不送救援鍵（CTRL_C／CTRL_D），actor 依前景快照改開 human lease。明寫 `human:<x>` 的
             // RPC（`trusted_human=false`）照常進下方 agent 救援。
+            let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset);
             return OpOutcome::PromptTimeout {
-                stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+                stdout: clean_text(&raw),
+                last_rx_wal_seq,
             };
         }
         return recover_after_failure(
@@ -963,8 +969,10 @@ fn recover_after_failure(
     shutdown_cancellable: bool,
 ) -> OpOutcome {
     if passthrough {
+        let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset);
         return OpOutcome::PromptTimeout {
-            stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+            stdout: clean_text(&raw),
+            last_rx_wal_seq,
         };
     }
     if !begin_general_recovery(ctx, grant) {
@@ -1045,13 +1053,19 @@ fn recover_after_failure(
             wait_regex_from(ctx, &prompt_re, offset, timeout_s.min(2.0))
         };
         if matched {
-            let raw = ctx.rx.text_from(pre_offset);
+            let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset);
             let stdout = extract_command_stdout(&raw, command, &prompt_re, None);
-            return OpOutcome::Recovered { key: name, stdout };
+            return OpOutcome::Recovered {
+                key: name,
+                stdout,
+                last_rx_wal_seq,
+            };
         }
     }
+    let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset);
     OpOutcome::PromptTimeout {
-        stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+        stdout: clean_text(&raw),
+        last_rx_wal_seq,
     }
 }
 

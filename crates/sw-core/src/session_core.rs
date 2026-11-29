@@ -8164,6 +8164,7 @@ impl SessionCore {
         &mut self,
         cmd_id: &str,
         chunk: Option<String>,
+        chunk_wal_seq: Option<u64>,
         error_code: Option<&str>,
         background: bool,
         now: Mono,
@@ -8176,7 +8177,7 @@ impl SessionCore {
             if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
                 if let Some(capture) = self.background.get_mut(cmd_id) {
                     capture.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
-                    capture.last_seq = self.last_rx_wal_seq;
+                    capture.last_seq = chunk_wal_seq.unwrap_or(self.last_rx_wal_seq);
                 }
             }
         }
@@ -8629,7 +8630,7 @@ impl SessionCore {
             PendingOp::Command { .. } | PendingOp::InteractiveCmd { .. } => Vec::new(),
             PendingOp::Recover { reply } => {
                 let result = match outcome {
-                    OpOutcome::Recovered { key, stdout } => Ok(pydict! {
+                    OpOutcome::Recovered { key, stdout, .. } => Ok(pydict! {
                         "ok" => true,
                         "error_code" => "PROMPT_TIMEOUT_RECOVERED",
                         "stdout" => stdout,
@@ -8767,10 +8768,15 @@ impl SessionCore {
                 CmdOutcome::Result(result)
             }
             OpOutcome::SendFailed => CmdOutcome::SendFailed,
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered {
+                key,
+                stdout,
+                last_rx_wal_seq,
+            } => {
                 self.set_terminal_capture(
                     cmd_id,
                     Some(stdout.clone()),
+                    last_rx_wal_seq,
                     Some("PROMPT_TIMEOUT_RECOVERED"),
                     mode == "background",
                     now,
@@ -8790,10 +8796,14 @@ impl SessionCore {
             OpOutcome::PromptTimeout { .. } if self.fg_origin_is_human() => {
                 CmdOutcome::Result(self.human_timeout_promote(self.fg_cmd_timeout_s, now))
             }
-            OpOutcome::PromptTimeout { stdout } => {
+            OpOutcome::PromptTimeout {
+                stdout,
+                last_rx_wal_seq,
+            } => {
                 self.set_terminal_capture(
                     cmd_id,
                     Some(stdout),
+                    last_rx_wal_seq,
                     Some("PROMPT_TIMEOUT"),
                     mode == "background",
                     now,
@@ -9026,7 +9036,7 @@ impl SessionCore {
     /// READY recover 的 `_recover_after_failure` 結算（source `system:recover`、cmd_id 空）。
     fn finish_recover(&mut self, reply: Reply, outcome: OpOutcome, now: Mono) -> Vec<Effect> {
         match outcome {
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered { key, stdout, .. } => {
                 self.flush_queue();
                 vec![Effect::Reply(
                     reply,

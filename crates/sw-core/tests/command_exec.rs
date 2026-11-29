@@ -956,6 +956,7 @@ fn i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window() {
         epoch: h.epoch(),
         outcome: OpOutcome::PromptTimeout {
             stdout: "COM0 partial output".to_string(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: Some(terminal_receive_seq),
     });
@@ -985,6 +986,68 @@ fn i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window() {
         .expect("timeout quiet window 後 result-tail");
     assert_eq!(after_quiet["status"], PyValue::from("error"));
     assert_eq!(after_quiet["last_seq"], PyValue::from(com0_rx_seq));
+}
+
+#[test]
+fn i309_foreground_timeout_capture_uses_stdout_snapshot_rx_wal_seq() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    timeout_recovery_keys: []\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-foreground-timeout-capture-seq";
+    let (snapshot_entered_tx, snapshot_entered_rx) = bounded(1);
+    let (resume_snapshot_tx, resume_snapshot_rx) = bounded(1);
+    h.rx
+        .set_before_op_finished_watermark_hook_for_test(Some(Arc::new(move |_| {
+            let _ = snapshot_entered_tx.send(());
+            let _ = resume_snapshot_rx.recv_timeout(Duration::from_secs(5));
+        })));
+
+    let id = h.submit_with(command, |req| req.timeout_s = 0.1);
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+
+    let captured_rx = b"CAPTURED-BEFORE-WATERMARK\r\n";
+    let data_before_captured_rx = h.actor_probe().data_items();
+    h.dev.push_rx(captured_rx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items() <= data_before_captured_rx {
+        assert!(Instant::now() < deadline, "stdout RX 尚未 dispatch");
+        std::thread::yield_now();
+    }
+    let captured_rx_seq = i309_rx_wal_seq(&h, captured_rx);
+
+    advance_until(&h, Duration::from_millis(100), "OpRunner 取得逾時 stdout 快照", |_| {
+        snapshot_entered_rx.try_recv().is_ok()
+    });
+
+    let post_snapshot_rx = b"NOT-IN-STDOUT-SNAPSHOT\r\n";
+    let data_before_post_snapshot_rx = h.actor_probe().data_items();
+    h.dev.push_rx(post_snapshot_rx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.actor_probe().data_items() <= data_before_post_snapshot_rx {
+        assert!(Instant::now() < deadline, "stdout 快照後 RX 尚未 dispatch");
+        std::thread::yield_now();
+    }
+    let post_snapshot_rx_seq = i309_rx_wal_seq(&h, post_snapshot_rx);
+    assert!(post_snapshot_rx_seq > captured_rx_seq);
+
+    resume_snapshot_tx
+        .send(())
+        .expect("解除 OpRunner 終態 watermark 屏障");
+    advance_until(&h, Duration::from_millis(1), "前景逾時 capture 收尾", |h| is_done(h, &id));
+
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id,
+        from_chunk: 0,
+        limit: 10,
+    });
+    let text = i309_tail_text(&tail);
+    assert!(text.contains("CAPTURED-BEFORE-WATERMARK"), "回填 stdout 遺失：{tail:?}");
+    assert!(!text.contains("NOT-IN-STDOUT-SNAPSHOT"), "快照後 RX 不應納入回填 chunks：{tail:?}");
+    assert_eq!(tail["last_seq"], PyValue::from(captured_rx_seq));
+    assert_eq!(tail["status"], PyValue::from("error"));
 }
 
 #[test]

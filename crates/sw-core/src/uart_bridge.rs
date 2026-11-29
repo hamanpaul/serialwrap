@@ -41,6 +41,8 @@ struct RxWindow {
     total_bytes: u64,
     last_rx_mono: Mono,
     watermark: (u64, u64),
+    /// 最近 append 到視窗中的 RX WAL 序號。
+    last_wal_seq: u64,
     revision: u64,
     rate: VecDeque<(Mono, u64)>,
 }
@@ -155,6 +157,8 @@ pub struct RxShared {
     #[cfg(feature = "test-fakes")]
     before_watermark_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
+    before_op_finished_watermark_hook: Mutex<Option<BeforeWatermarkHook>>,
+    #[cfg(feature = "test-fakes")]
     before_wal_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
     before_receive_sequence_hook: Mutex<Option<BeforeWatermarkHook>>,
@@ -200,6 +204,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             before_watermark_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            before_op_finished_watermark_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             before_wal_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_receive_sequence_hook: Mutex::new(None),
@@ -240,6 +246,29 @@ impl RxShared {
             .before_watermark_hook
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_op_finished_watermark_hook_for_test(
+        &self,
+        hook: Option<BeforeWatermarkHook>,
+    ) {
+        *self
+            .before_op_finished_watermark_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn pause_before_op_finished_watermark_for_test(&self) {
+        let hook = self
+            .before_op_finished_watermark_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(&[]);
+        }
     }
 
     #[cfg(feature = "test-fakes")]
@@ -569,8 +598,33 @@ impl RxShared {
     }
 
     pub fn append(&self, data: &[u8], now: Mono, epoch: u64, rx_seq: u64) {
+        self.append_inner(data, now, epoch, rx_seq, Some(0));
+    }
+
+    pub(crate) fn append_with_wal_seq(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+        wal_seq: u64,
+    ) {
+        self.append_inner(data, now, epoch, rx_seq, Some(wal_seq));
+    }
+
+    fn append_inner(
+        &self,
+        data: &[u8],
+        now: Mono,
+        epoch: u64,
+        rx_seq: u64,
+        wal_seq: Option<u64>,
+    ) {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.watermark = (epoch, rx_seq);
+        if let Some(wal_seq) = wal_seq {
+            window.last_wal_seq = wal_seq;
+        }
         window.revision = window.revision.saturating_add(1);
         if !data.is_empty() {
             window.total_bytes = window.total_bytes.saturating_add(data.len() as u64);
@@ -635,6 +689,14 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner())
             .text_from(from)
             .to_string()
+    }
+
+    /// 以同一個 RX 視窗快照取得輸出文字與其最後一筆 WAL 序號。
+    pub(crate) fn text_snapshot_from(&self, from: u64) -> (String, Option<u64>) {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let text = window.text_from(from).to_string();
+        let wal_seq = (window.last_wal_seq != 0).then_some(window.last_wal_seq);
+        (text, wal_seq)
     }
 
     pub fn tail(&self, max_chars: usize) -> String {
@@ -992,7 +1054,13 @@ fn spawn_reader_inner(
                                     obs.on_rx(&ctx.com, data, wal_entry.seq)
                                 }));
                             }
-                            ctx.rx.append(data, received_at, ctx.epoch, rx_seq);
+                            ctx.rx.append_with_wal_seq(
+                                data,
+                                received_at,
+                                ctx.epoch,
+                                rx_seq,
+                                wal_entry.seq,
+                            );
                             if let Some(hook) = after_rx_append.as_ref() {
                                 hook();
                             }
