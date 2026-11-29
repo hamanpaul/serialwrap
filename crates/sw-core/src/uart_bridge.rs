@@ -650,6 +650,8 @@ struct ReleasedSecretByte {
 struct ArmedSecretEcho {
     secret: Vec<u8>,
     pending: Vec<u8>,
+    /// 登入 FSM 開始送出 secret 後，逐筆遮罩 RX 才可立即進 WAL。
+    tx_started: bool,
 }
 
 #[derive(Default)]
@@ -758,6 +760,7 @@ impl PasswordPromptTracker {
 struct MaskedRxChunk {
     bytes: Vec<u8>,
     rx_window: Vec<u8>,
+    wal_ready: bool,
 }
 
 /// 記錄 secret 啟用時的 RX 起點；遮罩由整個登入流程的 cleanup 結束。
@@ -2106,12 +2109,24 @@ impl RxShared {
             window.armed = Some(ArmedSecretEcho {
                 secret: secret.to_vec(),
                 pending: Vec::with_capacity(secret.len().saturating_sub(1)),
+                tx_started: false,
             });
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
         SecretEchoGuard { start_from }
+    }
+
+    /// Secret 尚未送往 UART 時，不把仍可能是 secret 前綴的 RX 列寫入 WAL。
+    pub(crate) fn begin_secret_echo_tx(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(armed) = window.armed.as_mut() {
+            armed.tx_started = true;
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
     }
 
     /// 測試輔助：在呼叫當下拍一次判定，再沿正式 writer 路徑套用。
@@ -2353,6 +2368,7 @@ impl RxShared {
         MaskedRxChunk {
             rx_window: visible.clone(),
             bytes: visible,
+            wal_ready: true,
         }
     }
 
@@ -2436,6 +2452,10 @@ impl RxShared {
         immediate = Self::mask_human_secret_state(&mut immediate_human_state, &immediate, now).bytes;
         let human_masked = Self::mask_human_secret_window(&mut window, &visible, now);
         rx_window = human_masked.rx_window;
+        let wal_ready = window
+            .armed
+            .as_ref()
+            .is_none_or(|armed| armed.tx_started || armed.pending.is_empty());
 
         drop(window);
         if !data.is_empty() {
@@ -2445,6 +2465,7 @@ impl RxShared {
         MaskedRxChunk {
             bytes: immediate,
             rx_window,
+            wal_ready,
         }
     }
 
@@ -2460,7 +2481,11 @@ impl RxShared {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
             self.wake_all();
         }
-        MaskedRxChunk { bytes: Vec::new(), rx_window }
+        MaskedRxChunk {
+            bytes: Vec::new(),
+            rx_window,
+            wal_ready: true,
+        }
     }
 
     /// reader 停止時捨棄未決前綴並回報明確 RX evidence gap；不得以原文排出。
@@ -2480,7 +2505,14 @@ impl RxShared {
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
-        (MaskedRxChunk { bytes: Vec::new(), rx_window }, unresolved)
+        (
+            MaskedRxChunk {
+                bytes: Vec::new(),
+                rx_window,
+                wal_ready: true,
+            },
+            unresolved,
+        )
     }
 
     pub(crate) fn disarm_secret_echo_for_login_end(&self) {
@@ -4582,6 +4614,11 @@ impl ReaderPublisher<'_> {
         // 先關閉／推進提示世代，再做 echo 遮罩與任何發布，讓 TX writer 看見 UART RX 順序。
         self.ctx.rx.observe_password_prompt_bytes(raw);
         let chunk = self.ctx.rx.mask_secret_echo(raw);
+        if !chunk.wal_ready {
+            drop(publication);
+            self.rx_seq = rx_seq;
+            return false;
+        }
         let data = chunk.bytes.as_slice();
         let wal_entry = self.ctx.wal.append(WalAppendReq {
             com: &self.ctx.com,

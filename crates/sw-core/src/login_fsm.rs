@@ -583,6 +583,7 @@ fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
             message: "secret TX audit unavailable".to_string(),
         });
     }
+    io.rx.begin_secret_echo_tx();
     let mut bytes = secret.as_bytes().to_vec();
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
