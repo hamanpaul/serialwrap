@@ -6,13 +6,13 @@
 # terminal 不手寫：由 cleared_by（無任何 auto: 項）與 auto_reprobe（兩邊皆 false）推導，T1 驗證器強制一致。
 # cleared_by：列出會把該值設回 null 的清除點（03 §5.3）。auto:＝背景迴圈或裝置事件自動觸發；operator:＝由 RPC 方法或 daemon 重啟觸發。
 # 清除點判定慣例（審查時請特別核對）：
-#   1. reboot 恢復迴圈（sw_core/session_manager.py:3454）由操作者的 reboot 命令啟動並於其內收斂（成功或逾時），成功清除記為 operator:command.submit。
-#   2. 裝置重新出現時的自動 attach（sw_core/session_manager.py:2602）會清除裝置狀態類的值（DEVICE_*、REBOUND、CLEARED、BRIDGE_DOWN:*、ATTACH_FAILED:*）；
+#   1. reboot 恢復迴圈（sw_core/session_manager.py:3443）由操作者的 reboot 命令啟動並於其內收斂（成功或逾時），成功清除記為 operator:command.submit。
+#   2. 裝置重新出現時的自動 attach（sw_core/session_manager.py:2591）會清除裝置狀態類的值（DEVICE_*、REBOUND、CLEARED、BRIDGE_DOWN:*、ATTACH_FAILED:*）；
 #      對探測結果類的值（登入、帳密、開機、恢復、REPROBE_FAILED）只以同一探測結果重新設回，不列為清除點。
-#   3. agent reboot 的清除點（sw_core/session_manager.py:3610）只在 READY 態觸發，而 READY 名義上 last_error 恆為 null，故不列入任何值。
-# detail 規則：LOGIN_FSM_DETAIL_ERRORS 12 值為 rx tail（截尾 300 字元）；TRANSPORT_STALL 為 transport_stall_hint 文字；BOOTLOADER_STUCK 為 matched_prompt；其餘 null。
+#   3. agent reboot 的清除點（sw_core/session_manager.py:3599）只在 READY 態觸發，而 READY 名義上 last_error 恆為 null，故不列入任何值。
+# detail 規則：LOGIN_FSM_DETAIL_ERRORS 12 值為 rx tail（截尾 300 字元）；TRANSPORT_STALL 為 transport_stall_hint 文字；BOOTLOADER_STUCK 為 matched_prompt；Python 0.4.x 的 PROMPT_UNAVAILABLE detail 為 null；Rust 0.5.1（BC-11）僅於真正 probe 失敗且 probe 前後 raw RX 計數均為零、session 自 attach 起無 RX 歷史時附 never_rx_hint；其餘 null。
 # logging、detail 等描述欄位之模板字串逐字取自程式 format 字串；T16 以 contracts/daemon_logging.yaml 核對。
-# states 含 RECOVERING 者：值由 reboot 恢復迴圈（sw_core/session_manager.py:3441、3466、3432）經 ensure_ready 寫入時，state 仍為 RECOVERING；該迴圈成功收斂（:3454）的清除記為 operator:command.submit。
+# states 含 RECOVERING 者：值由 reboot 恢復迴圈（sw_core/session_manager.py:3430、3466、3432）經 ensure_ready 寫入時，state 仍為 RECOVERING；該迴圈成功收斂（:3454）的清除記為 operator:command.submit。
 schema_version: 1
 revision: 2
 namespace: session_last_error
@@ -29,8 +29,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2749 (_attach_by_id)", "sw_core/session_manager.py:3166 (_attach_by_id_dynamic)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2738 (_attach_by_id)", "sw_core/session_manager.py:3155 (_attach_by_id_dynamic)"]
+    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_attach_failed_prefix"]
@@ -47,7 +47,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:119-125 (_prompt_timeout_error)"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_bcm_prompt_timeout"]
@@ -63,7 +63,7 @@ values:
     terminal: true
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:1493 (_finish_probe_reprobe)"]
+    set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)"]
     cleared_by: ["operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
@@ -80,8 +80,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2453 (_handle_bridge_down)"]
-    cleared_by: ["auto:bridge down 且裝置在線立即清除@session_manager.py:2456", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2442 (_handle_bridge_down)"]
+    cleared_by: ["auto:bridge down 且裝置在線立即清除@session_manager.py:2445", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_bridge_down_prefix", "tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_bridge_down_device_online"]
@@ -97,8 +97,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED", "ATTACHING", "RECOVERING"]  # RECOVERING：drain Phase 1（_begin_drain_locked）等回條期間
-    set_by: ["sw_core/session_manager.py:1841 (clear_session)"]
-    cleared_by: ["auto:裝置在線立即清除@session_manager.py:1846", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:1836 (clear_session)"]
+    cleared_by: ["auto:裝置在線立即清除@session_manager.py:1841", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_cleared", "tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_cleared_device_online"]
@@ -149,7 +149,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:323"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_console_unlock_prompt_timeout"]
@@ -160,12 +160,12 @@ values:
     meaning: "profile 宣告了帳密來源（user_env、pass_env 或 env_file）但解析為空（env_file 缺失、不可讀或缺 key）；屬登入終態，daemon 不對 login prompt 送空帳密，也不自動重探"
     agent_action: "不要反覆 recover 或 attach；告知使用者補齊 profile 宣告的帳密來源後，再手動 session attach 或 session recover；WARNING 與 WAL 警告會列出實際解析的路徑與原因（不含帳密值）"
     manual_recovery: "補齊帳密後由使用者明確執行 serialwrap session attach 或 session recover，或重啟 daemon；不得改寫 state.json 假裝恢復"
-    logging: "進入終態時一次性寫入 WAL META credentials_unresolved（reason ∈ env_file_missing／env_file_unreadable／key_absent），並以 daemon logger 輸出一次 WARNING（模板逐字取自 sw_core/session_manager.py:1211 的 format 字串：「session %s 帳密解析未完成（reason=%s, env_file=%s）：不對 login prompt 送空帳密，標記 CREDENTIALS_UNRESOLVED 終態，請補齊帳密後手動 attach/recover」）；兩者皆以 credentials_warned 去重；手動 session attach／recover 會重置 credentials_warned（sw_core/session_manager.py:2181、2196、4605），之後再次進入終態會再告警一次"
+    logging: "進入終態時一次性寫入 WAL META credentials_unresolved（reason ∈ env_file_missing／env_file_unreadable／key_absent），並以 daemon logger 輸出一次 WARNING（模板逐字取自 sw_core/session_manager.py:1206 的 format 字串：「session %s 帳密解析未完成（reason=%s, env_file=%s）：不對 login prompt 送空帳密，標記 CREDENTIALS_UNRESOLVED 終態，請補齊帳密後手動 attach/recover」）；兩者皆以 credentials_warned 去重；手動 session attach／recover 會重置 credentials_warned（sw_core/session_manager.py:2170、2196、4605），之後再次進入終態會再告警一次"
     detail: "null（無附帶 detail）"
     terminal: true
     auto_reprobe: {attached: false, detached: false}
-    states: ["ATTACHED", "RECOVERING"]  # RECOVERING：reboot 恢復迴圈（sw_core/session_manager.py:3432）內寫入，break 後收斂為 ATTACHED
-    set_by: ["sw_core/login_fsm.py:288 (console_unlock 無 secret)", "sw_core/session_manager.py:2497 (_probe_existing_bridge)", "sw_core/session_manager.py:2647 (_attach_by_id)", "sw_core/session_manager.py:3083 (_attach_by_id_dynamic)", "sw_core/session_manager.py:3432 (reboot 恢復迴圈)"]
+    states: ["ATTACHED", "RECOVERING"]  # RECOVERING：reboot 恢復迴圈（sw_core/session_manager.py:3421）內寫入，break 後收斂為 ATTACHED
+    set_by: ["sw_core/login_fsm.py:288 (console_unlock 無 secret)", "sw_core/session_manager.py:2486 (_probe_existing_bridge)", "sw_core/session_manager.py:2636 (_attach_by_id)", "sw_core/session_manager.py:3072 (_attach_by_id_dynamic)", "sw_core/session_manager.py:3421 (reboot 恢復迴圈)"]
     cleared_by: ["operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: forbidden
@@ -182,8 +182,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2091 (bind_session)", "sw_core/session_manager.py:2188 (attach_session)", "sw_core/session_manager.py:2250 (_mark_missing_devices_locked)", "sw_core/session_manager.py:2593 (_attach_by_id)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2080 (bind_session)", "sw_core/session_manager.py:2177 (attach_session)", "sw_core/session_manager.py:2239 (_mark_missing_devices_locked)", "sw_core/session_manager.py:2582 (_attach_by_id)"]
+    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_resilience_hotplug.py::TestDeviceHotplug::test_missing_bound_device_sets_detached_diagnostic"]
@@ -199,8 +199,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2280 (update_devices 經 _detach_by_id)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2269 (update_devices 經 _detach_by_id)"]
+    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_resilience_hotplug.py::TestDeviceHotplug::test_device_realpath_change_triggers_reattach"]
@@ -216,8 +216,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2280 (update_devices 經 _detach_by_id)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2269 (update_devices 經 _detach_by_id)"]
+    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_resilience_hotplug.py::TestDeviceHotplug::test_device_removed_session_goes_detached"]
@@ -233,8 +233,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED"]
-    set_by: ["sw_core/session_manager.py:2700 (_attach_by_id)", "sw_core/session_manager.py:3123 (_attach_by_id_dynamic)"]
-    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2689 (_attach_by_id)", "sw_core/session_manager.py:3112 (_attach_by_id_dynamic)"]
+    cleared_by: ["auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_device_removed_during_attach"]
@@ -251,7 +251,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:214"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_login_prompt_timeout"]
@@ -352,8 +352,8 @@ values:
     terminal: false
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:3356 (_transition_to_attached)"]
-    cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:3345 (_transition_to_attached)"]
+    cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_bad_command_recovery.py::TestBadCommandRecovery::test_timeout_without_recovery_demotes_then_re_ready"]
@@ -362,15 +362,15 @@ values:
     reason_forms: []
     reachable: true
     meaning: "attach 後 prompt 不可用（開機窗或 probe 未見 prompt）"
-    agent_action: "attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察"
+    agent_action: "attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null"
     manual_recovery: "通常由 daemon 於 ATTACHED 狀態自動重探；逾期未恢復時以 session attach 手動重試"
     logging: "無"
-    detail: "null（無附帶 detail）"
+    detail: "Python 0.4.x 為 null；Rust 0.5.1（BC-11）僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數均為零，並且 session 自 attach 起無 RX 歷史（last_rx_mono 為 0）時，回傳 never_rx_hint(real_path) 繁中文字；取消或 TX 拒絕、任一計數非零或未知、曾有 RX 歷史時為 null"
     terminal: false
     auto_reprobe: {attached: true, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/login_fsm.py:137", "sw_core/session_manager.py:2484 (_probe_existing_bridge)", "sw_core/session_manager.py:2639 (_attach_by_id)"]
-    cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/login_fsm.py:137", "sw_core/session_manager.py:2473 (_probe_existing_bridge)", "sw_core/session_manager.py:2628 (_attach_by_id)"]
+    cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_probe_fail_surfaces_top_level_error"]
@@ -387,7 +387,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:119-125 (_prompt_timeout_error)"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_prpl_prompt_timeout"]
@@ -421,7 +421,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:202"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_ready_prompt_timeout"]
@@ -437,7 +437,7 @@ values:
     terminal: true
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:3589 (_handle_reboot_command)"]
+    set_by: ["sw_core/session_manager.py:3578 (_handle_reboot_command)"]
     cleared_by: ["operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
@@ -454,8 +454,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED", "RECOVERING"]  # RECOVERING：drain Phase 1（_begin_drain_locked）等回條期間
-    set_by: ["sw_core/session_manager.py:2063 (bind_session)"]
-    cleared_by: ["operator:session.bind", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2602", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:2058 (bind_session)"]
+    cleared_by: ["operator:session.bind", "auto:裝置事件觸發之 attach 開頭清除@session_manager.py:2591", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_rebound", "tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_rebound_device_online"]
@@ -471,7 +471,7 @@ values:
     terminal: true
     auto_reprobe: {attached: false, detached: false}
     states: ["RECOVERING", "ATTACHED"]
-    set_by: ["sw_core/session_manager.py:3441 (reboot 恢復迴圈)", "sw_core/session_manager.py:3466 (reboot 恢復迴圈)"]
+    set_by: ["sw_core/session_manager.py:3430 (reboot 恢復迴圈)", "sw_core/session_manager.py:3455 (reboot 恢復迴圈)"]
     cleared_by: ["operator:command.submit", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
@@ -488,7 +488,7 @@ values:
     terminal: true
     auto_reprobe: {attached: false, detached: false}
     states: ["DETACHED", "ATTACHED"]
-    set_by: ["sw_core/session_manager.py:3490 (reboot 恢復逾時收尾，bridge 為 None)", "sw_core/session_manager.py:3493 (reboot 恢復逾時收尾，bridge 存在)"]
+    set_by: ["sw_core/session_manager.py:3479 (reboot 恢復逾時收尾，bridge 為 None)", "sw_core/session_manager.py:3482 (reboot 恢復逾時收尾，bridge 存在)"]
     cleared_by: ["operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
@@ -504,8 +504,8 @@ values:
     detail: "null（無附帶 detail）"
     terminal: true
     auto_reprobe: {attached: false, detached: false}
-    states: ["RELEASED", "DETACHED", "RECOVERING"]  # RECOVERING：drain Phase 1（_begin_drain_locked）等回條期間；DETACHED：裝置離線時 _mark_missing_devices_locked（sw_core/session_manager.py:2240）改為 DETACHED，last_error 保留 RELEASED
-    set_by: ["sw_core/session_manager.py:1866 (release_device)"]
+    states: ["RELEASED", "DETACHED", "RECOVERING"]  # RECOVERING：drain Phase 1（_begin_drain_locked）等回條期間；DETACHED：裝置離線時 _mark_missing_devices_locked（sw_core/session_manager.py:2229）改為 DETACHED，last_error 保留 RELEASED
+    set_by: ["sw_core/session_manager.py:1861 (release_device)"]
     cleared_by: ["operator:device.attach", "operator:session.bind", "operator:daemon restart"]
     promoted_via: []
     error_code_namespace: allowed_shared
@@ -522,7 +522,7 @@ values:
     terminal: true
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:1584 (自動重探 worker)"]
+    set_by: ["sw_core/session_manager.py:1579 (自動重探 worker)"]
     cleared_by: ["operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
@@ -540,7 +540,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:47-73 (_maybe_reclassify_flood)"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_rx_flood.py::TestFloodReclassify::test_probe_fail_over_threshold_returns_rx_flood"]
@@ -557,7 +557,7 @@ values:
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:119-125 (_prompt_timeout_error)"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_contracts_gap_codes.py::TestGapLastError::test_last_error_shell_prompt_timeout"]
@@ -568,13 +568,13 @@ values:
     meaning: "probe 全程零 RX 且 RX 凍結 30 秒以上，疑似 USB 或 usbip read-endpoint stall；serialwrap 的 recover 與 release+attach 無法自復"
     agent_action: "勿先 power-cycle DUT；以 dmesg 佐證後，依 last_error_detail 的 host 層指令做 USB re-enumeration（authorized 0 然後 1 或 usbipd detach 與 attach）"
     manual_recovery: "host 層 USB re-enumeration 完成後，RX 恢復即自動重臂；仍無法恢復時以 session attach 手動重試"
-    logging: "一次性寫入 WAL META transport_stall_suspected（real_path、rx_age_s 取 1 位小數），並輸出一次 WARNING（模板逐字取自 sw_core/session_manager.py:1311 的 format 字串：「session %s 疑似 transport stall（零 RX %.1fs、probe 全程無 echo，real_path=%s）：%s」）；RX 恢復後重臂（transport_stall_warned 去重）"
+    logging: "一次性寫入 WAL META transport_stall_suspected（real_path、rx_age_s 取 1 位小數），並輸出一次 WARNING（模板逐字取自 sw_core/session_manager.py:1306 的 format 字串：「session %s 疑似 transport stall（零 RX %.1fs、probe 全程無 echo，real_path=%s）：%s」）；RX 恢復後重臂（transport_stall_warned 去重）"
     detail: "transport_stall_hint(real_path, rx_age_s) 的繁中文字（含 busid 時附 sudo sh -c 指令）；位元組級凍結於 contracts/golden/last_error/transport_stall_hint.json（T16，GAP-G-09）"
     terminal: false
     auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED"]
-    set_by: ["sw_core/transport_stall.py:41-69 (classify_probe_failure)", "sw_core/session_manager.py:1267-1330 (_refine_probe_failure)"]
-    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1463", "auto:自動重探 probe 成功→READY@session_manager.py:2536", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/transport_stall.py:41-69 (classify_probe_failure)", "sw_core/session_manager.py:1262-1325 (_refine_probe_failure)"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_transport_stall.py::TestRefineProbeFailureIntegration::test_zero_delta_probe_failure_flips_and_warns_once"]

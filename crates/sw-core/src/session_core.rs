@@ -6086,6 +6086,7 @@ impl SessionCore {
         error: String,
         now: Mono,
         effects: &mut Vec<Effect>,
+        probe_failed_after_tx: bool,
     ) -> (String, Option<String>) {
         let rx_before = self.login_rx_before.take();
         let real_path = self
@@ -6093,7 +6094,7 @@ impl SessionCore {
             .clone()
             .or_else(|| self.open_real_path.clone())
             .or_else(|| self.known_real_path.clone());
-        let refined = crate::transport_stall::refine_probe_failure(
+        let refined = crate::transport_stall::refine_probe_failure_with_evidence(
             error,
             rx_before,
             Some(self.deps.rx.total_bytes()),
@@ -6104,6 +6105,7 @@ impl SessionCore {
             self.transport_stall_warned,
             &self.deps.rx.tail(4096), // Python `bridge.rx_tail()` 預設 4096（同 login_fsm `RX_TAIL_CHARS`）
             &self.profile.com,
+            probe_failed_after_tx,
         );
         if let Some(warning) = refined.stall_warning {
             self.transport_stall_warned = true;
@@ -6193,6 +6195,12 @@ impl SessionCore {
                 return effects;
             }
         }
+        // legacy_login_outcome 會把取消／拒絕合成 PROMPT_UNAVAILABLE；先保存原 outcome，避免把未送出的
+        // probe 誤述成 host 已寫入但 DUT 無回傳。此旗標只控制 never-RX detail。
+        let probe_failed_after_tx = matches!(
+            &result,
+            crate::login_fsm::LoginOutcome::NotReady(_) | crate::login_fsm::LoginOutcome::Failed(_)
+        );
         let result = legacy_login_outcome(result);
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
@@ -6255,7 +6263,7 @@ impl SessionCore {
                     self.adopt_bridge(now);
                 }
                 self.last_probe_at = Some(self.wall_iso());
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
@@ -6263,7 +6271,7 @@ impl SessionCore {
                 self.set_state(SessionState::Attached, now);
             }
             crate::login_fsm::LoginOutcome::Failed(error) => {
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
@@ -6871,12 +6879,16 @@ impl SessionCore {
         // 結果一律回填（不得丟棄，否則 run／inflight 永久殘留、等待者永不回覆；審查 c11aa89_92e0223 H-1）。
         // Python `_probe_existing_bridge` 只依 probe 實際結果收斂、不看 login_gen：probe 期間 banner 才 arm 仍可回 ok → READY
         // （#139）；後續 TX 被 fence 撤銷時 FSM 本就回 `Aborted(Refused|Cancelled)`（審查 92e0223_76de0cf d5b2dd6-1）。
+        let probe_failed_after_tx = matches!(
+            &result,
+            crate::login_fsm::LoginOutcome::NotReady(_) | crate::login_fsm::LoginOutcome::Failed(_)
+        );
         let deferred = self
             .login_run
             .take()
             .map(|run| run.waiters)
             .unwrap_or_default();
-        let mut effects = self.auto_reprobe_converge(result, now);
+        let mut effects = self.auto_reprobe_converge(result, now, probe_failed_after_tx);
         // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));
@@ -6888,6 +6900,7 @@ impl SessionCore {
         &mut self,
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
+        probe_failed_after_tx: bool,
     ) -> Vec<Effect> {
         use crate::login_fsm::{LoginAbort, LoginOutcome};
         if !matches!(self.state, SessionState::Attached | SessionState::Ready) {
@@ -6938,7 +6951,7 @@ impl SessionCore {
                 self.recovering = false;
                 self.pending_auto_login = false;
                 self.last_probe_at = Some(self.wall_iso());
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 self.set_state(SessionState::Attached, now);
             }

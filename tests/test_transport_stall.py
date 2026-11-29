@@ -17,6 +17,7 @@ from unittest import mock
 from sw_core import constants, transport_stall
 from sw_core.config import SessionProfile, UartProfile
 from sw_core.device_watcher import DeviceInfo
+from sw_core.login_fsm import LOGIN_FSM_DETAIL_ERRORS
 from sw_core.session_manager import SessionManager, SessionRuntime
 import sw_core.session_manager as sm_mod
 from sw_core.uart_io import UARTBridge
@@ -135,6 +136,49 @@ class TestTransportStallHint(unittest.TestCase):
         self.assertIn("authorized", hint)
 
 
+class TestNeverRxProbeFailure(unittest.TestCase):
+    """保留既有 nodeid，釘住 Python 0.4.x 不附 Rust-only never-RX detail。"""
+
+    def test_prompt_unavailable_never_rx_matches(self) -> None:
+        error, detail, warned = _run_probe_failure(last_rx_mono=0.0)
+        self.assertEqual(error, "PROMPT_UNAVAILABLE")
+        self.assertIsNone(detail)
+        self.assertFalse(warned)
+
+    def test_had_rx_before_does_not_match(self) -> None:
+        """曾有 RX 時仍走既有 TRANSPORT_STALL 分類與 host hint。"""
+        error, detail, warned = _run_probe_failure(last_rx_mono=time.monotonic() - AGE_OVER)
+        self.assertEqual(error, "TRANSPORT_STALL")
+        self.assertIsNotNone(detail)
+        assert detail is not None
+        self.assertIn("urb stopped", detail)
+        self.assertTrue(warned)
+
+    def test_rx_during_probe_does_not_match(self) -> None:
+        error, detail, warned = _run_probe_failure(last_rx_mono=0.0, rx_delta=3)
+        self.assertEqual(error, "PROMPT_UNAVAILABLE")
+        self.assertIsNone(detail)
+        self.assertFalse(warned)
+
+    def test_login_fsm_errors_do_not_match(self) -> None:
+        """login FSM 錯誤仍保留既有 rx tail detail，沒有 never-RX hint 覆寫。"""
+        for err in ("LOGIN_PROMPT_TIMEOUT", "PRPL_PROMPT_TIMEOUT", "CREDENTIALS_UNRESOLVED", None):
+            with self.subTest(err=err):
+                error, detail, _warned = _run_probe_failure(
+                    last_rx_mono=0.0, err=err, rx_tail="login prompt text")
+                self.assertEqual(error, err)
+                self.assertEqual(
+                    detail,
+                    "login prompt text" if err in LOGIN_FSM_DETAIL_ERRORS else None,
+                )
+
+    def test_hint_points_to_direction_diagnosis(self) -> None:
+        """Rust-only 方向提示不得進入凍結的 Python last_error_detail。"""
+        _error, detail, _warned = _run_probe_failure(last_rx_mono=0.0)
+        self.assertIsNone(detail)
+        self.assertFalse(hasattr(transport_stall, "never_rx_hint"))
+
+
 class TestBridgeRawRxCounter(unittest.TestCase):
     """raw RX 計數器（uart_io）：raw bytes（含 ANSI）、clear 不歸零、snapshot 露出。"""
 
@@ -161,6 +205,7 @@ class StallFakeBridge:
         self.rx_total = 1000
         self.device_path = "/dev/ttyFAKE0"
         self.interactive_owner: str | None = None
+        self.rx_tail_text = ""
 
     def list_consoles(self) -> list[dict]:
         return []
@@ -190,6 +235,9 @@ class StallFakeBridge:
     def rx_total_bytes(self) -> int:
         return self.rx_total
 
+    def rx_tail(self) -> str:
+        return self.rx_tail_text
+
 
 def _make_profile(**overrides: Any) -> SessionProfile:
     defaults: dict[str, Any] = {
@@ -207,6 +255,52 @@ def _make_profile(**overrides: Any) -> SessionProfile:
     }
     defaults.update(overrides)
     return SessionProfile(**defaults)
+
+
+def _run_probe_failure(
+    *,
+    last_rx_mono: float,
+    rx_delta: int = 0,
+    err: str | None = "PROMPT_UNAVAILABLE",
+    rx_tail: str = "",
+) -> tuple[str | None, str | None, bool]:
+    """以隔離的 SessionManager 跑一次 Python probe，回傳錯誤、detail 與 stall 告警狀態。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        old_state_path = sm_mod.STATE_PATH
+        sm_mod.STATE_PATH = str(Path(tmp) / "state.json")
+        try:
+            profile = _make_profile()
+            mgr = SessionManager(
+                [profile],
+                WalWriter(wal_dir=tmp),
+                on_ready=lambda _sid: None,
+                on_detached=lambda _sid: None,
+            )
+            session = mgr.get_session("COM0")
+            assert session is not None
+            with mgr._lock:
+                mgr._devices = {
+                    profile.device_by_id: DeviceInfo(
+                        by_id=profile.device_by_id, real_path="/dev/ttyFAKE0")
+                }
+            bridge = StallFakeBridge()
+            bridge.rx_total = 0 if last_rx_mono <= 0 else 1000
+            bridge.rx_tail_text = rx_tail
+            session.bridge = bridge  # type: ignore[assignment]
+            session.attached_real_path = "/dev/ttyFAKE0"
+            session.state = "ATTACHED"
+            session.last_error = "PROMPT_UNAVAILABLE"
+            session.last_rx_mono = last_rx_mono
+
+            def probe_with_rx(_bridge: object, _sp: object) -> tuple[bool, str | None]:
+                bridge.rx_total += rx_delta
+                return False, err
+
+            with mock.patch.object(sm_mod, "probe_ready", side_effect=probe_with_rx):
+                mgr._probe_existing_bridge(session, bridge)  # type: ignore[arg-type]
+            return session.last_error, session.last_error_detail, session.transport_stall_warned
+        finally:
+            sm_mod.STATE_PATH = old_state_path
 
 
 class TestRefineProbeFailureIntegration(unittest.TestCase):
@@ -312,6 +406,38 @@ class TestRefineProbeFailureIntegration(unittest.TestCase):
             mgr._probe_existing_bridge(session, bridge)  # type: ignore[arg-type]
         self.assertEqual(session.state, "READY")
         self.assertIsNone(session.last_error)
+        self.assertIsNone(session.last_error_detail)
+
+    def test_never_rx_since_attach_keeps_code_and_adds_hint(self) -> None:
+        """保留既有案例 ID；Python 基線的 never-RX detail 仍為 null。"""
+        mgr, session, bridge = self._make_manager()
+        session.last_rx_mono = 0.0
+        bridge.rx_total = 0
+
+        with mock.patch.object(sm_mod, "probe_ready",
+                               return_value=(False, "PROMPT_UNAVAILABLE")):
+            mgr._probe_existing_bridge(session, bridge)  # type: ignore[arg-type]
+
+        self.assertEqual(session.state, "ATTACHED")
+        self.assertEqual(session.last_error, "PROMPT_UNAVAILABLE")
+        self.assertIsNone(session.last_error_detail)
+        self.assertFalse(session.transport_stall_warned)
+        self.assertEqual(self._count_stall_meta(), 0)
+        self.assertIsNone(session.to_public_dict()["last_error_detail"])
+
+    def test_never_rx_but_echo_during_probe_has_no_hint(self) -> None:
+        mgr, session, bridge = self._make_manager()
+        session.last_rx_mono = 0.0
+        bridge.rx_total = 0
+
+        def probe_with_rx(_bridge: object, _sp: object) -> tuple[bool, str]:
+            bridge.rx_total += 5
+            return False, "PROMPT_UNAVAILABLE"
+
+        with mock.patch.object(sm_mod, "probe_ready", side_effect=probe_with_rx):
+            mgr._probe_existing_bridge(session, bridge)  # type: ignore[arg-type]
+
+        self.assertEqual(session.last_error, "PROMPT_UNAVAILABLE")
         self.assertIsNone(session.last_error_detail)
 
 

@@ -880,6 +880,8 @@ WAL range 的 `truncated=true` 表示仍有下一頁，不代表遺失；比較�
 
 本表的「一次性」指一次進入該終態的處理，不代表 daemon 永久只能記錄一次；再次經明確恢復後重新遇到同一終態，依既有凍結行為處理。
 
+**0.5.1 Rust-only 差異（BC-11）**：`PROMPT_UNAVAILABLE` 的錯誤碼、`ATTACHED` 狀態及自動重探資格不變。只有真正 probe 已送出且失敗、該次 probe 前後 raw RX 計數皆為零，並且 session 自 attach 起沒有 RX 歷史時，Rust 才附方向提示；取消或 TX 拒絕不附提示。Python 0.4.x 基線與既有 Python golden 維持 `null`，不得宣稱兩者 detail 逐字相同。
+
 `CREDENTIALS_UNRESOLVED`：
 
 - 不新增為 RPC `error_code`。

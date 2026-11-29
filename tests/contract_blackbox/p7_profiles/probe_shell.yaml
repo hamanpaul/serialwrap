@@ -1,0 +1,17 @@
+# P7 黑箱：只執行 ready probe，不啟用 login FSM；${BY_ID} 由 bb_p7.P7Rig 代換。
+profiles:
+  p7-probe-shell:
+    platform: shell
+    prompt_regex: ".*[$#] $"
+    timeout_s: 2
+    uart:
+      baud: 115200
+      data_bits: 8
+      parity: N
+      stop_bits: 1
+      flow_control: none
+      xonxoff: false
+targets:
+  - profile: p7-probe-shell
+    com: COM0
+    device_by_id: "${BY_ID}"
