@@ -140,7 +140,7 @@ impl ActorLatencyProbe {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.data_items += 1;
         if let Some(rx_mark) = rx_mark {
-            if g.last_rx_dispatched.map_or(true, |last| last < rx_mark) {
+            if g.last_rx_dispatched.is_none_or(|last| last < rx_mark) {
                 g.last_rx_dispatched = Some(rx_mark);
             }
         }
