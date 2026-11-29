@@ -47,7 +47,7 @@ use sw_core::Mono;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
-use sw_pal::fakes::wal_fs::FakeWalFs;
+use sw_pal::fakes::wal_fs::{FakeWalFs, WalWritePause};
 use sw_pal::traits::{
     Clock, DevicePath, FlowControl, OpenError, PalError, Parity, ReadError, SerialBackend,
     SerialConfig,
@@ -1662,6 +1662,11 @@ impl ActorRig {
     pub fn fail_next_wal_write(&self, err: PalError) {
         // WalWriter 首次失敗會關閉並重開 handle 重試；兩次失敗才代表同一 append 失敗。
         self.wfs.fail_next_writes(&self.wal.wal_path(), 2, err);
+    }
+
+    /// 暫停下一筆 WAL append 的成功寫入點，供 actor 與 reader 交錯測試使用。
+    pub fn pause_next_wal_write_for_test(&self) -> WalWritePause {
+        self.wfs.pause_after_next_write(&self.wal.wal_path())
     }
 
     /// 直接追加測試用 WAL 記錄，以驗證 WAL health sink 的失敗與恢復通知。

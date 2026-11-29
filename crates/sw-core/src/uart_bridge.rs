@@ -54,44 +54,25 @@ struct RxReaderGate {
     reader_tick: Option<Sender<ControlEvent>>,
 }
 
-#[derive(Default)]
-struct RxPublication {
-    issued_seq: u64,
-    published_seq: u64,
-    received_at: Option<Mono>,
-    wal_seq: u64,
-}
-
-/// 同一 UART RX 的接收序號、接收時間與 WAL 序號一起發布。
+/// reader 的一筆 RX 發布區段；actor 的終態快照只讀取原子接收序號，不等待此鎖。
 pub(crate) struct RxPublicationGuard<'a> {
     rx: &'a RxShared,
-    publication: MutexGuard<'a, RxPublication>,
+    _publication: MutexGuard<'a, ()>,
 }
 
 impl RxPublicationGuard<'_> {
     pub(crate) fn next_sequence(&mut self) -> u64 {
-        let seq = self
-            .publication
-            .issued_seq
-            .checked_add(1)
-            .expect("RX 接收序號已耗盡");
-        self.publication.issued_seq = seq;
-        self.rx.received_seq.store(seq, Ordering::SeqCst);
-        seq
-    }
-
-    pub(crate) fn publish(&mut self, seq: u64, received_at: Mono, wal_seq: u64) {
-        debug_assert_eq!(seq, self.publication.issued_seq);
-        self.publication.published_seq = seq;
-        self.publication.received_at = Some(received_at);
-        self.publication.wal_seq = wal_seq;
+        self.rx
+            .received_seq
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1))
+            .expect("RX 接收序號已耗盡")
+            + 1
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalReceiveSnapshot {
     pub receive_seq: u64,
-    pub last_received_at: Option<Mono>,
     pub wal_seq: u64,
 }
 
@@ -168,8 +149,8 @@ pub struct RxShared {
     stats_override: AtomicU64,
     /// reader 收到 RX 時發出的單調序號；終態以此和 RX 接收事件共同排序。
     received_seq: AtomicU64,
-    /// 將 reader 的時間、接收序號、WAL 序號與 actor 終態快照線性化。
-    receive_publication: Mutex<RxPublication>,
+    /// 序列化 reader 的接收時間、接收序號與 WAL append；終態序號快照不取得此鎖。
+    receive_publication: Mutex<()>,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
     #[cfg(feature = "test-fakes")]
@@ -215,7 +196,7 @@ impl RxShared {
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
             received_seq: AtomicU64::new(0),
-            receive_publication: Mutex::new(RxPublication::default()),
+            receive_publication: Mutex::new(()),
             capture: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_watermark_hook: Mutex::new(None),
@@ -308,7 +289,7 @@ impl RxShared {
     pub(crate) fn lock_receive_publication(&self) -> RxPublicationGuard<'_> {
         RxPublicationGuard {
             rx: self,
-            publication: self
+            _publication: self
                 .receive_publication
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
@@ -328,28 +309,20 @@ impl RxShared {
             }
         }
 
-        let snapshot = {
-            let publication = self
-                .receive_publication
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            TerminalReceiveSnapshot {
-                receive_seq: publication.published_seq,
-                last_received_at: publication.received_at,
-                wal_seq: wal.current_seq().max(publication.wal_seq),
-            }
+        // 先取 WAL 發布邊界，再取接收序號。reader 一定先發出接收序號才 append WAL，
+        // 所以快照後收到的 RX 不可能被這個較早的 WAL 邊界納入；快照前尚未寫完的 RX
+        // 則會在稍後 dispatch 時更新 capture.last_seq。
+        let wal_seq = wal.current_seq();
+        let receive_seq = self.received_seq.load(Ordering::SeqCst);
+        let snapshot = TerminalReceiveSnapshot {
+            receive_seq,
+            wal_seq,
         };
         self.pause_after_terminal_snapshot_for_test();
         snapshot
     }
 
     pub(crate) fn observe_received_sequence(&self, seq: u64) {
-        let mut publication = self
-            .receive_publication
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        publication.issued_seq = publication.issued_seq.max(seq);
-        publication.published_seq = publication.published_seq.max(seq);
         self.received_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
@@ -1001,7 +974,6 @@ fn spawn_reader_inner(
                                 loss_flag: false,
                                 meta: None,
                             });
-                            publication.publish(rx_seq, received_at, wal_entry.seq);
                             drop(publication);
                             ctx.rx.pause_after_wal_before_watermark_for_test(data);
                             if wal_entry.loss_flag {

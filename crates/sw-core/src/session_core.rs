@@ -8183,10 +8183,7 @@ impl SessionCore {
         if let Some(capture) = self.background.get_mut(cmd_id) {
             if !capture.command_terminal {
                 capture.last_seq = capture.last_seq.max(terminal.wal_seq);
-                let terminal_at = terminal
-                    .last_received_at
-                    .map_or(now, |received_at| now.max(received_at));
-                capture.mark_terminal(terminal_at, error_code, terminal.receive_seq);
+                capture.mark_terminal(now, error_code, terminal.receive_seq);
             }
             if !background {
                 capture.force_finalize();
@@ -8847,10 +8844,7 @@ impl SessionCore {
             if let Some(capture) = self.background.get_mut(cmd_id) {
                 if !capture.command_terminal {
                     capture.last_seq = capture.last_seq.max(terminal.wal_seq);
-                    let terminal_at = terminal
-                        .last_received_at
-                        .map_or(now, |received_at| now.max(received_at));
-                    capture.mark_terminal(terminal_at, None, terminal.receive_seq);
+                    capture.mark_terminal(now, None, terminal.receive_seq);
                 }
             }
             self.sync_bg(cmd_id);
