@@ -11,7 +11,7 @@ use sw_core::mailbox::{ControlEvent, OpenFailure};
 use sw_core::session_core::{Effect, SessionState};
 use sw_core::session_core::SessionRequest;
 use sw_proto::pyjson::PyValue;
-use sw_pal::traits::PalError;
+use sw_pal::traits::{HolderReport, HolderScanStatus, PalError, PalErrorKind};
 
 const NOT_FOUND: &str = "ATTACH_FAILED:FileNotFoundError";
 
@@ -185,6 +185,41 @@ fn i300_non_not_found_failure_stops_retry() {
     assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
 }
 
+fn assert_non_not_found_retry_stops(error: OpenFailure, expected_error: &str) {
+    let mut h = io_error_then_not_found();
+    let effects = h.advance(Duration::from_secs(1));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(error),
+    });
+    assert_eq!(h.core.state(), SessionState::Detached);
+    assert_eq!(h.public()["last_error"], PyValue::from(expected_error));
+    let later = h.advance(Duration::from_secs(60));
+    assert!(!later.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
+}
+
+#[test]
+fn i300_held_open_error_stops_retry() {
+    assert_non_not_found_retry_stops(
+        OpenFailure::Held(HolderReport {
+            pids: vec![4242],
+            holder_unknown: false,
+            status: HolderScanStatus::Ok,
+        }),
+        "ATTACH_FAILED:DeviceHeldError",
+    );
+}
+
+#[test]
+fn i300_other_open_error_stops_retry() {
+    assert_non_not_found_retry_stops(
+        OpenFailure::Other(PalError::plain(PalErrorKind::Io, "I/O error")),
+        "ATTACH_FAILED:OSError",
+    );
+}
+
 #[test]
 fn i300_manual_attach_and_recover_replace_waiting_retry() {
     let mut attached = waiting_retry();
@@ -337,6 +372,21 @@ fn i300_release_and_shutdown_cancel_retry_and_late_open() {
 }
 
 #[test]
+fn i300_shutdown_during_backoff_prevents_retry() {
+    let mut h = waiting_retry();
+    let attempts_before_shutdown = h.fake_device.open_attempts();
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    h.feed(ControlEvent::Shutdown { reply: reply_tx });
+    assert!(reply_rx.try_recv().is_ok(), "等待退避中的 shutdown 應完成，不必等開埠");
+
+    let after_shutdown = h.advance(Duration::from_secs(60));
+    assert!(!after_shutdown
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert_eq!(h.fake_device.open_attempts(), attempts_before_shutdown);
+}
+
+#[test]
 fn i300_hotplug_rebind_clear_and_bind_invalidate_old_retry() {
     let mut hotplug = waiting_retry();
     hotplug.feed(ControlEvent::DeviceDetached {
@@ -471,4 +521,96 @@ fn i300_close_barriers_and_frozen_admission_prevent_open() {
     let after_receipt = retired.advance(Duration::from_secs(1));
     assert!(after_receipt.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
 
+}
+
+fn bind_during_retry_open_with_old_device_events(
+    fail_commit: bool,
+) -> (
+    CoreHarness,
+    crossbeam_channel::Receiver<Result<sw_proto::pyjson::PyDict, sw_proto::pycompat::PyErr>>,
+) {
+    const NEW_BINDING: &str = "/s/by-id/usb-B";
+    let mut h = retry_open_inflight();
+    h.defer_state_commits();
+    if fail_commit {
+        h.state_store
+            .fail_next_commit(PalError::io(28, "No space left on device"));
+    }
+    let (ack_tx, _ack_rx) = crossbeam_channel::bounded(1);
+    let (reply, effects) = h.rpc_deferred(SessionRequest::BindWithAck {
+        by_id: NEW_BINDING.into(),
+        ack: ack_tx,
+        opening_token: None,
+    });
+    assert!(!effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert!(reply.try_recv().is_err(), "開埠仍在途時 bind 不得提前回覆");
+
+    h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Rebound,
+    });
+    let opened = h.opened_bridge(REAL_PATH);
+    let late = h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(late.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. })));
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).handle_closed(true).feed();
+    (h, reply)
+}
+
+#[test]
+fn i300_bind_during_retry_open_commits_after_removed_rebound_and_close() {
+    const NEW_BINDING: &str = "/s/by-id/usb-B";
+    let (mut h, reply) = bind_during_retry_open_with_old_device_events(false);
+
+    let commit_ids = h.pending_state_commit_ids();
+    assert_eq!(commit_ids.len(), 1, "舊 handle 關閉後必須提交新的 bind B");
+    assert!(reply.try_recv().is_err(), "state commit 完成前不得回 bind 成功");
+    for commit_id in commit_ids {
+        h.complete_state_commit(commit_id);
+    }
+
+    let result = reply.try_recv().expect("bind commit 後回覆").expect("bind 成功");
+    assert_eq!(result["ok"], PyValue::Bool(true));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(NEW_BINDING));
+    assert!(h.state_store.bindings().values().any(|by_id| by_id == NEW_BINDING));
+
+    let stale_old_device = h.feed(ControlEvent::DeviceAttached {
+        by_id: DEVICE_BY_ID.into(),
+        real_path: REAL_PATH.into(),
+    });
+    assert!(!stale_old_device
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+    let later = h.advance(Duration::from_secs(60));
+    assert!(!later
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+}
+
+#[test]
+fn i300_bind_commit_failure_does_not_reply_success_after_removed_rebound() {
+    const NEW_BINDING: &str = "/s/by-id/usb-B";
+    let (mut h, reply) = bind_during_retry_open_with_old_device_events(true);
+    let commit_ids = h.pending_state_commit_ids();
+    assert_eq!(commit_ids.len(), 1, "舊 handle 關閉後必須嘗試提交 bind B");
+    for commit_id in commit_ids {
+        h.complete_state_commit(commit_id);
+    }
+
+    assert!(reply.try_recv().expect("state commit 失敗後必須回覆").is_err());
+    assert_eq!(h.public()["device_by_id"], PyValue::from(NEW_BINDING));
+    assert!(!h.state_store.bindings().values().any(|by_id| by_id == NEW_BINDING));
+    let later = h.advance(Duration::from_secs(60));
+    assert!(!later
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
 }

@@ -7294,7 +7294,12 @@ impl SessionCore {
             return effects;
         }
         self.drain_stalled = false;
-        let kind = if stop.kind == StopKind::Release {
+        // bind 在自動重試開埠期間已先記錄目標；舊 binding 的 Removed／Rebound 只能作為
+        // drain 後事件，不能取代 bind 收尾，否則會在未提交新 by_id 時回覆成功。
+        let pending_bind = stop.kind == StopKind::Bind && self.pending_bind.is_some();
+        let kind = if pending_bind {
+            StopKind::Bind
+        } else if stop.kind == StopKind::Release {
             StopKind::Release
         } else {
             stop.post_kind.clone().unwrap_or(stop.kind.clone())

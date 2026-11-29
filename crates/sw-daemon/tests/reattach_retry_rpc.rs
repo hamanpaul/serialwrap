@@ -3,13 +3,83 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
-use sw_pal::traits::{DeviceInfo, SerialBackend};
+use sw_pal::traits::{DeviceInfo, DevicePath, OpenError, SerialBackend, SerialConfig, SerialHandle};
 use sw_proto::pyjson::{PyDict, PyValue};
+
+#[derive(Default)]
+struct RetryOpenGate {
+    state: Mutex<RetryOpenGateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RetryOpenGateState {
+    blocked: BTreeSet<String>,
+    attempts: BTreeMap<String, usize>,
+}
+
+impl RetryOpenGate {
+    fn block(&self, path: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blocked
+            .insert(path.to_string());
+    }
+
+    fn release(&self, path: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blocked
+            .remove(path);
+        self.changed.notify_all();
+    }
+
+    fn attempts(&self, path: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .attempts
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn enter(&self, path: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        *state.attempts.entry(path.to_string()).or_default() += 1;
+        self.changed.notify_all();
+        while state.blocked.contains(path) {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+struct RetryGatedSerialBackend {
+    inner: Arc<FakeSerialBackend>,
+    gate: Arc<RetryOpenGate>,
+}
+
+impl SerialBackend for RetryGatedSerialBackend {
+    fn open_exclusive(
+        &self,
+        dev: &DevicePath,
+        cfg: &SerialConfig,
+    ) -> Result<Box<dyn SerialHandle>, OpenError> {
+        self.gate.enter(&dev.0);
+        self.inner.open_exclusive(dev, cfg)
+    }
+}
 
 fn rig_with_serial() -> (ServiceRig, Arc<FakeSerialBackend>, FakeDevice) {
     let serial = FakeSerialBackend::new();
@@ -27,6 +97,33 @@ fn rig_with_serial() -> (ServiceRig, Arc<FakeSerialBackend>, FakeDevice) {
     let backend: Arc<dyn SerialBackend> = serial.clone();
     let rig = ServiceRig::build_with_serial_backend(spec, Some(backend));
     (rig, serial, device)
+}
+
+fn rig_with_gated_serial() -> (
+    ServiceRig,
+    Arc<FakeSerialBackend>,
+    Arc<RetryOpenGate>,
+    FakeDevice,
+) {
+    let serial = FakeSerialBackend::new();
+    let device = serial.add_device(REAL_A);
+    install_shell_replies(&device);
+    let gate = Arc::new(RetryOpenGate::default());
+    let backend: Arc<dyn SerialBackend> = Arc::new(RetryGatedSerialBackend {
+        inner: serial.clone(),
+        gate: gate.clone(),
+    });
+    let spec = RigSpec {
+        yaml: format!(
+            "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
+        ),
+        devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".to_string()],
+    };
+    let rig = ServiceRig::build_with_serial_backend(spec, Some(backend));
+    (rig, serial, gate, device)
 }
 
 fn reset_shell_replies(device: &FakeDevice) {
@@ -201,4 +298,72 @@ fn i300_rpc_device_attach_takes_over_without_duplicate_open() {
     let recovered = session_from_list(&rig);
     assert_eq!(recovered["state"], PyValue::from("READY"));
     assert_eq!(recovered["reprobe_attempts"], PyValue::from(0));
+}
+
+#[test]
+fn i300_rpc_device_attach_takes_over_retry_open_inflight() {
+    let (rig, serial, gate, initial_device) = rig_with_gated_serial();
+    wait_ready(&rig, &initial_device);
+    let initial_attempts = gate.attempts(REAL_A);
+    assert_eq!(initial_attempts, 1, "初始 READY 應只開埠一次");
+
+    initial_device.remove();
+    wait_not_found_detached(&rig);
+    assert_eq!(gate.attempts(REAL_A), initial_attempts + 1);
+
+    let device = serial.add_device(REAL_A);
+    reset_shell_replies(&device);
+    gate.block(REAL_A);
+    for _ in 0..3 {
+        if gate.attempts(REAL_A) >= initial_attempts + 2 {
+            break;
+        }
+        rig.clock.advance(Duration::from_secs(1));
+        rig.mgr.on_tick();
+    }
+    wait_until("自動重試已進入受控開埠閘門", || {
+        gate.attempts(REAL_A) >= initial_attempts + 2
+    });
+    assert_eq!(session_from_list(&rig)["state"], PyValue::from("ATTACHING"));
+    assert_eq!(session_from_list(&rig)["reprobe_attempts"], PyValue::from(1));
+
+    let service = rig.svc.clone();
+    let params = match sw_proto::pyjson::loads(r#"{"selector":"COM0"}"#)
+        .expect("device.attach 參數 JSON")
+    {
+        PyValue::Dict(dict) => dict,
+        other => panic!("device.attach 參數必須是 dict：{other:?}"),
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let rpc_thread = std::thread::spawn(move || {
+        let _ = reply_tx.send(service.rpc("device.attach", &params));
+    });
+
+    let takeover_deadline = Instant::now() + Duration::from_secs(2);
+    let mut takeover_observed = false;
+    while Instant::now() < takeover_deadline {
+        if session_from_list(&rig)["reprobe_attempts"] == 0 {
+            takeover_observed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let attempts_while_blocked = gate.attempts(REAL_A);
+    gate.release(REAL_A);
+    wait_ready(&rig, &device);
+    // FakeClock 下推進 actor 的 custody poll，補收開埠已完成後的帳本終態。
+    rig.clock.advance(Duration::from_millis(500));
+    rig.mgr.on_tick();
+    // device.attach 的成功回覆會等 handle 完成 custody 移交給 bridge。
+    let response = reply_rx.recv_timeout(Duration::from_secs(5));
+
+    assert!(takeover_observed, "RPC device.attach 應在開埠仍受阻時接手重試");
+    assert_eq!(attempts_while_blocked, initial_attempts + 2, "接手不得另開第二個 handle");
+    let response = response.expect("device.attach 在開埠途中應回覆").expect("RPC 成功");
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
+    rpc_thread.join().expect("device.attach RPC 執行緒正常結束");
+
+    wait_ready(&rig, &device);
+    assert_eq!(gate.attempts(REAL_A), initial_attempts + 2);
+    assert_eq!(session_from_list(&rig)["state"], PyValue::from("READY"));
 }

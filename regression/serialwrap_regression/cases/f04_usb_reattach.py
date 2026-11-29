@@ -251,7 +251,6 @@ def _run(ctx: Any) -> CaseResult:
                     retry_observed = False
                     last_session = failed_session
                     recovery_samples: list[dict[str, Any]] = []
-                    previous_sample_at = manager_before_at
                     while time.monotonic() < ready_deadline:
                         last_session, current_selector, identity_error = _session_for_device(
                             ctx, device_by_id, "session-recovery-sample.json"
@@ -302,8 +301,14 @@ def _run(ctx: Any) -> CaseResult:
                             }
                         )
                         if last_session.get("state") == "READY":
-                            # READY 會清零 reprobe_attempts；跨越取樣間隔完成時，保存的 DETACHED→READY 狀態序列與
-                            # watcher 週期內逐次相同的完整 manager 快照，作為重試路徑證據，不只依賴瞬時計數欄位。
+                            # READY 會清零 reprobe_attempts；沒有先觀察到計數增加，就不能排除其他操作者 attach。
+                            if not retry_observed:
+                                result = _result(
+                                    "FAIL",
+                                    "恢復至 READY 前未觀察到自動重試次數增加，不能證明恢復來源",
+                                    "automatic_retry_unproven",
+                                )
+                                break
                             ctx.note(
                                 "session-recovery-samples.json",
                                 json.dumps(recovery_samples, ensure_ascii=False, sort_keys=True, default=str),

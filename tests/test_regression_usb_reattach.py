@@ -19,13 +19,20 @@ _TARGET = "/fake/by-id/dut"
 _OTHER = "/fake/by-id/other"
 
 
-def _session(com: str, by_id: str, state: str, *, last_error: str | None = None) -> dict:
+def _session(
+    com: str,
+    by_id: str,
+    state: str,
+    *,
+    last_error: str | None = None,
+    reprobe_attempts: int = 0,
+) -> dict:
     return {
         "com": com,
         "device_by_id": by_id,
         "state": state,
         "last_error": last_error,
-        "reprobe_attempts": 0,
+        "reprobe_attempts": reprobe_attempts,
     }
 
 
@@ -169,17 +176,21 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
                 _session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND),
                 _session("COM20", _OTHER, "READY"),
             ],
+            [
+                _session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1),
+                _session("COM20", _OTHER, "READY"),
+            ],
             [_session("COM0", _TARGET, "READY"), _session("COM20", _OTHER, "READY")],
         ],
-        [_devices(), _devices(), _devices()],
+        [_devices(), _devices(), _devices(), _devices()],
     )
     stable_result = case._run(_ctx(stable_sw))
     assert stable_result.verdict == "PASS"
     assert stable_sw.command_selectors == ["COM0"]
     assert actions == ["disconnect", "reconnect"]
-    # READY 已清零 attempts；狀態序列加上 watcher 週期內完整且不變的 manager 快照仍保留恢復證據。
-    assert stable_result.evidence["retry_attempt_sampled"] is False
-    assert len(stable_result.evidence["recovery_samples"]) == 1
+    # READY 會清零 attempts；在此之前須實際取樣到 retry 次數增加。
+    assert stable_result.evidence["retry_attempt_sampled"] is True
+    assert len(stable_result.evidence["recovery_samples"]) == 2
 
     actions.clear()
     changed_sw = _Sw(
@@ -197,4 +208,82 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
     assert changed_result.verdict == "FAIL"
     assert changed_result.reason_code == "manager_device_delta_during_recovery"
     assert changed_sw.command_selectors == []
+    assert actions == ["disconnect", "reconnect"]
+
+
+def test_f04_does_not_pass_when_ready_has_no_sampled_automatic_retry(monkeypatch):
+    actions: list[str] = []
+
+    def control(argv, **_kwargs):
+        actions.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(case.subprocess, "run", control)
+    # 模擬其他操作者在 NotFound 後呼叫 session attach；兩次取樣間直接由 DETACHED 變 READY。
+    manual_attach_sw = _Sw(
+        [
+            [_session("COM0", _TARGET, "READY")],
+            [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND)],
+            [_session("COM0", _TARGET, "READY")],
+        ],
+        [_devices(), _devices(), _devices()],
+    )
+    result = case._run(_ctx(manual_attach_sw))
+    assert result.verdict == "FAIL"
+    assert result.reason_code == "automatic_retry_unproven"
+    assert manual_attach_sw.command_selectors == []
+    assert actions == ["disconnect", "reconnect"]
+
+
+def test_f04_keeps_snapshot_gap_clock_across_reconnect(monkeypatch):
+    class ControlledClock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, _seconds):
+            self.now += 0.4
+
+    clock = ControlledClock()
+    actions: list[str] = []
+    snapshot_times: list[float] = []
+    original_snapshot = case._manager_snapshot
+
+    def tracked_snapshot(ctx, name):
+        result = original_snapshot(ctx, name)
+        snapshot_times.append(result[1])
+        return result
+
+    def control(argv, **_kwargs):
+        actions.append(argv[1])
+        if argv[1] == "reconnect":
+            clock.now += 0.4
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(case.subprocess, "run", control)
+    monkeypatch.setattr(case, "_manager_snapshot", tracked_snapshot)
+    monkeypatch.setattr(case.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(case.time, "sleep", clock.sleep)
+    sessions = [
+        [_session("COM0", _TARGET, "READY")],
+        [_session("COM0", _TARGET, "READY")],
+        [_session("COM0", _TARGET, "READY")],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND)],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1)],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1)],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1)],
+        [_session("COM0", _TARGET, "READY")],
+    ]
+    result = case._run(_ctx(_Sw(sessions, [_devices() for _ in sessions])))
+
+    assert result.verdict == "PASS"
+    assert clock.now > case._SAMPLE_GAP_LIMIT_S
+    snapshot_gaps = [right - left for left, right in zip(snapshot_times, snapshot_times[1:])]
+    assert len(snapshot_gaps) == 7
+    assert all(gap < case._SAMPLE_GAP_LIMIT_S for gap in snapshot_gaps)
+    gaps = [sample["sample_gap_s"] for sample in result.evidence["recovery_samples"]]
+    assert len(gaps) == 4
+    assert all(gap < case._SAMPLE_GAP_LIMIT_S for gap in gaps)
+    assert result.evidence["retry_attempt_sampled"] is True
     assert actions == ["disconnect", "reconnect"]
