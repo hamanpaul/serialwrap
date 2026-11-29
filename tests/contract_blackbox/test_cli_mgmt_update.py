@@ -64,17 +64,11 @@ HANDOFF_DRAIN_GRACE_S = 3.0
 DEVICE_RESCAN_WAIT_S = 1.1
 
 
-def _file_metadata_fingerprint(path: Path) -> str:
-    """重現 Rust journal 使用的 POSIX config 指紋，供回復黑箱核對。"""
+def _file_access_metadata_fingerprint(path: Path) -> str:
+    """讀取 journal 授權的 POSIX config owner/group/mode，不含時間戳。"""
     metadata = path.stat()
-
-    def timestamp(value_ns: int) -> str:
-        seconds, nanoseconds = divmod(value_ns, 1_000_000_000)
-        return f"{seconds}.{nanoseconds}"
-
     return (
-        f"uid={metadata.st_uid};gid={metadata.st_gid};mode={metadata.st_mode & 0o7777:04o};"
-        f"mtime={timestamp(metadata.st_mtime_ns)};ctime={timestamp(metadata.st_ctime_ns)}"
+        f"uid={metadata.st_uid};gid={metadata.st_gid};mode={metadata.st_mode & 0o7777:04o}"
     )
 
 
@@ -337,13 +331,13 @@ def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, s
         journal_path = Path(env["SERIALWRAP_INSTALL_ROOT"]) / "install-journal.json"
         journal_original = json.loads(journal_path.read_text(encoding="utf-8"))["original"]
         current_config_sha256 = hashlib.sha256(config_path.read_bytes()).hexdigest()
-        current_config_metadata = _file_metadata_fingerprint(config_path)
+        current_config_metadata = _file_access_metadata_fingerprint(config_path)
         assert current_config_sha256 == journal_original["config_written_sha256"], (
             "daemon 啟動不得把非預期內容寫入交易 config："
             f"current={current_config_sha256} journal={journal_original['config_written_sha256']}"
         )
         assert current_config_metadata == journal_original["config_written_metadata"], (
-            "daemon 啟動後 journal 必須綁定最新 config owner/group/mode/mtime/ctime："
+            "daemon 啟動後 journal 必須保留授權 config owner/group/mode："
             f"current={current_config_metadata} journal={journal_original['config_written_metadata']}"
         )
 

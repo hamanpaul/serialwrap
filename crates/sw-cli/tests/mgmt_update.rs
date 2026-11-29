@@ -6,8 +6,6 @@
 
 mod support;
 
-use std::path::PathBuf;
-
 use support::*;
 
 const IDLE_LIST: &str = "{\"ok\":true,\"sessions\":[{\"com\":\"COM0\",\"state\":\"READY\",\"foreground_busy\":false,\"outstanding_commands\":0,\"interactive_session_id\":null,\"recovering\":false}]}";
@@ -729,6 +727,7 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
             .with_config("supervision_mode: windows-task\n")
             .with_supervisor_state("windows-task", true, true)
             .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+            .with_new_daemon_reporting_version("0.4.0")
             .with_crash_at("stop_supervisor:before_effect");
         assert_eq!(t.run_from_bundle(&["setup"]).0, 137, "{damage}");
 
@@ -793,6 +792,12 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
         let actions_before_recovery = acts(&t);
 
         let recovered = t.recover().expect("residual journal");
+        if matches!(damage, "config-ctime" | "config-rewrite") {
+            assert!(recovered.ok, "{damage}: 時間戳變更不屬於授權指紋：{recovered:?}");
+            assert!(!recovered.journal_kept, "{damage}: 合法的同內容 config 寫回應完成復原");
+            assert!(t.journal_json().is_none(), "{damage}: 完成復原後須清除 journal");
+            continue;
+        }
         assert!(!recovered.ok, "{damage}: {recovered:?}");
         assert!(recovered.journal_kept, "{damage}: journal must remain");
         assert_eq!(recovered.reason.as_deref(), Some(expected_reason));
@@ -2374,13 +2379,10 @@ fn update_wal_unhealthy_reverts() {
 
         let (rc, out, _) = raced.run_from_bundle(&["setup", "--on-demand"]);
 
-        assert_eq!(rc, 2, "daemon 啟動期間的外部同內容重寫必須 fail closed：{out}");
-        let response = json(&out);
-        assert_eq!(s(&response, "reason"), "config_ownership_unknown", "{out}");
-        assert!(b(&dict(&response, "update"), "revert_pending"), "{out}");
-        assert!(raced.journal_json().is_some(), "外部重寫後必須保留 journal");
-        assert_eq!(raced.config_bytes(), config_before, "不得覆寫外部重寫的 config");
+        assert_eq!(rc, 0, "daemon 啟動後以相同內容重寫 config 不得阻止更新：{out}");
+        assert_eq!(raced.config_bytes(), config_before, "daemon 重寫後 config 內容須保持不變");
         assert_eq!(raced.config_rewrite_target(), Some(raced.config_path()));
+        assert!(raced.journal_json().is_none(), "health 與 endpoint 驗證完成後須清除 journal");
         let metadata_after = sw_pal::fs_ops::file_metadata_fingerprint(&raced.config_path(), true)
             .expect("取得競態後 config 指紋")
             .expect("POSIX config 指紋");
@@ -2388,12 +2390,6 @@ fn update_wal_unhealthy_reverts() {
             assert_eq!(fingerprint_field(&metadata_after, field), fingerprint_field(&metadata_before, field));
         }
         assert_ne!(fingerprint_field(&metadata_after, "ctime"), fingerprint_field(&metadata_before, "ctime"));
-        let staged_config = raced.root().root.join(".install-journal.daemon-config.yaml");
-        let spawn = raced.process().spawns().into_iter().next().expect("更新須啟動新版 daemon");
-        let (_, staged_path) = spawn.1.iter().find(|(key, _)| key == "SERIALWRAP_CONFIG")
-            .expect("交易啟動的 daemon 必須使用 config 快照");
-        assert_eq!(PathBuf::from(staged_path.as_os_str()), staged_config);
-        assert_eq!(std::fs::read(&staged_config).unwrap(), config_before, "快照須保留啟動前 config 位元組");
     }
 
     let t = TestEnv::windows()
@@ -2440,17 +2436,157 @@ fn update_wal_unhealthy_reverts() {
     let response = json(&out);
     assert_eq!(s(&response, "reason"), "wal_unhealthy");
     assert!(b(&dict(&response, "update"), "reverted"), "{out}");
-    assert_eq!(spawned.config_bytes(), config_before, "daemon 啟動不得重寫 journal 綁定的 config");
+    assert_eq!(spawned.config_bytes(), config_before, "合法回滾須還原正式 config");
     assert!(spawned.journal_json().is_none(), "合法回滾完成後必須清除 journal");
-    let staged_config = spawned.root().root.join(".install-journal.daemon-config.yaml");
-    assert_eq!(spawned.config_rewrite_target(), Some(staged_config.clone()));
-    let daemon_configs = spawned.process().spawns().into_iter().map(|(_, env, _)| {
-        let (_, value) = env.iter().find(|(key, _)| key == "SERIALWRAP_CONFIG")
-            .expect("交易啟動的 daemon 必須使用 config 快照");
-        PathBuf::from(value.as_os_str())
-    }).collect::<Vec<_>>();
-    assert!(!daemon_configs.is_empty(), "回滾流程必須啟動 daemon");
-    assert!(daemon_configs.iter().all(|path| path == &staged_config), "daemon 必須使用交易 config 快照：{daemon_configs:?}");
+    assert_eq!(spawned.config_rewrite_target(), Some(spawned.config_path()));
+    let daemon_spawns = spawned.process().spawns();
+    assert!(!daemon_spawns.is_empty(), "回滾流程必須啟動 daemon");
+    assert!(daemon_spawns.iter().all(|(_, env, _)| {
+        env.iter().all(|(key, value)| key != "SERIALWRAP_CONFIG"
+            || !value.to_string_lossy().contains("install-journal.daemon-config.yaml"))
+    }), "daemon 不得收到 inst4-f8 的隔離 config 路徑");
+}
+
+#[test]
+fn inst4_f9_daemon_env_config_override_survives_upgrade_and_rollback() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_config("supervision_mode: on-demand\n")
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let daemon_config = t.home().join("daemon-config.yaml");
+    let daemon_config_bytes = b"windows:\n  exclude_coms:\n    - COM7\n";
+    t.write_file(&daemon_config, daemon_config_bytes);
+    let env_file = t.home().join("OPI.env");
+    t.write_file(
+        &env_file,
+        format!("export SERIALWRAP_CONFIG='{}'\n", daemon_config.display()).as_bytes(),
+    );
+    let env_path = env_file.display().to_string();
+    let loaded_env = format!("SERIALWRAP_CONFIG={}\0", daemon_config.display());
+    let t = t
+        .with_var("SERIALWRAP_DAEMON_ENV_FILE", &env_path)
+        .with_command_raw(
+            &[
+                "bash",
+                "-lc",
+                "set -a && source \"$1\" >/dev/null && env -0",
+                "serialwrap",
+                &env_path,
+            ],
+            0,
+            loaded_env.as_bytes(),
+            b"",
+        );
+
+    let (upgrade_rc, upgrade_out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(upgrade_rc, 0, "升級失敗：{upgrade_out}");
+    assert_eq!(std::fs::read(&daemon_config).unwrap(), daemon_config_bytes);
+    let upgrade_spawn = t.process().spawns().into_iter().next().expect("升級應啟動 daemon");
+    let (_, upgrade_config) = upgrade_spawn
+        .1
+        .iter()
+        .find(|(key, _)| key == "SERIALWRAP_CONFIG")
+        .expect("升級 daemon 環境須保留 SERIALWRAP_CONFIG");
+    assert_eq!(upgrade_config, &daemon_config.as_os_str(), "升級 daemon 須讀取 OPI.env 指定的 config");
+
+    let (rollback_rc, rollback_out, _) = t.run_from_bundle(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "回滾失敗：{rollback_out}");
+    assert_eq!(std::fs::read(&daemon_config).unwrap(), daemon_config_bytes, "回滾須保留 COM7 排除設定");
+    let daemon_configs = t
+        .process()
+        .spawns()
+        .into_iter()
+        .map(|(_, env, _)| {
+            env.iter()
+                .find(|(key, _)| key == "SERIALWRAP_CONFIG")
+                .expect("每次 daemon 啟動都須帶 SERIALWRAP_CONFIG")
+                .1
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert!(daemon_configs.len() >= 2, "升級與回滾都須啟動 daemon：{daemon_configs:?}");
+    assert!(daemon_configs.iter().all(|value| value == daemon_config.as_os_str()), "升級與回滾都須保留 daemon 環境檔的 config 來源：{daemon_configs:?}");
+}
+
+#[test]
+fn inst4_f9_failed_update_restarts_daemon_when_original_config_was_absent() {
+    let old_status = health_status(5252, "0.4.0", true);
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &["{\"ok\":false}", &old_status]);
+    assert!(!t.config_path().exists(), "測試前正式 config 必須不存在");
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 2, "目標 daemon health 失敗仍須回報更新失敗：{out}");
+    let report = json(&out);
+    assert!(b(&dict(&report, "update"), "reverted"), "原 daemon 復原應完成：{out}");
+    assert!(!b(&dict(&report, "update"), "revert_pending"), "合法的 config 不存在狀態不得留下待復原：{out}");
+    assert!(!t.config_path().exists(), "復原後 config 不存在須與原始狀態一致");
+    assert!(t.journal_json().is_none(), "合法復原完成後必須清除 journal");
+    assert_eq!(t.process().spawn_count(), 2, "需啟動新版後再重啟舊 daemon");
+}
+
+#[test]
+fn inst4_f9_external_config_created_before_restore_start_is_rejected() {
+    let old_status = health_status(5252, "0.4.0", true);
+    let external_config = b"windows:\n  exclude_coms: [COM7]\n";
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &["{\"ok\":false}", &old_status])
+        .with_config_changed_at("restore_config:before_start", external_config);
+    assert!(!t.config_path().exists(), "測試前正式 config 必須不存在");
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 2, "更新失敗須維持失敗狀態：{out}");
+    let report = json(&out);
+    assert!(!b(&dict(&report, "update"), "reverted"), "外部新建 config 不得被當成合法不存在狀態：{out}");
+    assert!(b(&dict(&report, "update"), "revert_pending"), "外部新建 config 必須 fail closed 並保留 journal：{out}");
+    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "外部新建 config 的交錯必須在驗證前實際注入");
+    assert_eq!(std::fs::read(t.config_path()).unwrap(), external_config, "外部 config 不得被覆寫");
+    assert!(t.journal_json().is_some(), "驗證拒絕後必須保留 journal");
+    assert_eq!(t.process().spawn_count(), 1, "拒絕外部 config 後不得啟動舊 daemon");
+}
+
+#[test]
+fn inst4_f9_supervised_rollback_accepts_daemon_rewriting_restored_config() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_installed(CURRENT_VERSION)
+        .with_current(CURRENT_VERSION, Some("0.4.0"))
+        .with_supervisor_state("systemd-user", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version("0.4.0")
+        .with_daemon_config_rewritten_at("start_and_verify:daemon_ready");
+    t.with_previous_backup_mode("systemd-user");
+    let config_before = t.config_bytes();
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--rollback"]);
+
+    assert_eq!(rc, 0, "監管模式回滾須容許舊 daemon 寫回已驗證的 config：{out}");
+    assert_eq!(t.config_bytes(), config_before, "daemon 寫回相同 endpoint 不得改變 config 內容");
+    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "測試須確認 daemon 寫回正式 config");
+    assert!(t.journal_json().is_none(), "回滾完成後必須清除 journal");
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        "0.4.0"
+    );
 }
 
 #[test]

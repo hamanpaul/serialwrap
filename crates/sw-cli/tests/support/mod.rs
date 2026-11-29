@@ -548,7 +548,7 @@ pub struct TestEnv {
     read_fault: FsReadFault,
     uart_operations: Option<Arc<std::sync::atomic::AtomicUsize>>,
     config_rewrite_on_read: Arc<Mutex<Option<ConfigRewriteOnRead>>>,
-    config_rewrite_hook: Option<(String, Vec<PathBuf>, Vec<u8>)>,
+    config_rewrite_hook: Option<(String, Vec<PathBuf>, Option<Vec<u8>>)>,
     config_rewrite_target: Arc<Mutex<Option<PathBuf>>>,
     clock: Arc<FakeClock>,
     rpc: Arc<FakeRpcConnector>,
@@ -821,16 +821,24 @@ impl TestEnv {
     pub fn with_config_rewritten_at(mut self, point: &str) -> Self {
         let path = self.config_path();
         let contents = std::fs::read(&path).expect("讀取競態測試的 config");
-        self.config_rewrite_hook = Some((point.to_string(), vec![path], contents));
+        self.config_rewrite_hook = Some((point.to_string(), vec![path], Some(contents)));
         self
     }
 
-    /// 在 daemon 寫入 config 的同步點重寫其實際路徑；舊路徑為正式 config，新路徑為交易快照。
+    /// 在指定更新測試鉤子中以外部位元組寫入正式 config，覆蓋檔案修改與新建競態。
+    pub fn with_config_changed_at(mut self, point: &str, contents: &[u8]) -> Self {
+        self.config_rewrite_hook = Some((
+            point.to_string(),
+            vec![self.config_path()],
+            Some(contents.to_vec()),
+        ));
+        self
+    }
+
+    /// 在 daemon 寫入 config 的同步點，以當下正式 config 位元組重寫同一路徑。
     pub fn with_daemon_config_rewritten_at(mut self, point: &str) -> Self {
         let canonical = self.config_path();
-        let staged = self.root().root.join(".install-journal.daemon-config.yaml");
-        let contents = std::fs::read(&canonical).expect("讀取 daemon config 競態測試資料");
-        self.config_rewrite_hook = Some((point.to_string(), vec![staged, canonical], contents));
+        self.config_rewrite_hook = Some((point.to_string(), vec![canonical], None));
         self
     }
 
@@ -2600,8 +2608,16 @@ impl TestEnv {
             let target = Arc::clone(&self.config_rewrite_target);
             let callback: Box<dyn FnOnce()> = Box::new(move || {
                 std::thread::sleep(std::time::Duration::from_millis(10));
-                let path = paths.iter().find(|path| path.exists()).expect("daemon config 路徑存在");
-                std::fs::write(path, contents).expect("同內容重寫 daemon config");
+                let path = paths
+                    .iter()
+                    .find(|path| path.exists())
+                    .or_else(|| paths.first())
+                    .expect("config 競態測試至少要有一個路徑");
+                let bytes = contents
+                    .as_ref()
+                    .map(|bytes| bytes.to_vec())
+                    .unwrap_or_else(|| std::fs::read(path).expect("讀取 daemon config 當前位元組"));
+                std::fs::write(path, bytes).expect("重寫 daemon config");
                 *target.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
             });
             (point, callback)

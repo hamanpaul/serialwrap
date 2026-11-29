@@ -3801,7 +3801,7 @@ fn inst4_f2_interrupted_recovery_refuses_modified_existing_config() {
     assert_eq!(t.journal_bytes().as_deref(), Some(journal_before.as_slice()), "安全停止時 journal 必須原樣保留");
 }
 
-/// inst4-f3：中斷後 config ctime 改變時，即使內容與 mode 回到原樣也必須 fail closed。
+/// inst4-f3：交易授權指紋不含 ctime；只有 ctime 改變時，復原仍須完成。
 #[cfg(all(test, unix))]
 #[test]
 fn inst4_f3_interrupted_recovery_refuses_config_ctime_changed_after_chmod_roundtrip() {
@@ -3811,6 +3811,7 @@ fn inst4_f3_interrupted_recovery_refuses_config_ctime_changed_after_chmod_roundt
         .with_installed("0.4.0")
         .with_current("0.4.0", None)
         .with_bundle(CURRENT_VERSION)
+        .with_new_daemon_reporting_version("0.4.0")
         .with_crash_at("entries_switching:after_effect");
     posix_set_file_mode(&t.config_path(), 0o640);
 
@@ -3825,6 +3826,7 @@ fn inst4_f3_interrupted_recovery_refuses_config_ctime_changed_after_chmod_roundt
         .expect("讀取 config metadata")
         .expect("POSIX metadata 應可用");
     let journal_before = t.journal_bytes().expect("交易中斷後必須留下 journal");
+    assert!(!journal_before.is_empty(), "注入中斷必須留下可復原 journal");
 
     // chmod 兩次只留下 ctime 變化；內容、mode、owner/group 與 mtime 維持原樣。
     posix_set_file_mode(&t.config_path(), mode_before ^ 0o100);
@@ -3841,14 +3843,13 @@ fn inst4_f3_interrupted_recovery_refuses_config_ctime_changed_after_chmod_roundt
     assert_ne!(metadata_after, metadata_before, "chmod 後改回必須留下不同 ctime");
 
     t.clear_crash();
-    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    let recovered = t.recover().expect("ctime-only 變更後必須執行 journal 復原");
 
-    assert_eq!(rc, 2, "無法確認 config 歸屬時 setup 必須安全停止：{out} {err}");
-    assert!(out.contains("config_ownership_unknown"), "應回既有 config 歸屬錯誤碼：{out}");
-    assert!(err.contains("config") && err.contains("journal"), "stderr 應說明 config 與 journal 保留狀態：{err}");
-    assert_eq!(std::fs::read(t.config_path()).expect("安全停止不得改寫 config"), config_before);
-    assert_eq!(posix_file_mode(&t.config_path()), mode_before, "安全停止不得改寫使用者 mode");
-    assert_eq!(t.journal_bytes().as_deref(), Some(journal_before.as_slice()), "安全停止時 journal 必須原樣保留");
+    assert!(recovered.ok, "ctime-only 變更不得阻止 journal 復原：{recovered:?}");
+    assert!(!recovered.journal_kept, "ctime-only 變更後復原成功須移除 journal");
+    assert_eq!(std::fs::read(t.config_path()).expect("復原後 config 必須存在"), config_before);
+    assert_eq!(posix_file_mode(&t.config_path()), mode_before, "復原須保留原 config mode");
+    assert!(t.journal_bytes().is_none(), "ctime-only 變更後復原成功須清除 journal");
 }
 
 /// inst4-f2 V051-a0b00f2-2：切換失敗後回復既有 POSIX config 的內容與 mode。

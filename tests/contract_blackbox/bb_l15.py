@@ -106,10 +106,16 @@ def update_bundles() -> tuple[Path, Path]:
         _bundle_pair = bundles
         return _bundle_pair
 
-    # 暫存 bundle 根須與 worktree 無關；避免長 worktree 路徑污染 daemon 的 AF_UNIX endpoint 長度。
-    _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=tempfile.gettempdir())
+    # bundle 與 Cargo 產物沿用呼叫端指定的專用 target；runtime fixture 的短路徑仍由 tmp_path 提供。
+    configured_target = os.environ.get("CARGO_TARGET_DIR")
+    if configured_target:
+        cargo_target = Path(configured_target).resolve()
+        cargo_target.mkdir(parents=True, exist_ok=True)
+        _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=cargo_target)
+    else:
+        _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=tempfile.gettempdir())
+        cargo_target = Path(_bundle_work.name) / "cargo-target"
     root = Path(_bundle_work.name)
-    cargo_target = root / "cargo-target"
     script = ROOT / "scripts" / "rust" / "mkbundle.sh"
     outputs: list[Path] = []
     for version in (OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION):

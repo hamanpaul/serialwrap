@@ -1,6 +1,5 @@
 //! `setup --rollback`、update 與 `recover_journal`（§12.1；P4-T12 承接）。
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -855,9 +854,11 @@ pub struct OriginalSnapshot {
     pub config_sha256: Option<String>,
     /// 原始 config 的 POSIX owner/group/mode/mtime；只供 snapshot 驗證，不授權中斷復原覆寫。
     pub config_original_metadata: Option<String>,
+    /// 記錄最近一次交易 config 狀態是否存在；`None` 表示舊 journal 未記錄此狀態。
+    pub config_written_existed: Option<bool>,
     /// 記錄交易目前預期的 config 內容，供復原確認檔案仍處於交易狀態。
     pub config_written_sha256: Option<String>,
-    /// 最後一次交易寫入時的 POSIX owner/group/mode/mtime/ctime，供中斷復原確認檔案仍處於交易狀態。
+    /// 最後一次交易寫入時的 POSIX owner/group/mode；時間戳不屬於授權指紋。
     pub config_written_metadata: Option<String>,
     pub supervisor: SupervisorSnapshot,
     pub daemon: Option<DaemonSnapshot>,
@@ -944,40 +945,68 @@ fn config_metadata_fingerprint(path: &Path, include_ctime: bool) -> Result<Optio
         .map_err(|error| layout_io(path, error.py_message))
 }
 
+fn config_access_metadata(value: &str) -> Option<String> {
+    let field = |name: &str| {
+        value
+            .split(';')
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    Some(format!(
+        "uid={};gid={};mode={}",
+        field("uid")?,
+        field("gid")?,
+        field("mode")?
+    ))
+}
+
+fn config_access_metadata_fingerprint(path: &Path) -> Result<Option<String>, LayoutError> {
+    config_metadata_fingerprint(path, false).map(|fingerprint| {
+        fingerprint.and_then(|value| config_access_metadata(&value))
+    })
+}
+
+fn config_access_metadata_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
+    match (actual.and_then(config_access_metadata), expected.and_then(config_access_metadata)) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn verify_transaction_config(
     ctx: &CliCtx<'_>,
     original: &OriginalSnapshot,
     recorded: &Path,
 ) -> Result<(), (&'static str, String)> {
     let exists = ctx.p.fs.exists(recorded);
-    if !exists {
-        if original.config_existed == Some(true) {
-            return Err(("config_ownership_unknown", format!(
-                "原交易前 config 存在，但目前檔案已不存在：{}；保留 journal，未修改檔案",
-                recorded.display()
-            )));
-        }
-        return Ok(());
-    }
-    let Some(expected) = original.config_written_sha256.as_deref() else {
-        return Err(("config_ownership_unknown", format!(
-            "目前 config 沒有交易寫入 SHA-256 可供確認：{}；保留 journal，未修改檔案",
+    let expected = match (
+        original.config_written_existed,
+        original.config_written_sha256.as_deref(),
+        original.config_written_metadata.as_deref(),
+        exists,
+    ) {
+        (Some(false), None, None, false) => return Ok(()),
+        (Some(true), Some(expected), _, true) => expected,
+        _ => return Err(("config_ownership_unknown", format!(
+            "目前 config 存在狀態與交易記錄不一致或 journal 未記錄：{}；保留 journal，未修改檔案",
             recorded.display()
-        )));
+        ))),
     };
     let actual = hash_path(ctx, recorded).map_err(|error| {
         ("config_ownership_unknown", format!("無法確認交易 config：{error}；保留 journal，未修改檔案"))
     })?;
-    let actual_metadata = config_metadata_fingerprint(recorded, true).map_err(|error| {
+    let actual_metadata = config_access_metadata_fingerprint(recorded).map_err(|error| {
         ("config_ownership_unknown", format!("無法確認 config owner/group/mode：{error}；保留 journal，未修改檔案"))
     })?;
-    if actual == expected && actual_metadata == original.config_written_metadata {
+    if actual == expected
+        && config_access_metadata_matches(actual_metadata.as_deref(), original.config_written_metadata.as_deref())
+    {
         return Ok(());
     }
     let detail = if actual != expected {
-        "目前 config 內容或 owner/group/mode/ctime 與交易記錄不一致"
+        "目前 config 內容與交易記錄不一致"
     } else {
-        "目前 config owner/group/mode/ctime 與交易記錄不一致"
+        "目前 config owner/group/mode 與交易記錄不一致"
     };
     Err(("config_ownership_unknown", format!("{detail}：{}；保留 journal，未修改檔案", recorded.display())))
 }
@@ -990,39 +1019,41 @@ fn record_transaction_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut
     if path != recorded {
         return Err(layout_io(&path, format!("當次 SERIALWRAP_CONFIG 路徑與交易 journal 不一致：{}", recorded.display())));
     }
-    original.config_written_sha256 = if ctx.p.fs.exists(&recorded) {
+    let exists = ctx.p.fs.exists(&recorded);
+    original.config_written_existed = Some(exists);
+    original.config_written_sha256 = if exists {
         let bytes = ctx.p.fs.read(&recorded).map_err(|error| layout_io(&recorded, error.py_message))?;
         Some(sha256_hex(&bytes))
     } else {
         None
     };
-    original.config_written_metadata = if ctx.p.fs.exists(&recorded) {
-        config_metadata_fingerprint(&recorded, true)?
+    original.config_written_metadata = if exists {
+        config_access_metadata_fingerprint(&recorded)?
     } else {
         None
     };
     write_journal(ctx, root, journal)
 }
 
-/// endpoint 應由交易在 daemon 啟動前寫入；啟動期間 config 指紋改變時不得推定寫入者是 daemon。
+/// daemon 啟動前驗證 journal 記錄的 config 狀態；不以時間戳推定寫入者。
 fn verify_daemon_start_config(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Result<(), String> {
     let config_path = journal_config_path(ctx, original).map_err(|(_, message)| message)?;
-    if !ctx.p.fs.exists(&config_path) {
-        return Err(format!("daemon 啟動後交易 config 不存在：{}；保留 journal", config_path.display()));
-    }
-    let Some(expected_sha256) = original.config_written_sha256.as_deref() else {
-        return Err(format!("daemon 啟動後 config 沒有交易寫入 SHA-256：{}；保留 journal", config_path.display()));
-    };
-    let actual_sha256 = hash_path(ctx, &config_path).map_err(|error| error.to_string())?;
-    if actual_sha256 != expected_sha256 {
-        return Err(format!("daemon 啟動後 config 內容與交易記錄不一致：{}；保留 journal", config_path.display()));
-    }
-    let actual_metadata = config_metadata_fingerprint(&config_path, true).map_err(|error| error.to_string())?;
-    match (original.config_written_metadata.as_deref(), actual_metadata.as_deref()) {
-        (None, None) => Ok(()),
-        (Some(previous), Some(current)) if previous == current => Ok(()),
+    let exists = ctx.p.fs.exists(&config_path);
+    match (original.config_written_existed, original.config_written_sha256.as_deref(), original.config_written_metadata.as_deref(), exists) {
+        (Some(false), None, None, false) => Ok(()),
+        (Some(true), Some(expected_sha256), expected_metadata, true) => {
+            let actual_sha256 = hash_path(ctx, &config_path).map_err(|error| error.to_string())?;
+            if actual_sha256 != expected_sha256 {
+                return Err(format!("啟動前 config 內容與 journal 不一致：{}；保留 journal", config_path.display()));
+            }
+            let actual_metadata = config_access_metadata_fingerprint(&config_path).map_err(|error| error.to_string())?;
+            if !config_access_metadata_matches(actual_metadata.as_deref(), expected_metadata) {
+                return Err(format!("啟動前 config owner/group/mode 與 journal 不一致：{}；保留 journal", config_path.display()));
+            }
+            Ok(())
+        }
         _ => Err(format!(
-            "daemon 啟動後 config owner/group/mode/mtime/ctime 不符合交易寫入條件：{}；保留 journal",
+            "啟動前 config 存在狀態與 journal 不一致：{}；保留 journal",
             config_path.display()
         )),
     }
@@ -1060,7 +1091,7 @@ pub fn persist_original_snapshot(
         None
     };
     let config_written_metadata = if config_existed {
-        config_metadata_fingerprint(&config_path, true)?
+        config_access_metadata_fingerprint(&config_path)?
     } else {
         None
     };
@@ -1110,6 +1141,7 @@ pub fn persist_original_snapshot(
         config_existed: Some(config_existed),
         config_sha256: config_sha256.clone(),
         config_original_metadata,
+        config_written_existed: Some(config_existed),
         config_written_sha256: config_sha256,
         config_written_metadata,
         supervisor: sup.clone(),
@@ -2398,32 +2430,34 @@ fn execute_change_with_restore(
     }
     let first_install = op == "install";
     let verify_selected_endpoint = first_install && auto_selected_port;
-    let mut started = start_and_verify(
-        ctx,
-        &root,
-        target_mode,
-        &target_endpoint,
-        verify_selected_endpoint || original.daemon.is_some(),
-        verify_selected_endpoint || original.daemon.is_some(),
-        &manifest,
-        with_sudo,
-        original.daemon.as_ref(),
-    );
     let daemon_start_requested = verify_selected_endpoint || original.daemon.is_some();
-    if started.is_ok() && daemon_start_requested {
-        let check = journal.original.as_ref()
+    let start_config_check = if op == "rollback" && daemon_start_requested {
+        journal.original.as_ref()
             .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())
-            .and_then(|original| verify_daemon_start_config(ctx, original));
-        if let Err(message) = check {
-            started = Err(OpFailure {
-                code: ErrorCode::InternalError.as_str(),
-                phase: "update_start_and_verify",
-                reason: Some("config_ownership_unknown"),
-                message: Some(message),
-                detail: PyDict::new(),
-            });
-        }
-    }
+            .and_then(|original| verify_daemon_start_config(ctx, original))
+    } else {
+        Ok(())
+    };
+    let started = match start_config_check {
+        Ok(()) => start_and_verify(
+            ctx,
+            &root,
+            target_mode,
+            &target_endpoint,
+            daemon_start_requested,
+            daemon_start_requested,
+            &manifest,
+            with_sudo,
+            original.daemon.as_ref(),
+        ),
+        Err(message) => Err(OpFailure {
+            code: ErrorCode::InternalError.as_str(),
+            phase: "update_start_and_verify",
+            reason: Some("config_ownership_unknown"),
+            message: Some(message),
+            detail: PyDict::new(),
+        }),
+    };
     crash_if("start_and_verify:started");
     test_pause_after("start_and_verify:started");
     let started = test_force_verify_failure(started);
@@ -3357,8 +3391,6 @@ fn journal_failure(mut report: UpdateReport, step: StepName, journal_step: &'sta
 }
 
 fn clear_journal(ctx: &CliCtx<'_>, root: &InstallRoot, _journal: &Journal) {
-    let daemon_config = daemon_config_snapshot_path(root);
-    if ctx.p.fs.exists(&daemon_config) { let _ = ctx.p.fs.remove_file(&daemon_config); }
     let path = root.root.join("install-journal.json");
     if ctx.p.fs.exists(&path) { let _ = ctx.p.fs.remove_file(&path); }
     let capture = legacy_capture_path(root);
@@ -3743,6 +3775,18 @@ fn parse_original(value: &PyDict) -> Result<OriginalSnapshot, String> {
         config_existed: optional_bool_field(value, "config_existed")?,
         config_sha256: optional_string_field(value, "config_sha256")?,
         config_original_metadata: optional_string_field(value, "config_original_metadata")?,
+        config_written_existed: if value.get("config_written_existed").is_some() {
+            optional_bool_field(value, "config_written_existed")?
+        } else if optional_string_field(value, "config_written_sha256")?.is_some() {
+            Some(true)
+        } else if optional_bool_field(value, "config_existed")? == Some(false)
+            && optional_string_field(value, "config_sha256")?.is_none()
+            && optional_string_field(value, "config_written_metadata")?.is_none()
+        {
+            Some(false)
+        } else {
+            None
+        },
         config_written_sha256: optional_string_field(value, "config_written_sha256")?,
         config_written_metadata: optional_string_field(value, "config_written_metadata")?,
         supervisor,
@@ -3885,12 +3929,6 @@ fn finish_recovery(
     backup_used: bool,
     restored: PyDict,
 ) -> Option<RecoveryReport> {
-    let daemon_config = daemon_config_snapshot_path(root);
-    if ctx.p.fs.exists(&daemon_config) {
-        if let Err(error) = ctx.p.fs.remove_file(&daemon_config) {
-            return Some(recovery_error(journal.step.as_str(), ErrorCode::InternalError.as_str(), "snapshot_cleanup_failed", error.py_message));
-        }
-    }
     if ctx.p.fs.exists(journal_path) {
         if let Err(error) = ctx.p.fs.remove_file(journal_path) {
             return Some(recovery_error(journal.step.as_str(), ErrorCode::InternalError.as_str(), "journal_cleanup_failed", error.py_message));
@@ -4084,17 +4122,19 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
                 return Err("原始 config snapshot owner/group/mode 與 journal 不一致".into());
             }
             let current_bytes = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
-            let current_metadata = config_metadata_fingerprint(&config_path, false)
+            let current_metadata = config_access_metadata_fingerprint(&config_path)
                 .map_err(|error| error.to_string())?;
-            if sha256_hex(&current_bytes) != expected || current_metadata != original.config_original_metadata {
+            if sha256_hex(&current_bytes) != expected
+                || !config_access_metadata_matches(current_metadata.as_deref(), original.config_original_metadata.as_deref())
+            {
                 copy_replace_owner_group(ctx, &original_config, &config_path).map_err(|error| error.to_string())?;
                 let restored = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
                 if sha256_hex(&restored) != expected {
                     return Err("還原後的 config.yaml 與原始快照不一致".into());
                 }
-                let restored_metadata = config_metadata_fingerprint(&config_path, false)
+                let restored_metadata = config_access_metadata_fingerprint(&config_path)
                     .map_err(|error| error.to_string())?;
-                if restored_metadata != original.config_original_metadata {
+                if !config_access_metadata_matches(restored_metadata.as_deref(), original.config_original_metadata.as_deref()) {
                     return Err("還原後 config owner/group/mode 與 journal 不一致".into());
                 }
                 config_transaction_write = true;
@@ -4111,8 +4151,7 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
         }
         _ => return Err("journal 的 config 原始存在狀態與 SHA-256 不一致".into()),
     }
-    // 復原寫入本身會建立新 ctime。先驗證內容與權限後，立即記錄這次交易寫入的指紋；
-    // 若 journal 更新失敗，下一次復原會因舊 ctime 不符而 fail closed。
+    // 復原寫入本身會建立新時間戳；立即記錄內容與 owner/group/mode，時間戳不作為授權依據。
     if config_transaction_write {
         record_transaction_config(ctx, root, journal).map_err(|error| error.to_string())?;
     }
@@ -4263,44 +4302,6 @@ fn journal_snapshot_path(root: &InstallRoot) -> PathBuf {
     root.root.join("install-journal.snapshot")
 }
 
-fn daemon_config_snapshot_path(root: &InstallRoot) -> PathBuf {
-    root.root.join(".install-journal.daemon-config.yaml")
-}
-
-/// 子行程只在交易專用 config 快照寫 endpoint，保護 journal 綁定的 config 指紋。
-fn stage_daemon_config(
-    ctx: &CliCtx<'_>,
-    root: &InstallRoot,
-    daemon_env: &mut Vec<(OsString, OsString)>,
-) -> Result<(), String> {
-    let source = PathBuf::from(endpoint_resolve::config_read_path(ctx));
-    let contents = if ctx.p.fs.exists(&source) {
-        ctx.p.fs.read(&source).map_err(|error| {
-            format!("無法讀取 daemon config {}：{}", source.display(), error.py_message)
-        })?
-    } else {
-        Vec::new()
-    };
-    let staged = daemon_config_snapshot_path(root);
-    ctx.p
-        .fs
-        .atomic_write(&staged, &contents, Some(0o600))
-        .map_err(|error| {
-            format!(
-                "無法建立交易 daemon config 快照 {}：{}",
-                staged.display(),
-                error.py_message
-            )
-        })?;
-    let key = OsString::from("SERIALWRAP_CONFIG");
-    if let Some((_, value)) = daemon_env.iter_mut().find(|(name, _)| name == &key) {
-        *value = staged.as_os_str().to_owned();
-    } else {
-        daemon_env.push((key, staged.as_os_str().to_owned()));
-    }
-    Ok(())
-}
-
 fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Result<sw_pal::traits::ChildHandle, String> {
     let profile_dir = ctx.paths.profile_dir.clone();
     let located = crate::commands::daemon_cmd::locate_daemon_argv(ctx).ok();
@@ -4322,9 +4323,8 @@ fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Res
         "--lock".into(), ctx.paths.lock_path.clone(),
     ]);
     let env_files = crate::commands::daemon_cmd::resolve_daemon_start_env_files(ctx, &profile_dir);
-    let (mut daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
+    let (daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
         .map_err(|failure| format!("無法載入 daemon 環境 {}：{}", failure.path, failure.message))?;
-    stage_daemon_config(ctx, root, &mut daemon_env)?;
     ctx.p.process.spawn_daemon(&argv, &daemon_env, true)
         .map_err(|error| format!("DAEMON_EXITED:{}", error.py_message))
 }
@@ -4359,6 +4359,12 @@ fn verify_restored(
     let (_, manifest) = read_manifest_if_present(ctx, &directory)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "原始版本缺少 release-manifest.json".to_string())?;
+    if should_start && start_if_needed {
+        run_test_hook("restore_config:before_start");
+        let journal_original = journal.original.as_ref()
+            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())?;
+        verify_daemon_start_config(ctx, journal_original)?;
+    }
     let measured = start_and_verify(ctx, root, &original.supervisor.mode, &original.supervisor.endpoint,
         should_start, start_if_needed, &manifest, false, original.daemon.as_ref())
         .map_err(|failure| {
@@ -4371,11 +4377,6 @@ fn verify_restored(
                 format!("{}: {message}{expected}{actual}", failure.reason.unwrap_or("restore_verify_failed"))
             }
         })?;
-    if should_start && start_if_needed {
-        let journal_original = journal.original.as_ref()
-            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())?;
-        verify_daemon_start_config(ctx, journal_original)?;
-    }
     if let Some(version) = measured.get("daemon_version").cloned() {
         restored.insert("daemon_version", version);
     }
@@ -4781,6 +4782,7 @@ fn original_value(original: &OriginalSnapshot) -> PyValue {
         ("config_path".into(), opt_str(original.config_path.as_deref())),
         ("config_sha256".into(), opt_str(original.config_sha256.as_deref())),
         ("config_original_metadata".into(), opt_str(original.config_original_metadata.as_deref())),
+        ("config_written_existed".into(), original.config_written_existed.map(PyValue::Bool).unwrap_or(PyValue::Null)),
         ("config_written_sha256".into(), opt_str(original.config_written_sha256.as_deref())),
         ("config_written_metadata".into(), opt_str(original.config_written_metadata.as_deref())),
         ("current".into(), current_value(original.current.as_ref())),
