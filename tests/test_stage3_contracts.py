@@ -14,6 +14,10 @@ ACC = ROOT / "tests" / "acceptance"
 EVIDENCE = ROOT / "docs" / "rust-refactor" / "evidence"
 DENOMINATORS = EVIDENCE / "denominators"
 SEED_REVISION = "59d8c7f1eb7de1ae2a90cefd6df21ce945d695d2"
+RUST_DAEMON_DOCTOR_NODEID = (
+    "tests/contract_blackbox/test_cli_mgmt_doctor.py::"
+    "test_doctor_wal_dir_tracks_real_daemon_restart_config_edit_and_cwd"
+)
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -114,6 +118,10 @@ def test_l1_items_have_frozen_nodeid_sets():   # R5-F3，failing-first：L1 出�
         "S3-L1-RELEASE-CONTRACT-LINUX": "s3_release_contract", "S3-L1-RELEASE-CONTRACT-WINDOWS": "s3_release_contract"}
     assert all(n.startswith("tests/contract_blackbox/") for p in ("linux", "windows")
                for n in lock["s3_release_contract"][p]["nodeids"])
+    assert RUST_DAEMON_DOCTOR_NODEID not in lock["s1b_20groups"]["linux"]["nodeids"]
+    assert RUST_DAEMON_DOCTOR_NODEID in lock["s3_release_contract"]["linux"]["nodeids"]
+    driver = (ROOT / "scripts/rust/stage1_exit_driver.sh").read_text(encoding="utf-8")
+    assert f'--deselect="{RUST_DAEMON_DOCTOR_NODEID}"' not in driver
 
 
 def test_reason_codes_cover_sources_and_do_not_collide():

@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-24 依 OD-111／OD-112（inst4）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-24 依 OD-111／OD-112（inst4）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 26
+revision: 27
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -300,6 +300,110 @@ changes:
     compatibility_impact: "Rust 0.5.1 的 session.self_test 只在當下診斷，不保留後續 RPC 的操作權。前景槽、有效待執行命令、login／Recover、agent interactive lease、另一個 probe 或進行中的 background capture 會得到被動 SESSION_BUSY 或 SESSION_INTERACTIVE_BUSY（recommended_action=wait）：零 probe TX、不 suspend human、不更新 last_probe_at、不 confirm ready；busy 不代表故障。閒置 probe 在同一 actor 仲裁內取得 foreground、pending 與 Fence op-owner 授權，直到成功、失敗或 Shutdown 收尾；明示 Recover 仍可受理，但會使在途 probe 證據失效。執行回應逐項提供 tx_complete、execution_marker、probe_rc_zero、prompt_after_marker；只有完整 TX、TX 外獨立完整執行標記（由 configured ready_probe 成功後的 POSIX shell printf 發出）、零 RC、標記後 prompt，以及仍有效的 op／連線 epoch／FSM 證據世代全成立時才 probe_ok 並 confirm_ready。Rust 框架 TX 長度與拒絕回應長度可不同於凍結的 Python golden；Python 0.4.x 行為及 golden 不變。自訂 ready_probe 必須可在相容的 POSIX shell 框架中執行；不相容時失敗關閉，不退回 nonce 回顯判準。"
     approval_conditions: "依 OD-111、OD-112 授權的 2026-11-23 i306 編排者定案：保持既有前置分類與 Recover/human lease 政策；忙碌零 TX；在同次仲裁保留 foreground；Fence 提交點驗證 SelfTestProbe op-owner；以 TX 外執行標記、configured probe 零 RC 與標記後 prompt 建立證據；probe 執行結果攜帶四個固定布林欄位；確認前驗證連線 epoch 與證據世代；Shutdown Phase 1 立即沖刷且晚到結果不再回覆、回放或確認；不改 Python golden，不新增錯誤碼。"
     related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-17"
+    kind: "BC"
+    title: "受監管 daemon 採用 config.yaml 的 WAL 目錄"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-25"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-1b"
+    approved_at_revision: 26
+    spec_refs: ["issue-304", "v051.md i304", "v051.md i304 2026-11-26 複本解析裁決"]
+    reconciliation_refs: ["issue-304"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P3", "P5"]
+    case_ids: ["bc17-config-wal-dir"]
+    compatibility_impact: "Rust daemon 的 WAL 目錄改依 `SERIALWRAP_WAL_DIR` > `config.yaml` 頂層 `wal_dir` > `<state_dir>/wal` 解析；shell、on-demand、systemd-user、systemd-system 與 Windows 工作排程共用同一規則。config 的相對路徑以目前實際讀取的 config.yaml 所在目錄為基準，`~` 依平台展開。daemon 複製 system fallback 至新建的 user config 時，會在複製當下依 system config 所在目錄解析相對 `wal_dir`，並將絕對路徑寫入 user config；Windows drive-relative 值依該磁碟的原生目前目錄解析，複製時同樣固化完整絕對路徑；含 `~` 的值先依平台展開，原本的絕對路徑字串保持不變。使用者之後編輯 config 時，相對值依目前 user config 所在目錄解析，不追溯 system config。config 不寫入 wal_dir 來源紀錄或內部鍵，其他既有鍵原樣保留。解析與 doctor 比對不得在 symlink 解析前以字串 `normpath` 消去 `..`。`daemon status` 的 `wal_path` 即實際 WAL writer 路徑，doctor 的 `wal_dir` 以同一解析結果比對並將修正建議指向 config.yaml；setup、supervision-mode set、update／rollback 只更新既有管理鍵而保留 wal_dir。目錄建立或寫入失敗沿用既有 WAL 健康／啟動失敗，不新增錯誤碼。"
+    approval_conditions: "依 OD-111、OD-112 與 v051 i304 2026-11-26 複本解析裁決：只改 Rust，不改 Python、WAL 格式或 wal_dir 以外的既有設定值；環境變數保有最高優先序；複製 system fallback 時將相對 wal_dir 解析成絕對路徑寫入新 user config，Windows drive-relative 值按該磁碟原生目前目錄解析後固化，並展開含 `~` 的值，原絕對路徑維持原字串；使用者後續編輯的相對值以目前 config 所在目錄為基準；不得寫入或辨識 wal_dir 來源中繼資料；symlink 與 `..` 依檔案系統語意處理；所有監管入口均經同一 daemon 啟動路徑。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-21"
+    kind: "BC"
+    title: "Rust 終態 session 的被動 RX 停流診斷"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 27
+    spec_refs: ["issue-267", "openspec/specs/session-selftest/spec.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc21-passive-rx-quiet", "bc21-confirmed-tx-stall-suspected", "bc21-terminal-error-and-selftest", "bc21-transport-recovery-clear"]
+    compatibility_impact: "Python 0.4.x 凍結行為及既有 TRANSPORT_STALL probe 精煉不變；Rust 0.5.1 對非 passthrough 的有效 ATTACHED／READY bridge，以目前世代 reader 於 WAL／observer 前已觀測的非空 RX 與 writer 已確認 Completed(n>0) TX 建立暫態、僅存數值與時間、不保存 payload 的被動 transport_health。曾有 RX 且靜默至少 60 秒時輸出 rx_quiet；首筆未獲 RX 的有效 TX 完成後再滿 10 秒且 RX 仍靜默時輸出 stall_suspected；60／10 秒為獨立條件。Rejected、NotSubmitted、Unknown 結果不建立 witness；TX 期間 reader 已讀到 RX 時不建立；持續 TX 不延後第一筆 witness；RX 恢復、bridge epoch 更換或離開 ATTACHED／READY 監測範圍清除診斷，重新進入後從新證據累積。session.list 與 self-test 巢狀 session 使用同一查詢快照；沒有較高優先分類時，疑似才由 self-test 改回 ok=true、classification=TRANSPORT_STALL、recommended_action=check_host_transport，附同一 transport_health、不附 probe_ok，且不送 bytes。corroboration 固定 not_collected，不宣稱已證實 USB STALL；可信 busid 僅用於人工 host 復原指引，Windows 不輸出 Linux sysfs 指令。既有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER 與 RX_FLOOD 優先序保留；CREDENTIALS_UNRESOLVED 等 last_error／detail、state、重探資料與 state.json 不被覆寫，也不新增 probe、錯誤碼、通知、kernel 日誌、USB reset 或設定。"
+    approval_conditions: "依 OD-111、OD-112 的 2026-11-24 i267 定案，保留 probe 30 秒 golden 與帳密終態 gate；只用 reader 原始非空 RX、writer 已確認非 unknown TX 與 bridge epoch 證據；reader 觀測早於 WAL／observer；60／10 秒採獨立且包含端點的條件；無 TX 的靜默只標 rx_quiet、不改 self-test 為 STALL；RX 恢復／世代交替／退出監測狀態即清，重新進入由新證據開始；疑似分支零副作用、保留較高優先分類且不宣稱 kernel 佐證；全部新 Cargo 節點登 L1，Python golden 與比較器不變。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-23"
+    kind: "BC"
+    title: "Windows TCP raw owner 以 lifetime mirror lease 參與 session 仲裁"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.2"
+    approved_at_revision: 27
+    spec_refs: ["openspec/specs/session-interactive/spec.md", "openspec/specs/session-selftest/spec.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P6", "P7"]
+    case_ids: ["bc23-tcp-owner-mirror", "bc23-tcp-lifetime-eof-reconnect", "bc23-tcp-agent-preempt-restore", "bc23-tcp-telnet-second-console-line-busy"]
+    compatibility_impact: "Rust 0.5.1 將 Windows／native TCP Telnet raw owner 以內部 lifetime-bound InteractiveLease 鏡像到 session 層，使 self-test 的 human_attached／human_active、60 秒 reprobe 暫緩與 agent interactive 仲裁能辨識同一位 human。accept 同事件建立鏡像；active／suspended／pending owner 均維持同一鏡像，不改 raw ownership、owner_gen 或 RPC schema。mirror kind 只記於內部 LeaseIndex；它不產生 AdmissionFlag::Lease，handoff 不會只因 TCP console 持續連線而被阻擋。有效 EOF／detach 依 client lifetime 立即撤除 mirror；舊 A 的收尾不得清除 B 的 raw owner、mirror 或 deferred input。明確 interactive_close 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不會立即補回 mirror。self-heal、retained／stash 還原與 interactive_open 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；interactive_open 的普通 human lease 仍是 Insert，不帶 mirror_client_lifetime。detach、EOF、stale prune 與 release close-all 在 lifetime 離開 human.consoles 時立即清除撤權，不必等待 EOF。foreground agent command 沿既有 suspend／resume 回放一次；idle soft preempt close／expiry 沿既有 execute_post_close／resume 路徑恢復 raw owner，之後由同步路徑依 live TCP 連線重建 mirror。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease，既有 mirror 簿記會在同步路徑撤除；raw ownership、admission、suspend／resume、deferred input、回放與 raw／line 輸入路由維持修前 Rust 基線。guard 剛開放至下一次 sync 之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。已有 human lease 時，預設 line mode 的 bare human command.submit 於執行 gate 回 SESSION_INTERACTIVE_BUSY 且零 TX；file.push／file.pull 仍為 agent RPC 路徑。本包以 Linux native TCP 加 fake UART／WAL 驗證，Windows 原生與 Tera Term 證據不在本條宣稱範圍。"
+    approval_conditions: "保留作者歷史並撤回其 Python production／測試／機械同步 golden 差分；同事件 mirror 接受、guards、lifetime EOF／A→B、agent foreground 與 soft-preempt stash、self-test／reprobe、第二 console BUSY＋零 TX 均由新增 Rust 測試鎖定。既有黑箱節點 tests/contract_blackbox/slice22/test_console_telnet.py::test_first_raw_second_line 為獲准分輪調整的既有節點：Rust 輪斷言第一個 console 的 raw 照常送達 DUT、第二個 console 的 line 不送達 DUT 且 human TX 為空，Python 輪保留原送出斷言；精確的 SESSION_INTERACTIVE_BUSY 由 Cargo 測試 tcp_mirror_secondary_line_respects_lease_busy 鎖定。mirror 不產生 AdmissionFlag::Lease。schema、Python golden 與錯誤碼全集不變；Windows 原生／COM／Tera Term smoke 另行驗證，不得標記為本包 PASS。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-24"
+    kind: "BC"
+    title: "本機管理 endpoint 一致、Windows setup 選埠與 daemon 存在判斷"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-25"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-1b"
+    approved_at_revision: 27
+    spec_refs: ["OD-111", "OD-112", "rulings/v051.md inst4"]
+    reconciliation_refs: ["issue-274", "issue-265", "issue-266", "rc.1-install-report-a", "rc.1-install-report-b", "rc.1-install-report-c", "rc.1-install-report-d", "rc.1-install-report-stdout"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P4"]
+    case_ids: ["bc24-local-management-endpoint", "bc24-windows-port-selection", "bc24-setup-daemon-presence", "bc24-daemon-start-endpoint", "bc24-windows-bind-probe", "bc24-config-writeback-preserves-yaml"]
+    compatibility_impact: "Rust 本機管理動作共用 endpoint 優先序：明確 --endpoint／--socket > SERIALWRAP_ENDPOINT／SERIALWRAP_TCP_PORT 等環境變數 > config.yaml 的 socket_path > 內建預設；TCP endpoint 只接受 loopback，非 loopback 沿用既有錯誤。Windows setup 啟動 daemon 前先 bind 解析出的埠；僅內建預設 48700 不可 bind 時，依序探測 48701–49151，選到後寫回 config.yaml 的 socket_path，排程工作與 daemon 啟動參數使用同一埠。使用者由 config 或環境變數指定的埠失敗時不自動換埠；update、rollback、supervision-mode set 保留所選 socket_path。Windows daemon 執行期 bind 失敗不自動換埠，改提供 netsh 保留埠查詢與修改 socket_path／SERIALWRAP_TCP_PORT 的提示。Windows setup 的 health.ping 逾時後改以 singleton lock 判斷：鎖仍持有視為 daemon 執行中、鎖可取得並釋放視為未執行、狀態不明則 fail-closed，避免誤啟第二個 daemon。config 回復保留內容、mode 與 owner/group；中斷復原只接受 journal 記錄的交易內容與 metadata（含 ctime），ctime 不一致時保留 journal 並 fail closed。config 回復不保留 POSIX ACL 與延伸屬性；有設定的話，回復後請重新套用。更新安全檢查仍以 SESSION_BUSY 拒絕，但 detail 列出所有忙碌 session、逐一附上原因與建議處置。bundle Python CLI 呼叫停用 bytecode 寫入；update_verify 僅將未列入 manifest 且直接位於 __pycache__ 目錄內的 *.pyc 列為警告，manifest 內檔案的修改或缺少、巢狀 __pycache__ 及其他未宣告檔案仍然失敗。Windows setup、service start 與 daemon start 啟動的 daemon 不繼承呼叫端 stdin、stdout、stderr。Windows bundle setup／update 完成安裝後，每次依當下 HKCU User PATH 值與登錄型別，以純函式重算排序；以展開、引號與分隔符正規化辨認同一目錄，把固定安裝根的 bin 排在 HKCU User PATH 最前及其他含 serialwrap.exe 的路徑之前，已符合時不寫入，只移除同目錄重複項並保留其他項目及登錄型別。第一次實際調整前，只在安裝根 user-path-original.json 記錄原始值與登錄型別，後續不覆寫；setup 輸出調整內容與紀錄檔位置。PATH 寫入或 WM_SETTINGCHANGE 廣播失敗時，bundle 安裝仍保持完成，回報 user_path_update_failed 並提示重新執行 setup，不保留 PATH pending 交易狀態。setup --rollback 只切換安裝檔案，不讀寫或廣播 User PATH；需還原時由使用者依紀錄檔手動恢復原值與登錄型別。PATH 調整後廣播 WM_SETTINGCHANGE，並在 stderr 提醒重開終端及列出排在後面的舊安裝路徑，不修改 System PATH。"
+    approval_conditions: "只修改 Rust；保留 p277 生命週期鎖、hold 與 graceful_stop 強停策略；setup／update 每次由目前 User PATH 重算，首次實際調整前只建立一次人工還原紀錄，PATH 寫入或廣播失敗可重跑 setup，rollback 不修改 User PATH；不新增錯誤碼、不自動更換使用者明確指定的埠；Windows 原生 bind 與 lock 行為須由編排者另行安排驗證。"
+    related_decisions: ["OD-111", "OD-112"]
   - id: "BC-21"
     kind: "BC"
     title: "Rust 終態 session 的被動 RX 停流診斷"
@@ -351,32 +455,6 @@ changes:
     case_ids: ["bc23-tcp-owner-mirror", "bc23-tcp-lifetime-eof-reconnect", "bc23-tcp-agent-preempt-restore", "bc23-tcp-telnet-second-console-line-busy"]
     compatibility_impact: "Rust 0.5.1 將 Windows／native TCP Telnet raw owner 以內部 lifetime-bound InteractiveLease 鏡像到 session 層，使 self-test 的 human_attached／human_active、60 秒 reprobe 暫緩與 agent interactive 仲裁能辨識同一位 human。accept 同事件建立鏡像；active／suspended／pending owner 均維持同一鏡像，不改 raw ownership、owner_gen 或 RPC schema。mirror kind 只記於內部 LeaseIndex；它不產生 AdmissionFlag::Lease，handoff 不會只因 TCP console 持續連線而被阻擋。有效 EOF／detach 依 client lifetime 立即撤除 mirror；舊 A 的收尾不得清除 B 的 raw owner、mirror 或 deferred input。明確 interactive_close 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不會立即補回 mirror。self-heal、retained／stash 還原與 interactive_open 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；interactive_open 的普通 human lease 仍是 Insert，不帶 mirror_client_lifetime。detach、EOF、stale prune 與 release close-all 在 lifetime 離開 human.consoles 時立即清除撤權，不必等待 EOF。foreground agent command 沿既有 suspend／resume 回放一次；idle soft preempt close／expiry 沿既有 execute_post_close／resume 路徑恢復 raw owner，之後由同步路徑依 live TCP 連線重建 mirror。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease，既有 mirror 簿記會在同步路徑撤除；raw ownership、admission、suspend／resume、deferred input、回放與 raw／line 輸入路由維持修前 Rust 基線。guard 剛開放至下一次 sync 之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。已有 human lease 時，預設 line mode 的 bare human command.submit 於執行 gate 回 SESSION_INTERACTIVE_BUSY 且零 TX；file.push／file.pull 仍為 agent RPC 路徑。本包以 Linux native TCP 加 fake UART／WAL 驗證，Windows 原生與 Tera Term 證據不在本條宣稱範圍。"
     approval_conditions: "保留作者歷史並撤回其 Python production／測試／機械同步 golden 差分；同事件 mirror 接受、guards、lifetime EOF／A→B、agent foreground 與 soft-preempt stash、self-test／reprobe、第二 console BUSY＋零 TX 均由新增 Rust 測試鎖定。既有黑箱節點 tests/contract_blackbox/slice22/test_console_telnet.py::test_first_raw_second_line 為獲准分輪調整的既有節點：Rust 輪斷言第一個 console 的 raw 照常送達 DUT、第二個 console 的 line 不送達 DUT 且 human TX 為空，Python 輪保留原送出斷言；精確的 SESSION_INTERACTIVE_BUSY 由 Cargo 測試 tcp_mirror_secondary_line_respects_lease_busy 鎖定。mirror 不產生 AdmissionFlag::Lease。schema、Python golden 與錯誤碼全集不變；Windows 原生／COM／Tera Term smoke 另行驗證，不得標記為本包 PASS。"
-    related_decisions: ["OD-111", "OD-112"]
-  - id: "BC-24"
-    kind: "BC"
-    title: "本機管理 endpoint 一致、Windows setup 選埠與 daemon 存在判斷"
-    status: "IMPLEMENTED"
-    approval:
-      owner: "hamanpaul"
-      date: "2026-11-25"
-      decision_ref: "OD-111"
-      basis: "owner_decision"
-    owner_confirmation: "not_required"
-    owner_item: null
-    default_if_pending: null
-    applies_to:
-      python: null
-      rust:
-        stage: "stage-1b"
-    approved_at_revision: 26
-    spec_refs: ["OD-111", "OD-112", "rulings/v051.md inst4"]
-    reconciliation_refs: ["issue-274", "issue-265", "issue-266", "rc.1-install-report-a", "rc.1-install-report-b", "rc.1-install-report-c", "rc.1-install-report-d", "rc.1-install-report-stdout"]
-    scope: "rust_only"
-    ab_participation: "absolute_only"
-    phases: ["P4"]
-    case_ids: ["bc24-local-management-endpoint", "bc24-windows-port-selection", "bc24-setup-daemon-presence", "bc24-daemon-start-endpoint", "bc24-windows-bind-probe", "bc24-config-writeback-preserves-yaml"]
-    compatibility_impact: "Rust 本機管理動作共用 endpoint 優先序：明確 --endpoint／--socket > SERIALWRAP_ENDPOINT／SERIALWRAP_TCP_PORT 等環境變數 > config.yaml 的 socket_path > 內建預設；TCP endpoint 只接受 loopback，非 loopback 沿用既有錯誤。Windows setup 啟動 daemon 前先 bind 解析出的埠；僅內建預設 48700 不可 bind 時，依序探測 48701–49151，選到後寫回 config.yaml 的 socket_path，排程工作與 daemon 啟動參數使用同一埠。使用者由 config 或環境變數指定的埠失敗時不自動換埠；update、rollback、supervision-mode set 保留所選 socket_path。Windows daemon 執行期 bind 失敗不自動換埠，改提供 netsh 保留埠查詢與修改 socket_path／SERIALWRAP_TCP_PORT 的提示。Windows setup 的 health.ping 逾時後改以 singleton lock 判斷：鎖仍持有視為 daemon 執行中、鎖可取得並釋放視為未執行、狀態不明則 fail-closed，避免誤啟第二個 daemon。config 回復保留內容、mode 與 owner/group；中斷復原只接受 journal 記錄的交易內容與 metadata（含 ctime），ctime 不一致時保留 journal 並 fail closed。config 回復不保留 POSIX ACL 與延伸屬性；有設定的話，回復後請重新套用。更新安全檢查仍以 SESSION_BUSY 拒絕，但 detail 列出所有忙碌 session、逐一附上原因與建議處置。bundle Python CLI 呼叫停用 bytecode 寫入；update_verify 僅將未列入 manifest 且直接位於 __pycache__ 目錄內的 *.pyc 列為警告，manifest 內檔案的修改或缺少、巢狀 __pycache__ 及其他未宣告檔案仍然失敗。Windows setup、service start 與 daemon start 啟動的 daemon 不繼承呼叫端 stdin、stdout、stderr。Windows bundle setup／update 完成安裝後，每次依當下 HKCU User PATH 值與登錄型別，以純函式重算排序；以展開、引號與分隔符正規化辨認同一目錄，把固定安裝根的 bin 排在 HKCU User PATH 最前及其他含 serialwrap.exe 的路徑之前，已符合時不寫入，只移除同目錄重複項並保留其他項目及登錄型別。第一次實際調整前，只在安裝根 user-path-original.json 記錄原始值與登錄型別，後續不覆寫；setup 輸出調整內容與紀錄檔位置。PATH 寫入或 WM_SETTINGCHANGE 廣播失敗時，bundle 安裝仍保持完成，回報 user_path_update_failed 並提示重新執行 setup，不保留 PATH pending 交易狀態。setup --rollback 只切換安裝檔案，不讀寫或廣播 User PATH；需還原時由使用者依紀錄檔手動恢復原值與登錄型別。PATH 調整後廣播 WM_SETTINGCHANGE，並在 stderr 提醒重開終端及列出排在後面的舊安裝路徑，不修改 System PATH。"
-    approval_conditions: "只修改 Rust；保留 p277 生命週期鎖、hold 與 graceful_stop 強停策略；setup／update 每次由目前 User PATH 重算，首次實際調整前只建立一次人工還原紀錄，PATH 寫入或廣播失敗可重跑 setup，rollback 不修改 User PATH；不新增錯誤碼、不自動更換使用者明確指定的埠；Windows 原生 bind 與 lock 行為須由編排者另行安排驗證。"
     related_decisions: ["OD-111", "OD-112"]
   - id: "SC-01"
     kind: "SC"

@@ -2982,6 +2982,15 @@ pub fn json(text: &str) -> PyValue {
     loads(text).unwrap_or_else(|e| panic!("JSON 解析失敗：{e:?}（原文 {text:?}）"))
 }
 
+/// 建立含 WAL 路徑的有效 `health.status` 回應，正確跳脫 Windows 路徑反斜線。
+pub fn health_status_wal_path(wal_path: &str) -> String {
+    let response = PyDict::from_pairs(vec![
+        ("ok".to_string(), PyValue::Bool(true)),
+        ("wal_path".to_string(), PyValue::Str(wal_path.to_string())),
+    ]);
+    dumps_dict(&response, &sw_proto::pyjson::RPC_WIRE)
+}
+
 /// 以 Task 17 形狀組出的 release manifest（schema_version 1；sha256 由呼叫端提供）。
 pub fn manifest_fixture(v: &str, cli_sha256: &str) -> String {
     format!(

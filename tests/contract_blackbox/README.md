@@ -23,6 +23,7 @@ python3 -m pytest -q -m "core_portable or posix_only" tests/contract_blackbox --
 ## Marker 說明
 
 - `rust_only`：僅在 Rust 受測輪執行。當 `is_rust()` 為假（即測試 Python 基線時），測試會自動 skip，原因為 `rust-only contract`。
+- `rust_daemon_only`：需要 Rust daemon artifact；`SERIALWRAP_AB_LABEL=rust-1b` 的 Python-daemon collection 只精確 deselect 帶此標記的節點，Stage 3 Rust daemon 輪仍正常執行。
 - `needs_py_daemon`：標記需要 Python daemon 基線支援的測試案例。
 - `needs_delegation`：標記在 Rust CLI 輪需要透明委派支援的測試案例（Task 16）。
 - 平台與資源 marker 一律遵循 P0 T14 規範（如 `core_portable`、`posix_only`、`windows_native`、`process_rpc`、`posix_pty` 等）。
