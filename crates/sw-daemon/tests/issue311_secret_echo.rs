@@ -19,6 +19,235 @@ use sw_proto::pyjson::PyValue;
 const SECRET: &str = "i311secret";
 const PROMPT: &str = "root@t:/# ";
 
+#[derive(Debug)]
+enum Issue311SchemaError {
+    Invalid(String),
+    Unsupported(String),
+}
+
+impl std::fmt::Display for Issue311SchemaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Unsupported(message) => formatter.write_str(message),
+        }
+    }
+}
+
+fn issue311_schema_ref<'a>(
+    root: &'a PyValue,
+    reference: &str,
+) -> Result<&'a PyValue, Issue311SchemaError> {
+    let fragment = reference.strip_prefix('#').ok_or_else(|| {
+        Issue311SchemaError::Unsupported(format!("非本地 JSON Schema reference：{reference}"))
+    })?;
+    if fragment.is_empty() {
+        return Ok(root);
+    }
+    let pointer = fragment.strip_prefix('/').ok_or_else(|| {
+        Issue311SchemaError::Unsupported(format!("不支援的 JSON Schema fragment：{reference}"))
+    })?;
+    let mut current = root;
+    for encoded in pointer.split('/') {
+        let key = encoded.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            PyValue::Dict(dict) => dict.get(&key),
+            PyValue::List(values) => key.parse::<usize>().ok().and_then(|index| values.get(index)),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            Issue311SchemaError::Unsupported(format!("無法解析 JSON Schema reference：{reference}"))
+        })?;
+    }
+    Ok(current)
+}
+
+fn issue311_schema_type_matches(instance: &PyValue, kind: &str) -> Option<bool> {
+    match kind {
+        "null" => Some(matches!(instance, PyValue::Null)),
+        "object" => Some(matches!(instance, PyValue::Dict(_))),
+        "string" => Some(matches!(instance, PyValue::Str(_))),
+        _ => None,
+    }
+}
+
+fn issue311_validate_schema(
+    root: &PyValue,
+    schema: &PyValue,
+    instance: &PyValue,
+    remaining_depth: usize,
+) -> Result<(), Issue311SchemaError> {
+    if remaining_depth == 0 {
+        return Err(Issue311SchemaError::Unsupported(
+            "JSON Schema 巢狀深度超出測試驗證器範圍".into(),
+        ));
+    }
+    let schema = match schema {
+        PyValue::Dict(schema) => &schema.0,
+        _ => {
+            return Err(Issue311SchemaError::Unsupported(
+                "JSON Schema keyword 必須是物件".into(),
+            ));
+        }
+    };
+    // 僅驗證目前 x-outer-record 使用的關鍵字；遇到未支援項目即失敗，避免漏驗。
+    const SUPPORTED_KEYWORDS: &[&str] = &[
+        "$ref", "$schema", "$id", "$comment", "title", "description", "default", "examples",
+        "deprecated", "readOnly", "writeOnly", "type", "const", "required", "properties",
+        "pattern", "additionalProperties", "oneOf",
+    ];
+    for keyword in schema.keys() {
+        if !SUPPORTED_KEYWORDS.contains(&keyword.as_str()) {
+            return Err(Issue311SchemaError::Unsupported(format!(
+                "JSON Schema keyword 尚未由 issue311 測試驗證器支援：{keyword}"
+            )));
+        }
+    }
+
+    if let Some(reference) = schema.get("$ref") {
+        let reference = reference.as_str().ok_or_else(|| {
+            Issue311SchemaError::Unsupported("$ref 必須是字串".into())
+        })?;
+        issue311_validate_schema(
+            root,
+            issue311_schema_ref(root, reference)?,
+            instance,
+            remaining_depth - 1,
+        )?;
+    }
+    if let Some(type_schema) = schema.get("type") {
+        let types = match type_schema {
+            PyValue::Str(kind) => vec![kind.as_str()],
+            PyValue::List(kinds) => kinds
+                .iter()
+                .map(|kind| {
+                    kind.as_str().ok_or_else(|| {
+                        Issue311SchemaError::Unsupported("type 陣列元素必須是字串".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => {
+                return Err(Issue311SchemaError::Unsupported(
+                    "type 必須是字串或陣列".into(),
+                ));
+            }
+        };
+        let mut matches = false;
+        for kind in types {
+            matches |= issue311_schema_type_matches(instance, kind).ok_or_else(|| {
+                Issue311SchemaError::Unsupported(format!("不支援 JSON Schema type：{kind}"))
+            })?;
+        }
+        if !matches {
+            return Err(Issue311SchemaError::Invalid("type 不符".into()));
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        if expected != instance {
+            return Err(Issue311SchemaError::Invalid("const 不符".into()));
+        }
+    }
+    if let Some(required) = schema.get("required") {
+        let required = required.as_array().ok_or_else(|| {
+            Issue311SchemaError::Unsupported("required 必須是陣列".into())
+        })?;
+        if let PyValue::Dict(object) = instance {
+            for name in required {
+                let name = name.as_str().ok_or_else(|| {
+                    Issue311SchemaError::Unsupported("required 項目必須是字串".into())
+                })?;
+                if object.get(name).is_none() {
+                    return Err(Issue311SchemaError::Invalid(format!(
+                        "缺少 required 欄位：{name}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let properties = match schema.get("properties") {
+        Some(PyValue::Dict(properties)) => Some(&properties.0),
+        Some(_) => {
+            return Err(Issue311SchemaError::Unsupported(
+                "properties 必須是物件".into(),
+            ));
+        }
+        None => None,
+    };
+    if let (Some(properties), PyValue::Dict(object)) = (properties, instance) {
+        for (name, property_schema) in properties {
+            if let Some(value) = object.get(name) {
+                issue311_validate_schema(root, property_schema, value, remaining_depth - 1)?;
+            }
+        }
+    }
+
+    if let Some(pattern) = schema.get("pattern") {
+        let pattern = pattern
+            .as_str()
+            .ok_or_else(|| Issue311SchemaError::Unsupported("pattern 必須是字串".into()))?;
+        if let PyValue::Str(value) = instance {
+            let regex = fancy_regex::Regex::new(pattern).map_err(|error| {
+                Issue311SchemaError::Unsupported(format!("無效 JSON Schema pattern：{error}"))
+            })?;
+            if !regex.is_match(value).map_err(|error| {
+                Issue311SchemaError::Unsupported(format!("JSON Schema pattern 失敗：{error}"))
+            })? {
+                return Err(Issue311SchemaError::Invalid("pattern 不符".into()));
+            }
+        }
+    }
+
+    if let Some(additional) = schema.get("additionalProperties") {
+        if let PyValue::Dict(object) = instance {
+            for (name, value) in &object.0 {
+                if properties.is_some_and(|properties| properties.contains_key(name)) {
+                    continue;
+                }
+                match additional {
+                    PyValue::Bool(true) => {}
+                    PyValue::Bool(false) => {
+                        return Err(Issue311SchemaError::Invalid(format!(
+                            "不允許額外欄位：{name}"
+                        )));
+                    }
+                    PyValue::Dict(_) => issue311_validate_schema(
+                        root,
+                        additional,
+                        value,
+                        remaining_depth - 1,
+                    )?,
+                    _ => {
+                        return Err(Issue311SchemaError::Unsupported(
+                            "additionalProperties 必須是布林值或 schema".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(one_of) = schema.get("oneOf") {
+        let branches = one_of
+            .as_array()
+            .ok_or_else(|| Issue311SchemaError::Unsupported("oneOf 必須是陣列".into()))?;
+        let mut matches = 0;
+        for branch in branches {
+            match issue311_validate_schema(root, branch, instance, remaining_depth - 1) {
+                Ok(()) => matches += 1,
+                Err(Issue311SchemaError::Invalid(_)) => {}
+                Err(error @ Issue311SchemaError::Unsupported(_)) => return Err(error),
+            }
+        }
+        if matches != 1 {
+            return Err(Issue311SchemaError::Invalid(format!(
+                "oneOf 命中 {matches} 個分支"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Default)]
 struct StubBridge;
 
@@ -4348,6 +4577,14 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
         .expect("automatic outer properties");
     assert_eq!(
         automatic_properties
+            .get("dir")
+            .and_then(|dir| dir.get("const"))
+            .and_then(PyValue::as_str),
+        Some("META"),
+        "自動登入外層契約必須限制 dir 為 META"
+    );
+    assert_eq!(
+        automatic_properties
             .get("source")
             .and_then(|source| source.get("const"))
             .and_then(PyValue::as_str),
@@ -4379,6 +4616,14 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
         .expect("manual outer properties");
     assert_eq!(
         manual_properties
+            .get("dir")
+            .and_then(|dir| dir.get("const"))
+            .and_then(PyValue::as_str),
+        Some("META"),
+        "手動輸入外層契約必須限制 dir 為 META"
+    );
+    assert_eq!(
+        manual_properties
             .get("source")
             .and_then(|source| source.get("pattern"))
             .and_then(PyValue::as_str),
@@ -4403,12 +4648,39 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
         "手動輸入 secret_tx 外層本文必須為空"
     );
 
-    // 將實際 WAL 紀錄交給 pytest，以測試環境中的 jsonschema 驗證消費者契約。
-    let records = sw_proto::pyjson::dumps(
-        &PyValue::List(vec![automatic_record.clone(), manual_record.clone()]),
-        &sw_proto::pyjson::RPC_WIRE,
+    let outer_record_schema = meta_branch
+        .get("x-outer-record")
+        .expect("secret_tx 完整外層紀錄 schema");
+    for (kind, record) in [
+        ("automatic", &automatic_record),
+        ("manual", &manual_record),
+    ] {
+        issue311_validate_schema(&schema, outer_record_schema, record, 64).unwrap_or_else(
+            |error| panic!("實際 {kind} secret_tx WAL 紀錄不符合完整 x-outer-record：{error:?}"),
+        );
+    }
+
+    let sibling_properties = sw_proto::pyjson::loads(r#"{"dir":{"const":"TX"}}"#)
+        .expect("outer sibling mutation JSON")
+        .get("dir")
+        .cloned()
+        .expect("outer sibling dir property");
+    let mut mutated_outer = outer_record_schema.clone();
+    let PyValue::Dict(mutated_outer) = &mut mutated_outer else {
+        panic!("x-outer-record 必須是物件");
+    };
+    mutated_outer.insert(
+        "properties",
+        PyValue::Dict(sw_proto::pyjson::PyDict::from_pairs(vec![(
+            "dir".into(),
+            sibling_properties,
+        )])),
     );
-    if let Some(fixture_path) = std::env::var_os("SERIALWRAP_ISSUE311_SCHEMA_FIXTURE") {
-        std::fs::write(fixture_path, records).expect("輸出實際 WAL 紀錄供 pytest 驗證");
+    for record in [&automatic_record, &manual_record] {
+        let result = issue311_validate_schema(&schema, &PyValue::Dict(mutated_outer.clone()), record, 64);
+        assert!(
+            matches!(&result, Err(Issue311SchemaError::Invalid(_))),
+            "完整 x-outer-record 必須套用 sibling properties.dir.const：{result:?}"
+        );
     }
 }
