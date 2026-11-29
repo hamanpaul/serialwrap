@@ -40,6 +40,7 @@ fn rx_chunk(epoch: u64, rx_seq: u64) -> DataEvent {
     DataEvent::UartRxChunk {
         epoch,
         rx_seq,
+        received_at: 0,
         wal_seq: rx_seq,
         bytes: vec![b'x'; 4],
     }

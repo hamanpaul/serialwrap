@@ -2342,7 +2342,30 @@ fn issue311_secret_split_across_one_byte_rx_chunks_is_masked() {
         .send(Vec::new())
         .expect("先釋放 fake DUT 寫入");
     let mut read_bytes = rig.device.rx_bytes_read();
-    for byte in SECRET.as_bytes() {
+    let rx_payloads = || {
+        let wal = rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.wal_path())
+            .expect("raw.wal.ndjson");
+        String::from_utf8_lossy(&wal)
+            .lines()
+            .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("RX")
+                    && row.get("source").and_then(PyValue::as_str) == Some("device")
+            })
+            .map(|row| {
+                let encoded = row
+                    .get("payload_b64")
+                    .and_then(PyValue::as_str)
+                    .expect("RX payload_b64");
+                a2b_base64_lenient(encoded.as_bytes()).expect("RX payload base64")
+            })
+            .collect::<Vec<_>>()
+    };
+    let rx_rows_before_secret = rx_payloads().len();
+    for (index, byte) in SECRET.as_bytes().iter().enumerate() {
         // 只有在 fake reader 確認消耗前一 byte 後才送下一 byte，確定每次 SerialReader::read 都只收到一 byte。
         rig.device.push_rx(&[*byte]);
         let expected = read_bytes + 1;
@@ -2355,6 +2378,17 @@ fn issue311_secret_split_across_one_byte_rx_chunks_is_masked() {
             "下一個 secret byte 送出前，reader 必須恰好消耗一 byte"
         );
         read_bytes = expected;
+        let rows = rx_payloads();
+        assert_eq!(
+            rows.len(),
+            rx_rows_before_secret + index + 1,
+            "每次實體 RX read 都要先寫出自己的遮罩 WAL row；不得把前綴併到後一筆 RX"
+        );
+        assert_eq!(
+            rows.last().map(Vec::as_slice),
+            Some(b"*".as_slice()),
+            "未決的 secret 前綴只能以遮罩內容對應此 RX row"
+        );
     }
     rig.device.push_rx(format!("\r\n{PROMPT}").as_bytes());
     rig.service.wait_state("COM0", "READY");

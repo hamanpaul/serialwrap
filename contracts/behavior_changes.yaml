@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 49
+revision: 50
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -377,6 +377,32 @@ changes:
     case_ids: ["bc14-login-secret-echo-mask", "bc14-console-unlock-echo-mask", "bc14-secret-echo-one-byte-chunks", "bc14-secret-tx-failure-length-redacted"]
     compatibility_impact: "自動登入密碼與 console unlock secret 在各自 secret TX 前啟用內容遮罩；reader 在寫 WAL 前將 RX 中與 secret 完全相同的 byte 序列替換為等長 *，並在判斷仍可能是 secret 開頭時扣住尾段，不發布也不作 prompt 候選。RX 一旦已比對到 secret 前綴，後續即使遇到不符 byte 或行尾，該前綴仍一律以 * 結算；真正的非前綴 byte 依原順序發布，行尾不得先於已比對前綴發布。不以逾時釋出。首次完整命中後停止遮罩；登入流程結束時若仍有未決前綴，則以等長 * 釋出以避免洩漏。遮罩先於 WAL，因此 WAL、mirror、event、RxShared、agent log、background capture 與 human console 看到相同結果。若 secret 等於 prompt，或 secret 以 prompt 開頭且 DUT 不回顯，prompt 可能被遮罩或扣住，登入會以既有 timeout error code 逾時；有回顯的重疊情境仍可完成登入。每次 secret TX 先寫只含 secret byte 長度的 secret_tx META；secret TX 失敗訊息不輸出已送或要求長度。Python 基線維持不變。"
     approval_conditions: "依 OD-111 只改 Rust；依 OD-112 與最新 v051 編排者裁決，以內容比對取代行終止符窗口及 TX／reader ingest 等待；啟用在 secret TX 前，不等待 reader，保留 OS submit 時的 fence 重驗。已比對 secret 前綴不得因失配、行尾或逾時明文放行；行尾後仍保留足夠 matcher 狀態處理完整或延後回顯，登入流程結束時以遮罩釋出。"
+    related_decisions: ["OD-111"]
+  - id: "BC-15"
+    kind: "BC"
+    title: "background result-tail 純讀取並於命令終態後收尾"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-29"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 50
+    spec_refs: ["OD-111", "issue-309"]
+    reconciliation_refs: ["issue-309"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["i309-result-tail-pure-read", "i309-command-terminal-quiet-window", "i309-fast-output", "i309-polling-independent", "i309-timeout-error-quiet-window"]
+    compatibility_impact: "Rust 0.5.1 的 command.result_tail／result-tail 只讀取 capture，不因查詢或 quiet window 改變狀態。background 命令仍執行時，即使 RX 靜默超過 quiet_window_s 也保持 active；命令終態後，actor tick 從命令完成與其後最後一次 RX 的較晚時點起算 quiet_window_s，屆期收錄已到達的 RX 並完成 capture，無需輪詢。命令快速完成時保留完整輸出；新的前景／互動命令開始與 session detach 仍依既有規則立即封口。last_seq 僅為本 capture 已納入 RX 的 WAL seq，尚無納入 RX 時為 0；成功與逾時終態都不使用全域 WAL seq 邊界。這項序號語意與凍結 Python 0.4.x 的逾時收尾路徑不同，Python 行為及 golden 不變。"
+    approval_conditions: "依 OD-111、v051 i309 裁決與本包明確更正，result-tail 必須純讀；命令終態後須由單一 actor 收尾路徑套用 quiet window，並在沒有輪詢時仍會結束；保留 issue 159 快速完成輸出。last_seq 僅能來自本 capture 收錄的本 session RX WAL 紀錄，無 RX 時為 0；成功與逾時終態快照只保存接收序號與時間，不以全域 WAL 邊界推進 last_seq。"
     related_decisions: ["OD-111"]
   - id: "BC-16"
     kind: "BC"

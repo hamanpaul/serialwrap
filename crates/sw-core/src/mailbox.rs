@@ -33,6 +33,8 @@ pub enum DataEvent {
     UartRxChunk {
         epoch: u64,
         rx_seq: u64,
+        /// reader 完成底層 read 時取得的單調時間；actor 延遲處理不得改寫 RX 發生時點。
+        received_at: Mono,
         wal_seq: u64,
         bytes: Vec<u8>,
     },

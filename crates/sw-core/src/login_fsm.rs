@@ -1076,6 +1076,7 @@ mod issue311_tests {
             .send(DataEvent::UartRxChunk {
                 epoch: EPOCH,
                 rx_seq: 0,
+                received_at: 0,
                 wal_seq: 0,
                 bytes: vec![0],
             })

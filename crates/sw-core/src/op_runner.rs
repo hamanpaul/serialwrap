@@ -89,15 +89,18 @@ pub enum OpOutcome {
     Recovered {
         key: &'static str,
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     /// 未完成且救援未成功（或 passthrough 無完成條件）；`stdout` 為 `clean_text(pre_offset 起 RX)`。
     PromptTimeout {
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     /// 有完成候選但 echo／prompt 身分不足，或 human 路徑不允許相容完成；
     /// 保留輸出並回 PROMPT_TIMEOUT，不降級 session 或送救援鍵。
     CompletionUncertain {
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     ToAttached {
         reason: &'static str,
@@ -164,6 +167,8 @@ fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
         .spawn(move || {
             for (grant, spec) in rx.iter() {
                 let outcome = execute(&ctx, &grant, spec);
+                #[cfg(feature = "test-fakes")]
+                ctx.rx.pause_before_op_finished_watermark_for_test();
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
                 let _ = ctx.control.send(ControlEvent::OpFinished {
                     op_id: grant.op_id,
@@ -558,7 +563,7 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
         OpSpec::Command(command) => run_command(ctx, grant, &command),
         OpSpec::Recover { timeout_s, .. } => {
             let t = &ctx.profile.template;
-            let pre_offset = ctx.rx.snapshot_len();
+            let (pre_offset, capture_start_wal_seq) = ctx.rx.capture_cursor();
             recover_after_failure(
                 ctx,
                 grant,
@@ -566,6 +571,7 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
                 "",
                 &t.prompt_regex,
                 pre_offset,
+                capture_start_wal_seq,
                 t.platform == "passthrough",
                 None,
                 true,
@@ -1006,7 +1012,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     } else {
         Some(completion_regex.unwrap_or(&t.prompt_regex).to_string())
     };
-    let pre_tx_offset = ctx.rx.snapshot_len();
+    let (pre_tx_offset, pre_tx_wal_seq) = ctx.rx.capture_cursor();
     let human_tx_before_send = ctx.rx.human_tx_state();
     let human_submit_start_before_send = ctx.rx.human_submit_start_count();
     let echo_prompt_re = (!passthrough
@@ -1058,6 +1064,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     let pre_offset = command_boundary
         .as_ref()
         .map_or(pre_tx_offset, |boundary| boundary.rx_offset);
+    let capture_start_wal_seq = command_boundary
+        .as_ref()
+        .map_or(pre_tx_wal_seq, |boundary| boundary.last_wal_seq);
     let human_tx_before = command_boundary
         .as_ref()
         .map_or(human_tx_before_send, |boundary| boundary.human_tx_state);
@@ -1215,16 +1224,20 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                             CompletionEvaluation::Uncertain { .. }
                         )
                     {
+                        let stdout = evaluator.partial_stdout(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.line_prefix_before_from.as_deref(),
+                        );
+                        let (_, last_rx_wal_seq) =
+                            ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                         #[cfg(feature = "test-fakes")]
                         ctx.rx.human_timeout_decision_hook_for_test();
                         return OpOutcome::CompletionUncertain {
-                            stdout: evaluator.partial_stdout(
-                                &snapshot.text,
-                                human,
-                                raw_half_line,
-                                prompt_evidence,
-                                snapshot.line_prefix_before_from.as_deref(),
-                            ),
+                            stdout,
+                            last_rx_wal_seq,
                         };
                     }
 
@@ -1267,6 +1280,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                     command,
                     &t.prompt_regex,
                     pre_offset,
+                    capture_start_wal_seq,
                     passthrough,
                     Some((cmd_id, confirmed_of(&report))),
                     false,
@@ -1316,9 +1330,14 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                     CompletionEvaluation::Uncertain { .. }
                 )
             {
+                let (_, last_rx_wal_seq) =
+                    ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]
                 ctx.rx.human_timeout_decision_hook_for_test();
-                return OpOutcome::CompletionUncertain { stdout };
+                return OpOutcome::CompletionUncertain {
+                    stdout,
+                    last_rx_wal_seq,
+                };
             }
 
             // 無 human TX 時直接採用基線 recovery 的完整結果與 stdout。
@@ -1331,6 +1350,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 command,
                 &t.prompt_regex,
                 pre_offset,
+                capture_start_wal_seq,
                 passthrough,
                 Some((cmd_id, confirmed_of(&report))),
                 false,
@@ -1338,9 +1358,15 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             );
         }
         if q.req.is_trusted_human() {
-            // `_recover_after_failure` human 分支（DF-02／OD-74）：不送救援鍵，actor 依前景快照升格 human lease。
+            // `_recover_after_failure` human 分支（DF-02／OD-74，Python `session_manager.py:6988-7012`）：可信 human
+            // ＝RPC 依原始 source 判定的 `trusted_human` OR line editor 的 `HumanConsole`（rulings s2 D5），永不看
+            // source 字首；不送救援鍵（CTRL_C／CTRL_D），actor 依前景快照改開 human lease。明寫 `human:<x>` 的
+            // RPC（`trusted_human=false`）照常進下方 agent 救援。
+            let (raw, last_rx_wal_seq) =
+                ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
             return OpOutcome::PromptTimeout {
-                stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+                stdout: clean_text(&raw),
+                last_rx_wal_seq,
             };
         }
         return recover_after_failure(
@@ -1350,6 +1376,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             command,
             &t.prompt_regex,
             pre_offset,
+            capture_start_wal_seq,
             passthrough,
             Some((cmd_id, confirmed_of(&report))),
             false,
@@ -1462,6 +1489,7 @@ fn recover_after_failure(
     command: &str,
     prompt_regex: &str,
     pre_offset: u64,
+    capture_start_wal_seq: u64,
     passthrough: bool,
     aborted: Option<(&str, usize)>,
     shutdown_cancellable: bool,
@@ -1469,8 +1497,11 @@ fn recover_after_failure(
 ) -> OpOutcome {
     if passthrough {
         drop(timeout_rescue_guard.take());
+        let (raw, last_rx_wal_seq) =
+            ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
         return OpOutcome::PromptTimeout {
-            stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+            stdout: clean_text(&raw),
+            last_rx_wal_seq,
         };
     }
     if !begin_general_recovery(ctx, grant) {
@@ -1573,15 +1604,23 @@ fn recover_after_failure(
         };
         if matched {
             drop(timeout_rescue_guard.take());
-            let raw = ctx.rx.text_from(pre_offset);
+            let (raw, last_rx_wal_seq) =
+                ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
             let stdout = extract_command_stdout(&raw, command, &prompt_re, None);
-            return OpOutcome::Recovered { key: name, stdout };
+            return OpOutcome::Recovered {
+                key: name,
+                stdout,
+                last_rx_wal_seq,
+            };
         }
     }
     // 空鍵清單或第一鍵未能入列時也必須在收尾前解除 timeout rescue gate。
     drop(timeout_rescue_guard.take());
+    let (raw, last_rx_wal_seq) =
+        ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
     OpOutcome::PromptTimeout {
-        stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+        stdout: clean_text(&raw),
+        last_rx_wal_seq,
     }
 }
 

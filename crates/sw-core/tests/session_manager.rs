@@ -5419,9 +5419,12 @@ fn global_bg_capture_eviction_reaches_owner_session_via_manager() {
         wait_done(&sid1, &id);
         ids1.push(id);
     }
-    // capture 於最後活動後 quiet window 才轉 done（`maybe_finalize`，讀取時評估）：推進時鐘並逐筆讀取，
-    // 使 COM1 的 64 筆在索引中皆為已終結（可淘汰）。
+    // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
+    let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }
@@ -5506,9 +5509,12 @@ fn global_bg_capture_eviction_owner_routing_ignores_alias_collision() {
         wait_done(&sid1, &id);
         ids1.push(id);
     }
-    // capture 於最後活動後 quiet window 才轉 done（`maybe_finalize`，讀取時評估）：推進時鐘並逐筆讀取，
-    // 使 COM1 的 64 筆在索引中皆為已終結（可淘汰）。
+    // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
+    let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }

@@ -782,8 +782,10 @@ pub struct SessionCore {
     force_poll_after_clear: Vec<u64>,
     /// self-test 的外部觀測注入（RELEASED holder 掃描、哨兵 PTY 存活）。
     self_test_probes: SelfTestProbes,
-    /// 最近一筆 RX 的 WAL seq（capture `last_seq`）。
-    last_rx_wal_seq: u64,
+    /// 已由 actor 結算的最後一筆 RX watermark；Tick 需先確認 reader watermark 不超過此值。
+    last_rx_dispatched: (u64, u64),
+    /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
+    capture_finalize_pending: bool,
     pending_release: Option<PendingRelease>,
     pending_auto_login: bool,
     shutdown_requested: bool,
@@ -1154,7 +1156,8 @@ impl SessionCore {
             next_force_id: 0,
             force_poll_after_clear: Vec::new(),
             self_test_probes: SelfTestProbes::default(),
-            last_rx_wal_seq: 0,
+            last_rx_dispatched: (0, 0),
+            capture_finalize_pending: false,
             pending_release: None,
             pending_auto_login: false,
             shutdown_requested: false,
@@ -1753,11 +1756,14 @@ impl SessionCore {
             }
             MailboxItem::Data(DataEvent::UartRxChunk {
                 epoch,
-                rx_seq: _,
+                rx_seq,
+                received_at,
                 wal_seq,
                 bytes,
             }) => {
-                effects.0.extend(self.rx_chunk(epoch, &bytes, wal_seq, now));
+                effects
+                    .0
+                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
@@ -2237,6 +2243,8 @@ impl SessionCore {
         ) {
             self.cancel_not_found_retry();
         }
+        self.capture_finalize_pending = false;
+        self.deps.rx.cancel_pending_reader_finalize();
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
         }
@@ -3957,12 +3965,8 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                match self.background.get_mut(&cmd_id) {
-                    Some(capture) => {
-                        let result = capture.result(from_chunk, limit, now);
-                        self.sync_bg(&cmd_id);
-                        result
-                    }
+                match self.background.get(&cmd_id) {
+                    Some(capture) => capture.result(from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -3974,7 +3978,7 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                self.result_tail(&cmd_id, from_chunk, limit, now),
+                self.result_tail(&cmd_id, from_chunk, limit),
             )],
             // 其餘請求已於 `handle_request` 分派（GetState、Activity、Submit、Release 系列、AcceptCustody 等）。
             _ => vec![Effect::Reply(
@@ -6625,13 +6629,30 @@ impl SessionCore {
         }
     }
 
-    fn rx_chunk(&mut self, epoch: u64, bytes: &[u8], wal_seq: u64, now: Mono) -> Vec<Effect> {
-        if self.generations.conn_epoch != Some(epoch) || bytes.is_empty() {
+    fn rx_chunk(
+        &mut self,
+        epoch: u64,
+        rx_seq: u64,
+        bytes: &[u8],
+        wal_seq: u64,
+        received_at: Mono,
+        now: Mono,
+    ) -> Vec<Effect> {
+        self.deps.rx.observe_received_sequence(rx_seq);
+        self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
+        if self.generations.conn_epoch != Some(epoch) {
+            return Vec::new();
+        }
+        // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
+        self.finalize_background_captures(received_at, Some(rx_seq));
+        if bytes.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
+            }
             return Vec::new();
         }
         self.last_rx_mono = now;
         self.last_rx_at = Some(self.wall_iso());
-        self.last_rx_wal_seq = wal_seq;
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
         self.transport_stall_warned = false;
         let chunk = clean_text(&String::from_utf8_lossy(bytes));
@@ -6641,15 +6662,24 @@ impl SessionCore {
                 self.quiet_since = Some(now);
             }
             if !chunk.is_empty() {
-                self.capture_rx(&chunk, wal_seq, now);
+                self.capture_rx(&chunk, wal_seq, received_at);
+            }
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
+            }
             return Vec::new();
         }
         let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
-        self.capture_rx(&chunk, wal_seq, now);
+        self.capture_rx(&chunk, wal_seq, received_at);
+        if self.capture_finalize_pending {
+            self.finalize_due_background_captures(received_at);
+        }
         match transition {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
@@ -6881,6 +6911,7 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
+        self.finalize_due_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -8329,7 +8360,7 @@ impl SessionCore {
             if mode != "background" {
                 for id in self.background_cmd_ids.clone() {
                     if let Some(capture) = self.background.get_mut(&id) {
-                        capture.status = "done";
+                        capture.force_finalize();
                     }
                     self.sync_bg(&id);
                 }
@@ -8502,7 +8533,7 @@ impl SessionCore {
             cmd_id.to_string(),
             self.sid.clone(),
             current.saturating_add(1),
-            current,
+            0,
             self.profile.template.quiet_window_s,
             self.wall_iso(),
             now,
@@ -8537,12 +8568,60 @@ impl SessionCore {
         }
     }
 
+    /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
+    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>) {
+        let ids: Vec<String> = self.background.keys().cloned().collect();
+        for id in ids {
+            if let Some(capture) = self.background.get_mut(&id) {
+                if let Some(receive_seq) = before_rx_seq {
+                    capture.finalize_before_rx(now, receive_seq);
+                } else {
+                    capture.maybe_finalize(now);
+                }
+            }
+            self.sync_bg(&id);
+        }
+    }
+
+    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
+    fn finalize_due_background_captures(&mut self, now: Mono) {
+        let capture_due = self
+            .background
+            .values()
+            .any(|capture| capture.is_due_at(now));
+        if !capture_due && !self.capture_finalize_pending {
+            return;
+        }
+
+        let rx = self.deps.rx.clone();
+        let attempt = rx.try_with_reader_quiescent(|watermark| {
+            let capture_due = self
+                .background
+                .values()
+                .any(|capture| capture.is_due_at(now));
+            if !capture_due {
+                return None;
+            }
+            if self.last_rx_dispatched < watermark {
+                return Some(false);
+            }
+            self.finalize_background_captures(now, None);
+            Some(true)
+        });
+        self.capture_finalize_pending = match attempt {
+            None | Some(Some(false)) => true,
+            Some(None) | Some(Some(true)) => false,
+        };
+    }
+
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。
     fn set_terminal_capture(
         &mut self,
         cmd_id: &str,
         chunk: Option<String>,
+        chunk_wal_seq: Option<u64>,
         error_code: Option<&str>,
+        background: bool,
         now: Mono,
     ) {
         if cmd_id.is_empty() {
@@ -8550,22 +8629,21 @@ impl SessionCore {
         }
         if !self.background.contains_key(cmd_id) {
             self.create_background_capture(cmd_id, now);
-            if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
-                if let Some(capture) = self.background.get_mut(cmd_id) {
+            if let Some(capture) = self.background.get_mut(cmd_id) {
+                if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
                     capture.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
                 }
+                capture.last_seq = chunk_wal_seq.unwrap_or(0);
             }
         }
-        let current = self.deps.wal.current_seq();
+        let terminal = self.deps.rx.terminal_receive_snapshot();
         if let Some(capture) = self.background.get_mut(cmd_id) {
-            capture.last_seq = current;
-            capture.last_activity = now;
-            capture.status = if error_code.is_some() {
-                "error"
-            } else {
-                "done"
-            };
-            capture.error_code = error_code.map(str::to_string);
+            if !capture.command_terminal {
+                capture.mark_terminal(now, error_code, terminal.receive_seq);
+            }
+            if !background {
+                capture.force_finalize();
+            }
         }
         self.sync_bg(cmd_id);
     }
@@ -8579,24 +8657,17 @@ impl SessionCore {
                     continue;
                 }
                 capture.add_chunk(chunk, BG_CAPTURE_MAX_BYTES);
-                capture.last_activity = now;
+                // OpFinished 可先於 reader 已接收、但尚未 dispatch 的 RX；活動時間不可倒退到終態之前。
+                capture.last_activity = capture.last_activity.max(now);
                 capture.last_seq = wal_seq;
             }
         }
         // agent log 改由 reader 端 `CaptureObserver` 同步寫入（P7 Task 10；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     }
 
-    fn result_tail(
-        &mut self,
-        cmd_id: &str,
-        from_chunk: i128,
-        limit: i128,
-        now: Mono,
-    ) -> Result<PyDict, PyErr> {
-        if let Some(capture) = self.background.get_mut(cmd_id) {
-            let result = capture.result(from_chunk, limit, now);
-            self.sync_bg(cmd_id);
-            return result;
+    fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+        if let Some(capture) = self.background.get(cmd_id) {
+            return capture.result(from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -8610,7 +8681,7 @@ impl SessionCore {
         self.stop_log_capture();
         for id in std::mem::take(&mut self.background_cmd_ids) {
             if let Some(capture) = self.background.get_mut(&id) {
-                capture.status = "done";
+                capture.force_finalize();
             }
             self.sync_bg(&id);
         }
@@ -9014,7 +9085,7 @@ impl SessionCore {
             PendingOp::Command { .. } | PendingOp::InteractiveCmd { .. } => Vec::new(),
             PendingOp::Recover { reply } => {
                 let result = match outcome {
-                    OpOutcome::Recovered { key, stdout } => Ok(pydict! {
+                    OpOutcome::Recovered { key, stdout, .. } => Ok(pydict! {
                         "ok" => true,
                         "error_code" => "PROMPT_TIMEOUT_RECOVERED",
                         "stdout" => stdout,
@@ -9152,11 +9223,17 @@ impl SessionCore {
                 CmdOutcome::Result(result)
             }
             OpOutcome::SendFailed => CmdOutcome::SendFailed,
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered {
+                key,
+                stdout,
+                last_rx_wal_seq,
+            } => {
                 self.set_terminal_capture(
                     cmd_id,
                     Some(stdout.clone()),
+                    last_rx_wal_seq,
                     Some("PROMPT_TIMEOUT_RECOVERED"),
+                    mode == "background",
                     now,
                 );
                 self.flush_queue();
@@ -9174,15 +9251,35 @@ impl SessionCore {
             OpOutcome::PromptTimeout { .. } if self.fg_origin_is_human() => {
                 CmdOutcome::Result(self.human_timeout_promote(self.fg_cmd_timeout_s, now))
             }
-            OpOutcome::PromptTimeout { stdout } => {
-                self.set_terminal_capture(cmd_id, Some(stdout), Some("PROMPT_TIMEOUT"), now);
+            OpOutcome::PromptTimeout {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout),
+                    last_rx_wal_seq,
+                    Some("PROMPT_TIMEOUT"),
+                    mode == "background",
+                    now,
+                );
                 if !self.is_passthrough() {
                     self.transition_to_attached("PROMPT_TIMEOUT", now);
                 }
                 CmdOutcome::Result(prompt_timeout_none())
             }
-            OpOutcome::CompletionUncertain { stdout } => {
-                self.set_terminal_capture(cmd_id, Some(stdout.clone()), Some("PROMPT_TIMEOUT"), now);
+            OpOutcome::CompletionUncertain {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout.clone()),
+                    last_rx_wal_seq,
+                    Some("PROMPT_TIMEOUT"),
+                    mode == "background",
+                    now,
+                );
                 CmdOutcome::Result(pydict! {
                     "ok" => false,
                     "error_code" => "PROMPT_TIMEOUT",
@@ -9227,6 +9324,15 @@ impl SessionCore {
             }
             _ => CmdOutcome::SendFailed,
         };
+        if mode == "background" {
+            let terminal = self.deps.rx.terminal_receive_snapshot();
+            if let Some(capture) = self.background.get_mut(cmd_id) {
+                if !capture.command_terminal {
+                    capture.mark_terminal(now, None, terminal.receive_seq);
+                }
+            }
+            self.sync_bg(cmd_id);
+        }
         self.deps
             .registry
             .complete(cmd_id, result, &self.wall_iso());
@@ -9407,7 +9513,7 @@ impl SessionCore {
     /// READY recover 的 `_recover_after_failure` 結算（source `system:recover`、cmd_id 空）。
     fn finish_recover(&mut self, reply: Reply, outcome: OpOutcome, now: Mono) -> Vec<Effect> {
         match outcome {
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered { key, stdout, .. } => {
                 self.flush_queue();
                 vec![Effect::Reply(
                     reply,

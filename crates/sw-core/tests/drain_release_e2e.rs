@@ -174,6 +174,7 @@ fn queued_rx_receipt_round(shutdown: bool, reattach: bool, round: usize) {
         h.data_sender().send(DataEvent::UartRxChunk {
             epoch: old_epoch,
             rx_seq: u64::MAX,
+            received_at: 0,
             wal_seq: 0,
             bytes: b"OD69-STALE\n".to_vec(),
         }).expect("舊 epoch RX 應可入列");
@@ -213,6 +214,7 @@ fn queued_rx_receipt_round(shutdown: bool, reattach: bool, round: usize) {
             epoch,
             // 這些是 test-only lane markers，沒有 reader watermark，不得讓 barrier 誤認已涵蓋 RX。
             rx_seq: 0,
+            received_at: 0,
             wal_seq: 0,
             bytes: b"queued\n".to_vec(),
         })
@@ -464,7 +466,7 @@ impl Flood {
         let hits = full_hits.clone();
         let injector = std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                let ev = DataEvent::UartRxChunk { epoch, rx_seq: 0, wal_seq: 0, bytes: b"flood".to_vec() };
+                let ev = DataEvent::UartRxChunk { epoch, rx_seq: 0, received_at: 0, wal_seq: 0, bytes: b"flood".to_vec() };
                 if let Err(crossbeam_channel::TrySendError::Full(ev)) = data.try_send(ev) {
                     hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = data.send_timeout(ev, Duration::from_millis(5));
@@ -693,10 +695,10 @@ fn receipt_entry_with_dependency_backlog(backlog: u64, stop_event: ControlEvent)
         })
         .expect("OpFinished 送出");
     let data = mb.data_sender();
-    data.send(DataEvent::UartRxChunk { epoch: epoch - 1, rx_seq: 99, wal_seq: 0, bytes: b"stale".to_vec() })
+    data.send(DataEvent::UartRxChunk { epoch: epoch - 1, rx_seq: 99, received_at: 0, wal_seq: 0, bytes: b"stale".to_vec() })
         .expect("舊 epoch data 送出");
     for seq in 1..=backlog {
-        data.send(DataEvent::UartRxChunk { epoch, rx_seq: seq, wal_seq: seq, bytes: b"rx".to_vec() })
+        data.send(DataEvent::UartRxChunk { epoch, rx_seq: seq, received_at: 0, wal_seq: seq, bytes: b"rx".to_vec() })
             .expect("data 送出");
     }
     mb.control_sender().send(stop_event).expect("排空請求送出");

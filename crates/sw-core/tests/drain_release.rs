@@ -1302,6 +1302,7 @@ fn shutdown_ready_recover_reply_precedes_worker_receipt() {
         epoch: grant.epoch,
         outcome: OpOutcome::PromptTimeout {
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });

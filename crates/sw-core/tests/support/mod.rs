@@ -47,7 +47,7 @@ use sw_core::Mono;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
-use sw_pal::fakes::wal_fs::FakeWalFs;
+use sw_pal::fakes::wal_fs::{FakeWalFs, WalWritePause};
 use sw_pal::traits::{
     Clock, DevicePath, FlowControl, OpenError, PalError, Parity, ReadError, SerialBackend,
     SerialConfig,
@@ -788,6 +788,7 @@ impl CoreHarness {
         let ev = DataEvent::UartRxChunk {
             epoch,
             rx_seq: self.rx_seq,
+            received_at: self.clock.mono_ns(),
             wal_seq: self.wal_seq,
             bytes: bytes.to_vec(),
         };
@@ -842,6 +843,19 @@ impl CoreHarness {
             drained += 1;
         }
         drained
+    }
+
+    /// 消化 reader 在途閘門完成後的 RX 與重試 Tick；sans-IO harness 沒有 actor 執行緒代收該 Tick。
+    pub fn settle_pending_reader_finalize_for_test(&mut self) {
+        if !self.rx.reader_finalize_pending_for_test() {
+            return;
+        }
+        assert!(
+            self.rx.wait_for_reader_idle_for_test(RIG_WAIT),
+            "reader 在途 RX 應於測試期限內結束"
+        );
+        self.drain_data_lane_for_test();
+        self.deliver(MailboxItem::Control(ControlEvent::Tick));
     }
 
     /// 送入事件並處理效果：Reply 立即送回、Schedule 內部排程，其餘回傳。
@@ -1919,6 +1933,11 @@ impl ActorRig {
     pub fn fail_next_wal_write(&self, err: PalError) {
         // WalWriter 首次失敗會關閉並重開 handle 重試；兩次失敗才代表同一 append 失敗。
         self.wfs.fail_next_writes(&self.wal.wal_path(), 2, err);
+    }
+
+    /// 暫停下一筆 WAL append 的成功寫入點，供 actor 與 reader 交錯測試使用。
+    pub fn pause_next_wal_write_for_test(&self) -> WalWritePause {
+        self.wfs.pause_after_next_write(&self.wal.wal_path())
     }
 
     /// 直接追加測試用 WAL 記錄，以驗證 WAL health sink 的失敗與恢復通知。

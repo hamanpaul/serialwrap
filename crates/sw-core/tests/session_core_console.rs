@@ -107,6 +107,7 @@ fn issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input()
     raw.data(DataEvent::UartRxChunk {
         epoch: raw_epoch,
         rx_seq: 1,
+        received_at: 0,
         wal_seq: 1,
         bytes: b"stale input\r\n".to_vec(),
     });
@@ -133,6 +134,7 @@ fn issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input()
     line.data(DataEvent::UartRxChunk {
         epoch: line_epoch,
         rx_seq: 1,
+        received_at: 0,
         wal_seq: 1,
         bytes: b"stale input\r\n".to_vec(),
     });
@@ -1118,6 +1120,7 @@ fn recover_side_op_does_not_resume_self_test_suspend() {
         outcome: OpOutcome::Recovered {
             key: "CTRL_C",
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });
