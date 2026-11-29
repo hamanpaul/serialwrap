@@ -999,6 +999,67 @@ fn record_transaction_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut
     write_journal(ctx, root, journal)
 }
 
+fn daemon_start_metadata_refresh_is_safe(previous: &str, current: &str) -> bool {
+    fn fields(value: &str) -> Option<[(&str, &str); 5]> {
+        let mut parts = value.split(';');
+        let uid = parts.next()?.strip_prefix("uid=")?;
+        let gid = parts.next()?.strip_prefix("gid=")?;
+        let mode = parts.next()?.strip_prefix("mode=")?;
+        let mtime = parts.next()?.strip_prefix("mtime=")?;
+        let ctime = parts.next()?.strip_prefix("ctime=")?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some([("uid", uid), ("gid", gid), ("mode", mode), ("mtime", mtime), ("ctime", ctime)])
+    }
+
+    let Some(previous) = fields(previous) else { return false };
+    let Some(current) = fields(current) else { return false };
+    previous[0].1 == current[0].1
+        && previous[1].1 == current[1].1
+        && previous[2].1 == current[2].1
+        && previous[3].1 != current[3].1
+        && previous[4].1 != current[4].1
+}
+
+/// daemon 成功啟動後會以 Python `RuntimeConfig.set_socket()` 重寫相同 config 內容，更新 POSIX mtime/ctime。
+/// 只在入口、內容、owner/group/mode 均仍與 journal 相符，且兩個時間欄位都改變時，記錄這次已觀察到的啟動寫入。
+fn record_daemon_start_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut Journal) -> Result<(), String> {
+    let original = journal.original.as_mut().ok_or("journal 缺少原始 config snapshot")?;
+    let config_path = journal_config_path(ctx, original).map_err(|(_, message)| message)?;
+    if !ctx.p.fs.exists(&config_path) {
+        return Err(format!("daemon 啟動後交易 config 不存在：{}；保留 journal", config_path.display()));
+    }
+    let Some(expected_sha256) = original.config_written_sha256.as_deref() else {
+        return Err(format!("daemon 啟動後 config 沒有交易寫入 SHA-256：{}；保留 journal", config_path.display()));
+    };
+    let actual_sha256 = hash_path(ctx, &config_path).map_err(|error| error.to_string())?;
+    if actual_sha256 != expected_sha256 {
+        return Err(format!("daemon 啟動後 config 內容與交易記錄不一致：{}；保留 journal", config_path.display()));
+    }
+    let actual_metadata = config_metadata_fingerprint(&config_path, true).map_err(|error| error.to_string())?;
+    match (original.config_written_metadata.as_deref(), actual_metadata.as_deref()) {
+        (None, None) => Ok(()),
+        (Some(previous), Some(current)) if previous == current => Ok(()),
+        (Some(previous), Some(current)) if daemon_start_metadata_refresh_is_safe(previous, current) => {
+            let previous_metadata = original.config_written_metadata.replace(current.to_string());
+            match write_journal(ctx, root, journal) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if let Some(original) = journal.original.as_mut() {
+                        original.config_written_metadata = previous_metadata;
+                    }
+                    Err(error.to_string())
+                }
+            }
+        }
+        _ => Err(format!(
+            "daemon 啟動後 config owner/group/mode/mtime/ctime 不符合交易寫入條件：{}；保留 journal",
+            config_path.display()
+        )),
+    }
+}
+
 pub fn persist_original_snapshot(
     ctx: &CliCtx,
     root: &InstallRoot,
@@ -1227,7 +1288,7 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
         let verified = if legacy_capture.is_some() && original.current.is_none() {
             verify_legacy_restored(ctx, root, original, endpoint)
         } else {
-            verify_restored(ctx, root, original, original.daemon.is_some() && legacy_capture.is_none(), false)
+            verify_restored(ctx, root, &mut journal, original, original.daemon.is_some() && legacy_capture.is_none(), false)
         };
         let restored = match verified {
             Ok(value) => value,
@@ -1315,7 +1376,7 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
     if let Err(message) = restore_original(ctx, root, &mut journal, backup.as_deref(), &mut progress) {
         return Some(legacy_unrestored(recovery_error(&from_step, ErrorCode::InternalError.as_str(), "restore_failed", message), &progress));
     }
-    let restored = match restore_supervisor_and_daemon(ctx, root, original, backup.as_deref(), recovery_handoff.as_deref(), recovery_target_hold.as_ref(), false, legacy_capture.is_some(), &mut progress) {
+    let restored = match restore_supervisor_and_daemon(ctx, root, &mut journal, original, backup.as_deref(), recovery_handoff.as_deref(), recovery_target_hold.as_ref(), false, legacy_capture.is_some(), &mut progress) {
         Ok(value) => value,
         Err(message) => {
             if let Some(message) = message.strip_prefix("AUTOSTART_RELEASE_FAILED:") {
@@ -2369,7 +2430,7 @@ fn execute_change_with_restore(
     }
     let first_install = op == "install";
     let verify_selected_endpoint = first_install && auto_selected_port;
-    let started = start_and_verify(
+    let mut started = start_and_verify(
         ctx,
         &root,
         target_mode,
@@ -2380,6 +2441,18 @@ fn execute_change_with_restore(
         with_sudo,
         original.daemon.as_ref(),
     );
+    let daemon_start_requested = verify_selected_endpoint || original.daemon.is_some();
+    if started.is_ok() && daemon_start_requested {
+        if let Err(message) = record_daemon_start_config(ctx, &root, &mut journal) {
+            started = Err(OpFailure {
+                code: ErrorCode::InternalError.as_str(),
+                phase: "update_start_and_verify",
+                reason: Some("config_ownership_unknown"),
+                message: Some(message),
+                detail: PyDict::new(),
+            });
+        }
+    }
     crash_if("start_and_verify:started");
     test_pause_after("start_and_verify:started");
     let started = test_force_verify_failure(started);
@@ -3093,7 +3166,7 @@ fn revert_after_failure(
     let mut progress = RestoreProgress::default();
     let restore_result = restore_original(ctx, &root, &mut journal, Some(backup_used), &mut progress);
     if restore_result.is_ok() {
-        match restore_supervisor_and_daemon(ctx, &root, &original, Some(backup_used), None, target_hold.as_ref(), with_sudo, legacy_argv.is_some(), &mut progress) {
+        match restore_supervisor_and_daemon(ctx, &root, &mut journal, &original, Some(backup_used), None, target_hold.as_ref(), with_sudo, legacy_argv.is_some(), &mut progress) {
             Ok(mut measured) => {
                 if let Some(status) = holders_status {
                     measured.insert("holders_status", str_value(status));
@@ -4108,6 +4181,7 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
 fn restore_supervisor_and_daemon(
     ctx: &mut CliCtx<'_>,
     root: &InstallRoot,
+    journal: &mut Journal,
     original: &OriginalSnapshot,
     backup: Option<&Path>,
     _handoff: Option<&str>,
@@ -4160,7 +4234,7 @@ fn restore_supervisor_and_daemon(
     progress.enabled = true;
     // OD-48 修訂：legacy daemon 已停止時只還原安裝狀態，不啟動任何 daemon。
     let restart = original.daemon.is_some() && !no_restart;
-    verify_restored(ctx, root, original, restart, restart)
+    verify_restored(ctx, root, journal, original, restart, restart)
 }
 
 /// S1-4baca8c-2：由 journal `target_autostart` 重建目標模式的 hold 紀錄（recover 重用中斷前取得的 hold）。
@@ -4249,6 +4323,7 @@ fn restored_value(original: &OriginalSnapshot) -> PyDict {
 fn verify_restored(
     ctx: &mut CliCtx<'_>,
     root: &InstallRoot,
+    journal: &mut Journal,
     original: &OriginalSnapshot,
     should_start: bool,
     start_if_needed: bool,
@@ -4277,6 +4352,9 @@ fn verify_restored(
                 format!("{}: {message}{expected}{actual}", failure.reason.unwrap_or("restore_verify_failed"))
             }
         })?;
+    if should_start && start_if_needed {
+        record_daemon_start_config(ctx, root, journal)?;
+    }
     if let Some(version) = measured.get("daemon_version").cloned() {
         restored.insert("daemon_version", version);
     }

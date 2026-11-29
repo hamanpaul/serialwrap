@@ -706,15 +706,25 @@ fn journal_persists_original_snapshot_before_disable() {
 
 #[test]
 fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects() {
-    for (damage, expected_reason) in [
+    let mut damages = vec![
         ("missing", "snapshot_missing"),
         ("mismatch", "snapshot_mismatch"),
-    ] {
+        ("config-content", "config_ownership_unknown"),
+    ];
+    if std::path::MAIN_SEPARATOR == '/' {
+        damages.extend([
+            ("config-ctime", "config_ownership_unknown"),
+            ("config-rewrite", "config_ownership_unknown"),
+        ]);
+    }
+
+    for (damage, expected_reason) in damages {
         let t = TestEnv::windows()
             .with_install_root()
             .with_installed("0.4.0")
             .with_current("0.4.0", None)
             .with_bundle(CURRENT_VERSION)
+            .with_config("supervision_mode: windows-task\n")
             .with_supervisor_state("windows-task", true, true)
             .with_idle_daemon(TestEnv::win_endpoint(), 4242)
             .with_crash_at("stop_supervisor:before_effect");
@@ -726,9 +736,56 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
         let snapshot_dir = std::path::PathBuf::from(journal["snapshot_dir"].as_str().unwrap());
         if damage == "missing" {
             std::fs::remove_dir_all(&snapshot_dir).expect("remove snapshot");
-        } else {
+        } else if damage == "mismatch" {
             std::fs::write(snapshot_dir.join("config.yaml"), b"tampered: true\n")
                 .expect("tamper snapshot");
+        } else if damage == "config-content" {
+            std::fs::write(t.config_path(), b"supervision_mode: externally-changed\n")
+                .expect("tamper transaction config");
+        } else if damage == "config-rewrite" {
+            let config_path = t.config_path();
+            let bytes_before = std::fs::read(&config_path).expect("read config before rewrite");
+            let before = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config before rewrite")
+                .expect("POSIX metadata fingerprint");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::write(&config_path, &bytes_before).expect("rewrite unchanged config externally");
+
+            let after = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config after rewrite")
+                .expect("POSIX metadata fingerprint");
+            assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before, "外部同內容重寫不得改內容");
+            for field in ["uid", "gid", "mode"] {
+                assert_eq!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部同內容重寫不得改 {field}");
+            }
+            for field in ["mtime", "ctime"] {
+                assert_ne!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部同內容重寫須改 {field}");
+            }
+        } else {
+            let config_path = t.config_path();
+            let bytes_before = std::fs::read(&config_path).expect("read config before metadata change");
+            let before = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config before metadata change")
+                .expect("POSIX metadata fingerprint");
+            let mode = u32::from_str_radix(fingerprint_field(&before, "mode").unwrap(), 8).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            for mode in [mode ^ 0o100, mode] {
+                let result = std::process::Command::new("chmod")
+                    .arg(format!("{mode:o}"))
+                    .arg(&config_path)
+                    .status()
+                    .expect("run chmod on isolated config fixture");
+                assert!(result.success(), "chmod must update only the isolated config fixture");
+            }
+
+            let after = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config after metadata change")
+                .expect("POSIX metadata fingerprint");
+            assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before, "外部中繼資料變更不得改內容");
+            for field in ["uid", "gid", "mode", "mtime"] {
+                assert_eq!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部中繼資料變更不得改 {field}");
+            }
+            assert_ne!(fingerprint_field(&after, "ctime"), fingerprint_field(&before, "ctime"));
         }
         let requests_before_recovery = t.rpc().requests().len();
         let actions_before_recovery = acts(&t);
@@ -741,6 +798,12 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
         assert_eq!(acts(&t), actions_before_recovery, "{damage}: recovery must not mutate supervisor state");
         assert_eq!(t.rpc().requests().len(), requests_before_recovery, "{damage}: recovery must not send RPCs");
     }
+}
+
+fn fingerprint_field<'a>(fingerprint: &'a str, name: &str) -> Option<&'a str> {
+    fingerprint
+        .split(';')
+        .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
 }
 
 #[test]
@@ -2880,9 +2943,15 @@ fn inst4_path_write_failure_retries_without_transaction_snapshot() {
         !t.root().root.join("install-journal.json").exists(),
         "PATH 寫入失敗後安裝已完成，不得留下待復原 journal"
     );
-    assert!(std::fs::read_to_string(t.root().root.join("user-path-original.json"))
-        .unwrap()
-        .contains(&initial_path));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(t.root().root.join("user-path-original.json")).unwrap(),
+        )
+        .unwrap()["value"]
+            .as_str(),
+        Some(initial_path.as_str()),
+        "PATH 備份 JSON 的 value 欄位須完整等於原始路徑"
+    );
     assert_eq!(
         sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
         CURRENT_VERSION,

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -61,6 +62,20 @@ HANDOFF_DRAIN_GRACE_S = 3.0
 # DeviceWatcher 預設輪詢間隔 1.0 s（sw_core/device_watcher.py）。每次連結變動後等待略大於一個週期，
 # 確保至少一次重探已看見該變動（連結移除與復原皆然）。
 DEVICE_RESCAN_WAIT_S = 1.1
+
+
+def _file_metadata_fingerprint(path: Path) -> str:
+    """重現 Rust journal 使用的 POSIX config 指紋，供回復黑箱核對。"""
+    metadata = path.stat()
+
+    def timestamp(value_ns: int) -> str:
+        seconds, nanoseconds = divmod(value_ns, 1_000_000_000)
+        return f"{seconds}.{nanoseconds}"
+
+    return (
+        f"uid={metadata.st_uid};gid={metadata.st_gid};mode={metadata.st_mode & 0o7777:04o};"
+        f"mtime={timestamp(metadata.st_mtime_ns)};ctime={timestamp(metadata.st_ctime_ns)}"
+    )
 
 
 def _install_old(tmp_path: Path, env: dict[str, str], bundle: Path) -> tuple[Path, Path]:
@@ -316,6 +331,21 @@ def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, s
         assert push_rows[0].returncode == 0, push_rows[0].stdout + push_rows[0].stderr
         assert push.get("bytes") == 1024 * 1024 and push.get("md5") == expected_md5
         assert (bridge.remote_root / Path(remote).name).read_bytes() == source.read_bytes()
+
+        # daemon 啟動會回寫有效 endpoint；中斷交易的 journal 必須已記錄這次合法寫入後的 config 指紋。
+        config_path = Path(env["SERIALWRAP_CONFIG_DIR"]) / "config.yaml"
+        journal_path = Path(env["SERIALWRAP_INSTALL_ROOT"]) / "install-journal.json"
+        journal_original = json.loads(journal_path.read_text(encoding="utf-8"))["original"]
+        current_config_sha256 = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        current_config_metadata = _file_metadata_fingerprint(config_path)
+        assert current_config_sha256 == journal_original["config_written_sha256"], (
+            "daemon 啟動不得把非預期內容寫入交易 config："
+            f"current={current_config_sha256} journal={journal_original['config_written_sha256']}"
+        )
+        assert current_config_metadata == journal_original["config_written_metadata"], (
+            "daemon 啟動後 journal 必須綁定最新 config owner/group/mode/mtime/ctime："
+            f"current={current_config_metadata} journal={journal_original['config_written_metadata']}"
+        )
 
         env.pop("SW_TEST_UPDATE_PAUSE_AFTER", None)
         env.pop("SW_TEST_UPDATE_PAUSE_DIR", None)
