@@ -482,6 +482,19 @@ if [[ "${_ATTACH_WAIT_FAILURE_REPORTED}" == "1" && "${MINICOM_WAIT_READY}" != "1
   exit 2
 fi
 
+if [[ "${_ATTACH_WAIT_FAILURE_REPORTED}" == "1" && "${MINICOM_WAIT_READY}" == "1" && -n "${selector:-}" ]]; then
+  echo "minicom_router: MINICOM_WAIT_READY=1，等待 ${selector} 進入 READY（上限 ${MINICOM_WAIT_READY_TICKS} 次輪詢）" >&2
+  ready_row="$(_wait_ready_only_row "${selector}")" || ready_row=""
+  if [[ -n "${ready_row}" ]]; then
+    _run_broker_minicom "${ready_row}" "$@"
+    exit $?
+  fi
+  echo "minicom_router: 等待 READY 逾時（selector=${selector}）；可稍後重試或手動 recover" >&2
+  echo "hint: ${SERIALWRAP_BIN} daemon start" >&2
+  echo "hint: ${SERIALWRAP_BIN} session list" >&2
+  exit 2
+fi
+
 reprobe_row=""
 if [[ "$(printf '%s' "${state_json:-}" | jq -r '.ok // false' 2>/dev/null || printf 'false')" == "true" ]]; then
   if [[ "${MINICOM_WAIT_READY}" == "1" && "${_ATTACH_WAIT_FAILURE_REPORTED}" == "1" && -n "${selector:-}" ]]; then
