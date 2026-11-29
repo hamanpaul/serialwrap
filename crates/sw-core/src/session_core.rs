@@ -8126,24 +8126,20 @@ impl SessionCore {
 
     /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
     fn finalize_due_background_captures(&mut self, now: Mono) {
-        let capture_due = self.background.values().any(|capture| {
-            capture.status == "active"
-                && capture.command_terminal
-                && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
-                    >= capture.quiet_window_s
-        });
+        let capture_due = self
+            .background
+            .values()
+            .any(|capture| capture.is_due_at(now));
         if !capture_due && !self.capture_finalize_pending {
             return;
         }
 
         let rx = self.deps.rx.clone();
         let attempt = rx.try_with_reader_quiescent(|watermark| {
-            let capture_due = self.background.values().any(|capture| {
-                capture.status == "active"
-                    && capture.command_terminal
-                    && now.saturating_sub(capture.last_activity) as f64 / 1_000_000_000.0
-                        >= capture.quiet_window_s
-            });
+            let capture_due = self
+                .background
+                .values()
+                .any(|capture| capture.is_due_at(now));
             if !capture_due {
                 return None;
             }

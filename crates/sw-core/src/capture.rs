@@ -204,6 +204,11 @@ impl BackgroundCapture {
         self.finalize(now, false);
     }
 
+    /// 命令已終態且單調時間已到 quiet window 截止點。
+    pub fn is_due_at(&self, now: Mono) -> bool {
+        self.status == "active" && self.command_terminal && self.quiet_elapsed(now)
+    }
+
     /// session 結束或下一個非 background 命令開始時立即收尾。
     pub fn force_finalize(&mut self) {
         self.command_terminal = true;
@@ -212,15 +217,19 @@ impl BackgroundCapture {
 
     /// 唯一的 active → done/error 狀態轉換點。
     fn finalize(&mut self, now: Mono, force: bool) {
-        let quiet_elapsed =
-            now.saturating_sub(self.last_activity) as f64 / 1_000_000_000.0 >= self.quiet_window_s;
-        if self.status == "active" && (force || (self.command_terminal && quiet_elapsed)) {
+        if self.status == "active" && (force || (self.command_terminal && self.quiet_elapsed(now))) {
             self.status = if self.error_code.is_some() {
                 "error"
             } else {
                 "done"
             };
         }
+    }
+
+    /// 接收時間早於終態／最後活動時，不得以飽和減法把負差值當成零秒已到期。
+    fn quiet_elapsed(&self, now: Mono) -> bool {
+        now >= self.last_activity
+            && (now - self.last_activity) as f64 / 1_000_000_000.0 >= self.quiet_window_s
     }
 
     /// `get_background_result`：`start = max(from_chunk - dropped_chunks, 0)`，`islice(start, start+limit)`。
