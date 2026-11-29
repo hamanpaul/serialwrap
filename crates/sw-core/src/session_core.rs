@@ -14,7 +14,7 @@ use sw_proto::constants::{HUMAN_ACTIVE_WINDOW_S, PASSTHROUGH_READY_QUIET_S};
 use sw_proto::pycompat::{clean_text, py_round, strftime_local, uuid4_dashed, uuid4_hex, PyErr};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::valid_completion_regex;
+use sw_proto::pyre::{PyFlags, PyRegex, compile, valid_completion_regex};
 
 use crate::admission::AdmissionTicket;
 use crate::arbiter::{
@@ -52,6 +52,8 @@ use crate::Mono;
 mod console;
 /// P8 Task 6：`file.push`／`file.pull` 的閘門、前景槽與結果收斂（分檔，見 `session_core/file_xfer.rs`）。
 mod file_xfer;
+#[cfg(feature = "test-fakes")]
+pub use console::ConsoleInputClassificationProbe;
 /// P8 Task 8：FLASHING 仲裁（分檔，見 `session_core/flash.rs`）。
 mod flash;
 /// P6 Task 7：interactive lease 差量（分檔，見 `session_core/lease_p6.rs`）。
@@ -374,6 +376,8 @@ pub enum Effect {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// 交 manager 依 Python `_spawn_attach` 重新 attach（開埠前再解析 pin／fallback 偵測）；
     /// manager 完成後以 `DeviceAttached` 回送（審查 F61／F62）。
@@ -389,6 +393,8 @@ pub enum Effect {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// S2-PAR-wp510r R3（設計 C5、C6）：停止（release、bind、shutdown、clear、拔除、改指）作用於本 session 的帳本紀錄：
     /// `Held` 轉 Closing 交關閉工作者，`Taken` 寫入取消標記，executor 以立即回饋 `CustodyClaimed` 回報結果。
@@ -615,6 +621,7 @@ pub struct PublicCtx {
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
+    password_regex: Option<Arc<PyRegex>>,
     /// 最近一次發布到 fence 的 `foreground_busy`（P7 Task 16-wire）。
     published_foreground_busy: bool,
     sid: String,
@@ -1031,8 +1038,17 @@ enum RetiredReceipt {
 impl SessionCore {
     pub fn new(profile: SessionProfile, profile_source: &str, deps: CoreDeps) -> SessionCore {
         let sid = format!("{}:{}", profile.template.profile_name, profile.com);
+        let password_regex = (!profile.template.password_regex.is_empty())
+            .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
+            .flatten()
+            .map(Arc::new);
+        deps.rx.set_password_prompt_matcher(
+            password_regex.clone(),
+            profile.template.console_unlock_env.clone(),
+        );
         SessionCore {
             profile,
+            password_regex,
             published_foreground_busy: false,
             sid,
             binding_generation: 0,
@@ -3734,6 +3750,14 @@ impl SessionCore {
                     .rx
                     .set_human_prompt_regex(&profile.template.prompt_regex);
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
+                self.password_regex = (!profile.template.password_regex.is_empty())
+                    .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
+                    .flatten()
+                    .map(Arc::new);
+                self.deps.rx.set_password_prompt_matcher(
+                    self.password_regex.clone(),
+                    profile.template.console_unlock_env.clone(),
+                );
                 self.profile = profile;
                 self.profile_source = profile_source;
                 let mut effects = Vec::new();
@@ -4217,6 +4241,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: !force,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -4544,6 +4570,8 @@ impl SessionCore {
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -5720,6 +5748,8 @@ impl SessionCore {
             token,
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }
     }
 
@@ -6872,6 +6902,8 @@ impl SessionCore {
                     dev: DevicePath(real_path),
                     cfg: self.serial_config(),
                     precheck_holders: false,
+                    password_regex: self.password_regex.clone(),
+                    unlock_env: self.profile.template.console_unlock_env.clone(),
                 }]
             }
             Some(crate::reprobe::ReprobeAction::Probe) => {
@@ -7593,6 +7625,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -7827,7 +7861,12 @@ impl SessionCore {
         self.foreground = Some(grant.clone());
         effects.push(Effect::StartOp {
             grant,
-            spec: OpSpec::InteractiveOpenCmd { command, owner },
+            spec: OpSpec::InteractiveOpenCmd {
+                command,
+                owner,
+                human_tx: false,
+                secret_tx: None,
+            },
         });
         effects
     }
@@ -8027,7 +8066,7 @@ impl SessionCore {
 
     /// execute-time 順序的 lease 段（`_refresh_interactive_locked` → 非 interactive 遇 lease：agent 遇 human lease 放行）。
     fn execute_time_lease_reject(&mut self, command: &QueuedCommand, now: Mono) -> Option<PyDict> {
-        let mode = normalized_mode(&command.req.mode);
+        let mode = command.req.execution_mode();
         // 與 `execute_time_gate_reject` 共用可信 human 判定（OD-74、rulings s2 D5；Python `session_manager.py:6573-6588`
         // 的 quiet gate 與 lease 判斷同一個 `human`）：RPC 的 `trusted_human` OR HumanConsole，永不看 `source` 字首。
         let human = command.req.is_trusted_human();
@@ -8063,14 +8102,14 @@ impl SessionCore {
             return effects;
         }
         loop {
-            let command = if let Some(parked) = self.replay_parked.take() {
+            let (mut command, was_parked) = if let Some(parked) = self.replay_parked.take() {
                 if self.parked_terminal(&parked.cmd_id) {
                     // 已取消（Python `revoke_tx_op` 使其零 TX）：仍須結算 `mark_running` 登記的在途指標，
                     // 否則 canceled＋in_flight 永久占用 pending 額度（sol P6-e9b5c61-2）。
                     self.settle_parked_terminal(&parked.cmd_id);
                     continue;
                 }
-                parked
+                (parked, true)
             } else {
                 let Some(command) = self.queue.pop() else {
                     return effects;
@@ -8083,6 +8122,19 @@ impl SessionCore {
                 ) {
                     continue;
                 }
+                (command, false)
+            };
+            if command.req.is_trusted_human() {
+                let secret_tx = command
+                    .req
+                    .secret_tx
+                    .get_or_insert_with(Default::default);
+                if secret_tx.window_snapshot.is_none() {
+                    secret_tx.window_snapshot =
+                        Some(self.deps.rx.human_password_window_snapshot());
+                }
+            }
+            if !was_parked {
                 if let Some(reject) = self.execute_time_reject(&command, now) {
                     self.deps.registry.complete(
                         &command.cmd_id,
@@ -8097,9 +8149,11 @@ impl SessionCore {
                     self.replay_parked = Some(command);
                     return effects;
                 }
-                command
-            };
-            let mode = normalized_mode(&command.req.mode).to_string();
+            }
+            let mode = command.req.execution_mode().to_string();
+            if mode != "interactive" {
+                self.tick_close_interactive.remove(&command.cmd_id);
+            }
             // #45 D-44：同 session 非 background 命令開始前，終結既有 background capture。
             if mode != "background" {
                 for id in self.background_cmd_ids.clone() {
@@ -8169,6 +8223,8 @@ impl SessionCore {
                     spec: OpSpec::InteractiveOpenCmd {
                         command: command.req.command.clone(),
                         owner,
+                        human_tx: command.req.is_trusted_human(),
+                        secret_tx: command.req.secret_tx.clone(),
                     },
                 });
                 return effects;
@@ -9145,6 +9201,8 @@ impl SessionCore {
                         dev: DevicePath(real_path),
                         cfg: self.serial_config(),
                         precheck_holders: false,
+                        password_regex: self.password_regex.clone(),
+                        unlock_env: self.profile.template.console_unlock_env.clone(),
                     },
                     Effect::Reply(reply, Ok(reattach_reply(self))),
                 ]

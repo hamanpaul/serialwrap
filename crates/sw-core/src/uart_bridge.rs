@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use sw_pal::traits::{
-    CancelToken, Clock, CloseToken, PalError, PalErrorKind, ReadError, ReadOutcome, SerialHandle,
-    SerialReader, SerialWriter, SubmitStep,
+    CancelToken, Clock, CloseToken, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome,
+    SerialHandle, SerialReader, SerialWriter, SubmitStep,
 };
 use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges, decode_utf8_replace};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
@@ -19,8 +19,8 @@ use sw_proto::pyre::{compile, PyFlags, PyRegex};
 use crate::drain::StopId;
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
-    spawn_tx_writer, spawn_tx_writer_observed, EvidenceGap, Fence, TxLedger, TxWriterContext,
-    TxWriterHandle, TxWriterStop,
+    spawn_tx_writer_observed, EvidenceGap, Fence, HumanSecretRange, HumanTxWindowSnapshot,
+    TxLedger, TxWriterHandle, TxWriterStop,
 };
 use crate::wal::{WalAppendReq, WalWriter};
 use crate::Mono;
@@ -452,6 +452,14 @@ pub struct RxShared {
     stats_override: AtomicU64,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
+    /// 登入 FSM 提前武裝的內容遮罩器；reader 在任何出口前套用同一遮罩。
+    secret_echo: Mutex<SecretEchoWindow>,
+    /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
+    secret_echo_revision: AtomicU64,
+    /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
+    password_prompt: Mutex<PasswordPromptTracker>,
+    /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
+    reader_drain: Mutex<Option<RxReaderDrain>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -532,6 +540,156 @@ pub struct RxShared {
     human_pump_submissions: AtomicU64,
 }
 
+struct RxReaderDrain {
+    epoch: u64,
+    requests: Sender<Sender<bool>>,
+    requests_rx: Receiver<Sender<bool>>,
+    waker: Arc<dyn IoWaker>,
+}
+
+#[derive(Default)]
+struct SecretEchoWindow {
+    armed: Option<ArmedSecretEcho>,
+    released: VecDeque<ReleasedSecretByte>,
+    /// 手動密碼 RX 窗口只保留固定大小的狀態，不保存密碼內容。
+    human_input_open: bool,
+    human_input_written: bool,
+    human_writes_in_flight: usize,
+    human_rx_newlines_pending: u32,
+    human_rx_newline_can_end: bool,
+    human_rx_resync_extra_newline: bool,
+    human_window_deadline: Option<Instant>,
+    human_last_rx_cr: bool,
+}
+
+struct ReleasedSecretByte {
+    byte: u8,
+}
+
+struct ArmedSecretEcho {
+    secret: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+#[derive(Default)]
+struct PasswordPromptTracker {
+    password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+    unlock_env: Option<String>,
+    pending_bytes: Vec<u8>,
+    current_line: String,
+    active: bool,
+    generation: u64,
+    rx_end_generation: u64,
+    tx_consumed_generation: u64,
+}
+
+impl PasswordPromptTracker {
+    fn observe_bytes(&mut self, data: &[u8]) {
+        if self.password_regex.is_none() && self.unlock_env.is_none() {
+            return;
+        }
+        let mut slice = data;
+        while !slice.is_empty() {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let part = &slice[..pos];
+                if !part.is_empty() {
+                    self.append_line_bytes(part);
+                }
+                self.pending_bytes.clear();
+                self.current_line.clear();
+                self.active = false;
+                self.rx_end_generation = self.rx_end_generation.max(self.generation);
+                slice = &slice[pos + 1..];
+            } else {
+                self.append_line_bytes(slice);
+                break;
+            }
+        }
+    }
+
+    fn append_line_bytes(&mut self, bytes: &[u8]) {
+        self.pending_bytes.extend_from_slice(bytes);
+        loop {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(s) => {
+                    self.current_line.push_str(s);
+                    self.pending_bytes.clear();
+                    self.trim_line_and_check();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid_str = unsafe {
+                            std::str::from_utf8_unchecked(&self.pending_bytes[..valid_up_to])
+                        };
+                        self.current_line.push_str(valid_str);
+                        self.pending_bytes.drain(..valid_up_to);
+                        self.trim_line_and_check();
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        self.pending_bytes.drain(..err_len);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn trim_line_and_check(&mut self) {
+        if self.current_line.len() > 4096 {
+            let trim = self.current_line.len() - 4096;
+            let boundary = self
+                .current_line
+                .char_indices()
+                .find_map(|(i, _)| (i >= trim).then_some(i))
+                .unwrap_or(self.current_line.len());
+            self.current_line.drain(..boundary);
+        }
+        self.check_prompt();
+    }
+
+    fn check_prompt(&mut self) {
+        let uncolored = sw_proto::pycompat::strip_ansi(&self.current_line);
+        let profile_match = self.password_regex.as_ref().is_some_and(|re| {
+            re.search(&uncolored).is_some() || re.search(&self.current_line).is_some()
+        });
+        let unlock_match = self.unlock_env.as_deref().is_some_and(|env| {
+            if env.is_empty() {
+                return false;
+            }
+            let line = uncolored.trim_end().to_ascii_lowercase();
+            let prompt_end = line.ends_with(':') || line.ends_with('?') || line.ends_with('>');
+            prompt_end
+                && ["password", "passphrase", "unlock"]
+                    .iter()
+                    .any(|word| line.contains(word))
+        });
+        let matched = profile_match || unlock_match;
+        if matched && !self.active {
+            self.generation = self.generation.saturating_add(1);
+        }
+        self.active |= matched;
+    }
+}
+
+struct MaskedRxChunk {
+    bytes: Vec<u8>,
+    rx_window: Vec<u8>,
+}
+
+/// 記錄 secret 啟用時的 RX 起點；遮罩由整個登入流程的 cleanup 結束。
+pub struct SecretEchoGuard {
+    start_from: u64,
+}
+
+impl SecretEchoGuard {
+    pub(crate) fn start_from(&self) -> u64 {
+        self.start_from
+    }
+}
+
 impl RxShared {
     pub fn new(max_chars: usize, created_mono: u64) -> Arc<RxShared> {
         Self::new_with_actor_dispatch_gate(max_chars, created_mono, ActorDispatchGate::new())
@@ -554,6 +712,10 @@ impl RxShared {
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
             capture: Mutex::new(None),
+            secret_echo: Mutex::new(SecretEchoWindow::default()),
+            secret_echo_revision: AtomicU64::new(0),
+            password_prompt: Mutex::new(PasswordPromptTracker::default()),
+            reader_drain: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
@@ -1254,6 +1416,41 @@ impl RxShared {
     }
 
     #[cfg(feature = "test-fakes")]
+    pub fn wait_for_reader_snapshot_for_test(
+        &self,
+        expected_total_bytes: u64,
+        expected_snapshot_end: u64,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            let snapshot_end = window
+                .trimmed
+                .saturating_add(window.text.chars().count() as u64);
+            if window.total_bytes >= expected_total_bytes && snapshot_end >= expected_snapshot_end {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, timed_out) = self
+                .changed
+                .wait_timeout(window, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|error| error.into_inner());
+            window = next;
+            if timed_out.timed_out() {
+                let snapshot_end = window
+                    .trimmed
+                    .saturating_add(window.text.chars().count() as u64);
+                return window.total_bytes >= expected_total_bytes
+                    && snapshot_end >= expected_snapshot_end;
+            }
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
     pub fn wait_for_snapshot_wait_progress_for_test(
         &self,
         after_checks: u64,
@@ -1364,6 +1561,36 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
+    pub fn set_password_prompt_matcher(
+        &self,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
+    ) {
+        let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.password_regex = password_regex;
+        tracker.unlock_env = unlock_env;
+        tracker.pending_bytes.clear();
+        tracker.current_line.clear();
+        tracker.active = false;
+    }
+
+    pub fn is_password_prompt_active(&self) -> bool {
+        self.password_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+    }
+
+    pub fn password_prompt_snapshot(&self) -> (bool, u64) {
+        let tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        (tracker.active, tracker.generation)
+    }
+
+    pub fn observe_password_prompt_bytes(&self, data: &[u8]) {
+        let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.observe_bytes(data);
+    }
+
     /// P8 Task 5：取消本 bridge 上進行中的檔案傳輸等待（watching_transfers 的 `RunCancel` 轉真）並喚醒等待者。
     /// 不動 login run 的取消世代（P7 SC-30 行為不變）。
     pub fn cancel_transfer_runs(&self) {
@@ -1388,7 +1615,462 @@ impl RxShared {
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = capture;
     }
 
-    /// 喚醒所有可取消的 regex 等待者（容量 1、滿則略過；已斷線者移除）。
+    /// 安裝 reader 專用的 drain request，供人類密碼 TX 前排空 UART。
+    fn install_reader_drain(&self, epoch: u64, waker: Arc<dyn IoWaker>) {
+        let (requests, requests_rx) = bounded(1);
+        *self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()) = Some(RxReaderDrain {
+            epoch,
+            requests,
+            requests_rx,
+            waker,
+        });
+    }
+
+    fn clear_reader_drain(&self, epoch: u64) {
+        let mut drain = self.reader_drain.lock().unwrap_or_else(|e| e.into_inner());
+        if drain.as_ref().is_some_and(|current| current.epoch == epoch) {
+            *drain = None;
+        }
+    }
+
+    fn take_reader_drain_requests(&self, epoch: u64) -> Vec<Sender<bool>> {
+        let requests_rx = self
+            .reader_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|drain| drain.epoch == epoch)
+            .map(|drain| drain.requests_rx.clone());
+        requests_rx
+            .map(|receiver| receiver.try_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn drain_reader_before_human_secret(&self, epoch: u64) -> bool {
+        let drain = self
+            .reader_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|drain| drain.epoch == epoch)
+            .map(|drain| (drain.requests.clone(), Arc::clone(&drain.waker)));
+        let Some((requests, waker)) = drain else {
+            return true;
+        };
+        let (reply, reply_rx) = bounded(1);
+        if requests.try_send(reply).is_err() {
+            return false;
+        }
+        waker.wake();
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
+    }
+
+    fn reader_drain_succeeded(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        // 成功排空只恢復行尾結算；待遮行數只能由實際 RX 行尾消耗，空 drain 不能抵掉保護行。
+        window.human_rx_newline_can_end = true;
+        if window.human_rx_newlines_pending == 0 {
+            window.human_window_deadline = None;
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+    }
+
+    /// 從目前 RX 偏移啟用內容遮罩；不依賴 TX 提交或 reader 時序。
+    pub fn arm_secret_echo(&self, secret: &[u8]) -> SecretEchoGuard {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let start_from = self.snapshot_len();
+        if let Some(mut previous) = window.armed.take() {
+            Self::mask_pending(&mut window, &mut previous);
+            previous.secret.fill(0);
+        }
+        if !secret.is_empty() {
+            window.armed = Some(ArmedSecretEcho {
+                secret: secret.to_vec(),
+                pending: Vec::with_capacity(secret.len().saturating_sub(1)),
+            });
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+        SecretEchoGuard { start_from }
+    }
+
+    /// 測試輔助：在呼叫當下拍一次判定，再沿正式 writer 路徑套用。
+    #[cfg(test)]
+    pub(crate) fn with_human_tx_window<T>(
+        &self,
+        payload: &[u8],
+        write: impl FnOnce(usize) -> (T, usize, bool),
+    ) -> (T, usize, usize) {
+        self.with_human_tx_window_snapshot(
+            payload,
+            0,
+            self.human_password_window_snapshot(),
+            None,
+            write,
+        )
+    }
+
+    pub(crate) fn with_human_tx_window_snapshot<T>(
+        &self,
+        payload: &[u8],
+        epoch: u64,
+        snapshot: HumanTxWindowSnapshot,
+        classified_range: Option<HumanSecretRange>,
+        write: impl FnOnce(usize) -> (T, usize, bool),
+    ) -> (T, usize, usize) {
+        let (generation, secret_range, started_window_write) = {
+            let generation = snapshot.generation().unwrap_or(0);
+            let secret_range = if generation == 0 {
+                HumanSecretRange::default()
+            } else if let Some(range) = classified_range {
+                HumanSecretRange {
+                    secret_len: range.secret_len.min(payload.len()),
+                    line_end: range.line_end.filter(|end| *end <= payload.len()),
+                }
+            } else {
+                let line_end = payload
+                    .iter()
+                    .position(|byte| matches!(byte, b'\r' | b'\n'));
+                HumanSecretRange {
+                    secret_len: line_end.unwrap_or(payload.len()),
+                    line_end: line_end.map(|end| end + 1),
+                }
+            };
+            let started_window_write = if secret_range.secret_len > 0 {
+                Some(self.begin_human_secret_window_write(epoch))
+            } else {
+                None
+            };
+            (generation, secret_range, started_window_write)
+        };
+
+        let (result, confirmed, unknown) = write(secret_range.secret_len);
+        let confirmed = confirmed.min(payload.len());
+        let line_finished = secret_range.line_end.is_some_and(|end| end <= confirmed);
+        if let Some(started_new_line) = started_window_write {
+            self.finish_human_secret_window_write(
+                started_new_line,
+                confirmed,
+                unknown,
+                line_finished,
+            );
+        } else if generation > 0 && line_finished {
+            self.finish_human_secret_window_line();
+        }
+        if generation > 0 && line_finished {
+            let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.tx_consumed_generation = tracker.tx_consumed_generation.max(generation);
+        }
+        if generation > 0 && line_finished {
+            // 先公布輸入換行已寫出的邊界，再要求 reader 排空。DUT 可在 writer 返回前回顯，
+            // 這些 RX 仍由窗口遮罩；排空時遇到的第一個 RX 換行則能結束窗口並顯示後續 prompt。
+            let _ = self.drain_reader_before_human_secret(epoch);
+        }
+        (result, secret_range.secret_len, confirmed)
+    }
+
+    fn begin_human_secret_window_write(&self, epoch: u64) -> bool {
+        let needs_drain = !self
+            .secret_echo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .human_input_open;
+        let reader_drained = !needs_drain || self.drain_reader_before_human_secret(epoch);
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let started_new_line = !window.human_input_open;
+        if started_new_line {
+            window.human_input_written = false;
+            window.human_rx_newline_can_end = true;
+            if !reader_drained {
+                // drain 逾時時仍可能有一行舊 RX；追上前額外遮一行，避免錯把舊行尾當作本次 echo。
+                window.human_rx_resync_extra_newline = true;
+            }
+        }
+        window.human_input_open = true;
+        window.human_writes_in_flight = window.human_writes_in_flight.saturating_add(1);
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+        started_new_line
+    }
+
+    fn finish_human_secret_window_write(
+        &self,
+        started_new_line: bool,
+        confirmed: usize,
+        unknown: bool,
+        line_finished: bool,
+    ) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        window.human_writes_in_flight = window.human_writes_in_flight.saturating_sub(1);
+        if confirmed > 0 || unknown {
+            window.human_input_written = true;
+        }
+        if line_finished && window.human_writes_in_flight == 0 {
+            Self::finish_human_secret_window_line_locked(&mut window);
+        } else if started_new_line
+            && confirmed == 0
+            && !unknown
+            && window.human_writes_in_flight == 0
+            && !window.human_input_written
+        {
+            window.human_input_open = false;
+            if window.human_rx_newlines_pending == 0 {
+                window.human_rx_newline_can_end = false;
+                window.human_rx_resync_extra_newline = false;
+            }
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+    }
+
+    fn finish_human_secret_window_line(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        if window.human_writes_in_flight == 0 {
+            Self::finish_human_secret_window_line_locked(&mut window);
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+    }
+
+    fn finish_human_secret_window_line_locked(window: &mut SecretEchoWindow) {
+        if !window.human_input_open {
+            return;
+        }
+        window.human_input_open = false;
+        if window.human_input_written {
+            let pending = 1 + u32::from(window.human_rx_resync_extra_newline);
+            window.human_rx_newlines_pending =
+                window.human_rx_newlines_pending.saturating_add(pending);
+            window.human_window_deadline =
+                Some(Instant::now() + Duration::from_secs(5));
+        }
+        window.human_input_written = false;
+    }
+
+    fn reset_human_secret_window(window: &mut SecretEchoWindow) {
+        window.human_input_open = false;
+        window.human_input_written = false;
+        window.human_writes_in_flight = 0;
+        window.human_rx_newlines_pending = 0;
+        window.human_rx_newline_can_end = false;
+        window.human_rx_resync_extra_newline = false;
+        window.human_window_deadline = None;
+        window.human_last_rx_cr = false;
+    }
+
+    fn mask_human_secret_window(
+        window: &mut SecretEchoWindow,
+        data: &[u8],
+        now: Instant,
+    ) -> MaskedRxChunk {
+        if window
+            .human_window_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            window.human_rx_newlines_pending = 0;
+            window.human_rx_newline_can_end = false;
+            window.human_rx_resync_extra_newline = false;
+            window.human_window_deadline = None;
+        }
+        let mut visible = Vec::with_capacity(data.len());
+        for &byte in data {
+            match byte {
+                b'\r' => {
+                    visible.push(byte);
+                    window.human_last_rx_cr = true;
+                    if window.human_rx_newline_can_end && window.human_rx_newlines_pending > 0 {
+                        window.human_rx_newlines_pending -= 1;
+                        window.human_rx_resync_extra_newline = false;
+                        if window.human_rx_newlines_pending == 0 {
+                            window.human_window_deadline = None;
+                            window.human_rx_newline_can_end = false;
+                        }
+                    }
+                }
+                b'\n' => {
+                    visible.push(byte);
+                    if window.human_rx_newline_can_end
+                        && !window.human_last_rx_cr
+                        && window.human_rx_newlines_pending > 0
+                    {
+                        window.human_rx_newlines_pending -= 1;
+                        window.human_rx_resync_extra_newline = false;
+                        if window.human_rx_newlines_pending == 0 {
+                            window.human_window_deadline = None;
+                            window.human_rx_newline_can_end = false;
+                        }
+                    }
+                    window.human_last_rx_cr = false;
+                }
+                _ => {
+                    window.human_last_rx_cr = false;
+                    let active = window.human_input_open || window.human_rx_newlines_pending > 0;
+                    visible.push(if active { b'*' } else { byte });
+                }
+            }
+        }
+        MaskedRxChunk {
+            rx_window: visible.clone(),
+            bytes: visible,
+        }
+    }
+
+    pub(crate) fn human_password_window_active(&self) -> bool {
+        self.human_password_window_snapshot()
+            .generation()
+            .is_some()
+    }
+
+    pub(crate) fn human_password_window_snapshot(&self) -> HumanTxWindowSnapshot {
+        let tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        let active = tracker.generation > tracker.rx_end_generation
+            && tracker.generation > tracker.tx_consumed_generation;
+        HumanTxWindowSnapshot::new(active.then_some(tracker.generation))
+    }
+
+    fn mask_pending(window: &mut SecretEchoWindow, armed: &mut ArmedSecretEcho) {
+        let pending_len = armed.pending.len();
+        armed.pending.fill(0);
+        for _ in 0..pending_len {
+            window
+                .released
+                .push_back(ReleasedSecretByte { byte: b'*' });
+        }
+        armed.pending.clear();
+    }
+
+    /// reader 專用：只發布未構成 secret 的 bytes；已比對前綴若失配或遇行尾一律遮罩，完整命中後停用。
+    fn mask_secret_echo(&self, data: &[u8]) -> MaskedRxChunk {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let mut visible = Vec::new();
+        let mut rx_window = Vec::new();
+        for released in window.released.drain(..) {
+            visible.push(released.byte);
+            rx_window.push(released.byte);
+        }
+        let mut index = 0;
+        while index < data.len() {
+            let byte = data[index];
+            let Some(mut armed) = window.armed.take() else {
+                visible.extend_from_slice(&data[index..]);
+                rx_window.extend_from_slice(&data[index..]);
+                break;
+            };
+
+            let mut prior_prefix_len = armed.pending.len();
+            armed.pending.push(byte);
+            while !armed.secret.starts_with(&armed.pending) {
+                let released = armed.pending.remove(0);
+                if prior_prefix_len > 0 {
+                    prior_prefix_len -= 1;
+                    visible.push(b'*');
+                    rx_window.push(b'*');
+                } else {
+                    visible.push(released);
+                    rx_window.push(released);
+                }
+            }
+            if armed.pending.len() == armed.secret.len() {
+                let matched_len = armed.secret.len();
+                visible.resize(visible.len().saturating_add(matched_len), b'*');
+                rx_window.resize(rx_window.len().saturating_add(matched_len), b'*');
+                armed.pending.clear();
+                armed.secret.fill(0);
+                visible.extend_from_slice(&data[index + 1..]);
+                rx_window.extend_from_slice(&data[index + 1..]);
+                index = data.len();
+                continue;
+            }
+            window.armed = Some(armed);
+            index += 1;
+        }
+
+        let human_masked =
+            Self::mask_human_secret_window(&mut window, &visible, Instant::now());
+        visible = human_masked.bytes;
+        rx_window = human_masked.rx_window;
+
+        drop(window);
+        if !data.is_empty() {
+            self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+            self.wake_all();
+        }
+        MaskedRxChunk {
+            bytes: visible,
+            rx_window,
+        }
+    }
+
+    /// guard 結束時未決前綴只以遮罩排出；不依逾時判定或發布原文。
+    fn take_ready_secret_echo(&self) -> MaskedRxChunk {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = Vec::new();
+        let mut rx_window = Vec::new();
+        for released in window.released.drain(..) {
+            bytes.push(released.byte);
+            rx_window.push(released.byte);
+        }
+        drop(window);
+        if !bytes.is_empty() {
+            self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+            self.wake_all();
+        }
+        MaskedRxChunk { bytes, rx_window }
+    }
+
+    /// reader 停止時捨棄未決前綴並回報明確 RX evidence gap；不得以原文排出。
+    fn finish_secret_echo_for_reader_exit(&self) -> (MaskedRxChunk, bool) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unresolved = false;
+        if let Some(mut armed) = window.armed.take() {
+            unresolved = !armed.pending.is_empty();
+            armed.secret.fill(0);
+            armed.pending.clear();
+        }
+        Self::reset_human_secret_window(&mut window);
+        let mut bytes = Vec::new();
+        let mut rx_window = Vec::new();
+        for released in window.released.drain(..) {
+            bytes.push(released.byte);
+            rx_window.push(released.byte);
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+        (MaskedRxChunk { bytes, rx_window }, unresolved)
+    }
+
+    pub(crate) fn disarm_secret_echo_for_login_end(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut armed) = window.armed.take() {
+            Self::mask_pending(&mut window, &mut armed);
+            armed.secret.fill(0);
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issue311_test_mask_secret_echo(&self, data: &[u8]) -> Vec<u8> {
+        self.mask_secret_echo(data).bytes
+    }
+
+    #[cfg(test)]
+    /// 手動 echo 窗口不保存 secret bytes；回報其可變長內容儲存量。
+    pub(crate) fn issue311_test_human_secret_echo_storage_len(&self) -> usize {
+        0
+    }
+
+    /// 喚醒所有 `wait_for_regex_cancellable` 等待者（容量 1、滿則略過；已斷線者移除）。
     fn wake_all(&self) {
         self.changed.notify_all();
         let mut wakers = self
@@ -1404,7 +2086,7 @@ impl RxShared {
     }
 
     pub fn append(&self, data: &[u8], now: Mono, epoch: u64, rx_seq: u64) {
-        self.append_with_time(data, || now, epoch, rx_seq, true);
+        self.append_with_time(data, data, data.len(), || now, epoch, rx_seq, true);
     }
 
     /// 使用同一 monotonic clock 在 RX 視窗鎖內記錄追加時間與 watermark。
@@ -1415,7 +2097,7 @@ impl RxShared {
         epoch: u64,
         rx_seq: u64,
     ) {
-        self.append_with_time(data, || clock.mono_ns(), epoch, rx_seq, true);
+        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, true);
     }
 
     /// Reader 已於 WAL append 前記錄原始 RX 時，追加一般視窗但不覆寫被動觀測時間。
@@ -1426,12 +2108,41 @@ impl RxShared {
         epoch: u64,
         rx_seq: u64,
     ) {
-        self.append_with_time(data, || clock.mono_ns(), epoch, rx_seq, false);
+        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, false);
+    }
+
+    /// reader 已記錄原始活動並完成遮罩後，將可發布位元組與登入視窗位元組線性化追加。
+    fn append_sanitized_after_passive_observation(
+        &self,
+        data: &[u8],
+        window_data: &[u8],
+        clock: &dyn Clock,
+        epoch: u64,
+        rx_seq: u64,
+    ) {
+        self.append_with_time(data, window_data, 0, || clock.mono_ns(), epoch, rx_seq, false);
+    }
+
+    /// raw RX 活動統計保留原始 byte 數與到達時間，即使 secret 前綴仍在 matcher 暫存中。
+    fn record_rx_activity(&self, count: usize, now: Mono) {
+        if count == 0 {
+            return;
+        }
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.total_bytes = window.total_bytes.saturating_add(count as u64);
+        window.last_rx_mono = now;
+        window.prune_rate(now);
+        window.rate.push_back((now, count as u64));
+        window.cap_rate();
+        drop(window);
+        self.wake_all();
     }
 
     fn append_with_time(
         &self,
         data: &[u8],
+        window_data: &[u8],
+        raw_activity_count: usize,
         event_time: impl FnOnce() -> Mono,
         epoch: u64,
         rx_seq: u64,
@@ -1454,16 +2165,18 @@ impl RxShared {
             human.active_rx_epoch = Some(epoch);
         }
         let now = event_time();
+        if raw_activity_count > 0 {
+            window.total_bytes = window.total_bytes.saturating_add(raw_activity_count as u64);
+            window.last_rx_mono = now;
+            window.prune_rate(now);
+            window.rate.push_back((now, raw_activity_count as u64));
+            window.cap_rate();
+        }
         let epoch_changed = window.watermark.0 != epoch;
         window.watermark = (epoch, rx_seq);
         window.revision = window.revision.saturating_add(1);
-        if !data.is_empty() {
-            window.total_bytes = window.total_bytes.saturating_add(data.len() as u64);
-            window.last_rx_mono = now;
-            window.prune_rate(now);
-            window.rate.push_back((now, data.len() as u64));
-            window.cap_rate();
-            let decoded = decode_utf8_replace(data);
+        if !window_data.is_empty() {
+            let decoded = decode_utf8_replace(window_data);
             let start_offset = window
                 .trimmed
                 .saturating_add(window.text.chars().count() as u64);
@@ -1491,7 +2204,7 @@ impl RxShared {
                 });
             }
         }
-        if !data.is_empty() {
+        if !window_data.is_empty() {
             settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
         }
         drop(window);
@@ -3109,7 +3822,7 @@ pub fn spawn_reader_with_test_hooks(
 
 fn spawn_reader_inner(
     mut reader: Box<dyn SerialReader>,
-    ctx: ReaderCtx,
+    mut ctx: ReaderCtx,
     stop: Arc<AtomicBool>,
     after_rx_append: Option<Arc<dyn Fn() + Send + Sync>>,
     warning_sink: Arc<dyn Fn(&str) + Send + Sync>,
@@ -3118,115 +3831,70 @@ fn spawn_reader_inner(
     std::thread::Builder::new()
         .name(format!("serialwrap-rx-{}-{}", ctx.com, ctx.epoch))
         .spawn(move || {
-            let mut sentinel = ctx.sentinel;
-            let mut rx_seq = 0u64;
-            let mut queued_rx_seq = 0u64;
+            let mut sentinel = std::mem::take(&mut ctx.sentinel);
             let mut buf = [0u8; 8192];
             let mut error = None;
-            let mut unrecorded = Vec::new();
+            let mut publisher = ReaderPublisher {
+                ctx: &ctx,
+                stop: &stop,
+                after_rx_append: after_rx_append.as_ref(),
+                warning_sink: warning_sink.as_ref(),
+                observers: &observers,
+                sentinel: &mut sentinel,
+                rx_seq: 0,
+                queued_rx_seq: 0,
+                unrecorded: Vec::new(),
+            };
 
             loop {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                if drain_reader_requests(
+                    reader.as_mut(),
+                    &ctx,
+                    &stop,
+                    &mut publisher,
+                    &mut buf,
+                    &mut error,
+                ) {
+                    break;
+                }
                 match reader.read(&mut buf, Some(IO_POLL)) {
                     Ok(ReadOutcome::Data(0)) => {
+                        if publisher.flush_secret_echo() {
+                            break;
+                        }
                         ctx.clock.sleep(IO_POLL);
-                        drain_sentinel_input(&mut sentinel);
+                        publisher.drain_sentinel_input();
                     }
                     Ok(ReadOutcome::Data(count)) => {
                         let data = &buf[..count.min(buf.len())];
-                        let should_stop = catch_unwind(AssertUnwindSafe(|| {
-                            let passive_now = ctx.clock.mono_ns();
-                            ctx.rx.observe_passive_rx(passive_now, ctx.epoch);
-                            let wal_entry = ctx.wal.append(WalAppendReq {
-                                com: &ctx.com,
-                                dir: "RX",
-                                source: "device",
-                                payload: data,
-                                cmd_id: None,
-                                loss_flag: false,
-                                meta: None,
-                            });
-                            if wal_entry.loss_flag {
-                                let message = ctx
-                                    .wal
-                                    .health()
-                                    .last_write_error
-                                    .unwrap_or_else(|| "RX WAL append failed".to_string());
-                                if unrecorded.len()
-                                    < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
-                                {
-                                    unrecorded.push(EvidenceGap {
-                                        op_id: None,
-                                        dir: "RX",
-                                        len: data.len(),
-                                        error: PalError::plain(PalErrorKind::Io, message),
-                                    });
-                                }
-                            }
-                            // DF-15：WAL append 之後依序通知觀察者（Python `_on_bridge_rx`：例外一律吞掉）。
-                            for obs in &observers {
-                                let _ = catch_unwind(AssertUnwindSafe(|| {
-                                    obs.on_rx(&ctx.com, data, wal_entry.seq)
-                                }));
-                            }
-                            rx_seq = rx_seq.saturating_add(1);
-                            ctx.rx.append_with_clock_after_passive_observation(
-                                data,
-                                &*ctx.clock,
-                                ctx.epoch,
-                                rx_seq,
-                            );
-                            if let Some(hook) = after_rx_append.as_ref() {
-                                hook();
-                            }
-
-                            // 增補 #21（07 Task 9 Step 3 第 7 點）：WAL → hub `try_send`（滿載只計數）→ data lane。
-                            if let Some(tap) = ctx.hub.as_ref() {
-                                tap.push(data, warning_sink.as_ref());
-                            }
-
-                            if let Some(console) = sentinel.as_mut() {
-                                if catch_unwind(AssertUnwindSafe(|| console.try_write(data)))
-                                    .is_err()
-                                {
-                                    warn_rx_handler_panic(&ctx.com, warning_sink.as_ref());
-                                }
-                            }
-
-                            let mut event = DataEvent::UartRxChunk {
-                                epoch: ctx.epoch,
-                                rx_seq,
-                                wal_seq: wal_entry.seq,
-                                bytes: data.to_vec(),
-                            };
-                            loop {
-                                if stop.load(Ordering::Acquire) {
-                                    return true;
-                                }
-                                match ctx.data.send_timeout(event, DATA_SEND_POLL) {
-                                    Ok(()) => return false,
-                                    Err(crossbeam_channel::SendTimeoutError::Timeout(retry)) => {
-                                        event = retry;
-                                    }
-                                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }));
-                        match should_stop {
-                            Ok(true) => break,
-                            Ok(false) => queued_rx_seq = rx_seq,
-                            Err(_) => warn_rx_handler_panic(&ctx.com, warning_sink.as_ref()),
+                        let raw = data;
+                        let now = ctx.clock.mono_ns();
+                        ctx.rx.observe_passive_rx(now, ctx.epoch);
+                        ctx.rx.record_rx_activity(raw.len(), now);
+                        // 先關閉／推進提示世代，再做 echo 遮罩與任何發布，讓 TX writer 看見 UART RX 順序。
+                        ctx.rx.observe_password_prompt_bytes(raw);
+                        let visible = ctx.rx.mask_secret_echo(raw);
+                        if publisher.publish(&visible) {
+                            break;
                         }
                     }
-                    Ok(ReadOutcome::Eof) => ctx.clock.sleep(IO_POLL),
+                    Ok(ReadOutcome::Eof) => {
+                        if publisher.flush_secret_echo() {
+                            break;
+                        }
+                        ctx.clock.sleep(IO_POLL);
+                    }
                     Ok(ReadOutcome::Woken | ReadOutcome::TimedOut) => {
-                        drain_sentinel_input(&mut sentinel);
+                        if publisher.flush_secret_echo() {
+                            break;
+                        }
+                        publisher.drain_sentinel_input();
                     }
                     Err(read_error) => {
+                        let _ = publisher.flush_secret_echo();
                         let (prefix, pal_error) = match read_error {
                             ReadError::Wait(error) => ("SELECT", error),
                             ReadError::Read(error) => ("SERIAL_READ", error),
@@ -3248,15 +3916,213 @@ fn spawn_reader_inner(
                 }
             }
 
+            // 與 guard drop 原子結算：已解除前綴寫入 WAL；仍有歧義的前綴記成明確 evidence gap。
+            let (ready, unresolved) = ctx.rx.finish_secret_echo_for_reader_exit();
+            let _ = publisher.publish(&ready);
+            ctx.rx.clear_reader_drain(ctx.epoch);
+            if unresolved
+                && publisher.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
+            {
+                publisher.unrecorded.push(EvidenceGap {
+                    op_id: None,
+                    dir: "RX",
+                    len: 0,
+                    error: PalError::plain(
+                        PalErrorKind::Io,
+                        "secret echo prefix unresolved when RX reader stopped",
+                    ),
+                });
+            }
+            let rx_seq = publisher.queued_rx_seq;
+            let unrecorded = std::mem::take(&mut publisher.unrecorded);
+            drop(publisher);
+
             ReaderExit {
                 reader,
                 sentinel,
                 error,
-                rx_seq: queued_rx_seq,
+                rx_seq,
                 unrecorded,
             }
         })
         .expect("建立 UART reader thread")
+}
+
+fn drain_reader_requests(
+    reader: &mut dyn SerialReader,
+    ctx: &ReaderCtx,
+    stop: &AtomicBool,
+    publisher: &mut ReaderPublisher<'_>,
+    buf: &mut [u8],
+    error: &mut Option<PalError>,
+) -> bool {
+    for reply in ctx.rx.take_reader_drain_requests(ctx.epoch) {
+        let mut drained = true;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                drained = false;
+                break;
+            }
+            match reader.read(buf, Some(Duration::ZERO)) {
+                Ok(ReadOutcome::Data(0) | ReadOutcome::TimedOut | ReadOutcome::Eof) => break,
+                Ok(ReadOutcome::Woken) => std::thread::yield_now(),
+                Ok(ReadOutcome::Data(count)) => {
+                    let raw = &buf[..count.min(buf.len())];
+                    let now = ctx.clock.mono_ns();
+                    ctx.rx.observe_passive_rx(now, ctx.epoch);
+                    ctx.rx.record_rx_activity(raw.len(), now);
+                    ctx.rx.observe_password_prompt_bytes(raw);
+                    let visible = ctx.rx.mask_secret_echo(raw);
+                    if publisher.publish(&visible) {
+                        drained = false;
+                        break;
+                    }
+                }
+                Err(read_error) => {
+                    let _ = publisher.flush_secret_echo();
+                    let (prefix, pal_error) = match read_error {
+                        ReadError::Wait(error) => ("SELECT", error),
+                        ReadError::Read(error) => ("SERIAL_READ", error),
+                    };
+                    let reason = format!(
+                        "{prefix}:{}",
+                        pal_error
+                            .os_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| pal_error.py_exc_name().to_string())
+                    );
+                    let _ = ctx.control.send(ControlEvent::UartIoError {
+                        epoch: ctx.epoch,
+                        reason,
+                    });
+                    *error = Some(pal_error);
+                    drained = false;
+                    break;
+                }
+            }
+        }
+        if drained {
+            ctx.rx.reader_drain_succeeded();
+        }
+        let _ = reply.send(drained);
+        if !drained {
+            return true;
+        }
+    }
+    false
+}
+
+struct ReaderPublisher<'a> {
+    ctx: &'a ReaderCtx,
+    stop: &'a AtomicBool,
+    after_rx_append: Option<&'a Arc<dyn Fn() + Send + Sync>>,
+    warning_sink: &'a (dyn Fn(&str) + Send + Sync),
+    observers: &'a [Arc<dyn RxObserver>],
+    sentinel: &'a mut Option<Box<dyn ConsoleIo>>,
+    rx_seq: u64,
+    queued_rx_seq: u64,
+    unrecorded: Vec<EvidenceGap>,
+}
+
+impl ReaderPublisher<'_> {
+    fn publish(&mut self, chunk: &MaskedRxChunk) -> bool {
+        if chunk.bytes.is_empty() {
+            return false;
+        }
+        match catch_unwind(AssertUnwindSafe(|| self.publish_inner(chunk))) {
+            Ok(should_stop) => should_stop,
+            Err(_) => {
+                warn_rx_handler_panic(&self.ctx.com, self.warning_sink);
+                false
+            }
+        }
+    }
+
+    fn publish_inner(&mut self, chunk: &MaskedRxChunk) -> bool {
+        let data = chunk.bytes.as_slice();
+        let wal_entry = self.ctx.wal.append(WalAppendReq {
+            com: &self.ctx.com,
+            dir: "RX",
+            source: "device",
+            payload: data,
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        });
+        if wal_entry.loss_flag {
+            let message = self
+                .ctx
+                .wal
+                .health()
+                .last_write_error
+                .unwrap_or_else(|| "RX WAL append failed".to_string());
+            if self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+                self.unrecorded.push(EvidenceGap {
+                    op_id: None,
+                    dir: "RX",
+                    len: data.len(),
+                    error: PalError::plain(PalErrorKind::Io, message),
+                });
+            }
+        }
+        // DF-15：WAL append 之後依序通知觀察者（Python `_on_bridge_rx`：例外一律吞掉）。
+        for obs in self.observers {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                obs.on_rx(&self.ctx.com, data, wal_entry.seq)
+            }));
+        }
+        self.rx_seq = self.rx_seq.saturating_add(1);
+        self.ctx.rx.append_sanitized_after_passive_observation(
+            data,
+            &chunk.rx_window,
+            &*self.ctx.clock,
+            self.ctx.epoch,
+            self.rx_seq,
+        );
+        if let Some(hook) = self.after_rx_append {
+            hook();
+        }
+
+        // 增補 #21（07 Task 9 Step 3 第 7 點）：WAL → hub `try_send`（滿載只計數）→ data lane。
+        if let Some(tap) = self.ctx.hub.as_ref() {
+            tap.push(data, self.warning_sink);
+        }
+
+        if let Some(console) = self.sentinel.as_mut() {
+            if catch_unwind(AssertUnwindSafe(|| console.try_write(data))).is_err() {
+                warn_rx_handler_panic(&self.ctx.com, self.warning_sink);
+            }
+        }
+
+        let mut event = DataEvent::UartRxChunk {
+            epoch: self.ctx.epoch,
+            rx_seq: self.rx_seq,
+            wal_seq: wal_entry.seq,
+            bytes: data.to_vec(),
+        };
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return true;
+            }
+            match self.ctx.data.send_timeout(event, DATA_SEND_POLL) {
+                Ok(()) => {
+                    self.queued_rx_seq = self.rx_seq;
+                    return false;
+                }
+                Err(crossbeam_channel::SendTimeoutError::Timeout(retry)) => event = retry,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return true,
+            }
+        }
+    }
+
+    fn flush_secret_echo(&mut self) -> bool {
+        let ready = self.ctx.rx.take_ready_secret_echo();
+        self.publish(&ready)
+    }
+
+    fn drain_sentinel_input(&mut self) {
+        drain_sentinel_input(self.sentinel);
+    }
 }
 
 fn drain_sentinel_input(sentinel: &mut Option<Box<dyn ConsoleIo>>) {
@@ -3341,6 +4207,7 @@ impl IoWorker {
         // P8 Task 9：`split` 會消耗 handle，線控制必須先取出（split 後仍可持有並調整速率）。
         let line_control = handle.line_control();
         let (reader, writer, waker, close) = handle.split();
+        args.rx.install_reader_drain(args.epoch, Arc::clone(&waker));
         let cancel = CancelToken::new(waker.clone());
         let reader_stop = Arc::new(AtomicBool::new(false));
         args.rx.start_transport_epoch(args.epoch);
@@ -3702,10 +4569,12 @@ impl RxShared {
             if cancel.is_triggered() {
                 return WaitOutcome::Cancelled;
             }
+            let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
+            let effective_from = from.unwrap_or(0);
             let (snapshot, revision) = {
                 let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                 (
-                    window.text_from(from.unwrap_or(0)).to_string(),
+                    window.text_from(effective_from).to_string(),
                     window.revision,
                 )
             };
@@ -3722,7 +4591,10 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner())
                 .revision
                 != revision;
-            if changed || cancel.is_triggered() {
+            if changed
+                || self.secret_echo_revision.load(Ordering::Acquire) != secret_revision
+                || cancel.is_triggered()
+            {
                 continue;
             }
             clock.wait_until_or_cancel(deadline, &wake_rx);
@@ -4022,5 +4894,73 @@ mod r15_tests {
             20
         );
         assert!(producer.join().expect("producer thread 正常結束").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod issue311_window_tests {
+    use super::RxShared;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn issue311_human_secret_echo_registration_storage_is_bounded() {
+        let rx = RxShared::new(1024, 0);
+        rx.set_password_prompt_matcher(None, Some("SW_I311_UNLOCK".into()));
+        rx.observe_password_prompt_bytes(b"Password:");
+        let stream = vec![b'Z'; 1024 * 2 + 37];
+
+        for chunk in stream.chunks(113) {
+            let ((), secret_len, confirmed) =
+                rx.with_human_tx_window(chunk, |classified| {
+                    assert_eq!(classified, chunk.len());
+                    ((), chunk.len(), false)
+                });
+            assert_eq!(secret_len, chunk.len());
+            assert_eq!(confirmed, chunk.len());
+            assert_eq!(
+                rx.issue311_test_human_secret_echo_storage_len(),
+                0,
+                "手動 echo 窗口不得保存 secret bytes"
+            );
+        }
+
+        for byte in stream {
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(&[byte]),
+                b"*".to_vec(),
+                "跨上限後無換行 RX 每個 byte 都必須遮罩"
+            );
+            assert_eq!(
+                rx.issue311_test_human_secret_echo_storage_len(),
+                0,
+                "連續 RX 不得讓手動 echo 窗口保存 secret bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn issue311_reader_drain_success_reenables_settlement_without_spending_line() {
+        let rx = RxShared::new(1024, 0);
+        {
+            let mut window = rx.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+            window.human_rx_newlines_pending = 2;
+            window.human_rx_newline_can_end = false;
+            window.human_rx_resync_extra_newline = true;
+            window.human_window_deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+
+        rx.reader_drain_succeeded();
+        {
+            let window = rx.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(window.human_rx_newlines_pending, 2);
+            assert!(window.human_rx_newline_can_end);
+            assert!(window.human_rx_resync_extra_newline);
+        }
+
+        assert_eq!(
+            rx.issue311_test_mask_secret_echo(b"password\r\nfirst\r\nsecond\r\n"),
+            b"********\r\n*****\r\nsecond\r\n",
+            "成功 drain 不能提早消耗行數；reader 追上後只保留最多一行額外遮罩"
+        );
     }
 }

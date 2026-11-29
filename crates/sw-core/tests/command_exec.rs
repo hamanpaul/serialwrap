@@ -2050,8 +2050,15 @@ fn i294_human_reply_arriving_inside_submit_does_not_poison_next_no_echo_command(
             return;
         }
         let expected = rx.total_bytes().saturating_add(reply.len() as u64);
+        let expected_end = rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(&reply).chars().count() as u64);
         dev.push_rx(&reply);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        assert!(rx.wait_for_reader_snapshot_for_test(
+            expected,
+            expected_end,
+            Duration::from_secs(5)
+        ));
         arrived_tx.send(()).expect("測試仍等待 submit 交錯點");
         resume_rx
             .recv_timeout(Duration::from_secs(5))
@@ -2863,6 +2870,7 @@ fn i294_r10_human_line_permit(h: &ActorRig, op_id: u64) -> sw_core::tx_writer::T
         source: "human:r10-test".into(),
         cmd_id: None,
         log: true,
+        secret_tx: None,
         input_epoch: None,
         replay_hold: None,
         probe_id: None,
@@ -3470,6 +3478,7 @@ fn i294_r11_permit(
         source: "human:r11-test".into(),
         cmd_id: None,
         log: true,
+        secret_tx: None,
         input_epoch: matches!(class, sw_core::tx_writer::TxClass::HumanRaw | sw_core::tx_writer::TxClass::HumanReplay)
             .then_some(input_epoch),
         replay_hold: None,
@@ -4928,9 +4937,14 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
         .recv_timeout(Duration::from_secs(5))
         .expect("等待器已進入 snapshot barrier");
     let prompt = b"root@t:/# ";
+    let expected_end = h
+        .rx
+        .snapshot_len()
+        .saturating_add(String::from_utf8_lossy(prompt).chars().count() as u64);
     h.dev.push_rx(prompt);
-    assert!(h.rx.wait_for_reader_bytes_for_test(
+    assert!(h.rx.wait_for_reader_snapshot_for_test(
         initial_rx + prompt.len() as u64,
+        expected_end,
         Duration::from_secs(5),
     ));
     release_enter_tx.send(()).expect("釋放 snapshot 建立");

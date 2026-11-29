@@ -3875,6 +3875,7 @@ impl Shared {
                 source: "system".to_string(),
                 cmd_id: None,
                 log: true,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -5052,6 +5053,8 @@ impl OpenCtx {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
@@ -5067,7 +5070,16 @@ impl OpenCtx {
             }
         }
         let (token, pre) = self.register_plain_open(&dev)?;
-        self.open_bridge_with(dev, cfg, precheck_holders, control, pre, Some(token))
+        self.open_bridge_with(
+            dev,
+            cfg,
+            precheck_holders,
+            password_regex,
+            unlock_env,
+            control,
+            pre,
+            Some(token),
+        )
     }
 
     /// `ClaimCustody`（設計 §3.1.4 W3 → W3′）：開埠工作以 `token` 認領本 session 擁有的帳本紀錄（`Held` → `Taken{OpenJob}`；
@@ -5079,6 +5091,8 @@ impl OpenCtx {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
@@ -5165,7 +5179,16 @@ impl OpenCtx {
                 hook();
             }
         }
-        self.open_bridge_with(dev, cfg, false, control, Some(pre), Some(token))
+        self.open_bridge_with(
+            dev,
+            cfg,
+            false,
+            password_regex,
+            unlock_env,
+            control,
+            Some(pre),
+            Some(token),
+        )
     }
 
     /// `Effect::OpenPlaceholderRaw`（設計 §3.1.4 W1 第 3 步）：以預配的 `token` 登記本 session 擁有的 `Opening{PlaceholderOpen}`
@@ -5311,6 +5334,8 @@ impl OpenCtx {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
         pre: Option<Preopened>,
         custody_token: Option<u64>,
@@ -5496,6 +5521,9 @@ impl OpenCtx {
             self.shared.clock.mono_ns(),
             self.io.actor_dispatch_gate.clone(),
         );
+        // reader 啟動前先裝上此 bridge 的 profile matcher：UART 緩衝區可能已含密碼提示，reader
+        // 必須在第一個 RX byte 發布前就能辨識並遞增 prompt generation。
+        rx.set_password_prompt_matcher(password_regex, unlock_env);
         let worker = IoWorker::start_observed(
             handle,
             IoWorkerArgs {
@@ -5737,12 +5765,34 @@ impl ManagerExec {
         let clock = self.shared.clock.clone();
         let profile = lock(&self.io.profile).clone();
         let env = self.shared.env.clone();
+        let wal = self.shared.wal.clone();
         let control = control.clone();
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
             .spawn(move || {
-                let send = crate::login_fsm::login_tx_sender(handle, epoch, 0, fsm_gen);
+                let send = crate::login_fsm::login_tx_sender(
+                    handle,
+                    epoch,
+                    0,
+                    fsm_gen,
+                );
                 let nonce = nonce_hex8;
+                let com = profile.com.clone();
+                let audit_secret_tx = move |secret_len: usize| {
+                    let mut meta = PyDict::new();
+                    meta.insert("event", PyValue::from("secret_tx"));
+                    meta.insert("secret_len", PyValue::Int(PyInt::Small(secret_len as i128)));
+                    let append = wal.append(WalAppendReq {
+                        com: &com,
+                        dir: "META",
+                        source: "system:secret",
+                        payload: b"",
+                        cmd_id: None,
+                        loss_flag: false,
+                        meta: Some(meta),
+                    });
+                    append.ok && !append.loss_flag
+                };
                 // merge P7（Task 3）：LoginIo 增 cancel／class（Task 7 起由 OpRunner 依 run 種類決定 class）。
                 let cancel = crate::uart_bridge::RunCancel::new(&rx);
                 let io = crate::login_fsm::LoginIo {
@@ -5750,6 +5800,7 @@ impl ManagerExec {
                     tx: &send,
                     clock: &*clock,
                     nonce: &nonce,
+                    audit_secret_tx: &audit_secret_tx,
                     cancel: &cancel,
                     class: crate::tx_writer::TxClass::LoginProbe,
                 };
@@ -5774,11 +5825,15 @@ enum OpenJobKind {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
     },
     Custody {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
     },
 }
 
@@ -5804,9 +5859,24 @@ impl ManagerExec {
                     dev,
                     cfg,
                     precheck_holders,
-                } => ctx.open_bridge(dev, cfg, precheck_holders, &control),
-                OpenJobKind::Custody { token, dev, cfg } => {
-                    ctx.open_bridge_custody(token, dev, cfg, &control)
+                    password_regex,
+                    unlock_env,
+                } => ctx.open_bridge(
+                    dev,
+                    cfg,
+                    precheck_holders,
+                    password_regex,
+                    unlock_env,
+                    &control,
+                ),
+                OpenJobKind::Custody {
+                    token,
+                    dev,
+                    cfg,
+                    password_regex,
+                    unlock_env,
+                } => {
+                    ctx.open_bridge_custody(token, dev, cfg, password_regex, unlock_env, &control)
                 }
             };
             if let Ok(opened) = &result {
@@ -6452,16 +6522,35 @@ impl EffectExecutor for ManagerExec {
                 dev,
                 cfg,
                 precheck_holders,
+                password_regex,
+                unlock_env,
             } => self.submit_open_job(
                 tx,
                 OpenJobKind::Plain {
                     dev,
                     cfg,
                     precheck_holders,
+                    password_regex,
+                    unlock_env,
                 },
             ),
-            Effect::ClaimCustody { token, dev, cfg } => {
-                self.submit_open_job(tx, OpenJobKind::Custody { token, dev, cfg })
+            Effect::ClaimCustody {
+                token,
+                dev,
+                cfg,
+                password_regex,
+                unlock_env,
+            } => {
+                self.submit_open_job(
+                    tx,
+                    OpenJobKind::Custody {
+                        token,
+                        dev,
+                        cfg,
+                        password_regex,
+                        unlock_env,
+                    },
+                )
             }
             Effect::OpenPlaceholderRaw {
                 token,

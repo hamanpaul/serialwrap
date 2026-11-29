@@ -15,7 +15,7 @@ use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
 
 use crate::mailbox::ControlEvent;
 use crate::human_console::hub::HubStatus;
-use crate::tx_writer::{TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
+use crate::tx_writer::{SecretTx, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{HumanInFlightGuard, RxShared};
 
 /// 一筆 human TX job 的識別（結算時以 `HumanTxCompleted { tag, .. }` 帶回）。
@@ -27,6 +27,31 @@ pub struct HumanTxTag {
     pub input_epoch: u64,
     pub class: TxClass,
     pub len: usize,
+    /// actor 接收當下的判定；回放與 backlog 只沿用，不重拍。
+    pub(crate) secret_tx: Option<SecretTx>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl HumanTxTag {
+    /// 建立不帶 secret 分類的整合測試標籤。
+    pub fn new_for_test(
+        seq: u64,
+        client_id: impl Into<String>,
+        client_lifetime: u64,
+        input_epoch: u64,
+        class: TxClass,
+        len: usize,
+    ) -> Self {
+        Self {
+            seq,
+            client_id: client_id.into(),
+            client_lifetime,
+            input_epoch,
+            class,
+            len,
+            secret_tx: None,
+        }
+    }
 }
 
 /// backlog 項目的種類。
@@ -387,6 +412,7 @@ mod tests {
             input_epoch: 0,
             class: TxClass::HumanRaw,
             len: 1,
+            secret_tx: None,
         }
     }
 

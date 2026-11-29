@@ -61,6 +61,7 @@ fn job(
                 source: "agent:test".into(),
                 cmd_id: Some(format!("cmd-{op_id}")),
                 log: true,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -181,14 +182,7 @@ fn writer_panic_wakes_full_queue_human_waiter_and_keeps_panic_receipt() {
     let (pump_control_tx, pump_control_rx) = bounded(1);
     let pump = HumanTxPump::spawn("i294-r16", tx.clone(), Arc::clone(&h.rx), pump_control_tx);
     pump.try_submit(
-        HumanTxTag {
-            seq: 1,
-            client_id: "i294-r16".into(),
-            client_lifetime: 1,
-            input_epoch: 0,
-            class: TxClass::HumanRaw,
-            len: 1,
-        },
+        HumanTxTag::new_for_test(1, "i294-r16", 1, 0, TxClass::HumanRaw, 1),
         TxPermit {
             op_id: OpId(16_294_999),
             epoch,
@@ -198,6 +192,7 @@ fn writer_panic_wakes_full_queue_human_waiter_and_keeps_panic_receipt() {
             source: "human:i294-r16".into(),
             cmd_id: None,
             log: true,
+            secret_tx: None,
             input_epoch: Some(0),
             replay_hold: None,
             probe_id: None,

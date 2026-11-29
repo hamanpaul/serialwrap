@@ -551,6 +551,27 @@ so arrow keys, Tab, and escape sequences behave like a direct minicom session.
 When an agent submits a command, the daemon suspends human raw mode, runs the
 agent command, then resumes the human console and flushes deferred input.
 
+Human password TX is classified once at actor intake using a session-level prompt
+generation. The writer keeps each input job intact and segments its WAL records:
+secret bytes appear only in payload-free length META. A newline in the same chunk
+may be included in that META length; a newline sent as its own job or chunk may
+remain an ordinary TX payload. Bytes after the newline are ordinary TX payload.
+Raw mode can produce one META per write (often one per key), while line-buffer
+mode normally produces one for the submitted line.
+The RX mask window opens before the writer attempts the first secret byte. While
+it is open, every non-CR/LF RX byte becomes one `*`; line endings and byte order
+are preserved. It ends after the input newline is written and the reader consumes
+the next RX newline, or five seconds after that TX newline, and resets at a bridge
+epoch boundary. DUT output is still masked while a would-block write has sent zero
+bytes. If the reader consumes the echo line ending before the writer returns, that
+boundary is missed and at most one additional RX line is masked. If the DUT sends
+a non-echo line before the password echo, that line can end the window and the
+later echo can be published in plaintext. A prompt that arrives after input has
+already been typed cannot protect those earlier bytes.
+
+Profiles without a matching `password_regex` or a recognized console unlock
+prompt cannot classify the input as secret, so it may be logged in plaintext.
+
 Foreground commands and file transfers share operation admission: competing direct
 writers receive `SESSION_BUSY`; normal multi-client `command.submit` queue acceptance
 is unchanged. A console joining during an operation can still observe output and use
@@ -1037,6 +1058,38 @@ directory.
 `setup`, supervision-mode changes, update, and rollback preserve this key.
 Run `serialwrap daemon status` (`wal_path`/`mirror_path` fields) or
 `serialwrap doctor` (`wal_dir`) to see and compare the *live* daemon path.
+
+Before each automatic-login or console-unlock secret is sent, the reader starts
+content-based echo masking. An exact secret match is replaced with the same
+number of `*` characters before WAL and downstream RX publication. A trailing
+byte sequence that may still be the beginning of the secret is held back from
+publication and prompt matching until later bytes prove a mismatch; it is never
+released just because time passed. If the login flow ends while such a prefix
+is unresolved, it is released as `*` characters. The first complete secret
+match stops masking. Secret TX is recorded without secret payload. If the secret equals the prompt, or the secret begins with
+the prompt and the DUT does not echo it, the prompt can be masked or held, so
+login ends with the existing prompt-timeout error. Echoed overlapping prompts
+continue to work. WAL metadata records the secret byte length.
+
+For manual human input, the writer keeps each input job intact and segments WAL
+records at the classified secret boundary. Secret bytes are recorded only in a
+payload-free META with their length and `human:<client_id>` source. A newline in
+the same chunk may be included in the META length; a newline sent as its own job
+or chunk may remain a TX payload. Bytes after it remain ordinary TX payload. Raw
+mode can produce one META per write, while line-buffer mode normally produces one
+per submitted line. The RX mask window opens before the writer attempts the first
+secret byte; while open, every non-CR/LF RX byte is replaced with one `*` before
+WAL and downstream publication. Line endings and byte order are preserved. The
+window ends after the input newline is written and the reader consumes the next RX
+newline, or five seconds after the TX newline; a bridge epoch change clears it.
+Output during a would-block write is masked even when zero bytes have been sent.
+If the reader consumes the echo line ending before the writer returns, the window
+misses that boundary and can mask at most one additional RX line. A non-echo line
+that arrives before the password echo can end the window, allowing the later echo
+to be published in plaintext. Input typed before the prompt reaches the console is
+outside the window and cannot be masked retroactively. A profile without a
+matching `password_regex` or recognized console unlock prompt cannot classify the
+input as secret, so it may be logged in plaintext.
 
 ### Windows Support
 
@@ -2907,6 +2960,7 @@ serialwrap-minicom -D /dev/ttyUSB0
 - **`console-attach` 在 `ATTACHED` 或 `READY` 狀態下，會自動授予第一個 human console raw interactive ownership**，不需手動 `interactive-open`。所有按鍵（包含方向鍵、Tab、ESC 序列）即時透傳到 UART，操作體感與直接 minicom 一致。
 - 若 agent 在 human interactive 期間提交命令，daemon 會暫時掛起（suspend）human raw mode → 執行 agent 命令 → 完成後自動恢復（resume）。Human 在 agent 執行期間的按鍵會累積在 deferred buffer，agent 完成後 flush 到 UART。
 - 第二個以後的 minicom console 因為 interactive lease 已存在，仍走 line-buffer 模式（broker 提供本地回顯與 backspace 行編輯）。
+- **手動登入密碼記錄**：actor 接收時依 session 提示世代分類，writer 保留每筆輸入的單一 job 邊界，只在 WAL 記錄時依 secret 範圍分段。secret 位元組只進不含 payload 的長度 META；同一 chunk 的換行可併入 META 長度，單獨送出的換行可照常記為 TX payload，換行後的一般內容也照常記為 TX payload。raw 輸入可能每鍵一筆 META，line-buffer 通常每個提交行一筆。RX 遮罩窗口在 writer 嘗試寫出第一個 secret byte 前開啟；窗口內非 CR/LF RX bytes 等長換成 `*`，行尾與位元組順序保留。輸入換行寫出後，reader 消費下一個 RX 換行時窗口結束；TX 換行後 5 秒沒有 RX 換行時也會結束，bridge epoch 結束時清除。寫入 would-block 且尚未送出任何 byte 時，DUT 輸出仍會被遮罩。若 reader 在 writer 返回前已消費回顯行尾，窗口會錯過該邊界，最多多遮下一個 RX 行；若密碼回顯前先到一行非回顯輸出，窗口會提早結束，之後的回顯可能以明文發布。提示送達 console 前已輸入的 bytes 無法追溯遮罩；沒有匹配的 `password_regex` 且沒有可辨識 unlock 提示時，輸入仍可能明文記錄。
 - bridge rebuild / reattach 時，broker 會盡量保留既有 console PTY 與 human ownership，避免既有 minicom 掛到 stale `/dev/pts/*`。
 - **孤兒 console 週期回收（#76）**：daemon 在每次 readiness tick（節流）主動回收「PTY slave 已無外部 reader」的孤兒 console（含死掉的非哨兵 primary；不碰當前 owner 與 agent 命令期間的 suspended owner、不碰內部哨兵 primary），避免 minicom 不乾淨關閉（SIGKILL/crash）後 console 累積拖慢 RX fan-out（卡頓/掉字）。
 - **raw ownership 自癒**：若 human console 的 raw ownership 因故掉失但 console 仍連著，daemon 會在 tick 中自動重授（lease-backed、原子授予），不需重開 minicom 即恢復方向鍵/Tab；agent 命令進行中（含 flash）不自癒、不奪權。
@@ -3127,6 +3181,11 @@ config 所在目錄解析相對 `wal_dir`，並把絕對路徑寫入複本；`~`
 `setup`、`supervision-mode set`、更新與 rollback 會保留這個鍵。要確認 live
 daemon 實際在用的路徑，請跑 `serialwrap daemon status`（`wal_path`／
 `mirror_path` 欄位）或 `serialwrap doctor`（`wal_dir` 比對檢查）。
+
+每次自動登入密碼或 console unlock secret 送出前，reader 會啟用內容遮罩。RX 中完整符合 secret 的位元組序列會在 WAL 與下游 RX 出口前換成等長 `*`。仍可能是 secret 開頭的尾段會先扣住，不發布也不作為 prompt 候選；後續位元組證明不匹配時才原樣放行，不會因逾時放行。登入流程結束時若仍有未決前綴，會以 `*` 釋出；首次完整命中後停止遮罩。若 secret 等於 prompt，或 secret 以 prompt 開頭而 DUT 不回顯，prompt 可能被遮罩或扣住並回既有的 prompt timeout。自動登入 secret TX 只記不含 payload 的長度 META。
+
+手動密碼依 session 提示世代在 actor 接收時分類一次；writer 保留每筆輸入的單一 job 邊界，只在 WAL 記錄時依 secret 範圍分段。secret 位元組只進不含 payload 的長度 META；同一 chunk 的換行可併入 META 長度，單獨送出的換行可照常記為 TX payload，換行後的一般內容也照常記為 TX payload。raw 輸入可能每鍵一筆 META，line-buffer 通常每個提交行一筆。手動 RX 遮罩窗口在 writer 嘗試寫出第一個 secret byte 前開啟；窗口內非 CR/LF RX bytes 等長換成 `*`，輸入換行寫出後在 reader 消費下一個 RX 換行時結束，或在 TX 換行後 5 秒結束，bridge epoch 結束也會清除。若 reader 在 writer 返回前已消費回顯行尾，最多多遮下一個 RX 行；若密碼回顯前先到非回顯輸出，窗口可能提早結束；提示送達前已輸入的 bytes 無法追溯遮罩。沒有匹配的 `password_regex` 或可辨識 unlock prompt 時，輸入無法分類為 secret。
+在 shell（例如 `.bashrc`）匯出的 `SERIALWRAP_WAL_DIR` 只對從該 shell 啟動的行程有效；systemd 託管的 daemon 不會繼承它，而是使用 daemon 自己環境中的 `SERIALWRAP_WAL_DIR`、config 的 `wal_dir` 與預設路徑解析結果。要確認 live daemon 使用的路徑，請跑 `serialwrap daemon status`（`wal_path`／`mirror_path` 欄位）或 `serialwrap doctor`（`wal_dir` 比對檢查）。
 
 ### Agent 日誌 (log start/stop)
 

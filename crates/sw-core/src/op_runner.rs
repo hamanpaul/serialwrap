@@ -37,6 +37,7 @@ use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriter
 use crate::uart_bridge::{
     RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome, WaitOutcome,
 };
+use crate::tx_writer::SecretTx;
 use crate::wal::{WalAppendReq, WalWriter};
 
 /// 前景 op 的種類（`Effect::StartOp` 內容）。
@@ -54,6 +55,8 @@ pub enum OpSpec {
     InteractiveOpenCmd {
         command: String,
         owner: String,
+        human_tx: bool,
+        secret_tx: Option<SecretTx>,
     },
     InteractiveSend {
         payload: Vec<u8>,
@@ -574,20 +577,39 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
             probe,
             marker_nonce,
         } => run_self_test_probe(ctx, grant, timeout_s, &probe, &marker_nonce),
-        OpSpec::InteractiveOpenCmd { command, owner } => {
+        OpSpec::InteractiveOpenCmd {
+            command,
+            owner,
+            human_tx,
+            secret_tx,
+        } => {
             let payload = command_payload(&command);
             // `command.submit {mode:"interactive"}` 的命令：TX 帶原 cmd_id，未完整送出依命令帳結算（sol-backfill p5 #1）。
+            let class = if human_tx {
+                TxClass::HumanInteractiveOpen
+            } else {
+                TxClass::InteractiveOpenCmd
+            };
             lease_send(
                 ctx,
                 grant,
                 payload,
-                TxClass::InteractiveOpenCmd,
+                class,
                 &owner,
                 grant.cmd_id.as_deref(),
+                secret_tx,
             )
         }
         OpSpec::InteractiveSend { payload, owner } => {
-            lease_send(ctx, grant, payload, TxClass::LeaseOwner, &owner, None)
+            lease_send(
+                ctx,
+                grant,
+                payload,
+                TxClass::LeaseOwner,
+                &owner,
+                None,
+                None,
+            )
         }
         OpSpec::RebootRecovery { .. } => OpOutcome::Error(PyErr::value_error(
             "reboot recovery 由 session actor 以登入 run 驅動（OpRunner 不承接）",
@@ -736,6 +758,7 @@ struct SendMeta<'a> {
     source: &'a str,
     cmd_id: Option<&'a str>,
     log: bool,
+    secret_tx: Option<SecretTx>,
 }
 
 fn send(
@@ -747,13 +770,7 @@ fn send(
     cmd_id: Option<&str>,
     log: bool,
 ) -> TxReport {
-    send_with_enqueue_hook(
-        ctx,
-        grant,
-        payload,
-        SendMeta { class, source, cmd_id, log },
-        || {},
-    )
+    send_with_secret(ctx, grant, payload, class, source, cmd_id, log, None)
 }
 
 fn send_with_enqueue_hook(
@@ -773,6 +790,7 @@ fn send_with_enqueue_hook(
         source: meta.source.to_string(),
         cmd_id: meta.cmd_id.map(str::to_string),
         log: meta.log,
+        secret_tx: meta.secret_tx,
         // 07 D-03：06 既有 permit 建構點一律 `None`。
         input_epoch: None,
         replay_hold: None,
@@ -794,7 +812,11 @@ fn send_with_enqueue_hook(
         reply,
         aggregate: None,
     };
-    let mut human_submit_guard = (meta.class == TxClass::HumanLine).then(|| ctx.rx.begin_human_submit());
+    let mut human_submit_guard = matches!(
+        meta.class,
+        TxClass::HumanLine | TxClass::HumanInteractiveOpen
+    )
+    .then(|| ctx.rx.begin_human_submit());
     let queued = if let Some(guard) = human_submit_guard.as_mut() {
         ctx.rx.with_human_submit_gate(
             guard,
@@ -814,6 +836,31 @@ fn send_with_enqueue_hook(
     let tx_report = ctx.tx.wait_report(&report).unwrap_or(frozen);
     drop(human_submit_guard);
     tx_report
+}
+
+fn send_with_secret(
+    ctx: &OpCtx,
+    grant: &OpGrant,
+    payload: &[u8],
+    class: TxClass,
+    source: &str,
+    cmd_id: Option<&str>,
+    log: bool,
+    secret_tx: Option<SecretTx>,
+) -> TxReport {
+    send_with_enqueue_hook(
+        ctx,
+        grant,
+        payload,
+        SendMeta {
+            class,
+            source,
+            cmd_id,
+            log,
+            secret_tx,
+        },
+        || {},
+    )
 }
 
 /// `test-fakes` 對 trusted-human `HumanLine` enqueue 的入口覆蓋；共用正式 `send` 的容量等待與 submit guard。
@@ -881,14 +928,6 @@ fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &s
     pydict! { "ok" => false, "error_code" => code }
 }
 
-fn normalized_mode(mode: &str) -> &str {
-    match mode {
-        "fg" => "line",
-        "bg" => "background",
-        other => other,
-    }
-}
-
 /// passthrough 完成條件（`_passthrough_completion_pattern`）：completion_regex → 可用 prompt → None。
 fn passthrough_completion_pattern(t: &ProfileTemplate, completion: Option<&str>) -> Option<String> {
     if let Some(pattern) = completion {
@@ -922,7 +961,7 @@ impl Drop for CompletionObservationGuard {
 
 fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     let t = &ctx.profile.template;
-    let mode = normalized_mode(&q.req.mode).to_string();
+    let mode = q.req.execution_mode().to_string();
     let command = q.req.command.as_str();
     let cmd_id = q.cmd_id.as_str();
     let timeout_s = q.req.timeout_s;
@@ -1000,7 +1039,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         });
     }
     let payload = command_payload(command);
-    let report = send(
+    let report = send_with_secret(
         ctx,
         grant,
         &payload,
@@ -1008,6 +1047,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         &q.req.source,
         Some(cmd_id),
         true,
+        q.req.secret_tx.clone(),
     );
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), cmd_id));
@@ -1373,7 +1413,7 @@ fn run_reboot(
     }
     let pre_offset = ctx.rx.snapshot_len();
     let payload = command_payload(command);
-    let report = send(
+    let report = send_with_secret(
         ctx,
         grant,
         &payload,
@@ -1381,6 +1421,7 @@ fn run_reboot(
         &q.req.source,
         Some(&q.cmd_id),
         true,
+        q.req.secret_tx.clone(),
     );
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), &q.cmd_id));
@@ -1452,6 +1493,7 @@ fn recover_after_failure(
                     source: "system:recover",
                     cmd_id: None,
                     log: true,
+                    secret_tx: None,
                 },
                 || drop(timeout_rescue_guard.take()),
             )
@@ -1568,6 +1610,7 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> bool {
         source: "system:recover".to_string(),
         cmd_id: None,
         log: true,
+        secret_tx: None,
         input_epoch: None,
         replay_hold: None,
         probe_id: None,
@@ -1704,8 +1747,9 @@ fn lease_send(
     class: TxClass,
     owner: &str,
     cmd_id: Option<&str>,
+    secret_tx: Option<SecretTx>,
 ) -> OpOutcome {
-    let report = send(ctx, grant, &payload, class, owner, cmd_id, true);
+    let report = send_with_secret(ctx, grant, &payload, class, owner, cmd_id, true, secret_tx);
     if fully_sent(&report, payload.len()) {
         return OpOutcome::Sent {
             bytes: payload.len(),

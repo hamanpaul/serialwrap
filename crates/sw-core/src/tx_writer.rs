@@ -50,6 +50,8 @@ pub enum TxClass {
     SystemRecoverKey,
     SelfTestProbe,
     InteractiveOpenCmd,
+    /// Human console 透過 `mode=interactive` 開互動程式時的首筆 TX。
+    HumanInteractiveOpen,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +64,8 @@ pub struct TxPermit {
     pub source: String,
     pub cmd_id: Option<String>,
     pub log: bool,
+    /// human console 在 actor 接收當下完成的密碼判定；writer 只套用，不重新分類。
+    pub secret_tx: Option<SecretTx>,
     /// P6 增補 #3（07 D-03）：只有 HumanRaw／HumanReplay 為 `Some`（擷取當下的 `input_epoch`），06 既有建構點一律 `None`。
     pub input_epoch: Option<u64>,
     /// P6 增補 #3（07 D-22）：只有 HumanReplay 為 `Some(hold_id)`，其餘一律 `None`。
@@ -69,6 +73,59 @@ pub struct TxPermit {
     /// P8 Task 8（09 計畫 Fence 規則表）：只有 `FlashProbe` 為 `Some(probe_id)`（認線 probe 的身分，不以 `op_id` 代替），
     /// 其餘一律 `None`；`Fence::admit` 只在 `flash_mode == Probe(probe_id)` 時放行該 probe 的 TX。
     pub probe_id: Option<u64>,
+}
+
+/// human console 密碼輸入的單次判定、稽核與回顯遮罩指示。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretTx {
+    /// TX WAL 從此 byte 起記錄；UART 寫入仍使用完整 payload。
+    pub log_skip_prefix: usize,
+    /// 非空時寫入一筆 `secret_tx` 長度 META。
+    pub meta_len: Option<usize>,
+    /// 開始新的人類 secret echo matcher。
+    pub echo_start: bool,
+    /// 本 job 前 matcher 已收到的 secret 長度，供部分 TX 回滾期望內容。
+    pub echo_prior_len: usize,
+    /// 開始 matcher 時，前一個已確認 TX job 的同一輸入行內容。
+    pub echo_seed: Vec<u8>,
+    /// 本行已結束，停止擴充 matcher。
+    pub echo_finish: bool,
+    /// actor 接收當下的密碼窗口判定；後續 backlog、lease 與 writer 不得改寫。
+    pub(crate) window_snapshot: Option<HumanTxWindowSnapshot>,
+    /// raw actor 輸入當下分類出的 secret WAL 範圍與首個行終止符位置。
+    pub(crate) window_secret_range: Option<HumanSecretRange>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HumanSecretRange {
+    /// 從 payload 開始要省略 TX WAL 並寫入 secret 長度 META 的 byte 數。
+    pub(crate) secret_len: usize,
+    /// 首個行終止符（含終止符）的結束 offset；無終止符時為 None。
+    pub(crate) line_end: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HumanTxWindowSnapshot {
+    generation: Option<u64>,
+}
+
+impl HumanTxWindowSnapshot {
+    pub(crate) fn new(generation: Option<u64>) -> Self {
+        Self { generation }
+    }
+
+    pub(crate) fn generation(self) -> Option<u64> {
+        self.generation
+    }
+}
+
+impl SecretTx {
+    pub(crate) fn from_human_window(snapshot: HumanTxWindowSnapshot) -> Self {
+        Self {
+            window_snapshot: Some(snapshot),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +354,7 @@ mod observed_tx_submit_tests {
             source: "test".into(),
             cmd_id: Some("cmd".into()),
             log: false,
+            secret_tx: None,
             input_epoch: None,
             replay_hold: None,
             probe_id: None,
@@ -867,7 +925,11 @@ impl Fence {
                     return Err(FenceReject::ReplayRevoked);
                 }
             }
-            TxClass::LeaseOwner | TxClass::InteractiveOpenCmd if p.owner_gen != st.owner_gen => {
+            TxClass::LeaseOwner
+            | TxClass::InteractiveOpenCmd
+            | TxClass::HumanInteractiveOpen
+                if p.owner_gen != st.owner_gen =>
+            {
                 return Err(FenceReject::OwnerMismatch);
             }
             TxClass::LoginProbe | TxClass::ReadyReconfirm if p.fsm_gen != st.fsm_gen => {
@@ -1640,7 +1702,6 @@ impl TxWriter {
                     Err(_) => break,
                 },
             };
-
             if matches!(job.aggregate, Some(AggregateOp::Finish(_))) {
                 self.finish_aggregate(job, &mut ledger);
                 self.publish_gauge(&ledger);
@@ -1685,13 +1746,14 @@ impl TxWriter {
                     Ok(()) => Precheck::Admitted,
                 },
             };
-            let (result, reject) = match precheck {
+            let (result, reject, human_secret_len) = match precheck {
                 Precheck::AggregateOverflow(error) => (
                     TxResult {
                         outcome: TxOutcome::NotSubmitted,
                         error: Some(error),
                     },
                     None,
+                    0,
                 ),
                 Precheck::Refused(reason) => (
                     TxResult {
@@ -1699,6 +1761,7 @@ impl TxWriter {
                         error: None,
                     },
                     Some(reason),
+                    0,
                 ),
                 Precheck::Admitted => {
                     let passive_tx_start = self
@@ -1714,22 +1777,52 @@ impl TxWriter {
                         && is_trusted_human_tx(job.permit.class);
                     let command_tx = !job.payload.is_empty()
                         && job.permit.class == TxClass::Command;
-                    let result = if human_tx || command_tx {
-                        let observed_gate = ObservedTxSubmitGate {
-                            inner: &gate,
-                            rx: &self.rx,
-                            clock: &*self.clock,
-                            human_payload: human_tx.then_some(job.payload.as_slice()),
-                            human_raw_input: is_raw_human_input(job.permit.class),
-                            command_op_id: command_tx.then_some(job.permit.op_id.0),
-                            command_boundary_recorded: Cell::new(false),
-                            accepted_human_bytes: Cell::new(0),
-                            human_observation_unknown: Cell::new(false),
+                    let mut write = || {
+                        let result = if human_tx || command_tx {
+                            let observed_gate = ObservedTxSubmitGate {
+                                inner: &gate,
+                                rx: &self.rx,
+                                clock: &*self.clock,
+                                human_payload: human_tx.then_some(job.payload.as_slice()),
+                                human_raw_input: is_raw_human_input(job.permit.class),
+                                command_op_id: command_tx.then_some(job.permit.op_id.0),
+                                command_boundary_recorded: Cell::new(false),
+                                accepted_human_bytes: Cell::new(0),
+                                human_observation_unknown: Cell::new(false),
+                            };
+                            self.writer
+                                .write_gated(&job.payload, &self.cancel, &observed_gate)
+                        } else {
+                            self.writer.write_gated(&job.payload, &self.cancel, &gate)
                         };
-                        self.writer
-                            .write_gated(&job.payload, &self.cancel, &observed_gate)
+                        let confirmed = confirmed_bytes(&result.outcome);
+                        let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
+                        (result, confirmed, unknown)
+                    };
+                    let (result, human_secret_len, _) = if human_tx {
+                        if let Some(snapshot) = job
+                            .permit
+                            .secret_tx
+                            .as_ref()
+                            .and_then(|secret| secret.window_snapshot)
+                        {
+                            self.rx.with_human_tx_window_snapshot(
+                                &job.payload,
+                                self.epoch,
+                                snapshot,
+                                job.permit
+                                    .secret_tx
+                                    .as_ref()
+                                    .and_then(|secret| secret.window_secret_range),
+                                |_| write(),
+                            )
+                        } else {
+                            let (result, confirmed, _) = write();
+                            (result, 0, confirmed)
+                        }
                     } else {
-                        self.writer.write_gated(&job.payload, &self.cancel, &gate)
+                        let (result, confirmed, _) = write();
+                        (result, 0, confirmed)
                     };
                     let confirmed = confirmed_bytes(&result.outcome);
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
@@ -1774,11 +1867,36 @@ impl TxWriter {
                             state.reconfirm_pending = true;
                         }
                     });
-                    (result, gate.last_reject.get())
+                    (result, gate.last_reject.get(), human_secret_len)
                 }
             };
 
             let confirmed = confirmed_bytes(&result.outcome);
+            let runtime_secret_meta_len = human_secret_len.min(confirmed).min(job.payload.len());
+            let secret_meta_len = (runtime_secret_meta_len > 0)
+                .then_some(runtime_secret_meta_len)
+                .or_else(|| {
+                    job.permit
+                        .secret_tx
+                        .as_ref()
+                        .and_then(|secret| secret.meta_len)
+                });
+            let secret_meta_wal = if let Some(len) = secret_meta_len {
+                let mut meta = PyDict::new();
+                meta.insert("event", PyValue::from("secret_tx"));
+                meta.insert("secret_len", PyValue::Int(PyInt::Small(len as i128)));
+                Some(self.wal.append(WalAppendReq {
+                    com: &self.com,
+                    dir: "META",
+                    source: &job.permit.source,
+                    payload: b"",
+                    cmd_id: job.permit.cmd_id.as_deref(),
+                    loss_flag: false,
+                    meta: Some(meta),
+                }))
+            } else {
+                None
+            };
             // P8 Task 5：`Append` 的確認 bytes 進聚合緩衝（`Finish`／收尾 flush 時一筆落 WAL），不單獨寫 TX。
             if let Some(key) = append_key.as_ref() {
                 if confirmed > 0 {
@@ -1789,22 +1907,36 @@ impl TxWriter {
                         .extend_from_slice(&job.payload[..confirmed_payload_len]);
                 }
             }
-            let tx_wal = if job.permit.log && append_key.is_none() && confirmed > 0 {
+            let tx_wal = if job.permit.log
+                && append_key.is_none()
+                && confirmed > 0
+            {
                 let confirmed_payload_len = confirmed.min(job.payload.len());
-                Some(self.wal.append(WalAppendReq {
-                    com: &self.com,
-                    dir: "TX",
-                    source: &job.permit.source,
-                    payload: &job.payload[..confirmed_payload_len],
-                    cmd_id: job.permit.cmd_id.as_deref(),
-                    loss_flag: false,
-                    meta: None,
-                }))
+                let explicit_log_start = job
+                    .permit
+                    .secret_tx
+                    .as_ref()
+                    .map(|secret| secret.log_skip_prefix.min(confirmed_payload_len))
+                    .unwrap_or_default();
+                let log_start = explicit_log_start
+                    .max(human_secret_len.min(confirmed_payload_len));
+                (confirmed_payload_len > log_start).then(|| {
+                    self.wal.append(WalAppendReq {
+                        com: &self.com,
+                        dir: "TX",
+                        source: &job.permit.source,
+                        payload: &job.payload[log_start..confirmed_payload_len],
+                        cmd_id: job.permit.cmd_id.as_deref(),
+                        loss_flag: false,
+                        meta: None,
+                    })
+                })
             } else {
                 None
             };
             // 結果不明的 META 照 SC-07 寫（`Append` 亦然：Python 節流在例外分支先寫 META、finally 再記 TX）。
-            let unknown_meta_wal = if job.permit.log || append_key.is_some() {
+            let unknown_meta_wal =
+                if job.permit.log || append_key.is_some() || job.permit.class == TxClass::HumanRaw {
                 if let TxOutcome::Unknown { confirmed } = &result.outcome {
                     let requested = job.payload.len();
                     let confirmed = (*confirmed).min(requested);
@@ -1856,6 +1988,15 @@ impl TxWriter {
                     op_id,
                     "TX",
                     confirmed.min(job.payload.len()),
+                    append,
+                    self.wal_append_error(append),
+                );
+            }
+            if let Some(append) = secret_meta_wal.as_ref() {
+                op_ledger.record_wal_append(
+                    op_id,
+                    "META",
+                    0,
                     append,
                     self.wal_append_error(append),
                 );
@@ -2044,7 +2185,10 @@ fn confirmed_bytes(outcome: &TxOutcome) -> usize {
 fn is_trusted_human_tx(class: TxClass) -> bool {
     matches!(
         class,
-        TxClass::HumanRaw | TxClass::HumanReplay | TxClass::HumanLine
+        TxClass::HumanRaw
+            | TxClass::HumanReplay
+            | TxClass::HumanLine
+            | TxClass::HumanInteractiveOpen
     )
 }
 

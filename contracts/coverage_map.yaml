@@ -159,6 +159,33 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-14:
+    nodeids:
+    - cargo:sw-core::login_fsm_full::refusal_and_partial_write_abort_without_further_tx
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_secret_tx_failure_does_not_disclose_length
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_partial_and_unknown_secret_tx_keep_late_echo_guarded
+    - cargo:sw-core::rx_reader::reader_stop_with_secret_echo_prefix_records_an_evidence_gap
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_echo_is_masked_at_rpc_and_every_rx_exit
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_last_error_detail
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_human_console
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_secret_split_across_one_byte_rx_chunks_is_masked
+    owner_phase: P5
+  bc:BC-16:
+    nodeids:
+    - cargo:sw-core::session_core_console::issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input
+    - cargo:sw-daemon::issue311_secret_echo::issue312_raw_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_line_buffer_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_console_unlock_prompt_without_password_regex_match_is_meta_only
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_raw_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_invalid_utf8_before_password_prompt_does_not_disable_masking
+    - cargo:sw-daemon::issue311_secret_echo::issue312_buffered_crlf_cannot_revoke_human_echo_mask
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx
+    - cargo:sw-daemon::issue311_secret_echo::issue312_detaching_second_console_does_not_settle_raw_owner_secret
+    - cargo:sw-daemon::issue311_secret_echo::issue312_natural_disconnect_settles_meta_with_human_source
+    owner_phase: P6
   bc:BC-17:
     nodeids:
     - cargo:sw-proto::runtime_paths_golden::test_resolve_wal_dir_env_config_and_default_priority
@@ -3024,6 +3051,8 @@ l1_only_approvals:
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-11": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-11 的 L1 必要節點只有 Rust Cargo；另有以真 Rust daemon 執行的 Python 黑箱 tests/contract_blackbox/test_bb_never_rx.py，依 2026-11-29 裁決不列入 L1 必要集合（s3_release_contract 為 Stage 3 凍結基準），也不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-14": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-14 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-16": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-16 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-17": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-25 Python 凍結）：bc:BC-17 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-18": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-18 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-19": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-19 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

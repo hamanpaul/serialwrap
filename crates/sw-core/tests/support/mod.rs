@@ -224,6 +224,7 @@ pub fn agent_submit(cmd: &str) -> SubmitReq {
         completion_regex: None,
         expect_reboot: false,
         trusted_human: false,
+        secret_tx: None,
         origin: SubmitOrigin::Rpc,
     }
 }
@@ -517,6 +518,7 @@ impl CoreHarness {
             source: "agent:i267".into(),
             cmd_id: None,
             log,
+            secret_tx: None,
             input_epoch: Some(self.fence.with(|state| state.input_epoch)),
             replay_hold: None,
             probe_id: None,
@@ -1266,7 +1268,12 @@ impl EffectExecutor for RigExec {
                 dev,
                 cfg,
                 precheck_holders: _,
+                password_regex,
+                unlock_env,
             } => {
+                // 測試 executor 與 production 一樣，在 reader 啟動前安裝 actor 傳入的 profile matcher。
+                self.rx
+                    .set_password_prompt_matcher(password_regex, unlock_env);
                 let result = match self.serial.open_exclusive(&dev, &cfg) {
                     Ok(handle) => {
                         let epoch = self.epochs.next();
@@ -1398,8 +1405,14 @@ impl EffectExecutor for RigExec {
                 let env = self.env.clone();
                 let control = tx.clone();
                 std::thread::spawn(move || {
-                    let send = sw_core::login_fsm::login_tx_sender(handle, epoch, 0, fsm_gen);
+                    let send = sw_core::login_fsm::login_tx_sender(
+                        handle,
+                        epoch,
+                        0,
+                        fsm_gen,
+                    );
                     let nonce = rig_nonce;
+                    let audit_secret_tx = |_secret_len: usize| true;
                     // P7 Task 3：LoginIo 增 cancel／class（Task 7 起由 OpRunner 依 run 種類決定 class）。
                     let cancel = sw_core::uart_bridge::RunCancel::new(&rx);
                     let io = sw_core::login_fsm::LoginIo {
@@ -1407,6 +1420,7 @@ impl EffectExecutor for RigExec {
                         tx: &send,
                         clock: &*clock,
                         nonce: &nonce,
+                        audit_secret_tx: &audit_secret_tx,
                         cancel: &cancel,
                         class: sw_core::tx_writer::TxClass::LoginProbe,
                     };
@@ -1872,10 +1886,15 @@ impl ActorRig {
     /// 注入 RX 並等待 reader 已追加完整資料；用於 evaluator 暫停期間安排晚到 RX。
     pub fn inject_rx_reader_processed(&self, bytes: &[u8]) {
         let expected = self.rx.total_bytes().saturating_add(bytes.len() as u64);
+        let expected_window_end = self
+            .rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
         self.dev.push_rx(bytes);
         assert!(
-            self.rx.wait_for_reader_bytes_for_test(expected, RIG_WAIT),
-            "RX reader 未追加預期位元組：total={expected}"
+            self.rx
+                .wait_for_reader_snapshot_for_test(expected, expected_window_end, RIG_WAIT),
+            "RX reader 未完成原始 byte 計數與視窗追加：total={expected}, end={expected_window_end}"
         );
     }
 
@@ -3770,6 +3789,7 @@ impl TxRig {
             source: source.into(),
             cmd_id: None,
             log: true,
+            secret_tx: None,
             input_epoch,
             replay_hold: None,
             probe_id: None,
