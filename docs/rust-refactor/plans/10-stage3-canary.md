@@ -182,6 +182,27 @@ M6 後 → M3 選配工具 4～7；Canary 累積時間另列，不擋預設 1.0.
 | 5 完整 runner 映射 | Linux blackbox、Windows blackbox／rust-l1／各層 native 都要 runner／artifact／report；不能把 repo 自編譯或 pytest 自測當 B 產品證據。rust_only／BC 沿既有核准規則。逐案表與 frozen required 集合等值；unsupported、missing report、錯 artifact（含 `bc02-deferred-context-switch-clear`）阻擋。Windows 原生 COM 出口另依下述逐案 transport 契約驗兩側原始開埠來源，不從外層 Windows 字串推定 | M0 盤點、T3／5B／6／14B／16；M2／M4R 完整驗收，hosted 依 BO-P9-19 重驗 |
 | 6 端到端 Stage 3 發布 | hosted RC 實際建置／上傳、兩平台 pack、SHA256SUMS、RC-INSTALL.md、prerelease 資產驗證與下載重驗；統一 manifest `stage:"3"`、schema、外層 archive／versions 佈局、manifest 定位、loader／retirement／install／`release_assets.py`。精確白名單與逐檔 SHA 不放寬，Stage 2 相容；promote 下載原 RC archives、取得完整公開 evidence_root、依目前共同輪次核對兩平台可公開且可獨立核驗的執行證據、下載 RC tag／archive 及核准輪次，並以凍結範圍核對 S3-E／B5 全義務解決及 retirement／資產重驗；PR CI 依 T14 對 `merge-base..head` 逐提交／各父節點驗 index 只增，hosted promote 對全部既有 RC tags 重驗；依下述 FAIL 先行程序確認該 artifact 無未合併 FAIL PR，刪改既有 entry、缺基準或歷史不連續即拒絕。產生 Stage 3 RELEASE-INSTALL.md，原位元組上傳再下載重驗。retired:true 只在授權 metadata，不重打受測包 | **T16** 主交付；T14 共同輪次與 index 檢查／PR CI、T14B 非公開原始 context 核實／公開必要檔與 BO-P9-19 拒收、T17 runbook；M4R 隔離正向／拒絕路徑與 M6 重驗，不以私有來源 hash 代替 hosted 核驗 |
 
+**契約 2 的帳本威脅模型與已知限制**（T15；編排者 2026-11-29 依 OD-112 追認，見 `origin/docs/parity-amendments` 分支 Stage 3 裁決紀錄（commit `d882fe38`）「T15 證據帳本的威脅模型」，擁有者可推翻）：
+
+- **範圍內，必須拒收**：P2 `realhw/acceptance/od09_freeze.py` 與 T15 `tools/stage3/od09_consume.py` 都要擋下：
+  - (a) 合作的工具呼叫同時登記；
+  - (b) 意外損壞、截短、改前綴、拿錯帳本、過期檢查點；
+  - (c) 設定錯誤造成的符號連結、硬連結、Windows reparse point、檔名互撞；
+  - (d) 崩潰窗口。
+  - 另外兩項：等鎖期間帳本 inode 不得改變；檢查點只能前進，以舊檢查點涵蓋的完整前綴 SHA 證明連續。
+- **範圍外（已知限制）**：對帳本目錄有寫入權、而且刻意抓時機操作檔案的攻擊者。目錄內的機制不防，逐條如下：
+  1. 持鎖期間把 sidecar 鎖檔改名再改回（ABA）；
+  2. 最後一次驗證之後、`os.replace` 之前，替換檢查點暫存檔；
+  3. 沒有登記進行時，把帳本與檢查點整對換回舊版；
+  4. 路徑 API 最後一次身分核對與系統呼叫之間的 TOCTOU 窗口，包含父目錄在這段間隔被替換。完整封閉需要 dirfd／openat，而 Windows 沒有完全等價的 Python 介面。
+- **防線**：
+  - checkout 外可信 run context 中的檢查點，見 Task 6、Task 14B 的「T15 交接」；
+  - T14 evidence index 只增檢查；
+  - hosted 端重驗。
+  - 不採簽章檢查點，也不採 dirfd 等級的機制。
+- **三處一致**：上述條目同時寫在 `realhw/acceptance/od09_freeze.py` 模組 docstring，以及 `docs/rust-refactor/procedures/od09-deferred-freeze.md` 的「帳本威脅模型與已知限制」，三處須一致。
+- **用語**：自 T15 起，本表契約 2 的「歷史錨點」一詞，指涵蓋**整本帳本**的檢查點（SHA-256 加筆數，檔名採 P2 規定的檢查點專用後綴，見 runbook），不是歷史前綴。
+
 **M0 逐案移交清單**：以目前 `59d8c7f1` 的 cases／lock 靜態重算，Linux L1.5 85（57 contract-blackbox）、Windows L1.5 50（14 native、7 blackbox、1 rust-l1），Windows L2 34 regression＋1 native。L3 原鎖兩平台 realhw 各 37，依 OD-113 移除 S3 `longrun` 義務後 P0＋P1＋remote 各 **36**；Windows 另有 **4** 個必要 native。數字只供盤點，工具驗收以資料集合推導，不硬編碼計數、不按 `windows_status:gap` 篩掉案例。
 
 逐案記「出口／平台 → case_id／suite／source_ref → runner／參數 → A/B component 與 release artifact → report／身分欄位 → ingest kind → 責任人／設備／授權／排程 → 回收檔案」。a250113 逐列確認 Windows 兩板、真 COM、TestPilot、Linux／Windows remote、windows-native（含監管／登出）及破壞性操作的覆蓋；工具主機可做的純軟體檢查由編排者安排，**需要實機的 Stage 3 案例整案交 a250113**，不拆回本機湊分母。
@@ -1643,6 +1664,15 @@ def run(m, side, inst, *, run, spawn, now) -> SuiteRun
 **BLOCKED-OWNER:** BO-P9-01／02／03／15／16；需實機者整案由 a250113 執行，Linux 軟體 L1.5 由編排者安排。BO-P9-04／05 已撤銷，不安排長跑。
 
 **OD-113 移植驗收（M2／整合契約 2、3、5）**：T6／T7B 先對齊 `diff_l15` 的實際參數與欄位，再驗完整映射；以最後候選 CLI 製 A 包並核對 SHA／相容。一般 Stage 3 P0P1 remote 只執行非長跑路徑，不登記候選長跑、不產生長跑出口；歷史／另核准長跑的 registration 才走外部受控帳本，原歷史不變、工具樹重驗不漂移。所有 FAIL 及擾動輪照實保存，不能用後輪 PASS 抵銷。
+
+**T15 交接：帳本檢查點**（owner：gb10 的 Claude session，與本 Task 實作責任相同；依 2026-11-29 T15 威脅模型追認的條件 2）
+
+- **固定位置**：run context 在 checkout 外固定候選帳本路徑（以 `.ndjson` 結尾）與檢查點檔（採 P2 規定的檢查點專用後綴）。
+- **登記方式**：一律以 `checkpoint_file` 呼叫 P2 `register_candidate_start`，成功後保存回傳的新檢查點。不得以 OD-109 初始檢查點重設既有帳本。一般 Stage 3 非長跑不建立、也不讀取帳本與檢查點。
+- **驗收**：紅燈先行，測試名稱固定：
+  - `test_stage3_nonlongrun_never_registers_longrun`（上表既有）：另外斷言 run context 沒有建立或開啟候選帳本與檢查點。
+  - `test_run_context_pins_offcheckout_od09_checkpoint`：帳本或檢查點位於 checkout 內、缺檢查點、後綴不符時，在 A 之前拒絕；位置合法時固定寫入 run context，複驗不換位置。
+  - `test_longrun_registration_advances_run_context_checkpoint`：歷史長跑或另經核准的長跑分支登記後，run context 保存的檢查點等於 P2 回傳值；以舊檢查點重登會被拒收，且帳本 bytes 不變。
 
 **Files:**
 - Create: `tools/stage3/ab_runner.py`
@@ -3433,6 +3463,14 @@ def test_sideloaded_file_retarget_cannot_reuse_pass(tmp_path):              # R3
 出口證據的 `result` 不得由操作者自行宣稱：ingest 解析產生工具自己的報告、推導結果、核對身分。來源核實可在非公開位置讀原始包；複製到公開 `evidence_root` 前，必須按 §0.4 檢查全部引用及可公開性；除指定 revision 靜態種子及其來源欄位依該節例外核對外，僅收 manifest／去識別摘要／hash。原始包、機敏內容或無法證成必要斷言的 hash-only 替代均拒收，不整棵複製來源目錄；非 FAIL／無可信 FAIL 時 index／公開檔案不變，已核實產品／安全 FAIL 則依下文公開前拒收規則登錄 restricted 正式 FAIL。
 
 **OD-113 移植驗收（M4／整合契約 1、2、4、5、6）**：一個 Task PR 在 T13／T16 後完成必要 kinds，以及 T5B 已交付的 Windows loader→adapter→前後量測→真實 ingest 完整正反例、T6／T15 串接；不能把這些推回 M2 當未交付前置，也不能只以 monkeypatch ingest 充數。不 eager import T8～T12。Canary JSON 推導與原始事故核實以本 Task 自有固定格式帳本／WAL／量測／context fixture 驗證，交付 stdlib 來源核實模組；policy 未凍結／變更不得遮掉可信 FAIL，僅匯平台項亦須保全。真實 collector／帳本→gate→ingest 整合測試由選配 T12 補，不以 T8～T12 作 M4 前置（R6-01）。realhw required 集合讀 T1 凍結的逐出口／平台 ID 鎖，禁止可變 family 或 `meta.tiers` 縮分母；合併所有 runner 原始輸出並保留 provenance，缺 remote／native／任何 required case、重複列／錯 artifact 均不能 PASS。registration、T15、ingest 若需歷史帳本必用同一份完整前綴／歷史錨點。依 A8 及 §0.4 收錄全部可公開必要引用，保留乾淨 hosted checkout 的完整重驗正向驗收；受限必要來源無可核驗替代時，此正向驗收標 BO-P9-19 阻擋，不能減少來源、只上傳 hash、用本機原檔回填或宣稱已完成。缺任一必要附件／錯 SHA／錯 stage 仍拒收。
+
+**T15 交接：帳本檢查點與原報告 SHA**（owner：gb10 的 Claude session，與本 Task 實作責任相同；依 2026-11-29 T15 威脅模型追認的條件 2）
+
+- **共用來源**：`od09-freeze` ingest 與 T15 共用同一份 run context 檢查點。呼叫 `od09_consume.derive_freeze_report(..., checkpoint_file=..., expected_report_sha256=...)` 時，`expected_report_sha256` 取 Stage 0 `S0-OD09-DEFERRED-FROZEN` 的 SHA；T15 在導出結果前核對原報告 bytes。
+- **驗收**：紅燈先行，測試名稱固定：
+  - `test_ingest_od09_uses_run_context_checkpoint`：以 run context 的檢查點呼叫 T15。檢查點與帳本不符、過期或缺檔 → `HARNESS_EVIDENCE_INGEST_INVALID`，index bytes 不變。
+  - `test_ingest_od09_rejects_report_sha_mismatch`：原報告 bytes 與 Stage 0 SHA 不符 → 同上的錯誤碼，index bytes 不變。
+  - 對照組：檢查點正確、原報告未變時寫入 entry，T15 與 ingest 算出的 earliest start 相同。
 
 **Files:**
 - Create: `tools/stage3/evidence_ingest.py`、`tools/stage3/canary_provenance.py`（獨立 stdlib 模組，核實 Canary 事故原始來源，不 import T8～T12 或 evidence_ingest；本 Task 自有 fixture 驗，M3 T12 共用）
