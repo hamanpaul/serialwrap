@@ -556,17 +556,52 @@ def test_earliest_candidate_start_returns_earliest_instant_across_sources(tmp_pa
 
 
 def test_earliest_candidate_start_rejects_naive_timestamp(tmp_path):
-    from tools.stage3.reason_codes import HarnessError
-
+    """保留既有測試 nodeid；舊版已錨定的 naive 時間依 P2 語意解讀為 UTC。"""
     ledger = _write_ledger(
         tmp_path / "candidate_longrun_starts.ndjson",
         [_candidate_row(run_id="naive", started_at="2026-11-21T00:00:00")],
     )
-    with pytest.raises(HarnessError) as exc_info:
-        _consumer().earliest_candidate_start(
-            _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
-        )
-    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert _consumer().earliest_candidate_start(
+        _empty_index(), ledger_path=ledger, **_ledger_anchor_kwargs(ledger)
+    ) == "2026-11-21T00:00:00+00:00"
+
+
+def test_legacy_naive_ledger_registration_and_consumer_share_utc_interpretation(tmp_path, monkeypatch):
+    """既有 naive 歷史可續登記；P2 與 consumer 保留原 bytes 並一致按 UTC 解讀。"""
+    od09, fakes_od09, env, _, _ = _freeze_p2_fixture(tmp_path, monkeypatch)
+    history_row = _candidate_row(
+        run_id="legacy-naive-history",
+        started_at="2026-11-21T10:46:00",
+    )
+    history = _json_bytes(history_row) + b"\n"
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    ledger.write_bytes(history)
+    initial_checkpoint = _ledger_anchor_kwargs(ledger)
+
+    registration = od09.register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="new-aware-registration",
+        started_at=fakes_od09.ts(21, 11),
+        ledger_path=ledger,
+        **initial_checkpoint,
+    )
+
+    appended_ledger = ledger.read_bytes()
+    assert appended_ledger.startswith(history)
+    assert hashlib.sha256(appended_ledger[:len(history)]).hexdigest() == initial_checkpoint["history_sha256"]
+    assert json.loads(appended_ledger.splitlines()[0]) == history_row
+    assert registration["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(appended_ledger).hexdigest(),
+        "records": 2,
+    }
+    assert _consumer().earliest_candidate_start(
+        _empty_index(),
+        ledger_path=ledger,
+        history_sha256=registration["ledger_checkpoint"]["sha256"],
+        history_records=registration["ledger_checkpoint"]["records"],
+    ) == "2026-11-21T10:46:00+00:00"
 
 
 @pytest.mark.parametrize("separator", ["\u2028", "\u2029"])

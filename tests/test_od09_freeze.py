@@ -159,6 +159,137 @@ def _cli_json(result: subprocess.CompletedProcess[str]) -> dict:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+def _run_concurrent_candidate_cli(
+    tmp_path: Path,
+    call_specs: list[tuple[list[str | Path], Path]],
+) -> list[subprocess.CompletedProcess[str]]:
+    """以就緒／放行檔同步 CLI 子程序，並在讀帳本後協調兩個呼叫的重疊點。"""
+    import os
+    import time
+
+    go = tmp_path / "cli-go"
+    read_barrier = tmp_path / "ledger-read-barrier"
+    read_barrier.mkdir()
+    script = textwrap.dedent("""
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        ready = Path(sys.argv[1])
+        go = Path(sys.argv[2])
+        process_id = sys.argv[3]
+        barrier = Path(sys.argv[4])
+        original_read = od09_freeze.read_candidate_ledger
+
+        def synchronized_read(*args, **kwargs):
+            rows = original_read(*args, **kwargs)
+            (barrier / ("read-" + process_id)).write_bytes(b"read")
+            deadline = time.monotonic() + 2.0
+            while not all((barrier / ("read-" + other)).exists() for other in ("0", "1")):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            return rows
+
+        od09_freeze.read_candidate_ledger = synchronized_read
+        ready.write_bytes(b"ready")
+        while not go.exists():
+            time.sleep(0.01)
+        sys.exit(od09_freeze.main(sys.argv[5:]))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(tmp_path / f"cli-ready-{index}"),
+                str(go),
+                str(index),
+                str(read_barrier),
+                *(str(argument) for argument in arguments),
+            ],
+            cwd=cwd,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for index, (arguments, cwd) in enumerate(call_specs)
+    ]
+    deadline = time.monotonic() + 120
+    try:
+        while not all((tmp_path / f"cli-ready-{index}").exists() for index in range(len(processes))):
+            if time.monotonic() >= deadline:
+                raise AssertionError("CLI 子程序未完成併發測試屏障準備")
+            exited = [process for process in processes if process.poll() is not None]
+            if exited:
+                raise AssertionError("CLI 子程序在放行屏障前提前結束")
+            time.sleep(0.01)
+        go.write_bytes(b"go")
+        results = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=120)
+            results.append(subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr))
+        return results
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+def _candidate_cli_args(
+    acceptance: Path,
+    ledger: str | Path,
+    checkpoint: Path,
+    *,
+    run_id: str = "same-r3-run-id",
+) -> list[str | Path]:
+    return [
+        "register-candidate",
+        "--acceptance", acceptance,
+        "--item", "S1B-L3-MIXED-48H-WINDOWS",
+        "--platform", "windows",
+        "--run-id", run_id,
+        "--started-at", "2026-11-22T12:34:56+00:00",
+        "--ledger", ledger,
+        "--checkpoint-file", checkpoint,
+    ]
+
+
+def _assert_single_candidate_registration(
+    results: list[subprocess.CompletedProcess[str]],
+    *,
+    ledger: Path,
+    checkpoint: Path,
+    history: bytes,
+) -> None:
+    successes = [result for result in results if result.returncode == 0]
+    failures = [result for result in results if result.returncode != 0]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert "run_id 已登記" in failures[0].stderr
+    response_checkpoint = _cli_json(successes[0])["ledger_checkpoint"]
+    ledger_bytes = ledger.read_bytes()
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 3
+    assert [row["run_id"] for row in rows].count("same-r3-run-id") == 1
+    assert response_checkpoint == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(),
+        "records": len(rows),
+    }
+    assert checkpoint_doc["ledger_path"] == str(ledger.resolve())
+    assert checkpoint_doc["sha256"] == response_checkpoint["sha256"]
+    assert checkpoint_doc["records"] == response_checkpoint["records"]
+
+
 def _make_proposal(env):
     od09 = _od09()
     return od09.propose(env.linux_stats, env.windows_stats, baseline_gates=env.baseline_gates,
@@ -1881,3 +2012,153 @@ def test_register_candidate_concurrent_duplicate_run_id_rejected(tmp_path):
     assert ledger_bytes.startswith(history)
     assert hashlib.sha256(ledger_bytes[:len(history)]).hexdigest() == _LEGACY_CANDIDATE_HISTORY_SHA256
     assert len([line for line in ledger_bytes.split(b"\n") if line]) == 3
+
+
+@pytest.mark.process_rpc
+def test_init_candidate_ledger_normalizes_parent_traversal_before_lock(tmp_path):
+    """初始化以解析後的帳本路徑建鎖，檢查點記錄實際帳本路徑。"""
+    parent = tmp_path / "initialized"
+    (parent / "sub").mkdir(parents=True)
+    ledger = parent / "candidate_longrun_starts.ndjson"
+    checkpoint = parent / "candidate_longrun_starts.checkpoint.json"
+    spelled_ledger = parent / "sub" / ".." / ledger.name
+    spelled_checkpoint = parent / "sub" / ".." / checkpoint.name
+
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", spelled_ledger, "--checkpoint-file", spelled_checkpoint
+    )
+
+    assert initialized.returncode == 0, initialized.stderr
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert checkpoint_doc["ledger_path"] == str(ledger.resolve())
+    assert ledger.read_bytes() == _candidate_history_bytes()
+    assert ledger.with_name(ledger.name + ".lock").exists()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("alias_style", ["parent-traversal", "relative-and-absolute"])
+def test_register_candidate_path_aliases_share_lock_and_checkpoint(tmp_path, alias_style):
+    """必跑路徑別名以同一把鎖互斥，CLI 回執與完整檢查點保持一致。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    if alias_style == "parent-traversal":
+        directory = tmp_path / "traversal"
+        (directory / "sub").mkdir(parents=True)
+        ledger = directory / "candidate_longrun_starts.ndjson"
+        checkpoint = directory / "candidate_longrun_starts.checkpoint.json"
+        ledger_arguments = [ledger, directory / "sub" / ".." / ledger.name]
+        working_directories = [tmp_path, tmp_path]
+    else:
+        directory = tmp_path / "relative"
+        (directory / "other-cwd").mkdir(parents=True)
+        ledger = directory / "managed" / "candidate_longrun_starts.ndjson"
+        checkpoint = directory / "managed" / "candidate_longrun_starts.checkpoint.json"
+        ledger_arguments = [Path("managed") / ledger.name, ledger.resolve()]
+        working_directories = [directory, directory / "other-cwd"]
+
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    history = _candidate_history_bytes()
+    call_specs = [
+        (_candidate_cli_args(env.acceptance, ledger_argument, checkpoint), cwd)
+        for ledger_argument, cwd in zip(ledger_arguments, working_directories, strict=True)
+    ]
+
+    results = _run_concurrent_candidate_cli(tmp_path, call_specs)
+
+    _assert_single_candidate_registration(results, ledger=ledger, checkpoint=checkpoint, history=history)
+    assert ledger.with_name(ledger.name + ".lock").exists()
+
+
+@pytest.mark.process_rpc
+def test_register_candidate_symlink_alias_and_checkpoint_use_resolved_paths(tmp_path):
+    """符號連結別名共用 ledger 鎖，checkpoint 原子更新落在連結目標目錄。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "symlinked"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+
+    ledger_alias = directory / "candidate_longrun_starts.alias.ndjson"
+    try:
+        ledger_alias.symlink_to(ledger)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+
+    history = _candidate_history_bytes()
+    results = _run_concurrent_candidate_cli(
+        tmp_path,
+        [
+            (_candidate_cli_args(env.acceptance, ledger, checkpoint), tmp_path),
+            (_candidate_cli_args(env.acceptance, ledger_alias, checkpoint), tmp_path),
+        ],
+    )
+    _assert_single_candidate_registration(results, ledger=ledger, checkpoint=checkpoint, history=history)
+    assert ledger_alias.is_symlink()
+    assert not Path(str(ledger_alias) + ".lock").exists()
+
+    checkpoint_alias = directory / "candidate_longrun_starts.alias.checkpoint.json"
+    try:
+        checkpoint_alias.symlink_to(checkpoint)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    next_registration = _run_od09_cli(
+        *_candidate_cli_args(
+            env.acceptance, ledger, checkpoint_alias, run_id="checkpoint-symlink-run"
+        )
+    )
+    assert next_registration.returncode == 0, next_registration.stderr
+    assert checkpoint_alias.is_symlink()
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    ledger_bytes = ledger.read_bytes()
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+    assert checkpoint_doc["records"] == 4
+
+
+@pytest.mark.process_rpc
+def test_candidate_ledger_hard_links_fail_closed_for_registration_and_consumer(tmp_path):
+    """硬連結帳本即使 bytes 與檢查點正確，registration 與 consumer 皆拒收且不寫入。"""
+    import os
+
+    from tools.stage3 import od09_consume
+    from tools.stage3.reason_codes import HarnessError
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    ledger = tmp_path / "hardlink" / "candidate_longrun_starts.ndjson"
+    checkpoint = tmp_path / "hardlink" / "candidate_longrun_starts.checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    os.link(ledger, ledger.with_name("candidate_longrun_starts.hardlink.ndjson"))
+    ledger_before = ledger.read_bytes()
+    checkpoint_before = checkpoint.read_bytes()
+
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="hardlink-registration",
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    with pytest.raises(HarnessError) as exc_info:
+        od09_consume.earliest_candidate_start(
+            {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
+        )
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before

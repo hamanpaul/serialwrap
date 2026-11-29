@@ -49,7 +49,7 @@ def _invalid(detail: str) -> HarnessError:
 
 
 def _parse_started(row: Any, *, where: str) -> datetime:
-    """解析一筆紀錄的 `started_at`；缺漏、非字串或 naive 時間一律視為無效（fail closed）。"""
+    """解析索引 entry 的 `started_at`；缺漏、非字串或 naive 時間一律視為無效。"""
     if not isinstance(row, Mapping):
         raise _invalid(f"{where} 不是 JSON 物件")
     started = row.get("started_at")
@@ -63,7 +63,7 @@ def _parse_started(row: Any, *, where: str) -> datetime:
 
 def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
                    history_records: int | None, checkpoint_file: Path | None = None) -> list[datetime]:
-    """透過 P2 唯讀解析器核對完整檢查點，並解析每列 `started_at`。"""
+    """透過 P2 唯讀解析器核對完整檢查點，並依共用解析器解讀每列歷史時刻。"""
     try:
         if checkpoint_file is not None:
             if history_sha256 is not None or history_records is not None:
@@ -78,7 +78,14 @@ def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
         raise _invalid(f"候選開跑 ledger 無法核對：{Path(ledger_path).name}：{exc}") from exc
     starts: list[datetime] = []
     for number, row in enumerate(rows, start=1):
-        starts.append(_parse_started(row, where=f"候選開跑 ledger 第 {number} 行"))
+        try:
+            starts.append(
+                od09_freeze.parse_candidate_started_at(
+                    row.get("started_at"), name=f"候選開跑 ledger 第 {number} 行 started_at"
+                )
+            )
+        except ValueError as exc:
+            raise _invalid(f"候選開跑 ledger 第 {number} 行 started_at 無法解析：{exc}") from exc
     return starts
 
 
