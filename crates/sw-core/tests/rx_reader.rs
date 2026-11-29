@@ -337,10 +337,16 @@ impl SecretEchoReaderRig {
         events
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> ReaderExit {
         if let Some(worker) = self.worker.take() {
-            let _ = stop_and_join(&self.stop, &self.waker, worker);
+            return stop_and_join(&self.stop, &self.waker, worker);
         }
+        panic!("reader 已停止");
+    }
+
+    fn disconnect_events(&mut self) {
+        let (_, receiver) = bounded(1);
+        self.data_rx = receiver;
     }
 
     fn rx_wal_payloads(&self) -> Vec<(u64, Vec<u8>)> {
@@ -469,6 +475,86 @@ fn secret_echo_prefix_login_end_flushes_masked_rx_outputs() {
         b"hello**",
         "agent log 必須收到完整遮罩輸出"
     );
+}
+
+#[test]
+fn reader_stop_publishes_all_safe_secret_echo_outputs_before_gap() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    rig.push_and_wait(b"a", 8, 2, 1);
+    rig.push_and_wait(b"a", 9, 3, 1);
+    assert_eq!(rig.wal.current_seq(), 0, "停止前 deferred RX 尚未寫入 WAL");
+
+    let exit = rig.stop();
+    let events = rig.collect_events(2);
+    let gaps = exit
+        .unrecorded
+        .iter()
+        .map(|gap| (gap.dir.to_string(), gap.len, gap.error.py_message.clone()))
+        .collect::<Vec<_>>();
+    let observed = (
+        rig.rx_wal_payloads(),
+        events,
+        rig.rx.tail(0).as_bytes().to_vec(),
+        rig.console.lock().unwrap().output.clone(),
+        rig.capture_bytes.lock().unwrap().clone(),
+        gaps,
+    );
+    let expected = (
+        vec![(1, b"hello**".to_vec()), (2, b"*".to_vec())],
+        vec![(1, 1, b"hello**".to_vec()), (2, 2, b"*".to_vec())],
+        b"hello**".to_vec(),
+        b"hello***".to_vec(),
+        b"hello***".to_vec(),
+        vec![(
+            "RX".to_string(),
+            0,
+            "secret echo prefix unresolved when RX reader stopped".to_string(),
+        )],
+    );
+    assert_eq!(
+        observed, expected,
+        "停止只能丟棄最後未決 a；所有已結算資料仍須到達 WAL、event、RX 視窗、console 與 capture"
+    );
+}
+
+#[test]
+fn reader_stop_continues_safe_outputs_when_rx_event_receiver_is_closed() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    rig.push_and_wait(b"a", 8, 2, 1);
+    rig.push_and_wait(b"a", 9, 3, 1);
+    rig.disconnect_events();
+
+    let exit = rig.stop();
+    let event_gaps = exit
+        .unrecorded
+        .iter()
+        .filter(|gap| gap.error.py_message.contains("RX event 無法交付"))
+        .map(|gap| (gap.dir, gap.len, gap.error.py_message.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rig.rx_wal_payloads(),
+        vec![(1, b"hello**".to_vec()), (2, b"*".to_vec())],
+        "event receiver 關閉時仍須保留所有已結算 WAL"
+    );
+    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello**");
+    assert_eq!(rig.console.lock().unwrap().output, b"hello***");
+    assert_eq!(*rig.capture_bytes.lock().unwrap(), b"hello***");
+    assert_eq!(event_gaps.len(), 2, "每筆未交付 event 都要有界記錄原因");
+    assert!(event_gaps
+        .iter()
+        .all(|(dir, len, reason)| {
+            *dir == "RX" && *len > 0 && reason.contains("接收端已關閉")
+        }));
+    assert!(exit.unrecorded.iter().any(|gap| {
+        gap.dir == "RX"
+            && gap.len == 0
+            && gap
+                .error
+                .py_message
+                .contains("secret echo prefix unresolved")
+    }));
 }
 
 enum ScriptStep {

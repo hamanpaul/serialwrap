@@ -4444,6 +4444,7 @@ fn spawn_reader_inner(
                 rx_seq: 0,
                 queued_rx_seq: 0,
                 unrecorded: Vec::new(),
+                rx_event_gap_overflow_logged: false,
                 deferred_rx: VecDeque::new(),
             };
 
@@ -4642,6 +4643,7 @@ struct ReaderPublisher<'a> {
     rx_seq: u64,
     queued_rx_seq: u64,
     unrecorded: Vec<EvidenceGap>,
+    rx_event_gap_overflow_logged: bool,
     deferred_rx: VecDeque<DeferredRxChunk>,
 }
 
@@ -4689,6 +4691,7 @@ impl ReaderPublisher<'_> {
         });
         drop(publication);
         self.ctx.rx.pause_after_wal_before_watermark_for_test(raw);
+        let mut should_stop = false;
         for item in recorded {
             if self.publish_recorded_rx(
                 &item.chunk,
@@ -4696,10 +4699,10 @@ impl ReaderPublisher<'_> {
                 item.rx_seq,
                 item.wal_entry,
             ) {
-                return true;
+                should_stop = true;
             }
         }
-        false
+        should_stop
     }
 
     fn refresh_deferred_suffix(&mut self, unresolved_suffix_len: usize) {
@@ -4746,6 +4749,7 @@ impl ReaderPublisher<'_> {
             let _publication = self.ctx.rx.lock_receive_publication();
             self.append_deferred_wal(unresolved)
         };
+        let mut should_stop = false;
         for item in recorded {
             if self.publish_recorded_rx(
                 &item.chunk,
@@ -4753,10 +4757,26 @@ impl ReaderPublisher<'_> {
                 item.rx_seq,
                 item.wal_entry,
             ) {
-                return true;
+                should_stop = true;
             }
         }
-        false
+        should_stop
+    }
+
+    fn record_rx_event_gap(&mut self, len: usize, reason: &str) {
+        let message = format!("RX event 無法交付：{reason}");
+        if self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+            self.unrecorded.push(EvidenceGap {
+                op_id: None,
+                dir: "RX",
+                len,
+                error: PalError::plain(PalErrorKind::Io, message),
+            });
+        } else if !self.rx_event_gap_overflow_logged {
+            self.rx_event_gap_overflow_logged = true;
+            let warning = "RX event 缺口紀錄已達上限；後續未交付項目不再逐筆保留";
+            let _ = catch_unwind(AssertUnwindSafe(|| (self.warning_sink)(warning)));
+        }
     }
 
     fn publish_recorded_rx(
@@ -4822,7 +4842,16 @@ impl ReaderPublisher<'_> {
         };
         loop {
             if self.stop.load(Ordering::Acquire) {
-                return true;
+                match self.ctx.data.try_send(event) {
+                    Ok(()) => self.queued_rx_seq = rx_seq,
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        self.record_rx_event_gap(data.len(), "reader 停止時 event 佇列已滿")
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        self.record_rx_event_gap(data.len(), "接收端已關閉")
+                    }
+                }
+                return false;
             }
             match self.ctx.data.send_timeout(event, DATA_SEND_POLL) {
                 Ok(()) => {
@@ -4830,7 +4859,10 @@ impl ReaderPublisher<'_> {
                     return false;
                 }
                 Err(crossbeam_channel::SendTimeoutError::Timeout(retry)) => event = retry,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                    self.record_rx_event_gap(data.len(), "接收端已關閉");
+                    return true;
+                }
             }
         }
     }
