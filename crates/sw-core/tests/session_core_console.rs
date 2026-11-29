@@ -124,6 +124,7 @@ fn issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input()
     line.to_ready();
     line.connect_stream_console("owner", ConsoleTransportKind::TcpTelnet);
     line.connect_stream_console("line", ConsoleTransportKind::TcpTelnet);
+    close_mirror_publicly(&mut line, "owner");
     line.rx.observe_password_prompt_bytes(b"stale input\r\n");
     line.rx.observe_password_prompt_bytes(b"Password: ");
     let line_prompt = line.rx.password_prompt_snapshot();
