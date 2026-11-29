@@ -350,6 +350,50 @@ cases:
   necessity: required
   skip_registered:
     python: rust-only 契約（behavior_changes 已登記）
+- case_id: bc08-doctor-profile-template-fields
+  invariants:
+  - comparison_status_matches_exact_missing_fields
+  - doctor_advisory_does_not_change_exit_status
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_doctor::profile_template_fields_drift
+  - sw-cli::mgmt_doctor::profile_template_fields_matches_shipped_asset
+  - sw-cli::mgmt_doctor::profile_template_fields_presence_only
+  - sw-cli::mgmt_doctor::profile_template_fields_windows_payload
+  - sw-cli::mgmt_doctor::profile_template_fields_p290_transition
+  - sw-cli::mgmt_doctor::profile_template_fields_is_read_only
+  - tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload
+  evidence: target/p4-evidence/bc08-doctor-profile-template-fields.json
+  necessity: required
+  skip_registered:
+    python: Rust-only BC-08；Python 0.4.x 基線不新增此 check
+- case_id: bc08-doctor-profile-unavailable
+  invariants:
+  - unavailable_comparison_never_reports_matched
+  - no_common_template_is_not_comparable
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_doctor::profile_template_fields_custom_templates_and_no_common
+  - sw-cli::mgmt_doctor::profile_template_asset_errors_are_unavailable
+  - sw-cli::mgmt_doctor::profile_template_fields_invalid_structure_is_unavailable
+  - sw-cli::mgmt_doctor::profile_template_fields_invalid_utf8_is_unavailable
+  - sw-cli::mgmt_doctor::profile_template_fields_invalid_yaml_is_unavailable
+  - sw-cli::mgmt_doctor::profile_template_fields_not_materialized
+  - sw-cli::mgmt_doctor::profile_template_fields_unreadable_is_unavailable
+  - tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml
+  - tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized
+  evidence: target/p4-evidence/bc08-doctor-profile-unavailable.json
+  necessity: required
+  skip_registered:
+    python: Rust-only BC-08；Python 0.4.x 基線不新增此 check
 - case_id: sc27-windows-connect-benches
   invariants: []
   layer: L1
@@ -698,3 +742,89 @@ cases:
     python: rust-only 契約（behavior_changes 已登記）
   evidence: target/p4-evidence/sc36-win-installer-com0com-optional.json
   necessity: required
+- case_id: bc07-service-start-journal-after-wait
+  invariants:
+  - no_reopen_before_handoff
+  - no_forbidden_interleave
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_service::p277_service_start_rechecks_journal_after_transaction_wait
+  evidence: target/p4-evidence/bc07-service-start-journal-after-wait.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）
+- case_id: bc07-daemon-start-journal-after-wait
+  invariants:
+  - no_reopen_before_handoff
+  - no_forbidden_interleave
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_daemon::p277_daemon_start_rechecks_journal_after_transaction_wait
+  evidence: target/p4-evidence/bc07-daemon-start-journal-after-wait.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）
+- case_id: bc07-start-locks-through-enable-run
+  invariants:
+  - no_forbidden_interleave
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_service::p277_start_serializes_hold_creation_after_check
+  evidence: target/p4-evidence/bc07-start-locks-through-enable-run.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）
+- case_id: bc07-daemon-start-interrupted-update-journal
+  invariants:
+  - no_reopen_before_handoff
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_daemon::p277_daemon_start_preserves_interrupted_update_hold
+  evidence: target/p4-evidence/bc07-daemon-start-interrupted-update-journal.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）
+- case_id: bc07-start-install-lock-contention
+  invariants:
+  - no_forbidden_interleave
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_service::p277_start_install_lock_contention_skips_supervisor
+  evidence: target/p4-evidence/bc07-start-install-lock-contention.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）
+- case_id: bc07-start-enable-failure-unlocks
+  invariants:
+  - no_forbidden_interleave
+  layer: L1
+  platforms:
+  - linux
+  capabilities: []
+  artifact: rust-cli-bundle
+  tests:
+  - sw-cli::mgmt_service::p277_enable_failure_releases_lifecycle_locks
+  evidence: target/p4-evidence/bc07-start-enable-failure-unlocks.json
+  necessity: required
+  skip_registered:
+    python: Rust-only 契約（behavior_changes 已登記，OD-111／rulings v051 p277）

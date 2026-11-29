@@ -364,6 +364,60 @@ impl CoreHarness {
             .expect("目前沒有 bridge epoch")
     }
 
+    /// 經目前真 `IoWorker` 的 TxWriter 排入測試 job，回覆由呼叫端決定性等待。
+    pub fn worker_tx_start(
+        &self,
+        op: u64,
+        class: sw_core::tx_writer::TxClass,
+        log: bool,
+        payload: &[u8],
+    ) -> (TxWriterHandle, Receiver<sw_core::tx_writer::TxReport>) {
+        let epoch = self.epoch();
+        let worker = self
+            .workers
+            .get(&epoch)
+            .expect("目前 bridge epoch 應有 IoWorker");
+        let permit = sw_core::tx_writer::TxPermit {
+            op_id: sw_core::tx_writer::OpId(op),
+            epoch,
+            owner_gen: self.core.generations().owner_gen,
+            fsm_gen: self.core.generations().fsm_gen,
+            class,
+            source: "agent:i267".into(),
+            cmd_id: None,
+            log,
+            input_epoch: Some(self.fence.with(|state| state.input_epoch)),
+            replay_hold: None,
+            probe_id: None,
+        };
+        let (reply, report) = bounded(1);
+        let handle = worker.tx().clone();
+        handle
+            .jobs
+            .send(sw_core::tx_writer::TxJob {
+                permit,
+                payload: payload.to_vec(),
+                reply,
+                aggregate: None,
+            })
+            .expect("writer job 應可送出");
+        (handle, report)
+    }
+
+    /// 經目前真 `IoWorker` 的 TxWriter 提交測試 job；供被動健康證據鎖定實際 writer 接線。
+    pub fn worker_tx_report(
+        &self,
+        op: u64,
+        class: sw_core::tx_writer::TxClass,
+        log: bool,
+        payload: &[u8],
+    ) -> sw_core::tx_writer::TxReport {
+        let (handle, report) = self.worker_tx_start(op, class, log, payload);
+        handle
+            .wait_report(&report)
+            .expect("writer 應回傳 TxReport")
+    }
+
     /// 同時推進 wall（SystemTime 跳動）與 FakeClock 的 wall；mono 不動（Review Focus 4）。
     pub fn jump_wall_us(&mut self, delta_us: i64) {
         let next = self.wall_us.load(Ordering::SeqCst) + delta_us;
@@ -1644,6 +1698,27 @@ impl ActorRig {
             .fail_next_writes(&self.wal.wal_path(), WAL_FAIL_FOREVER, err);
     }
 
+    /// 只讓下一筆 WAL append 失敗，供暫時健康狀態回復的交錯測試使用。
+    pub fn fail_next_wal_write(&self, err: PalError) {
+        // WalWriter 首次失敗會關閉並重開 handle 重試；兩次失敗才代表同一 append 失敗。
+        self.wfs.fail_next_writes(&self.wal.wal_path(), 2, err);
+    }
+
+    /// 直接追加測試用 WAL 記錄，以驗證 WAL health sink 的失敗與恢復通知。
+    pub fn append_wal_for_test(&self, dir: &str, source: &str, payload: &[u8]) -> bool {
+        self.wal
+            .append(WalAppendReq {
+                com: "COM0",
+                dir,
+                source,
+                payload,
+                cmd_id: None,
+                loss_flag: false,
+                meta: Some(PyDict::new()),
+            })
+            .ok
+    }
+
     /// WAL 累計寫入失敗次數（`WalWriter::health().write_failures`；Review Focus 3 同步點）。
     pub fn wal_write_failures(&self) -> u64 {
         self.wal.health().write_failures
@@ -1726,8 +1801,23 @@ impl ActorRig {
                     .split("__READY__")
                     .nth(1)
                     .unwrap_or("")
-                    .trim()
-                    .to_string();
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect::<String>();
+                if let Some(marker_nonce) = text
+                    .split_once("&& printf '\\n__SW_ST_%s_OK__\\n' '")
+                    .and_then(|(_, rest)| rest.split('\'').next())
+                {
+                    let expected = format!(
+                        "( echo __READY__{token} ) && printf '\\n__SW_ST_%s_OK__\\n' '{marker_nonce}'"
+                    );
+                    if token.len() == 8 && marker_nonce.len() == 32 && text.contains(&expected) {
+                        return format!(
+                            "__READY__{token}\r\n__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# "
+                        )
+                        .into_bytes();
+                    }
+                }
                 format!("__READY__{token}\r\nroot@t:/# ").into_bytes()
             }),
         );
@@ -1970,9 +2060,22 @@ pub fn install_shell_replies(dev: &FakeDevice) {
                 .split("__READY__")
                 .nth(1)
                 .unwrap_or("")
-                .trim()
-                .to_string();
-            format!("__READY__{token}\r\nroot@t:/# ").into_bytes()
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect::<String>();
+            let marker_nonce = text
+                .split_once("&& printf '\\n__SW_ST_%s_OK__\\n' '")
+                .and_then(|(_, rest)| rest.split('\'').next())
+                .unwrap_or("");
+            let expected = format!(
+                "( echo __READY__{token} ) && printf '\\n__SW_ST_%s_OK__\\n' '{marker_nonce}'"
+            );
+            if token.len() == 8 && marker_nonce.len() == 32 && text.contains(&expected) {
+                format!("__READY__{token}\r\n__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# ")
+                    .into_bytes()
+            } else {
+                format!("__READY__{token}\r\nroot@t:/# ").into_bytes()
+            }
         }),
     );
 }
