@@ -33,8 +33,12 @@ targets:
 
 `device_by_id` 須換成現場確認過的實體裝置。模板的解鎖值只能從 daemon 環境或
 私有 `env_file` 解析；不接受 profile 內的 literal secret。`console_unlock_idle_s`
-必須是有限正數，target 可覆寫兩個欄位。缺少已宣告的來源時 session 停在
-`CREDENTIALS_UNRESOLVED`，不送空帳密、不自動重試；補齊來源後手動 attach/recover。
+必須是有限正數，target 可覆寫兩個欄位。Rust 0.5.1 缺少 unlock secret、但
+目前 shell prompt 已可見時，attach/recover 會被動等候 RX 靜默並重新確認尾行，
+再執行既有 nonce 與 prompt 驗證；不送 unlock secret。若目前沒有合格 prompt，
+session 維持 `CREDENTIALS_UNRESOLVED` 且零 TX，不送空行，也不因後續 RX 自動重試。
+若設備需要 Enter 才顯示 prompt，先由 human console 送 Enter，再手動 attach/recover。
+Python 0.4.x 與一般登入帳密缺失的終態行為維持原樣。
 
 隱藏 lock 無法透過一般 prompt 偵測取得，因此 dynamic detection 跳過此模板。
 請使用 explicit target 或先 pin 到 `smart4R-profile`，避免一般 dynamic probe
@@ -44,14 +48,20 @@ targets:
 
 1. 每輪解鎖流程先被動等待至少設定的秒數；任何真實 UART RX 都重設靜默時間。
 2. 目前尾行是 CFE prompt 時立即拒絕送字元。歷史 Linux prompt 不作為目前狀態。
-3. 已有目前 shell prompt 時直接驗 nonce。新 attach 尚未收到 prompt 時，靜默
-   滿額後才送空行辨識，避免把解鎖值當成已解鎖 shell 的命令。
-   空行回應窗最多一秒且受流程剩餘期限限制，與 RX idle 門檻分開計算。
-4. 空行沒有取得 shell prompt 時，再等待滿額 RX 靜默並重新檢查此次空行後的新 RX，
+3. 缺 secret 時只接受目前尾行的 shell prompt：沿用 idle 等待並重新確認尾行，
+   通過後才驗 nonce；沒有目前 prompt 就立即回 `CREDENTIALS_UNRESOLVED`，零 TX，
+   不送空行。secret 已解析時，有 prompt 直接驗 nonce；尚無 prompt 才等滿 idle
+   後送一個空行辨識，避免把解鎖值當成已解鎖 shell 的命令。空行回應窗最多一秒，
+   且受流程期限限制，與 RX idle 門檻分開計算。
+4. 對 secret 已解析的流程，空行沒有取得 shell prompt 時，再等待滿額 RX 靜默並重新檢查此次空行後的新 RX，
    容忍 prompt 後緊接非同步 log，不使用空行前的歷史 prompt。
    若延遲回覆已證明 shell 解鎖，直接驗 nonce；否則才以 `send_secret` 送出
-   解鎖值與 Enter。TX 不進 WAL；此流程適用於不回顯解鎖值的 console lock。
+   已解析的解鎖值與 Enter。TX 不進 WAL；此流程適用於不回顯解鎖值的 console lock。
 5. 清除舊 buffer 後，要求獨立的 nonce 輸出行與 shell prompt；命令 echo 不算 READY。
+
+缺 secret 且沒有 prompt 時，可由 human console 先送 Enter 喚出 shell prompt，再執行
+`serialwrap session attach --selector smart4` 或 `serialwrap session recover --selector smart4`，
+重新進行被動觀察與 READY 驗證。
 
 ```bash
 serialwrap session attach --selector smart4

@@ -241,9 +241,24 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 1. queue 出隊
 2. 送出原始 command + newline
 3. 記錄 RX 起點 offset
-4. 等 prompt regex 再次出現
-5. 清除 echo / prompt
-6. `stdout` 寫回 `command.get`
+4. 未指定 `completion_regex` 時，搜尋完整命令 echo；完成判定與 stdout 擷取
+   共用同一份 RX snapshot，echo 前的文字不進入一般 stdout
+5. epoch 內既有 prompt evidence 只取自可辨識 READY 結果；evidence 遺失或
+   與 echo 前綴不同時，前綴固定為 echo 行真實行首到 echo 起點的完整字面，
+   同 epoch、未修剪、行首可證明時可跨 TX 前延伸。不得剝舊 evidence 或取後段
+   suffix；該完整字面須匹配目前 profile、且 echo 後真實行首到 snapshot 尾端
+   重現相同字面才能原子更新。互證不成立時，舊 evidence 完整等於 tail 才完成，
+   否則 partial；跨 TX 判讀另包含同一 snapshot 的 human_in_flight 與
+   tx_submit_pending，在途訊號未消失前不得互證，revision 更新後才重評，不新增
+   TX 閘門。`Path => ` 只作命令輸出時不能只因寬鬆 regex 命中而學習
+6. 已知完整 prompt 若含字母或數字，可作無換行 stdout 的尾端 suffix；只移除
+   suffix。短／未知 prompt 不猜測，NUL 原樣保留
+7. 無 echo 且無 human 訊號時不要求 prompt evidence；目前 profile regex 由
+   真實最後一行行首完整匹配至 snapshot 尾端即可完成；必要 RX 已被窗口修剪
+   則回 `ok:true`、`partial:true`、無 error_code
+8. echo 前綴行首被修剪、prompt 與 echo 不在同一行，或同一行連續 prompt 時，
+   不以後段 suffix 恢復 evidence；身分不足的候選保守回 partial
+9. `stdout` 寫回 `command.get`
 
 #### 命令限制
 
@@ -917,6 +932,8 @@ targets:
 
 **login FSM 硬化（#174）**：`login_fsm._finalize_ready()` 送出 `post_login_cmd` 前，先以 `login_fsm.matches_login_or_password()` 檢查 rx tail 是否命中該 session 的 `login_regex` / `password_regex`——命中就代表 `prompt_regex` 誤配（例如 BDK login banner 的 `#####` 裝飾線、CEVENT 洪流誤配成 prompt）、`_probe_prompt` 假成功、整段 `_maybe_login` 被跳過，此時**絕不**把 `post_login_cmd` 當帳密送進 login prompt，直接回可行動的 `LOGIN_REQUIRED`。同一檢查也用於**失敗分流**：`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT` 逾時後，若 rx tail 已回到 login/password prompt（憑證錯導致板子重印 `login:`，或前述 guard 仍漏接），改回 `LOGIN_REQUIRED`，不再與「登入成功但指令無回應」擠同一個 timeout 碼；`LOGIN_REQUIRED` 依既有原則永不被 RX_FLOOD 反分類遮蔽（login prompt 可見＝可行動）。所有 login FSM 失敗碼（`login_fsm.LOGIN_FSM_DETAIL_ERRORS`：`LOGIN_REQUIRED`／`LOGIN_PROMPT_TIMEOUT`／`*_PROMPT_TIMEOUT`／`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT`／`USER_ENV_MISSING`／`PASS_ENV_*` 等）在 `session_manager._refine_probe_failure()`（attach/recover/reprobe/自動登入共用的單一 choke point）未被翻轉為 `TRANSPORT_STALL` 時，`last_error_detail` 會帶上失敗當下的 rx tail（`clean_text()` 去控制碼／ANSI 後取最後 300 字元），取代舊行為恆為 `null`。出貨 `brcm-template` 的 `prompt_regex` 亦已錨定行首並排除連續 `#`/`>` 裝飾線（見 §13.2 範例），可用 `serialwrap profile test --profile <name> --sample <file>` 離線驗證 prompt/login/password/bootloader regex 對一段真實 console 文字的匹配結果，不必上板試錯。
 
+**Rust 0.5.1 差異（BC-11）**：Python 0.4.x 的 `PROMPT_UNAVAILABLE` 仍為 `last_error_detail=null`。Rust 0.5.1 僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零，且 session 自 attach 起沒有 RX 歷史時附方向提示；取消或 TX 拒絕不附提示。這是 detail 差異，不改 `last_error`、狀態或自動重探資格。提示把收發方向與可能原因分開，零 RX 不足以判定接線、鮑率或 USB 原因，也不證明 DUT 收到了 host TX。
+
 **`platform=prpl`**：prplOS 平台。`prompt_regex` 應匹配 prompt prefix，例如 `(?m)^root@prplOS:.*# `。不依賴行尾錨點，以適應 prompt 後接 driver / kernel log 的情境。`ready_probe` 保持最小 `echo __READY__${nonce}`。
 
 **`platform=passthrough`**：不做 `ready_probe` / login 流程（SC-35）。daemon 只建立 UART bridge 與 console PTY，attach 零 TX（已選定的 profile；動態偵測仍先送一個 `\n` 探測）停在 `ATTACHED`，由 human console 觀察設備型態；連續 30 秒沒有 RX 即自動升 `READY`（`PASSTHROUGH_READY_QUIET_S`），之後 `cmd submit` 可用，完成條件見 `docs/command-completion.md`（建議帶 `--completion-regex`）。
@@ -973,6 +990,12 @@ targets:
 - background mode 可用 `result-tail` 取得後續 chunk
 - background capture 建立前的 `result-tail` 回傳 `from_seq=0, last_seq=0` sentinel
 - prompt timeout 後 `result-tail` 仍可查 terminal status / error_code 與已緩衝 chunk
+- 未指定 `completion_regex` 時，tail completion candidate 是最後一行完整符合 profile
+  prompt regex、snapshot 尾端完整等於 epoch 內已知 prompt 字面，或可由 profile
+  辨識的純符號短 suffix；只有有候選但身分不足才走 `PROMPT_TIMEOUT`／partial／NONE，
+  無 human 且無候選則維持基線 recovery。無 echo 且無 human 時不要求既有 evidence，
+  但 prompt 只接受真實最後一行行首到 snapshot 尾端；同行 suffix 裁切只套用已
+  確認本命令 echo。
 - `_recover_after_failure` 成功恢復 prompt 時回 `ok: true`（含 `PROMPT_TIMEOUT_RECOVERED`）
 - `expected_duration_s` 可延長前景命令總期限（靜默上限 `min(timeout_s, 30s)` 不變）
 - interactive lease 可建立、送 key、關閉

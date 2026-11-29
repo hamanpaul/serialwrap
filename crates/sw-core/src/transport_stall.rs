@@ -1,4 +1,5 @@
 //! Transport stall 精煉（P7 Task 6；`transport_stall.py`、`_refine_probe_failure`，05 §8.4、10 G-09）。
+//! 另含自 attach 起零 RX 的 probe 失敗提示（`is_never_rx_probe_failure`／`never_rx_hint`）。
 
 use sw_pal::traits::UsbTopology;
 use sw_proto::pycompat::{clean_text, py_round};
@@ -129,6 +130,32 @@ pub fn classify_probe_failure(
     ("TRANSPORT_STALL".to_string(), true)
 }
 
+/// `is_never_rx_probe_failure`：probe 失敗時本 session 是否自 attach 起從未收到任何 RX。
+///
+/// 與 [`classify_probe_failure`] 互補：那邊以條件 3（`last_rx_mono` 為 `None`）排除「從未活過」的 session，
+/// 維持 `PROMPT_UNAVAILABLE`、不翻成 `TRANSPORT_STALL`；這裡只認出這一類，供呼叫端補 detail，last_error 不變。
+/// 條件：`err == "PROMPT_UNAVAILABLE"`（login FSM 的 `*_PROMPT_TIMEOUT` 家族已有 rx tail detail，#174）、
+/// probe 全程零 RX、`last_rx_mono` 為 `None`（Python `last_rx_mono <= 0.0`）。
+pub fn is_never_rx_probe_failure(err: &str, rx_delta: u64, last_rx_mono: Option<Mono>) -> bool {
+    err == "PROMPT_UNAVAILABLE" && rx_delta == 0 && last_rx_mono.is_none()
+}
+
+/// `never_rx_hint` 逐字：自 attach 起零 RX 的 probe 失敗 detail，提示先分收發方向再決定動哪一層。
+/// `real_path` 為空或 `None` 時不帶括號（Python `f"（{real_path}）" if real_path else ""`）。
+pub fn never_rx_hint(real_path: Option<&str>) -> String {
+    let place = match real_path.filter(|p| !p.is_empty()) {
+        Some(path) => format!("（{path}）"),
+        None => String::new(),
+    };
+    format!(
+        "自 attach 起未收到任何 RX 位元組{place}；本次 probe 的 host TX 寫入已完成，\
+         但未觀察到 DUT TX 回傳位元組。請分別檢查 host TX → DUT RX、DUT TX → host RX 與共地，\
+         也檢查 DUT 電源、console 埠和鮑率設定。零 RX 無法單獨判定接線、鮑率或 USB 問題；\
+         host 已完成寫入不代表 DUT 已收到。Linux／WSL 可另查 dmesg 的 USB／usbip 錯誤；\
+         Windows 可檢查裝置與 USB 連線狀態。"
+    )
+}
+
 /// 10 G-09 逐字（`transport_stall_hint`；busid 由呼叫端以 `UsbTopology` 解析）。
 pub fn transport_stall_hint(busid: Option<&str>, rx_age_s: f64) -> String {
     let base = format!(
@@ -178,6 +205,37 @@ pub fn refine_probe_failure(
     rx_tail_4096: &str,
     com: &str,
 ) -> Refined {
+    refine_probe_failure_with_evidence(
+        err,
+        rx_before,
+        rx_after,
+        last_rx_mono,
+        now,
+        real_path,
+        usb,
+        already_warned,
+        rx_tail_4096,
+        com,
+        true,
+    )
+}
+
+/// 以呼叫端保存的原始 outcome 判斷是否真的有 probe 失敗。
+/// `probe_failed_after_tx` 僅授權 never-RX detail；STALL 與 login RX tail 沿用原優先序。
+#[allow(clippy::too_many_arguments)]
+pub fn refine_probe_failure_with_evidence(
+    err: String,
+    rx_before: Option<u64>,
+    rx_after: Option<u64>,
+    last_rx_mono: Option<Mono>,
+    now: Mono,
+    real_path: Option<&str>,
+    usb: &dyn UsbTopology,
+    already_warned: bool,
+    rx_tail_4096: &str,
+    com: &str,
+    probe_failed_after_tx: bool,
+) -> Refined {
     let (Some(before), Some(after)) = (rx_before, rx_after) else {
         return Refined {
             err,
@@ -189,8 +247,16 @@ pub fn refine_probe_failure(
     let rx_delta = after.checked_sub(before).unwrap_or(1);
     let (refined, flipped) = classify_probe_failure(&err, rx_delta, last_rx_mono, now);
     if !flipped {
+        // Python `_refine_probe_failure` 未翻轉分支：login FSM 失敗碼帶 rx tail（#174）；自 attach 起零 RX 的
+        // PROMPT_UNAVAILABLE 帶 `never_rx_hint`（last_error 不變、不寫 WAL META、不加 log）；其餘 None。
         let detail = if LOGIN_FSM_DETAIL_ERRORS.contains(&err.as_str()) {
             rx_tail_detail(rx_tail_4096)
+        } else if probe_failed_after_tx
+            && before == 0
+            && after == 0
+            && is_never_rx_probe_failure(&err, rx_delta, last_rx_mono)
+        {
+            Some(never_rx_hint(real_path))
         } else {
             None
         };

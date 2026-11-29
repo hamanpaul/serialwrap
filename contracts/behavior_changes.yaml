@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 26
+revision: 46
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -274,6 +274,32 @@ changes:
     compatibility_impact: "Rust daemon 的 RPC command.submit 會以解析後 session 現行 profile 的 max_console_line_chars 檢查所有 submit mode（line、background、interactive，含 fg／bg 別名）。命令 UTF-8 位元組數超過上限時，在入列前回 CMD_TOO_LONG，limit 為 profile 值，且不建紀錄、不送 UART；檢查位於 16 KB 硬上限之後、換行檢查之前。等於上限可送出，未設定上限時不檢查。human console 的整行輸入不套用。凍結的 Python daemon 不具此行為。"
     approval_conditions: "依 OD-111 不修改 Python 基線；沿用凍結錯誤碼 CMD_TOO_LONG，套用全部 command.submit mode，保留 human console 與未設定上限 profile 的既有行為；出貨 template 不新增預設值。"
     related_decisions: ["OD-111"]
+  - id: "BC-11"
+    kind: "BC"
+    title: "Rust probe 失敗時辨識自 attach 起零 RX 的 detail"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-29"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 28
+    spec_refs: ["OD-111", "v051.md p287"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc11-never-rx-probe-detail"]
+    compatibility_impact: "Rust 0.5.1 在真正 probe 已送出且失敗、該次 probe 前後 raw RX 計數都為零，且 session 自 attach 起沒有 RX 歷史時，last_error 維持 PROMPT_UNAVAILABLE，last_error_detail 附方向與可能原因提示；取消或 TX 拒絕不附此提示。STALL 與 login RX tail 維持既有優先序，不新增錯誤碼、狀態、告警或自動復原。凍結的 Python 0.4.x 基線仍回 null，不宣稱逐字相同。"
+    approval_conditions: "依 OD-111 僅保留 Rust 行為差異；以原始 LoginOutcome 與 raw RX 計數判斷，不改錯誤碼、狀態、重探資格、Python 基線或既有優先序；保留 Python golden，使用獨立 Rust-only fixture，並以 CoreHarness／真靜默 PTY 證明入口接線。"
+    related_decisions: ["OD-111"]
   - id: "BC-13"
     kind: "BC"
     title: "Rust self-test 前景互斥與命令執行證據"
@@ -326,6 +352,58 @@ changes:
     compatibility_impact: "Rust daemon 的 WAL 目錄改依 `SERIALWRAP_WAL_DIR` > `config.yaml` 頂層 `wal_dir` > `<state_dir>/wal` 解析；shell、on-demand、systemd-user、systemd-system 與 Windows 工作排程共用同一規則。config 的相對路徑以目前實際讀取的 config.yaml 所在目錄為基準，`~` 依平台展開。daemon 複製 system fallback 至新建的 user config 時，會在複製當下依 system config 所在目錄解析相對 `wal_dir`，並將絕對路徑寫入 user config；Windows drive-relative 值依該磁碟的原生目前目錄解析，複製時同樣固化完整絕對路徑；含 `~` 的值先依平台展開，原本的絕對路徑字串保持不變。使用者之後編輯 config 時，相對值依目前 user config 所在目錄解析，不追溯 system config。config 不寫入 wal_dir 來源紀錄或內部鍵，其他既有鍵原樣保留。解析與 doctor 比對不得在 symlink 解析前以字串 `normpath` 消去 `..`。`daemon status` 的 `wal_path` 即實際 WAL writer 路徑，doctor 的 `wal_dir` 以同一解析結果比對並將修正建議指向 config.yaml；setup、supervision-mode set、update／rollback 只更新既有管理鍵而保留 wal_dir。目錄建立或寫入失敗沿用既有 WAL 健康／啟動失敗，不新增錯誤碼。"
     approval_conditions: "依 OD-111、OD-112 與 v051 i304 2026-11-26 複本解析裁決：只改 Rust，不改 Python、WAL 格式或 wal_dir 以外的既有設定值；環境變數保有最高優先序；複製 system fallback 時將相對 wal_dir 解析成絕對路徑寫入新 user config，Windows drive-relative 值按該磁碟原生目前目錄解析後固化，並展開含 `~` 的值，原絕對路徑維持原字串；使用者後續編輯的相對值以目前 config 所在目錄為基準；不得寫入或辨識 wal_dir 來源中繼資料；symlink 與 `..` 依檔案系統語意處理；所有監管入口均經同一 daemon 啟動路徑。"
     related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-18"
+    kind: "BC"
+    title: "Dynamic 與 pin session 自訂 alias 持久化及優先序"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 27
+    spec_refs: ["issue-281"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc18-alias-precedence-and-persistence"]
+    compatibility_impact: "Rust 0.5.1 的 dynamic／pin session 依序採用目前 device_by_id 自訂 alias、session_id 自訂 alias、自動 alias；alias.set 與 alias.assign 成功後立即更新 selector，alias.unassign 也立即依該優先序重算線上 actor 與 profile，解除名稱若等於舊自動名稱則改配其他未占用名稱，避免同一 selector 復活，並跨 daemon 重啟及 pin template 切換保留。自動 alias 配發與 RELEASED 還原會保留離線裝置已登錄的名稱，改用未占用的自動名稱並在原列標示衝突。COM 形狀 ^COM[0-9]+$ 與 <profile>:COM[0-9]+ session ID 形狀（不分大小寫）一律是保留 selector，alias.set／alias.assign 回既有 INVALID_ARGS；啟動載入舊 state 時停用非 YAML target 的同形 alias、輸出 WARNING 並保留列供診斷，後續 session 不會與熱插 COM／session ID 相撞。alias.set 與 alias.assign 透過共用操作鎖序列化，alias.set 在序列化區與提交點都依當下 live alias、COM、session ID 與 registry owner 重驗；另一個 runtime session 在 registry 持有名稱時回既有 INVALID_ARGS，不以先前 preflight 結果略過。YAML target 已持有名稱時維持基線：dynamic session 的 alias.set 回成功、保留 YAML owner 並在 registry 列標記 conflict=true，dynamic session 使用安全的自動 alias。alias.assign 遇非保留名稱的既有 registry claim 時仍保留先登錄者並標示衝突，不覆寫 owner，依既有規則回成功並讓新裝置使用安全的自動 alias；不新增錯誤碼。alias.unassign 在 actor 更新後若 session 已退休回既有 SESSION_NOT_FOUND，若替代 selector 被其他 session 取得回既有 INVALID_ARGS；兩者都不提交 registry 變更，沒有新增錯誤碼。只有目前生效 alias、session_id 與 COM 可作 selector；alias.list 顯示 effective 與 conflict，schema 同時接受 Python 凍結輸出及 Rust 可帶 session_id 與 device_by_id 的輸出。舊 registry 列依名稱推定自動／自訂來源且保留原列。YAML targets 與 Python 0.4.x 不變。"
+    approval_conditions: "依 OD-111、OD-112 與 2026-11-26 i281 收窄裁決：by-id alias 優先於 session alias，session alias 優先於自動 alias；遷移舊列不刪除；衝突保留先登錄者並標示，後續 session 使用自動 alias；離線 claim 仍保留名稱；COM／session ID 形狀為 alias 保留字，舊持久化列停用並警示；alias.set 遇執行期並行衝突（另一個 session 在 registry 持有名稱）回既有 INVALID_ARGS；YAML 已持有名稱時維持基線成功並標記 conflict=true；alias.unassign 即時重算線上 selector；RELEASED 還原不得依賴 registry 插入順序；不新增錯誤碼。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-19"
+    kind: "BC"
+    title: "console unlock 缺 secret 時依目前 prompt 驗證 READY"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 29
+    spec_refs: ["issue-268", "OD-112"]
+    reconciliation_refs: ["issue-268"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc19-missing-unlock-visible-prompt-ready"]
+    compatibility_impact: "Rust 0.5.1 的 console_unlock profile 缺 secret 時，不再必然阻止已解鎖且目前 shell prompt 可見的 console 經既有 post_login_cmd／ready_probe、nonce 與 prompt 驗證進入 READY；不送帳密或 unlock secret。沒有目前合格 prompt 時立即維持 CREDENTIALS_UNRESOLVED 且零 TX，不送空行；之後 RX 不會自動解除終態，需 human console 先送 Enter 喚出 prompt，再手動 attach/recover。Python 0.4.x 基線不變。有 secret 時既有空行、延遲 prompt、靜默與送 secret 前保護順序不變。"
+    approval_conditions: "依 OD-111、OD-112 與 rulings/v051.md 的 i268 定案：只被動辨識目前 prompt；未見 prompt 零 TX；候選 prompt 經 idle 等待與重驗後才走既有 READY 驗證；READY 必須 nonce 加 prompt；保留原缺 secret／無 RX 的立即返回與零 TX 斷言。"
+    related_decisions: ["OD-111", "OD-112"]
   - id: "BC-21"
     kind: "BC"
     title: "Rust 終態 session 的被動 RX 停流診斷"
@@ -352,6 +430,47 @@ changes:
     compatibility_impact: "Python 0.4.x 凍結行為及既有 TRANSPORT_STALL probe 精煉不變；Rust 0.5.1 對非 passthrough 的有效 ATTACHED／READY bridge，以目前世代 reader 於 WAL／observer 前已觀測的非空 RX 與 writer 已確認 Completed(n>0) TX 建立暫態、僅存數值與時間、不保存 payload 的被動 transport_health。曾有 RX 且靜默至少 60 秒時輸出 rx_quiet；首筆未獲 RX 的有效 TX 完成後再滿 10 秒且 RX 仍靜默時輸出 stall_suspected；60／10 秒為獨立條件。Rejected、NotSubmitted、Unknown 結果不建立 witness；TX 期間 reader 已讀到 RX 時不建立；持續 TX 不延後第一筆 witness；RX 恢復、bridge epoch 更換或離開 ATTACHED／READY 監測範圍清除診斷，重新進入後從新證據累積。session.list 與 self-test 巢狀 session 使用同一查詢快照；沒有較高優先分類時，疑似才由 self-test 改回 ok=true、classification=TRANSPORT_STALL、recommended_action=check_host_transport，附同一 transport_health、不附 probe_ok，且不送 bytes。corroboration 固定 not_collected，不宣稱已證實 USB STALL；可信 busid 僅用於人工 host 復原指引，Windows 不輸出 Linux sysfs 指令。既有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER 與 RX_FLOOD 優先序保留；CREDENTIALS_UNRESOLVED 等 last_error／detail、state、重探資料與 state.json 不被覆寫，也不新增 probe、錯誤碼、通知、kernel 日誌、USB reset 或設定。"
     approval_conditions: "依 OD-111、OD-112 的 2026-11-24 i267 定案，保留 probe 30 秒 golden 與帳密終態 gate；只用 reader 原始非空 RX、writer 已確認非 unknown TX 與 bridge epoch 證據；reader 觀測早於 WAL／observer；60／10 秒採獨立且包含端點的條件；無 TX 的靜默只標 rx_quiet、不改 self-test 為 STALL；RX 恢復／世代交替／退出監測狀態即清，重新進入由新證據開始；疑似分支零副作用、保留較高優先分類且不宣稱 kernel 佐證；全部新 Cargo 節點登 L1，Python golden 與比較器不變。"
     related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-22"
+    kind: "BC"
+    title: "一般命令以自身 echo 與 prompt 證據判定完成並保留無換行 stdout（i294）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 46
+    spec_refs: ["issue-294", "issue-262", "issue-271", "OD-112", "OD-114"]
+    reconciliation_refs: ["issue-294", "issue-262", "issue-271"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["l15-half-prompt"]
+    compatibility_impact: >-
+      Rust 0.5.1 i294 的一般 agent line／background 命令（未指定 completion_regex、非 passthrough）以本命令完整 echo 作 prompt 搜尋下界；echo 只在清理後行尾錨定找到時接受。prompt 通常從同一 snapshot 最後一行真實行首完整匹配至尾端且不得早於 echo；既有完整字面 evidence 可作 echo 後同行 suffix 的唯一例外。單一 BusyBox 的 CR CR LF 或 readline 的空白加 CR 折行僅在插入點有局部原始串流證據時接受；多次折行、混合折行、無局部證據或其他無法可靠定位的形態一律按無 echo 處理。完成與 stdout 擷取使用同一 RX snapshot；stdout 從已確認 echo 結束位置直接擷取，不因輸出行尾等於命令字串而剝除，echo 前 human 殘餘不進入正常 stdout。相容限制：echo 後第一行恰好等於命令且後面還有輸出時，視為重複 echo 並刪除；需保留時使用 completion_regex 或 marker。
+      同一 session 的 bridge epoch 共用 ActorDispatchGate 與 human 計數域；submit 開始計數、human TX generation、human_in_flight、completion snapshot 與 stale recheck 共讀此域。pending_human 獨立於累計計數，保存最新 human TX `(epoch, 絕對 RX 字元位置)` 邊界。human job 的 OS `submit()` 成功返回後，才以該 writer permit 的 epoch 及 active RX watermark 登錄邊界，不跨 write 持有會阻塞 reader 的 gate／RX 鎖；只對 Accepted／Pending 登錄，WouldBlock、NotSubmitted 與拒絕不建界。tuple `(epoch, offset)` 字典序只增不減；舊 epoch 晚登錄映射至 `(active_epoch, 0)`，接管也把未結案 pending 推進至 `(new_epoch, 0)`。正式 close fence 是 writer／reader join、舊 handle close、WorkerStopped 回報，再允許新 handle 開啟。
+      Human pending 結案只看完整清理視窗真正最後一行：該行必須由可證明的真實行首開始，完整匹配目前 profile regex 並終止於 snapshot 尾端，且該行所有原始來源位元組均在最新 TX 邊界之後。視窗曾修剪（trimmed > 0）且最後一行從保留視窗開頭起算時，行首無法證明，不得結案；只有 trimmed == 0 且窗口起點就是該 epoch 串流起點時，才可把窗口開頭視為行首。CR／重繪依 clean_text 語意；分包 prompt 不完整時不結案。SetProfile／rematerialize 更新 gate regex 並保留 pending；確認 recover 後的 prompt 依同一規則結案。
+      一般無 echo 命令完成：命令起點沒有 pending_human 且命令窗口內沒有可信 human 訊號時，CompletionEvaluator 取得起點為 max(pre_offset, window.trimmed) 的 snapshot；即使 READY evidence 不存在或先前已清除，仍接受目前 profile regex 從真實最後一行行首完整匹配到 snapshot 尾端的 prompt，不要求 evidence。同行 suffix 只可在已確認本命令 echo 後裁切；無 echo 的 abcroot@host:/# 等同行字面不得完成。RX 未修剪必要資料時回 ok=true、partial=false；必要 post-TX RX 已確定修剪時回 ok=true、partial=true、無 error_code。可信 human 訊號包括起點 pending、窗口內 submit 開始、generation 變動及在途 submit；任一成立即不採無 echo 相容完成。
+      「完成候選」的可檢驗判準限定為清理後最後一行從行首到 snapshot 尾端完整符合 profile prompt regex、snapshot 尾端完整等於 epoch 內已知 prompt 字面，或 profile 可辨識的純符號短 suffix；同行字面可形成候選但不可單獨證明裁切邊界。所有 timeout 入口共用矩陣：可信 human 訊號依第 1 項 human 路徑回 PROMPT_TIMEOUT、partial=true、recovery_action=NONE 且抑制 rescue；無 human 且完全沒有候選時，僅在 `timeout_recovery_keys` 設定相同的條件下，status、error_code、partial、recovery_action、輸出與救援 TX 才與 9af187ca 基線逐位元組相同；設定不同時救援 TX 依各自鍵清單，預設鍵集合依 BC-09 為 `[CTRL_C]`；只要有候選但身分或位置不足，就回 CompletionUncertain（PROMPT_TIMEOUT、partial=true、recovery_action=NONE），保留 stdout、零救援、不降級 READY。operation deadline 到時完成尚未線性化者不得以截止 snapshot 事後改判。
+      一般 echo evaluator 命令開始時已有 pending_human，且 timeout 在線性化決策中選擇 human partial 路徑時，只有在 submit 開始計數仍等於起點快照、human TX generation 與 pending `(epoch, offset)` tuple 未變、human_in_flight 為零且沒有 tx_submit_pending 時，才於同一 decision reservation 臨界區原子清除 pending 並登記「timeout 消耗」事件；否則保留。此消耗不改本筆 partial、輸出、TX 或零救援行為；human submit 在決策前開始則 pending 保留，在決策後開始則建立新在途／pending。接管後舊 epoch pending 亦適用。穩定 pending 在 human 無新動作時最多使一筆無 echo 命令 partial，其後恢復基線；若消耗時 human 命令實際仍在裝置執行，下一筆回到基線原有行為，基線本無 human 保護，因此不比基線差。
+      Human pending 保護路徑的保守代價為以下情況各自最多使一筆無 echo agent 命令回 partial：完整 prompt 先於 write return 抵達；Ctrl-L／方向鍵／Tab 等不送換行按鍵；無 echo 終端的無輸出 human 命令使新 prompt 接在同一行；修剪後行首無法證明。此修剪行首限制只套用 human pending 結案；一般無 echo 命令依上段 command snapshot 與 prompt 證據處理。有 echo 終端通常由 human 命令 echo 換行提供真實行首。只有 human 交錯且找不到 echo 時才採 human partial 規則；沒有 human 訊號而 prompt 可辨識時維持一般完成。
+      i294-i2 的 prompt evidence 來源為同一 epoch 的 READY probe 獨立 nonce 輸出，或本命令完整 echo 與其後 prompt 的完整前綴互證。前綴範圍固定為 echo 起點所在行的真實行首到 echo 起點，不剝除既有 evidence、也不改取後段 suffix；可跨 command TX 邊界，僅當前綴與 TX 同 epoch、仍在未修剪 RX window、清理後行首可證明時才延伸。該完整字面須完全匹配目前 profile regex、至少含一個字母或數字，且 echo 後真實最後一行行首到 snapshot 尾端重現完全相同字面，才完成並原子更新 evidence；不符合時，已有 evidence 的尾端仍完整相等才完成，否則 CompletionUncertain。跨 TX 前綴遇到 human 訊號時走既有 human 路徑，不以此互證；判讀除起點 pending、submit 開始計數與 generation 變動外，也以同一 snapshot 的 `human_in_flight > 0` 或 `tx_submit_pending` 為可信在途訊號。任一訊號成立時不得寫回跨 TX evidence；只有在途訊號消失後，revision 變更才再評估，不能因此新增阻擋 TX 的閘門。READY 只在 nonce 輸出後緊接探針前同一完整 prompt 且尾端一致時登錄，probe echo、舊 prompt、非同步寬鬆 regex 輸出與只作命令輸出的 `Path => ` 不計；三類拒絕字面在分包與合包下不得寫入 evidence，後續同字面也不能只因無互證前綴而完成。完成與 stdout 共用 snapshot；精確 `router => `、`router=> ` 可由 READY 或互證 echo 建立。evidence 寫回同時驗證 snapshot window revision、profile revision、RX watermark／epoch 與 active window；clear、換 epoch、profile rebind 或接管任一項不符時 stale 評估不得寫回、完成或裁切。clear／profile／takeover 後被 barrier 攔截的新字面不得復活；已知 evidence 即使重現，也不因失敗的前綴互證被關閉。前綴行首無法證明（例如所在行首已修剪），或 prompt 與 echo 不在同一行時，不使用該前綴恢復；可保留的輸出回 partial。連續 prompt 位於同一清理行仍是 SPEC-GAP，不從後段 suffix 學習。無換行 stdout 只有已找到本命令 echo 時，才可用已知且至少含字母或數字的完整 prompt suffix；保留 `printf abc`、NUL 與 prpl／Speedport prefix。短 prompt（`> `、`# `、`$ `、`=> `）只在最後一行行首接受，不能成為 evidence 或裁切同行 stdout；已知短／未知／變更候選依前述矩陣回 CompletionUncertain。completion_regex、passthrough、登入、reboot／recover、檔案傳輸、Python、錯誤碼集合與案例分母不變。
+    approval_conditions: >-
+      依 OD-111、OD-112、OD-114、2026-11-24 i294 編排者定案與 2026-11-25／26 預先裁決分階段實作；i1 不改 Python、completion_regex、passthrough、登入／recover 行為、錯誤碼集合或既有案例分母。只有清理後行尾錨定的完整 echo 可作命令完成搜尋下界；折行只接受有局部原始串流證據的單一 BusyBox／readline 插入點，其餘依無 echo 規則。完成與 stdout 共用 snapshot，從已確認 echo 結尾擷取；狹義重複 echo 相容條件及 producer 基線保持不變。
+      一般無 echo 命令完成：命令起點沒有 pending_human 且窗口內沒有可信 human 訊號時，不要求 prompt evidence；CompletionEvaluator 只接受目前 profile regex 從最後一行真實行首完整匹配至 snapshot 尾端。同行 suffix 不接受。必要 RX 修剪後成功回 ok=true、partial=true、無 error_code，echo 仍在視窗內則 partial=false。可信訊號包括起點 pending、窗口內 submit 開始、generation 變動及在途 submit；任一成立即沿 human 規則保留輸出並 zero rescue。
+      completion candidate 是最後一行完整符合 prompt regex、snapshot 尾端為已知 prompt 字面，或 profile 可辨識的純符號短 suffix。所有 timeout 入口同一矩陣：無 human 且候選不存在時保留 rescue reservation 並呼叫 recover_after_failure，在相同 `timeout_recovery_keys` 設定下，與 9af187ca 的 status、error_code、partial、recovery_action、輸出及救援 TX 逐位元組相同；預設鍵集合依 BC-09 為 `[CTRL_C]`；有候選但 prompt 身分／位置不足時走 CompletionUncertain、零 rescue；有 human 且無 echo 維持第 1 項 partial。operation deadline 到時若完成尚未線性化，不得使用截止 snapshot 改判。timeout decision 與 dispatch、human enqueue、pending 線性化；producer 只在 gate 內 try_send，queue 滿先釋放 gate 再等容量。無 human 基線保留 rescue reservation 至第一救援鍵入列，deferred 按鍵只在 HumanTx effect 後入在途。
+      Human pending 保存最新 write 後 watermark 邊界。OS submit 成功返回後，才以 writer permit epoch 和 active RX watermark 登錄；只對 Accepted／Pending 建界，WouldBlock、NotSubmitted、拒絕不建界，不跨 OS write 持有會阻塞 reader 的 gate／RX 鎖。pending `(epoch, offset)` tuple 字典序單調遞增；舊 epoch 晚到登錄映射到 `(active_epoch, 0)`，接管把未結案 pending 推至 `(new_epoch, 0)`。正式 close fence 須待 writer／reader join、舊 handle 關閉及 WorkerStopped 回報後才可開新 handle。
+      Human pending 結案須在完整清理視窗真正最後一行，由可證明的真實行首起完整符合目前 profile regex、終止於 snapshot 尾端，且該行全部原始來源位元組均在最新 write 後 TX 邊界之後。trimmed > 0 且最後一行從保留視窗開頭起算時，行首不可證明；只有 trimmed == 0 且窗口起點為 epoch 串流起點才可視為行首。分包不完整或其他任一條件不符均不結案。SetProfile／rematerialize 更新 gate regex 並保留 pending；確認 recover 後的 prompt 使用同一尾端規則。鎖序為 gate state → prompt regex → RX inner，沒有 RX inner → gate state 反向路徑。
+      timeout 消耗僅適用 echo evaluator 且命令起點已有 pending_human、並由靜默 chunk 或絕對 deadline 選擇 human partial 的一般 agent 命令。在同一 timeout decision reservation 臨界區，只有 submit 開始計數、human TX generation、pending tuple 均未改變且 human_in_flight 為零、無 tx_submit_pending 時，才原子清除 pending 並記錄「timeout 消耗」事件；任一條件不成立則保留。這不改本命令結果、TX 或救援行為；決策前的 submit 保留 pending，決策後的 submit 建立新的在途／pending。接管後尚未結案的舊 epoch pending 同樣適用。穩定 pending 在 human 停止後最多使一筆無 echo 命令 partial，之後恢復基線；消耗時 human 命令若仍在裝置執行，後續行為回到本無 human 保護的基線，不會比基線差。
+      Human pending 保護路徑的四項保守代價各自最多造成一筆無 echo partial：prompt 在 write return 前完整抵達；Ctrl-L／方向鍵／Tab 等不送換行按鍵；無 echo 終端的無輸出 human 命令讓 prompt 接續在同一行；修剪後行首無法證明（此判準限於 human pending 結案；一般無 echo 仍要求 command snapshot 最後一行行首）。有 echo 終端通常由 human echo 換行提供真實行首。i2 READY evidence 僅接受 probe 獨立 nonce 輸出後立即重現探針前 prompt；evidence 遺失或 PS1 變更時，完整 echo 前綴固定為 echo 行真實行首到 echo 起點，可在同 epoch、未修剪且行首可證明時跨 TX 前延伸；不得剝除既有 evidence 或只取 suffix。完整前綴與 echo 後真實行首 prompt 完全相等才原子更新；若不互證，已有 evidence 與 tail 相等仍完成，否則 CompletionUncertain。human 訊號與跨 TX 前綴同時存在時走既有 human 路徑，不學前綴；同一 snapshot 的 human_in_flight 或 tx_submit_pending 也在其中，在途消失後 revision 改變才重評。evidence 寫回重驗 window revision、profile revision、watermark／epoch 與 active window，clear、epoch、profile rebind 或接管後不復活；完成 stale recheck 另重驗 profile。profile 切換因此只推進 completion snapshot revision，不改 human submit 計數、pending tuple、writer guard 或 timeout 消耗。`Path => ` 作為輸出只因 regex 命中不得完成或成為 evidence。同一行 stdout 僅在已有 echo 時移除已知含字母或數字的完整 prompt suffix；短 prompt 只可在行首接受且永不成為 evidence，未知／變更候選依 CompletionUncertain 矩陣保守 partial 且零 rescue，NUL 原樣保留。無 echo／無 human 不要求 evidence；修剪必要 RX 的成功必須 partial=true。無 human 且沒有候選維持 9af187ca timeout。echo 前綴行首已修剪、prompt 與 echo 不同一行，或同一行連續 prompt 是保守 partial 限制，不以 suffix 延伸。整包已實作三票並推進 IMPLEMENTED。
+    related_decisions: ["OD-111", "OD-112", "OD-114"]
   - id: "BC-23"
     kind: "BC"
     title: "Windows TCP raw owner 以 lifetime mirror lease 參與 session 仲裁"

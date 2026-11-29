@@ -3,7 +3,7 @@
 //! 偏離計畫原文：`support::{golden_rows, t}` 放 `tests/common/p7.rs`／本檔。
 mod common;
 
-use common::p7::golden_rows;
+use common::p7::{golden_rows, golden_rows_at};
 use sw_core::transport_stall::*;
 use sw_core::Mono;
 use sw_pal::fakes::usb::FakeUsb;
@@ -37,6 +37,132 @@ fn hint_text_is_byte_identical() {
             row.id()
         );
     }
+}
+
+#[test]
+fn never_rx_golden_table_and_hint_text() {
+    // Rust-only BC-11 fixture；Python golden 維持原樣，expected 不由受測產品產生。
+    let expected_ids: std::collections::BTreeSet<String> = [
+        "p287:predicate:01",
+        "p287:predicate:02",
+        "p287:predicate:03",
+        "p287:predicate:04",
+        "p287:predicate:05",
+        "p287:predicate:06",
+        "p287:predicate:07",
+        "p287:raw-counter:01",
+        "p287:raw-counter:02",
+        "p287:raw-counter:03",
+        "p287:raw-counter:04",
+        "p287:raw-counter:05",
+        "p287:raw-counter:06",
+        "p287:raw-counter:07",
+        "p287:raw-counter:08",
+        "p287:raw-counter:09",
+        "p287:hint:01",
+        "p287:hint:02",
+        "p287:hint:03",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut checked_ids = std::collections::BTreeSet::new();
+    let rows = golden_rows_at("contracts/golden/v051/p287_never_rx.ndjson");
+    for row in &rows {
+        match row.str("kind") {
+            "never_rx" => {
+                let last = num(&row["last_rx_mono"]);
+                let last = (last > 0.0).then(|| t(last));
+                assert_eq!(
+                    is_never_rx_probe_failure(row.str("err"), row["rx_delta"].as_i64().unwrap() as u64, last),
+                    row.bool("never_rx"),
+                    "case {}",
+                    row.id()
+                );
+            }
+            "raw_counter" => {
+                let before = row.get("rx_before").as_i64().map(|n| n as u64);
+                let after = row.get("rx_after").as_i64().map(|n| n as u64);
+                let last = num(&row["last_rx_mono"]);
+                let last = (last > 0.0).then(|| t(last));
+                let refined = refine_probe_failure_with_evidence(
+                    row.str("err").into(),
+                    before,
+                    after,
+                    last,
+                    t(100.0),
+                    None,
+                    &FakeUsb(None),
+                    false,
+                    "tail",
+                    "COM0",
+                    row.bool("probe_failed_after_tx"),
+                );
+                assert_eq!(
+                    refined.detail.is_some(),
+                    row.bool("has_detail"),
+                    "case {}",
+                    row.id()
+                );
+            }
+            "never_rx_hint" => {
+                assert_eq!(never_rx_hint(row.opt_str("real_path")), row.str("text"), "case {}", row.id());
+            }
+            other => panic!("未知的 BC-11 fixture kind {other:?}，case {}", row.id()),
+        }
+        assert!(checked_ids.insert(row.id().to_owned()), "fixture case ID 重複：{}", row.id());
+    }
+    assert_eq!(checked_ids, expected_ids, "BC-11 fixture 必須保留全部必要案例 ID");
+}
+
+#[test]
+fn refine_attaches_never_rx_hint_only_for_prompt_unavailable_without_any_rx() {
+    let usb = FakeUsb(None);
+    let refine = |err: &str, rx: (u64, u64), last: Option<Mono>, path: Option<&str>| {
+        refine_probe_failure(err.into(), Some(rx.0), Some(rx.1), last, t(100.0), path, &usb, false, "tail", "COM0")
+    };
+    let never = refine(PU, (0, 0), None, Some("/dev/ttyUSB0"));
+    assert_eq!(never.err, PU, "last_error 不變");
+    assert_eq!(never.detail.as_deref(), Some(never_rx_hint(Some("/dev/ttyUSB0")).as_str()));
+    assert!(never.stall_warning.is_none(), "不寫 WAL META、不加 log");
+    // probe 期間有 RX、曾有 RX（未滿 30 s 不翻轉）：detail 仍為 None。
+    assert_eq!(refine(PU, (0, 3), None, None).detail, None);
+    assert_eq!(refine(PU, (0, 0), Some(t(90.0)), None).detail, None);
+    // login FSM 失敗碼維持 rx tail detail，不改寫成 never_rx 提示。
+    assert_eq!(refine("SHELL_PROMPT_TIMEOUT", (0, 0), None, None).detail.as_deref(), Some("tail"));
+}
+
+#[test]
+fn never_rx_requires_zero_raw_counters() {
+    let usb = FakeUsb(None);
+    let refine = |before, after| {
+        refine_probe_failure(
+            PU.into(), before, after, None, t(100.0), None, &usb, false, "tail", "COM0",
+        )
+    };
+    assert_eq!(refine(Some(0), Some(0)).detail, Some(never_rx_hint(None)));
+    assert_eq!(refine(Some(7), Some(7)).detail, None, "nonzero equal counters are not zero RX");
+    assert_eq!(refine(Some(7), Some(6)).detail, None, "backward counters are unknown");
+    assert_eq!(refine(None, Some(0)).detail, None, "missing pre-probe counter is unknown");
+    assert_eq!(refine(Some(0), None).detail, None, "missing post-probe counter is unknown");
+}
+
+#[test]
+fn never_rx_hint_describes_observation_without_diagnosing_cause() {
+    let hint = never_rx_hint(Some("/dev/ttyS0"));
+    for phrase in [
+        "host TX → DUT RX",
+        "DUT TX → host RX",
+        "共地",
+        "鮑率",
+        "零 RX 無法單獨判定",
+        "host 已完成寫入不代表 DUT 已收到",
+        "Linux／WSL",
+        "Windows",
+    ] {
+        assert!(hint.contains(phrase), "缺少診斷邊界 {phrase:?}：{hint}");
+    }
+    assert!(!hint.contains("不會是零 RX"), "不得斷言零 RX 能排除鮑率：{hint}");
 }
 
 #[test]

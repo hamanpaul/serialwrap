@@ -268,6 +268,7 @@ type NonceFn = dyn Fn() -> String + Send + Sync;
 #[derive(Default)]
 pub struct LoginRigBuilder {
     initial_rx: String,
+    scheduled_rx: Vec<(f64, String)>,
     reactions: Vec<Reaction>,
     nonces: Vec<String>,
     rx_bytes_10s: Option<u64>,
@@ -285,6 +286,11 @@ pub struct LoginRigBuilder {
 impl LoginRigBuilder {
     pub fn initial_rx(mut self, s: &str) -> Self {
         self.initial_rx = s.to_string();
+        self
+    }
+    /// 從虛擬時鐘起點延遲注入非 TX 觸發的 RX。
+    pub fn rx_after(mut self, after_s: f64, text: &str) -> Self {
+        self.scheduled_rx.push((after_s, text.to_string()));
         self
     }
     fn push(mut self, on: On, m: &str, rx: &str, after_s: Option<f64>) -> Self {
@@ -363,6 +369,9 @@ impl LoginRigBuilder {
         let clock = ScriptClock::new(Arc::clone(&rx));
         if !self.initial_rx.is_empty() {
             clock.append_now(&self.initial_rx);
+        }
+        for (after_s, text) in self.scheduled_rx {
+            clock.schedule(after_s, text);
         }
         let cancel = RunCancel::new(&rx);
         *clock.cancel.lock().unwrap() = Some(cancel.clone());

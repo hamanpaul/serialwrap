@@ -1941,12 +1941,33 @@ fn console_unlock_env_is_a_credential_source() {
         by_id: DEVICE_BY_ID.into(),
         real_path: REAL_PATH.into(),
     });
-    missing.bridge_ok();
+    let effects = missing.bridge_ok();
+    let (epoch, fsm_gen) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartLogin {
+                epoch,
+                fsm_gen,
+                plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            } => Some((*epoch, *fsm_gen)),
+            _ => None,
+        })
+        .expect("缺 unlock secret 先啟動被動 prompt 觀察");
+    missing.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::CredentialsUnresolved {
+            reason: "env_file_missing",
+            env_file: "/fake/s21-unlock.env".into(),
+        },
+        after_rx_seq: None,
+    });
     assert_eq!(
         pget(&missing.public(), "last_error"),
         PyValue::from("CREDENTIALS_UNRESOLVED"),
-        "只宣告 console_unlock_env 而缺值時須阻擋 login"
+        "沒有目前合格 prompt 時須收斂帳密終態"
     );
+    assert_eq!(missing.core.state(), SessionState::Attached);
 
     let mut resolved = CoreHarness::new(profile);
     resolved.set_env_file("/fake/s21-unlock.env", "SW_T_UNLOCK='unlock-value'\n");

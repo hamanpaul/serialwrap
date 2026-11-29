@@ -41,7 +41,7 @@ use crate::quiet_gate::{
     matches_any_bootloader_prompt, QuietState, QuietTransition,
 };
 use crate::self_test::{NeedProbe, SelfTestBase, SelfTestCtx, SelfTestProbes};
-use crate::session_auth::resolve_session_auth;
+use crate::session_auth::{credentials_declared_but_unresolved, resolve_session_auth};
 use crate::state_store::{ReleasedRow, StateDelta};
 use crate::tx_writer::{Fence, FenceReject, FlashMode, OpId, TxPermit, TX_LEDGER_LIVE_MAX};
 use crate::uart_bridge::RxShared;
@@ -3711,6 +3711,9 @@ impl SessionCore {
                     return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
                 }
                 let binding_changed = self.profile.device_by_id != profile.device_by_id;
+                self.deps
+                    .rx
+                    .set_human_prompt_regex(&profile.template.prompt_regex);
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
                 self.profile = profile;
                 self.profile_source = profile_source;
@@ -6086,6 +6089,7 @@ impl SessionCore {
         error: String,
         now: Mono,
         effects: &mut Vec<Effect>,
+        probe_failed_after_tx: bool,
     ) -> (String, Option<String>) {
         let rx_before = self.login_rx_before.take();
         let real_path = self
@@ -6093,7 +6097,7 @@ impl SessionCore {
             .clone()
             .or_else(|| self.open_real_path.clone())
             .or_else(|| self.known_real_path.clone());
-        let refined = crate::transport_stall::refine_probe_failure(
+        let refined = crate::transport_stall::refine_probe_failure_with_evidence(
             error,
             rx_before,
             Some(self.deps.rx.total_bytes()),
@@ -6104,6 +6108,7 @@ impl SessionCore {
             self.transport_stall_warned,
             &self.deps.rx.tail(4096), // Python `bridge.rx_tail()` 預設 4096（同 login_fsm `RX_TAIL_CHARS`）
             &self.profile.com,
+            probe_failed_after_tx,
         );
         if let Some(warning) = refined.stall_warning {
             self.transport_stall_warned = true;
@@ -6193,6 +6198,12 @@ impl SessionCore {
                 return effects;
             }
         }
+        // legacy_login_outcome 會把取消／拒絕合成 PROMPT_UNAVAILABLE；先保存原 outcome，避免把未送出的
+        // probe 誤述成 host 已寫入但 DUT 無回傳。此旗標只控制 never-RX detail。
+        let probe_failed_after_tx = matches!(
+            &result,
+            crate::login_fsm::LoginOutcome::NotReady(_) | crate::login_fsm::LoginOutcome::Failed(_)
+        );
         let result = legacy_login_outcome(result);
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
@@ -6250,12 +6261,22 @@ impl SessionCore {
                     via_attach: !reprobe,
                 }));
             }
+            crate::login_fsm::LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                if !reprobe {
+                    self.adopt_bridge(now);
+                } else {
+                    self.pending_auto_login = false;
+                }
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                effects.extend(self.credentials_warning(reason, &env_file));
+            }
             crate::login_fsm::LoginOutcome::NotReady(error) => {
                 if !reprobe {
                     self.adopt_bridge(now);
                 }
                 self.last_probe_at = Some(self.wall_iso());
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
@@ -6263,7 +6284,7 @@ impl SessionCore {
                 self.set_state(SessionState::Attached, now);
             }
             crate::login_fsm::LoginOutcome::Failed(error) => {
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
@@ -6871,12 +6892,16 @@ impl SessionCore {
         // 結果一律回填（不得丟棄，否則 run／inflight 永久殘留、等待者永不回覆；審查 c11aa89_92e0223 H-1）。
         // Python `_probe_existing_bridge` 只依 probe 實際結果收斂、不看 login_gen：probe 期間 banner 才 arm 仍可回 ok → READY
         // （#139）；後續 TX 被 fence 撤銷時 FSM 本就回 `Aborted(Refused|Cancelled)`（審查 92e0223_76de0cf d5b2dd6-1）。
+        let probe_failed_after_tx = matches!(
+            &result,
+            crate::login_fsm::LoginOutcome::NotReady(_) | crate::login_fsm::LoginOutcome::Failed(_)
+        );
         let deferred = self
             .login_run
             .take()
             .map(|run| run.waiters)
             .unwrap_or_default();
-        let mut effects = self.auto_reprobe_converge(result, now);
+        let mut effects = self.auto_reprobe_converge(result, now, probe_failed_after_tx);
         // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));
@@ -6888,6 +6913,7 @@ impl SessionCore {
         &mut self,
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
+        probe_failed_after_tx: bool,
     ) -> Vec<Effect> {
         use crate::login_fsm::{LoginAbort, LoginOutcome};
         if !matches!(self.state, SessionState::Attached | SessionState::Ready) {
@@ -6934,11 +6960,21 @@ impl SessionCore {
                     via_attach: false,
                 }));
             }
+            LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                self.recovering = false;
+                self.pending_auto_login = false;
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                effects.extend(self.credentials_warning(reason, &env_file));
+                // 缺證據是帳密終態；仍結算本次 probe，但不可讓 RX 尾行的 bootloader 分類覆寫原解析原因。
+                effects.extend(self.finish_auto_reprobe_with_match(false, None, now));
+                return effects;
+            }
             LoginOutcome::NotReady(error) | LoginOutcome::Failed(error) => {
                 self.recovering = false;
                 self.pending_auto_login = false;
                 self.last_probe_at = Some(self.wall_iso());
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects);
+                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 self.set_last_error(Some(error), detail);
                 self.set_state(SessionState::Attached, now);
             }
@@ -6955,6 +6991,15 @@ impl SessionCore {
         } else {
             self.bootloader_evidence()
         };
+        self.finish_auto_reprobe_with_match(became_ready, matched, now)
+    }
+
+    fn finish_auto_reprobe_with_match(
+        &mut self,
+        became_ready: bool,
+        matched: Option<String>,
+        now: Mono,
+    ) -> Vec<Effect> {
         let was_failed = self.quiet.failed;
         if let Some(fin) = crate::reprobe::finish_probe(
             &mut self.reprobe,
@@ -8826,6 +8871,16 @@ impl SessionCore {
                 }
                 CmdOutcome::Result(prompt_timeout_none())
             }
+            OpOutcome::CompletionUncertain { stdout } => {
+                self.set_terminal_capture(cmd_id, Some(stdout.clone()), Some("PROMPT_TIMEOUT"), now);
+                CmdOutcome::Result(pydict! {
+                    "ok" => false,
+                    "error_code" => "PROMPT_TIMEOUT",
+                    "stdout" => stdout,
+                    "partial" => true,
+                    "recovery_action" => "NONE",
+                })
+            }
             // P6 Task 7（D-10）／OD-74：可信 human 的 reboot 不進自動恢復，改開 human lease（`_execute_command_inner`
             // human 分支，`session_manager.py:6476-6504`）；可信判定同上，不看 source 字首。
             OpOutcome::RebootExpected if self.fg_origin_is_human() => {
@@ -9259,7 +9314,10 @@ impl SessionCore {
             self.deps.env.as_ref(),
             self.deps.read_env_file.as_ref(),
         );
-        if crate::session_auth::credentials_declared_but_unresolved(&self.profile, &auth.1) {
+        let (recovery_plan, _) = choose_login_plan(&self.profile, true, auth.clone(), false);
+        if credentials_declared_but_unresolved(&self.profile, &auth.1)
+            && !matches!(&recovery_plan, LoginPlan::VerifyUnlockedConsole { .. })
+        {
             let reason = auth.1.reason;
             let env_file = auth.1.env_file_path.clone().unwrap_or_default();
             let mut effects = self.credentials_warning(reason, &env_file);
@@ -9267,6 +9325,10 @@ impl SessionCore {
             effects.extend(self.finish_reboot_recovery_timeout(now));
             return effects;
         }
+        let plan = match recovery_plan {
+            plan @ LoginPlan::VerifyUnlockedConsole { .. } => plan,
+            _ => LoginPlan::EnsureReady { auth: auth.0 },
+        };
         self.begin_login_generation(now);
         self.login_rx_before = Some(self.deps.rx.total_bytes());
         self.login_run = Some(LoginRun {
@@ -9278,7 +9340,7 @@ impl SessionCore {
         vec![Effect::StartLogin {
             epoch,
             fsm_gen: self.generations.fsm_gen,
-            plan: LoginPlan::EnsureReady { auth: auth.0 },
+            plan,
         }]
     }
 
@@ -9327,6 +9389,14 @@ impl SessionCore {
                     sid: self.sid.clone(),
                     via_attach: false,
                 })]
+            }
+            crate::login_fsm::LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                self.reboot_recovery = None;
+                self.recovering = false;
+                self.pending_auto_login = false;
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                self.credentials_warning(reason, &env_file)
             }
             crate::login_fsm::LoginOutcome::NotReady(error)
             | crate::login_fsm::LoginOutcome::Failed(error) => {
