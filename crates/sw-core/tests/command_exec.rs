@@ -5907,3 +5907,95 @@ fn wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence() {
     );
 }
 
+#[test]
+fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 0.0\n",
+    );
+    let h = ActorRig::new(&profile).ready();
+    let command = "i309-terminal-snapshot-is-immutable";
+    let finished_pause = h.pause_before_event("OpFinished");
+    let id = h.submit_with(command, |req| {
+        req.mode = "background".to_string();
+        req.timeout_s = 0.0;
+    });
+    h.wait_running(&id);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    finished_pause
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 已停在 OpFinished 分派前");
+
+    let rx = h.rx.clone();
+    let (second_snapshot_tx, second_snapshot_rx) = bounded(1);
+    let (resume_snapshot_tx, resume_snapshot_rx) = bounded(1);
+    let rx_for_second_snapshot = rx.clone();
+    rx.set_before_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
+        let (entered_tx, entered_rx) = (second_snapshot_tx.clone(), resume_snapshot_rx.clone());
+        rx_for_second_snapshot.set_before_terminal_snapshot_hook_for_test(Some(Arc::new(
+            move || {
+                let _ = entered_tx.send(());
+                let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+            },
+        )));
+    })));
+    finished_pause
+        .resume
+        .send(())
+        .expect("解除 actor 的 OpFinished 屏障");
+    second_snapshot_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("第一次終態快照已標記，actor 停在第二次快照前");
+
+    let terminal_last_seq = h
+        .wal_all_rows()
+        .into_iter()
+        .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
+        .max()
+        .expect("第一次終態快照前 WAL 已有序號");
+    let terminal_receive_seq = h.rx.received_sequence_for_test();
+    let terminal_at = h.clock.mono_ns();
+    h.clock.advance(Duration::from_millis(1));
+
+    let rx_bytes = b"RX-AFTER-FIRST-TERMINAL-SNAPSHOT\r\n";
+    let data_before = h.actor_probe().data_items();
+    let (reader_entered_tx, reader_entered_rx) = bounded(1);
+    let (resume_reader_tx, resume_reader_rx) = bounded(1);
+    h.rx
+        .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+            if data == rx_bytes {
+                let _ = reader_entered_tx.send(());
+                let _ = resume_reader_rx.recv_timeout(Duration::from_secs(5));
+            }
+        })));
+    h.dev.push_rx(rx_bytes);
+    reader_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已在接收後、WAL append 前暫停");
+    assert_eq!(
+        h.rx.received_sequence_for_test(),
+        terminal_receive_seq + 1,
+        "受控 RX 在第一次終態快照後取得接收序號"
+    );
+    assert!(h.clock.mono_ns() > terminal_at, "受控 RX 晚於第一次終態時間");
+
+    resume_snapshot_tx
+        .send(())
+        .expect("解除 actor 的第二次終態快照屏障");
+    let command_result = h.wait_done(&id);
+    assert_ne!(command_result["done_at"], PyValue::Null, "逾時命令已進入終態");
+    resume_reader_tx
+        .send(())
+        .expect("解除 reader 的 WAL 屏障");
+
+    let tail = i309_tail_after_reader_dispatch(&h, &id, data_before);
+    let text = i309_tail_text(&tail);
+    assert!(
+        !text.contains("RX-AFTER-FIRST-TERMINAL-SNAPSHOT"),
+        "第一次終態快照後、截止時間後收到的 RX 不得收入 capture：{tail:?}"
+    );
+    assert_eq!(tail["last_seq"], PyValue::from(terminal_last_seq));
+    assert_eq!(tail["status"], PyValue::from("error"));
+}
+

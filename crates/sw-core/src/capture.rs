@@ -190,9 +190,9 @@ impl BackgroundCapture {
         }
     }
 
-    /// 命令終態後重新計算尾端 quiet window，錯誤碼保留至 capture 收尾。
+    /// 命令首次進入終態後重新計算尾端 quiet window；重複標記不得覆寫時間或接收序號。
     pub fn mark_terminal(&mut self, now: Mono, error_code: Option<&str>, receive_seq: u64) {
-        if self.status != "active" {
+        if self.status != "active" || self.command_terminal {
             return;
         }
         self.command_terminal = true;
