@@ -769,7 +769,7 @@ fn ensure_console_unlocked(
         if !current_unlock_prompt(&current_tail, p)? {
             return no_evidence();
         }
-        return finalize_ready(io, p);
+        return finalize_ready(io, p, None);
     };
     let timeout = secs(t.timeout_s);
     let deadline = io
