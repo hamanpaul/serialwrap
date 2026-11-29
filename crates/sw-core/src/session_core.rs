@@ -8078,7 +8078,7 @@ impl SessionCore {
             cmd_id.to_string(),
             self.sid.clone(),
             current.saturating_add(1),
-            current,
+            0,
             self.profile.template.quiet_window_s,
             self.wall_iso(),
             now,
@@ -8176,13 +8176,13 @@ impl SessionCore {
             if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
                 if let Some(capture) = self.background.get_mut(cmd_id) {
                     capture.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
+                    capture.last_seq = self.last_rx_wal_seq;
                 }
             }
         }
-        let terminal = self.deps.rx.terminal_receive_snapshot(&self.deps.wal);
+        let terminal = self.deps.rx.terminal_receive_snapshot();
         if let Some(capture) = self.background.get_mut(cmd_id) {
             if !capture.command_terminal {
-                capture.last_seq = capture.last_seq.max(terminal.wal_seq);
                 capture.mark_terminal(now, error_code, terminal.receive_seq);
             }
             if !background {
@@ -8840,10 +8840,9 @@ impl SessionCore {
             _ => CmdOutcome::SendFailed,
         };
         if mode == "background" {
-            let terminal = self.deps.rx.terminal_receive_snapshot(&self.deps.wal);
+            let terminal = self.deps.rx.terminal_receive_snapshot();
             if let Some(capture) = self.background.get_mut(cmd_id) {
                 if !capture.command_terminal {
-                    capture.last_seq = capture.last_seq.max(terminal.wal_seq);
                     capture.mark_terminal(now, None, terminal.receive_seq);
                 }
             }

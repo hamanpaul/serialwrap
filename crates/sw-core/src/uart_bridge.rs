@@ -73,7 +73,6 @@ impl RxPublicationGuard<'_> {
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalReceiveSnapshot {
     pub receive_seq: u64,
-    pub wal_seq: u64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -296,7 +295,7 @@ impl RxShared {
         }
     }
 
-    pub(crate) fn terminal_receive_snapshot(&self, wal: &WalWriter) -> TerminalReceiveSnapshot {
+    pub(crate) fn terminal_receive_snapshot(&self) -> TerminalReceiveSnapshot {
         #[cfg(feature = "test-fakes")]
         {
             let hook = self
@@ -309,15 +308,9 @@ impl RxShared {
             }
         }
 
-        // 先取 WAL 發布邊界，再取接收序號。reader 一定先發出接收序號才 append WAL，
-        // 所以快照後收到的 RX 不可能被這個較早的 WAL 邊界納入；快照前尚未寫完的 RX
-        // 則會在稍後 dispatch 時更新 capture.last_seq。
-        let wal_seq = wal.current_seq();
+        // 只記終態時 reader 已發出的最後接收序號；last_seq 由 capture 收錄 RX 時更新。
         let receive_seq = self.received_seq.load(Ordering::SeqCst);
-        let snapshot = TerminalReceiveSnapshot {
-            receive_seq,
-            wal_seq,
-        };
+        let snapshot = TerminalReceiveSnapshot { receive_seq };
         self.pause_after_terminal_snapshot_for_test();
         snapshot
     }

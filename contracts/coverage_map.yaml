@@ -154,6 +154,8 @@ entries:
     nodeids:
     - cargo:sw-core::command_exec::i309_background_capture_waits_for_queued_rx_before_finalizing
     - cargo:sw-core::command_exec::i309_background_capture_waits_for_rx_inflight_before_finalizing
+    - cargo:sw-core::command_exec::i309_success_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
+    - cargo:sw-core::command_exec::i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
     - cargo:sw-core::command_exec::passthrough_unusable_prompt_timeout_no_recovery
     - cargo:sw-daemon::i309_capture::fast_background_completion_preserves_issue159_output
     - cargo:sw-daemon::i309_capture::polling_and_no_polling_produce_identical_capture_bytes

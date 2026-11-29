@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 25
+revision: 26
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -316,15 +316,15 @@ changes:
       python: null
       rust:
         stage: "slice-2.1"
-    approved_at_revision: 25
+    approved_at_revision: 26
     spec_refs: ["OD-111", "issue-309"]
     reconciliation_refs: ["issue-309"]
     scope: "rust_only"
     ab_participation: "absolute_only"
     phases: ["P5"]
     case_ids: ["i309-result-tail-pure-read", "i309-command-terminal-quiet-window", "i309-fast-output", "i309-polling-independent", "i309-timeout-error-quiet-window"]
-    compatibility_impact: "Rust 0.5.1 的 command.result_tail／result-tail 只讀取 capture，不因查詢或 quiet window 改變狀態。background 命令仍執行時，即使 RX 靜默超過 quiet_window_s 也保持 active；命令終態後，actor tick 從命令完成與其後最後一次 RX 的較晚時點起算 quiet_window_s，屆期收錄已到達的 RX 並完成 capture，無需輪詢。命令快速完成時保留完整輸出；新的前景／互動命令開始與 session detach 仍依既有規則立即封口。Python 0.4.x 行為及 golden 不變。"
-    approval_conditions: "依 OD-111 與 v051 i309 裁決，result-tail 必須純讀；命令終態後須由單一 actor 收尾路徑套用 quiet window，並在沒有輪詢時仍會結束；保留 issue 159 快速完成輸出。"
+    compatibility_impact: "Rust 0.5.1 的 command.result_tail／result-tail 只讀取 capture，不因查詢或 quiet window 改變狀態。background 命令仍執行時，即使 RX 靜默超過 quiet_window_s 也保持 active；命令終態後，actor tick 從命令完成與其後最後一次 RX 的較晚時點起算 quiet_window_s，屆期收錄已到達的 RX 並完成 capture，無需輪詢。命令快速完成時保留完整輸出；新的前景／互動命令開始與 session detach 仍依既有規則立即封口。last_seq 僅為本 capture 已納入 RX 的 WAL seq，尚無納入 RX 時為 0；成功與逾時終態都不使用全域 WAL seq 邊界。這項序號語意與凍結 Python 0.4.x 的逾時收尾路徑不同，Python 行為及 golden 不變。"
+    approval_conditions: "依 OD-111、v051 i309 裁決與本包明確更正，result-tail 必須純讀；命令終態後須由單一 actor 收尾路徑套用 quiet window，並在沒有輪詢時仍會結束；保留 issue 159 快速完成輸出。last_seq 僅能來自本 capture 收錄的本 session RX WAL 紀錄，無 RX 時為 0；成功與逾時終態快照只保存接收序號與時間，不以全域 WAL 邊界推進 last_seq。"
     related_decisions: ["OD-111"]
   - id: "BC-23"
     kind: "BC"

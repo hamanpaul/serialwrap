@@ -817,6 +817,176 @@ fn harness_bg_done(h: &mut CoreHarness, cmd: &str) -> String {
     id
 }
 
+/// 啟動一筆 `CoreHarness` background 命令，保留其 op id 供受控終態交錯使用。
+fn i309_start_background(h: &mut CoreHarness, cmd: &str) -> (String, OpId) {
+    let mut req = agent_submit(cmd);
+    req.mode = "bg".into();
+    let (resp, effects) = h.rpc_full(SessionRequest::Submit(req));
+    let id = resp.expect("submit")["cmd_id"]
+        .as_str()
+        .expect("background 命令 id")
+        .to_string();
+    let op_id = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp { grant, .. } => Some(grant.op_id),
+            _ => None,
+        })
+        .expect("background 命令已出列");
+    (id, op_id)
+}
+
+/// 同步寫入 COM0 的 RX WAL，再將同一筆 RX dispatch 到 capture actor。
+fn i309_dispatch_com0_rx(h: &mut CoreHarness, cmd_id: &str, bytes: &[u8]) -> i64 {
+    let epoch = h.epoch();
+    let rx_seq = h.rx.received_sequence_for_test() + 1;
+    let received_at = h.clock.mono_ns();
+    let wal_seq = h
+        .wal
+        .append(sw_core::wal::WalAppendReq {
+            com: "COM0",
+            dir: "RX",
+            source: "device",
+            payload: bytes,
+            cmd_id: Some(cmd_id),
+            loss_flag: false,
+            meta: None,
+        })
+        .seq;
+    h.rx.append(bytes, received_at, epoch, rx_seq);
+    h.data(DataEvent::UartRxChunk {
+        epoch,
+        rx_seq,
+        received_at,
+        wal_seq,
+        bytes: bytes.to_vec(),
+    });
+    wal_seq as i64
+}
+
+/// COM1 只推進共用 WAL，不把另一個 session 的 RX dispatch 到 COM0 actor。
+fn i309_append_com1_rx(h: &CoreHarness, bytes: &[u8]) -> i64 {
+    h.wal
+        .append(sw_core::wal::WalAppendReq {
+            com: "COM1",
+            dir: "RX",
+            source: "device",
+            payload: bytes,
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        })
+        .seq as i64
+}
+
+fn i309_interleave_com1_after_com0_rx(
+    h: &mut CoreHarness,
+    command: &str,
+) -> (String, OpId, i64) {
+    let (id, op_id) = i309_start_background(h, command);
+    let com0_rx_seq = i309_dispatch_com0_rx(h, &id, b"COM0-LAST-CAPTURE-RX\r\n");
+    let com1_rx_seq = i309_append_com1_rx(h, b"COM1-INTERLEAVED-RX\r\n");
+    assert_eq!(com1_rx_seq, com0_rx_seq + 1, "COM1 RX 緊接 COM0 RX 的 WAL seq");
+    (id, op_id, com0_rx_seq)
+}
+
+#[test]
+fn i309_success_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 1.0\n",
+    );
+    let mut h = CoreHarness::new(&profile);
+    h.to_ready();
+    let (id, op_id, com0_rx_seq) =
+        i309_interleave_com1_after_com0_rx(&mut h, "i309-success-seq");
+    let terminal_receive_seq = h.rx.received_sequence_for_test();
+
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! {
+            "ok" => true, "execution_mode" => "background", "stdout" => "", "partial" => false,
+            "background_capture_id" => id.clone(),
+        }),
+        after_rx_seq: Some(terminal_receive_seq),
+    });
+
+    let at_terminal = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("終態時 result-tail");
+    assert_eq!(
+        h.reg.get(&id).expect("command registry")["status"],
+        PyValue::from("done")
+    );
+    assert_eq!(at_terminal["status"], PyValue::from("active"));
+    assert_eq!(at_terminal["last_seq"], PyValue::from(com0_rx_seq));
+
+    h.advance(Duration::from_secs(2));
+    h.settle_pending_reader_finalize_for_test();
+    let after_quiet = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("quiet window 後 result-tail");
+    assert_eq!(after_quiet["status"], PyValue::from("done"));
+    assert_eq!(after_quiet["last_seq"], PyValue::from(com0_rx_seq));
+}
+
+#[test]
+fn i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 1.0\n",
+    );
+    let mut h = CoreHarness::new(&profile);
+    h.to_ready();
+    let (id, op_id, com0_rx_seq) =
+        i309_interleave_com1_after_com0_rx(&mut h, "i309-timeout-seq");
+    let terminal_receive_seq = h.rx.received_sequence_for_test();
+
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::PromptTimeout {
+            stdout: "COM0 partial output".to_string(),
+        },
+        after_rx_seq: Some(terminal_receive_seq),
+    });
+
+    let at_terminal = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("逾時終態時 result-tail");
+    assert_eq!(
+        h.reg.get(&id).expect("command registry")["status"],
+        PyValue::from("error")
+    );
+    assert_eq!(at_terminal["status"], PyValue::from("active"));
+    assert_eq!(at_terminal["last_seq"], PyValue::from(com0_rx_seq));
+
+    h.advance(Duration::from_secs(2));
+    h.settle_pending_reader_finalize_for_test();
+    let after_quiet = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("timeout quiet window 後 result-tail");
+    assert_eq!(after_quiet["status"], PyValue::from("error"));
+    assert_eq!(after_quiet["last_seq"], PyValue::from(com0_rx_seq));
+}
+
 #[test]
 fn bg_capture_count_evicts_finished_over_64() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
@@ -3908,12 +4078,8 @@ fn i309_zero_quiet_window_excludes_same_time_rx_issued_after_terminal_snapshot()
     wait_tx(&h, format!("{command}\n").as_bytes());
     let command_result = h.wait_done(&id);
     assert_ne!(command_result["done_at"], PyValue::Null, "命令已進入終態");
-    let terminal_last_seq = h
-        .wal_all_rows()
-        .into_iter()
-        .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
-        .max()
-        .expect("終態前 WAL 已有序號");
+    // 此 capture 在終態前沒有納入任何 RX；last_seq 使用無 RX 的 0 sentinel，不能引用 TX WAL。
+    let terminal_last_seq = 0_i64;
     let terminal_at = h.clock.mono_ns();
 
     let rx_bytes = b"RX-SAME-TIME-AFTER-TERMINAL-SNAPSHOT\r\n";
@@ -4022,12 +4188,8 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
         }
 
         let terminal_receive_seq = h.rx.received_sequence_for_test();
-        let terminal_last_seq = h
-            .wal_all_rows()
-            .into_iter()
-            .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
-            .max()
-            .expect("終態快照時 WAL 已有序號");
+        // 受控 RX 尚未取得接收序號，沒有 RX 被 capture 收錄。
+        let terminal_last_seq = 0_i64;
         resume_snapshot_tx
             .send(())
             .expect("解除 actor 的終態快照屏障");
@@ -4056,7 +4218,7 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
             "零秒窗口應排除時間早於終態、但序號晚於快照的 RX：{tail:?}"
         );
         assert_eq!(tail["last_seq"], PyValue::from(terminal_last_seq));
-        assert!(rx_wal_seq > terminal_last_seq, "排除 RX 的 WAL seq 應晚於 last_seq");
+        assert!(rx_wal_seq > terminal_last_seq, "排除 RX 的 WAL seq 應晚於最後納入的 RX");
         assert_ne!(tail["last_seq"], PyValue::from(rx_wal_seq));
         assert_eq!(tail["status"], PyValue::from("error"));
     }
@@ -4197,15 +4359,11 @@ fn i309_terminal_snapshot_last_seq_excludes_post_snapshot_rx() {
         .expect("解除 actor 的 OpFinished 屏障");
     snapshot_entered_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("actor 已取得終態接收序號，尚未讀取 WAL current_seq");
+        .expect("actor 已取得終態接收序號快照");
 
     let terminal_receive_seq = h.rx.received_sequence_for_test();
-    let terminal_last_seq = h
-        .wal_all_rows()
-        .into_iter()
-        .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
-        .max()
-        .expect("終態 snapshot 前 WAL 已有序號");
+    // 終態 snapshot 前沒有 capture RX；全域 WAL 最高值可能是命令 TX，不能成為 last_seq。
+    let terminal_last_seq = 0_i64;
     let rx_bytes = b"RX-WAL-AFTER-TERMINAL-SNAPSHOT\r\n";
     let data_before = h.actor_probe().data_items();
     h.dev.push_rx(rx_bytes);
@@ -4228,7 +4386,7 @@ fn i309_terminal_snapshot_last_seq_excludes_post_snapshot_rx() {
         terminal_receive_seq + 1,
         "受控 RX 序號晚於終態 snapshot"
     );
-    assert!(rx_wal_seq > terminal_last_seq, "受控 RX 的 WAL seq 晚於終態邊界");
+    assert!(rx_wal_seq > terminal_last_seq, "受控 RX 的 WAL seq 晚於最後納入的 RX");
 
     resume_snapshot_tx
         .send(())
@@ -6249,12 +6407,8 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
         .recv_timeout(Duration::from_secs(5))
         .expect("第一次終態快照已標記，actor 停在第二次快照前");
 
-    let terminal_last_seq = h
-        .wal_all_rows()
-        .into_iter()
-        .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
-        .max()
-        .expect("第一次終態快照前 WAL 已有序號");
+    // 第一次終態 snapshot 前沒有 capture RX；第二次 snapshot 不得改寫 last_seq。
+    let terminal_last_seq = 0_i64;
     let terminal_receive_seq = h.rx.received_sequence_for_test();
     let terminal_at = h.clock.mono_ns();
     h.clock.advance(Duration::from_millis(1));
