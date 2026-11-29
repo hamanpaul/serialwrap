@@ -130,6 +130,13 @@ def _candidate_history_anchor_kwargs() -> dict[str, object]:
     return {"history_sha256": hashlib.sha256(history).hexdigest(), "history_records": records}
 
 
+def _seed_checkpointed_candidate_history(env, checkpoint: Path) -> bytes:
+    """建立完整 OD-109 歷史與涵蓋全文的檢查點。"""
+    history = _seed_candidate_history(env)
+    checkpoint.write_bytes(_checkpoint_bytes_for(env.ledger, history))
+    return history
+
+
 def _checkpoint_kwargs(checkpoint: dict[str, object]) -> dict[str, object]:
     """把 registration 回傳的完整帳本檢查點轉成下一次呼叫的引數。"""
     return {"history_sha256": checkpoint["sha256"], "history_records": checkpoint["records"]}
@@ -983,7 +990,7 @@ def test_candidate_checkpoint_cli_lifecycle_and_fail_closed(tmp_path):
     env = _new_env(tmp_path / "normal")
     _freeze(env)
     ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
-    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
     init = _run_od09_cli(
         "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
     )
@@ -1051,7 +1058,7 @@ def test_candidate_checkpoint_cli_lifecycle_and_fail_closed(tmp_path):
     assert checkpoint.read_bytes() == checkpoint_before
 
     other_ledger = tmp_path / "other" / "candidate_longrun_starts.ndjson"
-    other_checkpoint = tmp_path / "other" / "candidate_longrun_starts.checkpoint.json"
+    other_checkpoint = tmp_path / "other" / "candidate_longrun_starts.od09-checkpoint.json"
     other_init = _run_od09_cli(
         "init-candidate-ledger", "--ledger", other_ledger, "--checkpoint-file", other_checkpoint
     )
@@ -1084,7 +1091,7 @@ def test_candidate_checkpoint_cli_lifecycle_and_fail_closed(tmp_path):
     assert ledger.read_bytes() == ledger_before
     assert checkpoint.read_bytes() == checkpoint_before
 
-    stale_checkpoint = tmp_path / "managed" / "stale.checkpoint.json"
+    stale_checkpoint = tmp_path / "managed" / "stale.od09-checkpoint.json"
     stale_checkpoint.write_bytes(initial_checkpoint_bytes)
     stale = register("stale-checkpoint-run", "2026-11-22T10:11:12+00:00", stale_checkpoint)
     assert stale.returncode != 0
@@ -1108,7 +1115,7 @@ def test_candidate_checkpoint_cli_lifecycle_and_fail_closed(tmp_path):
 def test_candidate_checkpoint_cli_refuses_existing_files_and_unanchored_tail(tmp_path):
     """初始化採排他建立；帳本已有未錨定尾段時 registration fail closed。"""
     existing_ledger = tmp_path / "existing-ledger.ndjson"
-    existing_checkpoint = tmp_path / "existing-checkpoint.json"
+    existing_checkpoint = tmp_path / "existing.od09-checkpoint.json"
     existing_ledger.write_bytes(b"ledger sentinel\n")
     ledger_before = existing_ledger.read_bytes()
     rejected = _run_od09_cli(
@@ -1133,7 +1140,7 @@ def test_candidate_checkpoint_cli_refuses_existing_files_and_unanchored_tail(tmp
     env = _new_env(tmp_path / "crash")
     _freeze(env)
     ledger = tmp_path / "crash-managed" / "candidate_longrun_starts.ndjson"
-    checkpoint = tmp_path / "crash-managed" / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = tmp_path / "crash-managed" / "candidate_longrun_starts.od09-checkpoint.json"
     initialized = _run_od09_cli(
         "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
     )
@@ -1168,7 +1175,7 @@ def test_timezone_registration_is_consumable_and_naive_attempt_is_atomic(tmp_pat
     env = _new_env(tmp_path)
     _freeze(env)
     ledger = tmp_path / "managed" / "candidate_longrun_starts.ndjson"
-    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = tmp_path / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
     initialized = _run_od09_cli(
         "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
     )
@@ -1306,16 +1313,22 @@ def test_register_candidate_rejects_missing_ledger_without_creating_it(tmp_path,
 
 @pytest.mark.memory_only
 def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
-    env = _new_env(tmp_path)
-    _freeze(env)
     od09 = _od09()
     for item_id, platform, run_id in (
         ("S0-L3-P0P1", "linux", "bad-item"),
         ("S3-L3-AB-48H-UNKNOWN", "linux", "unknown-s3"),
         ("S1B-L3-MIXED-48H-WINDOWS", "linux", "bad-platform"),
     ):
+        case_dir = tmp_path / run_id
+        case_dir.mkdir()
+        env = _new_env(case_dir)
+        _freeze(env)
+        checkpoint = case_dir / "candidate.od09-checkpoint.json"
+        history = _seed_checkpointed_candidate_history(env, checkpoint)
         before = env.ledger.read_bytes()
-        with pytest.raises(ValueError):
+        checkpoint_before = checkpoint.read_bytes()
+        expected_error = "只能登記於 windows" if run_id == "bad-platform" else "未知候選長跑項目"
+        with pytest.raises(ValueError, match=expected_error):
             od09.register_candidate_start(
                 env.acceptance,
                 item_id=item_id,
@@ -1323,9 +1336,26 @@ def test_register_candidate_rejects_unknown_item_or_platform(tmp_path):
                 run_id=run_id,
                 started_at=fakes_od09.ts(21, 0),
                 ledger_path=env.ledger,
+                checkpoint_file=checkpoint,
             )
         assert env.ledger.read_bytes() == before
+        assert checkpoint.read_bytes() == checkpoint_before
+        assert before == history
 
+        control = od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id=f"control-{run_id}",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=env.ledger,
+            checkpoint_file=checkpoint,
+        )
+        assert control["ledger_checkpoint"]["records"] == 3
+        assert json.loads(checkpoint.read_bytes())["sha256"] == hashlib.sha256(env.ledger.read_bytes()).hexdigest()
+
+    env = _new_env(tmp_path / "duplicate-control")
+    _freeze(env)
     _seed_candidate_history(env)
     registration = od09.register_candidate_start(
         env.acceptance,
@@ -1413,10 +1443,13 @@ def test_register_candidate_rejects_duplicate_run_ids_already_in_ledger(tmp_path
     ],
 )
 def test_register_candidate_rejects_retired_s3_items(tmp_path, item_id, platform):
-    env = _new_env(tmp_path)
+    env = _new_env(tmp_path / platform)
     _freeze(env)
+    checkpoint = tmp_path / platform / "candidate.od09-checkpoint.json"
+    history = _seed_checkpointed_candidate_history(env, checkpoint)
     before = env.ledger.read_bytes()
-    with pytest.raises(ValueError):
+    checkpoint_before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="未知候選長跑項目"):
         _od09().register_candidate_start(
             env.acceptance,
             item_id=item_id,
@@ -1424,8 +1457,23 @@ def test_register_candidate_rejects_retired_s3_items(tmp_path, item_id, platform
             run_id=f"retired-{platform}-new-run",
             started_at=fakes_od09.ts(21, 0),
             ledger_path=env.ledger,
+            checkpoint_file=checkpoint,
         )
     assert env.ledger.read_bytes() == before
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert before == history
+
+    control = _od09().register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id=f"retired-control-{platform}",
+        started_at=fakes_od09.ts(21, 0),
+        ledger_path=env.ledger,
+        checkpoint_file=checkpoint,
+    )
+    assert control["ledger_checkpoint"]["records"] == 3
+    assert json.loads(checkpoint.read_bytes())["sha256"] == hashlib.sha256(env.ledger.read_bytes()).hexdigest()
 
 
 @pytest.mark.memory_only
@@ -1461,7 +1509,7 @@ def test_candidate_longrun_history_sha_and_earliest_start_are_preserved():
 @pytest.mark.memory_only
 def test_history_with_retired_s3_id_does_not_allow_new_registration(tmp_path):
     """讀到歷史中的舊 S3 ID，不代表它仍可作為一次新的候選登記。"""
-    env = _new_env(tmp_path)
+    env = _new_env(tmp_path / "history")
     _freeze(env)
     history = _seed_candidate_history(env)
     historical_s3 = {
@@ -1472,12 +1520,15 @@ def test_history_with_retired_s3_id_does_not_allow_new_registration(tmp_path):
         "run_id": "legacy-s3-linux-rc1",
         "started_at": "2026-11-21T10:47:00+00:00",
     }
-    env.ledger.write_bytes(
-        history
-        + (json.dumps(historical_s3, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    )
+    extended_history = history + (
+        json.dumps(historical_s3, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    env.ledger.write_bytes(extended_history)
+    checkpoint = tmp_path / "history.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes_for(env.ledger, extended_history))
     before = env.ledger.read_bytes()
-    with pytest.raises(ValueError):
+    checkpoint_before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="未知候選長跑項目"):
         _od09().register_candidate_start(
             env.acceptance,
             item_id="S3-L3-AB-48H-LINUX",
@@ -1485,9 +1536,22 @@ def test_history_with_retired_s3_id_does_not_allow_new_registration(tmp_path):
             run_id="new-s3-run-after-retirement",
             started_at=fakes_od09.ts(21, 11),
             ledger_path=env.ledger,
-            **_candidate_history_anchor_kwargs(),
+            checkpoint_file=checkpoint,
         )
     assert env.ledger.read_bytes() == before
+    assert checkpoint.read_bytes() == checkpoint_before
+
+    control = _od09().register_candidate_start(
+        env.acceptance,
+        item_id="S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        run_id="historical-s3-control",
+        started_at=fakes_od09.ts(21, 11),
+        ledger_path=env.ledger,
+        checkpoint_file=checkpoint,
+    )
+    assert control["ledger_checkpoint"]["records"] == 4
+    assert json.loads(checkpoint.read_bytes())["sha256"] == hashlib.sha256(env.ledger.read_bytes()).hexdigest()
 
 
 @pytest.mark.memory_only
@@ -1592,11 +1656,28 @@ def test_od09_cli_exit_codes(tmp_path, capsys):
     ]) == 5
     output = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert output["reason_code"] == "HARNESS_OD09_NOT_FROZEN"
+    history = _seed_candidate_history(env)
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes_for(env.ledger, history))
+    ledger_before = env.ledger.read_bytes()
+    checkpoint_before = checkpoint.read_bytes()
     assert od09.main([
         "register-candidate", "--acceptance", str(env.acceptance),
         "--item", "unknown", "--platform", "windows", "--run-id", "unknown",
         "--started-at", fakes_od09.ts(21, 0), "--ledger", str(env.ledger),
+        "--checkpoint-file", str(checkpoint),
     ]) == 2
+    unknown_output = capsys.readouterr()
+    assert "未知候選長跑項目：unknown" in unknown_output.err
+    assert env.ledger.read_bytes() == ledger_before
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert od09.main([
+        "register-candidate", "--acceptance", str(env.acceptance),
+        "--item", "S1B-L3-MIXED-48H-WINDOWS", "--platform", "windows",
+        "--run-id", "unknown-control", "--started-at", fakes_od09.ts(21, 0),
+        "--ledger", str(env.ledger), "--checkpoint-file", str(checkpoint),
+    ]) == 0
+    assert json.loads(checkpoint.read_bytes())["sha256"] == hashlib.sha256(env.ledger.read_bytes()).hexdigest()
 
 
 @pytest.mark.memory_only
@@ -1673,7 +1754,7 @@ def test_od09_runbook_registration_example_executes_with_nonempty_history(tmp_pa
     env = _new_env(tmp_path)
     _freeze(env)
     ledger = tmp_path / "runbook" / "candidate_longrun_starts.ndjson"
-    checkpoint = tmp_path / "runbook" / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = tmp_path / "runbook" / "candidate_longrun_starts.od09-checkpoint.json"
     run_started_at = fakes_od09.ts(22, 0)
     init_command = next(
         line for line in _doc_bash_lines()
@@ -2041,7 +2122,7 @@ def test_init_candidate_ledger_normalizes_parent_traversal_before_lock(tmp_path)
     parent = tmp_path / "initialized"
     (parent / "sub").mkdir(parents=True)
     ledger = parent / "candidate_longrun_starts.ndjson"
-    checkpoint = parent / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = parent / "candidate_longrun_starts.od09-checkpoint.json"
     spelled_ledger = parent / "sub" / ".." / ledger.name
     spelled_checkpoint = parent / "sub" / ".." / checkpoint.name
 
@@ -2066,14 +2147,14 @@ def test_register_candidate_path_aliases_share_lock_and_checkpoint(tmp_path, ali
         directory = tmp_path / "traversal"
         (directory / "sub").mkdir(parents=True)
         ledger = directory / "candidate_longrun_starts.ndjson"
-        checkpoint = directory / "candidate_longrun_starts.checkpoint.json"
+        checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
         ledger_arguments = [ledger, directory / "sub" / ".." / ledger.name]
         working_directories = [tmp_path, tmp_path]
     else:
         directory = tmp_path / "relative"
         (directory / "other-cwd").mkdir(parents=True)
         ledger = directory / "managed" / "candidate_longrun_starts.ndjson"
-        checkpoint = directory / "managed" / "candidate_longrun_starts.checkpoint.json"
+        checkpoint = directory / "managed" / "candidate_longrun_starts.od09-checkpoint.json"
         ledger_arguments = [Path("managed") / ledger.name, ledger.resolve()]
         working_directories = [directory, directory / "other-cwd"]
 
@@ -2101,7 +2182,7 @@ def test_register_candidate_symlink_alias_and_checkpoint_use_resolved_paths(tmp_
     directory = tmp_path / "symlinked"
     directory.mkdir()
     ledger = directory / "candidate_longrun_starts.ndjson"
-    checkpoint = directory / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
     initialized = _run_od09_cli(
         "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
     )
@@ -2125,7 +2206,7 @@ def test_register_candidate_symlink_alias_and_checkpoint_use_resolved_paths(tmp_
     assert ledger_alias.is_symlink()
     assert not Path(str(ledger_alias) + ".lock").exists()
 
-    checkpoint_alias = directory / "candidate_longrun_starts.alias.checkpoint.json"
+    checkpoint_alias = directory / "candidate_longrun_starts.alias.od09-checkpoint.json"
     try:
         checkpoint_alias.symlink_to(checkpoint)
     except OSError as exc:
@@ -2154,7 +2235,7 @@ def test_candidate_ledger_hard_links_fail_closed_for_registration_and_consumer(t
     env = _new_env(tmp_path / "fixture")
     _freeze(env)
     ledger = tmp_path / "hardlink" / "candidate_longrun_starts.ndjson"
-    checkpoint = tmp_path / "hardlink" / "candidate_longrun_starts.checkpoint.json"
+    checkpoint = tmp_path / "hardlink" / "candidate_longrun_starts.od09-checkpoint.json"
     initialized = _run_od09_cli(
         "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
     )
@@ -2197,7 +2278,7 @@ def test_init_candidate_ledger_rejects_checkpoint_path_collisions_before_writes(
     elif collision == "lock":
         checkpoint = ledger.with_name(ledger.name + ".lock")
     else:
-        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+        checkpoint = directory / ".candidate_longrun_starts.od09-checkpoint.json.r4.tmp"
     before = _flat_directory_bytes(directory)
 
     with pytest.raises(ValueError):
@@ -2225,7 +2306,7 @@ def test_register_candidate_rejects_checkpoint_path_collisions_without_writes(tm
         checkpoint = ledger.with_name(ledger.name + ".lock")
         checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
     else:
-        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+        checkpoint = directory / ".candidate_longrun_starts.od09-checkpoint.json.r4.tmp"
         checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
     before = _flat_directory_bytes(directory)
 
@@ -2258,7 +2339,11 @@ def test_init_checkpoint_case_alias_of_lock_matches_filesystem_capability(tmp_pa
 
     ledger = directory / "candidate_longrun_starts.ndjson"
     lock = ledger.with_name(ledger.name + ".lock")
-    checkpoint = lock.with_name(lock.name.swapcase())
+    checkpoint = (
+        lock.with_name(lock.name.swapcase())
+        if insensitive
+        else directory / "candidate.OD09-CHECKPOINT.JSON"
+    )
     before = _flat_directory_bytes(directory)
 
     if insensitive:
@@ -2292,7 +2377,7 @@ def test_register_candidate_checkpoint_hardlink_to_lock_fails_without_writes(tmp
     ledger.write_bytes(history)
     lock = ledger.with_name(ledger.name + ".lock")
     lock.write_bytes(_checkpoint_bytes_for(ledger, history))
-    checkpoint = directory / "checkpoint-hardlink.json"
+    checkpoint = directory / "checkpoint-hardlink.od09-checkpoint.json"
     os.link(lock, checkpoint)
     before = _flat_directory_bytes(directory)
 
@@ -2323,7 +2408,7 @@ def test_register_candidate_checkpoint_symlink_to_lock_fails_without_writes(tmp_
     ledger.write_bytes(history)
     lock = ledger.with_name(ledger.name + ".lock")
     lock.write_bytes(_checkpoint_bytes_for(ledger, history))
-    checkpoint = directory / "checkpoint-symlink.json"
+    checkpoint = directory / "checkpoint-symlink.od09-checkpoint.json"
     try:
         checkpoint.symlink_to(lock)
     except OSError as exc:
@@ -2343,6 +2428,189 @@ def test_register_candidate_checkpoint_symlink_to_lock_fails_without_writes(tmp_
 
     assert ledger.read_bytes() == history
     assert _flat_directory_bytes(directory) == before
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("bad_suffix", [".lock", ".ndjson", ".LOCK", ".json"])
+def test_init_candidate_ledger_rejects_checkpoint_outside_suffix_namespace(tmp_path, bad_suffix):
+    """初始化只接受專用檢查點後綴，並在建立鎖或檔案前拒收。"""
+    directory = tmp_path / bad_suffix.removeprefix(".")
+    directory.mkdir()
+    ledger = directory / "candidate.ndjson"
+    checkpoint = directory / f"checkpoint{bad_suffix}"
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError, match="checkpoint-file.*後綴"):
+        _od09().init_candidate_ledger(ledger, checkpoint)
+
+    assert _flat_directory_bytes(directory) == before
+    assert not ledger.exists()
+    assert not ledger.with_name(ledger.name + ".lock").exists()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("bad_suffix", [".lock", ".ndjson", ".LOCK", ".json"])
+def test_register_candidate_rejects_checkpoint_outside_suffix_namespace_without_writes(tmp_path, bad_suffix):
+    """registration 對無效檢查點後綴在取得鎖、讀寫或替換前拒收。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / bad_suffix.removeprefix(".")
+    directory.mkdir()
+    ledger = directory / "candidate.ndjson"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    if bad_suffix == ".lock":
+        checkpoint = ledger.with_name(ledger.name + bad_suffix)
+    else:
+        checkpoint = directory / f"checkpoint{bad_suffix}"
+        checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError, match="checkpoint-file.*後綴"):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="invalid-checkpoint-suffix",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert _flat_directory_bytes(directory) == before
+    assert ledger.read_bytes() == history
+
+
+@pytest.mark.memory_only
+def test_init_candidate_ledger_accepts_casefolded_checkpoint_suffix(tmp_path):
+    """專用檢查點後綴以 casefold 比對，大小寫變體仍可初始化。"""
+    ledger = tmp_path / "candidate.NDJSON"
+    checkpoint = tmp_path / "candidate.OD09-CHECKPOINT.JSON"
+
+    initialized = _od09().init_candidate_ledger(ledger, checkpoint)
+
+    assert initialized["ledger_checkpoint"] == {
+        "sha256": _LEGACY_CANDIDATE_HISTORY_SHA256,
+        "records": 2,
+    }
+    assert checkpoint.exists()
+    assert ledger.exists()
+
+
+@pytest.mark.memory_only
+def test_init_candidate_ledger_rejects_non_ndjson_ledger_before_lock_or_copy(tmp_path):
+    """初始化的帳本路徑必須以 `.ndjson` 結尾，且拒收發生於建立鎖之前。"""
+    ledger = tmp_path / "candidate.json"
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    before = _flat_directory_bytes(tmp_path)
+
+    with pytest.raises(ValueError, match=r"ledger.*\.ndjson"):
+        _od09().init_candidate_ledger(ledger, checkpoint)
+
+    assert _flat_directory_bytes(tmp_path) == before
+    assert not ledger.exists()
+    assert not Path(str(ledger) + ".lock").exists()
+
+
+@pytest.mark.memory_only
+def test_register_candidate_rejects_non_ndjson_ledger_before_lock_or_append(tmp_path):
+    """registration 的帳本路徑必須以 `.ndjson` 結尾，且拒收發生於鎖與追加前。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "bad-ledger"
+    directory.mkdir()
+    ledger = directory / "candidate.json"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    checkpoint = directory / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError, match=r"ledger.*\.ndjson"):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="bad-ledger-suffix",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert _flat_directory_bytes(directory) == before
+
+
+@pytest.mark.memory_only
+def test_init_candidate_ledger_rejects_ndjson_alias_to_checkpoint_file(tmp_path):
+    """呼叫端的 `.ndjson` 名稱不能藉符號連結指向檢查點命名空間。"""
+    target = tmp_path / "target.od09-checkpoint.json"
+    target.write_bytes(b"existing checkpoint bytes\n")
+    ledger_alias = tmp_path / "candidate.ndjson"
+    try:
+        ledger_alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    checkpoint = tmp_path / "other.od09-checkpoint.json"
+    before = _flat_directory_bytes(tmp_path)
+
+    with pytest.raises(ValueError, match=r"ledger.*\.ndjson"):
+        _od09().init_candidate_ledger(ledger_alias, checkpoint)
+
+    assert _flat_directory_bytes(tmp_path) == before
+    assert ledger_alias.is_symlink()
+    assert target.read_bytes() == b"existing checkpoint bytes\n"
+
+
+@pytest.mark.process_rpc
+def test_cross_ledger_checkpoint_cannot_replace_lock_and_legal_ledgers_serialize(tmp_path):
+    """A 不得把檢查點指向 B 的鎖；合法的兩帳本配置仍讓 B 的同 ID 併發只成功一次。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "two-ledgers"
+    directory.mkdir()
+    ledger_a = directory / "a.ndjson"
+    checkpoint_a = directory / "a.od09-checkpoint.json"
+    ledger_b = directory / "b.ndjson"
+    checkpoint_b = directory / "b.od09-checkpoint.json"
+    for ledger, checkpoint in ((ledger_a, checkpoint_a), (ledger_b, checkpoint_b)):
+        initialized = _run_od09_cli(
+            "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+        )
+        assert initialized.returncode == 0, initialized.stderr
+
+    history = _candidate_history_bytes()
+    lock_b = ledger_b.with_name(ledger_b.name + ".lock")
+    lock_b.write_bytes(_checkpoint_bytes_for(ledger_a, ledger_a.read_bytes()))
+    lock_bytes_before = lock_b.read_bytes()
+    lock_inode_before = lock_b.stat().st_ino
+    ledger_a_before = ledger_a.read_bytes()
+    checkpoint_a_before = checkpoint_a.read_bytes()
+    ledger_b_before = ledger_b.read_bytes()
+    checkpoint_b_before = checkpoint_b.read_bytes()
+
+    collision = _run_od09_cli(*_candidate_cli_args(env.acceptance, ledger_a, lock_b))
+    assert collision.returncode == 2
+    assert "checkpoint-file" in collision.stderr
+    assert "後綴" in collision.stderr
+    assert ledger_a.read_bytes() == ledger_a_before
+    assert checkpoint_a.read_bytes() == checkpoint_a_before
+    assert ledger_b.read_bytes() == ledger_b_before
+    assert checkpoint_b.read_bytes() == checkpoint_b_before
+    assert lock_b.read_bytes() == lock_bytes_before
+    assert lock_b.stat().st_ino == lock_inode_before
+
+    barrier = tmp_path / "two-ledger-barrier"
+    barrier.mkdir()
+    results = _run_concurrent_candidate_cli(
+        barrier,
+        [
+            (_candidate_cli_args(env.acceptance, ledger_b, checkpoint_b, run_id="same-r3-run-id"), tmp_path),
+            (_candidate_cli_args(env.acceptance, ledger_b, checkpoint_b, run_id="same-r3-run-id"), tmp_path),
+        ],
+    )
+    _assert_single_candidate_registration(results, ledger=ledger_b, checkpoint=checkpoint_b, history=history)
+    assert ledger_a.read_bytes() == ledger_a_before
+    assert checkpoint_a.read_bytes() == checkpoint_a_before
 
 
 @pytest.mark.process_rpc
@@ -2537,7 +2805,7 @@ def test_checkpoint_lock_collision_three_process_interleaving_fails_closed(tmp_p
     legal_dir = tmp_path / "legal-concurrency"
     legal_dir.mkdir()
     legal_ledger = legal_dir / "candidate_longrun_starts.ndjson"
-    legal_checkpoint = legal_dir / "candidate_longrun_starts.checkpoint.json"
+    legal_checkpoint = legal_dir / "candidate_longrun_starts.od09-checkpoint.json"
     initialized = _run_od09_cli(
         "init-candidate-ledger", "--ledger", legal_ledger, "--checkpoint-file", legal_checkpoint
     )

@@ -17,7 +17,9 @@
 候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 可使用檢查點 JSON 檔或
 明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；檢查點檔模式會原子更新檢查點。正式帳本位置與
 檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。檢查點必須是獨立的一般
-檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。
+檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。帳本檔名以 `.ndjson` 結尾，sidecar 鎖為 `<ledger>.lock`，
+檢查點檔名以 `.od09-checkpoint.json` 結尾；路徑輸入名稱與 resolve 後名稱都須符合規則，後綴以 casefold 比對。
+檢查點原子更新使用同目錄內唯一且以 `.tmp` 結尾的 O_EXCL 暫存檔，只以 `os.replace` 取代檢查點本身。
 """
 
 from __future__ import annotations
@@ -46,6 +48,10 @@ from realhw.acceptance import gate
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ACCEPTANCE = Path(__file__).with_name("longrun_acceptance.yaml")
 LEDGER_PATH = REPO_ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson"
+LEDGER_SUFFIX = ".ndjson"
+LEDGER_LOCK_SUFFIX = ".lock"
+CHECKPOINT_SUFFIX = ".od09-checkpoint.json"
+CHECKPOINT_TEMP_SUFFIX = ".tmp"
 CHECKER_PATH = REPO_ROOT / "tests" / "acceptance" / "check_evidence_index.py"
 INITIAL_LEDGER_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
 INITIAL_LEDGER_RECORDS = 2
@@ -215,7 +221,7 @@ def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
     無時區 `started_at` 依 P2 舊語意在記憶體中視為 UTC，不改寫原始 bytes；新登記仍須明確帶時區。舊 S3
     item ID 不在此過濾，因歷史列仍須保留並參與時序計算。
     """
-    ledger_path = Path(ledger_path).resolve(strict=True)
+    ledger_path = _resolve_ledger_path(ledger_path, allow_missing=False)
     if os.stat(ledger_path).st_nlink != 1:
         raise ValueError("候選開跑 ledger 有硬連結別名，拒絕接受")
     raw = ledger_path.read_bytes()
@@ -323,7 +329,33 @@ def _same_path_identity(left: Path, right: Path) -> bool:
 def _looks_like_atomic_temp_path(path: Path) -> bool:
     """保留 mkstemp 產生的隱藏 `.name.<random>.tmp` 命名空間，不把它當檢查點。"""
     name = Path(path).name
-    return name.startswith(".") and name.endswith(".tmp") and len(name.split(".")) >= 4
+    return (name.startswith(".") and name.casefold().endswith(CHECKPOINT_TEMP_SUFFIX.casefold())
+            and len(name.split(".")) >= 4)
+
+
+def _has_suffix(path: Path, suffix: str) -> bool:
+    """以 casefold 比對單一路徑元件的命名空間後綴。"""
+    return Path(path).name.casefold().endswith(suffix.casefold())
+
+
+def _resolve_ledger_path(ledger_path: Path, *, allow_missing: bool) -> Path:
+    """驗證呼叫端與 resolve 後的帳本名稱，並回傳實際帳本路徑。"""
+    ledger_input = Path(ledger_path)
+    if not _has_suffix(ledger_input, LEDGER_SUFFIX):
+        raise ValueError(f"ledger 路徑必須以 `{LEDGER_SUFFIX}` 結尾")
+    ledger = ledger_input.resolve(strict=not allow_missing)
+    if not _has_suffix(ledger, LEDGER_SUFFIX):
+        raise ValueError(f"ledger resolve 後的路徑必須以 `{LEDGER_SUFFIX}` 結尾")
+    return ledger
+
+
+def _validate_checkpoint_suffix(checkpoint_path: Path, *, resolved: bool = False) -> None:
+    """拒絕不在專用檢查點命名空間內的呼叫端或實際路徑。"""
+    if not _has_suffix(checkpoint_path, CHECKPOINT_SUFFIX):
+        prefix = "resolve 後的 " if resolved else ""
+        raise ValueError(
+            f"checkpoint-file {prefix}路徑檔名後綴必須是 `{CHECKPOINT_SUFFIX}`"
+        )
 
 
 def _validate_checkpoint_path_identity(
@@ -335,11 +367,13 @@ def _validate_checkpoint_path_identity(
     """在任何帳本 I/O 或取得 sidecar 鎖之前拒絕檢查點與帳本輔助路徑重疊。"""
     ledger_input = Path(ledger_path)
     checkpoint_input = Path(checkpoint_file)
-    ledger = ledger_input.resolve(strict=not allow_missing_ledger)
+    _validate_checkpoint_suffix(checkpoint_input)
+    ledger = _resolve_ledger_path(ledger_input, allow_missing=allow_missing_ledger)
     checkpoint = checkpoint_input.resolve(strict=False)
+    _validate_checkpoint_suffix(checkpoint, resolved=True)
     protected_paths = (
         ledger,
-        ledger.with_name(ledger.name + ".lock"),
+        ledger.with_name(ledger.name + LEDGER_LOCK_SUFFIX),
         ledger.with_name("." + ledger.name + ".tmp"),
         ledger.with_name(ledger.name + ".tmp"),
     )
@@ -377,6 +411,7 @@ def read_candidate_checkpoint(checkpoint_file: Path, *, ledger_path: Path) -> di
     """唯讀載入完整帳本檢查點，並確認檔案記錄的帳本路徑與呼叫端相同。
 
     檢查點 JSON 格式為 `{"format_version":1,"ledger_path":"<絕對路徑>","sha256":"<小寫 SHA-256>","records":N}`。
+    帳本名稱須以 `.ndjson` 結尾，檢查點輸入及 resolve 後名稱都須以 `.od09-checkpoint.json` 結尾；後綴以 casefold 比對。
     檢查點必須是獨立的一般檔案，不得與帳本、sidecar 鎖或原子更新暫存檔同路徑或互為連結。
     此函式只驗證檢查點結構與帳本身分；呼叫 `read_candidate_ledger` 的 consumer 仍須驗證整本帳本。
     """
@@ -430,8 +465,9 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
     """一次性以 bytes 複製 OD-109 歷史並排他建立完整檢查點，任一目的檔存在即拒收。
 
     初始來源必須仍符合 `INITIAL_LEDGER_SHA256` 與 `INITIAL_LEDGER_RECORDS`。帳本與 JSON 檢查點皆以
-    `O_EXCL` 建立並 fsync；檢查點含 format_version、ledger_path、sha256、records。正式路徑由 T6／T14B
-    決定。檢查點必須是獨立的一般檔案，不得與 ledger、sidecar 鎖或暫存檔同路徑或互為連結。若程序在兩檔
+    `O_EXCL` 建立並 fsync；檢查點含 format_version、ledger_path、sha256、records。ledger 檔名須以 `.ndjson`
+    結尾，檢查點檔名須以 `.od09-checkpoint.json` 結尾；呼叫端路徑與 resolve 後路徑都須符合，後綴以 casefold 比對。
+    正式路徑由 T6／T14B 決定。檢查點必須是獨立的一般檔案，不得與 ledger、sidecar 鎖或暫存檔同路徑或互為連結。若程序在兩檔
     建立之間中斷，保留已建立檔案並停止重試；不得覆寫或回到初始檢查點。
     """
     ledger_input = Path(ledger_path)
@@ -482,7 +518,8 @@ def _replace_checkpoint(checkpoint_file: Path, ledger_path: Path, sha256: str, r
         ledger_path, checkpoint_file, allow_missing_ledger=False
     )
     checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temp_name = tempfile.mkstemp(prefix=f".{checkpoint_file.name}.", suffix=".tmp",
+    # mkstemp 以 O_EXCL 建立同目錄唯一暫存檔；只有下一步會替換 checkpoint_file。
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{checkpoint_file.name}.", suffix=CHECKPOINT_TEMP_SUFFIX,
                                               dir=checkpoint_file.parent)
     temp_path = Path(temp_name)
     try:
@@ -504,7 +541,9 @@ def _replace_checkpoint(checkpoint_file: Path, ledger_path: Path, sha256: str, r
 def _ledger_lock(ledger_path: Path) -> Iterator[None]:
     """以 sidecar 鎖檔跨程序互斥（POSIX flock、Windows msvcrt.locking），使查重、時序守門與 append 原子化。"""
     ledger_path = Path(ledger_path)
-    lock_path = ledger_path.with_name(ledger_path.name + ".lock")
+    if not _has_suffix(ledger_path, LEDGER_SUFFIX):
+        raise ValueError(f"ledger 路徑必須以 `{LEDGER_SUFFIX}` 結尾")
+    lock_path = ledger_path.with_name(ledger_path.name + LEDGER_LOCK_SUFFIX)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
         if os.name == "nt":
@@ -1115,6 +1154,8 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
 
     ledger 與 checkpoint-file 會在建立 sidecar 鎖前解析成實際路徑；共用路徑身分檢查拒絕檢查點與 ledger、鎖檔、
     帳本輔助檔或原子更新暫存檔的路徑碰撞，也拒絕非一般檔案與有硬連結的檢查點。檢查點必須是獨立的一般檔案，
+    ledger 檔名以 `.ndjson` 結尾，檢查點呼叫端及 resolve 後的檔名都以 `.od09-checkpoint.json` 結尾；後綴用
+    casefold 比對。檢查點原子更新以 O_EXCL 建立同目錄唯一 `.tmp` 暫存檔，僅以 `os.replace` 取代檢查點。
     不得與帳本、鎖檔或暫存檔同路徑或互為連結。ledger 別名共用同一把鎖與帳本身分；帳本有硬連結別名時拒絕
     登記與消費。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。
     查重、檢查點核對、凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。正式帳本位置及檢查點保存由 T6／T14B
@@ -1139,7 +1180,7 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
             ledger_path, checkpoint_file, allow_missing_ledger=False
         )
     else:
-        ledger_path = Path(ledger_path).resolve(strict=True)
+        ledger_path = _resolve_ledger_path(ledger_path, allow_missing=False)
         checkpoint_path = None
     with _ledger_lock(ledger_path):
         if checkpoint_path is not None:

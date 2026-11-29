@@ -52,8 +52,8 @@ python3 -m realhw.acceptance.od09_freeze check --acceptance realhw/acceptance/lo
 
 每一個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 之前，必須先登記。新登記只適用於 `S1B-L3-MIXED-48H-WINDOWS`、`S24-L3-LRMIXED-48H-LINUX`、`S24-L3-LRMIXED-48H-WINDOWS`；兩個已退役 S3 長跑 ID 僅保留在既有歷史中，不得再用來新登記。未凍結者拒絕（`HARNESS_OD09_NOT_FROZEN`，exit 5），ledger 不變。
 
-正式追加帳本與 JSON 檢查點都放在 checkout 外。預設路徑分別為 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson` 與同目錄的 `candidate_longrun_starts.checkpoint.json`。T6／T14B 負責決定並保存正式路徑及最新檢查點；本程序範例使用上述預設路徑。
-檢查點必須是獨立的一般檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。
+正式追加帳本與 JSON 檢查點都放在 checkout 外。預設路徑分別為 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson` 與同目錄的 `candidate_longrun_starts.od09-checkpoint.json`。T6／T14B 負責決定並保存正式路徑及最新檢查點；本程序範例使用上述預設路徑。
+帳本檔名必須以 `.ndjson` 結尾，sidecar 鎖使用 `<帳本>.lock`，檢查點檔名必須以專用後綴 `.od09-checkpoint.json` 結尾。程式會以 `casefold()` 比對後綴，並同時檢查呼叫端路徑及 `resolve()` 後的實際路徑；不符時會在取得鎖或讀寫檔案前拒絕。檢查點必須是獨立的一般檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。
 執行下列命令前，由操作環境提供 `OD09_LEDGER`、`OD09_CHECKPOINT`、`ACCEPTANCE`、`RUN_ID` 與含時區的 `RUN_STARTED_AT`。
 
 ### 一次性初始化
@@ -69,7 +69,7 @@ python3 -m realhw.acceptance.od09_freeze init-candidate-ledger --ledger "$OD09_L
 
 ### 日常登記
 
-每次長跑都用同一對帳本與檢查點路徑。成功後工具會先 fsync 追加列，再用同目錄暫存檔、fsync 與原子替換更新檢查點。CLI JSON 的 `ledger_checkpoint.sha256` 與 `ledger_checkpoint.records` 是新檢查點；已寫入的檢查點檔亦含相同值。`started_at` 必須是含時區的 ISO 8601 時間，工具原樣保存輸入字串。
+每次長跑都用同一對帳本與檢查點路徑。成功後工具會先 fsync 追加列，再以 `O_EXCL` 建立同目錄內唯一且以 `.tmp` 結尾的暫存檔、寫入並 fsync，最後只以 `os.replace` 原子取代檢查點。暫存檔不會取代任何既有檔案。CLI JSON 的 `ledger_checkpoint.sha256` 與 `ledger_checkpoint.records` 是新檢查點；已寫入的檢查點檔亦含相同值。`started_at` 必須是含時區的 ISO 8601 時間，工具原樣保存輸入字串。
 
 ```bash
 python3 -m realhw.acceptance.od09_freeze register-candidate --acceptance "$ACCEPTANCE" --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id "$RUN_ID" --started-at "$RUN_STARTED_AT" --ledger "$OD09_LEDGER" --checkpoint-file "$OD09_CHECKPOINT"

@@ -451,7 +451,7 @@ def test_consumer_checkpoint_path_collisions_fail_without_file_changes(tmp_path,
         checkpoint = lock
         checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
     else:
-        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+        checkpoint = directory / ".candidate_longrun_starts.od09-checkpoint.json.r4.tmp"
         checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
     before = _directory_bytes(directory)
 
@@ -474,7 +474,7 @@ def test_consumer_checkpoint_hardlink_to_lock_fails_without_file_changes(tmp_pat
     ledger.write_bytes(history)
     lock = ledger.with_name(ledger.name + ".lock")
     lock.write_bytes(_checkpoint_bytes(ledger, history))
-    checkpoint = directory / "checkpoint-hardlink.json"
+    checkpoint = directory / "checkpoint-hardlink.od09-checkpoint.json"
     os.link(lock, checkpoint)
     before = _directory_bytes(directory)
 
@@ -499,7 +499,7 @@ def test_consumer_checkpoint_symlink_to_lock_fails_without_file_changes(tmp_path
     ledger.write_bytes(history)
     lock = ledger.with_name(ledger.name + ".lock")
     lock.write_bytes(_checkpoint_bytes(ledger, history))
-    checkpoint = directory / "checkpoint-symlink.json"
+    checkpoint = directory / "checkpoint-symlink.od09-checkpoint.json"
     try:
         checkpoint.symlink_to(lock)
     except OSError as exc:
@@ -518,6 +518,111 @@ def test_consumer_checkpoint_symlink_to_lock_fails_without_file_changes(tmp_path
     assert _directory_bytes(directory) == before
 
 
+@pytest.mark.parametrize("bad_suffix", [".lock", ".ndjson", ".LOCK", ".json"])
+def test_consumer_rejects_checkpoint_outside_suffix_namespace(tmp_path, bad_suffix):
+    """consumer 載入檢查點前也必須驗證其專用檔名後綴。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    directory = tmp_path / bad_suffix.removeprefix(".")
+    directory.mkdir()
+    ledger = directory / "candidate.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(history)
+    if bad_suffix == ".lock":
+        checkpoint = ledger.with_name(ledger.name + bad_suffix)
+    else:
+        checkpoint = directory / f"checkpoint{bad_suffix}"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    before = _directory_bytes(directory)
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert _directory_bytes(directory) == before
+
+
+def test_consumer_rejects_non_ndjson_ledger_before_reading_checkpoint(tmp_path):
+    """consumer 不接受非 `.ndjson` 帳本路徑，即使檢查點內容有效。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.json"
+    ledger.write_bytes(history)
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    before = _directory_bytes(tmp_path)
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert _directory_bytes(tmp_path) == before
+
+
+def test_consumer_rejects_ndjson_ledger_symlink_to_checkpoint_namespace(tmp_path):
+    """帳本符號連結解析後若落入檢查點命名空間，consumer 必須拒收。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    target = tmp_path / "target.od09-checkpoint.json"
+    target.write_bytes(_checkpoint_bytes(target, history))
+    ledger = tmp_path / "candidate.ndjson"
+    try:
+        ledger.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    checkpoint = tmp_path / "other.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    before = _directory_bytes(tmp_path)
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert "ledger resolve 後的路徑" in exc_info.value.detail
+    assert ledger.is_symlink()
+    assert target.read_bytes() == _checkpoint_bytes(target, history)
+    assert checkpoint.read_bytes() == _checkpoint_bytes(ledger, history)
+    assert _directory_bytes(tmp_path) == before
+
+
+def test_consumer_rejects_checkpoint_alias_with_invalid_input_suffix(tmp_path):
+    """檢查點輸入名稱不合法時，即使 resolve 後是合法檔名也要拒收。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.ndjson"
+    ledger.write_bytes(history)
+    checkpoint_target = tmp_path / "target.od09-checkpoint.json"
+    checkpoint_target.write_bytes(_checkpoint_bytes(ledger, history))
+    checkpoint_alias = tmp_path / "alias.json"
+    try:
+        checkpoint_alias.symlink_to(checkpoint_target)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    before = _directory_bytes(tmp_path)
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint_alias
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert checkpoint_target.read_bytes() == _checkpoint_bytes(ledger, history)
+    assert checkpoint_alias.is_symlink()
+    assert _directory_bytes(tmp_path) == before
+
+
 def test_consumer_checkpoint_case_alias_of_lock_matches_filesystem_capability(tmp_path):
     """大小寫別名只在檔案系統不分大小寫時視為 sidecar 鎖碰撞。"""
     directory = tmp_path / "case-alias"
@@ -533,7 +638,11 @@ def test_consumer_checkpoint_case_alias_of_lock_matches_filesystem_capability(tm
     history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
     ledger.write_bytes(history)
     lock = ledger.with_name(ledger.name + ".lock")
-    checkpoint = lock.with_name(lock.name.swapcase())
+    checkpoint = (
+        lock.with_name(lock.name.swapcase())
+        if insensitive
+        else directory / "candidate.OD09-CHECKPOINT.JSON"
+    )
     checkpoint_bytes = _checkpoint_bytes(ledger, history)
     checkpoint.write_bytes(checkpoint_bytes)
     if not insensitive:
