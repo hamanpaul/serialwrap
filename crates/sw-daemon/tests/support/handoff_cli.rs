@@ -434,7 +434,11 @@ pub fn isolated_cli_env(
 
 fn artifact_dir() -> PathBuf {
     let repository = repository_root();
-    let directory = repository.join("target/s2-par/gpz/i4/handoff-stop");
+    // 實測證據寫入呼叫端指定的 Cargo target；未設定時才使用 repo 的預設 target。
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repository.join("target"));
+    let directory = target_root.join("s2-par/gpz/i4/handoff-stop");
     fs::create_dir_all(&directory).expect("建立 gpz ITEM 4 handoff-stop 輸出目錄");
     directory
 }
