@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
+use sw_core::capture::{CaptureObserver, LogFile};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::uart_bridge::{
     spawn_reader, spawn_reader_with_test_hooks, ReaderCtx, ReaderExit, RxShared, WaitMatchOutcome,
@@ -22,6 +23,8 @@ use sw_pal::traits::{
     Clock, ConsoleIo, DevicePath, IoWaker, PalError, PalErrorKind, ReadOutcome, SerialBackend,
     SerialConfig, SerialReader,
 };
+use sw_proto::pycompat::a2b_base64_lenient;
+use sw_proto::pyjson::PyValue;
 use sw_proto::pyre::{compile, PyFlags};
 
 const IO_POLL: Duration = Duration::from_millis(200);
@@ -216,6 +219,256 @@ impl ConsoleIo for TestConsole {
     fn mux_handle(&self) -> sw_pal::console_mux::MuxHandle {
         unreachable!("rx_reader 測試 console 不進 ConsoleMux")
     }
+}
+
+#[derive(Clone)]
+struct CaptureBytes(Arc<Mutex<Vec<u8>>>);
+
+impl LogFile for CaptureBytes {
+    fn append_flush(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(data);
+        Ok(())
+    }
+}
+
+struct SecretEchoReaderRig {
+    device: FakeDevice,
+    waker: Arc<dyn IoWaker>,
+    wal: Arc<WalWriter>,
+    wal_fs: Arc<FakeWalFs>,
+    rx: Arc<RxShared>,
+    data_rx: crossbeam_channel::Receiver<DataEvent>,
+    console: Arc<Mutex<ConsoleState>>,
+    capture_bytes: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<ReaderExit>>,
+}
+
+impl SecretEchoReaderRig {
+    fn new() -> SecretEchoReaderRig {
+        let port = fake_port();
+        let device = port.dev.clone();
+        let waker = Arc::clone(&port.waker);
+        let clock = FakeClock::at(1, 0);
+        let (wal, wal_fs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
+        let rx = RxShared::new(256, 0);
+        let _guard = rx.arm_secret_echo(b"abcdef");
+        let capture = CaptureObserver::new();
+        let capture_bytes = Arc::new(Mutex::new(Vec::new()));
+        capture.install(
+            "issue311-test".into(),
+            Box::new(CaptureBytes(Arc::clone(&capture_bytes))),
+        );
+        rx.set_capture(Some(capture));
+        let console = Arc::new(Mutex::new(ConsoleState::default()));
+        let sentinel: Box<dyn ConsoleIo> = Box::new(TestConsole::new(Arc::clone(&console)));
+        let (data_tx, data_rx) = bounded(16);
+        let (control_tx, _control_rx) = bounded(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_reader(
+            port.reader,
+            reader_ctx(
+                Arc::clone(&wal),
+                Arc::clone(&rx),
+                Some(sentinel),
+                data_tx,
+                control_tx,
+                clock,
+            ),
+            Arc::clone(&stop),
+        );
+        SecretEchoReaderRig {
+            device,
+            waker,
+            wal,
+            wal_fs,
+            rx,
+            data_rx,
+            console,
+            capture_bytes,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn push_and_wait(&self, data: &[u8], total_bytes: u64, rx_seq: u64, pending: usize) {
+        self.device.push_rx(data);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if self.rx.total_bytes() >= total_bytes
+                && self.rx.received_sequence_for_test() >= rx_seq
+                && self.rx.issue311_test_pending_secret_echo_len() == pending
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(self.rx.total_bytes(), total_bytes, "reader 已消耗指定 RX bytes");
+        assert_eq!(self.rx.received_sequence_for_test(), rx_seq, "RX 接收序號");
+        assert_eq!(
+            self.rx.issue311_test_pending_secret_echo_len(),
+            pending,
+            "secret matcher 已處理指定前綴"
+        );
+    }
+
+    fn collect_events(&self, expected: usize) -> Vec<(u64, u64, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut events = Vec::new();
+        while events.len() < expected {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.data_rx.recv_timeout(remaining) {
+                Ok(DataEvent::UartRxChunk {
+                    rx_seq,
+                    wal_seq,
+                    bytes,
+                    ..
+                }) => events.push((rx_seq, wal_seq, bytes)),
+                Ok(other) => panic!("只預期 UartRxChunk：{other:?}"),
+                Err(_) => break,
+            }
+        }
+        events
+    }
+
+    fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = stop_and_join(&self.stop, &self.waker, worker);
+        }
+    }
+
+    fn rx_wal_payloads(&self) -> Vec<(u64, Vec<u8>)> {
+        let bytes = self
+            .wal_fs
+            .contents(Path::new("/w/raw.wal.ndjson"))
+            .expect("WAL 內容");
+        String::from_utf8(bytes)
+            .expect("WAL 為 UTF-8")
+            .lines()
+            .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("RX")
+                    && row.get("source").and_then(PyValue::as_str) == Some("device")
+            })
+            .map(|row| {
+                let seq = row
+                    .get("seq")
+                    .and_then(PyValue::as_i64)
+                    .expect("RX WAL seq") as u64;
+                let payload = row
+                    .get("payload_b64")
+                    .and_then(PyValue::as_str)
+                    .expect("RX payload_b64");
+                (
+                    seq,
+                    a2b_base64_lenient(payload.as_bytes()).expect("RX payload base64"),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn secret_echo_prefix_mismatch_preserves_same_chunk_rx_outputs() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    assert_eq!(rig.wal.current_seq(), 0, "未決前綴尚未確認時不得落 WAL");
+    rig.push_and_wait(b"X", 8, 2, 0);
+    let events = rig.collect_events(2);
+    rig.stop();
+
+    assert_eq!(
+        events,
+        vec![(1, 1, b"hello**".to_vec()), (2, 2, b"X".to_vec())],
+        "RX event 必須保留原始 read 邊界、順序及接收序號"
+    );
+    assert_eq!(
+        rig.rx_wal_payloads(),
+        vec![(1, b"hello**".to_vec()), (2, b"X".to_vec())],
+        "WAL 必須保留安全原文與遮罩前綴"
+    );
+    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello**X", "RX 視窗順序");
+    assert_eq!(
+        rig.console.lock().unwrap().output,
+        b"hello**X",
+        "human console 必須收到完整遮罩輸出"
+    );
+    assert_eq!(
+        *rig.capture_bytes.lock().unwrap(),
+        b"hello**X",
+        "agent log 必須收到完整遮罩輸出"
+    );
+}
+
+#[test]
+fn secret_echo_prefix_full_match_preserves_segmented_rx_outputs() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloabc", 8, 1, 3);
+    assert_eq!(rig.wal.current_seq(), 0, "未決前綴尚未確認時不得落 WAL");
+    rig.push_and_wait(b"def", 11, 2, 0);
+    let events = rig.collect_events(2);
+    rig.stop();
+
+    assert_eq!(
+        events,
+        vec![(1, 1, b"hello***".to_vec()), (2, 2, b"***".to_vec())],
+        "完整命中後須依原始 RX read 邊界發布"
+    );
+    assert_eq!(
+        rig.rx_wal_payloads(),
+        vec![(1, b"hello***".to_vec()), (2, b"***".to_vec())],
+        "完整 secret 只能以遮罩內容出現在 WAL"
+    );
+    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello******", "RX 視窗順序");
+    assert_eq!(
+        rig.console.lock().unwrap().output,
+        b"hello******",
+        "human console 必須收到完整遮罩輸出"
+    );
+    assert_eq!(
+        *rig.capture_bytes.lock().unwrap(),
+        b"hello******",
+        "agent log 必須收到完整遮罩輸出"
+    );
+}
+
+#[test]
+fn secret_echo_prefix_login_end_flushes_masked_rx_outputs() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    assert_eq!(rig.wal.current_seq(), 0, "未決前綴尚未確認時不得落 WAL");
+    rig.rx.issue311_test_disarm_secret_echo_for_login_end();
+    rig.waker.wake();
+    let events = rig.collect_events(1);
+    rig.stop();
+
+    assert_eq!(
+        events,
+        vec![(1, 1, b"hello**".to_vec())],
+        "登入結束必須依原 RX 序號發布安全資料與遮罩前綴"
+    );
+    assert_eq!(
+        rig.rx_wal_payloads(),
+        vec![(1, b"hello**".to_vec())],
+        "登入結束不得遺失已分類的安全資料"
+    );
+    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello**", "RX 視窗順序");
+    assert_eq!(
+        rig.console.lock().unwrap().output,
+        b"hello**",
+        "human console 必須收到完整遮罩輸出"
+    );
+    assert_eq!(
+        *rig.capture_bytes.lock().unwrap(),
+        b"hello**",
+        "agent log 必須收到完整遮罩輸出"
+    );
 }
 
 enum ScriptStep {

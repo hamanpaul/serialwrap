@@ -761,6 +761,8 @@ struct MaskedRxChunk {
     bytes: Vec<u8>,
     rx_window: Vec<u8>,
     wal_ready: bool,
+    /// 尚未解決且只在 reader 停止時丟棄的尾端前綴長度。
+    unresolved_suffix_len: usize,
 }
 
 /// 記錄 secret 啟用時的 RX 起點；遮罩由整個登入流程的 cleanup 結束。
@@ -2369,6 +2371,7 @@ impl RxShared {
             rx_window: visible.clone(),
             bytes: visible,
             wal_ready: true,
+            unresolved_suffix_len: 0,
         }
     }
 
@@ -2452,10 +2455,12 @@ impl RxShared {
         immediate = Self::mask_human_secret_state(&mut immediate_human_state, &immediate, now).bytes;
         let human_masked = Self::mask_human_secret_window(&mut window, &visible, now);
         rx_window = human_masked.rx_window;
-        let wal_ready = window
-            .armed
-            .as_ref()
-            .is_none_or(|armed| armed.tx_started || armed.pending.is_empty());
+        let (wal_ready, unresolved_suffix_len) = window.armed.as_ref().map_or((true, 0), |armed| {
+            (
+                armed.tx_started || armed.pending.is_empty(),
+                armed.pending.len(),
+            )
+        });
 
         drop(window);
         if !data.is_empty() {
@@ -2466,12 +2471,28 @@ impl RxShared {
             bytes: immediate,
             rx_window,
             wal_ready,
+            unresolved_suffix_len,
         }
     }
 
     /// guard 結束時未決前綴只以遮罩排出；不依逾時判定或發布原文。
     fn take_ready_secret_echo(&self) -> MaskedRxChunk {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let wal_ready = window
+            .armed
+            .as_ref()
+            .is_none_or(|armed| armed.tx_started || armed.pending.is_empty());
+        if !wal_ready {
+            return MaskedRxChunk {
+                bytes: Vec::new(),
+                rx_window: Vec::new(),
+                wal_ready: false,
+                unresolved_suffix_len: window
+                    .armed
+                    .as_ref()
+                    .map_or(0, |armed| armed.pending.len()),
+            };
+        }
         let mut rx_window = Vec::new();
         for released in window.released.drain(..) {
             rx_window.push(released.byte);
@@ -2485,6 +2506,7 @@ impl RxShared {
             bytes: Vec::new(),
             rx_window,
             wal_ready: true,
+            unresolved_suffix_len: 0,
         }
     }
 
@@ -2510,6 +2532,7 @@ impl RxShared {
                 bytes: Vec::new(),
                 rx_window,
                 wal_ready: true,
+                unresolved_suffix_len: 0,
             },
             unresolved,
         )
@@ -2529,6 +2552,21 @@ impl RxShared {
     #[cfg(test)]
     pub(crate) fn issue311_test_mask_secret_echo(&self, data: &[u8]) -> Vec<u8> {
         self.mask_secret_echo(data).bytes
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn issue311_test_disarm_secret_echo_for_login_end(&self) {
+        self.disarm_secret_echo_for_login_end();
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn issue311_test_pending_secret_echo_len(&self) -> usize {
+        self.secret_echo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed
+            .as_ref()
+            .map_or(0, |armed| armed.pending.len())
     }
 
     #[cfg(test)]
@@ -4406,6 +4444,7 @@ fn spawn_reader_inner(
                 rx_seq: 0,
                 queued_rx_seq: 0,
                 unrecorded: Vec::new(),
+                deferred_rx: VecDeque::new(),
             };
 
             loop {
@@ -4480,6 +4519,7 @@ fn spawn_reader_inner(
 
             // 與 guard drop 原子結算：已解除前綴寫入 WAL；仍有歧義的前綴記成明確 evidence gap。
             let (ready, unresolved) = ctx.rx.finish_secret_echo_for_reader_exit();
+            let _ = publisher.flush_deferred(unresolved);
             let _ = publisher.publish_window_only(&ready);
             ctx.rx.clear_reader_drain(ctx.epoch);
             if unresolved
@@ -4579,6 +4619,19 @@ fn drain_reader_requests(
     false
 }
 
+struct DeferredRxChunk {
+    chunk: MaskedRxChunk,
+    received_at: Mono,
+    rx_seq: u64,
+}
+
+struct RecordedRxChunk {
+    chunk: MaskedRxChunk,
+    received_at: Mono,
+    rx_seq: u64,
+    wal_entry: crate::wal::WalAppend,
+}
+
 struct ReaderPublisher<'a> {
     ctx: &'a ReaderCtx,
     stop: &'a AtomicBool,
@@ -4589,6 +4642,7 @@ struct ReaderPublisher<'a> {
     rx_seq: u64,
     queued_rx_seq: u64,
     unrecorded: Vec<EvidenceGap>,
+    deferred_rx: VecDeque<DeferredRxChunk>,
 }
 
 impl ReaderPublisher<'_> {
@@ -4615,23 +4669,94 @@ impl ReaderPublisher<'_> {
         self.ctx.rx.observe_password_prompt_bytes(raw);
         let chunk = self.ctx.rx.mask_secret_echo(raw);
         if !chunk.wal_ready {
+            let unresolved_suffix_len = chunk.unresolved_suffix_len;
+            self.deferred_rx.push_back(DeferredRxChunk {
+                chunk,
+                received_at,
+                rx_seq,
+            });
+            self.refresh_deferred_suffix(unresolved_suffix_len);
             drop(publication);
             self.rx_seq = rx_seq;
             return false;
         }
-        let data = chunk.bytes.as_slice();
-        let wal_entry = self.ctx.wal.append(WalAppendReq {
-            com: &self.ctx.com,
-            dir: "RX",
-            source: "device",
-            payload: data,
-            cmd_id: None,
-            loss_flag: false,
-            meta: None,
+        let mut recorded = self.append_deferred_wal(false);
+        recorded.push(RecordedRxChunk {
+            wal_entry: append_rx_wal(&self.ctx.wal, &self.ctx.com, &chunk.bytes),
+            chunk,
+            received_at,
+            rx_seq,
         });
         drop(publication);
         self.ctx.rx.pause_after_wal_before_watermark_for_test(raw);
-        self.publish_recorded_rx(&chunk, received_at, rx_seq, wal_entry)
+        for item in recorded {
+            if self.publish_recorded_rx(
+                &item.chunk,
+                item.received_at,
+                item.rx_seq,
+                item.wal_entry,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn refresh_deferred_suffix(&mut self, unresolved_suffix_len: usize) {
+        let mut remaining = unresolved_suffix_len;
+        for deferred in self.deferred_rx.iter_mut().rev() {
+            let blocked = remaining.min(deferred.chunk.bytes.len());
+            deferred.chunk.unresolved_suffix_len = blocked;
+            remaining = remaining.saturating_sub(blocked);
+        }
+    }
+
+    /// 同一 receive-publication 臨界區內，將已解決的 deferred RX 按原接收順序配置 WAL 序號。
+    fn append_deferred_wal(&mut self, unresolved: bool) -> Vec<RecordedRxChunk> {
+        let mut recorded = Vec::new();
+        while let Some(mut deferred) = self.deferred_rx.pop_front() {
+            if unresolved {
+                let ready_len = deferred
+                    .chunk
+                    .bytes
+                    .len()
+                    .saturating_sub(deferred.chunk.unresolved_suffix_len);
+                deferred.chunk.bytes.truncate(ready_len);
+            }
+            if deferred.chunk.bytes.is_empty() {
+                continue;
+            }
+            let wal_entry = append_rx_wal(
+                &self.ctx.wal,
+                &self.ctx.com,
+                &deferred.chunk.bytes,
+            );
+            recorded.push(RecordedRxChunk {
+                chunk: deferred.chunk,
+                received_at: deferred.received_at,
+                rx_seq: deferred.rx_seq,
+                wal_entry,
+            });
+        }
+        recorded
+    }
+
+    fn flush_deferred(&mut self, unresolved: bool) -> bool {
+        let recorded = {
+            let _publication = self.ctx.rx.lock_receive_publication();
+            self.append_deferred_wal(unresolved)
+        };
+        for item in recorded {
+            if self.publish_recorded_rx(
+                &item.chunk,
+                item.received_at,
+                item.rx_seq,
+                item.wal_entry,
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     fn publish_recorded_rx(
@@ -4737,12 +4862,30 @@ impl ReaderPublisher<'_> {
 
     fn flush_secret_echo(&mut self) -> bool {
         let ready = self.ctx.rx.take_ready_secret_echo();
+        if !ready.wal_ready {
+            return false;
+        }
+        if self.flush_deferred(false) {
+            return true;
+        }
         self.publish_window_only(&ready)
     }
 
     fn drain_sentinel_input(&mut self) {
         drain_sentinel_input(self.sentinel);
     }
+}
+
+fn append_rx_wal(wal: &WalWriter, com: &str, payload: &[u8]) -> crate::wal::WalAppend {
+    wal.append(WalAppendReq {
+        com,
+        dir: "RX",
+        source: "device",
+        payload,
+        cmd_id: None,
+        loss_flag: false,
+        meta: None,
+    })
 }
 
 fn drain_sentinel_input(sentinel: &mut Option<Box<dyn ConsoleIo>>) {
