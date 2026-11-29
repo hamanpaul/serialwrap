@@ -1449,6 +1449,19 @@ fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
             "相對 target 回歸須以相對 CARGO_TARGET_DIR 執行：{}",
             target_dir.display()
         );
+        let expected_target = std::env::var_os("SW_TEST_EXPECTED_CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .expect("相對 target 回歸需提供 Cargo 啟動目錄解析後的 target 絕對路徑");
+        let resolved_target = expected_target
+            .canonicalize()
+            .expect("解析 Cargo 實際 target 目錄");
+        let resolved_tmp = cargo_tmp.canonicalize().expect("解析 Cargo 測試暫存目錄");
+        assert!(
+            resolved_tmp.starts_with(&resolved_target),
+            "Cargo 測試暫存目錄必須位於實際 target 內：tmp={} target={}",
+            resolved_tmp.display(),
+            resolved_target.display()
+        );
     }
 
     let expected = cargo_tmp.join("s2-par/gpz/i4/handoff-stop");
