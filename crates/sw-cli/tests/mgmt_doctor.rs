@@ -1,6 +1,8 @@
 //! P4-T13 `doctor` 全部檢查原生與 version_pairing（SC-25）失敗測試。
 mod support;
 
+use std::fs;
+use std::process::Command;
 use std::time::Duration;
 
 use support::*;
@@ -9,6 +11,7 @@ use sw_pal::fakes::FakeRegistry;
 use sw_pal::proc_scan::{DaemonProc, ProcIdentity};
 use sw_pal::PalErrorKind;
 use sw_proto::pyjson::{PyDict, PyValue};
+use tempfile::tempdir;
 
 /// 固定修復提示（07 §7.3／Task 13 步驟 1：runtime 無法定位或無法執行）。
 const FIX_REINSTALL: &str = "重新安裝發佈組合（serialwrap setup）";
@@ -620,6 +623,280 @@ fn wal_dir_mismatch() {
     assert_eq!(
         s(check, "detail"),
         "daemon 實際生效 WAL_DIR=/b，與 shell SERIALWRAP_WAL_DIR=/a 不一致"
+    );
+    assert!(
+        s(check, "fix").contains("config.yaml")
+            && s(check, "fix").contains("wal_dir"),
+        "修正建議必須指向 config.yaml 的 wal_dir"
+    );
+    assert!(
+        !s(check, "fix").contains("Environment=SERIALWRAP_WAL_DIR"),
+        "不得再要求手動改 systemd unit Environment"
+    );
+}
+
+#[test]
+fn wal_dir_config_mismatch_is_reported() {
+    let t = TestEnv::posix().with_config("wal_dir: ../audit/wal\n");
+    let ep = t.default_socket();
+    let daemon_dir = t.state_dir().join("wal");
+    let t = t.with_rpc_ok(
+        &ep,
+        "health.status",
+        &health_status_wal_path(&daemon_dir.join("raw.wal.ndjson").display().to_string()),
+    );
+    let (rc, out, _) = t.run(&["doctor"]);
+    assert_eq!(rc, 0);
+    let doc = json(&out);
+    let check = find_check(&doc, "wal_dir");
+    assert!(!b(check, "ok"), "daemon 未採用 config wal_dir 時 doctor 必須失敗");
+    assert!(
+        s(check, "detail").contains("config.yaml wal_dir"),
+        "{}",
+        s(check, "detail")
+    );
+    assert!(
+        s(check, "fix").contains("config.yaml")
+            && s(check, "fix").contains("wal_dir")
+    );
+
+    let windows_match = TestEnv::windows()
+        .with_config("wal_dir: 'C:\\Audit\\Wal'\n")
+        .with_rpc_ok(
+            TestEnv::win_endpoint(),
+            "health.status",
+            &health_status_wal_path(r"\\?\c:/audit/wal/raw.wal.ndjson"),
+        );
+    let (rc, out, _) = windows_match.run(&["doctor"]);
+    assert_eq!(rc, 0, "{out}");
+    let windows_doc = json(&out);
+    let windows_check = find_check(&windows_doc, "wal_dir");
+    assert!(
+        b(windows_check, "ok"),
+        "Windows 的大小寫、分隔符與 verbatim prefix 不得造成誤報：{}",
+        s(windows_check, "detail")
+    );
+
+    let windows_drive_mismatch = TestEnv::windows()
+        .with_config("wal_dir: 'D:\\Audit\\Wal'\n")
+        .with_rpc_ok(
+            TestEnv::win_endpoint(),
+            "health.status",
+            &health_status_wal_path(r"C:\audit\wal\raw.wal.ndjson"),
+        );
+    let (rc, out, _) = windows_drive_mismatch.run(&["doctor"]);
+    assert_eq!(rc, 0, "{out}");
+    let windows_doc = json(&out);
+    let windows_check = find_check(&windows_doc, "wal_dir");
+    assert!(
+        !b(windows_check, "ok"),
+        "Windows 不得在比對時忽略不同磁碟機：{}",
+        s(windows_check, "detail")
+    );
+
+    // BC-17：doctor 正式入口須核對 config 複本固化後的路徑、編輯後再改回的路徑，
+    // 以及 daemon 與 doctor 工作目錄不同時的實際生效路徑。
+    let copied_config = TestEnv::posix()
+        .with_config("wal_dir: /isolated/system-config/archive/wal\n");
+    assert_doctor_wal_dir(
+        copied_config,
+        "/isolated/system-config/archive/wal",
+        true,
+        "system config 複本重啟後固化的絕對 WAL 目錄",
+    );
+
+    let edited_and_restored_config = TestEnv::posix()
+        .with_config("wal_dir: /isolated/user-config/archive/wal\n");
+    assert_doctor_wal_dir(
+        edited_and_restored_config,
+        "/isolated/user-config/archive/wal",
+        true,
+        "user config 的 wal_dir 編輯後再改回",
+    );
+
+    let different_working_directories = TestEnv::posix()
+        .with_var("SERIALWRAP_WAL_DIR", "/isolated/doctor-cwd/wal");
+    assert_doctor_wal_dir(
+        different_working_directories,
+        "/isolated/daemon-cwd/wal",
+        false,
+        "daemon 與 doctor 工作目錄不同時的相對 WAL_DIR",
+    );
+}
+
+fn assert_doctor_wal_dir(
+    t: TestEnv,
+    daemon_wal_dir: &str,
+    expected_ok: bool,
+    scenario: &str,
+) {
+    let endpoint = t.default_socket();
+    let wal_path = format!("{}/raw.wal.ndjson", daemon_wal_dir.trim_end_matches('/'));
+    let t = t.with_rpc_ok(
+        &endpoint,
+        "health.status",
+        &health_status_wal_path(&wal_path),
+    );
+    let (rc, out, err) = t.run(&["doctor"]);
+    assert_eq!(rc, 0, "{scenario}：stdout={out} stderr={err}");
+    let doc = json(&out);
+    let check = find_check(&doc, "wal_dir");
+    assert_eq!(
+        b(check, "ok"),
+        expected_ok,
+        "{scenario}：{}",
+        s(check, "detail")
+    );
+}
+
+#[test]
+fn wal_dir_comparison_resolves_symlink_before_dotdot() {
+    assert_wal_dir_comparison_link_kind(false);
+}
+
+#[test]
+fn wal_dir_comparison_copy_fallback_matches_path() {
+    assert_wal_dir_comparison_link_kind(true);
+}
+
+fn assert_wal_dir_comparison_link_kind(force_copy: bool) {
+    let path_flavor = sw_pal::native().caps.path_flavor;
+    let t = match path_flavor {
+        sw_pal::PalPathFlavor::Posix => TestEnv::posix(),
+        sw_pal::PalPathFlavor::Windows => TestEnv::windows(),
+    };
+    let root = t
+        .config_dir()
+        .parent()
+        .expect("config_dir parent")
+        .to_path_buf();
+    let project = root.join("vault/project");
+    let config_link = root.join("linked-config");
+    let actual = root.join("wal");
+    let symlink_target = root.join("vault/wal");
+    fs::create_dir_all(&project).expect("建立 config 實體目錄");
+    fs::create_dir_all(&actual).expect("建立錯誤候選 WAL 目錄");
+    fs::create_dir_all(&symlink_target).expect("建立 symlink 目標 WAL 目錄");
+    fs::write(actual.join("wal-path-oracle"), "doctor-cwd")
+        .expect("寫入 doctor 路徑標記");
+    fs::write(symlink_target.join("wal-path-oracle"), "config-symlink")
+        .expect("寫入 symlink 路徑標記");
+    fs::write(project.join("config.yaml"), "wal_dir: ../wal\n").expect("寫入 config.yaml");
+    let link_kind = if force_copy {
+        fs::create_dir_all(&config_link).expect("建立 config 目錄複本");
+        fs::copy(
+            project.join("config.yaml"),
+            config_link.join("config.yaml"),
+        )
+        .expect("複製 config.yaml");
+        sw_pal::fs_ops::LinkKind::Copied
+    } else {
+        t.with_cli_ctx(|ctx| {
+            ctx.p
+                .fs
+                .symlink_or_copy_dir(&config_link, &project)
+                .expect("建立 config 目錄 symlink／複本")
+        })
+    };
+    let doctor_cwd_marker = fs::read_to_string(actual.join("wal-path-oracle"))
+        .expect("讀取 doctor cwd 候選目錄標記");
+    let config_symlink_marker = fs::read_to_string(symlink_target.join("wal-path-oracle"))
+        .expect("讀取 config symlink 候選目錄標記");
+    assert_ne!(
+        doctor_cwd_marker, config_symlink_marker,
+        "兩個候選目錄的 fixture 標記必須可區分"
+    );
+    let config_path_marker = fs::read_to_string(config_link.join("../wal/wal-path-oracle"))
+        .expect("以宿主檔案系統觀察 config symlink 與 .. 的解析結果");
+    let daemon_path_marker = fs::read_to_string(actual.join("wal-path-oracle"))
+        .expect("讀取 daemon 實際 WAL 目錄標記");
+    let filesystem_match = config_path_marker == daemon_path_marker;
+    let expected_filesystem_match = match path_flavor {
+        sw_pal::PalPathFlavor::Posix => link_kind == sw_pal::fs_ops::LinkKind::Copied,
+        sw_pal::PalPathFlavor::Windows => true,
+    };
+    assert_eq!(
+        filesystem_match,
+        expected_filesystem_match,
+        "oracle 結果需符合宿主平台路徑語意；path_flavor={path_flavor:?} link_kind={link_kind:?}"
+    );
+    let t = t.with_var(
+        "SERIALWRAP_CONFIG",
+        &config_link.join("config.yaml").display().to_string(),
+    );
+    let ep = t.default_socket();
+    let t = t.with_rpc_ok(
+        &ep,
+        "health.status",
+        &health_status_wal_path(&actual.join("raw.wal.ndjson").display().to_string()),
+    );
+    let (rc, out, _) = t.run(&["doctor"]);
+    assert_eq!(rc, 0);
+    let doc = json(&out);
+    let check = find_check(&doc, "wal_dir");
+    assert_eq!(
+        b(check, "ok"),
+        filesystem_match,
+        "doctor 必須符合檔案系統標記觀察到的 symlink 與 `..` 結果；link_kind={link_kind:?}"
+    );
+}
+
+#[test]
+fn wal_dir_relative_daemon_path_is_not_resolved_from_doctor_cwd() {
+    const CHILD: &str = "SW_I304_DOCTOR_CWD_CHILD";
+    const DAEMON_WAL: &str = "SW_I304_DAEMON_WAL_DIR";
+    if std::env::var_os(CHILD).is_none() {
+        let daemon_root = tempdir().expect("建立 daemon 隔離目錄");
+        let doctor_root = tempdir().expect("建立 doctor 隔離目錄");
+        let daemon_wal = daemon_root.path().join("wal");
+        let doctor_wal = doctor_root.path().join("wal");
+        fs::create_dir_all(&daemon_wal).expect("建立 daemon 實際 WAL 目錄");
+        fs::create_dir_all(&doctor_wal).expect("建立 doctor cwd 下的同名目錄");
+        assert_ne!(daemon_wal, doctor_wal, "兩個隔離 WAL 目錄必須是不同實體路徑");
+
+        let output = Command::new(std::env::current_exe().expect("取得測試執行檔"))
+            .args([
+                "--exact",
+                "wal_dir_relative_daemon_path_is_not_resolved_from_doctor_cwd",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(DAEMON_WAL, &daemon_wal)
+            .current_dir(doctor_root.path())
+            .output()
+            .expect("在 doctor 工作目錄啟動隔離測試行程");
+        assert!(
+            output.status.success(),
+            "doctor 必須拒絕以自身 cwd 解讀 daemon 的相對 WAL 路徑；stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let daemon_wal = std::path::PathBuf::from(
+        std::env::var_os(DAEMON_WAL).expect("daemon 實際 WAL 目錄"),
+    );
+    let doctor_wal = std::env::current_dir()
+        .expect("取得 doctor 工作目錄")
+        .join("wal");
+    assert_ne!(daemon_wal, doctor_wal, "daemon 與 doctor cwd 的 WAL 目錄必須不同");
+
+    let t = TestEnv::posix().with_config(&format!("wal_dir: {}\n", doctor_wal.display()));
+    let ep = t.default_socket();
+    let t = t.with_rpc_ok(
+        &ep,
+        "health.status",
+        r#"{"ok":true,"wal_path":"wal/raw.wal.ndjson"}"#,
+    );
+    let (rc, out, _) = t.run(&["doctor"]);
+    assert_eq!(rc, 0);
+    let doc = json(&out);
+    let check = find_check(&doc, "wal_dir");
+    assert!(
+        !b(check, "ok"),
+        "daemon 相對 wal_path 不得依 doctor cwd 比對成相同目錄：{}",
+        s(check, "detail")
     );
 }
 

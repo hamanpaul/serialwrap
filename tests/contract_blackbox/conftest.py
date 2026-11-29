@@ -35,6 +35,7 @@ from p8_fixtures import (  # noqa: E402,F401
 )
 from bb_harness import (  # noqa: E402
     ISOLATED_ROOTS,
+    ab_label,
     is_rust,
     snapshot_systemd_user_unit,
 )  # isolated_env 登記的隔離根與 session 防線
@@ -76,6 +77,7 @@ _STANDARD_MARKERS = {
 
 _BLACKBOX_MARKERS = {
     "rust_only": "僅 Rust 輪執行；is_rust() 為假時 skip（原因 rust-only contract）",
+    "rust_daemon_only": "需要 Rust daemon artifact；Stage 1B Python daemon 收集時精確 deselect",
     "needs_py_daemon": "需要 Python daemon 基線",
     "needs_delegation": "Rust 輪需要 Task 16 委派（Task 14 以 -m 'not needs_delegation' 排除）",
     "case": "P4 驗收案例綁定（對應 tests/acceptance/p4_case_map.yaml）",
@@ -132,6 +134,23 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         _USER_UNIT_START = snapshot_systemd_user_unit(_USER_UNIT_PATH)
     except Exception as exc:
         _USER_UNIT_START_ERROR = f"起始快照讀取失敗：{type(exc).__name__}: {exc}"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Stage 1B 只缺 Rust daemon；保留凍結 argv，於 collection 階段排除此能力節點。"""
+    if ab_label() != "rust-1b":
+        return
+    deselected = [
+        item for item in items if item.get_closest_marker("rust_daemon_only") is not None
+    ]
+    if not deselected:
+        return
+    deselected_ids = {id(item) for item in deselected}
+    items[:] = [item for item in items if id(item) not in deselected_ids]
+    config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.hookimpl(tryfirst=True)

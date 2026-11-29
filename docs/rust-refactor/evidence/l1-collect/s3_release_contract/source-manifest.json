@@ -1,7 +1,7 @@
 {
   "platforms": {
     "linux": {
-      "checkout": "e5cee8c3c5242f25b9aca4fb0d8b6485de9ff112",
+      "checkout": "734b91d7fffd4007a3ad4803a9745cf2b1aea754",
       "collection_argv": [
         "-m",
         "pytest",
@@ -11,16 +11,30 @@
         "no:cacheprovider",
         "tests/contract_blackbox",
         "-m",
-        "core_portable or posix_only"
+        "core_portable or posix_only",
+        "--deselect",
+        "tests/contract_blackbox/test_bb_console_line_limit.py::test_submit_over_profile_line_limit_rejected_zero_tx",
+        "--deselect",
+        "tests/contract_blackbox/test_bb_faketarget_p7_selftest.py::test_selftest_shell_framework_runs_supported_inner_and_marks_success",
+        "--deselect",
+        "tests/contract_blackbox/test_bb_faketarget_p7_selftest.py::test_selftest_shell_framework_suppresses_unready_probe",
+        "--deselect",
+        "tests/contract_blackbox/test_bb_faketarget_p7_selftest.py::test_selftest_shell_framework_unknown_inner_keeps_legacy_response",
+        "--deselect",
+        "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload",
+        "--deselect",
+        "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml",
+        "--deselect",
+        "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized"
       ],
       "collector": "編排者",
-      "nodeid_count": 938,
-      "nodeids_sha256": "cc0c229d4d5436c3b5a2485d23cd7aad0bea24d76a269d8d14514e6ba67be4f2",
+      "nodeid_count": 939,
+      "nodeids_sha256": "5150dcd0ce4b2283667963944e80c2a89dc694195fdf83180eaefb9cea3792cf",
       "os": "Linux x86_64（WSL2 Ubuntu）",
       "python": "3.12.3",
-      "raw_bytes": 92032,
-      "raw_lines": 940,
-      "raw_sha256": "d5bdcef80ba9a2f851b3c963242393c4e4a63396310b06e282f612ad93070cd0",
+      "raw_bytes": 92148,
+      "raw_lines": 941,
+      "raw_sha256": "10ba63c201445e16c200a4a35b7add5aaa2decf93f523d1ca0cf155d5b1799de",
       "return_code": 0,
       "selector": {
         "argv": [
@@ -34,7 +48,7 @@
           "tests/contract_blackbox"
         ]
       },
-      "summary": "938/1067 tests collected (129 deselected)"
+      "summary": "939/1075 tests collected (136 deselected) in 0.32s"
     },
     "windows": {
       "checkout": "e5cee8c3c5242f25b9aca4fb0d8b6485de9ff112",
@@ -75,5 +89,5 @@
   },
   "schema_version": 1,
   "set_id": "s3_release_contract",
-  "source_note": "兩平台 nodeid 清單完全由本 repo 指定 revision 的測試原始碼產生，並與 L1 鎖等值；原始輸出不公開，由收集方保存。公開 manifest 僅列原始檔摘要與 nodeid 清單的數量及摘要 hash。"
+  "source_note": "兩平台 nodeid 清單完全由本 repo 指定 revision 的測試原始碼產生，並與 L1 鎖等值；Linux i304 add-only 收集逐名排除既有但未登記節點，避免跨工作包補鎖；原始輸出不公開，由收集方保存。公開 manifest 僅列原始檔摘要與 nodeid 清單的數量及摘要 hash。"
 }
