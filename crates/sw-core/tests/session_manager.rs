@@ -5040,31 +5040,23 @@ fn selftest_fallback_passthrough_suggests_pin_profile() {
     let real = m.real_of("/s/by-id/usb-F");
     let dev = m.device(&real);
     dev.push_rx(b"\r\nroot@prpl:/# ");
-    wait_until("RX 活動可見", || {
-        m.session("COM0")
-            .get("rx_bytes_last_10s")
-            .and_then(PyValue::as_i64)
-            .is_some_and(|n| n > 0)
+    let sid = m.mgr.resolve("COM0").expect("COM0 session");
+    let (rx, _, _, _) = m
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("session actor RX snapshot");
+    wait_until("RX prompt 已進入 profile 建議判定", || {
+        rx.tail(4096).contains("root@prpl:/# ")
     });
     let submits = dev.os_submits();
-    let sid = m.mgr.resolve("COM0").expect("COM0 session");
-    let mut r = None;
-    wait_until("RX prompt 已進入 profile 建議判定", || {
-        let candidate = rpc(m.mgr.route(
-            &sid,
-            SessionRequest::SelfTest {
-                timeout_s: 2.0,
-                strict_human_lock: false,
-            },
-            RPC,
-        ));
-        let matched = s_of(&candidate, "suggested_profile").as_deref() == Some("prpl-template");
-        if matched {
-            r = Some(candidate);
-        }
-        matched
-    });
-    let r = r.expect("profile 建議回應");
+    let r = rpc(m.mgr.route(
+        &sid,
+        SessionRequest::SelfTest {
+            timeout_s: 2.0,
+            strict_human_lock: false,
+        },
+        RPC,
+    ));
     assert_eq!(
         s_of(&r, "classification").as_deref(),
         Some("PASSTHROUGH"),
