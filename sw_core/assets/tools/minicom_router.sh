@@ -291,6 +291,65 @@ _wait_console_row() {
   return 1
 }
 
+_ATTACH_WAIT_ROW=""
+_ATTACH_WAIT_STATE_JSON=""
+_ATTACH_WAIT_STATE_REFRESHED=0
+_ATTACH_WAIT_FAILURE_REPORTED=0
+
+_attach_and_wait_console_row() {
+  local sel="$1"
+  local attach_json=""
+  local attach_status=0
+  local attach_error="-"
+  local wait_status=0
+  local row=""
+  local state_json=""
+  local state="unavailable"
+  local last_error="-"
+  local reprobe_attempts=0
+  local reprobe_exhausted=false
+
+  _ATTACH_WAIT_ROW=""
+  _ATTACH_WAIT_STATE_JSON=""
+  _ATTACH_WAIT_STATE_REFRESHED=0
+
+  if attach_json="$(SW session attach --selector "${sel}" 2>/dev/null)"; then
+    attach_status=0
+  else
+    attach_status=$?
+  fi
+  attach_error="$(printf '%s' "${attach_json}" | jq -r '.error_code // "-"' 2>/dev/null || printf '-')"
+
+  if row="$(_wait_console_row "${sel}")"; then
+    _ATTACH_WAIT_ROW="${row}"
+    return 0
+  else
+    wait_status=$?
+  fi
+
+  state_json="$(_get_sessions_json)"
+  _ATTACH_WAIT_STATE_JSON="${state_json}"
+  _ATTACH_WAIT_STATE_REFRESHED=1
+  if _json_ok "${state_json}" 2>/dev/null; then
+    row="$(_find_row_by_selector "${state_json}" "${sel}")"
+    if [[ -n "${row}" ]]; then
+      state="$(printf '%s' "${row}" | jq -r '.state // "unavailable"')"
+      last_error="$(printf '%s' "${row}" | jq -r '.last_error // "-"')"
+      reprobe_attempts="$(printf '%s' "${row}" | jq -r '.reprobe_attempts // 0')"
+      reprobe_exhausted="$(printf '%s' "${row}" | jq -r '.reprobe_exhausted // false')"
+      if [[ "${state}" == "READY" || "${state}" == "ATTACHED" ]]; then
+        _ATTACH_WAIT_ROW="${row}"
+        return 0
+      fi
+      _ATTACH_WAIT_ROW="${row}"
+    fi
+  fi
+
+  echo "minicom_router: attach/wait failed (selector=${sel}, attach_exit=${attach_status}, attach_error=${attach_error}, wait_exit=${wait_status}, state=${state}, last_error=${last_error}, reprobe_attempts=${reprobe_attempts}, reprobe_exhausted=${reprobe_exhausted})" >&2
+  _ATTACH_WAIT_FAILURE_REPORTED=1
+  return 1
+}
+
 _wait_ready_row() {
   local sel="$1"
   local row=""
@@ -376,15 +435,25 @@ if _json_ok "${state_json}"; then
     if [[ -z "${row}" && "${ATTACH_WHEN_NOT_READY}" == "1" ]]; then
       selector="$(_find_attach_selector_default "${state_json}")"
       if [[ -n "${selector}" ]]; then
-        SW session attach --selector "${selector}" >/dev/null 2>&1 || true
-        row="$(_wait_console_row "${selector}")"
+        if _attach_and_wait_console_row "${selector}"; then
+          :
+        fi
+        row="${_ATTACH_WAIT_ROW}"
+        if [[ "${_ATTACH_WAIT_STATE_REFRESHED}" == "1" ]]; then
+          state_json="${_ATTACH_WAIT_STATE_JSON}"
+        fi
       fi
     fi
   else
     row="$(_find_row_by_selector "${state_json}" "${selector}")"
     if [[ -n "${row}" && "$(printf '%s' "${row}" | jq -r '.state // ""')" != "READY" && "$(printf '%s' "${row}" | jq -r '.state // ""')" != "ATTACHED" && "${ATTACH_WHEN_NOT_READY}" == "1" ]]; then
-      SW session attach --selector "${selector}" >/dev/null 2>&1 || true
-      row="$(_wait_console_row "${selector}")"
+      if _attach_and_wait_console_row "${selector}"; then
+        :
+      fi
+      row="${_ATTACH_WAIT_ROW}"
+      if [[ "${_ATTACH_WAIT_STATE_REFRESHED}" == "1" ]]; then
+        state_json="${_ATTACH_WAIT_STATE_JSON}"
+      fi
     fi
   fi
 
@@ -407,6 +476,10 @@ fi
 if [[ -n "${MINICOM_RAW_DEVICE:-}" ]]; then
   _exec_minicom "${MINICOM_RAW_DEVICE}" "RAW" "$@"
   exit $?
+fi
+
+if [[ "${_ATTACH_WAIT_FAILURE_REPORTED}" == "1" && "${MINICOM_WAIT_READY}" != "1" ]]; then
+  exit 2
 fi
 
 reprobe_row=""
