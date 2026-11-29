@@ -813,6 +813,23 @@ def test_l1_lock_frozen_set_excludes_capability_gated() -> None:
             assert not flagged, f"{set_id}.windows 含能力 SKIP 案例（須自凍結集合移除）：{flagged[:5]}"
 
 
+@pytest.mark.memory_only
+def test_linux_l1_sets_exclude_windows_native_nodeids() -> None:
+    """Linux L1 必要集合不得收錄 Windows 原生限定模組的節點。"""
+    lock = json.loads(Path("tests/acceptance/l1_required.lock.json").read_text(encoding="utf-8"))
+    windows_module = "tests/contract_blackbox/slice21/test_windows_nocom.py::"
+    violations = {
+        f"{set_id}.linux": sorted(
+            nodeid for nodeid in platform_sets["linux"]["nodeids"]
+            if nodeid.startswith(windows_module)
+        )
+        for set_id, platform_sets in lock["sets"].items()
+        if "linux" in platform_sets
+        and any(nodeid.startswith(windows_module) for nodeid in platform_sets["linux"]["nodeids"])
+    }
+    assert not violations, f"Linux L1 必要集合含 Windows 原生 nodeid：{violations}"
+
+
 def _rust_ignored_tests() -> set[tuple[str, str | None, str]]:
     """掃描 crates/*/ 原始碼中帶 `#[ignore…]`（含 `cfg_attr(…, ignore…)`，保守視為 ignored）的測試函式。
 
