@@ -30,7 +30,7 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 | `serialwrap_exe` | `~/.local/bin/serialwrap` | **pinned 部署版 CLI**。case 一律走此絕對路徑，不吃 venv PATH（#154 防線） |
 | `bench_lock_path` | Linux：`~/.local/state/serialwrap/bench.lock`；Windows：必填 | regression、reliability 與 wifi_llapi 共用的跨工具 bench lock |
 | `human_frontend` | `auto` | `auto` 在 POSIX 選 tmux/minicom，在 Windows 選 loopback Telnet；亦可指定 `tmux` 或 `telnet` |
-| `com0com_control_argv` | 未設定 | F4 issue 300 的 owner-provided helper argv；缺少時 `f4-usb-fast-reattach` 以 SKIP 結束，不算 PASS |
+| `com0com_control_argv` | 未設定 | F4 issue 300 的 owner-provided helper argv；須只操作指定 pair，且 `reconnect` 必須冪等，讓 disconnect 逾時／失敗後的 finally 清理可安全重試；缺少時 `f4-usb-fast-reattach` 以 SKIP 結束，不算 PASS |
 | `cross_os_probe_argv` | `[]` | regression 根組態與 reliability 的 `serialwrap_reliability` 區段皆可設定；輸出須有 `sessions` 陣列，依實體 serial／`device_by_id` 比對，不依賴 COM 編號；持有時拒跑，無法確認時記錄守衛狀態（OD-10） |
 | `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則記 SKIP（`destructive_gated`） |
 | `boards` | COM0=prpl、COM1=bcm | bench 板卡（com／alias／serial／platform） |
@@ -89,7 +89,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
-| `f4-usb-fast-reattach` | F4 | 同一裝置快照下觀察 `DETACHED`／`ATTACH_FAILED:FileNotFoundError`，重接 COM20:COM21 後必須觀察 reprobe 次數增加、自動回 READY 並完成 `command.submit`；未命中 NotFound 窗口記 SKIP，不得算 PASS | TestPilot（`allow_destructive: true`，設定 `com0com_control_argv` helper 控制 COM20:COM21，保留 COM22:COM23）；以 `--case` 單獨執行 | BLOCKED-OWNER（需 owner／指定 com0com bench 實跑） |
+| `f4-usb-fast-reattach` | F4 | 先以 manager `device.list` 唯一比對 OS COM20 的 `real_path`，再以該裝置唯一對應的 session selector 觀察 `DETACHED`／`ATTACH_FAILED:FileNotFoundError`；斷線及恢復期間保存完整 `(by_id, real_path)` 清單與 session 狀態。只有清單持續相同、沒有取樣空窗且同一 session 回到 READY 並完成 `command.submit` 才能 PASS；`reprobe_attempts` 僅作補充證據（READY 會重設計數）。未命中 NotFound 窗口記 SKIP，裝置清單變更或證據不足不得算 PASS | TestPilot（`allow_destructive: true`，設定 `com0com_control_argv` helper 控制 COM20:COM21，保留 COM22:COM23）；以 `--case` 單獨執行 | BLOCKED-OWNER（需 owner／指定 com0com bench 實跑） |
 | `f10-release-drain-receipt` | F10 | `device release` 的 ok 回條只在 handle 關閉後送出（外部 `open(tty)` 成功時間 ≤ 回應時間，否則 FAIL `release_receipt_before_handle_close`） | TestPilot（`allow_destructive: true`）；非 root 執行 | BLOCKED-OWNER（Stage 0 bench） |
 | `f10-release-aborts-inflight-command` | F10 | 長命令在途時 release，`COMMAND_ABORTED_IN_FLIGHT`；同 cmd_id 的 TX 重複出現 → FAIL `resend_detected` | 同上 | BLOCKED-OWNER |
 | `f5-deferred-dropped-after-reboot` | F5 | agent 命令在途時鍵入的舊按鍵，於 reboot（上下文失效）後不回放；對照組（未 reboot）須回放，否則 SKIP `insufficient_evidence` | tmux＋minicom（`requires: tmux`），`destructive=True` | BLOCKED-OWNER |
