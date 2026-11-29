@@ -29,6 +29,10 @@ def sandbox_probe(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path]:
     script = repo / "scripts" / "rust" / "blackbox_sandbox.sh"
     script.parent.mkdir(parents=True)
     shutil.copyfile(SANDBOX_SCRIPT, script)
+    shutil.copyfile(
+        REPO / "scripts" / "rust" / "ci_thin_bundle_pair_plugin.py",
+        repo / "scripts" / "rust" / "ci_thin_bundle_pair_plugin.py",
+    )
 
     preparer = repo / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py"
     preparer.parent.mkdir(parents=True)
@@ -43,6 +47,50 @@ def sandbox_probe(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path]:
         "with open(__import__('os').environ['SW_TEST_PREP_COUNT'], 'a') as stream:\n"
         "    stream.write('prepared\\n')\n"
         "print(json.dumps({'prepared': True}))\n",
+        encoding="utf-8",
+    )
+
+    pair_tests = repo / "tests" / "contract_blackbox"
+    (pair_tests / "conftest.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def update_bundles():\n"
+        "    return {}\n",
+        encoding="utf-8",
+    )
+    (pair_tests / "test_cli_mgmt_update.py").write_text(
+        "import pytest\n\n"
+        "pytestmark = pytest.mark.posix_only\n\n"
+        "@pytest.mark.rust_only\n"
+        "def test_update_rollback_ab_isolated(update_bundles):\n"
+        "    pass\n\n"
+        "def test_fresh_install_blackbox():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (pair_tests / "test_s24_update_rollback.py").write_text(
+        "import pytest\n\n"
+        "pytestmark = pytest.mark.posix_only\n\n"
+        "@pytest.mark.parametrize('stage', ['before_probe', 'after_probe'])\n"
+        "@pytest.mark.posix_pty\n"
+        "def test_rollback_refuses_while_push(stage, update_bundles):\n"
+        "    pass\n\n"
+        "@pytest.mark.parametrize('phase', ['update', 'rollback'])\n"
+        "def test_rollback_force_refuses_while_flashing(phase, update_bundles):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (pair_tests / "test_cli_mgmt_l15.py").write_text(
+        "import pytest\n\n"
+        "pytestmark = pytest.mark.posix_only\n\n"
+        "@pytest.mark.case\n"
+        "def test_update_busy_l15_zero_tx(update_bundles):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (pair_tests / "test_blackbox_sandbox_pair.py").write_text(
+        "def test_unrelated_case():\n"
+        "    pass\n",
         encoding="utf-8",
     )
 

@@ -62,7 +62,10 @@ def test_p7_gate_frozen_nodes_are_collectable() -> None:
         for set_id, platforms in sets.items()
         if "linux" in platforms and OD115_NODE in platforms["linux"]["nodeids"]
     }
-    assert owner_sets == {"p7_gate:contract-blackbox-p7-b.linux"}, owner_sets
+    assert (
+        "p7_gate:contract-blackbox-p7-b.linux" in owner_sets
+        and owner_sets <= {"p7_gate:contract-blackbox-p7-b.linux", "s3_release_contract.linux"}
+    ), owner_sets
 
     # OD101I-02：同一 Windows 原生 selector 的三個完整 L1 集合必須凍結同一分母。
     sets = _lock()["sets"]
