@@ -8199,7 +8199,8 @@ impl SessionCore {
                     continue;
                 }
                 capture.add_chunk(chunk, BG_CAPTURE_MAX_BYTES);
-                capture.last_activity = now;
+                // OpFinished 可先於 reader 已接收、但尚未 dispatch 的 RX；活動時間不可倒退到終態之前。
+                capture.last_activity = capture.last_activity.max(now);
                 capture.last_seq = wal_seq;
             }
         }

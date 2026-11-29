@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::bounded;
 use support::*;
 use sw_core::capture::{BG_CAPTURE_MAX_BYTES, BackgroundCapture};
-use sw_core::mailbox::{ControlEvent, OpenFailure};
+use sw_core::mailbox::{ControlEvent, DataEvent, OpenFailure};
 use sw_core::op_runner::{OpOutcome, extract_command_stdout};
 use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::tx_writer::OpId;
 use sw_pal::fakes::serial::FakeWriteStep;
+use sw_pal::Clock;
 use sw_pal::traits::PalError;
 use sw_proto::pycompat::{PyErr, clean_text};
 use sw_proto::pyjson::{PyDict, PyValue};
@@ -3600,6 +3601,74 @@ fn i309_background_capture_excludes_rx_received_after_quiet_deadline() {
     assert_ne!(tail["last_seq"], initial_last_seq);
     assert_eq!(tail["last_seq"], before_cutoff_seq);
     assert_ne!(tail["last_seq"], after_cutoff_seq);
+}
+
+#[test]
+fn i309_background_capture_queued_earlier_rx_does_not_rewind_terminal_time() {
+    let profile = SHELL_PROFILE.replace(
+        "    timeout_s: 2.0\n",
+        "    timeout_s: 2.0\n    quiet_window_s: 1.0\n",
+    );
+    assert_eq!(profile_of(&profile).template.quiet_window_s, 1.0);
+    let mut h = CoreHarness::new(&profile);
+    h.to_ready();
+    let id = harness_bg_done(&mut h, "i309-terminal-time-order");
+
+    // OpFinished 已 dispatch；下一筆 RX 的 reader 時間早於終態，但它較晚才 dispatch。
+    let terminal_at = h.clock.mono_ns();
+    let epoch = h.epoch();
+    let queued_at = terminal_at.saturating_sub(1_000_000_000);
+    let queued_bytes = b"QUEUED-BEFORE-TERMINAL-DISPATCH\r\n";
+    h.rx.append(queued_bytes, queued_at, epoch, 1);
+    h.data(DataEvent::UartRxChunk {
+        epoch,
+        rx_seq: 1,
+        received_at: queued_at,
+        wal_seq: 41,
+        bytes: queued_bytes.to_vec(),
+    });
+
+    // 終態後 0.5 秒仍在 quiet window 內，這筆 RX 必須被 capture。
+    h.clock.advance(Duration::from_millis(500));
+    let after_queued_before_window_tick = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("result-tail after queued earlier RX and tick");
+    assert_eq!(
+        after_queued_before_window_tick["status"],
+        PyValue::from("active")
+    );
+    let within_window_bytes = b"WITHIN-TERMINAL-QUIET-WINDOW\r\n";
+    let within_window_at = h.clock.mono_ns();
+    h.rx.append(within_window_bytes, within_window_at, epoch, 2);
+    h.data(DataEvent::UartRxChunk {
+        epoch,
+        rx_seq: 2,
+        received_at: within_window_at,
+        wal_seq: 42,
+        bytes: within_window_bytes.to_vec(),
+    });
+    let before_deadline = h
+        .rpc(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 10,
+        })
+        .expect("result-tail before deadline");
+    assert_eq!(before_deadline["status"], PyValue::from("active"));
+    assert_eq!(before_deadline["last_seq"], PyValue::from(42));
+    let PyValue::List(chunks) = &before_deadline["chunks"] else {
+        panic!("chunks 應為 list：{before_deadline:?}");
+    };
+    let text = chunks
+        .iter()
+        .map(|chunk| chunk.as_str().expect("chunk 為文字"))
+        .collect::<String>();
+    assert!(text.contains("QUEUED-BEFORE-TERMINAL-DISPATCH"));
+    assert!(text.contains("WITHIN-TERMINAL-QUIET-WINDOW"));
 }
 
 #[test]
