@@ -951,8 +951,8 @@ fn dispatch(
             }
         }
     }
-    // Guard registration is derived only from the completed transition output. Timeout decisions
-    // cannot observe this dispatch halfway through because `dispatch_guard` still reserves the step.
+    // 守衛的登記只取自已完成的狀態轉移輸出；`dispatch_guard` 仍佔住這一步，
+    // 逾時判定因此觀察不到 dispatch 做到一半的狀態。
     exec.prepare_effects(&dispatch_effects);
     drop(dispatch_guard);
     if let Some((reply, message)) = panic_reply {
