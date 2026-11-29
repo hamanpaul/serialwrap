@@ -4,6 +4,9 @@
 //! `HUMAN_TX_BACKLOG_MAX_BYTES`）。actor 對 pump 只 `try_send`（容量 1），pump thread 可阻塞送 TxWriter。
 
 use std::collections::VecDeque;
+#[cfg(feature = "test-fakes")]
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
@@ -11,6 +14,7 @@ use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
 
 use crate::mailbox::ControlEvent;
+use crate::human_console::hub::HubStatus;
 use crate::tx_writer::{TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{HumanInFlightGuard, RxShared};
 
@@ -235,6 +239,18 @@ impl HumanTxPump {
         rx: std::sync::Arc<RxShared>,
         control: Sender<ControlEvent>,
     ) -> HumanTxPump {
+        Self::spawn_with_progress(com, tx, rx, control, None)
+    }
+
+    pub fn spawn_with_progress(
+        com: &str,
+        tx: TxWriterHandle,
+        rx: std::sync::Arc<RxShared>,
+        control: Sender<ControlEvent>,
+        progress: Option<Arc<HubStatus>>,
+    ) -> HumanTxPump {
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = progress;
         let (sender, receiver) = bounded::<PumpItem>(1);
         let pump_rx = std::sync::Arc::clone(&rx);
         let join = std::thread::Builder::new()
@@ -248,6 +264,10 @@ impl HumanTxPump {
                     };
                     #[cfg(feature = "test-fakes")]
                     rx.human_pump_after_take_for_test();
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_pump_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let (reply, report_rx) = bounded::<TxReport>(1);
                     let job = TxJob {
                         permit: permit.clone(),
@@ -255,6 +275,10 @@ impl HumanTxPump {
                         reply,
                         aggregate: None,
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let queued = rx.with_human_submit_gate(
                         &mut in_flight,
                         job,
@@ -268,7 +292,27 @@ impl HumanTxPump {
                             .unwrap_or_else(|| not_submitted(&permit)),
                         Err(_) => not_submitted(&permit),
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_sub(1, Ordering::AcqRel);
+                        status
+                            .human_tx_pump_completed
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
                     drop(in_flight);
+                    #[cfg(feature = "test-fakes")]
+                    {
+                        let sent = control
+                            .send(ControlEvent::HumanTxCompleted { tag, report })
+                            .is_ok();
+                        if let Some(status) = &progress {
+                            status.human_tx_pump_in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if !sent {
+                            break;
+                        }
+                    }
+                    #[cfg(not(feature = "test-fakes"))]
                     if control
                         .send(ControlEvent::HumanTxCompleted { tag, report })
                         .is_err()

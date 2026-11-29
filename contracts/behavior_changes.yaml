@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 46
+revision: 47
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -403,6 +403,32 @@ changes:
     case_ids: ["bc19-missing-unlock-visible-prompt-ready"]
     compatibility_impact: "Rust 0.5.1 的 console_unlock profile 缺 secret 時，不再必然阻止已解鎖且目前 shell prompt 可見的 console 經既有 post_login_cmd／ready_probe、nonce 與 prompt 驗證進入 READY；不送帳密或 unlock secret。沒有目前合格 prompt 時立即維持 CREDENTIALS_UNRESOLVED 且零 TX，不送空行；之後 RX 不會自動解除終態，需 human console 先送 Enter 喚出 prompt，再手動 attach/recover。Python 0.4.x 基線不變。有 secret 時既有空行、延遲 prompt、靜默與送 secret 前保護順序不變。"
     approval_conditions: "依 OD-111、OD-112 與 rulings/v051.md 的 i268 定案：只被動辨識目前 prompt；未見 prompt 零 TX；候選 prompt 經 idle 等待與重驗後才走既有 READY 驗證；READY 必須 nonce 加 prompt；保留原缺 secret／無 RX 的立即返回與零 TX 斷言。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-20"
+    kind: "BC"
+    title: "初次登入 readiness 失敗保留 UART bridge 供人工處理"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 47
+    spec_refs: ["issue-227", "OD-111", "OD-112"]
+    reconciliation_refs: ["issue-227"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P6", "P7"]
+    case_ids: ["bc20-login-failure-retains-bridge", "bc20-human-probe-arbitration", "bc20-reprobe-same-bridge"]
+    compatibility_impact: "Rust 0.5.1 初次 attach 的 LoginOutcome::Failed 僅在精確核准的 readiness 錯誤且同一 run、epoch 與 bridge 仍有效時保留原 bridge，採納 generation 一次，停在 ATTACHED 並保留 last_error／last_error_detail；RX 繼續，agent 命令仍以 SESSION_NOT_READY 零 TX 拒絕。A 類裁決節點 login_failure_detaches_after_receipt 與 post_login_cmd_without_shell_prompt_does_not_reach_ready 改驗 ATTACHED、原 epoch／bridge generation、診斷保留、零 drain／重新開埠與零額外 TX；df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready 驗原 bridge 持續重探、既有退避與 attempts，且 nonce 回顯及 prompt 成功後才 READY。以上 Rust 期望不改凍結 Python 分支的 DETACHED 基線。human console 可經 broker 接入；自動重探仍沿用既有錯誤資格、RX idle、退避與共同 10 次預算，human-active 時不啟動或扣次。probe 在途才接入的 human 輸入走既有有界 deferred buffer，受 run／epoch／generation 綁定的 TX guard 阻止交錯；人工登入後可用非 force session recover 在原 bridge 上重新 probe，只有 nonce 與 prompt 驗證成功才進 READY。未知 Failed、Raised、部分／不明 TX、開埠失敗、UartIoError 與拔除仍沿既有停止流程。Python 0.4.x baseline 維持原行為，不宣稱等價。出貨的 minicom_router.sh 在 attach 等待失敗後重查最新 session 並輸出 selector、state、last_error 與 retry 診斷；最新 session 為 ATTACHED／READY 時仍走 broker console，否則以非零狀態結束（明確設定的 raw route 與 MINICOM_WAIT_READY=1 仍依既有選項處理），不新增自動直開 UART fallback。"
+    approval_conditions: "依 OD-111、OD-112 與 2026-11-24 編排者 D1～D7 定案；D6 只核准逐名更新 login_failed_detach_does_not_bump、df27_failed_login_drains_then_retries_to_ready 與 latency-noise fixture 的 Rust 分支並保留 nodeid，Python 分支仍精確要求 DETACHED。精確保留錯誤集合、原 bridge／epoch、無 drain／重新開埠、ATTACHED／診斷、agent 零 TX、既有退避與預算、nonce 成功門檻皆有 Cargo L1 覆蓋；不改 Python golden、錯誤碼、狀態、RPC／CLI schema 或 tests/acceptance/cases.yaml 案例分母。出貨 wrapper 的 attach/wait failure 使用 fake CLI／minicom 隔離 harness 覆蓋 explicit 與 default selector、最新 session 診斷、ATTACHED broker console、transport failure、MINICOM_WAIT_READY opt-in 與終止失敗的非零退出；七個 pytest nodeid 以 Linux L1 add-only 加入必要集合，測試位於 tests/test_minicom_router_login_failure.py。"
     related_decisions: ["OD-111", "OD-112"]
   - id: "BC-21"
     kind: "BC"
@@ -2179,8 +2205,8 @@ changes:
     ab_participation: "diff"
     phases: ["P7"]
     case_ids: ["df27-python-post-login-timeout-stays-detached", "df27-rust-post-login-timeout-reprobes-ready"]
-    compatibility_impact: "Python 基線（sw_core/session_manager.py:2112-2136）：post_login_cmd 逾時回 POST_LOGIN_CMD_TIMEOUT 後，session 進入 DETACHED 且不重探（_is_reprobe_prompt_error() 不含此碼，負載高時 session 持續離線）；Rust daemon 依 OD-81 修正，將 POST_LOGIN_CMD_TIMEOUT 納入既有退避重探資格，與其他可重探登入錯誤相同走 2／4／8／15 s 間隔重探並推進回 READY。對外差異：同一逾時情境下 Python 維持 DETACHED、不重探，Rust 沿用退避重探並回 READY。證據位置：tests/contract_blackbox/test_p7_latency_noise.py、crates/sw-core/tests/reprobe.rs、crates/sw-core/tests/session_core_reprobe_p7.rs。"
-    approval_conditions: "登入後命令逾時後：Python 維持 DETACHED、錯誤碼 POST_LOGIN_CMD_TIMEOUT 不變且無新增重探 TX；Rust 依現有退避規則重探並回到 READY，清除 last_error 並完成 ready_probe nonce 確認；重探不消耗非預期 attempts、守衛 boot quiet／boot evidence，拒絕期間請求零 TX。"
+    compatibility_impact: "Python 基線（sw_core/session_manager.py:2112-2136）：post_login_cmd 逾時回 POST_LOGIN_CMD_TIMEOUT 後，session 進入 DETACHED 且不重探（_is_reprobe_prompt_error() 不含此碼，負載高時 session 持續離線）；Rust daemon 依 OD-81 修正，將 POST_LOGIN_CMD_TIMEOUT 納入既有退避重探資格，與其他可重探登入錯誤相同走 2／4／8／15 s 間隔重探並推進回 READY。BC-20 依 D6 取代 Rust 必須拆橋再開的描述：核准 readiness 失敗保留原 bridge 與 epoch，後續仍沿既有退避重探；Python 分支仍維持 DETACHED、不重探。證據位置：tests/contract_blackbox/test_p7_latency_noise.py、crates/sw-core/tests/reprobe.rs、crates/sw-core/tests/session_core_reprobe_p7.rs。"
+    approval_conditions: "登入後命令逾時後：Python 維持 DETACHED、錯誤碼 POST_LOGIN_CMD_TIMEOUT 不變且無新增重探 TX；Rust 依現有退避規則重探並回到 READY，清除 last_error 並完成 ready_probe nonce 確認；重探不消耗非預期 attempts、守衛 boot quiet／boot evidence，拒絕期間請求零 TX。BC-20 只改核准 readiness failure 的 bridge 生命週期，DF-27 的重試資格與退避不變。"
     related_decisions: ["OD-81"]
 pending_owner_confirmations: []
 safety_invariants:

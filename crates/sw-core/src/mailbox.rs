@@ -40,6 +40,9 @@ pub enum DataEvent {
     ConsoleInputBytes { client_id: String, client_lifetime: u64, input_epoch: u64, bytes: Vec<u8> },
     /// P6 增補 #7（07 D-17(3)）：與同 client 輸入走同一條 data lane，不得超車尚未處理的輸入。
     ConsoleDisconnected { client_id: String, client_lifetime: u64 },
+    /// 測試用：確認此前排入 data lane 的事件及其 effects 已由 actor 處理。
+    #[cfg(feature = "test-fakes")]
+    TestBarrier { reply: Sender<()> },
 }
 
 /// 控制 lane 事件。
@@ -147,6 +150,16 @@ pub enum ControlEvent {
     ConsoleScan { scan: ConsoleScanSnapshot, source: ScanSource },
     /// P6 增補 #8（07 D-15(5)）：human TX pump 的結算。
     HumanTxCompleted { tag: HumanTxTag, report: TxReport },
+    /// 測試用：回報 actor lane 與 mailbox 是否已靜止；正式建置不含此事件。
+    #[cfg(feature = "test-fakes")]
+    TestHumanLaneSnapshot { reply: Sender<HumanLaneSnapshot> },
+    /// 測試用：在 actor lane 建立一筆在途工作與一筆 backlog，驗證完成事件衍生的後續工作。
+    #[cfg(feature = "test-fakes")]
+    TestHumanLaneSeed {
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+        reply: Sender<bool>,
+    },
     /// P8 Task 8：FlashCoordinator 以 `probe_id` 要求進入認線 probe 窗口（fence `Probe(probe_id)`、human 輸入丟棄）。
     FlashSyncProbeStart { probe_id: ProbeId, reply: FlashReply<Result<ProbeGrant, FlashReject>> },
     /// P8 Task 8：未匹配（逾時、取消、未命中）時解除**同一** probe 的窗口；其他 probe 的事件忽略。
@@ -193,6 +206,15 @@ pub enum ControlEvent {
     /// S2-PAR-wp510r: 測試注入 actor panic
     #[cfg(feature = "test-fakes")]
     ArmPanic { count: u8 },
+}
+
+/// `test-fakes` 下 actor 對 human TX lane 的快照。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HumanLaneSnapshot {
+    pub mailbox_empty: bool,
+    pub backlog_empty: bool,
+    pub lane_in_flight_empty: bool,
 }
 
 /// `ControlEvent::RetireResult` 的內容（設計 §3.1.4 W1 第 5 步）。
@@ -454,6 +476,19 @@ impl Mailbox {
     #[cfg(feature = "test-fakes")]
     pub fn control_waiting(&self) -> bool {
         !self.safety_rx.is_empty() || !self.control_rx.is_empty() || !self.drain_barriers.is_empty() || !self.stopped.is_empty()
+    }
+
+    /// 測試用：包含 lane channel 與 mailbox 內部暫存佇列的完整待處理狀態。
+    #[cfg(feature = "test-fakes")]
+    pub fn has_pending_for_test(&self) -> bool {
+        !self.safety_rx.is_empty()
+            || !self.control_rx.is_empty()
+            || !self.data_rx.is_empty()
+            || !self.stash.is_empty()
+            || self.pending_control.is_some()
+            || !self.deferred_control.is_empty()
+            || !self.drain_barriers.is_empty()
+            || !self.stopped.is_empty()
     }
 
     /// 測試用（Task 12b 延遲探針）：data lane 目前積壓筆數。

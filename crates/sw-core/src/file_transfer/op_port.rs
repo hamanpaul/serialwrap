@@ -62,7 +62,8 @@ fn classify(reject: FenceReject) -> RejectReason {
         | FenceReject::FsmMismatch
         | FenceReject::HumanAdmissionClosed
         | FenceReject::InputStale
-        | FenceReject::ReplayRevoked => RejectReason::Other,
+        | FenceReject::ReplayRevoked
+        | FenceReject::LoginProbeActive => RejectReason::Other,
     }
 }
 

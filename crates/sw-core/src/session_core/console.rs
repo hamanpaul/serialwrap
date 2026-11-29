@@ -91,6 +91,45 @@ impl SessionCore {
         &mut self.human
     }
 
+    /// `test-fakes`：建立一筆在途 human TX 與一筆同源 backlog，供完成回報交錯測試使用。
+    #[cfg(feature = "test-fakes")]
+    pub fn seed_human_lane_for_test(
+        &mut self,
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+    ) -> Option<Vec<Effect>> {
+        let client_id = self.human.primary_client_id.clone()?;
+        let client_lifetime = self.human.consoles.get(&client_id)?.client_lifetime;
+        let input_epoch = self.generations.input_epoch;
+        let mut effects = Vec::new();
+        let first_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id: client_id.clone(),
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: first.len(),
+        };
+        self.emit_human_tx(first_tag, None, first, &mut effects);
+        let backlog_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id,
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: backlog.len(),
+        };
+        self.push_backlog(
+            BacklogItem {
+                tag: backlog_tag,
+                payload: backlog,
+                kind: BacklogKind::Input,
+            },
+            &mut effects,
+        );
+        Some(effects)
+    }
+
     /// 測試用：DeferredBuffer 附加（D-02：產品路徑不得直接操作 deferred）。
     #[cfg(feature = "test-fakes")]
     pub fn seed_deferred_for_test(&mut self, client_id: &str, bytes: &[u8]) {
@@ -574,6 +613,18 @@ impl SessionCore {
             self.warn_drop(client_id, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
+        if self.deps.fence.with(|f| {
+            f.login_probe_guard
+                .is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
+        }) {
+            let current_epoch = self.generations.input_epoch;
+            let outcome = self
+                .human
+                .deferred_mut()
+                .append(client_id, lifetime, input_epoch, current_epoch, &bytes);
+            self.defer_outcome_warn(client_id, outcome, &mut fx);
+            return fx;
+        }
         if self.human.lane.is_busy_for(client_id) {
             // D-15(2)：同源順序
             let seq = self.human.lane.next_seq();
@@ -596,6 +647,37 @@ impl SessionCore {
             return fx;
         }
         self.route_console_input(client_id, lifetime, input_epoch, bytes, now, &mut fx);
+        fx
+    }
+
+    /// BC-20：probe 收尾後把 probe 期間擷取的輸入交回既有 raw／line 路由。
+    pub(super) fn route_login_probe_deferred(&mut self, now: Mono) -> Vec<Effect> {
+        let epoch = self.generations.input_epoch;
+        let items = self.human.take_replay(epoch);
+        let mut fx = Vec::new();
+        for item in items {
+            match self.human.ownership.route_input(&item.client_id, now) {
+                InputRoute::Raw { .. } => {
+                    if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
+                        self.human.replay_after_revoked = true;
+                        self.human
+                            .deferred_mut()
+                            .restore_front(vec![(item, epoch)], epoch);
+                    } else {
+                        // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
+                        self.submit_replays(vec![item], &mut fx);
+                    }
+                }
+                _ => self.route_console_input(
+                    &item.client_id,
+                    item.client_lifetime,
+                    epoch,
+                    item.bytes,
+                    now,
+                    &mut fx,
+                ),
+            }
+        }
         fx
     }
 
@@ -974,6 +1056,7 @@ impl SessionCore {
 
     /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉全部 console。
     pub(super) fn human_phase1(&mut self, kind: &StopKind, fx: &mut Vec<Effect>) {
+        self.deps.fence.with(|f| f.login_probe_guard = None);
         self.revoke_replay();
         self.deps.fence.with(|f| f.replay_auth = None);
         self.human.replay_hold = None;

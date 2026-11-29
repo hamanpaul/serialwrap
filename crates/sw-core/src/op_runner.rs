@@ -515,7 +515,8 @@ pub fn reject_reason(reject: FenceReject) -> &'static str {
         // 07 D-03：只對 HumanRaw／HumanReplay 產生，op TX 不會遇到；取 Python human_raw 拒絕字串。
         FenceReject::HumanAdmissionClosed
         | FenceReject::InputStale
-        | FenceReject::ReplayRevoked => "stale_owner_gen",
+        | FenceReject::ReplayRevoked
+        | FenceReject::LoginProbeActive => "stale_owner_gen",
     }
 }
 
