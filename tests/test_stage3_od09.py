@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +49,26 @@ def _index_with_entry(item_id: str, *, platform: str, started_at: str) -> dict:
 
 def _json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def _checkpoint_bytes(ledger: Path, raw: bytes) -> bytes:
+    return (
+        json.dumps(
+            {
+                "format_version": 1,
+                "ledger_path": str(ledger.resolve()),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "records": len([line for line in raw.split(b"\n") if line.strip()]),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _directory_bytes(directory: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}
 
 
 def _write_ledger(path: Path, rows: list[dict]) -> Path:
@@ -411,6 +432,131 @@ def test_earliest_candidate_start_rejects_missing_ledger_and_index_entries(tmp_p
     with pytest.raises(HarnessError) as index_error:
         consumer.earliest_candidate_start({}, ledger_path=empty_ledger)
     assert index_error.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+
+
+@pytest.mark.parametrize("collision", ["ledger", "lock", "temporary"])
+def test_consumer_checkpoint_path_collisions_fail_without_file_changes(tmp_path, collision):
+    """consumer 的檢查點必須與帳本、sidecar 鎖及暫存檔名稱隔離。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    directory = tmp_path / collision
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    if collision == "ledger":
+        checkpoint = ledger
+    elif collision == "lock":
+        checkpoint = lock
+        checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    else:
+        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+        checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    before = _directory_bytes(directory)
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert _directory_bytes(directory) == before
+
+
+def test_consumer_checkpoint_hardlink_to_lock_fails_without_file_changes(tmp_path):
+    """檢查點與 sidecar 鎖互為硬連結時，consumer 在讀取前拒收。"""
+    directory = tmp_path / "hardlink"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    lock.write_bytes(_checkpoint_bytes(ledger, history))
+    checkpoint = directory / "checkpoint-hardlink.json"
+    os.link(lock, checkpoint)
+    before = _directory_bytes(directory)
+
+    from tools.stage3.reason_codes import HarnessError
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert _directory_bytes(directory) == before
+
+
+def test_consumer_checkpoint_symlink_to_lock_fails_without_file_changes(tmp_path):
+    """指向 sidecar 鎖的檢查點符號連結依能力建立，成功建立後必須拒收。"""
+    directory = tmp_path / "symlink"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    lock.write_bytes(_checkpoint_bytes(ledger, history))
+    checkpoint = directory / "checkpoint-symlink.json"
+    try:
+        checkpoint.symlink_to(lock)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    before = _directory_bytes(directory)
+
+    from tools.stage3.reason_codes import HarnessError
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert _directory_bytes(directory) == before
+
+
+def test_consumer_checkpoint_case_alias_of_lock_matches_filesystem_capability(tmp_path):
+    """大小寫別名只在檔案系統不分大小寫時視為 sidecar 鎖碰撞。"""
+    directory = tmp_path / "case-alias"
+    directory.mkdir()
+    probe = directory / "CaseProbe"
+    probe.write_bytes(b"probe")
+    insensitive = probe.with_name("caseprobe").exists() and os.path.samefile(
+        probe, probe.with_name("caseprobe")
+    )
+    probe.unlink()
+
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    checkpoint = lock.with_name(lock.name.swapcase())
+    checkpoint_bytes = _checkpoint_bytes(ledger, history)
+    checkpoint.write_bytes(checkpoint_bytes)
+    if not insensitive:
+        lock.write_bytes(b"separate case-sensitive lock path")
+    before = _directory_bytes(directory)
+
+    if insensitive:
+        from tools.stage3.reason_codes import HarnessError
+
+        with pytest.raises(HarnessError) as exc_info:
+            _consumer().earliest_candidate_start(
+                _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+            )
+        assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+        assert ledger.read_bytes() == history
+        assert _directory_bytes(directory) == before
+    else:
+        assert not os.path.samefile(checkpoint, lock)
+        assert _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        ) == "2026-11-21T10:46:00+00:00"
+        assert ledger.read_bytes() == history
+        assert _directory_bytes(directory) == before
 
 
 def test_earliest_candidate_start_reads_legacy_id_but_does_not_reclassify_it(tmp_path):

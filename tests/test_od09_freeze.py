@@ -6,6 +6,7 @@ import ast
 import copy
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -132,6 +133,26 @@ def _candidate_history_anchor_kwargs() -> dict[str, object]:
 def _checkpoint_kwargs(checkpoint: dict[str, object]) -> dict[str, object]:
     """把 registration 回傳的完整帳本檢查點轉成下一次呼叫的引數。"""
     return {"history_sha256": checkpoint["sha256"], "history_records": checkpoint["records"]}
+
+
+def _checkpoint_bytes_for(ledger: Path, raw: bytes) -> bytes:
+    return (
+        json.dumps(
+            {
+                "format_version": 1,
+                "ledger_path": str(ledger.resolve()),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "records": len([line for line in raw.split(b"\n") if line.strip()]),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _flat_directory_bytes(directory: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}
 
 
 def _empty_ledger_checkpoint_kwargs() -> dict[str, object]:
@@ -2162,3 +2183,375 @@ def test_candidate_ledger_hard_links_fail_closed_for_registration_and_consumer(t
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
     assert ledger.read_bytes() == ledger_before
     assert checkpoint.read_bytes() == checkpoint_before
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("collision", ["ledger", "lock", "temporary"])
+def test_init_candidate_ledger_rejects_checkpoint_path_collisions_before_writes(tmp_path, collision):
+    """初始化在建立 sidecar 鎖或複製歷史前拒收帳本及暫存路徑碰撞。"""
+    directory = tmp_path / collision
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    if collision == "ledger":
+        checkpoint = ledger
+    elif collision == "lock":
+        checkpoint = ledger.with_name(ledger.name + ".lock")
+    else:
+        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError):
+        _od09().init_candidate_ledger(ledger, checkpoint)
+
+    assert _flat_directory_bytes(directory) == before
+    assert not ledger.exists()
+    assert not checkpoint.exists()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("collision", ["ledger", "lock", "temporary"])
+def test_register_candidate_rejects_checkpoint_path_collisions_without_writes(tmp_path, collision):
+    """registration 在取得鎖前拒收檢查點與帳本、鎖檔及暫存檔名碰撞。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / collision
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    if collision == "ledger":
+        checkpoint = ledger
+    elif collision == "lock":
+        checkpoint = ledger.with_name(ledger.name + ".lock")
+        checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    else:
+        checkpoint = directory / ".candidate_longrun_starts.checkpoint.json.r4.tmp"
+        checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r4-collision",
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert ledger.read_bytes() == history
+    assert _flat_directory_bytes(directory) == before
+
+
+@pytest.mark.memory_only
+def test_init_checkpoint_case_alias_of_lock_matches_filesystem_capability(tmp_path):
+    """大小寫別名只在檔案系統不分大小寫時視為 sidecar 鎖碰撞。"""
+    directory = tmp_path / "case-alias"
+    directory.mkdir()
+    probe = directory / "CaseProbe"
+    probe.write_bytes(b"probe")
+    insensitive = probe.with_name("caseprobe").exists() and os.path.samefile(
+        probe, probe.with_name("caseprobe")
+    )
+    probe.unlink()
+
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    lock = ledger.with_name(ledger.name + ".lock")
+    checkpoint = lock.with_name(lock.name.swapcase())
+    before = _flat_directory_bytes(directory)
+
+    if insensitive:
+        with pytest.raises(ValueError):
+            _od09().init_candidate_ledger(ledger, checkpoint)
+        assert _flat_directory_bytes(directory) == before
+        assert not ledger.exists()
+        assert not checkpoint.exists()
+    else:
+        initialized = _od09().init_candidate_ledger(ledger, checkpoint)
+        assert initialized["ledger_checkpoint"] == {
+            "sha256": _LEGACY_CANDIDATE_HISTORY_SHA256,
+            "records": 2,
+        }
+        assert checkpoint.exists()
+        assert lock.exists()
+        assert not os.path.samefile(checkpoint, lock)
+
+
+@pytest.mark.memory_only
+def test_register_candidate_checkpoint_hardlink_to_lock_fails_without_writes(tmp_path):
+    """與 sidecar 鎖互為硬連結的檢查點須在追加前拒收。"""
+    import os
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "hardlink"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    lock.write_bytes(_checkpoint_bytes_for(ledger, history))
+    checkpoint = directory / "checkpoint-hardlink.json"
+    os.link(lock, checkpoint)
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r4-hardlink-collision",
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert ledger.read_bytes() == history
+    assert _flat_directory_bytes(directory) == before
+
+
+@pytest.mark.memory_only
+def test_register_candidate_checkpoint_symlink_to_lock_fails_without_writes(tmp_path):
+    """指向 sidecar 鎖的檢查點符號連結依能力建立，成功建立後必須拒收。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "symlink"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    lock.write_bytes(_checkpoint_bytes_for(ledger, history))
+    checkpoint = directory / "checkpoint-symlink.json"
+    try:
+        checkpoint.symlink_to(lock)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    before = _flat_directory_bytes(directory)
+
+    with pytest.raises(ValueError):
+        _od09().register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r4-symlink-collision",
+            started_at="2026-11-22T12:34:56+00:00",
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert ledger.read_bytes() == history
+    assert _flat_directory_bytes(directory) == before
+
+
+@pytest.mark.process_rpc
+def test_checkpoint_lock_collision_three_process_interleaving_fails_closed(tmp_path):
+    """重現鎖檔被檢查點原子替換後的三程序交錯，並驗證合法路徑仍只登記一次。"""
+    import os
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    collision_dir = tmp_path / "three-way-collision"
+    collision_dir.mkdir()
+    ledger = collision_dir / "candidate_longrun_starts.ndjson"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    lock = ledger.with_name(ledger.name + ".lock")
+    lock.write_bytes(_checkpoint_bytes_for(ledger, history))
+    checkpoint_before = lock.read_bytes()
+    ledger_before = ledger.read_bytes()
+
+    events = tmp_path / "three-way-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import contextlib
+        import json
+        import os
+        import sys
+        import time
+        from pathlib import Path
+
+        from realhw.acceptance import od09_freeze
+
+        role, events_name, acceptance_name, ledger_name, checkpoint_name = sys.argv[1:]
+        events = Path(events_name)
+        ledger = Path(ledger_name)
+        acceptance = Path(acceptance_name)
+
+        def mark(name):
+            (events / name).write_bytes(b"ready")
+
+        def wait_for_any(*names):
+            deadline = time.monotonic() + 30
+            while not any((events / name).exists() for name in names):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("跨程序同步屏障逾時")
+                time.sleep(0.005)
+
+        original_lock = od09_freeze._ledger_lock
+        original_replace = od09_freeze._replace_checkpoint
+        original_read = od09_freeze.read_candidate_ledger
+        lock_path = ledger.with_name(ledger.name + ".lock")
+        preopened = None
+
+        def acquire(handle):
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+        def release(handle):
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+        if role == "B":
+            preopened = lock_path.open("a+b")
+            mark("b-opened-old-inode")
+            wait_for_any("a-locked", "a-finished")
+
+            @contextlib.contextmanager
+            def held_old_inode(_ledger_path):
+                mark("b-attempting-old-lock")
+                acquire(preopened)
+                try:
+                    yield
+                finally:
+                    release(preopened)
+
+            od09_freeze._ledger_lock = held_old_inode
+        elif role == "A":
+            @contextlib.contextmanager
+            def observed_lock(path):
+                with original_lock(path):
+                    mark("a-locked")
+                    yield
+
+            def observed_replace(*args, **kwargs):
+                wait_for_any("b-attempting-old-lock")
+                result = original_replace(*args, **kwargs)
+                mark("a-replaced-checkpoint-lock")
+                return result
+
+            od09_freeze._ledger_lock = observed_lock
+            od09_freeze._replace_checkpoint = observed_replace
+        elif role == "C":
+            @contextlib.contextmanager
+            def after_replace_lock(path):
+                wait_for_any("a-replaced-checkpoint-lock", "a-finished")
+                with original_lock(path):
+                    yield
+
+            od09_freeze._ledger_lock = after_replace_lock
+
+        if role in {"B", "C"}:
+            def synchronized_read(*args, **kwargs):
+                rows = original_read(*args, **kwargs)
+                mark("read-" + role)
+                wait_for_any("read-B", "read-C")
+                return rows
+
+            od09_freeze.read_candidate_ledger = synchronized_read
+
+        if role == "C":
+            wait_for_any("a-replaced-checkpoint-lock", "a-finished")
+
+        try:
+            result = od09_freeze.register_candidate_start(
+                acceptance,
+                item_id="S1B-L3-MIXED-48H-WINDOWS",
+                platform="windows",
+                run_id="first" if role == "A" else "same",
+                started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=ledger,
+                checkpoint_file=Path(checkpoint_name),
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        finally:
+            if role == "A":
+                mark("a-finished")
+            if preopened is not None:
+                preopened.close()
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+
+    def launch(role):
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                role,
+                str(events),
+                str(env.acceptance),
+                str(ledger),
+                str(lock),
+            ],
+            cwd=ROOT,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    process_b = launch("B")
+    deadline = time.monotonic() + 30
+    while not (events / "b-opened-old-inode").exists():
+        if time.monotonic() >= deadline or process_b.poll() is not None:
+            raise AssertionError("第二程序未通過舊鎖 inode 的就緒屏障")
+        time.sleep(0.005)
+    processes = [process_b, launch("A"), launch("C")]
+    try:
+        outputs = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=60)
+            assert process.returncode == 0, stderr
+            outputs.append(json.loads(stdout.strip().splitlines()[-1]))
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    assert not [item for item in outputs if item["ok"]]
+    assert ledger.read_bytes() == ledger_before
+    assert lock.read_bytes() == checkpoint_before
+    assert _flat_directory_bytes(collision_dir) == {
+        ledger.name: ledger_before,
+        lock.name: checkpoint_before,
+    }
+
+    legal_dir = tmp_path / "legal-concurrency"
+    legal_dir.mkdir()
+    legal_ledger = legal_dir / "candidate_longrun_starts.ndjson"
+    legal_checkpoint = legal_dir / "candidate_longrun_starts.checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", legal_ledger, "--checkpoint-file", legal_checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    call_specs = [
+        (_candidate_cli_args(env.acceptance, legal_ledger, legal_checkpoint), tmp_path),
+        (_candidate_cli_args(env.acceptance, legal_ledger, legal_checkpoint), tmp_path),
+    ]
+    legal_barrier_dir = tmp_path / "legal-barrier"
+    legal_barrier_dir.mkdir()
+    legal_results = _run_concurrent_candidate_cli(legal_barrier_dir, call_specs)
+    _assert_single_candidate_registration(
+        legal_results,
+        ledger=legal_ledger,
+        checkpoint=legal_checkpoint,
+        history=history,
+    )

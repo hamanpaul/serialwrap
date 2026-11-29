@@ -53,6 +53,7 @@ python3 -m realhw.acceptance.od09_freeze check --acceptance realhw/acceptance/lo
 每一個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 之前，必須先登記。新登記只適用於 `S1B-L3-MIXED-48H-WINDOWS`、`S24-L3-LRMIXED-48H-LINUX`、`S24-L3-LRMIXED-48H-WINDOWS`；兩個已退役 S3 長跑 ID 僅保留在既有歷史中，不得再用來新登記。未凍結者拒絕（`HARNESS_OD09_NOT_FROZEN`，exit 5），ledger 不變。
 
 正式追加帳本與 JSON 檢查點都放在 checkout 外。預設路徑分別為 `${XDG_STATE_HOME:-$HOME/.local/state}/serialwrap/stage3/od09/candidate_longrun_starts.ndjson` 與同目錄的 `candidate_longrun_starts.checkpoint.json`。T6／T14B 負責決定並保存正式路徑及最新檢查點；本程序範例使用上述預設路徑。
+檢查點必須是獨立的一般檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。
 執行下列命令前，由操作環境提供 `OD09_LEDGER`、`OD09_CHECKPOINT`、`ACCEPTANCE`、`RUN_ID` 與含時區的 `RUN_STARTED_AT`。
 
 ### 一次性初始化

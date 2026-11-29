@@ -16,7 +16,8 @@
 
 候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 可使用檢查點 JSON 檔或
 明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；檢查點檔模式會原子更新檢查點。正式帳本位置與
-檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。
+檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。檢查點必須是獨立的一般
+檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import json
 import math
 import os
 import statistics
+import stat
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
@@ -254,13 +256,108 @@ def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
 
 
 def _path_identity(path: Path) -> str:
-    return os.path.normcase(str(Path(path).resolve()))
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
 
 
 def _normalize_new_path(path: Path) -> Path:
-    """正規化尚不存在的檔案路徑：嚴格解析已存在的父目錄，再接上檔名。"""
-    path = Path(path)
-    return path.parent.resolve(strict=True) / path.name
+    """正規化尚不存在的檔案路徑，保留既有父目錄中的符號連結解析。"""
+    return Path(path).resolve(strict=False)
+
+
+def _directory_is_case_insensitive(directory: Path) -> bool:
+    """不建立探測檔，透過既有目錄項目判斷大小寫別名是否指向同一檔案。"""
+    current = Path(directory).resolve(strict=False)
+    try:
+        target_device = os.stat(current).st_dev
+    except OSError:
+        target_device = None
+
+    while True:
+        try:
+            current_stat = os.stat(current)
+            if target_device is not None and current_stat.st_dev != target_device:
+                return False
+            entries = list(os.scandir(current))
+        except OSError:
+            entries = []
+        for entry in entries:
+            alternate_name = entry.name.swapcase()
+            if alternate_name == entry.name:
+                continue
+            alternate = current / alternate_name
+            try:
+                if os.path.samefile(entry.path, alternate):
+                    return True
+                return False
+            except FileNotFoundError:
+                return False
+            except OSError:
+                continue
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
+def _same_path_identity(left: Path, right: Path) -> bool:
+    """以解析路徑、檔案身分及大小寫不敏感目錄的 casefold 比對路徑。"""
+    left = Path(left).resolve(strict=False)
+    right = Path(right).resolve(strict=False)
+    if os.path.normcase(str(left)) == os.path.normcase(str(right)):
+        return True
+    if os.path.lexists(left) and os.path.lexists(right):
+        try:
+            if os.path.samefile(left, right):
+                return True
+        except OSError:
+            pass
+    left_parent = left.parent.resolve(strict=False)
+    right_parent = right.parent.resolve(strict=False)
+    if (os.path.normcase(str(left_parent)) == os.path.normcase(str(right_parent))
+            and left.name.casefold() == right.name.casefold()
+            and _directory_is_case_insensitive(left_parent)):
+        return True
+    return False
+
+
+def _looks_like_atomic_temp_path(path: Path) -> bool:
+    """保留 mkstemp 產生的隱藏 `.name.<random>.tmp` 命名空間，不把它當檢查點。"""
+    name = Path(path).name
+    return name.startswith(".") and name.endswith(".tmp") and len(name.split(".")) >= 4
+
+
+def _validate_checkpoint_path_identity(
+    ledger_path: Path,
+    checkpoint_file: Path,
+    *,
+    allow_missing_ledger: bool = False,
+) -> tuple[Path, Path]:
+    """在任何帳本 I/O 或取得 sidecar 鎖之前拒絕檢查點與帳本輔助路徑重疊。"""
+    ledger_input = Path(ledger_path)
+    checkpoint_input = Path(checkpoint_file)
+    ledger = ledger_input.resolve(strict=not allow_missing_ledger)
+    checkpoint = checkpoint_input.resolve(strict=False)
+    protected_paths = (
+        ledger,
+        ledger.with_name(ledger.name + ".lock"),
+        ledger.with_name("." + ledger.name + ".tmp"),
+        ledger.with_name(ledger.name + ".tmp"),
+    )
+    if any(_same_path_identity(checkpoint, protected) for protected in protected_paths):
+        raise ValueError("checkpoint-file 必須與 ledger、sidecar 鎖及帳本輔助檔路徑分離")
+    if _looks_like_atomic_temp_path(checkpoint):
+        raise ValueError("checkpoint-file 不得使用原子更新暫存檔的命名樣式")
+
+    if os.path.lexists(checkpoint_input):
+        try:
+            checkpoint_stat = os.stat(checkpoint_input)
+        except OSError as exc:
+            raise ValueError("既有 checkpoint-file 不是可讀的一般檔案") from exc
+        if not stat.S_ISREG(checkpoint_stat.st_mode):
+            raise ValueError("既有 checkpoint-file 必須是一般檔案")
+        if checkpoint_stat.st_nlink != 1:
+            raise ValueError("既有 checkpoint-file 有硬連結別名，拒絕接受")
+    return ledger, checkpoint
 
 
 def _checkpoint_document(ledger_path: Path, sha256: str, records: int) -> dict[str, Any]:
@@ -280,10 +377,12 @@ def read_candidate_checkpoint(checkpoint_file: Path, *, ledger_path: Path) -> di
     """唯讀載入完整帳本檢查點，並確認檔案記錄的帳本路徑與呼叫端相同。
 
     檢查點 JSON 格式為 `{"format_version":1,"ledger_path":"<絕對路徑>","sha256":"<小寫 SHA-256>","records":N}`。
+    檢查點必須是獨立的一般檔案，不得與帳本、sidecar 鎖或原子更新暫存檔同路徑或互為連結。
     此函式只驗證檢查點結構與帳本身分；呼叫 `read_candidate_ledger` 的 consumer 仍須驗證整本帳本。
     """
-    checkpoint_path = Path(checkpoint_file).resolve(strict=True)
-    ledger_path = Path(ledger_path).resolve(strict=True)
+    ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
+        ledger_path, checkpoint_file, allow_missing_ledger=False
+    )
     try:
         raw = checkpoint_path.read_bytes()
         doc = json.loads(raw.decode("utf-8"))
@@ -332,19 +431,24 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
 
     初始來源必須仍符合 `INITIAL_LEDGER_SHA256` 與 `INITIAL_LEDGER_RECORDS`。帳本與 JSON 檢查點皆以
     `O_EXCL` 建立並 fsync；檢查點含 format_version、ledger_path、sha256、records。正式路徑由 T6／T14B
-    決定。若程序在兩檔建立之間中斷，保留已建立檔案並停止重試；不得覆寫或回到初始檢查點。
+    決定。檢查點必須是獨立的一般檔案，不得與 ledger、sidecar 鎖或暫存檔同路徑或互為連結。若程序在兩檔
+    建立之間中斷，保留已建立檔案並停止重試；不得覆寫或回到初始檢查點。
     """
     ledger_input = Path(ledger_path)
     checkpoint_input = Path(checkpoint_file)
-    if (ledger_input.exists() or ledger_input.is_symlink()
-            or checkpoint_input.exists() or checkpoint_input.is_symlink()):
+    ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
+        ledger_input, checkpoint_input, allow_missing_ledger=True
+    )
+    if os.path.lexists(ledger_input) or os.path.lexists(checkpoint_input):
         raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
-    ledger_input.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint_input.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path = _normalize_new_path(ledger_input)
-    checkpoint_file = _normalize_new_path(checkpoint_input)
-    if _path_identity(ledger_path) == _path_identity(checkpoint_file):
-        raise ValueError("ledger 與 checkpoint-file 必須是不同路徑")
+
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
+        ledger_path, checkpoint_file, allow_missing_ledger=True
+    )
+    if os.path.lexists(ledger_path) or os.path.lexists(checkpoint_file):
+        raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
 
     raw = LEDGER_PATH.read_bytes()
     rows = read_candidate_ledger(
@@ -356,8 +460,10 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
         raise ValueError("repo 內 OD-109 初始歷史 SHA 或筆數不符；拒絕初始化")
 
     with _ledger_lock(ledger_path):
-        if (ledger_path.exists() or ledger_path.is_symlink()
-                or checkpoint_file.exists() or checkpoint_file.is_symlink()):
+        ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
+            ledger_path, checkpoint_file, allow_missing_ledger=True
+        )
+        if os.path.lexists(ledger_path) or os.path.lexists(checkpoint_file):
             raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
         _write_exclusive_bytes(ledger_path, raw)
         _fsync_directory(ledger_path.parent)
@@ -372,8 +478,9 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
 
 
 def _replace_checkpoint(checkpoint_file: Path, ledger_path: Path, sha256: str, records: int) -> None:
-    checkpoint_file = Path(checkpoint_file).resolve(strict=True)
-    ledger_path = Path(ledger_path).resolve(strict=True)
+    ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
+        ledger_path, checkpoint_file, allow_missing_ledger=False
+    )
     checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temp_name = tempfile.mkstemp(prefix=f".{checkpoint_file.name}.", suffix=".tmp",
                                               dir=checkpoint_file.parent)
@@ -1006,8 +1113,10 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     檢查點模式會在 append fsync 後，以同目錄 tmp、fsync 與 `os.replace` 原子更新檢查點。呼叫端須保存新檢查點
     並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
 
-    ledger 與 checkpoint-file 會在建立 sidecar 鎖前解析成實際路徑；別名共用同一把鎖與帳本身分。帳本有硬連結
-    別名時拒絕登記與消費。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。
+    ledger 與 checkpoint-file 會在建立 sidecar 鎖前解析成實際路徑；共用路徑身分檢查拒絕檢查點與 ledger、鎖檔、
+    帳本輔助檔或原子更新暫存檔的路徑碰撞，也拒絕非一般檔案與有硬連結的檢查點。檢查點必須是獨立的一般檔案，
+    不得與帳本、鎖檔或暫存檔同路徑或互為連結。ledger 別名共用同一把鎖與帳本身分；帳本有硬連結別名時拒絕
+    登記與消費。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。
     查重、檢查點核對、凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。正式帳本位置及檢查點保存由 T6／T14B
     透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。寫入 ledger 的 `started_at`
     必須是含時區 ISO 8601；原字串原樣寫入。`now`、`run_started_at` 等其他 P2 參數維持原解析語意。
@@ -1019,16 +1128,24 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     if not isinstance(run_id, str) or not run_id.strip():
         raise ValueError("run_id 必須是非空字串")
     _require_aware_iso(started_at, name="started_at")
-    ledger_path = Path(ledger_path).resolve(strict=True)
-    checkpoint_path = Path(checkpoint_file).resolve(strict=True) if checkpoint_file is not None else None
     has_sha = history_sha256 is not None
     has_records = history_records is not None
-    if checkpoint_path is not None and (has_sha or has_records):
+    if checkpoint_file is not None and (has_sha or has_records):
         raise ValueError("--checkpoint-file 與 --history-sha256／--history-records 必須二擇一")
-    if checkpoint_path is None and has_sha != has_records:
+    if checkpoint_file is None and has_sha != has_records:
         raise ValueError("--history-sha256 與 --history-records 必須同時提供")
+    if checkpoint_file is not None:
+        ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
+            ledger_path, checkpoint_file, allow_missing_ledger=False
+        )
+    else:
+        ledger_path = Path(ledger_path).resolve(strict=True)
+        checkpoint_path = None
     with _ledger_lock(ledger_path):
         if checkpoint_path is not None:
+            ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
+                ledger_path, checkpoint_path, allow_missing_ledger=False
+            )
             checkpoint = read_candidate_checkpoint(checkpoint_path, ledger_path=ledger_path)
             history_sha256 = checkpoint["sha256"]
             history_records = checkpoint["records"]
