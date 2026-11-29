@@ -8,4 +8,4 @@ scope: daemon
 - i311-f7：human secret 分類改在 actor 接收當下只判定一次；line mode 出列與 raw chunk、backlog、deferred replay、interactive lease、TxWriter 與 WAL/META 共用同一判定，writer 不再依提交當下窗口重新分類。deferred 合併與撤銷後 restore 保留每筆 actor 輸入邊界；手動密碼 RX 出口依 BC-16 窗口規則共用同一遮罩與位元組順序。issue 311 自動登入維持原有單一 pattern 的內容遮罩。
 - i311-f10：line-buffer 在同一輸入 chunk 內將相鄰 LFCR 與 CRLF 摺成單一行尾，跨 chunk 行為維持原狀；raw 與 deferred replay 在同一輸入的首個行尾後清除 secret TX 分類，後續一般命令保留 TX WAL payload，且不重新開啟 RX 遮罩窗口。BC-16 與其已知限制不變。
 - i311-f11：raw 輸入 chunk 維持單一 TX job；actor 將 secret 範圍帶到 writer，由 writer 將首個密碼行及其完整 CRLF／LFCR 行尾記為長度 META、後續一般內容記為 TX WAL，直接送出與 deferred replay 共用此分段。writer 確認第一個行終止 byte 後先發布提示世代已消耗，再等待 reader 排空。
-- i311-f13：新 bridge 在 reader 啟動前依自身 profile 設定密碼提示 matcher，adopt 不清除已辨識的提示世代；只有確認寫出行終止 byte 才消耗世代，結果不明時保留 secret 判定。human secret drain 逾時後由成功同步恢復行尾結算，最多額外遮一行；`secret_tx` 契約分列自動登入與手動輸入的 WAL 外層形狀。BC-16 與既有窗口限制維持不變。
+- i311-f13：新 bridge 在 reader 啟動前依 actor 已接受的 profile matcher 初始化，並隨 `OpenBridge`／`ClaimCustody` 傳入開埠工作，避免 manager profile 鏡像更新前 reader 使用舊 matcher；adopt 不清除已辨識的提示世代。只有確認寫出行終止 byte 才消耗世代，結果不明時保留 secret 判定。human secret drain 逾時後由成功同步恢復行尾結算，最多額外遮一行；`secret_tx` 契約分列自動登入與手動輸入的 WAL 外層形狀。BC-16 與既有窗口限制維持不變。

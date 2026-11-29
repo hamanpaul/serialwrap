@@ -1061,7 +1061,12 @@ impl EffectExecutor for RigExec {
                 dev,
                 cfg,
                 precheck_holders: _,
+                password_regex,
+                unlock_env,
             } => {
+                // 測試 executor 與 production 一樣，在 reader 啟動前安裝 actor 傳入的 profile matcher。
+                self.rx
+                    .set_password_prompt_matcher(password_regex, unlock_env);
                 let result = match self.serial.open_exclusive(&dev, &cfg) {
                     Ok(handle) => {
                         let epoch = self.epochs.next();

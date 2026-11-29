@@ -2,7 +2,9 @@
 #![cfg(feature = "test-fakes")]
 mod support;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender};
@@ -4320,7 +4322,7 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
     );
 
     let schema_path = support::serde_free::repo_file("contracts/wal_meta_events.schema.json");
-    let schema_text = std::fs::read_to_string(schema_path).expect("WAL META schema");
+    let schema_text = std::fs::read_to_string(&schema_path).expect("WAL META schema");
     let schema = sw_proto::pyjson::loads(&schema_text).expect("WAL META schema JSON");
     let meta_branch = schema
         .get("oneOf")
@@ -4401,5 +4403,50 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
         manual_record.get("payload_b64").and_then(PyValue::as_str),
         Some(""),
         "手動輸入 secret_tx 外層本文必須為空"
+    );
+
+    // 以實際 WAL 外層紀錄驗證完整 x-outer-record.oneOf；欄位逐項相等不足以驗證消費者契約。
+    let records = sw_proto::pyjson::dumps(
+        &PyValue::List(vec![automatic_record.clone(), manual_record.clone()]),
+        &sw_proto::pyjson::RPC_WIRE,
+    );
+    let validator = r#"
+import json, sys
+from jsonschema import Draft202012Validator
+schema = json.load(open(sys.argv[1], encoding="utf-8"))
+branch = next(item for item in schema["oneOf"] if item.get("title") == "secret_tx")
+outer = branch["x-outer-record"]
+validator = Draft202012Validator({"$schema": schema["$schema"], "oneOf": outer["oneOf"]})
+for record in json.load(sys.stdin):
+    validator.validate(record)
+print("2 actual secret_tx outer records validated")
+"#;
+    let mut validator = Command::new("python3")
+        .arg("-c")
+        .arg(validator)
+        .arg(&schema_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("啟動 JSON Schema 驗證器");
+    validator
+        .stdin
+        .take()
+        .expect("JSON Schema validator stdin")
+        .write_all(records.as_bytes())
+        .expect("傳入實際 WAL 外層紀錄");
+    let output = validator
+        .wait_with_output()
+        .expect("等待 JSON Schema 驗證器");
+    assert!(
+        output.status.success(),
+        "實際自動與手動 secret_tx WAL 外層紀錄必須符合完整契約：stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "2 actual secret_tx outer records validated"
     );
 }

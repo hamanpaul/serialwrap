@@ -16,7 +16,7 @@ use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend};
-use sw_pal::traits::{Clock, HandlerSpawner, PalError, PalErrorKind, SerialBackend, SysEnv};
+use sw_pal::traits::{Clock, DeviceInfo, HandlerSpawner, PalError, PalErrorKind, SerialBackend, SysEnv};
 use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::PyValue;
 
@@ -239,6 +239,45 @@ fn build_window_rig_with_additional_observers(
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     service.wait_state("COM0", if ready { "READY" } else { "ATTACHED" });
+    WindowRig {
+        service,
+        device,
+        rx_observer,
+        _event: event,
+        _log_dir: log_dir,
+    }
+}
+
+fn build_profile_race_rig() -> WindowRig {
+    let event = event_rig();
+    let log_dir = tempfile::tempdir().expect("agent log 目錄位於 TMPDIR");
+    let profile = format!(
+        "profiles:\n  t1:\n    platform: passthrough\n    prompt_regex: '(?m)^root@t:/# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\n    log_dir: '{}'\n  t2:\n    platform: passthrough\n    prompt_regex: '(?m)^root@t:/# '\n    password_regex: 'Passcode:'\n    timeout_s: 2.0\n    log_dir: '{}'\n",
+        log_dir.path().display(),
+        log_dir.path().display()
+    );
+    let serial = FakeSerialBackend::new();
+    let device = serial.add_device(REAL_A);
+    device.set_loopback(true);
+    let rx_observer = Arc::new(RecordingRxObserver::default());
+    let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
+        vec![event.engine.clone(), rx_observer.clone()];
+    let service = ServiceRig::build_with_env_serial_console_observers(
+        RigSpec {
+            yaml: profile,
+            devices: vec![(BY_ID_A.into(), REAL_A.into())],
+            explicit_target_count: 0,
+            allowlist: None,
+            wait_ready: Vec::new(),
+        },
+        Arc::new(FakeEnv::default()),
+        serial as Arc<dyn SerialBackend>,
+        observers,
+    );
+    assert!(service.svc.attach_engine(event.engine.clone()));
+    support::wait_until_within("動態 COM0 session 建立", Duration::from_secs(5), || {
+        service.session("COM0").is_some()
+    });
     WindowRig {
         service,
         device,
@@ -3394,6 +3433,195 @@ fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_se
         );
         assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
     });
+}
+
+#[test]
+fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
+    let rig = build_profile_race_rig();
+    let pinned = rig
+        .service
+        .call("session.pin", r#"{"selector":"COM0","profile":"t1"}"#);
+    assert_eq!(pinned.get("ok"), Some(&PyValue::Bool(true)), "{pinned:?}");
+    let cleared = rig
+        .service
+        .call("session.clear", r#"{"selector":"COM0"}"#);
+    assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+    rig.service.wait_state("COM0", "ATTACHED");
+
+    let (client_id, console) = attach_console(&rig);
+    let old_generation = rig
+        .service
+        .session("COM0")
+        .and_then(|row| row.get("bridge_generation").cloned())
+        .expect("重連前 bridge_generation");
+
+    // 移除裝置令 actor 進入 DETACHED，同一個 console 保留供重連使用。
+    rig.service.mgr.update_devices(&[]);
+    support::wait_until_within("裝置移除後 session 進入 DETACHED", Duration::from_secs(5), || {
+        matches!(
+            rig.service.session("COM0"),
+            Some(row)
+                if row.get("state").and_then(PyValue::as_str) == Some("DETACHED")
+        )
+    });
+    assert!(!console.closed(), "裝置暫時移除不得關閉保留的 console");
+
+    let pinned_t2 = rig
+        .service
+        .call("session.pin", r#"{"selector":"COM0","profile":"t2"}"#);
+    assert_eq!(pinned_t2.get("ok"), Some(&PyValue::Bool(true)), "{pinned_t2:?}");
+    let old_sid = rig.service.mgr.resolve("COM0").expect("dynamic session sid");
+    let (profile_entered_tx, profile_entered_rx) = crossbeam_channel::bounded(1);
+    let (profile_release_tx, profile_release_rx) = crossbeam_channel::bounded(1);
+    rig.service
+        .mgr
+        .set_rematerialize_after_set_profile_hook_for_test(
+            &old_sid,
+            Box::new(move || {
+                let _ = profile_entered_tx.send(());
+                profile_release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("測試釋放 SetProfile 後的 manager profile 更新");
+            }),
+        );
+
+    let (open_entered_tx, open_entered_rx) = crossbeam_channel::bounded(1);
+    let (open_release_tx, open_release_rx) = crossbeam_channel::bounded(1);
+    rig.service
+        .mgr
+        .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
+            let _ = open_entered_tx.send(());
+            open_release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("測試釋放並行 attach 開埠");
+        }));
+
+    thread::scope(|scope| {
+        let snapshot = vec![(
+            BY_ID_A.to_string(),
+            DeviceInfo {
+                by_id: BY_ID_A.to_string(),
+                real_path: REAL_A.to_string(),
+            },
+        )];
+        let mgr = Arc::clone(&rig.service.mgr);
+        let update_devices = scope.spawn(move || mgr.update_devices(&snapshot));
+        profile_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("actor 已接受 t2 SetProfile，manager 鏡像仍是 t1");
+
+        let bind = scope.spawn(|| {
+            rig.service.call(
+                "session.bind",
+                &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_A}"}}"#),
+            )
+        });
+        open_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("profile rematerialize 期間的並行 bind/device-online 已發出 OpenBridge");
+
+        // 新 reader 尚未啟動時，DUT 已把新 profile 的提示放進 UART RX buffer。
+        let rx_start = rig.device.rx_bytes_read();
+        rig.device.push_rx(b"Passcode: ");
+        open_release_tx
+            .send(())
+            .expect("允許 OpenBridge 啟動 reader");
+        wait_controlled_rx(
+            &rig.device,
+            rx_start + b"Passcode: ".len(),
+            "新 reader 消費預緩衝 Passcode prompt",
+        );
+        wait_console_contains(&console, b"Passcode: ", "保留 console 收到新 profile prompt");
+        support::wait_until_within("新 bridge 已採用", Duration::from_secs(5), || {
+            rig.service
+                .session("COM0")
+                .and_then(|row| row.get("bridge_generation").cloned())
+                .is_some_and(|generation| generation != old_generation)
+        });
+        assert!(!console.closed(), "新 bridge adopt 後同一個 console 仍連線");
+        let bind_result = bind.join().expect("session.bind RPC thread");
+        assert_eq!(bind_result.get("ok"), Some(&PyValue::Bool(true)), "{bind_result:?}");
+
+        profile_release_tx
+            .send(())
+            .expect("允許 manager 完成 t2 profile 鏡像更新");
+        update_devices.join().expect("裝置重加 thread");
+    });
+
+    let log = rig
+        .service
+        .call("session.log_start", r#"{"selector":"COM0"}"#);
+    assert_eq!(log.get("ok"), Some(&PyValue::Bool(true)), "{log:?}");
+    let log_path = log
+        .get("log_path")
+        .and_then(PyValue::as_str)
+        .expect("log_path")
+        .to_string();
+    let wal_start = decode_rx_wal(&read_wal(&rig)).len();
+    let mirror_start = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log")
+        .len();
+    let console_start = console.written().len();
+    let log_start = std::fs::read_to_string(Path::new(&log_path))
+        .unwrap_or_default()
+        .len();
+    let input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    let tx_start = rig.device.tx_len();
+    let rx_start = rig.device.rx_bytes_read();
+    console.push_input(&input);
+    wait_tx(&rig, tx_start + input.len(), "新 profile 密碼與 Enter 送入 UART");
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + input.len(),
+        "密碼回顯進入新 bridge reader",
+    );
+    support::wait_until_within("human TX WAL 或 secret META 完成", Duration::from_secs(3), || {
+        !human_tx_payload(&rig, &client_id).is_empty()
+            || !secret_meta_rows_for(&rig, &client_id).is_empty()
+    });
+    rig.service.settle();
+
+    assert_eq!(rig.device.tx_since(tx_start), input, "UART TX 維持原始輸入");
+    let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r".to_vec()].concat();
+    let tx_payload = human_tx_payload(&rig, &client_id);
+    let actual_rx = decode_rx_wal(&read_wal(&rig));
+    let actual_rx_tail = &actual_rx[wal_start..];
+    assert!(
+        tx_payload.is_empty() && actual_rx_tail == expected_rx,
+        "actor 已接受的新 profile matcher 必須同時遮住 TX WAL 與 RX WAL；TX payload={tx_payload:?}; RX={actual_rx_tail:?}"
+    );
+    let mirror = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log");
+    assert_eq!(
+        &mirror[mirror_start..],
+        expected_rx,
+        "新 profile prompt 後的 echo 在 mirror 必須遮罩"
+    );
+    assert_eq!(
+        &console.written()[console_start..],
+        expected_rx,
+        "新 profile prompt 後的 echo 在保留 console 必須遮罩"
+    );
+    assert_eq!(
+        secret_meta_rows_for(&rig, &client_id).len(),
+        1,
+        "密碼行只寫一筆 secret META"
+    );
+    let expected_log = vec![b'*'; RAW_SECRET.len()];
+    wait_capture_len(&rig, &log_path, log_start + expected_log.len());
+    let agent_log = std::fs::read(Path::new(&log_path)).expect("agent log");
+    assert_eq!(
+        &agent_log[log_start..],
+        expected_log,
+        "新 profile prompt 後的 echo 在 agent log 必須遮罩"
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
 }
 
 #[test]

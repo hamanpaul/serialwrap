@@ -360,6 +360,8 @@ pub enum Effect {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// 交 manager 依 Python `_spawn_attach` 重新 attach（開埠前再解析 pin／fallback 偵測）；
     /// manager 完成後以 `DeviceAttached` 回送（審查 F61／F62）。
@@ -375,6 +377,8 @@ pub enum Effect {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// S2-PAR-wp510r R3（設計 C5、C6）：停止（release、bind、shutdown、clear、拔除、改指）作用於本 session 的帳本紀錄：
     /// `Held` 轉 Closing 交關閉工作者，`Taken` 寫入取消標記，executor 以立即回饋 `CustodyClaimed` 回報結果。
@@ -3754,6 +3758,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: !force,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -4072,6 +4078,8 @@ impl SessionCore {
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -5179,6 +5187,8 @@ impl SessionCore {
             token,
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }
     }
 
@@ -6246,6 +6256,8 @@ impl SessionCore {
                     dev: DevicePath(real_path),
                     cfg: self.serial_config(),
                     precheck_holders: false,
+                    password_regex: self.password_regex.clone(),
+                    unlock_env: self.profile.template.console_unlock_env.clone(),
                 }]
             }
             Some(crate::reprobe::ReprobeAction::Probe) => {
@@ -6934,6 +6946,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -8317,6 +8331,8 @@ impl SessionCore {
                         dev: DevicePath(real_path),
                         cfg: self.serial_config(),
                         precheck_holders: false,
+                        password_regex: self.password_regex.clone(),
+                        unlock_env: self.profile.template.console_unlock_env.clone(),
                     },
                     Effect::Reply(reply, Ok(reattach_reply(self))),
                 ]
