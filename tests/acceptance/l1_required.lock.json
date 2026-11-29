@@ -52476,8 +52476,6 @@
           "tests/contract_blackbox/test_bb_l15_wire_payloads.py::test_wal_rows_retries_torn_snapshot_during_complete_appends",
           "tests/contract_blackbox/test_bb_l15_wire_payloads.py::test_wire_payloads_ignores_incomplete_trailing_line",
           "tests/contract_blackbox/test_bb_l15_wire_payloads.py::test_wire_payloads_rejects_corrupt_complete_line",
-          "tests/contract_blackbox/test_bb_never_rx.py::test_rx_without_prompt_does_not_claim_never_rx",
-          "tests/contract_blackbox/test_bb_never_rx.py::test_silent_attach_surfaces_direction_detail",
           "tests/contract_blackbox/test_bb_no_product_import.py::test_no_product_import_anywhere_in_blackbox",
           "tests/contract_blackbox/test_bb_output_contract.py::test_broken_pipe_large_write_exit_1",
           "tests/contract_blackbox/test_bb_output_contract.py::test_broken_pipe_small_output_exit_120",
