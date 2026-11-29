@@ -2656,10 +2656,25 @@ def test_lock_replacement_while_second_call_waits_fails_closed(tmp_path):
     else:
         assert isinstance(replace_error, OSError)
     assert ledger.stat().st_ino == ledger_inode_before
-    assert checkpoint.stat().st_ino == checkpoint_inode_before
     if replaced:
+        # 鎖檔路徑已被替換：兩個呼叫都必須拒收，帳本與檢查點的 bytes 與 inode 都不變。
+        assert checkpoint.stat().st_ino == checkpoint_inode_before
         assert ledger.read_bytes() == ledger_before
         assert checkpoint.read_bytes() == checkpoint_before
+    else:
+        # 能力條件（例如 Windows）：開啟中的鎖檔無法被替換，原鎖仍然有效。第一個登記照常成功，
+        # 並以原子方式更新檢查點；第二個相同 run_id 的呼叫取鎖後必須因重複而拒收。
+        assert len(successes) == 1
+        assert any("run_id" in result.get("error", "") or "重複" in result.get("error", "")
+                   for result in outputs if not result["ok"])
+        ledger_after = ledger.read_bytes()
+        assert ledger_after.startswith(ledger_before)
+        rows = [json.loads(line) for line in ledger_after.decode("utf-8").split("\n") if line]
+        assert [row["run_id"] for row in rows].count("r6-shared-run") == 1
+        assert len(rows) == len([line for line in ledger_before.split(b"\n") if line]) + 1
+        checkpoint_doc = json.loads(checkpoint.read_bytes())
+        assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_after).hexdigest()
+        assert checkpoint_doc["records"] == len(rows)
 
 
 @pytest.mark.process_rpc
