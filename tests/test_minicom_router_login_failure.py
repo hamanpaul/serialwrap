@@ -266,6 +266,25 @@ def test_wait_ready_opt_in_continues_after_attach_wait_failure(tmp_path: Path) -
     assert minicom_args
 
 
+def test_wait_ready_opt_in_polls_selected_session_without_reprobe_hint(tmp_path: Path) -> None:
+    result, calls, minicom_args = _run_router(
+        tmp_path,
+        [
+            _snapshot(_row("ATTACHING")),
+            _snapshot(_row("ATTACHING")),
+            _snapshot(_row("ATTACHING")),
+            _snapshot(_row("READY")),
+        ],
+        wait_ready=True,
+    )
+
+    assert result.returncode == 0
+    assert "state=ATTACHING" in result.stderr
+    assert "MINICOM_WAIT_READY=1" in result.stderr
+    assert any(call["args"][:2] == ["session", "console-attach"] for call in calls)
+    assert minicom_args
+
+
 def test_rpc_unavailable_reports_failure_without_silent_exit(tmp_path: Path) -> None:
     result, calls, minicom_args = _run_router(tmp_path, [{"ok": False, "error_code": "DAEMON_UNAVAILABLE", "sessions": []}])
 

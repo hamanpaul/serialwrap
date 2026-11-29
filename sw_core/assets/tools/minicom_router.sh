@@ -484,7 +484,12 @@ fi
 
 reprobe_row=""
 if [[ "$(printf '%s' "${state_json:-}" | jq -r '.ok // false' 2>/dev/null || printf 'false')" == "true" ]]; then
-  if [[ -n "${row:-}" ]] && _row_needs_reprobe_hint "${row}"; then
+  if [[ "${MINICOM_WAIT_READY}" == "1" && "${_ATTACH_WAIT_FAILURE_REPORTED}" == "1" && -n "${selector:-}" ]]; then
+    candidate_row="$(_find_row_by_selector "${state_json}" "${selector}")"
+    if [[ -n "${candidate_row}" ]]; then
+      reprobe_row="${candidate_row}"
+    fi
+  elif [[ -n "${row:-}" ]] && _row_needs_reprobe_hint "${row}"; then
     reprobe_row="${row}"
   elif [[ -n "${selector:-}" ]]; then
     candidate_row="$(_find_row_by_selector "${state_json}" "${selector}")"
@@ -504,8 +509,10 @@ if [[ "$(printf '%s' "${state_json:-}" | jq -r '.ok // false' 2>/dev/null || pri
     echo "minicom_router: ${reprobe_sel:-session} 尚未 READY (state=${reprobe_state}, last_error=${reprobe_error}, reprobe_attempts=${reprobe_attempts})" >&2
     if [[ "${reprobe_exhausted}" == "true" ]]; then
       echo "minicom_router: serialwrap 自動重探已達上限；可手動執行 '${SERIALWRAP_BIN} session recover --selector ${reprobe_sel}'" >&2
-    else
+    elif _row_needs_reprobe_hint "${reprobe_row}"; then
       echo "minicom_router: DUT 可能仍在開機，serialwrap 正在自動重探；可稍候，或手動執行 '${SERIALWRAP_BIN} session recover --selector ${reprobe_sel}'" >&2
+    else
+      echo "minicom_router: ${reprobe_sel} 尚未確認 READY；MINICOM_WAIT_READY=1 將依設定上限輪詢" >&2
     fi
     if [[ "${MINICOM_WAIT_READY}" == "1" && -n "${reprobe_sel}" ]]; then
       echo "minicom_router: MINICOM_WAIT_READY=1，等待 ${reprobe_sel} 進入 READY（上限 ${MINICOM_WAIT_READY_TICKS} 次輪詢）" >&2
