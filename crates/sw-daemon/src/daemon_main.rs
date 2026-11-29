@@ -1614,8 +1614,16 @@ fn write_endpoint(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform, endpoin
         } else {
             RuntimeConfig::from_text(None).map_err(|e| e.to_string())?
         };
-        cfg.set_socket(endpoint);
         let wp = PathBuf::from(&write_path);
+        if rp == wp.as_path()
+            && matches!(
+                cfg.socket_path(),
+                Some(sw_proto::yaml11::YValue::Str(current)) if current == endpoint
+            )
+        {
+            return Ok(());
+        }
+        cfg.set_socket(endpoint);
         if let Some(parent) = wp.parent().filter(|d| !d.as_os_str().is_empty()) {
             p.fs.mkdirs(parent)
                 .map_err(|e| os_error_text(&e, &parent.to_string_lossy()))?;

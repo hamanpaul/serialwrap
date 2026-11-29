@@ -479,6 +479,19 @@ fn endpoint_is_written_after_bind() {
     assert!(cfg.lines().any(|l| l == want), "{cfg}");
     rpc_once(&env.socket, STOP);
     assert_eq!(d.wait(LONG).code(), Some(0));
+
+    let env = isolated_env();
+    let config = env.config_dir.join("config.yaml");
+    let original = format!(
+        "# 使用者註解須逐位元組保留\nsocket_path: \"{}\"\nsupervision_mode: on-demand\n",
+        env.endpoint
+    );
+    fs::write(&config, &original).expect("寫入隔離的使用者 config");
+    let mut d = DaemonProc::spawn(&env, &[]);
+    wait_socket(&env.socket, SHORT);
+    assert_eq!(fs::read_to_string(&config).unwrap(), original, "endpoint 相同時 daemon 不得重寫 config");
+    rpc_once(&env.socket, STOP);
+    assert_eq!(d.wait(LONG).code(), Some(0));
 }
 
 /// OD-95：設定目錄唯讀時端點寫入失敗不致命；保留既有 Linux L1 案例識別碼。

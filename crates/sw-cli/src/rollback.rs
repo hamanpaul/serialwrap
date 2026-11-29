@@ -1,5 +1,6 @@
 //! `setup --rollback`、update 與 `recover_journal`（§12.1；P4-T12 承接）。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,12 +40,16 @@ pub fn set_test_hook(point: Option<String>, callback: Option<Box<dyn FnOnce()>>)
     TEST_HOOK.with(|slot| *slot.borrow_mut() = point.zip(callback));
 }
 
-fn crash_if(point: &str) {
+fn run_test_hook(point: &str) {
     let callback = TEST_HOOK.with(|slot| {
         let mut hook = slot.borrow_mut();
         if hook.as_ref().is_some_and(|(at, _)| at == point) { hook.take().map(|(_, callback)| callback) } else { None }
     });
     if let Some(callback) = callback { callback(); }
+}
+
+fn crash_if(point: &str) {
+    run_test_hook(point);
     let should_crash = TEST_CRASH_POINT.with(|slot| slot.borrow().as_deref() == Some(point));
     if should_crash {
         panic!("injected process interruption at {point}");
@@ -999,33 +1004,8 @@ fn record_transaction_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut
     write_journal(ctx, root, journal)
 }
 
-fn daemon_start_metadata_refresh_is_safe(previous: &str, current: &str) -> bool {
-    fn fields(value: &str) -> Option<[(&str, &str); 5]> {
-        let mut parts = value.split(';');
-        let uid = parts.next()?.strip_prefix("uid=")?;
-        let gid = parts.next()?.strip_prefix("gid=")?;
-        let mode = parts.next()?.strip_prefix("mode=")?;
-        let mtime = parts.next()?.strip_prefix("mtime=")?;
-        let ctime = parts.next()?.strip_prefix("ctime=")?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some([("uid", uid), ("gid", gid), ("mode", mode), ("mtime", mtime), ("ctime", ctime)])
-    }
-
-    let Some(previous) = fields(previous) else { return false };
-    let Some(current) = fields(current) else { return false };
-    previous[0].1 == current[0].1
-        && previous[1].1 == current[1].1
-        && previous[2].1 == current[2].1
-        && previous[3].1 != current[3].1
-        && previous[4].1 != current[4].1
-}
-
-/// daemon 成功啟動後會以 Python `RuntimeConfig.set_socket()` 重寫相同 config 內容，更新 POSIX mtime/ctime。
-/// 只在入口、內容、owner/group/mode 均仍與 journal 相符，且兩個時間欄位都改變時，記錄這次已觀察到的啟動寫入。
-fn record_daemon_start_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut Journal) -> Result<(), String> {
-    let original = journal.original.as_mut().ok_or("journal 缺少原始 config snapshot")?;
+/// endpoint 應由交易在 daemon 啟動前寫入；啟動期間 config 指紋改變時不得推定寫入者是 daemon。
+fn verify_daemon_start_config(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Result<(), String> {
     let config_path = journal_config_path(ctx, original).map_err(|(_, message)| message)?;
     if !ctx.p.fs.exists(&config_path) {
         return Err(format!("daemon 啟動後交易 config 不存在：{}；保留 journal", config_path.display()));
@@ -1041,18 +1021,6 @@ fn record_daemon_start_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mu
     match (original.config_written_metadata.as_deref(), actual_metadata.as_deref()) {
         (None, None) => Ok(()),
         (Some(previous), Some(current)) if previous == current => Ok(()),
-        (Some(previous), Some(current)) if daemon_start_metadata_refresh_is_safe(previous, current) => {
-            let previous_metadata = original.config_written_metadata.replace(current.to_string());
-            match write_journal(ctx, root, journal) {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    if let Some(original) = journal.original.as_mut() {
-                        original.config_written_metadata = previous_metadata;
-                    }
-                    Err(error.to_string())
-                }
-            }
-        }
         _ => Err(format!(
             "daemon 啟動後 config owner/group/mode/mtime/ctime 不符合交易寫入條件：{}；保留 journal",
             config_path.display()
@@ -2443,7 +2411,10 @@ fn execute_change_with_restore(
     );
     let daemon_start_requested = verify_selected_endpoint || original.daemon.is_some();
     if started.is_ok() && daemon_start_requested {
-        if let Err(message) = record_daemon_start_config(ctx, &root, &mut journal) {
+        let check = journal.original.as_ref()
+            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())
+            .and_then(|original| verify_daemon_start_config(ctx, original));
+        if let Err(message) = check {
             started = Err(OpFailure {
                 code: ErrorCode::InternalError.as_str(),
                 phase: "update_start_and_verify",
@@ -2942,6 +2913,7 @@ fn start_and_verify(
             return Err(OpFailure { code: ErrorCode::Timeout.as_str(), phase: "update_start_and_verify", reason: Some("health_failed"), message: Some("新版 daemon 在啟動時限內未通過 health.ping".into()), detail });
         }
     }
+    run_test_hook("start_and_verify:daemon_ready");
     let version_out = ctx.p.env.run(&[cli_path.to_string_lossy().into_owned(), "--version".into()], Some(Duration::from_secs(5)))
         .map_err(|error| OpFailure { code: ErrorCode::InternalError.as_str(), phase: "update_start_and_verify", reason: Some("cli_version_failed"), message: Some(error.py_message), detail: PyDict::new() })?;
     let raw_version = version_out.stdout.trim().strip_prefix("serialwrap ").unwrap_or("").trim();
@@ -3385,6 +3357,8 @@ fn journal_failure(mut report: UpdateReport, step: StepName, journal_step: &'sta
 }
 
 fn clear_journal(ctx: &CliCtx<'_>, root: &InstallRoot, _journal: &Journal) {
+    let daemon_config = daemon_config_snapshot_path(root);
+    if ctx.p.fs.exists(&daemon_config) { let _ = ctx.p.fs.remove_file(&daemon_config); }
     let path = root.root.join("install-journal.json");
     if ctx.p.fs.exists(&path) { let _ = ctx.p.fs.remove_file(&path); }
     let capture = legacy_capture_path(root);
@@ -3911,6 +3885,12 @@ fn finish_recovery(
     backup_used: bool,
     restored: PyDict,
 ) -> Option<RecoveryReport> {
+    let daemon_config = daemon_config_snapshot_path(root);
+    if ctx.p.fs.exists(&daemon_config) {
+        if let Err(error) = ctx.p.fs.remove_file(&daemon_config) {
+            return Some(recovery_error(journal.step.as_str(), ErrorCode::InternalError.as_str(), "snapshot_cleanup_failed", error.py_message));
+        }
+    }
     if ctx.p.fs.exists(journal_path) {
         if let Err(error) = ctx.p.fs.remove_file(journal_path) {
             return Some(recovery_error(journal.step.as_str(), ErrorCode::InternalError.as_str(), "journal_cleanup_failed", error.py_message));
@@ -4283,6 +4263,44 @@ fn journal_snapshot_path(root: &InstallRoot) -> PathBuf {
     root.root.join("install-journal.snapshot")
 }
 
+fn daemon_config_snapshot_path(root: &InstallRoot) -> PathBuf {
+    root.root.join(".install-journal.daemon-config.yaml")
+}
+
+/// 子行程只在交易專用 config 快照寫 endpoint，保護 journal 綁定的 config 指紋。
+fn stage_daemon_config(
+    ctx: &CliCtx<'_>,
+    root: &InstallRoot,
+    daemon_env: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    let source = PathBuf::from(endpoint_resolve::config_read_path(ctx));
+    let contents = if ctx.p.fs.exists(&source) {
+        ctx.p.fs.read(&source).map_err(|error| {
+            format!("無法讀取 daemon config {}：{}", source.display(), error.py_message)
+        })?
+    } else {
+        Vec::new()
+    };
+    let staged = daemon_config_snapshot_path(root);
+    ctx.p
+        .fs
+        .atomic_write(&staged, &contents, Some(0o600))
+        .map_err(|error| {
+            format!(
+                "無法建立交易 daemon config 快照 {}：{}",
+                staged.display(),
+                error.py_message
+            )
+        })?;
+    let key = OsString::from("SERIALWRAP_CONFIG");
+    if let Some((_, value)) = daemon_env.iter_mut().find(|(name, _)| name == &key) {
+        *value = staged.as_os_str().to_owned();
+    } else {
+        daemon_env.push((key, staged.as_os_str().to_owned()));
+    }
+    Ok(())
+}
+
 fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Result<sw_pal::traits::ChildHandle, String> {
     let profile_dir = ctx.paths.profile_dir.clone();
     let located = crate::commands::daemon_cmd::locate_daemon_argv(ctx).ok();
@@ -4304,8 +4322,9 @@ fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Res
         "--lock".into(), ctx.paths.lock_path.clone(),
     ]);
     let env_files = crate::commands::daemon_cmd::resolve_daemon_start_env_files(ctx, &profile_dir);
-    let (daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
+    let (mut daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
         .map_err(|failure| format!("無法載入 daemon 環境 {}：{}", failure.path, failure.message))?;
+    stage_daemon_config(ctx, root, &mut daemon_env)?;
     ctx.p.process.spawn_daemon(&argv, &daemon_env, true)
         .map_err(|error| format!("DAEMON_EXITED:{}", error.py_message))
 }
@@ -4353,7 +4372,9 @@ fn verify_restored(
             }
         })?;
     if should_start && start_if_needed {
-        record_daemon_start_config(ctx, root, journal)?;
+        let journal_original = journal.original.as_ref()
+            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())?;
+        verify_daemon_start_config(ctx, journal_original)?;
     }
     if let Some(version) = measured.get("daemon_version").cloned() {
         restored.insert("daemon_version", version);

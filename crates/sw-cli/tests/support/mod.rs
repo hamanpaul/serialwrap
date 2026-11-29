@@ -548,6 +548,8 @@ pub struct TestEnv {
     read_fault: FsReadFault,
     uart_operations: Option<Arc<std::sync::atomic::AtomicUsize>>,
     config_rewrite_on_read: Arc<Mutex<Option<ConfigRewriteOnRead>>>,
+    config_rewrite_hook: Option<(String, Vec<PathBuf>, Vec<u8>)>,
+    config_rewrite_target: Arc<Mutex<Option<PathBuf>>>,
     clock: Arc<FakeClock>,
     rpc: Arc<FakeRpcConnector>,
     procs: Arc<FakeProcScan>,
@@ -644,6 +646,8 @@ impl TestEnv {
             read_fault: event_fs.read_fault,
             uart_operations: None,
             config_rewrite_on_read: event_fs.config_rewrite_on_read,
+            config_rewrite_hook: None,
+            config_rewrite_target: Arc::new(Mutex::new(None)),
             clock: FakeClock::new(),
             rpc: FakeRpcConnector::new(),
             procs: FakeProcScan::new(Vec::new()),
@@ -811,6 +815,30 @@ impl TestEnv {
             applied: false,
         });
         self
+    }
+
+    /// 在指定更新測試鉤子中以相同位元組重寫 config，模擬 daemon 啟動期間的外部競態。
+    pub fn with_config_rewritten_at(mut self, point: &str) -> Self {
+        let path = self.config_path();
+        let contents = std::fs::read(&path).expect("讀取競態測試的 config");
+        self.config_rewrite_hook = Some((point.to_string(), vec![path], contents));
+        self
+    }
+
+    /// 在 daemon 寫入 config 的同步點重寫其實際路徑；舊路徑為正式 config，新路徑為交易快照。
+    pub fn with_daemon_config_rewritten_at(mut self, point: &str) -> Self {
+        let canonical = self.config_path();
+        let staged = self.root().root.join(".install-journal.daemon-config.yaml");
+        let contents = std::fs::read(&canonical).expect("讀取 daemon config 競態測試資料");
+        self.config_rewrite_hook = Some((point.to_string(), vec![staged, canonical], contents));
+        self
+    }
+
+    pub fn config_rewrite_target(&self) -> Option<PathBuf> {
+        self.config_rewrite_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn config_rewrite_applied(&self) -> bool {
@@ -2564,6 +2592,20 @@ impl TestEnv {
             });
             (point, callback)
         });
+        let hook = self.config_rewrite_hook.as_ref().map(|(point, paths, contents)| {
+            assert!(self.instance_appears.is_none(), "同一 TestEnv 不可併用兩種 update hook");
+            let point = point.clone();
+            let paths = paths.clone();
+            let contents = contents.clone();
+            let target = Arc::clone(&self.config_rewrite_target);
+            let callback: Box<dyn FnOnce()> = Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let path = paths.iter().find(|path| path.exists()).expect("daemon config 路徑存在");
+                std::fs::write(path, contents).expect("同內容重寫 daemon config");
+                *target.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
+            });
+            (point, callback)
+        }).or(hook);
         let (hook_point, hook_callback) = match hook { Some((point, callback)) => (Some(point), Some(callback)), None => (None, None) };
         sw_cli::rollback::set_test_hook(hook_point, hook_callback);
         let pf = self.platform();

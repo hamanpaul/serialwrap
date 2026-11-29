@@ -6,6 +6,8 @@
 
 mod support;
 
+use std::path::PathBuf;
+
 use support::*;
 
 const IDLE_LIST: &str = "{\"ok\":true,\"sessions\":[{\"com\":\"COM0\",\"state\":\"READY\",\"foreground_busy\":false,\"outstanding_commands\":0,\"interactive_session_id\":null,\"recovering\":false}]}";
@@ -2355,6 +2357,45 @@ fn update_version_ok_but_health_fails_reverts() {
 
 #[test]
 fn update_wal_unhealthy_reverts() {
+    if std::path::MAIN_SEPARATOR == '/' {
+        let raced = TestEnv::posix()
+            .with_install_root()
+            .with_installed("0.4.0")
+            .with_current("0.4.0", None)
+            .with_bundle(CURRENT_VERSION)
+            .with_supervisor_state("on-demand", true, true)
+            .with_idle_daemon_default(4242)
+            .with_new_daemon_reporting_version(CURRENT_VERSION)
+            .with_config_rewritten_at("start_and_verify:daemon_ready");
+        let config_before = raced.config_bytes();
+        let metadata_before = sw_pal::fs_ops::file_metadata_fingerprint(&raced.config_path(), true)
+            .expect("取得競態前 config 指紋")
+            .expect("POSIX config 指紋");
+
+        let (rc, out, _) = raced.run_from_bundle(&["setup", "--on-demand"]);
+
+        assert_eq!(rc, 2, "daemon 啟動期間的外部同內容重寫必須 fail closed：{out}");
+        let response = json(&out);
+        assert_eq!(s(&response, "reason"), "config_ownership_unknown", "{out}");
+        assert!(b(&dict(&response, "update"), "revert_pending"), "{out}");
+        assert!(raced.journal_json().is_some(), "外部重寫後必須保留 journal");
+        assert_eq!(raced.config_bytes(), config_before, "不得覆寫外部重寫的 config");
+        assert_eq!(raced.config_rewrite_target(), Some(raced.config_path()));
+        let metadata_after = sw_pal::fs_ops::file_metadata_fingerprint(&raced.config_path(), true)
+            .expect("取得競態後 config 指紋")
+            .expect("POSIX config 指紋");
+        for field in ["uid", "gid", "mode"] {
+            assert_eq!(fingerprint_field(&metadata_after, field), fingerprint_field(&metadata_before, field));
+        }
+        assert_ne!(fingerprint_field(&metadata_after, "ctime"), fingerprint_field(&metadata_before, "ctime"));
+        let staged_config = raced.root().root.join(".install-journal.daemon-config.yaml");
+        let spawn = raced.process().spawns().into_iter().next().expect("更新須啟動新版 daemon");
+        let (_, staged_path) = spawn.1.iter().find(|(key, _)| key == "SERIALWRAP_CONFIG")
+            .expect("交易啟動的 daemon 必須使用 config 快照");
+        assert_eq!(PathBuf::from(staged_path.as_os_str()), staged_config);
+        assert_eq!(std::fs::read(&staged_config).unwrap(), config_before, "快照須保留啟動前 config 位元組");
+    }
+
     let t = TestEnv::windows()
         .with_install_root()
         .with_installed("0.4.0")
@@ -2367,11 +2408,49 @@ fn update_wal_unhealthy_reverts() {
             "health.status",
             &health_status(5252, CURRENT_VERSION, false),
         );
+    let config_before = t.config_bytes();
     let (rc, out, _) = t.run_from_bundle(&["setup"]);
     assert_eq!(rc, 2, "{out}");
     let j = json(&out);
     assert_eq!(s(&j, "reason"), "wal_unhealthy");
     assert!(b(&dict(&j, "update"), "reverted"));
+    assert_eq!(t.config_bytes(), config_before, "合法 WAL 驗證失敗回滾須保留 config");
+    assert!(t.journal_json().is_none(), "合法 WAL 驗證失敗回滾須清除 journal");
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        "0.4.0"
+    );
+
+    let spawned = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch(
+            "health.status",
+            &health_status(5252, CURRENT_VERSION, false),
+        )
+        .with_daemon_config_rewritten_at("start_and_verify:daemon_ready");
+    let config_before = spawned.config_bytes();
+    let (rc, out, _) = spawned.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let response = json(&out);
+    assert_eq!(s(&response, "reason"), "wal_unhealthy");
+    assert!(b(&dict(&response, "update"), "reverted"), "{out}");
+    assert_eq!(spawned.config_bytes(), config_before, "daemon 啟動不得重寫 journal 綁定的 config");
+    assert!(spawned.journal_json().is_none(), "合法回滾完成後必須清除 journal");
+    let staged_config = spawned.root().root.join(".install-journal.daemon-config.yaml");
+    assert_eq!(spawned.config_rewrite_target(), Some(staged_config.clone()));
+    let daemon_configs = spawned.process().spawns().into_iter().map(|(_, env, _)| {
+        let (_, value) = env.iter().find(|(key, _)| key == "SERIALWRAP_CONFIG")
+            .expect("交易啟動的 daemon 必須使用 config 快照");
+        PathBuf::from(value.as_os_str())
+    }).collect::<Vec<_>>();
+    assert!(!daemon_configs.is_empty(), "回滾流程必須啟動 daemon");
+    assert!(daemon_configs.iter().all(|path| path == &staged_config), "daemon 必須使用交易 config 快照：{daemon_configs:?}");
 }
 
 #[test]
