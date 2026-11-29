@@ -1,17 +1,20 @@
 """F4／issue 300 的純邏輯回歸；不接觸 live daemon、COM 或 USB。"""
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from realhw.harness import Ctx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "regression"))
 
 from serialwrap_regression.cases import f04_usb_reattach as case  # noqa: E402
+from serialwrap_regression.core import failure_payload, result_to_dict  # noqa: E402
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -52,11 +55,16 @@ class _Sw:
         devices: list[list[dict]],
         *,
         legacy_session: dict | None = None,
+        command_result: dict | None = None,
     ) -> None:
         self.session_batches = list(sessions)
         self.device_batches = list(devices)
         self.command_selectors: list[str] = []
         self.legacy_session = legacy_session or {}
+        self.command_result = command_result or {
+            "status": "done",
+            "stdout": "I300_USB_REATTACHED",
+        }
 
     def session(self, com: str) -> dict:
         if self.legacy_session.get("com") == com:
@@ -83,18 +91,48 @@ class _Sw:
 
     def submit_and_wait(self, selector: str, _cmd: str, **_kwargs) -> dict:
         self.command_selectors.append(selector)
-        return {"status": "done", "stdout": "I300_USB_REATTACHED"}
+        return dict(self.command_result)
 
 
-def _ctx(sw: _Sw) -> SimpleNamespace:
-    return SimpleNamespace(
+def _ctx(sw: _Sw, report_dir: Path) -> Ctx:
+    return Ctx(
         cfg={"com0com_control_argv": ["fake-com0com"], "timeouts": {"ready_wait_s": 180}},
+        report_dir=report_dir,
+        case_dir=report_dir / "f4-usb-fast-reattach",
         sw=sw,
-        note=lambda *_args: "evidence.txt",
+        tmux=None,
+        usbipd=None,
+        systemd=None,
     )
 
 
-def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch):
+def _converted_evidence_files(result, report_dir: Path) -> dict[str, str]:
+    converted = result_to_dict(result)
+    evidence = converted["evidence"]
+    assert evidence == result.evidence
+    assert evidence
+    for name, relative_path in evidence.items():
+        assert isinstance(name, str) and name
+        assert isinstance(relative_path, str) and relative_path
+        artifact = Path(relative_path)
+        assert not artifact.is_absolute()
+        assert (report_dir / artifact).is_file()
+        if artifact.suffix == ".json":
+            json.loads((report_dir / artifact).read_text(encoding="utf-8"))
+    written_paths = {
+        str(path.relative_to(report_dir))
+        for path in (report_dir / "f4-usb-fast-reattach").rglob("*")
+        if path.is_file()
+    }
+    assert set(evidence.values()) == written_paths
+    if result.verdict != "PASS":
+        failure = failure_payload(converted)
+        assert failure is not None
+        assert failure["evidence"] == list(evidence.values())
+    return evidence
+
+
+def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch, tmp_path):
     actions: list[str] = []
 
     def disconnect_times_out_after_cut(argv, **_kwargs):
@@ -110,10 +148,13 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
         [_devices()],
         legacy_session=_session("COM20", _TARGET, "READY"),
     )
-    cleanup_result = case._run(_ctx(cleanup_sw))
+    cleanup_report_dir = tmp_path / "cleanup"
+    cleanup_result = case._run(_ctx(cleanup_sw, cleanup_report_dir))
     assert cleanup_result.verdict == "FAIL"
     assert cleanup_result.reason_code == "com0com_disconnect_failed"
     assert actions == ["disconnect", "reconnect"]
+    cleanup_evidence = _converted_evidence_files(cleanup_result, cleanup_report_dir)
+    assert "manager-devices-before.json" in cleanup_evidence
     actions.clear()
 
     def reconnect_fails_once(argv, **_kwargs):
@@ -131,10 +172,14 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
         ],
         [_devices(), _devices()],
     )
-    reconnect_result = case._run(_ctx(reconnect_sw))
+    reconnect_report_dir = tmp_path / "reconnect"
+    reconnect_result = case._run(_ctx(reconnect_sw, reconnect_report_dir))
     assert reconnect_result.verdict == "FAIL"
     assert reconnect_result.reason_code == "com0com_reconnect_failed"
     assert actions == ["disconnect", "reconnect", "reconnect"]
+    reconnect_evidence = _converted_evidence_files(reconnect_result, reconnect_report_dir)
+    assert "session-disconnected.json" in reconnect_evidence
+    assert "com0com-reconnect.txt" in reconnect_evidence
 
     # OS COM20 對應 session COM0；另一個 session 剛好叫 COM20，不得被選成 DUT。
     selected_sw = _Sw(
@@ -184,14 +229,28 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
         ],
         [_devices(), _devices(), _devices(), _devices()],
     )
-    stable_result = case._run(_ctx(stable_sw))
+    stable_report_dir = tmp_path / "stable"
+    stable_result = case._run(_ctx(stable_sw, stable_report_dir))
     assert stable_result.verdict == "PASS"
     assert stable_result.reason == 'recovery_source: "unverified-exclusive-bench"'
     assert stable_sw.command_selectors == ["COM0"]
     assert actions == ["disconnect", "reconnect"]
-    # READY 會清零 attempts；在此之前須實際取樣到 retry 次數增加。
-    assert stable_result.evidence["retry_attempt_sampled"] is True
-    assert len(stable_result.evidence["recovery_samples"]) == 2
+    stable_evidence = _converted_evidence_files(stable_result, stable_report_dir)
+    judgment = json.loads(
+        (stable_report_dir / stable_evidence["reattach-judgment.json"]).read_text(encoding="utf-8")
+    )
+    assert judgment["device_by_id"] == _TARGET
+    assert judgment["session_selector"] == "COM0"
+    assert judgment["retry_attempt_sampled"] is True
+    assert len(judgment["recovery_samples"]) == 2
+    assert judgment["command"]["status"] == "done"
+    command = json.loads(
+        (stable_report_dir / stable_evidence["command-after-reattach.json"]).read_text(encoding="utf-8")
+    )
+    assert command["stdout"] == "I300_USB_REATTACHED"
+    assert "manager-devices-before.json" in stable_evidence
+    assert "i300-failure-evidence.json" in stable_evidence
+    assert "command-after-reattach.json" in stable_evidence
 
     actions.clear()
     changed_sw = _Sw(
@@ -205,14 +264,17 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
         ],
         [_devices(), _devices(), _devices(path="COM20-rebound")],
     )
-    changed_result = case._run(_ctx(changed_sw))
+    changed_report_dir = tmp_path / "changed"
+    changed_result = case._run(_ctx(changed_sw, changed_report_dir))
     assert changed_result.verdict == "FAIL"
     assert changed_result.reason_code == "manager_device_delta_during_recovery"
     assert changed_sw.command_selectors == []
     assert actions == ["disconnect", "reconnect"]
+    changed_evidence = _converted_evidence_files(changed_result, changed_report_dir)
+    assert "i300-failure-evidence.json" in changed_evidence
 
 
-def test_f04_does_not_pass_when_ready_has_no_sampled_automatic_retry(monkeypatch):
+def test_f04_does_not_pass_when_ready_has_no_sampled_automatic_retry(monkeypatch, tmp_path):
     actions: list[str] = []
 
     def control(argv, **_kwargs):
@@ -229,14 +291,51 @@ def test_f04_does_not_pass_when_ready_has_no_sampled_automatic_retry(monkeypatch
         ],
         [_devices(), _devices(), _devices()],
     )
-    result = case._run(_ctx(manual_attach_sw))
+    report_dir = tmp_path / "manual-attach"
+    result = case._run(_ctx(manual_attach_sw, report_dir))
     assert result.verdict == "FAIL"
     assert result.reason_code == "automatic_retry_unproven"
     assert manual_attach_sw.command_selectors == []
     assert actions == ["disconnect", "reconnect"]
+    evidence = _converted_evidence_files(result, report_dir)
+    failure = json.loads(
+        (report_dir / evidence["i300-failure-evidence.json"]).read_text(encoding="utf-8")
+    )
+    assert failure["device_by_id"] == _TARGET
+    assert failure["session"]["last_error"] == case._NOT_FOUND
+    assert "session-recovery-samples.json" in evidence
 
 
-def test_f04_keeps_snapshot_gap_clock_across_reconnect(monkeypatch):
+def test_f04_command_failure_result_links_written_json_evidence(monkeypatch, tmp_path):
+    def control(argv, **_kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(case.subprocess, "run", control)
+    sessions = [
+        [_session("COM0", _TARGET, "READY")],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND)],
+        [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1)],
+        [_session("COM0", _TARGET, "READY")],
+    ]
+    sw = _Sw(
+        sessions,
+        [_devices() for _ in sessions],
+        command_result={"status": "failed", "stdout": "target error"},
+    )
+    report_dir = tmp_path / "command-failed"
+    result = case._run(_ctx(sw, report_dir))
+
+    assert result.verdict == "FAIL"
+    assert result.reason_code == "command_submit_after_reattach_failed"
+    evidence = _converted_evidence_files(result, report_dir)
+    command = json.loads(
+        (report_dir / evidence["command-after-reattach.json"]).read_text(encoding="utf-8")
+    )
+    assert command == {"status": "failed", "stdout": "target error"}
+    assert "reattach-judgment.json" not in evidence
+
+
+def test_f04_keeps_snapshot_gap_clock_across_reconnect(monkeypatch, tmp_path):
     class ControlledClock:
         now = 0.0
 
@@ -251,8 +350,8 @@ def test_f04_keeps_snapshot_gap_clock_across_reconnect(monkeypatch):
     snapshot_times: list[float] = []
     original_snapshot = case._manager_snapshot
 
-    def tracked_snapshot(ctx, name):
-        result = original_snapshot(ctx, name)
+    def tracked_snapshot(ctx, name, **kwargs):
+        result = original_snapshot(ctx, name, **kwargs)
         snapshot_times.append(result[1])
         return result
 
@@ -276,15 +375,20 @@ def test_f04_keeps_snapshot_gap_clock_across_reconnect(monkeypatch):
         [_session("COM0", _TARGET, "DETACHED", last_error=case._NOT_FOUND, reprobe_attempts=1)],
         [_session("COM0", _TARGET, "READY")],
     ]
-    result = case._run(_ctx(_Sw(sessions, [_devices() for _ in sessions])))
+    report_dir = tmp_path / "snapshot-gap"
+    result = case._run(_ctx(_Sw(sessions, [_devices() for _ in sessions]), report_dir))
 
     assert result.verdict == "PASS"
     assert clock.now > case._SAMPLE_GAP_LIMIT_S
     snapshot_gaps = [right - left for left, right in zip(snapshot_times, snapshot_times[1:])]
     assert len(snapshot_gaps) == 7
     assert all(gap < case._SAMPLE_GAP_LIMIT_S for gap in snapshot_gaps)
-    gaps = [sample["sample_gap_s"] for sample in result.evidence["recovery_samples"]]
+    evidence = _converted_evidence_files(result, report_dir)
+    judgment = json.loads(
+        (report_dir / evidence["reattach-judgment.json"]).read_text(encoding="utf-8")
+    )
+    gaps = [sample["sample_gap_s"] for sample in judgment["recovery_samples"]]
     assert len(gaps) == 4
     assert all(gap < case._SAMPLE_GAP_LIMIT_S for gap in gaps)
-    assert result.evidence["retry_attempt_sampled"] is True
+    assert judgment["retry_attempt_sampled"] is True
     assert actions == ["disconnect", "reconnect"]

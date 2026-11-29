@@ -20,7 +20,38 @@ _WATCHER_POLL_S = 1.0
 _SAMPLE_GAP_LIMIT_S = 0.95
 
 
-def _control(ctx: Any, action: str) -> str | None:
+def _record_note(
+    ctx: Any,
+    name: str,
+    content: str,
+    *,
+    evidence: dict[str, str] | None = None,
+    note_counts: dict[str, int] | None = None,
+) -> str:
+    """寫入唯一 evidence 檔名，並保留 ctx.note 回傳的相對路徑。"""
+    note_name = name
+    if note_counts is not None:
+        count = note_counts.get(name, 0)
+        note_counts[name] = count + 1
+        if count:
+            stem, dot, suffix = name.rpartition(".")
+            if dot:
+                note_name = f"{stem or name}-{count + 1}.{suffix}"
+            else:
+                note_name = f"{name}-{count + 1}"
+    path = ctx.note(note_name, content)
+    if evidence is not None:
+        evidence[note_name] = path
+    return path
+
+
+def _control(
+    ctx: Any,
+    action: str,
+    *,
+    evidence: dict[str, str] | None = None,
+    note_counts: dict[str, int] | None = None,
+) -> str | None:
     argv = ctx.cfg.get("com0com_control_argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
         return "testbed 未設定 com0com_control_argv"
@@ -42,9 +73,12 @@ def _control(ctx: Any, action: str) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"com0com 控制命令 {action} 失敗：{exc!r}"
-    ctx.note(
+    _record_note(
+        ctx,
         f"com0com-{action}.txt",
         f"returncode={completed.returncode}\nstdout={completed.stdout}\nstderr={completed.stderr}\n",
+        evidence=evidence,
+        note_counts=note_counts,
     )
     if completed.returncode != 0:
         return f"com0com 控制命令 {action} 回傳 {completed.returncode}"
@@ -52,13 +86,19 @@ def _control(ctx: Any, action: str) -> str | None:
 
 
 def _session_for_device(
-    ctx: Any, device_by_id: str, name: str
+    ctx: Any,
+    device_by_id: str,
+    name: str,
+    *,
+    evidence: dict[str, str] | None = None,
+    note_counts: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """以穩定 device_by_id 唯一解析 session，再回傳該 session 的 selector。"""
     sessions = ctx.sw.sessions()
     matches = [session for session in sessions if session.get("device_by_id") == device_by_id]
     selector = matches[0].get("com") if len(matches) == 1 else None
-    ctx.note(
+    _record_note(
+        ctx,
         name,
         json.dumps(
             {"matches": matches, "selector": selector, "sessions": sessions},
@@ -66,6 +106,8 @@ def _session_for_device(
             sort_keys=True,
             default=str,
         ),
+        evidence=evidence,
+        note_counts=note_counts,
     )
     if len(matches) != 1:
         return None, None, f"device_by_id={device_by_id!r} 對應 {len(matches)} 個 session，不能唯一識別 DUT"
@@ -74,30 +116,51 @@ def _session_for_device(
     return matches[0], selector, None
 
 
-def _manager_snapshot(ctx: Any, name: str) -> tuple[tuple[tuple[str, str], ...] | None, float, str | None]:
+def _manager_snapshot(
+    ctx: Any,
+    name: str,
+    *,
+    evidence: dict[str, str] | None = None,
+    note_counts: dict[str, int] | None = None,
+) -> tuple[tuple[tuple[str, str], ...] | None, float, str | None]:
     """保存完整 device.list（by_id 與 real_path），供比對 manager 是否見到 Delta。"""
     observed_at = time.monotonic()
     response = ctx.sw.run("device", "list", timeout=2.0)
     devices = response.get("devices")
     if response.get("_rc", 0) != 0 or not isinstance(devices, list):
-        ctx.note(name, json.dumps(response, ensure_ascii=False, sort_keys=True, default=str))
+        _record_note(
+            ctx,
+            name,
+            json.dumps(response, ensure_ascii=False, sort_keys=True, default=str),
+            evidence=evidence,
+            note_counts=note_counts,
+        )
         return None, observed_at, f"device.list 無法取得有效快照：{response!r}"
     snapshot: list[tuple[str, str]] = []
     for device in devices:
         by_id = device.get("by_id") if isinstance(device, dict) else None
         real_path = device.get("real_path") if isinstance(device, dict) else None
         if not isinstance(by_id, str) or not isinstance(real_path, str):
-            ctx.note(name, json.dumps(response, ensure_ascii=False, sort_keys=True, default=str))
+            _record_note(
+                ctx,
+                name,
+                json.dumps(response, ensure_ascii=False, sort_keys=True, default=str),
+                evidence=evidence,
+                note_counts=note_counts,
+            )
             return None, observed_at, f"device.list 項目缺少 by_id／real_path：{device!r}"
         snapshot.append((by_id, real_path))
     snapshot.sort()
-    ctx.note(
+    _record_note(
+        ctx,
         name,
         json.dumps(
             {"observed_at_monotonic": observed_at, "devices": snapshot},
             ensure_ascii=False,
             sort_keys=True,
         ),
+        evidence=evidence,
+        note_counts=note_counts,
     )
     return tuple(snapshot), observed_at, None
 
@@ -115,51 +178,77 @@ def _result(status: str, reason: str, reason_code: str, *, category: str = "test
 
 
 def _run(ctx: Any) -> CaseResult:
+    evidence: dict[str, str] = {}
+    note_counts: dict[str, int] = {}
+
+    def include_evidence(result: CaseResult) -> CaseResult:
+        result.evidence = {**evidence, **result.evidence}
+        return result
+
     if not isinstance(ctx.cfg.get("com0com_control_argv"), list):
-        return _result(
-            "SKIP",
-            "testbed 未設定僅操作指定虛擬 COM pair 的 com0com_control_argv",
-            "com0com_control_unavailable",
-            category="environment",
+        return include_evidence(
+            _result(
+                "SKIP",
+                "testbed 未設定僅操作指定虛擬 COM pair 的 com0com_control_argv",
+                "com0com_control_unavailable",
+                category="environment",
+            )
         )
     manager_before, manager_before_at, snapshot_error = _manager_snapshot(
-        ctx, "manager-devices-before.json"
+        ctx,
+        "manager-devices-before.json",
+        evidence=evidence,
+        note_counts=note_counts,
     )
     if snapshot_error or manager_before is None:
-        return _result(
-            "FAIL",
-            snapshot_error or "無法保存 manager 裝置清單",
-            "manager_snapshot_unavailable",
+        return include_evidence(
+            _result(
+                "FAIL",
+                snapshot_error or "無法保存 manager 裝置清單",
+                "manager_snapshot_unavailable",
+            )
         )
     target_rows = [entry for entry in manager_before if _is_com_port(entry[1], _DUT_COM)]
     if len(target_rows) != 1:
-        return _result(
-            "SKIP",
-            f"manager device.list 中 {_DUT_COM} 裝置出現 {len(target_rows)} 次，不能建立唯一基準",
-            "manager_device_identity_unavailable",
-            category="environment",
+        return include_evidence(
+            _result(
+                "SKIP",
+                f"manager device.list 中 {_DUT_COM} 裝置出現 {len(target_rows)} 次，不能建立唯一基準",
+                "manager_device_identity_unavailable",
+                category="environment",
+            )
         )
     device_by_id = target_rows[0][0]
-    before, selector, identity_error = _session_for_device(ctx, device_by_id, "session-before.json")
+    before, selector, identity_error = _session_for_device(
+        ctx,
+        device_by_id,
+        "session-before.json",
+        evidence=evidence,
+        note_counts=note_counts,
+    )
     if identity_error or before is None or selector is None:
-        return _result(
-            "FAIL",
-            identity_error or "無法唯一解析 DUT session",
-            "device_session_ambiguous",
+        return include_evidence(
+            _result(
+                "FAIL",
+                identity_error or "無法唯一解析 DUT session",
+                "device_session_ambiguous",
+            )
         )
     if before.get("state") != "READY":
-        return _result(
-            "SKIP",
-            f"{selector} 未處於 READY，無法開始 USB 短暫斷線回歸",
-            "board_not_ready",
-            category="environment",
+        return include_evidence(
+            _result(
+                "SKIP",
+                f"{selector} 未處於 READY，無法開始 USB 短暫斷線回歸",
+                "board_not_ready",
+                category="environment",
+            )
         )
 
     # 在送出 disconnect 前就安排冪等 reconnect；helper 即使已切斷 pair 後逾時或回錯，也會進 finally 清理。
     reconnect_needed = True
     result: CaseResult | None = None
     try:
-        control_error = _control(ctx, "disconnect")
+        control_error = _control(ctx, "disconnect", evidence=evidence, note_counts=note_counts)
         if control_error:
             result = _result("FAIL", control_error, "com0com_disconnect_failed", category="environment")
         else:
@@ -168,10 +257,17 @@ def _run(ctx: Any) -> CaseResult:
             previous_sample_at = manager_before_at
             while time.monotonic() < deadline:
                 current, current_selector, identity_error = _session_for_device(
-                    ctx, device_by_id, "session-disconnected.json"
+                    ctx,
+                    device_by_id,
+                    "session-disconnected.json",
+                    evidence=evidence,
+                    note_counts=note_counts,
                 )
                 snapshot, snapshot_at, snapshot_error = _manager_snapshot(
-                    ctx, "manager-devices-disconnected.json"
+                    ctx,
+                    "manager-devices-disconnected.json",
+                    evidence=evidence,
+                    note_counts=note_counts,
                 )
                 if identity_error or current is None or current_selector != selector:
                     result = _result(
@@ -220,7 +316,8 @@ def _run(ctx: Any) -> CaseResult:
                 )
 
             if result is None and failed_session is not None:
-                ctx.note(
+                _record_note(
+                    ctx,
                     "i300-failure-evidence.json",
                     json.dumps(
                         {
@@ -233,8 +330,10 @@ def _run(ctx: Any) -> CaseResult:
                         sort_keys=True,
                         default=str,
                     ),
+                    evidence=evidence,
+                    note_counts=note_counts,
                 )
-                control_error = _control(ctx, "reconnect")
+                control_error = _control(ctx, "reconnect", evidence=evidence, note_counts=note_counts)
                 if control_error:
                     result = _result(
                         "FAIL",
@@ -254,10 +353,17 @@ def _run(ctx: Any) -> CaseResult:
                     recovery_samples: list[dict[str, Any]] = []
                     while time.monotonic() < ready_deadline:
                         last_session, current_selector, identity_error = _session_for_device(
-                            ctx, device_by_id, "session-recovery-sample.json"
+                            ctx,
+                            device_by_id,
+                            "session-recovery-sample.json",
+                            evidence=evidence,
+                            note_counts=note_counts,
                         )
                         snapshot, snapshot_at, snapshot_error = _manager_snapshot(
-                            ctx, "manager-devices-recovery-sample.json"
+                            ctx,
+                            "manager-devices-recovery-sample.json",
+                            evidence=evidence,
+                            note_counts=note_counts,
                         )
                         if identity_error or last_session is None or current_selector != selector:
                             result = _result(
@@ -310,21 +416,30 @@ def _run(ctx: Any) -> CaseResult:
                                     "automatic_retry_unproven",
                                 )
                                 break
-                            ctx.note(
+                            _record_note(
+                                ctx,
                                 "session-recovery-samples.json",
                                 json.dumps(recovery_samples, ensure_ascii=False, sort_keys=True, default=str),
+                                evidence=evidence,
+                                note_counts=note_counts,
                             )
                             command = ctx.sw.submit_and_wait(
                                 selector,
                                 "echo I300_USB_REATTACHED",
                                 cmd_timeout=float(timeouts.get("cmd_timeout_s", 12)),
                             )
-                            ctx.note("command-after-reattach.json", str(command))
+                            _record_note(
+                                ctx,
+                                "command-after-reattach.json",
+                                json.dumps(command, ensure_ascii=False, sort_keys=True, default=str),
+                                evidence=evidence,
+                                note_counts=note_counts,
+                            )
                             if (
                                 command.get("status") == "done"
                                 and "I300_USB_REATTACHED" in str(command.get("stdout") or "")
                             ):
-                                evidence = {
+                                judgment = {
                                     "device_by_id": device_by_id,
                                     "session_selector": selector,
                                     "manager_snapshot": manager_before,
@@ -333,10 +448,17 @@ def _run(ctx: Any) -> CaseResult:
                                     "recovery_samples": recovery_samples,
                                     "command": command,
                                 }
+                                _record_note(
+                                    ctx,
+                                    "reattach-judgment.json",
+                                    json.dumps(judgment, ensure_ascii=False, sort_keys=True, default=str),
+                                    evidence=evidence,
+                                    note_counts=note_counts,
+                                )
                                 result = CaseResult(
                                     "PASS",
                                     reason=f'recovery_source: "{_RECOVERY_SOURCE}"',
-                                    evidence=evidence,
+                                    evidence=dict(evidence),
                                 )
                             else:
                                 result = _result(
@@ -346,9 +468,12 @@ def _run(ctx: Any) -> CaseResult:
                                 )
                             break
                         time.sleep(0.05)
-                    ctx.note(
+                    _record_note(
+                        ctx,
                         "session-recovery-samples.json",
                         json.dumps(recovery_samples, ensure_ascii=False, sort_keys=True, default=str),
+                        evidence=evidence,
+                        note_counts=note_counts,
                     )
                     if result is None:
                         result = _result(
@@ -360,7 +485,7 @@ def _run(ctx: Any) -> CaseResult:
                         )
     finally:
         if reconnect_needed:
-            cleanup_error = _control(ctx, "reconnect")
+            cleanup_error = _control(ctx, "reconnect", evidence=evidence, note_counts=note_counts)
             if cleanup_error:
                 result = _result(
                     "FAIL",
@@ -368,7 +493,9 @@ def _run(ctx: Any) -> CaseResult:
                     "com0com_cleanup_failed",
                     category="environment",
                 )
-    return result or _result("FAIL", "issue 300 case 未產生判定結果", "missing_case_result")
+    return include_evidence(
+        result or _result("FAIL", "issue 300 case 未產生判定結果", "missing_case_result")
+    )
 
 
 register(
