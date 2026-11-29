@@ -272,14 +272,23 @@ impl HumanTxPump {
                             .human_tx_pump_completed
                             .fetch_add(1, Ordering::AcqRel);
                     }
-                    let sent = control
-                        .send(ControlEvent::HumanTxCompleted { tag, report })
-                        .is_ok();
                     #[cfg(feature = "test-fakes")]
-                    if let Some(status) = &progress {
-                        status.human_tx_pump_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    {
+                        let sent = control
+                            .send(ControlEvent::HumanTxCompleted { tag, report })
+                            .is_ok();
+                        if let Some(status) = &progress {
+                            status.human_tx_pump_in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if !sent {
+                            break;
+                        }
                     }
-                    if !sent {
+                    #[cfg(not(feature = "test-fakes"))]
+                    if control
+                        .send(ControlEvent::HumanTxCompleted { tag, report })
+                        .is_err()
+                    {
                         break;
                     }
                 }
