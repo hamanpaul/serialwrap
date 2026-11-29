@@ -300,6 +300,155 @@ def _candidate_cli_args(
     ]
 
 
+def _replace_wrapper_script() -> str:
+    """回傳暫存子程序 wrapper，記錄每次真實 os.replace 的成功或例外。"""
+    return textwrap.dedent("""
+        import json
+        import os
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        conflict_marker = Path(sys.argv[1])
+        event_log = Path(sys.argv[2])
+        cli_args = sys.argv[3:]
+        original_replace = os.replace
+        attempts = 0
+
+        def atomic_write(path, raw):
+            temporary = path.with_name(path.name + ".tmp")
+            with temporary.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(temporary, path)
+
+        def record(event):
+            with event_log.open("ab") as stream:
+                stream.write(json.dumps(event, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        def observed_replace(source, target):
+            global attempts
+            attempts += 1
+            try:
+                result = original_replace(source, target)
+            except BaseException as exc:
+                winerror = getattr(exc, "winerror", None)
+                record({
+                    "attempt": attempts,
+                    "outcome": "error",
+                    "error_type": type(exc).__name__,
+                    "winerror": winerror,
+                    "message": str(exc),
+                })
+                if (isinstance(exc, PermissionError) and winerror in (5, 32)
+                        and not conflict_marker.exists()):
+                    marker = json.dumps(
+                        {"winerror": winerror, "attempt": attempts},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8") + b"\\n"
+                    atomic_write(conflict_marker, marker)
+                raise
+            else:
+                record({"attempt": attempts, "outcome": "success", "result": "returned"})
+                return result
+
+        od09_freeze.os.replace = observed_replace
+        sys.exit(od09_freeze.main(cli_args))
+    """)
+
+
+def _spawn_wrapped_registration(
+    tmp_path: Path,
+    *,
+    name: str,
+    conflict_marker: Path,
+    event_log: Path,
+    acceptance: Path,
+    ledger: Path,
+    checkpoint: Path,
+    run_id: str,
+) -> subprocess.Popen[str]:
+    script_path = tmp_path / f"{name}-replace-wrapper.py"
+    script_path.write_bytes(_replace_wrapper_script().encode("utf-8"))
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    return subprocess.Popen(
+        [
+            sys.executable,
+            str(script_path),
+            str(conflict_marker),
+            str(event_log),
+            *(str(argument) for argument in _candidate_cli_args(
+                acceptance, ledger, checkpoint, run_id=run_id
+            )),
+        ],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_for_marker_or_exit(
+    marker: Path,
+    process: subprocess.Popen[str],
+    *,
+    timeout_s: float = 120,
+) -> str:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if marker.exists():
+            return "marker"
+        if process.poll() is not None:
+            return "exit"
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"等待檔案或子程序結束逾時：{marker.name}")
+        time.sleep(0.01)
+
+
+def _read_replace_events(event_log: Path) -> list[dict[str, object]]:
+    if not event_log.exists():
+        return []
+    return [json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()]
+
+
+def _assert_replace_wrapper_platform_result(
+    conflict_marker: Path,
+    events: list[dict[str, object]],
+) -> None:
+    assert events, "replace wrapper 未攔截到 os.replace 呼叫"
+    assert all(isinstance(event.get("attempt"), int) for event in events)
+    if os.name == "nt":
+        assert conflict_marker.is_file(), "Windows 未觀察到真實替換衝突"
+        marker = json.loads(conflict_marker.read_text(encoding="utf-8"))
+        conflicts = [
+            event for event in events
+            if event.get("outcome") == "error"
+            and event.get("error_type") == "PermissionError"
+            and event.get("winerror") in (5, 32)
+        ]
+        assert conflicts
+        assert marker["winerror"] in (5, 32)
+        assert marker["attempt"] == conflicts[0]["attempt"]
+        assert any(
+            event.get("outcome") == "success"
+            and event["attempt"] > marker["attempt"]
+            for event in events
+        ), "真實衝突後沒有觀察到成功替換"
+    else:
+        assert not conflict_marker.exists(), "POSIX 替換開啟中的檔案不應產生 sharing violation"
+        assert any(event.get("outcome") == "success" for event in events)
+
+
 def _assert_single_candidate_registration(
     results: list[subprocess.CompletedProcess[str]],
     *,
@@ -4221,7 +4370,7 @@ def test_registration_exhausted_windows_checkpoint_retries_preserves_crash_windo
 
 @pytest.mark.process_rpc
 def test_registration_retries_while_parent_holds_checkpoint_open(tmp_path):
-    """父程序一般 open() 持有檢查點時，子程序等待釋放後完成登記。"""
+    """父程序持有檢查點時，以真實 os.replace 結果同步子程序登記。"""
     env = _new_env(tmp_path / "fixture")
     _freeze(env)
     directory = tmp_path / "managed"
@@ -4229,63 +4378,58 @@ def test_registration_retries_while_parent_holds_checkpoint_open(tmp_path):
     ledger = directory / "candidate_longrun_starts.ndjson"
     checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
     history = _seed_checkpointed_history_at(ledger, checkpoint)
-    old_size = len(history)
+    conflict_marker = tmp_path / "registration-conflict.json"
+    event_log = tmp_path / "registration-replace-events.jsonl"
     held_checkpoint = checkpoint.open("rb")
-    child_env = os.environ.copy()
-    existing_pythonpath = child_env.get("PYTHONPATH")
-    child_env["PYTHONPATH"] = str(ROOT) + (
-        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    process = _spawn_wrapped_registration(
+        tmp_path,
+        name="registration",
+        conflict_marker=conflict_marker,
+        event_log=event_log,
+        acceptance=env.acceptance,
+        ledger=ledger,
+        checkpoint=checkpoint,
+        run_id="r9-held-checkpoint-handle",
     )
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "realhw.acceptance.od09_freeze",
-            *_candidate_cli_args(
-                env.acceptance,
-                ledger,
-                checkpoint,
-                run_id="r9-held-checkpoint-handle",
-            ),
-        ],
-        cwd=ROOT,
-        env=child_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    observed_append = False
     try:
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if ledger.stat().st_size > old_size:
-                observed_append = True
-                break
-            if process.poll() is not None:
-                break
-            time.sleep(0.01)
-    finally:
+        _wait_for_marker_or_exit(conflict_marker, process)
+    except BaseException:
         held_checkpoint.close()
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+        raise
+    held_checkpoint.close()
     stdout, stderr = process.communicate(timeout=120)
 
-    assert observed_append, stderr or stdout
     assert process.returncode == 0, stderr
+    events = _read_replace_events(event_log)
+    _assert_replace_wrapper_platform_result(conflict_marker, events)
     ledger_bytes = ledger.read_bytes()
     checkpoint_doc = json.loads(checkpoint.read_bytes())
     rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    response = _cli_json(subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr))
+    record = response["record"]
+    expected_ledger = history + (
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
     assert ledger_bytes.startswith(history)
+    assert ledger_bytes == expected_ledger
     assert len(rows) == 3
     assert [row["run_id"] for row in rows].count("r9-held-checkpoint-handle") == 1
+    assert checkpoint_doc["ledger_path"] == str(ledger.resolve())
     assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
     assert checkpoint_doc["records"] == len(rows)
-    assert _cli_json(subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr))[
-        "ledger_checkpoint"
-    ] == {"sha256": checkpoint_doc["sha256"], "records": checkpoint_doc["records"]}
+    assert response["ledger_checkpoint"] == {
+        "sha256": checkpoint_doc["sha256"],
+        "records": checkpoint_doc["records"],
+    }
 
 
-@pytest.mark.memory_only
-def test_consumer_checkpoint_read_interleaves_with_completed_registration(tmp_path, monkeypatch):
-    """consumer 讀取期間另一筆登記完成替換時，只接受完整的新舊檢查點並有界重讀。"""
+@pytest.mark.process_rpc
+def test_consumer_checkpoint_read_interleaves_with_completed_registration(tmp_path):
+    """consumer 持有 checkpoint read handle 時登記替換，讀值保持完整且可核對舊帳本。"""
     env = _new_env(tmp_path / "fixture")
     _freeze(env)
     directory = tmp_path / "managed"
@@ -4294,77 +4438,215 @@ def test_consumer_checkpoint_read_interleaves_with_completed_registration(tmp_pa
     checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
     history = _seed_checkpointed_history_at(ledger, checkpoint)
     old_checkpoint = checkpoint.read_bytes()
-    od09 = _od09()
-    original_read = od09._read_verified_bytes
-    original_checkpoint_read = od09.read_candidate_checkpoint_with_snapshots
-    consumer_paused = threading.Event()
-    continue_consumer = threading.Event()
-    consumer_reads: list[bytes] = []
-    consumer_checkpoints: list[dict[str, object]] = []
-    result: dict[str, object] = {}
-    failures: list[BaseException] = []
+    consumer_open = tmp_path / "consumer-open"
+    consumer_go = tmp_path / "consumer-go"
+    consumer_capture_dir = tmp_path / "consumer-checkpoint-reads"
+    consumer_capture_dir.mkdir()
+    registration_done = tmp_path / "registration-done"
+    conflict_marker = tmp_path / "consumer-registration-conflict.json"
+    event_log = tmp_path / "consumer-registration-replace-events.jsonl"
+    consumer_script = textwrap.dedent("""
+        import json
+        import os
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+        from tools.stage3 import od09_consume
 
-    def interleaved_read(snapshot, *, label):
-        raw = original_read(snapshot, label=label)
-        if label == "候選開跑 checkpoint-file" and threading.current_thread().name == "r9-consumer":
-            consumer_reads.append(raw)
-            if len(consumer_reads) == 1:
-                consumer_paused.set()
-                if not continue_consumer.wait(timeout=30):
-                    raise AssertionError("consumer 等待登記交錯逾時")
-        return raw
+        ledger = Path(sys.argv[1])
+        checkpoint = Path(sys.argv[2])
+        open_marker = Path(sys.argv[3])
+        go_file = Path(sys.argv[4])
+        capture_dir = Path(sys.argv[5])
+        registration_done = Path(sys.argv[6])
+        original_fdopen = os.fdopen
+        original_verified_read = od09_freeze._read_verified_bytes
+        original_checkpoint_read = od09_freeze.read_candidate_checkpoint_with_snapshots
+        consumer_checkpoints = []
+        first_checkpoint_read = True
+        checkpoint_read_in_progress = False
+        consumer_open_written = False
+        checkpoint_read_count = 0
 
-    def record_consumer_checkpoint(*args, **kwargs):
-        value = original_checkpoint_read(*args, **kwargs)
-        if threading.current_thread().name == "r9-consumer":
+        def atomic_write(path, raw):
+            temporary = path.with_name(path.name + ".tmp")
+            with temporary.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(temporary, path)
+
+        def wait_for(path, label):
+            deadline = time.monotonic() + 120
+            while not path.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("等待父程序訊號逾時：" + label)
+                time.sleep(0.01)
+
+        class ReadGate:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def read(self, *args, **kwargs):
+                global checkpoint_read_count, consumer_open_written
+                if checkpoint_read_in_progress and not consumer_open_written:
+                    consumer_open_written = True
+                    atomic_write(open_marker, b"consumer-open\\n")
+                    wait_for(go_file, "consumer-go")
+                raw = self.stream.read(*args, **kwargs)
+                if checkpoint_read_in_progress:
+                    checkpoint_read_count += 1
+                    capture_file = capture_dir / f"read-{checkpoint_read_count:02d}.bin"
+                    atomic_write(capture_file, raw)
+                return raw
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+        def gated_fdopen(fd, *args, **kwargs):
+            return ReadGate(original_fdopen(fd, *args, **kwargs))
+
+        def gated_verified_read(snapshot, *, label):
+            global checkpoint_read_in_progress, first_checkpoint_read
+            is_checkpoint = label == "候選開跑 checkpoint-file"
+            wait_for_registration = is_checkpoint and first_checkpoint_read
+            if not is_checkpoint:
+                return original_verified_read(snapshot, label=label)
+            checkpoint_read_in_progress = True
+            if wait_for_registration:
+                first_checkpoint_read = False
+            try:
+                return original_verified_read(snapshot, label=label)
+            finally:
+                checkpoint_read_in_progress = False
+                if wait_for_registration:
+                    wait_for(registration_done, "registration-done")
+
+        def record_checkpoint_read(*args, **kwargs):
+            value = original_checkpoint_read(*args, **kwargs)
             consumer_checkpoints.append(value[0])
-        return value
+            return value
 
-    monkeypatch.setattr(od09, "_read_verified_bytes", interleaved_read)
-    monkeypatch.setattr(
-        od09, "read_candidate_checkpoint_with_snapshots", record_consumer_checkpoint
-    )
-
-    def consume():
-        try:
-            from tools.stage3 import od09_consume
-
-            result["earliest"] = od09_consume.earliest_candidate_start(
-                {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
-            )
-        except BaseException as exc:
-            failures.append(exc)
-
-    reader = threading.Thread(target=consume, name="r9-consumer")
-    reader.start()
-    try:
-        assert consumer_paused.wait(timeout=30), "consumer 未完成檢查點 bytes 讀取"
-        registration = od09.register_candidate_start(
-            env.acceptance,
-            item_id="S1B-L3-MIXED-48H-WINDOWS",
-            platform="windows",
-            run_id="r9-consumer-interleave",
-            started_at="2026-11-22T12:34:56+00:00",
-            ledger_path=ledger,
-            checkpoint_file=checkpoint,
+        od09_freeze.os.fdopen = gated_fdopen
+        od09_freeze._read_verified_bytes = gated_verified_read
+        od09_freeze.read_candidate_checkpoint_with_snapshots = record_checkpoint_read
+        earliest = od09_consume.earliest_candidate_start(
+            {"entries": []}, ledger_path=ledger, checkpoint_file=checkpoint
         )
-        continue_consumer.set()
+        print(json.dumps({"earliest": earliest, "checkpoints": consumer_checkpoints}, sort_keys=True))
+    """)
+    consumer_script_path = tmp_path / "consumer-read-wrapper.py"
+    consumer_script_path.write_bytes(consumer_script.encode("utf-8"))
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    consumer = subprocess.Popen(
+        [
+            sys.executable,
+            str(consumer_script_path),
+            str(ledger),
+            str(checkpoint),
+            str(consumer_open),
+            str(consumer_go),
+            str(consumer_capture_dir),
+            str(registration_done),
+        ],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    registration: subprocess.Popen[str] | None = None
+    try:
+        consumer_ready = _wait_for_marker_or_exit(consumer_open, consumer)
+        assert consumer_ready == "marker", "consumer 未在 checkpoint handle 開啟期間寫出 marker"
+        registration = _spawn_wrapped_registration(
+            tmp_path,
+            name="consumer-registration",
+            conflict_marker=conflict_marker,
+            event_log=event_log,
+            acceptance=env.acceptance,
+            ledger=ledger,
+            checkpoint=checkpoint,
+            run_id="r9-consumer-interleave",
+        )
+        if os.name == "nt":
+            _wait_for_marker_or_exit(conflict_marker, registration)
+        else:
+            deadline = time.monotonic() + 120
+            while registration.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("POSIX registration 子程序未在 consumer 放行前結束")
+                time.sleep(0.01)
+        consumer_go.write_bytes(b"go\n")
+        registration_stdout, registration_stderr = registration.communicate(timeout=120)
+        registration_result = subprocess.CompletedProcess(
+            registration.args,
+            registration.returncode,
+            registration_stdout,
+            registration_stderr,
+        )
+        registration_done.write_bytes(b"done\n")
+        consumer_stdout, consumer_stderr = consumer.communicate(timeout=120)
     finally:
-        continue_consumer.set()
-        reader.join(timeout=30)
+        consumer_go.write_bytes(b"go\n")
+        registration_done.write_bytes(b"done\n")
+        for process in (consumer, registration):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate()
 
-    assert not reader.is_alive()
-    assert failures == []
-    assert result["earliest"] == "2026-11-21T10:46:00+00:00"
+    assert registration is not None
+    assert registration_result.returncode == 0, registration_result.stderr
+    replace_events = _read_replace_events(event_log)
+    _assert_replace_wrapper_platform_result(conflict_marker, replace_events)
+    assert consumer_open.read_bytes() == b"consumer-open\n"
+    old_rows = [json.loads(line) for line in history.splitlines() if line]
+    old_anchor = {
+        "sha256": hashlib.sha256(history).hexdigest(),
+        "records": len(old_rows),
+    }
+    old_earliest = min(
+        _od09().parse_candidate_started_at(
+            row.get("started_at"), name=f"舊帳本第 {number} 行 started_at"
+        )
+        for number, row in enumerate(old_rows, start=1)
+    ).isoformat()
+    consumer_result = json.loads(consumer_stdout.strip().splitlines()[-1])
+    assert consumer_result["earliest"] == old_earliest
+
     new_checkpoint = checkpoint.read_bytes()
     final_ledger = ledger.read_bytes()
-    assert len(consumer_reads) <= od09.CHECKPOINT_READ_MAX_ATTEMPTS
+    consumer_reads = [
+        path.read_bytes() for path in sorted(consumer_capture_dir.glob("read-*.bin"))
+    ]
+    assert len(consumer_reads) <= _od09().CHECKPOINT_READ_MAX_ATTEMPTS
     assert consumer_reads == [old_checkpoint, new_checkpoint]
     assert all(raw in {old_checkpoint, new_checkpoint} for raw in consumer_reads)
-    assert len(consumer_checkpoints) == 1
-    assert consumer_checkpoints[0] == registration["ledger_checkpoint"]
-    assert registration["ledger_checkpoint"] == {
+    captured_doc = json.loads(consumer_reads[0])
+    assert {
+        "sha256": captured_doc["sha256"],
+        "records": captured_doc["records"],
+    } == old_anchor
+    registration_json = _cli_json(registration_result)
+    assert consumer_result["checkpoints"] == [registration_json["ledger_checkpoint"]]
+    assert registration_json["ledger_checkpoint"] == {
         "sha256": hashlib.sha256(final_ledger).hexdigest(),
         "records": 3,
+    }
+    assert registration_json["ledger_checkpoint"] == {
+        "sha256": json.loads(new_checkpoint)["sha256"],
+        "records": json.loads(new_checkpoint)["records"],
     }
     assert final_ledger.startswith(history)
