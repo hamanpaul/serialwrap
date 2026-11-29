@@ -42,7 +42,10 @@ use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::pyre::{compile, PyFlags};
 
 use crate::actor::{try_spawn_actor_with_reaper, ActorHandle, EffectExecutor};
-use crate::alias_registry::AliasRegistry;
+use crate::alias_registry::{
+    has_conflict, is_automatic_alias_name, is_automatic_session_alias, is_by_id_row, AliasKind,
+    is_reserved_selector_name, AliasRegistry,
+};
 use crate::arbiter::CommandRegistry;
 use crate::generations::EpochAllocator;
 use crate::mailbox::{ControlEvent, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge};
@@ -249,6 +252,8 @@ struct Entry {
     actor_id: crate::custody::ActorId,
     profile: SessionProfile,
     profile_source: String,
+    /// YAML target 原始配置的 alias；執行期 alias.set 不得改變此來源判斷。
+    configured_yaml_alias: Option<String>,
     /// 與 actor 同步的綁定世代；保管 release 等待者以此使改綁前的送達快照失效。
     binding_generation: u64,
     /// OD-63：原 template 已不存在的 RELEASED session 佔位；不對外公開、不寫入 state.json。
@@ -737,6 +742,8 @@ struct Shared {
     rx_observers: Mutex<Vec<Arc<dyn crate::uart_bridge::RxObserver>>>,
     /// P6（sol 補審 #2）：human line mode basename 的路徑風格（`caps.path_flavor`）。
     path_flavor: sw_pal::PalPathFlavor,
+    /// alias.set／assign／unassign 的持久化與 actor 鏡像序列化鎖。
+    alias_operation_lock: Mutex<()>,
     /// 只供測試（test-fakes）：偵測 PROBE 的 Fence 建立後、交給 TxWriter 提交前呼叫（重現「健康快照之後才發布
     /// WAL unhealthy」的競態；sol-backfill p5 #6）。
     /// 鉤子先複製出鎖外再呼叫：暫停中的鉤子不得卡住其他 by_id 的 PROBE（審查 P8-7e34afb-1）。
@@ -758,9 +765,21 @@ struct Shared {
     /// 一次（可暫停）。
     #[cfg(feature = "test-fakes")]
     placeholder_retire_pre_commit_hook: Mutex<Option<SidTestHook>>,
+    /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
+    #[cfg(feature = "test-fakes")]
+    alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 只供測試（test-fakes）：`alias.set` 已更新 actor、尚未持久化前的競態暫停點（佔位退休交錯）。
     #[cfg(feature = "test-fakes")]
     alias_pre_commit_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// 只供測試（test-fakes）：`alias.set` 已持久化、操作鎖已釋放但尚未返回的暫停點。
+    #[cfg(feature = "test-fakes")]
+    alias_post_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供測試（test-fakes）：`alias.set` 鎖內重驗已判定他人持有名稱時的暫停點。
+    #[cfg(feature = "test-fakes")]
+    alias_locked_conflict_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供測試（test-fakes）：`alias.unassign` actor 已更新、manager 尚未重驗前的交錯點。
+    #[cfg(feature = "test-fakes")]
+    alias_unassign_pre_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：`open_bridge` 取 session 預開 handle 之前的一次性暫停點（重現預開 handle 交給
     /// session 後、正式 bridge 接手前的 shutdown 交錯）。
     #[cfg(feature = "test-fakes")]
@@ -1029,11 +1048,192 @@ fn minimal_passthrough_template(name: &str) -> ProfileTemplate {
     }
 }
 
-/// `AliasRegistry.set_for_session` 產生的列。
+/// `AliasRegistry.set_for_session` 產生的自動 alias 列。
 fn alias_row(sid: &str, alias: &str, now_iso: &str) -> PyDict {
     let mut reg = AliasRegistry::default();
-    reg.set_for_session(sid, alias, now_iso);
+    reg.set_automatic_for_session(sid, alias, now_iso);
     reg.dump().shift_remove(alias).unwrap_or_default()
+}
+
+fn yaml_alias_row(sid: &str, alias: &str, now_iso: &str) -> PyDict {
+    let mut reg = AliasRegistry::default();
+    reg.set_for_yaml_session(sid, alias, now_iso);
+    reg.dump().shift_remove(alias).unwrap_or_default()
+}
+
+fn changed_alias_rows(
+    before: &AliasRegistry,
+    after: &AliasRegistry,
+) -> Vec<(String, PyDict)> {
+    let previous = before.dump();
+    after
+        .dump()
+        .into_iter()
+        .filter_map(|(alias, row)| {
+            (previous.get(&alias) != Some(&row)).then_some((alias, row))
+        })
+        .collect()
+}
+
+fn selector_name_taken(inner: &Inner, alias: &str, except_sid: Option<&str>) -> bool {
+    inner
+        .sessions
+        .values()
+        .any(|entry| {
+            Some(entry.sid.as_str()) != except_sid
+                && (entry.sid == alias || entry.profile.com == alias)
+        })
+}
+
+fn alias_taken(inner: &Inner, alias: &str, except_sid: Option<&str>) -> bool {
+    selector_name_taken(inner, alias, except_sid)
+        || inner
+            .sessions
+            .values()
+            .any(|entry| Some(entry.sid.as_str()) != except_sid && entry.profile.alias == alias)
+}
+
+fn alias_claimed_by_other(
+    inner: &Inner,
+    registry: &AliasRegistry,
+    alias: &str,
+    sid: &str,
+    source: &str,
+    by_id: &str,
+) -> bool {
+    let requesting_yaml_target = source == "yaml-target";
+    let selector_conflict = selector_name_taken(inner, alias, Some(sid));
+    let live_alias_conflict = inner.sessions.values().any(|entry| {
+        entry.sid != sid
+            && entry.profile.alias == alias
+            && (requesting_yaml_target || entry.profile_source != "yaml-target")
+    });
+    let yaml_alias_owner = inner.sessions.values().any(|entry| {
+        entry.sid != sid
+            && entry.profile_source == "yaml-target"
+            && entry.configured_yaml_alias.as_deref() == Some(alias)
+            && registry.has_active_session_claim(alias, &entry.sid)
+    });
+    selector_conflict
+        || live_alias_conflict
+        || (registry.conflicts_with_claim(alias, sid, by_id)
+            && (!yaml_alias_owner || requesting_yaml_target))
+}
+
+fn alias_conflict_response() -> PyDict {
+    pydict! {
+        "ok" => false,
+        "error_code" => "INVALID_ARGS"
+    }
+}
+
+fn unique_automatic_alias(
+    inner: &Inner,
+    registry: &AliasRegistry,
+    template: &str,
+    act_no: i128,
+    except_sid: Option<&str>,
+) -> String {
+    unique_automatic_alias_excluding(inner, registry, template, act_no, except_sid, None)
+}
+
+fn unique_automatic_alias_excluding(
+    inner: &Inner,
+    registry: &AliasRegistry,
+    template: &str,
+    act_no: i128,
+    except_sid: Option<&str>,
+    excluded_alias: Option<&str>,
+) -> String {
+    let mut n = act_no;
+    loop {
+        let alias = format!("{template}+{n}");
+        let registry_owner_is_current_automatic = except_sid.is_some_and(|sid| {
+            registry.row(&alias).is_some_and(|row| {
+                row.get("session_id").and_then(PyValue::as_str) == Some(sid)
+                    && is_automatic_session_alias(&alias, row)
+            })
+        });
+        if excluded_alias != Some(alias.as_str())
+            && !alias_taken(inner, &alias, except_sid)
+            && (registry.row(&alias).is_none() || registry_owner_is_current_automatic)
+        {
+            return alias;
+        }
+        n += 1;
+    }
+}
+
+struct AliasSetInput<'a> {
+    sid: &'a str,
+    by_id: &'a str,
+    source: &'a str,
+    profile: &'a SessionProfile,
+    requested_alias: &'a str,
+    now_iso: &'a str,
+}
+
+fn alias_set_plan(
+    inner: &Inner,
+    mut registry: AliasRegistry,
+    input: AliasSetInput<'_>,
+) -> (String, Vec<(String, PyDict)>) {
+    let AliasSetInput {
+        sid,
+        by_id,
+        source,
+        profile,
+        requested_alias,
+        now_iso,
+    } = input;
+    let original_registry = registry.clone();
+    if source == "yaml-target" {
+        return (
+            requested_alias.to_string(),
+            vec![(
+                requested_alias.to_string(),
+                alias_row(sid, requested_alias, now_iso),
+            )],
+        );
+    }
+
+    let selector_conflict = selector_name_taken(inner, requested_alias, Some(sid));
+    let same_by_id_assignment = registry.is_by_id_assignment(requested_alias)
+        && registry
+            .row(requested_alias)
+            .is_some_and(|row| is_by_id_row(row, by_id));
+    if selector_conflict {
+        if registry.row(requested_alias).is_some() {
+            registry.record_conflicting_session(requested_alias, sid, by_id);
+        }
+    } else if same_by_id_assignment {
+        // by-id 為最高優先序；同名 alias.set 不得改寫或降級這筆設定。
+    } else if registry.conflicts_with_claim(requested_alias, sid, by_id) {
+        registry.record_conflicting_session(requested_alias, sid, by_id);
+    } else {
+        registry.set_custom_for_session(sid, requested_alias, Some(by_id), now_iso);
+    }
+
+    let automatic = format!(
+        "{}+{}",
+        profile.template.profile_name,
+        pyint_i128(&profile.act_no)
+    );
+    let mut active_alias = registry.resolve_for_session(sid, by_id, &automatic).alias;
+    if alias_taken(inner, &active_alias, Some(sid)) {
+        if active_alias == requested_alias && registry.row(requested_alias).is_some() {
+            registry.record_conflicting_session(requested_alias, sid, by_id);
+        }
+        active_alias = unique_automatic_alias(
+            inner,
+            &registry,
+            &profile.template.profile_name,
+            pyint_i128(&profile.act_no),
+            Some(sid),
+        );
+        registry.set_automatic_for_session(sid, &active_alias, now_iso);
+    }
+    (active_alias, changed_alias_rows(&original_registry, &registry))
 }
 
 /// `{"ok":false,"error_code":"FLASHING_BUSY","selector":<com>,"session":…}`（Python clear／bind 的鍵序）。
@@ -2252,6 +2452,8 @@ impl Shared {
         .map(Arc::new);
         #[cfg(feature = "test-fakes")]
         let hub_for_entry = hub.clone();
+        let configured_yaml_alias =
+            (profile_source == "yaml-target").then(|| profile.alias.clone());
         let serial_console_port = self
             .windows_serial_console
             .as_ref()
@@ -2333,6 +2535,7 @@ impl Shared {
                 actor_id,
                 profile,
                 profile_source: profile_source.to_string(),
+                configured_yaml_alias,
                 binding_generation: 0,
                 released_placeholder,
                 actor: Arc::new(actor),
@@ -2363,7 +2566,21 @@ impl Shared {
             .remove(by_id)
             .unwrap_or_else(|| inner.next_dynamic_com());
         let act_no = inner.sessions.len() as i128 + 1;
-        let alias = format!("{}+{act_no}", tpl.profile_name);
+        let automatic_alias = format!("{}+{act_no}", tpl.profile_name);
+        let expected_sid = format!("{}:{com}", tpl.profile_name);
+        let mut registry = AliasRegistry::load(self.model_snapshot().aliases);
+        let original_registry = registry.clone();
+        let choice = registry.resolve_for_session(&expected_sid, by_id, &automatic_alias);
+        let mut alias = choice.alias.clone();
+        let mut alias_kind = choice.kind;
+        if registry.conflicts_with_claim(&alias, &expected_sid, by_id) {
+            registry.record_conflicting_session(&alias, &expected_sid, by_id);
+            alias = unique_automatic_alias(inner, &registry, &tpl.profile_name, act_no, None);
+            alias_kind = AliasKind::Automatic;
+        } else if alias_taken(inner, &alias, None) {
+            alias = unique_automatic_alias(inner, &registry, &tpl.profile_name, act_no, None);
+            alias_kind = AliasKind::Automatic;
+        }
         let profile = profile_from_template(tpl, &com, act_no, &alias, by_id);
         let sid = self.create_session_locked(
             inner,
@@ -2375,10 +2592,17 @@ impl Shared {
             preopened,
             None,
         )?;
-        self.model_apply(StateDelta::AliasSet {
-            alias: alias.clone(),
-            row: Some(alias_row(&sid, &alias, &self.now_iso())),
-        });
+        if alias_kind == AliasKind::Session && alias == choice.alias {
+            registry.associate_custom_session_with_device(&alias, &sid, by_id, &self.now_iso());
+        } else if alias_kind == AliasKind::Automatic && registry.row(&alias).is_none() {
+            registry.set_automatic_for_session(&sid, &alias, &self.now_iso());
+        }
+        for (name, row) in changed_alias_rows(&original_registry, &registry) {
+            self.model_apply(StateDelta::AliasSet {
+                alias: name,
+                row: Some(row),
+            });
+        }
         Some(sid)
     }
 
@@ -4074,7 +4298,7 @@ impl Shared {
         }
     }
 
-    /// `_rematerialize_profile_locked`（#31）：換 template、重算 session_id／自動 alias，搬移以 sid 為 key 的結構；
+    /// `_rematerialize_profile_locked`（#31）：換 template、重算 session_id 與生效 alias，搬移以 sid 為 key 的結構；
     /// 新 sid 已被佔用時不動作。回傳新 sid（未變更回 `None`）。
     fn rematerialize(
         self: &Arc<Self>,
@@ -4082,7 +4306,7 @@ impl Shared {
         tpl: &ProfileTemplate,
         source: &str,
     ) -> Option<String> {
-        let (old_profile, new_sid, alias) = {
+        let (old_profile, new_sid, alias, alias_kind, stale_automatic_alias) = {
             let inner = lock(&self.inner);
             let e = inner.sessions.get(sid)?;
             let old = e.profile.clone();
@@ -4091,13 +4315,28 @@ impl Shared {
                 return None;
             }
             let act = pyint_i128(&old.act_no);
-            let auto_alias = format!("{}+{act}", old.template.profile_name);
-            let alias = if old.alias == auto_alias {
-                format!("{}+{act}", tpl.profile_name)
-            } else {
-                old.alias.clone()
+            let automatic_alias = format!("{}+{act}", tpl.profile_name);
+            let registry = AliasRegistry::load(self.model_snapshot().aliases);
+            let choice = registry.resolve_for_session(sid, &old.device_by_id, &automatic_alias);
+            let (mut alias, mut kind) = match choice.kind {
+                AliasKind::Automatic => (automatic_alias, AliasKind::Automatic),
+                _ => (choice.alias, choice.kind),
             };
-            (old, new_sid, alias)
+            if alias_taken(&inner, &alias, Some(sid)) {
+                alias = unique_automatic_alias(
+                    &inner,
+                    &registry,
+                    &tpl.profile_name,
+                    act,
+                    Some(sid),
+                );
+                kind = AliasKind::Automatic;
+            }
+            let stale_automatic_alias = (alias != old.alias
+                && kind == AliasKind::Automatic
+                && registry.is_explicit_automatic_session_alias(&old.alias))
+            .then(|| old.alias.clone());
+            (old, new_sid, alias, kind, stale_automatic_alias)
         };
         let mut profile = old_profile.clone();
         profile.template = tpl.clone();
@@ -4130,8 +4369,14 @@ impl Shared {
         let now = self.now_iso();
         let old_sid = sid.to_string();
         let target_sid = new_sid.clone();
-        let old_alias = old_profile.alias.clone();
+        let by_id = old_profile.device_by_id.clone();
         if let Err(e) = self.commit_sync(move |m| {
+            if let Some(stale_alias) = stale_automatic_alias {
+                m.apply(StateDelta::AliasSet {
+                    alias: stale_alias,
+                    row: None,
+                });
+            }
             if target_sid != old_sid {
                 if let Some(b) = m.snapshot().bindings.get(&old_sid).cloned() {
                     m.apply(StateDelta::Binding {
@@ -4144,16 +4389,24 @@ impl Shared {
                     });
                 }
             }
-            if alias != old_alias {
-                m.apply(StateDelta::AliasSet {
-                    alias: old_alias.clone(),
-                    row: None,
-                });
+            match alias_kind {
+                AliasKind::ById => {}
+                AliasKind::Session => {
+                    let mut registry = AliasRegistry::load(m.snapshot().aliases.clone());
+                    if registry.rekey_custom_session(&alias, &old_sid, &target_sid, &by_id, &now) {
+                        m.apply(StateDelta::AliasSet {
+                            alias: alias.clone(),
+                            row: registry.row(&alias).cloned(),
+                        });
+                    }
+                }
+                AliasKind::Automatic => {
+                    m.apply(StateDelta::AliasSet {
+                        alias: alias.clone(),
+                        row: Some(alias_row(&target_sid, &alias, &now)),
+                    });
+                }
             }
-            m.apply(StateDelta::AliasSet {
-                alias: alias.clone(),
-                row: Some(alias_row(&target_sid, &alias, &now)),
-            });
         }) {
             self.warn(format!("state.json 寫入失敗（rematerialize {sid}）：{e:?}"));
         }
@@ -4334,7 +4587,7 @@ impl Shared {
             }
             self.model_apply(StateDelta::AliasSet {
                 alias: profile.alias.clone(),
-                row: Some(alias_row(&sid, &profile.alias, &now)),
+                row: Some(yaml_alias_row(&sid, &profile.alias, &now)),
             });
         }
         for (sid, row) in &unmaterialized {
@@ -4381,21 +4634,7 @@ impl Shared {
                 ));
                 continue;
             }
-            let aliases = lock(&self.model).snapshot().aliases;
-            let alias = aliases
-                .iter()
-                .find(|(_, r)| r.get("session_id").and_then(PyValue::as_str) == Some(sid.as_str()))
-                .map(|(name, _)| name.clone());
-            let mut act_no: Option<i128> = None;
-            if let Some(a) = &alias {
-                if a.starts_with(&format!("{}+", tpl.profile_name)) {
-                    let suffix = a.rsplit('+').next().unwrap_or("");
-                    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-                        act_no = suffix.parse().ok();
-                    }
-                }
-            }
-            let act_no = act_no.unwrap_or_else(|| {
+            let default_act_no = {
                 let upper = sid_com.to_ascii_uppercase();
                 match upper
                     .strip_prefix("COM")
@@ -4404,10 +4643,37 @@ impl Shared {
                     Some(d) => d.parse::<i128>().map(|n| n + 1).unwrap_or(1),
                     None => inner.sessions.len() as i128 + 1,
                 }
-            });
-            let alias = alias
-                .filter(|a| !a.is_empty())
-                .unwrap_or_else(|| format!("{}+{act_no}", tpl.profile_name));
+            };
+            let mut aliases = AliasRegistry::load(self.model_snapshot().aliases);
+            let original_aliases = aliases.clone();
+            let default_alias = format!("{}+{default_act_no}", tpl.profile_name);
+            let choice = aliases.resolve_for_session(sid, &by_id, &default_alias);
+            let act_no = if choice.kind == AliasKind::Automatic
+                && is_automatic_alias_name(&choice.alias)
+            {
+                choice
+                    .alias
+                    .rsplit_once('+')
+                    .and_then(|(_, suffix)| suffix.parse::<i128>().ok())
+                    .unwrap_or(default_act_no)
+            } else {
+                default_act_no
+            };
+            let automatic_alias = format!("{}+{act_no}", tpl.profile_name);
+            let mut alias = if choice.kind == AliasKind::Automatic {
+                automatic_alias.clone()
+            } else {
+                choice.alias.clone()
+            };
+            let mut alias_kind = choice.kind;
+            if aliases.conflicts_with_claim(&alias, sid, &by_id) {
+                aliases.record_conflicting_session(&alias, sid, &by_id);
+                alias = unique_automatic_alias(&inner, &aliases, &tpl.profile_name, act_no, None);
+                alias_kind = AliasKind::Automatic;
+            } else if alias_taken(&inner, &alias, None) {
+                alias = unique_automatic_alias(&inner, &aliases, &tpl.profile_name, act_no, None);
+                alias_kind = AliasKind::Automatic;
+            }
             let source = if pinned.is_some() {
                 "pin"
             } else if detected.is_some() {
@@ -4426,10 +4692,15 @@ impl Shared {
                 None,
                 Some(sid),
             );
-            self.model_apply(StateDelta::AliasSet {
-                alias: alias.clone(),
-                row: Some(alias_row(sid, &alias, &now)),
-            });
+            if alias_kind == AliasKind::Automatic && aliases.row(&alias).is_none() {
+                aliases.set_automatic_for_session(sid, &alias, &now);
+            }
+            for (name, alias_row) in changed_alias_rows(&original_aliases, &aliases) {
+                self.model_apply(StateDelta::AliasSet {
+                    alias: name,
+                    row: Some(alias_row),
+                });
+            }
             self.model_apply(StateDelta::Released {
                 sid: sid.clone(),
                 row: row.clone(),
@@ -6600,6 +6871,15 @@ impl SessionManager {
             fs,
             warn,
         } = deps;
+        let mut loaded = loaded;
+        let mut aliases = AliasRegistry::load(std::mem::take(&mut loaded.aliases));
+        let ignored_reserved = aliases.deactivate_reserved_selector_aliases();
+        loaded.aliases = aliases.dump();
+        for alias in ignored_reserved {
+            (warn)(format!(
+                "state.json 忽略保留 selector alias {alias}：COM 與 session ID 形狀不得作為自訂 alias"
+            ));
+        }
         let fanout = WalHealthFanout::new();
         wal.set_health_sink(fanout.clone());
         let (note_tx, note_rx) = crossbeam_channel::unbounded();
@@ -6653,6 +6933,7 @@ impl SessionManager {
             shutdown_line_settle_spent: Mutex::new(Duration::ZERO),
             rx_observers: Mutex::new(Vec::new()),
             path_flavor: caps.path_flavor,
+            alias_operation_lock: Mutex::new(()),
             #[cfg(feature = "test-fakes")]
             probe_pre_submit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -6664,7 +6945,15 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             placeholder_retire_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            alias_pre_lock_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             alias_pre_commit_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            alias_post_commit_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            alias_locked_conflict_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            alias_unassign_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             open_bridge_pre_take_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -7553,6 +7842,37 @@ impl SessionManager {
         if explicit {
             return Ok(pydict! { "ok" => false, "error_code" => "PROFILE_IS_EXPLICIT" });
         }
+        let alias_update = {
+            let inner = lock(&self.shared.inner);
+            inner
+                .session_by_id(&key)
+                .filter(|entry| entry.profile_source != "yaml-target")
+                .and_then(|entry| {
+                    let sid = entry.sid.as_str();
+                    let by_id = entry.profile.device_by_id.as_str();
+                    let automatic = format!(
+                        "{}+{}",
+                        entry.profile.template.profile_name,
+                        pyint_i128(&entry.profile.act_no)
+                    );
+                    let mut registry =
+                        AliasRegistry::load(self.shared.model_snapshot().aliases);
+                    let choice = registry.resolve_for_session(sid, by_id, &automatic);
+                    (choice.kind == AliasKind::Session
+                        && registry.associate_custom_session_with_device(
+                            &choice.alias,
+                            sid,
+                            by_id,
+                            &self.shared.now_iso(),
+                        ))
+                    .then(|| {
+                        (
+                            choice.alias.clone(),
+                            registry.row(&choice.alias).cloned().unwrap_or_default(),
+                        )
+                    })
+                })
+        };
         let device_key = key.clone();
         let name = profile.to_string();
         self.shared
@@ -7560,7 +7880,13 @@ impl SessionManager {
                 m.apply(StateDelta::Pin {
                     device_key,
                     profile: Some(name),
-                })
+                });
+                if let Some((alias, row)) = alias_update {
+                    m.apply(StateDelta::AliasSet {
+                        alias,
+                        row: Some(row),
+                    });
+                }
             })
             .map_err(|e| commit_error(&e))?;
         Ok(pydict! { "ok" => true, "device_key" => key, "profile" => profile.to_string() })
@@ -7591,11 +7917,57 @@ impl SessionManager {
     /// `alias.list`：`{"ok":true,"aliases":[...]}`（依 alias 字典序）。
     pub fn alias_list(&self) -> PyDict {
         let reg = AliasRegistry::load(self.shared.model_snapshot().aliases);
-        let rows: Vec<PyValue> = reg.list_alias().into_iter().map(PyValue::Dict).collect();
+        let inner = lock(&self.shared.inner);
+        let rows: Vec<PyValue> = reg
+            .list_alias()
+            .into_iter()
+            .map(|mut row| {
+                let name = row
+                    .get("alias")
+                    .and_then(PyValue::as_str)
+                    .unwrap_or_default();
+                let registry_row = reg.row(name);
+                let active = reg.is_active_alias(name);
+                let live_alias_users = inner
+                    .sessions
+                    .values()
+                    .filter(|entry| entry.profile.alias == name)
+                    .count();
+                let alias_user_sids: HashSet<&str> = inner
+                    .sessions
+                    .values()
+                    .filter(|entry| entry.profile.alias == name)
+                    .map(|entry| entry.sid.as_str())
+                    .collect();
+                let selector_conflict = inner.sessions.values().any(|entry| {
+                    (entry.sid == name || entry.profile.com == name)
+                        && !alias_user_sids.contains(entry.sid.as_str())
+                });
+                let reserved_selector =
+                    !reg.is_yaml_alias(name) && is_reserved_selector_name(name);
+                let targets_live_session = live_alias_users > 0;
+                row.insert(
+                    "effective",
+                    PyValue::Bool(
+                        active && targets_live_session && !selector_conflict && !reserved_selector,
+                    ),
+                );
+                row.insert(
+                    "conflict",
+                    PyValue::Bool(
+                        registry_row.is_some_and(has_conflict)
+                            || live_alias_users > 1
+                            || selector_conflict
+                            || reserved_selector,
+                    ),
+                );
+                PyValue::Dict(row)
+            })
+            .collect();
         pydict! { "ok" => true, "aliases" => PyValue::List(rows) }
     }
 
-    /// `set_alias_for_session`：manager 側 profile alias 立即生效；重啟後依 YAML／template 重算（WAL-D15 KEEP）。
+    /// `alias.set`：立即更新 actor 與鏡像，dynamic session 以 registry 來源保存自訂 alias。
     ///
     /// Python `session_manager.py:2612-2620` 的存在檢查、更新與 `_save_state()` 全在 manager lock 內；OD-63 佔位退休
     /// （`retire_released_placeholder_locked`，Python `:3640-3652`）同樣持 manager 鎖移除 entry。Rust 等 actor 確認時
@@ -7603,6 +7975,9 @@ impl SessionManager {
     /// 回 `SESSION_NOT_FOUND`，不寫回已退休 sid（wp510 第三次整包審查 Medium）。鎖序 inner → model，與
     /// `session_from_template_locked` 相同。
     pub fn alias_set(&self, sid: &str, alias: &str) -> Result<PyDict, PyErr> {
+        if is_reserved_selector_name(alias) {
+            return Ok(alias_conflict_response());
+        }
         let not_found = || {
             pydict! {
                 "ok" => false,
@@ -7610,14 +7985,51 @@ impl SessionManager {
                 "session_id" => sid.to_string()
             }
         };
-        let actor = {
-            let mut inner = lock(&self.shared.inner);
-            let Some(e) = inner.sessions.get_mut(sid) else {
+        // 兩個請求都能在此之前到達；衝突 owner 只在操作鎖內判定。
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.alias_pre_lock_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let _operation = lock(&self.shared.alias_operation_lock);
+        let (actor, old_alias, active_alias) = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.sessions.get(sid) else {
                 return Ok(not_found());
             };
-            e.profile.alias = alias.to_string();
-            lock(&e.io.profile).alias = alias.to_string();
-            e.actor.clone()
+            let registry = AliasRegistry::load(self.shared.model_snapshot().aliases);
+            let locked_conflict = alias_claimed_by_other(
+                &inner,
+                &registry,
+                alias,
+                sid,
+                &entry.profile_source,
+                &entry.profile.device_by_id,
+            );
+            if locked_conflict {
+                drop(inner);
+                #[cfg(feature = "test-fakes")]
+                if let Some(hook) = lock(&self.shared.alias_locked_conflict_hook).take() {
+                    hook();
+                }
+                return Ok(alias_conflict_response());
+            }
+            let active_alias = alias_set_plan(
+                &inner,
+                registry,
+                AliasSetInput {
+                    sid,
+                    by_id: &entry.profile.device_by_id,
+                    source: &entry.profile_source,
+                    profile: &entry.profile,
+                    requested_alias: alias,
+                    now_iso: &self.shared.now_iso(),
+                },
+            )
+            .0;
+            (entry.actor.clone(), entry.profile.alias.clone(), active_alias)
         };
         let still_same_session = |inner: &Inner| {
             inner
@@ -7628,7 +8040,7 @@ impl SessionManager {
         // actor 持有的 profile 一併更新並等確認（GetState／submit 等回應中的 `session.alias`；sol-backfill p5 #3）。
         let applied = match actor.request(
             SessionRequest::SetAlias {
-                alias: alias.to_string(),
+                alias: active_alias.clone(),
             },
             QUERY_TIMEOUT,
         ) {
@@ -7644,20 +8056,79 @@ impl SessionManager {
         if let Some(hook) = lock(&self.shared.alias_pre_commit_hook).as_ref() {
             hook();
         }
-        let inner = lock(&self.shared.inner);
+        let mut inner = lock(&self.shared.inner);
         if !still_same_session(&inner) {
             return Ok(not_found());
         }
-        let row = alias_row(sid, alias, &self.shared.now_iso());
-        let name = alias.to_string();
-        let committed = self.shared.commit_sync(move |m| {
-            m.apply(StateDelta::AliasSet {
-                alias: name,
-                row: Some(row),
-            })
-        });
+        let entry = inner.sessions.get(sid).expect("identity checked");
+        let latest_registry = AliasRegistry::load(self.shared.model_snapshot().aliases);
+        let conflicts_now = alias_claimed_by_other(
+            &inner,
+            &latest_registry,
+            alias,
+            sid,
+            &entry.profile_source,
+            &entry.profile.device_by_id,
+        );
+        let (latest_alias, row_updates) = if conflicts_now {
+            drop(inner);
+            let _ = actor.request(
+                SessionRequest::SetAlias {
+                    alias: old_alias.clone(),
+                },
+                QUERY_TIMEOUT,
+            );
+            return Ok(alias_conflict_response());
+        } else {
+            alias_set_plan(
+                &inner,
+                latest_registry,
+                AliasSetInput {
+                    sid,
+                    by_id: &entry.profile.device_by_id,
+                    source: &entry.profile_source,
+                    profile: &entry.profile,
+                    requested_alias: alias,
+                    now_iso: &self.shared.now_iso(),
+                },
+            )
+        };
+        if latest_alias != active_alias {
+            drop(inner);
+            let _ = actor.request(
+                SessionRequest::SetAlias {
+                    alias: old_alias,
+                },
+                QUERY_TIMEOUT,
+            );
+            return Ok(alias_conflict_response());
+        }
+        if let Some(entry) = inner.sessions.get_mut(sid) {
+            let mut entry_profile = entry.profile.clone();
+            entry_profile.alias = active_alias.clone();
+            *lock(&entry.io.profile) = entry_profile.clone();
+            entry.profile = entry_profile;
+        }
+        let committed = if row_updates.is_empty() {
+            Ok(())
+        } else {
+            self.shared
+                .commit_sync(move |m| {
+                    for (name, row) in row_updates {
+                        m.apply(StateDelta::AliasSet {
+                            alias: name,
+                            row: Some(row),
+                        });
+                    }
+                })
+        };
         drop(inner);
         committed.map_err(|e| commit_error(&e))?;
+        drop(_operation);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = lock(&self.shared.alias_post_commit_hook).take() {
+            hook();
+        }
         Ok(pydict! { "ok" => true, "session_id" => sid.to_string(), "alias" => alias.to_string() })
     }
 
@@ -7667,30 +8138,236 @@ impl SessionManager {
         alias: &str,
         profile: Option<&str>,
     ) -> Result<PyDict, PyErr> {
-        let mut reg = AliasRegistry::default();
-        reg.assign_by_id(by_id, alias, profile, &self.shared.now_iso());
-        let row = reg.dump().shift_remove(alias);
-        let name = alias.to_string();
+        if is_reserved_selector_name(alias) {
+            return Ok(alias_conflict_response());
+        }
+        let _operation = lock(&self.shared.alias_operation_lock);
+        let by_id = by_id.to_string();
+        let requested_alias = alias.to_string();
+        let (mut registry, original_registry, live) = {
+            let inner = lock(&self.shared.inner);
+            let live = inner.session_by_id(&by_id).and_then(|entry| {
+                (entry.profile_source != "yaml-target").then(|| {
+                    (
+                        entry.sid.clone(),
+                        entry.actor.clone(),
+                        entry.profile.clone(),
+                        entry.profile_source.clone(),
+                    )
+                })
+            });
+            let target_sid = live.as_ref().map(|(sid, _, _, _)| sid.as_str());
+            if selector_name_taken(&inner, &requested_alias, target_sid) {
+                return Ok(alias_conflict_response());
+            }
+            let mut registry = AliasRegistry::load(self.shared.model_snapshot().aliases);
+            let original_registry = registry.clone();
+            registry.assign_by_id(&by_id, &requested_alias, profile, &self.shared.now_iso());
+            (registry, original_registry, live)
+        };
+        let mut active_alias = requested_alias.clone();
+        if let Some((sid, _, profile, _)) = live.as_ref() {
+            let automatic = format!(
+                "{}+{}",
+                profile.template.profile_name,
+                pyint_i128(&profile.act_no)
+            );
+            let inner = lock(&self.shared.inner);
+            if alias_taken(&inner, &requested_alias, Some(sid)) {
+                active_alias = unique_automatic_alias(
+                    &inner,
+                    &registry,
+                    &profile.template.profile_name,
+                    pyint_i128(&profile.act_no),
+                    Some(sid),
+                );
+                registry.set_automatic_for_session(sid, &active_alias, &self.shared.now_iso());
+            } else {
+                active_alias = registry.resolve_for_session(sid, &by_id, &automatic).alias;
+            }
+        }
+        let row_updates = changed_alias_rows(&original_registry, &registry);
+        let inner = lock(&self.shared.inner);
+        let target_sid = live.as_ref().map(|(sid, _, _, _)| sid.as_str());
+        if selector_name_taken(&inner, &requested_alias, target_sid) {
+            return Ok(alias_conflict_response());
+        }
         self.shared
-            .commit_sync(move |m| m.apply(StateDelta::AliasSet { alias: name, row }))
+            .commit_sync(move |m| {
+                for (alias, row) in row_updates {
+                    m.apply(StateDelta::AliasSet {
+                        alias,
+                        row: Some(row),
+                    });
+                }
+            })
             .map_err(|e| commit_error(&e))?;
-        Ok(
-            pydict! { "ok" => true, "alias" => alias.to_string(), "device_by_id" => by_id.to_string() },
-        )
+        drop(inner);
+        if let Some((sid, actor, _, _)) = live {
+            let applied = actor.request(
+                SessionRequest::SetAlias {
+                    alias: active_alias.clone(),
+                },
+                QUERY_TIMEOUT,
+            )?;
+            if !is_ok(&applied) {
+                return Ok(applied);
+            }
+            let mut inner = lock(&self.shared.inner);
+            if let Some(entry) = inner
+                .sessions
+                .get_mut(&sid)
+                .filter(|entry| Arc::ptr_eq(&entry.actor, &actor))
+            {
+                entry.profile.alias = active_alias.clone();
+                *lock(&entry.io.profile) = entry.profile.clone();
+            }
+        }
+        Ok(pydict! { "ok" => true, "alias" => requested_alias, "device_by_id" => by_id })
     }
 
     /// `unassign_alias`：先寫 state.json（不論是否存在），再回報結果。
     pub fn alias_unassign(&self, alias: &str) -> Result<PyDict, PyErr> {
-        let existed = self.shared.model_snapshot().aliases.contains_key(alias);
-        let name = alias.to_string();
-        self.shared
-            .commit_sync(move |m| {
+        let _operation = lock(&self.shared.alias_operation_lock);
+        let (existed, live, replacement, row_updates) = {
+            let inner = lock(&self.shared.inner);
+            let registry = AliasRegistry::load(self.shared.model_snapshot().aliases);
+            let existed = registry.row(alias).is_some();
+            let live = if existed {
+                inner
+                    .sessions
+                    .values()
+                    .find(|entry| {
+                        entry.profile.alias == alias && entry.profile_source != "yaml-target"
+                    })
+                    .map(|entry| {
+                        (
+                            entry.sid.clone(),
+                            entry.actor.clone(),
+                            entry.profile.clone(),
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some((sid, _, profile)) = live.as_ref().filter(|_| existed) {
+                let mut updated = registry.clone();
+                updated.unassign(alias);
+                let automatic = format!(
+                    "{}+{}",
+                    profile.template.profile_name,
+                    pyint_i128(&profile.act_no)
+                );
+                let choice = updated.resolve_for_session(sid, &profile.device_by_id, &automatic);
+                let mut replacement = choice.alias;
+                if replacement == alias
+                    || alias_taken(&inner, &replacement, Some(sid))
+                    || updated.conflicts_with_claim(&replacement, sid, &profile.device_by_id)
+                {
+                    replacement = unique_automatic_alias_excluding(
+                        &inner,
+                        &updated,
+                        &profile.template.profile_name,
+                        pyint_i128(&profile.act_no),
+                        Some(sid),
+                        Some(alias),
+                    );
+                    updated.set_automatic_for_session(sid, &replacement, &self.shared.now_iso());
+                } else if choice.kind == AliasKind::Automatic
+                    && !updated.is_active_alias(&replacement)
+                {
+                    updated.set_automatic_for_session(sid, &replacement, &self.shared.now_iso());
+                }
+                (
+                    existed,
+                    live,
+                    Some(replacement),
+                    changed_alias_rows(&registry, &updated),
+                )
+            } else {
+                (existed, live, None, Vec::new())
+            }
+        };
+
+        let old_alias = alias.to_string();
+        if let (Some((sid, actor, _)), Some(replacement)) = (live.as_ref(), replacement.as_ref()) {
+            let applied = actor.request(
+                SessionRequest::SetAlias {
+                    alias: replacement.clone(),
+                },
+                QUERY_TIMEOUT,
+            )?;
+            if !is_ok(&applied) {
+                return Ok(applied);
+            }
+            #[cfg(feature = "test-fakes")]
+            if let Some(hook) = lock(&self.shared.alias_unassign_pre_commit_hook).take() {
+                hook();
+            }
+            let mut inner = lock(&self.shared.inner);
+            let Some(entry) = inner
+                .sessions
+                .get(sid)
+                .filter(|entry| Arc::ptr_eq(&entry.actor, actor))
+            else {
+                drop(inner);
+                let _ = actor.request(
+                    SessionRequest::SetAlias { alias: old_alias },
+                    QUERY_TIMEOUT,
+                );
+                return Ok(pydict! {
+                    "ok" => false,
+                    "error_code" => "SESSION_NOT_FOUND",
+                    "session_id" => sid.clone()
+                });
+            };
+            if alias_taken(&inner, replacement, Some(sid)) {
+                drop(inner);
+                let _ = actor.request(
+                    SessionRequest::SetAlias { alias: old_alias },
+                    QUERY_TIMEOUT,
+                );
+                return Ok(alias_conflict_response());
+            }
+            let mut profile = entry.profile.clone();
+            profile.alias = replacement.clone();
+            let remove_name = alias.to_string();
+            let commit = self.shared.commit_sync(move |m| {
                 m.apply(StateDelta::AliasSet {
-                    alias: name,
+                    alias: remove_name,
                     row: None,
+                });
+                for (name, row) in row_updates {
+                    m.apply(StateDelta::AliasSet {
+                        alias: name,
+                        row: Some(row),
+                    });
+                }
+            });
+            if let Err(error) = commit {
+                drop(inner);
+                let _ = actor.request(
+                    SessionRequest::SetAlias { alias: old_alias },
+                    QUERY_TIMEOUT,
+                );
+                return Err(commit_error(&error));
+            }
+            if let Some(entry) = inner.sessions.get_mut(sid) {
+                *lock(&entry.io.profile) = profile.clone();
+                entry.profile = profile;
+            }
+            drop(inner);
+        } else {
+            let name = alias.to_string();
+            self.shared
+                .commit_sync(move |m| {
+                    m.apply(StateDelta::AliasSet {
+                        alias: name,
+                        row: None,
+                    })
                 })
-            })
-            .map_err(|e| commit_error(&e))?;
+                .map_err(|e| commit_error(&e))?;
+        }
         if !existed {
             return Ok(pydict! {
                 "ok" => false,
@@ -8481,6 +9158,57 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_alias_pre_commit_hook_for_test(&self, hook: Box<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.alias_pre_commit_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：設定 `alias.set` 持久化後、操作鎖釋放但返回前的一次性暫停點。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_alias_post_commit_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.alias_post_commit_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：設定 `alias.set` 鎖內判定 owner 衝突後的一次性暫停點。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_alias_locked_conflict_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.alias_locked_conflict_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：設定 `alias.unassign` actor 更新後、manager 重驗前的一次性交錯點。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_alias_unassign_pre_commit_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.alias_unassign_pre_commit_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：受控改動另一 session 的 live alias，建立 alias.unassign 交錯衝突。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_live_alias_for_test(&self, sid: &str, alias: &str) {
+        let actor = lock(&self.shared.inner)
+            .sessions
+            .get(sid)
+            .unwrap_or_else(|| panic!("測試 session 不存在：{sid}"))
+            .actor
+            .clone();
+        let applied = actor
+            .request(
+                SessionRequest::SetAlias {
+                    alias: alias.to_string(),
+                },
+                QUERY_TIMEOUT,
+            )
+            .expect("測試 actor 更新 alias");
+        assert!(is_ok(&applied), "測試 actor 拒絕 alias 更新：{applied:?}");
+        let mut inner = lock(&self.shared.inner);
+        let entry = inner
+            .sessions
+            .get_mut(sid)
+            .expect("測試 session 更新期間不應消失");
+        entry.profile.alias = alias.to_string();
+        *lock(&entry.io.profile) = entry.profile.clone();
+    }
+
+    /// 只供測試（test-fakes）：設定 alias.set 進入操作鎖前的受控交錯點。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_alias_pre_lock_hook_for_test(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.alias_pre_lock_hook) = Some(Arc::from(hook));
     }
 
     /// 設定 state.json 持久化觀察者（P5-T19 #3／#4／#68；daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫）。

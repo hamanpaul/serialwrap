@@ -234,6 +234,57 @@ def test_session_public_instance_validates():
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
+def test_python_alias_list_actual_response_validates_rpc_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """以隔離的 Python Service RPC 輸出驗證舊版 alias.list 列仍符合契約。"""
+    import jsonschema
+    import sw_core.constants as constants
+    import sw_core.service as service_module
+    import sw_core.wal as wal_module
+
+    root = tmp_path / "serialwrap"
+    paths = {
+        "state": root / "state",
+        "config": root / "config",
+        "data": root / "data",
+        "wal": root / "wal",
+        "events": root / "events",
+        "events_runtime": root / "events-runtime",
+        "by_id": root / "by-id",
+        "by_path": root / "by-path",
+    }
+    for path in paths.values():
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(constants, "SYSTEM_CONFIG_PATH", str(root / "system-config.yaml"))
+    monkeypatch.setattr(service_module, "EVENTS_DIR", str(paths["events"]))
+    monkeypatch.setattr(service_module, "EVENTS_RUNTIME_DIR", str(paths["events_runtime"]))
+    monkeypatch.setattr(service_module, "EVENTS_LOG_PATH", str(paths["events_runtime"] / "events.ndjson"))
+    monkeypatch.setattr(wal_module, "WAL_DIR", str(paths["wal"]))
+
+    svc = service_module.SerialwrapService(
+        [],
+        by_id_dir=str(paths["by_id"]),
+        by_path_dir=str(paths["by_path"]),
+        state_path=str(paths["state"] / "state.json"),
+    )
+    svc.start()
+    try:
+        assigned = svc.rpc("alias.assign", {"by_id": "/fake/python-device", "alias": "python-alias"})
+        assert assigned["ok"] is True
+        response = svc.rpc("alias.list", {})
+
+        schema = _schema()
+        result_schema = {
+            "$schema": schema.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
+            "$defs": schema.get("$defs", {}),
+            **schema["x-methods"]["alias.list"]["result"],
+        }
+        jsonschema.validate(instance=response, schema=result_schema)
+    finally:
+        svc.stop()
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_i267_transport_stall_is_session_self_test_branch():
     """BC-21 分支必須附於 session.self_test，且可驗證真回應形狀與鍵序。"""
     import jsonschema
@@ -794,6 +845,8 @@ _PRECEDENCE_TRIGGER: dict[str, dict[str, Any]] = {
 }
 
 _NOT_SERVICE_TESTABLE: dict[str, str] = {
+    "alias.set": "Rust 0.5.1 的 INVALID_ARGS 僅由 manager 在有效 session 的 selector claim 衝突時產生；凍結 Python 基線沒有此錯誤，錄製替身無法同時模擬 manager 的 SESSION_NOT_FOUND 優先序，Rust 端由 issue281 並行 alias.set 測試覆蓋",
+    "alias.unassign": "BC-18 依 OD-111 只交付 Rust；凍結 Python service 不實作新增的 rust_only error_order。SESSION_NOT_FOUND 優先於替代 alias 衝突的交錯由 cargo:sw-daemon::dispatch::issue281_alias_unassign_priority_session_not_found_precedes_invalid_args 覆蓋。INVALID_ARGS 與 ALIAS_NOT_FOUND 的重疊目前不可達：Rust 僅在 alias 已存在且 live 的替代名稱衝突分支回 INVALID_ARGS，僅在 alias 不存在分支回 ALIAS_NOT_FOUND，待編排者／擁有者裁決",
     "command.cancel": "CMD_NOT_FOUND 與 CMD_NOT_CANCELABLE 同出於單一 arbiter 呼叫的內部判定，無法由替身同時造成，留待 P2 整合測試",
     "result.tail": "cmd_id 分支（CMD_NOT_FOUND）與 com/selector 分支（SESSION_NOT_FOUND）互斥，同一請求不會同時成立",
     "daemon.handoff_stop": "交接 method 由 daemon 層處理，不經 service._dispatch",

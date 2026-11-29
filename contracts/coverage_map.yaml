@@ -172,6 +172,30 @@ entries:
     - cargo:sw-cli::mgmt_daemon::autostart_not_for_daemon_status
     - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
     owner_phase: P5
+  bc:BC-18:
+    nodeids:
+    - cargo:sw-daemon::dispatch::issue281_dynamic_alias_set_survives_service_restart_and_cli_selector
+    - cargo:sw-daemon::dispatch::issue281_by_id_alias_is_live_and_survives_pin_template_restart
+    - cargo:sw-daemon::dispatch::issue281_legacy_alias_rows_keep_custom_over_automatic
+    - cargo:sw-daemon::dispatch::issue281_by_id_alias_overrides_session_alias_selector
+    - cargo:sw-daemon::dispatch::issue281_released_restore_chooses_custom_alias_over_earlier_auto_row
+    - cargo:sw-daemon::dispatch::issue281_yaml_target_alias_is_not_overridden_by_by_id_assignment
+    - cargo:sw-daemon::dispatch::issue281_alias_conflict_keeps_first_materialized_and_marks_conflict
+    - cargo:sw-daemon::dispatch::issue281_conflicting_by_id_claim_falls_back_to_automatic_when_owner_not_live
+    - cargo:sw-daemon::dispatch::issue281_offline_registry_owner_keeps_auto_alias_unique_after_restart
+    - cargo:sw-daemon::dispatch::issue281_released_restore_does_not_claim_offline_owner_alias
+    - cargo:sw-daemon::dispatch::issue281_parallel_alias_set_same_name_has_one_conflict
+    - cargo:sw-daemon::dispatch::issue281_alias_set_racing_alias_assign_has_one_owner
+    - cargo:sw-daemon::dispatch::issue281_by_id_assignment_does_not_shadow_com_or_session_id
+    - cargo:sw-daemon::dispatch::issue281_unassign_re_resolves_live_selector_before_and_after_restart
+    - cargo:sw-daemon::dispatch::issue281_rust_alias_list_actual_response_validates_rpc_schema
+    - cargo:sw-daemon::dispatch::issue281_parallel_alias_set_after_first_commit_has_one_conflict
+    - cargo:sw-daemon::dispatch::issue281_unassign_same_as_automatic_does_not_reappear_after_restart
+    - cargo:sw-daemon::dispatch::issue281_late_com_assignment_re_resolves_existing_alias
+    - cargo:sw-daemon::dispatch::issue281_unassign_race_errors_are_declared_in_rpc_schema
+    - cargo:sw-daemon::dispatch::issue281_alias_set_rejects_yaml_owner_from_dynamic_session
+    - cargo:sw-daemon::dispatch::issue281_alias_set_rejects_dynamic_owner_from_yaml_session
+    owner_phase: P7
   bc:BC-21:
     nodeids:
     - cargo:sw-core::transport_health_i267::confirmed_tx_witness_uses_first_unanswered_write
@@ -2840,6 +2864,7 @@ l1_only_approvals:
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-17": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-25 Python 凍結）：bc:BC-17 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-18": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-18 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-21": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-21 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
