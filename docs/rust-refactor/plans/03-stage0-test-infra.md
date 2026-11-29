@@ -3084,6 +3084,7 @@ def propose(linux: BaselineStats, windows: BaselineStats, *, baseline_gates: Map
 def freeze(acceptance_path: Path, proposal: dict, *, decision_id: str, approved_by: str, overrides: Mapping[str, Any],
            stage0_index: Path, evidence_root: Path, ledger_path: Path = LEDGER_PATH, addenda_path: Path, now: str) -> dict
 def check_frozen_before(acceptance_path: Path, run_started_at: str) -> list[str]
+# 取代註記：現行介面為 register_candidate_start(..., ledger_path=..., checkpoint_file=...)，或改用明確的 history_sha256／history_records（二擇一）；回傳值是 {"record", "ledger_checkpoint"}；詳見 docs/rust-refactor/procedures/od09-deferred-freeze.md 與 plan 10 §0.4 契約 2 的已知限制。
 def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: str, run_id: str, started_at: str,
                              ledger_path: Path = LEDGER_PATH) -> dict
 def build_parser() -> argparse.ArgumentParser
@@ -3099,6 +3100,8 @@ CLI 子命令（`build_parser()`；JSON 一律 compact、`ensure_ascii=False`）
 | `freeze` | `--acceptance PATH --proposal PATH --decision-id ID --approved-by TEXT [--set <key>.per_platform.<os>.<field>=VALUE ...] --stage0-index PATH --evidence-root DIR [--ledger PATH] --addenda PATH [--now ISO] --out PATH` | `freeze`（`--now` 預設現在 UTC） |
 | `check` | `--acceptance PATH --run-started-at ISO` | `check_frozen_before` |
 | `register-candidate` | `--acceptance PATH --item ID --platform P --run-id ID --started-at ISO [--ledger PATH]` | `register_candidate_start` |
+
+> 取代註記：現行介面為 `register_candidate_start(..., ledger_path=..., checkpoint_file=...)`，或改用明確的 `history_sha256`／`history_records`（二擇一）；回傳值是 `{"record", "ledger_checkpoint"}`；詳見 `docs/rust-refactor/procedures/od09-deferred-freeze.md` 與 plan 10 §0.4 契約 2 的已知限制。
 
 `baseline_stats`：`duration_s = last_t - first_t`；`max_snapshot_gap_s` 為相鄰快照最大間隔；`snapshot_interval_s` 為間隔中位數；RSS：`peak = max(rss_kb)`，穩態窗＝最後 24 h 快照（與 Task 15 gate `resources` 的 steady／slope 窗相同），`median`、`slope`（最小平方法，kb/h）；`hourly_done`：依 `t // 3600` 分桶，每 (`com`, `source`) 只計 `kind=="done"`，只統計完整小時，取 `min` 與第 10 百分位（nearest-rank）；`completed_total`：每 (`com`, `source`) 全程 completed 數，定義與 `counting.definitions.completed` 相同；`daemon_implementation`、`artifact_id` 取自 `release_manifest`（`components.daemon.implementation`、manifest sha256）。
 
@@ -3129,6 +3132,8 @@ proposal 形狀與 acceptance 子樹同構：`{"thresholds": {<key>: {"per_platf
 通過後對每個 `DEFERRED_KEYS` 改寫 `thresholds.<key>`：`status: frozen`、`frozen_at: now`、保留 `decision: OD-09` 與 `freeze_deadline`、新增 `decision_id`、`approved_by`、`overrides`、`proposal_sha256`、`baseline_evidence`（兩平台各 `{"item_id","artifact_path","sha256"}`），並把 proposal 值（套上 overrides）逐欄寫進**既有的** `thresholds.<key>.per_platform.<os>.<field>`（兩平台一次寫入）；頂層 `revision` 改為 `f"{now 日期}.{n}"`（同日第 n 次）；其他鍵逐值保留；以 PyYAML `safe_dump(sort_keys=False, allow_unicode=True)` 寫回並以 `gate.load_acceptance` 驗證。在 `addenda_path` 附加一列 `| <decision_id> | OD-09 延後項凍結 | <now 日期> | approved_by=<…>；revision=<新 revision>；proposal_sha256=<…>；overrides=<鍵清單或 無> |`。回傳 `{"thresholds":{三鍵寫入後內容},"revision","acceptance_sha256","frozen_at","baseline_evidence","requires_baseline_gate_rerun":true}`；CLI `freeze --out od09-freeze.json` 寫成報告，作為 Stage 0 索引 `S0-OD09-DEFERRED-FROZEN` 的 artifact（之後 P9 Task 14B 以 `od09-freeze` kind ingest 同一檔）。凍結後以新 revision 對兩平台已保存的基線證據離線重跑 `python3 -m realhw.acceptance.gate --mode baseline`，供候選引用（Task 15 `baseline_compatible` 不要求 revision 相同）。
 
 `check_frozen_before(path, ts)`：讀與正式 gate 相同的路徑，回傳違規清單——任一 `DEFERRED_KEYS` 的 `status != "frozen"` → `"<key> not frozen"`；`frozen_at >= ts` → `"<key> frozen after run start"`；`status == "frozen"` 但任一 `per_platform.<os>.<field>` 缺少或為 null → `"<key>.per_platform.<os>.<field> missing"`；`gate.load_acceptance` 拋 schema 錯誤 → `"acceptance schema invalid: <訊息>"`。
+
+> 取代註記：現行介面為 `register_candidate_start(..., ledger_path=..., checkpoint_file=...)`，或改用明確的 `history_sha256`／`history_records`（二擇一）；回傳值是 `{"record", "ledger_checkpoint"}`；詳見 `docs/rust-refactor/procedures/od09-deferred-freeze.md` 與 plan 10 §0.4 契約 2 的已知限制。
 
 `register_candidate_start`：`item_id ∉ CANDIDATE_LONGRUN_ITEMS` 或 `platform != CANDIDATE_LONGRUN_ITEMS[item_id]` 或 `run_id` 已在 ledger → `ValueError`（ledger 不變）；`check_frozen_before(acceptance_path, started_at)` 非空 → `Od09Error("HARNESS_OD09_NOT_FROZEN", detail=violations)`（ledger 不變）；否則以 `"a"` 附加一行 `{"item_id","platform","run_id","started_at","acceptance_revision","acceptance_sha256"}`（`sort_keys`、compact、`flush`＋`fsync`）並回傳該紀錄。**每個 Rust 候選長跑在啟動 `python3 -m realhw --tier longrun` 前必須先登記**（P4 Task 16 B-12、P8 Task 15 第 8 項、P9 Task 6 L3 A/B 的 B 側）；未登記的長跑仍會被 Task 15 gate 的 `pre_frozen` 判 BLOCKED（凍結晚於 `meta.started_at_utc`），登記則讓「未凍結就開跑」在開跑前即被拒。
 
@@ -3174,6 +3179,7 @@ def test_stage0_chain_without_later_phases(tmp_path):
         od09_freeze.freeze(env.acceptance, prop, decision_id="OD-09-F1", approved_by="owner", overrides={{}},
                            stage0_index=env.stage0_index, evidence_root=env.evidence_root, ledger_path=env.ledger,
                            addenda_path=env.addenda, now=fakes_od09.ts(20, 9))
+        # 取代註記：現行介面為 register_candidate_start(..., ledger_path=..., checkpoint_file=...)，或改用明確的 history_sha256／history_records（二擇一）；回傳值是 {"record", "ledger_checkpoint"}；詳見 docs/rust-refactor/procedures/od09-deferred-freeze.md 與 plan 10 §0.4 契約 2 的已知限制。
         od09_freeze.register_candidate_start(env.acceptance, item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
                                              run_id="s1b-1", started_at=fakes_od09.ts(21, 0), ledger_path=env.ledger)
         run = fakes_od09.longrun_case(env.repo / "cand", platform="windows", started_at=fakes_od09.ts(21, 0))
@@ -3222,6 +3228,7 @@ def test_freeze_refused_after_candidate_registered(tmp_path):
 def test_register_candidate_refused_before_freeze(tmp_path):
     env = fakes_od09.od09_env(tmp_path)
     with pytest.raises(od09_freeze.Od09Error) as ei:
+        # 取代註記：現行介面為 register_candidate_start(..., ledger_path=..., checkpoint_file=...)，或改用明確的 history_sha256／history_records（二擇一）；回傳值是 {"record", "ledger_checkpoint"}；詳見 docs/rust-refactor/procedures/od09-deferred-freeze.md 與 plan 10 §0.4 契約 2 的已知限制。
         od09_freeze.register_candidate_start(env.acceptance, item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
                                              run_id="s1b-1", started_at=fakes_od09.ts(21, 0), ledger_path=env.ledger)
     assert ei.value.code == "HARNESS_OD09_NOT_FROZEN"

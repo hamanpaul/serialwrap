@@ -3708,22 +3708,31 @@ Canary 核實 fixture 另驗 policy mismatch／draft＋可信安全或產品失�
 **Interfaces — Produces:**
 
 ```python
-def earliest_candidate_start(index: dict, *, ledger_path: Path = od09_freeze.LEDGER_PATH) -> str | None
+def earliest_candidate_start(index: dict, *, ledger_path: Path,
+                             history_sha256: str | None = None,
+                             history_records: int | None = None,
+                             checkpoint_file: Path | None = None) -> str | None
+    # 呼叫端須明確提供 ledger_path，並以 checkpoint_file 或 history_sha256／history_records 二擇一核對完整帳本。
     # min(ledger 每行 started_at, 索引中 item.candidate_longrun 的 entry 之 started_at)；ledger 不可解析行 → HarnessError("HARNESS_EVIDENCE_INGEST_INVALID")
 def derive_freeze_report(report_path: Path, *, acceptance_path: Path, index: dict,
-                         ledger_path: Path = od09_freeze.LEDGER_PATH) -> Derived
+                         ledger_path: Path, history_sha256: str | None = None,
+                         history_records: int | None = None, checkpoint_file: Path | None = None,
+                         expected_report_sha256: str | None = None) -> Derived
+    # 帳本與檢查點須由呼叫端提供 checkpoint_file 或完整 history_sha256／history_records；expected_report_sha256 取 Stage 0 S0-OD09-DEFERRED-FROZEN 的 SHA。
     # Task 14B `od09-freeze` kind 的唯一實作：report.acceptance_sha256 != sha256(acceptance_path) → INGEST_INVALID（凍結後 acceptance 又被改）；
     # ts = earliest_candidate_start(...) 或（None 時）"9999-12-31T00:00:00+00:00"；od09_freeze.check_frozen_before(acceptance_path, ts) == [] → PASS，否則 FAIL（detail＝違規清單）
 def check_main(argv: Sequence[str]) -> int     # 接收去掉 od09 check 的剩餘旗標 `--acceptance PATH --run-started-at ISO`；只呼叫 od09_freeze.check_frozen_before；[] → 0，否則 1
 ```
 
-（以下為 P2 Task 16 已定義、本 Task 只讀不寫的契約摘要，供審查對照；權威定義見 `03-stage0-test-infra.md` Task 16。）P2 的 `longrun_acceptance.yaml` 把三個延後項放在 `thresholds.{resources,min_effective_load,comparison_uncertainty}`；初始設計曾為 `status: deferred`、`per_platform.{linux,windows}.<field>` 數值為 null，**現行正式檔已依 OD-109 全部 frozen 並填值**。歷史未凍結反例只以 T2 的明示 historical-deferred 模式或既有 P2 歷史 helper 在隔離副本準備，不改正式檔。P2 gate 對 deferred 一律 `BLOCKED`，對 `status: frozen` 已有判定規則（P2 Task 15 checks 表的 `resources`／`min_effective_load`／`comparison_uncertainty`／`error_rate_relative`／`throughput_relative`／`stuck_relative` 列），且只讀 `per_platform[platform]`。讀寫契約（路徑、欄位名、型別）以 P2 Task 15「延後項讀寫契約」表為唯一來源；寫入端（stats → propose → freeze、`check_frozen_before`、`register_candidate_start`、凍結輸出對正式 gate 的整合測試 `tests/test_longrun_gate_frozen.py`）全部屬 P2 Task 16。本 Task **不改 gate 判定、不改名、不寫任何 `thresholds.*`、不另設子樹**。
+（以下為 P2 Task 16 已定義、本 Task 只讀不寫的契約摘要，供審查對照；權威定義見 `03-stage0-test-infra.md` Task 16。帳本與檢查點介面以現行程序 `docs/rust-refactor/procedures/od09-deferred-freeze.md` 為準。）P2 的 `longrun_acceptance.yaml` 把三個延後項放在 `thresholds.{resources,min_effective_load,comparison_uncertainty}`；初始設計曾為 `status: deferred`、`per_platform.{linux,windows}.<field>` 數值為 null，**現行正式檔已依 OD-109 全部 frozen 並填值**。歷史未凍結反例只以 T2 的明示 historical-deferred 模式或既有 P2 歷史 helper 在隔離副本準備，不改正式檔。P2 gate 對 deferred 一律 `BLOCKED`，對 `status: frozen` 已有判定規則（P2 Task 15 checks 表的 `resources`／`min_effective_load`／`comparison_uncertainty`／`error_rate_relative`／`throughput_relative`／`stuck_relative` 列），且只讀 `per_platform[platform]`。讀寫契約（路徑、欄位名、型別）以 P2 Task 15「延後項讀寫契約」表為唯一來源；寫入端（stats → propose → freeze、`check_frozen_before`、`register_candidate_start`、凍結輸出對正式 gate 的整合測試 `tests/test_longrun_gate_frozen.py`）全部屬 P2 Task 16。本 Task **不改 gate 判定、不改名、不寫任何 `thresholds.*`、不另設子樹**。
 
 公式、前置與寫入規則以 P2 Task 16 為準，本計畫不重複；P2 Task 16 公式或欄位變更時只需改 P2，本 Task 的 `test_p2_od09_api_consumed` 會先紅。
 
 **Steps:**
 
 - [ ] **Step 1：寫失敗測試**（luna）`tests/test_stage3_od09.py`（`pytestmark = [core_portable, memory_only]`；替身用 P2 `tests/fakes_od09.py`，凍結一律呼叫 P2 `realhw.acceptance.od09_freeze.freeze`），關鍵測試：
+
+  > 現行權威測試為 `tests/test_stage3_od09.py` 與 `tests/test_od09_freeze.py`。以下範例未列檢查點或完整歷史錨點的呼叫僅供流程示意，不是可直接執行的現行介面範例。
 
 ```python
 def test_p9_has_no_od09_writer():

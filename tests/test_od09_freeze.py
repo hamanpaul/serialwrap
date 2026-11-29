@@ -3678,6 +3678,381 @@ def test_registration_accepts_forward_checkpoint_for_distinct_run_id_waiter(tmp_
 
 
 @pytest.mark.process_rpc
+@pytest.mark.parametrize("lock_exists_before_waiter", [True, False])
+def test_registration_retries_checkpoint_replaced_before_initial_read(
+    tmp_path, lock_exists_before_waiter
+):
+    """初始快照後先完成另一筆登記時，等待者重讀前進中的檢查點。"""
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _candidate_history_bytes()
+    if lock_exists_before_waiter:
+        initialized = _run_od09_cli(
+            "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+        )
+        assert initialized.returncode == 0, initialized.stderr
+    else:
+        ledger.write_bytes(history)
+        checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+        assert not ledger.with_name(ledger.name + ".lock").exists()
+
+    events = tmp_path / "checkpoint-read-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import json
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        acceptance, ledger_name, checkpoint_name, events_name = sys.argv[1:]
+        events = Path(events_name)
+        original_capture = od09_freeze.capture_candidate_path_snapshots
+        state = {"first_read": True}
+
+        def wait_for_release():
+            deadline = time.monotonic() + 30
+            while not (events / "continue-read").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("檢查點初始讀取屏障逾時")
+                time.sleep(0.005)
+
+        def paused_capture(*args, **kwargs):
+            snapshots = original_capture(*args, **kwargs)
+            if state["first_read"]:
+                state["first_read"] = False
+                (events / "waiter-snapshotted").write_bytes(b"ready")
+                wait_for_release()
+            return snapshots
+
+        od09_freeze.capture_candidate_path_snapshots = paused_capture
+        try:
+            result = od09_freeze.register_candidate_start(
+                Path(acceptance), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
+                run_id="r8-waiter-distinct", started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=Path(ledger_name), checkpoint_file=Path(checkpoint_name),
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", script, str(env.acceptance), str(ledger), str(checkpoint), str(events)],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (events / "waiter-snapshotted").exists():
+            if time.monotonic() >= deadline or waiter.poll() is not None:
+                raise AssertionError("等待者未完成初始身分快照")
+            time.sleep(0.005)
+
+        second = _run_od09_cli(*_candidate_cli_args(
+            env.acceptance, ledger, checkpoint, run_id="r8-second-distinct"
+        ))
+        assert second.returncode == 0, second.stderr
+        second_result = _cli_json(second)
+        assert second_result["ledger_checkpoint"]["records"] == 3
+    finally:
+        (events / "continue-read").write_bytes(b"continue")
+        if waiter.poll() is None:
+            stdout, stderr = waiter.communicate(timeout=60)
+        else:
+            stdout, stderr = waiter.communicate()
+
+    assert waiter.returncode == 0, stderr
+    waiter_outcome = json.loads(stdout.strip().splitlines()[-1])
+    assert waiter_outcome["ok"] is True, waiter_outcome
+    waiter_result = waiter_outcome["result"]
+    assert waiter_result["record"]["run_id"] == "r8-waiter-distinct"
+    assert waiter_result["ledger_checkpoint"]["records"] == 4
+    ledger_bytes = ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 4
+    assert [row["run_id"] for row in rows[-2:]] == [
+        "r8-second-distinct", "r8-waiter-distinct"
+    ]
+    assert [row["run_id"] for row in rows].count("r8-second-distinct") == 1
+    assert [row["run_id"] for row in rows].count("r8-waiter-distinct") == 1
+    assert checkpoint_doc["records"] == len(rows)
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+    assert waiter_result["ledger_checkpoint"] == {
+        "sha256": hashlib.sha256(ledger_bytes).hexdigest(), "records": len(rows)
+    }
+
+
+@pytest.mark.process_rpc
+def test_registration_rejects_ledger_inode_replaced_before_initial_checkpoint_read(tmp_path):
+    """等待者初始快照後若帳本 inode 改變，必須拒收且不得追加。"""
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    checkpoint_before = checkpoint.read_bytes()
+    old_ledger_id = (ledger.stat().st_dev, ledger.stat().st_ino)
+    events = tmp_path / "ledger-replacement-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import json
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        acceptance, ledger_name, checkpoint_name, events_name = sys.argv[1:]
+        events = Path(events_name)
+        original_capture = od09_freeze.capture_candidate_path_snapshots
+
+        def paused_capture(*args, **kwargs):
+            snapshots = original_capture(*args, **kwargs)
+            (events / "waiter-snapshotted").write_bytes(b"ready")
+            deadline = time.monotonic() + 30
+            while not (events / "continue-read").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("帳本替換屏障逾時")
+                time.sleep(0.005)
+            return snapshots
+
+        od09_freeze.capture_candidate_path_snapshots = paused_capture
+        try:
+            result = od09_freeze.register_candidate_start(
+                Path(acceptance), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
+                run_id="r8-replaced-ledger", started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=Path(ledger_name), checkpoint_file=Path(checkpoint_name),
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", script, str(env.acceptance), str(ledger), str(checkpoint), str(events)],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    replacement = directory / "replacement.ndjson"
+    try:
+        deadline = time.monotonic() + 30
+        while not (events / "waiter-snapshotted").exists():
+            if time.monotonic() >= deadline or waiter.poll() is not None:
+                raise AssertionError("等待者未完成初始身分快照")
+            time.sleep(0.005)
+        replacement.write_bytes(history)
+        os.replace(replacement, ledger)
+    finally:
+        (events / "continue-read").write_bytes(b"continue")
+        stdout, stderr = waiter.communicate(timeout=60)
+
+    assert waiter.returncode == 0, stderr
+    outcome = json.loads(stdout.strip().splitlines()[-1])
+    assert outcome["ok"] is False
+    assert "ledger" in outcome["error"]
+    assert ledger.read_bytes() == history
+    assert checkpoint.read_bytes() == checkpoint_before
+    assert (ledger.stat().st_dev, ledger.stat().st_ino) != old_ledger_id
+
+
+@pytest.mark.process_rpc
+def test_registration_same_run_id_checkpoint_window_has_at_most_one_success(tmp_path):
+    """相同 run_id 的等待者重讀更新檢查點後仍只能有一筆成功。"""
+    import time
+
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    initialized = _run_od09_cli(
+        "init-candidate-ledger", "--ledger", ledger, "--checkpoint-file", checkpoint
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    history = _candidate_history_bytes()
+    events = tmp_path / "duplicate-run-events"
+    events.mkdir()
+    script = textwrap.dedent("""
+        import json
+        import sys
+        import time
+        from pathlib import Path
+        from realhw.acceptance import od09_freeze
+
+        acceptance, ledger_name, checkpoint_name, events_name = sys.argv[1:]
+        events = Path(events_name)
+        original_capture = od09_freeze.capture_candidate_path_snapshots
+
+        def paused_capture(*args, **kwargs):
+            snapshots = original_capture(*args, **kwargs)
+            (events / "waiter-snapshotted").write_bytes(b"ready")
+            deadline = time.monotonic() + 30
+            while not (events / "continue-read").exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("重複 run_id 屏障逾時")
+                time.sleep(0.005)
+            return snapshots
+
+        od09_freeze.capture_candidate_path_snapshots = paused_capture
+        try:
+            result = od09_freeze.register_candidate_start(
+                Path(acceptance), item_id="S1B-L3-MIXED-48H-WINDOWS", platform="windows",
+                run_id="r8-same-run", started_at="2026-11-22T12:34:56+00:00",
+                ledger_path=Path(ledger_name), checkpoint_file=Path(checkpoint_name),
+            )
+            print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+    """)
+    child_env = os.environ.copy()
+    existing_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = str(ROOT) + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", script, str(env.acceptance), str(ledger), str(checkpoint), str(events)],
+        cwd=ROOT,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (events / "waiter-snapshotted").exists():
+            if time.monotonic() >= deadline or waiter.poll() is not None:
+                raise AssertionError("等待者未完成初始身分快照")
+            time.sleep(0.005)
+        second = _run_od09_cli(*_candidate_cli_args(
+            env.acceptance, ledger, checkpoint, run_id="r8-same-run"
+        ))
+        assert second.returncode == 0, second.stderr
+    finally:
+        (events / "continue-read").write_bytes(b"continue")
+        stdout, stderr = waiter.communicate(timeout=60)
+
+    assert waiter.returncode == 0, stderr
+    waiter_outcome = json.loads(stdout.strip().splitlines()[-1])
+    assert waiter_outcome["ok"] is False
+    assert "run_id" in waiter_outcome["error"]
+    ledger_bytes = ledger.read_bytes()
+    rows = [json.loads(line) for line in ledger_bytes.splitlines() if line]
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    assert ledger_bytes.startswith(history)
+    assert len(rows) == 3
+    assert [row["run_id"] for row in rows].count("r8-same-run") == 1
+    assert _cli_json(second)["ledger_checkpoint"]["records"] == 3
+    assert checkpoint_doc["records"] == 3
+    assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_bytes).hexdigest()
+
+
+@pytest.mark.memory_only
+def test_checkpoint_read_retries_are_bounded_and_never_append(tmp_path, monkeypatch):
+    """檢查點每次讀取前都被原子替換時，到達重取上限後拒收。"""
+    env = _new_env(tmp_path / "fixture")
+    _freeze(env)
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    ledger = directory / "candidate_longrun_starts.ndjson"
+    checkpoint = directory / "candidate_longrun_starts.od09-checkpoint.json"
+    history = _candidate_history_bytes()
+    ledger.write_bytes(history)
+    checkpoint.write_bytes(_checkpoint_bytes_for(ledger, history))
+    checkpoint_before = checkpoint.read_bytes()
+    od09 = _od09()
+    original_read = od09._read_verified_bytes
+    replacements = 0
+
+    def replace_before_read(snapshot, *, label):
+        nonlocal replacements
+        if label == "候選開跑 checkpoint-file":
+            replacements += 1
+            replacement = directory / f"replacement-{replacements}.od09-checkpoint.json"
+            replacement.write_bytes(checkpoint.read_bytes())
+            os.replace(replacement, checkpoint)
+        return original_read(snapshot, label=label)
+
+    monkeypatch.setattr(od09, "_read_verified_bytes", replace_before_read)
+    retry_limit = getattr(od09, "CHECKPOINT_READ_MAX_ATTEMPTS", 8)
+    with pytest.raises(ValueError):
+        od09.register_candidate_start(
+            env.acceptance,
+            item_id="S1B-L3-MIXED-48H-WINDOWS",
+            platform="windows",
+            run_id="r8-retry-limit",
+            started_at=fakes_od09.ts(21, 0),
+            ledger_path=ledger,
+            checkpoint_file=checkpoint,
+        )
+
+    assert replacements == retry_limit
+    assert ledger.read_bytes() == history
+    assert checkpoint.read_bytes() == checkpoint_before
+
+
+@pytest.mark.memory_only
+def test_consumer_retries_checkpoint_replaced_during_read(tmp_path, monkeypatch):
+    """consumer 讀檢查點時遇到合法原子替換，沿用 P2 有界重讀 helper。"""
+    env = _new_env(tmp_path / "fixture")
+    history = _candidate_history_bytes()
+    env.ledger.write_bytes(history)
+    checkpoint = tmp_path / "consumer.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes_for(env.ledger, history))
+    od09 = _od09()
+    original_read = od09._read_verified_bytes
+    replaced = False
+
+    def replace_once_before_read(snapshot, *, label):
+        nonlocal replaced
+        if label == "候選開跑 checkpoint-file" and not replaced:
+            replaced = True
+            replacement = checkpoint.with_name("replacement.od09-checkpoint.json")
+            replacement.write_bytes(checkpoint.read_bytes())
+            os.replace(replacement, checkpoint)
+        return original_read(snapshot, label=label)
+
+    monkeypatch.setattr(od09, "_read_verified_bytes", replace_once_before_read)
+    from tools.stage3 import od09_consume
+
+    earliest = od09_consume.earliest_candidate_start(
+        {"entries": []}, ledger_path=env.ledger, checkpoint_file=checkpoint
+    )
+
+    assert replaced is True
+    assert earliest == "2026-11-21T10:46:00+00:00"
+    assert env.ledger.read_bytes() == history
+
+
+@pytest.mark.process_rpc
 def test_registration_same_run_id_concurrent_keeps_one_complete_result(tmp_path):
     """同 run_id 的跨程序競爭最多成功一次，回執筆數與完整帳本一致。"""
     env = _new_env(tmp_path / "fixture")

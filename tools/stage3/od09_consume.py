@@ -72,10 +72,11 @@ def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
                 ledger_path,
                 checkpoint_file=checkpoint_file,
             )
-            checkpoint = od09_freeze.read_candidate_checkpoint(
+            checkpoint, snapshots = od09_freeze.read_candidate_checkpoint(
                 checkpoint_file,
                 ledger_path=ledger_path,
                 _snapshots=snapshots,
+                _return_snapshots=True,
             )
             history_sha256 = checkpoint["sha256"]
             history_records = checkpoint["records"]

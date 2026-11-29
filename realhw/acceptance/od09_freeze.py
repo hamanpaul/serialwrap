@@ -55,6 +55,7 @@ LEDGER_PATH = REPO_ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.nd
 LEDGER_SUFFIX = ".ndjson"
 LEDGER_LOCK_SUFFIX = ".lock"
 CHECKPOINT_SUFFIX = ".od09-checkpoint.json"
+CHECKPOINT_READ_MAX_ATTEMPTS = 8
 CHECKPOINT_TEMP_SUFFIX = ".tmp"
 CHECKER_PATH = REPO_ROOT / "tests" / "acceptance" / "check_evidence_index.py"
 INITIAL_LEDGER_SHA256 = "f178b18eb6be3deb69e473fa4aa9887451ad6eefbd3d9835eaf7da22011e5fc5"
@@ -509,6 +510,7 @@ def _replace_lock_snapshot(
                 current_checkpoint.path,
                 ledger_path=current_ledger.path,
                 _snapshots=refreshed,
+                _allow_pre_read_progress=False,
             )
             if current_checkpoint_doc["records"] < previous_records:
                 raise ValueError("候選開跑 checkpoint-file 筆數在等待鎖期間回退，拒絕接受")
@@ -702,18 +704,66 @@ def _checkpoint_bytes(ledger_path: Path, sha256: str, records: int) -> bytes:
     return (_canon(_checkpoint_document(ledger_path, sha256, records)) + b"\n")
 
 
-def read_candidate_checkpoint(
+def _refresh_checkpoint_read_snapshots(
+    snapshots: CandidatePathSnapshots,
+    *,
+    allow_pre_read_progress: bool,
+) -> tuple[CandidatePathSnapshots, bool]:
+    """重取檢查點讀取期間的身分；只容許檢查點原子前進與鎖檔首次建立。"""
+    if snapshots.checkpoint is None:
+        raise ValueError("候選開跑 checkpoint-file 身分快照缺漏")
+
+    ledger = _snapshot_file_path(
+        snapshots.ledger.path, allow_missing=False, label="候選開跑 ledger"
+    )
+    if (ledger.path != snapshots.ledger.path
+            or ledger.parent_ids != snapshots.ledger.parent_ids
+            or ledger.file_id != snapshots.ledger.file_id):
+        raise ValueError("候選開跑 ledger 身分在檢查點讀取期間改變，拒絕接受")
+
+    lock = _snapshot_file_path(
+        snapshots.lock.path, allow_missing=True, label="候選開跑鎖檔"
+    )
+    if lock.path != snapshots.lock.path or lock.parent_ids != snapshots.lock.parent_ids:
+        raise ValueError("候選開跑鎖檔路徑或父目錄身分在檢查點讀取期間改變，拒絕接受")
+    lock_created = snapshots.lock.file_id is None and lock.file_id is not None
+    if lock_created and not allow_pre_read_progress:
+        raise ValueError("候選開跑鎖檔在取鎖後讀取檢查點時才建立，拒絕接受")
+    if snapshots.lock.file_id is not None and lock.file_id != snapshots.lock.file_id:
+        raise ValueError("候選開跑鎖檔身分在檢查點讀取期間改變，拒絕接受")
+
+    checkpoint = _snapshot_file_path(
+        snapshots.checkpoint.path,
+        allow_missing=False,
+        label="候選開跑 checkpoint-file",
+    )
+    if (checkpoint.path != snapshots.checkpoint.path
+            or checkpoint.parent_ids != snapshots.checkpoint.parent_ids):
+        raise ValueError("候選開跑 checkpoint-file 路徑或父目錄身分在讀取期間改變，拒絕接受")
+    checkpoint_changed = checkpoint.file_id != snapshots.checkpoint.file_id
+    if checkpoint_changed and not allow_pre_read_progress:
+        raise ValueError("候選開跑 checkpoint-file 檔案身分在取鎖後讀取期間改變，拒絕接受")
+    return (
+        CandidatePathSnapshots(ledger, lock, checkpoint),
+        lock_created or checkpoint_changed,
+    )
+
+
+def read_candidate_checkpoint_with_snapshots(
     checkpoint_file: Path,
     *,
     ledger_path: Path,
     _snapshots: CandidatePathSnapshots | None = None,
-) -> dict[str, Any]:
-    """唯讀載入完整帳本檢查點，並確認檔案記錄的帳本路徑與呼叫端相同。
+    _allow_pre_read_progress: bool = True,
+) -> tuple[dict[str, Any], CandidatePathSnapshots]:
+    """有界重讀檢查點，並回傳與讀值相符的最新路徑快照。
 
     檢查點 JSON 格式為 `{"format_version":1,"ledger_path":"<絕對路徑>","sha256":"<小寫 SHA-256>","records":N}`。
     帳本名稱須以 `.ndjson` 結尾，檢查點輸入及 resolve 後名稱都須以 `.od09-checkpoint.json` 結尾；後綴以 casefold 比對。
     帳本、鎖檔與檢查點皆須位於非連結路徑，且為 `st_nlink == 1` 的獨立一般檔案；偵測到 symlink、reparse point、
-    硬連結或操作期間的路徑／inode 替換時拒收。完整阻止最後一次路徑核對與系統呼叫間的惡意父目錄替換需 dirfd／openat，
+    硬連結或路徑／父目錄替換時拒收。讀取期間若檢查點以同目錄原子替換，或 sidecar 鎖由不存在首次建立，
+    會重取身分並重新讀取，最多 `CHECKPOINT_READ_MAX_ATTEMPTS` 次；帳本 inode 改變、鎖檔既有身分改變、
+    連結、後綴或目錄不符都立即拒收。完整阻止最後一次路徑核對與系統呼叫間的惡意父目錄替換需 dirfd／openat，
     Windows 無完全等價介面，故採逐階 lstat 與操作前後快照作 fail-closed 防線。
     此函式只驗證檢查點結構與帳本身分；呼叫 `read_candidate_ledger` 的 consumer 仍須驗證整本帳本。
     """
@@ -731,13 +781,48 @@ def read_candidate_checkpoint(
     if (_path_identity(ledger_path) != _path_identity(snapshots.ledger.path)
             or _path_identity(checkpoint_path) != _path_identity(snapshots.checkpoint.path)):
         raise ValueError("候選開跑 checkpoint-file 路徑與原始身分快照不符")
-    _revalidate_candidate_paths(snapshots)
-    try:
-        raw = _read_verified_bytes(snapshots.checkpoint, label="候選開跑 checkpoint-file")
-        doc = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"候選開跑檢查點無法解析：{checkpoint_path.name}：{exc}") from exc
-    _revalidate_candidate_paths(snapshots)
+
+    for _attempt in range(CHECKPOINT_READ_MAX_ATTEMPTS):
+        snapshots, changed_before_read = _refresh_checkpoint_read_snapshots(
+            snapshots, allow_pre_read_progress=_allow_pre_read_progress
+        )
+        if changed_before_read:
+            continue
+        assert snapshots.checkpoint is not None
+        try:
+            raw = _read_verified_bytes(snapshots.checkpoint, label="候選開跑 checkpoint-file")
+        except (OSError, ValueError) as exc:
+            refreshed, changed_during_read = _refresh_checkpoint_read_snapshots(
+                snapshots, allow_pre_read_progress=_allow_pre_read_progress
+            )
+            if changed_during_read:
+                snapshots = refreshed
+                continue
+            raise ValueError(f"候選開跑檢查點無法解析：{checkpoint_path.name}：{exc}") from exc
+        refreshed, changed_during_read = _refresh_checkpoint_read_snapshots(
+            snapshots, allow_pre_read_progress=_allow_pre_read_progress
+        )
+        if changed_during_read:
+            snapshots = refreshed
+            continue
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"候選開跑檢查點無法解析：{checkpoint_path.name}：{exc}") from exc
+        refreshed, changed_during_parse = _refresh_checkpoint_read_snapshots(
+            refreshed, allow_pre_read_progress=_allow_pre_read_progress
+        )
+        if changed_during_parse:
+            snapshots = refreshed
+            continue
+        snapshots = refreshed
+        break
+    else:
+        raise ValueError(
+            f"候選開跑 checkpoint-file 或 sidecar 鎖在讀取期間持續變動，超過重取上限 "
+            f"{CHECKPOINT_READ_MAX_ATTEMPTS} 次，拒絕接受"
+        )
+
     if not isinstance(doc, dict):
         raise ValueError("候選開跑檢查點必須是 JSON 物件")
     sha256 = doc.get("sha256")
@@ -753,7 +838,27 @@ def read_candidate_checkpoint(
     if (not isinstance(checkpoint_ledger, str) or not Path(checkpoint_ledger).is_absolute()
             or _path_identity(Path(checkpoint_ledger)) != _path_identity(ledger_path)):
         raise ValueError("候選開跑檢查點 ledger_path 與指定帳本不符")
-    return {"sha256": sha256, "records": records}
+    return {"sha256": sha256, "records": records}, snapshots
+
+
+def read_candidate_checkpoint(
+    checkpoint_file: Path,
+    *,
+    ledger_path: Path,
+    _snapshots: CandidatePathSnapshots | None = None,
+    _return_snapshots: bool = False,
+    _allow_pre_read_progress: bool = True,
+) -> dict[str, Any] | tuple[dict[str, Any], CandidatePathSnapshots]:
+    """唯讀載入檢查點；內部呼叫端可一併取得與讀值相符的最新快照。"""
+    checkpoint, snapshots = read_candidate_checkpoint_with_snapshots(
+        checkpoint_file,
+        ledger_path=ledger_path,
+        _snapshots=_snapshots,
+        _allow_pre_read_progress=_allow_pre_read_progress,
+    )
+    if _return_snapshots:
+        return checkpoint, snapshots
+    return checkpoint
 
 
 def _write_exclusive_bytes(path: Path, raw: bytes, *, label: str) -> _FileSnapshot:
@@ -1612,7 +1717,9 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     介面保留。首次使用 OD-109 歷史時以既有 SHA 與兩筆為第一個檢查點；成功後回傳格式為
     `{"record": {...}, "ledger_checkpoint": {"sha256": "<小寫 SHA-256>", "records": <整數>}}`，
     檢查點模式會在 append fsync 後，以同目錄 tmp、fsync 與 `os.replace` 原子更新檢查點。呼叫端須保存新檢查點
-    並供下一次 registration 及 T15／T14B consumer 使用。若呼叫在等待鎖期間看到 ledger inode 改變，或檢查點無法以舊
+    並供下一次 registration 及 T15／T14B consumer 使用。取鎖前 registration 與 consumer 讀檢查點共用有界重讀 helper，
+    最多 `CHECKPOINT_READ_MAX_ATTEMPTS` 次；讀取期間遇到合法檢查點原子替換或鎖檔首次建立時，會重取身分並重新讀取。
+    若呼叫在等待鎖期間看到 ledger inode 改變，或檢查點無法以舊
     檢查點涵蓋的完整帳本前綴證明只向前推進，便拒收。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
 
     ledger、sidecar 鎖與 checkpoint-file 都必須位於非連結路徑，且各自是 `st_nlink == 1` 的獨立一般檔案。
@@ -1648,7 +1755,7 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
         )
         ledger_path = snapshots.ledger.path
         checkpoint_path = snapshots.checkpoint.path if snapshots.checkpoint is not None else None
-        checkpoint_anchor = read_candidate_checkpoint(
+        checkpoint_anchor, snapshots = read_candidate_checkpoint_with_snapshots(
             checkpoint_path,
             ledger_path=ledger_path,
             _snapshots=snapshots,
