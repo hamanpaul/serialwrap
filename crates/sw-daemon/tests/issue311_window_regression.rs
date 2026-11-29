@@ -127,6 +127,14 @@ impl sw_core::uart_bridge::RxObserver for IsolatedRxDrainBarrier {
     }
 }
 
+struct HeldRxReads<'a>(&'a sw_pal::fakes::serial::FakeDevice);
+
+impl Drop for HeldRxReads<'_> {
+    fn drop(&mut self) {
+        self.0.release_rx_reads();
+    }
+}
+
 fn issue311_reader_drain_barrier() -> (
     Arc<dyn sw_core::uart_bridge::RxObserver>,
     crossbeam_channel::Receiver<()>,
@@ -3003,20 +3011,59 @@ fn run_issue311_partial_line_end_during_secret_write(
     );
     let zero_timeout_reads_before = rig.device.zero_timeout_read_count();
     rig.device.hold_rx_reads();
+    let rx_reads_hold = HeldRxReads(&rig.device);
+    let drain_wait_started_at = Instant::now();
     rig.device.release_pause();
     let drain_waiting_before_ordinary_input = rig.device.wait_for_zero_timeout_read_after(
         zero_timeout_reads_before,
         Duration::from_secs(3),
     );
+    assert!(
+        drain_waiting_before_ordinary_input,
+        "{label} reader 必須已取走 drain request"
+    );
+    let zero_timeout_reads_after_drain_request = rig.device.zero_timeout_read_count();
+    assert!(
+        rig.device.wait_for_zero_timeout_read_after(
+            zero_timeout_reads_after_drain_request,
+            Duration::from_millis(100),
+        ),
+        "{label} reader 必須仍在 drain loop，writer 尚未收到 drain reply"
+    );
+    assert!(
+        drain_wait_started_at.elapsed() < Duration::from_secs(2),
+        "{label} reader 尚未回覆，writer drain 也必須仍在兩秒期限內"
+    );
 
     let ordinary_input = b"status\r";
+    let classification =
+        sw_core::session_core::ConsoleInputClassificationProbe::register(&client_id);
     console.push_input(ordinary_input);
     support::wait_until_within(
         "console hub 已讀取 drain 交錯期間的普通輸入",
         Duration::from_secs(3),
         || console.input_pending() == 0,
     );
-    rig.device.release_rx_reads();
+    let classified_secret_len = classification
+        .recv_timeout(Duration::from_secs(3))
+        .expect("actor 已接收普通輸入並完成 secret 分類");
+    assert_eq!(
+        classified_secret_len, 0,
+        "{label} actor 必須在 reader 放行前把普通輸入分類為非 secret"
+    );
+    let zero_timeout_reads_after_classification = rig.device.zero_timeout_read_count();
+    assert!(
+        rig.device.wait_for_zero_timeout_read_after(
+            zero_timeout_reads_after_classification,
+            Duration::from_millis(100),
+        ),
+        "{label} actor 分類完成時 reader drain 仍未回覆"
+    );
+    assert!(
+        drain_wait_started_at.elapsed() < Duration::from_secs(2),
+        "{label} 等待 actor 分類期間 writer drain 不得回覆或逾時"
+    );
+    drop(rx_reads_hold);
 
     let expected_tx = [
         expected_prefix.as_slice(),

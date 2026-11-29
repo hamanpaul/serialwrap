@@ -50,6 +50,8 @@ use crate::wal::WalWriter;
 
 /// P6 Task 6：human console 狀態機（分檔，見 `session_core/console.rs`）。
 mod console;
+#[cfg(feature = "test-fakes")]
+pub use console::ConsoleInputClassificationProbe;
 /// P8 Task 8：FLASHING 仲裁（分檔，見 `session_core/flash.rs`）。
 mod flash;
 /// P6 Task 7：interactive lease 差量（分檔，見 `session_core/lease_p6.rs`）。

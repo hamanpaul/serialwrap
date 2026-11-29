@@ -21,6 +21,72 @@ use crate::human_console::{ConsoleRecord, ConsoleScanSnapshot, ConsoleTransportK
 use crate::human_console::line_editor::LineEditor;
 use crate::tx_writer::{HumanSecretRange, SecretTx, TxClass, TxReport};
 
+#[cfg(feature = "test-fakes")]
+static INPUT_CLASSIFICATION_PROBES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, crossbeam_channel::Sender<usize>>>,
+> = std::sync::OnceLock::new();
+
+/// 只供 `test-fakes` 使用：等待指定 console 的下一筆輸入完成 secret 分類。
+#[cfg(feature = "test-fakes")]
+pub struct ConsoleInputClassificationProbe {
+    client_id: String,
+    receiver: crossbeam_channel::Receiver<usize>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl ConsoleInputClassificationProbe {
+    /// 登記單一 client 的分類同步點。
+    pub fn register(client_id: &str) -> Self {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let previous = INPUT_CLASSIFICATION_PROBES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(client_id.to_string(), sender);
+        assert!(previous.is_none(), "同一 console client 不可重複登記分類同步點");
+        Self {
+            client_id: client_id.to_string(),
+            receiver,
+        }
+    }
+
+    /// 等待 actor 分類完成並回傳此輸入的 secret byte 數。
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<usize, crossbeam_channel::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+impl Drop for ConsoleInputClassificationProbe {
+    fn drop(&mut self) {
+        if let Some(probes) = INPUT_CLASSIFICATION_PROBES.get() {
+            probes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.client_id);
+        }
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+fn notify_input_classified(client_id: &str, secret_len: usize) {
+    let sender = INPUT_CLASSIFICATION_PROBES
+        .get()
+        .and_then(|probes| {
+            probes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(client_id)
+                .cloned()
+        });
+    if let Some(sender) = sender {
+        let _ = sender.try_send(secret_len);
+    }
+}
+
 /// D-19 限速表上限（超過時整批清空；只影響 WARNING 次數）。
 const DROP_WARN_KEYS_MAX: usize = 1024;
 
@@ -636,6 +702,14 @@ impl SessionCore {
             self.deps.rx.human_password_window_snapshot(),
         );
         classify_raw_secret_range(&bytes, &mut secret_tx);
+        #[cfg(feature = "test-fakes")]
+        notify_input_classified(
+            client_id,
+            secret_tx
+                .window_secret_range
+                .unwrap_or_default()
+                .secret_len,
+        );
         let secret_tx = Some(secret_tx);
         if self.human.lane.is_busy_for(client_id) {
             // D-15(2)：同源順序
