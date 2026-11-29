@@ -3012,19 +3012,29 @@ impl SessionCore {
         }
     }
 
-    fn reset_reprobe_progress(&mut self) {
+    /// 重置共用預算；若 issue 300 開埠仍在途，更新屏障拒絕時要還原的快照，但保留該作業身分到終態。
+    fn reset_reprobe_budget(&mut self) {
         crate::reprobe::reset(&mut self.reprobe);
         self.i300_retry_budget_active = false;
+        if let Some(retry) = self.pending_not_found_retry.as_mut() {
+            retry.reprobe_before = self.reprobe.clone();
+            retry.retry_active_before = self.i300_retry_budget_active;
+        }
+    }
+
+    /// 重置預算並清除在途身分。只供確定要取消／結束該作業的路徑使用。
+    fn reset_reprobe_progress(&mut self) {
+        self.reset_reprobe_budget();
         self.pending_not_found_retry = None;
     }
 
-    /// Clear／release 沿用既有重置語意；若本 session 已使用 i300 預算，只取消等待而保留共用次數。
+    /// Clear／release 沿用既有語意；若本 session 已使用 i300 預算或仍有開埠在途，只取消等待並保留共用次數。
     fn reset_reprobe_for_lifecycle(&mut self) {
-        if self.i300_retry_budget_active {
+        if self.i300_retry_budget_active || self.pending_not_found_retry.is_some() {
             crate::reprobe::cancel_pending(&mut self.reprobe);
             self.pending_not_found_retry = None;
         } else {
-            self.reset_reprobe_progress();
+            self.reset_reprobe_budget();
         }
     }
 
@@ -4003,7 +4013,7 @@ impl SessionCore {
                 )];
             }
             self.set_last_error(None, None);
-            self.reset_reprobe_progress();
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
@@ -4044,7 +4054,7 @@ impl SessionCore {
                 }
                 self.set_state(SessionState::Attaching, now);
                 self.set_last_error(None, None);
-                self.reset_reprobe_progress();
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             // S1X-a-3（G13）：`device.attach` 遇單純 attach 進行中回 `{"ok":true,"session"}`
@@ -4052,7 +4062,7 @@ impl SessionCore {
             // （`:3384-3398`）的 drain 與在途 release 已由上方分支擋下；剩下 RELEASED（含自 RELEASED 開埠後 unreleased
             // 尚未落盤，Rust state 仍為 RELEASED）與 RELEASED 持久化未完成，仍屬 release 進行中。
             if self.state != SessionState::Released && !self.release_persist_pending {
-                self.reset_reprobe_progress();
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
@@ -4105,7 +4115,7 @@ impl SessionCore {
                 Ok(self.device_not_present_reply(&echo)),
             )];
         }
-        self.reset_reprobe_progress();
+        self.reset_reprobe_budget();
         let real_path = self
             .known_real_path
             .clone()
@@ -4841,7 +4851,7 @@ impl SessionCore {
         };
         if pending.session_attach {
             self.set_last_error(None, None);
-            self.reset_reprobe_progress();
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(pending.reply, Ok(self.ok_session(now)))];

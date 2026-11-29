@@ -703,3 +703,123 @@ fn i300_bind_commit_failure_does_not_reply_success_after_removed_rebound() {
         .iter()
         .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
 }
+
+#[test]
+fn i300_manual_device_attach_then_bind_waits_for_retry_open_terminal() {
+    const NEW_BINDING: &str = "/s/by-id/usb-after-manual-attach";
+    let mut h = retry_open_inflight();
+
+    let (attach_reply, attach_effects) =
+        h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    assert!(
+        !attach_effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "重試開埠已在途時 device.attach 應沿用該作業"
+    );
+    let attach_result = attach_reply
+        .try_recv()
+        .expect("device.attach 應立即回覆")
+        .expect("device.attach 成功");
+    assert_eq!(attach_result["ok"], PyValue::Bool(true));
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+
+    h.defer_state_commits();
+    let (ack_tx, _ack_rx) = crossbeam_channel::bounded(1);
+    let (bind_reply, bind_effects) = h.rpc_deferred(SessionRequest::BindWithAck {
+        by_id: NEW_BINDING.into(),
+        ack: ack_tx,
+        opening_token: None,
+    });
+    assert!(
+        !bind_effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "bind 不得再開第二個 handle"
+    );
+    assert!(
+        bind_reply.try_recv().is_err(),
+        "在途重試開埠必須進入取消及等待路徑，不得立即回 SESSION_RECOVERING"
+    );
+
+    let opened = h.opened_bridge(REAL_PATH);
+    let opened_epoch = opened.epoch;
+    let late = h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(
+        late.iter().any(|effect| matches!(effect, Effect::BeginDrain { epoch, .. } if *epoch == opened_epoch)),
+        "bind 等待中的遲到 handle 必須關閉"
+    );
+    assert!(!late.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).handle_closed(true).feed();
+    let commits = h.pending_state_commit_ids();
+    assert_eq!(commits.len(), 1, "舊 handle 關閉後提交新綁定");
+    for commit in commits {
+        h.complete_state_commit(commit);
+    }
+
+    let bind_result = bind_reply
+        .try_recv()
+        .expect("新綁定提交後回覆")
+        .expect("bind 成功");
+    assert_eq!(bind_result["ok"], PyValue::Bool(true));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(NEW_BINDING));
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert!(h
+        .state_store
+        .bindings()
+        .values()
+        .any(|by_id| by_id == NEW_BINDING));
+
+    let stale_old_device = h.feed(ControlEvent::DeviceAttached {
+        by_id: DEVICE_BY_ID.into(),
+        real_path: REAL_PATH.into(),
+    });
+    assert!(!stale_old_device
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+}
+
+#[test]
+fn i300_manual_device_attach_close_blocked_restores_reset_budget_and_retries() {
+    let mut h = retry_open_inflight();
+
+    let (attach_reply, attach_effects) =
+        h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    assert!(
+        !attach_effects.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })),
+        "重試開埠已在途時 device.attach 應沿用該作業"
+    );
+    let attach_result = attach_reply
+        .try_recv()
+        .expect("device.attach 應立即回覆")
+        .expect("device.attach 成功");
+    assert_eq!(attach_result["ok"], PyValue::Bool(true));
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(DEVICE_BY_ID));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(h.public()["next_reprobe_at"], PyValue::Null);
+    assert_eq!(h.public()["reprobe_exhausted"], PyValue::Bool(false));
+
+    let blocked = h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::CloseBlocked),
+    });
+    assert!(!blocked.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(DEVICE_BY_ID));
+    assert_eq!(h.public()["last_error"], PyValue::from(NOT_FOUND));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(h.public()["next_reprobe_at"], PyValue::Null);
+    assert_eq!(h.public()["reprobe_exhausted"], PyValue::Bool(false));
+
+    let retried = h.advance(Duration::from_secs(1));
+    assert!(
+        retried.iter().any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)),
+        "屏障拒絕後應以重置後預算再次自動開埠"
+    );
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(DEVICE_BY_ID));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
+}
