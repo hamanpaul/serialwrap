@@ -16,10 +16,12 @@
 
 候選 ledger 的 SHA-256 與筆數是呼叫端確認的完整帳本檢查點，不是歷史前綴。registration 可使用檢查點 JSON 檔或
 明確 SHA／筆數，在持鎖時驗證整份 ledger 與檢查點相符後才追加；檢查點檔模式會原子更新檢查點。正式帳本位置與
-檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。檢查點必須是獨立的一般
-檔案，不得與帳本、鎖檔或暫存檔同路徑或互為連結。帳本檔名以 `.ndjson` 結尾，sidecar 鎖為 `<ledger>.lock`，
+檢查點保存由 T6／T14B 從 checkout 外的 manifest 或 run context 提供，本模組不決定位置。帳本、sidecar 鎖、檢查點與
+暫存檔都必須位於非連結路徑，且是 `st_nlink == 1` 的獨立一般檔案。偵測到符號連結、Windows reparse point、硬連結、
+inode 替換或父目錄身分變更時一律拒收。帳本檔名以 `.ndjson` 結尾，sidecar 鎖為 `<ledger>.lock`，
 檢查點檔名以 `.od09-checkpoint.json` 結尾；路徑輸入名稱與 resolve 後名稱都須符合規則，後綴以 casefold 比對。
 檢查點原子更新使用同目錄內唯一且以 `.tmp` 結尾的 O_EXCL 暫存檔，只以 `os.replace` 取代檢查點本身。
+路徑 API 的最後一次身分核對與系統呼叫之間仍有短暫 TOCTOU 窗口；完整封閉惡意並發父目錄替換需 dirfd／openat 等目錄 handle 操作，Windows 沒有完全等價的 Python 介面，本模組以逐階 lstat 與操作前後快照拒收可觀測變更。
 """
 
 from __future__ import annotations
@@ -33,11 +35,11 @@ import importlib.util
 import json
 import math
 import os
+import secrets
 import statistics
 import stat
 import sys
-import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -114,6 +116,24 @@ class BaselineStats:
     rss_steady_slope_kb_per_h: float
     hourly_done: Mapping[str, Mapping[str, int]]    # "<com>|<source>" -> {"min": n, "p10": n, "hours": h}
     completed_total: Mapping[str, int]              # "<com>|<source>" -> 全程 completed（counting.definitions.completed）
+
+
+@dataclass(frozen=True)
+class _FileSnapshot:
+    """記錄非連結路徑、一般檔案 inode 與父目錄身分。"""
+
+    path: Path
+    file_id: tuple[int, int] | None
+    parent_ids: tuple[tuple[str, tuple[int, int]], ...]
+
+
+@dataclass(frozen=True)
+class CandidatePathSnapshots:
+    """一次取得帳本、sidecar 鎖與檢查點的共用身分快照。"""
+
+    ledger: _FileSnapshot
+    lock: _FileSnapshot
+    checkpoint: _FileSnapshot | None
 
 
 # --------------------------------------------------------------------------- #
@@ -201,15 +221,17 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
 
 def _ledger_lines(ledger_path: Path) -> list[str]:
     """ledger 的非空白行（不解析）。非 UTF-8 的行也計入，使解碼失敗無法繞過時序守門。"""
-    path = Path(ledger_path)
-    if not path.is_file():
+    path = _resolve_ledger_path(ledger_path, allow_missing=True)
+    if not os.path.lexists(path):
         return []
-    raw = path.read_bytes()
+    snapshot = _snapshot_file_path(path, allow_missing=False, label="候選開跑 ledger")
+    raw = _read_verified_bytes(snapshot, label="候選開跑 ledger")
     return [line for line in raw.decode("utf-8", errors="replace").split("\n") if line.strip()]
 
 
 def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
-                          history_records: int | None) -> list[dict[str, Any]]:
+                          history_records: int | None,
+                          _snapshots: CandidatePathSnapshots | None = None) -> list[dict[str, Any]]:
     """唯讀解析候選 ledger，並驗證呼叫端提供的完整帳本檢查點。
 
     `history_sha256` 是目前完整 ledger 原始 bytes 的 SHA-256，`history_records` 是其中完整 NDJSON 紀錄筆數；
@@ -222,9 +244,12 @@ def read_candidate_ledger(ledger_path: Path, *, history_sha256: str | None,
     item ID 不在此過濾，因歷史列仍須保留並參與時序計算。
     """
     ledger_path = _resolve_ledger_path(ledger_path, allow_missing=False)
-    if os.stat(ledger_path).st_nlink != 1:
-        raise ValueError("候選開跑 ledger 有硬連結別名，拒絕接受")
-    raw = ledger_path.read_bytes()
+    snapshots = _snapshots or capture_candidate_path_snapshots(ledger_path)
+    if _path_identity(ledger_path) != _path_identity(snapshots.ledger.path):
+        raise ValueError("候選開跑 ledger 正規化路徑與原始身分快照不符")
+    _revalidate_candidate_paths(snapshots)
+    raw = _read_verified_bytes(snapshots.ledger, label="候選開跑 ledger")
+    _revalidate_candidate_paths(snapshots)
     if raw and not raw.endswith(b"\n"):
         raise ValueError("候選開跑 ledger 缺少尾端 LF，拒絕接受可能遭截短的帳本")
     if (not isinstance(history_sha256, str) or len(history_sha256) != 64
@@ -326,8 +351,194 @@ def _same_path_identity(left: Path, right: Path) -> bool:
     return False
 
 
+def _file_id_from_stat(value: os.stat_result) -> tuple[int, int]:
+    return (int(value.st_dev), int(value.st_ino))
+
+
+def _is_link_or_reparse(value: os.stat_result) -> bool:
+    attributes = getattr(value, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(value.st_mode) or bool(attributes & reparse_flag)
+
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _require_standalone_regular(value: os.stat_result, *, label: str) -> tuple[int, int]:
+    if _is_link_or_reparse(value):
+        raise ValueError(f"{label} 是符號連結或 reparse point，拒絕接受")
+    if not stat.S_ISREG(value.st_mode):
+        raise ValueError(f"{label} 必須是一般檔案")
+    if value.st_nlink != 1:
+        raise ValueError(f"{label} 有硬連結別名，拒絕接受")
+    return _file_id_from_stat(value)
+
+
+def _canonical_non_link_path(path: Path, *, label: str) -> Path:
+    """正規化絕對路徑，拒絕路徑任一已存在元件為 symlink 或 reparse point。"""
+    supplied = Path(path)
+    raw_absolute = supplied if supplied.is_absolute() else Path.cwd() / supplied
+    current = Path(raw_absolute.anchor)
+    for part in raw_absolute.parts[1:]:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        current = current / part
+        value = _lstat_if_present(current)
+        if value is not None and _is_link_or_reparse(value):
+            subject = "ledger resolve 後的路徑" if label == "候選開跑 ledger" else f"{label} 路徑"
+            raise ValueError(f"{subject}含符號連結或 reparse point：{current}")
+    lexical = Path(os.path.abspath(os.fspath(raw_absolute)))
+    resolved = lexical.resolve(strict=False)
+    if not _same_path_identity(lexical, resolved):
+        raise ValueError(f"{label} 路徑正規化後身分改變，拒絕接受")
+    return resolved
+
+
+def _snapshot_file_path(path: Path, *, allow_missing: bool, label: str) -> _FileSnapshot:
+    canonical = _canonical_non_link_path(path, label=label)
+    parent_ids: list[tuple[str, tuple[int, int]]] = []
+    for parent in reversed(canonical.parents):
+        value = _lstat_if_present(parent)
+        if value is None:
+            raise ValueError(f"{label} 父目錄不存在：{parent}")
+        if _is_link_or_reparse(value):
+            raise ValueError(f"{label} 父目錄是符號連結或 reparse point：{parent}")
+        if not stat.S_ISDIR(value.st_mode):
+            raise ValueError(f"{label} 父路徑不是目錄：{parent}")
+        parent_ids.append((str(parent), _file_id_from_stat(value)))
+
+    value = _lstat_if_present(canonical)
+    if value is None:
+        if not allow_missing:
+            raise FileNotFoundError(f"{label} 不存在：{canonical}")
+        file_id = None
+    else:
+        file_id = _require_standalone_regular(value, label=label)
+    return _FileSnapshot(canonical, file_id, tuple(parent_ids))
+
+
+def _revalidate_snapshot(snapshot: _FileSnapshot, *, label: str) -> _FileSnapshot:
+    current = _snapshot_file_path(snapshot.path, allow_missing=snapshot.file_id is None, label=label)
+    if os.path.normcase(str(current.path)) != os.path.normcase(str(snapshot.path)):
+        raise ValueError(f"{label} 正規化路徑在操作期間改變，拒絕接受")
+    if current.parent_ids != snapshot.parent_ids:
+        raise ValueError(f"{label} 父目錄身分在操作期間改變，拒絕接受")
+    if current.file_id != snapshot.file_id:
+        raise ValueError(f"{label} 檔案身分在操作期間改變，拒絕接受")
+    return current
+
+
+def _revalidate_candidate_paths(snapshots: CandidatePathSnapshots) -> None:
+    _revalidate_snapshot(snapshots.ledger, label="候選開跑 ledger")
+    _revalidate_snapshot(snapshots.lock, label="候選開跑鎖檔")
+    if snapshots.checkpoint is not None:
+        _revalidate_snapshot(snapshots.checkpoint, label="候選開跑 checkpoint-file")
+
+
+def _replace_lock_snapshot(
+    snapshots: CandidatePathSnapshots,
+    lock_id: tuple[int, int],
+) -> CandidatePathSnapshots:
+    current_lock = _snapshot_file_path(snapshots.lock.path, allow_missing=False, label="候選開跑鎖檔")
+    if current_lock.parent_ids != snapshots.lock.parent_ids:
+        raise ValueError("候選開跑鎖檔父目錄身分已變更，拒絕接受")
+    if snapshots.lock.file_id is not None and snapshots.lock.file_id != lock_id:
+        raise ValueError("候選開跑鎖檔在取鎖前後被替換，拒絕接受")
+    if current_lock.file_id != lock_id:
+        raise ValueError("候選開跑鎖檔取鎖後身分不符，拒絕接受")
+    current_ledger = _snapshot_file_path(
+        snapshots.ledger.path,
+        allow_missing=snapshots.ledger.file_id is None,
+        label="候選開跑 ledger",
+    )
+    if current_ledger.parent_ids != snapshots.ledger.parent_ids:
+        raise ValueError("候選開跑 ledger 父目錄身分在等待鎖期間改變，拒絕接受")
+    if snapshots.ledger.file_id is not None and current_ledger.file_id is None:
+        raise ValueError("候選開跑 ledger 在等待鎖期間消失，拒絕接受")
+    current_checkpoint = None
+    if snapshots.checkpoint is not None:
+        current_checkpoint = _snapshot_file_path(
+            snapshots.checkpoint.path,
+            allow_missing=snapshots.checkpoint.file_id is None,
+            label="候選開跑 checkpoint-file",
+        )
+        if current_checkpoint.parent_ids != snapshots.checkpoint.parent_ids:
+            raise ValueError("候選開跑 checkpoint-file 父目錄身分在等待鎖期間改變，拒絕接受")
+        if snapshots.checkpoint.file_id is not None and current_checkpoint.file_id is None:
+            raise ValueError("候選開跑 checkpoint-file 在等待鎖期間消失，拒絕接受")
+    refreshed = CandidatePathSnapshots(current_ledger, current_lock, current_checkpoint)
+    if current_checkpoint is not None:
+        _revalidate_candidate_paths(refreshed)
+    return refreshed
+
+
+def _open_verified_file(
+    snapshot: _FileSnapshot,
+    *,
+    flags: int,
+    label: str,
+) -> tuple[int, tuple[int, int]]:
+    """以 no-follow flags 開啟，並比較路徑、fd 與操作前記錄的 inode。"""
+    _revalidate_snapshot(snapshot, label=label)
+    path_value = os.lstat(snapshot.path)
+    path_id = _require_standalone_regular(path_value, label=label)
+    open_flags = flags | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "nt":
+        open_flags |= getattr(os, "O_BINARY", 0)
+    descriptor = os.open(snapshot.path, open_flags)
+    try:
+        opened = os.fstat(descriptor)
+        opened_id = _require_standalone_regular(opened, label=label)
+        if opened_id != path_id or (snapshot.file_id is not None and opened_id != snapshot.file_id):
+            raise ValueError(f"{label} 開啟後檔案身分不符，拒絕接受")
+        _revalidate_snapshot(dataclass_replace(snapshot, file_id=opened_id), label=label)
+        return descriptor, opened_id
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _read_verified_bytes(
+    snapshot: _FileSnapshot,
+    *,
+    label: str,
+) -> bytes:
+    descriptor, opened_id = _open_verified_file(snapshot, flags=os.O_RDONLY, label=label)
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            raw = stream.read()
+    except BaseException:
+        # fdopen 擁有 descriptor；其建構失敗時才需要自行關閉。
+        raise
+    _revalidate_snapshot(dataclass_replace(snapshot, file_id=opened_id), label=label)
+    return raw
+
+
+def _write_verified_append(snapshot: _FileSnapshot, raw: bytes, *, label: str) -> None:
+    descriptor, opened_id = _open_verified_file(
+        snapshot,
+        flags=os.O_WRONLY | os.O_APPEND,
+        label=label,
+    )
+    try:
+        with os.fdopen(descriptor, "ab") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        raise
+    _revalidate_snapshot(dataclass_replace(snapshot, file_id=opened_id), label=label)
+
+
 def _looks_like_atomic_temp_path(path: Path) -> bool:
-    """保留 mkstemp 產生的隱藏 `.name.<random>.tmp` 命名空間，不把它當檢查點。"""
+    """保留原子更新產生的隱藏 `.name.<random>.tmp` 命名空間，不把它當檢查點。"""
     name = Path(path).name
     return (name.startswith(".") and name.casefold().endswith(CHECKPOINT_TEMP_SUFFIX.casefold())
             and len(name.split(".")) >= 4)
@@ -339,13 +550,19 @@ def _has_suffix(path: Path, suffix: str) -> bool:
 
 
 def _resolve_ledger_path(ledger_path: Path, *, allow_missing: bool) -> Path:
-    """驗證呼叫端與 resolve 後的帳本名稱，並回傳實際帳本路徑。"""
+    """驗證帳本命名空間，拒絕任何 symlink／reparse 元件並回傳實際路徑。"""
     ledger_input = Path(ledger_path)
     if not _has_suffix(ledger_input, LEDGER_SUFFIX):
         raise ValueError(f"ledger 路徑必須以 `{LEDGER_SUFFIX}` 結尾")
-    ledger = ledger_input.resolve(strict=not allow_missing)
+    ledger = _canonical_non_link_path(ledger_input, label="候選開跑 ledger")
     if not _has_suffix(ledger, LEDGER_SUFFIX):
         raise ValueError(f"ledger resolve 後的路徑必須以 `{LEDGER_SUFFIX}` 結尾")
+    value = _lstat_if_present(ledger)
+    if value is None:
+        if not allow_missing:
+            raise FileNotFoundError(f"候選開跑 ledger 不存在：{ledger}")
+    else:
+        _require_standalone_regular(value, label="候選開跑 ledger")
     return ledger
 
 
@@ -364,16 +581,23 @@ def _validate_checkpoint_path_identity(
     *,
     allow_missing_ledger: bool = False,
 ) -> tuple[Path, Path]:
-    """在任何帳本 I/O 或取得 sidecar 鎖之前拒絕檢查點與帳本輔助路徑重疊。"""
+    """在任何帳本 I/O 或取得 sidecar 鎖之前驗證路徑與檔案別名。"""
     ledger_input = Path(ledger_path)
     checkpoint_input = Path(checkpoint_file)
     _validate_checkpoint_suffix(checkpoint_input)
     ledger = _resolve_ledger_path(ledger_input, allow_missing=allow_missing_ledger)
-    checkpoint = checkpoint_input.resolve(strict=False)
+    checkpoint = _canonical_non_link_path(checkpoint_input, label="候選開跑 checkpoint-file")
     _validate_checkpoint_suffix(checkpoint, resolved=True)
+    lock_path = ledger.with_name(ledger.name + LEDGER_LOCK_SUFFIX)
+    lock_stat = _lstat_if_present(lock_path)
+    if lock_stat is not None:
+        _require_standalone_regular(lock_stat, label="候選開跑鎖檔")
+    checkpoint_stat = _lstat_if_present(checkpoint)
+    if checkpoint_stat is not None:
+        _require_standalone_regular(checkpoint_stat, label="既有 checkpoint-file")
     protected_paths = (
         ledger,
-        ledger.with_name(ledger.name + LEDGER_LOCK_SUFFIX),
+        lock_path,
         ledger.with_name("." + ledger.name + ".tmp"),
         ledger.with_name(ledger.name + ".tmp"),
     )
@@ -382,16 +606,47 @@ def _validate_checkpoint_path_identity(
     if _looks_like_atomic_temp_path(checkpoint):
         raise ValueError("checkpoint-file 不得使用原子更新暫存檔的命名樣式")
 
-    if os.path.lexists(checkpoint_input):
-        try:
-            checkpoint_stat = os.stat(checkpoint_input)
-        except OSError as exc:
-            raise ValueError("既有 checkpoint-file 不是可讀的一般檔案") from exc
-        if not stat.S_ISREG(checkpoint_stat.st_mode):
-            raise ValueError("既有 checkpoint-file 必須是一般檔案")
-        if checkpoint_stat.st_nlink != 1:
-            raise ValueError("既有 checkpoint-file 有硬連結別名，拒絕接受")
     return ledger, checkpoint
+
+
+def capture_candidate_path_snapshots(
+    ledger_path: Path,
+    *,
+    checkpoint_file: Path | None = None,
+    allow_missing_ledger: bool = False,
+    allow_missing_checkpoint: bool = False,
+) -> CandidatePathSnapshots:
+    """由 init、registration 與 consumer 共用，取得完整路徑及 inode 快照。"""
+    if checkpoint_file is not None:
+        ledger, checkpoint = _validate_checkpoint_path_identity(
+            ledger_path,
+            checkpoint_file,
+            allow_missing_ledger=allow_missing_ledger,
+        )
+        checkpoint_snapshot = _snapshot_file_path(
+            checkpoint,
+            allow_missing=allow_missing_checkpoint,
+            label="候選開跑 checkpoint-file",
+        )
+    else:
+        ledger = _resolve_ledger_path(ledger_path, allow_missing=allow_missing_ledger)
+        checkpoint_snapshot = None
+    lock = ledger.with_name(ledger.name + LEDGER_LOCK_SUFFIX)
+    ledger_snapshot = _snapshot_file_path(
+        ledger,
+        allow_missing=allow_missing_ledger,
+        label="候選開跑 ledger",
+    )
+    lock_snapshot = _snapshot_file_path(lock, allow_missing=True, label="候選開跑鎖檔")
+    if checkpoint_snapshot is not None:
+        for left, right in (
+            (ledger_snapshot.path, lock_snapshot.path),
+            (ledger_snapshot.path, checkpoint_snapshot.path),
+            (lock_snapshot.path, checkpoint_snapshot.path),
+        ):
+            if _same_path_identity(left, right):
+                raise ValueError("ledger、sidecar 鎖與 checkpoint-file 必須是不同路徑與檔案")
+    return CandidatePathSnapshots(ledger_snapshot, lock_snapshot, checkpoint_snapshot)
 
 
 def _checkpoint_document(ledger_path: Path, sha256: str, records: int) -> dict[str, Any]:
@@ -407,22 +662,42 @@ def _checkpoint_bytes(ledger_path: Path, sha256: str, records: int) -> bytes:
     return (_canon(_checkpoint_document(ledger_path, sha256, records)) + b"\n")
 
 
-def read_candidate_checkpoint(checkpoint_file: Path, *, ledger_path: Path) -> dict[str, Any]:
+def read_candidate_checkpoint(
+    checkpoint_file: Path,
+    *,
+    ledger_path: Path,
+    _snapshots: CandidatePathSnapshots | None = None,
+) -> dict[str, Any]:
     """唯讀載入完整帳本檢查點，並確認檔案記錄的帳本路徑與呼叫端相同。
 
     檢查點 JSON 格式為 `{"format_version":1,"ledger_path":"<絕對路徑>","sha256":"<小寫 SHA-256>","records":N}`。
     帳本名稱須以 `.ndjson` 結尾，檢查點輸入及 resolve 後名稱都須以 `.od09-checkpoint.json` 結尾；後綴以 casefold 比對。
-    檢查點必須是獨立的一般檔案，不得與帳本、sidecar 鎖或原子更新暫存檔同路徑或互為連結。
+    帳本、鎖檔與檢查點皆須位於非連結路徑，且為 `st_nlink == 1` 的獨立一般檔案；偵測到 symlink、reparse point、
+    硬連結或操作期間的路徑／inode 替換時拒收。完整阻止最後一次路徑核對與系統呼叫間的惡意父目錄替換需 dirfd／openat，
+    Windows 無完全等價介面，故採逐階 lstat 與操作前後快照作 fail-closed 防線。
     此函式只驗證檢查點結構與帳本身分；呼叫 `read_candidate_ledger` 的 consumer 仍須驗證整本帳本。
     """
     ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
         ledger_path, checkpoint_file, allow_missing_ledger=False
     )
+    snapshots = _snapshots or capture_candidate_path_snapshots(
+        ledger_path,
+        checkpoint_file=checkpoint_path,
+        allow_missing_ledger=False,
+        allow_missing_checkpoint=False,
+    )
+    if snapshots.checkpoint is None:
+        raise ValueError("候選開跑 checkpoint-file 身分快照缺漏")
+    if (_path_identity(ledger_path) != _path_identity(snapshots.ledger.path)
+            or _path_identity(checkpoint_path) != _path_identity(snapshots.checkpoint.path)):
+        raise ValueError("候選開跑 checkpoint-file 路徑與原始身分快照不符")
+    _revalidate_candidate_paths(snapshots)
     try:
-        raw = checkpoint_path.read_bytes()
+        raw = _read_verified_bytes(snapshots.checkpoint, label="候選開跑 checkpoint-file")
         doc = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"候選開跑檢查點無法解析：{checkpoint_path.name}：{exc}") from exc
+    _revalidate_candidate_paths(snapshots)
     if not isinstance(doc, dict):
         raise ValueError("候選開跑檢查點必須是 JSON 物件")
     sha256 = doc.get("sha256")
@@ -441,21 +716,49 @@ def read_candidate_checkpoint(checkpoint_file: Path, *, ledger_path: Path) -> di
     return {"sha256": sha256, "records": records}
 
 
-def _write_exclusive_bytes(path: Path, raw: bytes) -> None:
-    path = Path(path)
+def _write_exclusive_bytes(path: Path, raw: bytes, *, label: str) -> _FileSnapshot:
+    """以 O_EXCL／O_NOFOLLOW 建立獨立一般檔案，並回傳建立後的身分快照。"""
+    snapshot = _snapshot_file_path(path, allow_missing=True, label=label)
+    if snapshot.file_id is not None:
+        raise FileExistsError(f"{label} 已存在：{snapshot.path}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    descriptor = os.open(path, flags, 0o600)
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if os.name == "nt":
+        flags |= getattr(os, "O_BINARY", 0)
+    descriptor = os.open(snapshot.path, flags, 0o600)
+    try:
+        opened = os.fstat(descriptor)
+        opened_id = _require_standalone_regular(opened, label=label)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+    created = _snapshot_file_path(snapshot.path, allow_missing=False, label=label)
+    if created.parent_ids != snapshot.parent_ids or created.file_id != opened_id:
+        raise ValueError(f"{label} 建立期間路徑身分改變，拒絕接受")
+    return created
 
 
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
         return
-    descriptor = os.open(Path(path), os.O_RDONLY)
+    directory = _canonical_non_link_path(Path(path), label="候選開跑檔案父目錄")
+    before = os.lstat(directory)
+    if _is_link_or_reparse(before) or not stat.S_ISDIR(before.st_mode):
+        raise ValueError("候選開跑檔案父目錄不是一般目錄")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(directory, flags)
     try:
+        opened = os.fstat(descriptor)
+        if _file_id_from_stat(opened) != _file_id_from_stat(before) or not stat.S_ISDIR(opened.st_mode):
+            raise ValueError("候選開跑檔案父目錄開啟後身分改變")
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -467,7 +770,9 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
     初始來源必須仍符合 `INITIAL_LEDGER_SHA256` 與 `INITIAL_LEDGER_RECORDS`。帳本與 JSON 檢查點皆以
     `O_EXCL` 建立並 fsync；檢查點含 format_version、ledger_path、sha256、records。ledger 檔名須以 `.ndjson`
     結尾，檢查點檔名須以 `.od09-checkpoint.json` 結尾；呼叫端路徑與 resolve 後路徑都須符合，後綴以 casefold 比對。
-    正式路徑由 T6／T14B 決定。檢查點必須是獨立的一般檔案，不得與 ledger、sidecar 鎖或暫存檔同路徑或互為連結。若程序在兩檔
+    正式路徑由 T6／T14B 決定。ledger、sidecar 鎖、檢查點必須位於非連結路徑，且為 `st_nlink == 1` 的獨立一般檔案；
+    偵測到 symlink、reparse point、硬連結或操作期間的檔案／父目錄替換時一律拒收。完整避免最後一次路徑核對與系統呼叫間
+    的父目錄 TOCTOU 需 dirfd／openat，Windows 沒有完全等價介面；目前以逐階 lstat 與身分快照拒收可觀測變更。若程序在兩檔
     建立之間中斷，保留已建立檔案並停止重試；不得覆寫或回到初始檢查點。
     """
     ledger_input = Path(ledger_path)
@@ -486,7 +791,8 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
     if os.path.lexists(ledger_path) or os.path.lexists(checkpoint_file):
         raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
 
-    raw = LEDGER_PATH.read_bytes()
+    source_snapshot = _snapshot_file_path(LEDGER_PATH, allow_missing=False, label="repo 內 OD-109 ledger")
+    raw = _read_verified_bytes(source_snapshot, label="repo 內 OD-109 ledger")
     rows = read_candidate_ledger(
         LEDGER_PATH,
         history_sha256=INITIAL_LEDGER_SHA256,
@@ -495,75 +801,191 @@ def init_candidate_ledger(ledger_path: Path, checkpoint_file: Path) -> dict[str,
     if len(rows) != INITIAL_LEDGER_RECORDS or _sha256_bytes(raw) != INITIAL_LEDGER_SHA256:
         raise ValueError("repo 內 OD-109 初始歷史 SHA 或筆數不符；拒絕初始化")
 
-    with _ledger_lock(ledger_path):
+    snapshots = capture_candidate_path_snapshots(
+        ledger_path,
+        checkpoint_file=checkpoint_file,
+        allow_missing_ledger=True,
+        allow_missing_checkpoint=True,
+    )
+    with _ledger_lock(ledger_path) as lock_id:
+        snapshots = _replace_lock_snapshot(snapshots, lock_id)
+        _revalidate_candidate_paths(snapshots)
         ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
             ledger_path, checkpoint_file, allow_missing_ledger=True
         )
         if os.path.lexists(ledger_path) or os.path.lexists(checkpoint_file):
             raise ValueError("ledger 或 checkpoint-file 已存在；拒絕初始化與覆寫")
-        _write_exclusive_bytes(ledger_path, raw)
+        created_ledger = _write_exclusive_bytes(ledger_path, raw, label="候選開跑 ledger")
+        if created_ledger.parent_ids != snapshots.ledger.parent_ids:
+            raise ValueError("候選開跑 ledger 父目錄身分已變更，拒絕初始化")
+        snapshots = dataclass_replace(snapshots, ledger=created_ledger)
         _fsync_directory(ledger_path.parent)
-        _write_exclusive_bytes(
+        _revalidate_candidate_paths(snapshots)
+        created_checkpoint = _write_exclusive_bytes(
             checkpoint_file,
             _checkpoint_bytes(ledger_path, INITIAL_LEDGER_SHA256, INITIAL_LEDGER_RECORDS),
+            label="候選開跑 checkpoint-file",
         )
+        if (snapshots.checkpoint is None
+                or created_checkpoint.parent_ids != snapshots.checkpoint.parent_ids):
+            raise ValueError("候選開跑 checkpoint-file 父目錄身分已變更，拒絕初始化")
+        snapshots = dataclass_replace(snapshots, checkpoint=created_checkpoint)
         _fsync_directory(checkpoint_file.parent)
+        _revalidate_candidate_paths(snapshots)
     return {
         "ledger_checkpoint": {"sha256": INITIAL_LEDGER_SHA256, "records": INITIAL_LEDGER_RECORDS}
     }
 
 
-def _replace_checkpoint(checkpoint_file: Path, ledger_path: Path, sha256: str, records: int) -> None:
+def _write_checkpoint_temp(checkpoint_file: Path, raw: bytes) -> tuple[Path, _FileSnapshot]:
+    """在 checkpoint 實際目錄以 O_EXCL 建立唯一 `.tmp` 檔並同步內容。"""
+    checkpoint_file = _canonical_non_link_path(checkpoint_file, label="候選開跑 checkpoint-file")
+    parent_snapshot = _snapshot_file_path(
+        checkpoint_file,
+        allow_missing=False,
+        label="候選開跑 checkpoint-file",
+    )
+    for _attempt in range(32):
+        temp_path = checkpoint_file.with_name(
+            f".{checkpoint_file.name}.{secrets.token_hex(12)}{CHECKPOINT_TEMP_SUFFIX}"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        if os.name == "nt":
+            flags |= getattr(os, "O_BINARY", 0)
+        try:
+            descriptor = os.open(temp_path, flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            opened = os.fstat(descriptor)
+            opened_id = _require_standalone_regular(opened, label="候選開跑 checkpoint 暫存檔")
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
+        snapshot = _snapshot_file_path(temp_path, allow_missing=False, label="候選開跑 checkpoint 暫存檔")
+        if snapshot.file_id != opened_id or snapshot.parent_ids != parent_snapshot.parent_ids:
+            raise ValueError("候選開跑 checkpoint 暫存檔建立期間身分改變，拒絕替換")
+        if not _looks_like_atomic_temp_path(temp_path):
+            raise ValueError("候選開跑 checkpoint 暫存檔名稱不符專用格式")
+        return temp_path, snapshot
+    raise FileExistsError("無法建立唯一的候選開跑 checkpoint 暫存檔")
+
+
+def _unlink_if_owned(snapshot: _FileSnapshot) -> None:
+    try:
+        current = _snapshot_file_path(snapshot.path, allow_missing=False, label="候選開跑 checkpoint 暫存檔")
+    except FileNotFoundError:
+        return
+    if current.file_id == snapshot.file_id:
+        snapshot.path.unlink()
+
+
+def _replace_checkpoint(
+    checkpoint_file: Path,
+    ledger_path: Path,
+    sha256: str,
+    records: int,
+    *,
+    snapshots: CandidatePathSnapshots,
+) -> _FileSnapshot:
     ledger_path, checkpoint_file = _validate_checkpoint_path_identity(
         ledger_path, checkpoint_file, allow_missing_ledger=False
     )
-    checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
-    # mkstemp 以 O_EXCL 建立同目錄唯一暫存檔；只有下一步會替換 checkpoint_file。
-    descriptor, temp_name = tempfile.mkstemp(prefix=f".{checkpoint_file.name}.", suffix=CHECKPOINT_TEMP_SUFFIX,
-                                              dir=checkpoint_file.parent)
-    temp_path = Path(temp_name)
+    if snapshots.checkpoint is None:
+        raise ValueError("候選開跑 checkpoint-file 身分快照缺漏")
+    if (_path_identity(ledger_path) != _path_identity(snapshots.ledger.path)
+            or _path_identity(checkpoint_file) != _path_identity(snapshots.checkpoint.path)):
+        raise ValueError("候選開跑檢查點替換路徑與身分快照不符")
+    _revalidate_candidate_paths(snapshots)
+    temp_path: Path | None = None
+    temp_snapshot: _FileSnapshot | None = None
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(_checkpoint_bytes(ledger_path, sha256, records))
-            stream.flush()
-            os.fsync(stream.fileno())
+        temp_path, temp_snapshot = _write_checkpoint_temp(
+            checkpoint_file,
+            _checkpoint_bytes(ledger_path, sha256, records),
+        )
+        _revalidate_candidate_paths(snapshots)
+        _revalidate_snapshot(temp_snapshot, label="候選開跑 checkpoint 暫存檔")
         os.replace(temp_path, checkpoint_file)
+        updated = _snapshot_file_path(
+            checkpoint_file,
+            allow_missing=False,
+            label="候選開跑 checkpoint-file",
+        )
+        if (updated.file_id != temp_snapshot.file_id
+                or updated.parent_ids != snapshots.checkpoint.parent_ids):
+            raise ValueError("候選開跑 checkpoint-file 替換後身分不符，拒絕接受")
         _fsync_directory(checkpoint_file.parent)
+        return updated
     except BaseException:
-        try:
-            temp_path.unlink()
-        except FileNotFoundError:
-            pass
+        if temp_snapshot is not None:
+            _unlink_if_owned(temp_snapshot)
         raise
 
 
 @contextlib.contextmanager
-def _ledger_lock(ledger_path: Path) -> Iterator[None]:
-    """以 sidecar 鎖檔跨程序互斥（POSIX flock、Windows msvcrt.locking），使查重、時序守門與 append 原子化。"""
-    ledger_path = Path(ledger_path)
-    if not _has_suffix(ledger_path, LEDGER_SUFFIX):
-        raise ValueError(f"ledger 路徑必須以 `{LEDGER_SUFFIX}` 結尾")
+def _ledger_lock(ledger_path: Path) -> Iterator[tuple[int, int]]:
+    """以獨立 sidecar 一般檔跨程序互斥，並拒絕鎖檔連結或等待期間 inode 替換。"""
+    ledger_path = _resolve_ledger_path(ledger_path, allow_missing=True)
     lock_path = ledger_path.with_name(ledger_path.name + LEDGER_LOCK_SUFFIX)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
+    lock_snapshot = _snapshot_file_path(lock_path, allow_missing=True, label="候選開跑鎖檔")
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if os.name == "nt":
+        flags |= getattr(os, "O_BINARY", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    acquired = False
+    try:
+        opened_id = _require_standalone_regular(os.fstat(descriptor), label="候選開跑鎖檔")
+        if lock_snapshot.file_id is not None and opened_id != lock_snapshot.file_id:
+            raise ValueError("候選開跑鎖檔在開啟前後被替換，拒絕接受")
+        opened_path = _snapshot_file_path(lock_path, allow_missing=False, label="候選開跑鎖檔")
+        if opened_path.file_id != opened_id or opened_path.parent_ids != lock_snapshot.parent_ids:
+            raise ValueError("候選開跑鎖檔開啟後路徑身分不符，拒絕接受")
+
         if os.name == "nt":
             import msvcrt
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            unlock = lambda: (os.lseek(descriptor, 0, os.SEEK_SET), msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1))
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            unlock = lambda: fcntl.flock(descriptor, fcntl.LOCK_UN)
+        acquired = True
+
+        after_lock = _snapshot_file_path(lock_path, allow_missing=False, label="候選開跑鎖檔")
+        after_lock_fd_id = _require_standalone_regular(os.fstat(descriptor), label="候選開跑鎖檔")
+        if after_lock.file_id != after_lock_fd_id or after_lock_fd_id != opened_id:
+            raise ValueError("候選開跑鎖檔在等待鎖期間被替換，拒絕接受")
+        if after_lock.parent_ids != lock_snapshot.parent_ids:
+            raise ValueError("候選開跑鎖檔父目錄在等待鎖期間改變，拒絕接受")
+        try:
+            yield opened_id
+            final_path = _snapshot_file_path(lock_path, allow_missing=False, label="候選開跑鎖檔")
+            if final_path.file_id != opened_id or final_path.parent_ids != lock_snapshot.parent_ids:
+                raise ValueError("候選開跑鎖檔在持鎖期間被替換，拒絕接受")
+        finally:
+            if acquired:
+                unlock()
+                acquired = False
+    finally:
+        if acquired:
             try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                unlock()
+            except OSError:
+                pass
+        os.close(descriptor)
 
 
 def _write_compact_json(path: Path, value: Any) -> None:
@@ -1152,13 +1574,14 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     檢查點模式會在 append fsync 後，以同目錄 tmp、fsync 與 `os.replace` 原子更新檢查點。呼叫端須保存新檢查點
     並供下一次 registration 及 T15／T14B consumer 使用。CLI 成功 JSON 具有相同的 `record`、`ledger_checkpoint` 欄位。
 
-    ledger 與 checkpoint-file 會在建立 sidecar 鎖前解析成實際路徑；共用路徑身分檢查拒絕檢查點與 ledger、鎖檔、
-    帳本輔助檔或原子更新暫存檔的路徑碰撞，也拒絕非一般檔案與有硬連結的檢查點。檢查點必須是獨立的一般檔案，
+    ledger、sidecar 鎖與 checkpoint-file 都必須位於非連結路徑，且各自是 `st_nlink == 1` 的獨立一般檔案。
+    開啟鎖、帳本或檢查點時不跟隨符號連結／reparse point，並以 lstat、fstat、路徑及父目錄 inode 快照核對；
+    取得鎖後、讀寫前以及檢查點替換前重新驗證。偵測到連結、硬連結、路徑別名或檔案／父目錄替換時一律拒收。
     ledger 檔名以 `.ndjson` 結尾，檢查點呼叫端及 resolve 後的檔名都以 `.od09-checkpoint.json` 結尾；後綴用
-    casefold 比對。檢查點原子更新以 O_EXCL 建立同目錄唯一 `.tmp` 暫存檔，僅以 `os.replace` 取代檢查點。
-    不得與帳本、鎖檔或暫存檔同路徑或互為連結。ledger 別名共用同一把鎖與帳本身分；帳本有硬連結別名時拒絕
-    登記與消費。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或重複 run_id 均拒絕且不追加。
-    查重、檢查點核對、凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。正式帳本位置及檢查點保存由 T6／T14B
+    casefold 比對。檢查點原子更新以 O_EXCL 建立同目錄唯一 `.tmp` 暫存檔，僅以 `os.replace` 取代檢查點，替換前核對
+    檢查點仍為快照中的 inode、tmp 仍為本次建立的 inode。缺少 ledger 或檢查點、ledger 與完整檢查點不符、截短或
+    重複 run_id 均拒絕且不追加。查重、檢查點核對、凍結檢查與 append 在同一把 ledger 鎖內完成；append 後 flush 與 fsync。
+    正式帳本位置及檢查點保存由 T6／T14B
     透過 checkout 外的 manifest 或 run context 提供，本工具不選擇或建立正式帳本位置。寫入 ledger 的 `started_at`
     必須是含時區 ISO 8601；原字串原樣寫入。`now`、`run_started_at` 等其他 P2 參數維持原解析語意。
     """
@@ -1176,23 +1599,36 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
     if checkpoint_file is None and has_sha != has_records:
         raise ValueError("--history-sha256 與 --history-records 必須同時提供")
     if checkpoint_file is not None:
-        ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
-            ledger_path, checkpoint_file, allow_missing_ledger=False
+        snapshots = capture_candidate_path_snapshots(
+            ledger_path,
+            checkpoint_file=checkpoint_file,
+            allow_missing_ledger=False,
+            allow_missing_checkpoint=False,
         )
+        ledger_path = snapshots.ledger.path
+        checkpoint_path = snapshots.checkpoint.path if snapshots.checkpoint is not None else None
     else:
         ledger_path = _resolve_ledger_path(ledger_path, allow_missing=False)
         checkpoint_path = None
-    with _ledger_lock(ledger_path):
+        snapshots = capture_candidate_path_snapshots(ledger_path, allow_missing_ledger=False)
+    with _ledger_lock(ledger_path) as lock_id:
+        snapshots = _replace_lock_snapshot(snapshots, lock_id)
+        _revalidate_candidate_paths(snapshots)
         if checkpoint_path is not None:
-            ledger_path, checkpoint_path = _validate_checkpoint_path_identity(
-                ledger_path, checkpoint_path, allow_missing_ledger=False
+            checkpoint = read_candidate_checkpoint(
+                checkpoint_path,
+                ledger_path=ledger_path,
+                _snapshots=snapshots,
             )
-            checkpoint = read_candidate_checkpoint(checkpoint_path, ledger_path=ledger_path)
             history_sha256 = checkpoint["sha256"]
             history_records = checkpoint["records"]
         existing_rows = read_candidate_ledger(
-            ledger_path, history_sha256=history_sha256, history_records=history_records
+            ledger_path,
+            history_sha256=history_sha256,
+            history_records=history_records,
+            _snapshots=snapshots,
         )
+        _revalidate_candidate_paths(snapshots)
         seen = {str(row["run_id"]) for row in existing_rows}
         if run_id in seen:
             raise ValueError(f"run_id 已登記：{run_id}")
@@ -1211,14 +1647,22 @@ def register_candidate_start(acceptance_path: Path, *, item_id: str, platform: s
             "acceptance_sha256": meta["sha256"],
         }
         line = (json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        with ledger_path.open("ab") as stream:
-            stream.write(line)
-            stream.flush()
-            os.fsync(stream.fileno())
-        new_ledger_sha256 = _sha256_file(ledger_path)
+        _revalidate_candidate_paths(snapshots)
+        _write_verified_append(snapshots.ledger, line, label="候選開跑 ledger")
+        new_ledger_raw = _read_verified_bytes(snapshots.ledger, label="候選開跑 ledger")
+        new_ledger_sha256 = _sha256_bytes(new_ledger_raw)
         new_ledger_records = len(existing_rows) + 1
         if checkpoint_path is not None:
-            _replace_checkpoint(checkpoint_path, ledger_path, new_ledger_sha256, new_ledger_records)
+            _revalidate_candidate_paths(snapshots)
+            updated_checkpoint = _replace_checkpoint(
+                checkpoint_path,
+                ledger_path,
+                new_ledger_sha256,
+                new_ledger_records,
+                snapshots=snapshots,
+            )
+            snapshots = dataclass_replace(snapshots, checkpoint=updated_checkpoint)
+        _revalidate_candidate_paths(snapshots)
     return {
         "record": record,
         "ledger_checkpoint": {"sha256": new_ledger_sha256, "records": new_ledger_records},

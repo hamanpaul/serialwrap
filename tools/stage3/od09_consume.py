@@ -68,11 +68,24 @@ def _ledger_starts(ledger_path: Path, *, history_sha256: str | None,
         if checkpoint_file is not None:
             if history_sha256 is not None or history_records is not None:
                 raise ValueError("--checkpoint-file 與歷史 SHA／筆數必須二擇一")
-            checkpoint = od09_freeze.read_candidate_checkpoint(checkpoint_file, ledger_path=ledger_path)
+            snapshots = od09_freeze.capture_candidate_path_snapshots(
+                ledger_path,
+                checkpoint_file=checkpoint_file,
+            )
+            checkpoint = od09_freeze.read_candidate_checkpoint(
+                checkpoint_file,
+                ledger_path=ledger_path,
+                _snapshots=snapshots,
+            )
             history_sha256 = checkpoint["sha256"]
             history_records = checkpoint["records"]
+        else:
+            snapshots = od09_freeze.capture_candidate_path_snapshots(ledger_path)
         rows = od09_freeze.read_candidate_ledger(
-            Path(ledger_path), history_sha256=history_sha256, history_records=history_records
+            Path(ledger_path),
+            history_sha256=history_sha256,
+            history_records=history_records,
+            _snapshots=snapshots,
         )
     except (OSError, ValueError, RecursionError) as exc:
         raise _invalid(f"候選開跑 ledger 無法核對：{Path(ledger_path).name}：{exc}") from exc

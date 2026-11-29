@@ -668,6 +668,125 @@ def test_consumer_checkpoint_case_alias_of_lock_matches_filesystem_capability(tm
         assert _directory_bytes(directory) == before
 
 
+def test_consumer_rejects_checkpoint_symlink_even_when_target_is_valid(tmp_path):
+    """唯讀 consumer 也拒收指向合法檢查點的符號連結。"""
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.ndjson"
+    ledger.write_bytes(history)
+    checkpoint = tmp_path / "target.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    alias = tmp_path / "alias.od09-checkpoint.json"
+    try:
+        alias.symlink_to(checkpoint)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    before = _directory_bytes(tmp_path)
+    checkpoint_inode = checkpoint.stat().st_ino
+    ledger_inode = ledger.stat().st_ino
+
+    from tools.stage3.reason_codes import HarnessError
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=alias
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert alias.is_symlink()
+    assert checkpoint.stat().st_ino == checkpoint_inode
+    assert ledger.stat().st_ino == ledger_inode
+    assert _directory_bytes(tmp_path) == before
+
+
+def test_consumer_rejects_checkpoint_hardlink_alias_without_changes(tmp_path):
+    """唯讀 consumer 拒收有硬連結別名的檢查點。"""
+    os_link = __import__("os").link
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.ndjson"
+    ledger.write_bytes(history)
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    alias = tmp_path / "checkpoint-hardlink.od09-checkpoint.json"
+    os_link(checkpoint, alias)
+    before = _directory_bytes(tmp_path)
+    checkpoint_inode = checkpoint.stat().st_ino
+
+    from tools.stage3.reason_codes import HarnessError
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert checkpoint.stat().st_ino == checkpoint_inode
+    assert _directory_bytes(tmp_path) == before
+
+
+def test_consumer_rejects_lock_symlink_to_checkpoint_without_changes(tmp_path):
+    """consumer 的唯讀路徑檢查也拒收 sidecar lock 指向檢查點的符號連結。"""
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.ndjson"
+    ledger.write_bytes(history)
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    lock = ledger.with_name(ledger.name + ".lock")
+    try:
+        lock.symlink_to(checkpoint)
+    except OSError as exc:
+        pytest.skip(f"執行環境不允許建立符號連結：{exc}")
+    before = _directory_bytes(tmp_path)
+    checkpoint_inode = checkpoint.stat().st_ino
+    ledger_inode = ledger.stat().st_ino
+
+    from tools.stage3.reason_codes import HarnessError
+
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert lock.is_symlink()
+    assert checkpoint.stat().st_ino == checkpoint_inode
+    assert ledger.stat().st_ino == ledger_inode
+    assert _directory_bytes(tmp_path) == before
+
+
+def test_consumer_rejects_ledger_inode_replaced_after_identity_snapshot(tmp_path, monkeypatch):
+    """consumer 先取得檔案身分後，ledger 被換成相同 bytes 的新 inode 時拒收。"""
+    import os
+
+    from realhw.acceptance import od09_freeze
+    from tools.stage3.reason_codes import HarnessError
+
+    history = (ROOT / "realhw" / "acceptance" / "candidate_longrun_starts.ndjson").read_bytes()
+    ledger = tmp_path / "candidate.ndjson"
+    ledger.write_bytes(history)
+    checkpoint = tmp_path / "candidate.od09-checkpoint.json"
+    checkpoint.write_bytes(_checkpoint_bytes(ledger, history))
+    ledger_inode = ledger.stat().st_ino
+    checkpoint_before = checkpoint.read_bytes()
+    original_read = od09_freeze.read_candidate_checkpoint
+
+    def replace_ledger_before_checkpoint_read(*args, **kwargs):
+        replacement = tmp_path / "replacement.ndjson"
+        replacement.write_bytes(history)
+        os.replace(replacement, ledger)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(od09_freeze, "read_candidate_checkpoint", replace_ledger_before_checkpoint_read)
+    with pytest.raises(HarnessError) as exc_info:
+        _consumer().earliest_candidate_start(
+            _empty_index(), ledger_path=ledger, checkpoint_file=checkpoint
+        )
+
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert ledger.read_bytes() == history
+    assert ledger.stat().st_ino != ledger_inode
+    assert checkpoint.read_bytes() == checkpoint_before
+
+
 def test_earliest_candidate_start_reads_legacy_id_but_does_not_reclassify_it(tmp_path):
     """舊 S3 ID 的歷史列仍計入 earliest start；候選清單的退役規則只限制新登記。"""
     consumer = _consumer()
