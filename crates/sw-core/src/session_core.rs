@@ -694,6 +694,10 @@ pub struct SessionCore {
     device_present: bool,
     /// P7 Task 5：readiness reprobe 進度（`reprobe_attempts`／`next_reprobe_at`／`reprobe_exhausted`、single-flight）。
     reprobe: crate::reprobe::ReprobeState,
+    /// i300 使用共用 reprobe 預算後，release／clear 取消等待但不得重置該預算。
+    i300_retry_budget_active: bool,
+    /// i300 的開埠在途標記；延遲完成仍受既有世代與生命週期屏障約束。
+    pending_not_found_retry: Option<PendingNotFoundRetry>,
     /// P7 Task 6 接線：login run 啟動當下的 RX 總 bytes（Python `_bridge_rx_total(bridge)` 的 `rx_before`）。
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
@@ -927,6 +931,14 @@ struct PendingAttach {
     placeholder: Option<PlaceholderAttach>,
 }
 
+/// issue 300 的一次自動開埠；只用於把屏障拒絕還原成未消耗預算。
+struct PendingNotFoundRetry {
+    generation: u64,
+    last_error: String,
+    reprobe_before: crate::reprobe::ReprobeState,
+    retry_active_before: bool,
+}
+
 /// S2-PAR-wp510r R5：佔位 W1 的開埠在途狀態（`PendingAttach::placeholder`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlaceholderAttach {
@@ -1092,6 +1104,8 @@ impl SessionCore {
             device_delivery_validator: None,
             device_present: false,
             reprobe: crate::reprobe::ReprobeState::default(),
+            i300_retry_budget_active: false,
+            pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
@@ -1581,6 +1595,7 @@ impl SessionCore {
                 if by_id == self.profile.device_by_id {
                     self.device_present = false;
                     self.known_real_path = None;
+                    self.cancel_not_found_retry();
                 }
                 // P8 Task 9（編排者裁決 2026-11-08）：manager 已標 flash-critical、ProbeStart 尚未到時對齊 Python 略過。
                 // P8 Task 8（SC-32）：Probe／FLASHING 期間延後到 flash 結束後再 reconcile（#83 RACE-2）。
@@ -2211,6 +2226,17 @@ impl SessionCore {
     /// Two-Phase Drain 第一階段的發起點（Task 12；SC-04、arch §5.5）：`kind` 與 `waiter` 凍結簽章（P6 07 計畫依此呼叫）。
     pub fn begin_stop(&mut self, kind: StopKind, waiter: Option<Reply>, now: Mono) -> Effects {
         let mut effects = Effects(Vec::new());
+        if matches!(
+            kind,
+            StopKind::Release
+                | StopKind::Shutdown
+                | StopKind::Removed
+                | StopKind::Rebound
+                | StopKind::Bind
+                | StopKind::Clear
+        ) {
+            self.cancel_not_found_retry();
+        }
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
         }
@@ -2703,7 +2729,7 @@ impl SessionCore {
                     // `_detach_session_locked`（`:2705-2707`）無條件寫 `detached_at`（原本已是 DETACHED 也寫；
                     // `set_state` 同狀態不寫）並重置 reprobe 進度，回覆前再 reset 一次。
                     self.detached_at = Some(self.wall_iso());
-                    crate::reprobe::reset(&mut self.reprobe);
+                    self.reset_reprobe_for_lifecycle();
                 }
                 StopKind::Removed => {
                     self.device_present = false;
@@ -3023,6 +3049,7 @@ impl SessionCore {
     /// Python `_mark_missing_devices_locked`：非 RELEASED、無 bridge（含 drain 中）時才標記。
     fn mark_missing_device(&mut self, now: Mono) {
         self.device_present = false;
+        self.cancel_not_found_retry();
         if self.state == SessionState::Released
             || self.generations.conn_epoch.is_some()
             || self.stop.is_some()
@@ -3098,6 +3125,40 @@ impl SessionCore {
         self.last_error = error;
         if detail.is_some() {
             self.last_error_detail = detail;
+        }
+    }
+
+    /// 重置共用預算；若 issue 300 開埠仍在途，更新屏障拒絕時要還原的快照，但保留該作業身分到終態。
+    fn reset_reprobe_budget(&mut self) {
+        crate::reprobe::reset(&mut self.reprobe);
+        self.i300_retry_budget_active = false;
+        if let Some(retry) = self.pending_not_found_retry.as_mut() {
+            retry.reprobe_before = self.reprobe.clone();
+            retry.retry_active_before = self.i300_retry_budget_active;
+        }
+    }
+
+    /// 重置預算並清除在途身分。只供確定要取消／結束該作業的路徑使用。
+    fn reset_reprobe_progress(&mut self) {
+        self.reset_reprobe_budget();
+        self.pending_not_found_retry = None;
+    }
+
+    /// Clear／release 沿用既有語意；若本 session 已使用 i300 預算或仍有開埠在途，只取消等待並保留共用次數。
+    fn reset_reprobe_for_lifecycle(&mut self) {
+        if self.i300_retry_budget_active || self.pending_not_found_retry.is_some() {
+            crate::reprobe::cancel_pending(&mut self.reprobe);
+            self.pending_not_found_retry = None;
+        } else {
+            self.reset_reprobe_budget();
+        }
+    }
+
+    /// 停止、拔除或改綁時取消等待／在途標記，但不清除已消耗的 reprobe 預算。
+    fn cancel_not_found_retry(&mut self) {
+        if self.i300_retry_budget_active || self.pending_not_found_retry.is_some() {
+            crate::reprobe::cancel_pending(&mut self.reprobe);
+            self.pending_not_found_retry = None;
         }
     }
 
@@ -4102,7 +4163,7 @@ impl SessionCore {
                 )];
             }
             self.set_last_error(None, None);
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
@@ -4143,7 +4204,7 @@ impl SessionCore {
                 }
                 self.set_state(SessionState::Attaching, now);
                 self.set_last_error(None, None);
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             // S1X-a-3（G13）：`device.attach` 遇單純 attach 進行中回 `{"ok":true,"session"}`
@@ -4151,6 +4212,7 @@ impl SessionCore {
             // （`:3384-3398`）的 drain 與在途 release 已由上方分支擋下；剩下 RELEASED（含自 RELEASED 開埠後 unreleased
             // 尚未落盤，Rust state 仍為 RELEASED）與 RELEASED 持久化未完成，仍屬 release 進行中。
             if self.state != SessionState::Released && !self.release_persist_pending {
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
@@ -4203,6 +4265,7 @@ impl SessionCore {
                 Ok(self.device_not_present_reply(&echo)),
             )];
         }
+        self.reset_reprobe_budget();
         let real_path = self
             .known_real_path
             .clone()
@@ -4300,6 +4363,12 @@ impl SessionCore {
                 // 一般開埠與 ClaimCustody 共用終態處理；bind 取消後不得再進登入。
                 self.custody_opening = self.open_real_path.is_some();
             }
+        }
+        if self.open_real_path.is_some() && self.pending_not_found_retry.is_some() {
+            // i300 重試開埠在途時，bind 必須取消該世代並等其終態；遲到成功只排空舊 handle，之後才提交新綁定。
+            self.pending_bind = Some(by_id);
+            self.pending_bind_persist = persist;
+            return self.begin_stop(StopKind::Bind, Some(reply), now).0;
         }
         if let Some(token) = self.external_attach {
             // 保管在途（出生即接管、`AcceptCustody`；設計 §3.1.4 bind「一律等到終態」）：取消本 session 的帳本紀錄並等到
@@ -4448,6 +4517,7 @@ impl SessionCore {
         waiters: Vec<Reply>,
         persist: bool,
     ) -> Vec<Effect> {
+        self.cancel_not_found_retry();
         if self.state == SessionState::Released {
             self.release_persist_pending = false;
             self.pending_release = None;
@@ -4532,6 +4602,11 @@ impl SessionCore {
         let awaiting = self.reattach_pending && self.state == SessionState::Attaching;
         if self.state != SessionState::Detached && !awaiting {
             return Vec::new();
+        }
+        if self.state == SessionState::Detached
+            && self.last_error.as_deref() == Some("ATTACH_FAILED:FileNotFoundError")
+        {
+            self.cancel_not_found_retry();
         }
         self.device_present = true;
         self.known_real_path = Some(real_path.to_string());
@@ -4691,6 +4766,13 @@ impl SessionCore {
                     || !path_matches
                     || self.state != SessionState::Attaching && self.pending_attach.is_none()
                 {
+                    if self
+                        .pending_not_found_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.generation == self.open_generation)
+                    {
+                        self.pending_not_found_retry = None;
+                    }
                     let opened_path = opened.real_path.clone();
                     let mut effects = self.retire_opened_bridge(opened);
                     if let Some(pending) = self.pending_attach.take() {
@@ -4720,6 +4802,13 @@ impl SessionCore {
                     return effects;
                 }
 
+                if self
+                    .pending_not_found_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.generation == self.open_generation)
+                {
+                    self.pending_not_found_retry = None;
+                }
                 self.open_real_path = None;
                 if let Some(pending) = self.pending_attach.take() {
                     let id = self.next_commit();
@@ -4744,6 +4833,31 @@ impl SessionCore {
                     OpenFailure::CloseUnconfirmed(cause) => *cause,
                     other => other,
                 };
+                let retry_matches = self
+                    .pending_not_found_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.generation == self.open_generation);
+                if retry_matches
+                    && self.pending_open_stop.is_none()
+                    && (close_unconfirmed || matches!(failure, OpenFailure::CloseBlocked))
+                {
+                    let retry = self
+                        .pending_not_found_retry
+                        .take()
+                        .expect("符合世代的 i300 重試標記仍在");
+                    self.open_real_path = None;
+                    self.reprobe = retry.reprobe_before;
+                    self.i300_retry_budget_active = retry.retry_active_before;
+                    self.set_last_error(Some(retry.last_error), None);
+                    self.set_state(SessionState::Detached, now);
+                    return Vec::new();
+                }
+                if retry_matches {
+                    self.pending_not_found_retry = None;
+                    if !matches!(failure, OpenFailure::NotFound) {
+                        crate::reprobe::cancel_pending(&mut self.reprobe);
+                    }
+                }
                 if close_unconfirmed && self.pending_open_stop.is_some() {
                     // wp510 第五次整包審查 High：handle 未確認關閉時不得以後續的一般開埠錯誤完成排空。
                     self.open_real_path = None;
@@ -4774,6 +4888,13 @@ impl SessionCore {
                     self.attach_open_failed(pending, failure, failure_error, now)
                 } else if self.state == SessionState::Attaching {
                     self.set_last_error(Some(failure_error), None);
+                    if self.device_present
+                        && !self.profile.device_by_id.is_empty()
+                        && self.last_error.as_deref()
+                            == Some("ATTACH_FAILED:FileNotFoundError")
+                    {
+                        self.i300_retry_budget_active = true;
+                    }
                     self.attached_real_path = None;
                     self.open_real_path = None;
                     self.set_state(SessionState::Detached, now);
@@ -4884,7 +5005,7 @@ impl SessionCore {
         };
         if pending.session_attach {
             self.set_last_error(None, None);
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(pending.reply, Ok(self.ok_session(now)))];
@@ -4969,6 +5090,15 @@ impl SessionCore {
                     .collect(),
             );
         }
+        if pending.kind == StopKind::Bind {
+            self.open_real_path = None;
+            let target = self
+                .pending_bind
+                .take()
+                .expect("i300 bind 收尾需保留待提交的目標綁定");
+            let persist = std::mem::take(&mut self.pending_bind_persist);
+            return self.apply_bind(target, now, pending.waiters, persist);
+        }
         self.attached_real_path = None;
         self.generations.conn_epoch = None;
         self.queue_registered = false;
@@ -4983,7 +5113,7 @@ impl SessionCore {
             StopKind::Rebound => self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None),
             StopKind::IoError if !self.pending_auto_login => self.set_last_error(None, None),
             StopKind::Clear => {
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_for_lifecycle();
                 if let Some(token) = pending.custody_clear_token {
                     if self.device_present && !self.shutdown_requested {
                         self.set_last_error(None, None);
@@ -6329,7 +6459,7 @@ impl SessionCore {
                     self.pending_auto_login = false;
                 }
                 // `_reset_reprobe_progress_locked`（READY 轉移點）。
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_progress();
                 self.confirm_ready();
                 effects.push(Effect::Notify(ManagerNote::SessionReady {
                     sid: self.sid.clone(),
@@ -6459,6 +6589,8 @@ impl SessionCore {
             // 不以 LoginProbe 與尚未結算的人類寫入／回放競爭。
             return self.reprobe_reply(reply, kind, now);
         }
+        // 只有實際開始人工 probe 才算有效介入；quiet／boot-evidence 擋下時保留原重探預算。
+        self.reset_reprobe_progress();
         // `_begin_login_run_locked`：新登入世代，舊 run 的 TX 由 fence FsmMismatch 撤銷。
         self.begin_login_generation(now);
         let (plan, _) = self.choose_plan(false, false);
@@ -6780,6 +6912,7 @@ impl SessionCore {
                 now.saturating_sub(since) as f64 / 1_000_000_000.0 >= PASSTHROUGH_READY_QUIET_S
             })
         {
+            self.reset_reprobe_progress();
             self.set_last_error(None, None);
             self.set_state(SessionState::Ready, now);
             self.last_ready_at = Some(self.wall_iso());
@@ -6829,6 +6962,29 @@ impl SessionCore {
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
         let state = self.state.as_str();
         let last_error = self.last_error.clone();
+        let i300_retry_candidate = state == "DETACHED"
+            && !self.profile.device_by_id.is_empty()
+            && self.device_present
+            && last_error.as_deref() == Some("ATTACH_FAILED:FileNotFoundError");
+        if i300_retry_candidate
+            && (probe_busy
+                || self.external_attach.is_some()
+                || self.external_offer_pending
+                || self.custody_opening
+                || !self.retired_drains.is_empty()
+                || self.reopen_after_retired
+                || self.reattach_pending
+                || self.pending_commit.is_some()
+                || self.pending_bind_commit.is_some()
+                || self.close_unconfirmed()
+                || self.handoff_frozen()
+                || self.known_real_path.is_none())
+        {
+            // i300 只增加資格，不得繞過任何既有開埠屏障；這些條件成立時不進 prepare，因而不消耗重試次數。
+            return Vec::new();
+        }
+        let reprobe_before = i300_retry_candidate.then(|| self.reprobe.clone());
+        let retry_active_before = self.i300_retry_budget_active;
         // Python `_human_active_locked`（`session_manager.py:2141-2156`）：bridge、human lease、外部 peer、
         // interactive owner 相符、且最近輸入在 60 s 視窗內，五項須同時成立。`lease_context` 的輸出不變。
         let human_active_window_ns = (HUMAN_ACTIVE_WINDOW_S * 1_000_000_000.0) as u64;
@@ -6896,6 +7052,16 @@ impl SessionCore {
                 }
                 self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
                 self.open_generation = self.generations.fsm_gen;
+                if i300_retry_candidate {
+                    self.i300_retry_budget_active = true;
+                    self.pending_not_found_retry = Some(PendingNotFoundRetry {
+                        generation: self.open_generation,
+                        last_error: "ATTACH_FAILED:FileNotFoundError".into(),
+                        reprobe_before: reprobe_before
+                            .expect("i300 candidate 保存重試前的 reprobe 進度"),
+                        retry_active_before,
+                    });
+                }
                 self.open_real_path = Some(real_path.clone());
                 self.set_state(SessionState::Attaching, now);
                 vec![Effect::OpenBridge {
@@ -7399,7 +7565,12 @@ impl SessionCore {
             return effects;
         }
         self.drain_stalled = false;
-        let kind = if stop.kind == StopKind::Release {
+        // bind 在自動重試開埠期間已先記錄目標；舊 binding 的 Removed／Rebound 只能作為
+        // drain 後事件，不能取代 bind 收尾，否則會在未提交新 by_id 時回覆成功。
+        let pending_bind = stop.kind == StopKind::Bind && self.pending_bind.is_some();
+        let kind = if pending_bind {
+            StopKind::Bind
+        } else if stop.kind == StopKind::Release {
             StopKind::Release
         } else {
             stop.post_kind.clone().unwrap_or(stop.kind.clone())
@@ -7475,7 +7646,7 @@ impl SessionCore {
                         self.set_last_error(Some("CLEARED".into()), None);
                         // S1X-a-7（G15）：`_complete_drain` clear 收尾（`session_manager.py:2936-2949`）DETACHED＋
                         // `detached_at`（下方 `set_state` 自 RECOVERING 轉入時寫入）並重置 reprobe 進度。
-                        crate::reprobe::reset(&mut self.reprobe);
+                        self.reset_reprobe_for_lifecycle();
                     }
                     StopKind::LoginFailed => {}
                     _ => {}
@@ -7645,7 +7816,7 @@ impl SessionCore {
         // `:2705-2707`。`set_state` 只在轉入 DETACHED 時寫 `detached_at`，RELEASED 須在此收尾寫入。呼叫端皆為
         // 非 RELEASED 的首次 release；已 RELEASED 的冪等 release 不經此處，不刷新 provenance。
         self.detached_at = Some(self.wall_iso());
-        crate::reprobe::reset(&mut self.reprobe);
+        self.reset_reprobe_for_lifecycle();
         self.drain_stalled = false;
         self.set_state(SessionState::Released, now);
     }
@@ -9121,7 +9292,7 @@ impl SessionCore {
         );
         if plan_resets_progress(&plan) {
             // 顯式人工 recover 為重新介入：清 reprobe 上限／進度（Finding 4）、允許帳密再告警一次（#140）。
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_progress();
             self.credentials_warned = false;
         }
         if matches!(

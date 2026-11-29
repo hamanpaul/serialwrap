@@ -554,6 +554,7 @@ Mailbox 必須防止 RX flood 餓死停止、取消、Lease 到期與 Drain 回�
 | 狀態／事件 | 必要 guard 與副作用 | 結果 |
 |---|---|---|
 | `DETACHED`＋有效裝置出現 | 通過裝置選取與獨占；建立新 worker | `ATTACHING` |
+| `DETACHED`＋`ATTACH_FAILED:FileNotFoundError` | 只限裝置仍在 manager 清單時；沿用 reprobe 預算與 2／4／8／15 秒退避，最多再試 10 次。保留 quiet、RX idle、released、boot evidence、關閉／custody／retired 與 frozen 等既有 guard；guard 擋下不消耗次數。有效人工 attach／recover／device.attach 或成功進 `READY` 才重置共用預算。其他 `ATTACH_FAILED` 原因不納入。 | 重新排程時維持 `DETACHED`；開埠時 `ATTACHING` 並走既有 login。耗盡後留在 `DETACHED`、保留錯誤與 `reprobe_exhausted`，提示人工 attach／recover；無硬 deadline（BC-12，Rust-only） |
 | `DETACHED`／`ATTACHING`＋一般命令 | 尚未具命令能力 | `SESSION_NOT_READY` |
 | 活躍態＋BootBannerDetected | 核對連線；啟動 Quiet、更新 `fsm_gen`、設 Reconfirm pending、失效舊 DeferredBuffer | 保持對外基本狀態，掛載 Gate |
 | Quiet／Reconfirm pending＋一般命令／FileTransfer | 拒絕入列或拒絕尚未開始的寫入 | `AUTOBOOT_QUIET` 與 `retry_after_s` |

@@ -1096,6 +1096,7 @@ fn b64_decode(s: &str) -> Vec<u8> {
 #[derive(Default)]
 struct StoreInner {
     released: IndexMap<String, PyDict>,
+    bindings: IndexMap<String, String>,
     commits: usize,
     fail_next: Option<PalError>,
 }
@@ -1117,6 +1118,15 @@ impl FakeStateStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .released
+            .clone()
+    }
+
+    /// 目前已提交的 binding（sid → by_id）。
+    pub fn bindings(&self) -> IndexMap<String, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bindings
             .clone()
     }
 
@@ -1152,8 +1162,9 @@ impl FakeStateStore {
             StateDelta::Unreleased { sid } => {
                 g.released.shift_remove(&sid);
             }
-            StateDelta::Bind { sid, .. } => {
+            StateDelta::Bind { sid, by_id } => {
                 g.released.shift_remove(&sid);
+                g.bindings.insert(sid, by_id);
             }
             _ => {}
         }

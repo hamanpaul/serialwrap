@@ -1015,6 +1015,7 @@ TxWriter 的 job queue 容量 64；滿時 OpRunner 阻塞等待（只有 OpRunne
      - `NotFound` → `DEVICE_NOT_PRESENT`；
      - 其他錯誤 → 照 Python 非同步失敗的結果（session `DETACHED`、`last_error="ATTACH_FAILED:<kind>"`），RPC 回 ok。
   4. 成功時：清除 released、`StateStore::commit`、state `ATTACHING`、回 ok，login 流程非同步進行。
+- **issue 300／BC-12（OD-111，Rust-only）**：一般 attach 因精確 `ATTACH_FAILED:FileNotFoundError` 失敗後，只有 session 為 `DETACHED` 且裝置仍在 manager 清單時，actor 才沿用 reprobe 預算最多自動開埠 10 次，退避 2／4／8／15 秒循環且不設獨立 deadline。其他 `ATTACH_FAILED` 類別不符合資格；開埠成功仍須經原有登入與 READY 判定。quiet、RX idle、released、boot evidence 與所有關閉／交接屏障保持有效，阻擋不消耗次數；release、shutdown、拔除、bind 取消等待或在途重試。耗盡保留錯誤與 `reprobe_exhausted`，由人工 attach／recover 接手。只有 READY 或有效的 `session.attach`、`session.recover`、`device.attach` 重置共用預算；Python 基線凍結不變。
 
 ### 5.10 有界資源（規格 §5.4；Slice 2.1 前由 P5 實測凍結）
 
@@ -1322,7 +1323,7 @@ connect 與 benches 一併納入 Windows 支援（`SC-27`，OD-14 #7 確認）�
 - YAML 一律走 yaml11（§3.7）。
 - 時間：WAL 的 `wall_ts` 是 UTC ISO 字串，microsecond 為 0 時省略小數；`wal.reset` 與 rotate 後綴用 UTC `%Y%m%d-%H%M%S`；log capture 檔名用本地時間 `%y%m%d-%H%M%S`；event 的 `ts`、`matched_at`、`last_fire_ts` 用 wall ms。
 - 計數單位：字元與 bytes 混用的規則見 09 §9 第 5 點。
-- `next_reprobe_at` 輸出 monotonic 原值，Python 也是如此。
+- `next_reprobe_at` 輸出 monotonic 原值，Python 也是如此。Rust 0.5.1 的 issue 300 僅對仍在裝置清單中的 DETACHED `ATTACH_FAILED:FileNotFoundError` 使用此欄位排程；三個 reprobe 欄位的 wire 形狀不變，其他開埠錯誤不會因此取得重試資格。
 - 集合順序不定的回應（例如 `event.reload`）：契約定為集合，Rust 輸出升冪（`RPC-H-13`），比較器以集合比對。
 
 ---

@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 48
+revision: 49
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -299,6 +299,32 @@ changes:
     case_ids: ["bc11-never-rx-probe-detail"]
     compatibility_impact: "Rust 0.5.1 在真正 probe 已送出且失敗、該次 probe 前後 raw RX 計數都為零，且 session 自 attach 起沒有 RX 歷史時，last_error 維持 PROMPT_UNAVAILABLE，last_error_detail 附方向與可能原因提示；取消或 TX 拒絕不附此提示。STALL 與 login RX tail 維持既有優先序，不新增錯誤碼、狀態、告警或自動復原。凍結的 Python 0.4.x 基線仍回 null，不宣稱逐字相同。"
     approval_conditions: "依 OD-111 僅保留 Rust 行為差異；以原始 LoginOutcome 與 raw RX 計數判斷，不改錯誤碼、狀態、重探資格、Python 基線或既有優先序；保留 Python golden，使用獨立 Rust-only fixture，並以 CoreHarness／真靜默 PTY 證明入口接線。"
+    related_decisions: ["OD-111"]
+  - id: "BC-12"
+    kind: "BC"
+    title: "Rust 對仍在線的 FileNotFound attach 失敗執行有界重試"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 49
+    spec_refs: ["OD-111", "issue-300", "v051.md i300"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["f4-usb-fast-reattach"]
+    compatibility_impact: "Rust 0.5.1 僅在 session 為 DETACHED、裝置仍在 manager 清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 時，於原始 attach 失敗後沿用既有 session reprobe 預算自動重試最多 10 次，退避為 2／4／8／15 秒循環、不另設硬 deadline。重試成功只交回既有 attach／login 流程；只有 READY 或有效的 session.attach、session.recover、device.attach 人工介入會重置共用預算。quiet、RX idle、released、boot evidence、retired／custody、關閉確認、凍結與世代等既有 guard 仍適用，guard 阻擋不消耗次數；release、shutdown、拔除與 bind 取消等待或在途重試。耗盡後保留錯誤與 reprobe_exhausted，停止自動開埠並提示人工介入。PermissionError、DeviceHeldError、一般 OSError 與其他近似錯誤不自動重試；wire 形狀與 Python 0.4.x 基線不變。"
+    approval_conditions: "依 OD-111 第 4 點及 2026-11-23 i300 定案，只接受精確 FileNotFoundError，保留所有 guard 與關閉屏障，不新增欄位、錯誤碼或 Python 行為；原始 attach 失敗後最多 10 次，與現有 reprobe 預算共用，耗盡後停止。"
     related_decisions: ["OD-111"]
   - id: "BC-13"
     kind: "BC"
