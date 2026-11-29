@@ -35,6 +35,11 @@ pub enum LoginPlan {
     EnsureReady {
         auth: SessionAuth,
     },
+    /// console unlock 值缺失時，只觀察目前 prompt，再沿用既有 READY 驗證。
+    VerifyUnlockedConsole {
+        reason: &'static str,
+        env_file: String,
+    },
     CredentialsUnresolved {
         reason: &'static str,
         env_file: String,
@@ -49,6 +54,11 @@ pub enum LoginOutcome {
     NotReady(String),
     /// `ensure_ready` 失敗：attach 路徑 → drain（`LoginFailed`），既有 bridge 路徑 → ATTACHED。
     Failed(String),
+    /// console unlock secret 缺失且未取得目前 prompt 證據；由 SessionCore 收斂為掛橋終態。
+    CredentialsUnresolved {
+        reason: &'static str,
+        env_file: String,
+    },
     /// P7 Task 3：TX 被拒（quiet／較新 login run：Python `_login_tx_refused` 為真）或取消，之後零 TX。
     Aborted(LoginAbort),
     /// TX 未完整提交且不是 quiet／較新 login run 的拒絕（Python `_login_tx_refused` 為假 → 例外上拋；審查 F16），
@@ -110,7 +120,8 @@ pub const LOGIN_FSM_DETAIL_ERRORS: [&str; 12] = [
 /// 回傳 `(計畫, 合成的 last_error)`。
 ///
 /// 順序：passthrough（SC-35）→ 不具 command capability → boot quiet（合成 `PROMPT_UNAVAILABLE`）→
-/// 宣告但未解析的帳密（`CredentialsUnresolved`）→ `EnsureReady`／`Probe`。
+/// 宣告但未解析的帳密（console unlock 缺值改走被動觀察；一般帳密仍為 `CredentialsUnresolved`）→
+/// `EnsureReady`／`Probe`。
 pub fn choose_login_plan(
     p: &SessionProfile,
     pending_auto_login: bool,
@@ -128,6 +139,20 @@ pub fn choose_login_plan(
     let require_login =
         pending_auto_login || !t.login_regex.is_empty() || declared(&t.console_unlock_env);
     if require_login && credentials_declared_but_unresolved(p, &resolution) {
+        if declared(&t.console_unlock_env)
+            && auth
+                .console_unlock
+                .as_deref()
+                .is_none_or(|secret| secret.is_empty())
+        {
+            return (
+                LoginPlan::VerifyUnlockedConsole {
+                    reason: resolution.reason,
+                    env_file: resolution.env_file_path.unwrap_or_default(),
+                },
+                None,
+            );
+        }
         return (
             LoginPlan::CredentialsUnresolved {
                 reason: resolution.reason,
@@ -154,6 +179,15 @@ pub fn run_login_plan(
     match plan {
         LoginPlan::Probe => Some(probe_ready(io, p)),
         LoginPlan::EnsureReady { auth } => Some(ensure_ready(io, p, auth, env)),
+        LoginPlan::VerifyUnlockedConsole { reason, env_file } => Some(finish(
+            ensure_console_unlocked(
+                io,
+                p,
+                &SessionAuth::default(),
+                Some((*reason, env_file)),
+            ),
+            false,
+        )),
         LoginPlan::None | LoginPlan::CredentialsUnresolved { .. } => None,
     }
 }
@@ -258,7 +292,7 @@ fn ensure_ready_inner(
     env: &dyn SysEnv,
 ) -> Step<Option<String>> {
     if declared(&p.template.console_unlock_env) {
-        return ensure_console_unlocked(io, p, auth);
+        return ensure_console_unlocked(io, p, auth, None);
     }
     if !probe_prompt(io, p)? {
         let (ok, err) = maybe_login(io, p, auth, env)?;
@@ -683,10 +717,34 @@ fn ensure_console_unlocked(
     io: &LoginIo,
     p: &SessionProfile,
     auth: &SessionAuth,
+    unresolved: Option<(&'static str, &str)>,
 ) -> Step<Option<String>> {
     let t = &p.template;
     let Some(secret) = auth.console_unlock.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(Some("CREDENTIALS_UNRESOLVED".into()));
+        let no_evidence = || match unresolved {
+            Some((reason, env_file)) => Err(LoginOutcome::CredentialsUnresolved {
+                reason,
+                env_file: env_file.to_string(),
+            }),
+            None => Ok(Some("CREDENTIALS_UNRESOLVED".into())),
+        };
+        let initial_tail = io.rx.tail(RX_TAIL_CHARS);
+        if !current_unlock_prompt(&initial_tail, p)? {
+            return no_evidence();
+        }
+        let timeout = secs(t.timeout_s);
+        let deadline = io
+            .clock
+            .mono_ns()
+            .saturating_add(timeout.as_nanos().min(u64::MAX as u128) as u64);
+        if !wait_console_idle(io, p, deadline)? {
+            return Ok(Some("CONSOLE_UNLOCK_IDLE_TIMEOUT".into()));
+        }
+        let current_tail = io.rx.tail(RX_TAIL_CHARS);
+        if !current_unlock_prompt(&current_tail, p)? {
+            return no_evidence();
+        }
+        return finalize_ready(io, p);
     };
     let timeout = secs(t.timeout_s);
     let deadline = io
@@ -728,4 +786,27 @@ fn ensure_console_unlocked(
         }
     }
     finalize_ready(io, p)
+}
+
+/// 缺 secret 時，只有目前尾行的合格 shell prompt 才能啟動 idle 與 READY 驗證。
+fn current_unlock_prompt(tail: &str, p: &SessionProfile) -> Result<bool, LoginOutcome> {
+    if console_at_bootloader(tail, &p.template.bootloader_prompts)? {
+        return Ok(false);
+    }
+    let line = passive_console_tail_line(tail);
+    if matches_login_or_password(&line, p) {
+        return Ok(false);
+    }
+    search_or_raise(&p.template.prompt_regex, &line)
+}
+
+/// 缺 secret 的被動觀察先依原始 RX 切出目前行，再於該行清理 ANSI 與編輯控制字元；
+/// backspace/delete 不得移除已結束行的換行，歷史 prompt 因此不會成為目前 prompt。
+fn passive_console_tail_line(rx_tail: &str) -> String {
+    let line_start = rx_tail
+        .char_indices()
+        .rev()
+        .find_map(|(index, ch)| matches!(ch, '\r' | '\n').then_some(index + ch.len_utf8()))
+        .unwrap_or(0);
+    clean_text(&rx_tail[line_start..])
 }

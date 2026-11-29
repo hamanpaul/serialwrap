@@ -200,13 +200,7 @@ impl Drop for HarnessWorkers {
 impl CoreHarness {
     /// 解析單一 target 的 profiles YAML（經 P3 `load_profiles`，不手刻 `SessionProfile`）後建立 `SessionCore`。
     pub fn new(profile_yaml: &str) -> CoreHarness {
-        let fs = MemProfileFs {
-            yaml: profile_yaml.to_string(),
-        };
-        let loaded = load_profiles(PROFILE_DIR, &fs).expect("測試 profile YAML 應可載入");
-        assert_eq!(loaded.profiles.len(), 1, "targets 必須恰好一個");
-        let profile = loaded.profiles.into_iter().next().expect("一個 target");
-        Self::new_with_profile(profile)
+        Self::new_with_profile(profile_from_yaml(profile_yaml))
     }
 
     /// 以明確構造的 profile 建立 harness；只供需要覆蓋 loader 正常情況無法產生的防禦分支。
@@ -3067,6 +3061,16 @@ fn start_op_tx(spec: &OpSpec) -> Option<(TxClass, Vec<u8>)> {
         OpSpec::Recover { .. } => Some((TxClass::SystemRecoverKey, Vec::new())),
         _ => None,
     }
+}
+
+/// 依測試用 YAML 載入單一 target profile，供需覆寫 loader 正規化欄位的案例使用。
+pub fn profile_from_yaml(profile_yaml: &str) -> SessionProfile {
+    let fs = MemProfileFs {
+        yaml: profile_yaml.to_string(),
+    };
+    let loaded = load_profiles(PROFILE_DIR, &fs).expect("測試 profile YAML 應可載入");
+    assert_eq!(loaded.profiles.len(), 1, "targets 必須恰好一個");
+    loaded.profiles.into_iter().next().expect("一個 target")
 }
 
 impl CoreHarness {

@@ -40,6 +40,7 @@ fn start_login(effs: &[Effect]) -> Option<(u64, u64, &'static str)> {
             match plan {
                 LoginPlan::Probe => "Probe",
                 LoginPlan::EnsureReady { .. } => "EnsureReady",
+                LoginPlan::VerifyUnlockedConsole { .. } => "VerifyUnlockedConsole",
                 LoginPlan::None => "None",
                 LoginPlan::CredentialsUnresolved { .. } => "CredentialsUnresolved",
             },

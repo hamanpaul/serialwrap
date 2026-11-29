@@ -41,7 +41,7 @@ use crate::quiet_gate::{
     matches_any_bootloader_prompt, QuietState, QuietTransition,
 };
 use crate::self_test::{NeedProbe, SelfTestBase, SelfTestCtx, SelfTestProbes};
-use crate::session_auth::resolve_session_auth;
+use crate::session_auth::{credentials_declared_but_unresolved, resolve_session_auth};
 use crate::state_store::{ReleasedRow, StateDelta};
 use crate::tx_writer::{Fence, FenceReject, FlashMode, OpId, TxPermit, TX_LEDGER_LIVE_MAX};
 use crate::uart_bridge::RxShared;
@@ -6258,6 +6258,16 @@ impl SessionCore {
                     via_attach: !reprobe,
                 }));
             }
+            crate::login_fsm::LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                if !reprobe {
+                    self.adopt_bridge(now);
+                } else {
+                    self.pending_auto_login = false;
+                }
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                effects.extend(self.credentials_warning(reason, &env_file));
+            }
             crate::login_fsm::LoginOutcome::NotReady(error) => {
                 if !reprobe {
                     self.adopt_bridge(now);
@@ -6947,6 +6957,16 @@ impl SessionCore {
                     via_attach: false,
                 }));
             }
+            LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                self.recovering = false;
+                self.pending_auto_login = false;
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                effects.extend(self.credentials_warning(reason, &env_file));
+                // 缺證據是帳密終態；仍結算本次 probe，但不可讓 RX 尾行的 bootloader 分類覆寫原解析原因。
+                effects.extend(self.finish_auto_reprobe_with_match(false, None, now));
+                return effects;
+            }
             LoginOutcome::NotReady(error) | LoginOutcome::Failed(error) => {
                 self.recovering = false;
                 self.pending_auto_login = false;
@@ -6968,6 +6988,15 @@ impl SessionCore {
         } else {
             self.bootloader_evidence()
         };
+        self.finish_auto_reprobe_with_match(became_ready, matched, now)
+    }
+
+    fn finish_auto_reprobe_with_match(
+        &mut self,
+        became_ready: bool,
+        matched: Option<String>,
+        now: Mono,
+    ) -> Vec<Effect> {
         let was_failed = self.quiet.failed;
         if let Some(fin) = crate::reprobe::finish_probe(
             &mut self.reprobe,
@@ -9272,7 +9301,10 @@ impl SessionCore {
             self.deps.env.as_ref(),
             self.deps.read_env_file.as_ref(),
         );
-        if crate::session_auth::credentials_declared_but_unresolved(&self.profile, &auth.1) {
+        let (recovery_plan, _) = choose_login_plan(&self.profile, true, auth.clone(), false);
+        if credentials_declared_but_unresolved(&self.profile, &auth.1)
+            && !matches!(&recovery_plan, LoginPlan::VerifyUnlockedConsole { .. })
+        {
             let reason = auth.1.reason;
             let env_file = auth.1.env_file_path.clone().unwrap_or_default();
             let mut effects = self.credentials_warning(reason, &env_file);
@@ -9280,6 +9312,10 @@ impl SessionCore {
             effects.extend(self.finish_reboot_recovery_timeout(now));
             return effects;
         }
+        let plan = match recovery_plan {
+            plan @ LoginPlan::VerifyUnlockedConsole { .. } => plan,
+            _ => LoginPlan::EnsureReady { auth: auth.0 },
+        };
         self.begin_login_generation(now);
         self.login_rx_before = Some(self.deps.rx.total_bytes());
         self.login_run = Some(LoginRun {
@@ -9291,7 +9327,7 @@ impl SessionCore {
         vec![Effect::StartLogin {
             epoch,
             fsm_gen: self.generations.fsm_gen,
-            plan: LoginPlan::EnsureReady { auth: auth.0 },
+            plan,
         }]
     }
 
@@ -9340,6 +9376,14 @@ impl SessionCore {
                     sid: self.sid.clone(),
                     via_attach: false,
                 })]
+            }
+            crate::login_fsm::LoginOutcome::CredentialsUnresolved { reason, env_file } => {
+                self.reboot_recovery = None;
+                self.recovering = false;
+                self.pending_auto_login = false;
+                self.set_last_error(Some("CREDENTIALS_UNRESOLVED".into()), None);
+                self.set_state(SessionState::Attached, now);
+                self.credentials_warning(reason, &env_file)
             }
             crate::login_fsm::LoginOutcome::NotReady(error)
             | crate::login_fsm::LoginOutcome::Failed(error) => {
