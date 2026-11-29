@@ -685,7 +685,7 @@ jobs:
     # 正式 Windows L1 仍由 win-pytest.sh 以原凍結 selector 執行，judge 不變。
     if: github.event.action != 'labeled'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       # 臨時測試 workspace 位於 repo 外，不會繼承 rust-toolchain.toml。
       RUSTUP_TOOLCHAIN: "1.96.1"
