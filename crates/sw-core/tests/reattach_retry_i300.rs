@@ -779,6 +779,33 @@ fn i300_manual_device_attach_then_bind_waits_for_retry_open_terminal() {
     assert!(!stale_old_device
         .iter()
         .any(|effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == REAL_PATH)));
+
+    const NEW_REAL_PATH: &str = "/fake/tty-after-manual-attach";
+    let new_device = h.feed(ControlEvent::DeviceAttached {
+        by_id: NEW_BINDING.into(),
+        real_path: NEW_REAL_PATH.into(),
+    });
+    assert!(new_device.iter().any(
+        |effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == NEW_REAL_PATH)
+    ));
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::NotFound),
+    });
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(NEW_BINDING));
+    assert_eq!(h.public()["last_error"], PyValue::from(NOT_FOUND));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+
+    let retried_new_binding = h.advance(Duration::from_secs(1));
+    assert!(retried_new_binding.iter().any(
+        |effect| matches!(effect, Effect::OpenBridge { dev, .. } if dev.0 == NEW_REAL_PATH)
+    ));
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+    assert_eq!(h.public()["device_by_id"], PyValue::from(NEW_BINDING));
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1));
 }
 
 #[test]
