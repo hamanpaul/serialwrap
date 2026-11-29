@@ -146,6 +146,7 @@ struct SecretEchoWindow {
     human_writes_in_flight: usize,
     human_rx_newlines_pending: u32,
     human_rx_newline_can_end: bool,
+    human_rx_resync_extra_newline: bool,
     human_window_deadline: Option<Instant>,
     human_last_rx_cr: bool,
 }
@@ -398,6 +399,18 @@ impl RxShared {
             .unwrap_or(false)
     }
 
+    fn reader_drain_succeeded(&self) {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        // 成功排空只恢復行尾結算；待遮行數只能由實際 RX 行尾消耗，空 drain 不能抵掉保護行。
+        window.human_rx_newline_can_end = true;
+        if window.human_rx_newlines_pending == 0 {
+            window.human_window_deadline = None;
+        }
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+    }
+
     /// 從目前 RX 偏移啟用內容遮罩；不依賴 TX 提交或 reader 時序。
     pub fn arm_secret_echo(&self, secret: &[u8]) -> SecretEchoGuard {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,8 +483,7 @@ impl RxShared {
 
         let (result, confirmed, unknown) = write(secret_range.secret_len);
         let confirmed = confirmed.min(payload.len());
-        let line_finished = secret_range.line_end.is_some_and(|end| end <= confirmed)
-            || (unknown && secret_range.line_end.is_some());
+        let line_finished = secret_range.line_end.is_some_and(|end| end <= confirmed);
         if let Some(started_new_line) = started_window_write {
             self.finish_human_secret_window_write(
                 started_new_line,
@@ -505,10 +517,10 @@ impl RxShared {
         let started_new_line = !window.human_input_open;
         if started_new_line {
             window.human_input_written = false;
-            if window.human_rx_newlines_pending == 0 {
-                window.human_rx_newline_can_end = reader_drained;
-            } else if !reader_drained {
-                window.human_rx_newline_can_end = false;
+            window.human_rx_newline_can_end = true;
+            if !reader_drained {
+                // drain 逾時時仍可能有一行舊 RX；追上前額外遮一行，避免錯把舊行尾當作本次 echo。
+                window.human_rx_resync_extra_newline = true;
             }
         }
         window.human_input_open = true;
@@ -542,6 +554,7 @@ impl RxShared {
             window.human_input_open = false;
             if window.human_rx_newlines_pending == 0 {
                 window.human_rx_newline_can_end = false;
+                window.human_rx_resync_extra_newline = false;
             }
         }
         drop(window);
@@ -565,8 +578,9 @@ impl RxShared {
         }
         window.human_input_open = false;
         if window.human_input_written {
+            let pending = 1 + u32::from(window.human_rx_resync_extra_newline);
             window.human_rx_newlines_pending =
-                window.human_rx_newlines_pending.saturating_add(1);
+                window.human_rx_newlines_pending.saturating_add(pending);
             window.human_window_deadline =
                 Some(Instant::now() + Duration::from_secs(5));
         }
@@ -579,6 +593,7 @@ impl RxShared {
         window.human_writes_in_flight = 0;
         window.human_rx_newlines_pending = 0;
         window.human_rx_newline_can_end = false;
+        window.human_rx_resync_extra_newline = false;
         window.human_window_deadline = None;
         window.human_last_rx_cr = false;
     }
@@ -594,6 +609,7 @@ impl RxShared {
         {
             window.human_rx_newlines_pending = 0;
             window.human_rx_newline_can_end = false;
+            window.human_rx_resync_extra_newline = false;
             window.human_window_deadline = None;
         }
         let mut visible = Vec::with_capacity(data.len());
@@ -604,6 +620,7 @@ impl RxShared {
                     window.human_last_rx_cr = true;
                     if window.human_rx_newline_can_end && window.human_rx_newlines_pending > 0 {
                         window.human_rx_newlines_pending -= 1;
+                        window.human_rx_resync_extra_newline = false;
                         if window.human_rx_newlines_pending == 0 {
                             window.human_window_deadline = None;
                             window.human_rx_newline_can_end = false;
@@ -617,6 +634,7 @@ impl RxShared {
                         && window.human_rx_newlines_pending > 0
                     {
                         window.human_rx_newlines_pending -= 1;
+                        window.human_rx_resync_extra_newline = false;
                         if window.human_rx_newlines_pending == 0 {
                             window.human_window_deadline = None;
                             window.human_rx_newline_can_end = false;
@@ -1298,6 +1316,9 @@ fn drain_reader_requests(
                 }
             }
         }
+        if drained {
+            ctx.rx.reader_drain_succeeded();
+        }
         let _ = reply.send(drained);
         if !drained {
             return true;
@@ -1969,6 +1990,7 @@ pub fn wait_for_rx_dispatch_with_timeout_for_test(
 #[cfg(test)]
 mod issue311_window_tests {
     use super::RxShared;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn issue311_human_secret_echo_registration_storage_is_bounded() {
@@ -2004,5 +2026,31 @@ mod issue311_window_tests {
                 "連續 RX 不得讓手動 echo 窗口保存 secret bytes"
             );
         }
+    }
+
+    #[test]
+    fn issue311_reader_drain_success_reenables_settlement_without_spending_line() {
+        let rx = RxShared::new(1024, 0);
+        {
+            let mut window = rx.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+            window.human_rx_newlines_pending = 2;
+            window.human_rx_newline_can_end = false;
+            window.human_rx_resync_extra_newline = true;
+            window.human_window_deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+
+        rx.reader_drain_succeeded();
+        {
+            let window = rx.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(window.human_rx_newlines_pending, 2);
+            assert!(window.human_rx_newline_can_end);
+            assert!(window.human_rx_resync_extra_newline);
+        }
+
+        assert_eq!(
+            rx.issue311_test_mask_secret_echo(b"password\r\nfirst\r\nsecond\r\n"),
+            b"********\r\n*****\r\nsecond\r\n",
+            "成功 drain 不能提早消耗行數；reader 追上後只保留最多一行額外遮罩"
+        );
     }
 }

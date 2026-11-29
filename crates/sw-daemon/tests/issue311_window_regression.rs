@@ -16,7 +16,7 @@ use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend};
-use sw_pal::traits::{Clock, HandlerSpawner, SerialBackend, SysEnv};
+use sw_pal::traits::{Clock, HandlerSpawner, PalError, PalErrorKind, SerialBackend, SysEnv};
 use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::PyValue;
 
@@ -93,6 +93,12 @@ struct IsolatedRxDrainBarrier {
     armed: AtomicBool,
 }
 
+struct ReconnectPasswordPromptBarrier {
+    entered: crossbeam_channel::Sender<()>,
+    release: crossbeam_channel::Receiver<()>,
+    armed: AtomicBool,
+}
+
 impl RecordingRxObserver {
     fn chunk_count(&self) -> usize {
         self.chunks.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -127,6 +133,21 @@ impl sw_core::uart_bridge::RxObserver for IsolatedRxDrainBarrier {
     }
 }
 
+impl sw_core::uart_bridge::RxObserver for ReconnectPasswordPromptBarrier {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        if data
+            .windows(b"Password: ".len())
+            .any(|window| window == b"Password: ")
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            let _ = self.entered.send(());
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("測試釋放重連 Password prompt reader barrier");
+        }
+    }
+}
+
 struct HeldRxReads<'a>(&'a sw_pal::fakes::serial::FakeDevice);
 
 impl Drop for HeldRxReads<'_> {
@@ -144,6 +165,24 @@ fn issue311_reader_drain_barrier() -> (
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     (
         Arc::new(IsolatedRxDrainBarrier {
+            entered: entered_tx,
+            release: release_rx,
+            armed: AtomicBool::new(true),
+        }),
+        entered_rx,
+        release_tx,
+    )
+}
+
+fn issue311_reconnect_password_prompt_barrier() -> (
+    Arc<dyn sw_core::uart_bridge::RxObserver>,
+    crossbeam_channel::Receiver<()>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    (
+        Arc::new(ReconnectPasswordPromptBarrier {
             entered: entered_tx,
             release: release_rx,
             armed: AtomicBool::new(true),
@@ -3243,6 +3282,277 @@ fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
             .and_then(PyValue::as_i64),
         Some((RAW_SECRET.len() + 1) as i64)
     );
+}
+
+#[test]
+fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_secret() {
+    let (barrier, prompt_seen, release_reader) = issue311_reconnect_password_prompt_barrier();
+    let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
+    let (client_id, console) = attach_console(&rig);
+    let log = rig.service.call("session.log_start", r#"{"selector":"COM0"}"#);
+    assert_eq!(log.get("ok"), Some(&PyValue::Bool(true)), "{log:?}");
+    let log_path = log
+        .get("log_path")
+        .and_then(PyValue::as_str)
+        .expect("log_path")
+        .to_string();
+    let old_generation = rig
+        .service
+        .session("COM0")
+        .and_then(|row| row.get("bridge_generation").cloned())
+        .expect("重建前 bridge_generation");
+    let (open_entered_tx, open_entered_rx) = crossbeam_channel::bounded(1);
+    let (open_release_tx, open_release_rx) = crossbeam_channel::bounded(1);
+    rig.service
+        .mgr
+        .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
+            let _ = open_entered_tx.send(());
+            open_release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("測試釋放新 bridge 開埠");
+        }));
+
+    thread::scope(|scope| {
+        let clear = scope.spawn(|| {
+            rig.service
+                .call("session.clear", r#"{"selector":"COM0"}"#)
+        });
+        open_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("重建 bridge 已到受控開埠點");
+        // 舊 bridge 已排空且新 reader 尚未啟動，DUT prompt 留在 UART receive buffer。
+        rig.device.push_rx(b"Password: ");
+        open_release_tx
+            .send(())
+            .expect("允許新 bridge 啟動 reader");
+        prompt_seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader 已先於 actor adopt 讀取預緩衝 Password prompt");
+
+        support::wait_until_within("新 bridge 已由 actor adopt", Duration::from_secs(5), || {
+            rig.service
+                .session("COM0")
+                .and_then(|row| row.get("bridge_generation").cloned())
+                .is_some_and(|generation| generation != old_generation)
+        });
+        let clear_result = clear.join().expect("session.clear RPC thread");
+        assert_eq!(clear_result.get("ok"), Some(&PyValue::Bool(true)), "{clear_result:?}");
+        assert!(
+            !console.closed(),
+            "bridge 重建期間保留的 console 不可斷線"
+        );
+        let consoles = rig
+            .service
+            .call("session.console_list", r#"{"selector":"COM0"}"#);
+        assert!(
+            matches!(consoles.get("consoles"), Some(PyValue::List(rows)) if rows.iter().any(|row|
+                row.get("client_id").and_then(PyValue::as_str) == Some(client_id.as_str()))),
+            "同一個 human console 必須留在新 bridge：{consoles:?}"
+        );
+
+        release_reader
+            .send(())
+            .expect("釋放新 reader 的 prompt 發布");
+        wait_console_contains(&console, b"Password: ", "保留的 console 收到預緩衝 prompt");
+        let wal_rx_start = decode_rx_wal(&read_wal(&rig)).len();
+        let input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+        let tx_start = rig.device.tx_len();
+        let rx_start = rig.device.rx_bytes_read();
+        console.push_input(&input);
+        wait_tx(
+            &rig,
+            tx_start + input.len(),
+            "重連後密碼與換行送入 UART",
+        );
+        wait_controlled_rx(
+            &rig.device,
+            rx_start + input.len(),
+            "重連 bridge 收到密碼 echo",
+        );
+        rig.service.settle();
+
+        assert_eq!(rig.device.tx_since(tx_start), input, "UART TX 維持原始輸入");
+        assert_eq!(
+            human_tx_payload(&rig, &client_id),
+            b"",
+            "新 bridge 的 prompt generation 必須在 TX WAL 前辨識為 secret"
+        );
+        let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r".to_vec()].concat();
+        assert_eq!(
+            &decode_rx_wal(&read_wal(&rig))[wal_rx_start..],
+            expected_rx,
+            "reader 啟動時已有的 prompt 必須在 WAL RX 出口辨識並遮罩 echo"
+        );
+        let meta_rows = secret_meta_rows_for(&rig, &client_id);
+        assert_eq!(meta_rows.len(), 1, "密碼輸入只寫一筆 secret META：{meta_rows:?}");
+        assert_eq!(
+            meta_rows[0]
+                .get("meta")
+                .and_then(|meta| meta.get("secret_len"))
+                .and_then(PyValue::as_i64),
+            Some((RAW_SECRET.len() + 1) as i64)
+        );
+        assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+    });
+}
+
+#[test]
+fn issue312_unknown_zero_confirmed_keeps_retry_secret_across_all_rx_sinks() {
+    let masked_secret = "*".repeat(RAW_SECRET.len());
+    let (rig, client_id, console, log_path) = prompted_secret_rig_with_probes(&[
+        ("unknown-zero-plain", RAW_SECRET),
+        ("unknown-zero-masked", masked_secret.as_str()),
+    ]);
+    rig.device.set_loopback(false);
+    let input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    let source = format!("human:{client_id}");
+    rig.device.script_write(vec![FakeWriteStep::Unknown {
+        confirmed: 0,
+        error: PalError::plain(PalErrorKind::Io, "controlled unknown write"),
+    }]);
+
+    let tx_start = rig.device.tx_len();
+    console.push_input(&input);
+    support::wait_until_within("Unknown(confirmed=0) META 已完成", Duration::from_secs(3), || {
+        read_wal(&rig).lines().filter_map(|line| sw_proto::pyjson::loads(line).ok()).any(|row| {
+            row.get("source").and_then(PyValue::as_str) == Some(source.as_str())
+                && row.get("meta").and_then(|meta| meta.get("event")).and_then(PyValue::as_str)
+                    == Some("tx_outcome_unknown")
+                && row.get("meta").and_then(|meta| meta.get("confirmed_bytes"))
+                    .and_then(PyValue::as_i64) == Some(0)
+        })
+    });
+    assert_eq!(rig.device.tx_len(), tx_start, "Unknown(0) 未確認任何 UART byte");
+
+    console.push_input(&input);
+    wait_tx(&rig, tx_start + input.len(), "相同密碼的第二次輸入送入 UART");
+    rig.service.settle();
+    let rx_start = rig.device.rx_bytes_read();
+    let echo = [RAW_SECRET.as_bytes(), b"\r\n"].concat();
+    rig.device.push_rx(&echo);
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + echo.len(),
+        "reader 收到 Unknown(0) 後重送密碼的 echo",
+    );
+    rig.service.settle();
+
+    assert_eq!(rig.device.tx_since(tx_start), input, "重送原樣抵達 UART");
+    let secret_rows = secret_meta_rows_for(&rig, &client_id);
+    assert_eq!(secret_rows.len(), 1, "重送密碼只產生一筆 secret META：{secret_rows:?}");
+    assert_eq!(
+        secret_rows[0]
+            .get("meta")
+            .and_then(|meta| meta.get("secret_len"))
+            .and_then(PyValue::as_i64),
+        Some((RAW_SECRET.len() + 1) as i64)
+    );
+    assert_eq!(
+        human_tx_payload(&rig, &client_id),
+        b"",
+        "未知結果後仍省略重送密碼本文與 CR"
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+    wait_event_rule_recorded(&rig, "o.unknown-zero-masked", 1);
+}
+
+#[test]
+fn issue312_drain_timeout_recovers_and_masks_at_most_one_extra_line() {
+    let (barrier, entered, release) = issue311_reader_drain_barrier();
+    let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
+    let (client_id, console) = attach_console(&rig);
+    let log = rig.service.call("session.log_start", r#"{"selector":"COM0"}"#);
+    assert_eq!(log.get("ok"), Some(&PyValue::Bool(true)), "{log:?}");
+    let log_path = log
+        .get("log_path")
+        .and_then(PyValue::as_str)
+        .expect("log_path")
+        .to_string();
+    let masked_secret = "*".repeat(RAW_SECRET.len());
+    install_event_probe(&rig, "drain-recovery-masked", &masked_secret);
+    install_event_probe(&rig, "drain-recovery-second", "second");
+    let enabled = rig
+        .service
+        .call("event.com_enable", r#"{"selector":"COM0"}"#);
+    assert_eq!(enabled.get("ok"), Some(&PyValue::Bool(true)), "{enabled:?}");
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "reader 收到受控 drain timeout 測試的 password prompt",
+    );
+    wait_console_contains(&console, b"Password: ", "console 收到 password prompt");
+
+    rig.device.set_loopback(false);
+    let wal_rx_start = decode_rx_wal(&read_wal(&rig)).len();
+    let console_start = console.written().len();
+    rig.device.push_rx(b"X");
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reader 在已消耗 X、尚未完成 publish 時停住");
+    let read_before_reply = rig.device.rx_bytes_read();
+    let input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    let tx_start = rig.device.tx_len();
+    console.push_input(&input);
+    support::wait_until_within("兩秒 drain timeout 後 secret TX 完成", Duration::from_secs(5), || {
+        rig.device.tx_len() >= tx_start + input.len()
+    });
+    assert_eq!(rig.device.tx_since(tx_start), input, "timeout 不得改變 UART TX");
+    support::wait_until_within("timeout 後 secret META 完成", Duration::from_secs(3), || {
+        secret_meta_rows_for(&rig, &client_id).len() == 1
+    });
+
+    let reply = [RAW_SECRET.as_bytes(), b"\r\nfirst\r\nsecond\r\n"].concat();
+    rig.device.push_rx(&reply);
+    release.send(()).expect("reader 已恢復，開始追上 UART RX");
+    wait_controlled_rx(
+        &rig.device,
+        read_before_reply + reply.len(),
+        "reader drain 成功追上密碼 echo 與後續兩行",
+    );
+    rig.service.settle();
+
+    let expected_rx = [
+        b"X".to_vec(),
+        vec![b'*'; RAW_SECRET.len()],
+        b"\r\n".to_vec(),
+        vec![b'*'; b"first".len()],
+        b"\r\nsecond\r\n".to_vec(),
+    ]
+    .concat();
+    let actual_rx = decode_rx_wal(&read_wal(&rig))[wal_rx_start..].to_vec();
+    assert_eq!(
+        actual_rx,
+        expected_rx,
+        "drain timeout 後最多多遮一行，第二行一般輸出必須恢復原文"
+    );
+    assert_eq!(
+        &console.written()[console_start..],
+        expected_rx,
+        "保留 console 收到一行額外遮罩後的原文輸出"
+    );
+    let log_bytes = std::fs::read(Path::new(&log_path)).expect("agent log");
+    assert!(
+        log_bytes.windows(b"second".len()).any(|window| window == b"second"),
+        "agent log 必須恢復 second 原文：{log_bytes:?}"
+    );
+    let mirror = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("raw.mirror.log");
+    assert!(
+        mirror.windows(b"second".len()).any(|window| window == b"second"),
+        "mirror 必須恢復 second 原文：{mirror:?}"
+    );
+    let event_tail = rig.service.call("event.tail", r#"{"n":-1}"#);
+    assert!(
+        format!("{event_tail:?}").contains("second"),
+        "event sink 必須恢復 second 原文：{event_tail:?}"
+    );
+    assert_secret_sinks_clear(&rig, &console, &log_path, RAW_SECRET.as_bytes());
+    wait_event_rule_recorded(&rig, "o.drain-recovery-second", 1);
 }
 
 #[test]

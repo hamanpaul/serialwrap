@@ -3610,7 +3610,16 @@ fn issue312_buffered_crlf_cannot_revoke_human_echo_mask() {
         rig.device.rx_bytes_pending() == 2
     });
     let tx_start = rig.device.tx_len();
+    let classification =
+        sw_core::session_core::ConsoleInputClassificationProbe::register(&client_id);
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
+    assert_eq!(
+        classification
+            .recv_timeout(Duration::from_secs(3))
+            .expect("actor 已在 reader 釋放前分類 human password"),
+        ISSUE312_HUMAN_SECRET.len() + 1,
+        "緩衝 CRLF drain 不得撤銷 actor 已取得的 secret 判定"
+    );
     rig.device.release_rx_reads();
     issue312_wait_tx(
         &rig.device,
@@ -4216,4 +4225,181 @@ fn issue312_set_profile_updates_password_regex() {
         b"before-312\r\rafter-312\r",
     );
     issue312_assert_all_sinks_masked(&rig, &[secret], &[&console], &log_path);
+}
+
+#[test]
+fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
+    fn secret_tx_rows(service: &ServiceRig) -> Vec<PyValue> {
+        let wal = String::from_utf8(
+            service
+                .wfs
+                .contents(&service.wal.wal_path())
+                .expect("raw.wal.ndjson"),
+        )
+        .expect("WAL UTF-8");
+        wal.lines()
+            .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("META")
+                    && row
+                        .get("meta")
+                        .and_then(|meta| meta.get("event"))
+                        .and_then(PyValue::as_str)
+                        == Some("secret_tx")
+            })
+            .collect()
+    }
+
+    let automatic = build_controlled_login_rig(SECRET, PROMPT);
+    automatic
+        .echo_release
+        .send(format!("{SECRET}\r\n{PROMPT}").into_bytes())
+        .expect("釋放自動登入 secret echo");
+    support::wait_until("自動登入 secret WAL META 寫入", || {
+        secret_tx_rows(&automatic.service).iter().any(|row| {
+            row.get("source").and_then(PyValue::as_str) == Some("system:secret")
+        })
+    });
+    let automatic_record = secret_tx_rows(&automatic.service)
+        .into_iter()
+        .find(|row| row.get("source").and_then(PyValue::as_str) == Some("system:secret"))
+        .expect("實際自動登入 secret_tx WAL record");
+    automatic.service.settle();
+
+    let manual = build_issue312_human_rig(true);
+    let log_path = start_log(&manual.service);
+    let (raw_id, raw_console) = issue312_attach_console(&manual);
+    let (line_id, line_console) = issue312_attach_console(&manual);
+    let detached = manual.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_set_event_probes(&manual, &[ISSUE312_HUMAN_SECRET]);
+    manual.device.on_tx_match(
+        &format!("^{}$", ISSUE312_HUMAN_SECRET),
+        Box::new(|_| [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r\nroot@t:/# "].concat()),
+    );
+    let prompt_start = manual.device.rx_bytes_read();
+    manual.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &manual.device,
+        prompt_start + b"Password: ".len(),
+        "reader 收到 line-buffer secret_tx 契約測試提示",
+    );
+    issue312_wait_console_prompt(&line_console, b"Password: ");
+    let tx_start = manual.device.tx_len();
+    line_console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
+    issue312_wait_tx(
+        &manual.device,
+        tx_start + ISSUE312_HUMAN_SECRET.len() + 1,
+        "line 模式實際送出 manual secret",
+    );
+    issue312_wait_secret_event(&manual, &[ISSUE312_HUMAN_SECRET]);
+    support::wait_until("手動輸入 secret WAL META 寫入", || {
+        secret_tx_rows(&manual.service).iter().any(|row| {
+            row.get("source")
+                .and_then(PyValue::as_str)
+                .is_some_and(|source| source == format!("human:{line_id}"))
+        })
+    });
+    let manual_record = secret_tx_rows(&manual.service)
+        .into_iter()
+        .find(|row| {
+            row.get("source")
+                .and_then(PyValue::as_str)
+                .is_some_and(|source| source == format!("human:{line_id}"))
+        })
+        .expect("實際手動輸入 secret_tx WAL record");
+    manual.service.settle();
+    issue312_assert_all_sinks_masked(
+        &manual,
+        &[ISSUE312_HUMAN_SECRET],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+
+    let schema_path = support::serde_free::repo_file("contracts/wal_meta_events.schema.json");
+    let schema_text = std::fs::read_to_string(schema_path).expect("WAL META schema");
+    let schema = sw_proto::pyjson::loads(&schema_text).expect("WAL META schema JSON");
+    let meta_branch = schema
+        .get("oneOf")
+        .and_then(PyValue::as_array)
+        .expect("secret_tx schema oneOf")
+        .iter()
+        .find(|branch| branch.get("title").and_then(PyValue::as_str) == Some("secret_tx"))
+        .expect("secret_tx schema branch");
+    let outer_shapes = meta_branch
+        .get("x-outer-record")
+        .and_then(|outer| outer.get("oneOf"))
+        .and_then(PyValue::as_array)
+        .expect("secret_tx x-outer-record.oneOf must describe automatic and manual shapes");
+    let automatic_shape = outer_shapes
+        .iter()
+        .find(|shape| shape.get("title").and_then(PyValue::as_str) == Some("automatic_login"))
+        .expect("automatic_login outer shape");
+    let manual_shape = outer_shapes
+        .iter()
+        .find(|shape| shape.get("title").and_then(PyValue::as_str) == Some("manual_human_input"))
+        .expect("manual_human_input outer shape");
+
+    let automatic_properties = automatic_shape
+        .get("properties")
+        .expect("automatic outer properties");
+    assert_eq!(
+        automatic_properties
+            .get("source")
+            .and_then(|source| source.get("const"))
+            .and_then(PyValue::as_str),
+        Some("system:secret")
+    );
+    assert_eq!(
+        automatic_properties
+            .get("cmd_id")
+            .and_then(|cmd_id| cmd_id.get("type"))
+            .and_then(PyValue::as_str),
+        Some("null")
+    );
+    assert_eq!(
+        automatic_record.get("source").and_then(PyValue::as_str),
+        Some("system:secret")
+    );
+    assert_eq!(automatic_record.get("cmd_id"), Some(&PyValue::Null));
+    assert_eq!(automatic_record.get("dir").and_then(PyValue::as_str), Some("META"));
+    assert_eq!(
+        automatic_record
+            .get("payload_b64")
+            .and_then(PyValue::as_str),
+        Some(""),
+        "自動登入 secret_tx 外層本文必須為空"
+    );
+
+    let manual_properties = manual_shape
+        .get("properties")
+        .expect("manual outer properties");
+    assert_eq!(
+        manual_properties
+            .get("source")
+            .and_then(|source| source.get("pattern"))
+            .and_then(PyValue::as_str),
+        Some("^human:.+$")
+    );
+    let manual_cmd_types = manual_properties
+        .get("cmd_id")
+        .and_then(|cmd_id| cmd_id.get("type"))
+        .and_then(PyValue::as_array)
+        .expect("manual cmd_id accepts line command IDs and raw null");
+    assert!(manual_cmd_types.iter().any(|kind| kind.as_str() == Some("string")));
+    assert!(manual_cmd_types.iter().any(|kind| kind.as_str() == Some("null")));
+    assert_eq!(
+        manual_record.get("source").and_then(PyValue::as_str),
+        Some(format!("human:{line_id}").as_str())
+    );
+    assert!(matches!(manual_record.get("cmd_id"), Some(PyValue::Str(cmd_id)) if !cmd_id.is_empty()));
+    assert_eq!(manual_record.get("dir").and_then(PyValue::as_str), Some("META"));
+    assert_eq!(
+        manual_record.get("payload_b64").and_then(PyValue::as_str),
+        Some(""),
+        "手動輸入 secret_tx 外層本文必須為空"
+    );
 }

@@ -5185,6 +5185,17 @@ impl OpenCtx {
         let observers = lock(&self.shared.rx_observers).clone();
         // Python 每次 attach 新建 `UARTBridge`：RX 視窗、速率、總量、最後 RX 時刻一律歸零（審查 F51）。
         let rx = RxShared::new(RX_WINDOW_MAX_CHARS, self.shared.clock.mono_ns());
+        // reader 啟動前先裝上此 bridge 的 profile matcher：UART 緩衝區可能已含密碼提示，reader
+        // 必須在第一個 RX byte 發布前就能辨識並遞增 prompt generation。
+        let profile = lock(&self.io.profile).clone();
+        let password_regex = (!profile.template.password_regex.is_empty())
+            .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
+            .flatten()
+            .map(Arc::new);
+        rx.set_password_prompt_matcher(
+            password_regex,
+            profile.template.console_unlock_env.clone(),
+        );
         let worker = IoWorker::start_observed(
             handle,
             IoWorkerArgs {

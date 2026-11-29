@@ -5401,10 +5401,6 @@ impl SessionCore {
             rx.set_capture(Some(self.capture_observer.clone()));
         }
         self.deps.rx = rx;
-        self.deps.rx.set_password_prompt_matcher(
-            self.password_regex.clone(),
-            self.profile.template.console_unlock_env.clone(),
-        );
         self.attached_real_path = Some(real_path.clone());
         self.known_real_path = Some(real_path.clone());
         if self.is_passthrough() {
