@@ -77,6 +77,8 @@ doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 py
 | F11 RX 洪水/傳輸層 | #153 #150 | 洪水下 probe 失敗分類為 `RX_FLOOD`（等排空、排空後自癒回 READY）、`rx_bytes_last_10s`／`last_rx_age_s`／`last_tx_age_s`／`last_error_detail` 觀測面存在且合理（真 usbip stall 需人工操作、排除自動化，heuristic 由 pytest 覆蓋） | **部分（flood case 佔用 COM0 數十秒）** |
 | F12 診斷保真 | #154 #148 | `daemon status` 直接帶 `version` 欄位（不靠 `/proc cmdline + importlib.metadata` 繞路）、且與 pinned CLI `--version` 一致——版本欄位悄悄消失時 preflight 的 fallback 會靜默接手掩蓋，僅此 case 斷言快路徑本身；`daemon status` 的 `wal_path` 真實存在且送一筆命令後讀回含 marker 之新增 WAL 紀錄並驗證 CRC 判定活性（非死路徑）、`doctor` 報告含 `wal_dir` 檢查項（#148） | 否 |
 
+**F4／issue 300 判定前提與限制**：`f4-usb-fast-reattach` 只有在專用測試台、持有 bench lease 且測試期間沒有人工介入時，才可把「觀察到自動重試後回到 READY」判為附前提的 PASS；結果 detail 必須帶 `recovery_source: "unverified-exclusive-bench"`。WAL 不記錄人工 `session.attach`、`session.recover`、`device.attach` 等恢復 RPC，因此無法從 WAL 區分自動重試與人工恢復。沒有觀察到自動重試就 READY 時仍不得 PASS；實機 case 維持 BLOCKED-OWNER，直到 owner／硬體實跑完成。
+
 執行順序＝F3→F1→F5→F6→F2→F4→F7→F8→F12→F9→F10→F11（破壞性壓軸；F11 flood 殿後避免殘 log 污染他 family 基線）。
 
 ### Stage 0 待補 issue 的 case（`pending_issue`）
@@ -89,7 +91,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
-| `f4-usb-fast-reattach` | F4 | 先以 manager `device.list` 唯一比對 OS COM20 的 `real_path`，再以該裝置唯一對應的 session selector 觀察 `DETACHED`／`ATTACH_FAILED:FileNotFoundError`；斷線及恢復期間保存完整 `(by_id, real_path)` 清單與 session 狀態。只有清單持續相同、沒有取樣空窗且同一 session 回到 READY 並完成 `command.submit` 才能 PASS；`reprobe_attempts` 僅作補充證據（READY 會重設計數）。未命中 NotFound 窗口記 SKIP，裝置清單變更或證據不足不得算 PASS | TestPilot（`allow_destructive: true`，設定 `com0com_control_argv` helper 控制 COM20:COM21，保留 COM22:COM23）；以 `--case` 單獨執行 | BLOCKED-OWNER（需 owner／指定 com0com bench 實跑） |
+| `f4-usb-fast-reattach` | F4 | 先以 manager `device.list` 唯一比對 OS COM20 的 `real_path`，再以該裝置唯一對應的 session selector 觀察 `DETACHED`／`ATTACH_FAILED:FileNotFoundError`；斷線及恢復期間保存完整 `(by_id, real_path)` 清單與 session 狀態。只有觀察到自動重試、清單持續相同、沒有取樣空窗且同一 session 回到 READY 並完成 `command.submit` 才能 PASS，結果 detail 帶 `recovery_source: "unverified-exclusive-bench"`；沒有觀察到重試就 READY 不得 PASS。WAL 無法區分人工恢復 RPC 與自動重試，須符合上方專用測試台／bench lease／無人工介入前提 | TestPilot（`allow_destructive: true`，設定 `com0com_control_argv` helper 控制 COM20:COM21，保留 COM22:COM23）；以 `--case` 單獨執行 | BLOCKED-OWNER（需 owner／指定 com0com bench 實跑） |
 | `f10-release-drain-receipt` | F10 | `device release` 的 ok 回條只在 handle 關閉後送出（外部 `open(tty)` 成功時間 ≤ 回應時間，否則 FAIL `release_receipt_before_handle_close`） | TestPilot（`allow_destructive: true`）；非 root 執行 | BLOCKED-OWNER（Stage 0 bench） |
 | `f10-release-aborts-inflight-command` | F10 | 長命令在途時 release，`COMMAND_ABORTED_IN_FLIGHT`；同 cmd_id 的 TX 重複出現 → FAIL `resend_detected` | 同上 | BLOCKED-OWNER |
 | `f5-deferred-dropped-after-reboot` | F5 | agent 命令在途時鍵入的舊按鍵，於 reboot（上下文失效）後不回放；對照組（未 reboot）須回放，否則 SKIP `insufficient_evidence` | tmux＋minicom（`requires: tmux`），`destructive=True` | BLOCKED-OWNER |

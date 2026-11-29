@@ -186,6 +186,7 @@ def test_f04_reattach_evidence_and_cleanup_are_bound_to_dut_identity(monkeypatch
     )
     stable_result = case._run(_ctx(stable_sw))
     assert stable_result.verdict == "PASS"
+    assert stable_result.reason == 'recovery_source: "unverified-exclusive-bench"'
     assert stable_sw.command_selectors == ["COM0"]
     assert actions == ["disconnect", "reconnect"]
     # READY 會清零 attempts；在此之前須實際取樣到 retry 次數增加。
@@ -219,7 +220,7 @@ def test_f04_does_not_pass_when_ready_has_no_sampled_automatic_retry(monkeypatch
         return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(case.subprocess, "run", control)
-    # 模擬其他操作者在 NotFound 後呼叫 session attach；兩次取樣間直接由 DETACHED 變 READY。
+    # NotFound 後直接觀察到 READY，沒有取樣到自動重試；不得 PASS。
     manual_attach_sw = _Sw(
         [
             [_session("COM0", _TARGET, "READY")],

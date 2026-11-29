@@ -15,6 +15,7 @@ _DUT_COM = "COM20"
 _DUT_PAIR = "COM20:COM21"
 _CONSOLE_PAIR = "COM22:COM23"
 _NOT_FOUND = "ATTACH_FAILED:FileNotFoundError"
+_RECOVERY_SOURCE = "unverified-exclusive-bench"
 _WATCHER_POLL_S = 1.0
 _SAMPLE_GAP_LIMIT_S = 0.95
 
@@ -301,7 +302,7 @@ def _run(ctx: Any) -> CaseResult:
                             }
                         )
                         if last_session.get("state") == "READY":
-                            # READY 會清零 reprobe_attempts；沒有先觀察到計數增加，就不能排除其他操作者 attach。
+                            # READY 會清零 reprobe_attempts；未觀察到計數增加時不得 PASS。
                             if not retry_observed:
                                 result = _result(
                                     "FAIL",
@@ -332,7 +333,11 @@ def _run(ctx: Any) -> CaseResult:
                                     "recovery_samples": recovery_samples,
                                     "command": command,
                                 }
-                                result = CaseResult("PASS", evidence=evidence)
+                                result = CaseResult(
+                                    "PASS",
+                                    reason=f'recovery_source: "{_RECOVERY_SOURCE}"',
+                                    evidence=evidence,
+                                )
                             else:
                                 result = _result(
                                     "FAIL",
@@ -375,9 +380,9 @@ register(
         issues=("#300",),
         destructive=True,
         hints=(
-            "僅能在 owner 核准的 com0com bench 執行；helper 介面需只中斷／恢復 DUT pair COM20:COM21、保留 console pair COM22:COM23，且 reconnect 必須冪等以供逾時後清理重試。",
+            "僅能在專用測試台執行並持有 bench lease；測試期間不得人工介入。helper 需只中斷／恢復 DUT pair COM20:COM21、保留 console pair COM22:COM23，且 reconnect 必須冪等以供逾時後清理重試。",
             "以 device_by_id 唯一解析 session selector；保存完整 device.list（by_id 與 real_path）及 DETACHED／NotFound 到 READY 的觀測序列。manager 快照改變或取樣中斷超過 watcher 週期時不得 PASS。",
-            "READY 會重置 reprobe_attempts，因此計數只作輔助證據；若自動重試於取樣間隔內完成，需以穩定 manager 快照與狀態序列佐證。未命中 NotFound 視窗會 SKIP，不算 PASS。",
+            "READY 會重置 reprobe_attempts；只有觀察到自動重試後才可 PASS，結果標註 recovery_source=unverified-exclusive-bench。WAL 不記錄人工恢復 RPC，無法區分自動重試與人工恢復。未命中 NotFound 視窗會 SKIP，不算 PASS。",
             "硬體與 owner 實跑證據尚未取得，本 case 維持 BLOCKED-OWNER。",
         ),
     )
