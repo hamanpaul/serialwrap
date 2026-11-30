@@ -1507,6 +1507,7 @@ class Instance:
     root: Path
     env: Mapping[str, str]
     report_dir: Path
+    run_dir_identity: tuple[int, int] | None = field(default=None, repr=False)  # POSIX RUN_DIR 的 (st_dev, st_ino)
 def side_env(base_env: Mapping[str, str], *, side: str, round: int) -> dict[str, str]   # 加 SW_STAGE3_SIDE、SW_STAGE3_ROUND
 def artifact_env(m: AbManifest, side: AbSide) -> dict[str, str]
     # {"SERIALWRAP_CLI_EXE": str(side.cli_exe), "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe), "SERIALWRAP_AB_LABEL": f"{cli_kind}-{run_slug}-{side.label.lower()}"}；組法與保留前綴見下方行為段
@@ -1532,7 +1533,7 @@ READY_POLL_S: float = 1.0
     - 建立 `root/{state,run,wal,config,log,events,events-run,by-id,by-path,profiles,data,install}`；設定 9 個 `ISOLATED_DIR_KEYS` 與 `EXPLICIT_KEYS`（`TTYMCU_PATH=root/run/dev/ttyMCU`、`EVENTS_LOG_PATH=root/events/events.ndjson`）。
     - `SERIALWRAP_INSTALL_ROOT` 指向 `root/install`；`SERIALWRAP_TEST_SYSTEM_CONFIG_PATH` 指向實例內不存在的路徑（例如 `root/config/system-config.yaml`），避免產品退回讀系統設定。
     - `SERIALWRAP_DAEMON_ENV_FILE` 指向實例內**內容為空的檔案**，不得設為空字串：產品可能把空字串當成「未設定」而退回讀預設帳密檔。外層 env 或預設路徑的帳密檔都不得被實例 env 指到，帳密內容也不得出現在實例 env 的值中。
-    - RUN_DIR 依**執行主機**決定，不依 manifest 的 platform：POSIX 主機用 `tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp")`（權限 0700，AF_UNIX 107 字元上限，比照 regression `throwaway_env`），並把路徑記錄在 `root/run-dir.txt`；Windows 主機用 `root/run`。之後任何失敗都要先清除已建立的暫存 RUN_DIR。
+    - RUN_DIR 依**執行主機**決定，不依 manifest 的 platform：POSIX 主機用 `tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp")`（權限 0700，AF_UNIX 107 字元上限，比照 regression `throwaway_env`），成功後立即以 `os.lstat` 記錄 `(st_dev, st_ino)` 至 `Instance.run_dir_identity`，並只把路徑寫入 `root/run-dir.txt`；Windows 主機用 `root/run`，identity 為 `None`。之後任何失敗都要先核對目錄身分，再清除已建立的暫存 RUN_DIR；身分缺失或不符視為清理未完成，沿用原錯誤碼並在訊息附加 `; run dir cleanup failed`。
     - 複製 `m.profile_files` 到 `root/profiles`：來源可以是 repo 外的絕對路徑；攤平後檔名（不分大小寫）重複 → `HARNESS_MANIFEST_INVALID`；sha256 不符或缺檔 → `HARNESS_MANIFEST_DRIFT`。
     - Windows 的 allowlist：只在 `m.platform == "windows"` 且 `dut.transport == "com0com-pair"` 有 `com_pair` 時設定，值只放 `com_pair.daemon_side`（與 func-test 及產品語意一致）。`test_device_allowlist` 的任一元素 strip 後為空，或不分大小寫重複，或沒有宣告 daemon 端 → `HARNESS_MANIFEST_INVALID`（產品遇到 `[""]` 會停用 allowlist）。T3 要求「宣告兩端」的規則保留，作為 manifest 的宣告。沒有 com_pair、或非 Windows 時不設定，外層值一律移除。
     - Windows 的 TCP port 不由 T5 設定；消費端不得從 `inst.env` 推導 endpoint。
@@ -1558,7 +1559,7 @@ READY_POLL_S: float = 1.0
     5. fingerprint（有設定時）：以 `proc.run_json` 解析 stdout；rc≠0、逾時、`OSError`、非 JSON、非 object、超大整數或過深巢狀 → `"fingerprint unavailable"`。解析成功時，對 `expected_fingerprint` 每個鍵：值必須是字串，並以 `re.fullmatch`（`re.ASCII`、不 strip）比對，否則 `"fingerprint mismatch: <key>"`。
     6. state.json：路徑依序取 `state_dir` 參數 → `inst.env["SERIALWRAP_STATE_DIR"]` → `inst.env["XDG_STATE_HOME"]/serialwrap` → `~/.local/state/serialwrap`。參數先 `str(...).strip()`，空白改用下一來源；`SERIALWRAP_STATE_DIR` 缺鍵或 strip 後空白改用下一來源，但採用原值；XDG 缺鍵或空字串改用下一來源，否則取 `<值>/serialwrap`。依 `sw_core/constants.py` 的 `_env_path`／`_xdg` 與 `realhw/preflight.py` 的 `resolve_state_dir`：只從 `inst.env` 取值、不查外層 `os.environ` 或 pwd；選定值展開開頭的 `~`（POSIX 僅接受 `/` 分隔，Windows 接受 `/`、`\`），`~user`、需展開但無家目錄、或展開後為相對路徑 → `"state dir unknown"`。家目錄依執行主機選 POSIX `HOME`，Windows `USERPROFILE`，缺少時用 `HOMEDRIVE`＋`HOMEPATH`；Windows 不讀 `HOME`。Windows 主機的環境鍵查詢以不分大小寫方式收集 `key.upper() == name` 的所有鍵：一個值或多個相同值時採用該值，多個不同值時回 `"state dir unknown"`；POSIX 維持精確鍵名。此規則涵蓋 `SERIALWRAP_STATE_DIR`、`XDG_STATE_HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH` 及 POSIX `HOME`。只有明確 ENOENT（`FileNotFoundError`）才算 state.json 不存在；lstat、讀取、UTF-8、JSON、object 結構或 `bindings` object 檢查的其他錯誤 → `"state unreadable"`；`bindings` 中任一字串含 `/tmp/`、`sw-pytest-iso-`，或含不分大小寫的 `\temp\` 路徑段 → `"state polluted"`。
   - 所有命令都以 `inst.env` 執行，timeout 為有限正數。
-- `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才刪除；不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在 → `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
+- `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才繼續清理；既有檢查完成後、`rmtree` 前再以 `os.lstat` 核對目前目錄的 `(st_dev, st_ino)` 等於 `inst.run_dir_identity`，欄位為 `None` 或身分不符也回 `"run dir cleanup failed"` 且不刪除。身分檢查與 `shutil.rmtree` 之間仍有被刻意搶先替換成另一個真目錄的競態；依本 Task 威脅模型不額外處理，POSIX `shutil.rmtree` 以 fd 為基礎刪除並會拒絕頂層 symlink。其他不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在，也回 `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
 
 **Steps:**
 

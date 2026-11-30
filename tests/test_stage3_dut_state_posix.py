@@ -218,6 +218,92 @@ def test_cleanup_refuses_other_instance_run_dir(tmp_path, instances):
         _remove_owned_path(b_run, shutil.rmtree)
 
 
+def test_r4_cleanup_refuses_replaced_real_run_dir(tmp_path, instances):
+    """即使替代路徑也是合法真目錄，也不得刪除另一個實例的目錄。"""
+    m = _load(tmp_path)
+    a = _fresh(m, tmp_path, side=0)
+    b = _fresh(m, tmp_path, side=1)
+    instances.extend([a, b])
+    a_run = Path(a.env["SERIALWRAP_RUN_DIR"])
+    b_run = Path(b.env["SERIALWRAP_RUN_DIR"])
+    original_a_record = _record(a).read_text(encoding="utf-8")
+    original_a_env_path = a.env["SERIALWRAP_RUN_DIR"]
+    moved_a = tmp_path / "moved-original-a"
+    assert original_a_record == str(a_run) == original_a_env_path
+    (a_run / "original.txt").write_text("original A", encoding="utf-8")
+    (b_run / "preserve.txt").write_text("replacement B", encoding="utf-8")
+    (b_run / "nested").mkdir()
+    (b_run / "nested" / "keep.bin").write_bytes(b"B data")
+
+    def snapshot(root: Path) -> dict[str, bytes | None]:
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
+            for path in sorted(root.rglob("*"))
+        }
+
+    before_b = snapshot(b_run)
+    try:
+        a_run.rename(moved_a)
+        b_run.rename(a_run)
+
+        cleanup_result = _dut().cleanup_instance(a)
+        assert a_run.is_dir()
+        assert snapshot(a_run) == before_b
+        assert moved_a.is_dir()
+        assert (moved_a / "original.txt").read_text(encoding="utf-8") == "original A"
+        assert cleanup_result == ["run dir cleanup failed"]
+        assert _record(a).read_text(encoding="utf-8") == original_a_record
+        assert a.env["SERIALWRAP_RUN_DIR"] == original_a_env_path
+    finally:
+        _remove_owned_path(a_run, shutil.rmtree)
+        _remove_owned_path(moved_a, shutil.rmtree)
+
+
+def test_r4_cleanup_refuses_instance_without_run_dir_identity(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    replacement = dataclasses.replace(inst)
+    # 以 object.__setattr__ 讓此反例在新增欄位前也能先執行並確認紅燈。
+    object.__setattr__(replacement, "run_dir_identity", None)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+
+    assert run_dir.is_dir()
+    cleanup_result = _dut().cleanup_instance(replacement)
+    assert run_dir.is_dir()
+    assert cleanup_result == ["run dir cleanup failed"]
+
+
+def test_r4_failed_fresh_instance_preserves_replaced_real_run_dir(tmp_path, monkeypatch):
+    import tempfile
+
+    dut = _dut()
+    m = _load(tmp_path)
+    replacement = Path(tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp"))
+    moved_original = tmp_path / "moved-original-run-dir"
+    (replacement / "keep.txt").write_text("replacement data", encoding="utf-8")
+
+    def replace_with_real_directory(run_dir: Path) -> None:
+        run_dir.rename(moved_original)
+        replacement.rename(run_dir)
+
+    created = _fail_fresh_after_run_dir(monkeypatch, dut, replace_with_real_directory)
+    try:
+        with pytest.raises(HarnessError) as caught:
+            _fresh(m, tmp_path)
+        assert caught.value.code == "HARNESS_MANIFEST_DRIFT"
+        assert len(created) == 1 and created[0].is_dir()
+        assert (created[0] / "keep.txt").read_text(encoding="utf-8") == "replacement data"
+        assert moved_original.is_dir()
+        assert "; run dir cleanup failed" in str(caught.value)
+        assert isinstance(caught.value.__cause__, HarnessError)
+        assert caught.value.__cause__.code == "HARNESS_MANIFEST_DRIFT"
+    finally:
+        monkeypatch.undo()
+        for path in [*created, replacement, moved_original]:
+            _remove_owned_path(path, shutil.rmtree)
+
+
 def test_cleanup_missing_record_with_live_tmp_run_dir_fails(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)

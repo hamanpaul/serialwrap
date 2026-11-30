@@ -930,6 +930,39 @@ def test_hardware_state_polluted(tmp_path, bindings):
     assert _verify(m, inst, _hw_runner()) == ["state polluted"]
 
 
+@pytest.mark.parametrize(
+    "leaf, expected",
+    [("/tmp/x", ["state polluted"]), ("COM0", [])],
+    ids=["polluted-leaf", "clean-leaf"],
+)
+def test_hardware_state_600_nested_arrays_are_fully_checked(tmp_path, leaf, expected):
+    raw = '{"bindings":{"COM0":' + "[" * 600 + json.dumps(leaf) + "]" * 600 + "}}"
+    json.loads(raw)  # 確認輸入可由 JSON parser 解析，測的是走訪而非解析錯誤。
+    m, inst = _hw_with_state(tmp_path, raw)
+
+    assert _verify(m, inst, _hw_runner()) == expected
+
+
+def test_hardware_state_deep_mapping_key_is_checked(tmp_path):
+    raw = '{"bindings":{"COM0":' + '{"nested":' * 600 + '{"/tmp/x":"COM0"}' + "}" * 600 + "}}"
+    json.loads(raw)  # 確認深層 dict 輸入有效，並將污染字串放在 mapping key。
+    m, inst = _hw_with_state(tmp_path, raw)
+
+    assert _verify(m, inst, _hw_runner()) == ["state polluted"]
+
+
+def test_hardware_state_unexpected_pollution_walk_error_is_unreadable(tmp_path, monkeypatch):
+    m, inst = _hw_with_state(tmp_path, json.dumps({"bindings": {"COM0": "COM0"}}))
+    dut = _dut()
+
+    def fail_walk(value: Any) -> bool:
+        raise RuntimeError("injected unexpected traversal error")
+
+    monkeypatch.setattr(dut, "_has_pollution_sentinel", fail_walk)
+
+    assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
+
+
 def test_hardware_state_real_bindings_are_clean(tmp_path):
     m, inst = _hw_with_state(tmp_path, json.dumps({"bindings": {"COM0": {"device": "/dev/serial/by-id/usb-FTDI"}}}))
     assert _verify(m, inst, _hw_runner()) == []

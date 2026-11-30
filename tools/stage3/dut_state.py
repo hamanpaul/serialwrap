@@ -86,6 +86,7 @@ class Instance:
     root: Path
     env: Mapping[str, str] = field(repr=False)
     report_dir: Path
+    run_dir_identity: tuple[int, int] | None = field(default=None, repr=False)
 
 
 def side_env(base_env: Mapping[str, str], *, side: str, round: int) -> dict[str, str]:
@@ -172,6 +173,7 @@ def fresh_instance(
     _set_env(env, artifact_env(m, side))
 
     run_dir: Path | None = None
+    run_dir_identity: tuple[int, int] | None = None
     try:
         if os.name == "posix":
             os.mkdir(str(root), 0o700)
@@ -195,6 +197,8 @@ def fresh_instance(
             else:
                 created = tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp")
                 run_dir = Path(created)
+                metadata = os.lstat(created)
+                run_dir_identity = (metadata.st_dev, metadata.st_ino)
                 os.chmod(str(run_dir), 0o700)
                 (root / _RUN_DIR_RECORD).write_text(str(run_dir), encoding="utf-8")
             _set_env(env, {
@@ -214,7 +218,7 @@ def fresh_instance(
             _copy_profiles(m, root / "profiles")
     except HarnessError as exc:
         if run_dir is not None and os.name != "nt":
-            if not _remove_created_run_dir(run_dir):
+            if not _remove_created_run_dir(run_dir, run_dir_identity):
                 detail = f"{exc.detail}; run dir cleanup failed" if exc.detail else "run dir cleanup failed"
                 raise HarnessError(exc.code, detail) from exc
         raise
@@ -222,7 +226,7 @@ def fresh_instance(
         cleanup_failed = (
             run_dir is not None
             and os.name != "nt"
-            and not _remove_created_run_dir(run_dir)
+            and not _remove_created_run_dir(run_dir, run_dir_identity)
         )
         detail = "instance setup failed"
         if cleanup_failed:
@@ -230,7 +234,7 @@ def fresh_instance(
         raise HarnessError("HARNESS_DUT_NOT_CLEAN", detail) from exc
     except BaseException as exc:
         if (run_dir is not None and os.name != "nt"
-                and not _remove_created_run_dir(run_dir)):
+                and not _remove_created_run_dir(run_dir, run_dir_identity)):
             raise HarnessError(
                 "HARNESS_DUT_NOT_CLEAN",
                 "instance setup failed; run dir cleanup failed",
@@ -243,6 +247,7 @@ def fresh_instance(
         root=root,
         env=MappingProxyType(dict(env)),
         report_dir=report_dir,
+        run_dir_identity=run_dir_identity,
     )
 
 
@@ -271,7 +276,7 @@ def cleanup_instance(inst: Instance) -> list[str]:
     """只刪除記錄檔與 env 完全相符的 POSIX 暫存 RUN_DIR。"""
     if os.name == "nt":
         return []
-    return _cleanup_run_dir(inst.root, inst.env)
+    return _cleanup_run_dir(inst.root, inst.env, inst.run_dir_identity)
 
 
 def _side_position(m: AbManifest, side: AbSide) -> int:
@@ -635,7 +640,11 @@ def _state_violation(env: Mapping[str, str], state_dir: Path | str | None) -> st
         bindings = document["bindings"]
     if not isinstance(bindings, dict):
         return "state unreadable"
-    return "state polluted" if _has_pollution_sentinel(bindings) else None
+    try:
+        polluted = _has_pollution_sentinel(bindings)
+    except Exception:
+        return "state unreadable"
+    return "state polluted" if polluted else None
 
 
 def _resolve_state_dir(env: Mapping[str, str], state_dir: Path | str | None) -> Path | None:
@@ -715,18 +724,28 @@ def _state_env_value(env: Mapping[str, str], name: str) -> object:
 
 
 def _has_pollution_sentinel(value: Any) -> bool:
-    if isinstance(value, str):
-        folded = value.casefold()
-        return "/tmp/" in value or "sw-pytest-iso-" in value or "\\temp\\" in folded
-    if isinstance(value, Mapping):
-        return any(_has_pollution_sentinel(key) or _has_pollution_sentinel(item)
-                   for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return any(_has_pollution_sentinel(item) for item in value)
-    return False
+    stack = [value]
+    polluted = False
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            folded = current.casefold()
+            if "/tmp/" in current or "sw-pytest-iso-" in current or "\\temp\\" in folded:
+                polluted = True
+        elif isinstance(current, Mapping):
+            for key, item in current.items():
+                stack.append(key)
+                stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    return polluted
 
 
-def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
+def _cleanup_run_dir(
+    root: Path,
+    env: Mapping[str, str],
+    run_dir_identity: tuple[int, int] | None,
+) -> list[str]:
     record = root / _RUN_DIR_RECORD
     configured = env.get("SERIALWRAP_RUN_DIR")
     try:
@@ -769,13 +788,20 @@ def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
             or not target.name.startswith(_RUN_DIR_PREFIX)):
         return ["run dir cleanup failed"]
     try:
+        current_metadata = os.lstat(str(target))
+    except OSError:
+        return ["run dir cleanup failed"]
+    if (run_dir_identity is None
+            or (current_metadata.st_dev, current_metadata.st_ino) != run_dir_identity):
+        return ["run dir cleanup failed"]
+    try:
         shutil.rmtree(target)
     except OSError:
         return ["run dir cleanup failed"]
     return []
 
 
-def _remove_created_run_dir(path: Path) -> bool:
+def _remove_created_run_dir(path: Path, run_dir_identity: tuple[int, int] | None) -> bool:
     """fresh_instance 失敗時只移除本次 mkdtemp 回傳的安全目錄。"""
     if path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX):
         return False
@@ -786,6 +812,8 @@ def _remove_created_run_dir(path: Path) -> bool:
     except OSError:
         return False
     if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    if run_dir_identity is None or (metadata.st_dev, metadata.st_ino) != run_dir_identity:
         return False
     try:
         shutil.rmtree(path)
