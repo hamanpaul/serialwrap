@@ -48,20 +48,8 @@ def _load(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _is_json_integer(_checker: Any, value: Any) -> bool:
-    """本專案要求版本欄位使用整數 token，不接受布林或 1.0 這類浮點 token。"""
-    return type(value) is int
-
-
-_STRICT_INTEGER_CHECKER = jsonschema.Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_json_integer)
-_StrictDraft202012Validator = jsonschema.validators.extend(
-    jsonschema.Draft202012Validator,
-    type_checker=_STRICT_INTEGER_CHECKER,
-)
-
-
 def _validator(name: str) -> jsonschema.Draft202012Validator:
-    return _StrictDraft202012Validator(_load(ACC / name))
+    return jsonschema.Draft202012Validator(_load(ACC / name))
 
 
 def _assert_schema_rejects_mutation(name: str, baseline: dict, mutation: Callable[[dict], None]) -> None:
@@ -183,6 +171,20 @@ def _mentions(errors: list[str], *tokens: str) -> bool:
     return any(all(token in error for token in tokens) for error in errors)
 
 
+def _date_time_format_checker() -> jsonschema.FormatChecker:
+    """補上此 venv 未安裝的 optional RFC3339 checker，供測試明確啟用 format assertion。"""
+    checker = jsonschema.FormatChecker()
+
+    @checker.checks("date-time", raises=(TypeError, ValueError))
+    def _valid_date_time(value: Any) -> bool:
+        if not isinstance(value, str):
+            return True
+        evidence_index.parse_iso(value)
+        return True
+
+    return checker
+
+
 # ---------------------------------------------------------------- G3 schema
 
 
@@ -237,13 +239,19 @@ def test_g3_scope_schema_rejects_schema_version_1():
     _assert_schema_rejects_mutation(SCOPE_SCHEMA, _scope_doc(), lambda doc: doc.update(schema_version=1))
 
 
-@pytest.mark.parametrize("schema_version", [True, 2.0], ids=["true", "float-two"])
-def test_g3_scope_schema_rejects_boolean_or_float_schema_version(schema_version):
+@pytest.mark.parametrize("schema_version", [True, False], ids=["true", "false"])
+def test_g3_scope_schema_rejects_boolean_schema_version(schema_version):
     _assert_schema_rejects_mutation(
         SCOPE_SCHEMA,
         _scope_doc(),
         lambda doc: doc.update(schema_version=schema_version),
     )
+
+
+def test_g3_scope_schema_accepts_numerically_equal_float_schema_version():
+    doc = _scope_doc()
+    doc["schema_version"] = 2.0
+    assert not list(_validator(SCOPE_SCHEMA).iter_errors(doc))
 
 
 @pytest.mark.parametrize("stage", ["0", "1A", "2.4", "3"])
@@ -300,8 +308,8 @@ def test_g3_validate_rejects_schema_version_1(tmp_path):
     assert _mentions(errors, "schema_version")
 
 
-@pytest.mark.parametrize("schema_version", [True, 2.0], ids=["true", "float-two"])
-def test_g3_validate_rejects_boolean_or_float_schema_version(tmp_path, schema_version):
+@pytest.mark.parametrize("schema_version", [True, False], ids=["true", "false"])
+def test_g3_validate_rejects_boolean_schema_version(tmp_path, schema_version):
     _baseline_must_be_clean(tmp_path)
 
     def mutate(scope: dict) -> None:
@@ -310,6 +318,15 @@ def test_g3_validate_rejects_boolean_or_float_schema_version(tmp_path, schema_ve
     idx, evidence_root = _install_scope(tmp_path / "case", scope_mutation=mutate)
     errors = _validate(idx, evidence_root)
     assert _mentions(errors, "schema_version")
+
+
+def test_g3_validate_accepts_numerically_equal_float_schema_version(tmp_path):
+    _baseline_must_be_clean(tmp_path)
+    idx, evidence_root = _install_scope(
+        tmp_path / "case",
+        scope_mutation=lambda scope: scope.update(schema_version=2.0),
+    )
+    assert _validate(idx, evidence_root) == []
 
 
 @pytest.mark.parametrize(
@@ -451,6 +468,65 @@ def test_g4_schemas_document_canonical_timestamp_format(name):
     """裁決附帶條件：逐字比對下，產生工具須固定輸出同一種 RFC 3339 格式，並寫在 schema 說明。"""
     description = _load(ACC / name)["$defs"]["Timestamp"]["description"]
     assert "utc_now_iso" in description and "+00:00" in description and "逐字" in description
+    assert "date-time format assertion" in description and "jsonio.parse_iso" in description
+
+
+@pytest.mark.parametrize("name", [SCOPE_SCHEMA, RECORD_SCHEMA])
+def test_timestamp_patterns_match_the_handwritten_validator(name):
+    timestamp = _load(ACC / name)["$defs"]["Timestamp"]
+    assert timestamp["pattern"] == evidence_index._RFC3339_TIMESTAMP_PATTERN
+    assert timestamp["format"] == "date-time"
+
+
+@pytest.mark.parametrize(
+    "name,document_factory,mutate",
+    [
+        (
+            SCOPE_SCHEMA,
+            _scope_doc,
+            lambda doc: doc["review"].update(approved_at="2026-02-30T00:00:00+00:00"),
+        ),
+        (
+            RECORD_SCHEMA,
+            _record_doc,
+            lambda doc: doc.update(approved_at="2026-02-30T00:00:00+00:00"),
+        ),
+    ],
+    ids=["scope-review", "review-record"],
+)
+def test_timestamp_schema_calendar_validity_requires_format_assertion(name, document_factory, mutate):
+    """標準 schema 未啟用 format assertion 時只檢查字形；日曆檢查另由 assertion 負責。"""
+    schema = _load(ACC / name)
+    baseline = document_factory()
+    assert not list(jsonschema.Draft202012Validator(schema).iter_errors(baseline))
+    mutated = copy.deepcopy(baseline)
+    mutate(mutated)
+    assert not list(jsonschema.Draft202012Validator(schema).iter_errors(mutated))
+    format_validator = jsonschema.Draft202012Validator(
+        schema,
+        format_checker=_date_time_format_checker(),
+    )
+    assert list(format_validator.iter_errors(mutated))
+
+
+@pytest.mark.parametrize(
+    "name,document_factory,mutate",
+    [
+        (
+            SCOPE_SCHEMA,
+            _scope_doc,
+            lambda doc: doc["review"].update(approved_at="2026-99-99T99:99:99+88:88"),
+        ),
+        (
+            RECORD_SCHEMA,
+            _record_doc,
+            lambda doc: doc.update(approved_at="2026-99-99T99:99:99+88:88"),
+        ),
+    ],
+    ids=["scope-review", "review-record"],
+)
+def test_timestamp_schema_rejects_out_of_range_components(name, document_factory, mutate):
+    _assert_schema_rejects_mutation(name, document_factory(), mutate)
 
 
 @pytest.mark.parametrize("decision", ["accepted", "rejected"])
@@ -488,13 +564,19 @@ def test_g4_record_schema_rejects_malformed_record(mutation):
     _assert_schema_rejects_mutation(RECORD_SCHEMA, _record_doc(), mutation)
 
 
-@pytest.mark.parametrize("schema_version", [True, False, 1.0], ids=["true", "false", "float-one"])
-def test_g4_record_schema_rejects_boolean_or_float_schema_version(schema_version):
+@pytest.mark.parametrize("schema_version", [True, False], ids=["true", "false"])
+def test_g4_record_schema_rejects_boolean_schema_version(schema_version):
     _assert_schema_rejects_mutation(
         RECORD_SCHEMA,
         _record_doc(),
         lambda doc: doc.update(schema_version=schema_version),
     )
+
+
+def test_g4_record_schema_accepts_numerically_equal_float_schema_version():
+    doc = _record_doc()
+    doc["schema_version"] = 1.0
+    assert not list(_validator(RECORD_SCHEMA).iter_errors(doc))
 
 
 # ---------------------------------------------------------------- G4 validate_legacy_scope
@@ -546,8 +628,8 @@ def test_g4_validate_rejects_record_that_is_not_an_exact_accepted_match(tmp_path
     assert _mentions(errors, reason)
 
 
-@pytest.mark.parametrize("schema_version", [True, False, 1.0], ids=["true", "false", "float-one"])
-def test_g4_validate_rejects_boolean_or_float_record_schema_version(tmp_path, schema_version):
+@pytest.mark.parametrize("schema_version", [True, False], ids=["true", "false"])
+def test_g4_validate_rejects_boolean_record_schema_version(tmp_path, schema_version):
     _baseline_must_be_clean(tmp_path)
     idx, evidence_root = _install_scope(
         tmp_path / "case",
@@ -555,3 +637,180 @@ def test_g4_validate_rejects_boolean_or_float_record_schema_version(tmp_path, sc
     )
     errors = _validate(idx, evidence_root)
     assert _mentions(errors, "review", "schema_version")
+
+
+def test_g4_validate_accepts_numerically_equal_float_schema_version(tmp_path):
+    _baseline_must_be_clean(tmp_path)
+    idx, evidence_root = _install_scope(
+        tmp_path / "case",
+        review_mutation=lambda record, _outer: record.update(schema_version=1.0),
+    )
+    assert _validate(idx, evidence_root) == []
+
+
+@pytest.mark.parametrize("location", ["outer-review", "review-record"])
+def test_g4_validate_rejects_out_of_range_timestamp_components(tmp_path, location):
+    _baseline_must_be_clean(tmp_path)
+    invalid_timestamp = "2026-99-99T99:99:99+88:88"
+    if location == "outer-review":
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            scope_mutation=lambda scope: scope["review"].update(approved_at=invalid_timestamp),
+        )
+    else:
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            review_mutation=lambda record, _outer: record.update(approved_at=invalid_timestamp),
+        )
+    errors = _validate(idx, evidence_root)
+    assert _mentions(errors, "review", "approved_at")
+
+
+@pytest.mark.parametrize("location", ["outer-review", "review-record"])
+def test_g4_validate_rejects_calendar_invalid_timestamp(tmp_path, location):
+    _baseline_must_be_clean(tmp_path)
+    invalid_timestamp = "2026-02-30T00:00:00+00:00"
+    if location == "outer-review":
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            scope_mutation=lambda scope: scope["review"].update(approved_at=invalid_timestamp),
+        )
+    else:
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            review_mutation=lambda record, _outer: record.update(approved_at=invalid_timestamp),
+        )
+    errors = _validate(idx, evidence_root)
+    assert _mentions(errors, "review", "approved_at")
+
+
+# ---------------------------------------------------------------- R2-02 畸形欄位不得中斷驗證
+
+
+_MALFORMED_VALUES = (None, True, 1, 1.5, "x", [], ["x"], {}, {"x": 1})
+_OBLIGATION_FIELDS = (
+    "key", "stage", "platform", "item_id", "source_refs", "required_scope",
+    "required_scope_sha256", "safety_invariant", "allowed_evidence",
+    "required_scope.case_ids", "allowed_evidence.kinds", "allowed_evidence.case_ids",
+)
+_MALFORMED_TARGETS = [
+    (group, field)
+    for group in ("legacy_obligation", "catalog_obligation")
+    for field in _OBLIGATION_FIELDS
+] + [
+    ("source", field) for field in ("source_id", "version", "snapshot")
+] + [
+    ("outer_review", field) for field in ("reviewer_id", "approved_at", "decision_ref", "record")
+] + [
+    ("review_record", field)
+    for field in (
+        "schema_version", "scope_sha256", "source_hashes", "reviewer_id",
+        "approved_at", "decision", "decision_ref",
+    )
+] + [("source_hashes", "element")]
+
+
+@pytest.fixture(scope="module")
+def malformed_field_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("malformed-legacy-scope")
+    index_path, evidence_root = _install_scope(root)
+    index = json.loads(index_path.read_bytes())
+    pointer = index["legacy_obligations"]["scope"]
+    scope_path = evidence_root / pointer["path"]
+    scope = json.loads(scope_path.read_bytes())
+    record_path = evidence_root / scope["review"]["record"]["path"]
+    record = json.loads(record_path.read_bytes())
+    return {
+        "index_path": index_path,
+        "evidence_root": evidence_root,
+        "index": index,
+        "scope_path": scope_path,
+        "scope": scope,
+        "record_path": record_path,
+        "record": record,
+    }
+
+
+def _mutate_malformed_target(scope: dict, record: dict, group: str, field: str, value: Any) -> None:
+    value = copy.deepcopy(value)
+    if group in {"legacy_obligation", "catalog_obligation"}:
+        row = _legacy_rows(scope)[0] if group == "legacy_obligation" else _catalog_row(scope)
+        if "." in field:
+            parent, child = field.split(".", 1)
+            row[parent][child] = value
+        else:
+            row[field] = value
+    elif group == "source":
+        scope["sources"][0][field] = value
+    elif group == "outer_review":
+        scope["review"][field] = value
+    elif group == "review_record":
+        record[field] = value
+    elif group == "source_hashes":
+        record["source_hashes"][0] = value
+    else:
+        raise AssertionError(f"unknown malformed-field target: {group}.{field}")
+
+
+def _write_malformed_candidate(template: dict, scope: dict, record: dict) -> None:
+    index = copy.deepcopy(template["index"])
+    scope_pointer = index["legacy_obligations"]["scope"]
+    review = scope.get("review")
+    if isinstance(review, dict):
+        record_pointer = review.get("record")
+        if isinstance(record_pointer, dict) and set(record_pointer) == {"path", "sha256"}:
+            _write_json(template["record_path"], record)
+            record_pointer["sha256"] = _file_sha256(template["record_path"])
+        else:
+            _write_json(template["record_path"], record)
+    else:
+        _write_json(template["record_path"], record)
+    _write_json(template["scope_path"], scope)
+    scope_pointer["sha256"] = _file_sha256(template["scope_path"])
+    _write_json(template["index_path"], index)
+
+
+def _is_intentionally_skipped_malformed_pair(group: str, field: str, value: Any) -> bool:
+    """略過欄位定義本身接受的值；註記列在此函式的分支中。"""
+    if field == "safety_invariant" and value is True:
+        return True  # safety_invariant 的 true 是合法布林。
+    if group == "legacy_obligation" and field == "item_id" and value is None:
+        return True  # G3 明定 legacy 列的 item_id 必須是 null。
+    if group == "source" and field == "version" and value == "x":
+        return True  # version 只要求非空字串。
+    if group == "outer_review" and field in {"reviewer_id", "decision_ref"} and value == "x":
+        return True  # 這兩欄只要求非空字串。
+    if group == "review_record" and field in {"reviewer_id", "decision_ref"} and value == "x":
+        return True  # 這兩欄只要求非空字串。
+    if group == "review_record" and field == "schema_version" and not isinstance(value, bool) and value in (1, 1.0):
+        return True  # Draft 2020-12 數值語意接受 1 與 1.0。
+    return False
+
+
+def test_malformed_field_types_fixture_baseline_is_clean(malformed_field_template):
+    assert _validate(
+        malformed_field_template["index_path"],
+        malformed_field_template["evidence_root"],
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "group,field",
+    _MALFORMED_TARGETS,
+    ids=[f"{group}.{field}" for group, field in _MALFORMED_TARGETS],
+)
+def test_malformed_field_types_never_raise(malformed_field_template, group, field):
+    template = malformed_field_template
+    for value in _MALFORMED_VALUES:
+        if _is_intentionally_skipped_malformed_pair(group, field, value):
+            continue
+        scope = copy.deepcopy(template["scope"])
+        record = copy.deepcopy(template["record"])
+        record["scope_sha256"] = _json_sha256({key: item for key, item in scope.items() if key != "review"})
+        _mutate_malformed_target(scope, record, group, field, value)
+        _write_malformed_candidate(template, scope, record)
+        try:
+            errors = _validate(template["index_path"], template["evidence_root"])
+        except Exception as exc:
+            pytest.fail(f"{group}.{field}={value!r} made validate_legacy_scope raise {type(exc).__name__}: {exc}")
+        assert errors, f"{group}.{field}={value!r} must return a non-empty error list"

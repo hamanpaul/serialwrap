@@ -49,10 +49,12 @@ STAGES = ("0", "1A", "1B", "2.1", "2.2", "2.3", "2.4", "3")
 PLATFORMS = ("linux", "windows")
 RESULTS = ("PASS", "FAIL", "XFAIL", "SKIP", "INFRA_ERROR", "INSUFFICIENT", "XPASS")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_RFC3339_TIMESTAMP = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+_RFC3339_TIMESTAMP_PATTERN = (
+    r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T"
+    r"([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(\.[0-9]+)?(Z|[+-]((0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]))$"
 )
+_RFC3339_TIMESTAMP = re.compile(_RFC3339_TIMESTAMP_PATTERN)
 _SHA1 = re.compile(r"^[0-9a-f]{40}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _RC_TAG = re.compile(r"^v1\.0\.0-rc\.([1-9][0-9]*)$")
@@ -1989,6 +1991,11 @@ def _json_sha256(value: Any) -> str:
     return _sha256_bytes(dumps_compact(value).encode("utf-8"))
 
 
+def _json_number_equals(value: Any, expected: int) -> bool:
+    """依 JSON 數值語意比對整數值，同時排除 Python 的布林子類型。"""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value == expected
+
+
 def _source_inventory_obligations(
     sources_by_id: Mapping[str, Mapping[str, Any]],
     *,
@@ -2089,7 +2096,7 @@ def validate_legacy_scope(
     if set(scope) != expected_fields:
         return ["legacy scope root fields are invalid"]
     scope_version = scope.get("schema_version")
-    if type(scope_version) is not int or scope_version != 2:
+    if not _json_number_equals(scope_version, 2):
         return ["legacy scope schema_version is invalid"]
     if scope.get("exit_catalog_sha256") != _catalog_digest():
         errors.append("legacy scope is bound to a different exit catalog")
@@ -2172,14 +2179,15 @@ def validate_legacy_scope(
                 if source_ref not in sources_by_id:
                     errors.append(f"legacy obligation {key} has an unresolved source_ref")
         scope_body = obligation.get("required_scope")
-        if (
-            not isinstance(scope_body, dict)
-            or set(scope_body) != {"case_ids"}
-            or not isinstance(scope_body.get("case_ids"), list)
-            or not scope_body["case_ids"]
-            or any(not isinstance(case_id, str) or not case_id for case_id in scope_body["case_ids"])
-            or len(set(scope_body["case_ids"])) != len(scope_body["case_ids"])
-        ):
+        scope_body_valid = (
+            isinstance(scope_body, dict)
+            and set(scope_body) == {"case_ids"}
+            and isinstance(scope_body.get("case_ids"), list)
+            and bool(scope_body["case_ids"])
+            and all(isinstance(case_id, str) and case_id for case_id in scope_body["case_ids"])
+            and len(set(scope_body["case_ids"])) == len(scope_body["case_ids"])
+        )
+        if not scope_body_valid:
             errors.append(f"legacy obligation {key} has invalid required_scope")
         elif _json_sha256(scope_body) != obligation.get("required_scope_sha256"):
             errors.append(f"legacy obligation {key} required_scope_sha256 mismatch")
@@ -2198,7 +2206,7 @@ def validate_legacy_scope(
             or len(set(allowed["case_ids"])) != len(allowed["case_ids"])
         ):
             errors.append(f"legacy obligation {key} has invalid allowed_evidence")
-        elif scope_body and allowed["case_ids"] != scope_body.get("case_ids"):
+        elif scope_body_valid and allowed["case_ids"] != scope_body.get("case_ids"):
             errors.append(f"legacy obligation {key} allowed_evidence cases differ from required_scope")
 
     expected: dict[str, tuple[ExitItem, str]] = {}
@@ -2321,7 +2329,7 @@ def validate_legacy_scope(
                     errors.append("legacy review attachment fields are invalid")
                 else:
                     record_version = record_doc.get("schema_version")
-                    if type(record_version) is not int or record_version != 1:
+                    if not _json_number_equals(record_version, 1):
                         errors.append("legacy review attachment schema_version is invalid")
                     if record_doc.get("reviewer_id") != review.get("reviewer_id"):
                         errors.append("legacy review record reviewer_id does not match the outer review")
