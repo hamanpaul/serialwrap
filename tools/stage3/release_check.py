@@ -3,6 +3,9 @@
 若 PTY 持有者遭 SIGKILL、而 PTY master 仍保持開啟，核心可能留下 TIOCEXCL：
 後續 open 仍回 EBUSY，但 `/proc/locks` 沒有 flock 記錄，程序掃描也找不到持有者。
 此狀況必須判為 held；先關閉殘留的 PTY master，或對該 session 重新 attach，再重跑釋放檢查。
+
+POSIX 下 root 或具 CAP_SYS_ADMIN 有效能力時，TIOCEXCL 不能單獨證明釋放；改查 TIOCGEXCL 與 flock。
+此分支尚未實測驗證，故在 `ROOT_DEVICE_PROBE_VERIFIED` 啟用前，沒有持有證據時回 unknown。
 """
 
 from __future__ import annotations
@@ -90,7 +93,7 @@ _COM_PATH = re.compile(r"(?:\\\\\.\\)?COM[1-9][0-9]*", re.IGNORECASE)
 # 前提證據：Python 側由 tests/test_stage0_uart_exclusive.py 在 PTY 實測 FLOCK；Rust 側由
 # crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 順序及 crates/sw-pal conformance 鎖定。
 PRODUCT_DEVICE_FLOCK = True
-# gb10 沒有 root 實測環境；只有受控反例，故驗證前 root 下不可判 released。
+# 目前沒有 root 或具 CAP_SYS_ADMIN 的實測環境；只有受控反例，故驗證前該分支不可判 released。
 ROOT_DEVICE_PROBE_VERIFIED = False
 TIOCGEXCL = 0x80045440
 
@@ -129,14 +132,15 @@ def _valid_endpoint(value: object) -> bool:
     assert isinstance(value, str)
     if value.startswith("unix://") or (posixpath.isabs(value) or ntpath.isabs(value)):
         return _valid_unix_path(value)
-    parsed = urlsplit(value)
-    if parsed.scheme.lower() != "tcp" or not parsed.hostname:
-        return False
-    if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
-        return False
     try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
         port = parsed.port
     except ValueError:
+        return False
+    if parsed.scheme.lower() != "tcp" or not hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
         return False
     return port is not None and 1 <= port <= 65535
 
@@ -193,9 +197,42 @@ class PosixProbe:
         self._open = os.open
         self._close = os.close
         self._geteuid = getattr(os, "geteuid", lambda: -1)
+        self._cap_eff = self._read_cap_eff
         self._ioctl = self._call_ioctl
         self._flock = self._call_flock
         self._kill = os.kill
+
+    def _read_cap_eff(self) -> int | None:
+        """讀取本程序的有效 capability bitset；無法確認時回傳 None。"""
+        try:
+            lines = Path(self._PROC_ROOT, "self", "status").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return None
+        values = [line.partition(":")[2].strip() for line in lines if line.startswith("CapEff:")]
+        if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]+", values[0]):
+            return None
+        try:
+            return int(values[0], 16)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _status_effective_uid(proc_dir: str) -> int | None:
+        """讀取程序 status 的 Uid 第二欄；缺欄或格式不符時不可用來排除。"""
+        try:
+            lines = Path(proc_dir, "status").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return None
+        rows = [line.split() for line in lines if line.startswith("Uid:")]
+        if len(rows) != 1 or len(rows[0]) != 5:
+            return None
+        try:
+            values = [int(value, 10) for value in rows[0][1:]]
+        except ValueError:
+            return None
+        if any(value < 0 for value in values):
+            return None
+        return values[1]
 
     @staticmethod
     def _call_ioctl(fd: int, request: int, arg: object = 0, mutate: bool = True) -> object:
@@ -338,6 +375,8 @@ class PosixProbe:
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
+            if pid == os.getpid():
+                continue
             proc_dir = os.path.join(self._PROC_ROOT, entry.name)
             matched = False
             exe_unreadable = False
@@ -350,6 +389,7 @@ class PosixProbe:
                     matched = True
             except (FileNotFoundError, ProcessLookupError):
                 exe_missing = True
+                exe_unreadable = True
             except PermissionError:
                 exe_unreadable = True
             except OSError:
@@ -373,11 +413,11 @@ class PosixProbe:
                 if not argument:
                     continue
                 candidate = os.fsdecode(argument)
-                if not candidate.casefold().endswith(".py"):
-                    continue
                 if posixpath.isabs(candidate):
                     resolved = os.path.realpath(candidate)
                 else:
+                    if not candidate.casefold().endswith(".py"):
+                        continue
                     if cwd is None:
                         try:
                             cwd = os.readlink(os.path.join(proc_dir, "cwd"))
@@ -395,8 +435,16 @@ class PosixProbe:
 
             if matched:
                 found.add(pid)
+            elif exe_unreadable:
+                effective_uid = self._status_effective_uid(proc_dir)
+                try:
+                    current_euid = self._geteuid()
+                except OSError:
+                    current_euid = None
+                if effective_uid is None or current_euid is None or effective_uid == current_euid:
+                    unreadable = True
             elif (
-                (cmdline_unreadable and (exe_unreadable or exe_missing or self._is_script_interpreter(exe_path)))
+                (cmdline_unreadable and (exe_missing or self._is_script_interpreter(exe_path)))
                 or script_argument_unresolved
             ):
                 unreadable = True
@@ -434,7 +482,10 @@ class PosixProbe:
     def endpoint_connectable(self, endpoint: str) -> bool | None:
         if not _valid_endpoint(endpoint):
             return None
-        parsed = urlsplit(endpoint)
+        try:
+            parsed = urlsplit(endpoint)
+        except ValueError:
+            return None
         if parsed.scheme.lower() == "tcp":
             if not parsed.hostname:
                 return None
@@ -561,6 +612,14 @@ class PosixProbe:
     def device_exclusive_open(self, path: str) -> bool | None:
         if not _valid_device_path(path) or not posixpath.isabs(path):
             return None
+        euid = self._geteuid()
+        if euid == 0:
+            privileged = True
+        else:
+            cap_eff = self._cap_eff()
+            if cap_eff is None:
+                return None
+            privileged = bool(cap_eff & (1 << 21))
         flags = os.O_RDWR | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = self._open(path, flags)
@@ -569,7 +628,7 @@ class PosixProbe:
                 return False
             return None
         try:
-            if self._geteuid() != 0:
+            if not privileged:
                 try:
                     import fcntl
 
@@ -832,17 +891,18 @@ class WindowsProbe:
     def endpoint_connectable(self, endpoint: str) -> bool | None:
         if not _valid_endpoint(endpoint):
             return None
-        parsed = urlsplit(endpoint)
-        if parsed.scheme.lower() != "tcp" or not parsed.hostname:
-            return None
         try:
+            parsed = urlsplit(endpoint)
+            hostname = parsed.hostname
             port = parsed.port
         except ValueError:
+            return None
+        if parsed.scheme.lower() != "tcp" or not hostname:
             return None
         if port is None:
             return None
         try:
-            with socket.create_connection((parsed.hostname, port), timeout=self._SOCKET_TIMEOUT_S):
+            with socket.create_connection((hostname, port), timeout=self._SOCKET_TIMEOUT_S):
                 return True
         except socket.timeout:
             return None
@@ -937,8 +997,12 @@ def capture_pre_stop(
     clock: Callable[[], float] = time.monotonic,
 ) -> PreStopSnapshot:
     """在停止 A 前取得程序樹與需釋放資源的快照。"""
+    if endpoint is not None and not _valid_endpoint(endpoint):
+        raise _release_unconfirmed(f"daemon status 的端點路徑不合法：{endpoint}")
+    endpoints = _unique(((endpoint,) if endpoint is not None else ()) + tuple(spec.endpoints))
+
     argv = [str(cli_exe)]
-    if endpoint:
+    if endpoint is not None:
         argv.extend(("--endpoint", endpoint))
     argv.extend(("daemon", "status"))
     try:
@@ -964,9 +1028,9 @@ def capture_pre_stop(
     if result.rc == 2:
         if status_doc is None or status_doc.get("error_code") != "SOCKET_ERROR":
             raise _release_unconfirmed("daemon status 不是可確認的 SOCKET_ERROR")
-        if not spec.endpoints:
+        if not endpoints:
             raise _release_unconfirmed("daemon status 失敗且沒有端點可確認 daemon 已停止")
-        for item in spec.endpoints:
+        for item in endpoints:
             if not _valid_endpoint(item):
                 raise _release_unconfirmed(f"daemon status 的端點路徑不合法：{item}")
             state = _safe_probe(selected_probe, "endpoint_connectable", item)
@@ -982,14 +1046,16 @@ def capture_pre_stop(
     else:
         raise _release_unconfirmed("daemon status 無法解析或回報失敗")
 
-    base_paths = tuple(os.path.realpath(os.fspath(path)) for path in (daemon_exe, *entry_scripts))
+    base_paths = tuple(os.path.realpath(str(path)) for path in (daemon_exe, *entry_scripts))
     if not base_paths:
         raise _release_unconfirmed("daemon 執行檔比對路徑為空")
 
     descendants: tuple[int, ...] = ()
     observed_images: tuple[str, ...] = ()
     if daemon_pid is not None:
-        for item in spec.endpoints:
+        if not endpoints:
+            raise _release_unconfirmed("daemon status 已知，但沒有端點可進行正向對照")
+        for item in endpoints:
             if not _valid_endpoint(item):
                 raise _release_unconfirmed(f"daemon status 正向對照端點路徑不合法：{item}")
             connected = _safe_probe(selected_probe, "endpoint_connectable", item)
@@ -1017,7 +1083,7 @@ def capture_pre_stop(
         daemon_pid=daemon_pid,
         descendant_pids=descendants,
         match_paths=match_paths,
-        endpoints=tuple(spec.endpoints),
+        endpoints=endpoints,
         device_paths=tuple(spec.device_paths),
         lock_paths=tuple(spec.lock_paths),
         captured_at=clock(),
@@ -1033,16 +1099,17 @@ def snapshot_from_endpoints(
 ) -> PreStopSnapshot:
     """建立 L1.5 快照；合併 manifest 與 suite adapter 的端點資料。"""
     evidence_gaps: tuple[str, ...] = ()
+    missing_document = endpoints_json is None
     try:
-        document = (
-            json.loads(Path(endpoints_json).read_text(encoding="utf-8"))
-            if endpoints_json is not None
-            else {}
-        )
+        if endpoints_json is None:
+            document = {}
+            evidence_gaps = ("<endpoints.json:none>",)
+        else:
+            document = json.loads(Path(endpoints_json).read_text(encoding="utf-8"))
     except FileNotFoundError:
         document = {}
-        if endpoints_json is not None:
-            evidence_gaps = (str(endpoints_json),)
+        missing_document = True
+        evidence_gaps = (str(endpoints_json),)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise _release_unconfirmed(f"endpoints.json 無法讀取：{exc}") from exc
     if not isinstance(document, dict):
@@ -1050,6 +1117,8 @@ def snapshot_from_endpoints(
 
     merged: dict[str, tuple[str, ...]] = {}
     for key in ("endpoints", "device_paths", "lock_paths"):
+        if not missing_document and key not in document:
+            raise _release_unconfirmed(f"endpoints.json 缺少必要欄位：{key}")
         supplied = document.get(key, [])
         if not isinstance(supplied, list) or any(not isinstance(value, str) or not value for value in supplied):
             raise _release_unconfirmed(f"endpoints.json 的 {key} 必須是字串清單且不得含空值")

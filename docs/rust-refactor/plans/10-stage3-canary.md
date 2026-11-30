@@ -1323,14 +1323,15 @@ def capture_pre_stop(cli_exe: Path, env: Mapping[str, str], spec: ReleaseSpec, *
     # endpoint 對應 manifest 頂層 endpoint，非 None 時 argv 為 [cli, "--endpoint", endpoint, "daemon", "status"]；
     # status_timeout_s 只作為 runner 的 timeout，argv 不帶 --timeout。entry_scripts 只放 daemon.entry 中位於 bundle 內的路徑
     # （Windows Python daemon 含 py/python.exe；不得含 bundle 外的系統直譯器）。
-def snapshot_from_endpoints(endpoints_json: Path, spec: ReleaseSpec, *, match_paths: Sequence[str],
+def snapshot_from_endpoints(endpoints_json: Path | None, spec: ReleaseSpec, *, match_paths: Sequence[str],
                             clock: Callable[[], float] = time.monotonic) -> PreStopSnapshot
     # L1.5：func-test 自管 daemon，suite 結束時 daemon 已停；daemon_pid=None，endpoints／device_paths／lock_paths 取 spec 與
-    # suite adapter 寫的 endpoints.json（{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}，Task 5B）之聯集（保序去重）
+    # suite adapter 寫的 endpoints.json（{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}，Task 5B）之聯集（保序去重）；
+    # None 或缺檔記 evidence gap（None 的 target 固定為 <endpoints.json:none>），存在檔案必須包含三個字串陣列欄位。
 def verify_released(snap: PreStopSnapshot, spec: ReleaseSpec, *, probe: ReleaseProbe | None = None,
                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> ReleaseResult
-PRODUCT_DEVICE_FLOCK: bool = True   # 產品（A 側 Python、B 側 Rust）在裝置 fd 上取 flock(LOCK_EX|LOCK_NB) 的前提；False 時 root 下 device_exclusive 一律 unknown
-ROOT_DEVICE_PROBE_VERIFIED: bool = False   # root 下的 TIOCGEXCL／flock 判定經實測驗證後才改 True；之前 root 下沒有持有證據時判 unknown
+PRODUCT_DEVICE_FLOCK: bool = True   # 產品（A 側 Python、B 側 Rust）在裝置 fd 上取 flock(LOCK_EX|LOCK_NB) 的前提；False 時 root 或具 CAP_SYS_ADMIN 下 device_exclusive 一律 unknown
+ROOT_DEVICE_PROBE_VERIFIED: bool = False   # root 或具 CAP_SYS_ADMIN 下的 TIOCGEXCL／flock 判定經實測驗證後才改 True；之前該類程序沒有持有證據時判 unknown
 TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）；Python termios 沒有此常數
 ```
 
@@ -1341,6 +1342,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
   - TIMEOUT、INVALID_ENDPOINT、空 stdout、rc=1、逾時等其餘情況一律 `HARNESS_RELEASE_UNCONFIRMED`。
   - 產品實測（2026-11-30，Rust CLI）：daemon 沒在跑時 rc=2、stdout 是一行 `{"error_code":"SOCKET_ERROR","message":…,"ok":false}`；daemon 卡住時同樣 rc=2，內容是 `TIMEOUT`。
 - **停 A 之前的正向對照**：`daemon_pid` 已知時，每個端點必須連得上、每個鎖必須取不到，`descendants`／`process_images` 必須可讀，否則 `HARNESS_RELEASE_UNCONFIRMED`。目的是避免路徑寫錯時檢查空轉而放行。
+- `capture_pre_stop` 的 endpoint 非 None 時，該實際 status 端點先於 `spec.endpoints` 保序去重後同時納入停前正向對照與停後快照；endpoint 為 None 時只用 `spec.endpoints`。daemon PID 已知但兩者皆無端點時，正向對照必須以 `HARNESS_RELEASE_UNCONFIRMED` 結束。
 - `match_paths` 依序去重：`daemon_exe` 的 realpath、`entry_scripts` 的 realpath、`process_images(daemon_pid)`。L2/L3 的 daemon 實際從 `versions/<v>/bin` 執行，只比對 bundle 內路徑會漏掉殘留 daemon。
 - **路徑合法性**（與執行 host 無關）：
   - 鎖路徑、unix 端點路徑必須是 POSIX 或 Windows 的絕對路徑，不得以 `~` 開頭，也不得含 `{`、`}`；`unix://` 前綴依 SC-10 去掉後再判斷。
@@ -1351,7 +1353,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 - **L1.5 證據缺口**：suite adapter 的端點清單檔（Task 5B 寫的 endpoints.json）缺檔時，`evidence_gaps` 記其路徑，每項產生一個 name 為 endpoint、target 為該路徑、status 為 unknown 的 `CheckOutcome`，detail 寫明缺檔；格式錯誤則 `HARNESS_RELEASE_UNCONFIRMED`。
 - **SPEC-GAP**：
   - L1.5 使用 docker 時，PID namespace 與路徑以哪一側為準，延到 T5B 決定；T4 先只支援 host。
-  - root／CAP_SYS_ADMIN 下的 TIOCEXCL 與 flock 判定只有受控反例，沒有實測（gb10 沒有 sudo），待 a250113 或有 root 的 runner 驗證。驗證完成前 `ROOT_DEVICE_PROBE_VERIFIED` 維持 False：release gate 的 L1.5／L2 若以 root 執行，沒有持有證據時 `device_exclusive` 判 unknown，有持有證據時判 held，永不判 released。
+  - root 或具 CAP_SYS_ADMIN 權限時的 TIOCEXCL 與 flock 判定只有受控反例，沒有實測（目前沒有 root 實測環境），待 a250113 或具 root／CAP_SYS_ADMIN 權限的 runner 驗證。驗證完成前 `ROOT_DEVICE_PROBE_VERIFIED` 維持 False：release gate 的 L1.5／L2 若以 root 或具 CAP_SYS_ADMIN 權限執行，沒有持有證據時 `device_exclusive` 判 unknown，有持有證據時判 held，永不判 released。
 - **殘留 TIOCEXCL**（2026-11-30 實測）：持有者被 SIGKILL 而 pty master 仍開著時，TIOCEXCL 旗標殘留，新 open 仍是 EBUSY，`/proc/locks` 卻是空的、也掃不到持有者。此時判 held（fail closed），與 B 也開不了裝置的事實一致。處理方式是先關閉殘留的 pty master，或對該 session 重新 attach；`release_check` 的 docstring 與 T17 runbook 都須寫明。
 
 判定規則（每次輪詢全部重測；全部 `released` 即提早結束；逾 `spec.timeout_s` 以最後一次結果為準）：
@@ -1364,7 +1366,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 | `endpoint`（每個） | `endpoint_connectable is False` | `True` | `None`（例如連線逾時） |
 | `lock`（每個） | `lock_acquirable is True` | `False` | `None` |
 | `device_holders`（probe 支援時，每個；WindowsProbe 不支援） | `((), 0)`；或 `((), n>0)` 且 `spec.accept_unreadable_holders` | pids 非空（即使設了 accept） | `None`；或 `unreadable>0` 且未設 `accept_unreadable_holders`（部分掃描不是安全證明，§6.2） |
-| `device_exclusive`（`spec.device_open_probe` 為 True，每個） | `True`（root 下另需 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 皆為 True） | `False`（Windows：5 或 32；POSIX：EBUSY、flock 被持有，或 root 下 TIOCGEXCL=1） | `None`（裝置不存在、權限或其他錯誤；root 下讀不到 TIOCGEXCL、`ROOT_DEVICE_PROBE_VERIFIED` 為 False，或 `PRODUCT_DEVICE_FLOCK` 為 False） |
+| `device_exclusive`（`spec.device_open_probe` 為 True，每個） | `True`（root 或具 CAP_SYS_ADMIN 權限時另需 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 皆為 True） | `False`（Windows：5 或 32；POSIX：EBUSY、flock 被持有，或 root／CAP_SYS_ADMIN 下 TIOCGEXCL=1） | `None`（裝置不存在、權限或其他錯誤；root／CAP_SYS_ADMIN 下讀不到 TIOCGEXCL、`ROOT_DEVICE_PROBE_VERIFIED` 為 False，或 `PRODUCT_DEVICE_FLOCK` 為 False） |
 
 `released = all(c.status == "released")`；**任何 `unknown` 即 `released=False`**。每個 `device_holders` outcome 的 `detail` 記 `unreadable=<n>` 與 `accept_unreadable_holders=<bool>`，Task 6 原樣寫入報告。
 
@@ -1377,11 +1379,12 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
     - `/proc` 掛載帶 `hidepid=` 且值不是 0／off 時，或讀不到 mountinfo 時，`descendants`、`pids_by_exe`、`device_holders` 一律回 None。
     - `pid_alive` 遇到 ENOENT 以 `kill(pid, 0)` 複核：ESRCH 判 False，EPERM 或成功判 True。
     - `pids_by_exe`、`process_images` 去掉 exe 的 ` (deleted)` 尾綴後比對。
+    - `pids_by_exe` 讀不到 `/proc/<pid>/exe` 時先比對 cmdline；cmdline 不相符後，只有 `Uid:` 第二欄有效 UID 與本程序不同才能安全排除該 PID（harness 以自己的 UID 啟動 A、B daemon，非 root harness 無法啟動其他 UID 的程序）；UID 相同、status 不可讀或格式錯誤都使程序掃描結果回 unknown。
     - `lock_acquirable` 不得以 `O_CREAT` 開檔。
     - `endpoint_connectable` 遇到 `unix://` 加相對路徑時回 None。
-    - `device_exclusive_open` 開檔成功後：
-      - 非 root：再試 `flock(LOCK_EX|LOCK_NB)`，EWOULDBLOCK 判 False；
-      - root：TIOCEXCL 擋不住 open，改讀 TIOCGEXCL，值為 1 判 False；接著試 flock，EWOULDBLOCK 判 False。都沒有持有證據時，只有 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 都為 True 才判 True，否則回 None。讀不到 TIOCGEXCL 也回 None。
+    - `device_exclusive_open` 以 euid 為 0 或 `/proc/self/status` 的 `CapEff` 第 21 位（CAP_SYS_ADMIN）選擇可繞過 TIOCEXCL 的分支；非 root 且 `CapEff` 讀不到或格式錯誤時回 unknown。開檔成功後：
+      - 未具 root 或 CAP_SYS_ADMIN 權限：再試 `flock(LOCK_EX|LOCK_NB)`，EWOULDBLOCK 判 False；
+      - root 或具 CAP_SYS_ADMIN 權限：TIOCEXCL 擋不住 open，改讀 TIOCGEXCL，值為 1 判 False；接著試 flock，EWOULDBLOCK 判 False。都沒有持有證據時，只有 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 都為 True 才判 True，否則回 None。讀不到 TIOCGEXCL 也回 None。
     - 實測（2026-11-30）：持有者被 SIGKILL 而 pty master 仍開著時，TIOCEXCL 旗標殘留、新 open 仍是 EBUSY，此時判 held，與 B 也開不了裝置的事實一致。
   - `WindowsProbe`：
     - 端點逾時為 5 s（Windows 連到已關閉的 loopback 埠常要約 2 s 才被拒）；逾時仍判 unknown。
@@ -4385,7 +4388,7 @@ fixtures 檔：`crates/sw-proto/tests/fixtures/stage3_retired_python_daemon.json
 
 | 文件 | 必含段落 |
 |---|---|
-| `stage3-runbook.md` | 必要順序：M0／S3-E／a250113 交接確認→OD-109 報告與歷史唯讀核對、保全原報告（S0 項僅依自己的既有 target 處理）→RC 前全部產品／工具／版號／安裝文件定案→hosted 建／pack／上傳退役形狀 RC 及下載驗證→同 CLI A 配對包→begin-round 建共同候選輪次→以同一 ID 凍結兩平台 target（bundle／runtime／archive／目錄／legacy scope SHA、contract／tool／case 鎖、逐出口分母鎖快照及 SHA）→產生並在各 runner 執行前封存 run-context→將既有 OD-109 報告以 od09-freeze kind 分 linux／windows ingest S3-OD09-ALL-FROZEN→docker L1.5 前置→兩平台 L1／完整 L1.5 A/B→L2 A/B 含破壞集→P0＋P1＋remote 及所有必要 native→兩平台 D0～D8→依 §0.4 先保全非公開原始包、以原生 kind ingest 全部公開必要證據，拒收原始資料／機敏內容，乾淨 hosted checkout 可獨立重驗→BO-P9-19 確認必要斷言的公開替代驗證已成立，無可核驗來源則阻擋→stage_status(3) 與 legacy_status 都 PASS（以正式清冊驗 B5 全義務）→核准前確認 main 保護與該 artifact 無未合併 FAIL PR、所有已核實 FAIL 已先獨立合併→BO-P9-13 退役裁決→對原 RC archive release verify／verify-archive／資產重驗→hosted 完整歷史對全部既有 RC tags 驗 index 只增→promote 前再次確認無未合併 FAIL PR→promote 同位元組→下載重驗。任何已核實 FAIL（含 restricted）立即產生／保全 entry，以只追加該 entry 的獨立 PR 先合併 main，同 artifact 其他證據 PR、核准／promote 均在其後；依 A5 重建 rc.N+1、開新共同輪次並重設兩平台 target、全套重跑；未變平台舊 entry／舊原始報告亦不得沿用。不得重新 freeze 歷史 OD-09；既有 Stage 1B 最早候選 S1B-L3-MIXED-48H-WINDOWS 只供歷史時序核對。Canary 選配流程另附錄，1.0.0 不跑長跑。T4 交接（2026-11-30 編排者裁決）：A→B 釋放檢查遇到殘留 TIOCEXCL（持有者被 SIGKILL 而 pty master 仍開著；新 open 是 EBUSY、`/proc/locks` 是空的）時判 held，runbook 須寫明先關閉殘留的 pty master，或對該 session 重新 attach 後再重跑釋放檢查；以 root 執行的 L1.5／L2 在 root 判定驗證完成前，`device_exclusive` 不會判 released |
+| `stage3-runbook.md` | 必要順序：M0／S3-E／a250113 交接確認→OD-109 報告與歷史唯讀核對、保全原報告（S0 項僅依自己的既有 target 處理）→RC 前全部產品／工具／版號／安裝文件定案→hosted 建／pack／上傳退役形狀 RC 及下載驗證→同 CLI A 配對包→begin-round 建共同候選輪次→以同一 ID 凍結兩平台 target（bundle／runtime／archive／目錄／legacy scope SHA、contract／tool／case 鎖、逐出口分母鎖快照及 SHA）→產生並在各 runner 執行前封存 run-context→將既有 OD-109 報告以 od09-freeze kind 分 linux／windows ingest S3-OD09-ALL-FROZEN→docker L1.5 前置→兩平台 L1／完整 L1.5 A/B→L2 A/B 含破壞集→P0＋P1＋remote 及所有必要 native→兩平台 D0～D8→依 §0.4 先保全非公開原始包、以原生 kind ingest 全部公開必要證據，拒收原始資料／機敏內容，乾淨 hosted checkout 可獨立重驗→BO-P9-19 確認必要斷言的公開替代驗證已成立，無可核驗來源則阻擋→stage_status(3) 與 legacy_status 都 PASS（以正式清冊驗 B5 全義務）→核准前確認 main 保護與該 artifact 無未合併 FAIL PR、所有已核實 FAIL 已先獨立合併→BO-P9-13 退役裁決→對原 RC archive release verify／verify-archive／資產重驗→hosted 完整歷史對全部既有 RC tags 驗 index 只增→promote 前再次確認無未合併 FAIL PR→promote 同位元組→下載重驗。任何已核實 FAIL（含 restricted）立即產生／保全 entry，以只追加該 entry 的獨立 PR 先合併 main，同 artifact 其他證據 PR、核准／promote 均在其後；依 A5 重建 rc.N+1、開新共同輪次並重設兩平台 target、全套重跑；未變平台舊 entry／舊原始報告亦不得沿用。不得重新 freeze 歷史 OD-09；既有 Stage 1B 最早候選 S1B-L3-MIXED-48H-WINDOWS 只供歷史時序核對。Canary 選配流程另附錄，1.0.0 不跑長跑。T4 交接（2026-11-30 編排者裁決）：A→B 釋放檢查遇到殘留 TIOCEXCL（持有者被 SIGKILL 而 pty master 仍開著；新 open 是 EBUSY、`/proc/locks` 是空的）時判 held，runbook 須寫明先關閉殘留的 pty master，或對該 session 重新 attach 後再重跑釋放檢查；以 root 或具 CAP_SYS_ADMIN 權限執行的 L1.5／L2 在這類權限模式的判定驗證完成前，`device_exclusive` 不會判 released |
 | `sequential-ab.md` | manifest 欄位說明與 L1.5／L2／L3 範本；三個 suite adapter 的實際呼叫；A→B 釋放驗證失敗的處置（不得手動略過、不得改 `release.timeout_s` 後重跑同一 run_id）；`HARNESS_ARTIFACT_MISMATCH` 的意義；L3 必須 on-demand、明確 endpoint、無外部監管的故障保留；破壞性案例的 `authorization`；Windows com0com 實例的 `test_device_allowlist`；複驗須事前在 manifest 宣告；T6 彩排完整原始報告／附件限非公開位置保全原 hash，公開只收 §0.4 允許資料與來源 ID／雙 hash／責任 ID，明列 T6 程序檢查及 BO-P9-19 的隔離 ingest 前提 |
 | `canary.md` | OD-113 選配／參考附錄，預設不擋發布；重大架構變動或穩定性疑慮時由擁有者明定角色與適用候選，再按 T1／T14 凍結；部署範圍：**Windows 只部署在單人使用的測試工作站**（OD-12：整機本機使用者皆可信，多人共用機在完成多使用者授權前不得部署；文件不得宣稱「同使用者隔離」）；Linux：systemd user service 範本（`ExecStart=/usr/bin/python3 -m tools.stage3 canary collect …`）；Windows：`py -3 sw-canary.pyz collect …` 以工作排程器「登入時」觸發的建立步驟；凍結前列出 Canary 期間所有時區／DST 變更（`utc_offset_changes`）；計畫性重啟前必寫 `canary note`；事故分診表（kind → 必查證據 → 允許的 resolution，含 `harvest_integrity` 與自動 `safety_violation`）；工作站必須以 Stage 3 target 的 release archive 原樣安裝、安裝目錄不得放任何額外檔案（旁載 DLL、替換資產），部署後第一次 `collect --once` 即比對 snapshot 的 `bundle_tree_sha256`／`runtime_tree_sha256` 與 `evidence status` 顯示的 target 值，不同即重新安裝——內容指紋不同的紀錄不計入配額、只列為 `tree_mismatch`（R4-F1）；每週 canary report（以 target 的兩個 tree 值與執行前 context、source-root／source-provenance 呼叫並以非公開包／公開衍生資料分別回收，必要來源的公開替代未定依 BO-P9-19 阻擋 SATISFIED／PASS 採計）；policy 未凍結／變更不遮掉原始可信產品／安全 FAIL，僅匯平台項亦使 Stage 3 FAIL，後續 PASS 不可洗除；無可信來源只不足／拒收，事故核實不以配額 policy 作安全豁免（R6-01） |
 | `rollback-drill.md` | 前置（bench 獨占、兩塊板 READY、無 flash／file transfer）、以 `mkbundle.sh --dev --version-override` 建 start-fail 來源 bundle、D0～D8 說明（跨重啟不以 `bridge_generation` 判定；D1 對 current 部署目錄量測內容指紋並寫入報告，演練安裝須與 Stage 3 target 內容相同，否則 ingest 拒收，R4-F1）、`--i-understand-this-restarts-the-daemon`、`INCOMPLETE` 與 `limitations` 的意義、失敗時的人工復原步驟；完整原始 drill-report／CLI 輸出／附件在非公開位置保全原 hash，公開回收依 §0.4／BO-P9-19，不直接複製原件 |

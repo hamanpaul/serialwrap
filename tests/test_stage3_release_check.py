@@ -583,7 +583,9 @@ def test_capture_pre_stop_uses_explicit_endpoint_and_status_timeout():
         daemon_exe=Path("/bundle/bin/serialwrapd"), endpoint="tcp://127.0.0.1:48700",
         status_timeout_s=12.5, probe=_BareProbe(endpoint=True, lock=False), run=runner,
     )
-    assert calls[0]["argv"] == ["/bundle/bin/serialwrap", "--endpoint", "tcp://127.0.0.1:48700", "daemon", "status"]
+    assert calls[0]["argv"] == [
+        str(Path("/bundle/bin/serialwrap")), "--endpoint", "tcp://127.0.0.1:48700", "daemon", "status"
+    ]
     assert calls[0]["timeout"] == 12.5
 
 
@@ -598,7 +600,7 @@ def test_capture_pre_stop_default_status_timeout_is_15s():
         Path("/bundle/bin/serialwrap"), {}, _spec(),
         daemon_exe=Path("/bundle/bin/serialwrapd"), probe=_BareProbe(endpoint=True, lock=False), run=runner,
     )
-    assert calls[0]["argv"] == ["/bundle/bin/serialwrap", "daemon", "status"]
+    assert calls[0]["argv"] == [str(Path("/bundle/bin/serialwrap")), "daemon", "status"]
     assert calls[0]["timeout"] == 15.0
 
 
@@ -672,6 +674,77 @@ def test_capture_pre_stop_positive_control_passes_with_live_resources():
     assert snap.daemon_pid == 55 and snap.lock_paths == (LOCK,) and snap.endpoints == (SOCK,)
 
 
+def test_capture_pre_stop_actual_endpoint_is_protected_when_spec_has_none():
+    actual = "tcp://127.0.0.1:48700"
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    probe = _fakes().FakeProbe(endpoint={actual: [True]})
+    snap = _capture(runner, spec=_spec(endpoints=()), endpoint=actual, probe=probe)
+    assert snap.endpoints == (actual,)
+    assert ("endpoint", actual) in probe.calls
+
+
+def test_capture_pre_stop_protects_actual_and_spec_endpoints_in_order():
+    actual = "tcp://127.0.0.1:48700"
+    configured = "tcp://127.0.0.1:48701"
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    probe = _fakes().FakeProbe(endpoint={actual: [True], configured: [True]})
+    snap = _capture(runner, spec=_spec(endpoints=(configured,)), endpoint=actual, probe=probe)
+    assert snap.endpoints == (actual, configured)
+    assert ("endpoint", actual) in probe.calls
+    assert ("endpoint", configured) in probe.calls
+
+
+def test_actual_endpoint_still_connectable_after_stop_blocks_release():
+    actual = "tcp://127.0.0.1:48700"
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    probe = _fakes().FakeProbe(
+        endpoint={actual: [True, True]},
+        pid_alive={55: [False]},
+        descendants={55: [()]},
+        images={55: [()]},
+    )
+    snap = _capture(runner, spec=_spec(endpoints=()), endpoint=actual, probe=probe)
+    result = _verify(snap, _spec(endpoints=()), probe)
+    assert result.released is False
+    assert _outcomes(result, "endpoint") == [(actual, "held")]
+
+
+def test_capture_pre_stop_known_daemon_requires_endpoint_for_positive_control():
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    _raises_unconfirmed(
+        lambda: _capture(runner, spec=_spec(endpoints=()), endpoint=None, probe=_BareProbe()),
+        match="端點",
+    )
+
+
+@pytest.mark.parametrize("endpoint", ["tcp://[bad:123", "tcp://[::1", "tcp://[zz::1]:80"])
+def test_invalid_ipv6_endpoint_is_unknown_after_stop(endpoint: str):
+    result = _verify(_snap(daemon_pid=None, endpoints=(endpoint,)), _spec(endpoints=(endpoint,)), _BareProbe())
+    assert result.released is False
+    assert _outcomes(result, "endpoint") == [(endpoint, "unknown")]
+
+
+@pytest.mark.parametrize("endpoint", ["tcp://[bad:123", "tcp://[::1", "tcp://[zz::1]:80"])
+def test_capture_pre_stop_invalid_ipv6_endpoint_is_unconfirmed(endpoint: str):
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    _raises_unconfirmed(
+        lambda: _capture(runner, spec=_spec(endpoints=(endpoint,)), probe=_BareProbe()),
+        match="端點",
+    )
+
+
+def test_valid_ipv6_endpoint_is_validated_and_probed():
+    endpoint = "tcp://[::1]:48700"
+    probe = _fakes().FakeProbe(endpoint={endpoint: [True]})
+    snap = _capture(
+        _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""}),
+        spec=_spec(endpoints=(endpoint,)),
+        probe=probe,
+    )
+    assert snap.endpoints == (endpoint,)
+    assert ("endpoint", endpoint) in probe.calls
+
+
 def test_capture_pre_stop_invalid_spec_path_is_unconfirmed():
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
     probe = _fakes().FakeProbe(endpoint={SOCK: [True]})
@@ -719,6 +792,43 @@ def test_snapshot_from_missing_endpoints_is_an_unknown_gap(tmp_path: Path):
     gap = [c for c in r.checks if c.target == str(missing)]
     assert [(c.name, c.status) for c in gap] == [("endpoint", "unknown")]
     assert "endpoints.json" in gap[0].detail
+
+
+@pytest.mark.parametrize("missing", ["endpoints", "device_paths", "lock_paths"])
+def test_snapshot_from_endpoints_rejects_each_missing_required_field(tmp_path: Path, missing: str):
+    document = {key: [] for key in ("endpoints", "device_paths", "lock_paths") if key != missing}
+    path = _endpoints_json(tmp_path, document)
+    _raises_unconfirmed(
+        lambda: _rc().snapshot_from_endpoints(path, _spec(), match_paths=("/bundle/bin/serialwrapd",)),
+        match="endpoints.json",
+    )
+
+
+def test_snapshot_from_empty_object_is_unconfirmed(tmp_path: Path):
+    path = _endpoints_json(tmp_path, {})
+    _raises_unconfirmed(
+        lambda: _rc().snapshot_from_endpoints(path, _spec(), match_paths=("/bundle/bin/serialwrapd",)),
+        match="endpoints.json",
+    )
+
+
+def test_snapshot_from_empty_endpoints_lists_is_valid(tmp_path: Path):
+    path = _endpoints_json(tmp_path, {"endpoints": [], "device_paths": [], "lock_paths": []})
+    snap = _rc().snapshot_from_endpoints(path, _spec(endpoints=()), match_paths=("/bundle/bin/serialwrapd",))
+    assert snap.endpoints == snap.device_paths == snap.lock_paths == ()
+    assert snap.evidence_gaps == ()
+
+
+def test_snapshot_from_none_endpoints_is_an_unknown_gap():
+    snap = _rc().snapshot_from_endpoints(
+        None,
+        _spec(endpoints=("tcp://127.0.0.1:4000",)),
+        match_paths=("/bundle/bin/serialwrapd",),
+    )
+    assert snap.evidence_gaps == ("<endpoints.json:none>",)
+    result = _verify(snap, _spec(endpoints=("tcp://127.0.0.1:4000",)), _fakes().FakeProbe())
+    assert result.released is False
+    assert ("<endpoints.json:none>", "unknown") in _outcomes(result, "endpoint")
 
 
 @pytest.mark.parametrize(

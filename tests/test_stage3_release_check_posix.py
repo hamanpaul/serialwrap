@@ -5,10 +5,10 @@
 故 posix_pty／process_rpc 於模組層宣告。實作尚未存在時，各測試於 _rc() 處以 ModuleNotFoundError 失敗。
 
 依 2026-11-30 編排者裁決「T4（A→B 資源釋放）設計對照」：
-- 裁決 4：root 下 TIOCEXCL 擋不住 open，`device_exclusive_open` 須以 TIOCGEXCL 與 flock 判斷；
-  flock 判斷的前提是產品真的在裝置 fd 上取 flock（`PRODUCT_DEVICE_FLOCK`），前提不成立時 root 下一律 unknown。
-  root 下的判定只有受控反例、沒有實測（SPEC-GAP，待 a250113 或有 root 的 runner 驗證）；驗證完成前
-  （`ROOT_DEVICE_PROBE_VERIFIED` 為 False）root 下沒有持有證據時判 unknown，有持有證據時仍判 held。
+- 裁決 4：root 或具 CAP_SYS_ADMIN 的程序下 TIOCEXCL 擋不住 open，`device_exclusive_open` 須以 TIOCGEXCL 與 flock 判斷；
+  flock 判斷的前提是產品真的在裝置 fd 上取 flock（`PRODUCT_DEVICE_FLOCK`），前提不成立時這類程序一律 unknown。
+  可能繞過 TIOCEXCL 的判定只有受控反例、沒有實測（SPEC-GAP，待 a250113 或具 root 權限的 runner 驗證）；驗證完成前
+  （`ROOT_DEVICE_PROBE_VERIFIED` 為 False）這類程序沒有持有證據時判 unknown，有持有證據時仍判 held。
   偵測到 hidepid 時，全程序掃描一律 unknown；`pid_alive` 遇到 ENOENT 以 `kill(pid, 0)` 複核。
 - 裁決 5：裝置持有者以 `(st_dev, st_ino)` 比對。
 - 計畫更正 3：用到 symlink 的假 procfs 測試放在本檔，不放 core 檔。
@@ -58,10 +58,18 @@ def _write_stat(proc_root: Path, pid: int, comm: str, state: str, ppid: int) -> 
 
 
 def _expected_released_device() -> bool | None:
-    """實跑測試在裝置釋放後的期望值：一般使用者為 True；root 在驗證完成前為 unknown。"""
-    if os.geteuid() != 0:
+    """實跑測試在裝置釋放後的期望值：一般權限為 True；root 或 CAP_SYS_ADMIN 未驗證前為 unknown。"""
+    probe = _rc().PosixProbe()
+    if os.geteuid() == 0:
+        may_bypass_tiocexcl = True
+    else:
+        cap_eff = probe._cap_eff()
+        if cap_eff is None:
+            return None
+        may_bypass_tiocexcl = bool(cap_eff & (1 << 21))
+    if not may_bypass_tiocexcl:
         return True
-    return True if _rc().ROOT_DEVICE_PROBE_VERIFIED else None
+    return True if _rc().ROOT_DEVICE_PROBE_VERIFIED and _rc().PRODUCT_DEVICE_FLOCK else None
 
 
 def _no_hidepid(tmp_path: Path) -> Path:
@@ -77,6 +85,18 @@ def _fake_probe(tmp_path: Path) -> Any:
     probe._PROC_ROOT = str(proc_root)
     probe._MOUNTINFO = str(_no_hidepid(tmp_path))
     return probe
+
+
+def _proc_view(probe: Any, tmp_path: Path, pids: tuple[int, ...]) -> None:
+    """以真實 proc PID 資料建立單一候選視圖，排除 runner 其他無關程序的權限差異。"""
+    proc_root = tmp_path / "proc-view"
+    proc_root.mkdir(exist_ok=True)
+    for pid in pids:
+        link = proc_root / str(pid)
+        if not os.path.lexists(link):
+            link.symlink_to(f"/proc/{pid}", target_is_directory=True)
+    probe._PROC_ROOT = str(proc_root)
+    probe._MOUNTINFO = str(_no_hidepid(tmp_path))
 
 
 # ---------------------------------------------------------------- plan 列出的測試
@@ -168,11 +188,115 @@ def test_posix_pids_by_exe_matches_cmdline_script(tmp_path: Path):
     script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
     match = [os.path.realpath(script)]
     child = subprocess.Popen([sys.executable, str(script)])
+    _proc_view(probe, tmp_path, (child.pid,))
     try:
         assert _wait_until(lambda: child.pid in (probe.pids_by_exe(match) or ()))
     finally:
         child.kill()
         child.wait()
+
+
+def _make_unreadable_exe_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pid: int = 321,
+    cmdline: bytes = b"/opt/daemon\0",
+    status_euid: int | None = None,
+    status_readable: bool = True,
+) -> tuple[Any, Path]:
+    probe = _fake_probe(tmp_path)
+    process = Path(probe._PROC_ROOT) / str(pid)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(cmdline)
+    euid = os.geteuid() if status_euid is None else status_euid
+    (process / "status").write_text(f"Name:\tdaemon\nUid:\t{euid} {euid} {euid} {euid}\n", encoding="utf-8")
+    original_readlink = os.readlink
+    denied_path = str(process / "exe")
+
+    def denied_exe(path: Any, *args: Any, **kwargs: Any) -> str:
+        if os.fspath(path) == denied_path:
+            raise PermissionError(errno.EACCES, "permission denied", denied_path)
+        return original_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", denied_exe)
+    if not status_readable:
+        original_read_text = Path.read_text
+        status_path = process / "status"
+
+        def denied_status(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path == status_path:
+                raise PermissionError(errno.EACCES, "permission denied", str(path))
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied_status)
+    return probe, process
+
+
+def test_posix_pids_by_exe_unreadable_exe_same_uid_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+
+
+def test_posix_pids_by_exe_unreadable_exe_different_uid_is_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    different_uid = os.geteuid() + 1
+    probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch, status_euid=different_uid)
+    assert probe.pids_by_exe(("/expected/daemon",)) == ()
+
+
+def test_posix_pids_by_exe_uses_effective_uid_column_for_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    real_uid = os.geteuid()
+    effective_uid = real_uid + 1
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch, status_euid=effective_uid)
+    (process / "status").write_text(
+        f"Name:\tdaemon\nUid:\t{real_uid} {effective_uid} {real_uid} {real_uid}\n", encoding="utf-8"
+    )
+    assert probe.pids_by_exe(("/expected/daemon",)) == ()
+
+
+def test_posix_pids_by_exe_unreadable_exe_malformed_uid_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    (process / "status").write_text("Name:\tdaemon\nUid:\tmalformed\n", encoding="utf-8")
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+
+
+def test_posix_pids_by_exe_unreadable_exe_and_status_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch, status_readable=False)
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+
+
+def test_posix_pids_by_exe_unreadable_exe_matching_cmdline_is_included(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    assert probe.pids_by_exe(("/opt/daemon",)) == (321,)
+
+
+@pytest.mark.parametrize(
+    ("status_line", "expected"),
+    [("CapEff:\t0000000000200000", 1 << 21), ("CapEff:\tinvalid", None), ("CapInh:\t0000000000200000", None)],
+    ids=["cap-sys-admin", "malformed", "missing-cap-eff"],
+)
+def test_posix_cap_eff_reads_effective_capabilities(tmp_path: Path, status_line: str, expected: int | None):
+    probe = _fake_probe(tmp_path)
+    status = Path(probe._PROC_ROOT) / "self" / "status"
+    status.parent.mkdir(parents=True, exist_ok=True)
+    status.write_text(f"Name:\tpython\n{status_line}\n", encoding="utf-8")
+    assert probe._cap_eff() == expected
+
+
+def test_posix_cap_eff_unreadable_status_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe = _fake_probe(tmp_path)
+    status = Path(probe._PROC_ROOT) / "self" / "status"
+    status.parent.mkdir(parents=True, exist_ok=True)
+    status.write_text("CapEff:\t0000000000200000\n", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def denied(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == status:
+            raise PermissionError(errno.EACCES, "permission denied", str(path))
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    assert probe._cap_eff() is None
 
 
 # ---------------------------------------------------------------- 由 core 檔移入（計畫更正 3）與 p9a 移植
@@ -358,6 +482,7 @@ def test_posix_pids_by_exe_detects_deleted_exe(tmp_path: Path):
     shutil.copy2(sleep_bin, copied)
     child = subprocess.Popen([str(copied), "30"])
     probe = _rc().PosixProbe()
+    _proc_view(probe, tmp_path, (child.pid,))
     try:
         assert _wait_until(lambda: child.pid in (probe.pids_by_exe((str(copied),)) or ()))
         copied.unlink()
@@ -502,7 +627,7 @@ def _pty_holder(slave_path: str, *, exclusive: bool) -> subprocess.Popen[str]:
 
 
 def test_posix_device_exclusive_open_held_under_tiocexcl():
-    """TIOCEXCL 持有時判 held；持有者 TIOCNXCL 並關閉後判 released。root 下由 TIOCGEXCL 得到同樣結果。"""
+    """TIOCEXCL 持有時判 held；持有者 TIOCNXCL 並關閉後判 released。root 或具 CAP_SYS_ADMIN 時由 TIOCGEXCL 判定。"""
     import pty
 
     probe = _rc().PosixProbe()
@@ -551,8 +676,8 @@ def test_posix_device_exclusive_stays_held_after_holder_killed_with_master_open(
 def test_python_product_holds_flock_and_tiocexcl_on_device():
     """裁決 4 的前提：產品（A 側 Python 基線）開啟裝置期間持有 FLOCK 與 TIOCEXCL。
 
-    若產品哪天不再取 flock，本測試會失敗，root 下以 flock 判斷持有的邏輯即不再成立
-    （此時須把 `PRODUCT_DEVICE_FLOCK` 改為 False，讓 root 下一律 unknown）。B 側 Rust 的
+    若產品哪天不再取 flock，本測試會失敗，root 或具 CAP_SYS_ADMIN 時以 flock 判斷持有的邏輯即不再成立
+    （此時須把 `PRODUCT_DEVICE_FLOCK` 改為 False，讓這類程序一律 unknown）。B 側 Rust 的
     同一前提由 `crates/sw-pal/src/serial/posix.rs` 的 open 序（open → flock → TIOCEXCL）與其 conformance 測試鎖住。
     """
     import pty
@@ -589,7 +714,7 @@ def test_python_product_holds_flock_and_tiocexcl_on_device():
         os.close(master)
 
 
-# ---------------------------------------------------------------- 裝置獨占（裁決 4）：root 模式的系統呼叫替身
+# ---------------------------------------------------------------- 裝置獨占（裁決 4）：root 或 CAP_SYS_ADMIN 模式的系統呼叫替身
 
 
 class _Syscalls:
@@ -599,16 +724,19 @@ class _Syscalls:
     """
 
     def __init__(self, *, euid: int, open_error: int | None = None, gexcl: int | None = 0,
-                 flock_error: int | None = None) -> None:
+                 flock_error: int | None = None, cap_eff: int | None = 0) -> None:
         self.euid = euid
         self.open_error = open_error
         self.gexcl = gexcl
         self.flock_error = flock_error
+        self.cap_eff = cap_eff
         self.closed: list[int] = []
         self.flocked: list[tuple[int, int]] = []
+        self.ioctls: list[int] = []
 
     def install(self, probe: Any) -> Any:
         probe._geteuid = lambda: self.euid
+        probe._cap_eff = lambda: self.cap_eff
         probe._open = self._open
         probe._close = self._close
         probe._ioctl = self._ioctl
@@ -625,6 +753,7 @@ class _Syscalls:
 
     def _ioctl(self, fd: int, request: int, arg: Any = 0, mutate: bool = True) -> Any:
         assert fd == 99
+        self.ioctls.append(request)
         if request != LINUX_TIOCGEXCL:
             raise AssertionError(f"unexpected ioctl {request:#x}")
         if self.gexcl is None:
@@ -649,7 +778,7 @@ class _Syscalls:
 
 
 ROOT_CASES = [
-    (1, None),                  # 反例：持有者設了 TIOCEXCL 卻沒取 flock，root 下仍不得判 released
+    (1, None),                  # 反例：持有者設了 TIOCEXCL 卻沒取 flock，root 或 CAP_SYS_ADMIN 下仍不得判 released
     (0, errno.EWOULDBLOCK),
     (0, None),
     (None, None),               # 讀不到獨占旗標時不得只憑 flock 放行
@@ -711,6 +840,38 @@ def test_posix_device_exclusive_non_root_mode(open_error: int | None, flock_erro
     probe = sys_.install(_rc().PosixProbe())
     assert probe.device_exclusive_open("/dev/ttyS9") is expected
     assert sys_.closed == ([] if open_error is not None else [99])
+    assert sys_.ioctls == []
+
+
+def test_posix_device_exclusive_non_root_cap_sys_admin_uses_verified_gate(monkeypatch: pytest.MonkeyPatch):
+    rc = _rc()
+    cap_eff = 1 << 21
+    monkeypatch.setattr(rc, "ROOT_DEVICE_PROBE_VERIFIED", False)
+    unverified_syscalls = _Syscalls(euid=1000, gexcl=0, cap_eff=cap_eff)
+    unverified = unverified_syscalls.install(rc.PosixProbe())
+    assert unverified.device_exclusive_open("/dev/ttyS9") is None
+    assert unverified_syscalls.ioctls == [LINUX_TIOCGEXCL]
+
+    monkeypatch.setattr(rc, "ROOT_DEVICE_PROBE_VERIFIED", True)
+    verified_syscalls = _Syscalls(euid=1000, gexcl=0, cap_eff=cap_eff)
+    verified = verified_syscalls.install(rc.PosixProbe())
+    assert verified.device_exclusive_open("/dev/ttyS9") is True
+    assert verified_syscalls.ioctls == [LINUX_TIOCGEXCL]
+
+
+def test_posix_device_exclusive_non_root_cap_sys_admin_honors_exclusive_flag():
+    syscalls = _Syscalls(euid=1000, gexcl=1, cap_eff=1 << 21)
+    probe = syscalls.install(_rc().PosixProbe())
+    assert probe.device_exclusive_open("/dev/ttyS9") is False
+    assert syscalls.ioctls == [LINUX_TIOCGEXCL]
+
+
+def test_posix_device_exclusive_non_root_unknown_capability_is_unknown():
+    syscalls = _Syscalls(euid=1000, cap_eff=None)
+    probe = syscalls.install(_rc().PosixProbe())
+    assert probe.device_exclusive_open("/dev/ttyS9") is None
+    assert syscalls.closed == []
+    assert syscalls.ioctls == []
 
 
 # ---------------------------------------------------------------- 整合：真實 PosixProbe 串起 verify_released
@@ -733,7 +894,9 @@ def test_verify_released_with_real_posix_probe(tmp_path: Path):
         spec = spec_cls(timeout_s=5.0, poll_s=0.1, endpoints=(str(sock),), device_paths=(), lock_paths=(str(lock),),
                         device_open_probe=False, accept_unreadable_holders=False)
         snap = rc.PreStopSnapshot(child.pid, (), (str(tmp_path / "no-such-daemon"),), (str(sock),), (), (str(lock),), 0.0)
-        held = rc.verify_released(snap, dataclasses.replace(spec, timeout_s=0.3), probe=rc.PosixProbe())
+        held_probe = rc.PosixProbe()
+        _proc_view(held_probe, tmp_path, (child.pid,))
+        held = rc.verify_released(snap, dataclasses.replace(spec, timeout_s=0.3), probe=held_probe)
         assert held.released is False
         assert {c.name for c in held.checks if c.status == "held"} >= {"daemon_pid", "endpoint", "lock"}
 
@@ -746,7 +909,9 @@ def test_verify_released_with_real_posix_probe(tmp_path: Path):
 
         killer = threading.Thread(target=kill_soon)
         killer.start()
-        result = rc.verify_released(snap, spec, probe=rc.PosixProbe())
+        released_probe = rc.PosixProbe()
+        _proc_view(released_probe, tmp_path, (child.pid,))
+        result = rc.verify_released(snap, spec, probe=released_probe)
         killer.join()
         assert result.released is True, [(c.name, c.target, c.status, c.detail) for c in result.checks]
         assert result.elapsed_s < 5.0

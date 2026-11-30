@@ -6,6 +6,7 @@
   （證據不足，非 PASS）。hosted CI 沒有 COM pair，只有 a250113 在原生環境接上真 COM pair 時才會實跑。
 - `SW_TEST_COM_PAIR` 已設定但格式錯誤時一律 FAIL，不得 skip，避免設定錯誤被當成「證據不足」。
 - 子程序以 share=0 獨占開啟 COMa（模擬 A 側 daemon）；父程序的 device_exclusive_open 應看到 ERROR_ACCESS_DENIED。
+- pair 身分（兩端確實互連）是受信任的驗收前置條件，由 `SW_TEST_COM_PAIR` 的佈建者與 BO-P9-01 transport 映射負責；本檔不做資料交換驗證。
 """
 from __future__ import annotations
 
@@ -41,12 +42,51 @@ def _rc() -> Any:
     return importlib.import_module("tools.stage3.release_check")
 
 
+def _query_dos_device(name: str) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel32.QueryDosDeviceW
+    query.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    query.restype = wintypes.DWORD
+    target = ctypes.create_unicode_buffer(32768)
+    return bool(query(name, target, len(target)))
+
+
 def _com_pair() -> tuple[str, str]:
     raw = os.environ.get("SW_TEST_COM_PAIR", "")
     match = re.fullmatch(r"(COM[1-9][0-9]*):(COM[1-9][0-9]*)", raw.strip(), re.IGNORECASE)
     if match is None:
         pytest.fail(f"SW_TEST_COM_PAIR 格式錯誤（應為 COMa:COMb）：{raw!r}")
-    return match.group(1), match.group(2)
+    pair = (match.group(1), match.group(2))
+    if pair[0].casefold() == pair[1].casefold():
+        pytest.fail(f"SW_TEST_COM_PAIR 兩端必須不同：{raw!r}")
+    missing = [name for name in pair if not _query_dos_device(name.upper())]
+    if missing:
+        pytest.fail(f"SW_TEST_COM_PAIR 埠不存在：{', '.join(missing)}")
+    return pair
+
+
+def test_com_pair_rejects_same_port(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SW_TEST_COM_PAIR", "COM7:com7")
+    monkeypatch.setattr(sys.modules[__name__], "_query_dos_device", lambda _name: True)
+    with pytest.raises(pytest.fail.Exception, match="必須不同"):
+        _com_pair()
+
+
+def test_com_pair_rejects_missing_port(monkeypatch: pytest.MonkeyPatch):
+    queried: list[str] = []
+
+    def query(name: str) -> bool:
+        queried.append(name)
+        return name == "COM7"
+
+    monkeypatch.setenv("SW_TEST_COM_PAIR", "COM7:COM8")
+    monkeypatch.setattr(sys.modules[__name__], "_query_dos_device", query)
+    with pytest.raises(pytest.fail.Exception, match="不存在"):
+        _com_pair()
+    assert queried == ["COM7", "COM8"]
 
 
 def _hold(com: str) -> subprocess.Popen[str]:

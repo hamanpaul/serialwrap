@@ -2,7 +2,7 @@
 """P9-T4 WindowsProbe 實測（msvcrt／LockFileEx 鎖、程序存活與程序樹、映像、TCP 端點）的紅燈測試。
 
 本檔為 windows_native：只在原生 Windows 執行（POSIX 上 conftest 會 skip 全部項目），由 hosted
-`pytest-windows` job 執行；gb10 只能撰寫，不能實跑。需要真實 COM pair 的測試在
+`pytest-windows` job 執行；目前環境只能收集，不能實跑。需要真實 COM pair 的測試在
 `tests/test_stage3_release_check_windows_com.py`（BO-P9-15）。
 """
 from __future__ import annotations
