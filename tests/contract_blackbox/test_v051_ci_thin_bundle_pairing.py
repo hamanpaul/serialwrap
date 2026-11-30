@@ -72,7 +72,8 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
     ]
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("0.5.1\n" if path.name == "VERSION" else "fixture\n", encoding="utf-8")
+        # newline="\n"：Windows 文字模式會寫成 CRLF，而下方以 bytes 核對 LF。
+        path.write_text("0.5.1\n" if path.name == "VERSION" else "fixture\n", encoding="utf-8", newline="\n")
     monkeypatch.setattr(bundle_prep, "ROOT", source)
     monkeypatch.setattr(
         bundle_prep,
