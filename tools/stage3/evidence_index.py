@@ -3,8 +3,8 @@
 受限 FAIL 以最小公開列登錄：除一般的 ``entry_id`` 外，欄位固定為
 ``result``、``source_visibility``、artifact/platform/item、原始共同輪次與
 context SHA、非公開來源 SHA、去識別失敗摘要、核實者 ID 及核實時間。一般
-review 附件目前只承諾包含 ``source_hashes`` 與 ``scope_sha256``；細部結構
-尚待規格裁決（SPEC-GAP）。
+review 附件依 G4 使用 ``legacy_review_record`` 的精確七欄結構，並綁定來源快照、
+範圍雜湊及外層具名核定欄位。
 """
 
 from __future__ import annotations
@@ -49,6 +49,12 @@ STAGES = ("0", "1A", "1B", "2.1", "2.2", "2.3", "2.4", "3")
 PLATFORMS = ("linux", "windows")
 RESULTS = ("PASS", "FAIL", "XFAIL", "SKIP", "INFRA_ERROR", "INSUFFICIENT", "XPASS")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_RFC3339_TIMESTAMP_PATTERN = (
+    r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T"
+    r"([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(\.[0-9]+)?(Z|[+-]((0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]))(?![\s\S])"
+)
+_RFC3339_TIMESTAMP = re.compile(_RFC3339_TIMESTAMP_PATTERN)
 _SHA1 = re.compile(r"^[0-9a-f]{40}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _RC_TAG = re.compile(r"^v1\.0\.0-rc\.([1-9][0-9]*)$")
@@ -1985,6 +1991,11 @@ def _json_sha256(value: Any) -> str:
     return _sha256_bytes(dumps_compact(value).encode("utf-8"))
 
 
+def _json_number_equals(value: Any, expected: int) -> bool:
+    """依 JSON 數值語意比對整數值，同時排除 Python 的布林子類型。"""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value == expected
+
+
 def _source_inventory_obligations(
     sources_by_id: Mapping[str, Mapping[str, Any]],
     *,
@@ -2080,8 +2091,13 @@ def validate_legacy_scope(
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return [f"legacy scope is not valid UTF-8 JSON: {exc}"]
     expected_fields = {"schema_version", "exit_catalog_sha256", "sources", "obligations", "review"}
-    if not isinstance(scope, dict) or set(scope) != expected_fields or scope.get("schema_version") != 1:
-        return ["legacy scope root fields or schema_version are invalid"]
+    if not isinstance(scope, dict):
+        return ["legacy scope root must be an object"]
+    if set(scope) != expected_fields:
+        return ["legacy scope root fields are invalid"]
+    scope_version = scope.get("schema_version")
+    if not _json_number_equals(scope_version, 2):
+        return ["legacy scope schema_version is invalid"]
     if scope.get("exit_catalog_sha256") != _catalog_digest():
         errors.append("legacy scope is bound to a different exit catalog")
     if not isinstance(scope.get("sources"), list) or not isinstance(scope.get("obligations"), list):
@@ -2144,26 +2160,34 @@ def validate_legacy_scope(
             errors.append(f"legacy obligation row {number} has an empty or duplicate key")
             continue
         obligations_by_key[key] = obligation
-        if (
-            not isinstance(obligation.get("source_refs"), list)
-            or not obligation["source_refs"]
-            or any(not isinstance(source_ref, str) or not source_ref for source_ref in obligation["source_refs"])
-            or len(set(obligation["source_refs"])) != len(obligation["source_refs"])
-        ):
+        if obligation.get("stage") == "legacy":
+            if obligation.get("item_id") is not None:
+                errors.append(f"legacy obligation {key} item_id must be null")
+        elif not isinstance(obligation.get("item_id"), str) or not obligation["item_id"]:
+            errors.append(f"legacy obligation {key} item_id must be a non-empty string")
+        source_refs = obligation.get("source_refs")
+        source_refs_valid = (
+            isinstance(source_refs, list)
+            and bool(source_refs)
+            and all(isinstance(source_ref, str) and source_ref for source_ref in source_refs)
+            and len(set(source_refs)) == len(source_refs)
+        )
+        if not source_refs_valid:
             errors.append(f"legacy obligation {key} lacks source_refs")
         else:
-            for source_ref in obligation["source_refs"]:
-                if not isinstance(source_ref, str) or source_ref not in sources_by_id:
+            for source_ref in source_refs:
+                if source_ref not in sources_by_id:
                     errors.append(f"legacy obligation {key} has an unresolved source_ref")
         scope_body = obligation.get("required_scope")
-        if (
-            not isinstance(scope_body, dict)
-            or set(scope_body) != {"case_ids"}
-            or not isinstance(scope_body.get("case_ids"), list)
-            or not scope_body["case_ids"]
-            or any(not isinstance(case_id, str) or not case_id for case_id in scope_body["case_ids"])
-            or len(set(scope_body["case_ids"])) != len(scope_body["case_ids"])
-        ):
+        scope_body_valid = (
+            isinstance(scope_body, dict)
+            and set(scope_body) == {"case_ids"}
+            and isinstance(scope_body.get("case_ids"), list)
+            and bool(scope_body["case_ids"])
+            and all(isinstance(case_id, str) and case_id for case_id in scope_body["case_ids"])
+            and len(set(scope_body["case_ids"])) == len(scope_body["case_ids"])
+        )
+        if not scope_body_valid:
             errors.append(f"legacy obligation {key} has invalid required_scope")
         elif _json_sha256(scope_body) != obligation.get("required_scope_sha256"):
             errors.append(f"legacy obligation {key} required_scope_sha256 mismatch")
@@ -2182,7 +2206,7 @@ def validate_legacy_scope(
             or len(set(allowed["case_ids"])) != len(allowed["case_ids"])
         ):
             errors.append(f"legacy obligation {key} has invalid allowed_evidence")
-        elif scope_body and allowed["case_ids"] != scope_body.get("case_ids"):
+        elif scope_body_valid and allowed["case_ids"] != scope_body.get("case_ids"):
             errors.append(f"legacy obligation {key} allowed_evidence cases differ from required_scope")
 
     expected: dict[str, tuple[ExitItem, str]] = {}
@@ -2199,6 +2223,12 @@ def validate_legacy_scope(
         platforms = PLATFORMS if item.platform == "both" else (item.platform,)
         for platform in platforms:
             expected[f"{item.stage}:{item.item_id}:{platform}"] = (item, platform)
+    for key, obligation in obligations_by_key.items():
+        if obligation.get("stage") != "legacy" and key not in expected:
+            errors.append(
+                f"legacy obligation {key} (stage {obligation.get('stage')!r}, item_id {obligation.get('item_id')!r}) "
+                "is not a required Stage 0～2 catalog obligation"
+            )
     for key, (item, platform) in expected.items():
         obligation = obligations_by_key.get(key)
         if obligation is None:
@@ -2209,8 +2239,9 @@ def validate_legacy_scope(
             or obligation.get("platform") != platform
             or obligation.get("item_id") != item.item_id
         ):
-            errors.append(f"legacy obligation {key} does not match its catalog item/platform")
-        if item.spec_ref not in obligation.get("source_refs", []):
+            errors.append(f"legacy obligation {key} stage, platform, or item_id does not match its catalog obligation")
+        source_refs = obligation.get("source_refs")
+        if not isinstance(source_refs, list) or item.spec_ref not in source_refs:
             errors.append(f"legacy obligation {key} does not cite {item.spec_ref}")
         allowed = obligation.get("allowed_evidence")
         if isinstance(allowed, dict) and allowed.get("kinds") != [item.evidence_kind]:
@@ -2226,9 +2257,7 @@ def validate_legacy_scope(
                     errors.append(f"legacy obligation {key} narrows or changes its required case set")
 
     scoped_non_catalog = {
-        key: row
-        for key, row in obligations_by_key.items()
-        if row.get("stage") == "legacy" and row.get("item_id") not in catalog
+        key: row for key, row in obligations_by_key.items() if row.get("stage") == "legacy"
     }
     source_non_catalog_keys = set(source_inventory) - set(expected)
     if set(scoped_non_catalog) != source_non_catalog_keys:
@@ -2250,12 +2279,27 @@ def validate_legacy_scope(
             or not isinstance(scope_row.get("allowed_evidence"), dict)
             or scope_row["allowed_evidence"].get("kinds") != source_row.get("evidence_kinds")
             or not isinstance(scope_row.get("source_refs"), list)
+            or not all(isinstance(source_id, str) and source_id for source_id in scope_row["source_refs"])
             or not set(source_row.get("source_ids", [])).issubset(set(scope_row["source_refs"]))
         ):
             errors.append(f"legacy obligation {key} does not cover its source inventory scope")
     for key, scope_row in scoped_non_catalog.items():
-        if not any(source_id in scope_row.get("source_refs", []) for source_id in inventory_source_ids):
+        source_refs = scope_row.get("source_refs")
+        if (
+            isinstance(source_refs, list)
+            and all(isinstance(source_id, str) and source_id for source_id in source_refs)
+            and not any(source_id in source_refs for source_id in inventory_source_ids)
+        ):
             errors.append(f"legacy obligation {key} does not reference a machine-readable source inventory")
+
+    def valid_review_timestamp(value: Any) -> bool:
+        if not isinstance(value, str) or not _RFC3339_TIMESTAMP.fullmatch(value):
+            return False
+        try:
+            parse_iso(value)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     review = scope.get("review")
     review_fields = {"reviewer_id", "approved_at", "decision_ref", "record"}
@@ -2264,9 +2308,7 @@ def validate_legacy_scope(
     else:
         if not all(isinstance(review.get(key), str) and review[key] for key in ("reviewer_id", "decision_ref")):
             errors.append("legacy scope review lacks reviewer_id or decision_ref")
-        try:
-            parse_iso(review["approved_at"])
-        except (KeyError, TypeError, ValueError):
+        if not valid_review_timestamp(review.get("approved_at")):
             errors.append("legacy scope review approved_at is invalid")
         record = review.get("record")
         if not isinstance(record, dict) or set(record) != {"path", "sha256"} or not _relative_public_path(record.get("path")) or not isinstance(record.get("sha256"), str) or not _SHA256.fullmatch(record["sha256"]):
@@ -2282,11 +2324,52 @@ def validate_legacy_scope(
                     record_doc = json.loads(record_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     record_doc = None
-                if not isinstance(record_doc, dict) or not isinstance(record_doc.get("source_hashes"), list):
-                    errors.append("legacy review attachment lacks source_hashes")
+                record_fields = {
+                    "schema_version", "scope_sha256", "source_hashes", "reviewer_id",
+                    "approved_at", "decision", "decision_ref",
+                }
+                if not isinstance(record_doc, dict) or set(record_doc) != record_fields:
+                    errors.append("legacy review attachment fields are invalid")
                 else:
+                    record_version = record_doc.get("schema_version")
+                    if not _json_number_equals(record_version, 1):
+                        errors.append("legacy review attachment schema_version is invalid")
+                    if record_doc.get("reviewer_id") != review.get("reviewer_id"):
+                        errors.append("legacy review record reviewer_id does not match the outer review")
+                    if record_doc.get("decision_ref") != review.get("decision_ref"):
+                        errors.append("legacy review record decision_ref does not match the outer review")
+                    if not valid_review_timestamp(record_doc.get("approved_at")):
+                        errors.append("legacy review record approved_at is invalid")
+                    if record_doc.get("approved_at") != review.get("approved_at"):
+                        errors.append("legacy review record approved_at does not match the outer review")
+                    if record_doc.get("decision") not in ("accepted", "rejected"):
+                        errors.append("legacy review record decision is invalid")
+                    elif record_doc["decision"] != "accepted":
+                        errors.append("legacy review record decision is rejected")
+
+                    declared_hashes = record_doc.get("source_hashes")
+                    hashes_valid = (
+                        isinstance(declared_hashes, list)
+                        and bool(declared_hashes)
+                        and all(
+                            isinstance(row, dict)
+                            and set(row) == {"source_id", "sha256"}
+                            and isinstance(row.get("source_id"), str)
+                            and bool(row["source_id"])
+                            and isinstance(row.get("sha256"), str)
+                            and bool(_SHA256.fullmatch(row["sha256"]))
+                            for row in declared_hashes
+                        )
+                    )
+                    if not hashes_valid:
+                        errors.append("legacy review source_hashes are invalid")
+                    else:
+                        declared_ids = [row["source_id"] for row in declared_hashes]
+                        if declared_ids != sorted(declared_ids):
+                            errors.append("legacy review source_hashes must be sorted by source_id")
+                        if len(declared_ids) != len(set(declared_ids)):
+                            errors.append("legacy review source_hashes must be unique by source_id")
                     actual_hashes = sorted(source_hashes, key=lambda row: row["source_id"])
-                    declared_hashes = record_doc["source_hashes"]
                     if declared_hashes != actual_hashes:
                         errors.append("legacy review source_hashes do not match the source snapshots")
                     scope_body = {key: value for key, value in scope.items() if key != "review"}

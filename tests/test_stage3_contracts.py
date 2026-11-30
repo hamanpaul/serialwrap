@@ -52,7 +52,7 @@ def test_ledger_example_records_validate():
 
 @pytest.mark.parametrize("name", [
     "ab_manifest", "canary_policy", "canary_ledger_record", "stage3_evidence_index",
-    "stage3_required_cases", "legacy_obligations_scope", "legacy_obligations_resolutions",
+    "stage3_required_cases", "legacy_obligations_scope", "legacy_review_record", "legacy_obligations_resolutions",
 ])
 def test_new_schemas_have_schema_and_id(name):
     doc = _load(ACC / f"{name}.schema.json")
@@ -1490,7 +1490,7 @@ def test_candidate_context_rejects_bad_identity_fields(tmp_path, field, value):
 def _legacy_scope_fixture() -> dict:
     h = "a" * 64
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "exit_catalog_sha256": h,
         "sources": [{
             "source_id": "serialwrap-rust-spec-final",

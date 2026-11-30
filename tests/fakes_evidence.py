@@ -120,14 +120,14 @@ def _write_legacy_scope(root: Path, index_path: Path, catalog: dict[str, Any]) -
                 }
             )
 
-    # 來源清冊中的非目錄義務保留獨立 key，並以 fixture 識別值對應現行 schema。
+    # 來源清冊中的非目錄義務保留獨立 key，依 G3 將 item_id 設為 null。
     non_catalog_scope = {"case_ids": ["fixture:legacy-source-obligation"]}
     obligations.append(
         {
             "key": "legacy:fixture-source-obligation",
             "stage": "legacy",
             "platform": "linux",
-            "item_id": "LEGACY-FIXTURE-SOURCE-OBLIGATION",
+            "item_id": None,
             "source_refs": ["fixture:legacy-source-inventory"],
             "required_scope": non_catalog_scope,
             "required_scope_sha256": _payload_sha256(non_catalog_scope),
@@ -144,7 +144,7 @@ def _write_legacy_scope(root: Path, index_path: Path, catalog: dict[str, Any]) -
             "key": "legacy:fixture-second-source-obligation",
             "stage": "legacy",
             "platform": "windows",
-            "item_id": "LEGACY-FIXTURE-SECOND-SOURCE-OBLIGATION",
+            "item_id": None,
             "source_refs": ["fixture:legacy-source-inventory"],
             "required_scope": second_legacy_scope,
             "required_scope_sha256": _payload_sha256(second_legacy_scope),
@@ -191,15 +191,19 @@ def _write_legacy_scope(root: Path, index_path: Path, catalog: dict[str, Any]) -
 
     catalog_path = Path(__file__).resolve().parent / "acceptance" / "stage_exits.json"
     scope_body = {
-        "schema_version": 1,
+        "schema_version": 2,
         "exit_catalog_sha256": _file_sha256(catalog_path),
         "sources": sources,
         "obligations": obligations,
     }
     review_payload = {
-        "fixture": "owner-review-record",
+        "schema_version": 1,
         "source_hashes": source_hashes,
         "scope_sha256": _payload_sha256(scope_body),
+        "reviewer_id": "fixture-owner",
+        "approved_at": "2026-10-31T00:00:00+00:00",
+        "decision": "accepted",
+        "decision_ref": "OD-FIXTURE",
     }
     review_path = evidence_root / "legacy-scope-review.json"
     _write_json(review_path, review_payload)
