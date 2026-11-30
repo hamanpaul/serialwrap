@@ -384,13 +384,15 @@ def test_ab_label_rejects_run_id_that_cannot_form_valid_label(tmp_path, run_id):
 
 @pytest.mark.parametrize(
     "run_id",
-    ["s21-x", "1b", "1a", "1a-win", "s22", "s29-y", "p7", "p7-ab", "linux", "s21_x", "1b.dev"],
+    ["s21-x", "1b", "1a", "1a-win", "s22", "s29-y", "p7", "p7-ab", "linux", "s21_x", "1b.dev",
+     "s210", "s21extra", "s29x"],
 )
 def test_ab_label_rejects_reserved_gate_run_slug(tmp_path, run_id):
     """run_slug 落在既有 gate 專用 label 的保留前綴時拒收，避免誤觸 contract_blackbox 依 label 選擇或延後節點。
 
     保留清單與來源行號見 plan 10 Task 5 的 `artifact_env`；正規化（`.`、`_` 換成 `-`）之後才比對。
-    兩側都要拒收，與 CLI 種類無關。
+    兩側都要拒收，與 CLI 種類無關。`s2[0-9]` 後面不要求分界：slice21 以 `startswith("rust-s21")`
+    判斷，`s210`、`s21extra` 也會被誤認。
     """
     m = dataclasses.replace(_load(tmp_path, stage="1B"), run_id=run_id)
     for side in m.sides:
@@ -399,7 +401,7 @@ def test_ab_label_rejects_reserved_gate_run_slug(tmp_path, run_id):
 
 @pytest.mark.parametrize("run_id", ["s2x", "s2", "linuxish", "test-1b", "p70", "1c", "x-s21"])
 def test_ab_label_accepts_run_slug_outside_reserved_prefixes(tmp_path, run_id):
-    """正向對照：只有前綴且以 `-` 或結尾分界時才算保留字。"""
+    """正向對照：`1a`、`1b`、`p7`、`linux` 須以 `-` 或結尾分界才算保留字；`s2` 後面不是數字也不算。"""
     m = dataclasses.replace(_load(tmp_path), run_id=run_id)
     label = _dut().artifact_env(m, m.sides[1])["SERIALWRAP_AB_LABEL"]
     assert label == f"rust-{run_id}-b"
