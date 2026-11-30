@@ -72,8 +72,10 @@ def verify_bundle(bundle: Path, expected_version: str, *, target_dir: Path | Non
     target = (target_dir or cargo_target_dir()).resolve()
     bundle = bundle.resolve(strict=True)
     repo = ROOT.resolve()
-    if not (_inside(bundle, repo) or _inside(bundle, target)):
-        raise AssertionError(f"bundle 必須位於本 worktree 或 CARGO_TARGET_DIR：{bundle}")
+    # 與 prepare_pair 的輸出根一致：系統暫存目錄也可（G5 在長 worktree 下需要短路徑）。
+    system_temp = Path(tempfile.gettempdir()).resolve()
+    if not (_inside(bundle, repo) or _inside(bundle, target) or _inside(bundle, system_temp)):
+        raise AssertionError(f"bundle 必須位於本 worktree、CARGO_TARGET_DIR 或系統暫存目錄：{bundle}")
 
     current_release_path = bundle / "bin" / "current-release.json"
     current_release_version: str | None = None
@@ -245,8 +247,12 @@ def prepare_pair(out_root: Path) -> dict[str, Any]:
     """從同一個乾淨 HEAD 建 0.4.1／目前版；舊版來源只存在於 artifact 快照。"""
     target = cargo_target_dir()
     out_root = out_root.resolve()
-    if not _inside(out_root, target) or out_root == target:
-        raise ValueError(f"artifact 輸出目錄必須是 CARGO_TARGET_DIR 的子目錄：{out_root}")
+    # 允許的輸出根：CARGO_TARGET_DIR（核准的 artifact 根），或系統暫存目錄（G5 測試在長 worktree 下
+    # 需要短路徑，避免 Windows 路徑長度上限；cargo 產物仍寫在 CARGO_TARGET_DIR）。
+    system_temp = Path(tempfile.gettempdir()).resolve()
+    allowed = [root for root in (target, system_temp) if _inside(out_root, root) and out_root != root]
+    if not allowed:
+        raise ValueError(f"artifact 輸出目錄必須是 CARGO_TARGET_DIR 或系統暫存目錄的子目錄：{out_root}")
     if out_root.exists() and any(out_root.iterdir()):
         raise ValueError(f"artifact 輸出目錄必須不存在或為空：{out_root}")
     out_root.mkdir(parents=True, exist_ok=True)

@@ -99,39 +99,32 @@ def update_bundles() -> tuple[Path, Path]:
         _bundle_pair = bundles
         return _bundle_pair
 
-    # bundle 與 Cargo 產物沿用呼叫端指定的專用 target；runtime fixture 的短路徑仍由 tmp_path 提供。
-    configured_target = os.environ.get("CARGO_TARGET_DIR")
-    if configured_target:
-        cargo_target = Path(configured_target).resolve()
-        cargo_target.mkdir(parents=True, exist_ok=True)
-        _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=cargo_target)
-    else:
-        _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=tempfile.gettempdir())
-        cargo_target = Path(_bundle_work.name) / "cargo-target"
-    root = Path(_bundle_work.name)
-    script = ROOT / "scripts" / "rust" / "mkbundle.sh"
-    outputs: list[Path] = []
-    for version in (OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION):
-        out = root / f"bundle-{version}"
-        env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(cargo_target)
-        result = subprocess.run(
-            ["bash", str(script), "--dev", "--version-override", version, "--out", str(out)],
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=900,
-            check=False,
-        )
-        assert result.returncode == 0, f"建置 {version} dev bundle 失敗：\n{result.stdout}\n{result.stderr}"
-        cli = out / "bin" / "serialwrap"
-        assert cli.is_file() and os.access(cli, os.X_OK), f"bundle 缺少 CLI：{cli}"
-        manifest_path = bundle_manifest_path(out, version)
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["bundle_version"] == version
-        outputs.append(out)
-    _bundle_pair = (outputs[0], outputs[1])
+    # 雙版本 bundle 由 prepare_v051_ci_thin_bundles 建置：舊版自 HEAD 的隔離快照建置，快照內 VERSION 改為
+    # OLD_BUNDLE_VERSION。Rust daemon 以 include_str! 內嵌 VERSION，只靠 mkbundle --version-override 時，
+    # 舊版 daemon 仍會回報目前版本。cargo 產物留在 CARGO_TARGET_DIR；bundle 暫存根放在系統短路徑，
+    # 避免長 worktree 路徑（Windows 路徑長度上限）。
+    target = cargo_target_dir()
+    _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=tempfile.gettempdir())
+    root = Path(_bundle_work.name) / "pair"
+    script = ROOT / "tests" / "contract_blackbox" / "prepare_v051_ci_thin_bundles.py"
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(target)
+    result = subprocess.run(
+        [sys.executable, str(script), "--out-root", str(root)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
+    assert result.returncode == 0, f"準備雙版本 G5 bundle 失敗：\n{result.stdout}\n{result.stderr}"
+    try:
+        report = json.loads(result.stdout)
+        outputs = (Path(report["old"]["bundle"]), Path(report["new"]["bundle"]))
+    except (KeyError, json.JSONDecodeError, TypeError) as exc:
+        raise AssertionError(f"雙版本 bundle 準備器輸出無效：{result.stdout!r}") from exc
+    _bundle_pair = outputs
     return _bundle_pair
 
 
