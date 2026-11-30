@@ -70,22 +70,37 @@ def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) ->
     return out
 
 
+# parse_tag 是純格式解析、不讀 VERSION，故以下兩支用固定的範例版本。
+# 參數化 nodeid（例如 `[v0.5.0-rc.1-rc-1]`）已凍結在 L1 lock（p7_gate／s21_gate），
+# 不得隨 repo 的 VERSION 變動，否則升版後凍結 nodeid 收集不到。
+PARSER_SAMPLE_VERSION = "0.5.0"
+
+
 @pytest.mark.memory_only
 @pytest.mark.parametrize(
     ("tag", "kind", "rc_number"),
     [
-        (f"v{VERSION}", "release", None),
-        (f"v{VERSION}-rc.1", "rc", 1),
-        (f"v{VERSION}-rc.27", "rc", 27),
+        (f"v{PARSER_SAMPLE_VERSION}", "release", None),
+        (f"v{PARSER_SAMPLE_VERSION}-rc.1", "rc", 1),
+        (f"v{PARSER_SAMPLE_VERSION}-rc.27", "rc", 27),
     ],
 )
 def test_tag_parser_accepts_release_and_rc_tags(tag: str, kind: str, rc_number: int | None) -> None:
     parsed = release_assets.parse_tag(tag)
-    assert (parsed.kind, parsed.version, parsed.rc_number) == (kind, VERSION, rc_number)
+    assert (parsed.kind, parsed.version, parsed.rc_number) == (kind, PARSER_SAMPLE_VERSION, rc_number)
 
 
 @pytest.mark.memory_only
-@pytest.mark.parametrize("tag", [f"{VERSION}", f"v{VERSION}-rc.0", f"v{VERSION}-rc.01", f"v{VERSION}-rc.x", f"v{VERSION}-beta.1"])
+@pytest.mark.parametrize(
+    "tag",
+    [
+        f"{PARSER_SAMPLE_VERSION}",
+        f"v{PARSER_SAMPLE_VERSION}-rc.0",
+        f"v{PARSER_SAMPLE_VERSION}-rc.01",
+        f"v{PARSER_SAMPLE_VERSION}-rc.x",
+        f"v{PARSER_SAMPLE_VERSION}-beta.1",
+    ],
+)
 def test_tag_parser_rejects_non_release_tag_forms(tag: str) -> None:
     with pytest.raises(release_assets.ReleaseValidationError):
         release_assets.parse_tag(tag)
