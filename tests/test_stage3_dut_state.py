@@ -118,6 +118,21 @@ def _verify(m: Any, inst: Any, runner: Any = None, *, side: int = 0, **kw: Any) 
     return _dut().verify_clean(m, inst, m.sides[side], clock=clock.now, sleep=clock.sleep, **extra, **kw)
 
 
+def _simulate_windows_os_module(monkeypatch: Any, dut: Any) -> Any:
+    """以只覆寫 name 的代理模擬 Windows，其他 os 屬性都委派給主機 os。"""
+    real_os = os
+
+    class WindowsOs:
+        name = "nt"
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_os, name)
+
+    windows_os = WindowsOs()
+    monkeypatch.setattr(dut, "os", windows_os)
+    return windows_os
+
+
 def _plain(value: Any) -> Any:
     """把唯讀 mapping（MappingProxyType 等）遞迴轉成可修改的 dict／list。"""
     if hasattr(value, "items"):
@@ -490,6 +505,30 @@ def test_l15_leftover_wal_and_run_detected(tmp_path, instances):
     (inst.root / "wal" / "raw.wal.ndjson").write_text("{}\n", encoding="utf-8")
     (Path(inst.env["SERIALWRAP_RUN_DIR"]) / "leftover.sock").write_text("", encoding="utf-8")
     assert _verify(m, inst) == ["wal not empty", "run dir not empty"]
+
+
+def test_windows_host_l15_wal_walk_and_iterative_delete_use_paths(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    dut = _dut()
+    _simulate_windows_os_module(monkeypatch, dut)
+
+    wal = inst.root / "wal"
+    assert _verify(m, inst) == []
+
+    nested = wal / "one" / "two" / "three"
+    nested.mkdir(parents=True)
+    assert _verify(m, inst) == []
+
+    (nested / "raw.wal.ndjson").write_text("{}\n", encoding="utf-8")
+    assert _verify(m, inst) == ["wal not empty"]
+
+    delete_tree = tmp_path / "windows-path-delete"
+    (delete_tree / "one" / "two" / "three").mkdir(parents=True)
+    (delete_tree / "one" / "two" / "three" / "leaf").write_text("x", encoding="utf-8")
+    dut._iterative_rmtree(delete_tree)
+    assert not os.path.lexists(str(delete_tree))
 
 
 def test_l15_run_dir_dev_subdir_is_allowed(tmp_path, instances):
@@ -1312,7 +1351,8 @@ def test_hardware_case_insensitive_popped_and_set_keys(tmp_path):
 def test_dut_state_has_no_product_import():
     sources = [Path(_dut().__file__),
                REPO_ROOT / "tests" / "test_stage3_dut_state.py",
-               REPO_ROOT / "tests" / "test_stage3_dut_state_posix.py"]
+               REPO_ROOT / "tests" / "test_stage3_dut_state_posix.py",
+               REPO_ROOT / "tests" / "test_stage3_dut_state_posix_process.py"]
     for path in sources:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

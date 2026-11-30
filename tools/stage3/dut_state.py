@@ -431,6 +431,7 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
         raise NotADirectoryError(errno.ENOTDIR, "WAL root is not a real directory", str(directory))
 
     root_fd: int | None = None
+    frames: list[dict[str, Any]] = []
     try:
         if os.name == "posix":
             root_fd = os.open(str(directory), _directory_open_flags())
@@ -439,10 +440,10 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
 
         # 深層樹的路徑字串會超過作業系統限制；超過安全長度後以相對 fd
         # 走訪。每 64 層保留一個目錄 fd，兼顧深度與檔案描述符上限。
-        frames: list[dict[str, Any]] = [{
+        frames.append({
             "path": str(directory), "parts": (), "fd": root_fd,
             "owns_fd": False, "entries": None, "index": 0,
-        }]
+        })
         has_non_directory = False
         while frames:
             frame = frames[-1]
@@ -450,12 +451,14 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
             if frame["entries"] is None:
                 scan_fd = frame["fd"]
                 close_scan_fd = False
-                if scan_fd is None:
+                if scan_fd is None and os.name == "posix":
                     anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
                     scan_fd = _open_directory_from_fd(anchor["fd"], parts[len(anchor["parts"]):])
                     close_scan_fd = True
                 try:
-                    target: str | int = frame["path"] if frame["path"] is not None else scan_fd
+                    target = frame["path"] if frame["path"] is not None else scan_fd
+                    if target is None:
+                        raise OSError("WAL directory has no path or POSIX anchor fd")
                     with os.scandir(target) as entries:
                         frame["entries"] = [
                             (entry.name, entry.is_dir(follow_symlinks=False))
@@ -463,12 +466,12 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
                         ]
                 finally:
                     if close_scan_fd:
-                        os.close(scan_fd)
+                        _close_fd(scan_fd)
 
             if frame["index"] >= len(frame["entries"]):
-                completed = frames.pop()
-                if completed["owns_fd"]:
-                    os.close(completed["fd"])
+                completed = frames[-1]
+                _close_frame_fd(completed)
+                frames.pop()
                 continue
 
             name, is_directory = frame["entries"][frame["index"]]
@@ -499,13 +502,40 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
             })
         return has_non_directory
     finally:
+        _close_owned_frame_fds(frames)
         if root_fd is not None:
-            os.close(root_fd)
+            _close_fd(root_fd)
 
 
 def _directory_open_flags() -> int:
     """回傳 POSIX 目錄 fd 開啟旗標，禁止跟隨最後一段 symlink。"""
     return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _close_fd(fd: int | None) -> None:
+    """關閉暫存 fd；清理時的 OSError 不覆蓋原始判定或錯誤。"""
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _close_frame_fd(frame: dict[str, Any]) -> None:
+    """釋放 frame 擁有的 fd，先清除所有權以免錯誤收尾重複關閉。"""
+    if not frame["owns_fd"]:
+        return
+    fd = frame["fd"]
+    frame["fd"] = None
+    frame["owns_fd"] = False
+    _close_fd(fd)
+
+
+def _close_owned_frame_fds(frames: list[dict[str, Any]]) -> None:
+    """逆序關閉仍由 stack frame 擁有的 fd。"""
+    for frame in reversed(frames):
+        _close_frame_fd(frame)
 
 
 def _open_directory_from_fd(root_fd: int, parts: tuple[str, ...]) -> int:
@@ -957,13 +987,14 @@ def _iterative_rmtree(path: Path) -> None:
 
     if os.name == "posix":
         root_fd = os.open(str(path), _directory_open_flags())
+        frames: list[dict[str, Any]] = []
         try:
             if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
                 raise NotADirectoryError(errno.ENOTDIR, "run dir is not a directory", str(path))
-            frames: list[dict[str, Any]] = [{
+            frames.append({
                 "parts": (), "fd": root_fd, "owns_fd": False,
                 "entries": None, "index": 0,
-            }]
+            })
             while frames:
                 frame = frames[-1]
                 parts = frame["parts"]
@@ -985,12 +1016,12 @@ def _iterative_rmtree(path: Path) -> None:
                         frame["entries"] = child_directories
                     finally:
                         if close_scan_fd:
-                            os.close(scan_fd)
+                            _close_fd(scan_fd)
 
                 if frame["index"] >= len(frame["entries"]):
-                    completed = frames.pop()
-                    if completed["owns_fd"]:
-                        os.close(completed["fd"])
+                    completed = frames[-1]
+                    _close_frame_fd(completed)
+                    frames.pop()
                     completed_parts = completed["parts"]
                     if completed_parts:
                         anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
@@ -1000,7 +1031,7 @@ def _iterative_rmtree(path: Path) -> None:
                         try:
                             os.rmdir(completed_parts[-1], dir_fd=parent_fd)
                         finally:
-                            os.close(parent_fd)
+                            _close_fd(parent_fd)
                     continue
 
                 name = frame["entries"][frame["index"]]
@@ -1017,7 +1048,8 @@ def _iterative_rmtree(path: Path) -> None:
                     "owns_fd": child_fd is not None, "entries": None, "index": 0,
                 })
         finally:
-            os.close(root_fd)
+            _close_owned_frame_fds(frames)
+            _close_fd(root_fd)
         os.rmdir(str(path))
         return
 

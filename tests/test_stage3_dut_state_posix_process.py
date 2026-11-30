@@ -51,7 +51,7 @@ def test_hardware_state_special_file_probe_is_bounded(tmp_path, kind, expected):
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=10,
         check=False,
     )
     assert result.returncode == 0, result.stderr

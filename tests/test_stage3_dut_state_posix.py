@@ -119,11 +119,13 @@ _DEEP_NAME = "d"
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 
 
-def _make_deep_tree(root: Path, *, leaf: str | None = None, target: Path | None = None) -> None:
+def _make_deep_tree(
+    root: Path, *, levels: int = _DEEP_LEVELS, leaf: str | None = None, target: Path | None = None,
+) -> None:
     """以目錄 fd 逐層建立深樹，不組合超過 PATH_MAX 的路徑字串。"""
     fd = os.open(str(root), _DIR_FLAGS)
     try:
-        for _ in range(_DEEP_LEVELS):
+        for _ in range(levels):
             os.mkdir(_DEEP_NAME, dir_fd=fd)
             child_fd = os.open(_DEEP_NAME, _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
@@ -176,6 +178,25 @@ def _remove_deep_tree(root: Path) -> None:
         finally:
             os.close(parent_fd)
     os.rmdir(root)
+
+
+def _open_fd_names() -> set[str]:
+    """取得本程序目前開啟的 fd 名稱；舊系統依序回退到 /dev/fd。"""
+    for path in ("/proc/self/fd", "/dev/fd"):
+        try:
+            return set(os.listdir(path))
+        except FileNotFoundError:
+            continue
+    raise AssertionError("本機沒有可列舉的程序 fd 目錄")
+
+
+def _close_new_fds(before: set[str]) -> None:
+    """紅燈時回收受測函式遺留的 fd，避免污染後續測試。"""
+    for name in _open_fd_names() - before:
+        try:
+            os.close(int(name))
+        except OSError:
+            pass
 
 
 def _force_rmtree_recursion(monkeypatch: Any, dut: Any, target: Path) -> None:
@@ -463,8 +484,7 @@ def test_cleanup_record_lstat_error_is_failure(tmp_path, monkeypatch):
         assert _dut().cleanup_instance(inst) == ["run dir cleanup failed"]
     finally:
         monkeypatch.undo()
-        if run_dir.exists():
-            shutil.rmtree(run_dir)
+        _remove_owned_path(run_dir, shutil.rmtree)
 
 
 def test_cleanup_missing_record_run_dir_lstat_error_is_failure(tmp_path, monkeypatch):
@@ -480,8 +500,7 @@ def test_cleanup_missing_record_run_dir_lstat_error_is_failure(tmp_path, monkeyp
     finally:
         monkeypatch.undo()
         record.write_text(genuine, encoding="utf-8")
-        if run_dir.exists():
-            shutil.rmtree(run_dir)
+        _remove_owned_path(run_dir, shutil.rmtree)
 
 
 def test_cleanup_target_lstat_error_is_failure_and_preserves_target(tmp_path, monkeypatch):
@@ -495,8 +514,7 @@ def test_cleanup_target_lstat_error_is_failure_and_preserves_target(tmp_path, mo
         assert run_dir.is_dir()
     finally:
         monkeypatch.undo()
-        if run_dir.exists():
-            shutil.rmtree(run_dir)
+        _remove_owned_path(run_dir, shutil.rmtree)
 
 
 def test_fresh_instance_reports_run_dir_rmtree_failure(tmp_path, monkeypatch):
@@ -533,8 +551,7 @@ def test_fresh_instance_reports_run_dir_rmtree_failure(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         for path in created:
-            if path.exists():
-                real_rmtree(path)
+            _remove_owned_path(path, real_rmtree)
 
 
 def test_fresh_instance_reports_symlink_replacement_cleanup_failure(tmp_path, monkeypatch):
@@ -629,16 +646,32 @@ def test_instance_root_mode_0700(tmp_path, instances):
     assert stat.S_IMODE(inst.root.stat().st_mode) == 0o700
 
 
-def test_reused_root_dangling_symlink_rejected(tmp_path):
-    m = _load(tmp_path)
-    out = tmp_path / "out"
-    out.mkdir()
-    target = tmp_path / "elsewhere" / "r1-A"
-    (out / "r1-A").symlink_to(target, target_is_directory=True)
-    with pytest.raises(HarnessError) as caught:
-        _fresh(m, tmp_path)
-    assert caught.value.code == "HARNESS_DUT_NOT_CLEAN"
-    assert not target.exists()
+def test_reused_root_dangling_symlink_rejected(tmp_path, monkeypatch):
+    import tempfile
+
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    try:
+        m = _load(tmp_path)
+        out = tmp_path / "out"
+        out.mkdir()
+        target = tmp_path / "elsewhere" / "r1-A"
+        (out / "r1-A").symlink_to(target, target_is_directory=True)
+        with pytest.raises(HarnessError) as caught:
+            _fresh(m, tmp_path)
+        assert caught.value.code == "HARNESS_DUT_NOT_CLEAN"
+        assert not target.exists()
+    finally:
+        for path in created:
+            if path.name.startswith("sw-ab-"):
+                _remove_owned_path(path, shutil.rmtree)
 
 
 def test_failed_fresh_instance_removes_tmp_run_dir(tmp_path, monkeypatch):
@@ -657,22 +690,43 @@ def test_failed_fresh_instance_removes_tmp_run_dir(tmp_path, monkeypatch):
         return path
 
     monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
-    m = _load(tmp_path)
-    (tmp_path / "profiles" / "default.yaml").unlink()
-    with pytest.raises(HarnessError) as caught:
-        _fresh(m, tmp_path)
-    assert caught.value.code == "HARNESS_MANIFEST_DRIFT"
-    run_dirs = [path for path in created if Path(path).name.startswith("sw-ab-")]
-    assert run_dirs, "fresh_instance 應以 tempfile.mkdtemp(prefix='sw-ab-', dir='/tmp') 建立 RUN_DIR"
-    assert not any(Path(path).exists() for path in run_dirs)
+    try:
+        m = _load(tmp_path)
+        (tmp_path / "profiles" / "default.yaml").unlink()
+        with pytest.raises(HarnessError) as caught:
+            _fresh(m, tmp_path)
+        assert caught.value.code == "HARNESS_MANIFEST_DRIFT"
+        run_dirs = [path for path in created if Path(path).name.startswith("sw-ab-")]
+        assert run_dirs, "fresh_instance 應以 tempfile.mkdtemp(prefix='sw-ab-', dir='/tmp') 建立 RUN_DIR"
+        assert not any(Path(path).exists() for path in run_dirs)
+    finally:
+        for path in created:
+            if Path(path).name.startswith("sw-ab-"):
+                _remove_owned_path(Path(path), shutil.rmtree)
 
 
-def test_run_dir_branch_follows_host_not_manifest(tmp_path, instances):
+def test_run_dir_branch_follows_host_not_manifest(tmp_path, instances, monkeypatch):
     """RUN_DIR 是否放在 /tmp 由執行主機決定，不由 manifest 的 platform 決定。"""
-    m = _load(tmp_path, platform="windows", stage="2.4")
-    inst = _fresh(m, tmp_path)
-    instances.append(inst)
-    assert Path(inst.env["SERIALWRAP_RUN_DIR"]).parent == Path("/tmp")
+    import tempfile
+
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    try:
+        m = _load(tmp_path, platform="windows", stage="2.4")
+        inst = _fresh(m, tmp_path)
+        instances.append(inst)
+        assert Path(inst.env["SERIALWRAP_RUN_DIR"]).parent == Path("/tmp")
+    finally:
+        for path in created:
+            if path.name.startswith("sw-ab-"):
+                _remove_owned_path(path, shutil.rmtree)
 
 
 # ---------------------------------------------------------------- R7-01：深層 WAL 與 RUN_DIR
@@ -758,6 +812,89 @@ def test_cleanup_reports_iterative_removal_oserror(tmp_path, instances, monkeypa
             assert dut.cleanup_instance(inst) == ["run dir cleanup failed"]
     finally:
         _remove_deep_tree(run_dir)
+
+
+def test_deep_wal_walk_error_closes_all_owned_fds(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    wal = inst.root / "wal"
+    levels = 130
+    _make_deep_tree(wal, levels=levels)
+    target = wal.joinpath(*([_DEEP_NAME] * levels))
+    dut = _dut()
+    original_scandir = dut.os.scandir
+    wanted = os.path.normcase(os.path.abspath(str(target)))
+
+    def fail_deep_scan(path: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            candidate = os.path.normcase(os.path.abspath(os.fspath(path)))
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate == wanted:
+            raise PermissionError("injected deep WAL enumeration failure")
+        return original_scandir(path, *args, **kwargs)
+
+    before = _open_fd_names()
+    try:
+        with monkeypatch.context() as item_patch:
+            item_patch.setattr(dut.os, "scandir", fail_deep_scan)
+            assert dut._verify_l15(inst) == ["wal unreadable"]
+        assert _open_fd_names() == before
+    finally:
+        _remove_deep_tree(wal)
+        _close_new_fds(before)
+
+
+def test_deep_cleanup_error_closes_all_owned_fds_and_preserves_symlink_target(
+    tmp_path, instances, monkeypatch,
+):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    private = tmp_path / "deep-cleanup-private"
+    private.mkdir()
+    (private / "keep.txt").write_text("preserve", encoding="utf-8")
+    levels = 130
+    _make_deep_tree(run_dir, levels=levels, leaf="symlink", target=private)
+    dut = _dut()
+    _force_rmtree_recursion(monkeypatch, dut, run_dir)
+    original_unlink = dut.os.unlink
+
+    def fail_external_link(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path == "external":
+            raise OSError("injected deep iterative unlink failure")
+        return original_unlink(path, *args, **kwargs)
+
+    before = _open_fd_names()
+    try:
+        with monkeypatch.context() as item_patch:
+            item_patch.setattr(dut.os, "unlink", fail_external_link)
+            assert dut.cleanup_instance(inst) == ["run dir cleanup failed"]
+        assert private.is_dir()
+        assert (private / "keep.txt").read_text(encoding="utf-8") == "preserve"
+        assert _open_fd_names() == before
+    finally:
+        _remove_deep_tree(run_dir)
+        _remove_owned_path(private, shutil.rmtree)
+        _close_new_fds(before)
+
+
+def test_deep_wal_walk_and_iterative_delete_leave_fd_set_unchanged(tmp_path):
+    wal = tmp_path / "deep-wal-positive"
+    wal.mkdir()
+    _make_deep_tree(wal, levels=130)
+    dut = _dut()
+    before = _open_fd_names()
+    try:
+        assert dut._has_files(wal) is False
+        assert _open_fd_names() == before
+        dut._iterative_rmtree(wal)
+        assert not os.path.lexists(str(wal))
+        assert _open_fd_names() == before
+    finally:
+        _remove_deep_tree(wal)
 
 
 def test_fresh_instance_uses_iterative_cleanup_after_rmtree_recursion_error(tmp_path, monkeypatch):
