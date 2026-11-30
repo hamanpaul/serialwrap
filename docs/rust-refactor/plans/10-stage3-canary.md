@@ -1509,7 +1509,7 @@ class Instance:
     report_dir: Path
 def side_env(base_env: Mapping[str, str], *, side: str, round: int) -> dict[str, str]   # 加 SW_STAGE3_SIDE、SW_STAGE3_ROUND
 def artifact_env(m: AbManifest, side: AbSide) -> dict[str, str]
-    # {"SERIALWRAP_CLI_EXE": str(side.cli_exe), "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe), "SERIALWRAP_AB_LABEL": f"{m.run_id}-{side.label}"}
+    # {"SERIALWRAP_CLI_EXE": str(side.cli_exe), "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe), "SERIALWRAP_AB_LABEL": f"{cli_kind}-{run_slug}-{side.label.lower()}"}；組法與保留前綴見下方行為段
 def fresh_instance(m: AbManifest, side: AbSide, *, round: int, base_dir: Path, base_env: Mapping[str, str] | None = None) -> Instance
 def verify_clean(m: AbManifest, inst: Instance, side: AbSide, *, run: Runner = run_cmd,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
@@ -1540,6 +1540,14 @@ READY_POLL_S: float = 1.0
 - `artifact_env`：`SERIALWRAP_CLI_EXE`、`SERIALWRAP_DAEMON_EXE` 取該側路徑；`SERIALWRAP_AB_LABEL = f"{cli_kind}-{run_slug}-{side.label.lower()}"`。
   - `cli_kind` 取自該側 release manifest 的 `components.cli.implementation`（`ab_manifest` 的 `_impl(manifest_doc, "cli")`），只接受 `"rust"` 或 `"python"`；其他值、缺欄位或非字串 → `HARNESS_MANIFEST_INVALID`。因此 label 是否以 `rust` 開頭，必然與 CLI artifact 種類一致；混合版（Rust CLI 搭 Python daemon）依 CLI 種類判斷，以 `rust` 開頭。
   - `run_slug` 是 `m.run_id` 把 `.`、`_` 換成 `-` 的結果。組成的 label 必須符合 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，否則 `HARNESS_MANIFEST_INVALID`（例如 run_id 含 `..`）。不採封閉白名單：contract_blackbox 的 `is_rust()` 與 coverage 外掛只看 `rust` 前綴。
+  - **保留前綴**：正規化後的 `run_slug` 若符合 `^(1a|1b|s2[0-9]|p7|linux)(-|$)` → `HARNESS_MANIFEST_INVALID`，兩側都拒收，與 CLI 種類無關。理由是既有 gate 以 label 字串選擇或延後節點，Stage 3 的 label 若撞上這些前綴，A/B 比對會靜默少跑。只看前綴並以 `-` 或結尾分界，例如 `s2x`、`linuxish`、`test-1b`、`p70` 都可通過。保留清單與來源：
+    - `rust-1a`：`scripts/rust/ab_blackbox.sh:335`；Windows 版 `rust-1a-win` 在 `scripts/rust/win-blackbox.sh:315`。
+    - `rust-1b`：`scripts/rust/ab_blackbox_1b.py:882`；`tests/contract_blackbox/conftest.py:144` 在 label 等於 `rust-1b` 時排除 `rust_daemon_only` 節點。
+    - `rust-s21`：`scripts/rust/slice21_gate.sh:625`；`tests/contract_blackbox/slice21/test_slice_scope.py:43` 與 `tests/contract_blackbox/slice21/ab_rows.py:39` 以 `startswith("rust-s21")` 決定執行或延後。
+    - `rust-s22`、`rust-s23`：`scripts/rust/run_p7_ab.sh:120`、`scripts/rust/run_p7_ab.sh:143`；`s2[0-9]` 一併保留給後續 slice。
+    - `rust-p7`：`scripts/rust/p7_gate.sh:376`、`scripts/rust/run_p7_ab.sh:92`。
+    - `rust-linux`：`scripts/rust/gate_shared.sh:237`。
+    - 之後新增 gate 專用 label 時，必須同步更新這份清單、`dut_state` 的保留前綴與對應測試。
 - `verify_clean` 回傳違規清單；`side.label` 與 `inst.side` 不一致時 `HARNESS_MANIFEST_INVALID`。
   - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`state.json` 存在（含懸空 symlink）→ `"state.json present"`；`wal/` 有檔 → `"wal not empty"`；RUN_DIR 除 `dev/` 外有檔 → `"run dir not empty"`。不執行任何命令。
   - `l2`／`l3`，依序：
@@ -1581,6 +1589,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 | `test_hardware_reset_failure` | l2；reset rc=3 → 恰為 `["dut reset failed rc=3"]`，且不再執行後續命令 |
 | `test_side_env_marks_side` | `side_env({}, side="B", round=2) == {"SW_STAGE3_SIDE":"B","SW_STAGE3_ROUND":"2"}` |
 | `test_cleanup_removes_tmp_run_dir` | POSIX（在 posix 檔）：`cleanup_instance` 後 `run-dir.txt` 指的目錄不存在 |
+| `test_ab_label_rejects_reserved_gate_run_slug` | run_id 為 `s21-x`、`1b`、`1a`、`p7`、`linux`、`s29-y` 等保留前綴（含正規化前的 `s21_x`、`1b.dev`）→ 兩側 `artifact_env` 都 `HARNESS_MANIFEST_INVALID`；正向對照 `s2x`、`linuxish`、`test-1b`、`p70` 可通過 |
 
 依同一裁決，紅燈另含各裁決項的反例，以及「外層 env 或預設路徑的帳密檔不得被實例 env 指到」的反例；完整清單見兩個測試檔。
 
