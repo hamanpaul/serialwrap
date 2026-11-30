@@ -13,4 +13,4 @@ scope: stage3
 
 SPEC-GAP：L1.5 使用 Docker 時的 PID namespace 與路徑界線延至 T5B 決定；T4 目前只支援 host。POSIX root 或具 CAP_SYS_ADMIN 權限時的 TIOCEXCL 與 flock 判定只有受控反例，尚無實機驗證；待 a250113 或具 root／CAP_SYS_ADMIN 權限的 runner 驗證前，`ROOT_DEVICE_PROBE_VERIFIED` 維持 `False`。因此 release gate 的 L1.5／L2 若以 root 或具 CAP_SYS_ADMIN 權限執行，`device_exclusive` 有持有證據時回 held，沒有持有證據時回 unknown，不會判 released。
 
-BO-P9-15：Windows 真實 COM 獨占測試在一般 CI 會 skip，僅代表證據不足；須由 a250113 在原生 Windows 真 COM pair 上實跑並回收 PASS。格式檢查另在 core_portable／memory_only class 執行；`SW_TEST_COM_PAIR` 空字串由 conftest 視同未設定，非空格式錯誤才由該 class 判 FAIL。
+BO-P9-15：Windows 真實 COM 獨占測試在一般 CI 會 skip，僅代表證據不足；須由 a250113 在原生 Windows 真 COM pair 上實跑並回收 PASS。可攜的 `TestComPairFormat` 以固定反例驗證 `_com_pair()` 的格式、兩端重複與缺埠判定，不檢查環境中的 `SW_TEST_COM_PAIR`；實際環境值由原生 Windows 的 `TestRealComPair` 呼叫 `_com_pair()` 檢查，非空格式錯誤即 FAIL。空字串依 conftest 視同未設定並 skip。

@@ -922,14 +922,24 @@ def test_posix_device_exclusive_root_mode_verified(monkeypatch: pytest.MonkeyPat
     assert sys_.closed == [99]
 
 
-def test_posix_device_exclusive_root_without_product_flock_premise_is_unknown(monkeypatch: pytest.MonkeyPatch):
-    """裁決 4 的前提不成立（產品沒有在裝置 fd 上取 flock）時，即使 root 判定已驗證，也一律 unknown。"""
+@pytest.mark.parametrize("verified", [False, True], ids=["unverified", "verified"])
+@pytest.mark.parametrize(
+    ("gexcl", "flock_error"),
+    [(1, None), (0, errno.EWOULDBLOCK), (0, None)],
+    ids=["exclusive-flag", "flock-conflict", "flock-acquirable"],
+)
+def test_posix_device_exclusive_root_without_product_flock_premise_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, verified: bool, gexcl: int, flock_error: int | None
+):
+    """產品未在裝置 fd 上取 flock 時，兩種驗證狀態及所有開檔後分支都必須 unknown。"""
     rc = _rc()
     assert rc.PRODUCT_DEVICE_FLOCK is True
-    monkeypatch.setattr(rc, "ROOT_DEVICE_PROBE_VERIFIED", True)
+    monkeypatch.setattr(rc, "ROOT_DEVICE_PROBE_VERIFIED", verified)
     monkeypatch.setattr(rc, "PRODUCT_DEVICE_FLOCK", False)
-    probe = _Syscalls(euid=0, gexcl=0, flock_error=None).install(rc.PosixProbe())
+    syscalls = _Syscalls(euid=0, gexcl=gexcl, flock_error=flock_error)
+    probe = syscalls.install(rc.PosixProbe())
     assert probe.device_exclusive_open("/dev/ttyS9") is None
+    assert syscalls.closed == [99]
 
 
 @pytest.mark.parametrize(

@@ -132,7 +132,9 @@ def _capture(runner: Any, *, spec: Any | None = None, probe: Any | None = None, 
         spec if spec is not None else _spec(),
         daemon_exe=Path(DAEMON_EXE),
         run=runner,
-        probe=probe if probe is not None else fakes.FakeProbe(endpoint={SOCK: [True]}),
+        probe=probe if probe is not None else fakes.FakeProbe(
+            endpoint={SOCK: [True]}, images={55: [(DAEMON_EXE,)]}
+        ),
         clock=clock.now,
         **kw,
     )
@@ -154,7 +156,7 @@ class _BareProbe:
         return self.values.get("by_exe", ())
 
     def process_images(self, pid: int) -> tuple[str, ...] | None:
-        return self.values.get("images", ())
+        return self.values.get("images", (DAEMON_EXE,))
 
     def endpoint_connectable(self, endpoint: str) -> bool | None:
         return self.values.get("endpoint", False)
@@ -720,7 +722,7 @@ def test_capture_pre_stop_defaults_status_endpoint_to_first_spec_endpoint():
     probe = _fakes().FakeProbe(
         endpoint={endpoint: [True]},
         descendants={55: [()]},
-        images={55: [()]},
+        images={55: [(DAEMON_EXE,)]},
     )
     snap = _rc().capture_pre_stop(
         Path("/bundle/bin/serialwrap"), {}, _spec(endpoints=(endpoint,)),
@@ -782,6 +784,16 @@ def test_capture_pre_stop_adds_live_daemon_images():
     assert ("images", 55) in probe.calls
 
 
+@pytest.mark.parametrize("images", [(), []], ids=["empty-tuple", "empty-list"])
+def test_capture_pre_stop_empty_images_are_unconfirmed(images: Any):
+    runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
+    probe = _fakes().FakeProbe(endpoint={SOCK: [True]}, images={55: [images]})
+    _raises_unconfirmed(
+        lambda: _capture(runner, probe=probe),
+        match="沒有取得實測映像",
+    )
+
+
 def test_capture_pre_stop_unknown_images_is_unconfirmed():
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
     probe = _fakes().FakeProbe(endpoint={SOCK: [True]}, images={55: [None]})
@@ -790,7 +802,9 @@ def test_capture_pre_stop_unknown_images_is_unconfirmed():
 
 def test_capture_pre_stop_records_descendants():
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
-    probe = _fakes().FakeProbe(endpoint={SOCK: [True]}, descendants={55: [(9, 10)]})
+    probe = _fakes().FakeProbe(
+        endpoint={SOCK: [True]}, descendants={55: [(9, 10)]}, images={55: [(DAEMON_EXE,)]}
+    )
     assert _capture(runner, probe=probe).descendant_pids == (9, 10)
 
 
@@ -817,7 +831,9 @@ def test_capture_pre_stop_requires_lock_positive_control(acquirable: bool | None
 
 def test_capture_pre_stop_positive_control_passes_with_live_resources():
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
-    probe = _fakes().FakeProbe(endpoint={SOCK: [True]}, lock={LOCK: [False]})
+    probe = _fakes().FakeProbe(
+        endpoint={SOCK: [True]}, lock={LOCK: [False]}, images={55: [(DAEMON_EXE,)]}
+    )
     snap = _capture(runner, spec=_spec(lock_paths=(LOCK,)), probe=probe)
     assert snap.daemon_pid == 55 and snap.lock_paths == (LOCK,) and snap.endpoints == (SOCK,)
 
@@ -836,7 +852,7 @@ def test_capture_pre_stop_rejects_empty_resource_path_before_positive_control(fi
         endpoint={SOCK: [True]},
         lock={LOCK: [False]},
         descendants={55: [()]},
-        images={55: [()]},
+        images={55: [(DAEMON_EXE,)]},
     )
     _raises_unconfirmed(
         lambda: _capture(
@@ -850,7 +866,7 @@ def test_capture_pre_stop_rejects_empty_resource_path_before_positive_control(fi
 def test_capture_pre_stop_actual_endpoint_is_protected_when_spec_has_none():
     actual = "tcp://127.0.0.1:48700"
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
-    probe = _fakes().FakeProbe(endpoint={actual: [True]})
+    probe = _fakes().FakeProbe(endpoint={actual: [True]}, images={55: [(DAEMON_EXE,)]})
     snap = _capture(runner, spec=_spec(endpoints=()), endpoint=actual, probe=probe)
     assert snap.endpoints == (actual,)
     assert ("endpoint", actual) in probe.calls
@@ -860,7 +876,9 @@ def test_capture_pre_stop_protects_actual_and_spec_endpoints_in_order():
     actual = "tcp://127.0.0.1:48700"
     configured = "tcp://127.0.0.1:48701"
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
-    probe = _fakes().FakeProbe(endpoint={actual: [True], configured: [True]})
+    probe = _fakes().FakeProbe(
+        endpoint={actual: [True], configured: [True]}, images={55: [(DAEMON_EXE,)]}
+    )
     snap = _capture(runner, spec=_spec(endpoints=(configured,)), endpoint=actual, probe=probe)
     assert snap.endpoints == (actual, configured)
     assert ("endpoint", actual) in probe.calls
@@ -874,7 +892,7 @@ def test_actual_endpoint_still_connectable_after_stop_blocks_release():
         endpoint={actual: [True, True]},
         pid_alive={55: [False]},
         descendants={55: [()]},
-        images={55: [()]},
+        images={55: [(DAEMON_EXE,)]},
     )
     snap = _capture(runner, spec=_spec(endpoints=()), endpoint=actual, probe=probe)
     result = _verify(snap, _spec(endpoints=()), probe)
@@ -909,7 +927,7 @@ def test_capture_pre_stop_invalid_ipv6_endpoint_is_unconfirmed(endpoint: str):
 
 def test_valid_ipv6_endpoint_is_validated_and_probed():
     endpoint = "tcp://[::1]:48700"
-    probe = _fakes().FakeProbe(endpoint={endpoint: [True]})
+    probe = _fakes().FakeProbe(endpoint={endpoint: [True]}, images={55: [(DAEMON_EXE,)]})
     snap = _capture(
         _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""}),
         spec=_spec(endpoints=(endpoint,)),

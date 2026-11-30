@@ -698,6 +698,7 @@ class PosixProbe:
         try:
             fd = self._open(path, flags)
         except OSError as exc:
+            # root／CAP_SYS_ADMIN 下的 EBUSY 不是 TIOCEXCL 保護造成的；它仍代表驅動或裝置本身拒絕開啟。
             if exc.errno == errno.EBUSY:
                 return False
             return None
@@ -717,6 +718,9 @@ class PosixProbe:
                         return False
                     return None
                 return True
+
+            if not PRODUCT_DEVICE_FLOCK:
+                return None
 
             flag = array("i", [0])
             try:
@@ -1165,8 +1169,10 @@ def capture_pre_stop(
             raise _release_unconfirmed("daemon status 無法取得子程序清單")
         descendants = descendants_result
         images = _safe_probe(selected_probe, "process_images", daemon_pid)
-        if not isinstance(images, (tuple, list)) or any(not isinstance(path, str) or not path for path in images):
-            raise _release_unconfirmed("daemon status 無法讀取 daemon 程序映像")
+        if not isinstance(images, (tuple, list)) or not images:
+            raise _release_unconfirmed("daemon status 沒有取得實測映像")
+        if any(not isinstance(path, str) or not path for path in images):
+            raise _release_unconfirmed("daemon status 取得的實測映像無效")
         observed_images = tuple(os.path.realpath(path) for path in images)
 
     match_paths = _unique(base_paths + observed_images)

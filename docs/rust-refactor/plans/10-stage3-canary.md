@@ -1357,7 +1357,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 - **SPEC-GAP**：
   - L1.5 使用 docker 時，PID namespace 與路徑以哪一側為準，延到 T5B 決定；T4 先只支援 host。
   - root 或具 CAP_SYS_ADMIN 權限時的 TIOCEXCL 與 flock 判定只有受控反例，沒有實測（目前沒有 root 實測環境），待 a250113 或具 root／CAP_SYS_ADMIN 權限的 runner 驗證。驗證完成前 `ROOT_DEVICE_PROBE_VERIFIED` 維持 False：release gate 的 L1.5／L2 若以 root 或具 CAP_SYS_ADMIN 權限執行，沒有持有證據時 `device_exclusive` 判 unknown，有持有證據時判 held，永不判 released。
-  - `SW_TEST_COM_PAIR` 設為空字串時，`tests/conftest.py` 視同未設定並 skip，記為證據不足；格式錯誤的 FAIL 只涵蓋非空值。
+  - COM pair 分層：可攜的 `TestComPairFormat` 使用固定反例呼叫 `_com_pair()`，驗證格式、兩端重複與缺埠判定，不檢查執行環境的 `SW_TEST_COM_PAIR`。實際環境值由原生 Windows 的 `TestRealComPair` 呼叫 `_com_pair()` 檢查，非空格式錯誤即 FAIL；空字串依 `tests/conftest.py` 視同未設定並 skip，記為證據不足。
 - **殘留 TIOCEXCL**（2026-11-30 實測）：持有者被 SIGKILL 而 pty master 仍開著時，TIOCEXCL 旗標殘留，新 open 仍是 EBUSY，`/proc/locks` 卻是空的、也掃不到持有者。此時判 held（fail closed），與 B 也開不了裝置的事實一致。處理方式是先關閉殘留的 pty master，或對該 session 重新 attach；`release_check` 的 docstring 與 T17 runbook 都須寫明。
 
 判定規則（每次輪詢全部重測；全部 `released` 即提早結束；逾 `spec.timeout_s` 以最後一次結果為準）：
@@ -1509,13 +1509,14 @@ def test_posix_probe_sees_pty_holder_then_release():
 | `test_posix_pids_by_exe_matches_cmdline_script` | posix | 子程序 `python3 /tmp/x/serialwrapd.py` → `pids_by_exe(["/tmp/x/serialwrapd.py"])` 含其 pid |
 | `test_windows_lock_probe` | windows | 子程序 `msvcrt.locking` 持有 → `False`；結束 → `True` |
 | `test_windows_pid_alive` | windows | 子程序存活 `True`、結束後 `False` |
-| `TestRealComPair.test_exclusive` | windows_com | 讀非空 `SW_TEST_COM_PAIR=COMa:COMb`；未設定或空字串時由 conftest skip 並記 CAPABILITY_SKIP（證據不足）；非空格式錯誤由 core_portable 的 `TestComPairFormat` 判 FAIL；子程序以 share=0 開 COMa → `device_exclusive_open("COMa") is False`；關閉後 `True` |
+| `TestComPairFormat` | core_portable | 使用固定反例呼叫 `_com_pair()`，驗證格式、兩端重複及缺埠判定；不讀取環境中的 `SW_TEST_COM_PAIR`，也不開 COM |
+| `TestRealComPair.test_exclusive` | windows_com | 原生 Windows 讀取實際 `SW_TEST_COM_PAIR` 並呼叫 `_com_pair()`；未設定或空字串時由 conftest 視同未設定、skip 並記 CAPABILITY_SKIP（證據不足），非空格式錯誤即 FAIL；子程序以 share=0 開 COMa → `device_exclusive_open("COMa") is False`；關閉後 `True` |
 
 依同一裁決，紅燈另含：plan 更正 3（p9a core 檔中用到 symlink 的兩個 PosixProbe 測試移到 posix 檔，core 不得做平台 skip）、各裁決項的反例（含 root 模式「持有者設了 TIOCEXCL 卻沒取 flock」與 `PRODUCT_DEVICE_FLOCK=False` 兩個反例）。裁決 4 前提引用既有產品測試：Python `tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open` 與 `::test_external_open_without_flock_is_rejected`；Rust `crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open`，並核對 `crates/sw-pal/src/serial/posix.rs` 的 open 序。不在 Stage 3 測試內 import `sw_core`。
 
 - [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_release_check.py tests/test_stage3_release_check_posix.py` → Expected: FAIL（`ImportError`）。Windows 部分以 `py -3.12 -m pytest -q tests/test_stage3_release_check.py tests/test_stage3_release_check_windows.py tests/test_stage3_release_check_windows_com.py`（經 WSL interop 在擁有者 Windows 主機本機目錄執行，arch §9.4）→ Expected: FAIL。
 - [ ] **Step 3：實作**（luna）依判定表與平台實作。輪詢迴圈：`start = clock()`、`deadline = start + timeout_s`；每輪先取 `outcomes = _evaluate(...)` 與 `now = clock()`，全部 released 即回傳；以 `elapsed_s = min(timeout_s, max(0.0, now - start))` 計算 elapsed；若 `deadline - now <= max(1e-12, timeout_s * 1e-15)`，回傳最後 outcomes，否則呼叫 `sleep(min(poll_s, deadline - now))`。ctypes 宣告集中在 `WindowsProbe` 類別內，模組頂層 import 不得在 POSIX 失敗。COM 檔不設模組層 marker：`TestComPairFormat` 標 core_portable／memory_only，只用替身且不得開 COM；`TestRealComPair` 標 windows_native／process_rpc／windows_com。純替身判定留 core 檔，鎖／PID 子程序留 windows 檔（R3-04）。
-- [ ] **Step 4：Run** Linux（core＋posix 檔）與 Windows（core＋windows＋windows_com 檔）及 `tests/test_resource_markers.py` → Expected: PASS；`TestRealComPair` 在 `SW_TEST_COM_PAIR` 未設定或為空時顯示 skipped 並於 PR 描述標「證據不足（BO-P9-15）」，不得記為 PASS；非空格式錯誤在 `TestComPairFormat` 判 FAIL。T4 交付時須由 a250113 回收有 COM pair 的原生實跑 PASS 才能解除 BO-P9-15，CI skip 不能完成該項驗收。
+- [ ] **Step 4：Run** Linux（core＋posix 檔）與 Windows（core＋windows＋windows_com 檔）及 `tests/test_resource_markers.py` → Expected: PASS；`TestRealComPair` 在 `SW_TEST_COM_PAIR` 未設定或為空時顯示 skipped 並於 PR 描述標「證據不足（BO-P9-15）」，不得記為 PASS；可攜 `TestComPairFormat` 以固定反例驗證 helper，實際環境值若有非空格式錯誤則由原生 Windows `TestRealComPair` 呼叫 `_com_pair()` 判 FAIL。T4 交付時須由 a250113 回收有 COM pair 的原生實跑 PASS 才能解除 BO-P9-15，CI skip 不能完成該項驗收。
 - [ ] **Step 5：commit** `feat(stage3): 新增 A/B 之間的程序、端點、鎖與裝置釋放驗證`。
 
 ---
