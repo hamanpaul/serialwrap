@@ -1,0 +1,14 @@
+---
+type: feat
+scope: stage3
+---
+
+新增 Stage 3 T4 A→B 資源釋放驗證，檢查 daemon 與子程序、殘留程序映像、端點、鎖、裝置持有者及裝置獨占開啟；任何 unknown 都不視為已釋放。停 A 前要求 daemon status 正向對照端點與鎖，L1.5 的 `endpoints.json` 缺檔則記錄 evidence gap 並產生 unknown check。
+
+依 2026-11-30 裁決採用以下規則：daemon status 僅接受有效的成功回應，或搭配所有端點確認關閉的 `SOCKET_ERROR`；停 A 前記錄 daemon 的實際映像與 Python `.py` 腳本；相對、模板或不合法路徑不呼叫 probe；timeout 與 poll 必須是有限正數且睡眠截斷至 deadline；程序、端點、鎖與裝置 probe 依能力與平台回報 held／released／unknown；POSIX holder 以 `(st_dev, st_ino)` 比對，hidepid 或 mountinfo 不可讀時程序掃描回 unknown；POSIX root 以 TIOCGEXCL 與 flock fail closed；Windows PID 使用 `WaitForSingleObject`，端點逾時為 5 秒，COM 獨占錯誤碼 5／32 判 held。
+
+修正 `ab_manifest._number` 拒收 NaN 與無限值，沿用「must be a positive number」驗證錯誤。
+
+SPEC-GAP：L1.5 使用 Docker 時的 PID namespace 與路徑界線延至 T5B 決定；T4 目前只支援 host。POSIX root／CAP_SYS_ADMIN 下 TIOCEXCL 與 flock 判定只有受控反例，尚無實機驗證；待 a250113 或有 root 的 runner 驗證前，`ROOT_DEVICE_PROBE_VERIFIED` 維持 `False`。因此 release gate 的 L1.5／L2 若以 root 執行，`device_exclusive` 有持有證據時回 held，沒有持有證據時回 unknown，不會判 released。
+
+BO-P9-15：Windows 真實 COM 獨占測試在一般 CI 會 skip，僅代表證據不足；須由 a250113 在原生 Windows 真 COM pair 上實跑並回收 PASS。

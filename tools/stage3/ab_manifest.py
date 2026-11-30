@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -381,7 +382,16 @@ def _string(value: Any, where: str, *, allow_empty: bool = False) -> str:
 
 
 def _number(value: Any, where: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    try:
+        finite = math.isfinite(value) if isinstance(value, (int, float)) else False
+    except OverflowError:
+        finite = False
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not finite
+        or value <= 0
+    ):
         raise _invalid(f"{where} must be a positive number")
     return float(value)
 
