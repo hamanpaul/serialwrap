@@ -9,10 +9,28 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_SETTINGCHANGE,
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_SETTINGCHANGE,
+};
+
+/// `SendMessageTimeoutW` 的函式型別（user32.dll）。
+///
+/// 只在廣播環境變更時從 System32 動態載入，避免產品 exe 的匯入表新增 `user32.dll`
+/// （`scripts/rust/check_win_imports.py` 的 allowlist，plan 04 Task 17）；
+/// 做法同 `process/windows.rs` 動態載入 `ShellExecuteExW`。
+type SendMessageTimeoutWFn = unsafe extern "system" fn(
+    HWND,
+    u32,
+    WPARAM,
+    LPARAM,
+    SEND_MESSAGE_TIMEOUT_FLAGS,
+    u32,
+    *mut usize,
+) -> LRESULT;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -207,10 +225,26 @@ impl RegistryView for WinRegistryView {
 
     fn broadcast_environment_change(&self) -> PalResult<()> {
         let environment = wide_null("Environment");
+        let user32 = wide_null("user32.dll");
+        // SAFETY: 名稱以 NUL 結尾；LOAD_LIBRARY_SEARCH_SYSTEM32 只從 System32 載入。
+        let module =
+            unsafe { LoadLibraryExW(user32.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(windows_win32_error(unsafe { GetLastError() }));
+        }
+        // SAFETY: module 為上面成功載入的 user32；程序名稱以 NUL 結尾。
+        let procedure = unsafe { GetProcAddress(module, c"SendMessageTimeoutW".as_ptr().cast()) };
+        let Some(procedure) = procedure else {
+            let code = unsafe { GetLastError() };
+            unsafe { FreeLibrary(module) };
+            return Err(windows_win32_error(code));
+        };
+        // SAFETY: SendMessageTimeoutW 的 ABI 與 SendMessageTimeoutWFn 相同（windows-sys 0.61.2 的宣告）。
+        let send_message_timeout: SendMessageTimeoutWFn = unsafe { std::mem::transmute(procedure) };
         let mut result = 0usize;
         // SAFETY: HWND_BROADCAST 不解參考目標；字串在呼叫期間有效且以 NUL 結尾。
         let sent = unsafe {
-            SendMessageTimeoutW(
+            send_message_timeout(
                 HWND_BROADCAST,
                 WM_SETTINGCHANGE,
                 0,
@@ -220,10 +254,13 @@ impl RegistryView for WinRegistryView {
                 &mut result,
             )
         };
+        // 失敗時先取錯誤碼，再釋放模組，避免 FreeLibrary 覆寫 last error。
+        let code = if sent != 0 { 0 } else { unsafe { GetLastError() } };
+        // SAFETY: module 由本函式載入，呼叫已完成，之後不再使用函式指標。
+        unsafe { FreeLibrary(module) };
         if sent != 0 {
             Ok(())
         } else {
-            let code = unsafe { GetLastError() };
             Err(if code == 0 {
                 PalError::plain(
                     PalErrorKind::TimedOut,
