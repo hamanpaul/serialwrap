@@ -3601,6 +3601,7 @@ python3 scripts/rust/check_cfg_boundary.py && PYTHONPATH=scripts/rust SW_REQUIRE
 - §11.6 Stage 1B L2：以 Rust CLI 作為 pinned `serialwrap_exe` 在 live bench 跑全部適用 TestPilot `serialwrap_regression` 案例，含已授權破壞集。
 - §11.6 Stage 1B L3：`realhw` P0＋P1＋remote 以 Rust CLI 執行。
 - §11.6／OD-10：Rust CLI＋Python daemon 混合組合 48 小時長跑（至少 Windows 生產目標環境；bench 依序排程，約佔 3 天）——程序與 gate 判定沿用 P2 `longrun_acceptance.yaml`，本 Phase 只把 Rust CLI artifact 填入 manifest。這是最早的 Rust 候選長跑（`S1B-L3-MIXED-48H-WINDOWS`）：前置為 OD-09 延後項已於正式 Stage 0 出口以 P2 Task 16 凍結（工具屬 P2，不需等待 P9，R4-F2）；啟動 `python3 -m realhw --tier longrun` 前必須先執行 `py -3.12 -m realhw.acceptance.od09_freeze register-candidate --acceptance realhw/acceptance/longrun_acceptance.yaml --item S1B-L3-MIXED-48H-WINDOWS --platform windows --run-id <run_id> --started-at <now>`，exit 非 0（未凍結 → 5，`HARNESS_OD09_NOT_FROZEN`）即不得開跑；gate 的 `pre_frozen` 仍為最後防線。
+  - 現行程序見 `procedures/od09-deferred-freeze.md`；本段登記命令已不適用。
 - Spike 6（混合版本與實機回滾）的 L2 bench 部分。Spike 2（>72 h `windows-task` 監管）與 OD-08 原生 Windows COM handle 證據自 OD-15 起改為擁有者 host 上的可執行 gate（Task 18 沿用 P2 Task 18 throwaway 排程工作；COM20／COM21＋OD-11 隔離實例），不再列 BLOCKED-OWNER；擁有者 host 不可用時記「證據不足」。
 - 正式 release artifact 於 Windows 自架 runner 原生 build/link 與簽署前檢查（`objdump -p` 匯入 DLL 白名單、launcher Subsystem 為 Windows GUI）。
 
