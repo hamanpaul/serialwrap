@@ -215,7 +215,8 @@
       "$ref": "#/$defs/Review"
     },
     "schema_version": {
-      "const": 2
+      "const": 2,
+      "type": "integer"
     },
     "sources": {
       "items": {

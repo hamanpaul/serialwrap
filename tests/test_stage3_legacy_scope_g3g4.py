@@ -11,6 +11,7 @@ G4：``review.record`` 指向的核定紀錄須符合 ``legacy_review_record`` s
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -47,8 +48,29 @@ def _load(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _is_json_integer(_checker: Any, value: Any) -> bool:
+    """本專案要求版本欄位使用整數 token，不接受布林或 1.0 這類浮點 token。"""
+    return type(value) is int
+
+
+_STRICT_INTEGER_CHECKER = jsonschema.Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_json_integer)
+_StrictDraft202012Validator = jsonschema.validators.extend(
+    jsonschema.Draft202012Validator,
+    type_checker=_STRICT_INTEGER_CHECKER,
+)
+
+
 def _validator(name: str) -> jsonschema.Draft202012Validator:
-    return jsonschema.Draft202012Validator(_load(ACC / name))
+    return _StrictDraft202012Validator(_load(ACC / name))
+
+
+def _assert_schema_rejects_mutation(name: str, baseline: dict, mutation: Callable[[dict], None]) -> None:
+    """先證明基準通過同一 schema，再確認單一變異被拒收。"""
+    validator = _validator(name)
+    assert not list(validator.iter_errors(baseline)), f"{name} 的反例基準文件必須有效"
+    mutated = copy.deepcopy(baseline)
+    mutation(mutated)
+    assert list(validator.iter_errors(mutated))
 
 
 def _json_sha256(value: Any) -> str:
@@ -212,37 +234,51 @@ def test_g3_scope_schema_v2_accepts_null_item_id_only_for_legacy_rows():
 
 
 def test_g3_scope_schema_rejects_schema_version_1():
-    doc = _scope_doc()
-    doc["schema_version"] = 1
-    assert list(_validator(SCOPE_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(SCOPE_SCHEMA, _scope_doc(), lambda doc: doc.update(schema_version=1))
+
+
+@pytest.mark.parametrize("schema_version", [True, 2.0], ids=["true", "float-two"])
+def test_g3_scope_schema_rejects_boolean_or_float_schema_version(schema_version):
+    _assert_schema_rejects_mutation(
+        SCOPE_SCHEMA,
+        _scope_doc(),
+        lambda doc: doc.update(schema_version=schema_version),
+    )
 
 
 @pytest.mark.parametrize("stage", ["0", "1A", "2.4", "3"])
 def test_g3_scope_schema_rejects_null_item_id_outside_legacy(stage):
-    doc = _scope_doc()
-    doc["obligations"][0]["stage"] = stage
-    doc["obligations"][0]["item_id"] = None
-    assert list(_validator(SCOPE_SCHEMA).iter_errors(doc))
+    def mutate(doc: dict) -> None:
+        doc["obligations"][0]["stage"] = stage
+        doc["obligations"][0]["item_id"] = None
+
+    _assert_schema_rejects_mutation(SCOPE_SCHEMA, _scope_doc(), mutate)
 
 
 @pytest.mark.parametrize("item_id", ["LEGACY-FIXTURE-SOURCE-OBLIGATION", "S0-L1-BC", ""])
 def test_g3_scope_schema_rejects_any_string_item_id_on_legacy_rows(item_id):
-    doc = _scope_doc()
-    doc["obligations"][1]["item_id"] = item_id
-    assert list(_validator(SCOPE_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(
+        SCOPE_SCHEMA,
+        _scope_doc(),
+        lambda doc: doc["obligations"][1].update(item_id=item_id),
+    )
 
 
 @pytest.mark.parametrize("item_id", ["", 7])
 def test_g3_scope_schema_rejects_empty_or_non_string_catalog_item_id(item_id):
-    doc = _scope_doc()
-    doc["obligations"][0]["item_id"] = item_id
-    assert list(_validator(SCOPE_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(
+        SCOPE_SCHEMA,
+        _scope_doc(),
+        lambda doc: doc["obligations"][0].update(item_id=item_id),
+    )
 
 
 def test_g3_scope_schema_rejects_naive_review_timestamp():
-    doc = _scope_doc()
-    doc["review"]["approved_at"] = "2026-11-02T00:00:00"
-    assert list(_validator(SCOPE_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(
+        SCOPE_SCHEMA,
+        _scope_doc(),
+        lambda doc: doc["review"].update(approved_at="2026-11-02T00:00:00"),
+    )
 
 
 # ---------------------------------------------------------------- G3 validate_legacy_scope
@@ -264,10 +300,28 @@ def test_g3_validate_rejects_schema_version_1(tmp_path):
     assert _mentions(errors, "schema_version")
 
 
+@pytest.mark.parametrize("schema_version", [True, 2.0], ids=["true", "float-two"])
+def test_g3_validate_rejects_boolean_or_float_schema_version(tmp_path, schema_version):
+    _baseline_must_be_clean(tmp_path)
+
+    def mutate(scope: dict) -> None:
+        scope["schema_version"] = schema_version
+
+    idx, evidence_root = _install_scope(tmp_path / "case", scope_mutation=mutate)
+    errors = _validate(idx, evidence_root)
+    assert _mentions(errors, "schema_version")
+
+
 @pytest.mark.parametrize(
     "item_id",
-    ["LEGACY-FIXTURE-SOURCE-OBLIGATION", "S0-L1-BC", "", 7],
-    ids=["synthetic", "catalog-id", "empty", "non-string"],
+    [
+        "LEGACY-FIXTURE-SOURCE-OBLIGATION", "S0-L1-BC", "", 7,
+        [], ["S0-L1-BC"], {}, {"id": "S0-L1-BC"}, True, 1.5,
+    ],
+    ids=[
+        "synthetic", "catalog-id", "empty", "non-string", "empty-array", "array-with-id",
+        "empty-object", "object-with-id", "true", "float",
+    ],
 )
 def test_g3_validate_rejects_non_null_item_id_on_legacy_row(tmp_path, item_id):
     _baseline_must_be_clean(tmp_path)
@@ -283,7 +337,11 @@ def test_g3_validate_rejects_non_null_item_id_on_legacy_row(tmp_path, item_id):
     assert _mentions(errors, captured["key"], "item_id")
 
 
-@pytest.mark.parametrize("item_id", [None, "", 7, "S0-L1-BC-SYNTHETIC"], ids=["null", "empty", "non-string", "synthetic"])
+@pytest.mark.parametrize(
+    "item_id",
+    [None, "", 7, "S0-L1-BC-SYNTHETIC", [], ["S0-L1-BC"], {}, {"id": "S0-L1-BC"}, True, 1.5],
+    ids=["null", "empty", "non-string", "synthetic", "empty-array", "array-with-id", "empty-object", "object-with-id", "true", "float"],
+)
 def test_g3_validate_rejects_bad_item_id_on_catalog_row(tmp_path, item_id):
     _baseline_must_be_clean(tmp_path)
     captured: dict[str, str] = {}
@@ -296,6 +354,31 @@ def test_g3_validate_rejects_bad_item_id_on_catalog_row(tmp_path, item_id):
     idx, evidence_root = _install_scope(tmp_path / "case", scope_mutation=mutate)
     errors = _validate(idx, evidence_root)
     assert _mentions(errors, captured["key"], "item_id")
+
+
+@pytest.mark.parametrize(
+    "field, element",
+    [("source_refs", []), ("required_scope.case_ids", {}), ("allowed_evidence.kinds", [])],
+    ids=["source-ref-array", "case-id-object", "evidence-kind-array"],
+)
+def test_g3_validate_rejects_unhashable_array_members_without_raising(tmp_path, field, element):
+    _baseline_must_be_clean(tmp_path)
+    captured: dict[str, str] = {}
+
+    def mutate(scope: dict) -> None:
+        row = _catalog_row(scope)
+        captured["key"] = row["key"]
+        if field == "source_refs":
+            row["source_refs"].append(element)
+        elif field == "required_scope.case_ids":
+            row["required_scope"]["case_ids"].append(element)
+        else:
+            row["allowed_evidence"]["kinds"].append(element)
+
+    idx, evidence_root = _install_scope(tmp_path / "case", scope_mutation=mutate)
+    errors = _validate(idx, evidence_root)
+    assert errors
+    assert any(captured["key"] in error for error in errors)
 
 
 @pytest.mark.parametrize(
@@ -379,9 +462,7 @@ def test_g4_record_schema_accepts_exact_record(decision):
 
 @pytest.mark.parametrize("field", sorted(RECORD_FIELDS))
 def test_g4_record_schema_rejects_missing_field(field):
-    doc = _record_doc()
-    del doc[field]
-    assert list(_validator(RECORD_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(RECORD_SCHEMA, _record_doc(), lambda doc: doc.pop(field))
 
 
 @pytest.mark.parametrize(
@@ -404,9 +485,16 @@ def test_g4_record_schema_rejects_missing_field(field):
     ],
 )
 def test_g4_record_schema_rejects_malformed_record(mutation):
-    doc = _record_doc()
-    mutation(doc)
-    assert list(_validator(RECORD_SCHEMA).iter_errors(doc))
+    _assert_schema_rejects_mutation(RECORD_SCHEMA, _record_doc(), mutation)
+
+
+@pytest.mark.parametrize("schema_version", [True, False, 1.0], ids=["true", "false", "float-one"])
+def test_g4_record_schema_rejects_boolean_or_float_schema_version(schema_version):
+    _assert_schema_rejects_mutation(
+        RECORD_SCHEMA,
+        _record_doc(),
+        lambda doc: doc.update(schema_version=schema_version),
+    )
 
 
 # ---------------------------------------------------------------- G4 validate_legacy_scope
@@ -423,25 +511,25 @@ def _swap_first_two(rows: list) -> None:
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    "mutation,reason",
     [
-        lambda record, outer: record.update(fixture="owner-review-record"),
-        lambda record, outer: record.pop("decision"),
-        lambda record, outer: record.pop("reviewer_id"),
-        lambda record, outer: record.update(schema_version=2),
-        lambda record, outer: record.update(reviewer_id="someone-else"),
-        lambda record, outer: record.update(decision_ref="OD-OTHER"),
-        lambda record, outer: record.update(approved_at=record["approved_at"].replace("+00:00", "Z")),
-        lambda record, outer: record.update(approved_at="2026-10-31T00:00:00+08:00"),
-        lambda record, outer: (
+        (lambda record, outer: record.update(fixture="owner-review-record"), "fields"),
+        (lambda record, outer: record.pop("decision"), "fields"),
+        (lambda record, outer: record.pop("reviewer_id"), "fields"),
+        (lambda record, outer: record.update(schema_version=2), "schema_version"),
+        (lambda record, outer: record.update(reviewer_id="someone-else"), "reviewer_id"),
+        (lambda record, outer: record.update(decision_ref="OD-OTHER"), "decision_ref"),
+        (lambda record, outer: record.update(approved_at=record["approved_at"].replace("+00:00", "Z")), "approved_at"),
+        (lambda record, outer: record.update(approved_at="2026-10-31T00:00:00+08:00"), "approved_at"),
+        ((lambda record, outer: (
             record.update(approved_at="2026-10-31T00:00:00"),
             outer.update(approved_at="2026-10-31T00:00:00"),
-        ),
-        lambda record, outer: record.update(decision="rejected"),
-        lambda record, outer: record.update(decision="pass"),
-        lambda record, outer: _swap_first_two(record["source_hashes"]),
-        lambda record, outer: record["source_hashes"].append(dict(record["source_hashes"][0])),
-        lambda record, outer: record.update(scope_sha256="0" * 64),
+        )), "approved_at"),
+        (lambda record, outer: record.update(decision="rejected"), "rejected"),
+        (lambda record, outer: record.update(decision="pass"), "decision"),
+        (lambda record, outer: _swap_first_two(record["source_hashes"]), "sorted"),
+        (lambda record, outer: record["source_hashes"].append(dict(record["source_hashes"][0])), "unique"),
+        (lambda record, outer: record.update(scope_sha256="0" * 64), "scope_sha256"),
     ],
     ids=[
         "extra-field", "missing-decision", "missing-reviewer", "schema-version",
@@ -450,8 +538,20 @@ def _swap_first_two(rows: list) -> None:
         "unsorted-source-hashes", "duplicate-source-hash", "scope-sha-mismatch",
     ],
 )
-def test_g4_validate_rejects_record_that_is_not_an_exact_accepted_match(tmp_path, mutation):
+def test_g4_validate_rejects_record_that_is_not_an_exact_accepted_match(tmp_path, mutation, reason):
     _baseline_must_be_clean(tmp_path)
     idx, evidence_root = _install_scope(tmp_path / "case", review_mutation=mutation)
     errors = _validate(idx, evidence_root)
     assert _mentions(errors, "review")
+    assert _mentions(errors, reason)
+
+
+@pytest.mark.parametrize("schema_version", [True, False, 1.0], ids=["true", "false", "float-one"])
+def test_g4_validate_rejects_boolean_or_float_record_schema_version(tmp_path, schema_version):
+    _baseline_must_be_clean(tmp_path)
+    idx, evidence_root = _install_scope(
+        tmp_path / "case",
+        review_mutation=lambda record, _outer: record.update(schema_version=schema_version),
+    )
+    errors = _validate(idx, evidence_root)
+    assert _mentions(errors, "review", "schema_version")

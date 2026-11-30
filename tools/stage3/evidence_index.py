@@ -2084,8 +2084,13 @@ def validate_legacy_scope(
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return [f"legacy scope is not valid UTF-8 JSON: {exc}"]
     expected_fields = {"schema_version", "exit_catalog_sha256", "sources", "obligations", "review"}
-    if not isinstance(scope, dict) or set(scope) != expected_fields or scope.get("schema_version") != 2:
-        return ["legacy scope root fields or schema_version are invalid"]
+    if not isinstance(scope, dict):
+        return ["legacy scope root must be an object"]
+    if set(scope) != expected_fields:
+        return ["legacy scope root fields are invalid"]
+    scope_version = scope.get("schema_version")
+    if type(scope_version) is not int or scope_version != 2:
+        return ["legacy scope schema_version is invalid"]
     if scope.get("exit_catalog_sha256") != _catalog_digest():
         errors.append("legacy scope is bound to a different exit catalog")
     if not isinstance(scope.get("sources"), list) or not isinstance(scope.get("obligations"), list):
@@ -2153,16 +2158,18 @@ def validate_legacy_scope(
                 errors.append(f"legacy obligation {key} item_id must be null")
         elif not isinstance(obligation.get("item_id"), str) or not obligation["item_id"]:
             errors.append(f"legacy obligation {key} item_id must be a non-empty string")
-        if (
-            not isinstance(obligation.get("source_refs"), list)
-            or not obligation["source_refs"]
-            or any(not isinstance(source_ref, str) or not source_ref for source_ref in obligation["source_refs"])
-            or len(set(obligation["source_refs"])) != len(obligation["source_refs"])
-        ):
+        source_refs = obligation.get("source_refs")
+        source_refs_valid = (
+            isinstance(source_refs, list)
+            and bool(source_refs)
+            and all(isinstance(source_ref, str) and source_ref for source_ref in source_refs)
+            and len(set(source_refs)) == len(source_refs)
+        )
+        if not source_refs_valid:
             errors.append(f"legacy obligation {key} lacks source_refs")
         else:
-            for source_ref in obligation["source_refs"]:
-                if not isinstance(source_ref, str) or source_ref not in sources_by_id:
+            for source_ref in source_refs:
+                if source_ref not in sources_by_id:
                     errors.append(f"legacy obligation {key} has an unresolved source_ref")
         scope_body = obligation.get("required_scope")
         if (
@@ -2222,7 +2229,8 @@ def validate_legacy_scope(
             or obligation.get("item_id") != item.item_id
         ):
             errors.append(f"legacy obligation {key} stage, platform, or item_id does not match its catalog obligation")
-        if item.spec_ref not in obligation.get("source_refs", []):
+        source_refs = obligation.get("source_refs")
+        if not isinstance(source_refs, list) or item.spec_ref not in source_refs:
             errors.append(f"legacy obligation {key} does not cite {item.spec_ref}")
         allowed = obligation.get("allowed_evidence")
         if isinstance(allowed, dict) and allowed.get("kinds") != [item.evidence_kind]:
@@ -2238,9 +2246,7 @@ def validate_legacy_scope(
                     errors.append(f"legacy obligation {key} narrows or changes its required case set")
 
     scoped_non_catalog = {
-        key: row
-        for key, row in obligations_by_key.items()
-        if row.get("stage") == "legacy" and row.get("item_id") not in catalog
+        key: row for key, row in obligations_by_key.items() if row.get("stage") == "legacy"
     }
     source_non_catalog_keys = set(source_inventory) - set(expected)
     if set(scoped_non_catalog) != source_non_catalog_keys:
@@ -2262,11 +2268,17 @@ def validate_legacy_scope(
             or not isinstance(scope_row.get("allowed_evidence"), dict)
             or scope_row["allowed_evidence"].get("kinds") != source_row.get("evidence_kinds")
             or not isinstance(scope_row.get("source_refs"), list)
+            or not all(isinstance(source_id, str) and source_id for source_id in scope_row["source_refs"])
             or not set(source_row.get("source_ids", [])).issubset(set(scope_row["source_refs"]))
         ):
             errors.append(f"legacy obligation {key} does not cover its source inventory scope")
     for key, scope_row in scoped_non_catalog.items():
-        if not any(source_id in scope_row.get("source_refs", []) for source_id in inventory_source_ids):
+        source_refs = scope_row.get("source_refs")
+        if (
+            isinstance(source_refs, list)
+            and all(isinstance(source_id, str) and source_id for source_id in source_refs)
+            and not any(source_id in source_refs for source_id in inventory_source_ids)
+        ):
             errors.append(f"legacy obligation {key} does not reference a machine-readable source inventory")
 
     def valid_review_timestamp(value: Any) -> bool:
@@ -2308,7 +2320,8 @@ def validate_legacy_scope(
                 if not isinstance(record_doc, dict) or set(record_doc) != record_fields:
                     errors.append("legacy review attachment fields are invalid")
                 else:
-                    if record_doc.get("schema_version") != 1:
+                    record_version = record_doc.get("schema_version")
+                    if type(record_version) is not int or record_version != 1:
                         errors.append("legacy review attachment schema_version is invalid")
                     if record_doc.get("reviewer_id") != review.get("reviewer_id"):
                         errors.append("legacy review record reviewer_id does not match the outer review")
@@ -2341,8 +2354,10 @@ def validate_legacy_scope(
                         errors.append("legacy review source_hashes are invalid")
                     else:
                         declared_ids = [row["source_id"] for row in declared_hashes]
-                        if declared_ids != sorted(declared_ids) or len(declared_ids) != len(set(declared_ids)):
-                            errors.append("legacy review source_hashes must be sorted and unique by source_id")
+                        if declared_ids != sorted(declared_ids):
+                            errors.append("legacy review source_hashes must be sorted by source_id")
+                        if len(declared_ids) != len(set(declared_ids)):
+                            errors.append("legacy review source_hashes must be unique by source_id")
                     actual_hashes = sorted(source_hashes, key=lambda row: row["source_id"])
                     if declared_hashes != actual_hashes:
                         errors.append("legacy review source_hashes do not match the source snapshots")
