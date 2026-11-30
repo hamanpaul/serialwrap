@@ -694,6 +694,9 @@ class PosixProbe:
             if cap_eff is None:
                 return None
             privileged = bool(cap_eff & (1 << 21))
+        if privileged and not PRODUCT_DEVICE_FLOCK:
+            # 裁決 4 的前提不成立：root／CAP_SYS_ADMIN 下一律 unknown，連開檔都不做（含開檔會回 EBUSY 的情況）。
+            return None
         flags = os.O_RDWR | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = self._open(path, flags)
@@ -718,9 +721,6 @@ class PosixProbe:
                         return False
                     return None
                 return True
-
-            if not PRODUCT_DEVICE_FLOCK:
-                return None
 
             flag = array("i", [0])
             try:

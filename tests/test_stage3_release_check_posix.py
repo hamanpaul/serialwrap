@@ -923,23 +923,40 @@ def test_posix_device_exclusive_root_mode_verified(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("verified", [False, True], ids=["unverified", "verified"])
+@pytest.mark.parametrize("identity", ["root", "cap-sys-admin"])
 @pytest.mark.parametrize(
-    ("gexcl", "flock_error"),
-    [(1, None), (0, errno.EWOULDBLOCK), (0, None)],
-    ids=["exclusive-flag", "flock-conflict", "flock-acquirable"],
+    ("open_error", "gexcl", "flock_error"),
+    [(None, 1, None), (None, 0, errno.EWOULDBLOCK), (None, 0, None), (errno.EBUSY, 0, None)],
+    ids=["exclusive-flag", "flock-conflict", "flock-acquirable", "open-ebusy"],
 )
 def test_posix_device_exclusive_root_without_product_flock_premise_is_unknown(
-    monkeypatch: pytest.MonkeyPatch, verified: bool, gexcl: int, flock_error: int | None
+    monkeypatch: pytest.MonkeyPatch, verified: bool, identity: str, open_error: int | None, gexcl: int,
+    flock_error: int | None,
 ):
-    """產品未在裝置 fd 上取 flock 時，兩種驗證狀態及所有開檔後分支都必須 unknown。"""
+    """產品未在裝置 fd 上取 flock 時，root／CAP_SYS_ADMIN 下一律 unknown（含開檔 EBUSY），而且不開檔。"""
     rc = _rc()
     assert rc.PRODUCT_DEVICE_FLOCK is True
     monkeypatch.setattr(rc, "ROOT_DEVICE_PROBE_VERIFIED", verified)
     monkeypatch.setattr(rc, "PRODUCT_DEVICE_FLOCK", False)
-    syscalls = _Syscalls(euid=0, gexcl=gexcl, flock_error=flock_error)
+    syscalls = _Syscalls(euid=0 if identity == "root" else 1000, open_error=open_error, gexcl=gexcl,
+                         flock_error=flock_error)
     probe = syscalls.install(rc.PosixProbe())
+    if identity == "cap-sys-admin":
+        probe._cap_eff = lambda: 1 << 21
     assert probe.device_exclusive_open("/dev/ttyS9") is None
-    assert syscalls.closed == [99]
+    assert syscalls.closed == []
+
+
+@pytest.mark.parametrize("identity", ["root", "cap-sys-admin"])
+def test_posix_device_exclusive_privileged_open_ebusy_is_held_when_premise_holds(identity: str):
+    """對照：前提成立時，root／CAP_SYS_ADMIN 下開檔 EBUSY 仍判 held。"""
+    rc = _rc()
+    assert rc.PRODUCT_DEVICE_FLOCK is True
+    syscalls = _Syscalls(euid=0 if identity == "root" else 1000, open_error=errno.EBUSY)
+    probe = syscalls.install(rc.PosixProbe())
+    if identity == "cap-sys-admin":
+        probe._cap_eff = lambda: 1 << 21
+    assert probe.device_exclusive_open("/dev/ttyS9") is False
 
 
 @pytest.mark.parametrize(
