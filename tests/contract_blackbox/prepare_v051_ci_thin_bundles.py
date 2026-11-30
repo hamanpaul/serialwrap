@@ -212,7 +212,8 @@ def _make_old_source_snapshot(
     if not contract_revision:
         raise RuntimeError("無法讀取來源 contract revision")
     version_path = source_root / "VERSION"
-    version_path.write_text(f"{OLD_VERSION}\n", encoding="utf-8")
+    # Windows 的文字模式會把 \n 寫成 \r\n；VERSION 由 sw-proto include_str! 內嵌，必須保持 LF。
+    version_path.write_bytes(f"{OLD_VERSION}\n".encode("utf-8"))
 
     git_shim_dir = out_root / "git-bin"
     git_shim_dir.mkdir()

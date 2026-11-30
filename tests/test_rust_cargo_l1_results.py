@@ -69,7 +69,7 @@ def _write_exe(exe_dir: Path, name: str, *, run_out: str, exit_code: int = 0) ->
             '>>"%base%argv.log" echo(%*\r\n'
             'if /i "%~1"=="--list" (type "%base%list_all.txt" & exit /b 0)\r\n'
             'if /i "%~1"=="--ignored" if /i "%~2"=="--list" (type "%base%list_ignored.txt" & exit /b 0)\r\n'
-            'if /i "%~1"=="--ignored" if exist "%base%run_cap_out.txt" (type "%base%run_cap_out.txt" & if exist "%base%run_cap_err.txt" type "%base%run_cap_err.txt" 1>&2 & exit /b 0)\r\n'
+            'if /i "%~1"=="--ignored" if exist "%base%run_cap_out.txt" (type "%base%run_cap_out.txt" & (if exist "%base%run_cap_err.txt" type "%base%run_cap_err.txt" 1>&2) & exit /b 0)\r\n'
             'type "%base%run_out.txt"\r\n'
             'for /f "usebackq delims=" %%I in ("%base%exit_code") do exit /b %%I\r\n'
             "exit /b 0\r\n",
