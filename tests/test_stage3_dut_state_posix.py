@@ -9,9 +9,13 @@ RUN_DIR；記錄檔不見而 RUN_DIR 仍在時回 `run dir cleanup failed`；實
 from __future__ import annotations
 
 import importlib
+import dataclasses
 import os
+import secrets
+import shutil
 import stat
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -53,6 +57,23 @@ def instances():
 
 def _record(inst: Any) -> Path:
     return inst.root / "run-dir.txt"
+
+
+def _inject_lstat_error(monkeypatch: Any, dut: Any, target: Path, error_type: type[OSError]) -> None:
+    """只讓指定路徑的 lstat 失敗，其他測試與 pytest 路徑仍呼叫原函式。"""
+    original = dut.os.lstat
+    wanted = os.path.normcase(os.path.abspath(str(target)))
+
+    def fail_target(path: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            candidate = os.path.normcase(os.path.abspath(os.fspath(path)))
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate == wanted:
+            raise error_type(f"injected {error_type.__name__}")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(dut.os, "lstat", fail_target)
 
 
 # ---------------------------------------------------------------- plan 列出的測試與 p9a 移植
@@ -166,18 +187,131 @@ def test_cleanup_refuses_symlinked_record_target(tmp_path, instances):
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "keep.txt").write_text("keep", encoding="utf-8")
-    link = Path("/tmp") / f"sw-ab-t5-link-{os.getpid()}"
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(victim, target_is_directory=True)
+    link: Path | None = None
+    link_created = False
+    for _ in range(8):
+        candidate = Path("/tmp") / f"sw-ab-t5-link-{secrets.token_hex(8)}"
+        try:
+            os.symlink(str(victim), str(candidate), target_is_directory=True)
+        except FileExistsError:
+            continue
+        link = candidate
+        link_created = True
+        break
+    assert link_created and link is not None, "無法配置本測試專用的 symlink 名稱"
+    monitor = pytest.MonkeyPatch()
     try:
-        _record(inst).write_text(f"{link}\n", encoding="utf-8")
-        assert _dut().cleanup_instance(inst) == ["run dir cleanup failed"]
+        replacement = dataclasses.replace(
+            inst,
+            env=MappingProxyType({**inst.env, "SERIALWRAP_RUN_DIR": str(link)}),
+        )
+        removed: list[str] = []
+        dut = _dut()
+        real_rmtree = shutil.rmtree
+
+        def tracking_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+            removed.append(os.path.abspath(os.fspath(path)))
+            return real_rmtree(path, *args, **kwargs)
+
+        monitor.setattr(dut.shutil, "rmtree", tracking_rmtree)
+        _record(inst).write_text(str(link), encoding="utf-8")
+        assert _record(inst).read_text(encoding="utf-8") == replacement.env["SERIALWRAP_RUN_DIR"]
+        assert dut.cleanup_instance(replacement) == ["run dir cleanup failed"]
         assert (victim / "keep.txt").read_text(encoding="utf-8") == "keep"
+        assert link.is_symlink(), "拒絕清理時應保留測試建立的 symlink"
+        assert os.path.abspath(str(link)) not in removed
+        assert os.path.abspath(str(victim)) not in removed
     finally:
-        if link.is_symlink():
+        monitor.undo()
+        if link_created and link is not None and link.is_symlink():
             link.unlink()
         _record(inst).write_text(genuine, encoding="utf-8")
+
+
+def test_cleanup_record_lstat_error_is_failure(tmp_path, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    record = _record(inst)
+    # 記錄確實存在，但目標已不存在；不可把無法查詢記錄誤當成可重入清理。
+    shutil.rmtree(run_dir)
+    _inject_lstat_error(monkeypatch, _dut(), record, PermissionError)
+    try:
+        assert _dut().cleanup_instance(inst) == ["run dir cleanup failed"]
+    finally:
+        monkeypatch.undo()
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+
+
+def test_cleanup_missing_record_run_dir_lstat_error_is_failure(tmp_path, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    record = _record(inst)
+    genuine = record.read_text(encoding="utf-8")
+    record.unlink()
+    _inject_lstat_error(monkeypatch, _dut(), run_dir, PermissionError)
+    try:
+        assert _dut().cleanup_instance(inst) == ["run dir cleanup failed"]
+    finally:
+        monkeypatch.undo()
+        record.write_text(genuine, encoding="utf-8")
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+
+
+def test_cleanup_target_lstat_error_is_failure_and_preserves_target(tmp_path, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    assert run_dir.is_dir()
+    _inject_lstat_error(monkeypatch, _dut(), run_dir, PermissionError)
+    try:
+        assert _dut().cleanup_instance(inst) == ["run dir cleanup failed"]
+        assert run_dir.is_dir()
+    finally:
+        monkeypatch.undo()
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+
+
+def test_fresh_instance_reports_run_dir_rmtree_failure(tmp_path, monkeypatch):
+    import tempfile
+
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+    real_rmtree = shutil.rmtree
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    m = _load(tmp_path)
+    (tmp_path / "profiles" / "default.yaml").unlink()
+
+    def fail_created_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+        candidate = Path(path)
+        if candidate in created:
+            raise OSError("injected run-dir rmtree failure")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(_dut().shutil, "rmtree", fail_created_path)
+    try:
+        with pytest.raises(HarnessError) as caught:
+            _fresh(m, tmp_path)
+        assert caught.value.code == "HARNESS_MANIFEST_DRIFT"
+        assert "; run dir cleanup failed" in str(caught.value)
+        assert isinstance(caught.value.__cause__, HarnessError)
+        assert caught.value.__cause__.code == "HARNESS_MANIFEST_DRIFT"
+        assert created and all(path.is_dir() for path in created)
+    finally:
+        monkeypatch.undo()
+        for path in created:
+            if path.exists():
+                real_rmtree(path)
 
 
 # ---------------------------------------------------------------- 權限、長度與失敗清理

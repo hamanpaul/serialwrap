@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -53,6 +54,8 @@ READY_POLL_S = 1
 _RUN_DIR_PREFIX = "sw-ab-"
 _RUN_DIR_RECORD = "run-dir.txt"
 _SHORT_TMP = Path("/tmp")
+_ENV_MISSING = object()
+_ENV_AMBIGUOUS = object()
 _RESET_TIMEOUT_S = 120.0
 _QUERY_TIMEOUT_S = 60.0
 _L15_DIRS: tuple[str, ...] = (
@@ -209,17 +212,31 @@ def fresh_instance(
             if allowlist_value is not None:
                 _set_env(env, {"SERIALWRAP_TEST_DEVICE_ALLOWLIST": allowlist_value})
             _copy_profiles(m, root / "profiles")
-    except HarnessError:
+    except HarnessError as exc:
         if run_dir is not None and os.name != "nt":
-            _remove_created_run_dir(run_dir)
+            try:
+                _remove_created_run_dir(run_dir)
+            except OSError as cleanup_exc:
+                detail = f"{exc.detail}; run dir cleanup failed" if exc.detail else "run dir cleanup failed"
+                raise HarnessError(exc.code, detail) from exc
         raise
     except OSError as exc:
+        cleanup_failed = False
         if run_dir is not None and os.name != "nt":
-            _remove_created_run_dir(run_dir)
-        raise HarnessError("HARNESS_DUT_NOT_CLEAN", "instance setup failed") from exc
-    except BaseException:
+            try:
+                _remove_created_run_dir(run_dir)
+            except OSError:
+                cleanup_failed = True
+        detail = "instance setup failed"
+        if cleanup_failed:
+            detail += "; run dir cleanup failed"
+        raise HarnessError("HARNESS_DUT_NOT_CLEAN", detail) from exc
+    except BaseException as exc:
         if run_dir is not None and os.name != "nt":
-            _remove_created_run_dir(run_dir)
+            try:
+                _remove_created_run_dir(run_dir)
+            except OSError as cleanup_exc:
+                raise cleanup_exc from exc
         raise
 
     return Instance(
@@ -556,13 +573,18 @@ def _wait_for_ready(
     max_polls = int(READY_TIMEOUT_S / READY_POLL_S) + 1
     for _ in range(max_polls):
         remaining = deadline - clock()
-        if remaining <= 0:
+        if not math.isfinite(remaining) or remaining <= 0:
             break
         timeout = min(_QUERY_TIMEOUT_S, remaining)
+        if not math.isfinite(timeout) or timeout <= 0:
+            break
         try:
             result, document = proc.run_json(run, argv, env=env, timeout=timeout)
         except OSError:
             result, document = None, None
+        now = clock()
+        if now > deadline:
+            break
         if (result is not None and not result.timed_out and result.rc == 0 and document is not None
                 and document.get("ok") is True):
             last_not_ready = _not_ready_boards(document, boards)
@@ -571,7 +593,7 @@ def _wait_for_ready(
         else:
             last_not_ready = list(boards)
 
-        remaining = deadline - clock()
+        remaining = deadline - now
         if remaining <= 0:
             break
         sleep(min(READY_POLL_S, remaining))
@@ -629,12 +651,16 @@ def _resolve_state_dir(env: Mapping[str, str], state_dir: Path | str | None) -> 
             selected = configured
 
     if selected is None:
-        configured = env.get("SERIALWRAP_STATE_DIR")
+        configured = _state_env_value(env, "SERIALWRAP_STATE_DIR")
+        if configured is _ENV_AMBIGUOUS:
+            return None
         if isinstance(configured, str) and configured.strip():
             # 比照 sw_core.constants._env_path：空白用於判斷未設定，但採用原值。
             selected = configured
     if selected is None:
-        xdg = env.get("XDG_STATE_HOME")
+        xdg = _state_env_value(env, "XDG_STATE_HOME")
+        if xdg is _ENV_AMBIGUOUS:
+            return None
         if isinstance(xdg, str) and xdg:
             selected = str(Path(xdg) / "serialwrap")
     if selected is None:
@@ -659,18 +685,35 @@ def _resolve_state_dir(env: Mapping[str, str], state_dir: Path | str | None) -> 
 def _state_home(env: Mapping[str, str]) -> str | None:
     """讀取依執行主機決定的家目錄，只查詢該側 env。"""
     if os.name == "nt":
-        userprofile = env.get("USERPROFILE")
+        userprofile = _state_env_value(env, "USERPROFILE")
+        if userprofile is _ENV_AMBIGUOUS:
+            return None
         if isinstance(userprofile, str) and userprofile:
             return userprofile
-        drive = env.get("HOMEDRIVE")
-        homepath = env.get("HOMEPATH")
+        drive = _state_env_value(env, "HOMEDRIVE")
+        homepath = _state_env_value(env, "HOMEPATH")
+        if drive is _ENV_AMBIGUOUS or homepath is _ENV_AMBIGUOUS:
+            return None
         if isinstance(drive, str) and isinstance(homepath, str):
             combined = drive + homepath
             return combined or None
         return None
 
-    home = env.get("HOME")
+    home = _state_env_value(env, "HOME")
     return home if isinstance(home, str) and home else None
+
+
+def _state_env_value(env: Mapping[str, str], name: str) -> object:
+    """依執行主機語意查詢 state 路徑來源與家目錄鍵。"""
+    if os.name != "nt":
+        return env.get(name, _ENV_MISSING)
+    matches = [value for key, value in env.items() if isinstance(key, str) and key.upper() == name]
+    if not matches:
+        return _ENV_MISSING
+    first = matches[0]
+    if any(value != first for value in matches[1:]):
+        return _ENV_AMBIGUOUS
+    return first
 
 
 def _has_pollution_sentinel(value: Any) -> bool:
@@ -688,17 +731,27 @@ def _has_pollution_sentinel(value: Any) -> bool:
 def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
     record = root / _RUN_DIR_RECORD
     configured = env.get("SERIALWRAP_RUN_DIR")
-    if not os.path.lexists(str(record)):
+    try:
+        record_metadata = os.lstat(str(record))
+    except FileNotFoundError:
         # l2／l3 沿用 bench 的 RUN_DIR，沒有 T5 的 profile 目錄或記錄檔，不由此處清理。
         isolated = env.get("SERIALWRAP_PROFILE_DIR") == str(root / "profiles")
         if not isolated:
             return []
         if not isinstance(configured, str) or not configured:
             return ["run dir cleanup failed"]
-        return ["run dir cleanup failed"] if os.path.lexists(configured) else []
+        try:
+            os.lstat(configured)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return ["run dir cleanup failed"]
+        return ["run dir cleanup failed"]
+    except OSError:
+        return ["run dir cleanup failed"]
     if not isinstance(configured, str) or not configured:
         return ["run dir cleanup failed"]
-    if record.is_symlink() or not record.is_file():
+    if not stat.S_ISREG(record_metadata.st_mode):
         return ["run dir cleanup failed"]
     try:
         recorded = record.read_text(encoding="utf-8")
@@ -708,9 +761,13 @@ def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
         return ["run dir cleanup failed"]
 
     target = Path(configured)
-    if not os.path.lexists(str(target)):
+    try:
+        target_metadata = os.lstat(str(target))
+    except FileNotFoundError:
         return []
-    if (target.is_symlink() or not target.is_dir() or target.parent != _SHORT_TMP
+    except OSError:
+        return ["run dir cleanup failed"]
+    if (not stat.S_ISDIR(target_metadata.st_mode) or target.parent != _SHORT_TMP
             or not target.name.startswith(_RUN_DIR_PREFIX)):
         return ["run dir cleanup failed"]
     try:
@@ -722,10 +779,12 @@ def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
 
 def _remove_created_run_dir(path: Path) -> None:
     """fresh_instance 失敗時只移除本次 mkdtemp 回傳的安全目錄。"""
-    if (path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX)
-            or path.is_symlink() or not path.is_dir()):
+    if path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX):
         return
     try:
-        shutil.rmtree(path)
-    except OSError:
-        pass
+        metadata = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(metadata.st_mode):
+        return
+    shutil.rmtree(path)

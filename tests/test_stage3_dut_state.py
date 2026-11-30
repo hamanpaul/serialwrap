@@ -101,6 +101,11 @@ def _hw_runner(*, reset: list[dict] | None = None, fingerprint: list[dict] | Non
     })
 
 
+def _simulate_windows_host(monkeypatch: Any, dut: Any) -> None:
+    """沿用主機判斷 seam，在任一 CI 主機模擬 Windows env 語意。"""
+    monkeypatch.setattr(dut, "os", type("WindowsOs", (), {"name": "nt", "path": os.path, "lstat": os.lstat})())
+
+
 def _fresh(m: Any, tmp_path: Path, *, side: int = 0, round: int = 1, base_env: dict[str, str] | None = None,
            base_dir: Path | None = None) -> Any:
     return _dut().fresh_instance(m, m.sides[side], round=round, base_dir=base_dir or tmp_path / "out",
@@ -709,6 +714,96 @@ def test_ready_wait_is_bounded_by_timeout(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("elapsed", "expected"),
+    [
+        (120.001, ["board not READY: COM0", "dut not ready after reset"]),
+        (120.0, []),
+        (119.999, []),
+    ],
+    ids=["reply-after-deadline", "reply-at-deadline", "reply-before-deadline"],
+)
+def test_ready_reply_is_accepted_only_on_or_before_deadline(tmp_path, elapsed, expected):
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
+    clock = fakes.FakeClock()
+    runner = _hw_runner()
+    runner.on("cli:session list", lambda _argv, _env: clock.sleep(elapsed))
+
+    assert _dut().verify_clean(m, inst, m.sides[0], run=runner, clock=clock.now,
+                               sleep=clock.sleep) == expected
+    fingerprint_calls = [call for call in runner.calls if call["sub"] == "rig fingerprint"]
+    assert bool(fingerprint_calls) is (elapsed <= _dut().READY_TIMEOUT_S)
+
+
+def test_first_ready_poll_after_deadline_marks_every_board_not_ready(tmp_path):
+    boards = ["COM0", "COM1"]
+    m = _hw(tmp_path, **{"dut.boards": boards})
+    inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
+    clock = fakes.FakeClock()
+    runner = _hw_runner(sessions=[_sessions(("COM0", "READY"), ("COM1", "ATTACHED"))])
+    runner.on("cli:session list", lambda _argv, _env: clock.sleep(_dut().READY_TIMEOUT_S + 1))
+
+    assert _dut().verify_clean(m, inst, m.sides[0], run=runner, clock=clock.now,
+                               sleep=clock.sleep) == [
+        "board not READY: COM0", "board not READY: COM1", "dut not ready after reset",
+    ]
+    assert "rig fingerprint" not in [call["sub"] for call in runner.calls]
+
+
+def test_late_ready_reply_keeps_last_pre_deadline_not_ready_boards(tmp_path):
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
+    clock = fakes.FakeClock()
+    runner = _hw_runner(sessions=[
+        _sessions(("COM0", "ATTACHED")),
+        _sessions(("COM0", "READY")),
+    ])
+    session_polls = 0
+
+    def advance_on_late_poll(_argv, _env):
+        nonlocal session_polls
+        session_polls += 1
+        if session_polls == 2:
+            clock.sleep(_dut().READY_TIMEOUT_S)
+
+    runner.on("cli:session list", advance_on_late_poll)
+
+    assert _dut().verify_clean(m, inst, m.sides[0], run=runner, clock=clock.now,
+                               sleep=clock.sleep) == ["board not READY: COM0", "dut not ready after reset"]
+    assert "rig fingerprint" not in [call["sub"] for call in runner.calls]
+
+
+def test_ready_poll_subprocess_timeout_is_bounded_by_remaining_time(tmp_path):
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
+    clock = fakes.FakeClock()
+    start = clock.now()
+    base = _hw_runner(sessions=[_sessions(("COM0", "ATTACHED"))])
+    calls: list[dict[str, Any]] = []
+    advanced = False
+
+    def run(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        nonlocal advanced
+        before = clock.now()
+        result = base(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        call = base.calls[-1]
+        calls.append({"sub": call["sub"], "timeout": timeout, "before": before})
+        if call["sub"] == "session list" and not advanced:
+            advanced = True
+            clock.sleep(75.0)
+        return result
+
+    assert _dut().verify_clean(m, inst, m.sides[0], run=run, clock=clock.now,
+                               sleep=clock.sleep) == ["board not READY: COM0", "dut not ready after reset"]
+    session_calls = [call for call in calls if call["sub"] == "session list"]
+    assert len(session_calls) >= 2
+    for call in session_calls:
+        remaining = start + _dut().READY_TIMEOUT_S - call["before"]
+        assert isinstance(call["timeout"], (int, float)) and 0 < call["timeout"] < float("inf")
+        assert call["timeout"] <= remaining
+
+
+@pytest.mark.parametrize(
     ("sessions", "expected_boards"),
     [
         ([("COM0", "READY")], ["COM1"]),                                   # 回應中缺少的板子
@@ -1039,6 +1134,75 @@ def test_windows_state_home_does_not_fall_back_to_home(tmp_path, monkeypatch):
     _write_polluted_state(home / "bench" / "state")
     monkeypatch.setattr(dut, "os", type("WindowsOs", (), {"name": "nt", "path": os.path, "lstat": os.lstat})())
     assert dut._state_violation({"HOME": str(home)}, "~/bench/state") == "state dir unknown"
+
+
+@pytest.mark.parametrize("key", ["serialwrap_state_dir", "Serialwrap_State_Dir"], ids=["lower", "mixed"])
+def test_windows_state_dir_resolves_case_insensitive_state_key(tmp_path, monkeypatch, key):
+    dut = _dut()
+    polluted = tmp_path / "polluted-state"
+    clean = tmp_path / "clean-xdg"
+    _write_polluted_state(polluted)
+    clean.mkdir()
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={key: str(polluted), "XDG_STATE_HOME": str(clean)})
+    _simulate_windows_host(monkeypatch, dut)
+
+    assert _verify(m, inst, _hw_runner()) == ["state polluted"]
+
+
+def test_windows_state_dir_conflicting_case_variants_are_unknown(tmp_path, monkeypatch):
+    dut = _dut()
+    polluted = tmp_path / "polluted-state"
+    clean = tmp_path / "clean-state"
+    _write_polluted_state(polluted)
+    clean.mkdir()
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={
+        "SERIALWRAP_STATE_DIR": str(clean), "serialwrap_state_dir": str(polluted),
+        "XDG_STATE_HOME": str(clean.parent),
+    })
+    _simulate_windows_host(monkeypatch, dut)
+
+    assert _verify(m, inst, _hw_runner()) == ["state dir unknown"]
+
+
+def test_windows_state_dir_identical_case_variants_resolve_normally(tmp_path, monkeypatch):
+    dut = _dut()
+    clean = tmp_path / "clean-state"
+    clean.mkdir()
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={
+        "SERIALWRAP_STATE_DIR": str(clean), "serialwrap_state_dir": str(clean),
+    })
+    _simulate_windows_host(monkeypatch, dut)
+
+    assert _verify(m, inst, _hw_runner()) == []
+
+
+def test_windows_state_home_expands_lowercase_userprofile(tmp_path, monkeypatch):
+    dut = _dut()
+    home = tmp_path / "instance-home"
+    _write_polluted_state(home / "bench" / "state")
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={"userprofile": str(home)})
+    _simulate_windows_host(monkeypatch, dut)
+
+    assert _verify(m, inst, _hw_runner(), state_dir="~/bench/state") == ["state polluted"]
+
+
+def test_posix_state_dir_ignores_lowercase_windows_variant(tmp_path, monkeypatch):
+    dut = _dut()
+    polluted = tmp_path / "polluted-state"
+    clean = tmp_path / "clean-state"
+    _write_polluted_state(polluted)
+    clean.mkdir()
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={
+        "serialwrap_state_dir": str(polluted), "SERIALWRAP_STATE_DIR": str(clean),
+    })
+    monkeypatch.setattr(dut, "os", type("PosixOs", (), {"name": "posix", "path": os.path, "lstat": os.lstat})())
+
+    assert _verify(m, inst, _hw_runner()) == []
 
 
 def test_side_env_replaces_case_insensitive_managed_keys():
