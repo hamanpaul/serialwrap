@@ -11,6 +11,7 @@ POSIX 下 root 或具 CAP_SYS_ADMIN 有效能力時，TIOCEXCL 不能單獨證�
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import math
 import ntpath
@@ -20,6 +21,7 @@ import re
 import socket
 import stat
 import struct
+import sys
 import time
 from array import array
 from dataclasses import dataclass
@@ -91,8 +93,10 @@ _CHECK_NAMES = frozenset(
 _CHECK_STATUSES = frozenset({"released", "held", "unknown"})
 _COM_PATH = re.compile(r"(?:\\\\\.\\)?COM[1-9][0-9]*", re.IGNORECASE)
 
-# 前提證據：Python 側由 tests/test_stage0_uart_exclusive.py 在 PTY 實測 FLOCK；Rust 側由
-# crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 順序及 crates/sw-pal conformance 鎖定。
+# 前提證據：Python 由 tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open
+#（close 先 TIOCNXCL 再 LOCK_UN）與 ::test_external_open_without_flock_is_rejected 鎖定；Rust 由
+# crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open
+# 及 crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 序鎖定。
 PRODUCT_DEVICE_FLOCK = True
 # 目前沒有 root 或具 CAP_SYS_ADMIN 的實測環境；只有受控反例，故驗證前該分支不可判 released。
 ROOT_DEVICE_PROBE_VERIFIED = False
@@ -147,7 +151,13 @@ def _valid_endpoint(value: object) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
         return False
-    return port is not None and 1 <= port <= 65535
+    if port is None or not 1 <= port <= 65535:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
 
 
 def _valid_device_path(value: object) -> bool:
@@ -155,6 +165,57 @@ def _valid_device_path(value: object) -> bool:
         return False
     assert isinstance(value, str)
     return bool(_COM_PATH.fullmatch(value) or posixpath.isabs(value) or ntpath.isabs(value))
+
+
+def _windows_lock_path_has_drive(path: str) -> bool:
+    """Windows 實際開鎖前要求磁碟機或帶 server/share 的 UNC 根。"""
+    drive, _ = ntpath.splitdrive(path)
+    if not drive:
+        return False
+    if drive.startswith(("\\\\", "//")):
+        parts = [part for part in re.split(r"[\\/]+", drive.lstrip("\\/")) if part]
+        return len(parts) >= 2
+    return True
+
+
+def _validate_launch_paths(paths: Sequence[str | Path], *, context: str) -> None:
+    """拒絕會切換身分的 POSIX 啟動映像與 Linux 檔案 capability。"""
+    if os.name == "nt":
+        return
+    for candidate in paths:
+        path = Path(candidate)
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _release_unconfirmed(f"無法確認啟動鏈 {context} 的 setuid/setgid 位元：{path}: {exc}") from exc
+        if mode & (stat.S_ISUID | stat.S_ISGID):
+            raise _release_unconfirmed(f"啟動鏈 {context} 帶有 setuid/setgid 位元，無法安全排除 UID 切換：{path}")
+
+        if not sys.platform.startswith("linux"):
+            continue
+        getxattr = getattr(os, "getxattr", None)
+        if getxattr is None:
+            continue
+        try:
+            getxattr(path, "security.capability")
+        except OSError as exc:
+            absent_or_unsupported = {
+                getattr(errno, "ENODATA", 61),
+                getattr(errno, "ENOTSUP", 95),
+                getattr(errno, "EOPNOTSUPP", 95),
+            }
+            if exc.errno in absent_or_unsupported:
+                continue
+            raise _release_unconfirmed(
+                f"無法確認啟動鏈 {context} 的 security.capability：{path}: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise _release_unconfirmed(
+                f"無法確認啟動鏈 {context} 的 security.capability：{path}: {exc}"
+            ) from exc
+        raise _release_unconfirmed(f"啟動鏈 {context} 帶有 security.capability，無法安全排除 UID 切換：{path}")
 
 
 def _strip_deleted(path: str) -> str:
@@ -925,7 +986,7 @@ class WindowsProbe:
             return None
 
     def lock_acquirable(self, path: str) -> bool | None:
-        if not _valid_lock_path(path) or not ntpath.isabs(path):
+        if not _valid_lock_path(path) or not ntpath.isabs(path) or not _windows_lock_path_has_drive(path):
             return None
         import msvcrt
 
@@ -1031,17 +1092,7 @@ def capture_pre_stop(
 
     endpoints = _unique((status_endpoint,) + tuple(spec.endpoints))
 
-    if os.name != "nt":
-        launch_paths = (("daemon_exe", daemon_exe),) + tuple(("entry_scripts", path) for path in entry_scripts)
-        for label, candidate in launch_paths:
-            try:
-                mode = Path(candidate).stat().st_mode
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise _release_unconfirmed(f"無法確認啟動鏈 {label} 的 setuid/setgid 位元：{candidate}: {exc}") from exc
-            if mode & (stat.S_ISUID | stat.S_ISGID):
-                raise _release_unconfirmed(f"啟動鏈 {label} 帶有 setuid/setgid 位元，無法安全排除 UID 切換：{candidate}")
+    _validate_launch_paths((daemon_exe, *entry_scripts), context="capture_pre_stop")
 
     argv = [str(cli_exe)]
     argv.extend(("--endpoint", status_endpoint))
@@ -1119,6 +1170,7 @@ def capture_pre_stop(
         observed_images = tuple(os.path.realpath(path) for path in images)
 
     match_paths = _unique(base_paths + observed_images)
+    _validate_launch_paths(match_paths, context="capture_pre_stop match_paths")
 
     return PreStopSnapshot(
         daemon_pid=daemon_pid,
@@ -1168,6 +1220,7 @@ def snapshot_from_endpoints(
     normalized_paths = _unique(tuple(os.path.realpath(path) for path in match_paths))
     if not normalized_paths:
         raise _release_unconfirmed("daemon 執行檔比對路徑為空")
+    _validate_launch_paths(normalized_paths, context="snapshot_from_endpoints match_paths")
     return PreStopSnapshot(
         daemon_pid=None,
         descendant_pids=(),
@@ -1233,16 +1286,21 @@ def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe)
         status = _status(acquirable, true_status="released", false_status="held")
         add("lock", path, status, f"acquirable={acquirable!r}")
 
-    if getattr(probe, "_device_holders_supported", True):
-        for path in snapshot.device_paths:
-            if not _valid_device_path(path):
+    holders_supported = bool(getattr(probe, "_device_holders_supported", True))
+    for path in snapshot.device_paths:
+        if not _valid_device_path(path):
+            if holders_supported:
                 add(
                     "device_holders",
                     path,
                     "unknown",
-                    f"holders=unknown; unreadable=unknown; accept_unreadable_holders={bool(spec.accept_unreadable_holders)}; 裝置路徑不合法",
+                    f"holders=unknown; unreadable=unknown; accept_unreadable_holders={bool(spec.accept_unreadable_holders)}; 不合法裝置路徑",
                 )
-                continue
+            else:
+                add("device_exclusive", path, "unknown", "不合法裝置路徑")
+            continue
+
+        if holders_supported:
             observed = _safe_probe(probe, "device_holders", path)
             if (
                 not isinstance(observed, tuple)
@@ -1257,34 +1315,30 @@ def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe)
                     "unknown",
                     f"holders=unknown; unreadable=unknown; accept_unreadable_holders={bool(spec.accept_unreadable_holders)}",
                 )
-                continue
-            holders = _pid_values(observed[0])
-            if holders is None:
-                add(
-                    "device_holders",
-                    path,
-                    "unknown",
-                    f"holders=unknown; unreadable={observed[1]}; accept_unreadable_holders={bool(spec.accept_unreadable_holders)}",
-                )
-                continue
-            unreadable = observed[1]
-            if holders:
-                status = "held"
-            elif unreadable and not spec.accept_unreadable_holders:
-                status = "unknown"
             else:
-                status = "released"
-            detail = (
-                f"holders={holders!r}; unreadable={unreadable}; "
-                f"accept_unreadable_holders={bool(spec.accept_unreadable_holders)}"
-            )
-            add("device_holders", path, status, detail)
+                holders = _pid_values(observed[0])
+                if holders is None:
+                    add(
+                        "device_holders",
+                        path,
+                        "unknown",
+                        f"holders=unknown; unreadable={observed[1]}; accept_unreadable_holders={bool(spec.accept_unreadable_holders)}",
+                    )
+                else:
+                    unreadable = observed[1]
+                    if holders:
+                        status = "held"
+                    elif unreadable and not spec.accept_unreadable_holders:
+                        status = "unknown"
+                    else:
+                        status = "released"
+                    detail = (
+                        f"holders={holders!r}; unreadable={unreadable}; "
+                        f"accept_unreadable_holders={bool(spec.accept_unreadable_holders)}"
+                    )
+                    add("device_holders", path, status, detail)
 
-    if spec.device_open_probe:
-        for path in snapshot.device_paths:
-            if not _valid_device_path(path):
-                add("device_exclusive", path, "unknown", "裝置路徑不合法")
-                continue
+        if spec.device_open_probe:
             opened = _safe_probe(probe, "device_exclusive_open", path)
             status = _status(opened, true_status="released", false_status="held")
             add("device_exclusive", path, status, f"exclusive_open={opened!r}")

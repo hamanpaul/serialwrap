@@ -1329,9 +1329,10 @@ def snapshot_from_endpoints(endpoints_json: Path | None, spec: ReleaseSpec, *, m
     # suite adapter 寫的 endpoints.json（{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}，Task 5B）之聯集（保序去重）；spec
     # 的空字串保留並由 verify 判 unknown；endpoints.json 欄位仍拒收空字串。
     # None 或缺檔記 evidence gap（None 的 target 固定為 <endpoints.json:none>），存在檔案必須包含三個字串陣列欄位。
+    # POSIX 下會檢查 match_paths 中存在檔案的 setuid／setgid 位元；Linux 另拒絕有 security.capability 的檔案。
 def verify_released(snap: PreStopSnapshot, spec: ReleaseSpec, *, probe: ReleaseProbe | None = None,
                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> ReleaseResult
-PRODUCT_DEVICE_FLOCK: bool = True   # 產品（A 側 Python、B 側 Rust）在裝置 fd 上取 flock(LOCK_EX|LOCK_NB) 的前提；False 時 root 或具 CAP_SYS_ADMIN 下 device_exclusive 一律 unknown
+PRODUCT_DEVICE_FLOCK: bool = True   # 前提證據：Python tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open（close 先 TIOCNXCL 再 LOCK_UN）與 ::test_external_open_without_flock_is_rejected；Rust crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open 及 crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 序。False 時 root 或具 CAP_SYS_ADMIN 下 device_exclusive 一律 unknown
 ROOT_DEVICE_PROBE_VERIFIED: bool = False   # root 或具 CAP_SYS_ADMIN 下的 TIOCGEXCL／flock 判定經實測驗證後才改 True；之前該類程序沒有持有證據時判 unknown
 TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）；Python termios 沒有此常數
 ```
@@ -1347,10 +1348,11 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 - `match_paths` 依序去重：`daemon_exe` 的 realpath、`entry_scripts` 的 realpath、`process_images(daemon_pid)`。L2/L3 的 daemon 實際從 `versions/<v>/bin` 執行，只比對 bundle 內路徑會漏掉殘留 daemon。
 - **路徑合法性**（與執行 host 無關）：
   - 鎖路徑、unix 端點路徑必須是 POSIX 或 Windows 的絕對路徑，不得以 `~` 開頭，也不得含 `{`、`}`；`unix://` 前綴依 SC-10 去掉後再判斷。
-  - 端點另接受 `tcp://<host>:<port>`。
+  - TCP 端點只接受 `tcp://<IPv4 或 IPv6 數字位址>:<port>`；host 以 `ipaddress.ip_address` 驗證，port 必須是 1–65535 的整數。hostname（含 `localhost`）不合法；數字位址只建立一次連線。
   - 裝置路徑另接受 COM 埠名稱（例如 COM7，或加上 `\\.\` 前綴的寫法）。
-  - 不合法的路徑該項直接判 unknown，不呼叫 probe。
-- **timing**：`timeout_s`、`poll_s` 必須是有限正數，否則 `HARNESS_RELEASE_UNCONFIRMED`；睡眠截斷到剩餘時間，`elapsed_s` 不超過 timeout。
+  - 每個裝置路徑不論 probe 能力或 `device_open_probe` 設定，都先做合法性檢查。不合法時只產生一個 unknown：probe 支援 holder 時名稱為 `device_holders`，否則為 `device_exclusive`；detail 記「不合法裝置路徑」，且不呼叫任何裝置 probe。合法路徑才依能力與設定選擇實際 probe。
+  - Windows 的實際鎖檔探測要求磁碟機根路徑或完整 UNC（`ntpath.splitdrive(path)[0]` 非空，UNC 必須含 server/share）；core 的跨平台合法性仍接受 POSIX 或 Windows 絕對路徑。Windows probe 遇到沒有磁碟機的根目錄路徑時回 unknown，不開檔。
+- **timing**：`timeout_s`、`poll_s` 必須是有限正數，否則 `HARNESS_RELEASE_UNCONFIRMED`；以 `deadline = start + timeout_s` 截斷睡眠，`elapsed_s = min(timeout_s, max(0.0, now - start))`，不超過 timeout。
 - **L1.5 證據缺口**：suite adapter 的端點清單檔（Task 5B 寫的 endpoints.json）缺檔時，`evidence_gaps` 記其路徑，每項產生一個 name 為 endpoint、target 為該路徑、status 為 unknown 的 `CheckOutcome`，detail 寫明缺檔；格式錯誤則 `HARNESS_RELEASE_UNCONFIRMED`。
 - **SPEC-GAP**：
   - L1.5 使用 docker 時，PID namespace 與路徑以哪一側為準，延到 T5B 決定；T4 先只支援 host。
@@ -1374,10 +1376,10 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 
 平台實作（本段為現行規則）：
 - `PosixProbe.pid_alive`：讀 `/proc/<pid>/stat`；狀態 `Z` → False；程序不存在時以 `kill(pid, 0)` 複核，`ESRCH` → False、成功或 `EPERM` → True；`PermissionError` → True，其他不可確認錯誤 → None。`descendants` 以 `/proc/[0-9]*/stat` 建 ppid 樹。`descendants`、`pids_by_exe`、`device_holders` 在 `/proc` 掛載帶非零／非 `off` 的 `hidepid=`，或 mountinfo 不可讀時一律回 None。
-- `PosixProbe.pids_by_exe`：以 `/proc/<pid>/exe` 正規化映像或 `/proc/<pid>/cmdline` 的參數比對 `match_paths`；exe 的 ` (deleted)` 尾綴先移除。若 exe 不可讀，先檢查 cmdline；cmdline 不相符時讀 `Uid:` 的 real、effective、saved、fs 四欄。只有四欄都不等於 harness 的 euid 與 ruid，才可排除候選 PID；任一欄相等、UID 資料不可讀／格式錯誤，或 harness euid 為 0，都使整體掃描回 None。`capture_pre_stop` 在 POSIX 檢查存在的 `daemon_exe` 與 `entry_scripts`，任一檔帶 setuid 或 setgid 位元即拒絕；不存在的路徑忽略，無法檢查權限位元則拒絕。
-- `PosixProbe.endpoint_connectable`：`unix://` 或絕對路徑走 `AF_UNIX`，`tcp://h:p` 走 TCP；相對 `unix://` 路徑及解析錯誤回 None，連線拒絕／路徑不存在回 False，逾時回 None。`lock_acquirable` 不得以 `O_CREAT` 開檔；不存在回 True，既有檔以 `flock(LOCK_EX|LOCK_NB)` 探測，成功解鎖回 True、`BlockingIOError` 回 False，其他錯誤回 None。
+- `PosixProbe.pids_by_exe`：以 `/proc/<pid>/exe` 正規化映像或 `/proc/<pid>/cmdline` 的參數比對 `match_paths`；exe 的 ` (deleted)` 尾綴先移除。若 exe 不可讀，先檢查 cmdline；cmdline 不相符時讀 `Uid:` 的 real、effective、saved、fs 四欄。只有四欄都不等於 harness 的 euid 與 ruid，才可排除候選 PID；任一欄相等、UID 資料不可讀／格式錯誤，或 harness euid 為 0，都使整體掃描回 None。POSIX 的 `capture_pre_stop` 與 `snapshot_from_endpoints` 共用啟動鏈檢查：檢查各自啟動鏈或 `match_paths` 中存在的檔案，帶 setuid／setgid 位元即拒絕；Linux 另以 `os.getxattr(path, "security.capability")` 檢查檔案 capability，有屬性即拒絕。`ENODATA`、`ENOTSUP`、`EOPNOTSUPP` 視為沒有 capability；其他錯誤一律 `HARNESS_RELEASE_UNCONFIRMED`；不存在的路徑忽略，無法檢查權限位元則拒絕。
+- `PosixProbe.endpoint_connectable`：`unix://` 或絕對路徑走 `AF_UNIX`，數字 IPv4／IPv6 的 `tcp://ip:p` 走一次 TCP 連線；hostname、相對 `unix://` 路徑及解析錯誤不合法／回 None，連線拒絕／路徑不存在回 False，逾時回 None。`lock_acquirable` 不得以 `O_CREAT` 開檔；不存在回 True，既有檔以 `flock(LOCK_EX|LOCK_NB)` 探測，成功解鎖回 True、`BlockingIOError` 回 False，其他錯誤回 None。
 - `PosixProbe.device_holders`：以 `/proc/<pid>/fd/N` 與裝置的 `(st_dev, st_ino)` 比對；讀取權限不足的程序計入 `unreadable`，proc 掃描本身失敗回 None。`device_exclusive_open` 開啟後必須關閉 fd；非 root 且不具 CAP_SYS_ADMIN 時以 `TIOCEXCL`／flock 的持有證據判 False，無持有證據判 True。euid 為 0 或 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1 時，TIOCEXCL 不足以保護 open，改讀 TIOCGEXCL，再以產品在裝置 fd 上取 flock 的前提（`PRODUCT_DEVICE_FLOCK`）檢查；TIOCGEXCL=1 或 flock 被持有判 False。沒有持有證據時，只有 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 都為 True 才判 True，否則回 None；能力資料格式錯誤／不可讀或 TIOCGEXCL 不可讀也回 None。
-- `WindowsProbe.pid_alive` 以 `WaitForSingleObject(h, 0)` 判斷，避免 `GetExitCodeProcess` 的 259 結束碼歧義；存取被拒判 True。`descendants`／`pids_by_exe` 以 Toolhelp snapshot 與 `QueryFullProcessImageNameW` 取得程序資訊。`endpoint_connectable` 只接受 TCP 端點，逾時為 5 秒且回 None。`lock_acquirable` 以 `msvcrt.locking(fd, LK_NBLCK, 1)` 與 SC-10 的 `LockFileEx` 互斥。`device_holders` 恆回 None 且不納入 Windows 判定；`device_exclusive_open` 使用 `CreateFileW` 獨占開 COM，成功後關閉 handle；錯誤碼 5／32 判 False，檔案不存在或其他無法確認錯誤回 None，COM 前綴不得重複加。
+- `WindowsProbe.pid_alive` 以 `WaitForSingleObject(h, 0)` 判斷，避免 `GetExitCodeProcess` 的 259 結束碼歧義；存取被拒判 True。`descendants`／`pids_by_exe` 以 Toolhelp snapshot 與 `QueryFullProcessImageNameW` 取得程序資訊。`endpoint_connectable` 只接受數字 IPv4／IPv6 TCP 端點，且只建立一次連線；hostname 不合法，逾時為 5 秒且回 None。`lock_acquirable` 以 `msvcrt.locking(fd, LK_NBLCK, 1)` 與 SC-10 的 `LockFileEx` 互斥，且實際開檔前要求帶磁碟機的絕對路徑或完整 UNC；無磁碟機的根目錄路徑回 None。`device_holders` 恆回 None 且不納入 Windows 判定；`device_exclusive_open` 使用 `CreateFileW` 獨占開 COM，成功後關閉 handle；錯誤碼 5／32 判 False，檔案不存在或其他無法確認錯誤回 None，COM 前綴不得重複加。
 - **殘留 TIOCEXCL**（2026-11-30 實測）：持有者被 SIGKILL 而 pty master 仍開著時，TIOCEXCL 旗標殘留，新 open 仍是 EBUSY，`/proc/locks` 卻是空的、也掃不到持有者。此時判 held（fail closed），與 B 也開不了裝置的事實一致。處理方式是先關閉殘留的 pty master，或對該 session 重新 attach；`release_check` 的 docstring 與 T17 runbook 都須寫明。
 - 實機（`dut.kind=="hardware"`）預設 `device_open_probe: false`：開啟真實 USB-UART 可能改變 DTR／RTS 而影響 DUT；改由 `daemon_pid`、`descendant`、`leaked_daemon` 推定 handle 已隨程序結束關閉。com0com DUT-side pair 的 L1.5 設為 true。
 
@@ -1509,10 +1511,10 @@ def test_posix_probe_sees_pty_holder_then_release():
 | `test_windows_pid_alive` | windows | 子程序存活 `True`、結束後 `False` |
 | `TestRealComPair.test_exclusive` | windows_com | 讀非空 `SW_TEST_COM_PAIR=COMa:COMb`；未設定或空字串時由 conftest skip 並記 CAPABILITY_SKIP（證據不足）；非空格式錯誤由 core_portable 的 `TestComPairFormat` 判 FAIL；子程序以 share=0 開 COMa → `device_exclusive_open("COMa") is False`；關閉後 `True` |
 
-依同一裁決，紅燈另含：plan 更正 3（p9a core 檔中用到 symlink 的兩個 PosixProbe 測試移到 posix 檔，core 不得做平台 skip）、各裁決項的反例（含 root 模式「持有者設了 TIOCEXCL 卻沒取 flock」與 `PRODUCT_DEVICE_FLOCK=False` 兩個反例），以及鎖住裁決 4 前提的 `test_python_product_holds_flock_and_tiocexcl_on_device`。完整清單見各測試檔。
+依同一裁決，紅燈另含：plan 更正 3（p9a core 檔中用到 symlink 的兩個 PosixProbe 測試移到 posix 檔，core 不得做平台 skip）、各裁決項的反例（含 root 模式「持有者設了 TIOCEXCL 卻沒取 flock」與 `PRODUCT_DEVICE_FLOCK=False` 兩個反例）。裁決 4 前提引用既有產品測試：Python `tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open` 與 `::test_external_open_without_flock_is_rejected`；Rust `crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open`，並核對 `crates/sw-pal/src/serial/posix.rs` 的 open 序。不在 Stage 3 測試內 import `sw_core`。
 
 - [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_release_check.py tests/test_stage3_release_check_posix.py` → Expected: FAIL（`ImportError`）。Windows 部分以 `py -3.12 -m pytest -q tests/test_stage3_release_check.py tests/test_stage3_release_check_windows.py tests/test_stage3_release_check_windows_com.py`（經 WSL interop 在擁有者 Windows 主機本機目錄執行，arch §9.4）→ Expected: FAIL。
-- [ ] **Step 3：實作**（luna）依判定表與平台實作。輪詢迴圈：`start = clock()`；每輪 `outcomes = _evaluate(...)`；全部 released → 回傳；`clock() - start >= timeout_s` → 回傳最後 outcomes；否則 `sleep(poll_s)`。`elapsed_s = clock() - start`。ctypes 宣告集中在 `WindowsProbe` 類別內，模組頂層 import 不得在 POSIX 失敗。COM 檔不設模組層 marker：`TestComPairFormat` 標 core_portable／memory_only，只用替身且不得開 COM；`TestRealComPair` 標 windows_native／process_rpc／windows_com。純替身判定留 core 檔，鎖／PID 子程序留 windows 檔（R3-04）。
+- [ ] **Step 3：實作**（luna）依判定表與平台實作。輪詢迴圈：`start = clock()`、`deadline = start + timeout_s`；每輪先取 `outcomes = _evaluate(...)` 與 `now = clock()`，全部 released 即回傳；以 `elapsed_s = min(timeout_s, max(0.0, now - start))` 計算 elapsed；若 `deadline - now <= max(1e-12, timeout_s * 1e-15)`，回傳最後 outcomes，否則呼叫 `sleep(min(poll_s, deadline - now))`。ctypes 宣告集中在 `WindowsProbe` 類別內，模組頂層 import 不得在 POSIX 失敗。COM 檔不設模組層 marker：`TestComPairFormat` 標 core_portable／memory_only，只用替身且不得開 COM；`TestRealComPair` 標 windows_native／process_rpc／windows_com。純替身判定留 core 檔，鎖／PID 子程序留 windows 檔（R3-04）。
 - [ ] **Step 4：Run** Linux（core＋posix 檔）與 Windows（core＋windows＋windows_com 檔）及 `tests/test_resource_markers.py` → Expected: PASS；`TestRealComPair` 在 `SW_TEST_COM_PAIR` 未設定或為空時顯示 skipped 並於 PR 描述標「證據不足（BO-P9-15）」，不得記為 PASS；非空格式錯誤在 `TestComPairFormat` 判 FAIL。T4 交付時須由 a250113 回收有 COM pair 的原生實跑 PASS 才能解除 BO-P9-15，CI skip 不能完成該項驗收。
 - [ ] **Step 5：commit** `feat(stage3): 新增 A/B 之間的程序、端點、鎖與裝置釋放驗證`。
 

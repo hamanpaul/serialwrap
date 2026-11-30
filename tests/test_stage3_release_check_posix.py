@@ -37,7 +37,6 @@ import pytest
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process_rpc]
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 LINUX_TIOCGEXCL = 0x80045440  # _IOR('T', 0x40, int)；Python termios 沒有提供此常數。
 
 
@@ -99,6 +98,70 @@ def _proc_view(probe: Any, tmp_path: Path, pids: tuple[int, ...]) -> None:
             link.symlink_to(f"/proc/{pid}", target_is_directory=True)
     probe._PROC_ROOT = str(proc_root)
     probe._MOUNTINFO = str(_no_hidepid(tmp_path))
+
+
+def _l15_snapshot_for_match_path(path: Path) -> Any:
+    endpoints_json = path.parent / "endpoints.json"
+    endpoints_json.write_text(
+        '{"endpoints":[],"device_paths":[],"lock_paths":[]}', encoding="utf-8"
+    )
+    spec = importlib.import_module("tools.stage3.ab_manifest").ReleaseSpec
+    return _rc().snapshot_from_endpoints(
+        endpoints_json, spec(timeout_s=1.0, poll_s=0.1, endpoints=(), device_paths=(),
+                             lock_paths=(), device_open_probe=False,
+                             accept_unreadable_holders=False),
+        match_paths=(str(path),),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "special_bit"),
+    [(0o4755, stat.S_ISUID), (0o2755, stat.S_ISGID)],
+    ids=["setuid", "setgid"],
+)
+def test_posix_l15_rejects_privilege_switching_match_paths(
+    tmp_path: Path, mode: int, special_bit: int
+):
+    target = tmp_path / "daemon"
+    target.write_text("fixture", encoding="utf-8")
+    try:
+        target.chmod(mode)
+    except OSError as exc:
+        pytest.skip(f"檔案系統不支援特殊權限位元：{exc}")
+    if not (target.stat().st_mode & special_bit):
+        pytest.skip("檔案系統未保留 setuid/setgid 位元")
+    error_type = importlib.import_module("tools.stage3.reason_codes").HarnessError
+    with pytest.raises(error_type, match="setuid/setgid") as caught:
+        _l15_snapshot_for_match_path(target)
+    assert caught.value.code == "HARNESS_RELEASE_UNCONFIRMED"
+
+
+def test_posix_l15_rejects_match_path_with_file_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "daemon"
+    target.write_text("fixture", encoding="utf-8")
+    target.chmod(0o755)
+    calls: list[tuple[str, str]] = []
+
+    def has_capability(path: str | os.PathLike[str], attribute: str) -> bytes:
+        calls.append((os.fspath(path), attribute))
+        return b"file-capability"
+
+    monkeypatch.setattr(os, "getxattr", has_capability, raising=False)
+    error_type = importlib.import_module("tools.stage3.reason_codes").HarnessError
+    with pytest.raises(error_type, match="capability") as caught:
+        _l15_snapshot_for_match_path(target)
+    assert caught.value.code == "HARNESS_RELEASE_UNCONFIRMED"
+    assert calls == [(str(target), "security.capability")]
+
+
+def test_posix_l15_accepts_normal_0755_match_path(tmp_path: Path):
+    target = tmp_path / "daemon"
+    target.write_text("fixture", encoding="utf-8")
+    target.chmod(0o755)
+    snap = _l15_snapshot_for_match_path(target)
+    assert snap.match_paths == (os.path.realpath(target),)
 
 
 # ---------------------------------------------------------------- plan 列出的測試
@@ -756,47 +819,6 @@ def test_posix_device_exclusive_stays_held_after_holder_killed_with_master_open(
         assert not any(tag in line for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines())
         assert probe.device_exclusive_open(slave_path) is False
     finally:
-        os.close(master)
-
-
-def test_python_product_holds_flock_and_tiocexcl_on_device():
-    """裁決 4 的前提：產品（A 側 Python 基線）開啟裝置期間持有 FLOCK 與 TIOCEXCL。
-
-    若產品哪天不再取 flock，本測試會失敗，root 或具 CAP_SYS_ADMIN 時以 flock 判斷持有的邏輯即不再成立
-    （此時須把 `PRODUCT_DEVICE_FLOCK` 改為 False，讓這類程序一律 unknown）。B 側 Rust 的
-    同一前提由 `crates/sw-pal/src/serial/posix.rs` 的 open 序（open → flock → TIOCEXCL）與其 conformance 測試鎖住。
-    """
-    import pty
-
-    master, slave = pty.openpty()
-    slave_path = os.ttyname(slave)
-    os.close(slave)
-    st = os.stat(slave_path)
-    tag = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1])\n"
-        "from sw_core.config import UartProfile\n"
-        "from sw_core.serial_port import _PosixSerialPort\n"
-        "p=_PosixSerialPort(sys.argv[2], UartProfile()); p.open(); print('opened', flush=True)\n"
-        "sys.stdin.readline(); p.close(); print('closed', flush=True)\n"
-    )
-    child = subprocess.Popen(
-        [sys.executable, "-c", code, str(REPO_ROOT), slave_path],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    probe = _rc().PosixProbe()
-    try:
-        assert child.stdout.readline().strip() == "opened", child.stderr.read()
-        locks = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
-        assert any("FLOCK" in line and f" {child.pid} " in line and tag in line for line in locks)
-        assert probe.device_exclusive_open(slave_path) is False
-        child.stdin.write("\n")
-        child.stdin.flush()
-        assert child.stdout.readline().strip() == "closed"
-        assert probe.device_exclusive_open(slave_path) is _expected_released_device()
-    finally:
-        child.kill()
-        child.wait()
         os.close(master)
 
 

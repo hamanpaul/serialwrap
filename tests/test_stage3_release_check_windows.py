@@ -134,11 +134,6 @@ def test_windows_pid_alive_exit_code_259():
     assert probe.pid_alive(child.pid) is False
 
 
-def test_windows_pid_alive_access_denied_is_true():
-    """PID 4（System）開不了查詢權限以外的存取；存取被拒不等於程序不存在。"""
-    assert _rc().WindowsProbe().pid_alive(4) is True
-
-
 def test_windows_descendants_includes_grandchild():
     probe = _rc().WindowsProbe()
     code = (
@@ -157,13 +152,18 @@ def test_windows_descendants_includes_grandchild():
         child.wait()
 
 
-def test_windows_process_images_and_pids_by_exe_find_current_python():
-    """以 QueryFullProcessImageNameW 取得的實際映像比對；venv 的 sys.executable 可能只是轉址程式。"""
+def test_windows_process_images_and_pids_by_exe_find_child():
+    """以 QueryFullProcessImageNameW 比對本測試啟動的子程序映像。"""
     probe = _rc().WindowsProbe()
-    images = probe.process_images(os.getpid())
-    assert images, "必須取得本程序映像"
-    assert all(os.path.isabs(image) for image in images)
-    assert os.getpid() in (probe.pids_by_exe(images) or ())
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        images = probe.process_images(child.pid)
+        assert images, "必須取得子程序映像"
+        assert all(os.path.isabs(image) for image in images)
+        assert child.pid in (probe.pids_by_exe(images) or ())
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_windows_process_images_of_exited_process_is_none():

@@ -18,6 +18,7 @@ import json
 import math
 import os
 import socket
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -179,6 +180,13 @@ def test_fake_probe_conforms_to_protocol():
     names = {n for n in dir(_rc().ReleaseProbe) if not n.startswith("_")}
     assert names == PROBE_METHODS
     assert PROBE_METHODS <= set(dir(_fakes().FakeProbe))
+
+
+def test_stage3_posix_tests_do_not_import_sw_core():
+    """Stage 3 的 release-check 測試維持黑箱邊界。"""
+    source = Path(__file__).with_name("test_stage3_release_check_posix.py").read_text(encoding="utf-8")
+    assert "from sw_core." not in source
+    assert "import sw_core." not in source
 
 
 def test_check_names_and_statuses_closed_set():
@@ -412,8 +420,9 @@ def test_invalid_lock_path_is_unknown_without_probing(lock_path: str):
 
 @pytest.mark.parametrize(
     "endpoint",
-    ["rel.sock", "unix://rel.sock", "~/sw.sock", "{run_dir}/sw.sock"],
-    ids=["relative", "unix-relative", "tilde", "template"],
+    ["rel.sock", "unix://rel.sock", "~/sw.sock", "{run_dir}/sw.sock", "tcp://localhost:48700",
+     "tcp://127.0.0.1:0", "tcp://127.0.0.1:70000"],
+    ids=["relative", "unix-relative", "tilde", "template", "hostname", "port-zero", "port-too-large"],
 )
 def test_invalid_endpoint_is_unknown_without_probing(endpoint: str):
     probe = _fakes().FakeProbe()
@@ -421,6 +430,24 @@ def test_invalid_endpoint_is_unknown_without_probing(endpoint: str):
     assert _outcomes(r, "endpoint") == [(endpoint, "unknown")]
     assert ("endpoint", endpoint) not in probe.calls
     assert r.released is False
+
+
+@pytest.mark.parametrize("probe_name", ["PosixProbe", "WindowsProbe"])
+def test_numeric_tcp_endpoint_probe_attempts_one_connection(
+    monkeypatch: pytest.MonkeyPatch, probe_name: str
+):
+    rc = _rc()
+    probe_class = getattr(rc, probe_name)
+    probe = probe_class.__new__(probe_class)
+    attempts: list[tuple[Any, float]] = []
+
+    def timeout(address: Any, *, timeout: float) -> Any:
+        attempts.append((address, timeout))
+        raise socket.timeout("timed out")
+
+    monkeypatch.setattr(socket, "create_connection", timeout)
+    assert probe.endpoint_connectable("tcp://127.0.0.1:48700") is None
+    assert attempts == [(('127.0.0.1', 48700), probe._SOCKET_TIMEOUT_S)]
 
 
 @pytest.mark.parametrize(
@@ -454,6 +481,81 @@ def test_invalid_device_path_is_unknown_without_probing(device: str):
     assert ("exclusive", device) not in probe.calls
     assert set(_status(r, "device_holders") + _status(r, "device_exclusive")) == {"unknown"}
     assert r.released is False
+
+
+@pytest.mark.parametrize("device", ["", "rel/tty", "{dut}"], ids=["empty", "relative", "template"])
+def test_windows_without_device_probes_still_rejects_invalid_device_path(device: str):
+    """Windows 停用 holder 與裝置開啟探測時，無效路徑仍須產生 unknown。"""
+    probe = _fakes().FakeProbe()
+    probe._device_holders_supported = False
+    r = _verify(
+        _snap(device_paths=(device,)),
+        _spec(device_paths=(device,), device_open_probe=False),
+        probe,
+    )
+    outcomes = [check for check in r.checks if check.target == device]
+    assert [(check.name, check.status) for check in outcomes] == [("device_exclusive", "unknown")]
+    assert "不合法裝置路徑" in outcomes[0].detail
+    assert not any(call[0] in {"holders", "exclusive"} and call[1] == device for call in probe.calls)
+    assert r.released is False
+
+
+def test_windows_without_device_probes_ignores_valid_device_path():
+    """合法 COM 路徑在硬體預設停用探測時不產生 device check。"""
+    probe = _fakes().FakeProbe()
+    probe._device_holders_supported = False
+    r = _verify(
+        _snap(device_paths=("COM7",)),
+        _spec(device_paths=("COM7",), device_open_probe=False),
+        probe,
+    )
+    assert not any(check.name.startswith("device_") for check in r.checks)
+    assert not any(call[0] in {"holders", "exclusive"} for call in probe.calls)
+    assert r.released is True
+
+
+@pytest.mark.parametrize("path", [r"C:\run\serialwrapd.lock", r"\\server\share\serialwrapd.lock"])
+def test_windows_lock_probe_accepts_drive_and_unc_paths_without_creating_file(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    opened: list[str] = []
+
+    def missing(candidate: str, _flags: int) -> int:
+        opened.append(candidate)
+        raise FileNotFoundError(candidate)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda *_args: None),
+    )
+    monkeypatch.setattr(os, "open", missing)
+    rc = _rc()
+    probe = rc.WindowsProbe.__new__(rc.WindowsProbe)
+    assert probe.lock_acquirable(path) is True
+    assert opened == [path]
+
+
+@pytest.mark.parametrize("path", [r"\bench\serialwrapd.lock", "/tmp/x.lock"])
+def test_windows_lock_probe_rejects_drive_less_root_without_opening(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    opened: list[str] = []
+
+    def missing(candidate: str, _flags: int) -> int:
+        opened.append(candidate)
+        raise FileNotFoundError(candidate)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda *_args: None),
+    )
+    monkeypatch.setattr(os, "open", missing)
+    rc = _rc()
+    probe = rc.WindowsProbe.__new__(rc.WindowsProbe)
+    assert probe.lock_acquirable(path) is None
+    assert opened == []
 
 
 @pytest.mark.parametrize("device", ["COM7", "\\\\.\\COM12", "/dev/ttyUSB0"])
@@ -947,6 +1049,53 @@ def test_windows_invalid_pid_is_unknown():
     rc = _rc()
     probe = rc.WindowsProbe.__new__(rc.WindowsProbe)
     assert probe.pid_alive(0) is None
+
+
+@pytest.mark.parametrize(
+    ("handle", "error", "wait_result", "expected", "closed"),
+    [
+        (None, 5, None, True, []),
+        (None, 87, None, False, []),
+        (None, 123, None, None, []),
+        (1234, 0, 258, True, [1234]),
+        (1234, 0, 0, False, [1234]),
+    ],
+    ids=["access-denied", "invalid-parameter", "other-open-error", "still-running", "exited"],
+)
+def test_windows_pid_alive_uses_controllable_kernel_seam(
+    handle: int | None, error: int, wait_result: int | None, expected: bool | None, closed: list[int]
+):
+    """以假 Win32 API 鎖定 OpenProcess、WaitForSingleObject 與 handle 清理分支。"""
+    rc = _rc()
+
+    class Kernel32:
+        def __init__(self) -> None:
+            self.closed: list[int] = []
+            self.opened: list[tuple[int, bool, int]] = []
+            self.waited: list[tuple[int, int]] = []
+
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int | None:  # noqa: N802
+            self.opened.append((access, inherit, pid))
+            return handle
+
+        def WaitForSingleObject(self, process: int, milliseconds: int) -> int:  # noqa: N802
+            self.waited.append((process, milliseconds))
+            assert wait_result is not None
+            return wait_result
+
+        def CloseHandle(self, process: int) -> int:  # noqa: N802
+            self.closed.append(process)
+            return 1
+
+    probe = rc.WindowsProbe.__new__(rc.WindowsProbe)
+    kernel32 = Kernel32()
+    probe._kernel32 = kernel32
+    probe._last_error = lambda: error
+    assert probe.pid_alive(77) is expected
+    access = rc.WindowsProbe._PROCESS_QUERY_LIMITED_INFORMATION | rc.WindowsProbe._SYNCHRONIZE
+    assert kernel32.opened == [(access, False, 77)]
+    assert kernel32.closed == closed
+    assert kernel32.waited == ([(1234, 0)] if handle is not None else [])
 
 
 def test_posix_invalid_pid_is_unknown():

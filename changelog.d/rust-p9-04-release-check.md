@@ -5,7 +5,9 @@ scope: stage3
 
 新增 Stage 3 T4 A→B 資源釋放驗證，檢查 daemon 與子程序、殘留程序映像、端點、鎖、裝置持有者及裝置獨占開啟；任何 unknown 都不視為已釋放。停 A 前要求 daemon status 實際端點及 manifest 端點都通過正向對照；未明示 status endpoint 時，以 spec 第一個 endpoint 明確帶入 `--endpoint`（若不合法則拒絕），避免查到 CLI 預設的其他 daemon。L1.5 的 `endpoints.json` 缺檔或未傳入時記錄 evidence gap 並產生 unknown check，存在檔案則必須含三個完整字串陣列欄位且元素不得為空字串；spec 中空字串保留為 unknown，不得在去重時刪除。
 
-依 2026-11-30 裁決採用以下規則：daemon status 僅接受有效的成功回應，或搭配所有端點確認關閉的 `SOCKET_ERROR`；停 A 前記錄 daemon 的實際映像與 Python `.py` 腳本；相對、模板或不合法路徑不呼叫 probe；timeout 與 poll 必須是有限正數且睡眠截斷至 deadline；程序、端點、鎖與裝置 probe 依能力與平台回報 held／released／unknown；POSIX holder 以 `(st_dev, st_ino)` 比對，hidepid 或 mountinfo 不可讀時程序掃描回 unknown；exe 不可讀時比對 cmdline，再確認 `Uid:` 四欄都與 harness euid、ruid 不同才排除，root harness 不做 UID 排除；POSIX daemon 啟動鏈不允許 setuid／setgid，存在此位元即拒絕。root 或具 CAP_SYS_ADMIN 權限時讀取 `CapEff` 第 21 位並以 TIOCGEXCL 與 flock fail closed，非 root 讀不到或無法解析 `CapEff` 時回 unknown；Windows PID 使用 `WaitForSingleObject`，端點逾時為 5 秒，COM 獨占錯誤碼 5／32 判 held。
+所有裝置路徑在能力或探測開關判斷前先驗證；不合法路徑產生單一 unknown，且不呼叫裝置 probe。TCP endpoint 限定 IPv4／IPv6 數字位址與 1–65535 port，hostname 不合法，probe 每個數字端點只連線一次。Windows 鎖檔實際探測要求磁碟機或完整 UNC 路徑；core 仍接受跨平台絕對路徑。POSIX L1.5 與停 A 前共用啟動鏈檢查，拒絕 setuid／setgid 與 Linux `security.capability`，無法確認 capability 時 fail closed。
+
+依 2026-11-30 裁決採用以下規則：daemon status 僅接受有效的成功回應，或搭配所有端點確認關閉的 `SOCKET_ERROR`；停 A 前記錄 daemon 的實際映像與 Python `.py` 腳本；相對、模板或不合法路徑不呼叫 probe；timeout 與 poll 必須是有限正數且睡眠截斷至 deadline；程序、端點、鎖與裝置 probe 依能力與平台回報 held／released／unknown；POSIX holder 以 `(st_dev, st_ino)` 比對，hidepid 或 mountinfo 不可讀時程序掃描回 unknown；exe 不可讀時比對 cmdline，再確認 `Uid:` 四欄都與 harness euid、ruid 不同才排除，root harness 不做 UID 排除；POSIX 啟動鏈不允許 setuid／setgid，Linux capability 存在或無法確認時拒絕。root 或具 CAP_SYS_ADMIN 權限時讀取 `CapEff` 第 21 位並以 TIOCGEXCL 與 flock fail closed，非 root 讀不到或無法解析 `CapEff` 時回 unknown；Windows PID 使用 `WaitForSingleObject`，端點逾時為 5 秒，COM 獨占錯誤碼 5／32 判 held。
 
 修正 `ab_manifest._number` 拒收 NaN 與無限值，沿用「must be a positive number」驗證錯誤。
 
