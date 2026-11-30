@@ -214,29 +214,27 @@ def fresh_instance(
             _copy_profiles(m, root / "profiles")
     except HarnessError as exc:
         if run_dir is not None and os.name != "nt":
-            try:
-                _remove_created_run_dir(run_dir)
-            except OSError as cleanup_exc:
+            if not _remove_created_run_dir(run_dir):
                 detail = f"{exc.detail}; run dir cleanup failed" if exc.detail else "run dir cleanup failed"
                 raise HarnessError(exc.code, detail) from exc
         raise
     except OSError as exc:
-        cleanup_failed = False
-        if run_dir is not None and os.name != "nt":
-            try:
-                _remove_created_run_dir(run_dir)
-            except OSError:
-                cleanup_failed = True
+        cleanup_failed = (
+            run_dir is not None
+            and os.name != "nt"
+            and not _remove_created_run_dir(run_dir)
+        )
         detail = "instance setup failed"
         if cleanup_failed:
             detail += "; run dir cleanup failed"
         raise HarnessError("HARNESS_DUT_NOT_CLEAN", detail) from exc
     except BaseException as exc:
-        if run_dir is not None and os.name != "nt":
-            try:
-                _remove_created_run_dir(run_dir)
-            except OSError as cleanup_exc:
-                raise cleanup_exc from exc
+        if (run_dir is not None and os.name != "nt"
+                and not _remove_created_run_dir(run_dir)):
+            raise HarnessError(
+                "HARNESS_DUT_NOT_CLEAN",
+                "instance setup failed; run dir cleanup failed",
+            ) from exc
         raise
 
     return Instance(
@@ -777,14 +775,20 @@ def _cleanup_run_dir(root: Path, env: Mapping[str, str]) -> list[str]:
     return []
 
 
-def _remove_created_run_dir(path: Path) -> None:
+def _remove_created_run_dir(path: Path) -> bool:
     """fresh_instance 失敗時只移除本次 mkdtemp 回傳的安全目錄。"""
     if path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX):
-        return
+        return False
     try:
         metadata = os.lstat(str(path))
     except FileNotFoundError:
-        return
+        return True
+    except OSError:
+        return False
     if not stat.S_ISDIR(metadata.st_mode):
-        return
-    shutil.rmtree(path)
+        return False
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        return False
+    return True

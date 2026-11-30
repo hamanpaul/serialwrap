@@ -20,4 +20,6 @@ scope: stage3
 
 R1 修正補強：AB label 拒收會撞到既有 gate 的保留 run_slug；state、WAL 與 RUN_DIR 只有明確 ENOENT 才算不存在，查詢或走訪失敗回報 unreadable；state_dir 依執行主機與實例 env 展開家目錄；T5 管理的環境鍵以大小寫不敏感方式隔離與覆寫。
 
+R3 修正補強：建立實例失敗後，只有 RUN_DIR 明確不存在或本次建立的安全真目錄已成功移除才算清理完成；安全路徑檢查、lstat、目錄型態或 rmtree 任一步失敗都保留原始錯誤碼，附加 `run dir cleanup failed` 並串接原始例外。跨實例 cleanup 反例使用與記錄格式一致的精確 RUN_DIR 字串，確認不會刪除另一側目錄。
+
 SPEC-GAP：L1.5 的 T5 檢查只證明新建實例的 state、WAL 與 RUN_DIR 沒有殘留；真正隔離證據來自 func-test 每個 case 的隔離及 T5B 的 `dut_generation`。BO-P9-02／03 的實機 reset、fingerprint 與 READY 行為待擁有者提供設定並在 bench 實跑，本次不宣稱取得實機證據。
