@@ -584,6 +584,8 @@ fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
         });
     }
     io.rx.begin_secret_echo_tx();
+    // 只消耗送出當下的密碼提示世代；寫出期間若出現新提示，不得誤判為已回答。
+    let answered_prompt_generation = io.rx.password_prompt_generation();
     let mut bytes = secret.as_bytes().to_vec();
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
@@ -591,6 +593,7 @@ fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
     let report = (io.tx)(&bytes, io.class, "system:secret", false);
     match report.result.outcome {
         TxOutcome::Completed(n) if n >= bytes.len() => {
+            io.rx.consume_password_prompt_after_secret_tx(answered_prompt_generation);
             return Ok(guard);
         }
         TxOutcome::NotSubmitted if report.reject.is_none() => {
@@ -973,6 +976,59 @@ mod issue311_tests {
         assert_eq!(exc, "TxIncompleteError");
         assert!(!message.contains("/11"), "secret TX 長度外洩：{message:?}");
         assert_eq!(message, "secret TX incomplete");
+    }
+
+    #[test]
+    fn issue311_no_echo_after_secret_tx_stops_content_matching_before_prompt() {
+        const SECRET: &str = "pw";
+        let prompt: &[u8] = b"\r\nroot@prplOS:~# ";
+        // (DUT 回應, 預期 WAL 位元組)：不回顯、完整回顯、送出前已緩衝的 CRLF 後才回顯
+        let cases: [(&[&[u8]], Vec<u8>); 3] = [
+            (&[prompt], prompt.to_vec()),
+            (&[b"pw", prompt], [b"**".as_slice(), prompt].concat()),
+            (&[b"\r\n", b"pw", prompt], [b"\r\n**".as_slice(), prompt].concat()),
+        ];
+        for (chunks, expected) in cases {
+            let rx = RxShared::new(128, 0);
+            let clock = FakeClock::new();
+            let cancel = RunCancel::new(&rx);
+            let tx = |bytes: &[u8], _class, _source: &str, _log: bool| TxReport {
+                op_id: OpId(1),
+                epoch: 1,
+                result: TxResult {
+                    outcome: TxOutcome::Completed(bytes.len()),
+                    error: None,
+                },
+                wal: None,
+                reject: None,
+            };
+            let nonce = || "n".to_string();
+            let audit = |_length: usize| true;
+            let io = LoginIo {
+                rx: &rx,
+                tx: &tx,
+                clock: clock.as_ref() as &dyn Clock,
+                nonce: &nonce,
+                audit_secret_tx: &audit,
+                cancel: &cancel,
+                class: TxClass::LoginProbe,
+            };
+            let _guard = send_secret(&io, SECRET).expect("secret TX 完整寫出");
+            let mut wal = Vec::new();
+            for chunk in chunks {
+                wal.extend(rx.issue311_test_mask_secret_echo(chunk));
+            }
+            assert_eq!(
+                wal,
+                expected,
+                "DUT 未回顯時結束內容比對：prompt 中與密碼前綴相同的字元不得遮罩；回顯（含舊 CRLF 之後）照舊遮罩"
+            );
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(b"p"),
+                b"p".to_vec(),
+                "內容比對結束後不再比對 secret 前綴"
+            );
+        }
     }
 
     #[test]

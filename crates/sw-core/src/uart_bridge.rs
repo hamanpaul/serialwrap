@@ -652,6 +652,8 @@ struct ArmedSecretEcho {
     pending: Vec<u8>,
     /// 登入 FSM 開始送出 secret 後，逐筆遮罩 RX 才可立即進 WAL。
     tx_started: bool,
+    /// secret 送出後是否已看到第一個非 CR/LF 的 RX byte（判定 DUT 是否回顯）。
+    post_tx_content_seen: bool,
 }
 
 #[derive(Default)]
@@ -2112,6 +2114,7 @@ impl RxShared {
                 secret: secret.to_vec(),
                 pending: Vec::with_capacity(secret.len().saturating_sub(1)),
                 tx_started: false,
+                post_tx_content_seen: false,
             });
         }
         drop(window);
@@ -2129,6 +2132,22 @@ impl RxShared {
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
+    }
+
+    /// 登入 FSM 送出 secret 前記下當時的密碼提示世代，供寫出完成後只消耗這一代。
+    pub(crate) fn password_prompt_generation(&self) -> u64 {
+        self.password_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// 登入 FSM 的 secret（含換行）已完整寫出：送出當下的那一代密碼提示已由 daemon 回答，
+    /// human 窗口不再沿用這一代。只消耗呼叫端記下的世代；寫出期間 RX 若出現新的密碼提示，
+    /// 新的一代照常啟用 human 窗口。
+    pub(crate) fn consume_password_prompt_after_secret_tx(&self, generation: u64) {
+        let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.tx_consumed_generation = tracker.tx_consumed_generation.max(generation);
     }
 
     /// 測試輔助：在呼叫當下拍一次判定，再沿正式 writer 路徑套用。
@@ -2417,6 +2436,18 @@ impl RxShared {
                 rx_window.extend_from_slice(&data[index..]);
                 break;
             };
+            if armed.tx_started && !armed.post_tx_content_seen && !matches!(byte, b'\r' | b'\n') {
+                armed.post_tx_content_seen = true;
+                if armed.pending.is_empty() && armed.secret.first() != Some(&byte) {
+                    // DUT 的回顯只會從 secret 送出後的第一個非換行 RX byte 開始；該 byte 不是 secret 開頭，
+                    // 代表 DUT 未回顯，結束內容比對。之前只遇到換行（可能是送出前已緩衝的 CRLF）時不判定。
+                    // 否則後續 prompt 中與密碼前綴相同的字元會被遮掉，使 prompt 判定失敗（PR 344 的 P7 黑箱）。
+                    armed.secret.fill(0);
+                    visible.extend_from_slice(&data[index..]);
+                    rx_window.extend_from_slice(&data[index..]);
+                    break;
+                }
+            }
 
             let mut prior_prefix_len = armed.pending.len();
             armed.pending.push(byte);
@@ -5727,6 +5758,31 @@ mod r15_tests {
 mod issue311_window_tests {
     use super::RxShared;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn issue311_daemon_secret_tx_consumes_password_prompt_for_human_window() {
+        let rx = RxShared::new(1024, 0);
+        rx.set_password_prompt_matcher(None, Some("SW_I311_UNLOCK".into()));
+        rx.observe_password_prompt_bytes(b"Password:");
+        assert!(rx.human_password_window_active(), "密碼提示出現時 human 窗口啟用");
+        let answered = rx.password_prompt_generation();
+        rx.consume_password_prompt_after_secret_tx(answered);
+        assert!(
+            !rx.human_password_window_active(),
+            "daemon 已回答這一代提示：之後 human 輸入的一行不得再當成 secret"
+        );
+        rx.observe_password_prompt_bytes(b"\r\nPassword:");
+        assert!(rx.human_password_window_active(), "新的密碼提示照常啟用 human 窗口");
+
+        // secret 寫出期間才出現的新提示不得被消耗：只消耗送出當下記下的世代。
+        let before_tx = rx.password_prompt_generation();
+        rx.observe_password_prompt_bytes(b"\r\nPassword:");
+        rx.consume_password_prompt_after_secret_tx(before_tx);
+        assert!(
+            rx.human_password_window_active(),
+            "寫出期間出現的新密碼提示仍須啟用 human 窗口"
+        );
+    }
 
     #[test]
     fn issue311_human_secret_echo_registration_storage_is_bounded() {
