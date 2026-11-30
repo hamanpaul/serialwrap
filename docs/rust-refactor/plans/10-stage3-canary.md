@@ -1559,7 +1559,14 @@ READY_POLL_S: float = 1.0
     5. fingerprint（有設定時）：以 `proc.run_json` 解析 stdout；rc≠0、逾時、`OSError`、非 JSON、非 object、超大整數或過深巢狀 → `"fingerprint unavailable"`。解析成功時，對 `expected_fingerprint` 每個鍵：值必須是字串，並以 `re.fullmatch`（`re.ASCII`、不 strip）比對，否則 `"fingerprint mismatch: <key>"`。
     6. state.json：路徑依序取 `state_dir` 參數 → `inst.env["SERIALWRAP_STATE_DIR"]` → `inst.env["XDG_STATE_HOME"]/serialwrap` → `~/.local/state/serialwrap`。參數先 `str(...).strip()`，空白改用下一來源；`SERIALWRAP_STATE_DIR` 缺鍵或 strip 後空白改用下一來源，但採用原值；XDG 缺鍵或空字串改用下一來源，否則取 `<值>/serialwrap`。依 `sw_core/constants.py` 的 `_env_path`／`_xdg` 與 `realhw/preflight.py` 的 `resolve_state_dir`：只從 `inst.env` 取值、不查外層 `os.environ` 或 pwd；選定值展開開頭的 `~`（POSIX 僅接受 `/` 分隔，Windows 接受 `/`、`\`），`~user`、需展開但無家目錄、或展開後為相對路徑 → `"state dir unknown"`。家目錄依執行主機選 POSIX `HOME`，Windows `USERPROFILE`，缺少時用 `HOMEDRIVE`＋`HOMEPATH`；Windows 不讀 `HOME`。Windows 主機的環境鍵查詢以不分大小寫方式收集 `key.upper() == name` 的所有鍵：一個值或多個相同值時採用該值，多個不同值時回 `"state dir unknown"`；POSIX 維持精確鍵名。此規則涵蓋 `SERIALWRAP_STATE_DIR`、`XDG_STATE_HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH` 及 POSIX `HOME`。只有明確 ENOENT（`FileNotFoundError`）才算 state.json 不存在；lstat、讀取、UTF-8、JSON、object 結構或 `bindings` object 檢查的其他錯誤 → `"state unreadable"`；`bindings` 中任一字串含 `/tmp/`、`sw-pytest-iso-`，或含不分大小寫的 `\temp\` 路徑段 → `"state polluted"`。
   - 所有命令都以 `inst.env` 執行，timeout 為有限正數。
-- `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才繼續清理；既有檢查完成後、`rmtree` 前再以 `os.lstat` 核對目前目錄的 `(st_dev, st_ino)` 等於 `inst.run_dir_identity`，欄位為 `None` 或身分不符也回 `"run dir cleanup failed"` 且不刪除。身分檢查與 `shutil.rmtree` 之間仍有被刻意搶先替換成另一個真目錄的競態；依本 Task 威脅模型不額外處理，POSIX `shutil.rmtree` 以 fd 為基礎刪除並會拒絕頂層 symlink。其他不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在，也回 `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
+- `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才繼續清理；既有檢查完成後、`rmtree` 前再以 `os.lstat` 核對目前目錄的 `(st_dev, st_ino)` 等於 `inst.run_dir_identity`，欄位為 `None` 或身分不符也回 `"run dir cleanup failed"` 且不刪除。身分檢查與 `shutil.rmtree` 之間的並行替換，依下方威脅模型不處理。其他不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在，也回 `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
+- **威脅模型**（`fresh_instance` 與 `cleanup_instance` 共用）：
+  - 要防範的是呼叫前就已成形的狀態：記錄檔被竄改或損壞、前次殘留的 root 或 RUN_DIR、懸空或指向他處的 symlink、目錄在呼叫前被換成另一個真目錄、查詢或刪除失敗，以及其他實例或並行測試留下的目錄。這些情況都必須拒絕或回報，不得誤刪。
+  - 不防範**同一 uid** 的程序在本模組操作期間並行替換路徑，例如 `mkdir` 與 `chmod` 之間、`mkdtemp` 與首次 `lstat` 之間、身分核對與 `rmtree` 之間。理由：
+    - POSIX 的 `/tmp` 有 sticky bit，`mkdtemp` 建立的 0700 目錄只有建立者（或 root）能搬移、刪除或替換；
+    - 實例 root 位在呼叫端的 `base_dir` 之下，T6 的 `out_dir` 由 harness 自己建立，不得讓其他 uid 可寫；
+    - 同 uid 的程序本來就能直接刪改這些目錄，以 fd 為基礎的建立與清理協定只會增加複雜度，不會提高實際保護。
+  - 後續若要支援多使用者共用的 `base_dir`，需重新評估本段。
 
 **Steps:**
 
