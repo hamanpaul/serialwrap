@@ -90,7 +90,11 @@ def _wait_command_done(p7, cmd_id: str, timeout_s: float = 30.0) -> dict:
 
 
 def test_login_bytes_not_interleaved_with_agent_or_human(p7, tmp_path):
-    """OD-86：手動 recover 登入窗口禁止 agent TX；human raw bytes 依 Python 允許且不得遺失。"""
+    """OD-86：手動 recover 登入窗口禁止 agent TX；human raw bytes 不得遺失。
+
+    Python 依基線在窗口內即時送出 human bytes。Rust 依 BC-20（擁有者 2026-11-30 裁決改寫 OD-86 的 Rust 適用）
+    在登入 run 期間延後 human 輸入、READY 後補送恰一次，避免與 readiness probe 交錯。
+    """
     human = b"HUMAN_DURING_LOGIN_P7\n"
     tgt = FakeTarget(
         tmp_path / "t0",
@@ -142,7 +146,10 @@ def test_login_bytes_not_interleaved_with_agent_or_human(p7, tmp_path):
             username=b"root\n",
             ready_prompt=b"root@fake:~# ",
         )
-        assert_login_window(rows, login_start_seq=start, ready_seq=ready, human_payload=human)
+        assert_login_window(
+            rows, login_start_seq=start, ready_seq=ready, human_payload=human,
+            human_after_ready=is_rust(),
+        )
         human_seqs = [int(row["seq"]) for row in rows if row.get("dir") == "TX"
                       and str(row.get("source", "")).startswith("human:")
                       and human in base64.b64decode(row.get("payload_b64") or "")]
