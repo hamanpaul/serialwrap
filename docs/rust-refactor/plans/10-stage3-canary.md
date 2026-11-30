@@ -1528,7 +1528,7 @@ READY_POLL_S: float = 1.0
   - `base_dir` 先 resolve；`root = base_dir / f"r{round}-{side.label}"`。`root` 已存在（含懸空 symlink）→ `HarnessError("HARNESS_DUT_NOT_CLEAN","instance root reused")`，保證 B 不沿用 A 的目錄。POSIX 的 `root` 權限為 0700。`report_dir = root / "report"`，各層都建立。
   - 三層都設 `side_env` 與 `artifact_env`，避免任何層退回預設 Python 基線；Task 6 另以 `verify_run_identity` 核對。
   - `l1.5`：
-    - env＝`base_env` 先刪除**全部** `SERIALWRAP_*`（比照 P2 func-test 的 `build_isolated_env`），再放入 T5 管理的鍵。
+    - env＝`base_env` 先刪除**全部** `SERIALWRAP_*`（鍵名大小寫不敏感，比照 P2 func-test 的 `build_isolated_env`），再放入 T5 管理的鍵；寫入每個 T5 管理鍵前，先移除同名大小寫變體。
     - 建立 `root/{state,run,wal,config,log,events,events-run,by-id,by-path,profiles,data,install}`；設定 9 個 `ISOLATED_DIR_KEYS` 與 `EXPLICIT_KEYS`（`TTYMCU_PATH=root/run/dev/ttyMCU`、`EVENTS_LOG_PATH=root/events/events.ndjson`）。
     - `SERIALWRAP_INSTALL_ROOT` 指向 `root/install`；`SERIALWRAP_TEST_SYSTEM_CONFIG_PATH` 指向實例內不存在的路徑（例如 `root/config/system-config.yaml`），避免產品退回讀系統設定。
     - `SERIALWRAP_DAEMON_ENV_FILE` 指向實例內**內容為空的檔案**，不得設為空字串：產品可能把空字串當成「未設定」而退回讀預設帳密檔。外層 env 或預設路徑的帳密檔都不得被實例 env 指到，帳密內容也不得出現在實例 env 的值中。
@@ -1536,7 +1536,7 @@ READY_POLL_S: float = 1.0
     - 複製 `m.profile_files` 到 `root/profiles`：來源可以是 repo 外的絕對路徑；攤平後檔名（不分大小寫）重複 → `HARNESS_MANIFEST_INVALID`；sha256 不符或缺檔 → `HARNESS_MANIFEST_DRIFT`。
     - Windows 的 allowlist：只在 `m.platform == "windows"` 且 `dut.transport == "com0com-pair"` 有 `com_pair` 時設定，值只放 `com_pair.daemon_side`（與 func-test 及產品語意一致）。`test_device_allowlist` 的任一元素 strip 後為空，或不分大小寫重複，或沒有宣告 daemon 端 → `HARNESS_MANIFEST_INVALID`（產品遇到 `[""]` 會停用 allowlist）。T3 要求「宣告兩端」的規則保留，作為 manifest 的宣告。沒有 com_pair、或非 Windows 時不設定，外層值一律移除。
     - Windows 的 TCP port 不由 T5 設定；消費端不得從 `inst.env` 推導 endpoint。
-  - `l2`／`l3`：不隔離目錄（使用 bench 已安裝實例），env＝`base_env` 去除 `POPPED_KEYS` 後加 side／artifact env；artifact 的實際選定由 Task 5B adapter 寫 testbed／realhw config 完成。`m.endpoint` 必須是非空字串，否則 `HARNESS_MANIFEST_INVALID`：Windows 上不帶 endpoint 的 `session list` 可能經 SC-18 自己拉起 daemon。
+  - `l2`／`l3`：不隔離目錄（使用 bench 已安裝實例），env＝`base_env` 以不分大小寫的鍵名去除 `POPPED_KEYS` 後加 side／artifact env；設定 side、artifact 或其他 T5 管理鍵前先移除相同鍵名的大小寫變體。`side_env` 單獨呼叫時亦遵守此規則；外層未管理且互相只差大小寫的鍵原樣保留。artifact 的實際選定由 Task 5B adapter 寫 testbed／realhw config 完成。`m.endpoint` 必須是非空字串，否則 `HARNESS_MANIFEST_INVALID`：Windows 上不帶 endpoint 的 `session list` 可能經 SC-18 自己拉起 daemon。
 - `artifact_env`：`SERIALWRAP_CLI_EXE`、`SERIALWRAP_DAEMON_EXE` 取該側路徑；`SERIALWRAP_AB_LABEL = f"{cli_kind}-{run_slug}-{side.label.lower()}"`。
   - `cli_kind` 取自該側 release manifest 的 `components.cli.implementation`（`ab_manifest` 的 `_impl(manifest_doc, "cli")`），只接受 `"rust"` 或 `"python"`；其他值、缺欄位或非字串 → `HARNESS_MANIFEST_INVALID`。因此 label 是否以 `rust` 開頭，必然與 CLI artifact 種類一致；混合版（Rust CLI 搭 Python daemon）依 CLI 種類判斷，以 `rust` 開頭。
   - `run_slug` 是 `m.run_id` 把 `.`、`_` 換成 `-` 的結果。組成的 label 必須符合 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，否則 `HARNESS_MANIFEST_INVALID`（例如 run_id 含 `..`）。不採封閉白名單：contract_blackbox 的 `is_rust()` 與 coverage 外掛只看 `rust` 前綴。
@@ -1549,14 +1549,14 @@ READY_POLL_S: float = 1.0
     - `rust-linux`：`scripts/rust/gate_shared.sh:237`。
     - 之後新增 gate 專用 label 時，必須同步更新這份清單、`dut_state` 的保留前綴與對應測試；該 gate 若以 `startswith` 判斷，對應項目不得要求分界。
 - `verify_clean` 回傳違規清單；`side.label` 與 `inst.side` 不一致時 `HARNESS_MANIFEST_INVALID`。
-  - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`state.json` 存在（含懸空 symlink）→ `"state.json present"`；`wal/` 有檔 → `"wal not empty"`；RUN_DIR 除 `dev/` 外有檔 → `"run dir not empty"`。不執行任何命令。
+  - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`root/state/state.json` 的 lstat 成功（含懸空 symlink）→ `"state.json present"`；只有明確 ENOENT（`FileNotFoundError`）才算不存在，其他查詢錯誤 → `"state unreadable"`。`root/wal` 根目錄不存在（ENOENT）不違規；根目錄是 symlink／非目錄，或走訪任何層發生 OSError → `"wal unreadable"`；不跟隨 symlink 遞迴走訪，任何非目錄項目（含 symlink）→ `"wal not empty"`。RUN_DIR 候選路徑只有 ENOENT 算不存在；本身是 symlink／非目錄，或列舉及判斷子項時發生 OSError → `"run dir unreadable"`；除真正目錄 `dev/` 外有項目 → `"run dir not empty"`。同次檢查可回傳 state、WAL、RUN_DIR 多項，依此順序排列。不執行任何命令。
   - `l2`／`l3`，依序：
     1. 執行任何命令之前：endpoint 必須非空；`dut.boards` 不得含空字串；展開 reset、fingerprint 與 session list 的全部 argv，並以 `re.ASCII` 編譯 `expected_fingerprint` 的每個 pattern。任一失敗 → `HARNESS_MANIFEST_INVALID`，不執行任何命令。模板值：`{repo_root}=m.repo_root`、`{out_dir}=inst.root.parent`（即 Task 6 的 `out_dir`）、`{endpoint}=m.endpoint`。
     2. 設定檢查：`reset_argv` 為空 → `"dut reset not configured"`；`fingerprint_argv` 或 `expected_fingerprint` 為空 → `"dut fingerprint not configured"`。BO-P9-02／03 的實機指令由擁有者提供。
     3. reset（有設定時）：逾時 → `"dut reset timed out"`；執行時拋 `OSError` → `"dut reset failed: <例外類別名>"`；rc≠0 → `"dut reset failed rc=<n>"`。reset 失敗即回傳，不再做後續檢查。
     4. READY 等待：以 `[cli, "--endpoint", m.endpoint, "session", "list"]` 輪詢，間隔 `READY_POLL_S`，上限 `READY_TIMEOUT_S`（clock／sleep 可注入）。每塊板在回應中恰有一列且 `state == "READY"` 才算就緒；`ok` 不是 true、rc≠0、逾時、非 JSON、缺列或重複列都算未就緒。逾時時，最後一次輪詢中每塊未就緒的板子回 `"board not READY: <com>"`，再加 `"dut not ready after reset"`，並不做 fingerprint。
     5. fingerprint（有設定時）：以 `proc.run_json` 解析 stdout；rc≠0、逾時、`OSError`、非 JSON、非 object、超大整數或過深巢狀 → `"fingerprint unavailable"`。解析成功時，對 `expected_fingerprint` 每個鍵：值必須是字串，並以 `re.fullmatch`（`re.ASCII`、不 strip）比對，否則 `"fingerprint mismatch: <key>"`。
-    6. state.json：路徑依序取 `state_dir` 參數（該側 testbed 的 `state_dir`，由呼叫端傳入）→ `inst.env["SERIALWRAP_STATE_DIR"]` → `inst.env["XDG_STATE_HOME"]/serialwrap` → `inst.env["HOME"]/.local/state/serialwrap`，比照 realhw/preflight 的 `resolve_state_dir`；都沒有 → `"state dir unknown"`。檔案不存在算乾淨；讀不到、不是 UTF-8、JSON 損壞、不是 object，或 `bindings` 不是 object → `"state unreadable"`；`bindings` 中任一字串含 `/tmp/`、`sw-pytest-iso-`，或含不分大小寫的 `\temp\` 路徑段 → `"state polluted"`。
+    6. state.json：路徑依序取 `state_dir` 參數 → `inst.env["SERIALWRAP_STATE_DIR"]` → `inst.env["XDG_STATE_HOME"]/serialwrap` → `~/.local/state/serialwrap`。參數先 `str(...).strip()`，空白改用下一來源；`SERIALWRAP_STATE_DIR` 缺鍵或 strip 後空白改用下一來源，但採用原值；XDG 缺鍵或空字串改用下一來源，否則取 `<值>/serialwrap`。依 `sw_core/constants.py` 的 `_env_path`／`_xdg` 與 `realhw/preflight.py` 的 `resolve_state_dir`：只從 `inst.env` 取值、不查外層 `os.environ` 或 pwd；選定值展開開頭的 `~`（POSIX 僅接受 `/` 分隔，Windows 接受 `/`、`\`），`~user`、需展開但無家目錄、或展開後為相對路徑 → `"state dir unknown"`。家目錄依執行主機選 POSIX `HOME`，Windows `USERPROFILE`，缺少時用 `HOMEDRIVE`＋`HOMEPATH`；Windows 不讀 `HOME`。只有明確 ENOENT（`FileNotFoundError`）才算 state.json 不存在；lstat、讀取、UTF-8、JSON、object 結構或 `bindings` object 檢查的其他錯誤 → `"state unreadable"`；`bindings` 中任一字串含 `/tmp/`、`sw-pytest-iso-`，或含不分大小寫的 `\temp\` 路徑段 → `"state polluted"`。
   - 所有命令都以 `inst.env` 執行，timeout 為有限正數。
 - `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才刪除；不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在 → `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
 

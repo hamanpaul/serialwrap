@@ -131,6 +131,23 @@ def _raises(code: str, fn: Any, *, match: str | None = None) -> HarnessError:
     return caught.value
 
 
+def _inject_os_error(monkeypatch: Any, dut: Any, name: str, target: Path, error_type: type[OSError]) -> None:
+    """只讓指定路徑的系統呼叫失敗，其餘 pytest／tmp_path 路徑仍走原函式。"""
+    original = getattr(dut.os, name)
+    wanted = os.path.normcase(os.path.abspath(str(target)))
+
+    def fail_target(path: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            candidate = os.path.normcase(os.path.abspath(os.fspath(path)))
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate == wanted:
+            raise error_type(f"injected {error_type.__name__}")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(dut.os, name, fail_target)
+
+
 @pytest.fixture
 def instances():
     """收集建立的實例，結束時清理（cleanup 必須可重入）。"""
@@ -844,6 +861,246 @@ def test_hardware_state_dir_unknown_is_violation(tmp_path):
     inst = _fresh(m, tmp_path, base_env={})
     assert "SERIALWRAP_STATE_DIR" not in inst.env and "XDG_STATE_HOME" not in inst.env and "HOME" not in inst.env
     assert _verify(m, inst, _hw_runner()) == ["state dir unknown"]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
+def test_hardware_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_type):
+    m, inst = _hw_with_state(tmp_path, None)
+    dut = _dut()
+    state_path = Path(inst.env["SERIALWRAP_STATE_DIR"]) / "state.json"
+    _inject_os_error(monkeypatch, dut, "lstat", state_path, error_type)
+    assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
+def test_l15_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    state_path = inst.root / "state" / "state.json"
+    _inject_os_error(monkeypatch, _dut(), "lstat", state_path, error_type)
+    assert _verify(m, inst) == ["state unreadable"]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
+def test_l15_wal_root_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    _inject_os_error(monkeypatch, _dut(), "scandir", inst.root / "wal", error_type)
+    assert _verify(m, inst) == ["wal unreadable"]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
+def test_l15_wal_child_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    child = inst.root / "wal" / "nested"
+    child.mkdir()
+    _inject_os_error(monkeypatch, _dut(), "scandir", child, error_type)
+    assert _verify(m, inst) == ["wal unreadable"]
+
+
+@pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
+def test_l15_run_dir_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    _inject_os_error(monkeypatch, _dut(), "scandir", run_dir, error_type)
+    assert _verify(m, inst) == ["run dir unreadable"]
+
+
+def test_hardware_state_directory_without_file_is_clean(tmp_path):
+    m, inst = _hw_with_state(tmp_path, None)
+    state_dir = Path(inst.env["SERIALWRAP_STATE_DIR"])
+    assert state_dir.is_dir() and not (state_dir / "state.json").exists()
+    assert _verify(m, inst, _hw_runner()) == []
+
+
+def test_l15_clean_violations_keep_state_wal_run_order(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    (inst.root / "state" / "state.json").write_text("{}", encoding="utf-8")
+    (inst.root / "wal" / "leftover.wal").write_text("x", encoding="utf-8")
+    (inst.root / "run" / "leftover.sock").write_text("x", encoding="utf-8")
+    assert _verify(m, inst) == ["state.json present", "wal not empty", "run dir not empty"]
+
+
+def _write_polluted_state(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "state.json").write_text(
+        '{"bindings":{"COM0":{"device":"/tmp/contaminated"}}}', encoding="utf-8")
+
+
+def _home_env(home: Path) -> dict[str, str]:
+    return {"HOME" if os.name == "posix" else "USERPROFILE": str(home)}
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["keyword", "state-env", "xdg", "blank-state-env", "blank-keyword"],
+    ids=["state-dir", "state-env", "xdg", "blank-state-fallback", "blank-keyword-fallback"],
+)
+def test_hardware_state_dir_sources_expand_home_and_fallback(tmp_path, source):
+    home = tmp_path / "instance-home"
+    env = _home_env(home)
+    state_dir: str | None = None
+    if source == "keyword":
+        state_dir = "~/bench/state"
+        polluted = home / "bench" / "state"
+    elif source == "state-env":
+        env["SERIALWRAP_STATE_DIR"] = "~/bench/state"
+        polluted = home / "bench" / "state"
+    elif source == "xdg":
+        env["XDG_STATE_HOME"] = "~/xdg"
+        polluted = home / "xdg" / "serialwrap"
+    elif source == "blank-state-env":
+        env.update({"SERIALWRAP_STATE_DIR": "   ", "XDG_STATE_HOME": "~/xdg"})
+        polluted = home / "xdg" / "serialwrap"
+    else:
+        env["XDG_STATE_HOME"] = "~/xdg"
+        polluted = home / "xdg" / "serialwrap"
+        state_dir = "  "
+    _write_polluted_state(polluted)
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=env)
+    assert _verify(m, inst, _hw_runner(), state_dir=state_dir) == ["state polluted"]
+
+
+def test_hardware_state_dir_default_home_fallback_expands(tmp_path):
+    home = tmp_path / "instance-home"
+    _write_polluted_state(home / ".local" / "state" / "serialwrap")
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=_home_env(home))
+    assert _verify(m, inst, _hw_runner()) == ["state polluted"]
+
+
+@pytest.mark.parametrize(
+    "state_dir, env",
+    [
+        ("~/bench/state", {}),
+        ("~user/x", {"HOME": "/unused", "USERPROFILE": "/unused"}),
+        ("state", {"HOME": "/unused", "USERPROFILE": "/unused"}),
+    ],
+    ids=["missing-home", "named-user", "relative"],
+)
+def test_hardware_state_dir_unsafe_expansion_is_unknown(tmp_path, state_dir, env):
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=env)
+    assert _verify(m, inst, _hw_runner(), state_dir=state_dir) == ["state dir unknown"]
+
+
+def test_hardware_state_dir_uses_instance_env_not_outer_environment(tmp_path, monkeypatch):
+    outer_home = tmp_path / "outer-home"
+    instance_home = tmp_path / "instance-home"
+    _write_polluted_state(outer_home / "bench" / "state")
+    clean = instance_home / "bench" / "state"
+    clean.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(outer_home))
+    monkeypatch.setenv("USERPROFILE", str(outer_home))
+    m = _hw(tmp_path)
+    inst = _fresh(m, tmp_path, base_env=_home_env(instance_home))
+    assert _verify(m, inst, _hw_runner(), state_dir="~/bench/state") == []
+
+
+def test_windows_state_home_prefers_userprofile_and_ignores_home(tmp_path, monkeypatch):
+    dut = _dut()
+    userprofile = tmp_path / "userprofile"
+    drive_home = tmp_path / "drive-home"
+    home = tmp_path / "home-must-be-ignored"
+    _write_polluted_state(userprofile / "bench" / "state")
+    _write_polluted_state(userprofile / ".local" / "state" / "serialwrap")
+    monkeypatch.setattr(dut, "os", type("WindowsOs", (), {"name": "nt", "path": os.path, "lstat": os.lstat})())
+    env = {
+        "USERPROFILE": str(userprofile),
+        "HOMEDRIVE": str(drive_home),
+        "HOMEPATH": "",
+        "HOME": str(home),
+    }
+    assert dut._state_violation(env, "~/bench/state") == "state polluted"
+    assert dut._state_violation(env, None) == "state polluted"
+
+
+def test_windows_state_home_uses_homedrive_and_homepath_without_userprofile(tmp_path, monkeypatch):
+    dut = _dut()
+    drive_home = tmp_path / "drive-home"
+    _write_polluted_state(drive_home / "bench" / "state")
+    monkeypatch.setattr(dut, "os", type("WindowsOs", (), {"name": "nt", "path": os.path, "lstat": os.lstat})())
+    env = {"HOMEDRIVE": str(drive_home), "HOMEPATH": "", "HOME": str(tmp_path / "ignored-home")}
+    assert dut._state_violation(env, "~/bench/state") == "state polluted"
+
+
+def test_windows_state_home_does_not_fall_back_to_home(tmp_path, monkeypatch):
+    dut = _dut()
+    home = tmp_path / "home-must-be-ignored"
+    _write_polluted_state(home / "bench" / "state")
+    monkeypatch.setattr(dut, "os", type("WindowsOs", (), {"name": "nt", "path": os.path, "lstat": os.lstat})())
+    assert dut._state_violation({"HOME": str(home)}, "~/bench/state") == "state dir unknown"
+
+
+def test_side_env_replaces_case_insensitive_managed_keys():
+    env = _dut().side_env({"sw_stage3_side": "X", "Sw_Stage3_Round": "99", "KEEP": "yes", "keep": "also"},
+                          side="B", round=2)
+    assert env["SW_STAGE3_SIDE"] == "B"
+    assert env["SW_STAGE3_ROUND"] == "2"
+    folded = [key.casefold() for key in env]
+    duplicates = {key for key in folded if folded.count(key) > 1}
+    assert duplicates == {"keep"}   # 外層未管理的大小寫變體原樣保留。
+    assert [key for key in env if key.casefold() == "sw_stage3_side".casefold()] == ["SW_STAGE3_SIDE"]
+    assert [key for key in env if key.casefold() == "sw_stage3_round".casefold()] == ["SW_STAGE3_ROUND"]
+    assert env["KEEP"] == "yes" and env["keep"] == "also"
+
+
+def test_l15_case_insensitive_serialwrap_filter_and_replacement(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path, base_env={
+        "serialwrap_test_kill_after_save": "inherited",
+        "Serialwrap_Tcp_Port": "12345",
+        "serialwrap_config": "/outer/config.yaml",
+        "serialwrap_state_dir": "/outer/state",
+        "sw_stage3_side": "X",
+    })
+    instances.append(inst)
+    assert not any(key.casefold() in {
+        "serialwrap_test_kill_after_save", "serialwrap_tcp_port", "serialwrap_config",
+    } for key in inst.env)
+    state_keys = [key for key in inst.env if key.casefold() == "serialwrap_state_dir"]
+    assert state_keys == ["SERIALWRAP_STATE_DIR"]
+    assert inst.env[state_keys[0]] == str(inst.root / "state")
+    side_keys = [key for key in inst.env if key.casefold() == "sw_stage3_side"]
+    assert side_keys == ["SW_STAGE3_SIDE"] and inst.env[side_keys[0]] == "A"
+
+
+def test_hardware_case_insensitive_popped_and_set_keys(tmp_path):
+    m = _hw(tmp_path)
+    state_dir = tmp_path / "bench-state"
+    state_dir.mkdir()
+    env = _fresh(m, tmp_path, base_env={
+        "serialwrap_endpoint": "tcp://wrong",
+        "Serialwrap_Test_Device_Allowlist": "COM9",
+        "sw_stage3_side": "X",
+        "sw_stage3_round": "999",
+        "serialwrap_cli_exe": "/wrong/cli",
+        "serialwrap_daemon_exe": "/wrong/daemon",
+        "serialwrap_ab_label": "wrong-label",
+        "SERIALWRAP_STATE_DIR": str(state_dir),
+    }).env
+    assert not any(key.casefold() in {"serialwrap_endpoint", "serialwrap_test_device_allowlist"} for key in env)
+    for key, expected in {
+        "SW_STAGE3_SIDE": "A",
+        "SW_STAGE3_ROUND": "1",
+        "SERIALWRAP_CLI_EXE": str(m.sides[0].cli_exe),
+        "SERIALWRAP_DAEMON_EXE": str(m.sides[0].daemon_exe),
+    }.items():
+        matches = [name for name in env if name.casefold() == key.casefold()]
+        assert matches == [key]
+        assert env[matches[0]] == expected
+    label_keys = [key for key in env if key.casefold() == "serialwrap_ab_label"]
+    assert label_keys == ["SERIALWRAP_AB_LABEL"]
+    assert env["SERIALWRAP_STATE_DIR"] == str(state_dir)
 
 
 # ---------------------------------------------------------------- 黑箱邊界（T4 R3-05 的教訓）

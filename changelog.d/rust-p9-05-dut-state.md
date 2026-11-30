@@ -18,4 +18,6 @@ scope: stage3
 11. L2／L3 缺少非空 endpoint 時，在建立實例或執行命令前以 `HARNESS_MANIFEST_INVALID` 拒絕。
 12. round 限正整數且不接受 bool；side 必須符合 manifest 的 A／B 位置；env 使用 `MappingProxyType` 並隱藏於 repr；POSIX 暫存目錄、權限、symlink 與 cleanup 由獨立 POSIX 測試覆蓋。
 
+R1 修正補強：AB label 拒收會撞到既有 gate 的保留 run_slug；state、WAL 與 RUN_DIR 只有明確 ENOENT 才算不存在，查詢或走訪失敗回報 unreadable；state_dir 依執行主機與實例 env 展開家目錄；T5 管理的環境鍵以大小寫不敏感方式隔離與覆寫。
+
 SPEC-GAP：L1.5 的 T5 檢查只證明新建實例的 state、WAL 與 RUN_DIR 沒有殘留；真正隔離證據來自 func-test 每個 case 的隔離及 T5B 的 `dut_generation`。BO-P9-02／03 的實機 reset、fingerprint 與 READY 行為待擁有者提供設定並在 bench 實跑，本次不宣稱取得實機證據。

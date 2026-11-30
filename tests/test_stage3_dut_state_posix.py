@@ -101,6 +101,24 @@ def test_leftover_dangling_state_symlink_detected(tmp_path, instances):
     assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["state.json present"]
 
 
+def test_unsearchable_polluted_state_directory_is_unreadable(tmp_path, instances):
+    """實際不可搜尋的 state 目錄不能把污染狀態誤判為不存在。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 可越過 chmod 000，無法驗證目錄搜尋權限")
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    state_dir = inst.root / "state"
+    (state_dir / "state.json").write_text(
+        '{"bindings":{"COM0":{"device":"/tmp/contaminated"}}}', encoding="utf-8")
+    os.chmod(state_dir, 0)
+    try:
+        clock = fakes.FakeClock()
+        assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["state unreadable"]
+    finally:
+        os.chmod(state_dir, 0o700)
+
+
 # ---------------------------------------------------------------- 裁決 9：cleanup 語意
 
 

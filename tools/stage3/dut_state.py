@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -68,6 +70,8 @@ _L15_DIRS: tuple[str, ...] = (
     "install",
 )
 _AB_LABEL_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# 保留前綴清單與各 gate 的來源見 plan 10 Task 5；避免 A/B label 誤觸既有 gate 範圍判斷。
+_RESERVED_RUN_SLUG_RE = re.compile(r"^(?:(?:1a|1b|p7|linux)(?:-|$)|s2[0-9])")
 
 
 @dataclass(frozen=True)
@@ -84,8 +88,7 @@ class Instance:
 def side_env(base_env: Mapping[str, str], *, side: str, round: int) -> dict[str, str]:
     """複製基礎環境並加入本次 A/B 側別標記。"""
     result = dict(base_env)
-    result["SW_STAGE3_SIDE"] = side
-    result["SW_STAGE3_ROUND"] = str(round)
+    _set_env(result, {"SW_STAGE3_SIDE": side, "SW_STAGE3_ROUND": str(round)})
     return result
 
 
@@ -99,6 +102,8 @@ def artifact_env(m: AbManifest, side: AbSide) -> dict[str, str]:
     if not isinstance(m.run_id, str):
         raise HarnessError("HARNESS_MANIFEST_INVALID", "run id cannot form an A/B label")
     run_slug = m.run_id.replace(".", "-").replace("_", "-")
+    if _RESERVED_RUN_SLUG_RE.match(run_slug) is not None:
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "run slug uses a reserved prefix")
     label = f"{implementation}-{run_slug}-{side.label.lower()}"
     if _AB_LABEL_RE.fullmatch(label) is None:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "run id cannot form an A/B label")
@@ -107,6 +112,16 @@ def artifact_env(m: AbManifest, side: AbSide) -> dict[str, str]:
         "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe),
         "SERIALWRAP_AB_LABEL": label,
     }
+
+
+def _set_env(env: dict[str, str], values: Mapping[str, str]) -> None:
+    """以大小寫不敏感的鍵名覆寫 T5 管理的環境變數。"""
+    for key, value in values.items():
+        folded = key.casefold()
+        for existing in tuple(env):
+            if isinstance(existing, str) and existing.casefold() == folded:
+                del env[existing]
+        env[key] = value
 
 
 def fresh_instance(
@@ -146,11 +161,12 @@ def fresh_instance(
         raise HarnessError("HARNESS_MANIFEST_INVALID", "base environment keys and values must be strings")
 
     if m.layer == "l1.5":
-        env_base = {key: value for key, value in inherited.items() if not key.startswith("SERIALWRAP_")}
+        env_base = {key: value for key, value in inherited.items() if not key.upper().startswith("SERIALWRAP_")}
     else:
-        env_base = {key: value for key, value in inherited.items() if key not in POPPED_KEYS}
+        popped = {key.upper() for key in POPPED_KEYS}
+        env_base = {key: value for key, value in inherited.items() if key.upper() not in popped}
     env = side_env(env_base, side=side.label, round=round)
-    env.update(artifact_env(m, side))
+    _set_env(env, artifact_env(m, side))
 
     run_dir: Path | None = None
     try:
@@ -170,7 +186,7 @@ def fresh_instance(
         if m.layer == "l1.5":
             for name in _L15_DIRS:
                 (root / name).mkdir()
-            env.update(_isolated_paths(root))
+            _set_env(env, _isolated_paths(root))
             if os.name == "nt":
                 run_dir = root / "run"
             else:
@@ -178,18 +194,20 @@ def fresh_instance(
                 run_dir = Path(created)
                 os.chmod(str(run_dir), 0o700)
                 (root / _RUN_DIR_RECORD).write_text(str(run_dir), encoding="utf-8")
-            env["SERIALWRAP_RUN_DIR"] = str(run_dir)
-            env["SERIALWRAP_PROFILE_DIR"] = str(root / "profiles")
-            env["SERIALWRAP_DATA_DIR"] = str(root / "data")
-            env["SERIALWRAP_TTYMCU_PATH"] = str(root / "run" / "dev" / "ttyMCU")
-            env["SERIALWRAP_EVENTS_LOG_PATH"] = str(root / "events" / "events.ndjson")
-            env["SERIALWRAP_INSTALL_ROOT"] = str(root / "install")
-            env["SERIALWRAP_TEST_SYSTEM_CONFIG_PATH"] = str(root / "config" / "system-config.yaml")
+            _set_env(env, {
+                "SERIALWRAP_RUN_DIR": str(run_dir),
+                "SERIALWRAP_PROFILE_DIR": str(root / "profiles"),
+                "SERIALWRAP_DATA_DIR": str(root / "data"),
+                "SERIALWRAP_TTYMCU_PATH": str(root / "run" / "dev" / "ttyMCU"),
+                "SERIALWRAP_EVENTS_LOG_PATH": str(root / "events" / "events.ndjson"),
+                "SERIALWRAP_INSTALL_ROOT": str(root / "install"),
+                "SERIALWRAP_TEST_SYSTEM_CONFIG_PATH": str(root / "config" / "system-config.yaml"),
+            })
             daemon_env_file = root / "config" / "daemon.env"
             daemon_env_file.write_bytes(b"")
-            env["SERIALWRAP_DAEMON_ENV_FILE"] = str(daemon_env_file)
+            _set_env(env, {"SERIALWRAP_DAEMON_ENV_FILE": str(daemon_env_file)})
             if allowlist_value is not None:
-                env["SERIALWRAP_TEST_DEVICE_ALLOWLIST"] = allowlist_value
+                _set_env(env, {"SERIALWRAP_TEST_DEVICE_ALLOWLIST": allowlist_value})
             _copy_profiles(m, root / "profiles")
     except HarnessError:
         if run_dir is not None and os.name != "nt":
@@ -221,7 +239,7 @@ def verify_clean(
     run: Runner = run_cmd,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-    state_dir: Path | None = None,
+    state_dir: Path | str | None = None,
 ) -> list[str]:
     """回傳實例新鮮度或硬體狀態違規；空清單表示目前檢查通過。"""
     _side_position(m, side)
@@ -322,13 +340,32 @@ def _copy_profiles(m: AbManifest, destination: Path) -> None:
 
 def _verify_l15(inst: Instance) -> list[str]:
     violations: list[str] = []
-    if os.path.lexists(str(inst.root / "state" / "state.json")):
+    try:
+        os.lstat(str(inst.root / "state" / "state.json"))
+    except OSError as exc:
+        if not _is_enoent(exc):
+            violations.append("state unreadable")
+    else:
         violations.append("state.json present")
-    if _has_files(inst.root / "wal"):
-        violations.append("wal not empty")
-    if any(_run_dir_has_entries(path) for path in _run_dirs(inst)):
-        violations.append("run dir not empty")
+
+    try:
+        wal_has_files = _has_files(inst.root / "wal")
+    except (OSError, ValueError):
+        violations.append("wal unreadable")
+    else:
+        if wal_has_files:
+            violations.append("wal not empty")
+
+    for path in _run_dirs(inst):
+        run_violation = _run_dir_violation(path)
+        if run_violation is not None:
+            violations.append(run_violation)
+            break
     return violations
+
+
+def _is_enoent(exc: OSError) -> bool:
+    return isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT
 
 
 def _run_dirs(inst: Instance) -> list[Path]:
@@ -346,28 +383,50 @@ def _run_dirs(inst: Instance) -> list[Path]:
     return result
 
 
-def _has_files(directory: Path) -> bool:
-    if not directory.is_dir():
-        return False
+def _has_files(directory: Path, *, root: bool = True) -> bool:
+    """檢查 WAL 樹是否有非目錄項目；symlink 不跟隨，查詢錯誤由呼叫端收斂。"""
     try:
-        return any(path.is_file() or path.is_symlink() for path in directory.rglob("*"))
-    except OSError:
-        return True
+        metadata = os.lstat(str(directory))
+    except OSError as exc:
+        if root and _is_enoent(exc):
+            return False
+        raise
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "WAL root is not a real directory", str(directory))
 
-
-def _run_dir_has_entries(directory: Path) -> bool:
-    if not directory.exists():
-        return False
-    if directory.is_symlink() or not directory.is_dir():
-        return True
-    try:
-        for child in directory.iterdir():
-            if child.name == "dev" and child.is_dir() and not child.is_symlink():
-                continue
-            return True
-    except OSError:
-        return True
+    with os.scandir(str(directory)) as entries:
+        for entry in entries:
+            child_metadata = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(child_metadata.st_mode):
+                if _has_files(Path(entry.path), root=False):
+                    return True
+            else:
+                # 檔案與 symlink 都是非目錄項目，應視為 WAL 不乾淨。
+                return True
     return False
+
+
+def _run_dir_violation(directory: Path) -> str | None:
+    try:
+        metadata = os.lstat(str(directory))
+    except OSError as exc:
+        if _is_enoent(exc):
+            return None
+        return "run dir unreadable"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        return "run dir unreadable"
+
+    try:
+        with os.scandir(str(directory)) as entries:
+            for entry in entries:
+                if entry.name == "dev":
+                    child_metadata = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(child_metadata.st_mode):
+                        continue
+                return "run dir not empty"
+    except (OSError, ValueError):
+        return "run dir unreadable"
+    return None
 
 
 def _verify_hardware(
@@ -378,7 +437,7 @@ def _verify_hardware(
     run: Runner,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
-    state_dir: Path | None,
+    state_dir: Path | str | None,
 ) -> list[str]:
     if not _valid_endpoint(m.endpoint):
         raise HarnessError("HARNESS_MANIFEST_INVALID", "endpoint is required for hardware verification")
@@ -533,13 +592,17 @@ def _not_ready_boards(document: Mapping[str, Any], boards: tuple[str, ...]) -> l
     return [board for board in boards if len(found[board]) != 1 or found[board][0] != "READY"]
 
 
-def _state_violation(env: Mapping[str, str], state_dir: Path | None) -> str | None:
+def _state_violation(env: Mapping[str, str], state_dir: Path | str | None) -> str | None:
     directory = _resolve_state_dir(env, state_dir)
     if directory is None:
         return "state dir unknown"
     path = directory / "state.json"
-    if not os.path.lexists(str(path)):
-        return None
+    try:
+        os.lstat(str(path))
+    except OSError as exc:
+        return None if _is_enoent(exc) else "state unreadable"
+    except ValueError:
+        return "state unreadable"
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
@@ -555,22 +618,59 @@ def _state_violation(env: Mapping[str, str], state_dir: Path | None) -> str | No
     return "state polluted" if _has_pollution_sentinel(bindings) else None
 
 
-def _resolve_state_dir(env: Mapping[str, str], state_dir: Path | None) -> Path | None:
+def _resolve_state_dir(env: Mapping[str, str], state_dir: Path | str | None) -> Path | None:
+    selected: str | None = None
     if state_dir is not None:
         try:
-            return Path(state_dir)
+            configured = str(state_dir).strip()
         except (TypeError, ValueError):
             return None
-    configured = env.get("SERIALWRAP_STATE_DIR")
-    if isinstance(configured, str) and configured:
-        return Path(configured)
-    xdg = env.get("XDG_STATE_HOME")
-    if isinstance(xdg, str) and xdg:
-        return Path(xdg) / "serialwrap"
+        if configured:
+            selected = configured
+
+    if selected is None:
+        configured = env.get("SERIALWRAP_STATE_DIR")
+        if isinstance(configured, str) and configured.strip():
+            # 比照 sw_core.constants._env_path：空白用於判斷未設定，但採用原值。
+            selected = configured
+    if selected is None:
+        xdg = env.get("XDG_STATE_HOME")
+        if isinstance(xdg, str) and xdg:
+            selected = str(Path(xdg) / "serialwrap")
+    if selected is None:
+        selected = "~/.local/state/serialwrap"
+
+    if selected.startswith("~"):
+        separators = ("/", "\\") if os.name == "nt" else ("/",)
+        if selected != "~" and selected[1] not in separators:
+            return None
+        home = _state_home(env)
+        if not home:
+            return None
+        selected = home + selected[1:]
+
+    try:
+        directory = Path(selected)
+        return directory if directory.is_absolute() else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _state_home(env: Mapping[str, str]) -> str | None:
+    """讀取依執行主機決定的家目錄，只查詢該側 env。"""
+    if os.name == "nt":
+        userprofile = env.get("USERPROFILE")
+        if isinstance(userprofile, str) and userprofile:
+            return userprofile
+        drive = env.get("HOMEDRIVE")
+        homepath = env.get("HOMEPATH")
+        if isinstance(drive, str) and isinstance(homepath, str):
+            combined = drive + homepath
+            return combined or None
+        return None
+
     home = env.get("HOME")
-    if isinstance(home, str) and home:
-        return Path(home) / ".local" / "state" / "serialwrap"
-    return None
+    return home if isinstance(home, str) and home else None
 
 
 def _has_pollution_sentinel(value: Any) -> bool:
