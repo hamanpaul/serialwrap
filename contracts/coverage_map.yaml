@@ -129,6 +129,28 @@ entries:
     - cargo:sw-core::transport_stall::never_rx_requires_zero_raw_counters
     - cargo:sw-core::transport_stall::refine_attaches_never_rx_hint_only_for_prompt_unavailable_without_any_rx
     owner_phase: P7
+  bc:BC-12:
+    nodeids:
+    - cargo:sw-core::reattach_retry_i300::i300_bind_commit_failure_does_not_reply_success_after_removed_rebound
+    - cargo:sw-core::reattach_retry_i300::i300_bind_during_retry_open_commits_after_removed_rebound_and_close
+    - cargo:sw-core::reattach_retry_i300::i300_close_barriers_and_frozen_admission_prevent_open
+    - cargo:sw-core::reattach_retry_i300::i300_hotplug_rebind_clear_and_bind_invalidate_old_retry
+    - cargo:sw-core::reattach_retry_i300::i300_held_open_error_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_io_error_not_found_retries_without_device_delta
+    - cargo:sw-core::reattach_retry_i300::i300_manual_attach_and_recover_replace_waiting_retry
+    - cargo:sw-core::reattach_retry_i300::i300_non_not_found_failure_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_not_found_backoff_exhausts_after_ten_attempts
+    - cargo:sw-core::reattach_retry_i300::i300_other_open_error_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_release_and_shutdown_cancel_retry_and_late_open
+    - cargo:sw-core::reattach_retry_i300::i300_retry_success_uses_login_and_ready_resets_progress
+    - cargo:sw-core::reattach_retry_i300::i300_shutdown_during_backoff_prevents_retry
+    - cargo:sw-core::reprobe::i300_not_found_obeys_existing_guards_and_budget
+    - cargo:sw-core::reprobe::i300_only_detached_not_found_is_retry_eligible
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_device_attach_takes_over_retry_open_inflight
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_device_attach_takes_over_without_duplicate_open
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_returned_device_not_found_then_recovers
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_same_snapshot_not_found_recovers_to_ready
+    owner_phase: P7
   bc:BC-13:
     nodeids:
     - cargo:sw-core::rx_reader::shutdown_wait_match_reports_timeout_and_cancellation
@@ -159,6 +181,46 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-14:
+    nodeids:
+    - cargo:sw-core::login_fsm_full::refusal_and_partial_write_abort_without_further_tx
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_secret_tx_failure_does_not_disclose_length
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_partial_and_unknown_secret_tx_keep_late_echo_guarded
+    - cargo:sw-core::rx_reader::reader_stop_with_secret_echo_prefix_records_an_evidence_gap
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_echo_is_masked_at_rpc_and_every_rx_exit
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_last_error_detail
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_human_console
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_secret_split_across_one_byte_rx_chunks_is_masked
+    owner_phase: P5
+  bc:BC-15:
+    nodeids:
+    - cargo:sw-core::command_exec::i309_background_capture_waits_for_queued_rx_before_finalizing
+    - cargo:sw-core::command_exec::i309_background_capture_waits_for_rx_inflight_before_finalizing
+    - cargo:sw-core::command_exec::i309_foreground_timeout_capture_uses_stdout_snapshot_rx_wal_seq
+    - cargo:sw-core::command_exec::i309_success_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
+    - cargo:sw-core::command_exec::i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
+    - cargo:sw-core::command_exec::passthrough_unusable_prompt_timeout_no_recovery
+    - cargo:sw-daemon::i309_capture::fast_background_completion_preserves_issue159_output
+    - cargo:sw-daemon::i309_capture::polling_and_no_polling_produce_identical_capture_bytes
+    - cargo:sw-daemon::i309_capture::silent_running_query_does_not_close_and_late_rx_is_kept
+    - cargo:sw-daemon::i309_capture::unpolled_capture_finalizes_after_terminal_quiet_window
+    owner_phase: P5
+  bc:BC-16:
+    nodeids:
+    - cargo:sw-core::session_core_console::issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input
+    - cargo:sw-daemon::issue311_secret_echo::issue312_raw_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_line_buffer_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_console_unlock_prompt_without_password_regex_match_is_meta_only
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_raw_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_invalid_utf8_before_password_prompt_does_not_disable_masking
+    - cargo:sw-daemon::issue311_secret_echo::issue312_buffered_crlf_cannot_revoke_human_echo_mask
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx
+    - cargo:sw-daemon::issue311_secret_echo::issue312_detaching_second_console_does_not_settle_raw_owner_secret
+    - cargo:sw-daemon::issue311_secret_echo::issue312_natural_disconnect_settles_meta_with_human_source
+    owner_phase: P6
   bc:BC-17:
     nodeids:
     - cargo:sw-proto::runtime_paths_golden::test_resolve_wal_dir_env_config_and_default_priority
@@ -219,6 +281,25 @@ entries:
     - cargo:sw-daemon::session_rpc_p7::bc19_attach_without_unlock_executes_command
     - cargo:sw-daemon::session_rpc_p7::bc19_recover_without_unlock_executes_command
     - cargo:sw-daemon::session_rpc_p7::bc19_locked_without_unlock_stays_terminal_zero_tx
+    owner_phase: P7
+  bc:BC-20:
+    nodeids:
+    - cargo:sw-core::session_core::login_failed_detach_does_not_bump
+    - cargo:sw-core::session_core_login_retention::bc20_attach_readiness_failure_keeps_bridge
+    - cargo:sw-core::session_core_login_retention::bc20_retained_bridge_rejects_agent_until_ready
+    - cargo:sw-core::session_core_login_retention::bc20_unknown_failure_and_raised_keep_legacy_stop
+    - cargo:sw-core::session_core_login_retention::bc20_io_error_wins_before_or_after_login_failure
+    - cargo:sw-core::session_core_login_retention::bc20_late_login_result_preserves_lifecycle
+    - cargo:sw-core::session_core_login_retention::bc20_retry_budget_survives_retention_and_exhaustion
+    - cargo:sw-core::session_core_login_retention::bc20_terminal_login_error_has_no_auto_retry
+    - cargo:sw-core::session_core_login_retention::bc20_human_active_blocks_auto_probe_without_charge
+    - cargo:sw-core::session_core_login_retention::bc20_console_join_during_probe_defers_tx
+    - cargo:sw-core::session_core_login_retention::bc20_stale_run_cannot_release_new_human_guard
+    - cargo:sw-core::session_core_login_retention::bc20_interactive_rescue_tx_is_blocked_during_probe
+    - cargo:sw-core::session_core_login_retention::bc20_deferred_replay_holds_agent_until_settled
+    - cargo:sw-core::session_core_reprobe_p7::df27_failed_login_drains_then_retries_to_ready
+    - cargo:sw-daemon::login_retention_rpc::bc20_explicit_login_timeout_console_rx_and_manual_recovery
+    - cargo:sw-daemon::login_retention_rpc::bc20_dynamic_login_timeout_console_rx_and_manual_recovery
     owner_phase: P7
   bc:BC-21:
     nodeids:
@@ -380,6 +461,44 @@ entries:
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_socket_foreground_refresh_and_replay
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_rpc_source_policy
     owner_phase: P6
+  bc:BC-24:
+    nodeids:
+    - cargo:sw-cli::endpoint_resolve::local_management_endpoint_accepts_loopback_only_for_tcp
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_environment_precedes_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_explicit_precedes_environment_and_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_rejects_non_loopback_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_uses_config_when_environment_is_absent
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_preserves_every_other_byte
+    - cargo:sw-cli::endpoint_resolve::windows_target_on_demand_uses_configured_socket_path
+    - cargo:sw-cli::mgmt_service::service_stop_uses_configured_loopback_endpoint
+    - cargo:sw-cli::mgmt_supervision_switch::supervision_set_preserves_configured_windows_endpoint
+    - cargo:sw-cli::mgmt_daemon::start_uses_configured_windows_endpoint_for_spawn_and_health_check
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_updates_quoted_root_key_without_duplicate
+    - cargo:sw-cli::mgmt_setup::inst4_windows_default_port_selects_first_bindable_port
+    - cargo:sw-cli::mgmt_setup::inst4_windows_explicit_port_bind_failure_does_not_fall_back
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_held_lock_prevents_second_daemon
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_released_lock_allows_setup
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_unknown_lock_fails_closed
+    - cargo:sw-cli::mgmt_setup::inst4_windows_port_probe_uses_configured_loopback_host
+    - cargo:sw-daemon::windows_bind_error::windows_loopback_bind_failure_has_actionable_reserved_port_hint
+    - cargo:sw-cli::mgmt_setup::bundle_setup_auto_selects_port_when_default_port_is_unavailable
+    - cargo:sw-cli::mgmt_setup::bundle_setup_explicit_port_bind_failure_does_not_auto_select
+    - cargo:sw-cli::mgmt_setup::bundle_setup_ping_timeout_with_released_lock_proceeds
+    - cargo:sw-cli::mgmt_setup::bundle_setup_uses_explicit_endpoint_over_config
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_empty_value_with_comment_without_panic
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_flow_mapping_without_invalid_yaml
+    - cargo:sw-pal::rpc_listener::tcp_loopback_accepts_127_0_0_2
+    - cargo:sw-cli::mgmt_update::update_refusal_lists_all_busy_sessions_with_reasons_and_suggestions
+    - cargo:sw-cli::mgmt_update::update_allows_unlisted_bundle_pycache_and_reports_warning
+    - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
+    - cargo:sw-cli::mgmt_doctor::doctor_bundle_python_probes_disable_bytecode_writes
+    - cargo:sw-cli::delegate_resolve::resolves_bundle_python_entry_adding_no_bytecode_flag
+    - cargo:sw-cli::sw_cli::user_path::tests::bundle_path_moves_ahead_of_old_install_and_keeps_unrelated_entries
+    - cargo:sw-cli::sw_cli::user_path::tests::path_reorder_is_idempotent_and_only_deduplicates_same_directory
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_exact_value_and_registry_kind
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_absent_registry_value
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
+    owner_phase: P4
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3004,13 +3123,19 @@ l1_only_approvals:
   "bc:BC-09": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-09 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-11": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-11 的 L1 必要節點只有 Rust Cargo；另有以真 Rust daemon 執行的 Python 黑箱 tests/contract_blackbox/test_bb_never_rx.py，依 2026-11-29 裁決不列入 L1 必要集合（s3_release_contract 為 Stage 3 凍結基準），也不宣稱 Python 等價。"}
+  "bc:BC-12": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-12 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-14": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-14 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-15": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-15 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-16": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-16 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-17": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-25 Python 凍結）：bc:BC-17 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-18": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-18 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-19": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-19 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-20": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-20 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-21": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-21 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-22": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-22 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-24": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-24 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

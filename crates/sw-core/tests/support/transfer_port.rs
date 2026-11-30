@@ -567,14 +567,23 @@ impl PortRig {
     }
 
     /// 注入外部輸出（經 reader → WAL → RX 視窗），並等 RX 視窗收到。
+    ///
+    /// issue 311 起，reader 收到 raw RX 時會先累加 `total_bytes`（`record_rx_activity`），
+    /// 文字之後才追加進視窗；只等 `total_bytes` 可能在 `trimmed`／文字更新前返回。
+    /// 因此同時等原始 byte 計數與視窗結尾（同 `ActorRig::inject_rx_reader_processed`）。
     pub fn push_rx(&self, bytes: &[u8]) {
-        let before = self.rx.total_bytes();
+        let expected_total = self.rx.total_bytes().saturating_add(bytes.len() as u64);
+        let expected_end = self
+            .rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
         self.dut.dev.push_rx(bytes);
-        let deadline = Instant::now() + REAL_WAIT;
-        while self.rx.total_bytes() < before + bytes.len() as u64 {
-            assert!(Instant::now() < deadline, "RX 視窗等不到注入的 bytes");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            self.rx
+                .wait_for_reader_snapshot_for_test(expected_total, expected_end, REAL_WAIT),
+            "RX 視窗等不到注入的 bytes：total={expected_total}, end={expected_end}, rx_end={}",
+            self.rx.snapshot_len()
+        );
     }
 
     pub fn records(&self) -> Vec<WalRec> {

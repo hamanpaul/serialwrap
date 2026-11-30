@@ -415,7 +415,12 @@ fn open_command_sent_after_open() {
     assert!(li.is_some_and(|li| li < so), "lease 建立後才送命令");
     assert!(matches!(
         start_ops(&fx)[0],
-        OpSpec::InteractiveOpenCmd { command, owner } if command == "help" && owner == "agent"
+        OpSpec::InteractiveOpenCmd {
+            command,
+            owner,
+            human_tx: false,
+            secret_tx: None,
+        } if command == "help" && owner == "agent"
     ));
     finish_op(&mut h, &grant.unwrap(), OpOutcome::Sent { bytes: 5 });
     assert_eq!(rx.try_recv().unwrap().unwrap().get("ok"), Some(&true.into()));
@@ -1097,7 +1102,14 @@ fn human_timeout_promoted_only_for_internal_origin() {
             _ => None,
         })
         .expect("ls 出列");
-    finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+    finish_op(
+        &mut h,
+        &grant,
+        OpOutcome::PromptTimeout {
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+    );
     assert_eq!(h.core.state(), SessionState::Ready, "human 逾時不轉 ATTACHED");
     let lease = h.core.active_lease().expect("human lease");
     assert_eq!(lease.owner, "human:c2");
@@ -1122,7 +1134,14 @@ fn human_timeout_promoted_only_for_internal_origin() {
             _ => None,
         })
         .expect("ls 出列");
-    finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+    finish_op(
+        &mut h,
+        &grant,
+        OpOutcome::PromptTimeout {
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+    );
     assert_eq!(h.core.state(), SessionState::Attached);
     assert!(h.core.active_lease().is_none());
 }
@@ -1218,7 +1237,14 @@ fn wp61_core_trusted_rpc_timeout_promotes_with_source() {
     let expected_timeout = req.timeout_s.max(profile_of(SHELL_PROFILE).template.hard_timeout_s);
     let (cmd_id, grant) = wp61_submit_started(&mut h, req);
     let tx_before = h.tx_effect_count();
-    let fx = finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+    let fx = finish_op(
+        &mut h,
+        &grant,
+        OpOutcome::PromptTimeout {
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+    );
 
     assert_eq!(h.core.state(), SessionState::Ready, "可信 human 逾時不轉 ATTACHED");
     let lease = h.core.active_lease().expect("可信 RPC human 逾時應升格 interactive lease");
@@ -1285,7 +1311,14 @@ fn wp61_core_foreground_trust_does_not_leak() {
         assert!(h.core.active_lease().is_none());
         let (grant, queued) = wp61_next_started(&fx).expect("前一筆結算後下一筆出列");
         wp61_assert_started(&grant, &queued, &next_id, &next_req);
-        finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+        finish_op(
+            &mut h,
+            &grant,
+            OpOutcome::PromptTimeout {
+                stdout: String::new(),
+                last_rx_wal_seq: None,
+            },
+        );
         wp61_assert_agent_timeout(&h, &next_id, source);
 
         // drain：可信命令在途時 Recover drain 並重新 READY，新的非可信命令不得承接上一筆的可信資格或 owner。
@@ -1295,7 +1328,14 @@ fn wp61_core_foreground_trust_does_not_leak() {
         assert_eq!(h.core.state(), SessionState::Ready);
         assert!(h.core.active_lease().is_none());
         let (cmd_id, grant) = wp61_submit_started(&mut h, wp61_untrusted_rpc("printf 'broken", source));
-        finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+        finish_op(
+            &mut h,
+            &grant,
+            OpOutcome::PromptTimeout {
+                stdout: String::new(),
+                last_rx_wal_seq: None,
+            },
+        );
         wp61_assert_agent_timeout(&h, &cmd_id, source);
     }
 
@@ -1317,7 +1357,14 @@ fn wp61_core_foreground_trust_does_not_leak() {
     );
     let (grant, queued) = wp61_next_started(&fx).expect("前一筆結算後下一筆出列");
     wp61_assert_started(&grant, &queued, &next_id, &next_req);
-    finish_op(&mut h, &grant, OpOutcome::PromptTimeout { stdout: String::new() });
+    finish_op(
+        &mut h,
+        &grant,
+        OpOutcome::PromptTimeout {
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+    );
     assert_eq!(h.core.state(), SessionState::Ready);
     let lease_id = h.core.active_lease().expect("可信命令逾時升格").interactive_id.clone();
     assert_eq!(h.core.active_lease().unwrap().owner, "human:cli");

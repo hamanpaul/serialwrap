@@ -511,6 +511,12 @@ fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restar
         );
         chmod(&copied_config, "444");
     }
+    // 改變 daemon endpoint，讓唯讀 user config 確實需要寫回；endpoint 相同時應略過重寫。
+    let changed_endpoint = env.run_dir.join("serialwrapd-updated.sock");
+    env.endpoint = changed_endpoint.display().to_string();
+    env.socket = changed_endpoint;
+    env.vars
+        .insert("SERIALWRAP_ENDPOINT".to_string(), env.endpoint.clone());
     let mut second = DaemonProc::spawn(&env, &[]);
     wait_ready(&env, "COM0");
     assert_eq!(
@@ -925,6 +931,19 @@ fn endpoint_is_written_after_bind() {
         .expect("config.yaml 應於 bind 後寫入");
     let want = format!("socket_path: {}", env.socket.display());
     assert!(cfg.lines().any(|l| l == want), "{cfg}");
+    rpc_once(&env.socket, STOP);
+    assert_eq!(d.wait(LONG).code(), Some(0));
+
+    let env = isolated_env();
+    let config = env.config_dir.join("config.yaml");
+    let original = format!(
+        "# 使用者註解須逐位元組保留\nsocket_path: \"{}\"\nsupervision_mode: on-demand\n",
+        env.endpoint
+    );
+    fs::write(&config, &original).expect("寫入隔離的使用者 config");
+    let mut d = DaemonProc::spawn(&env, &[]);
+    wait_socket(&env.socket, SHORT);
+    assert_eq!(fs::read_to_string(&config).unwrap(), original, "endpoint 相同時 daemon 不得重寫 config");
     rpc_once(&env.socket, STOP);
     assert_eq!(d.wait(LONG).code(), Some(0));
 }

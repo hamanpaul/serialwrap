@@ -47,7 +47,7 @@ use sw_core::Mono;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
-use sw_pal::fakes::wal_fs::FakeWalFs;
+use sw_pal::fakes::wal_fs::{FakeWalFs, WalWritePause};
 use sw_pal::traits::{
     Clock, DevicePath, FlowControl, OpenError, PalError, Parity, ReadError, SerialBackend,
     SerialConfig,
@@ -224,6 +224,7 @@ pub fn agent_submit(cmd: &str) -> SubmitReq {
         completion_regex: None,
         expect_reboot: false,
         trusted_human: false,
+        secret_tx: None,
         origin: SubmitOrigin::Rpc,
     }
 }
@@ -517,6 +518,7 @@ impl CoreHarness {
             source: "agent:i267".into(),
             cmd_id: None,
             log,
+            secret_tx: None,
             input_epoch: Some(self.fence.with(|state| state.input_epoch)),
             replay_hold: None,
             probe_id: None,
@@ -786,6 +788,7 @@ impl CoreHarness {
         let ev = DataEvent::UartRxChunk {
             epoch,
             rx_seq: self.rx_seq,
+            received_at: self.clock.mono_ns(),
             wal_seq: self.wal_seq,
             bytes: bytes.to_vec(),
         };
@@ -840,6 +843,19 @@ impl CoreHarness {
             drained += 1;
         }
         drained
+    }
+
+    /// 消化 reader 在途閘門完成後的 RX 與重試 Tick；sans-IO harness 沒有 actor 執行緒代收該 Tick。
+    pub fn settle_pending_reader_finalize_for_test(&mut self) {
+        if !self.rx.reader_finalize_pending_for_test() {
+            return;
+        }
+        assert!(
+            self.rx.wait_for_reader_idle_for_test(RIG_WAIT),
+            "reader 在途 RX 應於測試期限內結束"
+        );
+        self.drain_data_lane_for_test();
+        self.deliver(MailboxItem::Control(ControlEvent::Tick));
     }
 
     /// 送入事件並處理效果：Reply 立即送回、Schedule 內部排程，其餘回傳。
@@ -1094,6 +1110,7 @@ fn b64_decode(s: &str) -> Vec<u8> {
 #[derive(Default)]
 struct StoreInner {
     released: IndexMap<String, PyDict>,
+    bindings: IndexMap<String, String>,
     commits: usize,
     fail_next: Option<PalError>,
 }
@@ -1115,6 +1132,15 @@ impl FakeStateStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .released
+            .clone()
+    }
+
+    /// 目前已提交的 binding（sid → by_id）。
+    pub fn bindings(&self) -> IndexMap<String, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bindings
             .clone()
     }
 
@@ -1150,8 +1176,9 @@ impl FakeStateStore {
             StateDelta::Unreleased { sid } => {
                 g.released.shift_remove(&sid);
             }
-            StateDelta::Bind { sid, .. } => {
+            StateDelta::Bind { sid, by_id } => {
                 g.released.shift_remove(&sid);
+                g.bindings.insert(sid, by_id);
             }
             _ => {}
         }
@@ -1266,7 +1293,12 @@ impl EffectExecutor for RigExec {
                 dev,
                 cfg,
                 precheck_holders: _,
+                password_regex,
+                unlock_env,
             } => {
+                // 測試 executor 與 production 一樣，在 reader 啟動前安裝 actor 傳入的 profile matcher。
+                self.rx
+                    .set_password_prompt_matcher(password_regex, unlock_env);
                 let result = match self.serial.open_exclusive(&dev, &cfg) {
                     Ok(handle) => {
                         let epoch = self.epochs.next();
@@ -1398,8 +1430,14 @@ impl EffectExecutor for RigExec {
                 let env = self.env.clone();
                 let control = tx.clone();
                 std::thread::spawn(move || {
-                    let send = sw_core::login_fsm::login_tx_sender(handle, epoch, 0, fsm_gen);
+                    let send = sw_core::login_fsm::login_tx_sender(
+                        handle,
+                        epoch,
+                        0,
+                        fsm_gen,
+                    );
                     let nonce = rig_nonce;
+                    let audit_secret_tx = |_secret_len: usize| true;
                     // P7 Task 3：LoginIo 增 cancel／class（Task 7 起由 OpRunner 依 run 種類決定 class）。
                     let cancel = sw_core::uart_bridge::RunCancel::new(&rx);
                     let io = sw_core::login_fsm::LoginIo {
@@ -1407,6 +1445,7 @@ impl EffectExecutor for RigExec {
                         tx: &send,
                         clock: &*clock,
                         nonce: &nonce,
+                        audit_secret_tx: &audit_secret_tx,
                         cancel: &cancel,
                         class: sw_core::tx_writer::TxClass::LoginProbe,
                     };
@@ -1872,10 +1911,15 @@ impl ActorRig {
     /// 注入 RX 並等待 reader 已追加完整資料；用於 evaluator 暫停期間安排晚到 RX。
     pub fn inject_rx_reader_processed(&self, bytes: &[u8]) {
         let expected = self.rx.total_bytes().saturating_add(bytes.len() as u64);
+        let expected_window_end = self
+            .rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
         self.dev.push_rx(bytes);
         assert!(
-            self.rx.wait_for_reader_bytes_for_test(expected, RIG_WAIT),
-            "RX reader 未追加預期位元組：total={expected}"
+            self.rx
+                .wait_for_reader_snapshot_for_test(expected, expected_window_end, RIG_WAIT),
+            "RX reader 未完成原始 byte 計數與視窗追加：total={expected}, end={expected_window_end}"
         );
     }
 
@@ -1889,6 +1933,11 @@ impl ActorRig {
     pub fn fail_next_wal_write(&self, err: PalError) {
         // WalWriter 首次失敗會關閉並重開 handle 重試；兩次失敗才代表同一 append 失敗。
         self.wfs.fail_next_writes(&self.wal.wal_path(), 2, err);
+    }
+
+    /// 暫停下一筆 WAL append 的成功寫入點，供 actor 與 reader 交錯測試使用。
+    pub fn pause_next_wal_write_for_test(&self) -> WalWritePause {
+        self.wfs.pause_after_next_write(&self.wal.wal_path())
     }
 
     /// 直接追加測試用 WAL 記錄，以驗證 WAL health sink 的失敗與恢復通知。
@@ -3770,6 +3819,7 @@ impl TxRig {
             source: source.into(),
             cmd_id: None,
             log: true,
+            secret_tx: None,
             input_epoch,
             replay_hold: None,
             probe_id: None,

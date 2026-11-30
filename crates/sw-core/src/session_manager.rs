@@ -273,6 +273,9 @@ struct Entry {
     io: Arc<SessionIo>,
     /// 與 executor 共用的各 epoch IoWorker（P8 Task 9：`tx_for`／`line_control_for` 以 Fence 的 `active_epoch` 取值）。
     workers: Arc<Mutex<HashMap<u64, IoWorker>>>,
+    /// 只供 test-fakes 等待讀取與 actor RX dispatch 收斂。
+    #[cfg(feature = "test-fakes")]
+    rx: Arc<RxShared>,
     /// P6 ConsoleHub；只供 `test-fakes` 驗證 ring 上限與丟棄診斷。
     #[cfg(feature = "test-fakes")]
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
@@ -2491,6 +2494,8 @@ impl Shared {
             ..Default::default()
         });
         let workers: Arc<Mutex<HashMap<u64, IoWorker>>> = Arc::new(Mutex::new(HashMap::new()));
+        #[cfg(feature = "test-fakes")]
+        let rx_for_entry = rx.clone();
         {
             // self-test 的外部觀測（Python `bridge.snapshot()` 與 RELEASED 的 `/proc` holder 掃描）。
             let snapshot_workers = workers.clone();
@@ -2569,6 +2574,8 @@ impl Shared {
                 fence,
                 io,
                 workers,
+                #[cfg(feature = "test-fakes")]
+                rx: rx_for_entry,
                 #[cfg(feature = "test-fakes")]
                 hub: hub_for_entry,
                 #[cfg(feature = "test-fakes")]
@@ -3875,6 +3882,7 @@ impl Shared {
                 source: "system".to_string(),
                 cmd_id: None,
                 log: true,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -5052,6 +5060,8 @@ impl OpenCtx {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
@@ -5067,7 +5077,16 @@ impl OpenCtx {
             }
         }
         let (token, pre) = self.register_plain_open(&dev)?;
-        self.open_bridge_with(dev, cfg, precheck_holders, control, pre, Some(token))
+        self.open_bridge_with(
+            dev,
+            cfg,
+            precheck_holders,
+            password_regex,
+            unlock_env,
+            control,
+            pre,
+            Some(token),
+        )
     }
 
     /// `ClaimCustody`（設計 §3.1.4 W3 → W3′）：開埠工作以 `token` 認領本 session 擁有的帳本紀錄（`Held` → `Taken{OpenJob}`；
@@ -5079,6 +5098,8 @@ impl OpenCtx {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
@@ -5165,7 +5186,16 @@ impl OpenCtx {
                 hook();
             }
         }
-        self.open_bridge_with(dev, cfg, false, control, Some(pre), Some(token))
+        self.open_bridge_with(
+            dev,
+            cfg,
+            false,
+            password_regex,
+            unlock_env,
+            control,
+            Some(pre),
+            Some(token),
+        )
     }
 
     /// `Effect::OpenPlaceholderRaw`（設計 §3.1.4 W1 第 3 步）：以預配的 `token` 登記本 session 擁有的 `Opening{PlaceholderOpen}`
@@ -5311,6 +5341,8 @@ impl OpenCtx {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
         control: &Sender<ControlEvent>,
         pre: Option<Preopened>,
         custody_token: Option<u64>,
@@ -5496,6 +5528,9 @@ impl OpenCtx {
             self.shared.clock.mono_ns(),
             self.io.actor_dispatch_gate.clone(),
         );
+        // reader 啟動前先裝上此 bridge 的 profile matcher：UART 緩衝區可能已含密碼提示，reader
+        // 必須在第一個 RX byte 發布前就能辨識並遞增 prompt generation。
+        rx.set_password_prompt_matcher(password_regex, unlock_env);
         let worker = IoWorker::start_observed(
             handle,
             IoWorkerArgs {
@@ -5598,6 +5633,12 @@ impl ManagerExec {
         control: &Sender<ControlEvent>,
     ) {
         #[cfg(feature = "test-fakes")]
+        if let Some(hub) = &self.hub {
+            hub.status
+                .human_tx_effects_issued
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(feature = "test-fakes")]
         self.rx.human_tx_before_effect_hook_for_test();
         #[cfg(feature = "test-fakes")]
         let in_flight = self
@@ -5620,11 +5661,12 @@ impl ManagerExec {
         let epoch = permit.epoch;
         if !self.pumps.contains_key(&epoch) {
             if let Some(worker) = lock(&self.workers).get(&epoch) {
-                let pump = crate::human_console::human_tx::HumanTxPump::spawn(
+                let pump = crate::human_console::human_tx::HumanTxPump::spawn_with_progress(
                     &self.com(),
                     worker.tx().clone(),
                     Arc::clone(&self.rx),
                     control.clone(),
+                    self.hub.as_ref().map(|hub| hub.status.clone()),
                 );
                 self.pumps.insert(epoch, pump);
             }
@@ -5638,6 +5680,14 @@ impl ManagerExec {
                 true
             }
         };
+        #[cfg(feature = "test-fakes")]
+        if !refused {
+            if let Some(hub) = &self.hub {
+                hub.status
+                    .human_tx_pump_submitted
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+        }
         if refused {
             if self.pumps.contains_key(&epoch) {
                 // core 保證同時最多一筆在途；PumpFull 屬不變式違反（07 Task 6 Step 3 第 9 點）。
@@ -5722,12 +5772,34 @@ impl ManagerExec {
         let clock = self.shared.clock.clone();
         let profile = lock(&self.io.profile).clone();
         let env = self.shared.env.clone();
+        let wal = self.shared.wal.clone();
         let control = control.clone();
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
             .spawn(move || {
-                let send = crate::login_fsm::login_tx_sender(handle, epoch, 0, fsm_gen);
+                let send = crate::login_fsm::login_tx_sender(
+                    handle,
+                    epoch,
+                    0,
+                    fsm_gen,
+                );
                 let nonce = nonce_hex8;
+                let com = profile.com.clone();
+                let audit_secret_tx = move |secret_len: usize| {
+                    let mut meta = PyDict::new();
+                    meta.insert("event", PyValue::from("secret_tx"));
+                    meta.insert("secret_len", PyValue::Int(PyInt::Small(secret_len as i128)));
+                    let append = wal.append(WalAppendReq {
+                        com: &com,
+                        dir: "META",
+                        source: "system:secret",
+                        payload: b"",
+                        cmd_id: None,
+                        loss_flag: false,
+                        meta: Some(meta),
+                    });
+                    append.ok && !append.loss_flag
+                };
                 // merge P7（Task 3）：LoginIo 增 cancel／class（Task 7 起由 OpRunner 依 run 種類決定 class）。
                 let cancel = crate::uart_bridge::RunCancel::new(&rx);
                 let io = crate::login_fsm::LoginIo {
@@ -5735,6 +5807,7 @@ impl ManagerExec {
                     tx: &send,
                     clock: &*clock,
                     nonce: &nonce,
+                    audit_secret_tx: &audit_secret_tx,
                     cancel: &cancel,
                     class: crate::tx_writer::TxClass::LoginProbe,
                 };
@@ -5759,11 +5832,15 @@ enum OpenJobKind {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
     },
     Custody {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
+        unlock_env: Option<String>,
     },
 }
 
@@ -5789,9 +5866,24 @@ impl ManagerExec {
                     dev,
                     cfg,
                     precheck_holders,
-                } => ctx.open_bridge(dev, cfg, precheck_holders, &control),
-                OpenJobKind::Custody { token, dev, cfg } => {
-                    ctx.open_bridge_custody(token, dev, cfg, &control)
+                    password_regex,
+                    unlock_env,
+                } => ctx.open_bridge(
+                    dev,
+                    cfg,
+                    precheck_holders,
+                    password_regex,
+                    unlock_env,
+                    &control,
+                ),
+                OpenJobKind::Custody {
+                    token,
+                    dev,
+                    cfg,
+                    password_regex,
+                    unlock_env,
+                } => {
+                    ctx.open_bridge_custody(token, dev, cfg, password_regex, unlock_env, &control)
                 }
             };
             if let Ok(opened) = &result {
@@ -6437,16 +6529,35 @@ impl EffectExecutor for ManagerExec {
                 dev,
                 cfg,
                 precheck_holders,
+                password_regex,
+                unlock_env,
             } => self.submit_open_job(
                 tx,
                 OpenJobKind::Plain {
                     dev,
                     cfg,
                     precheck_holders,
+                    password_regex,
+                    unlock_env,
                 },
             ),
-            Effect::ClaimCustody { token, dev, cfg } => {
-                self.submit_open_job(tx, OpenJobKind::Custody { token, dev, cfg })
+            Effect::ClaimCustody {
+                token,
+                dev,
+                cfg,
+                password_regex,
+                unlock_env,
+            } => {
+                self.submit_open_job(
+                    tx,
+                    OpenJobKind::Custody {
+                        token,
+                        dev,
+                        cfg,
+                        password_regex,
+                        unlock_env,
+                    },
+                )
             }
             Effect::OpenPlaceholderRaw {
                 token,
@@ -7554,6 +7665,138 @@ impl SessionManager {
         entry.hub.clone()
     }
 
+    /// `test-fakes`：暫停下一個 human TX 完成事件進入 core 前，供交錯測試控制回報時序。
+    #[cfg(feature = "test-fakes")]
+    pub fn pause_next_human_tx_completed_for_test(
+        &self,
+        selector: &str,
+    ) -> Option<(crossbeam_channel::Receiver<()>, Sender<()>)> {
+        let inner = lock(&self.shared.inner);
+        let entry = inner.resolve(selector)?;
+        Some(entry.actor.probe.pause_before_next("HumanTxCompleted"))
+    }
+
+    /// `test-fakes`：透過 session actor 建立一筆在途 human TX 及一筆 backlog。
+    #[cfg(feature = "test-fakes")]
+    pub fn seed_human_tx_lane_for_test(
+        &self,
+        selector: &str,
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+        timeout: Duration,
+    ) -> bool {
+        let control = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            entry.actor.control.clone()
+        };
+        let deadline = Instant::now() + timeout;
+        let (reply, response) = crossbeam_channel::bounded(1);
+        if control
+            .send_timeout(
+                ControlEvent::TestHumanLaneSeed {
+                    first,
+                    backlog,
+                    reply,
+                },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        response
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(false)
+    }
+
+    /// `test-fakes`：等待 actor mailbox、human backlog、pump 與 writer 的 human TX 工作全部結算。
+    /// 有限期限內未能確認完整靜止時回傳 `false`。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_human_tx_lane_quiescent_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let (control, probe, status) = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            let Some(hub) = &entry.hub else {
+                return false;
+            };
+            (
+                entry.actor.control.clone(),
+                entry.actor.probe.clone(),
+                hub.status.clone(),
+            )
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (reply, response) = crossbeam_channel::bounded(1);
+            if control
+                .send_timeout(
+                    ControlEvent::TestHumanLaneSnapshot { reply },
+                    remaining,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(snapshot) = response.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                return false;
+            };
+            let effects = status.human_tx_effects_issued.load(Ordering::Acquire);
+            let handled = probe.human_tx_completed_handled();
+            let pump_submitted = status.human_tx_pump_submitted.load(Ordering::Acquire);
+            let pump_completed = status.human_tx_pump_completed.load(Ordering::Acquire);
+            let pump_in_flight = status.human_tx_pump_in_flight.load(Ordering::Acquire);
+            let writer_in_flight = status.human_tx_writer_in_flight.load(Ordering::Acquire);
+            if snapshot.mailbox_empty
+                && snapshot.backlog_empty
+                && snapshot.lane_in_flight_empty
+                && effects == handled
+                && pump_submitted == pump_completed
+                && pump_in_flight == 0
+                && writer_in_flight == 0
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `test-fakes`：在 data lane 尾端放入屏障，等 actor 處理此前的資料與同步 effects。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_data_lane_barrier_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let actor = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.resolve(selector) else {
+                return false;
+            };
+            entry.actor.clone()
+        };
+        let (reply, ack) = crossbeam_channel::bounded(1);
+        let deadline = Instant::now() + timeout;
+        if actor
+            .data
+            .send_timeout(
+                DataEvent::TestBarrier { reply },
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        ack.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
+    }
+
     /// `{by_id, real_path}`，依 by_id 排序。
     pub fn list_devices(&self) -> Vec<PyDict> {
         lock(&self.shared.inner)
@@ -8589,6 +8832,52 @@ impl SessionManager {
     /// DeviceWatcher Tick：Slice 2.1 無 readiness 自動重探（Phase 08），只依序處理已排入的事件。
     pub fn on_tick(&self) {
         self.pump();
+    }
+
+    /// 只供測試（test-fakes）：讀取 capture 是否仍 active，不經 result-tail 查詢。
+    #[cfg(feature = "test-fakes")]
+    pub fn background_capture_active_for_test(&self, cmd_id: &str) -> Option<bool> {
+        self.shared.bg_index.active_for_test(cmd_id)
+    }
+
+    /// 只供測試（test-fakes）：暫停下一次 reader read，等待目前 RX watermark 已完成 actor dispatch。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_for_rx_dispatch_for_test(&self, selector: &str, timeout: Duration) -> bool {
+        let Some(sid) = self.resolve(selector) else {
+            return false;
+        };
+        let (rx, probe) = {
+            let inner = lock(&self.shared.inner);
+            let Some(entry) = inner.sessions.get(&sid) else {
+                return false;
+            };
+            (entry.rx.clone(), entry.actor.probe.clone())
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let settled = rx.try_with_reader_quiescent_for_test(|watermark| {
+                if watermark.1 == 0 {
+                    return true;
+                }
+                while Instant::now() < deadline {
+                    if probe
+                        .last_rx_dispatched()
+                        .is_some_and(|dispatched| dispatched >= watermark)
+                    {
+                        return true;
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            });
+            match settled {
+                Some(result) => return result,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 
     /// 以注入的 `Clock` 產生 ISO 時間字串（service 層 `command.cancel` 的 `done_at`；Python `now_iso()`）。

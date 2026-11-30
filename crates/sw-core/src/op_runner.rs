@@ -37,6 +37,7 @@ use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriter
 use crate::uart_bridge::{
     RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome, WaitOutcome,
 };
+use crate::tx_writer::SecretTx;
 use crate::wal::{WalAppendReq, WalWriter};
 
 /// 前景 op 的種類（`Effect::StartOp` 內容）。
@@ -54,6 +55,8 @@ pub enum OpSpec {
     InteractiveOpenCmd {
         command: String,
         owner: String,
+        human_tx: bool,
+        secret_tx: Option<SecretTx>,
     },
     InteractiveSend {
         payload: Vec<u8>,
@@ -86,15 +89,18 @@ pub enum OpOutcome {
     Recovered {
         key: &'static str,
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     /// 未完成且救援未成功（或 passthrough 無完成條件）；`stdout` 為 `clean_text(pre_offset 起 RX)`。
     PromptTimeout {
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     /// 有完成候選但 echo／prompt 身分不足，或 human 路徑不允許相容完成；
     /// 保留輸出並回 PROMPT_TIMEOUT，不降級 session 或送救援鍵。
     CompletionUncertain {
         stdout: String,
+        last_rx_wal_seq: Option<u64>,
     },
     ToAttached {
         reason: &'static str,
@@ -161,6 +167,8 @@ fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
         .spawn(move || {
             for (grant, spec) in rx.iter() {
                 let outcome = execute(&ctx, &grant, spec);
+                #[cfg(feature = "test-fakes")]
+                ctx.rx.pause_before_op_finished_watermark_for_test();
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
                 let _ = ctx.control.send(ControlEvent::OpFinished {
                     op_id: grant.op_id,
@@ -515,7 +523,8 @@ pub fn reject_reason(reject: FenceReject) -> &'static str {
         // 07 D-03：只對 HumanRaw／HumanReplay 產生，op TX 不會遇到；取 Python human_raw 拒絕字串。
         FenceReject::HumanAdmissionClosed
         | FenceReject::InputStale
-        | FenceReject::ReplayRevoked => "stale_owner_gen",
+        | FenceReject::ReplayRevoked
+        | FenceReject::LoginProbeActive => "stale_owner_gen",
     }
 }
 
@@ -554,7 +563,7 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
         OpSpec::Command(command) => run_command(ctx, grant, &command),
         OpSpec::Recover { timeout_s, .. } => {
             let t = &ctx.profile.template;
-            let pre_offset = ctx.rx.snapshot_len();
+            let (pre_offset, capture_start_wal_seq) = ctx.rx.capture_cursor();
             recover_after_failure(
                 ctx,
                 grant,
@@ -562,6 +571,7 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
                 "",
                 &t.prompt_regex,
                 pre_offset,
+                capture_start_wal_seq,
                 t.platform == "passthrough",
                 None,
                 true,
@@ -573,20 +583,39 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
             probe,
             marker_nonce,
         } => run_self_test_probe(ctx, grant, timeout_s, &probe, &marker_nonce),
-        OpSpec::InteractiveOpenCmd { command, owner } => {
+        OpSpec::InteractiveOpenCmd {
+            command,
+            owner,
+            human_tx,
+            secret_tx,
+        } => {
             let payload = command_payload(&command);
             // `command.submit {mode:"interactive"}` 的命令：TX 帶原 cmd_id，未完整送出依命令帳結算（sol-backfill p5 #1）。
+            let class = if human_tx {
+                TxClass::HumanInteractiveOpen
+            } else {
+                TxClass::InteractiveOpenCmd
+            };
             lease_send(
                 ctx,
                 grant,
                 payload,
-                TxClass::InteractiveOpenCmd,
+                class,
                 &owner,
                 grant.cmd_id.as_deref(),
+                secret_tx,
             )
         }
         OpSpec::InteractiveSend { payload, owner } => {
-            lease_send(ctx, grant, payload, TxClass::LeaseOwner, &owner, None)
+            lease_send(
+                ctx,
+                grant,
+                payload,
+                TxClass::LeaseOwner,
+                &owner,
+                None,
+                None,
+            )
         }
         OpSpec::RebootRecovery { .. } => OpOutcome::Error(PyErr::value_error(
             "reboot recovery 由 session actor 以登入 run 驅動（OpRunner 不承接）",
@@ -735,6 +764,7 @@ struct SendMeta<'a> {
     source: &'a str,
     cmd_id: Option<&'a str>,
     log: bool,
+    secret_tx: Option<SecretTx>,
 }
 
 fn send(
@@ -746,13 +776,7 @@ fn send(
     cmd_id: Option<&str>,
     log: bool,
 ) -> TxReport {
-    send_with_enqueue_hook(
-        ctx,
-        grant,
-        payload,
-        SendMeta { class, source, cmd_id, log },
-        || {},
-    )
+    send_with_secret(ctx, grant, payload, class, source, cmd_id, log, None)
 }
 
 fn send_with_enqueue_hook(
@@ -772,6 +796,7 @@ fn send_with_enqueue_hook(
         source: meta.source.to_string(),
         cmd_id: meta.cmd_id.map(str::to_string),
         log: meta.log,
+        secret_tx: meta.secret_tx,
         // 07 D-03：06 既有 permit 建構點一律 `None`。
         input_epoch: None,
         replay_hold: None,
@@ -793,7 +818,11 @@ fn send_with_enqueue_hook(
         reply,
         aggregate: None,
     };
-    let mut human_submit_guard = (meta.class == TxClass::HumanLine).then(|| ctx.rx.begin_human_submit());
+    let mut human_submit_guard = matches!(
+        meta.class,
+        TxClass::HumanLine | TxClass::HumanInteractiveOpen
+    )
+    .then(|| ctx.rx.begin_human_submit());
     let queued = if let Some(guard) = human_submit_guard.as_mut() {
         ctx.rx.with_human_submit_gate(
             guard,
@@ -813,6 +842,31 @@ fn send_with_enqueue_hook(
     let tx_report = ctx.tx.wait_report(&report).unwrap_or(frozen);
     drop(human_submit_guard);
     tx_report
+}
+
+fn send_with_secret(
+    ctx: &OpCtx,
+    grant: &OpGrant,
+    payload: &[u8],
+    class: TxClass,
+    source: &str,
+    cmd_id: Option<&str>,
+    log: bool,
+    secret_tx: Option<SecretTx>,
+) -> TxReport {
+    send_with_enqueue_hook(
+        ctx,
+        grant,
+        payload,
+        SendMeta {
+            class,
+            source,
+            cmd_id,
+            log,
+            secret_tx,
+        },
+        || {},
+    )
 }
 
 /// `test-fakes` 對 trusted-human `HumanLine` enqueue 的入口覆蓋；共用正式 `send` 的容量等待與 submit guard。
@@ -880,14 +934,6 @@ fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &s
     pydict! { "ok" => false, "error_code" => code }
 }
 
-fn normalized_mode(mode: &str) -> &str {
-    match mode {
-        "fg" => "line",
-        "bg" => "background",
-        other => other,
-    }
-}
-
 /// passthrough 完成條件（`_passthrough_completion_pattern`）：completion_regex → 可用 prompt → None。
 fn passthrough_completion_pattern(t: &ProfileTemplate, completion: Option<&str>) -> Option<String> {
     if let Some(pattern) = completion {
@@ -921,7 +967,7 @@ impl Drop for CompletionObservationGuard {
 
 fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     let t = &ctx.profile.template;
-    let mode = normalized_mode(&q.req.mode).to_string();
+    let mode = q.req.execution_mode().to_string();
     let command = q.req.command.as_str();
     let cmd_id = q.cmd_id.as_str();
     let timeout_s = q.req.timeout_s;
@@ -966,7 +1012,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     } else {
         Some(completion_regex.unwrap_or(&t.prompt_regex).to_string())
     };
-    let pre_tx_offset = ctx.rx.snapshot_len();
+    let (pre_tx_offset, pre_tx_wal_seq) = ctx.rx.capture_cursor();
     let human_tx_before_send = ctx.rx.human_tx_state();
     let human_submit_start_before_send = ctx.rx.human_submit_start_count();
     let echo_prompt_re = (!passthrough
@@ -999,7 +1045,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         });
     }
     let payload = command_payload(command);
-    let report = send(
+    let report = send_with_secret(
         ctx,
         grant,
         &payload,
@@ -1007,6 +1053,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         &q.req.source,
         Some(cmd_id),
         true,
+        q.req.secret_tx.clone(),
     );
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), cmd_id));
@@ -1017,6 +1064,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     let pre_offset = command_boundary
         .as_ref()
         .map_or(pre_tx_offset, |boundary| boundary.rx_offset);
+    let capture_start_wal_seq = command_boundary
+        .as_ref()
+        .map_or(pre_tx_wal_seq, |boundary| boundary.last_wal_seq);
     let human_tx_before = command_boundary
         .as_ref()
         .map_or(human_tx_before_send, |boundary| boundary.human_tx_state);
@@ -1174,16 +1224,20 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                             CompletionEvaluation::Uncertain { .. }
                         )
                     {
+                        let stdout = evaluator.partial_stdout(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.line_prefix_before_from.as_deref(),
+                        );
+                        let (_, last_rx_wal_seq) =
+                            ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                         #[cfg(feature = "test-fakes")]
                         ctx.rx.human_timeout_decision_hook_for_test();
                         return OpOutcome::CompletionUncertain {
-                            stdout: evaluator.partial_stdout(
-                                &snapshot.text,
-                                human,
-                                raw_half_line,
-                                prompt_evidence,
-                                snapshot.line_prefix_before_from.as_deref(),
-                            ),
+                            stdout,
+                            last_rx_wal_seq,
                         };
                     }
 
@@ -1226,6 +1280,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                     command,
                     &t.prompt_regex,
                     pre_offset,
+                    capture_start_wal_seq,
                     passthrough,
                     Some((cmd_id, confirmed_of(&report))),
                     false,
@@ -1275,9 +1330,14 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                     CompletionEvaluation::Uncertain { .. }
                 )
             {
+                let (_, last_rx_wal_seq) =
+                    ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]
                 ctx.rx.human_timeout_decision_hook_for_test();
-                return OpOutcome::CompletionUncertain { stdout };
+                return OpOutcome::CompletionUncertain {
+                    stdout,
+                    last_rx_wal_seq,
+                };
             }
 
             // 無 human TX 時直接採用基線 recovery 的完整結果與 stdout。
@@ -1290,6 +1350,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 command,
                 &t.prompt_regex,
                 pre_offset,
+                capture_start_wal_seq,
                 passthrough,
                 Some((cmd_id, confirmed_of(&report))),
                 false,
@@ -1297,9 +1358,15 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             );
         }
         if q.req.is_trusted_human() {
-            // `_recover_after_failure` human 分支（DF-02／OD-74）：不送救援鍵，actor 依前景快照升格 human lease。
+            // `_recover_after_failure` human 分支（DF-02／OD-74，Python `session_manager.py:6988-7012`）：可信 human
+            // ＝RPC 依原始 source 判定的 `trusted_human` OR line editor 的 `HumanConsole`（rulings s2 D5），永不看
+            // source 字首；不送救援鍵（CTRL_C／CTRL_D），actor 依前景快照改開 human lease。明寫 `human:<x>` 的
+            // RPC（`trusted_human=false`）照常進下方 agent 救援。
+            let (raw, last_rx_wal_seq) =
+                ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
             return OpOutcome::PromptTimeout {
-                stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+                stdout: clean_text(&raw),
+                last_rx_wal_seq,
             };
         }
         return recover_after_failure(
@@ -1309,6 +1376,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             command,
             &t.prompt_regex,
             pre_offset,
+            capture_start_wal_seq,
             passthrough,
             Some((cmd_id, confirmed_of(&report))),
             false,
@@ -1372,7 +1440,7 @@ fn run_reboot(
     }
     let pre_offset = ctx.rx.snapshot_len();
     let payload = command_payload(command);
-    let report = send(
+    let report = send_with_secret(
         ctx,
         grant,
         &payload,
@@ -1380,6 +1448,7 @@ fn run_reboot(
         &q.req.source,
         Some(&q.cmd_id),
         true,
+        q.req.secret_tx.clone(),
     );
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), &q.cmd_id));
@@ -1420,6 +1489,7 @@ fn recover_after_failure(
     command: &str,
     prompt_regex: &str,
     pre_offset: u64,
+    capture_start_wal_seq: u64,
     passthrough: bool,
     aborted: Option<(&str, usize)>,
     shutdown_cancellable: bool,
@@ -1427,8 +1497,11 @@ fn recover_after_failure(
 ) -> OpOutcome {
     if passthrough {
         drop(timeout_rescue_guard.take());
+        let (raw, last_rx_wal_seq) =
+            ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
         return OpOutcome::PromptTimeout {
-            stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+            stdout: clean_text(&raw),
+            last_rx_wal_seq,
         };
     }
     if !begin_general_recovery(ctx, grant) {
@@ -1451,6 +1524,7 @@ fn recover_after_failure(
                     source: "system:recover",
                     cmd_id: None,
                     log: true,
+                    secret_tx: None,
                 },
                 || drop(timeout_rescue_guard.take()),
             )
@@ -1530,15 +1604,23 @@ fn recover_after_failure(
         };
         if matched {
             drop(timeout_rescue_guard.take());
-            let raw = ctx.rx.text_from(pre_offset);
+            let (raw, last_rx_wal_seq) =
+                ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
             let stdout = extract_command_stdout(&raw, command, &prompt_re, None);
-            return OpOutcome::Recovered { key: name, stdout };
+            return OpOutcome::Recovered {
+                key: name,
+                stdout,
+                last_rx_wal_seq,
+            };
         }
     }
     // 空鍵清單或第一鍵未能入列時也必須在收尾前解除 timeout rescue gate。
     drop(timeout_rescue_guard.take());
+    let (raw, last_rx_wal_seq) =
+        ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
     OpOutcome::PromptTimeout {
-        stdout: clean_text(&ctx.rx.text_from(pre_offset)),
+        stdout: clean_text(&raw),
+        last_rx_wal_seq,
     }
 }
 
@@ -1567,6 +1649,7 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> bool {
         source: "system:recover".to_string(),
         cmd_id: None,
         log: true,
+        secret_tx: None,
         input_epoch: None,
         replay_hold: None,
         probe_id: None,
@@ -1703,8 +1786,9 @@ fn lease_send(
     class: TxClass,
     owner: &str,
     cmd_id: Option<&str>,
+    secret_tx: Option<SecretTx>,
 ) -> OpOutcome {
-    let report = send(ctx, grant, &payload, class, owner, cmd_id, true);
+    let report = send_with_secret(ctx, grant, &payload, class, owner, cmd_id, true, secret_tx);
     if fully_sent(&report, payload.len()) {
         return OpOutcome::Sent {
             bytes: payload.len(),

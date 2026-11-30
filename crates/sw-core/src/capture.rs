@@ -106,6 +106,12 @@ impl BackgroundIndex {
         self.len() == 0
     }
 
+    /// 只供測試（test-fakes）：讀取 capture 索引目前記錄的 active 狀態。
+    #[cfg(feature = "test-fakes")]
+    pub fn active_for_test(&self, cmd_id: &str) -> Option<bool> {
+        self.lock().entries.get(cmd_id).map(|entry| entry.3)
+    }
+
     /// 通知擁有者 session 丟棄被全域淘汰的 capture。
     pub fn evict_remote(&self, sid: &str, cmd_id: &str) {
         if let Some(f) = self.remote.get() {
@@ -126,7 +132,11 @@ pub struct BackgroundCapture {
     pub last_seq: u64,
     pub status: &'static str,
     pub error_code: Option<String>,
+    /// command.submit 的 op 已進入終態；終態後仍保留 quiet window 接收尾端 RX。
+    pub command_terminal: bool,
     pub last_activity: Mono,
+    /// 終態處理時 reader 已發出的最後接收序號；較小或相等的 RX 必須先收入 capture。
+    pub terminal_receive_seq: Option<u64>,
     /// chunks 在記憶體的累計大小（字元數；Python `len(str)`）。
     pub total_bytes: usize,
     /// 因環形上限丟棄的最舊 chunk 數（result cursor 對齊）。
@@ -156,7 +166,9 @@ impl BackgroundCapture {
             last_seq,
             status: "active",
             error_code: None,
+            command_terminal: false,
             last_activity: now,
+            terminal_receive_seq: None,
             total_bytes: 0,
             dropped_chunks: 0,
             seq_no,
@@ -178,20 +190,82 @@ impl BackgroundCapture {
         }
     }
 
-    /// active 且距最後活動 ≥ `quiet_window_s` → `done`。
-    pub fn maybe_finalize(&mut self, now: Mono) {
-        if self.status == "active"
-            && now.saturating_sub(self.last_activity) as f64 / 1_000_000_000.0
-                >= self.quiet_window_s
-        {
-            self.status = "done";
+    /// 命令首次進入終態後重新計算尾端 quiet window；重複標記不得覆寫時間或接收序號。
+    pub fn mark_terminal(&mut self, now: Mono, error_code: Option<&str>, receive_seq: u64) {
+        if self.status != "active" || self.command_terminal {
+            return;
         }
+        self.command_terminal = true;
+        self.last_activity = now;
+        self.terminal_receive_seq = Some(receive_seq);
+        if let Some(error_code) = error_code {
+            self.error_code = Some(error_code.to_string());
+        }
+    }
+
+    /// 命令已終態且距最後活動 ≥ `quiet_window_s` 才完成 capture。
+    pub fn maybe_finalize(&mut self, now: Mono) {
+        self.finalize(now, false);
+    }
+
+    /// 命令已終態且單調時間已到 quiet window 截止點。
+    pub fn is_due_at(&self, now: Mono) -> bool {
+        self.status == "active" && self.command_terminal && self.quiet_elapsed(now)
+    }
+
+    /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。
+    pub fn is_due_before_rx(&self, now: Mono, receive_seq: u64) -> bool {
+        if self.status != "active" || !self.command_terminal {
+            return false;
+        }
+        let Some(terminal_receive_seq) = self.terminal_receive_seq else {
+            return false;
+        };
+        if receive_seq <= terminal_receive_seq {
+            return false;
+        }
+        self.quiet_window_s == 0.0 || self.is_due_at(now)
+    }
+
+    /// 終態後 RX 在零秒窗口以接收序號直接封口；其他窗口仍以接收時間判斷期限。
+    pub fn finalize_before_rx(&mut self, now: Mono, receive_seq: u64) {
+        if !self.is_due_before_rx(now, receive_seq) {
+            return;
+        }
+        if self.quiet_window_s == 0.0 {
+            self.finalize(now, true);
+        } else {
+            self.maybe_finalize(now);
+        }
+    }
+
+    /// session 結束或下一個非 background 命令開始時立即收尾。
+    pub fn force_finalize(&mut self) {
+        self.command_terminal = true;
+        self.finalize(self.last_activity, true);
+    }
+
+    /// 唯一的 active → done/error 狀態轉換點。
+    fn finalize(&mut self, now: Mono, force: bool) {
+        if self.status == "active" && (force || (self.command_terminal && self.quiet_elapsed(now))) {
+            self.status = if self.error_code.is_some() {
+                "error"
+            } else {
+                "done"
+            };
+        }
+    }
+
+    /// 接收時間早於終態／最後活動時，不得以飽和減法把負差值當成零秒已到期。
+    fn quiet_elapsed(&self, now: Mono) -> bool {
+        now >= self.last_activity
+            && (now - self.last_activity) as f64 / 1_000_000_000.0 >= self.quiet_window_s
     }
 
     /// `get_background_result`：`start = max(from_chunk - dropped_chunks, 0)`，`islice(start, start+limit)`。
     /// `start + limit < 0` 照 Python `islice` 拋 `ValueError`。
-    pub fn result(&mut self, from_chunk: i128, limit: i128, now: Mono) -> Result<PyDict, PyErr> {
-        self.maybe_finalize(now);
+    /// Capture 狀態只由 actor Tick 推進，結果讀取保持純讀。
+    pub fn result(&self, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
         let dropped = self.dropped_chunks as i128;
         let start = (from_chunk - dropped).max(0);
         let stop = start + limit;

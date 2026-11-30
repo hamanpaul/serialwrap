@@ -471,6 +471,63 @@ impl ServiceRig {
         )
     }
 
+    /// 以指定環境與 console 替身建構 rig，供登入失敗後從真實 RPC 接入人工 console 的測試使用。
+    pub fn build_with_env_console_backend(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        kind: &str,
+    ) -> ServiceRig {
+        let kind = match kind {
+            "pty" => ConsoleKind::Pty,
+            "tcp" => ConsoleKind::TcpTelnet,
+            other => panic!("未知 console 後端 {other}"),
+        };
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(kind),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity(
+            spec,
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            Some(env),
+        )
+    }
+
+    /// 以自訂 UART、環境、PTY console 與 RX observer 建構 rig；observer 會在 bootstrap attach 前註冊。
+    pub fn build_with_env_serial_console_observers(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+    ) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity_and_observers(
+            spec,
+            Some(console),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+            observers,
+        )
+    }
+
     /// 以指定的載入狀態建構 rig；不需在 `RigSpec` 增加跨既有測試的必填欄位。
     pub fn build_with_loaded_state(spec: RigSpec, loaded: LoadedState) -> ServiceRig {
         ServiceRig::build_with_code_identity(
@@ -672,6 +729,31 @@ impl ServiceRig {
         )
     }
 
+    /// 以原生 loopback TCP console、指定 FakeSerialBackend 與測試環境建構 rig。
+    pub fn build_with_native_tcp_console_and_serial_backend(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+    ) -> ServiceRig {
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()),
+            native_tcp: true,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity(
+            spec,
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+        )
+    }
+
     fn build_with_code_identity(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
@@ -717,6 +799,45 @@ impl ServiceRig {
         spec: RigSpec,
         options: ServiceRigBuildOptions,
         fs: Arc<RigFs>,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            options,
+            fs,
+            Vec::new(),
+        )
+    }
+
+    fn build_with_code_identity_and_observers(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            ServiceRigBuildOptions {
+                console,
+                code_fingerprint,
+                code_path,
+                serial_backend,
+                loaded,
+                env,
+            },
+            Arc::new(RigFs::default()),
+            observers,
+        )
+    }
+
+    fn build_with_code_identity_and_state_fs_and_observers(
+        spec: RigSpec,
+        options: ServiceRigBuildOptions,
+        fs: Arc<RigFs>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
     ) -> ServiceRig {
         let ServiceRigBuildOptions {
             console,
@@ -784,6 +905,9 @@ impl ServiceRig {
             warn: Arc::new(|_msg: String| {}),
         });
         let procs = FakeProcScan::new(Vec::new());
+        for observer in observers {
+            mgr.add_rx_observer(observer);
+        }
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         let svc = Arc::new(Service::new(ServiceDeps {

@@ -69,6 +69,52 @@ fn rejected_then_new_input_keeps_order() {
 }
 
 #[test]
+fn revoked_deferred_replay_preserves_each_classified_input() {
+    const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
+
+    let mut h = CoreHarness::new(PASSWORD_PROFILE);
+    h.to_ready();
+    h.set_auto_complete_human_tx(false);
+    h.attach_pty_console("c1", true);
+    h.rx.observe_password_prompt_bytes(b"Password: ");
+    let (adm, _) = h.fg_begin(true);
+    h.input("c1", b"first-secret\r");
+    h.input("c1", b"second-secret");
+    let first_replay = h.fg_finish(adm);
+    assert!(!human_txs(&first_replay).is_empty(), "前景結束必須開始 deferred replay");
+
+    let (second_adm, _) = h.fg_begin(true);
+    let revoked = h.complete_human_tx(
+        TxOutcome::NotSubmitted,
+        Some(FenceReject::ReplayRevoked),
+    );
+    assert!(human_txs(&revoked).is_empty(), "撤銷的 replay 不得在新前景期間送出");
+
+    let retry = h.fg_finish(second_adm);
+    let mut replayed = human_txs(&retry);
+    if let Some((_, _, payload)) = replayed.first() {
+        let next = h.complete_human_tx(TxOutcome::Completed(payload.len()), None);
+        replayed.extend(human_txs(&next));
+    }
+    assert_eq!(
+        replayed,
+        vec![
+            (
+                TxClass::HumanReplay,
+                "human:c1".to_string(),
+                b"first-secret\r".to_vec(),
+            ),
+            (
+                TxClass::HumanReplay,
+                "human:c1".to_string(),
+                b"second-secret".to_vec(),
+            ),
+        ],
+        "同一 secret snapshot 的各筆 actor 輸入，在撤銷後重放也必須保留原邊界"
+    );
+}
+
+#[test]
 fn late_rejection_after_finish_is_replayed() {
     let mut h = manual(&["c1"]);
     h.input("c1", b"a");
@@ -378,6 +424,16 @@ fn human_tx_ledger_drains_after_1000_keys() {
             })
             .unwrap();
     }
+    // raw 行要完整分類後才寫回 WAL；先結束該行，再核對 1000 筆 TX 記錄。
+    let epoch = rig.fence.with(|f| f.input_epoch);
+    rig.data_sender()
+        .send(DataEvent::ConsoleInputBytes {
+            client_id: "c1".into(),
+            client_lifetime: 1,
+            input_epoch: epoch,
+            bytes: b"\r".to_vec(),
+        })
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while rig.wal_tx_payloads().iter().filter(|p| p.as_slice() == b"k").count() < 1000 {
         assert!(Instant::now() < deadline, "1000 個按鍵未全部寫出");
@@ -415,28 +471,28 @@ fn i294_r13_human_completion_preflight_covers_later_backlog_job() {
         let lane = &mut h.core.human_console_mut().lane;
         let stale_seq = lane.next_seq();
         lane.push_backlog(BacklogItem {
-            tag: HumanTxTag {
-                seq: stale_seq,
-                client_id: "c1".into(),
-                client_lifetime: lifetime,
-                input_epoch: epoch.saturating_sub(1),
-                class: TxClass::HumanRaw,
-                len: 5,
-            },
+            tag: HumanTxTag::new_for_test(
+                stale_seq,
+                "c1",
+                lifetime,
+                epoch.saturating_sub(1),
+                TxClass::HumanRaw,
+                5,
+            ),
             payload: b"stale".to_vec(),
             kind: BacklogKind::Input,
         })
         .expect("第一個 backlog 項目已排入");
         let later_seq = lane.next_seq();
         lane.push_backlog(BacklogItem {
-            tag: HumanTxTag {
-                seq: later_seq,
-                client_id: "c1".into(),
-                client_lifetime: lifetime,
-                input_epoch: epoch,
-                class: TxClass::HumanReplay,
-                len: 5,
-            },
+            tag: HumanTxTag::new_for_test(
+                later_seq,
+                "c1",
+                lifetime,
+                epoch,
+                TxClass::HumanReplay,
+                5,
+            ),
             payload: b"later".to_vec(),
             kind: BacklogKind::Replay { hold: 1 },
         })
@@ -523,14 +579,14 @@ fn i294_r13_overprediction_without_effect_drops_guard_and_history() {
         .human_console_mut()
         .lane
         .push_backlog(BacklogItem {
-            tag: HumanTxTag {
+            tag: HumanTxTag::new_for_test(
                 seq,
-                client_id: "c1".into(),
-                client_lifetime: lifetime,
-                input_epoch: epoch.saturating_sub(1),
-                class: TxClass::HumanRaw,
-                len: 5,
-            },
+                "c1",
+                lifetime,
+                epoch.saturating_sub(1),
+                TxClass::HumanRaw,
+                5,
+            ),
             payload: b"stale".to_vec(),
             kind: BacklogKind::Input,
         })

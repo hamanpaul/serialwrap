@@ -13,19 +13,124 @@ use sw_proto::pyjson::PyValue;
 
 use super::*;
 use crate::arbiter::{SubmitOrigin, SubmitReq};
-use crate::deferred::{DeferOutcome, Replay};
+use crate::deferred::{ClassifiedReplay, DeferOutcome, Replay};
 use crate::human_console::human_tx::{BacklogItem, BacklogKind, HumanTxTag, InFlightJob};
 use crate::human_console::line_mode::human_console_mode;
 use crate::human_console::ownership::InputRoute;
 use crate::human_console::{ConsoleRecord, ConsoleScanSnapshot, ConsoleTransportKind, ReplayHold};
 use crate::human_console::line_editor::LineEditor;
-use crate::tx_writer::{TxClass, TxReport};
+use crate::tx_writer::{HumanSecretRange, SecretTx, TxClass, TxReport};
+
+#[cfg(feature = "test-fakes")]
+static INPUT_CLASSIFICATION_PROBES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, crossbeam_channel::Sender<usize>>>,
+> = std::sync::OnceLock::new();
+
+/// 只供 `test-fakes` 使用：等待指定 console 的下一筆輸入完成 secret 分類。
+#[cfg(feature = "test-fakes")]
+pub struct ConsoleInputClassificationProbe {
+    client_id: String,
+    receiver: crossbeam_channel::Receiver<usize>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl ConsoleInputClassificationProbe {
+    /// 登記單一 client 的分類同步點。
+    pub fn register(client_id: &str) -> Self {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let previous = INPUT_CLASSIFICATION_PROBES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(client_id.to_string(), sender);
+        assert!(previous.is_none(), "同一 console client 不可重複登記分類同步點");
+        Self {
+            client_id: client_id.to_string(),
+            receiver,
+        }
+    }
+
+    /// 等待 actor 分類完成並回傳此輸入的 secret byte 數。
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<usize, crossbeam_channel::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+impl Drop for ConsoleInputClassificationProbe {
+    fn drop(&mut self) {
+        if let Some(probes) = INPUT_CLASSIFICATION_PROBES.get() {
+            probes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.client_id);
+        }
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+fn notify_input_classified(client_id: &str, secret_len: usize) {
+    let sender = INPUT_CLASSIFICATION_PROBES
+        .get()
+        .and_then(|probes| {
+            probes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(client_id)
+                .cloned()
+        });
+    if let Some(sender) = sender {
+        let _ = sender.try_send(secret_len);
+    }
+}
 
 /// D-19 限速表上限（超過時整批清空；只影響 WARNING 次數）。
 const DROP_WARN_KEYS_MAX: usize = 1024;
 
 /// D-06：arbiter 拒絕時寫 WARNING 的錯誤碼集合。
 const LINE_REJECT_WARN_CODES: [&str; 3] = ["CMD_TOO_LONG", "SESSION_QUEUE_FULL", "SESSION_NOT_READY"];
+
+fn console_input_segment_end(bytes: &[u8], start: usize) -> usize {
+    let Some(relative_end) = bytes[start..]
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))
+    else {
+        return bytes.len();
+    };
+    let end = start + relative_end + 1;
+    if matches!(
+        (bytes[end - 1], bytes.get(end)),
+        (b'\r', Some(&b'\n')) | (b'\n', Some(&b'\r'))
+    ) {
+        end + 1
+    } else {
+        end
+    }
+}
+
+fn classify_raw_secret_range(bytes: &[u8], secret_tx: &mut SecretTx) {
+    let active = secret_tx
+        .window_snapshot
+        .and_then(|snapshot| snapshot.generation())
+        .is_some();
+    let first_line_byte = bytes
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'));
+    let line_end = first_line_byte.map(|offset| offset + 1);
+    let secret_len = if !active {
+        0
+    } else {
+        match first_line_byte {
+            Some(0) => 0,
+            Some(_) => console_input_segment_end(bytes, 0),
+            None => bytes.len(),
+        }
+    };
+    secret_tx.window_secret_range = Some(HumanSecretRange { secret_len, line_end });
+}
 
 impl SessionCore {
     // ---------------- 公開入口（07 Task 6 Produces） ----------------
@@ -89,6 +194,47 @@ impl SessionCore {
     #[cfg(feature = "test-fakes")]
     pub fn human_console_mut(&mut self) -> &mut crate::human_console::HumanConsoleState {
         &mut self.human
+    }
+
+    /// `test-fakes`：建立一筆在途 human TX 與一筆同源 backlog，供完成回報交錯測試使用。
+    #[cfg(feature = "test-fakes")]
+    pub fn seed_human_lane_for_test(
+        &mut self,
+        first: Vec<u8>,
+        backlog: Vec<u8>,
+    ) -> Option<Vec<Effect>> {
+        let client_id = self.human.primary_client_id.clone()?;
+        let client_lifetime = self.human.consoles.get(&client_id)?.client_lifetime;
+        let input_epoch = self.generations.input_epoch;
+        let mut effects = Vec::new();
+        let first_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id: client_id.clone(),
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: first.len(),
+            secret_tx: None,
+        };
+        self.emit_human_tx(first_tag, None, first, &mut effects);
+        let backlog_tag = HumanTxTag {
+            seq: self.human.lane.next_seq(),
+            client_id,
+            client_lifetime,
+            input_epoch,
+            class: TxClass::HumanRaw,
+            len: backlog.len(),
+            secret_tx: None,
+        };
+        self.push_backlog(
+            BacklogItem {
+                tag: backlog_tag,
+                payload: backlog,
+                kind: BacklogKind::Input,
+            },
+            &mut effects,
+        );
+        Some(effects)
     }
 
     /// 測試用：DeferredBuffer 附加（D-02：產品路徑不得直接操作 deferred）。
@@ -237,7 +383,7 @@ impl SessionCore {
         self.submit_replays(item.into_iter().collect(), fx);
     }
 
-    fn submit_replays(&mut self, items: Vec<Replay>, fx: &mut Vec<Effect>) {
+    fn submit_replays(&mut self, items: Vec<ClassifiedReplay>, fx: &mut Vec<Effect>) {
         if items.is_empty() {
             return;
         }
@@ -260,13 +406,15 @@ impl SessionCore {
         };
         let epoch = self.generations.input_epoch;
         for item in items {
+            let ClassifiedReplay { replay, secret_tx } = item;
             self.lane_submit(
-                &item.client_id,
-                item.client_lifetime,
+                &replay.client_id,
+                replay.client_lifetime,
                 epoch,
                 TxClass::HumanReplay,
                 Some(hold_id),
-                item.bytes,
+                secret_tx,
+                replay.bytes,
                 fx,
             );
         }
@@ -321,22 +469,28 @@ impl SessionCore {
             return;
         }
         let epoch = self.generations.input_epoch;
-        let live: Vec<(Replay, u64)> = items
+        let live: Vec<(ClassifiedReplay, u64)> = items
             .into_iter()
             .filter(|(tag, _)| self.human.is_live(&tag.client_id, tag.client_lifetime))
             .map(|(tag, bytes)| {
                 (
-                    Replay {
-                        source: format!("human:{}", tag.client_id),
-                        client_id: tag.client_id,
-                        client_lifetime: tag.client_lifetime,
-                        bytes,
+                    ClassifiedReplay {
+                        replay: Replay {
+                            source: format!("human:{}", tag.client_id),
+                            client_id: tag.client_id,
+                            client_lifetime: tag.client_lifetime,
+                            bytes,
+                        },
+                        secret_tx: tag.secret_tx,
                     },
                     tag.input_epoch,
                 )
             })
             .collect();
-        let _ = self.human.deferred_mut().restore_front(live, epoch);
+        let _ = self
+            .human
+            .deferred_mut()
+            .restore_classified_front(live, epoch);
     }
 
     // ---------------- human TX lane（D-15） ----------------
@@ -350,6 +504,7 @@ impl SessionCore {
         input_epoch: u64,
         class: TxClass,
         hold: Option<u64>,
+        secret_tx: Option<SecretTx>,
         payload: Vec<u8>,
         fx: &mut Vec<Effect>,
     ) {
@@ -361,6 +516,7 @@ impl SessionCore {
             input_epoch,
             class,
             len: payload.len(),
+            secret_tx,
         };
         if self.human.lane.in_flight().is_some() {
             let kind = match hold {
@@ -396,6 +552,7 @@ impl SessionCore {
             source: format!("human:{}", tag.client_id),
             cmd_id: None,
             log: true,
+            secret_tx: tag.secret_tx.clone(),
             input_epoch: Some(tag.input_epoch),
             replay_hold: hold,
             probe_id: None,
@@ -429,6 +586,7 @@ impl SessionCore {
                         &item.tag.client_id,
                         item.tag.client_lifetime,
                         item.tag.input_epoch,
+                        item.tag.secret_tx,
                         item.payload,
                         now,
                         fx,
@@ -492,7 +650,14 @@ impl SessionCore {
                     let outcome = self
                         .human
                         .deferred_mut()
-                        .append(&cid, job.tag.client_lifetime, job.tag.input_epoch, epoch, &job.payload);
+                        .append_with_secret(
+                            &cid,
+                            job.tag.client_lifetime,
+                            job.tag.input_epoch,
+                            epoch,
+                            &job.payload,
+                            job.tag.secret_tx.clone(),
+                        );
                     self.defer_outcome_warn(&cid, outcome, &mut fx);
                     if self.human.deferred_len_for(&cid) > 0 && self.immediate_replay_allowed(&cid) {
                         self.replay_client(&cid, &mut fx);
@@ -574,6 +739,38 @@ impl SessionCore {
             self.warn_drop(client_id, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
+        let mut secret_tx = SecretTx::from_human_window(
+            self.deps.rx.human_password_window_snapshot(),
+        );
+        classify_raw_secret_range(&bytes, &mut secret_tx);
+        #[cfg(feature = "test-fakes")]
+        notify_input_classified(
+            client_id,
+            secret_tx
+                .window_secret_range
+                .unwrap_or_default()
+                .secret_len,
+        );
+        let secret_tx = Some(secret_tx);
+        if self.deps.fence.with(|f| {
+            f.login_probe_guard
+                .is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
+        }) {
+            let current_epoch = self.generations.input_epoch;
+            let outcome = self
+                .human
+                .deferred_mut()
+                .append_with_secret(
+                    client_id,
+                    lifetime,
+                    input_epoch,
+                    current_epoch,
+                    &bytes,
+                    secret_tx,
+                );
+            self.defer_outcome_warn(client_id, outcome, &mut fx);
+            return fx;
+        }
         if self.human.lane.is_busy_for(client_id) {
             // D-15(2)：同源順序
             let seq = self.human.lane.next_seq();
@@ -584,6 +781,7 @@ impl SessionCore {
                 input_epoch,
                 class: TxClass::HumanRaw,
                 len: bytes.len(),
+                secret_tx,
             };
             self.push_backlog(
                 BacklogItem {
@@ -595,15 +793,64 @@ impl SessionCore {
             );
             return fx;
         }
-        self.route_console_input(client_id, lifetime, input_epoch, bytes, now, &mut fx);
+        self.route_console_input(
+            client_id,
+            lifetime,
+            input_epoch,
+            secret_tx,
+            bytes,
+            now,
+            &mut fx,
+        );
         fx
     }
 
+    /// BC-20：probe 收尾後把 probe 期間擷取的輸入交回既有 raw／line 路由。
+    pub(super) fn route_login_probe_deferred(&mut self, now: Mono) -> Vec<Effect> {
+        let epoch = self.generations.input_epoch;
+        let items = self.human.take_replay(epoch);
+        let mut fx = Vec::new();
+        for item in items {
+            let ClassifiedReplay { replay, secret_tx } = item;
+            match self.human.ownership.route_input(&replay.client_id, now) {
+                InputRoute::Raw { .. } => {
+                    if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
+                        self.human.replay_after_revoked = true;
+                        self.human
+                            .deferred_mut()
+                            .restore_classified_front(
+                                vec![(ClassifiedReplay { replay, secret_tx }, epoch)],
+                                epoch,
+                            );
+                    } else {
+                        // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
+                        self.submit_replays(
+                            vec![ClassifiedReplay { replay, secret_tx }],
+                            &mut fx,
+                        );
+                    }
+                }
+                _ => self.route_console_input(
+                    &replay.client_id,
+                    replay.client_lifetime,
+                    epoch,
+                    secret_tx,
+                    replay.bytes,
+                    now,
+                    &mut fx,
+                ),
+            }
+        }
+        fx
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn route_console_input(
         &mut self,
         client_id: &str,
         lifetime: u64,
         input_epoch: u64,
+        secret_tx: Option<SecretTx>,
         bytes: Vec<u8>,
         now: Mono,
         fx: &mut Vec<Effect>,
@@ -616,13 +863,29 @@ impl SessionCore {
                     let outcome = self
                         .human
                         .deferred_mut()
-                        .append(client_id, lifetime, input_epoch, epoch, &bytes);
+                        .append_with_secret(
+                            client_id,
+                            lifetime,
+                            input_epoch,
+                            epoch,
+                            &bytes,
+                            secret_tx,
+                        );
                     self.defer_outcome_warn(client_id, outcome, fx);
                     if self.immediate_replay_allowed(client_id) {
                         self.replay_client(client_id, fx);
                     }
                 } else {
-                    self.lane_submit(client_id, lifetime, input_epoch, TxClass::HumanRaw, None, bytes, fx);
+                    self.lane_submit(
+                        client_id,
+                        lifetime,
+                        input_epoch,
+                        TxClass::HumanRaw,
+                        None,
+                        secret_tx,
+                        bytes,
+                        fx,
+                    );
                 }
             }
             InputRoute::Defer => {
@@ -630,17 +893,64 @@ impl SessionCore {
                 let outcome = self
                     .human
                     .deferred_mut()
-                    .append(client_id, lifetime, input_epoch, epoch, &bytes);
+                    .append_with_secret(
+                        client_id,
+                        lifetime,
+                        input_epoch,
+                        epoch,
+                        &bytes,
+                        secret_tx,
+                    );
                 self.defer_outcome_warn(client_id, outcome, fx);
             }
-            InputRoute::Line => self.console_line_input(client_id, &bytes, now, fx),
+            InputRoute::Line => {
+                self.console_line_input(client_id, lifetime, &bytes, secret_tx, now, fx)
+            }
         }
     }
 
     /// line editor：echo 先於提交；每行以 `SubmitOrigin::HumanConsole` 進 arbiter（`_on_console_line`）。
-    fn console_line_input(&mut self, client_id: &str, bytes: &[u8], now: Mono, fx: &mut Vec<Effect>) {
+    fn console_line_input(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        bytes: &[u8],
+        secret_tx: Option<SecretTx>,
+        now: Mono,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut start = 0;
+        let mut hide_local_echo = self.deps.rx.human_password_window_active();
+        while start < bytes.len() {
+            let end = console_input_segment_end(bytes, start);
+            let submitted = self.console_line_input_segment(
+                client_id,
+                lifetime,
+                &bytes[start..end],
+                now,
+                fx,
+                hide_local_echo,
+                (start == 0).then(|| secret_tx.clone()).flatten(),
+            );
+            if submitted {
+                hide_local_echo = false;
+            }
+            start = end;
+        }
+    }
+
+    fn console_line_input_segment(
+        &mut self,
+        client_id: &str,
+        _lifetime: u64,
+        bytes: &[u8],
+        now: Mono,
+        fx: &mut Vec<Effect>,
+        hide_local_echo: bool,
+        secret_tx: Option<SecretTx>,
+    ) -> bool {
         let Some(rec) = self.human.consoles.get_mut(client_id) else {
-            return;
+            return false;
         };
         let out = rec.line.consume(bytes);
         let overflow = rec.line.take_overflow_started();
@@ -650,22 +960,52 @@ impl SessionCore {
                 self.profile.com
             )));
         }
-        if !out.echo.is_empty() {
+        let echo = if hide_local_echo {
+            out.echo.into_iter().filter(|byte| *byte == b'\r').collect()
+        } else {
+            out.echo
+        };
+        if !echo.is_empty() {
             fx.push(Effect::ConsoleOut {
                 client_id: client_id.to_string(),
                 item: OutItem::Display {
-                    bytes: out.echo,
+                    bytes: echo,
                     iac_escaped: false,
                 },
             });
         }
+        let mut submitted = false;
         for line in out.lines {
-            self.submit_console_line(client_id, line, now, fx);
+            let mut line_secret_tx = secret_tx.clone();
+            if let Some(secret_tx) = line_secret_tx.as_mut() {
+                if secret_tx
+                    .window_snapshot
+                    .and_then(|snapshot| snapshot.generation())
+                    .is_some()
+                {
+                    let secret_len = line.len();
+                    secret_tx.window_secret_range = Some(HumanSecretRange {
+                        secret_len,
+                        line_end: Some(secret_len.saturating_add(1)),
+                    });
+                }
+            }
+            submitted |= self.submit_console_line(client_id, line, line_secret_tx, now, fx);
         }
+        submitted
     }
 
-    fn submit_console_line(&mut self, client_id: &str, line: String, now: Mono, fx: &mut Vec<Effect>) {
-        let mode = human_console_mode(&line, self.path_flavor).as_str().to_string();
+    fn submit_console_line(
+        &mut self,
+        client_id: &str,
+        line: String,
+        secret_tx: Option<SecretTx>,
+        now: Mono,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
+        let mode = human_console_mode(&line, self.path_flavor)
+            .as_str()
+            .to_string();
         let bytes = line.len();
         let req = SubmitReq {
             session_id: self.sid.clone(),
@@ -678,6 +1018,7 @@ impl SessionCore {
             completion_regex: None,
             expect_reboot: false,
             trusted_human: true,
+            secret_tx,
             origin: SubmitOrigin::HumanConsole {
                 client_id: client_id.to_string(),
             },
@@ -692,6 +1033,7 @@ impl SessionCore {
                 self.note_tick_close_interactive(&admitted.queued);
                 self.queue.push(admitted.queued, &self.deps.registry);
                 fx.extend(self.start_next(now));
+                true
             }
             Err(result) => {
                 let code = result.get("error_code").and_then(PyValue::as_str).unwrap_or("");
@@ -701,6 +1043,7 @@ impl SessionCore {
                         self.profile.com
                     )));
                 }
+                false
             }
         }
     }
@@ -974,6 +1317,7 @@ impl SessionCore {
 
     /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉全部 console。
     pub(super) fn human_phase1(&mut self, kind: &StopKind, fx: &mut Vec<Effect>) {
+        self.deps.fence.with(|f| f.login_probe_guard = None);
         self.revoke_replay();
         self.deps.fence.with(|f| f.replay_auth = None);
         self.human.replay_hold = None;

@@ -275,8 +275,18 @@ pub enum FakeWriteStep {
     Accept(usize),
     /// 接受 n bytes 後回 `Completed(n)` 加 error。
     AcceptThenError(usize, PalError),
+    /// 接受 n bytes 後先暫停，再回 `Completed(n)` 加 error，供 reader／TX 結算交錯測試。
+    AcceptThenErrorPause(usize, PalError),
     /// 回 `TxOutcome::Unknown { confirmed }` 加 error。
     Unknown { confirmed: usize, error: PalError },
+    /// 提交 confirmed bytes 後先暫停，再回 `Unknown`，供 reader／TX 結算交錯測試。
+    UnknownPause { confirmed: usize, error: PalError },
+    /// 提交指定 bytes 後先暫停，再回報較短的 confirmed 前綴與 `Unknown`，模擬實際送出但結果不明的尾段。
+    UnknownPauseAfterSubmit {
+        confirmed: usize,
+        submitted: usize,
+        error: PalError,
+    },
     /// 經 gate 提交後（已交 OS、in_flight 已設）於 gate 外阻塞直到 `CancelToken::cancel`，回 `Completed(accept_before_cancel)`。
     BlockUntilCancel { accept_before_cancel: usize },
     /// 經 gate 提交後於 gate 外阻塞直到 `FakeDevice::release_block`（模擬 D-state；不持 Fence 鎖）。
@@ -310,6 +320,9 @@ pub(crate) struct FakeDeviceInner {
     closes: AtomicUsize,
     writes: AtomicUsize,
     os_submits: AtomicUsize,
+    rx_bytes_read: AtomicUsize,
+    zero_timeout_reads: AtomicUsize,
+    rx_reads_held: AtomicBool,
     blocked_release: AtomicBool,
     /// P6 Task 6：`BlockForever` 正在 gate 外阻塞（`wait_blocked` 讀取）。
     blocked_now: AtomicBool,
@@ -355,6 +368,9 @@ impl FakeDeviceInner {
             closes: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             os_submits: AtomicUsize::new(0),
+            rx_bytes_read: AtomicUsize::new(0),
+            zero_timeout_reads: AtomicUsize::new(0),
+            rx_reads_held: AtomicBool::new(false),
             blocked_release: AtomicBool::new(false),
             blocked_now: AtomicBool::new(false),
             loopback: Mutex::new(None),
@@ -458,6 +474,32 @@ fn do_pause(inner: &FakeDeviceInner) {
 
     let mut p = inner.paused.lock().unwrap_or_else(|e| e.into_inner());
     *p = false;
+}
+
+fn do_pause_or_cancel(inner: &FakeDeviceInner, cancel: &CancelToken) -> bool {
+    let mut paused = inner.paused.lock().unwrap_or_else(|e| e.into_inner());
+    *paused = true;
+    inner.paused_cond.notify_all();
+    drop(paused);
+
+    let mut released = inner
+        .pause_released
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while !*released && !cancel.is_cancelled() {
+        let (guard, _) = inner
+            .pause_released_cond
+            .wait_timeout(released, Duration::from_millis(10))
+            .unwrap_or_else(|e| e.into_inner());
+        released = guard;
+    }
+    let cancelled = !*released && cancel.is_cancelled();
+    *released = false;
+    drop(released);
+
+    let mut paused = inner.paused.lock().unwrap_or_else(|e| e.into_inner());
+    *paused = false;
+    cancelled
 }
 
 /// 記憶體序列埠後端：以路徑鍵控的虛擬裝置表。
@@ -618,6 +660,20 @@ impl FakeDevice {
         self.inner.cond.notify_all();
     }
 
+    /// 暫停 fake reader 消耗 RX queue 中的 bytes，供受控 buffer 交錯測試使用。
+    pub fn hold_rx_reads(&self) {
+        let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.rx_reads_held.store(true, Ordering::SeqCst);
+        self.inner.cond.notify_all();
+    }
+
+    /// 解除 RX read barrier，喚醒 fake reader。
+    pub fn release_rx_reads(&self) {
+        let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.rx_reads_held.store(false, Ordering::SeqCst);
+        self.inner.cond.notify_all();
+    }
+
     /// 模擬對端關閉（reader 讀完剩餘資料後回 `Ok(ReadOutcome::Eof)`）。
     pub fn close_peer(&self) {
         self.inner.peer_closed.store(true, Ordering::SeqCst);
@@ -628,6 +684,33 @@ impl FakeDevice {
     /// Fake reader 已觀察到的 EOF 次數（供同步測試使用）。
     pub fn eof_reads(&self) -> usize {
         self.inner.eof_reads.load(Ordering::SeqCst)
+    }
+
+    /// Fake reader 已從 RX queue 消耗的 byte 數，供測試逐次確認讀取邊界。
+    pub fn rx_bytes_read(&self) -> usize {
+        self.inner.rx_bytes_read.load(Ordering::SeqCst)
+    }
+
+    /// `Duration::ZERO` 的 reader 呼叫數；受控排空測試用來確認 writer 已送出 drain request。
+    pub fn zero_timeout_read_count(&self) -> usize {
+        self.inner.zero_timeout_reads.load(Ordering::SeqCst)
+    }
+
+    /// 等待 reader 開始下一個 zero-timeout drain read。
+    pub fn wait_for_zero_timeout_read_after(&self, previous: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.zero_timeout_read_count() <= previous {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Fake reader 尚未消耗的 RX queue 長度，供受控 buffer 交錯測試使用。
+    pub fn rx_bytes_pending(&self) -> usize {
+        self.inner.rx.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Fake reader 已觀察到的讀取錯誤次數（供同步測試使用）。
@@ -642,7 +725,7 @@ impl FakeDevice {
         self.inner.cond.notify_all();
     }
 
-    /// 只含已「確認寫出」的 bytes；讀後清空。
+    /// fake OS 實際收到的 bytes（包含 Unknown 結果中已提交但未確認的尾段）；讀後清空。
     pub fn take_tx(&self) -> Vec<u8> {
         let mut tx = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
         let out = tx.clone();
@@ -655,12 +738,12 @@ impl FakeDevice {
         out
     }
 
-    /// 已「確認寫出」的 bytes 長度（不清空、不動 loopback／tx_match 游標；P6 審查 sol 補審 Medium）。
+    /// fake OS 收到的 bytes 長度（不清空、不動 loopback／tx_match 游標；P6 審查 sol 補審 Medium）。
     pub fn tx_len(&self) -> usize {
         self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// 已「確認寫出」bytes 中 `from` 之後的副本（不清空）。
+    /// fake OS 收到的 bytes 中 `from` 之後的副本（不清空）。
     pub fn tx_since(&self, from: usize) -> Vec<u8> {
         let tx = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
         tx.get(from..).map(<[u8]>::to_vec).unwrap_or_default()
@@ -670,6 +753,15 @@ impl FakeDevice {
     pub fn script_write(&self, steps: Vec<FakeWriteStep>) {
         let mut s = self.inner.steps.lock().unwrap_or_else(|e| e.into_inner());
         s.extend(steps);
+    }
+
+    /// 丟棄尚未消耗的寫入腳本，供受控暫停測試在實際 TX 前清理。
+    pub fn clear_write_script(&self) {
+        self.inner
+            .steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// P6 Task 9：loopback——之後確認寫出的每個 byte 立即回送為 RX。
@@ -995,6 +1087,9 @@ impl SerialReader for FakeSerialReader {
         buf: &mut [u8],
         timeout: Option<Duration>,
     ) -> Result<ReadOutcome, ReadError> {
+        if timeout == Some(Duration::ZERO) {
+            self.inner.zero_timeout_reads.fetch_add(1, Ordering::SeqCst);
+        }
         let start = std::time::Instant::now();
         let mut guard = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1004,6 +1099,21 @@ impl SerialReader for FakeSerialReader {
                     5,
                     "[Errno 5] Input/output error",
                 )));
+            }
+            if self.inner.rx_reads_held.load(Ordering::SeqCst) {
+                if timeout == Some(Duration::ZERO) {
+                    self.inner.woken.store(false, Ordering::SeqCst);
+                    return Ok(ReadOutcome::Woken);
+                }
+                let remaining = timeout
+                    .map(|d| d.saturating_sub(start.elapsed()))
+                    .unwrap_or(Duration::from_millis(1));
+                let pause = remaining.min(Duration::from_millis(1));
+                drop(guard);
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+                return Ok(ReadOutcome::TimedOut);
             }
             if self.inner.woken.swap(false, Ordering::SeqCst) {
                 return Ok(ReadOutcome::Woken);
@@ -1015,6 +1125,7 @@ impl SerialReader for FakeSerialReader {
                     for b in &mut buf[..n] {
                         *b = rx.pop_front().unwrap();
                     }
+                    self.inner.rx_bytes_read.fetch_add(n, Ordering::SeqCst);
                     return Ok(ReadOutcome::Data(n));
                 }
             }
@@ -1284,7 +1395,12 @@ impl SerialWriter for FakeSerialWriter {
                     };
                 }
 
-                do_pause(&self.inner);
+                if do_pause_or_cancel(&self.inner, cancel) {
+                    return TxResult {
+                        outcome: TxOutcome::Completed(committed),
+                        error: Some(PalError::cancelled()),
+                    };
+                }
 
                 let remaining = &data[committed..];
                 if remaining.is_empty() {
@@ -1401,6 +1517,43 @@ impl SerialWriter for FakeSerialWriter {
                     },
                 }
             }
+            FakeWriteStep::AcceptThenErrorPause(n, err) => {
+                let to_accept = n.min(data.len());
+                let mut committed = 0;
+                let submit_res = gate.submit(&mut || {
+                    self.inner.os_submits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(hook) = self
+                        .inner
+                        .on_os_submit_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        hook();
+                    }
+                    self.inner
+                        .tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&data[..to_accept]);
+                    check_tx_triggers_and_matches(&self.inner);
+                    committed = to_accept;
+                    SubmitStep::Accepted(to_accept)
+                });
+                match submit_res {
+                    Ok(_) => {
+                        do_pause(&self.inner);
+                        TxResult {
+                            outcome: TxOutcome::Completed(committed),
+                            error: Some(err),
+                        }
+                    }
+                    Err(SubmitRevoked) => TxResult {
+                        outcome: TxOutcome::NotSubmitted,
+                        error: None,
+                    },
+                }
+            }
             FakeWriteStep::Unknown { confirmed, error } => {
                 let to_accept = confirmed.min(data.len());
                 let submit_res = gate.submit(&mut || {
@@ -1431,6 +1584,95 @@ impl SerialWriter for FakeSerialWriter {
                         outcome: TxOutcome::Unknown { confirmed },
                         error: Some(error),
                     },
+                    Err(SubmitRevoked) => TxResult {
+                        outcome: TxOutcome::NotSubmitted,
+                        error: None,
+                    },
+                }
+            }
+            FakeWriteStep::UnknownPause { confirmed, error } => {
+                let to_accept = confirmed.min(data.len());
+                let submit_res = gate.submit(&mut || {
+                    self.inner.os_submits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(hook) = self
+                        .inner
+                        .on_os_submit_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        hook();
+                    }
+                    if to_accept > 0 {
+                        self.inner
+                            .tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&data[..to_accept]);
+                        check_tx_triggers_and_matches(&self.inner);
+                        SubmitStep::Accepted(to_accept)
+                    } else {
+                        SubmitStep::Pending
+                    }
+                });
+                match submit_res {
+                    Ok(_) => {
+                        do_pause(&self.inner);
+                        TxResult {
+                            outcome: TxOutcome::Unknown { confirmed },
+                            error: Some(error),
+                        }
+                    }
+                    Err(SubmitRevoked) => TxResult {
+                        outcome: TxOutcome::NotSubmitted,
+                        error: None,
+                    },
+                }
+            }
+            FakeWriteStep::UnknownPauseAfterSubmit {
+                confirmed,
+                submitted,
+                error,
+            } => {
+                assert!(
+                    submitted <= data.len(),
+                    "UnknownPauseAfterSubmit 實際提交長度超過請求長度"
+                );
+                assert!(
+                    confirmed <= submitted,
+                    "UnknownPauseAfterSubmit confirmed 前綴不可超過實際提交長度"
+                );
+                let submit_res = gate.submit(&mut || {
+                    self.inner.os_submits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(hook) = self
+                        .inner
+                        .on_os_submit_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        hook();
+                    }
+                    if submitted > 0 {
+                        self.inner
+                            .tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&data[..submitted]);
+                        check_tx_triggers_and_matches(&self.inner);
+                        SubmitStep::Accepted(submitted)
+                    } else {
+                        SubmitStep::Pending
+                    }
+                });
+                match submit_res {
+                    Ok(_) => {
+                        do_pause(&self.inner);
+                        TxResult {
+                            outcome: TxOutcome::Unknown { confirmed },
+                            error: Some(error),
+                        }
+                    }
                     Err(SubmitRevoked) => TxResult {
                         outcome: TxOutcome::NotSubmitted,
                         error: None,

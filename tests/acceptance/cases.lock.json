@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-11-25.1",
+  "cases_revision": "2026-11-29.1",
   "sets": {
     "stage0": [
       "brcm-01-login-flow",
@@ -160,6 +160,7 @@
       "f4-activity-classification",
       "f4-background-result-tail-consistent",
       "f4-interactive-line-cmd-defined",
+      "f4-usb-fast-reattach",
       "f6-two-boards-no-starvation",
       "f7-binary-roundtrip-md5",
       "f7-larger-file-not-truncated",
@@ -332,6 +333,7 @@
       "f4-activity-classification",
       "f4-background-result-tail-consistent",
       "f4-interactive-line-cmd-defined",
+      "f4-usb-fast-reattach",
       "f5-console-peer-gone-recycled",
       "f5-deferred-bytes-flushed",
       "f5-deferred-dropped-after-reboot",
@@ -1927,6 +1929,18 @@
       "daemon_slice": "2.2",
       "cli_stage": "1A",
       "stage0_required": true
+    },
+    "f4-usb-fast-reattach": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.1",
+      "cli_stage": "1A",
+      "stage0_required": false
     },
     "f5-console-peer-gone-recycled": {
       "suite": "regression",

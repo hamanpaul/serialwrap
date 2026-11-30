@@ -14,7 +14,7 @@ use sw_proto::constants::{HUMAN_ACTIVE_WINDOW_S, PASSTHROUGH_READY_QUIET_S};
 use sw_proto::pycompat::{clean_text, py_round, strftime_local, uuid4_dashed, uuid4_hex, PyErr};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::valid_completion_regex;
+use sw_proto::pyre::{PyFlags, PyRegex, compile, valid_completion_regex};
 
 use crate::admission::AdmissionTicket;
 use crate::arbiter::{
@@ -52,6 +52,8 @@ use crate::Mono;
 mod console;
 /// P8 Task 6：`file.push`／`file.pull` 的閘門、前景槽與結果收斂（分檔，見 `session_core/file_xfer.rs`）。
 mod file_xfer;
+#[cfg(feature = "test-fakes")]
+pub use console::ConsoleInputClassificationProbe;
 /// P8 Task 8：FLASHING 仲裁（分檔，見 `session_core/flash.rs`）。
 mod flash;
 /// P6 Task 7：interactive lease 差量（分檔，見 `session_core/lease_p6.rs`）。
@@ -374,6 +376,8 @@ pub enum Effect {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// 交 manager 依 Python `_spawn_attach` 重新 attach（開埠前再解析 pin／fallback 偵測）；
     /// manager 完成後以 `DeviceAttached` 回送（審查 F61／F62）。
@@ -389,6 +393,8 @@ pub enum Effect {
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
+        password_regex: Option<Arc<PyRegex>>,
+        unlock_env: Option<String>,
     },
     /// S2-PAR-wp510r R3（設計 C5、C6）：停止（release、bind、shutdown、clear、拔除、改指）作用於本 session 的帳本紀錄：
     /// `Held` 轉 Closing 交關閉工作者，`Taken` 寫入取消標記，executor 以立即回饋 `CustodyClaimed` 回報結果。
@@ -615,6 +621,7 @@ pub struct PublicCtx {
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
+    password_regex: Option<Arc<PyRegex>>,
     /// 最近一次發布到 fence 的 `foreground_busy`（P7 Task 16-wire）。
     published_foreground_busy: bool,
     sid: String,
@@ -687,6 +694,10 @@ pub struct SessionCore {
     device_present: bool,
     /// P7 Task 5：readiness reprobe 進度（`reprobe_attempts`／`next_reprobe_at`／`reprobe_exhausted`、single-flight）。
     reprobe: crate::reprobe::ReprobeState,
+    /// i300 使用共用 reprobe 預算後，release／clear 取消等待但不得重置該預算。
+    i300_retry_budget_active: bool,
+    /// i300 的開埠在途標記；延遲完成仍受既有世代與生命週期屏障約束。
+    pending_not_found_retry: Option<PendingNotFoundRetry>,
     /// P7 Task 6 接線：login run 啟動當下的 RX 總 bytes（Python `_bridge_rx_total(bridge)` 的 `rx_before`）。
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
@@ -771,8 +782,10 @@ pub struct SessionCore {
     force_poll_after_clear: Vec<u64>,
     /// self-test 的外部觀測注入（RELEASED holder 掃描、哨兵 PTY 存活）。
     self_test_probes: SelfTestProbes,
-    /// 最近一筆 RX 的 WAL seq（capture `last_seq`）。
-    last_rx_wal_seq: u64,
+    /// 已由 actor 結算的最後一筆 RX watermark；Tick 需先確認 reader watermark 不超過此值。
+    last_rx_dispatched: (u64, u64),
+    /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
+    capture_finalize_pending: bool,
     pending_release: Option<PendingRelease>,
     pending_auto_login: bool,
     shutdown_requested: bool,
@@ -920,6 +933,14 @@ struct PendingAttach {
     placeholder: Option<PlaceholderAttach>,
 }
 
+/// issue 300 的一次自動開埠；只用於把屏障拒絕還原成未消耗預算。
+struct PendingNotFoundRetry {
+    generation: u64,
+    last_error: String,
+    reprobe_before: crate::reprobe::ReprobeState,
+    retry_active_before: bool,
+}
+
 /// S2-PAR-wp510r R5：佔位 W1 的開埠在途狀態（`PendingAttach::placeholder`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlaceholderAttach {
@@ -1031,8 +1052,17 @@ enum RetiredReceipt {
 impl SessionCore {
     pub fn new(profile: SessionProfile, profile_source: &str, deps: CoreDeps) -> SessionCore {
         let sid = format!("{}:{}", profile.template.profile_name, profile.com);
+        let password_regex = (!profile.template.password_regex.is_empty())
+            .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
+            .flatten()
+            .map(Arc::new);
+        deps.rx.set_password_prompt_matcher(
+            password_regex.clone(),
+            profile.template.console_unlock_env.clone(),
+        );
         SessionCore {
             profile,
+            password_regex,
             published_foreground_busy: false,
             sid,
             binding_generation: 0,
@@ -1076,6 +1106,8 @@ impl SessionCore {
             device_delivery_validator: None,
             device_present: false,
             reprobe: crate::reprobe::ReprobeState::default(),
+            i300_retry_budget_active: false,
+            pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
@@ -1124,7 +1156,8 @@ impl SessionCore {
             next_force_id: 0,
             force_poll_after_clear: Vec::new(),
             self_test_probes: SelfTestProbes::default(),
-            last_rx_wal_seq: 0,
+            last_rx_dispatched: (0, 0),
+            capture_finalize_pending: false,
             pending_release: None,
             pending_auto_login: false,
             shutdown_requested: false,
@@ -1323,6 +1356,15 @@ impl SessionCore {
         }
 
         self.dispatch_with_handoff(ev, now)
+    }
+
+    /// 測試用（`test-fakes`）：快照 actor 持有的 human TX lane 是否已清空。
+    #[cfg(feature = "test-fakes")]
+    pub fn human_tx_lane_snapshot_for_test(&self) -> (bool, bool) {
+        (
+            self.human.lane.backlog_is_empty(),
+            self.human.lane.in_flight().is_none(),
+        )
     }
 
     fn dispatch_with_handoff(&mut self, ev: MailboxItem, now: Mono) -> Effects {
@@ -1556,6 +1598,7 @@ impl SessionCore {
                 if by_id == self.profile.device_by_id {
                     self.device_present = false;
                     self.known_real_path = None;
+                    self.cancel_not_found_retry();
                 }
                 // P8 Task 9（編排者裁決 2026-11-08）：manager 已標 flash-critical、ProbeStart 尚未到時對齊 Python 略過。
                 // P8 Task 8（SC-32）：Probe／FLASHING 期間延後到 flash 結束後再 reconcile（#83 RACE-2）。
@@ -1713,11 +1756,14 @@ impl SessionCore {
             }
             MailboxItem::Data(DataEvent::UartRxChunk {
                 epoch,
-                rx_seq: _,
+                rx_seq,
+                received_at,
                 wal_seq,
                 bytes,
             }) => {
-                effects.0.extend(self.rx_chunk(epoch, &bytes, wal_seq, now));
+                effects
+                    .0
+                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
@@ -1742,6 +1788,8 @@ impl SessionCore {
                     .0
                     .extend(self.console_disconnected(&client_id, client_lifetime));
             }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Data(DataEvent::TestBarrier { .. }) => {}
             MailboxItem::Control(ControlEvent::ConsoleConnected {
                 client_id,
                 client_lifetime,
@@ -1765,6 +1813,14 @@ impl SessionCore {
             }
             MailboxItem::Control(ControlEvent::HumanTxCompleted { tag, report }) => {
                 effects.0.extend(self.human_tx_completed(tag, report, now));
+            }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) => {
+                let _ = reply.try_send(crate::mailbox::HumanLaneSnapshot::default());
+            }
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(ControlEvent::TestHumanLaneSeed { reply, .. }) => {
+                let _ = reply.try_send(false);
             }
             // P8 Task 8 FLASHING 仲裁（`session_core/flash.rs`）。
             MailboxItem::Control(ControlEvent::FlashSyncProbeStart { probe_id, reply }) => {
@@ -2176,6 +2232,19 @@ impl SessionCore {
     /// Two-Phase Drain 第一階段的發起點（Task 12；SC-04、arch §5.5）：`kind` 與 `waiter` 凍結簽章（P6 07 計畫依此呼叫）。
     pub fn begin_stop(&mut self, kind: StopKind, waiter: Option<Reply>, now: Mono) -> Effects {
         let mut effects = Effects(Vec::new());
+        if matches!(
+            kind,
+            StopKind::Release
+                | StopKind::Shutdown
+                | StopKind::Removed
+                | StopKind::Rebound
+                | StopKind::Bind
+                | StopKind::Clear
+        ) {
+            self.cancel_not_found_retry();
+        }
+        self.capture_finalize_pending = false;
+        self.deps.rx.cancel_pending_reader_finalize();
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
         }
@@ -2668,7 +2737,7 @@ impl SessionCore {
                     // `_detach_session_locked`（`:2705-2707`）無條件寫 `detached_at`（原本已是 DETACHED 也寫；
                     // `set_state` 同狀態不寫）並重置 reprobe 進度，回覆前再 reset 一次。
                     self.detached_at = Some(self.wall_iso());
-                    crate::reprobe::reset(&mut self.reprobe);
+                    self.reset_reprobe_for_lifecycle();
                 }
                 StopKind::Removed => {
                     self.device_present = false;
@@ -2988,6 +3057,7 @@ impl SessionCore {
     /// Python `_mark_missing_devices_locked`：非 RELEASED、無 bridge（含 drain 中）時才標記。
     fn mark_missing_device(&mut self, now: Mono) {
         self.device_present = false;
+        self.cancel_not_found_retry();
         if self.state == SessionState::Released
             || self.generations.conn_epoch.is_some()
             || self.stop.is_some()
@@ -3063,6 +3133,40 @@ impl SessionCore {
         self.last_error = error;
         if detail.is_some() {
             self.last_error_detail = detail;
+        }
+    }
+
+    /// 重置共用預算；若 issue 300 開埠仍在途，更新屏障拒絕時要還原的快照，但保留該作業身分到終態。
+    fn reset_reprobe_budget(&mut self) {
+        crate::reprobe::reset(&mut self.reprobe);
+        self.i300_retry_budget_active = false;
+        if let Some(retry) = self.pending_not_found_retry.as_mut() {
+            retry.reprobe_before = self.reprobe.clone();
+            retry.retry_active_before = self.i300_retry_budget_active;
+        }
+    }
+
+    /// 重置預算並清除在途身分。只供確定要取消／結束該作業的路徑使用。
+    fn reset_reprobe_progress(&mut self) {
+        self.reset_reprobe_budget();
+        self.pending_not_found_retry = None;
+    }
+
+    /// Clear／release 沿用既有語意；若本 session 已使用 i300 預算或仍有開埠在途，只取消等待並保留共用次數。
+    fn reset_reprobe_for_lifecycle(&mut self) {
+        if self.i300_retry_budget_active || self.pending_not_found_retry.is_some() {
+            crate::reprobe::cancel_pending(&mut self.reprobe);
+            self.pending_not_found_retry = None;
+        } else {
+            self.reset_reprobe_budget();
+        }
+    }
+
+    /// 停止、拔除或改綁時取消等待／在途標記，但不清除已消耗的 reprobe 預算。
+    fn cancel_not_found_retry(&mut self) {
+        if self.i300_retry_budget_active || self.pending_not_found_retry.is_some() {
+            crate::reprobe::cancel_pending(&mut self.reprobe);
+            self.pending_not_found_retry = None;
         }
     }
 
@@ -3715,6 +3819,14 @@ impl SessionCore {
                     .rx
                     .set_human_prompt_regex(&profile.template.prompt_regex);
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
+                self.password_regex = (!profile.template.password_regex.is_empty())
+                    .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
+                    .flatten()
+                    .map(Arc::new);
+                self.deps.rx.set_password_prompt_matcher(
+                    self.password_regex.clone(),
+                    profile.template.console_unlock_env.clone(),
+                );
                 self.profile = profile;
                 self.profile_source = profile_source;
                 let mut effects = Vec::new();
@@ -3853,12 +3965,8 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                match self.background.get_mut(&cmd_id) {
-                    Some(capture) => {
-                        let result = capture.result(from_chunk, limit, now);
-                        self.sync_bg(&cmd_id);
-                        result
-                    }
+                match self.background.get(&cmd_id) {
+                    Some(capture) => capture.result(from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -3870,7 +3978,7 @@ impl SessionCore {
                 limit,
             } => vec![Effect::Reply(
                 reply,
-                self.result_tail(&cmd_id, from_chunk, limit, now),
+                self.result_tail(&cmd_id, from_chunk, limit),
             )],
             // 其餘請求已於 `handle_request` 分派（GetState、Activity、Submit、Release 系列、AcceptCustody 等）。
             _ => vec![Effect::Reply(
@@ -4059,7 +4167,7 @@ impl SessionCore {
                 )];
             }
             self.set_last_error(None, None);
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
@@ -4100,7 +4208,7 @@ impl SessionCore {
                 }
                 self.set_state(SessionState::Attaching, now);
                 self.set_last_error(None, None);
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             // S1X-a-3（G13）：`device.attach` 遇單純 attach 進行中回 `{"ok":true,"session"}`
@@ -4108,6 +4216,7 @@ impl SessionCore {
             // （`:3384-3398`）的 drain 與在途 release 已由上方分支擋下；剩下 RELEASED（含自 RELEASED 開埠後 unreleased
             // 尚未落盤，Rust state 仍為 RELEASED）與 RELEASED 持久化未完成，仍屬 release 進行中。
             if self.state != SessionState::Released && !self.release_persist_pending {
+                self.reset_reprobe_budget();
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
@@ -4160,6 +4269,7 @@ impl SessionCore {
                 Ok(self.device_not_present_reply(&echo)),
             )];
         }
+        self.reset_reprobe_budget();
         let real_path = self
             .known_real_path
             .clone()
@@ -4198,6 +4308,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: !force,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -4255,6 +4367,12 @@ impl SessionCore {
                 // 一般開埠與 ClaimCustody 共用終態處理；bind 取消後不得再進登入。
                 self.custody_opening = self.open_real_path.is_some();
             }
+        }
+        if self.open_real_path.is_some() && self.pending_not_found_retry.is_some() {
+            // i300 重試開埠在途時，bind 必須取消該世代並等其終態；遲到成功只排空舊 handle，之後才提交新綁定。
+            self.pending_bind = Some(by_id);
+            self.pending_bind_persist = persist;
+            return self.begin_stop(StopKind::Bind, Some(reply), now).0;
         }
         if let Some(token) = self.external_attach {
             // 保管在途（出生即接管、`AcceptCustody`；設計 §3.1.4 bind「一律等到終態」）：取消本 session 的帳本紀錄並等到
@@ -4403,6 +4521,7 @@ impl SessionCore {
         waiters: Vec<Reply>,
         persist: bool,
     ) -> Vec<Effect> {
+        self.cancel_not_found_retry();
         if self.state == SessionState::Released {
             self.release_persist_pending = false;
             self.pending_release = None;
@@ -4488,6 +4607,11 @@ impl SessionCore {
         if self.state != SessionState::Detached && !awaiting {
             return Vec::new();
         }
+        if self.state == SessionState::Detached
+            && self.last_error.as_deref() == Some("ATTACH_FAILED:FileNotFoundError")
+        {
+            self.cancel_not_found_retry();
+        }
         self.device_present = true;
         self.known_real_path = Some(real_path.to_string());
         if self.close_unconfirmed() {
@@ -4525,6 +4649,8 @@ impl SessionCore {
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -4644,6 +4770,13 @@ impl SessionCore {
                     || !path_matches
                     || self.state != SessionState::Attaching && self.pending_attach.is_none()
                 {
+                    if self
+                        .pending_not_found_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.generation == self.open_generation)
+                    {
+                        self.pending_not_found_retry = None;
+                    }
                     let opened_path = opened.real_path.clone();
                     let mut effects = self.retire_opened_bridge(opened);
                     if let Some(pending) = self.pending_attach.take() {
@@ -4673,6 +4806,13 @@ impl SessionCore {
                     return effects;
                 }
 
+                if self
+                    .pending_not_found_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.generation == self.open_generation)
+                {
+                    self.pending_not_found_retry = None;
+                }
                 self.open_real_path = None;
                 if let Some(pending) = self.pending_attach.take() {
                     let id = self.next_commit();
@@ -4697,6 +4837,31 @@ impl SessionCore {
                     OpenFailure::CloseUnconfirmed(cause) => *cause,
                     other => other,
                 };
+                let retry_matches = self
+                    .pending_not_found_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.generation == self.open_generation);
+                if retry_matches
+                    && self.pending_open_stop.is_none()
+                    && (close_unconfirmed || matches!(failure, OpenFailure::CloseBlocked))
+                {
+                    let retry = self
+                        .pending_not_found_retry
+                        .take()
+                        .expect("符合世代的 i300 重試標記仍在");
+                    self.open_real_path = None;
+                    self.reprobe = retry.reprobe_before;
+                    self.i300_retry_budget_active = retry.retry_active_before;
+                    self.set_last_error(Some(retry.last_error), None);
+                    self.set_state(SessionState::Detached, now);
+                    return Vec::new();
+                }
+                if retry_matches {
+                    self.pending_not_found_retry = None;
+                    if !matches!(failure, OpenFailure::NotFound) {
+                        crate::reprobe::cancel_pending(&mut self.reprobe);
+                    }
+                }
                 if close_unconfirmed && self.pending_open_stop.is_some() {
                     // wp510 第五次整包審查 High：handle 未確認關閉時不得以後續的一般開埠錯誤完成排空。
                     self.open_real_path = None;
@@ -4727,6 +4892,13 @@ impl SessionCore {
                     self.attach_open_failed(pending, failure, failure_error, now)
                 } else if self.state == SessionState::Attaching {
                     self.set_last_error(Some(failure_error), None);
+                    if self.device_present
+                        && !self.profile.device_by_id.is_empty()
+                        && self.last_error.as_deref()
+                            == Some("ATTACH_FAILED:FileNotFoundError")
+                    {
+                        self.i300_retry_budget_active = true;
+                    }
                     self.attached_real_path = None;
                     self.open_real_path = None;
                     self.set_state(SessionState::Detached, now);
@@ -4837,7 +5009,7 @@ impl SessionCore {
         };
         if pending.session_attach {
             self.set_last_error(None, None);
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_budget();
             self.credentials_warned = false;
             self.set_state(SessionState::Attaching, now);
             return vec![Effect::Reply(pending.reply, Ok(self.ok_session(now)))];
@@ -4922,6 +5094,15 @@ impl SessionCore {
                     .collect(),
             );
         }
+        if pending.kind == StopKind::Bind {
+            self.open_real_path = None;
+            let target = self
+                .pending_bind
+                .take()
+                .expect("i300 bind 收尾需保留待提交的目標綁定");
+            let persist = std::mem::take(&mut self.pending_bind_persist);
+            return self.apply_bind(target, now, pending.waiters, persist);
+        }
         self.attached_real_path = None;
         self.generations.conn_epoch = None;
         self.queue_registered = false;
@@ -4936,7 +5117,7 @@ impl SessionCore {
             StopKind::Rebound => self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None),
             StopKind::IoError if !self.pending_auto_login => self.set_last_error(None, None),
             StopKind::Clear => {
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_for_lifecycle();
                 if let Some(token) = pending.custody_clear_token {
                     if self.device_present && !self.shutdown_requested {
                         self.set_last_error(None, None);
@@ -5701,6 +5882,8 @@ impl SessionCore {
             token,
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }
     }
 
@@ -6009,6 +6192,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::Attach,
@@ -6135,6 +6319,30 @@ impl SessionCore {
         }
     }
 
+    /// BC-20：限制同一 bridge 上的人類 TX，憑證綁定登入 run、epoch 與 FSM 世代。
+    fn begin_login_probe_guard(&self, epoch: u64, fsm_gen: u64) {
+        self.deps
+            .fence
+            .with(|f| f.login_probe_guard = Some((epoch, fsm_gen)));
+    }
+
+    /// 僅由相同 run 收回保護；舊完成事件不得解除較新的 run。
+    fn finish_login_probe_guard(&mut self, epoch: u64, fsm_gen: u64, now: Mono) -> Vec<Effect> {
+        let released = self.deps.fence.with(|f| {
+            if f.login_probe_guard == Some((epoch, fsm_gen)) {
+                f.login_probe_guard = None;
+                true
+            } else {
+                false
+            }
+        });
+        if released {
+            self.route_login_probe_deferred(now)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn login_finished(
         &mut self,
         epoch: u64,
@@ -6166,7 +6374,7 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|run| run.epoch == epoch && run.kind == LoginRunKind::RebootRecovery)
         {
-            return self.reboot_login_finished(epoch, result, now);
+            return self.reboot_login_finished(epoch, fsm_gen, result, now);
         }
         let reprobe = self
             .login_run
@@ -6195,6 +6403,7 @@ impl SessionCore {
                 for (reply, kind) in waiters {
                     effects.extend(self.reprobe_existing_bridge(reply, kind, now));
                 }
+                effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
                 return effects;
             }
         }
@@ -6208,7 +6417,7 @@ impl SessionCore {
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
             if self.state != SessionState::Attached {
-                return Vec::new();
+                return self.finish_login_probe_guard(epoch, fsm_gen, now);
             }
         } else if self.state != SessionState::Attaching
             || !self.login_run.as_ref().is_some_and(|run| {
@@ -6217,7 +6426,7 @@ impl SessionCore {
         {
             // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
             // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
-            return Vec::new();
+            return self.finish_login_probe_guard(epoch, fsm_gen, now);
         }
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
@@ -6254,7 +6463,7 @@ impl SessionCore {
                     self.pending_auto_login = false;
                 }
                 // `_reset_reprobe_progress_locked`（READY 轉移點）。
-                crate::reprobe::reset(&mut self.reprobe);
+                self.reset_reprobe_progress();
                 self.confirm_ready();
                 effects.push(Effect::Notify(ManagerNote::SessionReady {
                     sid: self.sid.clone(),
@@ -6284,12 +6493,19 @@ impl SessionCore {
                 self.set_state(SessionState::Attached, now);
             }
             crate::login_fsm::LoginOutcome::Failed(error) => {
-                let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
+                let (error, detail) =
+                    self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
+                let retain_bridge = !reprobe
+                    && crate::login_fsm::retains_bridge_after_attach_failure(&error);
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
                     // `_probe_existing_bridge`：ensure_ready 失敗仍停 ATTACHED（不 drain）。
                     self.last_probe_at = Some(self.wall_iso());
+                    self.set_state(SessionState::Attached, now);
+                } else if retain_bridge {
+                    // BC-20：只保留核准的 readiness 終態；有效初次 attach run 已核對 epoch，沿用同一 bridge。
+                    self.adopt_bridge(now);
                     self.set_state(SessionState::Attached, now);
                 } else {
                     // `_attach_by_id`：ensure_ready 失敗 → 關 bridge、DETACHED（05 T5）。
@@ -6302,6 +6518,7 @@ impl SessionCore {
         for (waiter, kind) in waiters {
             effects.extend(self.reprobe_reply(waiter, kind, now));
         }
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
     }
 
@@ -6368,6 +6585,16 @@ impl SessionCore {
             }
             return self.reprobe_reply(reply, kind, now);
         }
+        if self.foreground.is_some()
+            || self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+        {
+            // 不以 LoginProbe 與尚未結算的人類寫入／回放競爭。
+            return self.reprobe_reply(reply, kind, now);
+        }
+        // 只有實際開始人工 probe 才算有效介入；quiet／boot-evidence 擋下時保留原重探預算。
+        self.reset_reprobe_progress();
         // `_begin_login_run_locked`：新登入世代，舊 run 的 TX 由 fence FsmMismatch 撤銷。
         self.begin_login_generation(now);
         let (plan, _) = self.choose_plan(false, false);
@@ -6386,6 +6613,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::Reprobe,
@@ -6401,13 +6629,30 @@ impl SessionCore {
         }
     }
 
-    fn rx_chunk(&mut self, epoch: u64, bytes: &[u8], wal_seq: u64, now: Mono) -> Vec<Effect> {
-        if self.generations.conn_epoch != Some(epoch) || bytes.is_empty() {
+    fn rx_chunk(
+        &mut self,
+        epoch: u64,
+        rx_seq: u64,
+        bytes: &[u8],
+        wal_seq: u64,
+        received_at: Mono,
+        now: Mono,
+    ) -> Vec<Effect> {
+        self.deps.rx.observe_received_sequence(rx_seq);
+        self.last_rx_dispatched = self.last_rx_dispatched.max((epoch, rx_seq));
+        if self.generations.conn_epoch != Some(epoch) {
+            return Vec::new();
+        }
+        // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
+        self.finalize_background_captures(received_at, Some(rx_seq));
+        if bytes.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
+            }
             return Vec::new();
         }
         self.last_rx_mono = now;
         self.last_rx_at = Some(self.wall_iso());
-        self.last_rx_wal_seq = wal_seq;
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
         self.transport_stall_warned = false;
         let chunk = clean_text(&String::from_utf8_lossy(bytes));
@@ -6417,15 +6662,24 @@ impl SessionCore {
                 self.quiet_since = Some(now);
             }
             if !chunk.is_empty() {
-                self.capture_rx(&chunk, wal_seq, now);
+                self.capture_rx(&chunk, wal_seq, received_at);
+            }
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
+            if self.capture_finalize_pending {
+                self.finalize_due_background_captures(received_at);
+            }
             return Vec::new();
         }
         let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
-        self.capture_rx(&chunk, wal_seq, now);
+        self.capture_rx(&chunk, wal_seq, received_at);
+        if self.capture_finalize_pending {
+            self.finalize_due_background_captures(received_at);
+        }
         match transition {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
@@ -6507,7 +6761,9 @@ impl SessionCore {
         let refused = LoginOutcome::Aborted(LoginAbort::Refused(FenceReject::Quiet));
         match kind {
             LoginRunKind::AutoReprobe => self.auto_reprobe_finished(epoch, run_gen, refused, now),
-            LoginRunKind::RebootRecovery => self.reboot_login_finished(epoch, refused, now),
+            LoginRunKind::RebootRecovery => {
+                self.reboot_login_finished(epoch, run_gen, refused, now)
+            }
             LoginRunKind::Attach | LoginRunKind::Reprobe => {
                 let run = self.login_run.take().expect("已確認 login run 存在");
                 if run.kind == LoginRunKind::Attach && self.state == SessionState::Attaching {
@@ -6521,6 +6777,7 @@ impl SessionCore {
                 for (waiter, waiter_kind) in run.waiters {
                     effects.extend(self.reprobe_reply(waiter, waiter_kind, now));
                 }
+                effects.extend(self.finish_login_probe_guard(epoch, run_gen, now));
                 effects
             }
         }
@@ -6624,6 +6881,11 @@ impl SessionCore {
         let Some(run) = self.login_run.take() else {
             return Vec::new();
         };
+        self.deps.fence.with(|f| {
+            if f.login_probe_guard == Some((run.epoch, run.fsm_gen)) {
+                f.login_probe_guard = None;
+            }
+        });
         match run.kind {
             LoginRunKind::AutoReprobe => self.reprobe.inflight = false,
             LoginRunKind::RebootRecovery => {
@@ -6649,6 +6911,7 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
+        self.finalize_due_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -6680,6 +6943,7 @@ impl SessionCore {
                 now.saturating_sub(since) as f64 / 1_000_000_000.0 >= PASSTHROUGH_READY_QUIET_S
             })
         {
+            self.reset_reprobe_progress();
             self.set_last_error(None, None);
             self.set_state(SessionState::Ready, now);
             self.last_ready_at = Some(self.wall_iso());
@@ -6717,11 +6981,41 @@ impl SessionCore {
             return Vec::new();
         }
         self.sync_tcp_console_lease(now);
+        if self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+        {
+            // 尚有人類 TX／回放未結算時，不排入自動 probe，也不提前移動退避期限。
+            return Vec::new();
+        }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
         let state = self.state.as_str();
         let last_error = self.last_error.clone();
+        let i300_retry_candidate = state == "DETACHED"
+            && !self.profile.device_by_id.is_empty()
+            && self.device_present
+            && last_error.as_deref() == Some("ATTACH_FAILED:FileNotFoundError");
+        if i300_retry_candidate
+            && (probe_busy
+                || self.external_attach.is_some()
+                || self.external_offer_pending
+                || self.custody_opening
+                || !self.retired_drains.is_empty()
+                || self.reopen_after_retired
+                || self.reattach_pending
+                || self.pending_commit.is_some()
+                || self.pending_bind_commit.is_some()
+                || self.close_unconfirmed()
+                || self.handoff_frozen()
+                || self.known_real_path.is_none())
+        {
+            // i300 只增加資格，不得繞過任何既有開埠屏障；這些條件成立時不進 prepare，因而不消耗重試次數。
+            return Vec::new();
+        }
+        let reprobe_before = i300_retry_candidate.then(|| self.reprobe.clone());
+        let retry_active_before = self.i300_retry_budget_active;
         // Python `_human_active_locked`（`session_manager.py:2141-2156`）：bridge、human lease、外部 peer、
         // interactive owner 相符、且最近輸入在 60 s 視窗內，五項須同時成立。`lease_context` 的輸出不變。
         let human_active_window_ns = (HUMAN_ACTIVE_WINDOW_S * 1_000_000_000.0) as u64;
@@ -6789,12 +7083,24 @@ impl SessionCore {
                 }
                 self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
                 self.open_generation = self.generations.fsm_gen;
+                if i300_retry_candidate {
+                    self.i300_retry_budget_active = true;
+                    self.pending_not_found_retry = Some(PendingNotFoundRetry {
+                        generation: self.open_generation,
+                        last_error: "ATTACH_FAILED:FileNotFoundError".into(),
+                        reprobe_before: reprobe_before
+                            .expect("i300 candidate 保存重試前的 reprobe 進度"),
+                        retry_active_before,
+                    });
+                }
                 self.open_real_path = Some(real_path.clone());
                 self.set_state(SessionState::Attaching, now);
                 vec![Effect::OpenBridge {
                     dev: DevicePath(real_path),
                     cfg: self.serial_config(),
                     precheck_holders: false,
+                    password_regex: self.password_regex.clone(),
+                    unlock_env: self.profile.template.console_unlock_env.clone(),
                 }]
             }
             Some(crate::reprobe::ReprobeAction::Probe) => {
@@ -6854,6 +7160,7 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
+                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::AutoReprobe,
@@ -6906,6 +7213,7 @@ impl SessionCore {
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));
         }
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
     }
 
@@ -7288,7 +7596,12 @@ impl SessionCore {
             return effects;
         }
         self.drain_stalled = false;
-        let kind = if stop.kind == StopKind::Release {
+        // bind 在自動重試開埠期間已先記錄目標；舊 binding 的 Removed／Rebound 只能作為
+        // drain 後事件，不能取代 bind 收尾，否則會在未提交新 by_id 時回覆成功。
+        let pending_bind = stop.kind == StopKind::Bind && self.pending_bind.is_some();
+        let kind = if pending_bind {
+            StopKind::Bind
+        } else if stop.kind == StopKind::Release {
             StopKind::Release
         } else {
             stop.post_kind.clone().unwrap_or(stop.kind.clone())
@@ -7364,7 +7677,7 @@ impl SessionCore {
                         self.set_last_error(Some("CLEARED".into()), None);
                         // S1X-a-7（G15）：`_complete_drain` clear 收尾（`session_manager.py:2936-2949`）DETACHED＋
                         // `detached_at`（下方 `set_state` 自 RECOVERING 轉入時寫入）並重置 reprobe 進度。
-                        crate::reprobe::reset(&mut self.reprobe);
+                        self.reset_reprobe_for_lifecycle();
                     }
                     StopKind::LoginFailed => {}
                     _ => {}
@@ -7514,6 +7827,8 @@ impl SessionCore {
             dev: DevicePath(real_path),
             cfg: self.serial_config(),
             precheck_holders: false,
+            password_regex: self.password_regex.clone(),
+            unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
     }
 
@@ -7532,7 +7847,7 @@ impl SessionCore {
         // `:2705-2707`。`set_state` 只在轉入 DETACHED 時寫 `detached_at`，RELEASED 須在此收尾寫入。呼叫端皆為
         // 非 RELEASED 的首次 release；已 RELEASED 的冪等 release 不經此處，不刷新 provenance。
         self.detached_at = Some(self.wall_iso());
-        crate::reprobe::reset(&mut self.reprobe);
+        self.reset_reprobe_for_lifecycle();
         self.drain_stalled = false;
         self.set_state(SessionState::Released, now);
     }
@@ -7719,6 +8034,10 @@ impl SessionCore {
                 Ok(self.selector_error("SESSION_NOT_READY")),
             )];
         }
+        if self.state == SessionState::Attached && self.login_run.is_some() {
+            // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
+            return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
+        }
         // P6 Task 7：READY／ATTACHED 分支（human lease、soft preempt stash、救援、#56）見 `lease_p6.rs`。
         let result = match self.interactive_open_branches(&owner, timeout_s, allow_attached, now) {
             Ok(result) => result,
@@ -7744,7 +8063,12 @@ impl SessionCore {
         self.foreground = Some(grant.clone());
         effects.push(Effect::StartOp {
             grant,
-            spec: OpSpec::InteractiveOpenCmd { command, owner },
+            spec: OpSpec::InteractiveOpenCmd {
+                command,
+                owner,
+                human_tx: false,
+                secret_tx: None,
+            },
         });
         effects
     }
@@ -7944,7 +8268,7 @@ impl SessionCore {
 
     /// execute-time 順序的 lease 段（`_refresh_interactive_locked` → 非 interactive 遇 lease：agent 遇 human lease 放行）。
     fn execute_time_lease_reject(&mut self, command: &QueuedCommand, now: Mono) -> Option<PyDict> {
-        let mode = normalized_mode(&command.req.mode);
+        let mode = command.req.execution_mode();
         // 與 `execute_time_gate_reject` 共用可信 human 判定（OD-74、rulings s2 D5；Python `session_manager.py:6573-6588`
         // 的 quiet gate 與 lease 判斷同一個 `human`）：RPC 的 `trusted_human` OR HumanConsole，永不看 `source` 字首。
         let human = command.req.is_trusted_human();
@@ -7980,14 +8304,14 @@ impl SessionCore {
             return effects;
         }
         loop {
-            let command = if let Some(parked) = self.replay_parked.take() {
+            let (mut command, was_parked) = if let Some(parked) = self.replay_parked.take() {
                 if self.parked_terminal(&parked.cmd_id) {
                     // 已取消（Python `revoke_tx_op` 使其零 TX）：仍須結算 `mark_running` 登記的在途指標，
                     // 否則 canceled＋in_flight 永久占用 pending 額度（sol P6-e9b5c61-2）。
                     self.settle_parked_terminal(&parked.cmd_id);
                     continue;
                 }
-                parked
+                (parked, true)
             } else {
                 let Some(command) = self.queue.pop() else {
                     return effects;
@@ -8000,6 +8324,19 @@ impl SessionCore {
                 ) {
                     continue;
                 }
+                (command, false)
+            };
+            if command.req.is_trusted_human() {
+                let secret_tx = command
+                    .req
+                    .secret_tx
+                    .get_or_insert_with(Default::default);
+                if secret_tx.window_snapshot.is_none() {
+                    secret_tx.window_snapshot =
+                        Some(self.deps.rx.human_password_window_snapshot());
+                }
+            }
+            if !was_parked {
                 if let Some(reject) = self.execute_time_reject(&command, now) {
                     self.deps.registry.complete(
                         &command.cmd_id,
@@ -8014,14 +8351,16 @@ impl SessionCore {
                     self.replay_parked = Some(command);
                     return effects;
                 }
-                command
-            };
-            let mode = normalized_mode(&command.req.mode).to_string();
+            }
+            let mode = command.req.execution_mode().to_string();
+            if mode != "interactive" {
+                self.tick_close_interactive.remove(&command.cmd_id);
+            }
             // #45 D-44：同 session 非 background 命令開始前，終結既有 background capture。
             if mode != "background" {
                 for id in self.background_cmd_ids.clone() {
                     if let Some(capture) = self.background.get_mut(&id) {
-                        capture.status = "done";
+                        capture.force_finalize();
                     }
                     self.sync_bg(&id);
                 }
@@ -8086,6 +8425,8 @@ impl SessionCore {
                     spec: OpSpec::InteractiveOpenCmd {
                         command: command.req.command.clone(),
                         owner,
+                        human_tx: command.req.is_trusted_human(),
+                        secret_tx: command.req.secret_tx.clone(),
                     },
                 });
                 return effects;
@@ -8192,7 +8533,7 @@ impl SessionCore {
             cmd_id.to_string(),
             self.sid.clone(),
             current.saturating_add(1),
-            current,
+            0,
             self.profile.template.quiet_window_s,
             self.wall_iso(),
             now,
@@ -8227,12 +8568,60 @@ impl SessionCore {
         }
     }
 
+    /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
+    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>) {
+        let ids: Vec<String> = self.background.keys().cloned().collect();
+        for id in ids {
+            if let Some(capture) = self.background.get_mut(&id) {
+                if let Some(receive_seq) = before_rx_seq {
+                    capture.finalize_before_rx(now, receive_seq);
+                } else {
+                    capture.maybe_finalize(now);
+                }
+            }
+            self.sync_bg(&id);
+        }
+    }
+
+    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
+    fn finalize_due_background_captures(&mut self, now: Mono) {
+        let capture_due = self
+            .background
+            .values()
+            .any(|capture| capture.is_due_at(now));
+        if !capture_due && !self.capture_finalize_pending {
+            return;
+        }
+
+        let rx = self.deps.rx.clone();
+        let attempt = rx.try_with_reader_quiescent(|watermark| {
+            let capture_due = self
+                .background
+                .values()
+                .any(|capture| capture.is_due_at(now));
+            if !capture_due {
+                return None;
+            }
+            if self.last_rx_dispatched < watermark {
+                return Some(false);
+            }
+            self.finalize_background_captures(now, None);
+            Some(true)
+        });
+        self.capture_finalize_pending = match attempt {
+            None | Some(Some(false)) => true,
+            Some(None) | Some(Some(true)) => false,
+        };
+    }
+
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。
     fn set_terminal_capture(
         &mut self,
         cmd_id: &str,
         chunk: Option<String>,
+        chunk_wal_seq: Option<u64>,
         error_code: Option<&str>,
+        background: bool,
         now: Mono,
     ) {
         if cmd_id.is_empty() {
@@ -8240,22 +8629,21 @@ impl SessionCore {
         }
         if !self.background.contains_key(cmd_id) {
             self.create_background_capture(cmd_id, now);
-            if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
-                if let Some(capture) = self.background.get_mut(cmd_id) {
+            if let Some(capture) = self.background.get_mut(cmd_id) {
+                if let Some(chunk) = chunk.filter(|c| !c.is_empty()) {
                     capture.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
                 }
+                capture.last_seq = chunk_wal_seq.unwrap_or(0);
             }
         }
-        let current = self.deps.wal.current_seq();
+        let terminal = self.deps.rx.terminal_receive_snapshot();
         if let Some(capture) = self.background.get_mut(cmd_id) {
-            capture.last_seq = current;
-            capture.last_activity = now;
-            capture.status = if error_code.is_some() {
-                "error"
-            } else {
-                "done"
-            };
-            capture.error_code = error_code.map(str::to_string);
+            if !capture.command_terminal {
+                capture.mark_terminal(now, error_code, terminal.receive_seq);
+            }
+            if !background {
+                capture.force_finalize();
+            }
         }
         self.sync_bg(cmd_id);
     }
@@ -8269,24 +8657,17 @@ impl SessionCore {
                     continue;
                 }
                 capture.add_chunk(chunk, BG_CAPTURE_MAX_BYTES);
-                capture.last_activity = now;
+                // OpFinished 可先於 reader 已接收、但尚未 dispatch 的 RX；活動時間不可倒退到終態之前。
+                capture.last_activity = capture.last_activity.max(now);
                 capture.last_seq = wal_seq;
             }
         }
         // agent log 改由 reader 端 `CaptureObserver` 同步寫入（P7 Task 10；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     }
 
-    fn result_tail(
-        &mut self,
-        cmd_id: &str,
-        from_chunk: i128,
-        limit: i128,
-        now: Mono,
-    ) -> Result<PyDict, PyErr> {
-        if let Some(capture) = self.background.get_mut(cmd_id) {
-            let result = capture.result(from_chunk, limit, now);
-            self.sync_bg(cmd_id);
-            return result;
+    fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+        if let Some(capture) = self.background.get(cmd_id) {
+            return capture.result(from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -8300,7 +8681,7 @@ impl SessionCore {
         self.stop_log_capture();
         for id in std::mem::take(&mut self.background_cmd_ids) {
             if let Some(capture) = self.background.get_mut(&id) {
-                capture.status = "done";
+                capture.force_finalize();
             }
             self.sync_bg(&id);
         }
@@ -8704,7 +9085,7 @@ impl SessionCore {
             PendingOp::Command { .. } | PendingOp::InteractiveCmd { .. } => Vec::new(),
             PendingOp::Recover { reply } => {
                 let result = match outcome {
-                    OpOutcome::Recovered { key, stdout } => Ok(pydict! {
+                    OpOutcome::Recovered { key, stdout, .. } => Ok(pydict! {
                         "ok" => true,
                         "error_code" => "PROMPT_TIMEOUT_RECOVERED",
                         "stdout" => stdout,
@@ -8842,11 +9223,17 @@ impl SessionCore {
                 CmdOutcome::Result(result)
             }
             OpOutcome::SendFailed => CmdOutcome::SendFailed,
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered {
+                key,
+                stdout,
+                last_rx_wal_seq,
+            } => {
                 self.set_terminal_capture(
                     cmd_id,
                     Some(stdout.clone()),
+                    last_rx_wal_seq,
                     Some("PROMPT_TIMEOUT_RECOVERED"),
+                    mode == "background",
                     now,
                 );
                 self.flush_queue();
@@ -8864,15 +9251,35 @@ impl SessionCore {
             OpOutcome::PromptTimeout { .. } if self.fg_origin_is_human() => {
                 CmdOutcome::Result(self.human_timeout_promote(self.fg_cmd_timeout_s, now))
             }
-            OpOutcome::PromptTimeout { stdout } => {
-                self.set_terminal_capture(cmd_id, Some(stdout), Some("PROMPT_TIMEOUT"), now);
+            OpOutcome::PromptTimeout {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout),
+                    last_rx_wal_seq,
+                    Some("PROMPT_TIMEOUT"),
+                    mode == "background",
+                    now,
+                );
                 if !self.is_passthrough() {
                     self.transition_to_attached("PROMPT_TIMEOUT", now);
                 }
                 CmdOutcome::Result(prompt_timeout_none())
             }
-            OpOutcome::CompletionUncertain { stdout } => {
-                self.set_terminal_capture(cmd_id, Some(stdout.clone()), Some("PROMPT_TIMEOUT"), now);
+            OpOutcome::CompletionUncertain {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout.clone()),
+                    last_rx_wal_seq,
+                    Some("PROMPT_TIMEOUT"),
+                    mode == "background",
+                    now,
+                );
                 CmdOutcome::Result(pydict! {
                     "ok" => false,
                     "error_code" => "PROMPT_TIMEOUT",
@@ -8917,6 +9324,15 @@ impl SessionCore {
             }
             _ => CmdOutcome::SendFailed,
         };
+        if mode == "background" {
+            let terminal = self.deps.rx.terminal_receive_snapshot();
+            if let Some(capture) = self.background.get_mut(cmd_id) {
+                if !capture.command_terminal {
+                    capture.mark_terminal(now, None, terminal.receive_seq);
+                }
+            }
+            self.sync_bg(cmd_id);
+        }
         self.deps
             .registry
             .complete(cmd_id, result, &self.wall_iso());
@@ -8982,7 +9398,7 @@ impl SessionCore {
         );
         if plan_resets_progress(&plan) {
             // 顯式人工 recover 為重新介入：清 reprobe 上限／進度（Finding 4）、允許帳密再告警一次（#140）。
-            crate::reprobe::reset(&mut self.reprobe);
+            self.reset_reprobe_progress();
             self.credentials_warned = false;
         }
         if matches!(
@@ -9062,6 +9478,8 @@ impl SessionCore {
                         dev: DevicePath(real_path),
                         cfg: self.serial_config(),
                         precheck_holders: false,
+                        password_regex: self.password_regex.clone(),
+                        unlock_env: self.profile.template.console_unlock_env.clone(),
                     },
                     Effect::Reply(reply, Ok(reattach_reply(self))),
                 ]
@@ -9095,7 +9513,7 @@ impl SessionCore {
     /// READY recover 的 `_recover_after_failure` 結算（source `system:recover`、cmd_id 空）。
     fn finish_recover(&mut self, reply: Reply, outcome: OpOutcome, now: Mono) -> Vec<Effect> {
         match outcome {
-            OpOutcome::Recovered { key, stdout } => {
+            OpOutcome::Recovered { key, stdout, .. } => {
                 self.flush_queue();
                 vec![Effect::Reply(
                     reply,
@@ -9331,6 +9749,7 @@ impl SessionCore {
         };
         self.begin_login_generation(now);
         self.login_rx_before = Some(self.deps.rx.total_bytes());
+        self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
         self.login_run = Some(LoginRun {
             epoch,
             kind: LoginRunKind::RebootRecovery,
@@ -9347,12 +9766,13 @@ impl SessionCore {
     fn reboot_login_finished(
         &mut self,
         epoch: u64,
+        fsm_gen: u64,
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
     ) -> Vec<Effect> {
         self.login_run = None;
         if self.generations.conn_epoch != Some(epoch) || self.state != SessionState::Recovering {
-            return Vec::new();
+            return self.finish_login_probe_guard(epoch, fsm_gen, now);
         }
         // `_spawn_reboot_recovery`：TX 例外／其他例外 → RECOVERY_ERROR＋WARNING、續迴圈；quiet／新世代撤銷 → continue。
         if let Some((exc, _)) = login_exception(&result) {
@@ -9362,7 +9782,7 @@ impl SessionCore {
                 "TxIncompleteError" | "TxUnknownError" | "WalUnavailableError"
             );
             self.set_last_error(Some("RECOVERY_ERROR".into()), None);
-            return vec![Effect::Warn(if tx_exception {
+            let mut effects = vec![Effect::Warn(if tx_exception {
                 format!(
                     "reboot-recovery ensure_ready TX 例外（session={}）",
                     self.sid
@@ -9373,8 +9793,10 @@ impl SessionCore {
                     self.sid
                 )
             })];
+            effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+            return effects;
         }
-        match result {
+        let mut effects = match result {
             crate::login_fsm::LoginOutcome::Ready => {
                 self.set_state(SessionState::Ready, now);
                 self.confirm_ready();
@@ -9406,7 +9828,9 @@ impl SessionCore {
             // quiet／新世代撤銷（`_login_tx_refused`）：continue，不記錯（例外已於上方收斂）。
             crate::login_fsm::LoginOutcome::Aborted(_)
             | crate::login_fsm::LoginOutcome::Raised { .. } => Vec::new(),
-        }
+        };
+        effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+        effects
     }
 
     fn finish_reboot_recovery_timeout(&mut self, now: Mono) -> Vec<Effect> {

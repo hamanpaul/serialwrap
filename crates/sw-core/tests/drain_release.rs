@@ -1142,20 +1142,35 @@ fn login_failure_detaches_after_receipt() {
     h.bridge_ok();
     let epoch = h.epoch();
     let fsm_gen = h.core.generations().fsm_gen;
-    h.feed(ControlEvent::LoginFinished {
+    let effects = h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
         result: LoginOutcome::Failed("LOGIN_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
-    let (stop_epoch, stop) = h.pending_stop();
-    h.receipt(stop_epoch, stop).feed();
-    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.core.state(), SessionState::Attached);
+    assert_eq!(h.epoch(), epoch, "BC-20：保留原 bridge epoch");
+    assert_eq!(h.core.generations().bridge_generation, 1);
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(h.public()["next_reprobe_at"], PyValue::Null);
+    assert!(
+        !effects.iter().any(|effect| matches!(effect, Effect::BeginDrain { .. } | Effect::OpenBridge { .. })),
+        "核准 readiness 失敗不得排空或重開 bridge"
+    );
     assert_eq!(
         h.public()["last_error"],
         PyValue::from("LOGIN_PROMPT_TIMEOUT")
     );
-    assert_eq!(h.public()["bridge_generation"], PyValue::from(0));
+    assert_eq!(h.public()["bridge_generation"], PyValue::from(1));
+
+    let tx_before_agent = h.tx_order();
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo must-wait")));
+    assert_eq!(reply.expect("submit 回覆")["error_code"], PyValue::from("SESSION_NOT_READY"));
+    assert!(
+        !effects.iter().any(|effect| matches!(effect, Effect::StartOp { .. } | Effect::HumanTx { .. })),
+        "ATTACHED 的 agent 命令不得出列或轉送"
+    );
+    assert_eq!(h.tx_order(), tx_before_agent, "拒絕 agent 命令必須零 TX");
 }
 
 #[test]
@@ -1287,6 +1302,7 @@ fn shutdown_ready_recover_reply_precedes_worker_receipt() {
         epoch: grant.epoch,
         outcome: OpOutcome::PromptTimeout {
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });
@@ -1902,6 +1918,7 @@ fn stale_reply_context_rejected_after_release() {
         source: "agent".into(),
         cmd_id: Some(cmd.cmd_id),
         log: true,
+        secret_tx: None,
         input_epoch: None,
         replay_hold: None,
         probe_id: None,
@@ -2743,30 +2760,49 @@ fn g15_attached_with_reprobe_history() -> (CoreHarness, PyValue) {
     (h, old_detached_at)
 }
 
-/// 無 bridge 版：DETACHED、裝置在場、attempts=1 且 `next_reprobe_at` 非 null。
-/// 1. 開埠成功 → 登入 `SHELL_PROMPT_TIMEOUT` 終態 → drain → DETACHED（`detached_at` 寫入）。
-/// 2. tick：DETACHED＋逾時類錯誤 → `_prepare_reprobe_locked` attach 分支記一次 attempt（設 `next_reprobe_at`）並開埠。
-/// 3. 開埠失敗 → DETACHED（`detached_at` 再寫一次，即本 fixture 的舊值），沒有 bridge。
+/// 無 bridge 版：透過正式 UART reader 錯誤與後續開埠失敗建立 DETACHED，保留既有重探歷史。
+/// 1. 開埠成功、ATTACHED 自動重探失敗，建立 `attempts=1`／`next_reprobe_at`。
+/// 2. 正式 `UartIoError` 路徑排空 bridge，再發出重新開埠效果。
+/// 3. 開埠失敗後停在 DETACHED，沒有 bridge；不合成登入錯誤字串。
 fn g15_detached_with_reprobe_history() -> (CoreHarness, PyValue) {
-    let mut h = CoreHarness::new(SHELL_PROFILE);
-    h.attach_device();
-    h.bridge_ok();
-    let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+    let mut h = g13_detached_with_device();
+    let old_detached_at = h.public()["detached_at"].clone();
+    let (attach_rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    let fx = h.bridge_ok();
+    let (epoch, fsm_gen) = g15_start_login(&fx).expect("手動 attach 進入登入");
+    assert_eq!(attach_rx.try_recv().unwrap().unwrap()["ok"], PyValue::Bool(true));
     h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
-        result: LoginOutcome::Failed("SHELL_PROMPT_TIMEOUT".into()),
+        result: LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
         after_rx_seq: None,
     });
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHED"));
+
+    let (probe_epoch, probe_fsm_gen) =
+        g15_start_login(&g15_advance(&mut h, 4)).expect("ATTACHED＋PROMPT_UNAVAILABLE 自動重探");
+    h.feed(ControlEvent::LoginFinished {
+        epoch: probe_epoch,
+        fsm_gen: probe_fsm_gen,
+        result: LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+        after_rx_seq: None,
+    });
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1), "前置：已有一次重探失敗");
+    assert!(matches!(h.public()["next_reprobe_at"], PyValue::Float(_)), "前置：有既存退避期限");
+
+    // 以 reader 對 actor 的正式錯誤事件終止 bridge；不以合成 LoginOutcome 讓狀態進入 DETACHED。
+    let reader_epoch = h.core.generations().conn_epoch.expect("reader error 前仍有 bridge");
+    h.feed(ControlEvent::UartIoError {
+        epoch: reader_epoch,
+        reason: "SERIAL_READ:5".into(),
+    });
     let (stop_epoch, stop) = h.pending_stop();
-    h.receipt(stop_epoch, stop).feed();
-    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
-    let effects = g15_advance(&mut h, 4);
+    let effects = h.receipt(stop_epoch, stop).feed();
     assert!(
         effects
             .iter()
             .any(|effect| matches!(effect, Effect::OpenBridge { .. })),
-        "DETACHED＋逾時類錯誤 → 自動 attach"
+        "reader drain 收尾後應走既有 known-device reopen 路徑"
     );
     h.feed(ControlEvent::BridgeOpened {
         epoch_hint: 0,
@@ -2774,16 +2810,16 @@ fn g15_detached_with_reprobe_history() -> (CoreHarness, PyValue) {
     });
     let public = h.public();
     assert_eq!(public["state"], PyValue::from("DETACHED"));
-    assert_eq!(public["reprobe_attempts"], PyValue::from(1), "前置：attempts 非零");
+    assert_eq!(public["reprobe_attempts"], PyValue::from(1), "前置：reader drain 保留已累積的重探次數");
     assert!(
         matches!(public["next_reprobe_at"], PyValue::Float(_)),
-        "前置：next_reprobe_at 非 null：{:?}",
+        "前置：reader drain 保留既有 next_reprobe_at：{:?}",
         public["next_reprobe_at"]
     );
     assert!(matches!(public["detached_at"], PyValue::Str(_)));
     assert_eq!(h.core.generations().conn_epoch, None, "前置：沒有 bridge");
     assert!(!h.core.drain_in_progress(), "前置：沒有開埠在途");
-    (h, public["detached_at"].clone())
+    (h, old_detached_at)
 }
 
 /// 推進 FakeClock 與 wall，讓收尾寫入的時間戳可與舊值區分。

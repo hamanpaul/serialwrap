@@ -352,6 +352,73 @@ fn reprobe_eligibility_attached_and_detached() {
     ));
 }
 
+#[test]
+fn i300_only_detached_not_found_is_retry_eligible() {
+    const NOT_FOUND: &str = "ATTACH_FAILED:FileNotFoundError";
+
+    assert!(is_reprobe_prompt_error("DETACHED", Some(NOT_FOUND)));
+    for state in ["ATTACHED", "READY", "ATTACHING", "RECOVERING", "RELEASED", "FLASHING", ""] {
+        assert!(
+            !is_reprobe_prompt_error(state, Some(NOT_FOUND)),
+            "i300 不得讓 {state:?} 狀態取得重試資格"
+        );
+    }
+    for error in [
+        "ATTACH_FAILED:PermissionError",
+        "ATTACH_FAILED:DeviceHeldError",
+        "ATTACH_FAILED:OSError",
+        "ATTACH_FAILED:FileNotFoundError:wrapped",
+        "XATTACH_FAILED:FileNotFoundError",
+        "ATTACH_FAILED:FileNotFoundError ",
+    ] {
+        assert!(
+            !is_reprobe_prompt_error("DETACHED", Some(error)),
+            "i300 只接受精確錯誤值，不能接受 {error:?}"
+        );
+    }
+}
+
+#[test]
+fn i300_not_found_obeys_existing_guards_and_budget() {
+    const NOT_FOUND: &str = "ATTACH_FAILED:FileNotFoundError";
+    let now = 1010.0;
+
+    let eligible = wp56_owned("DETACHED", Some(NOT_FOUND), now);
+    let mut state = ReprobeState::default();
+    let mut quiet = QuietState::default();
+    assert_eq!(
+        prepare(&mut state, &mut quiet, &eligible.input(), t(now)),
+        Some(ReprobeAction::Attach),
+        "無阻擋條件時應沿既有 Attach 路徑排程"
+    );
+    assert_eq!(state.attempts, 1);
+
+    let cases = ["device absent", "released", "quiet", "boot evidence", "RX active", "human active", "backoff", "exhausted"];
+    for case in cases {
+        let mut owned = wp56_owned("DETACHED", Some(NOT_FOUND), now);
+        let mut r = ReprobeState::default();
+        let mut q = QuietState::default();
+        match case {
+            "device absent" => owned.device_present = false,
+            "released" => owned.released = true,
+            "quiet" => q.arm(t(now - 0.5)),
+            "boot evidence" => q.begin_boot_evidence_wait(t(now)),
+            "RX active" => owned.last_rx_mono = Some(t(now - 1.0)),
+            "human active" => owned.human_active = true,
+            "backoff" => r.next_reprobe_at = Some(t(now + 1.0)),
+            "exhausted" => r.exhausted = true,
+            _ => unreachable!(),
+        }
+        let before = r.clone();
+        assert_eq!(
+            prepare(&mut r, &mut q, &owned.input(), t(now)),
+            None,
+            "{case} guard 必須阻止重試"
+        );
+        assert_eq!(r, before, "{case} guard 不得消耗重試預算或改寫退避");
+    }
+}
+
 // ── OD-81／DF-27（docs/rust-refactor/reviews/rulings/s2.md「OD-81」）：登入後命令逾時的重探資格。
 // Python 基線 `origin/main:sw_core/session_manager.py:2112-2136` 的 `_is_reprobe_prompt_error` 不含
 // `POST_LOGIN_CMD_TIMEOUT`（它不以 `_PROMPT_TIMEOUT` 結尾），session 停在 DETACHED 不再重探；擁有者裁決 Rust

@@ -737,15 +737,34 @@ fn verify_bundle_checks_declared_and_undeclared_python_bytecode() {
     assert!(diffs
         .iter()
         .any(|d| d.field == "sha256:py/sw_core/__pycache__/cli.cpython-312.pyc"));
+    t.write_file(&pyc, b"compiled cli\n");
 
     t.write_file(
         &bundle.join("py/sw_core/__pycache__/undeclared.pyc"),
         b"extra",
     );
-    let diffs = verify_bundle(&ctx, &bundle, &m).expect_err("未宣告 pyc 必須失敗");
+    verify_bundle(&ctx, &bundle, &m).expect("未宣告 __pycache__ bytecode 應為警告，不得阻擋驗證");
+
+    t.write_file(
+        &bundle.join("py/sw_core/__pycache__/nested/undeclared.pyc"),
+        b"nested extra",
+    );
+    let diffs = verify_bundle(&ctx, &bundle, &m)
+        .expect_err("只有 __pycache__ 的直接子目錄內 pyc 可列警告");
+    assert!(diffs.iter().any(|diff| {
+        diff.field == "sha256:py/sw_core/__pycache__/nested/undeclared.pyc"
+    }));
+    std::fs::remove_file(bundle.join("py/sw_core/__pycache__/nested/undeclared.pyc"))
+        .expect("刪除巢狀測試 pyc 失敗");
+
+    t.write_file(
+        &bundle.join("py/sw_core/__pycache__/unexpected.data"),
+        b"not bytecode",
+    );
+    let diffs = verify_bundle(&ctx, &bundle, &m).expect_err("未宣告非 pyc 檔案仍必須失敗");
     assert!(diffs
         .iter()
-        .any(|d| d.field == "sha256:py/sw_core/__pycache__/undeclared.pyc"));
+        .any(|d| d.field == "sha256:py/sw_core/__pycache__/unexpected.data"));
 }
 
 #[test]

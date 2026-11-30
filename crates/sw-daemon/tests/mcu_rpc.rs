@@ -169,6 +169,106 @@ fn mcu_status_flashing_true_during_probe() {
     );
 }
 
+/// 實際 `/dev/ttyMCU` endpoint 開啟期間，command-capable shell 的 readiness run 不得成為 flash 候選或被接管。
+#[test]
+fn mcu_flash_entry_rejects_command_capable_login_in_flight() {
+    const LOGIN_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __FLASH_LOGIN__${nonce}'\n    timeout_s: 10.0\ntargets:\n  - {com: COM0, profile: t, device_by_id: /s/by-id/usb-A}\n";
+
+    let rig = ServiceRig::with_flash(FlashSetup {
+        yaml: LOGIN_PROFILE.to_string(),
+        devices: vec![(BY_ID_A.into(), REAL_A.into(), DevKind::Shell)],
+        caps_flash: true,
+        coord_clock: frozen_clock(),
+        wait_states: Vec::new(),
+    });
+    let dev = rig.devices.get(REAL_A).expect("fake shell DUT");
+    rig.wait_state("COM0", "ATTACHED");
+    assert_eq!(
+        rig.session("COM0").unwrap()["last_error"],
+        PyValue::from("READY_NONCE_TIMEOUT")
+    );
+    dev.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    let (probe_tx, probe_rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    dev.on_tx_match(
+        r"__FLASH_LOGIN__[0-9a-f]+",
+        Box::new(move |line: &[u8]| {
+            probe_tx.send(line.to_vec()).expect("通知 readiness probe 已送出");
+            Vec::new()
+        }),
+    );
+
+    // 從真實 Service RPC 啟動 Recover，並讓它停在等待 nonce 回應的 readiness FSM 中。
+    let svc = rig.svc.clone();
+    let (recover_tx, recover_rx) = crossbeam_channel::bounded(1);
+    let tx_before_recover = dev.tx_len();
+    let recover_thread = thread::spawn(move || {
+        let params = sw_proto::pydict! { "selector" => "COM0", "timeout_s" => 10.0 };
+        recover_tx
+            .send(svc.rpc("session.recover", &params))
+            .expect("回傳 Recover RPC 結果");
+    });
+    let probe_line = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|err| {
+        panic!(
+            "command-capable ATTACHED session 應啟動真實 nonce probe：{err:?} state={:?} tx={:?} recover={:?}",
+            rig.session("COM0"),
+            dev.tx_since(tx_before_recover),
+            recover_rx.try_recv()
+        )
+    });
+    let probe_text = String::from_utf8_lossy(&probe_line);
+    let nonce = probe_text
+        .split("__FLASH_LOGIN__")
+        .nth(1)
+        .unwrap_or("")
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>();
+    assert!(!nonce.is_empty(), "在途 TX 應包含真實 readiness nonce：{probe_text:?}");
+    let during_probe = rig.session("COM0").expect("probe 中仍有 session");
+    assert_eq!(during_probe["state"], PyValue::from("ATTACHED"));
+    assert_eq!(during_probe["bridge_generation"], PyValue::from(1));
+    let tx_before_flash = dev.tx_len();
+
+    // 透過已啟動的 FlashEndpoint／coordinator 送入 flasher 首筆資料，不直接投遞 flash control event。
+    rig.flasher_write(MCU_SYNC);
+    wait_until("真實 flash 入口完成候選拒絕或開始 probe", || {
+        status(&rig).get("last_detect").is_some_and(|value| !matches!(value, PyValue::Null))
+            || rig
+                .flash_events()
+                .iter()
+                .any(|(com, kind)| com == "COM0" && *kind == "FlashSyncProbeStart")
+    });
+
+    assert!(
+        !rig
+            .flash_events()
+            .iter()
+            .any(|(com, kind)| com == "COM0" && *kind == "FlashSyncProbeStart"),
+        "command-capable 的在途登入不得進入 flash sync probe：{:?}",
+        rig.flash_events()
+    );
+    assert!(!rig.mgr.flash_critical("COM0"), "command-capable session 不得被標為 flash-critical");
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("ATTACHED"));
+    assert_eq!(dev.tx_len(), tx_before_flash, "flash endpoint 不得對登入中的 shell 追加 UART TX");
+
+    dev.push_rx(format!("__FLASH_LOGIN__{nonce}\r\nroot@t:/# ").as_bytes());
+    rig.wait_state("COM0", "READY");
+    let recovered = recover_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Recover RPC 完成")
+        .expect("Recover RPC 未穿越例外");
+    assert_eq!(recovered.get("ok"), Some(&PyValue::Bool(true)), "{recovered:?}");
+    recover_thread.join().expect("Recover worker 結束");
+
+    let endpoint = rig.stop_flash_endpoint().expect("flash endpoint 已啟動");
+    assert!(endpoint.joined && endpoint.unlinked, "{endpoint:?}");
+    let drained = rig.mgr.shutdown(Duration::from_secs(2));
+    assert!(
+        drained.iter().any(|(sid, closed)| sid == "t:COM0" && *closed),
+        "fake bridge 應由測試 shutdown 收尾：{drained:?}"
+    );
+}
+
 /// matched：`flashing_com` 與 `last_detect` 取自 coordinator（Python `_flash_active_com`／`_flash_last_detect`），
 /// FLASHING 的 COM1 不再是候選；停止端點後 `flashing`／`flashing_com` 復原、`last_detect` 保留。
 #[test]

@@ -11620,6 +11620,8 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     r.wait_state("COM0", "DETACHED");
     r.settle();
     let tx_mark = dev.tx_len();
+    let open_count_before_reconnect = dev.open_count();
+    let close_count_before_reconnect = dev.close_count();
     r.mgr.update_devices(&[(
         BY_ID_A.to_string(),
         DeviceInfo {
@@ -11628,9 +11630,9 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         },
     )]);
 
-    // 1. attach 登入：login／password 成功、送出 post_login_cmd，prompt 未回 → DETACHED＋POST_LOGIN_CMD_TIMEOUT。
-    let failed = df27_advance_until(&r, 10, "attach 登入逾時進 DETACHED", |session| {
-        s(session, "state") == "DETACHED"
+    // 1. attach 登入：login／password 成功、送出 post_login_cmd，prompt 未回 → 保留原 bridge＋POST_LOGIN_CMD_TIMEOUT。
+    let failed = df27_advance_until(&r, 10, "attach readiness 逾時保留 bridge", |session| {
+        s(session, "state") == "ATTACHED"
             && session.get("last_error") == Some(&PyValue::from(DF27_CODE))
     });
     let sent = String::from_utf8_lossy(&dev.tx_since(tx_mark)).into_owned();
@@ -11648,29 +11650,38 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         "attach 失敗本身不計重探 attempt：{}",
         j(&failed)
     );
-    df27_assert_rejected_zero_tx(&r, "df27-reject-detached");
+    assert_eq!(dev.open_count(), open_count_before_reconnect + 1, "沿用已開啟的 UART handle");
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "初次 readiness 失敗不關閉 bridge");
+    assert_eq!(failed.get("bridge_generation"), Some(&PyValue::from(2)));
+    df27_assert_rejected_zero_tx(&r, "df27-reject-attached");
 
-    // 2. 依 RX idle 起第一次重探：開橋在途（ATTACHING）只計一次 attempt、清 last_error。此窗口登入執行緒在途、時鐘
-    //    自行推進（見 `df27_advance_until`），提交只斷言拒絕碼與未產生 cmd_id，零 TX 由第 6 步全程 UART 檢查證明；
-    //    逐位元組回應比對在下方兩個 DETACHED 窗口。
-    let reopening = df27_advance_until(
+    // 2. 依 RX idle 在原 bridge 起第一次自動 probe；登入執行緒再送一次 sh，但不得重開埠。
+    let retry_tx_mark = dev.tx_len();
+    let first_retry = df27_advance_until(
         &r,
         10,
-        "DF-27：DETACHED＋POST_LOGIN_CMD_TIMEOUT 應自動重探開橋",
-        |session| s(session, "state") == "ATTACHING",
+        "DF-27：ATTACHED＋POST_LOGIN_CMD_TIMEOUT 應在原 bridge 自動重探",
+        |session| {
+            s(session, "state") == "ATTACHED"
+                && String::from_utf8_lossy(&dev.tx_since(tx_mark))
+                    .matches("sh\n")
+                    .count()
+                    >= 2
+        },
     );
     assert_eq!(
-        reopening.get("reprobe_attempts"),
-        Some(&PyValue::from(1)),
-        "真正開橋一次記一次 attempt：{}",
-        j(&reopening)
+        first_retry.get("bridge_generation"),
+        failed.get("bridge_generation"),
+        "自動 probe 維持原 bridge generation：{}",
+        j(&first_retry)
     );
     assert_eq!(
-        reopening.get("last_error"),
-        Some(&PyValue::Null),
-        "重新 attach 時清 last_error：{}",
-        j(&reopening)
+        dev.open_count(),
+        open_count_before_reconnect + 1,
+        "原橋重探不得重開 UART"
     );
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "原橋重探不得關閉 UART");
+    assert!(dev.tx_since(retry_tx_mark).windows(3).any(|w| w == b"sh\n"));
     let in_flight = r.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"echo df27-reject-attaching","source":"agent:df27","timeout_s":5}"#,
@@ -11689,20 +11700,21 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     );
     assert_eq!(
         s(&sub(&in_flight, "session"), "state"),
-        "ATTACHING",
+        "ATTACHED",
         "{}",
         j(&in_flight)
     );
 
-    // 3. 第一次重探仍逾時 → 回 DETACHED、attempts 不變且已排定退避。
-    let backoff = df27_advance_until(&r, 10, "第一次重探逾時回 DETACHED", |session| {
-        s(session, "state") == "DETACHED"
+    // 3. 第一次原橋重探仍逾時 → ATTACHED、記一次 attempt 並排定退避。
+    let backoff = df27_advance_until(&r, 10, "第一次原橋重探逾時回 ATTACHED", |session| {
+        s(session, "state") == "ATTACHED"
             && session.get("last_error") == Some(&PyValue::from(DF27_CODE))
+            && session.get("reprobe_attempts") == Some(&PyValue::from(1))
     });
     assert_eq!(
         backoff.get("reprobe_attempts"),
         Some(&PyValue::from(1)),
-        "drain 收尾不計 attempt：{}",
+        "原橋 probe 失敗記一次 attempt：{}",
         j(&backoff)
     );
     assert_ne!(
@@ -11717,7 +11729,7 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     );
     df27_assert_rejected_zero_tx(&r, "df27-reject-backoff");
 
-    // 4. DUT 恢復：退避到期後第二次重探 → READY，錯誤與重探進度重置；不呼叫 attach／recover。
+    // 4. DUT 恢復：退避到期後第二次在原 bridge 重探；FSM 必須回顯 nonce 並收到 prompt 才能 READY。
     sh_ok.store(true, Ordering::SeqCst);
     let ready = df27_advance_until(&r, 20, "DF-27：第二次重探回 READY", |session| {
         s(session, "state") == "READY"
@@ -11741,6 +11753,9 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         j(&ready)
     );
     assert_eq!(ready.get("reprobe_exhausted"), Some(&PyValue::Bool(false)));
+    assert_eq!(dev.open_count(), open_count_before_reconnect + 1, "兩次重探沿用同一 UART handle");
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "readiness 成功前後均未關閉原橋");
+    assert_eq!(ready.get("bridge_generation"), failed.get("bridge_generation"));
 
     // 5. READY 後 agent 命令經 RPC 真正寫到 UART 並完成。
     let after_mark = dev.tx_len();

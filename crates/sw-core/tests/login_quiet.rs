@@ -167,7 +167,12 @@ impl LoginRig {
         let clock = Arc::clone(&self.clock);
         let written = Arc::clone(&self.written);
         let seq = Arc::new(AtomicU64::new(100));
-        let tx = move |b: &[u8], class: TxClass, source: &str, log: bool| -> TxReport {
+        let tx = move |
+            b: &[u8],
+            class: TxClass,
+            source: &str,
+            log: bool,
+        | -> TxReport {
             written
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -187,12 +192,14 @@ impl LoginRig {
             tx_ok(b.len())
         };
         let nonce = || NONCE.to_string();
+        let audit_secret_tx = |_secret_len: usize| true;
         let cancel = sw_core::uart_bridge::RunCancel::new(&self.rx);
         let io = LoginIo {
             rx: &self.rx,
             tx: &tx,
             clock: &*self.clock,
             nonce: &nonce,
+            audit_secret_tx: &audit_secret_tx,
             cancel: &cancel,
             class: TxClass::LoginProbe,
         };
@@ -1185,11 +1192,16 @@ fn post_login_cmd_without_shell_prompt_does_not_reach_ready() {
     h.dev.on_tx_reply(b"admin", b"\r\nPassword: ");
     h.dev.on_tx_reply(b"pw", b"\r\nCM> ");
     let h = h.attach();
-    h.wait_state("DETACHED");
-    assert_eq!(
-        pget(&h.get_state(), "last_error"),
-        PyValue::from("POST_LOGIN_CMD_TIMEOUT")
-    );
+    h.wait_state("ATTACHED");
+    let tx_before_state_check = h.dev.tx_len();
+    let state = h.get_state();
+    assert_eq!(pget(&state, "last_error"), PyValue::from("POST_LOGIN_CMD_TIMEOUT"));
+    assert_eq!(pget(&state, "bridge_generation"), PyValue::from(1));
+    assert_eq!(pget(&state, "reprobe_attempts"), PyValue::from(0));
+    assert_eq!(pget(&state, "next_reprobe_at"), PyValue::Null);
+    assert_eq!(h.dev.open_count(), 1, "readiness timeout 保留原開啟 handle");
+    assert_eq!(h.dev.close_count(), 0, "readiness timeout 不排空 bridge");
+    assert_eq!(h.dev.tx_len(), tx_before_state_check, "讀取失敗狀態不得觸發額外 UART TX");
 }
 
 #[test]

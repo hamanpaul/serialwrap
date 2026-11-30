@@ -4,6 +4,9 @@
 //! `HUMAN_TX_BACKLOG_MAX_BYTES`）。actor 對 pump 只 `try_send`（容量 1），pump thread 可阻塞送 TxWriter。
 
 use std::collections::VecDeque;
+#[cfg(feature = "test-fakes")]
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Sender};
@@ -11,7 +14,8 @@ use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
 
 use crate::mailbox::ControlEvent;
-use crate::tx_writer::{TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
+use crate::human_console::hub::HubStatus;
+use crate::tx_writer::{SecretTx, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{HumanInFlightGuard, RxShared};
 
 /// 一筆 human TX job 的識別（結算時以 `HumanTxCompleted { tag, .. }` 帶回）。
@@ -23,6 +27,31 @@ pub struct HumanTxTag {
     pub input_epoch: u64,
     pub class: TxClass,
     pub len: usize,
+    /// actor 接收當下的判定；回放與 backlog 只沿用，不重拍。
+    pub(crate) secret_tx: Option<SecretTx>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl HumanTxTag {
+    /// 建立不帶 secret 分類的整合測試標籤。
+    pub fn new_for_test(
+        seq: u64,
+        client_id: impl Into<String>,
+        client_lifetime: u64,
+        input_epoch: u64,
+        class: TxClass,
+        len: usize,
+    ) -> Self {
+        Self {
+            seq,
+            client_id: client_id.into(),
+            client_lifetime,
+            input_epoch,
+            class,
+            len,
+            secret_tx: None,
+        }
+    }
 }
 
 /// backlog 項目的種類。
@@ -235,6 +264,18 @@ impl HumanTxPump {
         rx: std::sync::Arc<RxShared>,
         control: Sender<ControlEvent>,
     ) -> HumanTxPump {
+        Self::spawn_with_progress(com, tx, rx, control, None)
+    }
+
+    pub fn spawn_with_progress(
+        com: &str,
+        tx: TxWriterHandle,
+        rx: std::sync::Arc<RxShared>,
+        control: Sender<ControlEvent>,
+        progress: Option<Arc<HubStatus>>,
+    ) -> HumanTxPump {
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = progress;
         let (sender, receiver) = bounded::<PumpItem>(1);
         let pump_rx = std::sync::Arc::clone(&rx);
         let join = std::thread::Builder::new()
@@ -248,6 +289,10 @@ impl HumanTxPump {
                     };
                     #[cfg(feature = "test-fakes")]
                     rx.human_pump_after_take_for_test();
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_pump_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let (reply, report_rx) = bounded::<TxReport>(1);
                     let job = TxJob {
                         permit: permit.clone(),
@@ -255,6 +300,10 @@ impl HumanTxPump {
                         reply,
                         aggregate: None,
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_add(1, Ordering::AcqRel);
+                    }
                     let queued = rx.with_human_submit_gate(
                         &mut in_flight,
                         job,
@@ -268,7 +317,27 @@ impl HumanTxPump {
                             .unwrap_or_else(|| not_submitted(&permit)),
                         Err(_) => not_submitted(&permit),
                     };
+                    #[cfg(feature = "test-fakes")]
+                    if let Some(status) = &progress {
+                        status.human_tx_writer_in_flight.fetch_sub(1, Ordering::AcqRel);
+                        status
+                            .human_tx_pump_completed
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
                     drop(in_flight);
+                    #[cfg(feature = "test-fakes")]
+                    {
+                        let sent = control
+                            .send(ControlEvent::HumanTxCompleted { tag, report })
+                            .is_ok();
+                        if let Some(status) = &progress {
+                            status.human_tx_pump_in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if !sent {
+                            break;
+                        }
+                    }
+                    #[cfg(not(feature = "test-fakes"))]
                     if control
                         .send(ControlEvent::HumanTxCompleted { tag, report })
                         .is_err()
@@ -343,6 +412,7 @@ mod tests {
             input_epoch: 0,
             class: TxClass::HumanRaw,
             len: 1,
+            secret_tx: None,
         }
     }
 
@@ -356,6 +426,7 @@ mod tests {
             source: "human:i294-r12".into(),
             cmd_id: None,
             log: false,
+            secret_tx: None,
             input_epoch: Some(0),
             replay_hold: None,
             probe_id: None,

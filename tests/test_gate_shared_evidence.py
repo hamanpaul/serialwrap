@@ -1042,19 +1042,23 @@ def test_g5_bundle_tempdir_uses_short_system_path(tmp_path, monkeypatch):
         TemporaryDirectory=make_temp_directory, gettempdir=tempfile.gettempdir,
     ))
 
-    def fake_mkbundle(argv, **_kwargs):
-        version = argv[argv.index("--version-override") + 1]
-        out = pathlib.Path(argv[argv.index("--out") + 1])
-        cli = out / "bin" / "serialwrap"
-        cli.parent.mkdir(parents=True)
-        cli.write_text("#!/bin/sh\n", encoding="utf-8")
-        cli.chmod(0o755)
-        (out / "release-manifest.json").write_text(
-            json.dumps({"bundle_version": version}), encoding="utf-8"
-        )
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    def fake_prepare(argv, **_kwargs):
+        # update_bundles 以 prepare_v051_ci_thin_bundles 建置雙版本 bundle；替身在 --out-root 下建出兩份 bundle 並回報。
+        out_root = pathlib.Path(argv[argv.index("--out-root") + 1])
+        report = {}
+        for key, version in (("old", bb_l15.OLD_BUNDLE_VERSION), ("new", bb_l15.NEW_BUNDLE_VERSION)):
+            out = out_root / f"bundle-{version}"
+            cli = out / "bin" / "serialwrap"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            cli.chmod(0o755)
+            (out / "release-manifest.json").write_text(
+                json.dumps({"bundle_version": version}), encoding="utf-8"
+            )
+            report[key] = {"bundle": str(out)}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
 
-    monkeypatch.setattr(bb_l15, "subprocess", SimpleNamespace(run=fake_mkbundle))
+    monkeypatch.setattr(bb_l15, "subprocess", SimpleNamespace(run=fake_prepare))
     bb_l15.update_bundles()
     bundle_work = bb_l15._bundle_work
     assert bundle_work is not None

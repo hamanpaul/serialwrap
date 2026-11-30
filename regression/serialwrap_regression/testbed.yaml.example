@@ -4,7 +4,8 @@ serialwrap_exe: ~/.local/bin/serialwrap  # pinned 部署版 CLI（#154 防線；
 bench_lock_path: ~/.local/state/serialwrap/bench.lock  # Linux 與 reliability 共用；Windows 必填
 human_frontend: auto  # auto|tmux|telnet；Windows 使用 loopback Telnet console
 cross_os_probe_argv: []                  # 另一 OS 的唯讀 session-list 命令；未設定時由擁有者排程避免重疊
-allow_destructive: false                 # true 才跑 F9（reboot）／F10（throwaway 交接）
+allow_destructive: false                 # true 才跑破壞性 F4（com0com）／F9（reboot）／F10（throwaway 交接）
+# com0com_control_argv: ["/absolute/path/to/owner-com0com-control"]  # F4 issue 300；只控制 COM20:COM21，保留 COM22:COM23
 tmux_prefix: swreg
 boards:
   - com: COM0

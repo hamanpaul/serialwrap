@@ -22,7 +22,7 @@ use sw_proto::pyre::{PyFlags, PyRegex, compile, escape};
 
 use crate::session_auth::{AuthResolution, SessionAuth, credentials_declared_but_unresolved};
 use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
-use crate::uart_bridge::{RunCancel, RxShared, WaitOutcome};
+use crate::uart_bridge::{RunCancel, RxShared, SecretEchoGuard, WaitOutcome};
 
 pub use crate::quiet_gate::detect_boot_banner;
 
@@ -52,7 +52,7 @@ pub enum LoginOutcome {
     Ready,
     /// probe 失敗：停 ATTACHED，內含 last_error。
     NotReady(String),
-    /// `ensure_ready` 失敗：attach 路徑 → drain（`LoginFailed`），既有 bridge 路徑 → ATTACHED。
+    /// `ensure_ready` readiness 失敗：依精確錯誤分類由呼叫端決定是否保留 bridge。
     Failed(String),
     /// console unlock secret 缺失且未取得目前 prompt 證據；由 SessionCore 收斂為掛橋終態。
     CredentialsUnresolved {
@@ -78,6 +78,32 @@ pub enum LoginAbort {
     TxIncomplete,
 }
 
+/// BC-20：初次 attach 的這些 readiness 終態保留已開啟的 bridge，讓 human console 能手動處理。
+/// I/O、未知失敗與 `Raised` 不屬於此集合，仍走既有停止流程。
+pub(crate) fn retains_bridge_after_attach_failure(error: &str) -> bool {
+    matches!(
+        error,
+        "PROMPT_UNAVAILABLE"
+            | "LOGIN_REQUIRED"
+            | "LOGIN_PROMPT_TIMEOUT"
+            | "BCM_PROMPT_TIMEOUT"
+            | "SHELL_PROMPT_TIMEOUT"
+            | "PRPL_PROMPT_TIMEOUT"
+            | "POST_LOGIN_CMD_TIMEOUT"
+            | "READY_NONCE_TIMEOUT"
+            | "READY_PROMPT_TIMEOUT"
+            | "LOGIN_USER_REQUIRED"
+            | "PASS_ENV_REQUIRED"
+            | "PASS_ENV_MISSING"
+            | "CREDENTIALS_UNRESOLVED"
+            | "CONSOLE_UNLOCK_IDLE_TIMEOUT"
+            | "CONSOLE_UNLOCK_BOOTLOADER"
+            | "CONSOLE_UNLOCK_PROMPT_TIMEOUT"
+            | "RX_FLOOD"
+            | "TRANSPORT_STALL"
+    )
+}
+
 /// 登入 FSM 所需的 I/O 注入點（TX 經 TxWriter；測試以閉包替身）。
 pub struct LoginIo<'a> {
     pub rx: &'a RxShared,
@@ -85,6 +111,8 @@ pub struct LoginIo<'a> {
     pub tx: &'a dyn Fn(&[u8], TxClass, &str, bool) -> TxReport,
     pub clock: &'a dyn Clock,
     pub nonce: &'a dyn Fn() -> String,
+    /// secret TX 前寫入只含 byte 長度的 WAL META；失敗時 fail closed，不送出憑證。
+    pub audit_secret_tx: &'a dyn Fn(usize) -> bool,
     /// P7 Task 3：SC-30 取消。
     pub cancel: &'a RunCancel,
     /// P7 Task 3：`LoginProbe`｜`ReadyReconfirm`（呼叫端決定）。
@@ -282,7 +310,16 @@ pub fn ensure_ready(
     auth: &SessionAuth,
     env: &dyn SysEnv,
 ) -> LoginOutcome {
+    let _secret_cleanup = SecretEchoFlowCleanup(io.rx);
     finish(ensure_ready_inner(io, p, auth, env), true)
+}
+
+struct SecretEchoFlowCleanup<'a>(&'a RxShared);
+
+impl Drop for SecretEchoFlowCleanup<'_> {
+    fn drop(&mut self) {
+        self.0.disarm_secret_echo_for_login_end();
+    }
 }
 
 fn ensure_ready_inner(
@@ -375,6 +412,7 @@ pub fn login_tx_sender(
                 source: source.to_string(),
                 cmd_id: None,
                 log,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -536,16 +574,79 @@ fn send_command(io: &LoginIo, cmd: &str) -> Step<()> {
     send(io, cmd, "system", true)
 }
 
-fn send_secret(io: &LoginIo, secret: &str) -> Step<()> {
-    send(io, secret, "system:secret", false)
+fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
+    let guard = io.rx.arm_secret_echo(secret.as_bytes());
+    let secret_len = secret.as_bytes().len();
+    if !(io.audit_secret_tx)(secret_len) {
+        return Err(LoginOutcome::Raised {
+            exc: "WalUnavailableError".to_string(),
+            message: "secret TX audit unavailable".to_string(),
+        });
+    }
+    io.rx.begin_secret_echo_tx();
+    // 只消耗送出當下的密碼提示世代；寫出期間若出現新提示，不得誤判為已回答。
+    let answered_prompt_generation = io.rx.password_prompt_generation();
+    let mut bytes = secret.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    let report = (io.tx)(&bytes, io.class, "system:secret", false);
+    match report.result.outcome {
+        TxOutcome::Completed(n) if n >= bytes.len() => {
+            io.rx.consume_password_prompt_after_secret_tx(answered_prompt_generation);
+            return Ok(guard);
+        }
+        TxOutcome::NotSubmitted if report.reject.is_none() => {
+            return Err(LoginOutcome::Aborted(LoginAbort::Cancelled));
+        }
+        _ => {}
+    }
+    Err(match classify_login_secret_tx_failure(&report) {
+        TxFail::Refused => LoginOutcome::Aborted(LoginAbort::Refused(
+            report.reject.unwrap_or(FenceReject::Quiet),
+        )),
+        TxFail::Raised { exc, message } => LoginOutcome::Raised {
+            exc: exc.to_string(),
+            message,
+        },
+    })
+}
+
+fn classify_login_secret_tx_failure(report: &TxReport) -> TxFail {
+    match report.reject {
+        Some(FenceReject::Quiet | FenceReject::ReconfirmPending | FenceReject::FsmMismatch) => {
+            TxFail::Refused
+        }
+        Some(FenceReject::WalUnhealthy) => TxFail::Raised {
+            exc: "WalUnavailableError",
+            message: "secret TX incomplete: WAL_UNHEALTHY".to_string(),
+        },
+        _ if matches!(report.result.outcome, TxOutcome::Unknown { .. }) => TxFail::Raised {
+            exc: "TxUnknownError",
+            message: "secret TX outcome unknown".to_string(),
+        },
+        _ => TxFail::Raised {
+            exc: "TxIncompleteError",
+            message: "secret TX incomplete".to_string(),
+        },
+    }
 }
 
 /// `bridge.wait_for_regex(pattern, timeout_s)`：regex 先編譯（失敗 → `Raised`），再以整個 RX 視窗等待。
 fn wait_regex(io: &LoginIo, pattern: &str, timeout: Duration) -> Step<bool> {
+    wait_regex_from(io, pattern, None, timeout)
+}
+
+fn wait_regex_from(
+    io: &LoginIo,
+    pattern: &str,
+    from: Option<u64>,
+    timeout: Duration,
+) -> Step<bool> {
     let re = compile_or_raise(pattern)?;
     match io
         .rx
-        .wait_for_regex_cancellable(&re, None, timeout, io.clock, io.cancel)
+        .wait_for_regex_cancellable(&re, from, timeout, io.clock, io.cancel)
     {
         WaitOutcome::Matched => Ok(true),
         WaitOutcome::TimedOut => Ok(false),
@@ -697,8 +798,8 @@ fn maybe_login(
             Ok(password) => password,
             Err(code) => return Ok((false, Some(code.into()), None)),
         };
-        send_secret(io, &password)?;
-        let ok = wait_regex(io, &t.prompt_regex, timeout)?;
+        let guard = send_secret(io, &password)?;
+        let ok = wait_regex_from(io, &t.prompt_regex, Some(guard.start_from()), timeout)?;
         let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));
         io.rx.clear();
         return Ok((ok, (!ok).then(|| timeout_code.into()), observed_prompt));
@@ -805,8 +906,9 @@ fn ensure_console_unlocked(
             return Ok(Some("CONSOLE_UNLOCK_IDLE_TIMEOUT".into()));
         }
         io.rx.clear();
-        send_secret(io, secret)?;
-        if !wait_regex(io, &t.prompt_regex, timeout)? {
+        let guard = send_secret(io, secret)?;
+        let prompt = wait_regex_from(io, &t.prompt_regex, Some(guard.start_from()), timeout)?;
+        if !prompt {
             return Ok(Some("CONSOLE_UNLOCK_PROMPT_TIMEOUT".into()));
         }
     }
@@ -834,4 +936,327 @@ fn passive_console_tail_line(rx_tail: &str) -> String {
         .find_map(|(index, ch)| matches!(ch, '\r' | '\n').then_some(index + ch.len_utf8()))
         .unwrap_or(0);
     clean_text(&rx_tail[line_start..])
+}
+
+#[cfg(test)]
+mod issue311_tests {
+    use super::{
+        classify_login_secret_tx_failure, send_secret, LoginIo, LoginOutcome, TxFail,
+    };
+    use crate::mailbox::{ControlEvent, DataEvent};
+    use crate::tx_writer::{Fence, OpId, TxClass, TxReport};
+    use crate::uart_bridge::{IoWorker, IoWorkerArgs, RunCancel, RxShared};
+    use crate::wal::{WalConfig, WalWriter};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use sw_pal::fakes::FakeClock;
+    use sw_pal::fakes::serial::{FakeSerialBackend, FakeWriteStep};
+    use sw_pal::fakes::wal_fs::FakeWalFs;
+    use sw_pal::traits::{
+        Clock, DevicePath, PalError, PalErrorKind, SerialBackend, SerialConfig, TxOutcome,
+        TxResult,
+    };
+
+    #[test]
+    fn issue311_secret_tx_failure_does_not_disclose_length() {
+        let report = TxReport {
+            op_id: OpId(1),
+            epoch: 1,
+            result: TxResult {
+                outcome: TxOutcome::Completed(1),
+                error: None,
+            },
+            wal: None,
+            reject: None,
+        };
+        let TxFail::Raised { exc, message } = classify_login_secret_tx_failure(&report) else {
+            panic!("部分 secret TX 應回 Raised");
+        };
+        assert_eq!(exc, "TxIncompleteError");
+        assert!(!message.contains("/11"), "secret TX 長度外洩：{message:?}");
+        assert_eq!(message, "secret TX incomplete");
+    }
+
+    #[test]
+    fn issue311_no_echo_after_secret_tx_stops_content_matching_before_prompt() {
+        const SECRET: &str = "pw";
+        let prompt: &[u8] = b"\r\nroot@prplOS:~# ";
+        // (DUT 回應, 預期 WAL 位元組)：不回顯、完整回顯、送出前已緩衝的 CRLF 後才回顯
+        let cases: [(&[&[u8]], Vec<u8>); 3] = [
+            (&[prompt], prompt.to_vec()),
+            (&[b"pw", prompt], [b"**".as_slice(), prompt].concat()),
+            (&[b"\r\n", b"pw", prompt], [b"\r\n**".as_slice(), prompt].concat()),
+        ];
+        for (chunks, expected) in cases {
+            let rx = RxShared::new(128, 0);
+            let clock = FakeClock::new();
+            let cancel = RunCancel::new(&rx);
+            let tx = |bytes: &[u8], _class, _source: &str, _log: bool| TxReport {
+                op_id: OpId(1),
+                epoch: 1,
+                result: TxResult {
+                    outcome: TxOutcome::Completed(bytes.len()),
+                    error: None,
+                },
+                wal: None,
+                reject: None,
+            };
+            let nonce = || "n".to_string();
+            let audit = |_length: usize| true;
+            let io = LoginIo {
+                rx: &rx,
+                tx: &tx,
+                clock: clock.as_ref() as &dyn Clock,
+                nonce: &nonce,
+                audit_secret_tx: &audit,
+                cancel: &cancel,
+                class: TxClass::LoginProbe,
+            };
+            let _guard = send_secret(&io, SECRET).expect("secret TX 完整寫出");
+            let mut wal = Vec::new();
+            for chunk in chunks {
+                wal.extend(rx.issue311_test_mask_secret_echo(chunk));
+            }
+            assert_eq!(
+                wal,
+                expected,
+                "DUT 未回顯時結束內容比對：prompt 中與密碼前綴相同的字元不得遮罩；回顯（含舊 CRLF 之後）照舊遮罩"
+            );
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(b"p"),
+                b"p".to_vec(),
+                "內容比對結束後不再比對 secret 前綴"
+            );
+        }
+    }
+
+    #[test]
+    fn issue311_partial_and_unknown_secret_tx_keep_late_echo_guarded() {
+        const SECRET: &str = "i311secret";
+        let reports = [TxOutcome::Completed(1), TxOutcome::Unknown { confirmed: 1 }];
+        for outcome in reports {
+            let rx = RxShared::new(128, 0);
+            let clock = FakeClock::new();
+            let cancel = RunCancel::new(&rx);
+            let report = TxReport {
+                op_id: OpId(1),
+                epoch: 1,
+                result: TxResult {
+                    outcome,
+                    error: Some(PalError::plain(PalErrorKind::Io, "injected partial TX")),
+                },
+                wal: None,
+                reject: None,
+            };
+            let tx = move |_bytes: &[u8], _class, _source: &str, _log: bool| report.clone();
+            let nonce = || "n".to_string();
+            let audit_rx = Arc::clone(&rx);
+            let audit = |_length: usize| {
+                assert_eq!(
+                    audit_rx.issue311_test_mask_secret_echo(b"\r\n"),
+                    b"\r\n".to_vec(),
+                    "內容遮罩在 secret TX 前已啟用，不受前置換行影響"
+                );
+                true
+            };
+            let io = LoginIo {
+                rx: &rx,
+                tx: &tx,
+                clock: clock.as_ref() as &dyn Clock,
+                nonce: &nonce,
+                audit_secret_tx: &audit,
+                cancel: &cancel,
+                class: TxClass::LoginProbe,
+            };
+            let result = send_secret(&io, SECRET);
+            assert!(
+                matches!(result, Err(LoginOutcome::Raised { .. })),
+                "possible partial submission keeps the original TX error"
+            );
+            let visible = rx.issue311_test_mask_secret_echo(SECRET.as_bytes());
+            assert_eq!(
+                visible,
+                vec![b'*'; SECRET.len()],
+                "登入流程結束前遲到的 secret echo 必須遮罩"
+            );
+            let prompt = b"\r\nroot@t:/# ";
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(prompt),
+                prompt,
+                "prompt 本身保持原文"
+            );
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(SECRET.as_bytes()),
+                SECRET.as_bytes(),
+                "第一個完整命中後停用內容遮罩"
+            );
+
+            let result = send_secret(&io, SECRET);
+            assert!(matches!(result, Err(LoginOutcome::Raised { .. })));
+            rx.disarm_secret_echo_for_login_end();
+            assert_eq!(
+                rx.issue311_test_mask_secret_echo(SECRET.as_bytes()),
+                SECRET.as_bytes(),
+                "login flow failure 結束時停用內容遮罩"
+            );
+        }
+    }
+
+    #[test]
+    fn issue311_secret_submit_with_full_data_lane_allows_shutdown_to_finish() {
+        const SECRET: &str = "i311secret";
+        const EPOCH: u64 = 3;
+        let serial = FakeSerialBackend::new();
+        let device = serial.add_device("/dev/issue311");
+        let handle = serial
+            .open_exclusive(
+                &DevicePath("/dev/issue311".into()),
+                &SerialConfig::from_uart_profile(115_200, 8, "N", 1, "none", false),
+            )
+            .expect("開啟 fake UART");
+        let rx = RxShared::new(128, 0);
+        let clock = FakeClock::new();
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let wal = Arc::new(WalWriter::open(
+            WalConfig {
+                dir: PathBuf::from("/w"),
+                rotate_bytes: 1 << 20,
+            },
+            FakeWalFs::new(),
+            clock_dyn.clone(),
+        ));
+        let fence = Fence::new();
+        fence.with(|state| state.active_epoch = Some(EPOCH));
+        let (data_tx, data_rx) = crossbeam_channel::bounded(1);
+        data_tx
+            .send(DataEvent::UartRxChunk {
+                epoch: EPOCH,
+                rx_seq: 0,
+                received_at: 0,
+                wal_seq: 0,
+                bytes: vec![0],
+            })
+            .expect("先填滿 data lane");
+        let (control_tx, control_rx) = crossbeam_channel::bounded::<ControlEvent>(16);
+        let worker = IoWorker::start(
+            handle,
+            IoWorkerArgs {
+                com: "COM0".into(),
+                epoch: EPOCH,
+                wal,
+                rx: rx.clone(),
+                fence: fence.clone(),
+                sentinel: None,
+                sentinel_keepalive: None,
+                data: data_tx,
+                control: control_tx.clone(),
+                clock: clock_dyn.clone(),
+                hub: None,
+            },
+        );
+        let input = b"reader is backpressured by a full data lane";
+        device.push_rx(input);
+        let read_deadline = Instant::now() + Duration::from_secs(2);
+        while device.rx_bytes_read() < input.len() || rx.text_from(0).len() < input.len() {
+            assert!(Instant::now() < read_deadline, "reader 未填滿 data lane");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(data_rx.len(), 1, "reader 發布前 data lane 必須仍滿載");
+
+        device.script_write(vec![FakeWriteStep::PauseInsideSubmit]);
+        let tx_sender = super::login_tx_sender(worker.tx().clone(), EPOCH, 0, 0);
+        let rx_for_secret = rx.clone();
+        let clock_for_secret = clock_dyn.clone();
+        let (secret_done_tx, secret_done_rx) = crossbeam_channel::bounded(1);
+        let (actor_done_tx, actor_done_rx) = crossbeam_channel::bounded(1);
+        let (actor_started_tx, actor_started_rx) = crossbeam_channel::bounded(1);
+        let at_os_submit = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let tx = move |bytes: &[u8], class, source: &str, log| {
+                    tx_sender(bytes, class, source, log)
+                };
+                let nonce = || "n".to_string();
+                let audit = |_length: usize| true;
+                let cancel = RunCancel::new(&rx_for_secret);
+                let io = LoginIo {
+                    rx: &rx_for_secret,
+                    tx: &tx,
+                    clock: clock_for_secret.as_ref(),
+                    nonce: &nonce,
+                    audit_secret_tx: &audit,
+                    cancel: &cancel,
+                    class: TxClass::LoginProbe,
+                };
+                let result = send_secret(&io, SECRET);
+                let _ = secret_done_tx.send(result.map(drop).is_ok());
+            });
+
+            let reached_submit = device.wait_paused(Duration::from_secs(1));
+            let shutdown_fence = fence.clone();
+            scope.spawn(move || {
+                let _ = actor_started_tx.send(());
+                shutdown_fence.with(|state| {
+                    state.frozen = true;
+                    state.active_epoch = None;
+                });
+                let _ = actor_done_tx.send(());
+            });
+            actor_started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("shutdown actor 已開始取得 fence");
+            let actor_blocked_before_cleanup = if reached_submit {
+                std::thread::sleep(Duration::from_millis(10));
+                device.release_pause();
+                false
+            } else {
+                let blocked = actor_done_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err();
+                // 舊提交 hook 可能卡在 reader 的滿載發布；開始停止讓基準重現可收尾。
+                worker.begin_stop();
+                if device.wait_paused(Duration::from_secs(1)) {
+                    device.release_pause();
+                }
+                blocked
+            };
+            let actor_done = actor_done_rx.recv_timeout(Duration::from_secs(2));
+            let secret_done = secret_done_rx.recv_timeout(Duration::from_secs(2));
+            worker.begin_stop();
+            (
+                reached_submit,
+                actor_blocked_before_cleanup,
+                secret_done,
+                actor_done,
+            )
+        });
+
+        worker.finish_async(crate::drain::StopId(311), control_tx);
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        let mut worker_stopped = false;
+        while Instant::now() < stop_deadline {
+            match control_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ControlEvent::WorkerStopped(receipt)) => {
+                    assert!(receipt.handle_closed, "fake UART handle 應已關閉");
+                    worker_stopped = true;
+                    break;
+                }
+                Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        assert!(
+            at_os_submit.0
+                && !at_os_submit.1
+                && at_os_submit.2.as_ref().is_ok_and(|completed| *completed)
+                && at_os_submit.3.is_ok()
+                && worker_stopped,
+            "滿 data lane 下 secret submit 與 shutdown 必須在期限內完成；\n             os_submit={}; actor_blocked_before_cleanup={}; secret={:?}; shutdown={:?}; worker_stopped={worker_stopped}",
+            at_os_submit.0,
+            at_os_submit.1,
+            at_os_submit.2,
+            at_os_submit.3
+        );
+    }
 }

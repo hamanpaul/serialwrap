@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 46
+revision: 51
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -300,6 +300,32 @@ changes:
     compatibility_impact: "Rust 0.5.1 在真正 probe 已送出且失敗、該次 probe 前後 raw RX 計數都為零，且 session 自 attach 起沒有 RX 歷史時，last_error 維持 PROMPT_UNAVAILABLE，last_error_detail 附方向與可能原因提示；取消或 TX 拒絕不附此提示。STALL 與 login RX tail 維持既有優先序，不新增錯誤碼、狀態、告警或自動復原。凍結的 Python 0.4.x 基線仍回 null，不宣稱逐字相同。"
     approval_conditions: "依 OD-111 僅保留 Rust 行為差異；以原始 LoginOutcome 與 raw RX 計數判斷，不改錯誤碼、狀態、重探資格、Python 基線或既有優先序；保留 Python golden，使用獨立 Rust-only fixture，並以 CoreHarness／真靜默 PTY 證明入口接線。"
     related_decisions: ["OD-111"]
+  - id: "BC-12"
+    kind: "BC"
+    title: "Rust 對仍在線的 FileNotFound attach 失敗執行有界重試"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 49
+    spec_refs: ["OD-111", "issue-300", "v051.md i300"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["f4-usb-fast-reattach"]
+    compatibility_impact: "Rust 0.5.1 僅在 session 為 DETACHED、裝置仍在 manager 清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 時，於原始 attach 失敗後沿用既有 session reprobe 預算自動重試最多 10 次，退避為 2／4／8／15 秒循環、不另設硬 deadline。重試成功只交回既有 attach／login 流程；只有 READY 或有效的 session.attach、session.recover、device.attach 人工介入會重置共用預算。quiet、RX idle、released、boot evidence、retired／custody、關閉確認、凍結與世代等既有 guard 仍適用，guard 阻擋不消耗次數；release、shutdown、拔除與 bind 取消等待或在途重試。耗盡後保留錯誤與 reprobe_exhausted，停止自動開埠並提示人工介入。PermissionError、DeviceHeldError、一般 OSError 與其他近似錯誤不自動重試；wire 形狀與 Python 0.4.x 基線不變。"
+    approval_conditions: "依 OD-111 第 4 點及 2026-11-23 i300 定案，只接受精確 FileNotFoundError，保留所有 guard 與關閉屏障，不新增欄位、錯誤碼或 Python 行為；原始 attach 失敗後最多 10 次，與現有 reprobe 預算共用，耗盡後停止。"
+    related_decisions: ["OD-111"]
   - id: "BC-13"
     kind: "BC"
     title: "Rust self-test 前景互斥與命令執行證據"
@@ -326,6 +352,84 @@ changes:
     compatibility_impact: "Rust 0.5.1 的 session.self_test 只在當下診斷，不保留後續 RPC 的操作權。前景槽、有效待執行命令、login／Recover、agent interactive lease、另一個 probe 或進行中的 background capture 會得到被動 SESSION_BUSY 或 SESSION_INTERACTIVE_BUSY（recommended_action=wait）：零 probe TX、不 suspend human、不更新 last_probe_at、不 confirm ready；busy 不代表故障。閒置 probe 在同一 actor 仲裁內取得 foreground、pending 與 Fence op-owner 授權，直到成功、失敗或 Shutdown 收尾；明示 Recover 仍可受理，但會使在途 probe 證據失效。執行回應逐項提供 tx_complete、execution_marker、probe_rc_zero、prompt_after_marker；只有完整 TX、TX 外獨立完整執行標記（由 configured ready_probe 成功後的 POSIX shell printf 發出）、零 RC、標記後 prompt，以及仍有效的 op／連線 epoch／FSM 證據世代全成立時才 probe_ok 並 confirm_ready。Rust 框架 TX 長度與拒絕回應長度可不同於凍結的 Python golden；Python 0.4.x 行為及 golden 不變。自訂 ready_probe 必須可在相容的 POSIX shell 框架中執行；不相容時失敗關閉，不退回 nonce 回顯判準。"
     approval_conditions: "依 OD-111、OD-112 授權的 2026-11-23 i306 編排者定案：保持既有前置分類與 Recover/human lease 政策；忙碌零 TX；在同次仲裁保留 foreground；Fence 提交點驗證 SelfTestProbe op-owner；以 TX 外執行標記、configured probe 零 RC 與標記後 prompt 建立證據；probe 執行結果攜帶四個固定布林欄位；確認前驗證連線 epoch 與證據世代；Shutdown Phase 1 立即沖刷且晚到結果不再回覆、回放或確認；不改 Python golden，不新增錯誤碼。"
     related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-14"
+    kind: "BC"
+    title: "自動登入 secret 回顯於 RX 出口前等長遮罩"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-1b"
+    approved_at_revision: 18
+    spec_refs: ["OD-111", "OD-112", "v051.md issue 311"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["bc14-login-secret-echo-mask", "bc14-console-unlock-echo-mask", "bc14-secret-echo-one-byte-chunks", "bc14-secret-tx-failure-length-redacted"]
+    compatibility_impact: "自動登入密碼與 console unlock secret 在各自 secret TX 前啟用內容遮罩；reader 在寫 WAL 前將 RX 中與 secret 完全相同的 byte 序列替換為等長 *，並在判斷仍可能是 secret 開頭時扣住尾段，不發布也不作 prompt 候選。RX 一旦已比對到 secret 前綴，後續即使遇到不符 byte 或行尾，該前綴仍一律以 * 結算；真正的非前綴 byte 依原順序發布，行尾不得先於已比對前綴發布。不以逾時釋出。首次完整命中後停止遮罩；登入流程結束時若仍有未決前綴，則以等長 * 釋出以避免洩漏。遮罩先於 WAL，因此 WAL、mirror、event、RxShared、agent log、background capture 與 human console 看到相同結果。若 secret 等於 prompt，或 secret 以 prompt 開頭且 DUT 不回顯，prompt 可能被遮罩或扣住，登入會以既有 timeout error code 逾時；有回顯的重疊情境仍可完成登入。每次 secret TX 先寫只含 secret byte 長度的 secret_tx META；secret TX 失敗訊息不輸出已送或要求長度。Python 基線維持不變。"
+    approval_conditions: "依 OD-111 只改 Rust；依 OD-112 與最新 v051 編排者裁決，以內容比對取代行終止符窗口及 TX／reader ingest 等待；啟用在 secret TX 前，不等待 reader，保留 OS submit 時的 fence 重驗。已比對 secret 前綴不得因失配、行尾或逾時明文放行；行尾後仍保留足夠 matcher 狀態處理完整或延後回顯，登入流程結束時以遮罩釋出。"
+    related_decisions: ["OD-111"]
+  - id: "BC-15"
+    kind: "BC"
+    title: "background result-tail 純讀取並於命令終態後收尾"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-29"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 50
+    spec_refs: ["OD-111", "issue-309"]
+    reconciliation_refs: ["issue-309"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["i309-result-tail-pure-read", "i309-command-terminal-quiet-window", "i309-fast-output", "i309-polling-independent", "i309-timeout-error-quiet-window"]
+    compatibility_impact: "Rust 0.5.1 的 command.result_tail／result-tail 只讀取 capture，不因查詢或 quiet window 改變狀態。background 命令仍執行時，即使 RX 靜默超過 quiet_window_s 也保持 active；命令終態後，actor tick 從命令完成與其後最後一次 RX 的較晚時點起算 quiet_window_s，屆期收錄已到達的 RX 並完成 capture，無需輪詢。命令快速完成時保留完整輸出；新的前景／互動命令開始與 session detach 仍依既有規則立即封口。last_seq 僅為本 capture 已納入 RX 的 WAL seq，尚無納入 RX 時為 0；成功與逾時終態都不使用全域 WAL seq 邊界。這項序號語意與凍結 Python 0.4.x 的逾時收尾路徑不同，Python 行為及 golden 不變。"
+    approval_conditions: "依 OD-111、v051 i309 裁決與本包明確更正，result-tail 必須純讀；命令終態後須由單一 actor 收尾路徑套用 quiet window，並在沒有輪詢時仍會結束；保留 issue 159 快速完成輸出。last_seq 僅能來自本 capture 收錄的本 session RX WAL 紀錄，無 RX 時為 0；成功與逾時終態快照只保存接收序號與時間，不以全域 WAL 邊界推進 last_seq。"
+    related_decisions: ["OD-111"]
+  - id: "BC-16"
+    kind: "BC"
+    title: "手動登入密碼不寫入 human TX WAL payload"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-1b"
+    approved_at_revision: 48
+    spec_refs: ["OD-111", "OD-112", "v051.md issue 312 編排者定案 2026-11-25", "v051.md issue 312 回顯窗口裁決 2026-11-26 上午"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P6"]
+    case_ids: ["bc16-human-password-raw", "bc16-human-password-line-buffer", "bc16-console-unlock-prompt"]
+    compatibility_impact: "password prompt 窗口屬 session，不綁 console lifetime。reader 是提示世代與 RX 結束世代的唯一寫入者；已消耗提示世代由 TxWriter（human 輸入的換行寫出）與登入 FSM（daemon 自動登入完整寫出 secret 後，只消耗送出當下記下的提示世代）寫入；提示世代大於 RX 結束及 TX 消耗世代時窗口 active，bridge epoch 重開時歸零。reader 先更新窗口再發布提示 bytes。每筆 human 輸入只在 daemon 接收當下判定一次：line 模式為 actor 將該行出列，raw 模式為 actor 接收該按鍵段；判定結果沿 backlog／deferred／replay、lease mode、writer、TX WAL 與 META 原樣傳遞。actor 判定後開啟的窗口不重分類既有輸入，窗口開啟後接收的輸入則一律 secret 且不建立 interactive lease。TxWriter 不依實際提交當下窗口重判；窗口 active 的 secret TX chunk 在同一寫出點記一筆不含 payload 的 META，含實際寫出長度與 human source，CR/LF 照常記 TX，不保存待結算行或 client lifetime 狀態。手動密碼回顯不保存密碼內容，也不做內容比對；writer 嘗試寫出第一個 secret byte 前開啟 RX 窗口，窗口內所有非 CR/LF bytes 都換成等長 *，直到該輸入者的換行寫出後 reader 看到下一個 RX 換行。RX 換行字元照常發布並維持位元組順序；TX 換行後 5 秒內沒有 RX 換行時窗口結束，bridge epoch 結束時也清除。遮罩在 WAL 之前套用，因此 WAL、mirror、event、RxWindow、agent log、background capture 與 human console 共用相同結果；窗口內 DUT 的非回顯非同步輸出（例如 kernel log）也會被遮罩。write would-block 且尚未送出任何 byte 時的 DUT 輸出仍會被遮罩。若 reader 在 writer 回報換行完成前先處理 echo 行尾，該行尾不結算窗口，最多多遮下一個 RX 行。若密碼回顯前先到一行非回顯輸出，窗口會提早結束，後到的回顯可能以明文發布。raw 逐鍵輸入依每次接收與實際寫出各記一筆 META；line-buffer 以整段提交記一筆。issue 311 自動登入的內容遮罩以 secret 送出後第一個非 CR/LF 的 RX byte 判定 DUT 是否回顯：該 byte 不是 secret 開頭時結束內容比對，之後的 RX（例如 shell prompt）不再遮罩；DUT 若先送出其他內容再回顯密碼，該回顯不會被遮罩。該 byte 恰為 secret 開頭時照舊比對到完整命中或登入結束，若 prompt 緊接在密碼之後且以密碼開頭（例如密碼 root、prompt root@…），prompt 會被遮罩而 fail-safe 逾時。提示送到 console 前已輸入的 bytes 無法追溯遮罩；沒有匹配 password_regex 的 profile 且沒有可辨識 console unlock prompt 時，輸入仍可能明文記錄。Python 基線維持不變。"
+    approval_conditions: "依 OD-111 只改 Rust、保留 Python 基線；依 2026-11-26 v051 編排者裁決以手動密碼回顯窗口遮罩取代增量 matcher 與超限 fallback，保留 issue 311 自動登入的單一 pattern 內容遮罩。raw 逐鍵、line-buffer 整段回顯、無回顯、非同步輸出、RX 行尾順序、5 秒逾時、超過 1024 bytes 後一般輸出，以及 WAL／event／console／agent log 四出口均由 ServiceRig 或 CoreHarness 驗證。"
+    related_decisions: ["OD-111"]
   - id: "BC-17"
     kind: "BC"
     title: "受監管 daemon 採用 config.yaml 的 WAL 目錄"
@@ -403,6 +507,32 @@ changes:
     case_ids: ["bc19-missing-unlock-visible-prompt-ready"]
     compatibility_impact: "Rust 0.5.1 的 console_unlock profile 缺 secret 時，不再必然阻止已解鎖且目前 shell prompt 可見的 console 經既有 post_login_cmd／ready_probe、nonce 與 prompt 驗證進入 READY；不送帳密或 unlock secret。沒有目前合格 prompt 時立即維持 CREDENTIALS_UNRESOLVED 且零 TX，不送空行；之後 RX 不會自動解除終態，需 human console 先送 Enter 喚出 prompt，再手動 attach/recover。Python 0.4.x 基線不變。有 secret 時既有空行、延遲 prompt、靜默與送 secret 前保護順序不變。"
     approval_conditions: "依 OD-111、OD-112 與 rulings/v051.md 的 i268 定案：只被動辨識目前 prompt；未見 prompt 零 TX；候選 prompt 經 idle 等待與重驗後才走既有 READY 驗證；READY 必須 nonce 加 prompt；保留原缺 secret／無 RX 的立即返回與零 TX 斷言。"
+    related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-20"
+    kind: "BC"
+    title: "初次登入 readiness 失敗保留 UART bridge 供人工處理"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 47
+    spec_refs: ["issue-227", "OD-111", "OD-112"]
+    reconciliation_refs: ["issue-227"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P6", "P7"]
+    case_ids: ["bc20-login-failure-retains-bridge", "bc20-human-probe-arbitration", "bc20-reprobe-same-bridge"]
+    compatibility_impact: "Rust 0.5.1 初次 attach 的 LoginOutcome::Failed 僅在精確核准的 readiness 錯誤且同一 run、epoch 與 bridge 仍有效時保留原 bridge，採納 generation 一次，停在 ATTACHED 並保留 last_error／last_error_detail；RX 繼續，agent 命令仍以 SESSION_NOT_READY 零 TX 拒絕。A 類裁決節點 login_failure_detaches_after_receipt 與 post_login_cmd_without_shell_prompt_does_not_reach_ready 改驗 ATTACHED、原 epoch／bridge generation、診斷保留、零 drain／重新開埠與零額外 TX；df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready 驗原 bridge 持續重探、既有退避與 attempts，且 nonce 回顯及 prompt 成功後才 READY。以上 Rust 期望不改凍結 Python 分支的 DETACHED 基線。human console 可經 broker 接入；自動重探仍沿用既有錯誤資格、RX idle、退避與共同 10 次預算，human-active 時不啟動或扣次。probe 在途才接入的 human 輸入走既有有界 deferred buffer，受 run／epoch／generation 綁定的 TX guard 阻止交錯；登入 run 期間（含手動 session recover 的登入窗口）的 human 輸入同樣延後，READY 後補送恰一次，不遺失（擁有者 2026-11-30 裁決：OD-86 的即時放行只約束 Python 基線）；人工登入後可用非 force session recover 在原 bridge 上重新 probe，只有 nonce 與 prompt 驗證成功才進 READY。未知 Failed、Raised、部分／不明 TX、開埠失敗、UartIoError 與拔除仍沿既有停止流程。Python 0.4.x baseline 維持原行為，不宣稱等價。出貨的 minicom_router.sh 在 attach 等待失敗後重查最新 session 並輸出 selector、state、last_error 與 retry 診斷；最新 session 為 ATTACHED／READY 時仍走 broker console，否則以非零狀態結束（明確設定的 raw route 與 MINICOM_WAIT_READY=1 仍依既有選項處理），不新增自動直開 UART fallback。"
+    approval_conditions: "依 OD-111、OD-112 與 2026-11-24 編排者 D1～D7 定案；D6 只核准逐名更新 login_failed_detach_does_not_bump、df27_failed_login_drains_then_retries_to_ready 與 latency-noise fixture 的 Rust 分支並保留 nodeid，Python 分支仍精確要求 DETACHED。精確保留錯誤集合、原 bridge／epoch、無 drain／重新開埠、ATTACHED／診斷、agent 零 TX、既有退避與預算、nonce 成功門檻皆有 Cargo L1 覆蓋；不改 Python golden、錯誤碼、狀態、RPC／CLI schema 或 tests/acceptance/cases.yaml 案例分母。出貨 wrapper 的 attach/wait failure 使用 fake CLI／minicom 隔離 harness 覆蓋 explicit 與 default selector、最新 session 診斷、ATTACHED broker console、transport failure、MINICOM_WAIT_READY opt-in 與終止失敗的非零退出；七個 pytest nodeid 以 Linux L1 add-only 加入必要集合，測試位於 tests/test_minicom_router_login_failure.py。"
     related_decisions: ["OD-111", "OD-112"]
   - id: "BC-21"
     kind: "BC"
@@ -497,6 +627,32 @@ changes:
     compatibility_impact: "Rust 0.5.1 將 Windows／native TCP Telnet raw owner 以內部 lifetime-bound InteractiveLease 鏡像到 session 層，使 self-test 的 human_attached／human_active、60 秒 reprobe 暫緩與 agent interactive 仲裁能辨識同一位 human。accept 同事件建立鏡像；active／suspended／pending owner 均維持同一鏡像，不改 raw ownership、owner_gen 或 RPC schema。mirror kind 只記於內部 LeaseIndex；它不產生 AdmissionFlag::Lease，handoff 不會只因 TCP console 持續連線而被阻擋。有效 EOF／detach 依 client lifetime 立即撤除 mirror；舊 A 的收尾不得清除 B 的 raw owner、mirror 或 deferred input。明確 interactive_close 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不會立即補回 mirror。self-heal、retained／stash 還原與 interactive_open 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；interactive_open 的普通 human lease 仍是 Insert，不帶 mirror_client_lifetime。detach、EOF、stale prune 與 release close-all 在 lifetime 離開 human.consoles 時立即清除撤權，不必等待 EOF。foreground agent command 沿既有 suspend／resume 回放一次；idle soft preempt close／expiry 沿既有 execute_post_close／resume 路徑恢復 raw owner，之後由同步路徑依 live TCP 連線重建 mirror。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease，既有 mirror 簿記會在同步路徑撤除；raw ownership、admission、suspend／resume、deferred input、回放與 raw／line 輸入路由維持修前 Rust 基線。guard 剛開放至下一次 sync 之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。已有 human lease 時，預設 line mode 的 bare human command.submit 於執行 gate 回 SESSION_INTERACTIVE_BUSY 且零 TX；file.push／file.pull 仍為 agent RPC 路徑。本包以 Linux native TCP 加 fake UART／WAL 驗證，Windows 原生與 Tera Term 證據不在本條宣稱範圍。"
     approval_conditions: "保留作者歷史並撤回其 Python production／測試／機械同步 golden 差分；同事件 mirror 接受、guards、lifetime EOF／A→B、agent foreground 與 soft-preempt stash、self-test／reprobe、第二 console BUSY＋零 TX 均由新增 Rust 測試鎖定。既有黑箱節點 tests/contract_blackbox/slice22/test_console_telnet.py::test_first_raw_second_line 為獲准分輪調整的既有節點：Rust 輪斷言第一個 console 的 raw 照常送達 DUT、第二個 console 的 line 不送達 DUT 且 human TX 為空，Python 輪保留原送出斷言；精確的 SESSION_INTERACTIVE_BUSY 由 Cargo 測試 tcp_mirror_secondary_line_respects_lease_busy 鎖定。mirror 不產生 AdmissionFlag::Lease。schema、Python golden 與錯誤碼全集不變；Windows 原生／COM／Tera Term smoke 另行驗證，不得標記為本包 PASS。"
     related_decisions: ["OD-111", "OD-112"]
+  - id: "BC-24"
+    kind: "BC"
+    title: "本機管理 endpoint 一致、Windows setup 選埠與 daemon 存在判斷"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-11-25"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-1b"
+    approved_at_revision: 51
+    spec_refs: ["OD-111", "OD-112", "rulings/v051.md inst4"]
+    reconciliation_refs: ["issue-274", "issue-265", "issue-266", "rc.1-install-report-a", "rc.1-install-report-b", "rc.1-install-report-c", "rc.1-install-report-d", "rc.1-install-report-stdout"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P4"]
+    case_ids: ["bc24-local-management-endpoint", "bc24-windows-port-selection", "bc24-setup-daemon-presence", "bc24-daemon-start-endpoint", "bc24-windows-bind-probe", "bc24-config-writeback-preserves-yaml"]
+    compatibility_impact: "Rust 本機管理動作共用 endpoint 優先序：明確 --endpoint／--socket > SERIALWRAP_ENDPOINT／SERIALWRAP_TCP_PORT 等環境變數 > config.yaml 的 socket_path > 內建預設；TCP endpoint 只接受 loopback，非 loopback 沿用既有錯誤。Windows setup 啟動 daemon 前先 bind 解析出的埠；僅內建預設 48700 不可 bind 時，依序探測 48701–49151，選到後寫回 config.yaml 的 socket_path，排程工作與 daemon 啟動參數使用同一埠。使用者由 config 或環境變數指定的埠失敗時不自動換埠；update、rollback、supervision-mode set 保留所選 socket_path。Windows daemon 執行期 bind 失敗不自動換埠，改提供 netsh 保留埠查詢與修改 socket_path／SERIALWRAP_TCP_PORT 的提示。Windows setup 的 health.ping 逾時後改以 singleton lock 判斷：鎖仍持有視為 daemon 執行中、鎖可取得並釋放視為未執行、狀態不明則 fail-closed，避免誤啟第二個 daemon。config 回復保留內容、mode 與 owner/group；回復後、daemon 啟動前驗證內容 sha256、mode、owner/group 與存在狀態，驗證不符時保留 journal 並 fail closed。此授權指紋不含 ctime／mtime；daemon 啟動後只檢查健康狀態與 endpoint，不再比對 config 指紋。config 回復不保留 POSIX ACL 與延伸屬性；有設定的話，回復後請重新套用。更新安全檢查仍以 SESSION_BUSY 拒絕，但 detail 列出所有忙碌 session、逐一附上原因與建議處置。bundle Python CLI 呼叫停用 bytecode 寫入；update_verify 僅將未列入 manifest 且直接位於 __pycache__ 目錄內的 *.pyc 列為警告，manifest 內檔案的修改或缺少、巢狀 __pycache__ 及其他未宣告檔案仍然失敗。Windows setup、service start 與 daemon start 啟動的 daemon 不繼承呼叫端 stdin、stdout、stderr。Windows bundle setup／update 完成安裝後，每次依當下 HKCU User PATH 值與登錄型別，以純函式重算排序；以展開、引號與分隔符正規化辨認同一目錄，把固定安裝根的 bin 排在 HKCU User PATH 最前及其他含 serialwrap.exe 的路徑之前，已符合時不寫入，只移除同目錄重複項並保留其他項目及登錄型別。第一次實際調整前，只在安裝根 user-path-original.json 記錄原始值與登錄型別，後續不覆寫；setup 輸出調整內容與紀錄檔位置。PATH 寫入或 WM_SETTINGCHANGE 廣播失敗時，bundle 安裝仍保持完成，回報 user_path_update_failed 並提示重新執行 setup，不保留 PATH pending 交易狀態。setup --rollback 只切換安裝檔案，不讀寫或廣播 User PATH；需還原時由使用者依紀錄檔手動恢復原值與登錄型別。PATH 調整後廣播 WM_SETTINGCHANGE，並在 stderr 提醒重開終端及列出排在後面的舊安裝路徑，不修改 System PATH。"
+    approval_conditions: "只修改 Rust；回復後、daemon 啟動前驗證 config 內容 sha256、mode、owner/group 與存在狀態，授權指紋不含 ctime／mtime，驗證失敗保留 journal 並 fail closed；daemon 啟動後只檢查健康狀態與 endpoint。保留 p277 生命週期鎖、hold 與 graceful_stop 強停策略；setup／update 每次由目前 User PATH 重算，首次實際調整前只建立一次人工還原紀錄，PATH 寫入或廣播失敗可重跑 setup，rollback 不修改 User PATH；不新增錯誤碼、不自動更換使用者明確指定的埠；Windows 原生 bind 與 lock 行為須由編排者另行安排驗證。"
+    related_decisions: ["OD-111", "OD-112", "f72cb7f9"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
@@ -2060,20 +2216,19 @@ changes:
     owner_item: null
     default_if_pending: null
     applies_to:
-      python:
-        min_version: "0.4.0"
+      python: null
       rust:
         stage: "slice-2.3"
     approved_at_revision: 6
     spec_refs: ["§11.3"]
     reconciliation_refs: []
-    scope: "both"
-    ab_participation: "diff"
+    scope: "rust_only"
+    ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["p7-invariants-release-during-login-waits-for-handle-close"]
-    compatibility_impact: "Python 基線（2026-10-29 實測，CPython 3.12）：login 進行中 `device release` 後 `device attach`，session 落 DETACHED＋`last_error: ATTACH_FAILED:TxIncompleteError` 且不再自動重試（擁有者 OD-57 視為 Python 缺陷）；Rust 重新 attach 並回到 READY。對外差異：同一操作序列後 session.state／last_error 不同。"
-    approval_conditions: "只限「login 進行中 device release → device attach」的收斂結果；§11.3-4 handle 時序（release 回成功即無 fd、attach 前不重開）兩邊相同照常判定。S1X-a 修正合入 feature/rust-refactor 後重測 Python，若 Python 也回 READY，本 DF 改為 parity 結案。"
-    related_decisions: ["OD-57"]
+    compatibility_impact: "Python 0.4.x 實測（2026-11-23，OD-115）：login 進行中 `device release` 後 `device attach` 的終態受時序影響，可能為 `ATTACH_FAILED:TxIncompleteError` 或 `LOGIN_PROMPT_TIMEOUT`，且偶爾會自動重試一次（`reprobe_attempts` 0→1）；此 Python 缺陷行為只作文字記錄。Rust 重新 attach 並回到 READY。依擁有者 OD-115，DF-23 黑箱測試只在 Rust 執行，Python 不參與 A/B 判定。"
+    approval_conditions: "只限「login 進行中 device release → device attach」的收斂結果；Rust 應重新 attach 並回到 READY。§11.3-4 handle 時序（release 回成功即無 fd、attach 前不重開）斷言照舊保留於 Rust 黑箱測試。Python 實測差異依 OD-115 只作文字記錄，不執行 DF-23 黑箱測試。"
+    related_decisions: ["OD-57", "OD-115"]
   - id: "DF-24"
     kind: "DF"
     title: "force recover 期間 session list 的 lock 等待差異"
@@ -2179,8 +2334,8 @@ changes:
     ab_participation: "diff"
     phases: ["P7"]
     case_ids: ["df27-python-post-login-timeout-stays-detached", "df27-rust-post-login-timeout-reprobes-ready"]
-    compatibility_impact: "Python 基線（sw_core/session_manager.py:2112-2136）：post_login_cmd 逾時回 POST_LOGIN_CMD_TIMEOUT 後，session 進入 DETACHED 且不重探（_is_reprobe_prompt_error() 不含此碼，負載高時 session 持續離線）；Rust daemon 依 OD-81 修正，將 POST_LOGIN_CMD_TIMEOUT 納入既有退避重探資格，與其他可重探登入錯誤相同走 2／4／8／15 s 間隔重探並推進回 READY。對外差異：同一逾時情境下 Python 維持 DETACHED、不重探，Rust 沿用退避重探並回 READY。證據位置：tests/contract_blackbox/test_p7_latency_noise.py、crates/sw-core/tests/reprobe.rs、crates/sw-core/tests/session_core_reprobe_p7.rs。"
-    approval_conditions: "登入後命令逾時後：Python 維持 DETACHED、錯誤碼 POST_LOGIN_CMD_TIMEOUT 不變且無新增重探 TX；Rust 依現有退避規則重探並回到 READY，清除 last_error 並完成 ready_probe nonce 確認；重探不消耗非預期 attempts、守衛 boot quiet／boot evidence，拒絕期間請求零 TX。"
+    compatibility_impact: "Python 基線（sw_core/session_manager.py:2112-2136）：post_login_cmd 逾時回 POST_LOGIN_CMD_TIMEOUT 後，session 進入 DETACHED 且不重探（_is_reprobe_prompt_error() 不含此碼，負載高時 session 持續離線）；Rust daemon 依 OD-81 修正，將 POST_LOGIN_CMD_TIMEOUT 納入既有退避重探資格，與其他可重探登入錯誤相同走 2／4／8／15 s 間隔重探並推進回 READY。BC-20 依 D6 取代 Rust 必須拆橋再開的描述：核准 readiness 失敗保留原 bridge 與 epoch，後續仍沿既有退避重探；Python 分支仍維持 DETACHED、不重探。證據位置：tests/contract_blackbox/test_p7_latency_noise.py、crates/sw-core/tests/reprobe.rs、crates/sw-core/tests/session_core_reprobe_p7.rs。"
+    approval_conditions: "登入後命令逾時後：Python 維持 DETACHED、錯誤碼 POST_LOGIN_CMD_TIMEOUT 不變且無新增重探 TX；Rust 依現有退避規則重探並回到 READY，清除 last_error 並完成 ready_probe nonce 確認；重探不消耗非預期 attempts、守衛 boot quiet／boot evidence，拒絕期間請求零 TX。BC-20 只改核准 readiness failure 的 bridge 生命週期，DF-27 的重試資格與退避不變。"
     related_decisions: ["OD-81"]
 pending_owner_confirmations: []
 safety_invariants:

@@ -213,7 +213,9 @@ scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle
 
 #### Upgrading from 0.3.x (pipx)
 
-Run the new `install.sh` directly; no pipx step is needed. You can upgrade
+Before upgrading, close every interactive console attached through serialwrap;
+`setup` refuses with `SESSION_BUSY` while any session is busy and reports each
+session's cause and suggested action. Run the new `install.sh` directly; no pipx step is needed. You can upgrade
 while the 0.3.x daemon is still running by passing the current supervision
 mode explicitly (`--user`, `--system --with-sudo`, or `--on-demand`). Stopping
 first with `serialwrap daemon stop` is also fine, but setup does not start a
@@ -223,6 +225,36 @@ daemon that was already stopped: start it with `serialwrap service start`
 `serialwrapd` entries and keeps `config.yaml`, profiles and `state.json`.
 When an old pipx install is detected, the installer prints a hint that you may
 run `pipx uninstall serialwrap`; it never removes it automatically.
+
+On Windows, each bundle `setup` or update recalculates the order from the current
+User PATH value and registry type, placing the fixed install-root `bin` first,
+ahead of other directories that contain `serialwrap.exe`, while preserving the other
+entries and the current registry type. When it adjusts PATH, setup reports the
+change and the record at `<install-root>\user-path-original.json`; before the
+first PATH adjustment, that file records the original value and registry type
+and is never overwritten.
+`setup --rollback` changes the installed files but leaves User PATH unchanged.
+If a PATH write or environment broadcast fails, the bundle installation remains
+complete and setup reports `user_path_update_failed`; rerun `serialwrap setup`.
+
+To restore the recorded User PATH manually, run this in PowerShell, replacing
+`<install-root>` with the installation root. The record preserves whether the
+registry value was absent and whether it used `REG_EXPAND_SZ` or `REG_SZ`:
+
+```powershell
+$backup = Get-Content '<install-root>\user-path-original.json' -Raw | ConvertFrom-Json
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($backup.present) {
+  $kind = if ($backup.expandable) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+  $key.SetValue('Path', [string]$backup.value, $kind)
+} else {
+  $key.DeleteValue('Path', $false)
+}
+$key.Close()
+```
+
+Sign out of Windows and sign in again to load the restored value in new
+processes.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade ...`, use `cmd submit --expect-reboot` (RPC
@@ -494,6 +526,13 @@ Compatibility limitation: if the first line after the echo exactly equals the
 command and more output follows, that line is treated as a repeated echo and
 removed. Use `completion_regex` or a marker when that output must be preserved.
 
+The capture stays active while the command is running, even after a quiet
+window. Once the command is terminal, the actor closes it after
+`quiet_window_s` has elapsed since the later of command completion and the
+most recent RX. `command.result_tail` is read-only, so polling does not change
+that timing. Starting another foreground or interactive command, or detaching
+the session, still closes it immediately.
+
 `interactive` is for full-screen or key-driven workflows:
 
 ```bash
@@ -550,6 +589,27 @@ attached to an `ATTACHED` or `READY` session receives raw interactive ownership,
 so arrow keys, Tab, and escape sequences behave like a direct minicom session.
 When an agent submits a command, the daemon suspends human raw mode, runs the
 agent command, then resumes the human console and flushes deferred input.
+
+Human password TX is classified once at actor intake using a session-level prompt
+generation. The writer keeps each input job intact and segments its WAL records:
+secret bytes appear only in payload-free length META. A newline in the same chunk
+may be included in that META length; a newline sent as its own job or chunk may
+remain an ordinary TX payload. Bytes after the newline are ordinary TX payload.
+Raw mode can produce one META per write (often one per key), while line-buffer
+mode normally produces one for the submitted line.
+The RX mask window opens before the writer attempts the first secret byte. While
+it is open, every non-CR/LF RX byte becomes one `*`; line endings and byte order
+are preserved. It ends after the input newline is written and the reader consumes
+the next RX newline, or five seconds after that TX newline, and resets at a bridge
+epoch boundary. DUT output is still masked while a would-block write has sent zero
+bytes. If the reader consumes the echo line ending before the writer returns, that
+boundary is missed and at most one additional RX line is masked. If the DUT sends
+a non-echo line before the password echo, that line can end the window and the
+later echo can be published in plaintext. A prompt that arrives after input has
+already been typed cannot protect those earlier bytes.
+
+Profiles without a matching `password_regex` or a recognized console unlock
+prompt cannot classify the input as secret, so it may be logged in plaintext.
 
 Foreground commands and file transfers share operation admission: competing direct
 writers receive `SESSION_BUSY`; normal multi-client `command.submit` queue acceptance
@@ -792,6 +852,29 @@ session last-error guidance for terminal values such as
 Temporary prompt or boot-window failures can be retried after checking session
 state and reprobe progress.
 
+Rust 0.5.1 (BC-20) keeps the existing bridge in `ATTACHED` after an approved
+initial login/readiness failure, with `last_error` and `last_error_detail`
+available and RX still flowing. Attach a human console through the broker to
+finish manual login; agent commands remain rejected with `SESSION_NOT_READY`
+and zero UART TX until a later non-force `session recover` validates the
+configured nonce and prompt. This does not declare a stalled or flooded
+transport healthy. Open, UART I/O, device-removal, unknown, and raised failures
+keep their existing stop behavior. Python 0.4.x remains unchanged. See
+[Login-failure console recovery](docs/login-failure-console-recovery.md).
+
+For Rust 0.5.1, a detached session also retries an attach failure whose exact
+`last_error` is `ATTACH_FAILED:FileNotFoundError`, but only while the device
+remains in the manager's device list. The original failed attach is followed by
+at most 10 automatic retries using the shared session reprobe budget and its
+2/4/8/15-second backoff. Boot quiet, RX-idle, release, and other existing guards
+still apply; blocked checks do not consume attempts, and there is no separate
+hard deadline. `PermissionError`, `DeviceHeldError`, general `OSError`, and
+other attach failures are not eligible. When retries are exhausted, the error
+and `reprobe_exhausted` remain visible; use `session attach` or `session
+recover`. A successful transition to `READY`, or a valid manual `session
+attach`, `session recover`, or `device attach`, resets the shared budget. The
+Python 0.4.x behavior remains unchanged.
+
 #### Credential resolution (`CREDENTIALS_UNRESOLVED`, #140)
 
 When a profile declares a credential source (`user_env`, `pass_env`, or
@@ -1028,6 +1111,38 @@ directory.
 Run `serialwrap daemon status` (`wal_path`/`mirror_path` fields) or
 `serialwrap doctor` (`wal_dir`) to see and compare the *live* daemon path.
 
+Before each automatic-login or console-unlock secret is sent, the reader starts
+content-based echo masking. An exact secret match is replaced with the same
+number of `*` characters before WAL and downstream RX publication. A trailing
+byte sequence that may still be the beginning of the secret is held back from
+publication and prompt matching until later bytes prove a mismatch; it is never
+released just because time passed. If the login flow ends while such a prefix
+is unresolved, it is released as `*` characters. The first complete secret
+match stops masking. Secret TX is recorded without secret payload. If the secret equals the prompt, or the secret begins with
+the prompt and the DUT does not echo it, the prompt can be masked or held, so
+login ends with the existing prompt-timeout error. Echoed overlapping prompts
+continue to work. WAL metadata records the secret byte length.
+
+For manual human input, the writer keeps each input job intact and segments WAL
+records at the classified secret boundary. Secret bytes are recorded only in a
+payload-free META with their length and `human:<client_id>` source. A newline in
+the same chunk may be included in the META length; a newline sent as its own job
+or chunk may remain a TX payload. Bytes after it remain ordinary TX payload. Raw
+mode can produce one META per write, while line-buffer mode normally produces one
+per submitted line. The RX mask window opens before the writer attempts the first
+secret byte; while open, every non-CR/LF RX byte is replaced with one `*` before
+WAL and downstream publication. Line endings and byte order are preserved. The
+window ends after the input newline is written and the reader consumes the next RX
+newline, or five seconds after the TX newline; a bridge epoch change clears it.
+Output during a would-block write is masked even when zero bytes have been sent.
+If the reader consumes the echo line ending before the writer returns, the window
+misses that boundary and can mask at most one additional RX line. A non-echo line
+that arrives before the password echo can end the window, allowing the later echo
+to be published in plaintext. Input typed before the prompt reaches the console is
+outside the window and cannot be masked retroactively. A profile without a
+matching `password_regex` or recognized console unlock prompt cannot classify the
+input as secret, so it may be logged in plaintext.
+
 ### Windows Support
 
 Windows uses pyserial for `COMx` access and a loopback TCP RPC endpoint instead
@@ -1116,6 +1231,25 @@ stable entry. `setup --windows-task` selects Task Scheduler supervision. The PyI
 `serialwrap.exe` / `serialwrapd.exe` assets are still published for existing
 users. A past tag can be backfilled with the release workflow's
 `workflow_dispatch` (input: tag).
+
+Windows `setup` and upgrades probe the selected local RPC port before daemon
+startup. Local management resolves the endpoint in this order: explicit
+`--endpoint` / `--socket`, `SERIALWRAP_ENDPOINT` / `SERIALWRAP_TCP_PORT`,
+`config.yaml` `socket_path`, then the built-in default; TCP endpoints must use
+loopback. If the built-in port `48700` cannot bind, setup checks `48701` through
+`49151` from low to high, saves the selected endpoint to `socket_path`, and uses
+that same port for the scheduled task and daemon. A port explicitly set in the
+environment or config is never changed automatically; setup fails with a
+recovery hint. Check Windows excluded ranges with
+`netsh int ipv4 show excludedportrange protocol=tcp`. A daemon bind failure at
+runtime also prints this diagnostic and points to `socket_path` or
+`SERIALWRAP_TCP_PORT`, without changing ports. If setup's health ping times out,
+it checks the singleton lock: a held lock prevents a second daemon from being
+started, while an acquired and released lock confirms the daemon is stopped.
+Update, rollback, and supervision-mode changes preserve the selected
+`socket_path`. Config rollback preserves content, mode and owner/group, but does
+not preserve POSIX ACLs or extended attributes; reapply them after rollback if
+you use them.
 
 #### Optional com0com component
 
@@ -2353,7 +2487,12 @@ serialwrap doctor                # 驗證環境
 - `install.sh [--version X.Y.Z] [--bundle <目錄或 .tar.gz>] [--] [setup 參數...]`：未給 `--bundle` 時從 [GitHub releases](https://github.com/hamanpaul/serialwrap/releases) 下載 `serialwrap-<版本>-linux-x86_64.tar.gz` 與 `SHA256SUMS`（未給 `--version` 取最新 release），雜湊不符或 `SHA256SUMS` 缺列即失敗、不執行 setup；解到暫存目錄後執行 `bin/serialwrap setup`，回傳 setup 的 exit code。`--` 之後的參數（以及 `--user`、`--on-demand` 等未知選項）原樣轉給 setup。Python wheel 仍隨 release 發佈，但標準安裝流程不再使用 pipx。
 - 離線安裝：把 release tarball 帶到目標機（請自行以 `sha256sum -c --ignore-missing SHA256SUMS` 驗證；`--bundle` 不下載也不檢查 `SHA256SUMS`），執行 `./install.sh --bundle serialwrap-0.4.1-linux-x86_64.tar.gz`；`--bundle` 也接受已解開的 bundle 目錄。
 - 本機開發安裝：先由 checkout 建 bundle 再安裝——`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`；單純 `./install.sh` 安裝的是已發佈的 release，不是 checkout。
+- 升級前先關閉所有透過 serialwrap 附加的互動 console；session 忙碌時 `setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。
 - 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
+- Windows bundle 的每次 `setup`／update 都依當下 User PATH 值與登錄型別重新計算順序，把固定安裝根的 `bin` 排在 PATH 最前，並排在其他含 `serialwrap.exe` 的目錄之前；保留其餘項目及登錄型別、舊 exe 且不改 System PATH。第一次實際調整前，會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，之後不覆寫；發生調整時 setup 會列出調整內容及紀錄檔位置。請關閉並重新開啟終端載入新 PATH。`setup --rollback` 只切換安裝檔案，User PATH 保持不變。PATH 寫入或環境廣播失敗時，bundle 安裝仍完成並回報 `user_path_update_failed`，請重新執行 `serialwrap setup`。
+
+  要手動還原第一次調整前的 User PATH，請以 PowerShell 讀取安裝根下的 `user-path-original.json`，依 `present` 決定還原或移除 `HKCU\Environment\Path`，並依 `expandable` 將登錄型別設為 `REG_EXPAND_SZ` 或 `REG_SZ`。英文段落的 PowerShell 範例可直接套用；還原後請登出再登入 Windows，讓新行程載入原值。
+- **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 或 `./install.sh --on-demand` 保存 endpoint；auto 安裝可能切換至 systemd，詳見[適用範圍與限制](docs/setup-tcp-endpoint.md)。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → 存在時的 `/etc/serialwrap/config.yaml`；系統設定檔唯讀，寫入落在 `SERIALWRAP_CONFIG` 或使用者設定檔。
@@ -2729,7 +2868,7 @@ serialwrap cmd status --cmd-id <cmd_id>
 serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 200
 ```
 
-`background` capture 會在 quiet window 到期，或新的前景/互動命令開始時封口。
+`background` capture 在命令終態後，才會從命令完成與其後最後一次 RX 的較晚時點起算 quiet window，屆期由 actor 封口；命令執行期間即使靜默超過 quiet window 也會維持 active。`command.result_tail` 是純讀取，不影響收尾時機。新的前景／互動命令開始或 session detach 時仍會立即封口。
 
 若命令在 prompt timeout 路徑失敗，`cmd result-tail` 仍會保留 terminal `status` / `error_code`，並盡量回傳已緩衝的 partial chunk，不再直接掉成 `CMD_NOT_FOUND`。
 
@@ -2897,6 +3036,7 @@ serialwrap-minicom -D /dev/ttyUSB0
 - **`console-attach` 在 `ATTACHED` 或 `READY` 狀態下，會自動授予第一個 human console raw interactive ownership**，不需手動 `interactive-open`。所有按鍵（包含方向鍵、Tab、ESC 序列）即時透傳到 UART，操作體感與直接 minicom 一致。
 - 若 agent 在 human interactive 期間提交命令，daemon 會暫時掛起（suspend）human raw mode → 執行 agent 命令 → 完成後自動恢復（resume）。Human 在 agent 執行期間的按鍵會累積在 deferred buffer，agent 完成後 flush 到 UART。
 - 第二個以後的 minicom console 因為 interactive lease 已存在，仍走 line-buffer 模式（broker 提供本地回顯與 backspace 行編輯）。
+- **手動登入密碼記錄**：actor 接收時依 session 提示世代分類，writer 保留每筆輸入的單一 job 邊界，只在 WAL 記錄時依 secret 範圍分段。secret 位元組只進不含 payload 的長度 META；同一 chunk 的換行可併入 META 長度，單獨送出的換行可照常記為 TX payload，換行後的一般內容也照常記為 TX payload。raw 輸入可能每鍵一筆 META，line-buffer 通常每個提交行一筆。RX 遮罩窗口在 writer 嘗試寫出第一個 secret byte 前開啟；窗口內非 CR/LF RX bytes 等長換成 `*`，行尾與位元組順序保留。輸入換行寫出後，reader 消費下一個 RX 換行時窗口結束；TX 換行後 5 秒沒有 RX 換行時也會結束，bridge epoch 結束時清除。寫入 would-block 且尚未送出任何 byte 時，DUT 輸出仍會被遮罩。若 reader 在 writer 返回前已消費回顯行尾，窗口會錯過該邊界，最多多遮下一個 RX 行；若密碼回顯前先到一行非回顯輸出，窗口會提早結束，之後的回顯可能以明文發布。提示送達 console 前已輸入的 bytes 無法追溯遮罩；沒有匹配的 `password_regex` 且沒有可辨識 unlock 提示時，輸入仍可能明文記錄。
 - bridge rebuild / reattach 時，broker 會盡量保留既有 console PTY 與 human ownership，避免既有 minicom 掛到 stale `/dev/pts/*`。
 - **孤兒 console 週期回收（#76）**：daemon 在每次 readiness tick（節流）主動回收「PTY slave 已無外部 reader」的孤兒 console（含死掉的非哨兵 primary；不碰當前 owner 與 agent 命令期間的 suspended owner、不碰內部哨兵 primary），避免 minicom 不乾淨關閉（SIGKILL/crash）後 console 累積拖慢 RX fan-out（卡頓/掉字）。
 - **raw ownership 自癒**：若 human console 的 raw ownership 因故掉失但 console 仍連著，daemon 會在 tick 中自動重授（lease-backed、原子授予），不需重開 minicom 即恢復方向鍵/Tab；agent 命令進行中（含 flash）不自癒、不奪權。
@@ -2970,6 +3110,8 @@ Rust 0.5.1 對 `console_unlock_env` 缺值有一項限定例外：若目前 shel
 若 `session attach` 剛好撞上 DUT 開機窗，target 仍在噴 boot log 或 prompt 尚未出現，session 可能暫時停在非 `READY`：
 
 > **`session attach`／`session recover` 回傳契約（SC-34）**：command-capable session 的 attach 未能達 `READY`，一般拒絕分支固定回 `error_code=SESSION_NOT_READY`，並在頂層附 `last_error`、`last_error_detail`（可為 null）；`FLASHING` 與 `RECOVERING` 仍分別回 `FLASHING_BUSY`、`SESSION_RECOVERING`。recover 的 REPROBE 未恢復時回 `ok:true`、`recovering:false`、`action=REPROBE`、`recovered:false`、`error_code=SESSION_NOT_READY`，並附相同的頂層診斷欄位。依 `last_error` 判斷下一步：終態值（如 `CREDENTIALS_UNRESOLVED`、`BOOTLOADER_STUCK`）依 Session last_error 處置，不可盲目重試；暫時的 prompt／開機窗失敗則先查看 session 狀態及自動重探進度。CLI 對 attach 失敗仍以 exit code `2` 回報；`ok:true` 的 passthrough、`READY`、`ATTACHING`、`RELEASED` 等情形維持原行為。
+
+Rust 0.5.1 另有一種精確的 DETACHED 自動接回條件：裝置仍在 manager 清單中，且 `last_error` 完整等於 `ATTACH_FAILED:FileNotFoundError`。原始開埠失敗後最多再重試 10 次，沿用 session 共用的 `reprobe_attempts`、`next_reprobe_at`、`reprobe_exhausted` 與 2／4／8／15 秒退避；這不是硬性恢復期限。quiet、RX idle、release、boot evidence 與關閉／交接屏障仍有效，遭 guard 延後不會消耗次數。PermissionError、DeviceHeldError、一般 OSError 及其他近似錯誤不符合資格。耗盡後保留錯誤與 exhausted，請人工執行 `session attach` 或 `session recover`；有效人工 attach／recover／device.attach 與成功進入 READY 會重置共用預算。Python 0.4.x 凍結基線不變。
 >
 > **stderr 一行具體錯誤的完整形狀（#172）**：`serialwrap: {method 或 context} failed: {error_code}[: {message}][（hint: ...)]`——`error_code` 一定露出，`message`／`hint` 有值才追加在後。修正前 `_run_rpc` 有 `error_code` 時會把 `message` 短路丟掉（`SOCKET_ERROR` 的 `message` 正是 `str(OSError)`，是分辨 socket 路徑算錯／daemon 已死／權限不符的關鍵資訊），且 `daemon start`／`daemon stop`／`event`／`remote`／`setup`／`service` 等非 RPC 錯誤出口原本 exit 非零時 stderr 全空。只讀 stderr 的呼叫端（如 testpilot）現在能拿到完整原因，不再是冒號後空白的字面。
 
@@ -2986,6 +3128,7 @@ serialwrap session list
 4. `last_error=TRANSPORT_STALL`（#150）：TX 通、RX 凍（`last_rx_age_s` ≥30s 且 probe 全程連 echo 都無）——見下方「Transport stall 判讀與復原」，serialwrap 無法自復，需 host 層 USB re-enumeration。
 5. `transport_health.status=stall_suspected`（Rust BC-21／issue 267）：沒有較高優先分類時，self-test 回 `TRANSPORT_STALL`／`check_host_transport`，但 `CREDENTIALS_UNRESOLVED` 等原終態不被覆寫；這只表示疑似，未收集 kernel 佐證。
 6. `reprobe_exhausted=true` 或等待過久仍未 READY：手動執行 `serialwrap session recover --selector COM0`（必要時加 `--force`）。
+7. `last_error=ATTACH_FAILED:FileNotFoundError`：Rust 0.5.1 只在 session 為 DETACHED 且裝置仍在清單中時自動重試；查看三個 reprobe 欄位。其他 `ATTACH_FAILED` 類別不會因本項自動重試，耗盡後請手動 attach／recover。
 
 `minicom_router.sh` 在偵測到這類狀態時會提示「DUT 可能仍在開機、serialwrap 正在自動重探」；若希望它阻塞等待 READY 後再開 minicom，可設 `MINICOM_WAIT_READY=1`。
 
@@ -3035,6 +3178,10 @@ serialwrap daemon status   # multi_open / foreign_holders 欄位
 
 - `serialwrap doctor` 的 `endpoint_reachable` 檢查：無 `serialwrapd` 行程在跑時為 advisory ok（on-demand 模式尚未啟動不是異常）；有行程在跑但本 client 解析到的 endpoint 連不上時判定 `not ok`，`detail` 同時列出本 client 解析到的路徑（含來源：`config.yaml` 或平台預設）與實際執行中 daemon 綁定的路徑。
 - `serialwrap daemon start` 的 on-demand spawn 防線：spawn 新 daemon 前先掃 `/proc`，若已有 `serialwrapd` 綁在與本次目標不同的 socket，預設拒絕（`error_code=DAEMON_ALREADY_RUNNING_ELSEWHERE`），避免同一批裝置被兩個 daemon 同時開啟（two-reader）；確認要另起一個獨立 daemon 才加 `--force-spawn`。同一個 socket 的既有冪等探測（已有健康 daemon 時 no-op）不受影響。
+
+### 自動登入／readiness 失敗後的人工 console（Rust 0.5.1／BC-20）
+
+初次 attach 遇到核准的登入／readiness 錯誤，且 bridge 仍有效時，Rust 0.5.1 會保留原 bridge 並停在 `ATTACHED`；`last_error`／`last_error_detail` 保留診斷，RX 仍會經 broker 傳到 console。這只表示 bridge 尚可供人工介入，不代表 UART transport 健康或 session 已 `READY`。可先用 `serialwrap session console-attach --selector COM0` 手動登入，再以**非 force** 的 `serialwrap session recover --selector COM0` 重新驗證；只有設定的 nonce 與 prompt 都成功後才會進入 `READY`。等待期間 agent 命令仍回 `SESSION_NOT_READY` 且零 TX。重探沿用既有資格、human-active 閒置窗、退避與共同預算；帳密終態錯誤不因此新增自動重試。開埠／UART I/O 失敗、拔除、未知失敗與例外仍走既有停止流程；Python 0.4.x baseline 不變。詳細錯誤分類與操作見[登入失敗後的 console recovery](docs/login-failure-console-recovery.md)。
 
 ### Recover
 
@@ -3113,6 +3260,11 @@ config 所在目錄解析相對 `wal_dir`，並把絕對路徑寫入複本；`~`
 `setup`、`supervision-mode set`、更新與 rollback 會保留這個鍵。要確認 live
 daemon 實際在用的路徑，請跑 `serialwrap daemon status`（`wal_path`／
 `mirror_path` 欄位）或 `serialwrap doctor`（`wal_dir` 比對檢查）。
+
+每次自動登入密碼或 console unlock secret 送出前，reader 會啟用內容遮罩。RX 中完整符合 secret 的位元組序列會在 WAL 與下游 RX 出口前換成等長 `*`。仍可能是 secret 開頭的尾段會先扣住，不發布也不作為 prompt 候選；後續位元組證明不匹配時才原樣放行，不會因逾時放行。登入流程結束時若仍有未決前綴，會以 `*` 釋出；首次完整命中後停止遮罩。若 secret 等於 prompt，或 secret 以 prompt 開頭而 DUT 不回顯，prompt 可能被遮罩或扣住並回既有的 prompt timeout。自動登入 secret TX 只記不含 payload 的長度 META。
+
+手動密碼依 session 提示世代在 actor 接收時分類一次；writer 保留每筆輸入的單一 job 邊界，只在 WAL 記錄時依 secret 範圍分段。secret 位元組只進不含 payload 的長度 META；同一 chunk 的換行可併入 META 長度，單獨送出的換行可照常記為 TX payload，換行後的一般內容也照常記為 TX payload。raw 輸入可能每鍵一筆 META，line-buffer 通常每個提交行一筆。手動 RX 遮罩窗口在 writer 嘗試寫出第一個 secret byte 前開啟；窗口內非 CR/LF RX bytes 等長換成 `*`，輸入換行寫出後在 reader 消費下一個 RX 換行時結束，或在 TX 換行後 5 秒結束，bridge epoch 結束也會清除。若 reader 在 writer 返回前已消費回顯行尾，最多多遮下一個 RX 行；若密碼回顯前先到非回顯輸出，窗口可能提早結束；提示送達前已輸入的 bytes 無法追溯遮罩。沒有匹配的 `password_regex` 或可辨識 unlock prompt 時，輸入無法分類為 secret。
+在 shell（例如 `.bashrc`）匯出的 `SERIALWRAP_WAL_DIR` 只對從該 shell 啟動的行程有效；systemd 託管的 daemon 不會繼承它，而是使用 daemon 自己環境中的 `SERIALWRAP_WAL_DIR`、config 的 `wal_dir` 與預設路徑解析結果。要確認 live daemon 使用的路徑，請跑 `serialwrap daemon status`（`wal_path`／`mirror_path` 欄位）或 `serialwrap doctor`（`wal_dir` 比對檢查）。
 
 ### Agent 日誌 (log start/stop)
 
@@ -3246,6 +3398,8 @@ serialwrap.exe --version; serialwrap.exe doctor
 ```
 
 `setup` 必須由 `versions\<版本>\bin\serialwrap.exe` 執行（只有這份與 `release-manifest.json` 同層）；zip 頂層 `bin\` 的副本只是穩定入口。要用工作排程器監管改下 `setup --windows-task`。PyInstaller 的 `serialwrap.exe`／`serialwrapd.exe` 仍照發供既有使用者。要對既有 tag 補傳 zip，手動觸發 release workflow 的 `workflow_dispatch`（輸入 tag）。
+
+Windows 的 `setup` 與升級會在啟動 daemon 前探測本機 RPC 埠。管理動作的 endpoint 優先序是明確 `--endpoint`／`--socket`、`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的 `socket_path`，最後才是內建預設；TCP endpoint 只接受 loopback。只有內建埠 `48700` 無法 bind 時，setup 才由低到高檢查 `48701` 至 `49151`，並把選到的 endpoint 寫回 `socket_path`，讓排程工作與 daemon 使用同一埠。環境變數或 config 明確指定的埠失敗時不會自動更換，setup 會回報檢查提示。可用 `netsh int ipv4 show excludedportrange protocol=tcp` 查詢 Windows 保留區間。daemon 執行期 bind 失敗也會提示檢查保留埠及修改 `socket_path`／`SERIALWRAP_TCP_PORT`，但不會自行換埠。setup 的 health ping 逾時時會檢查 singleton lock；鎖仍持有就不啟動第二個 daemon，鎖可取得並釋放才會判定 daemon 未執行。update、rollback 與監管模式切換都保留已選定的 `socket_path`。config 回復會保留內容、mode 與 owner/group，但不保留 POSIX ACL 與延伸屬性；若有設定，回復後請重新套用。
 
 ### Windows 選用元件：com0com
 
