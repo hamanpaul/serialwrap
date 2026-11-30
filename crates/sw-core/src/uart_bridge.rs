@@ -4445,6 +4445,7 @@ fn spawn_reader_inner(
                 queued_rx_seq: 0,
                 unrecorded: Vec::new(),
                 rx_event_gap_overflow_logged: false,
+                rx_event_gaps: 0,
                 deferred_rx: VecDeque::new(),
             };
 
@@ -4523,10 +4524,8 @@ fn spawn_reader_inner(
             let _ = publisher.flush_deferred(unresolved);
             let _ = publisher.publish_window_only(&ready);
             ctx.rx.clear_reader_drain(ctx.epoch);
-            if unresolved
-                && publisher.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
-            {
-                publisher.unrecorded.push(EvidenceGap {
+            if unresolved {
+                let gap = EvidenceGap {
                     op_id: None,
                     dir: "RX",
                     len: 0,
@@ -4534,7 +4533,20 @@ fn spawn_reader_inner(
                         PalErrorKind::Io,
                         "secret echo prefix unresolved when RX reader stopped",
                     ),
-                });
+                };
+                if publisher.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+                    publisher.unrecorded.push(gap);
+                } else {
+                    let warning = "RX secret echo 前綴未落 WAL 且缺口紀錄已達上限";
+                    let _ = catch_unwind(AssertUnwindSafe(|| (publisher.warning_sink)(warning)));
+                    if let Some(pos) = publisher
+                        .unrecorded
+                        .iter()
+                        .rposition(|g| g.error.py_message.contains("RX event 無法交付"))
+                    {
+                        publisher.unrecorded[pos] = gap;
+                    }
+                }
             }
             let rx_seq = publisher.queued_rx_seq;
             let unrecorded = std::mem::take(&mut publisher.unrecorded);
@@ -4630,7 +4642,7 @@ struct RecordedRxChunk {
     chunk: MaskedRxChunk,
     received_at: Mono,
     rx_seq: u64,
-    wal_entry: crate::wal::WalAppend,
+    wal_entry: Option<crate::wal::WalAppend>,
 }
 
 struct ReaderPublisher<'a> {
@@ -4644,6 +4656,7 @@ struct ReaderPublisher<'a> {
     queued_rx_seq: u64,
     unrecorded: Vec<EvidenceGap>,
     rx_event_gap_overflow_logged: bool,
+    rx_event_gaps: usize,
     deferred_rx: VecDeque<DeferredRxChunk>,
 }
 
@@ -4684,7 +4697,7 @@ impl ReaderPublisher<'_> {
         }
         let mut recorded = self.append_deferred_wal(false);
         recorded.push(RecordedRxChunk {
-            wal_entry: append_rx_wal(&self.ctx.wal, &self.ctx.com, &chunk.bytes),
+            wal_entry: Some(append_rx_wal(&self.ctx.wal, &self.ctx.com, &chunk.bytes)),
             chunk,
             received_at,
             rx_seq,
@@ -4726,14 +4739,18 @@ impl ReaderPublisher<'_> {
                     .saturating_sub(deferred.chunk.unresolved_suffix_len);
                 deferred.chunk.bytes.truncate(ready_len);
             }
-            if deferred.chunk.bytes.is_empty() {
+            if deferred.chunk.bytes.is_empty() && deferred.chunk.rx_window.is_empty() {
                 continue;
             }
-            let wal_entry = append_rx_wal(
-                &self.ctx.wal,
-                &self.ctx.com,
-                &deferred.chunk.bytes,
-            );
+            let wal_entry = if !deferred.chunk.bytes.is_empty() {
+                Some(append_rx_wal(
+                    &self.ctx.wal,
+                    &self.ctx.com,
+                    &deferred.chunk.bytes,
+                ))
+            } else {
+                None
+            };
             recorded.push(RecordedRxChunk {
                 chunk: deferred.chunk,
                 received_at: deferred.received_at,
@@ -4765,7 +4782,10 @@ impl ReaderPublisher<'_> {
 
     fn record_rx_event_gap(&mut self, len: usize, reason: &str) {
         let message = format!("RX event 無法交付：{reason}");
-        if self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+        if self.rx_event_gaps < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX.saturating_sub(1)
+            && self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
+        {
+            self.rx_event_gaps += 1;
             self.unrecorded.push(EvidenceGap {
                 op_id: None,
                 dir: "RX",
@@ -4784,30 +4804,32 @@ impl ReaderPublisher<'_> {
         chunk: &MaskedRxChunk,
         received_at: Mono,
         rx_seq: u64,
-        wal_entry: crate::wal::WalAppend,
+        wal_entry: Option<crate::wal::WalAppend>,
     ) -> bool {
         let data = chunk.bytes.as_slice();
-        if wal_entry.loss_flag {
-            let message = self
-                .ctx
-                .wal
-                .health()
-                .last_write_error
-                .unwrap_or_else(|| "RX WAL append failed".to_string());
-            if self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
-                self.unrecorded.push(EvidenceGap {
-                    op_id: None,
-                    dir: "RX",
-                    len: data.len(),
-                    error: PalError::plain(PalErrorKind::Io, message),
-                });
+        if let Some(wal_entry) = wal_entry.as_ref() {
+            if wal_entry.loss_flag {
+                let message = self
+                    .ctx
+                    .wal
+                    .health()
+                    .last_write_error
+                    .unwrap_or_else(|| "RX WAL append failed".to_string());
+                if self.unrecorded.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+                    self.unrecorded.push(EvidenceGap {
+                        op_id: None,
+                        dir: "RX",
+                        len: data.len(),
+                        error: PalError::plain(PalErrorKind::Io, message),
+                    });
+                }
             }
-        }
-        // DF-15：WAL append 之後依序通知觀察者（Python `_on_bridge_rx`：例外一律吞掉）。
-        for obs in self.observers {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                obs.on_rx(&self.ctx.com, data, wal_entry.seq)
-            }));
+            // DF-15：WAL append 之後依序通知觀察者（Python `_on_bridge_rx`：例外一律吞掉）。
+            for obs in self.observers {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    obs.on_rx(&self.ctx.com, data, wal_entry.seq)
+                }));
+            }
         }
         self.rx_seq = rx_seq;
         self.ctx.rx.append_sanitized_after_passive_observation(
@@ -4816,21 +4838,30 @@ impl ReaderPublisher<'_> {
             received_at,
             self.ctx.epoch,
             rx_seq,
-            Some(wal_entry.seq),
+            wal_entry.as_ref().map(|w| w.seq),
         );
         if let Some(hook) = self.after_rx_append {
             hook();
         }
 
-        // 增補 #21（07 Task 9 Step 3 第 7 點）：WAL → hub `try_send`（滿載只計數）→ data lane。
-        if let Some(tap) = self.ctx.hub.as_ref() {
-            tap.push(data, self.warning_sink);
+        if !data.is_empty() {
+            // 增補 #21（07 Task 9 Step 3 第 7 點）：WAL → hub `try_send`（滿載只計數）→ data lane。
+            if let Some(tap) = self.ctx.hub.as_ref() {
+                tap.push(data, self.warning_sink);
+            }
+
+            if let Some(console) = self.sentinel.as_mut() {
+                if catch_unwind(AssertUnwindSafe(|| console.try_write(data))).is_err() {
+                    warn_rx_handler_panic(&self.ctx.com, self.warning_sink);
+                }
+            }
         }
 
-        if let Some(console) = self.sentinel.as_mut() {
-            if catch_unwind(AssertUnwindSafe(|| console.try_write(data))).is_err() {
-                warn_rx_handler_panic(&self.ctx.com, self.warning_sink);
-            }
+        let Some(wal_entry) = wal_entry else {
+            return false;
+        };
+        if data.is_empty() {
+            return false;
         }
 
         let mut event = DataEvent::UartRxChunk {

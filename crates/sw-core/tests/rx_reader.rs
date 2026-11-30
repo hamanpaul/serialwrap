@@ -245,6 +245,7 @@ struct SecretEchoReaderRig {
     capture_bytes: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<ReaderExit>>,
+    warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl SecretEchoReaderRig {
@@ -254,7 +255,7 @@ impl SecretEchoReaderRig {
         let waker = Arc::clone(&port.waker);
         let clock = FakeClock::at(1, 0);
         let (wal, wal_fs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
-        let rx = RxShared::new(256, 0);
+        let rx = RxShared::new(1024, 0);
         let _guard = rx.arm_secret_echo(b"abcdef");
         let capture = CaptureObserver::new();
         let capture_bytes = Arc::new(Mutex::new(Vec::new()));
@@ -268,7 +269,15 @@ impl SecretEchoReaderRig {
         let (data_tx, data_rx) = bounded(16);
         let (control_tx, _control_rx) = bounded(16);
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = spawn_reader(
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let warning_lines = Arc::clone(&warnings);
+        let warning_sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line| {
+            warning_lines
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(line.to_string());
+        });
+        let worker = spawn_reader_with_test_hooks(
             port.reader,
             reader_ctx(
                 Arc::clone(&wal),
@@ -279,6 +288,8 @@ impl SecretEchoReaderRig {
                 clock,
             ),
             Arc::clone(&stop),
+            Arc::new(|| ()),
+            warning_sink,
         );
         SecretEchoReaderRig {
             device,
@@ -291,7 +302,12 @@ impl SecretEchoReaderRig {
             capture_bytes,
             stop,
             worker: Some(worker),
+            warnings,
         }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap().clone()
     }
 
     fn push_and_wait(&self, data: &[u8], total_bytes: u64, rx_seq: u64, pending: usize) {
@@ -503,7 +519,7 @@ fn reader_stop_publishes_all_safe_secret_echo_outputs_before_gap() {
     let expected = (
         vec![(1, b"hello**".to_vec()), (2, b"*".to_vec())],
         vec![(1, 1, b"hello**".to_vec()), (2, 2, b"*".to_vec())],
-        b"hello**".to_vec(),
+        b"hello***".to_vec(),
         b"hello***".to_vec(),
         b"hello***".to_vec(),
         vec![(
@@ -538,7 +554,7 @@ fn reader_stop_continues_safe_outputs_when_rx_event_receiver_is_closed() {
         vec![(1, b"hello**".to_vec()), (2, b"*".to_vec())],
         "event receiver 關閉時仍須保留所有已結算 WAL"
     );
-    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello**");
+    assert_eq!(rig.rx.tail(0).as_bytes(), b"hello***");
     assert_eq!(rig.console.lock().unwrap().output, b"hello***");
     assert_eq!(*rig.capture_bytes.lock().unwrap(), b"hello***");
     assert_eq!(event_gaps.len(), 2, "每筆未交付 event 都要有界記錄原因");
@@ -555,6 +571,105 @@ fn reader_stop_continues_safe_outputs_when_rx_event_receiver_is_closed() {
                 .py_message
                 .contains("secret echo prefix unresolved")
     }));
+}
+
+#[test]
+fn reader_stop_preserves_unresolved_secret_echo_gap_when_event_gaps_reach_limit() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    for i in 0..256 {
+        rig.push_and_wait(b"a", 7 + (i as u64) + 1, 1 + (i as u64) + 1, 1);
+    }
+    rig.disconnect_events();
+
+    let exit = rig.stop();
+    let event_gaps = exit
+        .unrecorded
+        .iter()
+        .filter(|gap| gap.error.py_message.contains("RX event 無法交付"))
+        .collect::<Vec<_>>();
+    let prefix_gaps = exit
+        .unrecorded
+        .iter()
+        .filter(|gap| gap.error.py_message.contains("secret echo prefix unresolved"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        prefix_gaps.len(),
+        1,
+        "event 缺口達上限時仍須保留未決前綴 evidence gap"
+    );
+    assert_eq!(
+        event_gaps.len(),
+        sw_core::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX - 1,
+        "event 缺口不能佔用為未決前綴保留的容量"
+    );
+    assert_eq!(
+        exit.unrecorded.len(),
+        sw_core::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX,
+        "總缺口數剛好等於上限 256"
+    );
+    assert!(
+        rig.warnings().iter().any(|msg| msg.contains("RX event 缺口紀錄已達上限")),
+        "第 256 筆 event 交付失敗須觸發溢位警告"
+    );
+    assert_eq!(rig.wal.current_seq(), 256, "所有可結算資料皆已落 WAL");
+    assert_eq!(rig.rx_wal_payloads().len(), 256);
+    let expected_stars = 2 + 255;
+    let mut expected_masked = b"hello".to_vec();
+    expected_masked.resize(expected_masked.len() + expected_stars, b'*');
+    assert_eq!(rig.rx.tail(0).as_bytes(), expected_masked.as_slice());
+    assert_eq!(rig.console.lock().unwrap().output, expected_masked);
+    assert_eq!(*rig.capture_bytes.lock().unwrap(), expected_masked);
+}
+
+#[test]
+fn reader_stop_preserves_unresolved_secret_echo_gap_when_event_gaps_exceed_limit() {
+    let mut rig = SecretEchoReaderRig::new();
+    rig.push_and_wait(b"helloab", 7, 1, 2);
+    for i in 0..257 {
+        rig.push_and_wait(b"a", 7 + (i as u64) + 1, 1 + (i as u64) + 1, 1);
+    }
+    rig.disconnect_events();
+
+    let exit = rig.stop();
+    let event_gaps = exit
+        .unrecorded
+        .iter()
+        .filter(|gap| gap.error.py_message.contains("RX event 無法交付"))
+        .collect::<Vec<_>>();
+    let prefix_gaps = exit
+        .unrecorded
+        .iter()
+        .filter(|gap| gap.error.py_message.contains("secret echo prefix unresolved"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        prefix_gaps.len(),
+        1,
+        "超過上限時仍須保留未決前綴 evidence gap"
+    );
+    assert_eq!(
+        event_gaps.len(),
+        sw_core::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX - 1,
+        "event 缺口維持容量上限"
+    );
+    assert_eq!(
+        exit.unrecorded.len(),
+        sw_core::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX
+    );
+    assert!(
+        rig.warnings().iter().any(|msg| msg.contains("RX event 缺口紀錄已達上限")),
+        "超過上限須有溢位警告"
+    );
+    assert_eq!(rig.wal.current_seq(), 257);
+    assert_eq!(rig.rx_wal_payloads().len(), 257);
+    let expected_stars = 2 + 256;
+    let mut expected_masked = b"hello".to_vec();
+    expected_masked.resize(expected_masked.len() + expected_stars, b'*');
+    assert_eq!(rig.rx.tail(0).as_bytes(), expected_masked.as_slice());
+    assert_eq!(rig.console.lock().unwrap().output, expected_masked);
+    assert_eq!(*rig.capture_bytes.lock().unwrap(), expected_masked);
 }
 
 enum ScriptStep {
