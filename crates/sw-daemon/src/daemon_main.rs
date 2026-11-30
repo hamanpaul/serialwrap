@@ -888,6 +888,31 @@ fn listen_options(env: &dyn SysEnv) -> ListenOptions {
     }
 }
 
+/// Windows loopback bind 失敗時提供可行動的埠診斷；daemon 執行期不自動換埠。
+#[doc(hidden)]
+pub fn rpc_bind_error_with_windows_hint(
+    original: &str,
+    endpoint: &EndpointSpec,
+    backend: BackendKind,
+) -> String {
+    let EndpointSpec::Tcp { host, port } = endpoint else {
+        return original.to_string();
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.is_loopback());
+    if backend != BackendKind::Win || !loopback {
+        return original.to_string();
+    }
+    format!(
+        "{original}\n{PROG}: Windows 無法 bind 本機 TCP 埠 {port}；埠可能位於系統保留區間或已被占用。可執行 `netsh int ipv4 show excludedportrange protocol=tcp` 檢查保留區間，再修改 config.yaml 的 socket_path 或 SERIALWRAP_TCP_PORT。daemon 執行期不會自動換埠。"
+    )
+}
+
 /// sw-proto → sw-pal 的唯一端點轉換點（sw-pal 不依賴 sw-proto）。
 fn to_endpoint_spec(e: &Endpoint) -> EndpointSpec {
     match e {
@@ -1446,7 +1471,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let listener = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{}", e.py_message);
+            eprintln!(
+                "{}",
+                rpc_bind_error_with_windows_hint(&e.py_message, &ep, p.caps.native_backend)
+            );
             manager.begin_shutdown();
             watcher.stop();
             engine.close_intake();
@@ -1625,8 +1653,16 @@ fn write_endpoint(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform, endpoin
                 }
             }
         }
-        cfg.set_socket(endpoint);
         let wp = PathBuf::from(&write_path);
+        if rp == wp.as_path()
+            && matches!(
+                cfg.socket_path(),
+                Some(sw_proto::yaml11::YValue::Str(current)) if current == endpoint
+            )
+        {
+            return Ok(());
+        }
+        cfg.set_socket(endpoint);
         if let Some(parent) = wp.parent().filter(|d| !d.as_os_str().is_empty()) {
             p.fs.mkdirs(parent)
                 .map_err(|e| os_error_text(&e, &parent.to_string_lossy()))?;
@@ -2025,6 +2061,20 @@ mod tests {
             .is_err(),
             "無法解析 drive-relative 路徑時不得回傳可寫入複本的相對值"
         );
+    }
+
+    #[test]
+    fn windows_loopback_bind_failure_has_actionable_reserved_port_hint() {
+        let endpoint = EndpointSpec::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 48_700,
+        };
+        let message = rpc_bind_error_with_windows_hint("bind failed", &endpoint, BackendKind::Win);
+        assert!(message.contains("bind failed"));
+        assert!(message.contains("netsh int ipv4 show excludedportrange protocol=tcp"));
+        assert!(message.contains("config.yaml 的 socket_path"));
+        assert!(message.contains("SERIALWRAP_TCP_PORT"));
+        assert!(message.contains("daemon 執行期不會自動換埠"));
     }
 
     #[test]

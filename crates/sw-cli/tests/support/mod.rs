@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use sw_cli::ctx::{CliCtx, TextIo};
 use sw_pal::fakes::fs::FaultFs;
+#[allow(unused_imports)]
 pub use sw_pal::fakes::service::ServiceModelState;
 use sw_pal::fakes::{
     platform, posix_caps, real_fs, windows_caps, FakeClock, FakeProcScan, FakeProcessCtl,
@@ -273,6 +274,10 @@ impl FsOps for EventFs {
         self.record_mutation("copy_preserving", to);
         self.inner.copy_preserving(from, to)
     }
+    fn copy_preserving_owner_group(&self, from: &Path, to: &Path) -> PalResult<()> {
+        self.record_mutation("copy_preserving_owner_group", to);
+        self.inner.copy_preserving_owner_group(from, to)
+    }
     fn sync_file(&self, path: &Path) -> PalResult<()> {
         self.record_mutation("sync_file", path);
         self.inner.sync_file(path)
@@ -463,6 +468,58 @@ impl ServiceCtl for InstallLockContenderServiceCtl {
     }
 }
 
+/// 測試用 RPC Listener 工廠替身：可過濾指定 TCP 埠是否能成功 bind。
+#[derive(Clone)]
+pub struct MockRpcListenerFactory {
+    filter: Arc<dyn Fn(u16) -> bool + Send + Sync>,
+}
+
+impl MockRpcListenerFactory {
+    pub fn allow_all() -> Self {
+        Self {
+            filter: Arc::new(|_| true),
+        }
+    }
+
+    pub fn with_filter<F: Fn(u16) -> bool + Send + Sync + 'static>(filter: F) -> Self {
+        Self {
+            filter: Arc::new(filter),
+        }
+    }
+}
+
+struct MockRpcListener;
+
+impl sw_pal::traits::RpcListener for MockRpcListener {
+    fn accept(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> PalResult<Option<Box<dyn sw_pal::traits::RpcServerStream>>> {
+        Ok(None)
+    }
+
+    fn close(self: Box<Self>) {}
+}
+
+impl sw_pal::traits::RpcListenerFactory for MockRpcListenerFactory {
+    fn bind(
+        &self,
+        ep: &sw_pal::traits::EndpointSpec,
+        _opts: &sw_pal::traits::ListenOptions,
+    ) -> PalResult<Box<dyn sw_pal::traits::RpcListener>> {
+        match ep {
+            sw_pal::traits::EndpointSpec::Tcp { port, .. } => {
+                if (self.filter)(*port) {
+                    Ok(Box::new(MockRpcListener))
+                } else {
+                    Err(sw_pal::traits::PalError::from_errno(13))
+                }
+            }
+            sw_pal::traits::EndpointSpec::Unix { .. } => Ok(Box::new(MockRpcListener)),
+        }
+    }
+}
+
 struct RecordingSerialBackend {
     calls: Arc<std::sync::atomic::AtomicUsize>,
     inner: Arc<sw_pal::fakes::serial::FakeSerialBackend>,
@@ -481,6 +538,7 @@ impl sw_pal::traits::SerialBackend for RecordingSerialBackend {
 
 pub struct TestEnv {
     tmp_dir: tempfile::TempDir,
+    install_root_override: Option<PathBuf>,
     windows: bool,
     ops: Vec<EnvOp>,
     env: Arc<FakeSysEnv>,
@@ -490,6 +548,8 @@ pub struct TestEnv {
     read_fault: FsReadFault,
     uart_operations: Option<Arc<std::sync::atomic::AtomicUsize>>,
     config_rewrite_on_read: Arc<Mutex<Option<ConfigRewriteOnRead>>>,
+    config_rewrite_hook: Option<(String, Vec<PathBuf>, Option<Vec<u8>>)>,
+    config_rewrite_target: Arc<Mutex<Option<PathBuf>>>,
     clock: Arc<FakeClock>,
     rpc: Arc<FakeRpcConnector>,
     procs: Arc<FakeProcScan>,
@@ -512,6 +572,9 @@ pub struct TestEnv {
     groups: Vec<String>,
     /// OD-48：0.3.x daemon 替身在停止後仍存活的時間（`u64::MAX`＝永不結束）。
     legacy_linger_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
+    path_lock_probe_results: Option<Arc<Mutex<Vec<bool>>>>,
+    installed_entry_exe: bool,
+    pub rpc_listen: Option<Arc<dyn sw_pal::traits::RpcListenerFactory>>,
 }
 
 pub trait IntoSupervisionMode {
@@ -573,6 +636,7 @@ impl TestEnv {
         let event_fs = EventFs::wrap(real_fs());
         let mut t = Self {
             tmp_dir,
+            install_root_override: None,
             windows,
             ops: Vec::new(),
             env: FakeSysEnv::builder().build(),
@@ -582,6 +646,8 @@ impl TestEnv {
             read_fault: event_fs.read_fault,
             uart_operations: None,
             config_rewrite_on_read: event_fs.config_rewrite_on_read,
+            config_rewrite_hook: None,
+            config_rewrite_target: Arc::new(Mutex::new(None)),
             clock: FakeClock::new(),
             rpc: FakeRpcConnector::new(),
             procs: FakeProcScan::new(Vec::new()),
@@ -602,6 +668,13 @@ impl TestEnv {
             instance_appears: None,
             groups: Vec::new(),
             legacy_linger_ns: None,
+            path_lock_probe_results: None,
+            installed_entry_exe: false,
+            rpc_listen: if windows {
+                Some(Arc::new(MockRpcListenerFactory::allow_all()))
+            } else {
+                None
+            },
         };
         for dir in [
             t.home(),
@@ -684,10 +757,15 @@ impl TestEnv {
     }
 
     fn build_env(&self) -> Arc<FakeSysEnv> {
+        let current_exe = if self.installed_entry_exe {
+            self.install_root().join("bin").join("serialwrap.exe")
+        } else {
+            self.bundle_dir().join("bin").join("serialwrap")
+        };
         let mut b = FakeSysEnv::builder()
             .home(&self.home())
             .system_config_dir(&self.system_config_dir())
-            .current_exe(&self.bundle_dir().join("bin").join("serialwrap"))
+            .current_exe(&current_exe)
             .user_identity("tester");
         for (k, v) in self.default_vars() {
             b = b.var(&k, &v);
@@ -737,6 +815,38 @@ impl TestEnv {
             applied: false,
         });
         self
+    }
+
+    /// 在指定更新測試鉤子中以相同位元組重寫 config，模擬 daemon 啟動期間的外部競態。
+    pub fn with_config_rewritten_at(mut self, point: &str) -> Self {
+        let path = self.config_path();
+        let contents = std::fs::read(&path).expect("讀取競態測試的 config");
+        self.config_rewrite_hook = Some((point.to_string(), vec![path], Some(contents)));
+        self
+    }
+
+    /// 在指定更新測試鉤子中以外部位元組寫入正式 config，覆蓋檔案修改與新建競態。
+    pub fn with_config_changed_at(mut self, point: &str, contents: &[u8]) -> Self {
+        self.config_rewrite_hook = Some((
+            point.to_string(),
+            vec![self.config_path()],
+            Some(contents.to_vec()),
+        ));
+        self
+    }
+
+    /// 在 daemon 寫入 config 的同步點，以當下正式 config 位元組重寫同一路徑。
+    pub fn with_daemon_config_rewritten_at(mut self, point: &str) -> Self {
+        let canonical = self.config_path();
+        self.config_rewrite_hook = Some((point.to_string(), vec![canonical], None));
+        self
+    }
+
+    pub fn config_rewrite_target(&self) -> Option<PathBuf> {
+        self.config_rewrite_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn config_rewrite_applied(&self) -> bool {
@@ -843,6 +953,11 @@ impl TestEnv {
         self
     }
 
+    pub fn with_rpc_listen(mut self, factory: Arc<dyn sw_pal::traits::RpcListenerFactory>) -> Self {
+        self.rpc_listen = Some(factory);
+        self
+    }
+
     fn ensure_process(&mut self) -> &Arc<FakeProcessCtl> {
         self.process.get_or_insert_with(FakeProcessCtl::new)
     }
@@ -914,13 +1029,13 @@ impl TestEnv {
         let rt = runtime.as_str();
         let mut env = self;
         if !skip.contains(&sw_cli::doctor_cmd::PY_VERSION_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PY_VERSION_CODE], 0, &format!("{pyver}\n"), "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PY_VERSION_CODE], 0, &format!("{pyver}\n"), "");
         }
         if !skip.contains(&sw_cli::doctor_cmd::PYYAML_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PYYAML_CODE], 0, "6.0.1\n", "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYYAML_CODE], 0, "6.0.1\n", "");
         }
         if !skip.contains(&sw_cli::doctor_cmd::PYSERIAL_CODE) {
-            env = env.with_command(&[rt, "-I", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE], 0, "3.5\n", "");
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE], 0, "3.5\n", "");
         }
         env
     }
@@ -1416,6 +1531,14 @@ impl TestEnv {
         self
     }
 
+    /// 把安裝根放在指定的暫存目錄元件下，供 Windows 路徑字元回歸使用。
+    pub fn with_install_root_component(mut self, component: &str) -> Self {
+        self.install_root_override = Some(self.tmp_dir.path().join(component).join("install"));
+        std::fs::create_dir_all(self.install_root()).expect("測試安裝根建立失敗");
+        self.env = self.build_env();
+        self
+    }
+
     /// 建立目前版本與 current 檔；POSIX 寫 `<root>/current-release.json`，Windows 寫 `<root>/bin/current-release.json`。
     pub fn with_current(self, v: &str, prev: Option<&str>) -> Self {
         let root = self.root();
@@ -1563,6 +1686,35 @@ impl TestEnv {
     pub fn with_install_lock_contender_during_start(mut self) -> Self {
         self.probe_install_lock_during_start = true;
         self
+    }
+
+    /// 在 HKCU PATH 寫入時嘗試取得同一安裝鎖；更新交易持鎖時探針必須拿不到。
+    pub fn with_install_lock_probe_on_path_write(mut self) -> Self {
+        let path = self.install_root().join(".install.lock");
+        let fs = Arc::clone(&self.fs);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let result = Arc::clone(&results);
+        self.registry().on_user_path_write(Arc::new(move || {
+            result
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(fs.file_lock_exclusive(&path, false).is_ok());
+        }));
+        self.path_lock_probe_results = Some(results);
+        self
+    }
+
+    pub fn with_installed_entry_exe(mut self) -> Self {
+        self.installed_entry_exe = true;
+        self.env = self.build_env();
+        self
+    }
+
+    pub fn path_lock_probe_results(&self) -> Vec<bool> {
+        self.path_lock_probe_results
+            .as_ref()
+            .map(|probe| probe.lock().unwrap_or_else(|error| error.into_inner()).clone())
+            .unwrap_or_default()
     }
 
     /// start 結束後競爭安裝鎖；成功時在鎖內建立 switch hold，供交易排序回歸驗證。
@@ -2213,7 +2365,9 @@ impl TestEnv {
     }
 
     pub fn install_root(&self) -> PathBuf {
-        self.tmp_dir.path().join("install")
+        self.install_root_override
+            .clone()
+            .unwrap_or_else(|| self.tmp_dir.path().join("install"))
     }
 
     pub fn root(&self) -> sw_cli::install_layout::InstallRoot {
@@ -2366,6 +2520,7 @@ impl TestEnv {
             .clock(self.clock.clone())
             .rpc(self.rpc.clone())
             .procs(self.procs.clone())
+            .instance_lock(sw_pal::lock::native_instance_lock())
             .caps(caps);
         if let Some(t) = &self.tunnel {
             b = b.tunnel(t.clone());
@@ -2391,6 +2546,9 @@ impl TestEnv {
         }
         if let Some(r) = &self.registry {
             b = b.registry(r.clone());
+        }
+        if let Some(l) = &self.rpc_listen {
+            b = b.rpc_listen(l.clone());
         }
         let mut platform = b.build();
         if let Some(calls) = &self.uart_operations {
@@ -2442,6 +2600,28 @@ impl TestEnv {
             });
             (point, callback)
         });
+        let hook = self.config_rewrite_hook.as_ref().map(|(point, paths, contents)| {
+            assert!(self.instance_appears.is_none(), "同一 TestEnv 不可併用兩種 update hook");
+            let point = point.clone();
+            let paths = paths.clone();
+            let contents = contents.clone();
+            let target = Arc::clone(&self.config_rewrite_target);
+            let callback: Box<dyn FnOnce()> = Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let path = paths
+                    .iter()
+                    .find(|path| path.exists())
+                    .or_else(|| paths.first())
+                    .expect("config 競態測試至少要有一個路徑");
+                let bytes = contents
+                    .as_ref()
+                    .map(|bytes| bytes.to_vec())
+                    .unwrap_or_else(|| std::fs::read(path).expect("讀取 daemon config 當前位元組"));
+                std::fs::write(path, bytes).expect("重寫 daemon config");
+                *target.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
+            });
+            (point, callback)
+        }).or(hook);
         let (hook_point, hook_callback) = match hook { Some((point, callback)) => (Some(point), Some(callback)), None => (None, None) };
         sw_cli::rollback::set_test_hook(hook_point, hook_callback);
         let pf = self.platform();
@@ -2762,6 +2942,7 @@ macro_rules! json_val {
 }
 
 pub mod serde_json {
+    #[allow(unused_imports)]
     use super::*;
     pub use sw_proto::pyjson::PyValue as Value;
 
@@ -2770,6 +2951,7 @@ pub mod serde_json {
         sw_proto::pyjson::loads(s).map_err(|e| e.to_string())
     }
 
+    #[allow(unused_imports)]
     pub use crate::json_val as json;
 }
 

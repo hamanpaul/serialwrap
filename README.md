@@ -213,7 +213,9 @@ scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle
 
 #### Upgrading from 0.3.x (pipx)
 
-Run the new `install.sh` directly; no pipx step is needed. You can upgrade
+Before upgrading, close every interactive console attached through serialwrap;
+`setup` refuses with `SESSION_BUSY` while any session is busy and reports each
+session's cause and suggested action. Run the new `install.sh` directly; no pipx step is needed. You can upgrade
 while the 0.3.x daemon is still running by passing the current supervision
 mode explicitly (`--user`, `--system --with-sudo`, or `--on-demand`). Stopping
 first with `serialwrap daemon stop` is also fine, but setup does not start a
@@ -223,6 +225,36 @@ daemon that was already stopped: start it with `serialwrap service start`
 `serialwrapd` entries and keeps `config.yaml`, profiles and `state.json`.
 When an old pipx install is detected, the installer prints a hint that you may
 run `pipx uninstall serialwrap`; it never removes it automatically.
+
+On Windows, each bundle `setup` or update recalculates the order from the current
+User PATH value and registry type, placing the fixed install-root `bin` first,
+ahead of other directories that contain `serialwrap.exe`, while preserving the other
+entries and the current registry type. When it adjusts PATH, setup reports the
+change and the record at `<install-root>\user-path-original.json`; before the
+first PATH adjustment, that file records the original value and registry type
+and is never overwritten.
+`setup --rollback` changes the installed files but leaves User PATH unchanged.
+If a PATH write or environment broadcast fails, the bundle installation remains
+complete and setup reports `user_path_update_failed`; rerun `serialwrap setup`.
+
+To restore the recorded User PATH manually, run this in PowerShell, replacing
+`<install-root>` with the installation root. The record preserves whether the
+registry value was absent and whether it used `REG_EXPAND_SZ` or `REG_SZ`:
+
+```powershell
+$backup = Get-Content '<install-root>\user-path-original.json' -Raw | ConvertFrom-Json
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($backup.present) {
+  $kind = if ($backup.expandable) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+  $key.SetValue('Path', [string]$backup.value, $kind)
+} else {
+  $key.DeleteValue('Path', $false)
+}
+$key.Close()
+```
+
+Sign out of Windows and sign in again to load the restored value in new
+processes.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade ...`, use `cmd submit --expect-reboot` (RPC
@@ -1199,6 +1231,25 @@ stable entry. `setup --windows-task` selects Task Scheduler supervision. The PyI
 `serialwrap.exe` / `serialwrapd.exe` assets are still published for existing
 users. A past tag can be backfilled with the release workflow's
 `workflow_dispatch` (input: tag).
+
+Windows `setup` and upgrades probe the selected local RPC port before daemon
+startup. Local management resolves the endpoint in this order: explicit
+`--endpoint` / `--socket`, `SERIALWRAP_ENDPOINT` / `SERIALWRAP_TCP_PORT`,
+`config.yaml` `socket_path`, then the built-in default; TCP endpoints must use
+loopback. If the built-in port `48700` cannot bind, setup checks `48701` through
+`49151` from low to high, saves the selected endpoint to `socket_path`, and uses
+that same port for the scheduled task and daemon. A port explicitly set in the
+environment or config is never changed automatically; setup fails with a
+recovery hint. Check Windows excluded ranges with
+`netsh int ipv4 show excludedportrange protocol=tcp`. A daemon bind failure at
+runtime also prints this diagnostic and points to `socket_path` or
+`SERIALWRAP_TCP_PORT`, without changing ports. If setup's health ping times out,
+it checks the singleton lock: a held lock prevents a second daemon from being
+started, while an acquired and released lock confirms the daemon is stopped.
+Update, rollback, and supervision-mode changes preserve the selected
+`socket_path`. Config rollback preserves content, mode and owner/group, but does
+not preserve POSIX ACLs or extended attributes; reapply them after rollback if
+you use them.
 
 #### Optional com0com component
 
@@ -2436,7 +2487,12 @@ serialwrap doctor                # 驗證環境
 - `install.sh [--version X.Y.Z] [--bundle <目錄或 .tar.gz>] [--] [setup 參數...]`：未給 `--bundle` 時從 [GitHub releases](https://github.com/hamanpaul/serialwrap/releases) 下載 `serialwrap-<版本>-linux-x86_64.tar.gz` 與 `SHA256SUMS`（未給 `--version` 取最新 release），雜湊不符或 `SHA256SUMS` 缺列即失敗、不執行 setup；解到暫存目錄後執行 `bin/serialwrap setup`，回傳 setup 的 exit code。`--` 之後的參數（以及 `--user`、`--on-demand` 等未知選項）原樣轉給 setup。Python wheel 仍隨 release 發佈，但標準安裝流程不再使用 pipx。
 - 離線安裝：把 release tarball 帶到目標機（請自行以 `sha256sum -c --ignore-missing SHA256SUMS` 驗證；`--bundle` 不下載也不檢查 `SHA256SUMS`），執行 `./install.sh --bundle serialwrap-0.4.1-linux-x86_64.tar.gz`；`--bundle` 也接受已解開的 bundle 目錄。
 - 本機開發安裝：先由 checkout 建 bundle 再安裝——`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`；單純 `./install.sh` 安裝的是已發佈的 release，不是 checkout。
+- 升級前先關閉所有透過 serialwrap 附加的互動 console；session 忙碌時 `setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。
 - 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
+- Windows bundle 的每次 `setup`／update 都依當下 User PATH 值與登錄型別重新計算順序，把固定安裝根的 `bin` 排在 PATH 最前，並排在其他含 `serialwrap.exe` 的目錄之前；保留其餘項目及登錄型別、舊 exe 且不改 System PATH。第一次實際調整前，會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，之後不覆寫；發生調整時 setup 會列出調整內容及紀錄檔位置。請關閉並重新開啟終端載入新 PATH。`setup --rollback` 只切換安裝檔案，User PATH 保持不變。PATH 寫入或環境廣播失敗時，bundle 安裝仍完成並回報 `user_path_update_failed`，請重新執行 `serialwrap setup`。
+
+  要手動還原第一次調整前的 User PATH，請以 PowerShell 讀取安裝根下的 `user-path-original.json`，依 `present` 決定還原或移除 `HKCU\Environment\Path`，並依 `expandable` 將登錄型別設為 `REG_EXPAND_SZ` 或 `REG_SZ`。英文段落的 PowerShell 範例可直接套用；還原後請登出再登入 Windows，讓新行程載入原值。
+- **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - **升級與確認 daemon 跑的是哪份程式碼**：bundle 安裝會執行 `serialwrap setup`；版本字串（例如 `0.4.1`）在 release 與分支 build 間相同，所以 `serialwrap --version` 另印程式碼指紋，例如 `serialwrap 0.4.1 (code 1a2b3c4d5e6f)`。`serialwrap daemon status` 的 `code_fingerprint` 與 `code_path` 說明 daemon 啟動時載入的程式碼及位置。指紋不一致時，CLI 於 stderr 警告，`doctor` 回報 advisory `daemon_code_current`。Rust 0.5.1 新增 Rust-only advisory `profile_template_fields`；它只比對出貨 `profiles/default.yaml` 與指定目錄的單一 `default.yaml`，對共同 template 比較頂層欄位是否存在，不比較值與巢狀欄位，空值與 `null` 仍算存在。結果以 `matched`、`missing_fields`、`not_materialized`、`unavailable`、`no_common_templates` 表示，另帶 `missing_fields`、`compared_templates`、`reason`；不可比較時該 check 為 `ok=false`，但 advisory 不改整體 doctor 結果或 exit code，也不代表 daemon 已載入／重讀檔案。OD-33 依執行前選定的受版控情境，只在 check 唯一、可比較且缺漏映射精確相等時放行。p290 的 `p290-template-migration-v1` 只在管理目錄中缺 `timeout_recovery_keys` 的 `platform: prpl` template 插入 `[CTRL_C]`，含使用者改名的 template；其他平台與 target 不遷移。已有值（包含 `null`）不覆寫，採精確位元組插入並於 stderr 回報；檔案失敗則 setup 失敗且保留該檔原文，降級也保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles` 再以 no-clobber 複製套件資產。服務 active 且指紋不同時，setup 依狀態自動 restart，輸出 `daemon_code`；systemd-system 未帶 `--with-sudo` 時把指令列入 `pending_sudo`。`--no-restart`、flash、模式轉換、service inactive 與 on-demand 條件不會觸發自動 restart。細節見[規格 §8.7](docs/serialwrap-spec.md)。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 或 `./install.sh --on-demand` 保存 endpoint；auto 安裝可能切換至 systemd，詳見[適用範圍與限制](docs/setup-tcp-endpoint.md)。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → 存在時的 `/etc/serialwrap/config.yaml`；系統設定檔唯讀，寫入落在 `SERIALWRAP_CONFIG` 或使用者設定檔。
@@ -3342,6 +3398,8 @@ serialwrap.exe --version; serialwrap.exe doctor
 ```
 
 `setup` 必須由 `versions\<版本>\bin\serialwrap.exe` 執行（只有這份與 `release-manifest.json` 同層）；zip 頂層 `bin\` 的副本只是穩定入口。要用工作排程器監管改下 `setup --windows-task`。PyInstaller 的 `serialwrap.exe`／`serialwrapd.exe` 仍照發供既有使用者。要對既有 tag 補傳 zip，手動觸發 release workflow 的 `workflow_dispatch`（輸入 tag）。
+
+Windows 的 `setup` 與升級會在啟動 daemon 前探測本機 RPC 埠。管理動作的 endpoint 優先序是明確 `--endpoint`／`--socket`、`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的 `socket_path`，最後才是內建預設；TCP endpoint 只接受 loopback。只有內建埠 `48700` 無法 bind 時，setup 才由低到高檢查 `48701` 至 `49151`，並把選到的 endpoint 寫回 `socket_path`，讓排程工作與 daemon 使用同一埠。環境變數或 config 明確指定的埠失敗時不會自動更換，setup 會回報檢查提示。可用 `netsh int ipv4 show excludedportrange protocol=tcp` 查詢 Windows 保留區間。daemon 執行期 bind 失敗也會提示檢查保留埠及修改 `socket_path`／`SERIALWRAP_TCP_PORT`，但不會自行換埠。setup 的 health ping 逾時時會檢查 singleton lock；鎖仍持有就不啟動第二個 daemon，鎖可取得並釋放才會判定 daemon 未執行。update、rollback 與監管模式切換都保留已選定的 `socket_path`。config 回復會保留內容、mode 與 owner/group，但不保留 POSIX ACL 與延伸屬性；若有設定，回復後請重新套用。
 
 ### Windows 選用元件：com0com
 

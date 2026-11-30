@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import select
@@ -22,6 +23,7 @@ from bb_harness import isolated_env, repo_root
 from bb_l15 import (
     OLD_BUNDLE_VERSION,
     NEW_BUNDLE_VERSION,
+    bundle_manifest_path,
     BridgeTarget,
     RaisingThread,
     assert_no_tx_after,
@@ -737,6 +739,14 @@ def _wait_scan_trace_event(
     raise TimeoutError(f"等待 preload trace {phase} 逾時：{trace}")
 
 
+def _file_access_metadata_fingerprint(path: Path) -> str:
+    """讀取 journal 授權的 POSIX config owner/group/mode，不含時間戳。"""
+    metadata = path.stat()
+    return (
+        f"uid={metadata.st_uid};gid={metadata.st_gid};mode={metadata.st_mode & 0o7777:04o}"
+    )
+
+
 def _install_old(tmp_path: Path, env: dict[str, str], bundle: Path) -> tuple[Path, Path]:
     cli = select_bundle(env, bundle)
     setup_install_root(tmp_path, env)
@@ -994,6 +1004,52 @@ def test_by_id_scan_observer_rejects_open_close_from_different_threads(tmp_path:
     finally:
         observer.close()
 
+def _record_inst4_l15_bundle_evidence(old: Path, new: Path) -> None:
+    """需要時記錄本次 L1.5 實際使用的 bundle 與執行檔雜湊。"""
+    evidence_file = os.environ.get("SW_INST4_L15_EVIDENCE_FILE")
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if not evidence_file:
+        return
+    if not cargo_target:
+        raise AssertionError("記錄 inst4 L1.5 bundle 證據時必須指定 CARGO_TARGET_DIR")
+
+    target_root = Path(cargo_target).resolve()
+    evidence_path = Path(evidence_file).resolve()
+    try:
+        evidence_path.relative_to(target_root)
+    except ValueError as exc:
+        raise AssertionError(f"inst4 L1.5 證據檔必須位於 CARGO_TARGET_DIR：{evidence_path}") from exc
+
+    rows = []
+    for version, bundle in zip((OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION), (old, new), strict=True):
+        bundle = bundle.resolve()
+        try:
+            bundle.relative_to(target_root)
+        except ValueError as exc:
+            raise AssertionError(f"inst4 L1.5 bundle 必須位於 CARGO_TARGET_DIR：{bundle}") from exc
+        manifest = bundle_manifest_path(bundle, version)
+        executables = {}
+        for name in ("serialwrap", "serialwrapd"):
+            executable = bundle / "bin" / name
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise AssertionError(f"inst4 L1.5 bundle 缺少可執行檔：{executable}")
+            executables[name] = {
+                "path": str(executable.resolve()),
+                "sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+            }
+        rows.append({
+            "version": version,
+            "bundle_root": str(bundle),
+            "manifest_path": str(manifest.resolve()),
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "executables": executables,
+        })
+    evidence_path.parent.mkdir(parents=True, exist_ok=True)
+    evidence_path.write_text(
+        json.dumps(rows, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
 
 @pytest.mark.rust_only
 @pytest.mark.case("sc23-setup-rollback")
@@ -1187,6 +1243,18 @@ def test_update_file_push_after_last_probe_l15(tmp_path: Path, env: dict[str, st
 def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, str]) -> None:
     """新版 daemon 已啟動後 push 持續阻止回滾 handoff；回滾待復原，push 完成後由舊 bundle 恢復。"""
     old, new = update_bundles()
+    _record_inst4_l15_bundle_evidence(old, new)
+    evidence_file = os.environ.get("SW_INST4_L15_EVIDENCE_FILE")
+    if evidence_file:
+        evidence = json.loads(Path(evidence_file).read_text(encoding="utf-8"))
+        assert [row["version"] for row in evidence] == [OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION]
+        for row in evidence:
+            for name, record in row["executables"].items():
+                executable = Path(record["path"])
+                assert executable.is_file() and os.access(executable, os.X_OK), row
+                assert hashlib.sha256(executable.read_bytes()).hexdigest() == record["sha256"], row
+            manifest = Path(row["manifest_path"])
+            assert hashlib.sha256(manifest.read_bytes()).hexdigest() == row["manifest_sha256"], row
     old_cli, root = _install_old(tmp_path, env, old)
     bridge, daemon = _start_rig(tmp_path, env, delay_ms=500)
     new_cli = select_bundle(env, new)
@@ -1233,6 +1301,21 @@ def test_revert_new_daemon_push_not_aborted_l15(tmp_path: Path, env: dict[str, s
         assert push_rows[0].returncode == 0, push_rows[0].stdout + push_rows[0].stderr
         assert push.get("bytes") == 1024 * 1024 and push.get("md5") == expected_md5
         assert (bridge.remote_root / Path(remote).name).read_bytes() == source.read_bytes()
+
+        # daemon 啟動會回寫有效 endpoint；中斷交易的 journal 必須已記錄這次合法寫入後的 config 指紋。
+        config_path = Path(env["SERIALWRAP_CONFIG_DIR"]) / "config.yaml"
+        journal_path = Path(env["SERIALWRAP_INSTALL_ROOT"]) / "install-journal.json"
+        journal_original = json.loads(journal_path.read_text(encoding="utf-8"))["original"]
+        current_config_sha256 = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        current_config_metadata = _file_access_metadata_fingerprint(config_path)
+        assert current_config_sha256 == journal_original["config_written_sha256"], (
+            "daemon 啟動不得把非預期內容寫入交易 config："
+            f"current={current_config_sha256} journal={journal_original['config_written_sha256']}"
+        )
+        assert current_config_metadata == journal_original["config_written_metadata"], (
+            "daemon 啟動後 journal 必須保留授權 config owner/group/mode："
+            f"current={current_config_metadata} journal={journal_original['config_written_metadata']}"
+        )
 
         env.pop("SW_TEST_UPDATE_PAUSE_AFTER", None)
         env.pop("SW_TEST_UPDATE_PAUSE_DIR", None)

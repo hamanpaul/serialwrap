@@ -26,6 +26,18 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 - 目標 session 必須是 `READY`（或對 console-only profile 為 `ATTACHED`，見下方 command_capable）。
 - profile 與 target 已綁定（`session bind` + `session attach` 至少完成一次）。
 
+## 安裝與升級前
+- 升級前先關閉所有透過 serialwrap 附加的互動 console。`setup` 遇到忙碌 session 仍回 `SESSION_BUSY`，並在 detail 列出所有可辨識的忙碌 session、原因與建議處置；等待在途命令完成後再重試。
+- 升級或安裝期間不要讓互動 console 繼續連線；升級完成後再重新附加。
+
+## Windows 安裝、升級與本機 endpoint
+- Windows 上 `setup` 與升級在啟動 daemon 前先確認 RPC 埠可 bind。管理動作依序使用明確 `--endpoint`／`--socket`、`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的 `socket_path`、內建預設；TCP endpoint 必須是 loopback。
+- 只有內建預設 `48700` 無法 bind 時，setup 才由低到高試 `48701` 至 `49151`，並將選中的 endpoint 寫回 `socket_path`，使排程工作與 daemon 共用同一埠。config 或環境變數指定的埠不會被自動更換；setup 會失敗並提供修正提示。
+- update、rollback 與 supervision-mode set 會保留已選定的 `socket_path`。
+- 查 Windows 保留埠：`netsh int ipv4 show excludedportrange protocol=tcp`。daemon 執行期 bind 失敗不會自動換埠；依提示調整 `socket_path` 或 `SERIALWRAP_TCP_PORT` 後再啟動。
+- setup 的 health ping 若逾時，會檢查 singleton lock；鎖仍持有時視為 daemon 執行中並阻止啟動第二個 daemon，鎖可取得並釋放才視為未執行。
+- Windows bundle 每次 setup／update 都依當下 User PATH 與登錄型別重新計算，把固定安裝根的 `bin` 排在 PATH 最前及其他含 `serialwrap.exe` 的目錄之前；保留其餘項目、舊 exe 及登錄型別，不改 System PATH。第一次實際調整前會在安裝根的 `user-path-original.json` 記錄原始值與登錄型別，後續不覆寫；發生調整時 setup 會輸出調整內容及紀錄檔位置。PATH 寫入或環境廣播失敗時 bundle 安裝仍完成，回報 `user_path_update_failed` 並提示重跑 `serialwrap setup`。`setup --rollback` 不修改 User PATH；手動還原方式見 README 的 Windows 升級說明。
+
 ## 標準執行順序（Agent 必須遵守）
 1. 健康檢查：`serialwrap daemon status`。
 2. 探測資源：`serialwrap session list`、`serialwrap device list`。

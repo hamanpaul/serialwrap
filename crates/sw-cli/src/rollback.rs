@@ -39,12 +39,16 @@ pub fn set_test_hook(point: Option<String>, callback: Option<Box<dyn FnOnce()>>)
     TEST_HOOK.with(|slot| *slot.borrow_mut() = point.zip(callback));
 }
 
-fn crash_if(point: &str) {
+fn run_test_hook(point: &str) {
     let callback = TEST_HOOK.with(|slot| {
         let mut hook = slot.borrow_mut();
         if hook.as_ref().is_some_and(|(at, _)| at == point) { hook.take().map(|(_, callback)| callback) } else { None }
     });
     if let Some(callback) = callback { callback(); }
+}
+
+fn crash_if(point: &str) {
+    run_test_hook(point);
     let should_crash = TEST_CRASH_POINT.with(|slot| slot.borrow().as_deref() == Some(point));
     if should_crash {
         panic!("injected process interruption at {point}");
@@ -300,7 +304,9 @@ fn busy_session(value: &PyValue) -> Result<Option<PyValue>, ()> {
             _ => None,
         }).is_some_and(|value| value > 0)
     {
-        return Ok(Some(value.clone()));
+        let mut busy = session.clone();
+        busy.insert("reasons", PyValue::List(busy_session_reasons(session)));
+        return Ok(Some(PyValue::Dict(busy)));
     }
     let Some(PyValue::Bool(foreground_busy)) = session.get("foreground_busy") else { return Err(()); };
     let Some(PyValue::Bool(recovering)) = session.get("recovering") else { return Err(()); };
@@ -318,7 +324,83 @@ fn busy_session(value: &PyValue) -> Result<Option<PyValue>, ()> {
         || state.eq_ignore_ascii_case("flashing")
         || outstanding != 0
         || !matches!(interactive, PyValue::Null);
-    Ok(busy.then(|| PyValue::Dict(session.clone())))
+    Ok(busy.then(|| {
+        let mut busy = session.clone();
+        busy.insert("reasons", PyValue::List(busy_session_reasons(session)));
+        PyValue::Dict(busy)
+    }))
+}
+
+fn busy_session_reasons(session: &PyDict) -> Vec<PyValue> {
+    let mut reasons = Vec::new();
+    let mut append = |reason: &'static str, suggestion: &'static str| {
+        let mut detail = PyDict::new();
+        detail.insert("reason", PyValue::Str(reason.into()));
+        detail.insert("suggestion", PyValue::Str(suggestion.into()));
+        reasons.push(PyValue::Dict(detail));
+    };
+    if session
+        .get("interactive_session_id")
+        .is_some_and(|value| !matches!(value, PyValue::Null))
+    {
+        append(
+            "interactive_console",
+            "先關閉此 session 的互動 console，再重新執行升級。",
+        );
+    }
+    if session.get("foreground_busy") == Some(&PyValue::Bool(true))
+        || session
+            .get("outstanding_commands")
+            .and_then(|value| match value {
+                PyValue::Int(PyInt::Small(number)) => u64::try_from(*number).ok(),
+                PyValue::Int(PyInt::Big(number)) => number.parse::<u64>().ok(),
+                _ => None,
+            })
+            .is_some_and(|value| value > 0)
+    {
+        append(
+            "command_in_flight",
+            "等待在途命令完成，確認命令佇列清空後再執行升級。",
+        );
+    }
+    if session.get("recovering") == Some(&PyValue::Bool(true))
+        || session
+            .get("state")
+            .and_then(as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("recovering"))
+    {
+        append(
+            "session_recovering",
+            "等待 session 復原完成，再重新執行升級。",
+        );
+    }
+    if session
+        .get("state")
+        .and_then(as_str)
+        .is_some_and(|state| state.eq_ignore_ascii_case("flashing"))
+    {
+        append(
+            "session_flashing",
+            "等待韌體燒錄完成，再重新執行升級。",
+        );
+    }
+    reasons
+}
+
+fn unknown_busy_session(value: &PyValue) -> PyValue {
+    let mut detail = match value {
+        PyValue::Dict(session) => session.clone(),
+        other => PyDict::from_pairs(vec![("session".into(), other.clone())]),
+    };
+    let mut reason = PyDict::new();
+    reason.insert("reason", PyValue::Str("session_state_unavailable".into()));
+    reason.insert(
+        "suggestion",
+        PyValue::Str("確認 daemon 的 session.list 回應後再執行升級。".into()),
+    );
+    detail.insert("reasons", PyValue::List(vec![PyValue::Dict(reason)]));
+    detail.insert("busy_state", PyValue::Str("unknown".into()));
+    PyValue::Dict(detail)
 }
 
 /// 與目前行程同 uid 的 serialwrapd（uid 取不到者保守視為同 uid）。
@@ -593,7 +675,7 @@ pub struct DaemonSnapshot {
 }
 
 pub fn safety_check(
-    ctx: &CliCtx<'_>,
+    ctx: &mut CliCtx<'_>,
     endpoint: &str,
 ) -> Result<Option<DaemonSnapshot>, (&'static str, PyDict)> {
     // P8 Task 14：daemon 健康三態。只有「連線被拒或端點不存在」且 ProcScan 確認沒有 serialwrapd 才算確認不存在；
@@ -602,13 +684,28 @@ pub fn safety_check(
         PingHealth::Healthy => {}
         PingHealth::Unknown(code, detail) => return Err((code, detail)),
         PingHealth::ConnectTimedOut(mut detail) => {
-            // Windows 的未監聽 loopback TCP connect 依 Python 基線回 TimeoutError；若行程掃描找到 daemon，
-            // 用同一個 fail-closed 拒絕補上 PID；掃描空白或失敗仍回原本的 TIMEOUT。
             if sw_proto::endpoint::is_loopback_tcp(endpoint) {
                 if let Ok(daemons) = scan_update_daemons(ctx, endpoint) {
                     if let Some(held_detail) = process_alive_refusal_detail(ctx, endpoint, &daemons) {
                         return Err((ErrorCode::DeviceStillHeld.as_str(), held_detail));
                     }
+                }
+                match crate::endpoint_resolve::probe_instance_lock_held(ctx, endpoint) {
+                    Ok(false) => {
+                        let _ = ctx.io.err_str(
+                            "serialwrap: setup daemon detection: health.ping timed out; daemon singleton lock is free, continuing as not running\n",
+                        );
+                        return Ok(None);
+                    }
+                    Ok(true) => {
+                        let mut held_detail = PyDict::new();
+                        held_detail.insert("holder_unknown", PyValue::Bool(false));
+                        held_detail.insert("health", PyValue::Str("unknown".into()));
+                        held_detail.insert("reason", PyValue::Str("daemon_lock_held".into()));
+                        held_detail.insert("message", PyValue::Str("health.ping 逾時但 daemon singleton lock 仍被持有；拒絕啟動第二個 daemon".into()));
+                        return Err((ErrorCode::DeviceStillHeld.as_str(), held_detail));
+                    }
+                    Err(_) => {}
                 }
             }
             detail.insert("probe", PyValue::Str("health.ping".into()));
@@ -648,16 +745,21 @@ pub fn safety_check(
         Some(PyValue::List(values)) => values,
         _ => return Err(invalid_probe("session.list")),
     };
+    let mut busy_sessions = Vec::new();
     for session in sessions {
         match busy_session(session) {
-            Ok(Some(busy)) => {
-                let mut detail = PyDict::new();
-                detail.insert("busy", PyValue::List(vec![busy]));
-                return Err((ErrorCode::SessionBusy.as_str(), detail));
-            }
+            Ok(Some(busy)) => busy_sessions.push(busy),
             Ok(None) => {}
+            Err(()) if !busy_sessions.is_empty() => {
+                busy_sessions.push(unknown_busy_session(session));
+            }
             Err(()) => return Err(invalid_probe("session.list")),
         }
+    }
+    if !busy_sessions.is_empty() {
+        let mut detail = PyDict::new();
+        detail.insert("busy", PyValue::List(busy_sessions));
+        return Err((ErrorCode::SessionBusy.as_str(), detail));
     }
 
     let id = crate::commands::daemon_cmd::capture_daemon_identity_public(ctx, endpoint);
@@ -745,7 +847,19 @@ pub struct AutostartPlan {
 pub struct OriginalSnapshot {
     pub current: Option<CurrentRelease>,
     pub entries: Vec<EntrySnapshot>,
+    /// 原交易使用的 config 絕對路徑；舊 journal 缺少此欄位時復原必須 fail closed。
+    pub config_path: Option<String>,
+    /// config 在原交易開始前是否存在；不可由復原時的環境重新推導。
+    pub config_existed: Option<bool>,
     pub config_sha256: Option<String>,
+    /// 原始 config 的 POSIX owner/group/mode/mtime；只供 snapshot 驗證，不授權中斷復原覆寫。
+    pub config_original_metadata: Option<String>,
+    /// 記錄最近一次交易 config 狀態是否存在；`None` 表示舊 journal 未記錄此狀態。
+    pub config_written_existed: Option<bool>,
+    /// 記錄交易目前預期的 config 內容，供復原確認檔案仍處於交易狀態。
+    pub config_written_sha256: Option<String>,
+    /// 最後一次交易寫入時的 POSIX owner/group/mode；時間戳不屬於授權指紋。
+    pub config_written_metadata: Option<String>,
     pub supervisor: SupervisorSnapshot,
     pub daemon: Option<DaemonSnapshot>,
     pub daemon_start: &'static str,
@@ -792,6 +906,159 @@ pub fn write_journal(ctx: &CliCtx, root: &InstallRoot, j: &Journal) -> Result<()
     ctx.p.fs.sync_dir(&root.root).map_err(|error| layout_io(&root.root, error.py_message))
 }
 
+fn absolute_config_write_path(ctx: &CliCtx<'_>) -> Result<PathBuf, LayoutError> {
+    let path = crate::endpoint_resolve::config_write_path(ctx);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let cwd = std::env::current_dir().map_err(|error| layout_io(Path::new("."), error.to_string()))?;
+    Ok(cwd.join(path))
+}
+
+fn journal_config_path(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Result<PathBuf, (&'static str, String)> {
+    let recorded = original.config_path.as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| ("config_path_unknown", "journal 缺少原交易 config 絕對路徑；保留 journal，未修改檔案".to_string()))?;
+    if !recorded.is_absolute() {
+        return Err(("config_path_unknown", "journal 記錄的 config 路徑不是絕對路徑；保留 journal，未修改檔案".into()));
+    }
+    let resolved = absolute_config_write_path(ctx).map_err(|error| {
+        ("config_path_mismatch", format!("無法解析當次 SERIALWRAP_CONFIG 路徑；保留 journal，未修改檔案：{error}"))
+    })?;
+    if resolved != recorded {
+        return Err(("config_path_mismatch", format!(
+            "當次 SERIALWRAP_CONFIG 路徑與交易 journal 不一致；journal={}，當次={}；保留 journal，未修改任何檔案",
+            recorded.display(), resolved.display()
+        )));
+    }
+    let Some(config_existed) = original.config_existed else {
+        return Err(("config_state_unknown", "journal 缺少原交易 config 是否存在的狀態；保留 journal，未修改檔案".into()));
+    };
+    if config_existed != original.config_sha256.is_some() {
+        return Err(("config_state_unknown", "journal 的 config 存在狀態與原始 SHA-256 不一致；保留 journal，未修改檔案".into()));
+    }
+    Ok(recorded)
+}
+
+fn config_metadata_fingerprint(path: &Path, include_ctime: bool) -> Result<Option<String>, LayoutError> {
+    sw_pal::fs_ops::file_metadata_fingerprint(path, include_ctime)
+        .map_err(|error| layout_io(path, error.py_message))
+}
+
+fn config_access_metadata(value: &str) -> Option<String> {
+    let field = |name: &str| {
+        value
+            .split(';')
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    Some(format!(
+        "uid={};gid={};mode={}",
+        field("uid")?,
+        field("gid")?,
+        field("mode")?
+    ))
+}
+
+fn config_access_metadata_fingerprint(path: &Path) -> Result<Option<String>, LayoutError> {
+    config_metadata_fingerprint(path, false).map(|fingerprint| {
+        fingerprint.and_then(|value| config_access_metadata(&value))
+    })
+}
+
+fn config_access_metadata_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
+    match (actual.and_then(config_access_metadata), expected.and_then(config_access_metadata)) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn verify_transaction_config(
+    ctx: &CliCtx<'_>,
+    original: &OriginalSnapshot,
+    recorded: &Path,
+) -> Result<(), (&'static str, String)> {
+    let exists = ctx.p.fs.exists(recorded);
+    let expected = match (
+        original.config_written_existed,
+        original.config_written_sha256.as_deref(),
+        original.config_written_metadata.as_deref(),
+        exists,
+    ) {
+        (Some(false), None, None, false) => return Ok(()),
+        (Some(true), Some(expected), _, true) => expected,
+        _ => return Err(("config_ownership_unknown", format!(
+            "目前 config 存在狀態與交易記錄不一致或 journal 未記錄：{}；保留 journal，未修改檔案",
+            recorded.display()
+        ))),
+    };
+    let actual = hash_path(ctx, recorded).map_err(|error| {
+        ("config_ownership_unknown", format!("無法確認交易 config：{error}；保留 journal，未修改檔案"))
+    })?;
+    let actual_metadata = config_access_metadata_fingerprint(recorded).map_err(|error| {
+        ("config_ownership_unknown", format!("無法確認 config owner/group/mode：{error}；保留 journal，未修改檔案"))
+    })?;
+    if actual == expected
+        && config_access_metadata_matches(actual_metadata.as_deref(), original.config_written_metadata.as_deref())
+    {
+        return Ok(());
+    }
+    let detail = if actual != expected {
+        "目前 config 內容與交易記錄不一致"
+    } else {
+        "目前 config owner/group/mode 與交易記錄不一致"
+    };
+    Err(("config_ownership_unknown", format!("{detail}：{}；保留 journal，未修改檔案", recorded.display())))
+}
+
+fn record_transaction_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut Journal) -> Result<(), LayoutError> {
+    let path = absolute_config_write_path(ctx)?;
+    let original = journal.original.as_mut().ok_or_else(|| layout_io(&root.root, "journal 缺少原始 config snapshot"))?;
+    let recorded = original.config_path.as_deref().map(PathBuf::from)
+        .ok_or_else(|| layout_io(&root.root, "journal 缺少原交易 config 路徑"))?;
+    if path != recorded {
+        return Err(layout_io(&path, format!("當次 SERIALWRAP_CONFIG 路徑與交易 journal 不一致：{}", recorded.display())));
+    }
+    let exists = ctx.p.fs.exists(&recorded);
+    original.config_written_existed = Some(exists);
+    original.config_written_sha256 = if exists {
+        let bytes = ctx.p.fs.read(&recorded).map_err(|error| layout_io(&recorded, error.py_message))?;
+        Some(sha256_hex(&bytes))
+    } else {
+        None
+    };
+    original.config_written_metadata = if exists {
+        config_access_metadata_fingerprint(&recorded)?
+    } else {
+        None
+    };
+    write_journal(ctx, root, journal)
+}
+
+/// daemon 啟動前驗證 journal 記錄的 config 狀態；不以時間戳推定寫入者。
+fn verify_daemon_start_config(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Result<(), String> {
+    let config_path = journal_config_path(ctx, original).map_err(|(_, message)| message)?;
+    let exists = ctx.p.fs.exists(&config_path);
+    match (original.config_written_existed, original.config_written_sha256.as_deref(), original.config_written_metadata.as_deref(), exists) {
+        (Some(false), None, None, false) => Ok(()),
+        (Some(true), Some(expected_sha256), expected_metadata, true) => {
+            let actual_sha256 = hash_path(ctx, &config_path).map_err(|error| error.to_string())?;
+            if actual_sha256 != expected_sha256 {
+                return Err(format!("啟動前 config 內容與 journal 不一致：{}；保留 journal", config_path.display()));
+            }
+            let actual_metadata = config_access_metadata_fingerprint(&config_path).map_err(|error| error.to_string())?;
+            if !config_access_metadata_matches(actual_metadata.as_deref(), expected_metadata) {
+                return Err(format!("啟動前 config owner/group/mode 與 journal 不一致：{}；保留 journal", config_path.display()));
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "啟動前 config 存在狀態與 journal 不一致：{}；保留 journal",
+            config_path.display()
+        )),
+    }
+}
+
 pub fn persist_original_snapshot(
     ctx: &CliCtx,
     root: &InstallRoot,
@@ -810,13 +1077,24 @@ pub fn persist_original_snapshot(
             copy_file(ctx, &root.bin.join(name), &entry_dir.join(name))?;
         }
     }
-    let config_path = crate::endpoint_resolve::config_write_path(ctx);
+    let config_path = absolute_config_write_path(ctx)?;
+    let config_existed = ctx.p.fs.exists(&config_path);
     let config_sha256 = if ctx.p.fs.exists(&config_path) {
         let bytes = ctx.p.fs.read(&config_path).map_err(|error| layout_io(&config_path, error.py_message))?;
         let path = dir.join("config.yaml");
-        ctx.p.fs.atomic_write(&path, &bytes, None).map_err(|error| layout_io(&path, error.py_message))?;
+        copy_file_owner_group(ctx, &config_path, &path)?;
         Some(sha256_hex(&bytes))
     } else { None };
+    let config_original_metadata = if config_existed {
+        config_metadata_fingerprint(&config_path, false)?
+    } else {
+        None
+    };
+    let config_written_metadata = if config_existed {
+        config_access_metadata_fingerprint(&config_path)?
+    } else {
+        None
+    };
     let current_bytes = if ctx.p.fs.exists(&root.current_file) {
         let bytes = ctx.p.fs.read(&root.current_file).map_err(|error| layout_io(&root.current_file, error.py_message))?;
         let path = dir.join("current-release.json");
@@ -859,7 +1137,13 @@ pub fn persist_original_snapshot(
     let original = OriginalSnapshot {
         current: install_layout::read_current(root)?,
         entries,
-        config_sha256,
+        config_path: Some(config_path.to_string_lossy().into_owned()),
+        config_existed: Some(config_existed),
+        config_sha256: config_sha256.clone(),
+        config_original_metadata,
+        config_written_existed: Some(config_existed),
+        config_written_sha256: config_sha256,
+        config_written_metadata,
         supervisor: sup.clone(),
         daemon: daemon.clone(),
         daemon_start,
@@ -904,6 +1188,11 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
         Ok(journal) => journal,
         Err(message) => return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), "journal_corrupt", message)),
     };
+    if let Some(original) = journal.original.as_ref() {
+        if let Err((reason, message)) = journal_config_path(ctx, original) {
+            return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), reason, message));
+        }
+    }
     if journal.step == JournalStep::Lock || journal.step == JournalStep::Verify || journal.step == JournalStep::SafetyCheck || journal.step == JournalStep::SnapshotTaken {
         return finish_recovery(ctx, root, &journal_path, &journal, false, PyDict::new());
     }
@@ -913,6 +1202,13 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
         Some(original) => original,
         None => return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), "journal_corrupt", "snapshot_taken 之後的 journal 缺少 original")),
     };
+    let recorded_config = match journal_config_path(ctx, original) {
+        Ok(path) => path,
+        Err((reason, message)) => return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), reason, message)),
+    };
+    if let Err((reason, message)) = verify_transaction_config(ctx, original, &recorded_config) {
+        return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), reason, message));
+    }
     if let Err(message) = configured_mode_checked(ctx) {
         return Some(recovery_error(&from_step, ErrorCode::InternalError.as_str(), "config_read_failed", message));
     }
@@ -992,7 +1288,7 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
         let verified = if legacy_capture.is_some() && original.current.is_none() {
             verify_legacy_restored(ctx, root, original, endpoint)
         } else {
-            verify_restored(ctx, root, original, original.daemon.is_some() && legacy_capture.is_none(), false)
+            verify_restored(ctx, root, &mut journal, original, original.daemon.is_some() && legacy_capture.is_none(), false)
         };
         let restored = match verified {
             Ok(value) => value,
@@ -1077,10 +1373,10 @@ pub fn recover_journal(ctx: &mut CliCtx, root: &InstallRoot) -> Option<RecoveryR
         }
         report
     };
-    if let Err(message) = restore_original(ctx, root, &journal, backup.as_deref(), &mut progress) {
+    if let Err(message) = restore_original(ctx, root, &mut journal, backup.as_deref(), &mut progress) {
         return Some(legacy_unrestored(recovery_error(&from_step, ErrorCode::InternalError.as_str(), "restore_failed", message), &progress));
     }
-    let restored = match restore_supervisor_and_daemon(ctx, root, original, backup.as_deref(), recovery_handoff.as_deref(), recovery_target_hold.as_ref(), false, legacy_capture.is_some(), &mut progress) {
+    let restored = match restore_supervisor_and_daemon(ctx, root, &mut journal, original, backup.as_deref(), recovery_handoff.as_deref(), recovery_target_hold.as_ref(), false, legacy_capture.is_some(), &mut progress) {
         Ok(value) => value,
         Err(message) => {
             if let Some(message) = message.strip_prefix("AUTOSTART_RELEASE_FAILED:") {
@@ -1235,16 +1531,16 @@ pub fn run_update(
 ) -> UpdateReport {
     let root = install_layout::resolve_install_root(ctx);
     match install_layout::install_lock(ctx, &root) {
-        Ok(lock) => run_update_locked(ctx, bundle_dir, target_mode, with_sudo, force_requested, lock),
+        Ok(lock) => run_update_locked(ctx, bundle_dir, target_mode, with_sudo, force_requested, None, lock),
         Err(detail) => lock_failure_report("update", detail),
     }
 }
 
 pub(crate) fn run_update_locked(
     ctx: &mut CliCtx<'_>, bundle_dir: &Path, target_mode: &SupervisionMode,
-    with_sudo: bool, force_requested: bool, lock: FileLockGuard,
+    with_sudo: bool, force_requested: bool, explicit_endpoint: Option<&str>, lock: FileLockGuard,
 ) -> UpdateReport {
-    execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "update", lock)
+    execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "update", explicit_endpoint, lock)
 }
 
 pub fn run_rollback(
@@ -1390,7 +1686,8 @@ fn execute_install(ctx: &mut CliCtx<'_>, bundle_dir: &Path, ns: &Namespace, lock
         Ok(mode) => mode,
         Err(error) => return report_from_dict("install", error),
     };
-    execute_change(ctx, bundle_dir, &target, matches!(ns.get("with_sudo"), crate::argparse::ArgValue::Bool(true)), matches!(ns.get("force"), crate::argparse::ArgValue::Bool(true)), "install", lock)
+    let explicit_endpoint = ns.str("endpoint").or_else(|| ns.str("socket"));
+    execute_change(ctx, bundle_dir, &target, matches!(ns.get("with_sudo"), crate::argparse::ArgValue::Bool(true)), matches!(ns.get("force"), crate::argparse::ArgValue::Bool(true)), "install", explicit_endpoint, lock)
 }
 
 fn report_from_dict(op: &'static str, detail: PyDict) -> UpdateReport {
@@ -1459,7 +1756,7 @@ fn execute_rollback(ctx: &mut CliCtx<'_>, with_sudo: bool, force_requested: bool
         }
     }
     let target_mode = previous_backup.supervisor.mode.clone();
-    execute_change_with_restore(ctx, &target_dir, &target_mode, with_sudo, force_requested, "rollback", Some(&previous_backup), lock)
+    execute_change_with_restore(ctx, &target_dir, &target_mode, with_sudo, force_requested, "rollback", None, Some(&previous_backup), lock)
 }
 
 fn rollback_unavailable(from: Option<String>, reason: &str) -> UpdateReport {
@@ -1482,9 +1779,10 @@ fn execute_change(
     with_sudo: bool,
     force_requested: bool,
     op: &'static str,
+    explicit_endpoint: Option<&str>,
     lock: FileLockGuard,
 ) -> UpdateReport {
-    execute_change_with_restore(ctx, bundle_dir, target_mode, with_sudo, force_requested, op, None, lock)
+    execute_change_with_restore(ctx, bundle_dir, target_mode, with_sudo, force_requested, op, explicit_endpoint, None, lock)
 }
 
 fn execute_change_with_restore(
@@ -1494,6 +1792,7 @@ fn execute_change_with_restore(
     with_sudo: bool,
     force_requested: bool,
     op: &'static str,
+    explicit_endpoint: Option<&str>,
     restore_previous: Option<&BackupSet>,
     lock: FileLockGuard,
 ) -> UpdateReport {
@@ -1512,10 +1811,10 @@ fn execute_change_with_restore(
         }
     };
     if op == "install" && current.is_some() {
-        return execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "update", lock);
+        return execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "update", explicit_endpoint, lock);
     }
     if op == "update" && current.is_none() {
-        return execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "install", lock);
+        return execute_change(ctx, bundle_dir, target_mode, with_sudo, force_requested, "install", explicit_endpoint, lock);
     }
     let from = current.as_ref().map(|current| current.bundle_version.clone());
     let (manifest_path, manifest) = match load_bundle_manifest(ctx, bundle_dir) {
@@ -1536,12 +1835,15 @@ fn execute_change_with_restore(
         fail_report(&mut report, StepName::Verify, failure(ErrorCode::InvalidArgs, verify_phase, Some("manifest_invalid"), Some("release manifest 沒有父目錄".into())));
         return report;
     };
-    if let Err(diffs) = install_layout::verify_bundle(ctx, bundle_dir, &manifest) {
-        let mut detail = PyDict::new();
-        detail.insert("diffs", diffs_value(&diffs));
-        fail_report(&mut report, StepName::Verify, OpFailure { code: ErrorCode::ChecksumVerifyFailed.as_str(), phase: verify_phase, reason: None, message: None, detail });
-        return report;
-    }
+    let verify_warnings = match install_layout::verify_bundle_with_warnings(ctx, bundle_dir, &manifest) {
+        Ok(warnings) => warnings,
+        Err(diffs) => {
+            let mut detail = PyDict::new();
+            detail.insert("diffs", diffs_value(&diffs));
+            fail_report(&mut report, StepName::Verify, OpFailure { code: ErrorCode::ChecksumVerifyFailed.as_str(), phase: verify_phase, reason: None, message: None, detail });
+            return report;
+        }
+    };
 
     let mut journal = Journal {
         op: op.to_string(), from: from.clone(), to: manifest.bundle_version.clone(), step: JournalStep::Lock,
@@ -1568,6 +1870,12 @@ fn execute_change_with_restore(
     let mut verify_detail = PyDict::new();
     verify_detail.insert("manifest", str_value(manifest_path.display().to_string()));
     verify_detail.insert("version_dir", str_value(version_dir.display().to_string()));
+    if !verify_warnings.is_empty() {
+        verify_detail.insert(
+            "warnings",
+            PyValue::List(verify_warnings.into_iter().map(str_value).collect()),
+        );
+    }
     add_step(&mut report, StepName::Verify, true, verify_detail);
     crash_if("verify:after_effect");
 
@@ -1588,8 +1896,45 @@ fn execute_change_with_restore(
         return report;
     }
     // S1X-c-1／OD-48 D3.1：停舊用舊模式的 instance endpoint，啟新／驗證用目標模式的 endpoint。
-    let endpoint = crate::endpoint_resolve::instance_endpoint(ctx, &old_mode);
-    let target_endpoint = crate::endpoint_resolve::target_instance_endpoint(ctx, target_mode, &old_mode, &endpoint);
+    let endpoint = match crate::endpoint_resolve::instance_endpoint_with_explicit(ctx, &old_mode, explicit_endpoint) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            fail_report(&mut report, StepName::SafetyCheck, OpFailure {
+                code: error.code.as_str(),
+                phase: "update_safety_check",
+                reason: Some("endpoint_not_local"),
+                message: Some(error.message),
+                detail: PyDict::new(),
+            });
+            clear_journal(ctx, &root, &journal);
+            drop(lock);
+            return report;
+        }
+    };
+    let mut target_endpoint = if let Some(explicit) = explicit_endpoint {
+        explicit.to_string()
+    } else {
+        match crate::endpoint_resolve::target_instance_endpoint(
+            ctx,
+            target_mode,
+            &old_mode,
+            &endpoint,
+        ) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                fail_report(&mut report, StepName::SafetyCheck, OpFailure {
+                    code: error.code.as_str(),
+                    phase: "update_safety_check",
+                    reason: Some("target_endpoint_not_local"),
+                    message: Some(error.message),
+                    detail: PyDict::new(),
+                });
+                clear_journal(ctx, &root, &journal);
+                drop(lock);
+                return report;
+            }
+        }
+    };
     let daemon = match safety_check(ctx, &endpoint) {
         Ok(snapshot) => snapshot,
         Err((code, detail)) => {
@@ -1601,6 +1946,62 @@ fn execute_change_with_restore(
             return report;
         }
     };
+    let mut auto_selected_port = false;
+    if daemon.is_none() && (endpoint_resolve::rpc_backend_is_win(ctx) || matches!(target_mode, SupervisionMode::WindowsTask | SupervisionMode::WindowsService)) {
+        let (resolved, source) = match endpoint_resolve::resolve_local_management_endpoint(ctx, explicit_endpoint, None, None) {
+            Ok(r) => (r.endpoint, r.source),
+            Err(_) => (target_endpoint.clone(), "default"),
+        };
+        let builtin_default = source == "default" && resolved == "tcp://127.0.0.1:48700";
+        match crate::setup_cmd::resolve_and_bind_windows_setup_endpoint(ctx, &target_endpoint, builtin_default) {
+            Ok(selection) => {
+                if selection.auto_selected {
+                    target_endpoint = selection.endpoint;
+                    auto_selected_port = true;
+                    let _ = ctx.io.err_str(&format!(
+                        "serialwrap: setup could not bind built-in TCP port 48700 (reserved or unavailable); selected port {} and will save socket_path\n",
+                        target_endpoint.rsplit(':').next().unwrap_or_default()
+                    ));
+                }
+            }
+            Err(crate::setup_cmd::WindowsSetupEndpointError::InvalidLoopbackEndpoint) => {
+                fail_report(&mut report, StepName::SafetyCheck, OpFailure {
+                    code: ErrorCode::InvalidArgs.as_str(),
+                    phase: "update_safety_check",
+                    reason: Some("invalid_loopback_endpoint"),
+                    message: Some("Windows setup 需要本機 loopback TCP socket_path".into()),
+                    detail: PyDict::new(),
+                });
+                clear_journal(ctx, &root, &journal);
+                drop(lock);
+                return report;
+            }
+            Err(crate::setup_cmd::WindowsSetupEndpointError::ExplicitPortUnavailable) => {
+                fail_report(&mut report, StepName::SafetyCheck, OpFailure {
+                    code: ErrorCode::InvalidArgs.as_str(),
+                    phase: "update_safety_check",
+                    reason: Some("explicit_port_unavailable"),
+                    message: Some("指定的 TCP 埠無法 bind；請用 `netsh int ipv4 show excludedportrange protocol=tcp` 檢查保留區間，或修改 config.yaml 的 socket_path／SERIALWRAP_TCP_PORT".into()),
+                    detail: PyDict::new(),
+                });
+                clear_journal(ctx, &root, &journal);
+                drop(lock);
+                return report;
+            }
+            Err(crate::setup_cmd::WindowsSetupEndpointError::NoAvailableDefaultPort) => {
+                fail_report(&mut report, StepName::SafetyCheck, OpFailure {
+                    code: ErrorCode::InvalidArgs.as_str(),
+                    phase: "update_safety_check",
+                    reason: Some("no_available_default_port"),
+                    message: Some("TCP 埠 48700–49151 都無法 bind；請用 `netsh int ipv4 show excludedportrange protocol=tcp` 檢查保留區間，或修改 config.yaml 的 socket_path".into()),
+                    detail: PyDict::new(),
+                });
+                clear_journal(ctx, &root, &journal);
+                drop(lock);
+                return report;
+            }
+        }
+    }
     let sup = match query_supervisor(ctx, &old_mode, &endpoint, daemon.is_some()) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1652,10 +2053,12 @@ fn execute_change_with_restore(
         prior_enabled: None,
         prior_restart: None,
     });
-    journal.target = (target_mode != &old_mode && target_endpoint != endpoint).then(|| JournalTarget {
-        mode: target_mode.clone(),
-        endpoint: target_endpoint.clone(),
-    });
+    journal.target = (target_endpoint != endpoint
+        && (target_mode != &old_mode || auto_selected_port))
+        .then(|| JournalTarget {
+            mode: target_mode.clone(),
+            endpoint: target_endpoint.clone(),
+        });
     journal.step = JournalStep::SnapshotTaken;
     if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::SafetyCheck, "snapshot_taken", error); }
     crash_if("snapshot_taken:after_effect");
@@ -1752,8 +2155,28 @@ fn execute_change_with_restore(
     journal.step = JournalStep::EntriesSwitching;
     if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::BackupAndSwitch, "entries_switching", error); }
     crash_if("entries_switching:before_effect");
+    if auto_selected_port {
+        if let Err(error) = endpoint_resolve::save_runtime_config_preserving(ctx, None, Some(&target_endpoint)) {
+            let failure = OpFailure {
+                code: ErrorCode::InternalError.as_str(),
+                phase: "update_start_and_verify",
+                reason: Some("config_update_failed"),
+                message: Some(error.to_string()),
+                detail: PyDict::new(),
+            };
+            return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+        }
+        if let Err(error) = record_transaction_config(ctx, &root, &mut journal) {
+            let failure = layout_op_failure(error, "update_start_and_verify");
+            return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+        }
+    }
     if let Some(previous_backup) = restore_previous {
         if let Err(error) = restore_backup(ctx, previous_backup, false) {
+            let failure = layout_op_failure(error, "update_start_and_verify");
+            return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+        }
+        if let Err(error) = record_transaction_config(ctx, &root, &mut journal) {
             let failure = layout_op_failure(error, "update_start_and_verify");
             return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
         }
@@ -1813,18 +2236,16 @@ fn execute_change_with_restore(
                 return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
             }
         };
-        let explicit_endpoint: Option<String> = None;
-        let explicit_socket: Option<String> = None;
         let socket_path = if *target_mode == SupervisionMode::SystemdSystem {
             "/run/serialwrap/serialwrapd.sock".to_string()
-        } else if matches!(target_mode, SupervisionMode::WindowsTask | SupervisionMode::WindowsService)
+        } else if explicit_endpoint.is_some()
+            || matches!(target_mode, SupervisionMode::WindowsTask | SupervisionMode::WindowsService)
             || endpoint_resolve::rpc_backend_is_win(ctx)
         {
             target_endpoint.clone()
         } else if old_mode == SupervisionMode::OnDemand
             && target_mode == &SupervisionMode::OnDemand
             && explicit_endpoint.is_none()
-            && explicit_socket.is_none()
         {
             config.socket_path().and_then(|value| match value {
                 sw_proto::yaml11::YValue::Str(socket)
@@ -1850,6 +2271,7 @@ fn execute_change_with_restore(
             config_path: endpoint_resolve::config_write_path(ctx),
             old_stop: if legacy_stopped.is_some() { crate::setup_cmd::OldStop::AlreadyStopped } else { crate::setup_cmd::OldStop::Reconcile },
             restart_daemon: false,
+            preserve_config_format: auto_selected_port,
         };
         let setup_result = match crate::setup_cmd::reconcile(ctx, &setup_req) {
             Ok(result) => result,
@@ -1866,6 +2288,12 @@ fn execute_change_with_restore(
                 return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
             }
         };
+        if op == "install" {
+            if let Err(error) = record_transaction_config(ctx, &root, &mut journal) {
+                let failure = layout_op_failure(error, "update_start_and_verify");
+                return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+            }
+        }
         let legacy = crate::setup_cmd::detect_legacy_install(ctx, &home).map_or(PyValue::Null, PyValue::Dict);
         report.detail.insert("setup", PyValue::Dict(setup_result.clone()));
         report.detail.insert("legacy", legacy);
@@ -1915,7 +2343,16 @@ fn execute_change_with_restore(
         target_endpoint.clone()
     };
     config.set_mode(target_mode.as_str(), Some(&effective_socket));
-    if let Err(error) = endpoint_resolve::save_runtime_config(ctx, &config) {
+    let config_write = if auto_selected_port {
+        endpoint_resolve::save_runtime_config_preserving(
+            ctx,
+            Some(target_mode.as_str()),
+            Some(&effective_socket),
+        )
+    } else {
+        endpoint_resolve::save_runtime_config(ctx, &config)
+    };
+    if let Err(error) = config_write {
         let failure = OpFailure {
             code: ErrorCode::InternalError.as_str(),
             phase: "update_start_and_verify",
@@ -1923,6 +2360,10 @@ fn execute_change_with_restore(
             message: Some(error.to_string()),
             detail: PyDict::new(),
         };
+        return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+    }
+    if let Err(error) = record_transaction_config(ctx, &root, &mut journal) {
+        let failure = layout_op_failure(error, "update_start_and_verify");
         return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
     }
     }
@@ -1987,7 +2428,36 @@ fn execute_change_with_restore(
             return revert_after_failure(ctx, root, journal, original, backup, report, StepName::StartAndVerify, failure, &mut held, with_sudo, target_mode);
         }
     }
-    let started = start_and_verify(ctx, &root, target_mode, &target_endpoint, original.daemon.is_some(), original.daemon.is_some(), &manifest, with_sudo, original.daemon.as_ref());
+    let first_install = op == "install";
+    let verify_selected_endpoint = first_install && auto_selected_port;
+    let daemon_start_requested = verify_selected_endpoint || original.daemon.is_some();
+    let start_config_check = if op == "rollback" && daemon_start_requested {
+        journal.original.as_ref()
+            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())
+            .and_then(|original| verify_daemon_start_config(ctx, original))
+    } else {
+        Ok(())
+    };
+    let started = match start_config_check {
+        Ok(()) => start_and_verify(
+            ctx,
+            &root,
+            target_mode,
+            &target_endpoint,
+            daemon_start_requested,
+            daemon_start_requested,
+            &manifest,
+            with_sudo,
+            original.daemon.as_ref(),
+        ),
+        Err(message) => Err(OpFailure {
+            code: ErrorCode::InternalError.as_str(),
+            phase: "update_start_and_verify",
+            reason: Some("config_ownership_unknown"),
+            message: Some(message),
+            detail: PyDict::new(),
+        }),
+    };
     crash_if("start_and_verify:started");
     test_pause_after("start_and_verify:started");
     let started = test_force_verify_failure(started);
@@ -1997,11 +2467,45 @@ fn execute_change_with_restore(
             crash_if("start_and_verify:after_effect");
             clear_journal(ctx, &root, &journal);
             report.ok = true;
+            if op != "rollback" {
+                match crate::user_path::ensure_user_path(ctx, &root) {
+                    Ok(Some(update)) => {
+                        let _ = ctx
+                            .io
+                            .err_str(&crate::setup_cmd::format_user_path_update(&update));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        mark_user_path_report_failure(ctx, &mut report, &root, &error);
+                    }
+                }
+            }
             drop(lock);
             report
         }
         Err(failure) => revert_after_failure(ctx, root, journal, original, backup, report, StepName::StartAndVerify, failure, &mut held, with_sudo, target_mode),
     }
+}
+
+fn mark_user_path_report_failure(
+    ctx: &mut CliCtx<'_>,
+    report: &mut UpdateReport,
+    root: &InstallRoot,
+    error: &str,
+) {
+    let record_path = crate::user_path::user_path_record_path(root);
+    let retry_commands = crate::user_path::setup_retry_commands(root);
+    let message = format!(
+        "bundle 已完成，但無法更新目前使用者 PATH：{error}。請重新執行 serialwrap setup；若目前終端 PATH 尚未更新，請直接執行安裝版：\n{retry_commands}\n首次調整前的 User PATH 記錄位置（若已建立）：{}",
+        record_path.display()
+    );
+    let _ = ctx.io.err_str(&format!("serialwrap: {message}\n"));
+    report.ok = false;
+    report.error_code = Some(ErrorCode::InternalError.as_str());
+    report.phase = Some("setup_user_path");
+    report.reason = Some("user_path_update_failed".into());
+    report.message = Some(message);
+    report.detail.insert("user_path_error", PyValue::Str(error.into()));
 }
 
 fn service_failure_as_op(error: sw_pal::service_ctl::ServiceResult, phase: &'static str, reason: &'static str) -> OpFailure {
@@ -2443,6 +2947,7 @@ fn start_and_verify(
             return Err(OpFailure { code: ErrorCode::Timeout.as_str(), phase: "update_start_and_verify", reason: Some("health_failed"), message: Some("新版 daemon 在啟動時限內未通過 health.ping".into()), detail });
         }
     }
+    run_test_hook("start_and_verify:daemon_ready");
     let version_out = ctx.p.env.run(&[cli_path.to_string_lossy().into_owned(), "--version".into()], Some(Duration::from_secs(5)))
         .map_err(|error| OpFailure { code: ErrorCode::InternalError.as_str(), phase: "update_start_and_verify", reason: Some("cli_version_failed"), message: Some(error.py_message), detail: PyDict::new() })?;
     let raw_version = version_out.stdout.trim().strip_prefix("serialwrap ").unwrap_or("").trim();
@@ -2579,7 +3084,21 @@ fn revert_after_failure(
         && ctx.p.service.autostart_hold_state(target_mode) == HoldState::Held)
         .then(|| held.record.clone());
     // S1X-c-1：新 daemon 在目標模式的 endpoint；回退先停它，再確認原 endpoint 也已釋放。
-    let revert_endpoint = crate::endpoint_resolve::target_instance_endpoint(ctx, target_mode, &original.supervisor.mode, &original.supervisor.endpoint);
+    let revert_endpoint = journal
+        .target
+        .as_ref()
+        .map(|target| target.endpoint.clone())
+        .or_else(|| {
+            crate::endpoint_resolve::target_instance_endpoint(
+                ctx,
+                target_mode,
+                &original.supervisor.mode,
+                &original.supervisor.endpoint,
+            )
+            .ok()
+        })
+        .filter(|endpoint| crate::endpoint_resolve::is_local_management_endpoint(endpoint))
+        .unwrap_or_else(|| original.supervisor.endpoint.clone());
     // OD-48 修訂：legacy daemon 已被停止 → 還原安裝狀態但不重啟任何 daemon，報告附啟動指令。
     let legacy_argv = journal.legacy.is_some().then(|| read_legacy_capture(ctx, &root, &journal).ok().flatten()
         .map(|capture| crate::legacy_handoff::captured_argv(&capture)).unwrap_or_default());
@@ -2651,9 +3170,9 @@ fn revert_after_failure(
     crash_if("revert_to_previous:before_effect");
     let backup_used = backup.dir.as_path();
     let mut progress = RestoreProgress::default();
-    let restore_result = restore_original(ctx, &root, &journal, Some(backup_used), &mut progress);
+    let restore_result = restore_original(ctx, &root, &mut journal, Some(backup_used), &mut progress);
     if restore_result.is_ok() {
-        match restore_supervisor_and_daemon(ctx, &root, &original, Some(backup_used), None, target_hold.as_ref(), with_sudo, legacy_argv.is_some(), &mut progress) {
+        match restore_supervisor_and_daemon(ctx, &root, &mut journal, &original, Some(backup_used), None, target_hold.as_ref(), with_sudo, legacy_argv.is_some(), &mut progress) {
             Ok(mut measured) => {
                 if let Some(status) = holders_status {
                     measured.insert("holders_status", str_value(status));
@@ -3252,7 +3771,24 @@ fn parse_original(value: &PyDict) -> Result<OriginalSnapshot, String> {
             _ => return Err("original.current 必須為物件或 null".into()),
         },
         entries,
+        config_path: optional_string_field(value, "config_path")?,
+        config_existed: optional_bool_field(value, "config_existed")?,
         config_sha256: optional_string_field(value, "config_sha256")?,
+        config_original_metadata: optional_string_field(value, "config_original_metadata")?,
+        config_written_existed: if value.get("config_written_existed").is_some() {
+            optional_bool_field(value, "config_written_existed")?
+        } else if optional_string_field(value, "config_written_sha256")?.is_some() {
+            Some(true)
+        } else if optional_bool_field(value, "config_existed")? == Some(false)
+            && optional_string_field(value, "config_sha256")?.is_none()
+            && optional_string_field(value, "config_written_metadata")?.is_none()
+        {
+            Some(false)
+        } else {
+            None
+        },
+        config_written_sha256: optional_string_field(value, "config_written_sha256")?,
+        config_written_metadata: optional_string_field(value, "config_written_metadata")?,
         supervisor,
         daemon: match value.get("daemon") {
             None | Some(PyValue::Null) => None,
@@ -3432,6 +3968,15 @@ fn verify_snapshot(ctx: &CliCtx<'_>, journal: &Journal) -> Result<(), (&'static 
     if !ctx.p.fs.is_dir(&dir) { return Err(("snapshot_missing", "原始快照目錄不存在".into())); }
     let actual = snapshot_hashes(ctx, &dir).map_err(|error| ("snapshot_mismatch", error.to_string()))?;
     if actual != *expected { return Err(("snapshot_mismatch", "原始快照檔案清單或 SHA-256 不一致".into())); }
+    if let Some(original) = journal.original.as_ref().filter(|original| original.config_existed == Some(true)) {
+        let config_snapshot = dir.join("config.yaml");
+        let snapshot_metadata = config_metadata_fingerprint(&config_snapshot, false).map_err(|error| {
+            ("snapshot_mismatch", format!("無法確認原始 config snapshot metadata：{error}"))
+        })?;
+        if snapshot_metadata != original.config_original_metadata {
+            return Err(("snapshot_mismatch", "原始 config snapshot owner/group/mode 與 journal 不一致".into()));
+        }
+    }
     Ok(())
 }
 
@@ -3444,10 +3989,11 @@ fn original_install_state_matches(
     if current != original.current || capture_entries(ctx, root).map_err(|error| error.to_string())? != original.entries {
         return Ok(false);
     }
-    let config_path = crate::endpoint_resolve::config_write_path(ctx);
-    match (&original.config_sha256, ctx.p.fs.exists(&config_path)) {
-        (None, false) => Ok(true),
-        (Some(expected), true) => {
+    let config_path = original.config_path.as_deref().map(PathBuf::from)
+        .ok_or_else(|| "journal 缺少原交易 config 絕對路徑".to_string())?;
+    match (original.config_existed, original.config_sha256.as_deref(), ctx.p.fs.exists(&config_path)) {
+        (Some(false), None, false) => Ok(true),
+        (Some(true), Some(expected), true) => {
             let bytes = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
             Ok(sha256_hex(&bytes) == *expected)
         }
@@ -3551,19 +4097,63 @@ impl RestoreProgress {
     }
 }
 
-fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &Journal, backup: Option<&Path>, progress: &mut RestoreProgress) -> Result<(), String> {
-    let original = journal.original.as_ref().ok_or("journal 缺少 original snapshot")?;
+fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Journal, backup: Option<&Path>, progress: &mut RestoreProgress) -> Result<(), String> {
+    let original = journal.original.clone().ok_or("journal 缺少 original snapshot")?;
     let snapshot = journal.snapshot_dir.as_deref().map(PathBuf::from).ok_or("journal 缺少 snapshot_dir")?;
+    let config_path = journal_config_path(ctx, &original).map_err(|(_, message)| message)?;
+    verify_transaction_config(ctx, &original, &config_path).map_err(|(_, message)| message)?;
     let source = backup.unwrap_or(&snapshot);
+    let mut config_transaction_write = false;
     // state.json 與 benches.state.json 可能在新版運作期間更新（例如 RELEASED）；
     // 回退只還原設定，不可用舊備份覆蓋目前的持久化狀態。
-    for (name, target) in [("config.yaml", crate::endpoint_resolve::config_write_path(ctx))] {
-        let from = source.join(name);
-        if ctx.p.fs.exists(&from) {
-            copy_replace(ctx, &from, &target).map_err(|error| error.to_string())?;
-        } else if name == "config.yaml" && ctx.p.fs.exists(&snapshot.join(name)) {
-            copy_replace(ctx, &snapshot.join(name), &target).map_err(|error| error.to_string())?;
+    match (original.config_existed, original.config_sha256.as_deref()) {
+        (Some(true), Some(expected)) => {
+            let original_config = snapshot.join("config.yaml");
+            if !ctx.p.fs.exists(&original_config) {
+                return Err("原始 config.yaml 快照不存在".into());
+            }
+            let original_bytes = ctx.p.fs.read(&original_config).map_err(|error| error.py_message)?;
+            if sha256_hex(&original_bytes) != expected {
+                return Err("原始 config.yaml 還原來源與 journal SHA-256 不一致".into());
+            }
+            let snapshot_metadata = config_metadata_fingerprint(&original_config, false)
+                .map_err(|error| error.to_string())?;
+            if snapshot_metadata != original.config_original_metadata {
+                return Err("原始 config snapshot owner/group/mode 與 journal 不一致".into());
+            }
+            let current_bytes = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
+            let current_metadata = config_access_metadata_fingerprint(&config_path)
+                .map_err(|error| error.to_string())?;
+            if sha256_hex(&current_bytes) != expected
+                || !config_access_metadata_matches(current_metadata.as_deref(), original.config_original_metadata.as_deref())
+            {
+                copy_replace_owner_group(ctx, &original_config, &config_path).map_err(|error| error.to_string())?;
+                let restored = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
+                if sha256_hex(&restored) != expected {
+                    return Err("還原後的 config.yaml 與原始快照不一致".into());
+                }
+                let restored_metadata = config_access_metadata_fingerprint(&config_path)
+                    .map_err(|error| error.to_string())?;
+                if !config_access_metadata_matches(restored_metadata.as_deref(), original.config_original_metadata.as_deref()) {
+                    return Err("還原後 config owner/group/mode 與 journal 不一致".into());
+                }
+                config_transaction_write = true;
+            }
         }
+        (Some(false), None) => {
+            if ctx.p.fs.exists(&config_path) {
+                ctx.p.fs.remove_file(&config_path).map_err(|error| error.py_message)?;
+                if let Some(parent) = config_path.parent() {
+                    ctx.p.fs.sync_dir(parent).map_err(|error| error.py_message)?;
+                }
+                config_transaction_write = true;
+            }
+        }
+        _ => return Err("journal 的 config 原始存在狀態與 SHA-256 不一致".into()),
+    }
+    // 復原寫入本身會建立新時間戳；立即記錄內容與 owner/group/mode，時間戳不作為授權依據。
+    if config_transaction_write {
+        record_transaction_config(ctx, root, journal).map_err(|error| error.to_string())?;
     }
     for name in ["profiles", "supervisor"] {
         let from = source.join(name);
@@ -3610,6 +4200,7 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &Journal,
 fn restore_supervisor_and_daemon(
     ctx: &mut CliCtx<'_>,
     root: &InstallRoot,
+    journal: &mut Journal,
     original: &OriginalSnapshot,
     backup: Option<&Path>,
     _handoff: Option<&str>,
@@ -3662,7 +4253,7 @@ fn restore_supervisor_and_daemon(
     progress.enabled = true;
     // OD-48 修訂：legacy daemon 已停止時只還原安裝狀態，不啟動任何 daemon。
     let restart = original.daemon.is_some() && !no_restart;
-    verify_restored(ctx, root, original, restart, restart)
+    verify_restored(ctx, root, journal, original, restart, restart)
 }
 
 /// S1-4baca8c-2：由 journal `target_autostart` 重建目標模式的 hold 紀錄（recover 重用中斷前取得的 hold）。
@@ -3751,10 +4342,12 @@ fn restored_value(original: &OriginalSnapshot) -> PyDict {
 fn verify_restored(
     ctx: &mut CliCtx<'_>,
     root: &InstallRoot,
+    journal: &mut Journal,
     original: &OriginalSnapshot,
     should_start: bool,
     start_if_needed: bool,
 ) -> Result<PyDict, String> {
+    verify_original_config(ctx, original)?;
     let mut restored = restored_value(original);
     let Some(current) = original.current.as_ref() else {
         if !matches!(endpoint_presence(ctx, &original.supervisor.endpoint), EndpointPresence::Absent) {
@@ -3766,6 +4359,12 @@ fn verify_restored(
     let (_, manifest) = read_manifest_if_present(ctx, &directory)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "原始版本缺少 release-manifest.json".to_string())?;
+    if should_start && start_if_needed {
+        run_test_hook("restore_config:before_start");
+        let journal_original = journal.original.as_ref()
+            .ok_or_else(|| "journal 缺少原始 config snapshot".to_string())?;
+        verify_daemon_start_config(ctx, journal_original)?;
+    }
     let measured = start_and_verify(ctx, root, &original.supervisor.mode, &original.supervisor.endpoint,
         should_start, start_if_needed, &manifest, false, original.daemon.as_ref())
         .map_err(|failure| {
@@ -3783,6 +4382,25 @@ fn verify_restored(
     }
     restored.insert("started", measured.get("started").cloned().unwrap_or(PyValue::Bool(false)));
     Ok(restored)
+}
+
+fn verify_original_config(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Result<(), String> {
+    let config_path = original.config_path.as_deref().map(PathBuf::from)
+        .ok_or_else(|| "journal 缺少原交易 config 絕對路徑".to_string())?;
+    match (original.config_existed, original.config_sha256.as_deref(), ctx.p.fs.exists(&config_path)) {
+        (Some(false), None, false) => Ok(()),
+        (Some(false), None, true) => Err("原始安裝沒有 config.yaml，但回復後檔案仍存在".into()),
+        (Some(true), Some(_), false) => Err("原始安裝的 config.yaml 在回復後遺失".into()),
+        (Some(true), Some(expected), true) => {
+            let restored = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
+            if sha256_hex(&restored) == expected {
+                Ok(())
+            } else {
+                Err("還原後的 config.yaml 與原始 SHA-256 不一致".into())
+            }
+        }
+        _ => Err("journal 的 config 原始存在狀態與 SHA-256 不一致".into()),
+    }
 }
 
 fn recovery_deferred(from_step: &str, error: HandoffError, _ctx: &CliCtx<'_>, _endpoint: &str, phase: &str) -> RecoveryReport {
@@ -3853,6 +4471,18 @@ fn copy_file(ctx: &CliCtx<'_>, from: &Path, to: &Path) -> Result<(), LayoutError
     Ok(())
 }
 
+fn copy_file_owner_group(ctx: &CliCtx<'_>, from: &Path, to: &Path) -> Result<(), LayoutError> {
+    if let Some(parent) = to.parent() {
+        ctx.p.fs.mkdirs(parent).map_err(|error| layout_io(parent, error.py_message))?;
+    }
+    ctx.p.fs.copy_preserving_owner_group(from, to).map_err(|error| layout_io(to, error.py_message))?;
+    ctx.p.fs.sync_file(to).map_err(|error| layout_io(to, error.py_message))?;
+    if let Some(parent) = to.parent() {
+        ctx.p.fs.sync_dir(parent).map_err(|error| layout_io(parent, error.py_message))?;
+    }
+    Ok(())
+}
+
 fn copy_optional(ctx: &CliCtx<'_>, from: &Path, to: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<(), LayoutError> {
     if ctx.p.fs.exists(from) {
         copy_file(ctx, from, to)?;
@@ -3868,6 +4498,20 @@ fn copy_replace(ctx: &CliCtx<'_>, from: &Path, to: &Path) -> Result<(), LayoutEr
     let temp = to.with_extension("restore.tmp");
     if ctx.p.fs.exists(&temp) { ctx.p.fs.remove_file(&temp).map_err(|error| layout_io(&temp, error.py_message))?; }
     copy_file(ctx, from, &temp)?;
+    ctx.p.fs.replace(&temp, to).map_err(|error| layout_io(to, error.py_message))?;
+    if let Some(parent) = to.parent() {
+        ctx.p.fs.sync_dir(parent).map_err(|error| layout_io(parent, error.py_message))?;
+    }
+    Ok(())
+}
+
+fn copy_replace_owner_group(ctx: &CliCtx<'_>, from: &Path, to: &Path) -> Result<(), LayoutError> {
+    if let Some(parent) = to.parent() {
+        ctx.p.fs.mkdirs(parent).map_err(|error| layout_io(parent, error.py_message))?;
+    }
+    let temp = to.with_extension("restore.tmp");
+    if ctx.p.fs.exists(&temp) { ctx.p.fs.remove_file(&temp).map_err(|error| layout_io(&temp, error.py_message))?; }
+    copy_file_owner_group(ctx, from, &temp)?;
     ctx.p.fs.replace(&temp, to).map_err(|error| layout_io(to, error.py_message))?;
     if let Some(parent) = to.parent() {
         ctx.p.fs.sync_dir(parent).map_err(|error| layout_io(parent, error.py_message))?;
@@ -4134,7 +4778,13 @@ fn daemon_value(snapshot: Option<&DaemonSnapshot>) -> PyValue {
 fn original_value(original: &OriginalSnapshot) -> PyValue {
     PyValue::Dict(PyDict::from_pairs(vec![
         ("autostart".into(), autostart_value(&original.autostart)),
+        ("config_existed".into(), original.config_existed.map(PyValue::Bool).unwrap_or(PyValue::Null)),
+        ("config_path".into(), opt_str(original.config_path.as_deref())),
         ("config_sha256".into(), opt_str(original.config_sha256.as_deref())),
+        ("config_original_metadata".into(), opt_str(original.config_original_metadata.as_deref())),
+        ("config_written_existed".into(), original.config_written_existed.map(PyValue::Bool).unwrap_or(PyValue::Null)),
+        ("config_written_sha256".into(), opt_str(original.config_written_sha256.as_deref())),
+        ("config_written_metadata".into(), opt_str(original.config_written_metadata.as_deref())),
         ("current".into(), current_value(original.current.as_ref())),
         ("daemon".into(), daemon_value(original.daemon.as_ref())),
         ("daemon_start".into(), str_value(original.daemon_start)),
@@ -4289,7 +4939,14 @@ fn run_supervision_switch_unlocked(
         }
     };
     // S1X-c-1：以舊模式的 instance endpoint 探測舊 daemon；新 socket 依目標模式決定。
-    let endpoint = crate::endpoint_resolve::instance_endpoint(ctx, &old);
+    let endpoint = match crate::endpoint_resolve::instance_endpoint(ctx, &old) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            let mut detail = PyDict::new();
+            detail.insert("message", PyValue::Str(error.message));
+            return emit_switch_refusal(ctx, &old, error.code.as_str(), detail, force_requested);
+        }
+    };
     let snapshot = match safety_check(ctx, &endpoint) {
         Ok(snapshot) => snapshot,
         Err((code, mut detail)) => {
@@ -4302,7 +4959,15 @@ fn run_supervision_switch_unlocked(
     crash_if("supervision_set:after_safety_check");
     let root = install_layout::resolve_install_root(ctx);
     let home = crate::setup_cmd::home_dir(ctx);
-    let socket = switch_socket(ctx, target, &crate::endpoint_resolve::target_instance_endpoint(ctx, target, &old, &endpoint));
+    let target_endpoint = match crate::endpoint_resolve::target_instance_endpoint(ctx, target, &old, &endpoint) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            let mut detail = PyDict::new();
+            detail.insert("message", PyValue::Str(error.message));
+            return emit_switch_refusal(ctx, &old, error.code.as_str(), detail, force_requested);
+        }
+    };
+    let socket = switch_socket(ctx, target, &target_endpoint);
     let mut request = crate::setup_cmd::ReconcileRequest {
         old_mode: old.clone(),
         target_mode: target.clone(),
@@ -4318,6 +4983,7 @@ fn run_supervision_switch_unlocked(
         config_path: crate::endpoint_resolve::config_write_path(ctx),
         old_stop: crate::setup_cmd::OldStop::Reconcile,
         restart_daemon: false,
+        preserve_config_format: false,
     };
     let must_handoff = old != *target && crate::setup_cmd::reconcile_stops_old(ctx, &request);
     if !must_handoff {
@@ -4513,13 +5179,9 @@ fn systemd_user_unit_path(ctx: &CliCtx<'_>) -> PathBuf {
     crate::setup_cmd::systemd_user_unit_path(&crate::setup_cmd::home_dir(ctx))
 }
 
-fn switch_socket(ctx: &CliCtx<'_>, target: &SupervisionMode, endpoint: &str) -> String {
+fn switch_socket(_ctx: &CliCtx<'_>, target: &SupervisionMode, endpoint: &str) -> String {
     if *target == SupervisionMode::SystemdSystem {
         "/run/serialwrap/serialwrapd.sock".into()
-    } else if matches!(target, SupervisionMode::WindowsTask | SupervisionMode::WindowsService)
-        || crate::endpoint_resolve::rpc_backend_is_win(ctx)
-    {
-        crate::endpoint_resolve::local_default_endpoint(ctx)
     } else {
         endpoint.to_string()
     }

@@ -461,6 +461,44 @@ entries:
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_socket_foreground_refresh_and_replay
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_rpc_source_policy
     owner_phase: P6
+  bc:BC-24:
+    nodeids:
+    - cargo:sw-cli::endpoint_resolve::local_management_endpoint_accepts_loopback_only_for_tcp
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_environment_precedes_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_explicit_precedes_environment_and_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_rejects_non_loopback_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_uses_config_when_environment_is_absent
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_preserves_every_other_byte
+    - cargo:sw-cli::endpoint_resolve::windows_target_on_demand_uses_configured_socket_path
+    - cargo:sw-cli::mgmt_service::service_stop_uses_configured_loopback_endpoint
+    - cargo:sw-cli::mgmt_supervision_switch::supervision_set_preserves_configured_windows_endpoint
+    - cargo:sw-cli::mgmt_daemon::start_uses_configured_windows_endpoint_for_spawn_and_health_check
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_updates_quoted_root_key_without_duplicate
+    - cargo:sw-cli::mgmt_setup::inst4_windows_default_port_selects_first_bindable_port
+    - cargo:sw-cli::mgmt_setup::inst4_windows_explicit_port_bind_failure_does_not_fall_back
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_held_lock_prevents_second_daemon
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_released_lock_allows_setup
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_unknown_lock_fails_closed
+    - cargo:sw-cli::mgmt_setup::inst4_windows_port_probe_uses_configured_loopback_host
+    - cargo:sw-daemon::windows_bind_error::windows_loopback_bind_failure_has_actionable_reserved_port_hint
+    - cargo:sw-cli::mgmt_setup::bundle_setup_auto_selects_port_when_default_port_is_unavailable
+    - cargo:sw-cli::mgmt_setup::bundle_setup_explicit_port_bind_failure_does_not_auto_select
+    - cargo:sw-cli::mgmt_setup::bundle_setup_ping_timeout_with_released_lock_proceeds
+    - cargo:sw-cli::mgmt_setup::bundle_setup_uses_explicit_endpoint_over_config
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_empty_value_with_comment_without_panic
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_flow_mapping_without_invalid_yaml
+    - cargo:sw-pal::rpc_listener::tcp_loopback_accepts_127_0_0_2
+    - cargo:sw-cli::mgmt_update::update_refusal_lists_all_busy_sessions_with_reasons_and_suggestions
+    - cargo:sw-cli::mgmt_update::update_allows_unlisted_bundle_pycache_and_reports_warning
+    - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
+    - cargo:sw-cli::mgmt_doctor::doctor_bundle_python_probes_disable_bytecode_writes
+    - cargo:sw-cli::delegate_resolve::resolves_bundle_python_entry_adding_no_bytecode_flag
+    - cargo:sw-cli::sw_cli::user_path::tests::bundle_path_moves_ahead_of_old_install_and_keeps_unrelated_entries
+    - cargo:sw-cli::sw_cli::user_path::tests::path_reorder_is_idempotent_and_only_deduplicates_same_directory
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_exact_value_and_registry_kind
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_absent_registry_value
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
+    owner_phase: P4
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3097,6 +3135,7 @@ l1_only_approvals:
   "bc:BC-21": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-21 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-22": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-22 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-24": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-24 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

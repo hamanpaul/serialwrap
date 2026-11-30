@@ -33,6 +33,46 @@ Windows 版 doctor 檢查：`python`／`pyyaml`／`pyserial`／exe 是否在 PAT
 `supervision_mode`／daemon endpoint 是否可連／SERIALCOMM COM 裝置列舉
 （藍牙 COM 自動排除）。
 
+安裝新版本或升級時，從該版 bundle 的 `versions\<版本>\bin\serialwrap.exe`
+執行 `setup`。setup 會先確認 RPC 埠可 bind，再寫入設定與監管工作。
+升級前先關閉所有透過 serialwrap 附加的互動 console；只要有忙碌 session，setup
+仍回 `SESSION_BUSY`，並列出各 session 的原因與建議處置。
+本機管理 endpoint 優先序為明確 `--endpoint`／`--socket`、
+`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的
+`socket_path`、內建預設；TCP endpoint 僅接受 loopback。若只有內建預設
+`48700` 無法 bind，setup 會由低到高搜尋 `48701` 至 `49151`，將找到的埠
+寫回 `socket_path`，並讓 daemon 與工作排程器使用該 endpoint。明確指定的
+埠無法 bind 時不會自動改埠。以
+`netsh int ipv4 show excludedportrange protocol=tcp` 查詢保留區間；依 setup
+提示修改 `socket_path` 或 `SERIALWRAP_TCP_PORT` 後重試。update、rollback 與
+supervision-mode set 會保留已選定的 `socket_path`。
+
+每次 bundle `setup`／update 都依當下的 HKCU 使用者 `Path` 值與登錄型別重新計算，
+把固定安裝根的 `bin` 排在 PATH 最前及其他含 `serialwrap.exe` 的目錄之前，保留其他項目與
+登錄型別；不改 System PATH，也不刪除舊安裝或舊 exe。第一次實際調整前，會在
+安裝根的 `user-path-original.json` 記錄原始值與登錄型別，後續不覆寫；發生調整時
+setup 輸出調整內容與紀錄檔位置。stderr 會列出排在後面的舊安裝路徑；請關閉並重新開啟
+終端，讓新 PATH 生效。`setup --rollback` 只切換安裝檔案，不修改 User PATH。
+PATH 寫入或 `WM_SETTINGCHANGE` 廣播失敗時，bundle 安裝仍完成，會回報
+`user_path_update_failed` 並提示重新執行 `serialwrap setup`。
+
+手動還原原始 User PATH 時，在 PowerShell 執行下列程式，將 `$installRoot` 設為
+實際安裝根。它會依備份的 `present` 還原或移除 `HKCU\Environment\Path`，並依
+`expandable` 還原 `REG_EXPAND_SZ` 或 `REG_SZ` 登錄型別；完成後登出再登入 Windows。
+
+```powershell
+$installRoot = 'C:\Users\<user>\AppData\Local\serialwrap'
+$backup = Get-Content (Join-Path $installRoot 'user-path-original.json') -Raw | ConvertFrom-Json
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($backup.present) {
+  $kind = if ($backup.expandable) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+  $key.SetValue('Path', [string]$backup.value, $kind)
+} else {
+  $key.DeleteValue('Path', $false)
+}
+$key.Close()
+```
+
 Rust 0.5.1 的 `profile_template_fields` 是 Rust-only advisory：比較出貨資產與單一線上
 `profiles/default.yaml` 的共同 template 頂層 key 是否存在，不比較值或巢狀欄位。結果為
 `matched`、`missing_fields`、`not_materialized`、`unavailable` 或 `no_common_templates`；
@@ -53,6 +93,8 @@ serialwrap daemon start
 
 - 預設 bind `tcp://127.0.0.1:48700`（loopback RPC；可用環境變數
   `SERIALWRAP_TCP_PORT` 或 `SERIALWRAP_ENDPOINT` 覆寫）。
+- `setup`／`service stop`／`restart` 與 daemon 管理命令會依共用 endpoint 優先序讀取 config；非 loopback TCP 不作為本機停機目標。
+- setup 的 health ping 逾時會再檢查 singleton lock：鎖持有時不會啟動第二個 daemon，鎖可取得並釋放時才按 daemon 未執行處理。daemon 執行期埠 bind 失敗會提示查詢 Windows 保留區間並修改設定，不會自動換埠。
 - 冪等：已有健康 daemon 時回 `already_running`，不會多開。
 - daemon 以 detached 模式啟動，關閉目前的終端機視窗不會殺掉它。
 - 停止：`serialwrap daemon stop`；狀態：`serialwrap daemon status`。

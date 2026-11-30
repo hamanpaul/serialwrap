@@ -432,9 +432,13 @@ pub fn isolated_cli_env(
     vars
 }
 
-fn artifact_dir() -> PathBuf {
-    let repository = repository_root();
-    let directory = repository.join("target/s2-par/gpz/i4/handoff-stop");
+pub fn artifact_dir_path() -> PathBuf {
+    // Cargo 提供的絕對暫存路徑已依實際 target 解析，不受測試程序工作目錄影響。
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s2-par/gpz/i4/handoff-stop")
+}
+
+pub fn artifact_dir() -> PathBuf {
+    let directory = artifact_dir_path();
     fs::create_dir_all(&directory).expect("建立 gpz ITEM 4 handoff-stop 輸出目錄");
     directory
 }

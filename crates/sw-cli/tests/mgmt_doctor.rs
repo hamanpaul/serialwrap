@@ -208,6 +208,45 @@ fn linux_check_order_and_advisory_stamp() {
 }
 
 #[test]
+fn doctor_bundle_python_probes_disable_bytecode_writes() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![], &[]))
+        .with_doctor_bundle("3.12.7");
+    let runtime = runtime_path(&t);
+    let t = t
+        .with_command(
+            &[runtime.as_str(), "-I", "-c", sw_cli::doctor_cmd::PY_VERSION_CODE],
+            0,
+            "3.12.7\n",
+            "",
+        )
+        .with_command(
+            &[runtime.as_str(), "-I", "-c", sw_cli::doctor_cmd::PYYAML_CODE],
+            0,
+            "6.0.1\n",
+            "",
+        )
+        .with_command(
+            &[runtime.as_str(), "-I", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE],
+            0,
+            "3.5\n",
+            "",
+        );
+    let (rc, out, _) = t.run(&["doctor"]);
+    assert_eq!(rc, 0, "doctor 應完成：{out}");
+    let probes: Vec<Vec<String>> = t
+        .calls()
+        .into_iter()
+        .filter(|argv| argv.first().is_some_and(|program| program == &runtime))
+        .collect();
+    assert!(!probes.is_empty(), "doctor 應呼叫 bundle Python runtime");
+    assert!(
+        probes.iter().all(|argv| argv.iter().any(|arg| arg == "-B")),
+        "每個 bundle Python probe 都必須禁寫 bytecode：{probes:?}"
+    );
+}
+
+#[test]
 fn overall_ok_ignores_advisory_failures_only() {
     let t = TestEnv::posix()
         .with_doctor_bundle("3.12.7")
@@ -1631,7 +1670,7 @@ fn pyyaml_import_failure_is_not_installed_with_fix() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
     let t = t.with_command(
-        &[rt.as_str(), "-I", "-c", PYYAML_CODE],
+        &[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE],
         1,
         "",
         "ModuleNotFoundError: yaml",
@@ -1652,7 +1691,7 @@ fn windows_pyserial_import_failure_is_not_installed_with_fix() {
         .with_doctor_bundle_except("3.12.7", &[PYSERIAL_CODE]);
     let rt = runtime_path(&t);
     let t = t.with_command(
-        &[rt.as_str(), "-I", "-c", PYSERIAL_CODE],
+        &[rt.as_str(), "-I", "-B", "-c", PYSERIAL_CODE],
         1,
         "",
         "ModuleNotFoundError: serial",
@@ -1673,7 +1712,7 @@ fn windows_pyserial_import_failure_is_not_installed_with_fix() {
 fn python_runtime_nonzero_rc_is_unrunnable() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PY_VERSION_CODE]);
     let rt = runtime_path(&t);
-    let t = t.with_command(&[rt.as_str(), "-I", "-c", PY_VERSION_CODE], 2, "", "boom");
+    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", PY_VERSION_CODE], 2, "", "boom");
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
     let doc = json(&out);
@@ -1689,7 +1728,7 @@ fn runtime_spawn_error_is_unrunnable_not_not_installed() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
     let t = t.with_command_err(
-        &[rt.as_str(), "-I", "-c", PYYAML_CODE],
+        &[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE],
         PalErrorKind::NotFound,
         "no such file",
     );
@@ -1706,7 +1745,7 @@ fn runtime_spawn_error_is_unrunnable_not_not_installed() {
 fn runtime_timeout_is_unrunnable_not_not_installed() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
-    let t = t.with_command(&[rt.as_str(), "-I", "-c", PYYAML_CODE], -1, "", "TIMEOUT");
+    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE], -1, "", "TIMEOUT");
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
     let doc = json(&out);

@@ -1432,6 +1432,50 @@ fn handoff_then_successor_never_double_held() {
     assert!(path_holders(&env.pty_slave).is_empty(), "隔離繼任者清理後 UART 不得有 holder");
 }
 
+#[test]
+fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
+    let cargo_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    assert!(
+        cargo_tmp.is_absolute(),
+        "Cargo 提供的測試暫存目錄必須是絕對路徑：{}",
+        cargo_tmp.display()
+    );
+
+    if std::env::var_os("SW_TEST_REQUIRE_RELATIVE_CARGO_TARGET_DIR").is_some() {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .expect("相對 target 回歸需設定 CARGO_TARGET_DIR");
+        assert!(
+            target_dir.is_relative(),
+            "相對 target 回歸須以相對 CARGO_TARGET_DIR 執行：{}",
+            target_dir.display()
+        );
+        let expected_target = std::env::var_os("SW_TEST_EXPECTED_CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .expect("相對 target 回歸需提供 Cargo 啟動目錄解析後的 target 絕對路徑");
+        let resolved_target = expected_target
+            .canonicalize()
+            .expect("解析 Cargo 實際 target 目錄");
+        let resolved_tmp = cargo_tmp.canonicalize().expect("解析 Cargo 測試暫存目錄");
+        assert!(
+            resolved_tmp.starts_with(&resolved_target),
+            "Cargo 測試暫存目錄必須位於實際 target 內：tmp={} target={}",
+            resolved_tmp.display(),
+            resolved_target.display()
+        );
+    }
+
+    let expected = cargo_tmp.join("s2-par/gpz/i4/handoff-stop");
+    let actual = handoff_cli::artifact_dir_path();
+    assert_eq!(
+        actual, expected,
+        "handoff 證據目錄必須使用 Cargo 提供的絕對測試暫存目錄"
+    );
+    let created = handoff_cli::artifact_dir();
+    assert_eq!(created, expected);
+    assert!(created.is_dir(), "handoff 證據目錄必須建立於 Cargo target 下");
+}
+
 /// 正式建置忽略測試範圍變數；外部 daemon 仍須使 update 在安全檢查階段 fail-closed。
 #[test]
 fn default_cli_update_scope_cannot_bypass_foreign_daemon() {

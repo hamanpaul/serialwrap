@@ -110,6 +110,13 @@ fn manifest(entry: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn manifest_without_no_bytecode(entry: &str) -> Vec<u8> {
+    format!(
+        r#"{{"schema_version":1,"bundle_version":"0.3.2","stage":"1A","target":"x86_64-unknown-linux-gnu","git_revision":"test","components":{{"python_cli_delegate":{{"entry":["{entry}","-I","-m","sw_core.cli"]}}}}}}"#
+    )
+    .into_bytes()
+}
+
 fn argv_tail() -> Vec<OsString> {
     vec![OsString::from("doctor")]
 }
@@ -140,6 +147,24 @@ fn current_release_resolves_manifest_without_parent_components() {
     assert_eq!(
         target.argv[1..],
         ["-I", "-B", "-m", "sw_core.cli", "doctor"]
+    );
+}
+
+#[test]
+fn resolves_bundle_python_entry_adding_no_bytecode_flag() {
+    let fixture = Fixture::new(None);
+    fixture.install_current_release();
+    fixture.write_file(
+        fixture.manifest_path(),
+        &manifest_without_no_bytecode("py/bin/python3"),
+    );
+    fixture.write_entry();
+
+    let target = resolve_target(&fixture.platform, &argv_tail()).unwrap();
+
+    assert_eq!(
+        target.argv[1..],
+        ["-B", "-I", "-m", "sw_core.cli", "doctor"]
     );
 }
 

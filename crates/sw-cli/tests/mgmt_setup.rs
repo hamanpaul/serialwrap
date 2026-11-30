@@ -8,6 +8,7 @@ mod common;
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 
@@ -30,6 +31,15 @@ fn str_field(v: &PyValue, key: &str) -> String {
         PyValue::Str(s) => s,
         other => panic!("key {key} not a string: {other:?}"),
     }
+}
+
+fn without_root_socket_path(bytes: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(bytes).expect("config.yaml 必須是 UTF-8");
+    text.split_inclusive('\n')
+        .filter(|line| !line.starts_with("socket_path:"))
+        .flat_map(str::as_bytes)
+        .copied()
+        .collect()
 }
 
 fn argv_list_field(v: &PyValue, key: &str) -> Vec<Vec<String>> {
@@ -138,6 +148,81 @@ fn s1m241_setup_assessment_matrix() {
             daemon: Some("daemon-old".to_string()),
             installed: Some("installed-new".to_string()),
         },
+    );
+}
+
+#[test]
+fn inst4_windows_default_port_selects_first_bindable_port() {
+    let mut attempts = Vec::new();
+    let selection = sw_cli::setup_cmd::select_windows_setup_endpoint(
+        "tcp://127.0.0.1:48700",
+        true,
+        |_, port| {
+            attempts.push(port);
+            port == 48703
+        },
+    )
+    .expect("應找到第一個可 bind 埠");
+
+    assert_eq!(selection.endpoint, "tcp://127.0.0.1:48703");
+    assert!(selection.auto_selected);
+    assert_eq!(attempts, vec![48700, 48701, 48702, 48703]);
+}
+
+#[test]
+fn inst4_windows_explicit_port_bind_failure_does_not_fall_back() {
+    let mut attempts = Vec::new();
+    let result = sw_cli::setup_cmd::select_windows_setup_endpoint(
+        "tcp://127.0.0.1:49001",
+        false,
+        |_, port| {
+            attempts.push(port);
+            false
+        },
+    );
+
+    assert!(result.is_err());
+    assert_eq!(attempts, vec![49001]);
+}
+
+#[test]
+fn inst4_windows_port_probe_uses_configured_loopback_host() {
+    let mut attempts = Vec::new();
+    let selection = sw_cli::setup_cmd::select_windows_setup_endpoint(
+        "tcp://[::1]:49001",
+        false,
+        |host, port| {
+            attempts.push((host.to_string(), port));
+            true
+        },
+    )
+    .expect("loopback 埠可 bind");
+
+    assert_eq!(selection.endpoint, "tcp://[::1]:49001");
+    assert_eq!(attempts, vec![("::1".to_string(), 49001)]);
+}
+
+#[test]
+fn inst4_setup_ping_timeout_with_released_lock_allows_setup() {
+    assert_eq!(
+        sw_cli::setup_cmd::setup_daemon_presence_after_ping(false, || Ok(false)),
+        sw_cli::setup_cmd::SetupDaemonPresence::StoppedByInstanceLock
+    );
+}
+
+#[test]
+fn inst4_setup_ping_timeout_with_held_lock_prevents_second_daemon() {
+    assert_eq!(
+        sw_cli::setup_cmd::setup_daemon_presence_after_ping(false, || Ok(true)),
+        sw_cli::setup_cmd::SetupDaemonPresence::RunningByInstanceLock
+    );
+}
+
+#[test]
+fn inst4_setup_ping_timeout_with_unknown_lock_fails_closed() {
+    assert_eq!(
+        sw_cli::setup_cmd::setup_daemon_presence_after_ping(false, || Err(())),
+        sw_cli::setup_cmd::SetupDaemonPresence::Unknown
     );
 }
 
@@ -2639,6 +2724,7 @@ fn reconcile_handed_off_never_sends_daemon_stop() {
                 ]],
             },
             restart_daemon: false,
+            preserve_config_format: false,
         };
         t.with_cli_ctx(|ctx| {
             let res = sw_cli::setup_cmd::reconcile(ctx, &req).unwrap();
@@ -2696,6 +2782,7 @@ fn reconcile_handed_off_never_sends_daemon_stop() {
             ]],
         },
         restart_daemon: false,
+        preserve_config_format: false,
     };
     t2.with_cli_ctx(|ctx| {
         let err = sw_cli::setup_cmd::reconcile(ctx, &req2).unwrap_err();
@@ -2736,6 +2823,7 @@ fn reconcile_stops_old_matrix() {
             config_path: t.config_path(),
             old_stop: sw_cli::setup_cmd::OldStop::Reconcile,
             restart_daemon: false,
+            preserve_config_format: false,
         };
         assert!(!sw_cli::setup_cmd::reconcile_stops_old(ctx, &req));
 
@@ -2883,6 +2971,7 @@ fn restart_request(
         config_path: t.config_path(),
         old_stop: sw_cli::setup_cmd::OldStop::Reconcile,
         restart_daemon,
+        preserve_config_format: false,
     }
 }
 
@@ -3261,3 +3350,703 @@ fn s1m_c1_setup_verify_polls_reconciled_socket() {
     assert_eq!(t.rpc().request_count(&canonical, "health.ping"), 1);
     assert_eq!(t.rpc().request_count(&old_endpoint, "health.ping"), 1);
 }
+
+#[test]
+fn bundle_setup_uses_explicit_endpoint_over_config() {
+    let t = TestEnv::windows()
+        .with_process()
+        .with_bundle("0.5.1")
+        .with_config("socket_path: tcp://127.0.0.1:49001\n")
+        .with_rpc_refused("tcp://127.0.0.1:49003");
+    let (rc, out, err) = t.run_from_bundle(&["--endpoint", "tcp://127.0.0.1:49003", "setup"]);
+    assert_eq!(rc, 0, "bundle setup 應使用命令列指定的 49003；stdout={out} stderr={err}");
+    assert!(
+        t.rpc().connect_count("tcp://127.0.0.1:49003") >= 1,
+        "safety_check 與安裝流程必須向命令列指定的 49003 發起連線"
+    );
+    assert_eq!(
+        t.rpc().connect_count("tcp://127.0.0.1:49001"),
+        0,
+        "safety_check 不得向 config 的 49001 發起連線"
+    );
+}
+
+#[test]
+fn bundle_setup_ping_timeout_with_released_lock_proceeds() {
+    let t = TestEnv::windows()
+        .with_bundle("0.5.1")
+        .with_rpc_refused_kind("tcp://127.0.0.1:48700", sw_pal::PalErrorKind::TimedOut);
+    let (rc, out, err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "ping 逾時但鎖未被持有時應視為未執行並繼續安裝；stdout={out} stderr={err}");
+}
+
+#[test]
+fn bundle_setup_auto_selects_port_when_default_port_is_unavailable() {
+    let endpoint = "tcp://127.0.0.1:48716";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_real_service()
+        .with_process()
+        .with_bundle("0.5.1")
+        .with_rpc_listen(mock_listen);
+    t.rpc().respond(endpoint, "health.ping", r#"{"ok":true,"pid":1234,"version":"0.5.1"}"#);
+    t.rpc().respond(
+        endpoint,
+        "health.status",
+        r#"{"ok":true,"pid":1234,"version":"0.5.1","wal":{"healthy":true}}"#,
+    );
+    t.rpc().respond(endpoint, "session.list", r#"{"ok":true,"sessions":[]}"#);
+    t.rpc().respond(endpoint, "alias.list", r#"{"ok":true,"aliases":[]}"#);
+    t.rpc().respond(endpoint, "device.list", r#"{"ok":true,"devices":[]}"#);
+    t.rpc().refuse_first(endpoint, 1);
+    let (rc, _out, err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "bundle setup 應成功完成；stdout={_out} stderr={err}");
+    assert!(
+        err.contains("selected port 48716"),
+        "stderr 應輸出選用 48716 的說明：{err}"
+    );
+
+    // 1. 核對 config.yaml 寫回的新埠
+    let config = std::fs::read_to_string(t.config_path()).expect("讀取 config.yaml");
+    assert!(
+        config.contains("socket_path: 'tcp://127.0.0.1:48716'"),
+        "config.yaml 應保存選用的 socket_path：{config}"
+    );
+
+    // 2. 核對 Windows 排程工作啟動參數同步改用該埠
+    let calls = t.calls();
+    let schtasks_create = calls
+        .iter()
+        .find(|argv| argv.len() >= 4 && argv[0] == "schtasks" && argv[1] == "/Create" && argv[2] == "/XML")
+        .unwrap_or_else(|| panic!("找不到 schtasks /Create 呼叫：{calls:?}"));
+    let xml_path = &schtasks_create[3];
+    let xml_bytes = std::fs::read(xml_path)
+        .unwrap_or_else(|e| panic!("找不到 task XML {xml_path}: {e}"));
+    let xml_units = xml_bytes[2..]
+        .chunks_exact(2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .collect::<Vec<_>>();
+    let xml_content = String::from_utf16(&xml_units).unwrap();
+    assert!(
+        xml_content.contains(r#"<Arguments>--socket tcp://127.0.0.1:48716</Arguments>"#),
+        "Task XML Arguments 應包含 --socket tcp://127.0.0.1:48716：{xml_content}"
+    );
+}
+
+#[test]
+fn bundle_setup_selected_port_starts_fake_daemon_and_checks_health() {
+    let endpoint = "tcp://127.0.0.1:48716";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config("supervision_mode: on-demand\n")
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_listen(mock_listen);
+    let counter = t.process().spawn_counter();
+    t.service().set_start_spawn_counter(Arc::clone(&counter));
+    t.rpc().gate_on_spawn(endpoint, Arc::clone(&counter));
+    t.rpc().respond(endpoint, "health.ping", r#"{"ok":true,"pid":1234,"version":"0.5.1"}"#);
+    t.rpc().respond(
+        endpoint,
+        "health.status",
+        r#"{"ok":true,"pid":1234,"version":"0.5.1","wal":{"healthy":true}}"#,
+    );
+    t.rpc().respond(endpoint, "session.list", r#"{"ok":true,"sessions":[]}"#);
+    t.rpc().respond(endpoint, "alias.list", r#"{"ok":true,"aliases":[]}"#);
+    t.rpc().respond(endpoint, "device.list", r#"{"ok":true,"devices":[]}"#);
+    t.rpc().revive_after_spawn(endpoint, counter, 1234);
+
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 0, "bundle setup 應啟動新埠 daemon 並通過健康檢查；stdout={out} stderr={err}");
+    assert!(!t.process().spawns().is_empty(), "正式 bundle 首次安裝應啟動 fake daemon");
+    assert_eq!(
+        t.rpc().request_count(endpoint, "health.ping"),
+        1,
+        "健康檢查必須打到自動選用的新埠"
+    );
+}
+
+#[test]
+fn bundle_setup_on_demand_auto_port_preserves_other_config_bytes() {
+    let original = "# 使用者註解保留\nsupervision_mode: on-demand # 模式註解\nwindows:\n  exclude_coms: [COM5]\n# 結尾註解保留\n";
+    let endpoint = "tcp://127.0.0.1:48716";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config(original)
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_listen(mock_listen);
+    let counter = t.process().spawn_counter();
+    t.rpc().gate_on_spawn(endpoint, Arc::clone(&counter));
+    t.rpc().respond(endpoint, "health.ping", r#"{"ok":true,"pid":1234,"version":"0.5.1"}"#);
+    t.rpc().respond(
+        endpoint,
+        "health.status",
+        r#"{"ok":true,"pid":1234,"version":"0.5.1","wal":{"healthy":true}}"#,
+    );
+    t.rpc().respond(endpoint, "session.list", r#"{"ok":true,"sessions":[]}"#);
+    t.rpc().respond(endpoint, "alias.list", r#"{"ok":true,"aliases":[]}"#);
+    t.rpc().respond(endpoint, "device.list", r#"{"ok":true,"devices":[]}"#);
+    t.rpc().revive_after_spawn(endpoint, counter, 1234);
+
+    let (rc, _out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 0, "bundle on-demand 首次安裝應成功；stderr={err}");
+    let config = t.config_bytes();
+    assert!(
+        String::from_utf8_lossy(&config).contains("socket_path: 'tcp://127.0.0.1:48716'"),
+        "config.yaml 應保存選用的 socket_path：{}",
+        String::from_utf8_lossy(&config)
+    );
+    assert_eq!(
+        without_root_socket_path(&config),
+        original.as_bytes(),
+        "正式 bundle 首次安裝除 socket_path 外必須逐位元組保留原始 config"
+    );
+}
+
+#[test]
+fn bundle_setup_nonempty_root_flow_mapping_fails_closed_with_manual_hint() {
+    let original = "{log_dir: /logs}\n";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config(original)
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_listen(mock_listen);
+
+    let (rc, out, err) = t.run_from_bundle(&["setup"]);
+
+    assert_ne!(rc, 0, "非空根 flow mapping 不得被自動選埠改寫");
+    assert_eq!(str_field(&json(&out), "error_code"), "INTERNAL_ERROR");
+    assert_eq!(t.config_bytes(), original.as_bytes());
+    assert!(
+        err.contains("socket_path") && err.contains("SERIALWRAP_TCP_PORT"),
+        "stderr 必須提示手動設定 socket_path 或 SERIALWRAP_TCP_PORT：{err}"
+    );
+}
+
+#[test]
+fn bundle_setup_auto_port_supervisor_query_failure_keeps_original_config() {
+    let original = "# 保留註解\nsupervision_mode: windows-task\nwindows:\n  exclude_coms: [COM5]\n";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", true, false)
+        .with_config(original)
+        .with_bundle("0.5.1")
+        .with_rpc_listen(mock_listen);
+    t.service().query_script(vec![TaskQuery::QueryFailed(
+        "受控 supervisor 查詢失敗".to_string(),
+    )]);
+
+    let (rc, out, _err) = t.run_from_bundle(&["setup"]);
+
+    assert_ne!(rc, 0, "supervisor 查詢失敗時 setup 必須中止");
+    assert_eq!(str_field(&json(&out), "error_code"), "INTERNAL_ERROR");
+    assert_eq!(t.config_bytes(), original.as_bytes());
+}
+
+#[test]
+fn bundle_setup_auto_port_switch_failure_keeps_original_config() {
+    let original = "# 使用者註解\nsupervision_mode: on-demand\nwindows:\n  exclude_coms: [COM5]\n";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config(original)
+        .with_bundle("0.5.1")
+        .with_rpc_listen(mock_listen)
+        .with_fs_fault_replace_suffix("serialwrap.exe.new");
+
+    let (rc, _out, _err) = t.run_from_bundle(&["setup"]);
+
+    assert_ne!(rc, 0, "穩定入口切換失敗時 setup 必須回報失敗");
+    assert_eq!(t.config_bytes(), original.as_bytes());
+}
+
+#[test]
+fn bundle_setup_auto_port_health_failure_keeps_original_config() {
+    let original = "# 使用者註解\nsupervision_mode: on-demand\nwindows:\n  exclude_coms: [COM5]\n";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config(original)
+        .with_bundle("0.5.1")
+        .with_rpc_listen(mock_listen);
+
+    let (rc, out, _err) = t.run_from_bundle(&["setup"]);
+
+    assert_ne!(rc, 0, "受控 daemon 未通過新埠健康檢查時 setup 必須回報失敗");
+    assert_eq!(str_field(&json(&out), "error_code"), "TIMEOUT");
+    assert_eq!(t.config_bytes(), original.as_bytes());
+}
+
+#[test]
+fn bundle_setup_auto_port_switch_failure_without_config_restores_absence() {
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_bundle("0.5.1")
+        .with_rpc_listen(mock_listen)
+        .with_fs_fault_replace_suffix("serialwrap.exe.new");
+
+    assert!(!t.config_path().exists(), "首次安裝前 config.yaml 應不存在");
+    let (rc, _out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_ne!(rc, 0, "穩定入口切換失敗時 setup 必須回報失敗");
+    assert!(err.contains("selected port 48716"), "測試必須走自動選埠路徑：{err}");
+    assert!(
+        !t.config_path().exists(),
+        "原本沒有 config.yaml 時，入口切換失敗的交易回復不得留下自動選埠建立的檔案"
+    );
+}
+
+#[test]
+fn bundle_setup_auto_port_health_failure_without_config_restores_absence() {
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_listen(mock_listen);
+
+    assert!(!t.config_path().exists(), "首次安裝前 config.yaml 應不存在");
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_ne!(rc, 0, "daemon 健康檢查逾時時 setup 必須回報失敗");
+    assert_eq!(str_field(&json(&out), "error_code"), "TIMEOUT");
+    assert!(err.contains("selected port 48716"), "測試必須走自動選埠路徑：{err}");
+    assert!(
+        !t.config_path().exists(),
+        "原本沒有 config.yaml 時，健康檢查失敗的交易回復不得留下自動選埠建立的檔案"
+    );
+}
+
+#[test]
+fn bundle_setup_auto_port_interrupted_recovery_without_config_reselects_port() {
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_listen(mock_listen)
+        .with_crash_at("entries_switching:after_effect");
+
+    assert!(!t.config_path().exists(), "首次安裝前 config.yaml 應不存在");
+    let (crash_rc, _out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    assert!(t.config_path().exists(), "中斷點應位於自動選埠 config 寫入之後");
+    assert!(t.journal_json().is_some(), "中斷後應保留交易 journal");
+
+    let mut t = t;
+    t.clear_crash();
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert!(
+        err.contains("selected port 48716"),
+        "journal 復原後重試必須再次自動選埠：{err}"
+    );
+    assert_ne!(rc, 0, "自動選埠後沒有健康回應時重試安裝必須失敗");
+    assert_eq!(str_field(&json(&out), "error_code"), "TIMEOUT");
+    assert!(
+        !t.config_path().exists(),
+        "journal 復原與重試失敗後，原本不存在的 config.yaml 必須維持不存在"
+    );
+    assert!(t.journal_json().is_none(), "交易回復成功後應清除 journal");
+}
+
+#[cfg(all(test, unix))]
+fn posix_file_mode(path: &std::path::Path) -> u32 {
+    try_posix_file_mode(path).expect("讀取 POSIX 檔案 mode")
+}
+
+#[cfg(all(test, unix))]
+fn try_posix_file_mode(path: &std::path::Path) -> Result<u32, String> {
+    let metadata = sw_pal::fs_ops::file_metadata_fingerprint(path, false)
+        .map_err(|error| format!("讀取檔案 metadata 失敗：{error:?}"))?
+        .ok_or_else(|| "POSIX metadata 不可用".to_string())?;
+    let mode = metadata
+        .split(';')
+        .find_map(|field| field.strip_prefix("mode="))
+        .ok_or_else(|| "POSIX metadata 缺少 mode".to_string())?;
+    u32::from_str_radix(mode, 8).map_err(|error| format!("解析 POSIX mode 失敗：{error}"))
+}
+
+#[cfg(all(test, unix))]
+fn posix_file_owner_group(path: &std::path::Path) -> (u32, u32) {
+    try_posix_file_owner_group(path).expect("讀取 POSIX 檔案 owner/group")
+}
+
+#[cfg(all(test, unix))]
+fn try_posix_file_owner_group(path: &std::path::Path) -> Result<(u32, u32), String> {
+    let metadata = sw_pal::fs_ops::file_metadata_fingerprint(path, false)
+        .map_err(|error| format!("讀取檔案 owner/group 失敗：{error:?}"))?
+        .ok_or_else(|| "POSIX owner/group metadata 不可用".to_string())?;
+    let field = |name: &str| -> Result<u32, String> {
+        metadata
+            .split(';')
+            .find_map(|field| field.strip_prefix(name))
+            .ok_or_else(|| format!("POSIX metadata 缺少 {name}"))?
+            .parse()
+            .map_err(|error| format!("解析 POSIX {name} 失敗：{error}"))
+    };
+    Ok((field("uid=")?, field("gid=")?))
+}
+
+#[cfg(all(test, unix))]
+fn posix_set_file_mode(path: &std::path::Path, mode: u32) {
+    try_posix_set_file_mode(path, mode).expect("設定測試檔案 mode");
+}
+
+#[cfg(all(test, unix))]
+fn try_posix_set_file_mode(path: &std::path::Path, mode: u32) -> Result<(), String> {
+    sw_pal::fs_ops::posix::test_set_path_mode(path, mode).map_err(|error| format!("設定測試檔案 mode 失敗：{error:?}"))
+}
+
+#[cfg(all(test, unix))]
+fn posix_distinct_supplementary_group(excluded: &[u32]) -> Result<Option<u32>, String> {
+    if std::env::var_os("SERIALWRAP_TEST_NO_DISTINCT_SUPPLEMENTARY_GROUP").is_some() {
+        return Ok(None);
+    }
+    let (primary, groups) = sw_pal::fs_ops::posix::test_process_groups()
+        .map_err(|error| format!("讀取 POSIX 測試行程 groups 失敗：{error:?}"))?;
+    Ok(groups
+        .into_iter()
+        .filter(|group| *group != primary)
+        .filter(|group| !excluded.contains(group))
+        .min())
+}
+
+#[cfg(all(test, unix))]
+fn posix_setgid_directory(path: &std::path::Path, group: u32) -> Result<(), String> {
+    sw_pal::fs_ops::posix::test_set_path_group(path, group)
+        .map_err(|error| format!("設定測試目錄 group 失敗：{error:?}"))?;
+    let mode = try_posix_file_mode(path)?;
+    try_posix_set_file_mode(path, mode | 0o2000)
+        .map_err(|error| format!("設定測試目錄 setgid mode 失敗：{error}"))
+}
+
+#[cfg(all(test, unix))]
+fn report_distinct_group_evidence_insufficient(reason: &str) {
+    use std::io::Write as _;
+
+    let marker = format!(
+        "SW_L1_EVIDENCE_INSUFFICIENT=cap_posix_distinct_supplementary_group__inst4_f3_different_group_switch_and_interrupted_restore_preserve_owner_group\n證據不足：{reason}\n"
+    );
+    std::io::stderr()
+        .lock()
+        .write_all(marker.as_bytes())
+        .expect("輸出 L1 capability 證據失敗");
+}
+
+/// inst4-f2 V051-a0b00f2-1：journal 綁定原交易 config；切換環境路徑時 fail closed。
+#[cfg(all(test, unix))]
+#[test]
+fn inst4_f2_interrupted_setup_refuses_changed_config_path() {
+    let t = TestEnv::posix().with_bundle(CURRENT_VERSION).with_process();
+    let config_a = t.config_dir().join("transaction-a.yaml");
+    let config_b = t.config_dir().join("user-b.yaml");
+    let config_b_original = "# 使用者設定 B\nsupervision_mode: on-demand\nsocket_path: tcp://127.0.0.1:48731\n".as_bytes();
+    let config_a_text = config_a.display().to_string();
+    let mut t = t
+        .with_var("SERIALWRAP_CONFIG", &config_a_text)
+        .with_crash_at("entries_switching:after_effect");
+
+    assert!(!config_a.exists(), "交易前 A 必須不存在");
+    let (crash_rc, _out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    let config_a_after_crash = std::fs::read(&config_a).expect("交易應已建立 A");
+    let journal_before = t.journal_bytes().expect("交易中斷後必須留下 journal");
+
+    std::fs::write(&config_b, config_b_original).expect("建立使用者設定 B");
+    posix_set_file_mode(&config_b, 0o640);
+    let config_b_mode = posix_file_mode(&config_b);
+    let config_b_text = config_b.display().to_string();
+    t.clear_crash();
+    t = t.with_var("SERIALWRAP_CONFIG", &config_b_text);
+
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(std::fs::read(&config_b).expect("B 必須保留"), config_b_original);
+    assert_eq!(posix_file_mode(&config_b), config_b_mode, "B 的 mode 必須完整保留");
+    assert_eq!(rc, 2, "config 路徑與 journal 不一致時 setup 必須安全停止：{out} {err}");
+    assert!(out.contains("config_path_mismatch"), "應回報 config 路徑不一致：{out}");
+    assert!(err.contains(&config_b_text), "stderr 應指出當次解析到的 config 路徑：{err}");
+    assert_eq!(std::fs::read(&config_a).expect("安全停止不得改寫 A"), config_a_after_crash);
+    assert_eq!(t.journal_bytes().as_deref(), Some(journal_before.as_slice()), "拒絕復原時 journal 必須保留且不改寫");
+}
+
+/// inst4-f2 V051-774ad4a-1：既有 config 在中斷後被修改時，setup 不得以舊快照覆寫。
+#[cfg(all(test, unix))]
+#[test]
+fn inst4_f2_interrupted_recovery_refuses_modified_existing_config() {
+    let original = b"supervision_mode: on-demand\nsocket_path: /run/serialwrap/original.sock\n";
+    let mut t = TestEnv::posix()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_crash_at("entries_switching:after_effect");
+    posix_set_file_mode(&t.config_path(), 0o640);
+
+    let (crash_rc, _out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    let journal_before = t.journal_bytes().expect("交易中斷後必須留下 journal");
+
+    let user_edit = "# 中斷後的使用者修改\nsupervision_mode: on-demand\nsocket_path: /run/serialwrap/user-edit.sock\n".as_bytes();
+    std::fs::write(t.config_path(), user_edit).expect("模擬中斷後使用者修改 config");
+    posix_set_file_mode(&t.config_path(), 0o600);
+    let edited_bytes = std::fs::read(t.config_path()).expect("讀取使用者修改後的 config");
+    let edited_mode = posix_file_mode(&t.config_path());
+    let edited_owner_group = posix_file_owner_group(&t.config_path());
+
+    t.clear_crash();
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 2, "無法確認 config 屬於交易時 setup 必須安全停止：{out} {err}");
+    assert!(out.contains("config_ownership_unknown"), "應回報 config 歸屬無法確認：{out}");
+    assert!(err.contains("config") && err.contains("journal"), "stderr 應說明 config 與 journal 保留狀態：{err}");
+    assert_eq!(std::fs::read(t.config_path()).expect("安全停止不得改寫 config"), edited_bytes);
+    assert_eq!(posix_file_mode(&t.config_path()), edited_mode, "安全停止不得改寫使用者 mode");
+    assert_eq!(posix_file_owner_group(&t.config_path()), edited_owner_group, "安全停止不得改寫使用者 owner/group");
+    assert_eq!(t.journal_bytes().as_deref(), Some(journal_before.as_slice()), "安全停止時 journal 必須原樣保留");
+}
+
+/// inst4-f3：交易授權指紋不含 ctime；只有 ctime 改變時，復原仍須完成。
+#[cfg(all(test, unix))]
+#[test]
+fn inst4_f3_interrupted_recovery_refuses_config_ctime_changed_after_chmod_roundtrip() {
+    let original = b"supervision_mode: on-demand\nsocket_path: /run/serialwrap/original.sock\n";
+    let mut t = TestEnv::posix()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_new_daemon_reporting_version("0.4.0")
+        .with_crash_at("entries_switching:after_effect");
+    posix_set_file_mode(&t.config_path(), 0o640);
+
+    let (crash_rc, _out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    let config_before = std::fs::read(t.config_path()).expect("交易中斷後 config 必須存在");
+    let mode_before = posix_file_mode(&t.config_path());
+    let metadata_before = sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), true)
+        .expect("讀取 config ctime")
+        .expect("POSIX metadata 應可用");
+    let metadata_without_ctime_before = sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), false)
+        .expect("讀取 config metadata")
+        .expect("POSIX metadata 應可用");
+    let journal_before = t.journal_bytes().expect("交易中斷後必須留下 journal");
+    assert!(!journal_before.is_empty(), "注入中斷必須留下可復原 journal");
+
+    // chmod 兩次只留下 ctime 變化；內容、mode、owner/group 與 mtime 維持原樣。
+    posix_set_file_mode(&t.config_path(), mode_before ^ 0o100);
+    posix_set_file_mode(&t.config_path(), mode_before);
+    assert_eq!(std::fs::read(t.config_path()).expect("config 必須存在"), config_before);
+    assert_eq!(posix_file_mode(&t.config_path()), mode_before);
+    let metadata_after = sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), true)
+        .expect("讀取 config ctime")
+        .expect("POSIX metadata 應可用");
+    let metadata_without_ctime_after = sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), false)
+        .expect("讀取 config metadata")
+        .expect("POSIX metadata 應可用");
+    assert_eq!(metadata_without_ctime_after, metadata_without_ctime_before, "內容、owner/group、mode、mtime 必須不變");
+    assert_ne!(metadata_after, metadata_before, "chmod 後改回必須留下不同 ctime");
+
+    t.clear_crash();
+    let recovered = t.recover().expect("ctime-only 變更後必須執行 journal 復原");
+
+    assert!(recovered.ok, "ctime-only 變更不得阻止 journal 復原：{recovered:?}");
+    assert!(!recovered.journal_kept, "ctime-only 變更後復原成功須移除 journal");
+    assert_eq!(std::fs::read(t.config_path()).expect("復原後 config 必須存在"), config_before);
+    assert_eq!(posix_file_mode(&t.config_path()), mode_before, "復原須保留原 config mode");
+    assert!(t.journal_bytes().is_none(), "ctime-only 變更後復原成功須清除 journal");
+}
+
+/// inst4-f2 V051-a0b00f2-2：切換失敗後回復既有 POSIX config 的內容與 mode。
+#[cfg(all(test, unix))]
+#[test]
+fn inst4_f2_switch_failure_restores_existing_config_mode() {
+    let original = b"supervision_mode: on-demand\nsocket_path: /run/serialwrap/test.sock\n";
+    let t = TestEnv::posix()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_fs_fault_replace_suffix(".new");
+    posix_set_file_mode(&t.config_path(), 0o640);
+    let original_owner_group = posix_file_owner_group(&t.config_path());
+
+    let (rc, out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 2, "入口切換注入失敗時 setup 必須回報失敗：{out}");
+    assert!(out.contains("\"reverted\":true"), "切換失敗必須完成回復：{out}");
+    assert_eq!(std::fs::read(t.config_path()).expect("config 必須存在"), original);
+    assert_eq!(posix_file_mode(&t.config_path()), 0o640, "回復必須保留原始 0640 mode");
+    assert_eq!(posix_file_owner_group(&t.config_path()), original_owner_group, "切換失敗回復必須保留原始 owner/group");
+}
+
+/// inst4-f2 V051-a0b00f2-2：journal 中斷復原後回復既有 POSIX config 的內容與 mode。
+#[cfg(all(test, unix))]
+#[test]
+fn inst4_f2_interrupted_recovery_restores_existing_config_mode() {
+    let original = b"supervision_mode: on-demand\nsocket_path: /run/serialwrap/test.sock\n";
+    let mut t = TestEnv::posix()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_crash_at("entries_switching:after_effect");
+    posix_set_file_mode(&t.config_path(), 0o640);
+    let original_owner_group = posix_file_owner_group(&t.config_path());
+
+    let (crash_rc, _out, _err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    assert!(t.journal_json().is_some(), "交易中斷後必須留下 journal");
+    t.clear_crash();
+
+    let recovery = t.recover().expect("journal");
+
+    assert!(recovery.ok, "中斷復原必須成功：{recovery:?}");
+    assert_eq!(std::fs::read(t.config_path()).expect("config 必須存在"), original);
+    assert_eq!(posix_file_mode(&t.config_path()), 0o640, "journal 復原必須保留原始 0640 mode");
+    assert_eq!(posix_file_owner_group(&t.config_path()), original_owner_group, "中斷復原必須保留原始 owner/group");
+}
+
+/// inst4-f3：在受控 setgid config 目錄中驗證兩種 config 回復的 owner/group。
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "cap:posix_distinct_supplementary_group"]
+#[allow(non_snake_case)] // 雙底線是 L1 capability selector 的固定分隔符。
+fn cap_posix_distinct_supplementary_group__inst4_f3_different_group_switch_and_interrupted_restore_preserve_owner_group() {
+    let original = b"supervision_mode: on-demand\n";
+
+    let switch = TestEnv::windows()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_listen(Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716)))
+        .with_fs_fault_replace_suffix(".new");
+    let mut interrupted = TestEnv::windows()
+        .with_config(std::str::from_utf8(original).expect("config UTF-8"))
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_listen(Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716)))
+        .with_crash_at("entries_switching:after_effect");
+    let switch_owner_group = match try_posix_file_owner_group(&switch.config_path()) {
+        Ok(owner_group) => owner_group,
+        Err(reason) => {
+            report_distinct_group_evidence_insufficient(&reason);
+            return;
+        }
+    };
+    let interrupted_owner_group = match try_posix_file_owner_group(&interrupted.config_path()) {
+        Ok(owner_group) => owner_group,
+        Err(reason) => {
+            report_distinct_group_evidence_insufficient(&reason);
+            return;
+        }
+    };
+    let group = match posix_distinct_supplementary_group(&[switch_owner_group.1, interrupted_owner_group.1]) {
+        Ok(Some(group)) => group,
+        Ok(None) => {
+            report_distinct_group_evidence_insufficient(
+                "目前行程沒有不同於 primary group 與原 config group 的 supplementary group",
+            );
+            return;
+        }
+        Err(reason) => {
+            report_distinct_group_evidence_insufficient(&reason);
+            return;
+        }
+    };
+    if let Err(reason) = try_posix_set_file_mode(&switch.config_path(), 0o640) {
+        report_distinct_group_evidence_insufficient(&reason);
+        return;
+    }
+    if let Err(reason) = try_posix_set_file_mode(&interrupted.config_path(), 0o640) {
+        report_distinct_group_evidence_insufficient(&reason);
+        return;
+    }
+    let switch_config_dir = switch.config_path().parent().expect("config parent").to_path_buf();
+    if let Err(reason) = posix_setgid_directory(&switch_config_dir, group) {
+        report_distinct_group_evidence_insufficient(&reason);
+        return;
+    }
+    let interrupted_config_dir = interrupted.config_path().parent().expect("config parent").to_path_buf();
+    if let Err(reason) = posix_setgid_directory(&interrupted_config_dir, group) {
+        report_distinct_group_evidence_insufficient(&reason);
+        return;
+    }
+    assert_ne!(group, switch_owner_group.1, "受控 setgid group 必須與切換失敗 config 原始 group 不同");
+    assert_ne!(group, interrupted_owner_group.1, "受控 setgid group 必須與中斷復原 config 原始 group 不同");
+
+    let (switch_rc, switch_out, switch_err) = switch.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(switch_rc, 2, "入口切換注入失敗時 setup 必須回報失敗：{switch_out} {switch_err}");
+    assert!(switch_err.contains("selected port 48716"), "config 必須先經自動選埠改寫，再進入入口切換失敗：{switch_err}");
+    assert!(switch_out.contains("\"reverted\":true"), "切換失敗必須完成回復：{switch_out}");
+    assert_eq!(std::fs::read(switch.config_path()).expect("config 必須存在"), original);
+    assert_eq!(posix_file_mode(&switch.config_path()), 0o640, "切換失敗回復必須保留原始 mode");
+    assert_eq!(posix_file_owner_group(&switch.config_path()), switch_owner_group, "setgid 目錄中切換失敗回復必須保留原始 owner/group");
+
+    let (crash_rc, _out, crash_err) = interrupted.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(crash_rc, 137, "注入的交易中斷應留下待復原 journal");
+    assert!(crash_err.contains("selected port 48716"), "中斷點前 config 必須先經自動選埠改寫：{crash_err}");
+    let transaction_config = std::fs::read(interrupted.config_path()).expect("讀取交易改寫後 config");
+    assert_ne!(transaction_config, original, "中斷點的 config 必須是交易改寫後內容，確保復原會執行複製");
+    assert!(String::from_utf8_lossy(&transaction_config).contains("48716"), "交易 config 必須含自動選用埠：{}", String::from_utf8_lossy(&transaction_config));
+    interrupted.clear_crash();
+    let recovery = interrupted.recover().expect("journal");
+
+    assert!(recovery.ok, "中斷復原必須成功：{recovery:?}");
+    assert_eq!(std::fs::read(interrupted.config_path()).expect("config 必須存在"), original);
+    assert_eq!(posix_file_mode(&interrupted.config_path()), 0o640, "中斷復原必須保留原始 mode");
+    assert_eq!(posix_file_owner_group(&interrupted.config_path()), interrupted_owner_group, "setgid 目錄中中斷復原必須保留原始 owner/group");
+}
+
+#[test]
+fn bundle_setup_ping_timeout_with_held_instance_lock_refuses_second_daemon() {
+    let endpoint = TestEnv::win_endpoint();
+    let t = TestEnv::windows()
+        .with_config("supervision_mode: windows-task\n")
+        .with_bundle("0.5.1")
+        .with_process()
+        .with_rpc_refused_kind(endpoint, sw_pal::PalErrorKind::TimedOut);
+    let held = t.with_cli_ctx(|ctx| {
+        ctx.p.instance_lock
+            .acquire(
+                std::path::Path::new(&ctx.paths.lock_path),
+                &sw_pal::EndpointSpec::Tcp {
+                    host: "127.0.0.1".to_string(),
+                    port: 48700,
+                },
+            )
+            .expect("測試需先持有 daemon singleton lock")
+    });
+
+    let (rc, out, _err) = t.run_from_bundle(&["setup"]);
+
+    assert_eq!(rc, 2, "ping 逾時且 singleton lock 仍被持有時不得啟動第二個 daemon");
+    assert_eq!(str_field(&json(&out), "error_code"), "DEVICE_STILL_HELD");
+    assert!(t.process().spawns().is_empty(), "不得 spawn 第二個 daemon");
+    drop(held);
+}
+
+#[test]
+fn bundle_setup_explicit_port_bind_failure_does_not_auto_select() {
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_process()
+        .with_bundle("0.5.1")
+        .with_real_service()
+        .with_rpc_listen(mock_listen);
+    // 明確指定無法 bind 的 48705（非預設埠或明確指定）
+    let (rc, _out, _err) = t.run_from_bundle(&["--endpoint", "tcp://127.0.0.1:48705", "setup"]);
+    assert_ne!(rc, 0, "明確指定的埠無法 bind 時不得自動換埠");
+    let config = std::fs::read_to_string(t.config_path()).unwrap_or_default();
+    assert!(
+        !config.contains("48716"),
+        "明確指定失敗時不得寫入自動選取的埠：{config}"
+    );
+}
+
+
+

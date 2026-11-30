@@ -442,7 +442,7 @@ fn existing_pair_not_reinstalled() {
 #[test]
 fn registry_probe_error_does_not_skip_elevated_install() {
     let t = windows_env("0.9.1", true);
-    t.registry().fail();
+    t.registry().fail_hklm_queries();
     let (rc, out, err) = t.run_from_bundle(&["setup", "--with-com0com"]);
     assert_base_ok(rc, &out, &err);
     let (exe, args) = only_elevation(&t);
