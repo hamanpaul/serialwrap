@@ -17,7 +17,8 @@ sys.path.insert(0, str(ROOT / "scripts" / "rust"))
 import release_assets  # noqa: E402
 
 pytestmark = [pytest.mark.posix_only]
-VERSION = "0.5.0"
+# 目前版本取自 repo 的 VERSION；release_assets 以同一檔核對 tag，升版時不必改本檔。
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 COMMIT = "a" * 40
 
 
@@ -58,7 +59,7 @@ def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) ->
     guide.write_text("試裝說明\n", encoding="utf-8")
     out = tmp_path / "assets"
     release_assets.prepare_rc_assets(
-        tag="v0.5.0-rc.1",
+        tag=f"v{VERSION}-rc.1",
         version_file=ROOT / "VERSION",
         tag_commit=COMMIT,
         linux_bundle=linux,
@@ -69,22 +70,37 @@ def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) ->
     return out
 
 
+# parse_tag 是純格式解析、不讀 VERSION，故以下兩支用固定的範例版本。
+# 參數化 nodeid（例如 `[v0.5.0-rc.1-rc-1]`）已凍結在 L1 lock（p7_gate／s21_gate），
+# 不得隨 repo 的 VERSION 變動，否則升版後凍結 nodeid 收集不到。
+PARSER_SAMPLE_VERSION = "0.5.0"
+
+
 @pytest.mark.memory_only
 @pytest.mark.parametrize(
     ("tag", "kind", "rc_number"),
     [
-        ("v0.5.0", "release", None),
-        ("v0.5.0-rc.1", "rc", 1),
-        ("v0.5.0-rc.27", "rc", 27),
+        (f"v{PARSER_SAMPLE_VERSION}", "release", None),
+        (f"v{PARSER_SAMPLE_VERSION}-rc.1", "rc", 1),
+        (f"v{PARSER_SAMPLE_VERSION}-rc.27", "rc", 27),
     ],
 )
 def test_tag_parser_accepts_release_and_rc_tags(tag: str, kind: str, rc_number: int | None) -> None:
     parsed = release_assets.parse_tag(tag)
-    assert (parsed.kind, parsed.version, parsed.rc_number) == (kind, VERSION, rc_number)
+    assert (parsed.kind, parsed.version, parsed.rc_number) == (kind, PARSER_SAMPLE_VERSION, rc_number)
 
 
 @pytest.mark.memory_only
-@pytest.mark.parametrize("tag", ["0.5.0", "v0.5.0-rc.0", "v0.5.0-rc.01", "v0.5.0-rc.x", "v0.5.0-beta.1"])
+@pytest.mark.parametrize(
+    "tag",
+    [
+        f"{PARSER_SAMPLE_VERSION}",
+        f"v{PARSER_SAMPLE_VERSION}-rc.0",
+        f"v{PARSER_SAMPLE_VERSION}-rc.01",
+        f"v{PARSER_SAMPLE_VERSION}-rc.x",
+        f"v{PARSER_SAMPLE_VERSION}-beta.1",
+    ],
+)
 def test_tag_parser_rejects_non_release_tag_forms(tag: str) -> None:
     with pytest.raises(release_assets.ReleaseValidationError):
         release_assets.parse_tag(tag)
@@ -93,16 +109,17 @@ def test_tag_parser_rejects_non_release_tag_forms(tag: str) -> None:
 @pytest.mark.memory_only
 def test_rc_tag_must_match_repository_version(tmp_path: Path) -> None:
     version_file = tmp_path / "VERSION"
-    version_file.write_text("0.5.1\n", encoding="utf-8")
+    mismatched = "9.9.9" if VERSION != "9.9.9" else "9.9.8"
+    version_file.write_text(f"{mismatched}\n", encoding="utf-8")
     with pytest.raises(release_assets.ReleaseValidationError, match="VERSION"):
-        release_assets.check_tag_version("v0.5.0-rc.1", version_file)
+        release_assets.check_tag_version(f"v{VERSION}-rc.1", version_file)
 
 
 @pytest.mark.memory_only
 def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_path: Path) -> None:
     assets = _assets(tmp_path)
     report = release_assets.validate_assets(
-        tag="v0.5.0-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+        tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
     )
     assert report["kind"] == "rc"
     assert report["version"] == VERSION
@@ -121,7 +138,7 @@ def test_rc_asset_sha_mismatch_is_rejected(tmp_path: Path) -> None:
     windows.write_bytes(windows.read_bytes() + b"tamper")
     with pytest.raises(release_assets.ReleaseValidationError, match="SHA256"):
         release_assets.validate_assets(
-            tag="v0.5.0-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -133,7 +150,7 @@ def test_rc_asset_with_non_stage2_manifest_is_rejected(tmp_path: Path) -> None:
     guide.write_text("試裝說明\n", encoding="utf-8")
     with pytest.raises(release_assets.ReleaseValidationError, match="Stage 2"):
         release_assets.prepare_rc_assets(
-            tag="v0.5.0-rc.1",
+            tag=f"v{VERSION}-rc.1",
             version_file=ROOT / "VERSION",
             tag_commit=COMMIT,
             linux_bundle=linux,
@@ -151,7 +168,7 @@ def test_rc_bundle_manifest_must_match_tag_commit(tmp_path: Path) -> None:
     guide.write_text("試裝說明\n", encoding="utf-8")
     with pytest.raises(release_assets.ReleaseValidationError, match="git_revision"):
         release_assets.prepare_rc_assets(
-            tag="v0.5.0-rc.1",
+            tag=f"v{VERSION}-rc.1",
             version_file=ROOT / "VERSION",
             tag_commit=COMMIT,
             linux_bundle=linux,
@@ -168,14 +185,14 @@ def test_promoted_assets_must_keep_the_validated_rc_sha256(tmp_path: Path) -> No
     guide.write_text("正式版安裝說明\n", encoding="utf-8")
     assets = tmp_path / "formal-assets"
     release_assets.prepare_formal_assets(
-        rc_tag="v0.5.0-rc.1", version_file=ROOT / "VERSION", rc_commit=COMMIT,
-        release_tag="v0.5.0", assets_dir=rc_assets, guide=guide, out_dir=assets,
+        rc_tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", rc_commit=COMMIT,
+        release_tag=f"v{VERSION}", assets_dir=rc_assets, guide=guide, out_dir=assets,
     )
     linux = assets / f"serialwrap-{VERSION}-linux-x86_64.tar.gz"
     linux.write_bytes(linux.read_bytes() + b"changed after rc verification")
     with pytest.raises(release_assets.ReleaseValidationError, match="SHA256"):
         release_assets.validate_assets(
-            tag="v0.5.0", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -192,10 +209,10 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     formal_assets = tmp_path / "formal-assets"
 
     report = release_assets.prepare_formal_assets(
-        rc_tag="v0.5.0-rc.1",
+        rc_tag=f"v{VERSION}-rc.1",
         version_file=ROOT / "VERSION",
         rc_commit=COMMIT,
-        release_tag="v0.5.0",
+        release_tag=f"v{VERSION}",
         assets_dir=assets,
         guide=guide,
         out_dir=formal_assets,
@@ -207,7 +224,7 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     assert (formal_assets / "RELEASE-INSTALL.md").read_text(encoding="utf-8").startswith("正式版安裝說明")
     assert {name: (formal_assets / name).read_bytes() for name in bundle_names} == bundle_bytes
     assert release_assets.validate_assets(
-        tag="v0.5.0", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal_assets
+        tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal_assets
     )["kind"] == "release"
 
 
@@ -215,7 +232,7 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
 def test_rc_publish_tool_requires_explicit_owner_confirmation() -> None:
     tool = ROOT / "scripts" / "rust" / "publish_rc_assets.sh"
     result = subprocess.run(
-        ["bash", str(tool), "--tag", "v0.5.0-rc.1"],
+        ["bash", str(tool), "--tag", f"v{VERSION}-rc.1"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -229,13 +246,13 @@ def test_rc_publish_tool_requires_explicit_owner_confirmation() -> None:
 @pytest.mark.memory_only
 def test_rc_selector_returns_same_version_prereleases_newest_first() -> None:
     releases = [
-        {"tagName": "v0.5.0-rc.2", "isPrerelease": True, "isDraft": False},
-        {"tagName": "v0.5.0-rc.12", "isPrerelease": True, "isDraft": False},
-        {"tagName": "v0.5.0-rc.3", "isPrerelease": False, "isDraft": False},
+        {"tagName": f"v{VERSION}-rc.2", "isPrerelease": True, "isDraft": False},
+        {"tagName": f"v{VERSION}-rc.12", "isPrerelease": True, "isDraft": False},
+        {"tagName": f"v{VERSION}-rc.3", "isPrerelease": False, "isDraft": False},
         {"tagName": "v0.4.1-rc.99", "isPrerelease": True, "isDraft": False},
-        {"tagName": "v0.5.0-rc.20", "isPrerelease": True, "isDraft": True},
+        {"tagName": f"v{VERSION}-rc.20", "isPrerelease": True, "isDraft": True},
     ]
-    assert release_assets.rc_candidates(releases, VERSION) == ["v0.5.0-rc.12", "v0.5.0-rc.2"]
+    assert release_assets.rc_candidates(releases, VERSION) == [f"v{VERSION}-rc.12", f"v{VERSION}-rc.2"]
 
 
 @pytest.mark.memory_only
@@ -398,8 +415,8 @@ def test_latest_invalid_same_version_rc_fails_without_falling_back(tmp_path: Pat
     invalid_bundle.write_bytes(invalid_bundle.read_bytes() + b"invalid newer RC")
     asset_root = tmp_path / "assets"
     asset_root.mkdir()
-    shutil.copytree(newest, asset_root / "v0.5.0-rc.2")
-    shutil.copytree(older, asset_root / "v0.5.0-rc.1")
+    shutil.copytree(newest, asset_root / f"v{VERSION}-rc.2")
+    shutil.copytree(older, asset_root / f"v{VERSION}-rc.1")
 
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
@@ -412,7 +429,7 @@ def test_latest_invalid_same_version_rc_fails_without_falling_back(tmp_path: Pat
         "args = sys.argv[1:]",
         "with open(os.environ['GH_LOG'], 'a', encoding='utf-8') as log: log.write(' '.join(args) + chr(10))",
         "if args[:2] == ['release', 'list']:",
-        "    print(json.dumps([{'tagName': 'v0.5.0-rc.2', 'isPrerelease': True, 'isDraft': False}, {'tagName': 'v0.5.0-rc.1', 'isPrerelease': True, 'isDraft': False}]))",
+        "    print(json.dumps([{'tagName': 'v" + VERSION + "-rc.2', 'isPrerelease': True, 'isDraft': False}, {'tagName': 'v" + VERSION + "-rc.1', 'isPrerelease': True, 'isDraft': False}]))",
         "elif args[:2] == ['release', 'view']:",
         "    print('true')",
         "elif args[:2] == ['release', 'download']:",
@@ -441,14 +458,14 @@ def test_latest_invalid_same_version_rc_fails_without_falling_back(tmp_path: Pat
             "ASSET_ROOT": str(asset_root),
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_OUTPUT": str(output),
-            "TAG_NAME": "v0.5.0",
+            "TAG_NAME": f"v{VERSION}",
         },
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode != 0, result.stdout + result.stderr
     calls = gh_log.read_text(encoding="utf-8").splitlines()
-    assert any("release download v0.5.0-rc.2" in call for call in calls)
-    assert not any("release download v0.5.0-rc.1" in call for call in calls), calls
+    assert any(f"release download v{VERSION}-rc.2" in call for call in calls)
+    assert not any(f"release download v{VERSION}-rc.1" in call for call in calls), calls
     assert not output.exists() or "has_rc=true" not in output.read_text(encoding="utf-8")
 
 
