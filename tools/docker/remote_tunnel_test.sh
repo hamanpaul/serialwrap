@@ -498,7 +498,8 @@ except OSError:
   # agent 雖是合法一方，但這裡繞過自己的 -L 轉發、改直連 relay 的容器位址（非 relay 自身
   # 127.0.0.1）：relay port 只綁 loopback，即使是 net_b 上「已授權」的 host 這樣連也該失敗，
   # 證明合法路徑必須經過 relay 自身的 127.0.0.1（-L 轉發），而不是網路可達即可連。
-  local agent_direct_out; agent_direct_out=$(endpoint_exec "$agent" root "tcp://${relay}:7777" daemon status)
+  # BC-24：daemon 子指令在連線前即拒絕非 loopback endpoint；以一般 RPC 驗證繞過 -L 的直連確實連不到。
+  local agent_direct_out; agent_direct_out=$(endpoint_exec "$agent" root "tcp://${relay}:7777" session list)
   assert_ok_false "$agent_direct_out" "拓樸3 agent（net_b，繞過 -L 直連）應無法連 ${relay}:7777"
   [[ "$(jpath "$agent_direct_out" error_code)" == "SOCKET_ERROR" ]] \
     || fail "拓樸3 agent（net_b 繞過 -L）：預期 error_code=SOCKET_ERROR，實得：$agent_direct_out"

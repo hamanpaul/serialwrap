@@ -283,6 +283,56 @@ def od09_env(
     )
 
 
+_OD09_ENV_TEMPLATES: dict[tuple[tuple[str, object], ...], tuple[Path, object]] = {}
+
+
+def od09_env_template(tmp_path_factory, **kwargs):
+    """以 pytest 暫存根目錄建立一次 OD-09 合成環境，供唯讀模板複製使用。"""
+    options = {
+        "linux_rss_peak": kwargs.get("linux_rss_peak", 40000),
+        "linux_slope": kwargs.get("linux_slope", 10.0),
+        "interval": kwargs.get("interval", 300),
+        "duration_s": kwargs.get("duration_s"),
+        "rust_baseline": kwargs.get("rust_baseline", False),
+    }
+    unknown = set(kwargs) - set(options)
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise TypeError(f"od09_env() 收到未知參數：{names}")
+    key = tuple(sorted(options.items()))
+    if key not in _OD09_ENV_TEMPLATES:
+        template_root = tmp_path_factory.mktemp("od09-env-template")
+        template_env = od09_env(template_root, **options)
+        _OD09_ENV_TEMPLATES[key] = (template_root, template_env)
+    return _OD09_ENV_TEMPLATES[key]
+
+
+def clone_od09_env(template_root: Path, template_env, target_root: Path):
+    """複製 OD-09 模板並重設所有環境路徑，讓呼叫端只修改自己的副本。"""
+    template_root = Path(template_root)
+    target_root = Path(target_root)
+    shutil.copytree(template_root, target_root, dirs_exist_ok=True)
+    env = copy.deepcopy(template_env)
+
+    def rebase(path: Path) -> Path:
+        try:
+            relative = Path(path).relative_to(template_root)
+        except ValueError:
+            return Path(path)
+        return target_root / relative
+
+    for name, value in vars(env).items():
+        if isinstance(value, Path):
+            setattr(env, name, rebase(value))
+        elif isinstance(value, dict):
+            setattr(env, name, {key: rebase(path) if isinstance(path, Path) else path for key, path in value.items()})
+        elif name in {"linux_run", "windows_run"}:
+            for run_name, run_value in vars(value).items():
+                if isinstance(run_value, Path):
+                    setattr(value, run_name, rebase(run_value))
+    return env
+
+
 def longrun_case(
     directory: Path,
     *,
