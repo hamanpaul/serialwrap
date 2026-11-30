@@ -117,7 +117,15 @@ def _index_candidate_starts(index: Mapping[str, Any]) -> list[datetime]:
         item_id = entry.get("item_id")
         if not isinstance(item_id, str) or item_id not in od09_freeze.CANDIDATE_LONGRUN_ITEMS:
             continue
-        starts.append(_parse_started(entry, where=f"證據索引 entry {entry.get('entry_id', position)}"))
+        where = f"證據索引 entry {entry.get('entry_id', position)}"
+        # 候選 item 的平台由 P2 清單決定；平台缺漏或不符就拒收，不得計入最早開跑時刻。
+        expected_platform = od09_freeze.CANDIDATE_LONGRUN_ITEMS[item_id]
+        if entry.get("platform") != expected_platform:
+            raise _invalid(
+                f"{where} 的 platform 必須為 {expected_platform}（候選項目 {item_id}），"
+                f"實際為 {entry.get('platform')!r}"
+            )
+        starts.append(_parse_started(entry, where=where))
     return starts
 
 

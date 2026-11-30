@@ -2812,24 +2812,28 @@ def test_registration_rejects_parent_directory_replacement_after_lock(tmp_path, 
     checkpoint_before = checkpoint.read_bytes()
     old_directory = directory.with_name("parent-replacement-old")
     original_read = _od09().read_candidate_ledger
-    replaced = {"done": False}
+    replaced = {"done": False, "error": None}
 
     def replace_parent_before_read(*args, **kwargs):
-        if not replaced["done"]:
+        if not replaced["done"] and replaced["error"] is None:
             try:
                 os.replace(directory, old_directory)
-                directory.mkdir()
             except OSError as exc:
-                pytest.skip(f"執行環境無法在鎖開啟時替換父目錄：{exc}")
-            (directory / ledger.name).write_bytes(ledger_before)
-            (directory / checkpoint.name).write_bytes(checkpoint_before)
-            (directory / (ledger.name + ".lock")).write_bytes(b"replacement lock")
-            replaced["done"] = True
+                # 能力條件（例如 Windows）：鎖檔開啟時無法替換父目錄，這個替換手法無法發生。
+                replaced["error"] = exc
+            else:
+                directory.mkdir()
+                (directory / ledger.name).write_bytes(ledger_before)
+                (directory / checkpoint.name).write_bytes(checkpoint_before)
+                (directory / (ledger.name + ".lock")).write_bytes(b"replacement lock")
+                replaced["done"] = True
         return original_read(*args, **kwargs)
 
     monkeypatch.setattr(_od09(), "read_candidate_ledger", replace_parent_before_read)
-    with pytest.raises(ValueError, match="目錄|身分|變更|替換"):
-        _od09().register_candidate_start(
+    result = None
+    rejected = None
+    try:
+        result = _od09().register_candidate_start(
             env.acceptance,
             item_id="S1B-L3-MIXED-48H-WINDOWS",
             platform="windows",
@@ -2838,9 +2842,26 @@ def test_registration_rejects_parent_directory_replacement_after_lock(tmp_path, 
             ledger_path=ledger,
             checkpoint_file=checkpoint,
         )
-    assert replaced["done"]
-    assert (directory / ledger.name).read_bytes() == ledger_before
-    assert (directory / checkpoint.name).read_bytes() == checkpoint_before
+    except ValueError as exc:
+        rejected = exc
+    if replaced["done"]:
+        # 父目錄已在取鎖後被替換：必須在讀取前拒收，替換後的檔案不得被改動。
+        assert rejected is not None and re.search("目錄|身分|變更|替換", str(rejected)), rejected
+        assert (directory / ledger.name).read_bytes() == ledger_before
+        assert (directory / checkpoint.name).read_bytes() == checkpoint_before
+    else:
+        # 替換本身失敗時，原目錄與鎖仍然有效，登記必須照常成功，且帳本與檢查點一致。
+        assert isinstance(replaced["error"], OSError)
+        assert rejected is None, rejected
+        ledger_after = ledger.read_bytes()
+        assert ledger_after.startswith(ledger_before)
+        rows = [json.loads(line) for line in ledger_after.decode("utf-8").split("\n") if line]
+        assert len(rows) == len([line for line in ledger_before.split(b"\n") if line]) + 1
+        assert rows[-1]["run_id"] == "r6-parent-replaced"
+        checkpoint_doc = json.loads(checkpoint.read_bytes())
+        assert checkpoint_doc["sha256"] == hashlib.sha256(ledger_after).hexdigest()
+        assert checkpoint_doc["records"] == len(rows)
+        assert result["ledger_checkpoint"] == {"sha256": checkpoint_doc["sha256"], "records": checkpoint_doc["records"]}
 
 
 @pytest.mark.process_rpc

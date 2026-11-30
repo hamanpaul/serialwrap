@@ -923,6 +923,42 @@ def test_earliest_candidate_start_rejects_duplicate_run_ids_in_ledger(tmp_path, 
     assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
 
 
+@pytest.mark.parametrize(
+    "platform",
+    ["linux", "both", "", None],
+    ids=["wrong-platform", "both", "empty", "missing"],
+)
+def test_candidate_index_entry_platform_must_match_candidate_item(tmp_path, platform):
+    """PR 343 review：候選 item 的索引 entry，平台必須等於 P2 `CANDIDATE_LONGRUN_ITEMS` 的值，否則拒收。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    consumer = _consumer()
+    ledger = tmp_path / "candidate_longrun_starts.ndjson"
+    ledger.write_bytes(b"")
+    index = _index_with_entry(
+        "S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        started_at="2026-11-19T00:00:00+00:00",
+    )
+    if platform is None:
+        del index["entries"][0]["platform"]
+    else:
+        index["entries"][0]["platform"] = platform
+    with pytest.raises(HarnessError) as exc_info:
+        consumer.earliest_candidate_start(index, ledger_path=ledger, **_ledger_anchor_kwargs(ledger))
+    assert exc_info.value.code == "HARNESS_EVIDENCE_INGEST_INVALID"
+    assert "platform" in str(exc_info.value)
+
+    # 對照組：平台正確時，這筆 entry 照常納入最早開跑時刻。
+    good = _index_with_entry(
+        "S1B-L3-MIXED-48H-WINDOWS",
+        platform="windows",
+        started_at="2026-11-19T00:00:00+00:00",
+    )
+    earliest = consumer.earliest_candidate_start(good, ledger_path=ledger, **_ledger_anchor_kwargs(ledger))
+    assert earliest is not None and earliest.startswith("2026-11-19T00:00:00")
+
+
 def test_non_candidate_s3_index_entry_is_ignored_by_timeline(tmp_path):
     consumer = _consumer()
     ledger = tmp_path / "candidate_longrun_starts.ndjson"
