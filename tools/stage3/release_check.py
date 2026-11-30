@@ -18,6 +18,7 @@ import os
 import posixpath
 import re
 import socket
+import stat
 import struct
 import time
 from array import array
@@ -99,8 +100,12 @@ TIOCGEXCL = 0x80045440
 
 
 def _unique(values: Sequence[str]) -> tuple[str, ...]:
-    """保留首次出現順序並移除重複字串。"""
-    return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+    """保留首次出現順序，只移除重複值；路徑驗證由呼叫端負責。"""
+    unique: list[str] = []
+    for value in values:
+        if value not in unique:
+            unique.append(value)
+    return tuple(unique)
 
 
 def _clean_path(value: object) -> bool:
@@ -197,6 +202,7 @@ class PosixProbe:
         self._open = os.open
         self._close = os.close
         self._geteuid = getattr(os, "geteuid", lambda: -1)
+        self._getuid = getattr(os, "getuid", lambda: -1)
         self._cap_eff = self._read_cap_eff
         self._ioctl = self._call_ioctl
         self._flock = self._call_flock
@@ -217,8 +223,8 @@ class PosixProbe:
             return None
 
     @staticmethod
-    def _status_effective_uid(proc_dir: str) -> int | None:
-        """讀取程序 status 的 Uid 第二欄；缺欄或格式不符時不可用來排除。"""
+    def _status_uids(proc_dir: str) -> tuple[int, int, int, int] | None:
+        """讀取程序 status 的 real、effective、saved 與 fs UID。"""
         try:
             lines = Path(proc_dir, "status").read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeError):
@@ -232,7 +238,7 @@ class PosixProbe:
             return None
         if any(value < 0 for value in values):
             return None
-        return values[1]
+        return values[0], values[1], values[2], values[3]
 
     @staticmethod
     def _call_ioctl(fd: int, request: int, arg: object = 0, mutate: bool = True) -> object:
@@ -436,13 +442,20 @@ class PosixProbe:
             if matched:
                 found.add(pid)
             elif exe_unreadable:
-                effective_uid = self._status_effective_uid(proc_dir)
                 try:
                     current_euid = self._geteuid()
-                except OSError:
+                    current_ruid = self._getuid()
+                except (AttributeError, OSError, TypeError, ValueError):
                     current_euid = None
-                if effective_uid is None or current_euid is None or effective_uid == current_euid:
+                    current_ruid = None
+                # Root 可啟動任意 UID 的程序；非 root 時也只有四欄都與 harness
+                # 的 effective／real UID 不同，才能排除這個映像不可讀的候選程序。
+                if current_euid == 0 or current_euid is None or current_ruid is None:
                     unreadable = True
+                else:
+                    process_uids = self._status_uids(proc_dir)
+                    if process_uids is None or any(uid in (current_euid, current_ruid) for uid in process_uids):
+                        unreadable = True
             elif (
                 (cmdline_unreadable and (exe_missing or self._is_script_interpreter(exe_path)))
                 or script_argument_unresolved
@@ -997,13 +1010,41 @@ def capture_pre_stop(
     clock: Callable[[], float] = time.monotonic,
 ) -> PreStopSnapshot:
     """在停止 A 前取得程序樹與需釋放資源的快照。"""
-    if endpoint is not None and not _valid_endpoint(endpoint):
-        raise _release_unconfirmed(f"daemon status 的端點路徑不合法：{endpoint}")
-    endpoints = _unique(((endpoint,) if endpoint is not None else ()) + tuple(spec.endpoints))
+    if endpoint is None:
+        if not spec.endpoints:
+            raise _release_unconfirmed("daemon status 沒有可信的端點查詢目標")
+        status_endpoint = spec.endpoints[0]
+    else:
+        status_endpoint = endpoint
+
+    if not _valid_endpoint(status_endpoint):
+        raise _release_unconfirmed(f"daemon status 的端點路徑不合法：{status_endpoint}")
+    for item in spec.endpoints:
+        if not _valid_endpoint(item):
+            raise _release_unconfirmed(f"daemon status 的端點路徑不合法：{item}")
+    for path in spec.device_paths:
+        if not _valid_device_path(path):
+            raise _release_unconfirmed(f"daemon status 正向對照裝置路徑不合法：{path}")
+    for path in spec.lock_paths:
+        if not _valid_lock_path(path):
+            raise _release_unconfirmed(f"daemon status 正向對照鎖路徑不合法：{path}")
+
+    endpoints = _unique((status_endpoint,) + tuple(spec.endpoints))
+
+    if os.name != "nt":
+        launch_paths = (("daemon_exe", daemon_exe),) + tuple(("entry_scripts", path) for path in entry_scripts)
+        for label, candidate in launch_paths:
+            try:
+                mode = Path(candidate).stat().st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _release_unconfirmed(f"無法確認啟動鏈 {label} 的 setuid/setgid 位元：{candidate}: {exc}") from exc
+            if mode & (stat.S_ISUID | stat.S_ISGID):
+                raise _release_unconfirmed(f"啟動鏈 {label} 帶有 setuid/setgid 位元，無法安全排除 UID 切換：{candidate}")
 
     argv = [str(cli_exe)]
-    if endpoint is not None:
-        argv.extend(("--endpoint", endpoint))
+    argv.extend(("--endpoint", status_endpoint))
     argv.extend(("daemon", "status"))
     try:
         result = run(argv, env=env, timeout=status_timeout_s)

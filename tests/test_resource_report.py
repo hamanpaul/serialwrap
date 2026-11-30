@@ -488,8 +488,8 @@ def test_windows_com_never_counted_without_device(tmp_path: Path) -> None:
         "tests/test_spike1_remaining.py",
         # Stage 0 UART exclusive 案例開啟並檢查 SW_TEST_COM_PAIR 的 Windows COM handle。
         "tests/test_stage0_uart_exclusive.py",
-        # P9-T4（BO-P9-15）：子程序以 CreateFileW share=0 獨占 SW_TEST_COM_PAIR 的 COMa，WindowsProbe 以真實
-        # CreateFileW 驗證 ERROR_ACCESS_DENIED；缺 pair 時 conftest skip，不計為 passed。
+        # P9-T4（BO-P9-15）：真 COM 測試在 TestRealComPair，以 CreateFileW 驗證獨占；格式檢查在
+        # TestComPairFormat（core_portable／memory_only），不開 COM。
         "tests/test_stage3_release_check_windows_com.py",
     }
     users: set[str] = set()

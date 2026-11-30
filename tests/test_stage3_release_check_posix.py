@@ -23,12 +23,14 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -239,18 +241,43 @@ def test_posix_pids_by_exe_unreadable_exe_same_uid_is_unknown(tmp_path: Path, mo
 
 
 def test_posix_pids_by_exe_unreadable_exe_different_uid_is_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    different_uid = os.geteuid() + 1
-    probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch, status_euid=different_uid)
+    different_uid = 2000
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch, status_euid=different_uid)
+    (process / "status").write_text(
+        f"Name:\tdaemon\nUid:\t{different_uid} {different_uid} {different_uid} {different_uid}\n", encoding="utf-8"
+    )
+    probe._geteuid = lambda: 1000
+    probe._getuid = lambda: 1000
     assert probe.pids_by_exe(("/expected/daemon",)) == ()
 
 
-def test_posix_pids_by_exe_uses_effective_uid_column_for_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    real_uid = os.geteuid()
-    effective_uid = real_uid + 1
-    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch, status_euid=effective_uid)
+def test_posix_pids_by_exe_does_not_exclude_setuid_process_with_matching_real_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
     (process / "status").write_text(
-        f"Name:\tdaemon\nUid:\t{real_uid} {effective_uid} {real_uid} {real_uid}\n", encoding="utf-8"
+        "Name:\tdaemon\nUid:\t1000 0 0 0\n", encoding="utf-8"
     )
+    probe._geteuid = lambda: 1000
+    probe._getuid = lambda: 1000
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+
+
+def test_posix_pids_by_exe_root_harness_cannot_exclude_different_uid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    (process / "status").write_text("Name:\tdaemon\nUid:\t1000 1000 1000 1000\n", encoding="utf-8")
+    probe._geteuid = lambda: 0
+    probe._getuid = lambda: 0
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+
+
+def test_posix_pids_by_exe_excludes_only_when_all_four_uids_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    (process / "status").write_text("Name:\tdaemon\nUid:\t2000 2001 2002 2003\n", encoding="utf-8")
+    probe._geteuid = lambda: 1000
+    probe._getuid = lambda: 1001
     assert probe.pids_by_exe(("/expected/daemon",)) == ()
 
 
@@ -268,6 +295,65 @@ def test_posix_pids_by_exe_unreadable_exe_and_status_is_unknown(tmp_path: Path, 
 def test_posix_pids_by_exe_unreadable_exe_matching_cmdline_is_included(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     probe, _ = _make_unreadable_exe_process(tmp_path, monkeypatch)
     assert probe.pids_by_exe(("/opt/daemon",)) == (321,)
+
+
+@pytest.mark.parametrize(
+    ("launch_path", "mode_bit", "mode_name"),
+    [
+        ("daemon_exe", stat.S_ISUID, "setuid"),
+        ("entry_script", stat.S_ISGID, "setgid"),
+    ],
+    ids=["daemon-exe-setuid", "entry-script-setgid"],
+)
+def test_posix_capture_pre_stop_rejects_privilege_switching_launch_path(
+    tmp_path: Path,
+    launch_path: str,
+    mode_bit: int,
+    mode_name: str,
+):
+    launch_file = tmp_path / "serialwrapd"
+    launch_file.write_text("launch target\n", encoding="utf-8")
+    try:
+        launch_file.chmod(0o755 | mode_bit)
+    except OSError as exc:
+        pytest.skip(f"暫存檔案系統無法設定 {mode_name} 位元：{exc}")
+    if not launch_file.stat().st_mode & mode_bit:
+        pytest.skip(f"暫存檔案系統無法保留 {mode_name} 位元")
+
+    endpoint = "tcp://127.0.0.1:48700"
+    fake_probe = importlib.import_module("stage3_fakes").FakeProbe(
+        endpoint={endpoint: [True]}, descendants={55: [()]}, images={55: [()]}
+    )
+    run_calls: list[list[str]] = []
+
+    def runner(argv: Any, **_kwargs: Any) -> Any:
+        run_calls.append(list(argv))
+        return SimpleNamespace(rc=0, stdout='{"ok":true,"pid":55,"running":true}', stderr="", timed_out=False)
+
+    release_check = _rc()
+    spec = importlib.import_module("tools.stage3.ab_manifest").ReleaseSpec(
+        timeout_s=1.0,
+        poll_s=0.1,
+        endpoints=(endpoint,),
+        device_paths=(),
+        lock_paths=(),
+        device_open_probe=False,
+        accept_unreadable_holders=False,
+    )
+    daemon_exe = launch_file if launch_path == "daemon_exe" else Path("/bundle/bin/serialwrapd")
+    entry_scripts = (str(launch_file),) if launch_path == "entry_script" else ()
+    harness_error = importlib.import_module("tools.stage3.reason_codes").HarnessError
+    with pytest.raises(harness_error, match="setuid|setgid"):
+        release_check.capture_pre_stop(
+            Path("/bundle/bin/serialwrap"),
+            {},
+            spec,
+            daemon_exe=daemon_exe,
+            entry_scripts=entry_scripts,
+            probe=fake_probe,
+            run=runner,
+        )
+    assert run_calls == []
 
 
 @pytest.mark.parametrize(

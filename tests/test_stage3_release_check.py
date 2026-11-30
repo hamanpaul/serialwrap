@@ -600,8 +600,54 @@ def test_capture_pre_stop_default_status_timeout_is_15s():
         Path("/bundle/bin/serialwrap"), {}, _spec(),
         daemon_exe=Path("/bundle/bin/serialwrapd"), probe=_BareProbe(endpoint=True, lock=False), run=runner,
     )
-    assert calls[0]["argv"] == [str(Path("/bundle/bin/serialwrap")), "daemon", "status"]
+    assert calls[0]["argv"] == [
+        str(Path("/bundle/bin/serialwrap")), "--endpoint", SOCK, "daemon", "status"
+    ]
     assert calls[0]["timeout"] == 15.0
+
+
+def test_capture_pre_stop_defaults_status_endpoint_to_first_spec_endpoint():
+    """CLI 預設可能是 4001；spec 指向 4002 時 status 與正向對照都固定查 4002。"""
+    endpoint = "tcp://127.0.0.1:4002"
+    calls: list[dict[str, Any]] = []
+
+    def runner(argv: Any, **kwargs: Any) -> Any:
+        calls.append({"argv": list(argv), **kwargs})
+        return _cmd_result(0, RUNNING_55)
+
+    probe = _fakes().FakeProbe(
+        endpoint={endpoint: [True]},
+        descendants={55: [()]},
+        images={55: [()]},
+    )
+    snap = _rc().capture_pre_stop(
+        Path("/bundle/bin/serialwrap"), {}, _spec(endpoints=(endpoint,)),
+        daemon_exe=Path("/bundle/bin/serialwrapd"), probe=probe, run=runner,
+    )
+    assert calls[0]["argv"] == [
+        str(Path("/bundle/bin/serialwrap")), "--endpoint", endpoint, "daemon", "status"
+    ]
+    assert [call for call in probe.calls if call[0] == "endpoint"] == [("endpoint", endpoint)]
+    assert snap.endpoints == (endpoint,)
+
+
+def test_capture_pre_stop_default_status_endpoint_still_occupied_blocks_stop():
+    endpoint = "tcp://127.0.0.1:4002"
+    calls: list[list[str]] = []
+
+    def runner(argv: Any, **_kwargs: Any) -> Any:
+        calls.append(list(argv))
+        return _cmd_result(2, SOCKET_ERROR_REFUSED)
+
+    probe = _fakes().FakeProbe(endpoint={endpoint: [True]})
+    _raises_unconfirmed(
+        lambda: _rc().capture_pre_stop(
+            Path("/bundle/bin/serialwrap"), {}, _spec(endpoints=(endpoint,)),
+            daemon_exe=Path("/bundle/bin/serialwrapd"), probe=probe, run=runner,
+        ),
+        match=endpoint,
+    )
+    assert calls == [[str(Path("/bundle/bin/serialwrap")), "--endpoint", endpoint, "daemon", "status"]]
 
 
 def test_capture_pre_stop_argv_has_no_cli_timeout_flag():
@@ -674,6 +720,31 @@ def test_capture_pre_stop_positive_control_passes_with_live_resources():
     assert snap.daemon_pid == 55 and snap.lock_paths == (LOCK,) and snap.endpoints == (SOCK,)
 
 
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        ("endpoints", ("", SOCK)),
+        ("device_paths", ("", "/dev/ttyX")),
+        ("lock_paths", ("", LOCK)),
+    ],
+    ids=["endpoint", "device", "lock"],
+)
+def test_capture_pre_stop_rejects_empty_resource_path_before_positive_control(field: str, values: tuple[str, ...]):
+    probe = _fakes().FakeProbe(
+        endpoint={SOCK: [True]},
+        lock={LOCK: [False]},
+        descendants={55: [()]},
+        images={55: [()]},
+    )
+    _raises_unconfirmed(
+        lambda: _capture(
+            _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""}),
+            spec=_spec(**{field: values}),
+            probe=probe,
+        )
+    )
+
+
 def test_capture_pre_stop_actual_endpoint_is_protected_when_spec_has_none():
     actual = "tcp://127.0.0.1:48700"
     runner = _runner({"rc": 0, "stdout": RUNNING_55, "stderr": ""})
@@ -715,6 +786,7 @@ def test_capture_pre_stop_known_daemon_requires_endpoint_for_positive_control():
         lambda: _capture(runner, spec=_spec(endpoints=()), endpoint=None, probe=_BareProbe()),
         match="端點",
     )
+    assert runner.calls == []
 
 
 @pytest.mark.parametrize("endpoint", ["tcp://[bad:123", "tcp://[::1", "tcp://[zz::1]:80"])
@@ -817,6 +889,21 @@ def test_snapshot_from_empty_endpoints_lists_is_valid(tmp_path: Path):
     snap = _rc().snapshot_from_endpoints(path, _spec(endpoints=()), match_paths=("/bundle/bin/serialwrapd",))
     assert snap.endpoints == snap.device_paths == snap.lock_paths == ()
     assert snap.evidence_gaps == ()
+
+
+@pytest.mark.parametrize(
+    ("field", "check_name"),
+    [("endpoints", "endpoint"), ("device_paths", "device_holders"), ("lock_paths", "lock")],
+    ids=["endpoint", "device", "lock"],
+)
+def test_snapshot_from_empty_spec_resource_stays_unknown(tmp_path: Path, field: str, check_name: str):
+    path = _endpoints_json(tmp_path, {"endpoints": [], "device_paths": [], "lock_paths": []})
+    spec = _spec(**{field: ("",)})
+    snap = _rc().snapshot_from_endpoints(path, spec, match_paths=(DAEMON_EXE,))
+    assert getattr(snap, field) == ("",)
+    result = _verify(snap, spec, _fakes().FakeProbe())
+    assert result.released is False
+    assert ("", "unknown") in _outcomes(result, check_name)
 
 
 def test_snapshot_from_none_endpoints_is_an_unknown_gap():
