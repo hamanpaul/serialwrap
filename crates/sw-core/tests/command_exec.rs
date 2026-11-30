@@ -3434,10 +3434,17 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
         "設定順序的第一鍵必須是 CTRL_D，且 writer 尚在此鍵的 report 等待中"
     );
     assert!(!is_done(&h, &id), "第一鍵 writer 尚未回報，OpRunner 不得已收尾");
-    assert!(
-        h.rx.timeout_rescue_gate_available_for_test(),
-        "CTRL_D 入列後、writer report 尚未返回時就必須釋放 rescue guard"
+    // OpRunner 在入列後才釋放 guard，writer 可能先一步卡在 BlockForever；以有界等待觀察釋放。
+    // writer 在整段等待期間都卡住（report 未返回），所以仍證明「report 返回前就釋放」。
+    wait_until("CTRL_D 入列後、writer report 尚未返回時就必須釋放 rescue guard", || {
+        h.rx.timeout_rescue_gate_available_for_test()
+    });
+    assert_eq!(
+        h.dev.tx_since(tx_start),
+        b"cat\n\x04",
+        "等待 guard 釋放期間 writer 仍卡在第一鍵，不得送出後續救援鍵"
     );
+    assert!(!is_done(&h, &id), "等待 guard 釋放期間 writer 仍未回報，OpRunner 不得已收尾");
     assert_eq!(
         enqueue_rx.recv_timeout(Duration::from_secs(5)).expect("第一救援鍵入列").0,
         sw_core::tx_writer::TxClass::SystemRecoverKey

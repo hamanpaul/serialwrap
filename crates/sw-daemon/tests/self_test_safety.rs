@@ -420,6 +420,22 @@ fn rpc_probe_printed_marker_then_nonzero_rc_does_not_confirm_ready() {
     );
 }
 
+/// `rpc_probe_evidence_reports_failure_scenarios_and_pending_state` 各情境的 DUT 回覆。
+fn scenario_response(scenario: usize, tx: &[u8], nonce: &str, marker_nonce: &str) -> Vec<u8> {
+    match scenario {
+        // 完整實際 TX 回顯不能把 printf 格式字串當執行標記。
+        0 => tx.to_vec(),
+        // marker 有完整行界，但 marker 後沒有 prompt。
+        1 => format!("__SW_ST_{marker_nonce}_OK__\r\n").into_bytes(),
+        // nonce 回顯後，執行標記被其他輸出插斷，並帶有 prompt。
+        2 => format!("__READY__{nonce}\r\n__SW_ST_{marker_nonce}_\r\nnoise_OK__\r\nroot@t:/# ")
+            .into_bytes(),
+        // marker 前後雜訊不影響完整 marker 與後續 prompt。
+        _ => format!("noise before\r\n__SW_ST_{marker_nonce}_OK__\r\nnoise after\r\nroot@t:/# ")
+            .into_bytes(),
+    }
+}
+
 #[test]
 fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
     for scenario in [0, 1, 2, 3] {
@@ -433,6 +449,29 @@ fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
             "驗收前置必須是 READY reconfirm pending，而不是只記錄 READY 初值"
         );
         let tx_start = dev.tx_len();
+        let snapshot_before = rx_snapshot_len(&rig);
+        // DUT 回覆在完整 probe 行寫出的當下觸發（同 rpc_newline_prefixed_prompt_after_marker_confirms_ready）：
+        // 測試執行緒觀察 TX 後才補推 RX，排程延遲可能耗盡 0.5 秒的 probe 視窗。
+        let replied_chars = Arc::new(std::sync::Mutex::new(None::<u64>));
+        let replied_chars_in_reply = Arc::clone(&replied_chars);
+        dev.on_tx_match(
+            r"__SW_ST_",
+            Box::new(move |line: &[u8]| {
+                let tx_text = String::from_utf8_lossy(line).into_owned();
+                let nonce = tx_text
+                    .split("__READY__")
+                    .nth(1)
+                    .unwrap_or("")
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .collect::<String>();
+                let marker_nonce = framework_marker_nonce_from_tx(&tx_text);
+                let response = scenario_response(scenario, line, &nonce, &marker_nonce);
+                *replied_chars_in_reply.lock().unwrap() =
+                    Some(String::from_utf8_lossy(&response).chars().count() as u64);
+                response
+            }),
+        );
         let rpc_rig = Arc::clone(&rig);
         let handle = thread::spawn(move || {
             rpc_rig.call(
@@ -462,29 +501,11 @@ fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
         );
         assert_eq!(tx_text, expected_tx, "測試 DUT 只依完整 shell 框架回覆");
         assert!(!tx_text.contains(&format!("__SW_ST_{marker_nonce}_OK__")));
-
-        let response = match scenario {
-            // 完整實際 TX 回顯不能把 printf 格式字串當執行標記。
-            0 => tx.clone(),
-            // marker 有完整行界，但 marker 後沒有 prompt。
-            1 => format!("__SW_ST_{marker_nonce}_OK__\r\n").into_bytes(),
-            // nonce 回顯後，執行標記被其他輸出插斷，並帶有 prompt。
-            2 => format!("__READY__{nonce}\r\n__SW_ST_{marker_nonce}_\r\nnoise_OK__\r\nroot@t:/# ")
-                .into_bytes(),
-            // marker 前後雜訊不影響完整 marker 與後續 prompt。
-            _ => {
-                format!("noise before\r\n__SW_ST_{marker_nonce}_OK__\r\nnoise after\r\nroot@t:/# ")
-                    .into_bytes()
-            }
-        };
-        let rx_before = rx_window_bytes(&rig);
-        push_rpc_rx_and_wait(
-            &rig,
-            dev,
-            &response,
-            rx_before,
-            "RPC reader 已把完整情境回應寫入 RX snapshot",
-        );
+        wait_for("DUT 已依完整 probe 行回覆", || replied_chars.lock().unwrap().is_some());
+        let expected_snapshot = snapshot_before + replied_chars.lock().unwrap().unwrap_or(0);
+        wait_for("RPC reader 已把完整情境回應寫入 RX snapshot", || {
+            rx_snapshot_len(&rig) >= expected_snapshot
+        });
 
         let expected = match scenario {
             0 | 2 => [true, false, false, false],
