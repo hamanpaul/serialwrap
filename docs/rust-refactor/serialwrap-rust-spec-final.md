@@ -554,6 +554,7 @@ Mailbox 必須防止 RX flood 餓死停止、取消、Lease 到期與 Drain 回�
 | 狀態／事件 | 必要 guard 與副作用 | 結果 |
 |---|---|---|
 | `DETACHED`＋有效裝置出現 | 通過裝置選取與獨占；建立新 worker | `ATTACHING` |
+| `DETACHED`＋`ATTACH_FAILED:FileNotFoundError` | 只限裝置仍在 manager 清單時；沿用 reprobe 預算與 2／4／8／15 秒退避，最多再試 10 次。保留 quiet、RX idle、released、boot evidence、關閉／custody／retired 與 frozen 等既有 guard；guard 擋下不消耗次數。有效人工 attach／recover／device.attach 或成功進 `READY` 才重置共用預算。其他 `ATTACH_FAILED` 原因不納入。 | 重新排程時維持 `DETACHED`；開埠時 `ATTACHING` 並走既有 login。耗盡後留在 `DETACHED`、保留錯誤與 `reprobe_exhausted`，提示人工 attach／recover；無硬 deadline（BC-12，Rust-only） |
 | `DETACHED`／`ATTACHING`＋一般命令 | 尚未具命令能力 | `SESSION_NOT_READY` |
 | 活躍態＋BootBannerDetected | 核對連線；啟動 Quiet、更新 `fsm_gen`、設 Reconfirm pending、失效舊 DeferredBuffer | 保持對外基本狀態，掛載 Gate |
 | Quiet／Reconfirm pending＋一般命令／FileTransfer | 拒絕入列或拒絕尚未開始的寫入 | `AUTOBOOT_QUIET` 與 `retry_after_s` |
@@ -879,6 +880,8 @@ WAL range 的 `truncated=true` 表示仍有下一頁，不代表遺失；比較�
 | `CREDENTIALS_UNRESOLVED` | session 的 `last_error`；由 `login_fsm` 回傳，`session_manager` 進入相應終態時設定 | 登入終態，不自動重探；不得對 login prompt 送空帳密 | 補齊帳密後，由使用者明確執行 `session attach`、`recover`，或重啟 daemon 重新進入流程 | 進入該終態時一次性 log＋WAL 警告；外部驗證未送空帳密、等待不會自動重探，並驗證手動恢復 |
 
 本表的「一次性」指一次進入該終態的處理，不代表 daemon 永久只能記錄一次；再次經明確恢復後重新遇到同一終態，依既有凍結行為處理。
+
+**0.5.1 Rust-only 差異（BC-11）**：`PROMPT_UNAVAILABLE` 的錯誤碼、`ATTACHED` 狀態及自動重探資格不變。只有真正 probe 已送出且失敗、該次 probe 前後 raw RX 計數皆為零，並且 session 自 attach 起沒有 RX 歷史時，Rust 才附方向提示；取消或 TX 拒絕不附提示。Python 0.4.x 基線與既有 Python golden 維持 `null`，不得宣稱兩者 detail 逐字相同。
 
 `CREDENTIALS_UNRESOLVED`：
 

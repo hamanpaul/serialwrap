@@ -33,6 +33,46 @@ Windows 版 doctor 檢查：`python`／`pyyaml`／`pyserial`／exe 是否在 PAT
 `supervision_mode`／daemon endpoint 是否可連／SERIALCOMM COM 裝置列舉
 （藍牙 COM 自動排除）。
 
+安裝新版本或升級時，從該版 bundle 的 `versions\<版本>\bin\serialwrap.exe`
+執行 `setup`。setup 會先確認 RPC 埠可 bind，再寫入設定與監管工作。
+升級前先關閉所有透過 serialwrap 附加的互動 console；只要有忙碌 session，setup
+仍回 `SESSION_BUSY`，並列出各 session 的原因與建議處置。
+本機管理 endpoint 優先序為明確 `--endpoint`／`--socket`、
+`SERIALWRAP_ENDPOINT`／`SERIALWRAP_TCP_PORT`、`config.yaml` 的
+`socket_path`、內建預設；TCP endpoint 僅接受 loopback。若只有內建預設
+`48700` 無法 bind，setup 會由低到高搜尋 `48701` 至 `49151`，將找到的埠
+寫回 `socket_path`，並讓 daemon 與工作排程器使用該 endpoint。明確指定的
+埠無法 bind 時不會自動改埠。以
+`netsh int ipv4 show excludedportrange protocol=tcp` 查詢保留區間；依 setup
+提示修改 `socket_path` 或 `SERIALWRAP_TCP_PORT` 後重試。update、rollback 與
+supervision-mode set 會保留已選定的 `socket_path`。
+
+每次 bundle `setup`／update 都依當下的 HKCU 使用者 `Path` 值與登錄型別重新計算，
+把固定安裝根的 `bin` 排在 PATH 最前及其他含 `serialwrap.exe` 的目錄之前，保留其他項目與
+登錄型別；不改 System PATH，也不刪除舊安裝或舊 exe。第一次實際調整前，會在
+安裝根的 `user-path-original.json` 記錄原始值與登錄型別，後續不覆寫；發生調整時
+setup 輸出調整內容與紀錄檔位置。stderr 會列出排在後面的舊安裝路徑；請關閉並重新開啟
+終端，讓新 PATH 生效。`setup --rollback` 只切換安裝檔案，不修改 User PATH。
+PATH 寫入或 `WM_SETTINGCHANGE` 廣播失敗時，bundle 安裝仍完成，會回報
+`user_path_update_failed` 並提示重新執行 `serialwrap setup`。
+
+手動還原原始 User PATH 時，在 PowerShell 執行下列程式，將 `$installRoot` 設為
+實際安裝根。它會依備份的 `present` 還原或移除 `HKCU\Environment\Path`，並依
+`expandable` 還原 `REG_EXPAND_SZ` 或 `REG_SZ` 登錄型別；完成後登出再登入 Windows。
+
+```powershell
+$installRoot = 'C:\Users\<user>\AppData\Local\serialwrap'
+$backup = Get-Content (Join-Path $installRoot 'user-path-original.json') -Raw | ConvertFrom-Json
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+if ($backup.present) {
+  $kind = if ($backup.expandable) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+  $key.SetValue('Path', [string]$backup.value, $kind)
+} else {
+  $key.DeleteValue('Path', $false)
+}
+$key.Close()
+```
+
 Rust 0.5.1 的 `profile_template_fields` 是 Rust-only advisory：比較出貨資產與單一線上
 `profiles/default.yaml` 的共同 template 頂層 key 是否存在，不比較值或巢狀欄位。結果為
 `matched`、`missing_fields`、`not_materialized`、`unavailable` 或 `no_common_templates`；
@@ -53,6 +93,8 @@ serialwrap daemon start
 
 - 預設 bind `tcp://127.0.0.1:48700`（loopback RPC；可用環境變數
   `SERIALWRAP_TCP_PORT` 或 `SERIALWRAP_ENDPOINT` 覆寫）。
+- `setup`／`service stop`／`restart` 與 daemon 管理命令會依共用 endpoint 優先序讀取 config；非 loopback TCP 不作為本機停機目標。
+- setup 的 health ping 逾時會再檢查 singleton lock：鎖持有時不會啟動第二個 daemon，鎖可取得並釋放時才按 daemon 未執行處理。daemon 執行期埠 bind 失敗會提示查詢 Windows 保留區間並修改設定，不會自動換埠。
 - 冪等：已有健康 daemon 時回 `already_running`，不會多開。
 - daemon 以 detached 模式啟動，關閉目前的終端機視窗不會殺掉它。
 - 停止：`serialwrap daemon stop`；狀態：`serialwrap daemon status`。
@@ -78,6 +120,12 @@ serialwrap cmd submit --selector COM0 --cmd "cat /proc/version" --source agent:d
 > `session self-test` 在忙碌狀態時會被動回覆：一般前景操作、有效 queue、login／recover 或進行中的 background capture 回 `SESSION_BUSY`；有效 agent interactive lease 回 `SESSION_INTERACTIVE_BUSY`。回應的 `recommended_action` 為 `wait`，不送 probe、不新增 UART TX、不 suspend human、不確認 ready，也不清除 readiness pending。忙碌不代表故障。等前景工作或 capture 結束後重跑即可；也可依既有規則由下一個命令終結 capture。
 
 Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，`cmd submit` 會以命令 UTF-8 位元組數檢查單行上限；超過時回 `CMD_TOO_LONG`，`limit` 為 profile 值，命令不入列且不送 UART。此限制套用所有 `cmd submit` mode；human console 的整行輸入不套用。未設定上限時行為不變。
+
+### Dynamic session alias
+
+- `serialwrap alias set --session-id <session_id> --alias <name>` 設定 session 自訂名稱；`serialwrap alias assign --by-id <COM 名稱> --alias <name>` 將名稱綁到實體 COM 對應的 by-id。
+- Alias 優先序是 by-id 自訂名稱、session 自訂名稱、自動 `<template>+<number>`。dynamic／pin session 的有效名稱會跨 daemon restart 與 pin template 切換保留。
+- Selector 只接受有效 alias、session ID 或 serialwrap 的邏輯 COM（如 `COM0`）。用 `serialwrap alias list` 查看 `effective` 與 `conflict`；同名衝突時先登錄者保留名稱，後續 session 使用自動 alias。YAML `targets` 維持 YAML alias。
 
 ## 4. Profile 設定
 
@@ -346,7 +394,7 @@ serialwrap device attach --selector COM0
 <!-- BEGIN: generated-fact marker="session-last-errors" -->
 | last_error | 終態 | 自動重探 | 意義 | Agent 處置 |
 |---|---|---|---|---|
-| `ATTACH_FAILED:*` | 非終態 | 不自動重探 | attach 過程中 bridge 啟動或 probe 拋出例外，session 回到 DETACHED；實際值為 ATTACH_FAILED:<例外類別名> | 確認 UART 裝置可開啟（權限與是否被其他程式占用）後以 session attach 重試；反覆發生時查看 daemon 日誌 |
+| `ATTACH_FAILED:*` | 非終態 | 僅 DETACHED 自動重探 | Python 0.4.x 基線中，attach 過程的例外會使 session 回到 DETACHED，實際值為 ATTACH_FAILED:<例外類別名>。Rust 0.5.1 僅在裝置仍於清單、狀態為 DETACHED 且值精確等於 ATTACH_FAILED:FileNotFoundError 時自動重試；其他 ATTACH_FAILED 變體不因本項取得重試資格 | Rust 0.5.1 對仍在清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 的 DETACHED session，沿既有 reprobe 預算最多自動重試 10 次；耗盡後或其他錯誤時，以 session attach 或 session recover 人工介入。Python 0.4.x 不具此自動重試 |
 | `BCM_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 bcm 時等待 BCM CLI 提示（>）逾時 | 檢查 profile 的 prompt_regex 與 timeout_s（bcm 建議 15 秒以上）後以 session attach 重試；裝置未回應時先排除線材與 USB 問題 |
 | `BOOTLOADER_STUCK` | 終態 | 不自動重探 | ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探 | 以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程 |
 | `BRIDGE_DOWN:*` | 非終態 | 不自動重探 | UART 讀取或 select 失敗，bridge 已斷，session 轉為 DETACHED；實際值為 BRIDGE_DOWN:<reason> | 以 session list 確認裝置在線後執行 session attach 或 session recover；裝置不在線時先排除線材或 USB 問題 |
@@ -354,7 +402,7 @@ serialwrap device attach --selector COM0
 | `CONSOLE_UNLOCK_BOOTLOADER` | 終態 | 不自動重探 | console_unlock 步驟遇到 CFE 或 bootloader 提示，不送 secret 並停止後續 TX；空行 probe 之前判定者為零 TX，之後判定者該處之前已送出一次空行 probe | 以 interactive-open --allow-attached 手動進入 bootloader 處理，完成後以 session attach 重試 |
 | `CONSOLE_UNLOCK_IDLE_TIMEOUT` | 終態 | 不自動重探 | console_unlock 等待 RX 閒置逾時（console 持續有輸出，未能靜默）；從未送出 secret。空行 probe 之前判定者為零 TX，之後判定者該處之前已送出一次空行 probe（已有 TX，仍未送 secret） | 等待 console 靜默後以 session attach 重試；若 console 持續輸出，先排查 RX 洪水（RX_FLOOD） |
 | `CONSOLE_UNLOCK_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | 送出 console_unlock secret 後等不到 prompt（逾時） | 此值具自動重探資格；若持續出現，以 session self-test 排查 console 狀態 |
-| `CREDENTIALS_UNRESOLVED` | 終態 | 不自動重探 | profile 宣告了帳密來源（user_env、pass_env 或 env_file）但解析為空（env_file 缺失、不可讀或缺 key）；屬登入終態，daemon 不對 login prompt 送空帳密，也不自動重探 | 不要反覆 recover 或 attach；告知使用者補齊 profile 宣告的帳密來源後，再手動 session attach 或 session recover；WARNING 與 WAL 警告會列出實際解析的路徑與原因（不含帳密值） |
+| `CREDENTIALS_UNRESOLVED` | 終態 | 不自動重探 | profile 宣告的登入／解鎖帳密來源（user_env、pass_env、env_file 或 console_unlock_env）解析為空（env_file 缺失、不可讀或缺 key）；Python 0.4.x 維持原終態。Rust console_unlock profile 僅在缺 secret 且沒有目前合格 shell prompt 證據時維持此終態，仍零 TX | 不要反覆 recover 或 attach。補齊宣告的帳密來源後再手動 session attach/recover；Rust console_unlock 缺 secret 時，若 human 已解鎖且 prompt 可見，可手動 attach/recover 讓 daemon 驗證 READY；若 prompt 尚未出現，先由 human console 送 Enter，再手動 attach/recover。沒有 prompt 時不會自動送空行或重探；WARNING 與 WAL 警告不含帳密值 |
 | `DEVICE_NOT_FOUND` | 非終態 | 不自動重探 | bind 或 attach 時 device_by_id 不在目前裝置清單中 | 以 device list 確認裝置已接上，接上後以 session attach 重試 |
 | `DEVICE_REBOUND_REQUIRED` | 非終態 | 不自動重探 | 同一 device_by_id 的裝置 real_path 改變（rebound），session 轉為 DETACHED | 確認新裝置節點正確後以 session attach 重新附掛；若 session 未自動恢復，手動 attach |
 | `DEVICE_REMOVED` | 非終態 | 不自動重探 | 裝置自 /dev 消失，session 轉為 DETACHED | 確認裝置重新接上後會自動附掛；若未自動恢復，以 session attach 重試 |
@@ -366,7 +414,7 @@ serialwrap device attach --selector COM0
 | `PASS_ENV_REQUIRED` | 終態 | 不自動重探 | profile 設定了 user_env 但缺 pass_env，login 與 password 提示皆出現 | 在 profile 補上 pass_env 設定後，以 session attach 重試 |
 | `POST_LOGIN_CMD_TIMEOUT` | 終態 | 不自動重探 | 登入成功後執行 post_login_cmd 逾時 | 檢查 profile 的 post_login_cmd 與 timeout_s（bcm 切換 shell 的情境建議加大）後，以 session attach 重試 |
 | `PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | Rust 0.5.1：命令逾時未達完成條件，設定的 timeout_recovery_keys 未恢復 prompt、清單為空，或 boot quiet 期間略過救援鍵時，session 轉為 ATTACHED；passthrough 仍維持 READY | 依 profile 的 timeout_recovery_keys 檢查救援鍵設定；逾期未恢復時以 session recover 或 console attach 檢查 target 狀態 |
-| `PROMPT_UNAVAILABLE` | 非終態 | 僅 ATTACHED 自動重探 | attach 後 prompt 不可用（開機窗或 probe 未見 prompt） | attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察 |
+| `PROMPT_UNAVAILABLE` | 非終態 | 僅 ATTACHED 自動重探 | attach 後 prompt 不可用（開機窗或 probe 未見 prompt） | attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null |
 | `PRPL_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 prpl（其餘未指定者一律歸此）時等待 prompt 逾時 | 此值具自動重探資格；逾期未恢復時檢查 profile 的 prompt_regex 與 timeout_s，並以 session attach 重試 |
 | `READY_NONCE_TIMEOUT` | 終態 | 不自動重探 | READY 確認 nonce 逾時（ready_probe 的回聲未出現） | 檢查 profile 的 ready_probe 設定與 target 是否可執行命令，修正後以 session attach 重試 |
 | `READY_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | ready_probe 之後等不到 prompt（逾時） | 此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex，並以 session attach 重試 |
@@ -381,3 +429,5 @@ serialwrap device attach --selector COM0
 | `TRANSPORT_STALL` | 非終態 | ATTACHED／DETACHED 自動重探 | probe 全程零 RX 且 RX 凍結 30 秒以上，疑似 USB 或 usbip read-endpoint stall；serialwrap 的 recover 與 release+attach 無法自復 | 勿先 power-cycle DUT；以 dmesg 佐證後，依 last_error_detail 的 host 層指令做 USB re-enumeration（authorized 0 然後 1 或 usbipd detach 與 attach） |
 | `USER_ENV_MISSING` | 終態 | 不自動重探 | user_env 指定的帳號環境變數缺漏（目前不可達） | 目前不會由程式回出；若日後遇到，依 user_env 的設定補齊環境變數後以 session attach 重試 |
 <!-- END: generated-fact marker="session-last-errors" -->
+
+Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C／CTRL_D 皆未恢復（或 boot quiet 期間跳過強制按鍵）時，`_transition_to_attached` 會將 session 轉為 ATTACHED。

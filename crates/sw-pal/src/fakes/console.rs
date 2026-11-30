@@ -250,6 +250,11 @@ impl FakeConsoleRef {
         lock(&self.shared.st).written.len()
     }
 
+    /// console hub 尚未讀取的輸入 byte 數，供受控事件順序測試同步使用。
+    pub fn input_pending(&self) -> usize {
+        lock(&self.shared.st).input.len()
+    }
+
     pub fn closed(&self) -> bool {
         lock(&self.shared.st).closed
     }

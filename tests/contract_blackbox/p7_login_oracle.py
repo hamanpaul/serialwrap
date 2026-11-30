@@ -77,8 +77,13 @@ def login_window_problems(
     login_start_seq: int,
     ready_seq: int,
     human_payload: bytes,
+    human_after_ready: bool = False,
 ) -> list[str]:
-    """檢查登入到 READY 的窗口沒有 agent TX，且 human 輸入確實記入 WAL。"""
+    """檢查登入到 READY 的窗口沒有 agent TX，且 human 輸入確實記入 WAL。
+
+    ``human_after_ready``（Rust，BC-20；擁有者 2026-11-30 裁決改寫 OD-86 的 Rust 適用）：登入 run 期間的
+    human 輸入先進 deferred buffer，READY 後補送；此時窗口內不得出現該 human TX，READY 之後須恰記錄一次。
+    """
     window = [row for row in rows if login_start_seq <= _seq(row) <= ready_seq]
     problems: list[str] = []
     for row in rows:
@@ -98,7 +103,18 @@ def login_window_problems(
         if row.get("dir") == "TX" and str(row.get("source", "")).startswith("human:")
         and human_payload in _payload(row)
     ]
-    if not humans:
+    if human_after_ready:
+        if humans:
+            problems.append(f"登入窗口不得送出延後的 human TX（BC-20）：{[_seq(row) for row in humans]}")
+        after = [
+            row for row in rows
+            if _seq(row) > ready_seq and row.get("dir") == "TX"
+            and str(row.get("source", "")).startswith("human:")
+            and human_payload in _payload(row)
+        ]
+        if len(after) != 1:
+            problems.append(f"READY 後須恰記錄一次延後的 human TX：{[_seq(row) for row in after]}（{human_payload!r}）")
+    elif not humans:
         problems.append(f"登入窗口沒有記錄 human TX：{human_payload!r}")
     if any(later[1] < earlier[1] for earlier, later in zip(timed, timed[1:])):
         problems.append(f"登入窗口 WAL mono_ts_ns 倒退：{timed}")
@@ -111,6 +127,7 @@ def assert_login_window(
     login_start_seq: int,
     ready_seq: int,
     human_payload: bytes,
+    human_after_ready: bool = False,
 ) -> None:
     """違反 OD-86 的任一條件即讓案例失敗。"""
     problems = login_window_problems(
@@ -118,5 +135,6 @@ def assert_login_window(
         login_start_seq=login_start_seq,
         ready_seq=ready_seq,
         human_payload=human_payload,
+        human_after_ready=human_after_ready,
     )
     assert not problems, "; ".join(problems)

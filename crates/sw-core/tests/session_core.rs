@@ -268,16 +268,34 @@ fn login_failed_detach_does_not_bump() {
     });
     h.bridge_ok();
     let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+    let now = h.clock.mono_ns();
+    h.rx.append(b"login diagnostic tail", now, epoch, 17);
+    h.rx(b"login diagnostic tail");
+    let old_epoch = h.epoch();
+    let old_generation = h.core.generations().bridge_generation;
     let effs = h.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
         result: LoginOutcome::Failed("LOGIN_PROMPT_TIMEOUT".into()),
         after_rx_seq: None,
     });
-    let (ep, stop) = begin_drain(&effs);
-    h.feed(ControlEvent::WorkerStopped(receipt(ep, stop.0)));
-    assert_eq!(h.core.state(), SessionState::Detached);
-    assert_eq!(h.core.generations().bridge_generation, 0);
+    assert!(
+        !effs.iter().any(|e| matches!(e, Effect::BeginDrain { .. } | Effect::OpenBridge { .. })),
+        "核准的初次 readiness 失敗不得 drain 或重新開埠"
+    );
+    assert_eq!(h.core.state(), SessionState::Attached);
+    assert_eq!(h.epoch(), old_epoch, "必須保留原 bridge epoch");
+    assert_eq!(h.core.generations().bridge_generation, old_generation + 1);
+    assert_eq!(h.public()["last_error"], PyValue::from("LOGIN_PROMPT_TIMEOUT"));
+    assert_eq!(h.public()["last_error_detail"], PyValue::from("login diagnostic tail"));
+    let before = h.tx_order();
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo denied")));
+    assert!(!reply.expect("agent submit 應回覆")["ok"].as_bool().unwrap_or(true));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::StartOp { .. } | Effect::HumanTx { .. })),
+        "ATTACHED 下 agent 請求不得產生 TX"
+    );
+    assert_eq!(h.tx_order(), before, "agent 請求必須零 TX");
 }
 
 #[test]
@@ -1079,6 +1097,7 @@ fn stale_rx_chunk_no_state_effect() {
     let effs = h.data(DataEvent::UartRxChunk {
         epoch: old,
         rx_seq: 1,
+        received_at: 0,
         wal_seq: 1,
         bytes: b"U-Boot 2024.01\r\n".to_vec(),
     });
@@ -1726,6 +1745,7 @@ fn boot_banner_invalidates_old_fsm_and_owner_generations() {
                 source: "agent".into(),
                 cmd_id: None,
                 log: false,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -1941,12 +1961,33 @@ fn console_unlock_env_is_a_credential_source() {
         by_id: DEVICE_BY_ID.into(),
         real_path: REAL_PATH.into(),
     });
-    missing.bridge_ok();
+    let effects = missing.bridge_ok();
+    let (epoch, fsm_gen) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartLogin {
+                epoch,
+                fsm_gen,
+                plan: sw_core::login_fsm::LoginPlan::VerifyUnlockedConsole { .. },
+            } => Some((*epoch, *fsm_gen)),
+            _ => None,
+        })
+        .expect("缺 unlock secret 先啟動被動 prompt 觀察");
+    missing.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::CredentialsUnresolved {
+            reason: "env_file_missing",
+            env_file: "/fake/s21-unlock.env".into(),
+        },
+        after_rx_seq: None,
+    });
     assert_eq!(
         pget(&missing.public(), "last_error"),
         PyValue::from("CREDENTIALS_UNRESOLVED"),
-        "只宣告 console_unlock_env 而缺值時須阻擋 login"
+        "沒有目前合格 prompt 時須收斂帳密終態"
     );
+    assert_eq!(missing.core.state(), SessionState::Attached);
 
     let mut resolved = CoreHarness::new(profile);
     resolved.set_env_file("/fake/s21-unlock.env", "SW_T_UNLOCK='unlock-value'\n");

@@ -301,6 +301,27 @@ fn start_endpoint_loopback_allowed_windows() {
 }
 
 #[test]
+fn start_uses_configured_windows_endpoint_for_spawn_and_health_check() {
+    const CONFIGURED_EP: &str = "tcp://127.0.0.1:49001";
+    let t = TestEnv::windows()
+        .with_config("socket_path: tcp://127.0.0.1:49001\n")
+        .with_manifest_launcher()
+        .with_rpc_after_spawn(CONFIGURED_EP, &["health.ping", "health.status"]);
+
+    let (rc, out, _) = t.run(&["daemon", "start"]);
+    assert_eq!(rc, 0, "{out}");
+    let cmd = first_spawn_argv(&t);
+    let pos = cmd.iter().position(|arg| arg == "--socket").expect("cmd 須含 --socket");
+    assert_eq!(cmd[pos + 1], CONFIGURED_EP);
+    assert!(
+        t.rpc().requests().iter().all(|(endpoint, _, _)| {
+            endpoint == &t.isolated_endpoint(CONFIGURED_EP)
+        }),
+        "daemon start 的連線與 spawn endpoint 必須符合 config.yaml socket_path"
+    );
+}
+
+#[test]
 fn start_endpoint_socket_mismatch_invalid_args() {
     // Windows loopback endpoint 可達到 mismatch 檢查；POSIX 會先拒絕 endpoint。
     let t = TestEnv::windows();
@@ -1028,6 +1049,30 @@ fn autostart_not_for_daemon_status() {
     assert_eq!(fstr(&json(&out), "error_code"), "SOCKET_ERROR");
     assert!(t.process().spawns().is_empty());
     assert_eq!(t.rpc().connect_count(TestEnv::win_endpoint()), 1, "只連線一次（health.status），不得探測或啟動");
+
+    let live = TestEnv::posix().with_config("wal_dir: ../audit/wal\n");
+    let endpoint = live.default_socket();
+    let expected = live
+        .config_dir()
+        .parent()
+        .expect("config dir 必有父目錄")
+        .join("audit")
+        .join("wal")
+        .join("raw.wal.ndjson")
+        .display()
+        .to_string();
+    let live = live.with_rpc_ok(
+        &endpoint,
+        "health.status",
+        &health_status_wal_path(&expected),
+    );
+    let (rc, out, _) = live.run(&["daemon", "status"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        fstr(&json(&out), "wal_path"),
+        expected,
+        "daemon status 必須原樣回報實際健康資料中的 WAL 路徑"
+    );
 }
 
 #[test]

@@ -11,7 +11,7 @@ use sw_core::deferred::InvalidateReason;
 use sw_core::drain::StopKind;
 use sw_core::human_console::out_ring::OutItem;
 use sw_core::human_console::ConsoleTransportKind;
-use sw_core::mailbox::ControlEvent;
+use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::op_runner::{OpOutcome, OpSpec};
 use sw_core::session_core::*;
 use sw_core::tx_writer::TxClass;
@@ -90,6 +90,62 @@ fn raw_input_becomes_human_tx() {
     assert_eq!(permit.owner_gen, h.fence.with(|f| f.owner_gen));
     assert_eq!(permit.replay_hold, None);
     assert_eq!(payload, b"\x1b[A");
+}
+
+#[test]
+fn issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input() {
+    const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
+
+    let mut raw = CoreHarness::new(PASSWORD_PROFILE);
+    raw.to_ready();
+    raw.connect_stream_console("raw", ConsoleTransportKind::TcpTelnet);
+    raw.rx.observe_password_prompt_bytes(b"stale input\r\n");
+    raw.rx.observe_password_prompt_bytes(b"Password: ");
+    let raw_prompt = raw.rx.password_prompt_snapshot();
+    assert!(raw_prompt.0, "reader 已辨識的 prompt 應保持 active");
+    let raw_epoch = raw.epoch();
+    raw.data(DataEvent::UartRxChunk {
+        epoch: raw_epoch,
+        rx_seq: 1,
+        received_at: 0,
+        wal_seq: 1,
+        bytes: b"stale input\r\n".to_vec(),
+    });
+    assert_eq!(
+        raw.rx.password_prompt_snapshot(),
+        raw_prompt,
+        "actor 處理舊 RX event 不得重放或回退 reader prompt generation"
+    );
+    let raw_effects = raw.input("raw", b"part");
+    assert!(human_txs(&raw_effects).iter().any(|(class, source, payload)| {
+        *class == TxClass::HumanRaw && source == "human:raw" && payload == b"part"
+    }));
+
+    let mut line = CoreHarness::new(PASSWORD_PROFILE);
+    line.to_ready();
+    line.connect_stream_console("owner", ConsoleTransportKind::TcpTelnet);
+    line.connect_stream_console("line", ConsoleTransportKind::TcpTelnet);
+    close_mirror_publicly(&mut line, "owner");
+    line.rx.observe_password_prompt_bytes(b"stale input\r\n");
+    line.rx.observe_password_prompt_bytes(b"Password: ");
+    let line_prompt = line.rx.password_prompt_snapshot();
+    assert!(line_prompt.0, "reader 已辨識的 line prompt 應保持 active");
+    let line_epoch = line.epoch();
+    line.data(DataEvent::UartRxChunk {
+        epoch: line_epoch,
+        rx_seq: 1,
+        received_at: 0,
+        wal_seq: 1,
+        bytes: b"stale input\r\n".to_vec(),
+    });
+    assert_eq!(
+        line.rx.password_prompt_snapshot(),
+        line_prompt,
+        "actor 處理舊 RX event 不得重放或回退 reader prompt generation"
+    );
+    let line_effects = line.input("line", b"part\r");
+    assert!(start_ops(&line_effects).iter().any(|spec| matches!(spec, OpSpec::Command(command)
+        if command.req.source == "human:line" && command.req.command == "part")));
 }
 
 #[test]
@@ -173,6 +229,44 @@ fn line_input_echo_then_submit_order() {
     assert_eq!(q.req.priority, 100);
     assert_eq!(q.req.expected_duration_s, None);
     assert_eq!(q.req.completion_regex, None);
+}
+
+#[test]
+fn issue311_line_console_folds_lfcr_within_chunk_and_keeps_split_chunk_behavior() {
+    let mut same_chunk = ready_with_tcp(&["owner", "line"]);
+    same_chunk.input("line", b"x\n\r");
+    let same_chunk_rows = same_chunk
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(same_chunk_rows.len(), 1, "同一輸入 chunk 的 LFCR 只提交一行");
+    assert_eq!(same_chunk_rows[0]["command"], PyValue::from("x"));
+
+    let mut crlf = ready_with_tcp(&["owner", "line"]);
+    crlf.input("line", b"z\r\n");
+    let crlf_rows = crlf
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(crlf_rows.len(), 1, "同一輸入 chunk 的 CRLF 維持單一行尾");
+    assert_eq!(crlf_rows[0]["command"], PyValue::from("z"));
+
+    let mut split_chunks = ready_with_tcp(&["owner", "line"]);
+    split_chunks.input("line", b"y\n");
+    split_chunks.input("line", b"\r");
+    let split_chunk_rows = split_chunks
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:line"))
+        .collect::<Vec<_>>();
+    assert_eq!(split_chunk_rows.len(), 2, "分屬兩個輸入 chunk 的行尾維持既有行為");
+    assert_eq!(split_chunk_rows[0]["command"], PyValue::from("y"));
+    assert_eq!(split_chunk_rows[1]["command"], PyValue::from(""));
 }
 
 #[test]
@@ -1026,6 +1120,7 @@ fn recover_side_op_does_not_resume_self_test_suspend() {
         outcome: OpOutcome::Recovered {
             key: "CTRL_C",
             stdout: String::new(),
+            last_rx_wal_seq: None,
         },
         after_rx_seq: None,
     });

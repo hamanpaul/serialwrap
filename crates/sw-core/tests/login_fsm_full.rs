@@ -292,12 +292,12 @@ fn refusal_and_partial_write_abort_without_further_tx() {
         .on_eq("admin", "Password: ")
         .partial_on(3)
         .build();
-    // merge P5 F16：部分寫出 → Python `TxIncompleteError`（`str(exc)`；outcome 字面值 `completed`）。
+    // OD-111：secret 部分寫出仍保留錯誤類別，但訊息不得洩漏 TX 長度。
     assert_eq!(
         ensure_ready(&rig2.io(), &sp, &admin_pw(), &empty_env()),
         LoginOutcome::Raised {
             exc: "TxIncompleteError".into(),
-            message: "tx incomplete: completed 1/3 None".into(),
+            message: "secret TX incomplete".into(),
         }
     );
     assert_eq!(rig2.sent_triples().len(), 3, "secret 部分寫出後不重送、不再等 prompt");
@@ -397,6 +397,51 @@ fn choose_login_plan_passthrough_is_none() {
             }
         }
     }
+}
+
+#[test]
+fn bc19_plan_missing_unlock_observes_console() {
+    let profile = smart4r();
+    let auth_resolution = AuthResolution {
+        reason: "env_file_missing",
+        env_file_path: Some("/s21.env".into()),
+    };
+    let (plan, error) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), auth_resolution.clone()),
+        false,
+    );
+    assert!(matches!(
+        plan,
+        LoginPlan::VerifyUnlockedConsole {
+            reason: "env_file_missing",
+            ref env_file,
+        } if env_file == "/s21.env"
+    ));
+    assert_eq!(error, None);
+
+    let mut regular_login = prpl();
+    regular_login.template.login_regex = "(?m)^login: ?$".into();
+    regular_login.template.user_env = Some("SW_USER".into());
+    regular_login.template.pass_env = Some("SW_PASS".into());
+    let (plan, error) = choose_login_plan(
+        &regular_login,
+        false,
+        (SessionAuth::default(), auth_resolution.clone()),
+        false,
+    );
+    assert!(matches!(plan, LoginPlan::CredentialsUnresolved { .. }));
+    assert_eq!(error, Some("CREDENTIALS_UNRESOLVED"));
+
+    let (plan, error) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), auth_resolution),
+        true,
+    );
+    assert!(matches!(plan, LoginPlan::None), "quiet gate 不變");
+    assert_eq!(error, Some("PROMPT_UNAVAILABLE"));
 }
 
 #[test]
@@ -590,6 +635,232 @@ fn console_unlock_idle_timeout_and_bootloader() {
         LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into())
     );
     assert_eq!(rig.tx_attempts(), 0);
+}
+
+#[test]
+fn bc19_missing_unlock_visible_prompt_ready() {
+    let profile = smart4r();
+    let nonce = "0a1b2c3d";
+    for auth in [
+        SessionAuth::default(),
+        SessionAuth {
+            console_unlock: Some(String::new()),
+            ..SessionAuth::default()
+        },
+    ] {
+        let rig = LoginRig::new()
+            .initial_rx(S4R)
+            .idle_s(5.0)
+            .on_prefix("echo __READY__", &format!("\r\n__READY__{nonce}{S4R}"))
+            .nonces(&[nonce])
+            .build();
+
+        assert_eq!(ensure_ready(&rig.io(), &profile, &auth, &empty_env()), LoginOutcome::Ready);
+        assert_eq!(rig.tx_attempts(), 1, "只送既有 READY nonce probe");
+        assert_eq!(rig.sent_sources(), ["system"]);
+        assert_eq!(rig.sent_payload(0), format!("echo __READY__{nonce}\n").as_bytes());
+    }
+}
+
+#[test]
+fn bc19_missing_unlock_unproven_zero_tx() {
+    let mut login_profile = smart4r();
+    login_profile.template.login_regex = "(?m)^login: ?$".into();
+    login_profile.template.password_regex = "(?m)^Password: ?$".into();
+    let mut failures = Vec::new();
+    for (rx, profile, auth) in [
+        (String::new(), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n\r\n"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n\x08"), smart4r(), SessionAuth::default()),
+        (format!("{S4R}\r\n\x7f"), smart4r(), SessionAuth::default()),
+        (
+            format!("{S4R}\r\n\x1b[31m\x08"),
+            smart4r(),
+            SessionAuth::default(),
+        ),
+        (
+            format!("{S4R}\r\nbooting services\r\n"),
+            smart4r(),
+            SessionAuth::default(),
+        ),
+        ("debug: waiting for shell\r\n".into(), smart4r(), SessionAuth::default()),
+        ("CFE> ".into(), smart4r(), SessionAuth::default()),
+        ("login: ".into(), login_profile.clone(), SessionAuth::default()),
+        (
+            "Password: ".into(),
+            login_profile.clone(),
+            SessionAuth {
+                console_unlock: Some(String::new()),
+                ..SessionAuth::default()
+            },
+        ),
+    ] {
+        let rig = LoginRig::new().initial_rx(&rx).build();
+        let outcome = ensure_ready(&rig.io(), &profile, &auth, &empty_env());
+        if outcome != LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()) {
+            failures.push(format!("目前 RX 尾行不得當作已解鎖證據：{rx:?}，結果={outcome:?}"));
+        }
+        if rig.tx_attempts() != 0 {
+            failures.push(format!("缺證據零 TX：{rx:?}，TX={}", rig.tx_attempts()));
+        }
+        if rig.virtual_elapsed_s() != 0.0 {
+            failures.push(format!("缺證據立即返回：{rx:?}，耗時={}", rig.virtual_elapsed_s()));
+        }
+    }
+    assert!(failures.is_empty(), "缺 secret 時無目前 prompt 的判定錯誤：{failures:#?}");
+}
+
+#[test]
+fn bc19_missing_unlock_requires_nonce() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 0.0;
+    profile.template.timeout_s = 1.0;
+    let nonce = "0a1b2c3d";
+    for (rx, error) in [
+        (format!("echo __READY__{nonce}\r\n"), "READY_NONCE_TIMEOUT"),
+        (
+            format!("__READY__deadbeef{S4R}"),
+            "READY_NONCE_TIMEOUT",
+        ),
+        (format!("__READY__{nonce}\r\n"), "READY_PROMPT_TIMEOUT"),
+    ] {
+        let rig = LoginRig::new()
+            .initial_rx(S4R)
+            .on_prefix("echo __READY__", &rx)
+            .nonces(&[nonce])
+            .build();
+        assert_eq!(
+            ensure_ready(&rig.io(), &profile, &SessionAuth::default(), &empty_env()),
+            LoginOutcome::Failed(error.into()),
+            "RX 必須證明 nonce 與 prompt：{rx:?}"
+        );
+        assert_eq!(rig.sent_sources(), ["system"]);
+        assert_eq!(rig.tx_attempts(), 1, "不得在驗證失敗後補送 secret");
+    }
+}
+
+#[test]
+fn bc19_missing_unlock_idle_and_cancel_zero_tx() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 5.0;
+    profile.template.timeout_s = 2.0;
+    let idle = LoginRig::new()
+        .initial_rx(S4R)
+        .idle_s(0.0)
+        .build();
+    assert_eq!(
+        ensure_ready(&idle.io(), &profile, &SessionAuth::default(), &empty_env()),
+        LoginOutcome::Failed("CONSOLE_UNLOCK_IDLE_TIMEOUT".into())
+    );
+    assert_eq!(idle.tx_attempts(), 0, "idle timeout 不得送驗證命令");
+
+    profile.template.timeout_s = 12.0;
+    let ended_prompt = LoginRig::new()
+        .initial_rx(S4R)
+        .rx_after(2.0, "\r\n")
+        .build();
+    assert_eq!(
+        ensure_ready(&ended_prompt.io(), &profile, &SessionAuth::default(), &empty_env()),
+        LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()),
+        "idle 等待中新到的換行會結束目前 prompt 行"
+    );
+    assert_eq!(ended_prompt.tx_attempts(), 0, "等待期間 prompt 行結束後不得送驗證命令");
+
+    profile.template.timeout_s = 10.0;
+    let cancelled = LoginRig::new()
+        .initial_rx(S4R)
+        .cancel_at(1.0)
+        .build();
+    assert_eq!(
+        ensure_ready(
+            &cancelled.io(),
+            &profile,
+            &SessionAuth::default(),
+            &empty_env()
+        ),
+        LoginOutcome::Aborted(LoginAbort::Cancelled)
+    );
+    assert_eq!(cancelled.tx_attempts(), 0, "取消後不得送驗證命令");
+
+    let mut login_profile = smart4r();
+    login_profile.template.login_regex = "(?m)^login: ?$".into();
+    login_profile.template.password_regex = "(?m)^Password: ?$".into();
+    let mut failures = Vec::new();
+    for (mut changed_profile, changed_tail) in [
+        (smart4r(), "\r\ndebug: boot continues\r\n"),
+        (smart4r(), "\r\nCFE> "),
+        (smart4r(), "\r\n\x08"),
+        (smart4r(), "\r\n\x7f"),
+        (smart4r(), "\r\n\x1b[31m\x08"),
+        (login_profile.clone(), "\r\nlogin: "),
+        (login_profile, "\r\nPassword: "),
+    ] {
+        changed_profile.template.console_unlock_idle_s = 5.0;
+        changed_profile.template.timeout_s = 12.0;
+        let changed = LoginRig::new()
+            .initial_rx(S4R)
+            .rx_after(2.0, changed_tail)
+            .build();
+        let outcome = ensure_ready(
+            &changed.io(),
+            &changed_profile,
+            &SessionAuth::default(),
+            &empty_env(),
+        );
+        if outcome != LoginOutcome::Failed("CREDENTIALS_UNRESOLVED".into()) {
+            failures.push(format!(
+                "idle 等待期間尾行變成不合格狀態：{changed_tail:?}，結果={outcome:?}"
+            ));
+        }
+        if changed.tx_attempts() != 0 {
+            failures.push(format!(
+                "idle 等待期間尾行改變後必須零 TX：{changed_tail:?}，TX={}",
+                changed.tx_attempts()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "idle 等待期間尾行判定錯誤：{failures:#?}");
+}
+
+#[test]
+fn bc19_missing_unlock_honors_finalize_config() {
+    let mut profile = smart4r();
+    profile.template.console_unlock_idle_s = 0.0;
+    profile.template.post_login_cmd = "cd /tmp".into();
+    profile.template.ready_probe = "echo __BC19_READY__${nonce}".into();
+    let nonce = "0a1b2c3d";
+    let rig = LoginRig::new()
+        .initial_rx(S4R)
+        .on_eq("cd /tmp", S4R)
+        .on_prefix(
+            "echo __BC19_READY__",
+            &format!("\r\n__BC19_READY__{nonce}{S4R}"),
+        )
+        .nonces(&[nonce])
+        .build();
+    let resolution = AuthResolution {
+        reason: "key_absent",
+        env_file_path: None,
+    };
+    let (plan, synthesized) = choose_login_plan(
+        &profile,
+        false,
+        (SessionAuth::default(), resolution),
+        false,
+    );
+    assert!(matches!(&plan, LoginPlan::VerifyUnlockedConsole { .. }));
+    assert_eq!(synthesized, None);
+    assert_eq!(
+        run_login_plan(&rig.io(), &profile, &plan, &empty_env()),
+        Some(LoginOutcome::Ready)
+    );
+    assert_eq!(
+        rig.sent_payloads(),
+        [b"cd /tmp\n".to_vec(), format!("echo __BC19_READY__{nonce}\n").into_bytes()]
+    );
+    assert_eq!(rig.sent_sources(), ["system", "system"]);
 }
 
 #[test]

@@ -83,3 +83,20 @@ def test_login_window_oracle_rejects_swallowed_human_bytes():
             missing_mono, login_start_seq=10, ready_seq=14,
             human_payload=b"HUMAN_DURING_LOGIN_P7\n",
         )
+
+
+def test_login_window_oracle_rust_bc20_requires_deferred_human_after_ready():
+    """BC-20（擁有者 2026-11-30 裁決）：Rust 的 human 輸入延到 READY 後恰送一次。"""
+    human = b"HUMAN_DURING_LOGIN_P7\n"
+    deferred = [row for row in _login_rows() if row["seq"] != 11] + [_row(15, "TX", "human:console-1", human)]
+    assert login_window_problems(
+        deferred, login_start_seq=10, ready_seq=14, human_payload=human, human_after_ready=True,
+    ) == []
+    with pytest.raises(AssertionError, match="登入窗口不得送出延後的 human TX"):
+        assert_login_window(_login_rows(), login_start_seq=10, ready_seq=14, human_payload=human, human_after_ready=True)
+    missing = [row for row in _login_rows() if row["seq"] != 11]
+    with pytest.raises(AssertionError, match="READY 後須恰記錄一次延後的 human TX"):
+        assert_login_window(missing, login_start_seq=10, ready_seq=14, human_payload=human, human_after_ready=True)
+    twice = deferred + [_row(16, "TX", "human:console-1", human)]
+    with pytest.raises(AssertionError, match="READY 後須恰記錄一次延後的 human TX"):
+        assert_login_window(twice, login_start_seq=10, ready_seq=14, human_payload=human, human_after_ready=True)

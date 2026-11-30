@@ -638,7 +638,7 @@ impl SessionCore {
 
     // ---------------- open（`interactive_open` 的 READY／ATTACHED 分支） ----------------
 
-    fn busy_reply(&self) -> PyDict {
+    pub(super) fn busy_reply(&self) -> PyDict {
         let mut busy = pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" };
         busy.insert(
             "interactive_session_id",

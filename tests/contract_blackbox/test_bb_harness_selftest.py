@@ -332,6 +332,370 @@ def clean_sandbox_checkout():
         yield root
 
 
+def _prepare_ci_sandbox_probe_checkout(tmp_path: Path):
+    import os
+    import shutil
+
+    source_root = Path(__file__).resolve().parents[2]
+    root = tmp_path / "ci-sandbox-probe"
+    script = root / "scripts" / "rust" / "blackbox_sandbox.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(source_root / "scripts" / "rust" / "blackbox_sandbox.sh", script)
+
+    plugin_source = source_root / "scripts" / "rust" / "ci_thin_bundle_pair_plugin.py"
+    if plugin_source.exists():
+        shutil.copyfile(plugin_source, script.with_name(plugin_source.name))
+    (script.parent / "report_output_probe_plugin.py").write_text(
+        """import os
+from pathlib import Path
+
+def pytest_sessionfinish(session, exitstatus):
+    for name in ("SW_RESOURCE_REPORT", "COVERAGE_FILE"):
+        path = os.environ.get(name)
+        if path:
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("collect-only-overwrite\\n", encoding="utf-8")
+    run_dir = os.environ.get("SERIALWRAP_COVERAGE_RUN_DIR")
+    if run_dir:
+        target = Path(run_dir) / "probe-report.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("collect-only-overwrite\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    test_file = root / "tests" / "contract_blackbox" / "test_s24_update_rollback.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        """import pytest
+
+@pytest.fixture
+def update_bundles():
+    return ("old", "new")
+
+@pytest.mark.parametrize("timing", ["before_probe", "after_probe"])
+def test_rollback_refuses_while_push(update_bundles, timing):
+    assert update_bundles == ("old", "new")
+""",
+        encoding="utf-8",
+    )
+
+    bin_dir = root / "probe-bin"
+    bin_dir.mkdir()
+    python_log = root / "python-invocations.log"
+    build_log = root / "prepare-invocations.log"
+    bwrap_log = root / "bwrap-invocations.log"
+    real_python = shutil.which("python3")
+    assert real_python
+
+    python_stub = bin_dir / "python3"
+    python_stub.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'pwd=%s args=%s addopts=%s\\n' "$PWD" "$*" "${{PYTEST_ADDOPTS:-}}" >> "$SW_CI_THIN_PROBE_PYTHON_LOG"
+if [[ "${{1:-}}" == */prepare_v051_ci_thin_bundles.py ]]; then
+    printf 'prepare\\n' >> "$SW_CI_THIN_PROBE_BUILD_LOG"
+    if [[ -n "${{SW_CI_THIN_PROBE_PREPARE_RC:-}}" ]]; then
+        exit "$SW_CI_THIN_PROBE_PREPARE_RC"
+    fi
+    while [[ "$#" -gt 0 ]]; do
+        if [[ "$1" == "--out-root" && "$#" -ge 2 ]]; then
+            mkdir -p "$2/bundle-old" "$2/bundle-new"
+            break
+        fi
+        shift
+    done
+    exit 0
+fi
+exec {real_python} "$@"
+""",
+        encoding="utf-8",
+    )
+    python_stub.chmod(0o755)
+    bwrap_stub = bin_dir / "bwrap"
+    bwrap_stub.write_text(
+        '#!/usr/bin/env bash\n'
+        'printf \'%s\\n\' "$*" >> "$SW_CI_THIN_PROBE_BWRAP_LOG"\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    bwrap_stub.chmod(0o755)
+
+    tmp_dir = root / "tmp"
+    tmp_dir.mkdir()
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+            "CARGO_TARGET_DIR": str(root / "cargo-target"),
+            "TMPDIR": str(tmp_dir),
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "SW_CI_THIN_PROBE_PYTHON_LOG": str(python_log),
+            "SW_CI_THIN_PROBE_BUILD_LOG": str(build_log),
+            "SW_CI_THIN_PROBE_BWRAP_LOG": str(bwrap_log),
+        }
+    )
+    for name in ("SW_G5_BUNDLE_OLD", "SW_G5_BUNDLE_NEW"):
+        env.pop(name, None)
+    return root, script, env, python_log, build_log, bwrap_log
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    ("case_id", "pytest_args", "should_prepare"),
+    [
+        ("single-file", ["tests/contract_blackbox/test_s24_update_rollback.py"], True),
+        ("directory", ["tests/contract_blackbox"], True),
+        (
+            "nodeid",
+            [
+                "tests/contract_blackbox/test_s24_update_rollback.py::"
+                "test_rollback_refuses_while_push[before_probe]"
+            ],
+            True,
+        ),
+        ("parametrize-marker", ["-m", "parametrize", "tests/contract_blackbox"], True),
+        ("not-parametrize-marker", ["-m", "not parametrize", "tests/contract_blackbox"], False),
+        (
+            "deselect-all",
+            [
+                "tests/contract_blackbox/test_s24_update_rollback.py",
+                "--deselect",
+                "tests/contract_blackbox/test_s24_update_rollback.py::"
+                "test_rollback_refuses_while_push",
+            ],
+            False,
+        ),
+        ("user-collect-only", ["--collect-only", "tests/contract_blackbox"], False),
+        ("collection-error", ["tests/contract_blackbox/not-there.py"], False),
+    ],
+    ids=[
+        "single-file",
+        "directory",
+        "nodeid",
+        "parametrize-marker",
+        "not-parametrize-marker",
+        "deselect-all",
+        "user-collect-only",
+        "collection-error",
+    ],
+)
+def test_ci_sandbox_bundle_pair_uses_pytest_collection(
+    tmp_path: Path,
+    case_id: str,
+    pytest_args: list[str],
+    should_prepare: bool,
+):
+    """入口須只以 pytest 真實收集結果決定 pair 預建，且不得自行重算選取條件。"""
+    import subprocess
+
+    root, script, child_env, python_log, build_log, bwrap_log = (
+        _prepare_ci_sandbox_probe_checkout(tmp_path)
+    )
+    pytest_command = ["python3", "-m", "pytest", "-q", *pytest_args]
+    commands = [pytest_command]
+    if case_id == "single-file":
+        commands.append(
+            [
+                "env",
+                "-i",
+                f"PATH={child_env['PATH']}",
+                f"HOME={root / 'isolated-home'}",
+                f"TMPDIR={child_env['TMPDIR']}",
+                f"CARGO_TARGET_DIR={child_env['CARGO_TARGET_DIR']}",
+                f"PYTEST_DISABLE_PLUGIN_AUTOLOAD={child_env['PYTEST_DISABLE_PLUGIN_AUTOLOAD']}",
+                f"SW_CI_THIN_PROBE_PYTHON_LOG={child_env['SW_CI_THIN_PROBE_PYTHON_LOG']}",
+                f"SW_CI_THIN_PROBE_BUILD_LOG={child_env['SW_CI_THIN_PROBE_BUILD_LOG']}",
+                f"SW_CI_THIN_PROBE_BWRAP_LOG={child_env['SW_CI_THIN_PROBE_BWRAP_LOG']}",
+                *pytest_command,
+            ]
+        )
+    results = [
+        subprocess.run(
+            ["bash", str(script), *command],
+            env=child_env,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        for command in commands
+    ]
+
+    output = "".join(result.stdout + result.stderr for result in results)
+    assert all(result.returncode == 0 for result in results), output
+    decision = f"prepare={'yes' if should_prepare else 'no'}"
+    assert all(decision in result.stdout for result in results), output
+
+    build_lines = build_log.read_text(encoding="utf-8").splitlines() if build_log.exists() else []
+    assert len(build_lines) == (len(commands) if should_prepare else 0), {
+        "case": case_id,
+        "build_lines": build_lines,
+        "output": output,
+    }
+    python_lines = python_log.read_text(encoding="utf-8").splitlines() if python_log.exists() else []
+    collection_runs = [line for line in python_lines if "args=-m pytest" in line]
+    expected_collection_runs = 0 if case_id == "user-collect-only" else len(commands)
+    assert len(collection_runs) == expected_collection_runs, {
+        "case": case_id,
+        "python_lines": python_lines,
+    }
+    assert all("--collect-only" in line for line in collection_runs), collection_runs
+    bwrap_lines = bwrap_log.read_text(encoding="utf-8").splitlines() if bwrap_log.exists() else []
+    assert len(bwrap_lines) == len(commands), output
+    assert all(all(arg in line for arg in pytest_args) for line in bwrap_lines), output
+
+
+@pytest.mark.posix_only
+def test_ci_sandbox_pair_collection_runs_from_repo_root(tmp_path: Path):
+    """預收集與正式沙箱必須都以 repo 根目錄解析相對 selector。"""
+    import subprocess
+
+    root, script, child_env, python_log, build_log, bwrap_log = (
+        _prepare_ci_sandbox_probe_checkout(tmp_path)
+    )
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    selector = "tests/contract_blackbox/test_s24_update_rollback.py"
+    commands = [
+        ["python3", "-m", "pytest", "-q", selector],
+        [
+            "env",
+            "--chdir",
+            "tests/contract_blackbox",
+            "python3",
+            "-m",
+            "pytest",
+            "-q",
+            "test_s24_update_rollback.py",
+        ],
+    ]
+    results = [
+        subprocess.run(
+            ["bash", str(script), *command],
+            env=child_env,
+            cwd=caller_dir,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        for command in commands
+    ]
+
+    output = "".join(result.stdout + result.stderr for result in results)
+    assert all(result.returncode == 0 for result in results), output
+    assert all("prepare=yes" in result.stdout for result in results), output
+    assert build_log.read_text(encoding="utf-8").splitlines() == ["prepare", "prepare"]
+    assert len(bwrap_log.read_text(encoding="utf-8").splitlines()) == len(commands)
+    collection_lines = [
+        line
+        for line in python_log.read_text(encoding="utf-8").splitlines()
+        if "args=-m pytest" in line
+    ]
+    assert [line.split(" args=", 1)[0] for line in collection_lines] == [
+        f"pwd={root}",
+        f"pwd={root / 'tests/contract_blackbox'}",
+    ]
+
+
+@pytest.mark.posix_only
+def test_ci_sandbox_pair_collection_preserves_reports_before_prepare_failure(tmp_path: Path):
+    """預收集不得在尚未啟動正式 pytest 前覆寫呼叫者的驗收輸出。"""
+    import importlib.util
+    import subprocess
+
+    root, script, child_env, _python_log, build_log, bwrap_log = (
+        _prepare_ci_sandbox_probe_checkout(tmp_path)
+    )
+    selector = "tests/contract_blackbox/test_s24_update_rollback.py"
+    reports = {
+        "junit": tmp_path / "caller-junit.xml",
+        "pytest-log": tmp_path / "caller-pytest.log",
+        "resource": tmp_path / "caller-resource.json",
+        "coverage": tmp_path / "caller-coverage.data",
+        "coverage-plugin": tmp_path / "caller-coverage-run" / "probe-report.json",
+        "pytest-cov-xml": tmp_path / "caller-coverage.xml",
+    }
+    (root / "pytest.ini").write_text(
+        "[pytest]\n" f"log_file = {reports['pytest-log']}\n",
+        encoding="utf-8",
+    )
+    for report in reports.values():
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("caller-report\n", encoding="utf-8")
+    child_env.update(
+        {
+            "SW_CI_THIN_PROBE_PREPARE_RC": "23",
+            "SW_RESOURCE_REPORT": str(reports["resource"]),
+            "COVERAGE_FILE": str(reports["coverage"]),
+            "SERIALWRAP_COVERAGE_RUN_DIR": str(reports["coverage-plugin"].parent),
+        }
+    )
+
+    commands = [
+        [
+            "bash",
+            str(script),
+            "python3",
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "report_output_probe_plugin",
+            f"--junitxml={reports['junit']}",
+            selector,
+        ]
+    ]
+    if importlib.util.find_spec("pytest_cov") is not None:
+        commands.append(
+            [
+                "bash",
+                str(script),
+                "python3",
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "pytest_cov.plugin",
+                "--cov=tests",
+                f"--cov-report=xml:{reports['pytest-cov-xml']}",
+                selector,
+            ]
+        )
+
+    results = [
+        subprocess.run(
+            command,
+            env=child_env,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        for command in commands
+    ]
+
+    output = "\n".join(result.stdout + result.stderr for result in results)
+    assert all(result.returncode == 23 for result in results), output
+    assert all("prepare=yes" in result.stdout for result in results), output
+    assert build_log.read_text(encoding="utf-8").splitlines() == [
+        "prepare" for _ in commands
+    ]
+    assert not bwrap_log.exists()
+    assert {
+        name: report.read_text(encoding="utf-8")
+        for name, report in reports.items()
+    } == {
+        "junit": "caller-report\n",
+        "pytest-log": "caller-report\n",
+        "resource": "caller-report\n",
+        "coverage": "caller-report\n",
+        "coverage-plugin": "caller-report\n",
+        "pytest-cov-xml": "caller-report\n",
+    }
+
+
 @pytest.mark.posix_only
 def test_ci_sandbox_hides_host_processes_and_runtime(tmp_path, bubblewrap, clean_sandbox_checkout):
     """乾淨 checkout 亦須可執行探針，並維持 PID、runtime 與唯讀根目錄防線。"""

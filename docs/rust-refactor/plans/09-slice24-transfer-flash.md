@@ -2487,6 +2487,8 @@ def test_cargo_results_import_roundtrip(tmp_path):
 
 ## BLOCKED-OWNER 彙總（本環境無法產出，交付程序與判定器，證據待擁有者執行）
 
+> 現行程序見 `procedures/od09-deferred-freeze.md`；本表第 8 列登記命令已不適用。
+
 | # | 證據 | 對應 case（P2 原 ID）／Task | 需要的資源與授權 | 入口命令與證據位置 |
 |---|---|---|---|---|
 | 1 | L2 TestPilot `serialwrap_regression` 全部適用 38 case（含 `f7-binary-roundtrip-md5`、`f7-larger-file-not-truncated`、`f10-creds-fixed-then-ready`、`f10-unresolved-creds-terminal`）以 Rust bundle 為 pinned `serialwrap_exe` | 各 L2 case_id；Task 6、11 | live bench、bench 互斥鎖、破壞集授權（testbed `allow_destructive: true`） | `testpilot run serialwrap_regression`（單案：`--case <id>`）；`report.json`／`report.md`。`f7-larger-file-not-truncated` 的 pull 端在 EVT-D-F4 KEEP 下必為 SKIP，需擁有者就 §0.4 裁決（預設 XFAIL＋sentinel）才可判定 |

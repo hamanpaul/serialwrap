@@ -32,6 +32,84 @@ fn health_status(pid: u32, version: &str, wal_healthy: bool) -> String {
     format!(r#"{{"ok":true,"pid":{pid},"version":"{version}","wal":{{"healthy":{wal_healthy}}}}}"#)
 }
 
+fn parse_powershell_single_quoted_command(line: &str) -> (String, String) {
+    let encoded = line
+        .strip_prefix("& '")
+        .expect("重試提示須以 PowerShell 單引號字面值開頭");
+    let mut chars = encoded.chars().peekable();
+    let mut value = String::new();
+    let is_single_quote = |character| {
+        sw_cli::user_path::POWERSHELL_SINGLE_QUOTE_CHARS.contains(&character)
+    };
+    loop {
+        let character = chars.next().expect("PowerShell 路徑缺少結尾單引號");
+        if is_single_quote(character) {
+            if chars.peek() == Some(&character) {
+                chars.next();
+                value.push(character);
+            } else {
+                return (value, chars.collect());
+            }
+        } else {
+            value.push(character);
+        }
+    }
+}
+
+fn assert_retry_command(output: &str, executable: &str, verb: &str) {
+    let command_line = output
+        .lines()
+        .find(|line| line.starts_with("& '"))
+        .unwrap_or_else(|| panic!("重試提示須提供 PowerShell 字面值命令：{output}"));
+    let (parsed_executable, suffix) = parse_powershell_single_quoted_command(command_line);
+    assert_eq!(
+        parsed_executable, executable,
+        "PowerShell 解析後路徑必須逐字相同：{output}"
+    );
+    assert_eq!(
+        suffix,
+        format!(" {verb}"),
+        "重試命令應只接指定子命令：{output}"
+    );
+    assert!(
+        output.lines().any(|line| line == executable),
+        "重試提示須另起一行原樣列出完整路徑：{output}"
+    );
+    assert!(output.contains("PowerShell："), "重試提示須標明 PowerShell：{output}");
+    assert!(
+        !output.contains("cmd.exe"),
+        "重試提示不得提供 cmd.exe 形式：{output}"
+    );
+}
+
+fn assert_setup_retry_commands(output: &str, executable: &str) {
+    assert_retry_command(output, executable, "setup");
+}
+
+#[test]
+fn inst4_powershell_retry_command_preserves_shell_special_path() {
+    let bin = std::env::temp_dir()
+        .join("Alice $team $(1+1) `tick` \"double\" 'single' ‘smart’ ‚low‚ ‛top‛ ‘‚ %TEMP%")
+        .join("bin");
+    let executable_path = bin.join("serialwrap.exe");
+    let executable = std::path::absolute(&executable_path)
+        .unwrap()
+        .display()
+        .to_string();
+    let root = sw_cli::install_layout::InstallRoot {
+        root: bin.parent().unwrap().to_path_buf(),
+        versions: bin.parent().unwrap().join("versions"),
+        bin,
+        backups: std::env::temp_dir().join("backups"),
+        supervisor: std::env::temp_dir().join("supervisor"),
+        current_file: std::env::temp_dir().join("current-release.json"),
+        entry_style: sw_cli::install_layout::EntryStyle::Copy,
+        entry_names: vec!["serialwrap.exe".into(), "serialwrapd.exe".into()],
+    };
+    let output = sw_cli::user_path::setup_retry_commands(&root);
+    assert_setup_retry_commands(&output, &executable);
+}
+
 fn assert_back_to_original(t: &TestEnv, cfg0: &[u8], cur0: &[u8]) {
     assert_eq!(
         std::fs::read(t.root().current_file).unwrap(),
@@ -227,6 +305,90 @@ fn update_refuses_while_file_transfer_in_progress() {
         ("SESSION_BUSY", "update_safety_check")
     );
     assert!(t.service().actions().is_empty(), "不得停止監管");
+}
+
+#[test]
+fn update_refusal_lists_all_busy_sessions_with_reasons_and_suggestions() {
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", false, false)
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_ok(TestEnv::win_endpoint(), "health.ping", "{\"ok\":true}")
+        .with_rpc_ok(TestEnv::win_endpoint(), "mcu.status", "{\"flashing\":false,\"ok\":true}")
+        .with_rpc_ok(
+            TestEnv::win_endpoint(),
+            "session.list",
+            r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":"console-1","recovering":false},{"com":"COM1","state":"READY","foreground_busy":true,"outstanding_commands":1,"interactive_session_id":null,"recovering":false}]}"#,
+        );
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2);
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase")),
+        ("SESSION_BUSY", "update_safety_check"),
+        "unexpected setup refusal: {out}"
+    );
+    let steps = j["update"]["steps"].as_array().expect("update steps");
+    let detail = &steps.last().expect("safety_check step")["detail"];
+    let busy = detail["busy"].as_array().expect("busy list");
+    assert_eq!(busy.len(), 2, "必須列出每一個忙碌 session：{busy:?}");
+    let console = busy
+        .iter()
+        .find(|session| session["com"] == "COM0")
+        .expect("COM0 console session");
+    assert_eq!(console["reasons"][0]["reason"], "interactive_console");
+    assert!(console["reasons"][0]["suggestion"].as_str().is_some_and(|s| !s.is_empty()));
+    let command = busy
+        .iter()
+        .find(|session| session["com"] == "COM1")
+        .expect("COM1 command session");
+    assert_eq!(command["reasons"][0]["reason"], "command_in_flight");
+    assert!(command["reasons"][0]["suggestion"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(t.service().actions().is_empty(), "拒絕時不得停止監管");
+}
+
+#[test]
+fn update_allows_unlisted_bundle_pycache_and_reports_warning() {
+    let endpoint = TestEnv::win_endpoint();
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", false, false)
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_ok(endpoint, "health.ping", "{\"ok\":true}")
+        .with_rpc_ok(endpoint, "mcu.status", "{\"flashing\":false,\"ok\":true}")
+        .with_rpc_ok(
+            endpoint,
+            "session.list",
+            r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":true,"outstanding_commands":1,"interactive_session_id":null,"recovering":false}]}"#,
+        );
+    t.write_file(
+        &t.bundle_dir()
+            .join("py")
+            .join("Lib")
+            .join("site-packages")
+            .join("yaml")
+            .join("__pycache__")
+            .join("__init__.cpython-312.pyc"),
+        b"generated by doctor",
+    );
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "更新應到達 safety_check，而非 checksum 失敗：{out}");
+    let j = json(&out);
+    assert_eq!(s(&j, "error_code"), "SESSION_BUSY");
+    let steps = j["update"]["steps"].as_array().expect("update steps");
+    let verify = steps
+        .iter()
+        .find(|step| step["step"] == "verify")
+        .expect("verify step");
+    let warnings = verify["detail"]["warnings"].as_array().expect("verify warnings");
+    assert!(
+        warnings.iter().any(|warning| warning.as_str().is_some_and(|text| text.contains("__pycache__"))),
+        "verify step 必須列出被忽略的 bytecode：{warnings:?}"
+    );
 }
 
 #[test]
@@ -544,17 +706,28 @@ fn journal_persists_original_snapshot_before_disable() {
 
 #[test]
 fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects() {
-    for (damage, expected_reason) in [
+    let mut damages = vec![
         ("missing", "snapshot_missing"),
         ("mismatch", "snapshot_mismatch"),
-    ] {
+        ("config-content", "config_ownership_unknown"),
+    ];
+    if std::path::MAIN_SEPARATOR == '/' {
+        damages.extend([
+            ("config-ctime", "config_ownership_unknown"),
+            ("config-rewrite", "config_ownership_unknown"),
+        ]);
+    }
+
+    for (damage, expected_reason) in damages {
         let t = TestEnv::windows()
             .with_install_root()
             .with_installed("0.4.0")
             .with_current("0.4.0", None)
             .with_bundle(CURRENT_VERSION)
+            .with_config("supervision_mode: windows-task\n")
             .with_supervisor_state("windows-task", true, true)
             .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+            .with_new_daemon_reporting_version("0.4.0")
             .with_crash_at("stop_supervisor:before_effect");
         assert_eq!(t.run_from_bundle(&["setup"]).0, 137, "{damage}");
 
@@ -564,14 +737,67 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
         let snapshot_dir = std::path::PathBuf::from(journal["snapshot_dir"].as_str().unwrap());
         if damage == "missing" {
             std::fs::remove_dir_all(&snapshot_dir).expect("remove snapshot");
-        } else {
+        } else if damage == "mismatch" {
             std::fs::write(snapshot_dir.join("config.yaml"), b"tampered: true\n")
                 .expect("tamper snapshot");
+        } else if damage == "config-content" {
+            std::fs::write(t.config_path(), b"supervision_mode: externally-changed\n")
+                .expect("tamper transaction config");
+        } else if damage == "config-rewrite" {
+            let config_path = t.config_path();
+            let bytes_before = std::fs::read(&config_path).expect("read config before rewrite");
+            let before = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config before rewrite")
+                .expect("POSIX metadata fingerprint");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::write(&config_path, &bytes_before).expect("rewrite unchanged config externally");
+
+            let after = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config after rewrite")
+                .expect("POSIX metadata fingerprint");
+            assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before, "外部同內容重寫不得改內容");
+            for field in ["uid", "gid", "mode"] {
+                assert_eq!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部同內容重寫不得改 {field}");
+            }
+            for field in ["mtime", "ctime"] {
+                assert_ne!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部同內容重寫須改 {field}");
+            }
+        } else {
+            let config_path = t.config_path();
+            let bytes_before = std::fs::read(&config_path).expect("read config before metadata change");
+            let before = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config before metadata change")
+                .expect("POSIX metadata fingerprint");
+            let mode = u32::from_str_radix(fingerprint_field(&before, "mode").unwrap(), 8).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            for mode in [mode ^ 0o100, mode] {
+                let result = std::process::Command::new("chmod")
+                    .arg(format!("{mode:o}"))
+                    .arg(&config_path)
+                    .status()
+                    .expect("run chmod on isolated config fixture");
+                assert!(result.success(), "chmod must update only the isolated config fixture");
+            }
+
+            let after = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)
+                .expect("stat config after metadata change")
+                .expect("POSIX metadata fingerprint");
+            assert_eq!(std::fs::read(&config_path).unwrap(), bytes_before, "外部中繼資料變更不得改內容");
+            for field in ["uid", "gid", "mode", "mtime"] {
+                assert_eq!(fingerprint_field(&after, field), fingerprint_field(&before, field), "外部中繼資料變更不得改 {field}");
+            }
+            assert_ne!(fingerprint_field(&after, "ctime"), fingerprint_field(&before, "ctime"));
         }
         let requests_before_recovery = t.rpc().requests().len();
         let actions_before_recovery = acts(&t);
 
         let recovered = t.recover().expect("residual journal");
+        if matches!(damage, "config-ctime" | "config-rewrite") {
+            assert!(recovered.ok, "{damage}: 時間戳變更不屬於授權指紋：{recovered:?}");
+            assert!(!recovered.journal_kept, "{damage}: 合法的同內容 config 寫回應完成復原");
+            assert!(t.journal_json().is_none(), "{damage}: 完成復原後須清除 journal");
+            continue;
+        }
         assert!(!recovered.ok, "{damage}: {recovered:?}");
         assert!(recovered.journal_kept, "{damage}: journal must remain");
         assert_eq!(recovered.reason.as_deref(), Some(expected_reason));
@@ -579,6 +805,12 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
         assert_eq!(acts(&t), actions_before_recovery, "{damage}: recovery must not mutate supervisor state");
         assert_eq!(t.rpc().requests().len(), requests_before_recovery, "{damage}: recovery must not send RPCs");
     }
+}
+
+fn fingerprint_field<'a>(fingerprint: &'a str, name: &str) -> Option<&'a str> {
+    fingerprint
+        .split(';')
+        .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
 }
 
 #[test]
@@ -2130,6 +2362,36 @@ fn update_version_ok_but_health_fails_reverts() {
 
 #[test]
 fn update_wal_unhealthy_reverts() {
+    if std::path::MAIN_SEPARATOR == '/' {
+        let raced = TestEnv::posix()
+            .with_install_root()
+            .with_installed("0.4.0")
+            .with_current("0.4.0", None)
+            .with_bundle(CURRENT_VERSION)
+            .with_supervisor_state("on-demand", true, true)
+            .with_idle_daemon_default(4242)
+            .with_new_daemon_reporting_version(CURRENT_VERSION)
+            .with_config_rewritten_at("start_and_verify:daemon_ready");
+        let config_before = raced.config_bytes();
+        let metadata_before = sw_pal::fs_ops::file_metadata_fingerprint(&raced.config_path(), true)
+            .expect("取得競態前 config 指紋")
+            .expect("POSIX config 指紋");
+
+        let (rc, out, _) = raced.run_from_bundle(&["setup", "--on-demand"]);
+
+        assert_eq!(rc, 0, "daemon 啟動後以相同內容重寫 config 不得阻止更新：{out}");
+        assert_eq!(raced.config_bytes(), config_before, "daemon 重寫後 config 內容須保持不變");
+        assert_eq!(raced.config_rewrite_target(), Some(raced.config_path()));
+        assert!(raced.journal_json().is_none(), "health 與 endpoint 驗證完成後須清除 journal");
+        let metadata_after = sw_pal::fs_ops::file_metadata_fingerprint(&raced.config_path(), true)
+            .expect("取得競態後 config 指紋")
+            .expect("POSIX config 指紋");
+        for field in ["uid", "gid", "mode"] {
+            assert_eq!(fingerprint_field(&metadata_after, field), fingerprint_field(&metadata_before, field));
+        }
+        assert_ne!(fingerprint_field(&metadata_after, "ctime"), fingerprint_field(&metadata_before, "ctime"));
+    }
+
     let t = TestEnv::windows()
         .with_install_root()
         .with_installed("0.4.0")
@@ -2142,11 +2404,190 @@ fn update_wal_unhealthy_reverts() {
             "health.status",
             &health_status(5252, CURRENT_VERSION, false),
         );
+    let config_before = t.config_bytes();
     let (rc, out, _) = t.run_from_bundle(&["setup"]);
     assert_eq!(rc, 2, "{out}");
     let j = json(&out);
     assert_eq!(s(&j, "reason"), "wal_unhealthy");
     assert!(b(&dict(&j, "update"), "reverted"));
+    assert_eq!(t.config_bytes(), config_before, "合法 WAL 驗證失敗回滾須保留 config");
+    assert!(t.journal_json().is_none(), "合法 WAL 驗證失敗回滾須清除 journal");
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        "0.4.0"
+    );
+
+    let spawned = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch(
+            "health.status",
+            &health_status(5252, CURRENT_VERSION, false),
+        )
+        .with_daemon_config_rewritten_at("start_and_verify:daemon_ready");
+    let config_before = spawned.config_bytes();
+    let (rc, out, _) = spawned.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let response = json(&out);
+    assert_eq!(s(&response, "reason"), "wal_unhealthy");
+    assert!(b(&dict(&response, "update"), "reverted"), "{out}");
+    assert_eq!(spawned.config_bytes(), config_before, "合法回滾須還原正式 config");
+    assert!(spawned.journal_json().is_none(), "合法回滾完成後必須清除 journal");
+    assert_eq!(spawned.config_rewrite_target(), Some(spawned.config_path()));
+    let daemon_spawns = spawned.process().spawns();
+    assert!(!daemon_spawns.is_empty(), "回滾流程必須啟動 daemon");
+    assert!(daemon_spawns.iter().all(|(_, env, _)| {
+        env.iter().all(|(key, value)| key != "SERIALWRAP_CONFIG"
+            || !value.to_string_lossy().contains("install-journal.daemon-config.yaml"))
+    }), "daemon 不得收到 inst4-f8 的隔離 config 路徑");
+}
+
+#[test]
+fn inst4_f9_daemon_env_config_override_survives_upgrade_and_rollback() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_config("supervision_mode: on-demand\n")
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let daemon_config = t.home().join("daemon-config.yaml");
+    let daemon_config_bytes = b"windows:\n  exclude_coms:\n    - COM7\n";
+    t.write_file(&daemon_config, daemon_config_bytes);
+    let env_file = t.home().join("OPI.env");
+    t.write_file(
+        &env_file,
+        format!("export SERIALWRAP_CONFIG='{}'\n", daemon_config.display()).as_bytes(),
+    );
+    let env_path = env_file.display().to_string();
+    let loaded_env = format!("SERIALWRAP_CONFIG={}\0", daemon_config.display());
+    let t = t
+        .with_var("SERIALWRAP_DAEMON_ENV_FILE", &env_path)
+        .with_command_raw(
+            &[
+                "bash",
+                "-lc",
+                "set -a && source \"$1\" >/dev/null && env -0",
+                "serialwrap",
+                &env_path,
+            ],
+            0,
+            loaded_env.as_bytes(),
+            b"",
+        );
+
+    let (upgrade_rc, upgrade_out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(upgrade_rc, 0, "升級失敗：{upgrade_out}");
+    assert_eq!(std::fs::read(&daemon_config).unwrap(), daemon_config_bytes);
+    let upgrade_spawn = t.process().spawns().into_iter().next().expect("升級應啟動 daemon");
+    let (_, upgrade_config) = upgrade_spawn
+        .1
+        .iter()
+        .find(|(key, _)| key == "SERIALWRAP_CONFIG")
+        .expect("升級 daemon 環境須保留 SERIALWRAP_CONFIG");
+    assert_eq!(upgrade_config, &daemon_config.as_os_str(), "升級 daemon 須讀取 OPI.env 指定的 config");
+
+    let (rollback_rc, rollback_out, _) = t.run_from_bundle(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "回滾失敗：{rollback_out}");
+    assert_eq!(std::fs::read(&daemon_config).unwrap(), daemon_config_bytes, "回滾須保留 COM7 排除設定");
+    let daemon_configs = t
+        .process()
+        .spawns()
+        .into_iter()
+        .map(|(_, env, _)| {
+            env.iter()
+                .find(|(key, _)| key == "SERIALWRAP_CONFIG")
+                .expect("每次 daemon 啟動都須帶 SERIALWRAP_CONFIG")
+                .1
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert!(daemon_configs.len() >= 2, "升級與回滾都須啟動 daemon：{daemon_configs:?}");
+    assert!(daemon_configs.iter().all(|value| value == daemon_config.as_os_str()), "升級與回滾都須保留 daemon 環境檔的 config 來源：{daemon_configs:?}");
+}
+
+#[test]
+fn inst4_f9_failed_update_restarts_daemon_when_original_config_was_absent() {
+    let old_status = health_status(5252, "0.4.0", true);
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &["{\"ok\":false}", &old_status]);
+    assert!(!t.config_path().exists(), "測試前正式 config 必須不存在");
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(rc, 2, "目標 daemon health 失敗仍須回報更新失敗：{out}");
+    let report = json(&out);
+    assert!(b(&dict(&report, "update"), "reverted"), "原 daemon 復原應完成：{out}");
+    assert!(!b(&dict(&report, "update"), "revert_pending"), "合法的 config 不存在狀態不得留下待復原：{out}");
+    assert!(!t.config_path().exists(), "復原後 config 不存在須與原始狀態一致");
+    assert!(t.journal_json().is_none(), "合法復原完成後必須清除 journal");
+    assert_eq!(t.process().spawn_count(), 2, "需啟動新版後再重啟舊 daemon");
+}
+
+#[test]
+fn inst4_f9_external_config_created_before_restore_start_is_rejected() {
+    let old_status = health_status(5252, "0.4.0", true);
+    let external_config = b"windows:\n  exclude_coms: [COM7]\n";
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &["{\"ok\":false}", &old_status])
+        .with_config_changed_at("restore_config:before_start", external_config);
+    assert!(!t.config_path().exists(), "測試前正式 config 必須不存在");
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+
+    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "外部新建 config 的交錯必須在驗證前實際注入");
+    eprintln!("已注入外部 config：{}", t.config_rewrite_target().unwrap().display());
+    assert_eq!(rc, 2, "更新失敗須維持失敗狀態：{out}");
+    let report = json(&out);
+    assert!(!b(&dict(&report, "update"), "reverted"), "外部新建 config 不得被當成合法不存在狀態：{out}");
+    assert!(b(&dict(&report, "update"), "revert_pending"), "外部新建 config 必須 fail closed 並保留 journal：{out}");
+    assert_eq!(std::fs::read(t.config_path()).unwrap(), external_config, "外部 config 不得被覆寫");
+    assert!(t.journal_json().is_some(), "驗證拒絕後必須保留 journal");
+    assert_eq!(t.process().spawn_count(), 1, "拒絕外部 config 後不得啟動舊 daemon");
+}
+
+#[test]
+fn inst4_f9_supervised_rollback_accepts_daemon_rewriting_restored_config() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_installed(CURRENT_VERSION)
+        .with_current(CURRENT_VERSION, Some("0.4.0"))
+        .with_supervisor_state("systemd-user", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version("0.4.0")
+        .with_daemon_config_rewritten_at("start_and_verify:daemon_ready");
+    t.with_previous_backup_mode("systemd-user");
+    let config_before = t.config_bytes();
+
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--rollback"]);
+
+    assert_eq!(rc, 0, "監管模式回滾須容許舊 daemon 寫回已驗證的 config：{out}");
+    assert_eq!(t.config_bytes(), config_before, "daemon 寫回相同 endpoint 不得改變 config 內容");
+    assert_eq!(t.config_rewrite_target(), Some(t.config_path()), "測試須確認 daemon 寫回正式 config");
+    assert!(t.journal_json().is_none(), "回滾完成後必須清除 journal");
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        "0.4.0"
+    );
 }
 
 #[test]
@@ -2438,19 +2879,444 @@ fn update_release_then_rollback_keeps_released() {
         .with_current("0.4.0", None)
         .with_bundle(CURRENT_VERSION)
         .with_supervisor_state("windows-task", true, true)
+        .with_config("supervision_mode: windows-task\nwal_dir: ../audit/wal\n")
         .with_idle_daemon(TestEnv::win_endpoint(), 4242)
         .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let original_path = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&original_path.join("serialwrap.exe"), b"legacy executable");
+    let original_user_path = format!(
+        "%USERPROFILE%\\bin;{};C:\\Windows\\System32",
+        original_path.display()
+    );
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: original_user_path.clone(),
+            expandable: true,
+        },
+    ));
     let released_state = b"{\"released\":{\"COM1\":{\"released_by\":\"test\"}}}\n";
     t.write_file(&t.state_dir().join("state.json"), released_state);
-    let (update_rc, update_out, _) = t.run_from_bundle(&["setup"]);
+    let (update_rc, update_out, update_err) = t.run_from_bundle(&["setup"]);
     assert_eq!(update_rc, 0, "{update_out}");
     assert_eq!(json(&update_out)["update"]["to_version"], CURRENT_VERSION);
+    assert!(
+        t.config_bytes().windows(b"wal_dir: ../audit/wal".len()).any(
+            |window| window == b"wal_dir: ../audit/wal"
+        ),
+        "update 不得改掉 wal_dir"
+    );
     assert_eq!(std::fs::read(t.state_dir().join("state.json")).unwrap(), released_state);
+    let path_after_update = t.registry().current_user_path().expect("PATH after update");
+    let bundle_position = path_after_update
+        .value
+        .find(&t.root().bin.to_string_lossy().to_string())
+        .expect("PATH contains current bundle bin");
+    let old_install_position = path_after_update
+        .value
+        .find(&original_path.display().to_string())
+        .expect("PATH contains legacy install directory");
+    assert!(
+        bundle_position < old_install_position,
+        "目前 bundle bin 必須排在舊安裝之前：PATH={:?} stderr={:?}",
+        path_after_update.value,
+        update_err
+    );
+    assert!(path_after_update.value.contains(&original_path.display().to_string()));
+    assert!(path_after_update.expandable, "保留 REG_EXPAND_SZ 型別");
+    assert!(update_err.contains("請關閉並重新開啟終端"), "stderr 必須提醒重開終端：{update_err}");
+    assert!(
+        update_err.contains(&original_path.display().to_string()),
+        "stderr 必須列出排到後面的舊安裝路徑：{update_err}"
+    );
+    assert_eq!(t.registry().environment_broadcast_count(), 1);
+    let path_backup = t.root().root.join("user-path-original.json");
+    let path_backup_before_rollback = std::fs::read(&path_backup).expect("首次 PATH 紀錄");
+    assert!(update_err.contains("user-path-original.json"));
+    assert_eq!(
+        sw_cli::user_path::restore_path_backup(
+            std::str::from_utf8(&path_backup_before_rollback).unwrap()
+        )
+        .unwrap(),
+        Some(sw_pal::device_source::windows_model::UserPathValue {
+            value: original_user_path.clone(),
+            expandable: true,
+        }),
+        "PATH 紀錄須保留原字串與 REG_EXPAND_SZ 型別"
+    );
+    let path_before_rollback = path_after_update.clone();
     let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
     assert_eq!(rollback_rc, 0, "{rollback_out}");
     assert_eq!(json(&rollback_out)["rollback"]["to_version"], "0.4.0");
     assert_eq!(sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version, "0.4.0");
     assert_eq!(std::fs::read(t.state_dir().join("state.json")).unwrap(), released_state);
+    assert!(
+        t.config_bytes().windows(b"wal_dir: ../audit/wal".len()).any(
+            |window| window == b"wal_dir: ../audit/wal"
+        ),
+        "rollback 不得改掉 wal_dir"
+    );
+    assert_eq!(
+        t.registry().current_user_path(),
+        Some(path_before_rollback),
+        "rollback 前後 User PATH 與登錄型別必須完全不變"
+    );
+    assert_eq!(t.registry().environment_broadcast_count(), 1);
+    assert_eq!(std::fs::read(&path_backup).unwrap(), path_backup_before_rollback);
+}
+
+#[test]
+fn inst4_rollback_preserves_user_path_edits_made_after_update() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle("0.4.1")
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version("0.4.1");
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    let original = format!("%USERPROFILE%\\bin;{};C:\\Windows", old_bin.display());
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: original.clone(),
+            expandable: true,
+        },
+    ));
+
+    let (update_rc, update_out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(update_rc, 0, "{update_out}");
+    let updated = t.registry().current_user_path().expect("更新後 PATH");
+    let user_edit = format!("{};C:\\Tools", updated.value);
+    let shared_root = t.root();
+    let shared_install_root = t.install_root();
+    let backup_path = shared_root.root.join("user-path-original.json");
+    let original_backup = std::fs::read(&backup_path).expect("首次調整前的 PATH 紀錄");
+
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_edit.clone(),
+            expandable: true,
+        },
+    ));
+    let shared_install_root_text = shared_install_root.to_string_lossy().into_owned();
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.1")
+        .with_current("0.4.1", Some("0.4.0"))
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4243)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_var("SERIALWRAP_INSTALL_ROOT", &shared_install_root_text);
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_edit.clone(),
+            expandable: true,
+        },
+    ));
+
+    let (second_update_rc, second_update_out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(second_update_rc, 0, "{second_update_out}");
+    assert_eq!(json(&second_update_out)["update"]["to_version"], CURRENT_VERSION);
+    let after_second_update = t.registry().current_user_path().expect("第二次更新後 PATH");
+    assert_eq!(after_second_update.value, user_edit);
+    assert!(
+        after_second_update
+            .value
+            .starts_with(&shared_root.bin.to_string_lossy().to_string()),
+        "受管 bin 必須排第一：{}",
+        after_second_update.value
+    );
+    assert!(after_second_update.value.contains("C:\\Tools"));
+    assert_eq!(
+        after_second_update
+            .value
+            .split(';')
+            .filter(|entry| entry.eq_ignore_ascii_case(&shared_root.bin.to_string_lossy()))
+            .count(),
+        1,
+        "連續更新後受管 bin 只能出現一次"
+    );
+    assert_eq!(std::fs::read(&backup_path).unwrap(), original_backup);
+
+    let path_before_rollback = t.registry().current_user_path().expect("rollback 前 PATH");
+    let writes_before_rollback = t.registry().user_path_writes();
+    let broadcasts_before_rollback = t.registry().environment_broadcast_count();
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "使用者編輯 PATH 後 rollback 應成功：{rollback_out}");
+    assert_eq!(json(&rollback_out)["rollback"]["to_version"], "0.4.1");
+    assert_eq!(
+        t.registry().current_user_path(),
+        Some(path_before_rollback),
+        "rollback 前後 User PATH 與登錄型別必須完全不變"
+    );
+    assert_eq!(t.registry().user_path_writes(), writes_before_rollback);
+    assert_eq!(t.registry().environment_broadcast_count(), broadcasts_before_rollback);
+}
+
+#[test]
+fn inst4_path_write_stays_under_install_lock() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_install_lock_probe_on_path_write();
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "{out}");
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "{rollback_out}");
+    assert!(
+        t.path_lock_probe_results() == [false],
+        "只有 setup 更新會寫入 PATH，且寫入期間另一個行程不得取得安裝鎖：{:?}",
+        t.path_lock_probe_results()
+    );
+}
+
+#[test]
+fn inst4_same_setup_retries_failed_path_broadcast() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_environment_broadcast();
+
+    let (first_rc, first_out, first_err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(first_rc, 2, "首次廣播故障應回報失敗：{first_out}");
+    assert_eq!(json(&first_out)["update"]["reason"], "user_path_update_failed");
+    assert!(first_err.contains("請重新執行 serialwrap setup"), "{first_err}");
+    let installed_executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&first_err, &installed_executable);
+    assert_eq!(t.registry().environment_broadcast_count(), 0);
+    let updated_path = t.registry().current_user_path().expect("寫入成功後 PATH 已更新");
+    let edited_path = format!("{};C:\\Tools", updated_path.value);
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: edited_path.clone(),
+            expandable: true,
+        },
+    ));
+    let t = t.with_installed_entry_exe();
+    let (retry_rc, retry_out, retry_err) = t.run(&["setup"]);
+    assert_eq!(retry_rc, 0, "重試應完成廣播：{retry_out}");
+    assert!(retry_err.contains("請關閉並重新開啟終端"), "重試成功須提醒重新開啟終端：{retry_err}");
+    assert!(
+        retry_err.contains(&old_bin.display().to_string()),
+        "重試成功須列出排到後面的舊安裝路徑：{retry_err}"
+    );
+    assert!(
+        retry_err.contains("user-path-original.json"),
+        "重試成功須列出原始 PATH 記錄檔位置：{retry_err}"
+    );
+    assert_eq!(t.registry().current_user_path().unwrap().value, edited_path);
+    assert_eq!(
+        t.registry().environment_broadcast_count(),
+        1,
+        "重試須重新廣播，且保留廣播失敗後的使用者編輯"
+    );
+}
+
+#[test]
+fn inst4_path_write_failure_retries_without_transaction_snapshot() {
+    let t = TestEnv::windows()
+        .with_install_root_component("Alice-'‘-’‚‛-‘‚")
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4343)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let failed_write_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&failed_write_bin.join("serialwrap.exe"), b"legacy executable");
+    let initial_path = failed_write_bin.display().to_string();
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: initial_path.clone(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_user_path_write();
+    let (write_rc, write_out, write_err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(write_rc, 2, "PATH 寫入故障應回報可重試失敗：{write_out}");
+    assert_eq!(json(&write_out)["update"]["reason"], "user_path_update_failed");
+    assert!(write_err.contains("請重新執行 serialwrap setup"), "{write_err}");
+    let installed_executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&write_err, &installed_executable);
+    assert!(
+        !t.root().root.join("install-journal.json").exists(),
+        "PATH 寫入失敗後安裝已完成，不得留下待復原 journal"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(t.root().root.join("user-path-original.json")).unwrap(),
+        )
+        .unwrap()["value"]
+            .as_str(),
+        Some(initial_path.as_str()),
+        "PATH 備份 JSON 的 value 欄位須完整等於原始路徑"
+    );
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        CURRENT_VERSION,
+        "PATH 寫入失敗不應回退已安裝的 bundle"
+    );
+    let edited_after_write_failure = format!("{initial_path};C:\\Tools");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: edited_after_write_failure.clone(),
+            expandable: false,
+        },
+    ));
+    let t = t.with_installed_entry_exe();
+    let (write_retry_rc, write_retry_out, write_retry_err) = t.run(&["setup"]);
+    assert_eq!(write_retry_rc, 0, "重跑 setup 應能完成 PATH 調整：{write_retry_out}");
+    let final_path = t.registry().current_user_path().expect("重跑後 PATH");
+    assert!(final_path.value.starts_with(&t.root().bin.to_string_lossy().to_string()));
+    assert!(
+        final_path.value.contains(&initial_path),
+        "重試須保留舊安裝路徑：{}",
+        final_path.value
+    );
+    assert!(final_path.value.contains("C:\\Tools"));
+    let old_position = final_path.value.find(&initial_path).expect("舊安裝路徑保留");
+    let user_item_position = final_path.value.find("C:\\Tools").expect("使用者新增項目保留");
+    assert!(
+        old_position < user_item_position,
+        "重試不得改變舊路徑與使用者項目的相對順序：{}",
+        final_path.value
+    );
+    assert!(!final_path.expandable, "重跑須保留 REG_SZ 型別");
+    assert!(write_retry_err.contains("user-path-original.json"));
+    let backup_path = t.root().root.join("user-path-original.json");
+    let backup_bytes = std::fs::read(&backup_path).unwrap();
+    assert_eq!(
+        sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version,
+        CURRENT_VERSION,
+        "重跑只完成 PATH 調整，不切換已安裝版本"
+    );
+
+    let path_before_rollback = t.registry().current_user_path().unwrap();
+    let writes_before_rollback = t.registry().user_path_writes();
+    let broadcasts_before_rollback = t.registry().environment_broadcast_count();
+    t.registry().fail_next_user_path_write();
+    t.registry().fail_next_environment_broadcast();
+    let (rollback_rc, rollback_out, _) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rollback_rc, 0, "rollback 不應依賴 PATH 的寫入或廣播：{rollback_out}");
+    assert_eq!(t.registry().current_user_path(), Some(path_before_rollback));
+    assert_eq!(t.registry().user_path_writes(), writes_before_rollback);
+    assert_eq!(t.registry().environment_broadcast_count(), broadcasts_before_rollback);
+    assert_eq!(std::fs::read(&backup_path).unwrap(), backup_bytes);
+}
+
+#[test]
+fn inst4_setup_path_failure_has_literal_retry_command() {
+    let t = TestEnv::windows()
+        .with_install_root_component("Alice-'‘-’‚‛-‘‚")
+        .with_install_root()
+        .with_installed(CURRENT_VERSION)
+        .with_current(CURRENT_VERSION, None)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4344)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_installed_entry_exe();
+    let old_bin = t.bundle_dir().parent().unwrap().join("legacy-bin");
+    t.write_file(&old_bin.join("serialwrap.exe"), b"legacy executable");
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: old_bin.display().to_string(),
+            expandable: false,
+        },
+    ));
+    t.registry().fail_next_user_path_write();
+
+    let (rc, out, err) = t.run(&["setup"]);
+    assert_eq!(rc, 2, "安裝版 setup 的 PATH 寫入故障應回報可重試失敗：{out}");
+    assert_eq!(json(&out)["reason"], "user_path_update_failed");
+    let executable = t.root().bin.join("serialwrap.exe").display().to_string();
+    assert_setup_retry_commands(&err, &executable);
+}
+
+#[test]
+fn inst4_user_path_adds_bundle_without_legacy_path() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4345)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let user_path = "C:\\Windows\\System32;C:\\Tools";
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: user_path.into(),
+            expandable: false,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "沒有舊版 PATH 項目時更新仍須成功：{out}");
+    let path = t.registry().current_user_path().expect("更新後 PATH");
+    assert_eq!(
+        path.value,
+        format!("{};{user_path}", t.root().bin.display()),
+        "沒有舊版時受管目錄排第一，並保留使用者原有項目"
+    );
+    assert!(!path.expandable, "須保留 REG_SZ 型別");
+}
+
+#[test]
+fn inst4_user_path_environment_alias_is_not_added_twice() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let original = r"%SERIALWRAP_INSTALL_ROOT%\bin;C:\Tools";
+    t.registry().seed_user_path(Some(
+        sw_pal::device_source::windows_model::UserPathValue {
+            value: original.into(),
+            expandable: true,
+        },
+    ));
+
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        t.registry().current_user_path().unwrap().value,
+        original,
+        "展開後與 bundle bin 等價的 PATH 項目應保留原字串，不得重複新增"
+    );
+    assert!(t.registry().user_path_writes().is_empty());
 }
 
 #[test]

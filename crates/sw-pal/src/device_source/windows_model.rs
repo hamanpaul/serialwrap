@@ -5,6 +5,13 @@ use std::collections::HashSet;
 
 use crate::traits::PalResult;
 
+/// `HKCU\\Environment\\Path` 的原值與登錄型別。`expandable` 對應 REG_EXPAND_SZ；回滾需保留兩者。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPathValue {
+    pub value: String,
+    pub expandable: bool,
+}
+
 /// SERIALCOMM 登錄鍵（07 §1.6）。
 pub const SERIALCOMM_KEY: &str = "HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM";
 
@@ -14,6 +21,30 @@ pub trait RegistryView: Send + Sync {
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>>;
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>>;
     fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>>;
+
+    /// 讀取目前使用者的 PATH；POSIX 替身預設不支援。
+    fn user_path(&self) -> PalResult<Option<UserPathValue>> {
+        Err(crate::traits::PalError::plain(
+            crate::traits::PalErrorKind::Unsupported,
+            "不支援讀取使用者 PATH",
+        ))
+    }
+
+    /// 寫入或刪除目前使用者的 PATH；`None` 表示原本沒有 Path 值。
+    fn set_user_path(&self, _value: Option<&UserPathValue>) -> PalResult<()> {
+        Err(crate::traits::PalError::plain(
+            crate::traits::PalErrorKind::Unsupported,
+            "不支援寫入使用者 PATH",
+        ))
+    }
+
+    /// 廣播 `WM_SETTINGCHANGE`（`Environment`）。
+    fn broadcast_environment_change(&self) -> PalResult<()> {
+        Err(crate::traits::PalError::plain(
+            crate::traits::PalErrorKind::Unsupported,
+            "不支援廣播環境變更",
+        ))
+    }
 }
 
 /// POSIX 無登錄：一律 `Err(Unsupported)`。

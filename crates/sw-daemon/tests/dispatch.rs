@@ -20,7 +20,7 @@ use sw_pal::traits::{
     PalErrorKind, SerialBackend, SerialConfig, SerialHandle, UartExclusive, WatcherEvent,
 };
 use sw_proto::pycompat::iso_utc_now;
-use sw_proto::pyjson::{PyDict, PyValue, RPC_WIRE, dumps};
+use sw_proto::pyjson::{PyDict, PyValue, RPC_WIRE, dumps, loads};
 use sw_core::custody::CustodyPhaseSnapshot;
 
 /// `foreign_holders` 會讀取行程內共用的 holder_unknown 登錄（#11）；登錄／精確比對 foreign_holders 的測試彼此序列化。
@@ -3998,6 +3998,1688 @@ fn contract_coverage_alias_unassign_pin_unpin_rpc_routes() {
         ),
         "session.unpin RPC wire"
     );
+}
+
+const I281_DYNAMIC_TEMPLATES: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\n  u:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\n";
+
+fn i281_dynamic_spec() -> RigSpec {
+    RigSpec {
+        yaml: I281_DYNAMIC_TEMPLATES.to_string(),
+        devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 0,
+        allowlist: None,
+        wait_ready: Vec::new(),
+    }
+}
+
+fn i281_dynamic_rig_with_hotplug_backend() -> ServiceRig {
+    let serial = FakeSerialBackend::new();
+    let device_a = serial.add_device(REAL_A);
+    support::install_shell_replies(&device_a);
+    let device_b = serial.add_device(REAL_B);
+    support::install_shell_replies(&device_b);
+    ServiceRig::build_with_serial_backend(i281_dynamic_spec(), Some(serial))
+}
+
+fn i281_two_dynamic_spec() -> RigSpec {
+    RigSpec {
+        yaml: I281_DYNAMIC_TEMPLATES.to_string(),
+        devices: vec![(BY_ID_A.into(), REAL_A.into()), (BY_ID_B.into(), REAL_B.into())],
+        explicit_target_count: 0,
+        allowlist: None,
+        wait_ready: Vec::new(),
+    }
+}
+
+fn i281_validate_alias_list_schema(response: &PyDict) {
+    let schema_path = support::data_root().join("contracts/rpc_schema.json");
+    let payload = dumps(&PyValue::Dict(response.clone()), &RPC_WIRE);
+    let script = r#"
+import json, sys, jsonschema
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+schema = {
+    "$schema": document.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
+    "$defs": document.get("$defs", {}),
+    **document["x-methods"]["alias.list"]["result"],
+}
+jsonschema.validate(instance=json.loads(sys.argv[2]), schema=schema)
+"#;
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(schema_path)
+        .arg(payload)
+        .output()
+        .expect("執行 Python JSON Schema 驗證器");
+    assert!(
+        output.status.success(),
+        "Rust alias.list 實際回應不符合 rpc_schema.json：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn i281_session_alias_row(session_id: &str, updated_at: &str) -> PyDict {
+    let mut row = PyDict::new();
+    row.insert("session_id", PyValue::from(session_id));
+    row.insert("updated_at", PyValue::from(updated_at));
+    row
+}
+
+fn i281_device_alias_row(by_id: &str, updated_at: &str) -> PyDict {
+    let mut row = PyDict::new();
+    row.insert("device_by_id", PyValue::from(by_id));
+    row.insert("updated_at", PyValue::from(updated_at));
+    row
+}
+
+fn i281_session_from_list(response: &PyDict, selector: &str) -> Option<PyDict> {
+    response
+        .get("sessions")
+        .and_then(PyValue::as_array)
+        .and_then(|rows| {
+            rows.iter().find_map(|row| match row {
+                PyValue::Dict(session)
+                    if session.get("session_id").and_then(PyValue::as_str) == Some(selector)
+                        || session.get("com").and_then(PyValue::as_str) == Some(selector)
+                        || session.get("alias").and_then(PyValue::as_str) == Some(selector) =>
+                {
+                    Some(session.clone())
+                }
+                _ => None,
+            })
+        })
+}
+
+fn i281_session_by_device(rig: &ServiceRig, by_id: &str) -> Option<PyDict> {
+    rig.call("session.list", "{}")
+        .get("sessions")
+        .and_then(PyValue::as_array)
+        .and_then(|rows| {
+            rows.iter().find_map(|row| match row {
+                PyValue::Dict(session)
+                    if session.get("device_by_id").and_then(PyValue::as_str) == Some(by_id) =>
+                {
+                    Some(session.clone())
+                }
+                _ => None,
+            })
+        })
+}
+
+fn i281_unassign_error_schema_mismatch(response: &PyDict) -> Option<String> {
+    let code = response
+        .get("error_code")
+        .and_then(PyValue::as_str)
+        .expect("alias.unassign 應回錯誤碼");
+    let schema_path = support::data_root().join("contracts/rpc_schema.json");
+    let schema_text = std::fs::read_to_string(&schema_path).expect("讀取 RPC schema");
+    let schema = loads(&schema_text).expect("解析 RPC schema");
+    let method = schema
+        .as_dict_ref()
+        .and_then(|root| root.get("x-methods"))
+        .and_then(PyValue::as_dict_ref)
+        .and_then(|methods| methods.get("alias.unassign"))
+        .and_then(PyValue::as_dict_ref)
+        .expect("alias.unassign 方法契約");
+    let errors = method
+        .get("errors")
+        .and_then(PyValue::as_array)
+        .expect("alias.unassign errors");
+    let order = method
+        .get("error_order")
+        .and_then(PyValue::as_array)
+        .expect("alias.unassign error_order");
+    let declared = errors.iter().any(|item| item.as_str() == Some(code));
+    let ordered = order.iter().any(|item| item.as_str() == Some(code));
+    (!declared || !ordered).then(|| {
+        format!(
+            "alias.unassign 實際回應 {code} 未列入 RPC 契約及 error_order：errors={errors:?}, \
+             error_order={order:?}"
+        )
+    })
+}
+
+fn i281_alias_from_list(response: &PyDict, alias: &str) -> Option<PyDict> {
+    response
+        .get("aliases")
+        .and_then(PyValue::as_array)
+        .and_then(|rows| {
+            rows.iter().find_map(|row| match row {
+                PyValue::Dict(row) if row.get("alias").and_then(PyValue::as_str) == Some(alias) => {
+                    Some(row.clone())
+                }
+                _ => None,
+            })
+        })
+}
+
+fn i281_restart(rig: ServiceRig, spec: RigSpec) -> ServiceRig {
+    rig.settle();
+    let state_fs = rig.fs.clone();
+    rig.mgr.shutdown(Duration::from_secs(5));
+    drop(rig);
+    ServiceRig::build_with_state_fs(spec, state_fs)
+}
+
+/// issue 281 現象一：動態 session 的 alias.set 經同一 state.json 重建 daemon 後仍可供 CLI selector 使用。
+#[test]
+fn issue281_dynamic_alias_set_survives_service_restart_and_cli_selector() {
+    let spec = i281_dynamic_spec();
+    let rig = ServiceRig::build(spec);
+    wait_until("動態 COM0 session", || rig.session("COM0").is_some());
+    let session_id = s(
+        &rig.session("COM0").expect("動態 COM0 session"),
+        "session_id",
+    )
+    .to_string();
+    let first = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{session_id}","alias":"z-old-workbench"}}"#),
+    );
+    assert_eq!(
+        first.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&first)
+    );
+    let changed = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{session_id}","alias":"workbench"}}"#),
+    );
+    assert_eq!(
+        changed.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&changed)
+    );
+    let pinned = rig.call("session.pin", r#"{"selector":"COM0","profile":"u"}"#);
+    assert_eq!(pinned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&pinned));
+    let restarted = i281_restart(rig, i281_dynamic_spec());
+    wait_until("重啟後動態 COM0 session", || {
+        restarted.session("COM0").is_some()
+    });
+
+    let listed = restarted.call("session.list", "{}");
+    let session = i281_session_from_list(&listed, "workbench");
+    let selector_state = restarted.call("session.get_state", r#"{"selector":"workbench"}"#);
+    let submitted = restarted.call(
+        "command.submit",
+        r#"{"selector":"workbench","cmd":"echo issue281-alias-set"}"#,
+    );
+    assert_eq!(
+        session.as_ref().and_then(|s| s.get("alias")),
+        Some(&PyValue::from("workbench")),
+        "daemon 重啟後 session.list 應保留 alias：{}",
+        j(&listed)
+    );
+    assert_eq!(
+        session.as_ref().and_then(|s| s.get("profile")),
+        Some(&PyValue::from("u")),
+        "重啟後應採用 pin 的 template：{}",
+        j(&listed)
+    );
+    assert_eq!(
+        selector_state.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "重啟後 session.get_state --selector workbench 應解析到 session：{}",
+        j(&selector_state)
+    );
+    assert_ne!(
+        submitted.get("error_code").and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "command.submit --selector workbench 不得因 alias 丟失而找不到 session：{}",
+        j(&submitted)
+    );
+    assert_eq!(
+        restarted
+            .call(
+                "session.get_state",
+                r#"{"selector":"z-old-workbench"}"#
+            )
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "只有最新的 session 自訂 alias 可作 selector"
+    );
+    let aliases = restarted.call("alias.list", "{}");
+    assert_eq!(
+        i281_alias_from_list(&aliases, "workbench")
+            .and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(true))
+    );
+    assert_eq!(
+        i281_alias_from_list(&aliases, "z-old-workbench")
+            .and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(false))
+    );
+}
+
+/// issue 281 現象二：by-id alias 立即生效，並跨 daemon 重啟及 pin 換 template 保留。
+#[test]
+fn issue281_by_id_alias_is_live_and_survives_pin_template_restart() {
+    let rig = ServiceRig::build(i281_dynamic_spec());
+    wait_until("動態 COM0 session", || rig.session("COM0").is_some());
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"z-old-by-id"}}"#),
+    );
+    assert_eq!(
+        assigned.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&assigned)
+    );
+    let immediate = rig.call(
+        "command.submit",
+        r#"{"selector":"z-old-by-id","cmd":"echo issue281-by-id-live"}"#,
+    );
+    let immediate_state = rig.call("session.get_state", r#"{"selector":"z-old-by-id"}"#);
+    let reassigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"a-current-by-id"}}"#),
+    );
+    assert_eq!(
+        reassigned.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&reassigned)
+    );
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"a-current-by-id"}"#)
+            .get("ok"),
+        Some(&PyValue::Bool(true)),
+        "新 by-id alias 應立即接管 selector"
+    );
+    assert_eq!(
+        s(
+            &rig.call("session.get_state", r#"{"selector":"z-old-by-id"}"#),
+            "error_code"
+        ),
+        "SESSION_NOT_FOUND",
+        "被新指派取代的 by-id alias 不得繼續作為 selector"
+    );
+    let pinned = rig.call("session.pin", r#"{"selector":"COM0","profile":"u"}"#);
+    assert_eq!(
+        pinned.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&pinned)
+    );
+
+    let restarted = i281_restart(rig, i281_dynamic_spec());
+    wait_until("重啟後動態 COM0 session", || {
+        restarted.session("COM0").is_some()
+    });
+    let listed = restarted.call("session.list", "{}");
+    let session = i281_session_from_list(&listed, "a-current-by-id");
+    let after_state =
+        restarted.call("session.get_state", r#"{"selector":"a-current-by-id"}"#);
+    let after_restart = restarted.call(
+        "command.submit",
+        r#"{"selector":"a-current-by-id","cmd":"echo issue281-by-id-restart"}"#,
+    );
+    let mut failures = Vec::new();
+    if immediate_state.get("ok") != Some(&PyValue::Bool(true)) {
+        failures.push(format!("即時 session selector={}", j(&immediate_state)));
+    }
+    if immediate.get("error_code").and_then(PyValue::as_str) == Some("SESSION_NOT_FOUND") {
+        failures.push(format!("即時 selector={}", j(&immediate)));
+    }
+    if session.as_ref().and_then(|s| s.get("alias")) != Some(&PyValue::from("a-current-by-id")) {
+        failures.push(format!("重啟後 session.list={}", j(&listed)));
+    }
+    if session.as_ref().and_then(|s| s.get("profile")) != Some(&PyValue::from("u")) {
+        failures.push(format!("重啟後 pin template={}", j(&listed)));
+    }
+    if after_restart.get("ok") != Some(&PyValue::Bool(true)) {
+        failures.push(format!("重啟後 selector={}", j(&after_restart)));
+    }
+    if after_state.get("ok") != Some(&PyValue::Bool(true)) {
+        failures.push(format!("重啟後 session selector={}", j(&after_state)));
+    }
+    assert!(
+        failures.is_empty(),
+        "issue 281 by-id alias 未端到端生效：{failures:?}"
+    );
+    let aliases = restarted.call("alias.list", "{}");
+    assert_eq!(
+        i281_alias_from_list(&aliases, "a-current-by-id")
+            .and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(true))
+    );
+    assert_eq!(
+        i281_alias_from_list(&aliases, "z-old-by-id")
+            .and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(false))
+    );
+}
+
+/// 舊版 registry 沒有來源欄時，保留所有列並以自訂 session alias 蓋過 `<template>+<編號>`。
+#[test]
+fn issue281_legacy_alias_rows_keep_custom_over_automatic() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "t+1".into(),
+        i281_session_alias_row("t:COM0", "2026-10-01T00:00:00Z"),
+    );
+    loaded.aliases.insert(
+        "legacy-workbench".into(),
+        i281_session_alias_row("t:COM0", "2026-10-02T00:00:00Z"),
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+
+    let listed = rig.call("session.list", "{}");
+    let session = i281_session_from_list(&listed, "COM0").expect("COM0 session");
+    let aliases = rig.call("alias.list", "{}");
+    assert_eq!(
+        session.get("alias"),
+        Some(&PyValue::from("legacy-workbench"))
+    );
+    assert_eq!(session.get("profile"), Some(&PyValue::from("t")));
+    assert!(i281_alias_from_list(&aliases, "legacy-workbench").is_some());
+    assert!(i281_alias_from_list(&aliases, "t+1").is_some());
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"legacy-workbench"}"#)
+            .get("ok"),
+        Some(&PyValue::Bool(true))
+    );
+    assert_eq!(
+        i281_alias_from_list(&aliases, "legacy-workbench")
+            .and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(true))
+    );
+    assert_eq!(
+        i281_alias_from_list(&aliases, "t+1").and_then(|row| row.get("effective").cloned()),
+        Some(PyValue::Bool(false))
+    );
+    assert_eq!(
+        s(
+            &rig.call("session.get_state", r#"{"selector":"t+1"}"#),
+            "error_code"
+        ),
+        "SESSION_NOT_FOUND"
+    );
+}
+
+/// by-id 自訂列優先於同一 session_id 的自訂列；被蓋過的名稱不是 selector。
+#[test]
+fn issue281_by_id_alias_overrides_session_alias_selector() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "t+1".into(),
+        i281_session_alias_row("t:COM0", "2026-10-01T00:00:00Z"),
+    );
+    loaded.aliases.insert(
+        "session-name".into(),
+        i281_session_alias_row("t:COM0", "2026-10-02T00:00:00Z"),
+    );
+    loaded.aliases.insert(
+        "device-name".into(),
+        i281_device_alias_row(BY_ID_A, "2026-10-03T00:00:00Z"),
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+
+    let listed = rig.call("session.list", "{}");
+    let session = i281_session_from_list(&listed, "COM0").expect("COM0 session");
+    let aliases = rig.call("alias.list", "{}");
+    let device_alias = i281_alias_from_list(&aliases, "device-name").expect("by-id row");
+    assert_eq!(session.get("alias"), Some(&PyValue::from("device-name")));
+    assert_eq!(device_alias.get("effective"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        s(
+            &rig.call("session.get_state", r#"{"selector":"session-name"}"#),
+            "error_code"
+        ),
+        "SESSION_NOT_FOUND"
+    );
+    assert_eq!(
+        s(
+            &rig.call("session.get_state", r#"{"selector":"t+1"}"#),
+            "error_code"
+        ),
+        "SESSION_NOT_FOUND"
+    );
+}
+
+/// RELEASED 還原時從同一 session_id 的舊自動列與自訂列中選自訂列，不依 IndexMap 順序。
+#[test]
+fn issue281_released_restore_chooses_custom_alias_over_earlier_auto_row() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "t+1".into(),
+        i281_session_alias_row("t:COM0", "2026-10-01T00:00:00Z"),
+    );
+    loaded.aliases.insert(
+        "released-workbench".into(),
+        i281_session_alias_row("t:COM0", "2026-10-02T00:00:00Z"),
+    );
+    loaded.released.insert(
+        "t:COM0".into(),
+        ReleasedRow {
+            by_id: PyValue::from(BY_ID_A),
+            released_by: PyValue::from("agent"),
+            released_at: PyValue::from("2026-10-03T00:00:00Z"),
+            reason: PyValue::Null,
+        },
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+
+    let session = rig.call("session.get_state", r#"{"selector":"t:COM0"}"#);
+    let restored = match session.get("session") {
+        Some(PyValue::Dict(session)) => session,
+        _other => panic!("RELEASED session 應可還原：{}", j(&session)),
+    };
+    assert_eq!(
+        restored.get("state").and_then(PyValue::as_str),
+        Some("RELEASED")
+    );
+    assert_eq!(
+        restored.get("alias"),
+        Some(&PyValue::from("released-workbench"))
+    );
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"released-workbench"}"#)
+            .get("ok"),
+        Some(&PyValue::Bool(true))
+    );
+}
+
+/// YAML target 保留 YAML alias；by-id assignment 不可把它改成動態 alias。
+#[test]
+fn issue281_yaml_target_alias_is_not_overridden_by_by_id_assignment() {
+    let mut spec = i281_dynamic_spec();
+    spec.yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: yaml-workbench, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    spec.explicit_target_count = 1;
+    spec.wait_ready = vec!["COM0".into()];
+    let rig = ServiceRig::build(spec);
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"device-workbench"}}"#),
+    );
+    let yaml_session = rig
+        .session("yaml-workbench")
+        .expect("YAML alias 仍可 selector");
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        yaml_session.get("alias"),
+        Some(&PyValue::from("yaml-workbench"))
+    );
+    assert!(rig.session("device-workbench").is_none());
+}
+
+/// 同名 alias 衝突時，先建立的 YAML session 保留名稱，後續動態 session 使用自動 alias 並標示衝突。
+#[test]
+fn issue281_alias_conflict_keeps_first_materialized_and_marks_conflict() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || {
+        rig.session("COM1").is_some()
+    });
+    let dynamic = rig.session("COM1").expect("dynamic session").clone();
+    let changed = rig.call(
+        "alias.set",
+        &format!(
+            r#"{{"session_id":"{}","alias":"claimed-name"}}"#,
+            s(&dynamic, "session_id")
+        ),
+    );
+    let yaml_session = rig.session("COM0").expect("YAML session");
+    let dynamic_session = rig.session("COM1").expect("dynamic session");
+    let alias_row = i281_alias_from_list(&rig.call("alias.list", "{}"), "claimed-name")
+        .expect("衝突的 alias 列應保留");
+    assert_eq!(changed.get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        yaml_session.get("alias"),
+        Some(&PyValue::from("claimed-name"))
+    );
+    assert_eq!(dynamic_session.get("alias"), Some(&PyValue::from("t+2")));
+    assert_eq!(alias_row.get("effective"), Some(&PyValue::Bool(true)));
+    assert_eq!(alias_row.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
+/// YAML owner 重設自己的名稱後，dynamic alias.set 仍須依 YAML 衝突裁決成功並標記衝突。
+#[test]
+fn issue281_yaml_alias_reassertion_still_allows_dynamic_conflict() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid = s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic_sid = s(&rig.session("COM1").expect("dynamic session"), "session_id").to_string();
+
+    let yaml_reassertion = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_sid}","alias":"claimed-name"}}"#),
+    );
+    assert_eq!(
+        yaml_reassertion.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML owner 重設自己的 alias 應成功：{}",
+        j(&yaml_reassertion)
+    );
+
+    let dynamic_assignment = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"claimed-name"}}"#),
+    );
+
+    assert_eq!(
+        dynamic_assignment.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML 已持有名稱時 dynamic alias.set 應成功：{}",
+        j(&dynamic_assignment)
+    );
+    let dynamic_alias = rig
+        .session("COM1")
+        .and_then(|session| session.get("alias").cloned());
+    assert_eq!(dynamic_alias, Some(PyValue::from("t+2")));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"claimed-name"}"#)
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(yaml_sid.as_str())
+    );
+    let alias = i281_alias_from_list(&rig.call("alias.list", "{}"), "claimed-name")
+        .expect("YAML alias 衝突列應保留");
+    assert_eq!(alias.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
+/// YAML session 改設執行期 alias 後，dynamic session 不得把 registry owner 衝突當作 YAML 原名例外。
+#[test]
+fn issue281_yaml_runtime_alias_conflict_rejects_dynamic_owner() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: configured-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid =
+        s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic_sid =
+        s(&rig.session("COM1").expect("dynamic session"), "session_id").to_string();
+
+    let yaml_alias = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_sid}","alias":"runtime-name"}}"#),
+    );
+    assert_eq!(
+        yaml_alias.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&yaml_alias)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("runtime-name"))
+    );
+    let aliases_before = rig.call("alias.list", "{}");
+
+    let dynamic_alias = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"runtime-name"}}"#),
+    );
+
+    assert_eq!(
+        dynamic_alias.get("ok"),
+        Some(&PyValue::Bool(false)),
+        "{}",
+        j(&dynamic_alias)
+    );
+    assert_eq!(
+        dynamic_alias.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "YAML session 執行期改設的 alias 仍是 registry owner 衝突：{}",
+        j(&dynamic_alias)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("runtime-name")),
+        "拒絕第二位 owner 後，YAML session 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM1").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+2")),
+        "拒絕衝突後，dynamic session 的自動 alias 必須保留"
+    );
+    assert_eq!(
+        rig.call("alias.list", "{}"),
+        aliases_before,
+        "拒絕第二位 owner 後，alias registry 必須保持不變"
+    );
+}
+
+/// YAML 原始名稱被另一個 YAML session 接手後，dynamic alias.set 仍須拒絕 registry 的執行期 owner。
+#[test]
+fn issue281_yaml_alias_handoff_rejects_other_registry_owner() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: original-name, device_by_id: {BY_ID_A}}}\n  - {{com: COM1, profile: t, act_no: 2, alias: other-name, device_by_id: {BY_ID_B}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+            (support::BY_ID_C.into(), "/fake/tty-C".into()),
+        ],
+        explicit_target_count: 2,
+        allowlist: None,
+        wait_ready: vec!["COM0".into(), "COM1".into()],
+    });
+    wait_until("dynamic COM2 session", || rig.session("COM2").is_some());
+    let yaml_a_sid = s(&rig.session("COM0").expect("YAML COM0 session"), "session_id").to_string();
+    let yaml_b_sid = s(&rig.session("COM1").expect("YAML COM1 session"), "session_id").to_string();
+    let dynamic_sid = s(&rig.session("COM2").expect("dynamic COM2 session"), "session_id").to_string();
+
+    let yaml_a_rename = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_a_sid}","alias":"temporary-name"}}"#),
+    );
+    assert_eq!(yaml_a_rename.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_a_rename));
+    let unassign = rig.call("alias.unassign", r#"{"alias":"original-name"}"#);
+    assert_eq!(unassign.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&unassign));
+
+    let yaml_b_claim = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_b_sid}","alias":"original-name"}}"#),
+    );
+    assert_eq!(yaml_b_claim.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_b_claim));
+    let yaml_b_rename = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_b_sid}","alias":"second-runtime-name"}}"#),
+    );
+    assert_eq!(yaml_b_rename.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&yaml_b_rename));
+
+    let aliases_before = rig.call("alias.list", "{}");
+    let handed_off = i281_alias_from_list(&aliases_before, "original-name")
+        .expect("YAML COM1 接手的 registry 列");
+    assert_eq!(
+        handed_off.get("session_id").and_then(PyValue::as_str),
+        Some(yaml_b_sid.as_str()),
+        "原名稱的 registry owner 應是接手後又改名的 YAML COM1"
+    );
+
+    let rejected = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{dynamic_sid}","alias":"original-name"}}"#),
+    );
+
+    assert_eq!(
+        rejected.get("ok"),
+        Some(&PyValue::Bool(false)),
+        "registry owner 換手後，YAML 原名例外不得豁免 dynamic requester：{}",
+        j(&rejected)
+    );
+    assert_eq!(
+        rejected.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "接手後仍由另一個 session 持有的名稱須拒絕：{}",
+        j(&rejected)
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("temporary-name")),
+        "拒絕 dynamic requester 後，原 YAML session 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM1").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("second-runtime-name")),
+        "拒絕 dynamic requester 後，registry owner 的 alias 必須保留"
+    );
+    assert_eq!(
+        rig.session("COM2").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+3")),
+        "拒絕 dynamic requester 後，自動 alias 必須保留"
+    );
+    assert_eq!(
+        rig.call("alias.list", "{}"),
+        aliases_before,
+        "拒絕 dynamic requester 後，alias registry 必須保持不變"
+    );
+}
+
+/// 歷史 nodeid 保留：dynamic session 對 YAML 已持有名稱呼叫 alias.set 仍成功並標記衝突。
+#[test]
+fn issue281_alias_set_rejects_yaml_owner_from_dynamic_session() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid = s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic = rig.session("COM1").expect("dynamic session");
+    let dynamic_sid = s(&dynamic, "session_id").to_string();
+
+    let changed = rig.call(
+        "alias.set",
+        &format!(
+            r#"{{"session_id":"{dynamic_sid}","alias":"claimed-name"}}"#
+        ),
+    );
+
+    assert_eq!(
+        changed.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML 已持有名稱時沿用 alias.set 基線成功行為：{}",
+        j(&changed)
+    );
+    let dynamic_session = rig.session("COM1").expect("dynamic session");
+    assert_eq!(dynamic_session.get("alias"), Some(&PyValue::from("t+2")));
+    let conflict = i281_alias_from_list(&rig.call("alias.list", "{}"), "claimed-name")
+        .expect("YAML alias 衝突列應保留");
+    assert_eq!(conflict.get("conflict"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"claimed-name"}"#)
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(yaml_sid.as_str())
+    );
+    assert_ne!(
+        rig.session("COM1").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("claimed-name")),
+        "YAML 名稱衝突中的 dynamic session 不得改用 YAML owner 的 alias"
+    );
+}
+
+/// alias.assign 對 YAML 已持有名稱仍回成功，並在既有 alias 列標記衝突。
+#[test]
+fn issue281_alias_assign_marks_yaml_owner_conflict() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_B}","alias":"claimed-name"}}"#),
+    );
+
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    let alias_row = i281_alias_from_list(&rig.call("alias.list", "{}"), "claimed-name")
+        .expect("alias.assign 衝突列應保留");
+    assert_eq!(alias_row.get("effective"), Some(&PyValue::Bool(true)));
+    assert_eq!(alias_row.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
+/// YAML session 不得以 alias.set 覆寫另一個 YAML target 的既有名稱。
+#[test]
+fn issue281_alias_set_rejects_other_yaml_owner() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n  - {{com: COM1, profile: t, act_no: 2, alias: other-name, device_by_id: {BY_ID_B}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 2,
+        allowlist: None,
+        wait_ready: vec!["COM0".into(), "COM1".into()],
+    });
+    let yaml_a = rig.session("COM0").expect("YAML COM0 session");
+    let yaml_b = rig.session("COM1").expect("YAML COM1 session");
+    let sid_a = s(&yaml_a, "session_id").to_string();
+    let sid_b = s(&yaml_b, "session_id").to_string();
+
+    let rejected = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{sid_b}","alias":"claimed-name"}}"#),
+    );
+
+    assert_eq!(
+        rejected.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "YAML session 不得覆寫另一 YAML owner：{}",
+        j(&rejected)
+    );
+    let alias_a = rig
+        .session("COM0")
+        .and_then(|session| session.get("alias").cloned());
+    let alias_b = rig
+        .session("COM1")
+        .and_then(|session| session.get("alias").cloned());
+    assert_eq!(alias_a, Some(PyValue::from("claimed-name")));
+    assert_eq!(alias_b, Some(PyValue::from("other-name")));
+    let selected = rig.call("session.get_state", r#"{"selector":"claimed-name"}"#);
+    assert_eq!(
+        selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(sid_a.as_str())
+    );
+}
+
+/// dynamic session 先持有 alias 時，YAML session 的公開 alias.set 也不得略過 owner 衝突。
+#[test]
+fn issue281_alias_set_rejects_dynamic_owner_from_yaml_session() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: yaml-workbench, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let rig = ServiceRig::build(RigSpec {
+        yaml,
+        devices: vec![
+            (BY_ID_A.into(), REAL_A.into()),
+            (BY_ID_B.into(), REAL_B.into()),
+        ],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    wait_until("第二個 dynamic session", || rig.session("COM1").is_some());
+    let yaml_sid = s(&rig.session("COM0").expect("YAML session"), "session_id").to_string();
+    let dynamic_sid = s(
+        &rig.session("COM1").expect("dynamic session"),
+        "session_id",
+    )
+    .to_string();
+    let first = rig.call(
+        "alias.set",
+        &format!(
+            r#"{{"session_id":"{dynamic_sid}","alias":"dynamic-workbench"}}"#
+        ),
+    );
+    assert_eq!(
+        first.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&first)
+    );
+
+    let rejected = rig.call(
+        "alias.set",
+        &format!(
+            r#"{{"session_id":"{yaml_sid}","alias":"dynamic-workbench"}}"#
+        ),
+    );
+
+    assert_eq!(
+        rejected.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "dynamic owner 已持有名稱時 YAML alias.set 必須拒絕：{}",
+        j(&rejected)
+    );
+    let yaml_session = rig.session("COM0").expect("YAML session 保持原 alias");
+    assert_eq!(
+        yaml_session.get("alias"),
+        Some(&PyValue::from("yaml-workbench"))
+    );
+    assert_eq!(
+        rig.call(
+            "session.get_state",
+            r#"{"selector":"dynamic-workbench"}"#
+        )
+        .get("session")
+        .and_then(PyValue::as_dict_ref)
+        .and_then(|session| session.get("session_id"))
+        .and_then(PyValue::as_str),
+        Some(dynamic_sid.as_str())
+    );
+}
+
+/// registry 已有別的 session alias claim 時，即使舊 session 不在本次 runtime，也不可讓衝突裝置取得該 alias。
+#[test]
+fn issue281_conflicting_by_id_claim_falls_back_to_automatic_when_owner_not_live() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "claimed-name".into(),
+        i281_session_alias_row("t:COM9", "2026-10-01T00:00:00Z"),
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+    wait_until("動態 COM0 session", || rig.session("COM0").is_some());
+
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"claimed-name"}}"#),
+    );
+    let listed = rig.call("session.list", "{}");
+    let session = i281_session_from_list(&listed, "COM0").expect("COM0 session");
+    let aliases = rig.call("alias.list", "{}");
+    let claim = i281_alias_from_list(&aliases, "claimed-name").expect("原 alias claim 應保留");
+
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(session.get("alias"), Some(&PyValue::from("t+1")));
+    assert_eq!(claim.get("effective"), Some(&PyValue::Bool(false)));
+    assert_eq!(claim.get("conflict"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"claimed-name"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND")
+    );
+}
+
+fn i281_assert_offline_owner_keeps_name(rig: &ServiceRig) {
+    let session = rig.session("COM0").expect("dynamic COM0 session");
+    assert_eq!(session.get("alias"), Some(&PyValue::from("t+2")));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"t+1"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "離線 owner 的 t+1 不得解析到新 session"
+    );
+    let aliases = rig.call("alias.list", "{}");
+    let offline = i281_alias_from_list(&aliases, "t+1").expect("離線 owner 列仍保留");
+    let active = i281_alias_from_list(&aliases, "t+2").expect("新 session 自動 alias 列存在");
+    assert_eq!(offline.get("effective"), Some(&PyValue::Bool(false)));
+    assert_eq!(offline.get("conflict"), Some(&PyValue::Bool(true)));
+    assert_eq!(active.get("effective"), Some(&PyValue::Bool(true)));
+}
+
+/// issue 281：離線裝置已登錄 t+1 時，新動態 session 不得覆寫其 claim；daemon 重啟後仍保留唯一 selector。
+#[test]
+fn issue281_offline_registry_owner_keeps_auto_alias_unique_after_restart() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "t+1".into(),
+        i281_device_alias_row(BY_ID_B, "2026-10-01T00:00:00Z"),
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+    wait_until("動態 COM0 session", || rig.session("COM0").is_some());
+    i281_assert_offline_owner_keeps_name(&rig);
+
+    let restarted = i281_restart(rig, i281_dynamic_spec());
+    wait_until("重啟後動態 COM0 session", || restarted.session("COM0").is_some());
+    i281_assert_offline_owner_keeps_name(&restarted);
+}
+
+/// issue 281：RELEASED 佔位還原也必須尊重另一個離線裝置已登錄的自動名稱。
+#[test]
+fn issue281_released_restore_does_not_claim_offline_owner_alias() {
+    let mut loaded = LoadedState::default();
+    loaded.aliases.insert(
+        "t+1".into(),
+        i281_device_alias_row(BY_ID_B, "2026-10-01T00:00:00Z"),
+    );
+    loaded.released.insert(
+        "t:COM0".into(),
+        ReleasedRow {
+            by_id: PyValue::from(BY_ID_A),
+            released_by: PyValue::from("agent"),
+            released_at: PyValue::from("2026-10-03T00:00:00Z"),
+            reason: PyValue::Null,
+        },
+    );
+    let rig = ServiceRig::build_with_loaded_state(i281_dynamic_spec(), loaded);
+    let released = rig.session("t:COM0").expect("RELEASED 佔位 session");
+    assert_eq!(released.get("state"), Some(&PyValue::from("RELEASED")));
+    assert_eq!(released.get("alias"), Some(&PyValue::from("t+2")));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"t+1"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "RELEASED session 不得搶用離線 owner 的 selector"
+    );
+    let offline = i281_alias_from_list(&rig.call("alias.list", "{}"), "t+1")
+        .expect("離線 owner 列仍保留");
+    assert_eq!(offline.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
+/// issue 281：兩個並行 alias.set 同名時，提交端重驗 claim，只允許一個請求成功。
+#[test]
+fn issue281_parallel_alias_set_same_name_has_one_conflict() {
+    let rig = ServiceRig::build(i281_two_dynamic_spec());
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    wait_until("dynamic COM1 session", || rig.session("COM1").is_some());
+    let sid_a = s(&rig.session("COM0").expect("COM0 session"), "session_id").to_string();
+    let sid_b = s(&rig.session("COM1").expect("COM1 session"), "session_id").to_string();
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let hook_barrier = barrier.clone();
+    rig.mgr
+        .set_alias_pre_lock_hook_for_test(Box::new(move || {
+            hook_barrier.wait();
+        }));
+    let rig = Arc::new(rig);
+    let first_rig = rig.clone();
+    let first_sid = sid_a.clone();
+    let first = std::thread::spawn(move || {
+        first_rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{first_sid}","alias":"parallel-name"}}"#),
+        )
+    });
+    let second_rig = rig.clone();
+    let second_sid = sid_b.clone();
+    let second = std::thread::spawn(move || {
+        second_rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{second_sid}","alias":"parallel-name"}}"#),
+        )
+    });
+    barrier.wait();
+    let first = first.join().expect("第一個 alias.set 執行緒");
+    let second = second.join().expect("第二個 alias.set 執行緒");
+    let first_ok = first.get("ok") == Some(&PyValue::Bool(true));
+    let second_ok = second.get("ok") == Some(&PyValue::Bool(true));
+    assert_ne!(first_ok, second_ok, "同名並行設定只能成功一次：{}, {}", j(&first), j(&second));
+    let rejected = if first_ok { &second } else { &first };
+    assert_eq!(
+        rejected.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "落敗請求應回既有衝突錯誤碼：{}",
+        j(rejected)
+    );
+    let winner_sid = if first_ok { sid_a } else { sid_b };
+    let selector = rig.call("session.get_state", r#"{"selector":"parallel-name"}"#);
+    let selected = match selector.get("session") {
+        Some(PyValue::Dict(session)) => session
+            .get("session_id")
+            .and_then(PyValue::as_str),
+        _ => None,
+    };
+    assert_eq!(selected, Some(winner_sid.as_str()));
+}
+
+/// issue 281：第二個 alias.set 在第一個 claim 已提交、首筆尚未返回時，鎖內重驗仍須回 INVALID_ARGS。
+#[test]
+fn issue281_parallel_alias_set_after_first_commit_has_one_conflict() {
+    let rig = ServiceRig::build(i281_two_dynamic_spec());
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    wait_until("dynamic COM1 session", || rig.session("COM1").is_some());
+    let sid_a = s(&rig.session("COM0").expect("COM0 session"), "session_id").to_string();
+    let sid_b = s(&rig.session("COM1").expect("COM1 session"), "session_id").to_string();
+    let (first_committed_tx, first_committed_rx) = crossbeam_channel::bounded(1);
+    let (resume_first_tx, resume_first_rx) = crossbeam_channel::bounded(1);
+    rig.mgr
+        .set_alias_post_commit_hook_for_test(Box::new(move || {
+            first_committed_tx.send(()).expect("第一個 claim 已提交");
+            resume_first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("放行第一個 alias.set");
+        }));
+    let rig = Arc::new(rig);
+    let first_rig = rig.clone();
+    let first_sid = sid_a.clone();
+    let first = std::thread::spawn(move || {
+        first_rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{first_sid}","alias":"post-commit-name"}}"#),
+        )
+    });
+    first_committed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("第一個 alias.set 應先提交 registry claim");
+
+    let (second_rechecked_tx, second_rechecked_rx) = crossbeam_channel::bounded(1);
+    let (resume_second_tx, resume_second_rx) = crossbeam_channel::bounded(1);
+    rig.mgr
+        .set_alias_locked_conflict_hook_for_test(Box::new(move || {
+            second_rechecked_tx
+                .send(())
+                .expect("第二個 alias.set 已在鎖內判定 owner 衝突");
+            resume_second_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("放行第二個 alias.set");
+        }));
+    let second_rig = rig.clone();
+    let second = std::thread::spawn(move || {
+        second_rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{sid_b}","alias":"post-commit-name"}}"#),
+        )
+    });
+    second_rechecked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("第二個請求應在第一個返回前重驗已提交 claim");
+    resume_first_tx.send(()).expect("放行第一個 alias.set");
+    let first = first.join().expect("第一個 alias.set 執行緒");
+    assert_eq!(first.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&first));
+    resume_second_tx.send(()).expect("放行第二個 alias.set");
+    let second = second.join().expect("第二個 alias.set 執行緒");
+    assert_eq!(
+        second.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "第二個同名請求必須回既有衝突碼：{}",
+        j(&second)
+    );
+    let selected = rig.call("session.get_state", r#"{"selector":"post-commit-name"}"#);
+    assert_eq!(
+        selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(sid_a.as_str()),
+        "既有 claim 應繼續指向第一個 session：{}",
+        j(&selected)
+    );
+}
+
+/// issue 281：alias.set 初始檢查後由 alias.assign 先取得名稱時，alias.set 提交端必須拒絕覆寫。
+#[test]
+fn issue281_alias_set_racing_alias_assign_has_one_owner() {
+    let rig = ServiceRig::build(i281_two_dynamic_spec());
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    wait_until("dynamic COM1 session", || rig.session("COM1").is_some());
+    let sessions = rig.call("session.list", "{}");
+    let sessions = sessions.get("sessions").and_then(PyValue::as_array).unwrap();
+    let session_a = sessions
+        .iter()
+        .filter_map(PyValue::as_dict_ref)
+        .find(|session| session.get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_A))
+        .expect("BY_ID_A session");
+    let session_b = sessions
+        .iter()
+        .filter_map(PyValue::as_dict_ref)
+        .find(|session| session.get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_B))
+        .expect("BY_ID_B session");
+    let sid_a = s(session_a, "session_id").to_string();
+    let sid_b = s(session_b, "session_id").to_string();
+    let alias_a = s(session_a, "alias").to_string();
+    let entered_barrier = Arc::new(std::sync::Barrier::new(2));
+    let hook_barrier = entered_barrier.clone();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    rig.mgr
+        .set_alias_pre_lock_hook_for_test(Box::new(move || {
+            let _ = entered_tx.send(());
+            hook_barrier.wait();
+        }));
+    let rig = Arc::new(rig);
+    let set_rig = rig.clone();
+    let set_sid = sid_a.clone();
+    let set_call = std::thread::spawn(move || {
+        set_rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{set_sid}","alias":"shared-name"}}"#),
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("alias.set 應先完成無 claim 檢查並停在交錯點");
+
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_B}","alias":"shared-name"}}"#),
+    );
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    entered_barrier.wait();
+    let set = set_call.join().expect("alias.set 執行緒");
+    assert_eq!(set.get("error_code").and_then(PyValue::as_str), Some("INVALID_ARGS"));
+    let selected = rig.call("session.get_state", r#"{"selector":"shared-name"}"#);
+    let selected_sid = selected
+        .get("session")
+        .and_then(PyValue::as_dict_ref)
+        .and_then(|session| session.get("session_id"))
+        .and_then(PyValue::as_str);
+    assert_eq!(selected_sid, Some(sid_b.as_str()));
+    assert_eq!(
+        rig.session(&sid_a).and_then(|row| row.get("alias").cloned()),
+        Some(PyValue::from(alias_a))
+    );
+}
+
+/// issue 281：alias.assign 不得覆蓋其他 session 的 COM 或 session ID selector。
+#[test]
+fn issue281_by_id_assignment_does_not_shadow_com_or_session_id() {
+    let rig = ServiceRig::build(i281_two_dynamic_spec());
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    wait_until("dynamic COM1 session", || rig.session("COM1").is_some());
+    let sessions = rig.call("session.list", "{}");
+    let sessions = sessions.get("sessions").and_then(PyValue::as_array).unwrap();
+    let target = sessions
+        .iter()
+        .filter_map(PyValue::as_dict_ref)
+        .find(|session| session.get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_A))
+        .expect("BY_ID_A session");
+    let other = sessions
+        .iter()
+        .filter_map(PyValue::as_dict_ref)
+        .find(|session| session.get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_B))
+        .expect("BY_ID_B session");
+    let other_com = s(other, "com").to_string();
+    let other_sid = s(other, "session_id").to_string();
+    let _target_sid = s(target, "session_id");
+    let mut failures = Vec::new();
+    for alias in [other_com, other_sid.clone()] {
+        let assigned = rig.call(
+            "alias.assign",
+            &format!(r#"{{"by_id":"{BY_ID_A}","alias":"{alias}"}}"#),
+        );
+        if assigned.get("error_code").and_then(PyValue::as_str) != Some("INVALID_ARGS") {
+            failures.push(format!("alias.assign({alias})={}", j(&assigned)));
+        }
+        let selected = rig.call(
+            "session.get_state",
+            &format!(r#"{{"selector":"{alias}"}}"#),
+        );
+        let selected_sid = selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str);
+        if selected_sid != Some(other_sid.as_str()) {
+            failures.push(format!("selector {alias} 指到 {selected_sid:?}：{}", j(&selected)));
+        }
+    }
+    assert!(failures.is_empty(), "selector 名稱衝突未拒絕：{failures:?}");
+}
+
+/// issue 281：解除目前生效的 alias.assign 後即時回復優先序解析，重啟也不得復活舊 selector。
+#[test]
+fn issue281_unassign_re_resolves_live_selector_before_and_after_restart() {
+    let rig = ServiceRig::build(i281_dynamic_spec());
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"bench"}}"#),
+    );
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    assert_eq!(
+        rig.session("bench").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("bench")),
+        "解除前 bench 應是目前 session selector"
+    );
+
+    let unassigned = rig.call("alias.unassign", r#"{"alias":"bench"}"#);
+    assert_eq!(unassigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&unassigned));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"bench"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "解除成功後 bench 不得繼續作 selector"
+    );
+    assert_eq!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+1")),
+        "解除後線上 actor/profile 應回復自動 alias"
+    );
+    let automatic = i281_alias_from_list(&rig.call("alias.list", "{}"), "t+1")
+        .expect("自動 alias 列應恢復");
+    assert_eq!(automatic.get("effective"), Some(&PyValue::Bool(true)));
+
+    let restarted = i281_restart(rig, i281_dynamic_spec());
+    wait_until("重啟後動態 COM0 session", || restarted.session("COM0").is_some());
+    assert_eq!(
+        restarted.call("session.get_state", r#"{"selector":"bench"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "重啟後 bench 仍不得作 selector"
+    );
+    assert_eq!(
+        restarted
+            .call("session.get_state", r#"{"selector":"t+1"}"#)
+            .get("ok"),
+        Some(&PyValue::Bool(true)),
+        "重啟後自動 alias 應維持有效"
+    );
+}
+
+/// issue 281：自訂 alias 等於自動名稱時解除後不得立刻以自動列復活，重啟也不得復活 selector。
+#[test]
+fn issue281_unassign_same_as_automatic_does_not_reappear_after_restart() {
+    let rig = ServiceRig::build(i281_dynamic_spec());
+    let assigned = rig.call(
+        "alias.set",
+        &format!(
+            r#"{{"session_id":"{}","alias":"t+1"}}"#,
+            s(&rig.session("COM0").expect("COM0 session"), "session_id")
+        ),
+    );
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    let unassigned = rig.call("alias.unassign", r#"{"alias":"t+1"}"#);
+    assert_eq!(unassigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&unassigned));
+    assert_eq!(
+        rig.call("session.get_state", r#"{"selector":"t+1"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "解除的名稱不得以自動 alias 復活"
+    );
+    assert_ne!(
+        rig.session("COM0").and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("t+1")),
+        "線上 session 應改用其他自動名稱"
+    );
+    assert!(i281_alias_from_list(&rig.call("alias.list", "{}"), "t+1").is_none());
+
+    let restarted = i281_restart(rig, i281_dynamic_spec());
+    wait_until("重啟後動態 COM0 session", || restarted.session("COM0").is_some());
+    assert_eq!(
+        restarted.call("session.get_state", r#"{"selector":"t+1"}"#)
+            .get("error_code")
+            .and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "重啟後解除名稱仍不得成為 selector"
+    );
+}
+
+/// issue 281：COM 與 session ID 形狀一律是保留 selector；熱插入與重啟後仍由實際 session 精確命中。
+#[test]
+fn issue281_late_com_assignment_re_resolves_existing_alias() {
+    let rig = i281_dynamic_rig_with_hotplug_backend();
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    let sid_a = s(&rig.session("COM0").expect("COM0 session"), "session_id").to_string();
+    for reserved in ["COM1", "com8", "t:COM31", "T:cOm42"] {
+        let set = rig.call(
+            "alias.set",
+            &format!(r#"{{"session_id":"{sid_a}","alias":"{reserved}"}}"#),
+        );
+        assert_eq!(
+            set.get("error_code").and_then(PyValue::as_str),
+            Some("INVALID_ARGS"),
+            "alias.set 不得接受保留 selector {reserved}：{}",
+            j(&set)
+        );
+        let assigned = rig.call(
+            "alias.assign",
+            &format!(r#"{{"by_id":"{BY_ID_A}","alias":"{reserved}"}}"#),
+        );
+        assert_eq!(
+            assigned.get("error_code").and_then(PyValue::as_str),
+            Some("INVALID_ARGS"),
+            "alias.assign 不得接受保留 selector {reserved}：{}",
+            j(&assigned)
+        );
+    }
+    rig.mgr.update_devices(&[
+        (
+            BY_ID_A.into(),
+            DeviceInfo {
+                by_id: BY_ID_A.into(),
+                real_path: REAL_A.into(),
+            },
+        ),
+        (
+            BY_ID_B.into(),
+            DeviceInfo {
+                by_id: BY_ID_B.into(),
+                real_path: REAL_B.into(),
+            },
+        ),
+    ]);
+    wait_until("熱插後 BY_ID_B session", || i281_session_by_device(&rig, BY_ID_B).is_some());
+    let session_b = i281_session_by_device(&rig, BY_ID_B).expect("BY_ID_B session");
+    let sid_b = s(&session_b, "session_id").to_string();
+    let selected = rig.call("session.get_state", r#"{"selector":"COM1"}"#);
+    assert_eq!(
+        selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(sid_b.as_str()),
+        "COM1 必須仍解析到新 COM1 session：{}",
+        j(&selected)
+    );
+
+    let restarted = i281_restart(rig, i281_two_dynamic_spec());
+    wait_until("重啟後 BY_ID_A session", || i281_session_by_device(&restarted, BY_ID_A).is_some());
+    wait_until("重啟後 BY_ID_B session", || i281_session_by_device(&restarted, BY_ID_B).is_some());
+    let session_a = i281_session_by_device(&restarted, BY_ID_A).expect("重啟後 BY_ID_A session");
+    let session_b = i281_session_by_device(&restarted, BY_ID_B).expect("重啟後 BY_ID_B session");
+    let com1_owner = [session_a, session_b]
+        .into_iter()
+        .find(|session| session.get("com").and_then(PyValue::as_str) == Some("COM1"))
+        .expect("重啟後必須有一個 COM1 session");
+    let selected = restarted.call("session.get_state", r#"{"selector":"COM1"}"#);
+    assert_eq!(
+        selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(s(&com1_owner, "session_id")),
+        "重啟後 COM1 必須解析到實際持有 COM1 的 session：{}",
+        j(&selected)
+    );
+
+    let mut legacy = LoadedState::default();
+    legacy.aliases.insert(
+        "cOm1".into(),
+        i281_session_alias_row("t:COM0", "2026-10-15T00:00:00Z"),
+    );
+    let restored = ServiceRig::build_with_loaded_state(i281_two_dynamic_spec(), legacy);
+    wait_until("舊保留 alias 重啟後 COM0 session", || {
+        restored.session("COM0").is_some()
+    });
+    wait_until("舊保留 alias 重啟後 COM1 session", || {
+        restored.session("COM1").is_some()
+    });
+    let actual_com1 = s(&restored.session("COM1").expect("重啟後 COM1 session"), "session_id")
+        .to_string();
+    let selected = restored.call("session.get_state", r#"{"selector":"cOm1"}"#);
+    assert_eq!(
+        selected.get("error_code").and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "舊保留 alias 必須在載入時停用：{}",
+        j(&selected)
+    );
+    let selected = restored.call("session.get_state", r#"{"selector":"COM1"}"#);
+    assert_eq!(
+        selected
+            .get("session")
+            .and_then(PyValue::as_dict_ref)
+            .and_then(|session| session.get("session_id"))
+            .and_then(PyValue::as_str),
+        Some(actual_com1.as_str()),
+        "舊登錄資料不得讓 alias 遮蔽精確 COM selector：{}",
+        j(&selected)
+    );
+    let ignored = i281_alias_from_list(&restored.call("alias.list", "{}"), "cOm1")
+        .expect("舊保留 alias 列應保留供診斷");
+    assert_eq!(ignored.get("effective"), Some(&PyValue::Bool(false)));
+    assert_eq!(ignored.get("conflict"), Some(&PyValue::Bool(true)));
+}
+
+/// issue 281：alias.unassign 的受控退休與 live 衝突回應都必須登錄於 RPC schema。
+#[test]
+fn issue281_unassign_race_errors_are_declared_in_rpc_schema() {
+    let rig = ServiceRig::build(i281_two_dynamic_spec());
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
+    wait_until("dynamic COM1 session", || rig.session("COM1").is_some());
+    let target = i281_session_by_device(&rig, BY_ID_A).expect("BY_ID_A session");
+    let other = i281_session_by_device(&rig, BY_ID_B).expect("BY_ID_B session");
+    let automatic_alias = s(&target, "alias").to_string();
+    let other_sid = s(&other, "session_id").to_string();
+    let assigned = rig.call(
+        "alias.assign",
+        &format!(r#"{{"by_id":"{BY_ID_A}","alias":"bench"}}"#),
+    );
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    assert_eq!(
+        i281_session_by_device(&rig, BY_ID_A)
+            .and_then(|session| session.get("alias").cloned()),
+        Some(PyValue::from("bench")),
+        "alias.assign 應先讓目標 session 生效 by-id alias"
+    );
+    let mgr = rig.mgr.clone();
+    let conflicting_alias = automatic_alias.clone();
+    rig.mgr
+        .set_alias_unassign_pre_commit_hook_for_test(Box::new(move || {
+            mgr.set_live_alias_for_test(&other_sid, &conflicting_alias);
+        }));
+    let conflict = rig.call("alias.unassign", r#"{"alias":"bench"}"#);
+    assert_eq!(
+        conflict.get("error_code").and_then(PyValue::as_str),
+        Some("INVALID_ARGS"),
+        "替代 selector 與 live alias 衝突時回既有碼：{}",
+        j(&conflict)
+    );
+    let mut failures = Vec::new();
+    if let Some(failure) = i281_unassign_error_schema_mismatch(&conflict) {
+        failures.push(failure);
+    }
+
+    let rig = wp510_b_placeholder_rig();
+    let weak_svc = Arc::downgrade(&rig.svc);
+    let (attached_tx, attached_rx) = crossbeam_channel::bounded(1);
+    rig.mgr
+        .set_alias_unassign_pre_commit_hook_for_test(Box::new(move || {
+            if let Some(svc) = weak_svc.upgrade() {
+                let PyValue::Dict(params) = sw_proto::pyjson::loads(&format!(
+                    r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#
+                ))
+                .expect("device.attach 參數") else {
+                    unreachable!("device.attach 參數應為 object");
+                };
+                let attached = svc.rpc("device.attach", &params);
+                attached_tx.send(attached).expect("送出佔位退休結果");
+            }
+        }));
+    let retired = rig.call(
+        "alias.unassign",
+        &format!(r#"{{"alias":"{WP510_PLACEHOLDER_ALIAS}"}}"#),
+    );
+    let attached = attached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("受控 device.attach 結果")
+        .expect("device.attach RPC");
+    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&attached));
+    assert_eq!(
+        retired.get("error_code").and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "佔位在 actor 更新後退休應回既有碼：{}",
+        j(&retired)
+    );
+    if let Some(failure) = i281_unassign_error_schema_mismatch(&retired) {
+        failures.push(failure);
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// issue 281：alias.unassign 同時遇到目標退休與替代 alias 衝突時，SESSION_NOT_FOUND 優先於 INVALID_ARGS。
+#[test]
+fn issue281_alias_unassign_priority_session_not_found_precedes_invalid_args() {
+    let rig = wp510_b_placeholder_rig();
+    let other = i281_session_by_device(&rig, BY_ID_A).expect("BY_ID_A session");
+    let other_sid = s(&other, "session_id").to_string();
+    let target_sid = WP510_PLACEHOLDER_SID.to_string();
+    let mgr = rig.mgr.clone();
+    let weak_svc = Arc::downgrade(&rig.svc);
+    rig.mgr
+        .set_alias_unassign_pre_commit_hook_for_test(Box::new(move || {
+            let Some(svc) = weak_svc.upgrade() else {
+                panic!("ServiceRig RPC service 應仍存在");
+            };
+            let state_params = sw_proto::pyjson::loads(&format!(
+                r#"{{"selector":"{target_sid}"}}"#
+            ))
+            .expect("session.get_state 參數");
+            let replacement = svc
+                .rpc("session.get_state", state_params.as_dict_ref().expect("object"))
+                .expect("讀取 unassign 已套用的替代 alias");
+            let replacement_alias = replacement
+                .get("session")
+                .and_then(PyValue::as_dict_ref)
+                .and_then(|session| session.get("alias"))
+                .and_then(PyValue::as_str)
+                .expect("替代 alias")
+                .to_string();
+            mgr.set_live_alias_for_test(&other_sid, &replacement_alias);
+            assert_eq!(
+                mgr.resolve(&replacement_alias).as_deref(),
+                Some(other_sid.as_str()),
+                "替代 alias 必須同時被另一個 live session 持有"
+            );
+
+            let attach_params = sw_proto::pyjson::loads(&format!(
+                r#"{{"selector":"{target_sid}"}}"#
+            ))
+            .expect("device.attach 參數");
+            let retired = svc
+                .rpc("device.attach", attach_params.as_dict_ref().expect("object"))
+                .expect("device.attach RPC");
+            assert_eq!(
+                retired.get("ok"),
+                Some(&PyValue::Bool(true)),
+                "device.attach 應在提交前退休 placeholder：{}",
+                j(&retired)
+            );
+        }));
+
+    let response = rig.call(
+        "alias.unassign",
+        &format!(r#"{{"alias":"{WP510_PLACEHOLDER_ALIAS}"}}"#),
+    );
+    assert_eq!(
+        response.get("error_code").and_then(PyValue::as_str),
+        Some("SESSION_NOT_FOUND"),
+        "目標已退休與替代 alias 衝突同時成立時，退休錯誤優先：{}",
+        j(&response)
+    );
+}
+
+/// issue 281：真實 Rust alias.list RPC 回應須通過其 JSON Schema result 驗證。
+#[test]
+fn issue281_rust_alias_list_actual_response_validates_rpc_schema() {
+    let rig = ServiceRig::build(i281_dynamic_spec());
+    let session_id = s(&rig.session("COM0").expect("COM0 session"), "session_id").to_string();
+    let assigned = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{session_id}","alias":"rust-schema-alias"}}"#),
+    );
+    assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
+    let actual = rig.call("alias.list", "{}");
+    i281_validate_alias_list_schema(&actual);
 }
 
 #[test]
@@ -9938,6 +11620,8 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     r.wait_state("COM0", "DETACHED");
     r.settle();
     let tx_mark = dev.tx_len();
+    let open_count_before_reconnect = dev.open_count();
+    let close_count_before_reconnect = dev.close_count();
     r.mgr.update_devices(&[(
         BY_ID_A.to_string(),
         DeviceInfo {
@@ -9946,9 +11630,9 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         },
     )]);
 
-    // 1. attach 登入：login／password 成功、送出 post_login_cmd，prompt 未回 → DETACHED＋POST_LOGIN_CMD_TIMEOUT。
-    let failed = df27_advance_until(&r, 10, "attach 登入逾時進 DETACHED", |session| {
-        s(session, "state") == "DETACHED"
+    // 1. attach 登入：login／password 成功、送出 post_login_cmd，prompt 未回 → 保留原 bridge＋POST_LOGIN_CMD_TIMEOUT。
+    let failed = df27_advance_until(&r, 10, "attach readiness 逾時保留 bridge", |session| {
+        s(session, "state") == "ATTACHED"
             && session.get("last_error") == Some(&PyValue::from(DF27_CODE))
     });
     let sent = String::from_utf8_lossy(&dev.tx_since(tx_mark)).into_owned();
@@ -9966,29 +11650,38 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         "attach 失敗本身不計重探 attempt：{}",
         j(&failed)
     );
-    df27_assert_rejected_zero_tx(&r, "df27-reject-detached");
+    assert_eq!(dev.open_count(), open_count_before_reconnect + 1, "沿用已開啟的 UART handle");
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "初次 readiness 失敗不關閉 bridge");
+    assert_eq!(failed.get("bridge_generation"), Some(&PyValue::from(2)));
+    df27_assert_rejected_zero_tx(&r, "df27-reject-attached");
 
-    // 2. 依 RX idle 起第一次重探：開橋在途（ATTACHING）只計一次 attempt、清 last_error。此窗口登入執行緒在途、時鐘
-    //    自行推進（見 `df27_advance_until`），提交只斷言拒絕碼與未產生 cmd_id，零 TX 由第 6 步全程 UART 檢查證明；
-    //    逐位元組回應比對在下方兩個 DETACHED 窗口。
-    let reopening = df27_advance_until(
+    // 2. 依 RX idle 在原 bridge 起第一次自動 probe；登入執行緒再送一次 sh，但不得重開埠。
+    let retry_tx_mark = dev.tx_len();
+    let first_retry = df27_advance_until(
         &r,
         10,
-        "DF-27：DETACHED＋POST_LOGIN_CMD_TIMEOUT 應自動重探開橋",
-        |session| s(session, "state") == "ATTACHING",
+        "DF-27：ATTACHED＋POST_LOGIN_CMD_TIMEOUT 應在原 bridge 自動重探",
+        |session| {
+            s(session, "state") == "ATTACHED"
+                && String::from_utf8_lossy(&dev.tx_since(tx_mark))
+                    .matches("sh\n")
+                    .count()
+                    >= 2
+        },
     );
     assert_eq!(
-        reopening.get("reprobe_attempts"),
-        Some(&PyValue::from(1)),
-        "真正開橋一次記一次 attempt：{}",
-        j(&reopening)
+        first_retry.get("bridge_generation"),
+        failed.get("bridge_generation"),
+        "自動 probe 維持原 bridge generation：{}",
+        j(&first_retry)
     );
     assert_eq!(
-        reopening.get("last_error"),
-        Some(&PyValue::Null),
-        "重新 attach 時清 last_error：{}",
-        j(&reopening)
+        dev.open_count(),
+        open_count_before_reconnect + 1,
+        "原橋重探不得重開 UART"
     );
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "原橋重探不得關閉 UART");
+    assert!(dev.tx_since(retry_tx_mark).windows(3).any(|w| w == b"sh\n"));
     let in_flight = r.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"echo df27-reject-attaching","source":"agent:df27","timeout_s":5}"#,
@@ -10007,20 +11700,21 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     );
     assert_eq!(
         s(&sub(&in_flight, "session"), "state"),
-        "ATTACHING",
+        "ATTACHED",
         "{}",
         j(&in_flight)
     );
 
-    // 3. 第一次重探仍逾時 → 回 DETACHED、attempts 不變且已排定退避。
-    let backoff = df27_advance_until(&r, 10, "第一次重探逾時回 DETACHED", |session| {
-        s(session, "state") == "DETACHED"
+    // 3. 第一次原橋重探仍逾時 → ATTACHED、記一次 attempt 並排定退避。
+    let backoff = df27_advance_until(&r, 10, "第一次原橋重探逾時回 ATTACHED", |session| {
+        s(session, "state") == "ATTACHED"
             && session.get("last_error") == Some(&PyValue::from(DF27_CODE))
+            && session.get("reprobe_attempts") == Some(&PyValue::from(1))
     });
     assert_eq!(
         backoff.get("reprobe_attempts"),
         Some(&PyValue::from(1)),
-        "drain 收尾不計 attempt：{}",
+        "原橋 probe 失敗記一次 attempt：{}",
         j(&backoff)
     );
     assert_ne!(
@@ -10035,7 +11729,7 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     );
     df27_assert_rejected_zero_tx(&r, "df27-reject-backoff");
 
-    // 4. DUT 恢復：退避到期後第二次重探 → READY，錯誤與重探進度重置；不呼叫 attach／recover。
+    // 4. DUT 恢復：退避到期後第二次在原 bridge 重探；FSM 必須回顯 nonce 並收到 prompt 才能 READY。
     sh_ok.store(true, Ordering::SeqCst);
     let ready = df27_advance_until(&r, 20, "DF-27：第二次重探回 READY", |session| {
         s(session, "state") == "READY"
@@ -10059,6 +11753,9 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         j(&ready)
     );
     assert_eq!(ready.get("reprobe_exhausted"), Some(&PyValue::Bool(false)));
+    assert_eq!(dev.open_count(), open_count_before_reconnect + 1, "兩次重探沿用同一 UART handle");
+    assert_eq!(dev.close_count(), close_count_before_reconnect, "readiness 成功前後均未關閉原橋");
+    assert_eq!(ready.get("bridge_generation"), failed.get("bridge_generation"));
 
     // 5. READY 後 agent 命令經 RPC 真正寫到 UART 並完成。
     let after_mark = dev.tx_len();
@@ -11997,6 +13694,7 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
     let sid = r.mgr.resolve("COM0").unwrap();
     let initial = r.session("COM0").unwrap();
     let writes_before = r.fs.writes();
+    let release_commit = r.release_commit_receipt();
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
     let (go_tx, go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
@@ -12080,6 +13778,9 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
         dev.close_count() == closes + 1 && !dev.is_open()
             && r.mgr.retired_drains_for_test(&sid).is_empty()
     });
+    release_commit
+        .recv_timeout(Duration::from_secs(5))
+        .expect("該次 release 持久化未回報提交完成");
     let session = r.session("COM0").unwrap();
     assert_eq!(s(&session, "state"), "RELEASED", "遲到成功必須完成在途 release");
     assert_eq!(session.get("drain_stalled"), Some(&PyValue::Bool(false)));

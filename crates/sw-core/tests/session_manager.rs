@@ -644,11 +644,9 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
 
         let (open_enter_tx, open_enter_rx) = crossbeam_channel::bounded(1);
         let (open_resume_tx, open_resume_rx) = crossbeam_channel::bounded(1);
-        let _resume_open = ResumeOnDrop(open_resume_tx.clone());
         let token = if before_take {
             let (close_enter_tx, close_enter_rx) = crossbeam_channel::bounded(1);
             let (close_resume_tx, close_resume_rx) = crossbeam_channel::bounded(1);
-            let _resume_close = ResumeOnDrop(close_resume_tx.clone());
             m.mgr.set_custody_close_pre_notify_hook_for_test(
                 BY_ID,
                 Box::new(move || {
@@ -683,7 +681,14 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 Some("sticky")
             );
 
-            std::thread::scope(|scope| {
+            let (
+                state_before_actor_barrier,
+                opens_before_actor_barrier,
+                events_before_actor_barrier,
+            ) = std::thread::scope(|scope| {
+                // scope closure unwind 時先放行兩個 hook，之後 scope 才 join retarget。
+                let _resume_open = ResumeOnDrop(open_resume_tx.clone());
+                let _resume_close = ResumeOnDrop(close_resume_tx.clone());
                 let manager = &m;
                 let retarget = scope.spawn(move || {
                     manager.retarget_by_id_no_wait(BY_ID, NEW_REAL);
@@ -702,14 +707,58 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                     "pre-take 舊路徑已關閉：{terminal:?}"
                 );
                 assert_eq!(m.serial.open_attempts(NEW_REAL), 0);
+                assert!(
+                    m.mgr
+                        .wait_attach_idle_for_test(BY_ID, Duration::from_secs(5)),
+                    "pre-take manager attach worker 應收尾：{:?}",
+                    m.events()
+                );
+                let state = m.state_of("COM0");
+                let opens = m.serial.open_attempts(NEW_REAL);
+                let events = m.events();
+                // 在舊路徑 close receipt 通知 actor 前，記錄 manager idle 後看到的公開狀態。
                 open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
                 close_resume_tx
                     .send(())
                     .expect("放行 pre-take close receipt");
                 retarget.join().expect("pre-take 改指執行緒");
+                (state, opens, events)
             });
+            m.wait_state("COM0", "RECOVERING");
+            assert!(
+                m.mgr
+                    .wait_attach_idle_for_test(BY_ID, Duration::from_secs(5)),
+                "pre-take manager attach worker 應收尾：{:?}",
+                m.events()
+            );
+            let settled_state = m.state_of("COM0");
+            let settled_opens = m.serial.open_attempts(NEW_REAL);
+            eprintln!(
+                "sticky_cancelled_checkpoint window=pre-take before_actor_barrier={state_before_actor_barrier:?} opens_before_actor_barrier={opens_before_actor_barrier} after_actor_barrier={settled_state:?} opens_after_actor_barrier={settled_opens} events_before_actor_barrier={events_before_actor_barrier:?}"
+            );
+            assert_eq!(
+                state_before_actor_barrier.as_deref(),
+                Some("ATTACHING"),
+                "pre-take close receipt 尚未通知 actor 時，manager idle 可先觀察到舊公開狀態：{events_before_actor_barrier:?}"
+            );
+            assert_eq!(
+                opens_before_actor_barrier,
+                0,
+                "pre-take actor 收斂前不得開啟新路徑：{events_before_actor_barrier:?}"
+            );
+            assert_eq!(
+                settled_state.as_deref(),
+                Some("RECOVERING"),
+                "pre-take actor barrier 後仍精確維持原收尾判準 RECOVERING：{events_before_actor_barrier:?}"
+            );
+            assert_eq!(
+                settled_opens,
+                0,
+                "pre-take actor 收斂後仍不得開啟新路徑：{events_before_actor_barrier:?}"
+            );
             token
         } else {
+            let _resume_open = ResumeOnDrop(open_resume_tx.clone());
             m.mgr
                 .set_open_bridge_post_take_hook_for_test(Box::new(move || {
                     let _ = open_enter_tx.send(());
@@ -740,6 +789,14 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             m.retarget_by_id_no_wait(BY_ID, NEW_REAL);
             old_device.pause_next_close();
             let _release_close = ReleasePauseOnDrop(old_device.clone());
+            // open worker 仍停在 post-take；先確認 actor 已公開 DeviceDetached 對應的 RECOVERING。
+            m.wait_state("COM0", "RECOVERING");
+            assert_eq!(
+                m.state_of("COM0").as_deref(),
+                Some("RECOVERING"),
+                "post-take 取消事件應先公開 RECOVERING：{:?}",
+                m.events()
+            );
             open_resume_tx.send(()).expect("放行 post-take 開埠 worker");
             assert!(
                 old_device.wait_paused(RPC),
@@ -771,12 +828,21 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             "舊路徑必須以 close receipt 確認關閉：{terminal:?}"
         );
         assert_eq!(old_device.close_count(), 1, "舊路徑只關閉一次");
-        let state = m.state_of("COM0");
         let expected_state = if before_take {
             "RECOVERING"
         } else {
             "DETACHED"
         };
+        m.wait_state("COM0", expected_state);
+        let state = m.state_of("COM0");
+        let new_open_attempts = m.serial.open_attempts(NEW_REAL);
+        eprintln!(
+            "sticky_cancelled_observation window={} state={} new_open_attempts={} events={:?}",
+            if before_take { "pre-take" } else { "post-take" },
+            state.as_deref().unwrap_or("<missing>"),
+            new_open_attempts,
+            m.events()
+        );
         assert!(
             matches!(state.as_deref(), Some("RECOVERING" | "DETACHED")),
             "取消後維持 Python 基線的 RECOVERING／DETACHED 狀態：{state:?}"
@@ -784,20 +850,21 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
         assert_eq!(
             state.as_deref(),
             Some(expected_state),
-            "{} 窗口的取消狀態符合 ledger：{state:?}",
+            "{} 窗口的取消狀態符合原始精確判準：{state:?}",
             if before_take { "pre-take" } else { "post-take" }
         );
         assert_eq!(
-            m.serial.open_attempts(NEW_REAL),
+            new_open_attempts,
             0,
             "舊路徑 close receipt 後，本次已取消的 sticky attach 不得重開新路徑：{:?}",
             m.events()
         );
         eprintln!(
-            "sticky_cancelled_window={} old_terminal={:?} state={} new_open_attempts=0",
+            "sticky_cancelled_window={} old_terminal={:?} state={} new_open_attempts={}",
             if before_take { "pre-take" } else { "post-take" },
             &terminal.handle,
-            state.as_deref().unwrap_or("<missing>")
+            state.as_deref().unwrap_or("<missing>"),
+            new_open_attempts
         );
     };
 
@@ -1324,6 +1391,7 @@ fn wp510r_r18_shutdown_reaper_deadline_preserves_blocked_worker_cleanup() {
                 source: "agent".to_string(),
                 cmd_id: None,
                 log: false,
+                secret_tx: None,
                 input_epoch: None,
                 replay_hold: None,
                 probe_id: None,
@@ -5039,14 +5107,15 @@ fn selftest_fallback_passthrough_suggests_pin_profile() {
     let real = m.real_of("/s/by-id/usb-F");
     let dev = m.device(&real);
     dev.push_rx(b"\r\nroot@prpl:/# ");
-    wait_until("RX 進入視窗", || {
-        m.session("COM0")
-            .get("rx_bytes_last_10s")
-            .and_then(PyValue::as_i64)
-            .is_some_and(|n| n > 0)
+    let sid = m.mgr.resolve("COM0").expect("COM0 session");
+    let (rx, _, _, _) = m
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("session actor RX snapshot");
+    wait_until("RX prompt 已進入 profile 建議判定", || {
+        rx.tail(4096).contains("root@prpl:/# ")
     });
     let submits = dev.os_submits();
-    let sid = m.mgr.resolve("COM0").expect("COM0 session");
     let r = rpc(m.mgr.route(
         &sid,
         SessionRequest::SelfTest {
@@ -5417,9 +5486,12 @@ fn global_bg_capture_eviction_reaches_owner_session_via_manager() {
         wait_done(&sid1, &id);
         ids1.push(id);
     }
-    // capture 於最後活動後 quiet window 才轉 done（`maybe_finalize`，讀取時評估）：推進時鐘並逐筆讀取，
-    // 使 COM1 的 64 筆在索引中皆為已終結（可淘汰）。
+    // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
+    let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }
@@ -5466,9 +5538,13 @@ fn global_bg_capture_eviction_owner_routing_ignores_alias_collision() {
     }
     let sid0 = m.mgr.resolve("COM0").unwrap();
     let sid1 = m.mgr.resolve("COM1").unwrap();
-    // sol-backfill p5 #7：COM0 的 alias 設為 "COM1"——使用者 selector 規則會讓 "COM1" 先命中 COM0；
+    // sol-backfill p5 #7：以 test-fakes 建立公開 RPC 已拒絕的 COM0 alias "COM1"——selector 可能先命中 COM0；
     // 淘汰通知攜帶的 COM 是內部 owner 身分，必須以 `profile.com` 精確比對，不得走 alias-aware 解析。
-    assert!(is_ok(&rpc(m.mgr.alias_set(&sid0, "COM1"))));
+    m.mgr.set_live_alias_for_test(&sid0, "COM1");
+    assert_eq!(
+        m.session("COM0").get("alias").cloned(),
+        Some(PyValue::from("COM1"))
+    );
     let bg = |sid: &str| -> String {
         let mut req = agent_submit("dmesg");
         req.mode = "bg".into();
@@ -5500,9 +5576,12 @@ fn global_bg_capture_eviction_owner_routing_ignores_alias_collision() {
         wait_done(&sid1, &id);
         ids1.push(id);
     }
-    // capture 於最後活動後 quiet window 才轉 done（`maybe_finalize`，讀取時評估）：推進時鐘並逐筆讀取，
-    // 使 COM1 的 64 筆在索引中皆為已終結（可淘汰）。
+    // 推進時鐘並以 GetState 等待 actor Tick 屏障；背景 capture 依 quiet window 自主轉 done，無須讀取收尾。
     m.clock.advance(Duration::from_secs(120));
+    let _ = rpc(m.mgr.route(&sid1, SessionRequest::GetState, RPC));
+    wait_until("COM1 capture quiet window 收尾", || {
+        s_of(&tail(&sid1, &ids1[0]), "status").as_deref() == Some("done")
+    });
     for id in &ids1 {
         assert_eq!(s_of(&tail(&sid1, id), "status").as_deref(), Some("done"));
     }
@@ -8602,4 +8681,140 @@ fn wp510r_i20_actor_spawn_failure_close_pause_keeps_manager_responsive() {
             .handle,
         sw_core::custody::TerminalHandle::Closed
     );
+}
+
+#[test]
+fn i294_r15_handoff_replay_keeps_effect_guard_and_timeout_gate_on_current_rx() {
+    use sw_core::human_console::ConsoleTransportKind;
+    use sw_core::mailbox::{ControlEvent, DataEvent};
+    use sw_core::admission::FreezeOutcome;
+    use std::sync::Arc;
+
+    const NEW_REAL: &str = "/dev/ttyI294R15";
+    const CLIENT: &str = "i294-r15-preserved-console";
+
+    let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+    let sid = m.mgr.resolve("COM0").expect("COM0 session");
+    let control = m
+        .mgr
+        .actor_control_for_test(&sid)
+        .expect("ManagerExec actor control sender");
+    control
+        .send(ControlEvent::ConsoleConnected {
+            client_id: CLIENT.into(),
+            client_lifetime: 1,
+            label: "127.0.0.1:29415".into(),
+            vtty: "127.0.0.1:29415".into(),
+            kind: ConsoleTransportKind::TcpTelnet,
+            close_gen: 0,
+        })
+        .expect("既有 stream console 已送入 ManagerExec actor");
+    let _ = m.mgr.route(&sid, SessionRequest::GetState, RPC).expect("console connect barrier");
+    let (old_rx, data, probe, old_epoch) = m
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("原始 ManagerExec RX 快照");
+    let fence = m.mgr.fence_for_test("COM0").expect("COM0 fence");
+
+    let gate = m.reg.admission_gate();
+    let (open_entered_tx, open_entered_rx) = crossbeam_channel::bounded(1);
+    let (open_release_tx, open_release_rx) = crossbeam_channel::bounded(1);
+    m.mgr.set_open_job_post_commit_hook_for_test(
+        &sid,
+        Box::new(move || {
+            open_entered_tx.send(()).expect("新 bridge 已 commit、BridgeOpened 尚未送達");
+            open_release_rx.recv().expect("釋放 BridgeOpened 送達");
+        }),
+    );
+    m.retarget_by_id_no_wait("/s/by-id/usb-A", NEW_REAL);
+    open_entered_rx
+        .recv_timeout(RPC)
+        .expect("接管路徑已開啟新 bridge 並停在 post-commit hook");
+    let _ = m.mgr.route(&sid, SessionRequest::GetState, RPC).expect("hook 期間 actor 仍可回覆");
+    let freeze = match gate.freeze_if_idle("i294-r15-handoff-replay") {
+        FreezeOutcome::Frozen { token, .. } => token,
+        outcome => panic!("沒有操作票據時應建立 handoff freeze：{outcome:?}"),
+    };
+    let controls_before_bridge = probe.entries("Control").len();
+    open_release_tx.send(()).expect("新 bridge worker 等待放行");
+    wait_until("BridgeOpened 已由 actor 收到並在 handoff freeze 下延後", || {
+        probe.entries("Control").len() > controls_before_bridge
+    });
+    let _ = m.mgr.route(&sid, SessionRequest::GetState, RPC).expect("BridgeOpened defer barrier");
+
+    // Rebound 會保留既有 client record、重設舊 raw owner；同一個保留 client 的 stream accept
+    // completion 於 freeze 期間排在 BridgeOpened 後，讓 replay 先恢復 owner 再派送原輸入。
+    control
+        .send(ControlEvent::ConsoleConnected {
+            client_id: CLIENT.into(),
+            client_lifetime: 1,
+            label: "127.0.0.1:29415".into(),
+            vtty: "127.0.0.1:29415".into(),
+            kind: ConsoleTransportKind::TcpTelnet,
+            close_gen: 0,
+        })
+        .expect("保留 console 的 accept completion 已送入 handoff queue");
+    let _ = m.mgr.route(&sid, SessionRequest::GetState, RPC).expect("console owner defer barrier");
+    let input_epoch = fence.with(|state| state.input_epoch);
+    let data_before = probe.data_items();
+    data.send(DataEvent::ConsoleInputBytes {
+        client_id: CLIENT.into(),
+        client_lifetime: 1,
+        input_epoch,
+        bytes: b"R15_HANDOFF_KEY".to_vec(),
+    })
+    .expect("handoff 期間的既有 console input 已送入 data lane");
+    wait_until("console input 已在 handoff freeze 下延後", || probe.data_items() > data_before);
+    let (still_old_rx, _, _, _) = m
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("freeze 期間 actor RX 快照");
+    assert!(Arc::ptr_eq(&old_rx, &still_old_rx), "BridgeOpened 延後期間仍是舊 epoch");
+
+    assert!(gate.thaw(&freeze), "handoff freeze 已撤銷");
+    let _ = m.mgr.route(&sid, SessionRequest::GetState, RPC).expect("同次 replay dispatch barrier");
+    let (new_rx, _, _, new_epoch) = m
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("接管後 ManagerExec RX 快照");
+    assert!(!Arc::ptr_eq(&old_rx, &new_rx), "接管建立新 RX epoch");
+    assert_ne!(old_epoch, new_epoch, "effect permit 所屬 bridge epoch 已更換");
+    assert!(
+        Arc::ptr_eq(&old_rx.actor_dispatch_gate(), &new_rx.actor_dispatch_gate()),
+        "同一 session 的不同 RX epoch 共用 dispatch／decision reservation"
+    );
+
+    let new_dev = m.device(NEW_REAL);
+    let human_deadline = Instant::now() + RPC;
+    while !new_dev
+        .tx_since(0)
+        .windows(b"R15_HANDOFF_KEY".len())
+        .any(|part| part == b"R15_HANDOFF_KEY")
+    {
+        assert!(
+            Instant::now() < human_deadline,
+            "handoff replay 沒有送出 HumanTx：new_tx={:?}, warnings={:?}, state={:?}, input_epoch={}, old_rx={:?}, new_rx={:?}",
+            new_dev.tx_since(0),
+            m.warnings(),
+            m.state_of("COM0"),
+            fence.with(|state| state.input_epoch),
+            old_rx.human_tx_state(),
+            new_rx.human_tx_state(),
+        );
+        std::thread::yield_now();
+    }
+    wait_until("new epoch HumanTx observer 更新 session signal", || {
+        new_rx.human_tx_state().generation > 0
+    });
+    assert_eq!(
+        old_rx.human_tx_state().generation,
+        new_rx.human_tx_state().generation,
+        "不同 epoch 的 RX snapshot 對外呈現同一 session-wide generation"
+    );
+
+    // 同一 session gate 可由任一 epoch 的 OpRunner decision 進入；兩者均讀到 session-wide HumanTx 訊號。
+    assert!(old_rx.timeout_rescue_human_seen_for_test(0, 0), "舊 epoch decision 走 human tuple");
+    assert!(new_rx.timeout_rescue_human_seen_for_test(0, 0), "新 epoch decision 走 human tuple");
+    let bytes = new_dev.tx_since(0);
+    assert!(!bytes.contains(&0x03) && !bytes.contains(&0x04), "handoff replay 沒有救援 TX：{bytes:?}");
 }

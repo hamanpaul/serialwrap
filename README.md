@@ -84,6 +84,8 @@ fingerprint, `serialwrap daemon status` reports the fingerprint the running
 daemon loaded (`code_fingerprint`), and `serialwrap doctor` warns when they
 differ (`daemon_code_current`). See [spec §8.7](docs/serialwrap-spec.md).
 
+- Before upgrading, close every interactive console attached through serialwrap. While a session is busy, `setup` refuses with `SESSION_BUSY` and lists each busy session with its cause and a suggested action.
+
 ### Windows release bundle (zip)
 
 Releases also carry `serialwrap-<version>-windows-x86_64.zip` (Rust CLI and
@@ -101,6 +103,9 @@ serialwrap.exe doctor            # install root: %LOCALAPPDATA%\Programs\serialw
 - By default the daemon listens on `tcp://127.0.0.1:48700`. Each session's human console is a loopback Telnet listener (`console_endpoint` in `session list`) that you open with TeraTerm or PuTTY.
 - A Windows bundle can carry the signed com0com 3.0.0.0 virtual serial driver as an optional component; the published zip does not. Install it with `serialwrap setup --with-com0com` (UAC elevation, still experimental). Such a bundle includes the GPLv2 license, the source link, and a written source offer.
 - Full procedure: [Windows installation, update, and rollback](docs/rust-refactor/deploy/windows-install-update-rollback.md). `serialwrap.exe skill --platform windows` prints the Windows operating guide.
+
+- On Windows, `setup` and updates put the install root's `bin` first in the User PATH and keep the original value in `<install-root>\user-path-original.json`; `setup --rollback` leaves PATH unchanged.
+- Windows `setup` probes the local RPC port first. If the built-in `48700` cannot bind, it picks a free port in `48701`–`49151` and saves it to `socket_path`; a port you set yourself is never changed.
 
 ## Usage
 
@@ -127,11 +132,16 @@ serialwrap-minicom COM0          # human console through the broker
 - A `platform=passthrough` session never logs in or probes. It moves to `READY` after 30 seconds without RX, and because it may never print a prompt, pass `--completion-regex` to every `cmd submit`.
 - Profiles live in `profiles/*.yaml` (`defaults`, `profiles`, `targets`). Selection order is `pin > sticky > dynamic detection > others-template fallback`, applied again on every attach.
 
+- Give a dynamic session a stable name with `serialwrap alias set --session-id <id> --alias <name>`, or bind a name to a device with `serialwrap alias assign --by-id <by-id> --alias <name>`. A by-id alias wins over a session alias, which wins over the automatic `<template>+<n>` name; the name survives daemon restarts. Names that look like `COM<n>` are reserved.
+
 ### Commands
 
 - `line` is for commands that return to a prompt (`cmd submit`, then `cmd status`). `background` is for commands that return a prompt early but keep printing (read with `cmd result-tail`). `interactive` drives full-screen or key-driven programs through a lease (`session interactive-open`, `interactive-send`, `interactive-close`).
 - `--source agent:<name>` names the caller and decides what happens on a command timeout; `system` is reserved.
 - `--completion-regex` waits for a command-specific marker on consoles without a reliable prompt; see [command completion](docs/command-completion.md).
+
+- Without `--completion-regex`, a command completes only on a prompt found after its full echo. When the prompt cannot be proven, the result is `partial` instead of an early `done`.
+- A `background` capture stays open while its command runs and closes `quiet_window_s` after the later of completion and the last RX; reading it with `cmd result-tail` does not change that timing.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade`, use `cmd submit --expect-reboot`; see [explicit reboot](docs/expect-reboot.md).
@@ -154,6 +164,11 @@ For chained or self-rebooting commands such as `firstboot -y && reboot` or
 - **Where the credentials file goes:** a relative `env_file` in a profile is resolved against the daemon's profile directory, not your own config directory (`/etc/serialwrap/profiles/` for a systemd-system install, `~/.config/serialwrap/profiles/` for an XDG install).
 - `serialwrap doctor` checks the installation. `serialwrap daemon status` also reports a second daemon or tty holder on the same machine (`multi_open`).
 
+- If the first login or readiness check fails in an approved way, the session stays `ATTACHED` with its bridge and `last_error`. Attach a human console to finish the login by hand, then run `session recover` (without `--force`) to reach `READY`. Keys you type while a login is running are sent once `READY` is confirmed. See [login-failure console recovery](docs/login-failure-console-recovery.md).
+- After a brief USB disconnect (`ATTACH_FAILED:FileNotFoundError`), a detached session retries the attach up to 10 times while the device is still listed.
+- `transport_health` reports `rx_quiet` (60 seconds without RX) and `stall_suspected` (no RX 10 seconds after a confirmed TX); `session self-test` then returns `TRANSPORT_STALL`. This is only a suspicion and sends no bytes.
+- A probe that got no RX at all since attach leaves `PROMPT_UNAVAILABLE` with a wiring and baud checklist in `last_error_detail`. A profile with `console_unlock_env` but no secret can still reach `READY` when the shell prompt is already visible.
+
 #### U-Boot autoboot protection (boot quiet window, #130)
 
 After a reboot command or a boot banner, the daemon stops automatic probes for
@@ -164,6 +179,9 @@ commands may get a retryable `AUTOBOOT_QUIET` until `READY` is confirmed again.
 
 - `raw.wal.ndjson` (authoritative) and `raw.mirror.log` default to `~/.local/state/serialwrap/wal/`. Query them with `serialwrap log tail-text` and the `wal` group.
 - `serialwrap session log-start` / `log-stop` capture plain RX text to `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`.
+
+- Set the top-level `wal_dir` in `config.yaml` to move the WAL to another directory for every launch mode. `serialwrap daemon status` and `serialwrap doctor` show the live path.
+- Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
 
 ### Remote support
 
@@ -178,18 +196,18 @@ workstations and trusted relays (OD-12).
 #### Worked example: Cloudflare as the reachability provider
 
 The bench runs only `cloudflared`; the agent side uses `serialwrap remote -L`
-with a `cloudflared access ssh` ProxyCommand. Step by step: [previous README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#實例以-cloudflare-當-reachability-provider雙-nat不自養-relay).
+with a `cloudflared access ssh` ProxyCommand. Step by step: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#實例以-cloudflare-當-reachability-provider雙-nat不自養-relay).
 
 #### Bench codes: `connect <code>` instead of the long line
 
 `serialwrap connect <code>` opens the tunnel for a bench listed in
 `~/.config/serialwrap/benches.yaml`, `serialwrap --bench <code> ...` addresses it,
-and `serialwrap benches` lists the codes. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#bench-代號用-connect-code-取代那條長指令).
+and `serialwrap benches` lists the codes. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令).
 
 #### Issuing and enrolling a bench (`tools/`)
 
 `tools/bench-issue.sh` issues a code on the management side and
-`tools/bench-enroll.sh` enrolls the bench. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#發代號與入列tools).
+`tools/bench-enroll.sh` enrolls the bench. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools).
 
 ### Other features
 
@@ -225,12 +243,13 @@ Most documents under `docs/` are in Traditional Chinese.
 | Windows install, update, rollback | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent permission model | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
 | 0.5.0 install notes and known issues | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| Login-failure console recovery | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust refactor specification | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | Contracts governance | [docs/contracts-governance.md](docs/contracts-governance.md) |
 | Real-hardware tests | [docs/func-test/realhw-stability-checklist.md](docs/func-test/realhw-stability-checklist.md), [docs/regression-plugin.md](docs/regression-plugin.md) |
 
-**Previous full README:** [README.md at 0c4eeeb3](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md) is the complete README
-as of 0.5.0, with every detail: state and sequence diagrams, profile examples,
+**Previous full README:** [README.md at adeae683](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md) is the complete README
+as of 0.5.1, with every detail: state and sequence diagrams, profile examples,
 diagnostics, Windows, Remote Support walkthroughs, the Rust refactor baseline
 comparison, and real-hardware procedures. It is kept for reference only and is
 no longer maintained.
@@ -240,7 +259,7 @@ no longer maintained.
 The canonical version is in [`VERSION`](./VERSION), and release history is in
 [`CHANGELOG.md`](./CHANGELOG.md). Since 0.5.0 the daemon is the Rust
 `serialwrapd` on both Linux and Windows. The 24-hour long-run comparison with the
-Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#rust-refactor-baseline-comparison-and-benefits-050).
+Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#rust-refactor-baseline-comparison-and-benefits-050).
 
 ---
 
@@ -287,6 +306,8 @@ sudo usermod -aG dialout "$USER" # 取得序列埠權限（之後重新登入）
 - 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
 - **升級與確認 daemon 跑的是哪份程式碼**：`serialwrap --version` 印出程式碼指紋，`serialwrap daemon status` 的 `code_fingerprint` 是執行中 daemon 載入的指紋，兩者不同時 `serialwrap doctor` 會警告（`daemon_code_current`）。見[規格 §8.7](docs/serialwrap-spec.md)。
 
+- 升級前先關閉所有透過 serialwrap 附加的互動 console。有 session 忙碌時，`setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。
+
 ### Windows 發佈 zip（`serialwrap-<版本>-windows-x86_64.zip`）
 
 release 另附 `serialwrap-<版本>-windows-x86_64.zip`（Rust CLI 與 daemon，另含自帶的 CPython runtime，不需系統 Python）。zip 未做程式碼簽署，也不含 com0com。在 PowerShell：
@@ -302,6 +323,9 @@ serialwrap.exe doctor            # 安裝根為 %LOCALAPPDATA%\Programs\serialwr
 - daemon 預設監聽 `tcp://127.0.0.1:48700`。每個 session 的 human console 是 loopback Telnet listener（`session list` 的 `console_endpoint`），用 TeraTerm 或 PuTTY 連線。
 - Windows bundle 可選擇性內含已簽署的 com0com 3.0.0.0 虛擬序列埠驅動；正式發佈的 zip 不含。以 `serialwrap setup --with-com0com` 安裝（需 UAC 提權，仍屬實驗性）。這種 bundle 附 GPLv2 授權、原始碼連結與書面原始碼提供聲明。
 - 完整程序見 [Windows 安裝、更新與回滾作業指南](docs/rust-refactor/deploy/windows-install-update-rollback.md)。`serialwrap.exe skill --platform windows` 會印出 Windows 操作指南。
+
+- Windows 的 `setup` 與更新會把安裝根的 `bin` 放到使用者 PATH 最前面，原值保存在 `<安裝根>\user-path-original.json`；`setup --rollback` 不會改 PATH。
+- Windows `setup` 會先探測本機 RPC 埠。內建的 `48700` 無法 bind 時，改從 `48701`～`49151` 選一個可用埠並寫入 `socket_path`；你自己指定的埠不會被自動更換。
 
 ## 使用方式
 
@@ -328,11 +352,16 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `platform=passthrough` 的 session 不登入也不探測，RX 靜默 30 秒後自動升為 `READY`；它可能永遠不印 prompt，所以每次 `cmd submit` 都要帶 `--completion-regex`。
 - profile 放在 `profiles/*.yaml`（`defaults`、`profiles`、`targets` 三段）。選擇順序為 `pin > sticky > dynamic detection > others-template fallback`，每次 attach 都重新套用。
 
+- 以 `serialwrap alias set --session-id <id> --alias <名稱>` 為 dynamic session 設定固定名稱，或以 `serialwrap alias assign --by-id <by-id> --alias <名稱>` 把名稱綁到裝置。優先序為 by-id alias > session alias > 自動的 `<template>+<n>` 名稱，daemon 重啟後名稱仍保留。形如 `COM<n>` 的名稱保留不用。
+
 ### 命令
 
 - `line` 用於會回到 prompt 的命令（`cmd submit` 後 `cmd status`）。`background` 用於很快回 prompt、之後仍持續輸出的命令（以 `cmd result-tail` 讀取）。`interactive` 透過 lease 操作全螢幕或按鍵驅動的程式（`session interactive-open`、`interactive-send`、`interactive-close`）。
 - `--source agent:<name>` 標示呼叫者，也決定命令逾時時的處理方式；`system` 為保留值。
 - `--completion-regex` 在沒有可靠 prompt 的 console 上等待命令專屬的完成標記，見[每命令完成條件](docs/command-completion.md)。
+
+- 沒有 `--completion-regex` 時，命令只在完整 echo 之後找到的 prompt 上完成；無法證明是 prompt 時回 `partial`，不會提前回 `done`。
+- `background` 的 capture 在命令執行期間持續開著，於命令完成與最後一筆 RX 兩者較晚者之後再過 `quiet_window_s` 才關閉；用 `cmd result-tail` 讀取不影響這個時間。
 
 會串接重開機或自行重開機的命令（例如 `firstboot -y && reboot`、`sysupgrade`）請用 `cmd submit --expect-reboot`，見[明示 reboot](docs/expect-reboot.md)。
 
@@ -354,6 +383,11 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - **關鍵排查點——帳密檔要放哪**：profile 內的相對 `env_file` 依 daemon 的 profile-dir 解析，不是你自己的設定目錄（systemd-system 安裝為 `/etc/serialwrap/profiles/`，XDG 安裝為 `~/.config/serialwrap/profiles/`）。
 - `serialwrap doctor` 檢查安裝。`serialwrap daemon status` 也會回報同機的第二個 daemon 或 tty 持有者（`multi_open`）。
 
+- 初次登入或 readiness 檢查以核准的方式失敗時，session 停在 `ATTACHED`，保留 bridge 與 `last_error`。接上 human console 手動完成登入，再執行不帶 `--force` 的 `session recover` 進入 `READY`。登入進行中打的字，會在 `READY` 確認後才送出。見[登入失敗後的 console 恢復](docs/login-failure-console-recovery.md)。
+- USB 短暫斷線（`ATTACH_FAILED:FileNotFoundError`）後，只要裝置仍在清單中，detached session 會自動重試 attach，最多 10 次。
+- `transport_health` 回報 `rx_quiet`（60 秒沒有 RX）與 `stall_suspected`（確認送出的 TX 之後 10 秒沒有 RX）；此時 `session self-test` 回 `TRANSPORT_STALL`。這只是疑似，不會送出任何 byte。
+- attach 以來完全沒收到 RX 的 probe 失敗，會維持 `PROMPT_UNAVAILABLE`，並在 `last_error_detail` 附上接線與 baud 的檢查清單。設了 `console_unlock_env` 但缺 secret 的 profile，只要 shell prompt 已經出現，仍可進入 `READY`。
+
 #### U-Boot autoboot 保護（boot quiet window，#130）
 
 送出 reboot 類命令或看到開機 banner 後，daemon 最多 180 秒不送自動 probe，避免任何一個 byte 打斷 U-Boot autoboot。在重新確認 `READY` 之前，agent 命令可能收到可重試的 `AUTOBOOT_QUIET`。
@@ -363,21 +397,24 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `raw.wal.ndjson`（權威記錄）與 `raw.mirror.log` 預設在 `~/.local/state/serialwrap/wal/`，以 `serialwrap log tail-text` 與 `wal` 群組查詢。
 - `serialwrap session log-start`／`log-stop` 把純文字 RX 擷取到 `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`。
 
+- 在 `config.yaml` 設定頂層的 `wal_dir`，可讓所有啟動方式都把 WAL 寫到另一個目錄；`serialwrap daemon status` 與 `serialwrap doctor` 會顯示 daemon 實際使用的路徑。
+- 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。遮罩規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
+
 ### Remote Support
 
 `serialwrap remote` 在背景執行系統的 `ssh`，把本機 daemon 推出去（`-R`，預設），或把遠端 daemon 拉回本機（`-L`，用於 relay 與雙 NAT）。`serialwrap remote` 列出隧道，`serialwrap remote stop [port|all]` 拆除。可達性（LAN、VPN、jump host、Cloudflare、Tailscale）由你的網路提供，不是 serialwrap 的職責。通過 SSH 驗證的人即取得 DUT 完整控制權，請只用在單人工作站與可信的 relay（OD-12）。
 
 #### 實例：以 Cloudflare 當 reachability provider（雙 NAT、不自養 relay）
 
-bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudflared access ssh` 的 ProxyCommand。逐步說明見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#實例以-cloudflare-當-reachability-provider雙-nat不自養-relay)。
+bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudflared access ssh` 的 ProxyCommand。逐步說明見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#實例以-cloudflare-當-reachability-provider雙-nat不自養-relay)。
 
 #### bench 代號：用 `connect <code>` 取代那條長指令
 
-`serialwrap connect <code>` 依 `~/.config/serialwrap/benches.yaml` 開啟該 bench 的隧道，`serialwrap --bench <code> ...` 以代號定址，`serialwrap benches` 列出所有代號。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#bench-代號用-connect-code-取代那條長指令)。
+`serialwrap connect <code>` 依 `~/.config/serialwrap/benches.yaml` 開啟該 bench 的隧道，`serialwrap --bench <code> ...` 以代號定址，`serialwrap benches` 列出所有代號。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令)。
 
 #### 發代號與入列（`tools/`）
 
-管理端以 `tools/bench-issue.sh` 發代號，bench 端以 `tools/bench-enroll.sh` 入列。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#發代號與入列tools)。
+管理端以 `tools/bench-issue.sh` 發代號，bench 端以 `tools/bench-enroll.sh` 入列。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools)。
 
 ### 其他功能
 
@@ -408,15 +445,16 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 | Windows 安裝、更新與回滾 | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent 權限模型 | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
 | 0.5.0 安裝說明與已知問題 | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| 登入失敗後的 console 恢復 | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust 重構規格 | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | 契約治理 | [docs/contracts-governance.md](docs/contracts-governance.md) |
 | 實機測試 | [docs/func-test/realhw-stability-checklist.md](docs/func-test/realhw-stability-checklist.md)、[docs/regression-plugin.md](docs/regression-plugin.md) |
 
-**舊版完整 README：**[0c4eeeb3 的 README.md](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md) 是 0.5.0 時點的完整舊版，含所有細節：狀態機與時序圖、profile 範例、診斷、Windows、Remote Support 逐步說明、Rust 重構基線比較與實機驗證手法。僅供查閱，不再維護。
+**舊版完整 README：**[adeae683 的 README.md](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md) 是 0.5.1 時點的完整舊版，含所有細節：狀態機與時序圖、profile 範例、診斷、Windows、Remote Support 逐步說明、Rust 重構基線比較與實機驗證手法。僅供查閱，不再維護。
 
 ## 版本
 
-目前版本見 [`VERSION`](./VERSION)，版本歷程見 [`CHANGELOG.md`](./CHANGELOG.md)。0.5.0 起 Linux 與 Windows 的 daemon 都是 Rust 的 `serialwrapd`。與 Python 0.4.1 基線的 24 小時長跑比較見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/0c4eeeb3/README.md#rust-重構基線比較與效益050)。
+目前版本見 [`VERSION`](./VERSION)，版本歷程見 [`CHANGELOG.md`](./CHANGELOG.md)。0.5.0 起 Linux 與 Windows 的 daemon 都是 Rust 的 `serialwrapd`。與 Python 0.4.1 基線的 24 小時長跑比較見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#rust-重構基線比較與效益050)。
 
 ---
 

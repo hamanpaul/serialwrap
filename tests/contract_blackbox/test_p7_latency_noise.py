@@ -303,8 +303,7 @@ def _df27_post_login_timeout_scenario(flavor: str, tmp_path: Path, expected_daem
                 f"受測 daemon 二進位與預期不符：期望 {expected_daemon_exe}，實際 {actual_exe}"
             )
 
-        # 1. 登入成功後送出 sh，假 target 回傳非 prompt 文字；忽略初始化時的 DETACHED，
-        #    等到精確錯誤碼出現，並確認它對應的狀態仍為 DETACHED。
+        # 1. 登入成功後送出 sh，假 target 回傳非 prompt 文字；忽略初始化狀態，等到精確錯誤碼出現。
         deadline = time.monotonic() + 15.0
         s_detached = _session_row(rig.env, "COM0")
         while s_detached is None or s_detached.get("last_error") != "POST_LOGIN_CMD_TIMEOUT":
@@ -314,7 +313,12 @@ def _df27_post_login_timeout_scenario(flavor: str, tmp_path: Path, expected_daem
             )
             time.sleep(0.2)
             s_detached = _session_row(rig.env, "COM0")
-        assert s_detached.get("state") == "DETACHED", s_detached
+        expected_state = "ATTACHED" if flavor == "rust" else "DETACHED"
+        assert s_detached.get("state") == expected_state, s_detached
+        if flavor == "rust":
+            assert s_detached.get("bridge_generation") == 1, s_detached
+            assert s_detached.get("reprobe_attempts") == 0, s_detached
+            assert s_detached.get("next_reprobe_at") is None, s_detached
 
         # 2. 觀察到逾時後，讓假 target 後續 sh 恢復正常回應，不呼叫手動 attach／recover、不重新插拔
         tgt.overrides["sh"] = {"response": "\r\n# "}
@@ -377,9 +381,14 @@ def test_df27_rust_post_login_timeout_reprobes_ready(tmp_path):
     未修 Rust 時因尚未納入 reprobe 錯誤碼，本測試預期在 wait_state(READY) 逾時而紅燈。
     """
     with _select_engine("rust") as exp_exe:
-        with _df27_post_login_timeout_scenario("rust", tmp_path, expected_daemon_exe=exp_exe) as (rig, tgt, _):
+        with _df27_post_login_timeout_scenario("rust", tmp_path, expected_daemon_exe=exp_exe) as (rig, tgt, s_retained):
             s_ready = wait_state(rig.env, "COM0", "READY", timeout_s=40.0)
             assert s_ready.get("last_error") is None, s_ready
+            assert s_retained.get("state") == "ATTACHED", s_retained
+            assert s_retained.get("bridge_generation") == 1, s_retained
+            assert s_ready.get("bridge_generation") == s_retained.get("bridge_generation"), (
+                "BC-20 重探必須沿用失敗時保留的 bridge，不能 drain 後重開"
+            )
             sent = tgt.rx_log()
             assert b"echo __READY__" in sent, "Rust 應完成新的 ready_probe nonce 確認"
 

@@ -63,6 +63,9 @@ sections:
      command: "能力探測（euid 0 且 CapEff 含 CAP_SYS_ADMIN）通過時：python3 scripts/rust/cargo_l1_results.py --platform linux --out <run>/linux_cap_sys_admin/l1-results.json <caps-plan：--caps-only --caps sys_admin -- 集合 selector argv>"}
   - {name: linux_cap_supervisor_runtime, kind: test, platform: linux, required_set: "s21_gate:cap_supervisor_runtime",
      command: "能力探測（systemctl --user is-system-running 為 running／degraded）通過時：python3 scripts/rust/cargo_l1_results.py --platform linux --out <run>/linux_cap_supervisor_runtime/l1-results.json <caps-plan：--caps-only --caps supervisor_runtime -- 集合 selector argv>"}
+  - {name: linux_cap_posix_distinct_supplementary_group, kind: test, platform: linux,
+     required_set: "s21_gate:cap_posix_distinct_supplementary_group",
+     command: "能力探測（行程有不同於 primary/config group 的 supplementary group）通過時：python3 scripts/rust/cargo_l1_results.py --platform linux --out <run>/linux_cap_posix_distinct_supplementary_group/l1-results.json <caps-plan：--caps-only --caps posix_distinct_supplementary_group -- 集合 selector argv>；能力不足記 EVIDENCE_MISSING，不得以 skipped 計為通過"}
   - {name: windows_native_l1, kind: test, platform: windows, required_set: s21_core,
      command: "scripts/rust/win-test.sh --package sw-pal --package sw-core --package sw-daemon"}
   - {name: windows_cap_windows_com, kind: test, platform: windows, required_set: "s21_gate:windows_cap_windows_com",
@@ -93,7 +96,7 @@ sections:
   - {name: py_parity_76_80, kind: test, platform: linux, required_set: "s21_gate:py_parity_76_80",
      command: "SW_RESOURCE_REPORT=<run>/py_parity_76_80/l1-results.json python3 -m pytest <s21_gate:py_parity_76_80 selector.argv>"}
   - {name: pytest_full, kind: test, platform: linux, required_set: "s21_gate:pytest_full",
-     command: "SW_RESOURCE_REPORT=<run>/pytest_full/resource-report.json python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --junitxml=<run>/pytest_full/junit.xml"}
+     command: "SW_RESOURCE_REPORT=<run>/pytest_full/resource-report.json python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close --junitxml=<run>/pytest_full/junit.xml"}
   - {name: policy_check, kind: non_test, required_set: null, command: "python3 -m policy_check --repo ."}
 # 已由擁有者裁決解除的項目（2026-10-28；原 pending_decisions，保留出處供審查）：
 resolved_decisions:

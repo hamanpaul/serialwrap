@@ -150,6 +150,7 @@ def _serialwrapd_pids() -> set[int]:
 
 
 @pytest.mark.rust_only
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.process_rpc
 def test_autostart_l15_tx_once(tmp_path: Path, env: dict[str, str]) -> None:
     """依平台的 on-demand 拉起契約（SC-18 僅限 Windows native，見 plan 05 `on_demand_autostart`）。
@@ -196,6 +197,7 @@ def test_autostart_l15_tx_once(tmp_path: Path, env: dict[str, str]) -> None:
 
 
 @pytest.mark.case("sc23-setup-rollback")
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.rust_only
 @pytest.mark.pidns_rig
 def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
@@ -243,6 +245,7 @@ def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
 
 
 @pytest.mark.case("sc23-setup-rollback")
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.rust_only
 @pytest.mark.pidns_rig
 def test_update_file_push_after_last_probe_l15(tmp_path: Path, env: dict[str, str]) -> None:
@@ -299,6 +302,7 @@ def test_update_file_push_after_last_probe_l15(tmp_path: Path, env: dict[str, st
 
 
 @pytest.mark.case("sc23-setup-rollback")
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.rust_only
 @pytest.mark.pidns_rig
 def test_update_push_after_freeze_zero_tx_l15(tmp_path: Path, env: dict[str, str]) -> None:

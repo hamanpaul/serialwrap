@@ -73,11 +73,20 @@ _ALLOWED_RULE_KEYS = frozenset({
     "g2_set_paths",
     "volatile_keys",
     "instance_root_placeholder",
+    "b11_foreign_holders_self_snapshot",
 })
 
-# 擁有者追認前為候選規則：只處理成功 status 回應的自身 PID 掃描快照。
-_B11_STATUS_COMMANDS = frozenset({("daemon", "status"), ("health.status",)})
-_B11_FOREIGN_HOLDERS_KEY = "foreign_holders"
+# B11 依 `rulings/s3.md` 2026-11-28 擁有者追認；以下期望值只驗證契約未偏離追認內容。
+# 比對時一律讀取契約內的值，不以這份期望值作為預設值。
+_B11_RULE_KEY = "b11_foreign_holders_self_snapshot"
+_B11_EXPECTED_RULE = {
+    "commands": [["daemon", "status"], ["health.status"]],
+    "require_rc": 0,
+    "require_ok": True,
+    "key": "foreign_holders",
+    "device_prefix": "/dev/",
+    "value": "response_top_level_pid",
+}
 
 
 @dataclass
@@ -1372,6 +1381,36 @@ def _validate_rules(rules: Mapping[str, Any]) -> None:
     _g2_entries(rules)
     if "instance_root_placeholder" in rules and not isinstance(rules["instance_root_placeholder"], str):
         raise ValueError("instance_root_placeholder 必須為字串")
+    _validate_b11_rule(rules.get(_B11_RULE_KEY))
+
+
+def _validate_b11_rule(rule: Any) -> None:
+    """確認已追認 B11 規則的欄位、型別與語意均完整。"""
+    if not isinstance(rule, Mapping):
+        raise ValueError(f"{_B11_RULE_KEY} 必須為對映")
+    if set(rule) != set(_B11_EXPECTED_RULE):
+        raise ValueError(f"{_B11_RULE_KEY} 欄位集合不符")
+    commands = rule.get("commands")
+    if (
+        not isinstance(commands, list)
+        or not all(
+            isinstance(command, list)
+            and command
+            and all(type(token) is str and token for token in command)
+            for command in commands
+        )
+        or commands != _B11_EXPECTED_RULE["commands"]
+    ):
+        raise ValueError(f"{_B11_RULE_KEY}.commands 不符已追認命令清單")
+    if type(rule.get("require_rc")) is not int or rule["require_rc"] != _B11_EXPECTED_RULE["require_rc"]:
+        raise ValueError(f"{_B11_RULE_KEY}.require_rc 不符已追認值")
+    if rule.get("require_ok") is not _B11_EXPECTED_RULE["require_ok"]:
+        raise ValueError(f"{_B11_RULE_KEY}.require_ok 不符已追認值")
+    for field_name in ("key", "device_prefix", "value"):
+        value = rule.get(field_name)
+        expected = _B11_EXPECTED_RULE[field_name]
+        if type(value) is not str or value != expected:
+            raise ValueError(f"{_B11_RULE_KEY}.{field_name} 不符已追認值")
 
 
 def load_rules(rules_path: Path) -> dict[str, Any]:
@@ -1425,7 +1464,15 @@ def _root_substitute(value: str, root: str, placeholder: str) -> str:
     return value
 
 
-def _normalize_tree(value: Any, *, volatile: frozenset[str], g1: bool, roots: Sequence[str], placeholder: str) -> Any:
+def _normalize_tree(
+    value: Any,
+    *,
+    volatile: frozenset[str],
+    g1: bool,
+    roots: Sequence[str],
+    placeholder: str,
+    foreign_holders_key: str,
+) -> Any:
     if isinstance(value, Mapping):
         exception_message = g1 and value.get("error_code") == _EXCEPTION
         grouped: dict[Any, list[Any]] = {}
@@ -1435,7 +1482,7 @@ def _normalize_tree(value: Any, *, volatile: frozenset[str], g1: bool, roots: Se
             if exception_message and key == "message":
                 continue
             new_key = key
-            preserve_holder_subtree = key == _B11_FOREIGN_HOLDERS_KEY
+            preserve_holder_subtree = key == foreign_holders_key
             if isinstance(key, str) and not preserve_holder_subtree:
                 for root in roots:
                     new_key = _root_substitute(new_key, root, placeholder)
@@ -1443,7 +1490,12 @@ def _normalize_tree(value: Any, *, volatile: frozenset[str], g1: bool, roots: Se
                 normalized_child = _copy_json(child)
             else:
                 normalized_child = _normalize_tree(
-                    child, volatile=volatile, g1=g1, roots=roots, placeholder=placeholder,
+                    child,
+                    volatile=volatile,
+                    g1=g1,
+                    roots=roots,
+                    placeholder=placeholder,
+                    foreign_holders_key=foreign_holders_key,
                 )
             grouped.setdefault(new_key, []).append(normalized_child)
         return {
@@ -1452,7 +1504,14 @@ def _normalize_tree(value: Any, *, volatile: frozenset[str], g1: bool, roots: Se
         }
     if isinstance(value, list):
         return [
-            _normalize_tree(child, volatile=volatile, g1=g1, roots=roots, placeholder=placeholder)
+            _normalize_tree(
+                child,
+                volatile=volatile,
+                g1=g1,
+                roots=roots,
+                placeholder=placeholder,
+                foreign_holders_key=foreign_holders_key,
+            )
             for child in value
         ]
     if isinstance(value, str):
@@ -1480,6 +1539,7 @@ def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str
         g1=bool(rules.get("g1_exception_message", False)),
         roots=(instance_root,) if instance_root else (),
         placeholder=placeholder,
+        foreign_holders_key=rules[_B11_RULE_KEY]["key"],
     )
     for _, json_path in _g2_entries(rules):
         normalized = _sort_json_path(normalized, json_path.split("."))
@@ -1597,22 +1657,25 @@ def _rules_for_calls(
     return {**rules, "g2_set_paths": selected}
 
 
-def _b11_candidate_applies(call: _Call) -> bool:
-    """檢查擁有者追認前的 B11 窄版候選條件。"""
+def _b11_rule_applies(call: _Call, rules: Mapping[str, Any]) -> bool:
+    """依正規化契約檢查已追認 B11 規則的命令與成功狀態。"""
+    rule = rules[_B11_RULE_KEY]
+    allowed_commands = {tuple(command) for command in rule["commands"]}
     return (
-        _logical_argv(call.argv) in _B11_STATUS_COMMANDS
+        _logical_argv(call.argv) in allowed_commands
         and isinstance(call.rc, int)
         and not isinstance(call.rc, bool)
-        and call.rc == 0
+        and call.rc == rule["require_rc"]
         and call.response_valid
         and isinstance(call.response, Mapping)
-        and call.response.get("ok") is True
+        and call.response.get("ok") is rule["require_ok"]
     )
 
 
-def _b11_foreign_holders_is_safe(response: Mapping[str, Any]) -> bool:
+def _b11_foreign_holders_is_safe(response: Mapping[str, Any], rules: Mapping[str, Any]) -> bool:
     """只允許空快照或 /dev/ 絕對裝置路徑對應該 daemon 自身 PID。"""
-    holders = response.get(_B11_FOREIGN_HOLDERS_KEY)
+    rule = rules[_B11_RULE_KEY]
+    holders = response.get(rule["key"])
     if not isinstance(holders, Mapping):
         return False
     if not holders:
@@ -1622,7 +1685,7 @@ def _b11_foreign_holders_is_safe(response: Mapping[str, Any]) -> bool:
         return False
     return all(
         isinstance(name, str)
-        and name.startswith("/dev/")
+        and name.startswith(rule["device_prefix"])
         and isinstance(holder_pid, int)
         and not isinstance(holder_pid, bool)
         and holder_pid == pid
@@ -1630,12 +1693,13 @@ def _b11_foreign_holders_is_safe(response: Mapping[str, Any]) -> bool:
     )
 
 
-def _call_response(call: _Call) -> Any:
+def _call_response(call: _Call, rules: Mapping[str, Any]) -> Any:
     if not call.response_valid:
         return None
     response = call.response
-    if _b11_candidate_applies(call) and isinstance(response, Mapping) and _b11_foreign_holders_is_safe(response):
-        response = {key: value for key, value in response.items() if key != _B11_FOREIGN_HOLDERS_KEY}
+    rule = rules[_B11_RULE_KEY]
+    if _b11_rule_applies(call, rules) and isinstance(response, Mapping) and _b11_foreign_holders_is_safe(response, rules):
+        response = {key: value for key, value in response.items() if key != rule["key"]}
     return response
 
 
@@ -1920,11 +1984,11 @@ def _compare_run_pair(
             rules, call_a, call_b, run_a.instance_roots, run_b.instance_roots,
         )
         left = normalize_response(
-            _call_response(call_a), rules=call_rules,
+            _call_response(call_a, rules), rules=call_rules,
             instance_root=run_a.instance_roots[0] if run_a.instance_roots else "",
         )
         right = normalize_response(
-            _call_response(call_b), rules=call_rules,
+            _call_response(call_b, rules), rules=call_rules,
             instance_root=run_b.instance_roots[0] if run_b.instance_roots else "",
         )
         value_paths = _top_level_differences(left, right, f"call[{index}]")

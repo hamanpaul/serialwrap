@@ -270,6 +270,14 @@ pub fn resolve_target(
             .skip(1)
             .map(OsString::from),
     );
+    if !manifest
+        .python_cli_delegate_entry
+        .iter()
+        .skip(1)
+        .any(|argument| argument == "-B")
+    {
+        argv.insert(1, OsString::from("-B"));
+    }
     argv.extend(argv_tail.iter().cloned());
 
     Ok(DelegateTarget {

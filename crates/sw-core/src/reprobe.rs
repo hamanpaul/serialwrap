@@ -73,6 +73,7 @@ fn backoff(exp: u32) -> Mono {
 /// DF-27（OD-81）：另精確納入 `POST_LOGIN_CMD_TIMEOUT`（ATTACHED 與 DETACHED 皆可）。Python 基線
 /// （`origin/main:sw_core/session_manager.py:2112-2136`）不含此碼，登入後命令逾時即永久停在 DETACHED；擁有者裁決 Rust
 /// 以既有退避重探（Python 依 OD-75 不改）。只納入此一碼，不泛化為所有 `_TIMEOUT`（`READY_NONCE_TIMEOUT` 等照舊）。
+/// BC-12（OD-111）：DETACHED 另只接受精確的 `ATTACH_FAILED:FileNotFoundError`，沿用同一預算與退避；其他開埠錯誤不重試。
 pub fn is_reprobe_prompt_error(state: &str, last_error: Option<&str>) -> bool {
     let Some(e) = last_error.filter(|e| !e.is_empty()) else {
         return false;
@@ -84,7 +85,7 @@ pub fn is_reprobe_prompt_error(state: &str, last_error: Option<&str>) -> bool {
         || e == "POST_LOGIN_CMD_TIMEOUT";
     match state {
         "ATTACHED" => e == "PROMPT_UNAVAILABLE" || timeout_like,
-        "DETACHED" => timeout_like,
+        "DETACHED" => timeout_like || e == "ATTACH_FAILED:FileNotFoundError",
         _ => false,
     }
 }
@@ -188,6 +189,12 @@ pub fn reset(r: &mut ReprobeState) {
     r.attempts = 0;
     r.next_reprobe_at = None;
     r.exhausted = false;
+}
+
+/// 取消等待中的重探而保留已消耗預算；用於 release、shutdown、拔除與改綁。
+pub fn cancel_pending(r: &mut ReprobeState) {
+    r.next_reprobe_at = None;
+    r.inflight = false;
 }
 
 /// `session_manager.py:2133-2177`；READY＋bootloader 尾行 → force expire、回 false、`last_error` 不動（D1）。

@@ -12,12 +12,15 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 #[cfg(feature = "test-fakes")]
 use crossbeam_channel::{bounded, Receiver};
+#[cfg(feature = "test-fakes")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use sw_pal::traits::Clock;
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
 
 use crate::mailbox::{ControlEvent, DataEvent, Mailbox, MailboxItem, TimerEvent};
 use crate::session_core::{Effect, SessionCore, SessionRequest};
+use crate::uart_bridge::ActorDispatchGate;
 
 /// actor 的外部控制代碼（RPC 分派與測試共用）。
 pub struct ActorHandle {
@@ -48,6 +51,7 @@ pub struct ActorHandle {
 #[derive(Default)]
 pub struct ActorLatencyProbe {
     inner: std::sync::Mutex<ProbeInner>,
+    human_tx_completed_handled: AtomicU64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -55,6 +59,7 @@ pub struct ActorLatencyProbe {
 struct ProbeInner {
     data_items: u64,
     op_finished: u64,
+    last_rx_dispatched: Option<(u64, u64)>,
     /// 最近處理的 data item 之開始時刻（單調 ns；上限 `PROBE_LOG_MAX`），timer／tick 見證數用。
     data_started: std::collections::VecDeque<u64>,
     log: std::collections::VecDeque<ProbeEntry>,
@@ -107,12 +112,25 @@ impl ActorLatencyProbe {
             .data_items
     }
 
+    /// 已完成 dispatch 的最後一筆 UART RX watermark。
+    pub fn last_rx_dispatched(&self) -> Option<(u64, u64)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_rx_dispatched
+    }
+
     /// actor 已完成分派的 `OpFinished` 事件數。
     pub fn op_finished_count(&self) -> u64 {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .op_finished
+    }
+
+    /// 測試用：actor 完成處理的 `HumanTxCompleted` 數，包含該事件產生效果的執行。
+    pub fn human_tx_completed_handled(&self) -> u64 {
+        self.human_tx_completed_handled.load(Ordering::Acquire)
     }
 
     /// 指定標籤的紀錄（`Release`、`CancelQueued`、`LeaseExpiry`、`Shutdown`、`WorkerStopped`、`Request`、`Timer`、`Tick`、`Control`）。
@@ -127,9 +145,14 @@ impl ActorLatencyProbe {
             .collect()
     }
 
-    fn after_data(&self, started_ns: u64) {
+    fn after_data(&self, started_ns: u64, rx_mark: Option<(u64, u64)>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.data_items += 1;
+        if let Some(rx_mark) = rx_mark {
+            if g.last_rx_dispatched.is_none_or(|last| last < rx_mark) {
+                g.last_rx_dispatched = Some(rx_mark);
+            }
+        }
         if g.data_started.len() >= PROBE_LOG_MAX {
             g.data_started.pop_front();
         }
@@ -221,6 +244,7 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
         MailboxItem::Control(ControlEvent::RecoveryStart { .. }) => Some("RecoveryStart"),
         MailboxItem::Control(ControlEvent::WorkerStopped(_)) => Some("WorkerStopped"),
         MailboxItem::Control(ControlEvent::OpFinished { .. }) => Some("OpFinished"),
+        MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }) => Some("HumanTxCompleted"),
         #[cfg(feature = "test-fakes")]
         MailboxItem::Control(ControlEvent::ArmPanic { .. }) => Some("ArmPanic"),
         MailboxItem::Control(_) => Some("Control"),
@@ -392,6 +416,14 @@ pub trait EffectExecutor: Send {
     fn pending_custody(&self) -> Option<crate::custody::CustodyBarrier> {
         None
     }
+    /// actor transition 與實際 HumanTx guard 登記共用的排他線性化 gate。
+    fn dispatch_gate(&self) -> Option<Arc<ActorDispatchGate>> {
+        None
+    }
+    /// transition 完成後、任何 effect 執行前，依實際輸出為每個 HumanTx 建立在途 guard。
+    fn prepare_effects(&mut self, _effects: &[Effect]) {}
+    /// 釋放沒有轉交給 effect 的暫存 guard（例如 event 未產生 HumanTx 或 transition panic）。
+    fn finish_event(&mut self) {}
     fn execute(&mut self, e: Effect, tx: &Sender<ControlEvent>, safety: &Sender<ControlEvent>);
     /// S2-PAR-wp510r R1: 效果立即回饋佇列（executor 推回的事件先於下一次 mailbox 收取被處理）。
     ///
@@ -641,6 +673,36 @@ pub fn try_spawn_actor_with_reaper(
                     continue;
                 };
                 #[cfg(feature = "test-fakes")]
+                if let MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) = &item {
+                    let lane = core.human_tx_lane_snapshot_for_test();
+                    let snapshot = crate::mailbox::HumanLaneSnapshot {
+                        mailbox_empty: !mailbox.has_pending_for_test(),
+                        backlog_empty: lane.0,
+                        lane_in_flight_empty: lane.1,
+                    };
+                    let _ = reply.try_send(snapshot);
+                    continue;
+                }
+                #[cfg(feature = "test-fakes")]
+                if let MailboxItem::Control(ControlEvent::TestHumanLaneSeed {
+                    first,
+                    backlog,
+                    reply,
+                }) = &item
+                {
+                    let seeded = core.seed_human_lane_for_test(first.clone(), backlog.clone());
+                    if let Some(effects) = seeded {
+                        exec.prepare_effects(&effects);
+                        for effect in effects {
+                            exec.execute(effect, &thread_control, &thread_safety);
+                        }
+                        let _ = reply.try_send(true);
+                    } else {
+                        let _ = reply.try_send(false);
+                    }
+                    continue;
+                }
+                #[cfg(feature = "test-fakes")]
                 if let MailboxItem::Control(ControlEvent::ArmPanic { count }) = &item {
                     core.arm_panic_on_next_events(*count);
                     continue;
@@ -650,6 +712,9 @@ pub fn try_spawn_actor_with_reaper(
                 #[cfg(feature = "test-fakes")]
                 let is_op_finished =
                     matches!(&item, MailboxItem::Control(ControlEvent::OpFinished { .. }));
+                #[cfg(feature = "test-fakes")]
+                let is_human_tx_completed =
+                    matches!(&item, MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }));
                 #[cfg(feature = "test-fakes")]
                 let pause_label = probe_pause_label(&item);
                 #[cfg(feature = "test-fakes")]
@@ -691,6 +756,12 @@ pub fn try_spawn_actor_with_reaper(
                 if is_op_finished {
                     thread_probe.after_op_finished();
                 }
+                #[cfg(feature = "test-fakes")]
+                if is_human_tx_completed {
+                    thread_probe
+                        .human_tx_completed_handled
+                        .fetch_add(1, Ordering::AcqRel);
+                }
                 if let Some(mark) = data_mark {
                     // 依賴事件只會在 current epoch 時判定；保留舊 epoch 的 dispatch watermark，
                     // 讓 OD-69 drain barrier 在 release 已清除 conn_epoch 後仍能確認 reader RX 已處理。
@@ -698,7 +769,7 @@ pub fn try_spawn_actor_with_reaper(
                 }
                 #[cfg(feature = "test-fakes")]
                 if label.is_none() {
-                    thread_probe.after_data(data_started);
+                    thread_probe.after_data(data_started, data_mark);
                 }
                 if done {
                     break;
@@ -765,6 +836,11 @@ fn dispatch(
     panic_count: &mut u8,
     feedback: &mut std::collections::VecDeque<ControlEvent>,
 ) -> bool {
+    #[cfg(feature = "test-fakes")]
+    let data_barrier_reply = match &item {
+        MailboxItem::Data(DataEvent::TestBarrier { reply }) => Some(reply.clone()),
+        _ => None,
+    };
     let (reply, event_name) = match &item {
         MailboxItem::Control(ControlEvent::Request { reply, .. })
         | MailboxItem::Control(ControlEvent::ShutdownGate { reply })
@@ -778,6 +854,14 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::ConsoleConnected { .. }) => (None, "ConsoleConnected"),
         MailboxItem::Control(ControlEvent::ConsoleScan { .. }) => (None, "ConsoleScan"),
         MailboxItem::Control(ControlEvent::HumanTxCompleted { .. }) => (None, "HumanTxCompleted"),
+        #[cfg(feature = "test-fakes")]
+        MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { .. }) => {
+            (None, "TestHumanLaneSnapshot")
+        }
+        #[cfg(feature = "test-fakes")]
+        MailboxItem::Control(ControlEvent::TestHumanLaneSeed { .. }) => {
+            (None, "TestHumanLaneSeed")
+        }
         MailboxItem::Control(ControlEvent::DeviceAttached { .. }) => (None, "DeviceAttached"),
         MailboxItem::Control(ControlEvent::DeviceAttachedRetry { .. }) => {
             (None, "DeviceAttachedRetry")
@@ -824,6 +908,8 @@ fn dispatch(
         MailboxItem::Data(_) => (None, "Data"),
     };
 
+    let dispatch_gate = exec.dispatch_gate();
+    let dispatch_guard = dispatch_gate.map(|gate| gate.enter_actor_dispatch());
     let result = catch_unwind(AssertUnwindSafe(|| {
         // 只在可能開埠、交還或結算資源的事件讀帳本；RX／Tick 不可因查詢 manager 鎖而堵住唯讀 RPC。
         let observes_custody = match &item {
@@ -861,6 +947,8 @@ fn dispatch(
                 | TimerEvent::DrainTimeout { .. }
                 | TimerEvent::BindWaitTimeout { .. },
             )) => true,
+            #[cfg(feature = "test-fakes")]
+            MailboxItem::Data(DataEvent::TestBarrier { .. }) => false,
             MailboxItem::Data(
                 DataEvent::UartRxChunk { .. }
                 | DataEvent::ConsoleInputBytes { .. }
@@ -891,22 +979,23 @@ fn dispatch(
                 ),
             ) => false,
             #[cfg(feature = "test-fakes")]
+            MailboxItem::Control(
+                ControlEvent::TestHumanLaneSnapshot { .. }
+                | ControlEvent::TestHumanLaneSeed { .. },
+            ) => false,
+            #[cfg(feature = "test-fakes")]
             MailboxItem::Control(ControlEvent::ArmPanic { .. }) => false,
         };
         let observation = observes_custody.then(|| exec.pending_custody()).flatten();
         core.on_event_with_custody(item, now, observation)
     }));
+    let mut dispatch_effects = Vec::new();
+    let mut panic_reply = None;
     match result {
         Ok(effects) => {
             *panic_type = None;
             *panic_count = 0;
-            for effect in effects.0 {
-                if let Effect::Schedule { at, ev } = effect {
-                    timers.push((at, ev));
-                } else {
-                    exec.execute_with_feedback(effect, control, safety, feedback);
-                }
-            }
+            dispatch_effects = effects.0;
         }
         Err(payload) => {
             let message = payload
@@ -925,36 +1014,43 @@ fn dispatch(
                 *panic_count = 1;
             }
             if let Some(reply) = reply {
-                let _ = reply.try_send(Err(PyErr::value_error(format!(
-                    "internal error: {message}"
-                ))));
+                panic_reply = Some((reply, message.clone()));
             }
             let com = core
                 .session_id()
                 .rsplit_once(':')
                 .map(|(_, com)| com)
                 .unwrap_or(core.session_id());
-            exec.execute(
-                Effect::Warn(format!(
-                    "session actor 事件處理例外（com={com}），略過此事件"
-                )),
-                control,
-                safety,
-            );
+            dispatch_effects.push(Effect::Warn(format!(
+                "session actor 事件處理例外（com={com}），略過此事件"
+            )));
             if *panic_count >= 3 {
                 let effects =
                     core.begin_stop(crate::drain::StopKind::IoError, None, clock.mono_ns());
-                for effect in effects.0 {
-                    if let Effect::Schedule { at, ev } = effect {
-                        timers.push((at, ev));
-                    } else {
-                        exec.execute_with_feedback(effect, control, safety, feedback);
-                    }
-                }
+                dispatch_effects.extend(effects.0);
                 *panic_count = 0;
                 *panic_type = None;
             }
         }
     }
+    // 守衛的登記只取自已完成的狀態轉移輸出；`dispatch_guard` 仍佔住這一步，
+    // 逾時判定因此觀察不到 dispatch 做到一半的狀態。
+    exec.prepare_effects(&dispatch_effects);
+    drop(dispatch_guard);
+    if let Some((reply, message)) = panic_reply {
+        let _ = reply.try_send(Err(PyErr::value_error(format!("internal error: {message}"))));
+    }
+    for effect in dispatch_effects {
+        if let Effect::Schedule { at, ev } = effect {
+            timers.push((at, ev));
+        } else {
+            exec.execute_with_feedback(effect, control, safety, feedback);
+        }
+    }
+    #[cfg(feature = "test-fakes")]
+    if let Some(reply) = data_barrier_reply {
+        let _ = reply.try_send(());
+    }
+    exec.finish_event();
     core.shutdown_complete()
 }

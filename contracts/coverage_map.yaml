@@ -120,6 +120,37 @@ entries:
     - cargo:sw-core::console_line_limit::rpc_submit_uses_profile_after_set_profile
     - cargo:sw-core::console_line_limit::zero_or_negative_line_limit_rejects_nonempty_command
     owner_phase: P5
+  bc:BC-11:
+    nodeids:
+    - cargo:sw-core::login_quiet::p287_refused_probe_does_not_add_never_rx_detail
+    - cargo:sw-core::login_quiet::p287_rx_then_success_clears_never_rx_detail
+    - cargo:sw-core::transport_stall::never_rx_golden_table_and_hint_text
+    - cargo:sw-core::transport_stall::never_rx_hint_describes_observation_without_diagnosing_cause
+    - cargo:sw-core::transport_stall::never_rx_requires_zero_raw_counters
+    - cargo:sw-core::transport_stall::refine_attaches_never_rx_hint_only_for_prompt_unavailable_without_any_rx
+    owner_phase: P7
+  bc:BC-12:
+    nodeids:
+    - cargo:sw-core::reattach_retry_i300::i300_bind_commit_failure_does_not_reply_success_after_removed_rebound
+    - cargo:sw-core::reattach_retry_i300::i300_bind_during_retry_open_commits_after_removed_rebound_and_close
+    - cargo:sw-core::reattach_retry_i300::i300_close_barriers_and_frozen_admission_prevent_open
+    - cargo:sw-core::reattach_retry_i300::i300_hotplug_rebind_clear_and_bind_invalidate_old_retry
+    - cargo:sw-core::reattach_retry_i300::i300_held_open_error_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_io_error_not_found_retries_without_device_delta
+    - cargo:sw-core::reattach_retry_i300::i300_manual_attach_and_recover_replace_waiting_retry
+    - cargo:sw-core::reattach_retry_i300::i300_non_not_found_failure_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_not_found_backoff_exhausts_after_ten_attempts
+    - cargo:sw-core::reattach_retry_i300::i300_other_open_error_stops_retry
+    - cargo:sw-core::reattach_retry_i300::i300_release_and_shutdown_cancel_retry_and_late_open
+    - cargo:sw-core::reattach_retry_i300::i300_retry_success_uses_login_and_ready_resets_progress
+    - cargo:sw-core::reattach_retry_i300::i300_shutdown_during_backoff_prevents_retry
+    - cargo:sw-core::reprobe::i300_not_found_obeys_existing_guards_and_budget
+    - cargo:sw-core::reprobe::i300_only_detached_not_found_is_retry_eligible
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_device_attach_takes_over_retry_open_inflight
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_device_attach_takes_over_without_duplicate_open
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_returned_device_not_found_then_recovers
+    - cargo:sw-daemon::reattach_retry_rpc::i300_rpc_same_snapshot_not_found_recovers_to_ready
+    owner_phase: P7
   bc:BC-13:
     nodeids:
     - cargo:sw-core::rx_reader::shutdown_wait_match_reports_timeout_and_cancellation
@@ -150,6 +181,268 @@ entries:
     - cargo:sw-daemon::self_test_safety::rpc_newline_prefixed_prompt_after_marker_confirms_ready
     - cargo:sw-daemon::self_test_safety::rpc_self_test_busy_has_zero_probe_tx
     owner_phase: P7
+  bc:BC-14:
+    nodeids:
+    - cargo:sw-core::login_fsm_full::refusal_and_partial_write_abort_without_further_tx
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_secret_tx_failure_does_not_disclose_length
+    - cargo:sw-core::sw_core::login_fsm::issue311_tests::issue311_partial_and_unknown_secret_tx_keep_late_echo_guarded
+    - cargo:sw-core::rx_reader::reader_stop_with_secret_echo_prefix_records_an_evidence_gap
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_echo_is_masked_at_rpc_and_every_rx_exit
+    - cargo:sw-daemon::issue311_secret_echo::issue311_login_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_last_error_detail
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_echo_is_masked_in_human_console
+    - cargo:sw-daemon::issue311_secret_echo::issue311_console_unlock_prompt_prefix_overlapping_secret_does_not_timeout
+    - cargo:sw-daemon::issue311_secret_echo::issue311_secret_split_across_one_byte_rx_chunks_is_masked
+    owner_phase: P5
+  bc:BC-15:
+    nodeids:
+    - cargo:sw-core::command_exec::i309_background_capture_waits_for_queued_rx_before_finalizing
+    - cargo:sw-core::command_exec::i309_background_capture_waits_for_rx_inflight_before_finalizing
+    - cargo:sw-core::command_exec::i309_foreground_timeout_capture_uses_stdout_snapshot_rx_wal_seq
+    - cargo:sw-core::command_exec::i309_success_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
+    - cargo:sw-core::command_exec::i309_timeout_terminal_keeps_capture_rx_seq_across_com1_and_quiet_window
+    - cargo:sw-core::command_exec::passthrough_unusable_prompt_timeout_no_recovery
+    - cargo:sw-daemon::i309_capture::fast_background_completion_preserves_issue159_output
+    - cargo:sw-daemon::i309_capture::polling_and_no_polling_produce_identical_capture_bytes
+    - cargo:sw-daemon::i309_capture::silent_running_query_does_not_close_and_late_rx_is_kept
+    - cargo:sw-daemon::i309_capture::unpolled_capture_finalizes_after_terminal_quiet_window
+    owner_phase: P5
+  bc:BC-16:
+    nodeids:
+    - cargo:sw-core::session_core_console::issue312_stale_actor_rx_does_not_rewind_reader_prompt_for_raw_or_line_input
+    - cargo:sw-daemon::issue311_secret_echo::issue312_raw_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_line_buffer_password_input_is_meta_only_until_enter
+    - cargo:sw-daemon::issue311_secret_echo::issue312_console_unlock_prompt_without_password_regex_match_is_meta_only
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_raw_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx_delivery
+    - cargo:sw-daemon::issue311_secret_echo::issue312_invalid_utf8_before_password_prompt_does_not_disable_masking
+    - cargo:sw-daemon::issue311_secret_echo::issue312_buffered_crlf_cannot_revoke_human_echo_mask
+    - cargo:sw-daemon::issue311_secret_echo::issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx
+    - cargo:sw-daemon::issue311_secret_echo::issue312_detaching_second_console_does_not_settle_raw_owner_secret
+    - cargo:sw-daemon::issue311_secret_echo::issue312_natural_disconnect_settles_meta_with_human_source
+    owner_phase: P6
+  bc:BC-17:
+    nodeids:
+    - cargo:sw-proto::runtime_paths_golden::test_resolve_wal_dir_env_config_and_default_priority
+    - cargo:sw-proto::runtime_paths_golden::test_resolve_wal_dir_preserves_dotdot_for_symlink_resolution
+    - cargo:sw-proto::runtime_paths_golden::test_resolve_wal_dir_windows_relative_uses_config_parent
+    - cargo:sw-proto::runtime_config_write::runtime_config_set_mode_keeps_other_keys
+    - cargo:sw-daemon::daemon_process::config_wal_dir_is_used_by_daemon_startup_and_writes
+    - cargo:sw-daemon::daemon_process::config_wal_dir_preserves_symlink_dotdot_filesystem_semantics
+    - cargo:sw-daemon::daemon_process::system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart
+    - cargo:sw-daemon::daemon_process::system_config_copy_preserves_internal_scalar_and_restarts
+    - cargo:sw-daemon::daemon_process::system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restarts
+    - cargo:sw-daemon::daemon_process::daemon_and_doctor_in_different_working_directories_do_not_match_relative_wal_paths
+    - cargo:sw-daemon::daemon_process::daemon_reports_absolute_path_for_relative_environment_wal_dir
+    - cargo:sw-cli::mgmt_doctor::wal_dir_relative_daemon_path_is_not_resolved_from_doctor_cwd
+    - cargo:sw-cli::mgmt_doctor::wal_dir_comparison_resolves_symlink_before_dotdot
+    - cargo:sw-cli::mgmt_doctor::wal_dir_config_mismatch_is_reported
+    - cargo:sw-cli::mgmt_doctor::wal_dir_mismatch
+    - cargo:sw-cli::mgmt_setup::s1m241_assessment_matching_ping_is_reported_once
+    - cargo:sw-cli::mgmt_supervision_switch::supervision_set_idle_uses_handoff_not_daemon_stop
+    - cargo:sw-cli::mgmt_daemon::autostart_not_for_daemon_status
+    - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
+    owner_phase: P5
+  bc:BC-18:
+    nodeids:
+    - cargo:sw-daemon::dispatch::issue281_dynamic_alias_set_survives_service_restart_and_cli_selector
+    - cargo:sw-daemon::dispatch::issue281_by_id_alias_is_live_and_survives_pin_template_restart
+    - cargo:sw-daemon::dispatch::issue281_legacy_alias_rows_keep_custom_over_automatic
+    - cargo:sw-daemon::dispatch::issue281_by_id_alias_overrides_session_alias_selector
+    - cargo:sw-daemon::dispatch::issue281_released_restore_chooses_custom_alias_over_earlier_auto_row
+    - cargo:sw-daemon::dispatch::issue281_yaml_target_alias_is_not_overridden_by_by_id_assignment
+    - cargo:sw-daemon::dispatch::issue281_alias_conflict_keeps_first_materialized_and_marks_conflict
+    - cargo:sw-daemon::dispatch::issue281_conflicting_by_id_claim_falls_back_to_automatic_when_owner_not_live
+    - cargo:sw-daemon::dispatch::issue281_offline_registry_owner_keeps_auto_alias_unique_after_restart
+    - cargo:sw-daemon::dispatch::issue281_released_restore_does_not_claim_offline_owner_alias
+    - cargo:sw-daemon::dispatch::issue281_parallel_alias_set_same_name_has_one_conflict
+    - cargo:sw-daemon::dispatch::issue281_alias_set_racing_alias_assign_has_one_owner
+    - cargo:sw-daemon::dispatch::issue281_by_id_assignment_does_not_shadow_com_or_session_id
+    - cargo:sw-daemon::dispatch::issue281_unassign_re_resolves_live_selector_before_and_after_restart
+    - cargo:sw-daemon::dispatch::issue281_rust_alias_list_actual_response_validates_rpc_schema
+    - cargo:sw-daemon::dispatch::issue281_parallel_alias_set_after_first_commit_has_one_conflict
+    - cargo:sw-daemon::dispatch::issue281_unassign_same_as_automatic_does_not_reappear_after_restart
+    - cargo:sw-daemon::dispatch::issue281_late_com_assignment_re_resolves_existing_alias
+    - cargo:sw-daemon::dispatch::issue281_unassign_race_errors_are_declared_in_rpc_schema
+    - cargo:sw-daemon::dispatch::issue281_alias_set_rejects_yaml_owner_from_dynamic_session
+    - cargo:sw-daemon::dispatch::issue281_alias_set_rejects_dynamic_owner_from_yaml_session
+    owner_phase: P7
+  bc:BC-19:
+    nodeids:
+    - cargo:sw-core::login_fsm_full::bc19_plan_missing_unlock_observes_console
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_visible_prompt_ready
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_unproven_zero_tx
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_requires_nonce
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_idle_and_cancel_zero_tx
+    - cargo:sw-core::login_fsm_full::bc19_missing_unlock_honors_finalize_config
+    - cargo:sw-core::session_core_login::bc19_missing_unlock_terminal_keeps_bridge
+    - cargo:sw-core::session_core_login::bc19_reboot_recovery_uses_console_observation
+    - cargo:sw-core::session_core_login::bc19_stale_console_observation_cannot_set_ready
+    - cargo:sw-daemon::session_rpc_p7::bc19_attach_without_unlock_executes_command
+    - cargo:sw-daemon::session_rpc_p7::bc19_recover_without_unlock_executes_command
+    - cargo:sw-daemon::session_rpc_p7::bc19_locked_without_unlock_stays_terminal_zero_tx
+    owner_phase: P7
+  bc:BC-20:
+    nodeids:
+    - cargo:sw-core::session_core::login_failed_detach_does_not_bump
+    - cargo:sw-core::session_core_login_retention::bc20_attach_readiness_failure_keeps_bridge
+    - cargo:sw-core::session_core_login_retention::bc20_retained_bridge_rejects_agent_until_ready
+    - cargo:sw-core::session_core_login_retention::bc20_unknown_failure_and_raised_keep_legacy_stop
+    - cargo:sw-core::session_core_login_retention::bc20_io_error_wins_before_or_after_login_failure
+    - cargo:sw-core::session_core_login_retention::bc20_late_login_result_preserves_lifecycle
+    - cargo:sw-core::session_core_login_retention::bc20_retry_budget_survives_retention_and_exhaustion
+    - cargo:sw-core::session_core_login_retention::bc20_terminal_login_error_has_no_auto_retry
+    - cargo:sw-core::session_core_login_retention::bc20_human_active_blocks_auto_probe_without_charge
+    - cargo:sw-core::session_core_login_retention::bc20_console_join_during_probe_defers_tx
+    - cargo:sw-core::session_core_login_retention::bc20_stale_run_cannot_release_new_human_guard
+    - cargo:sw-core::session_core_login_retention::bc20_interactive_rescue_tx_is_blocked_during_probe
+    - cargo:sw-core::session_core_login_retention::bc20_deferred_replay_holds_agent_until_settled
+    - cargo:sw-core::session_core_reprobe_p7::df27_failed_login_drains_then_retries_to_ready
+    - cargo:sw-daemon::login_retention_rpc::bc20_explicit_login_timeout_console_rx_and_manual_recovery
+    - cargo:sw-daemon::login_retention_rpc::bc20_dynamic_login_timeout_console_rx_and_manual_recovery
+    owner_phase: P7
+  bc:BC-21:
+    nodeids:
+    - cargo:sw-core::transport_health_i267::confirmed_tx_witness_uses_first_unanswered_write
+    - cargo:sw-core::transport_health_i267::human_agent_and_interactive_tx_share_passive_observation
+    - cargo:sw-core::transport_health_i267::leaving_monitoring_clears_evidence_and_reentry_starts_fresh
+    - cargo:sw-core::transport_health_i267::never_rx_and_new_epoch_do_not_inherit_stall
+    - cargo:sw-core::transport_health_i267::passive_hint_is_platform_specific
+    - cargo:sw-core::transport_health_i267::passive_threshold_boundaries
+    - cargo:sw-core::transport_health_i267::raw_rx_before_actor_dispatch_still_drives_rx_quiet
+    - cargo:sw-core::transport_health_i267::reader_observes_rx_before_blocked_wal_and_uses_read_time
+    - cargo:sw-core::transport_health_i267::ready_stall_classification_skips_probe
+    - cargo:sw-core::transport_health_i267::rx_read_during_tx_before_wal_finishes_does_not_create_witness
+    - cargo:sw-core::transport_health_i267::rx_resumption_clears_health_and_preserves_terminal
+    - cargo:sw-core::transport_health_i267::selftest_transport_priority_and_guards
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_bootloader_classification
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_quiet_classification
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_strict_human_lock
+    - cargo:sw-core::transport_health_i267::stall_witness_does_not_preempt_transport_safety_early_returns
+    - cargo:sw-core::transport_health_i267::terminal_errors_do_not_mask_passive_health
+    - cargo:sw-core::transport_health_i267::tx_outcome_eligibility_and_rx_during_write
+    - cargo:sw-daemon::transport_health_rpc_i267::credentials_terminal_exposes_rx_quiet_through_list_and_self_test
+    - cargo:sw-daemon::transport_health_rpc_i267::credentials_terminal_stall_is_visible_through_rpc_without_new_tx
+    - cargo:sw-daemon::transport_health_rpc_i267::normal_quiet_and_never_rx_are_not_reported_as_stall
+    - cargo:sw-daemon::transport_health_rpc_i267::rx_resumption_clears_health_and_rearms_without_changing_terminal
+    owner_phase: P7
+  # i294：human pending 維持 write 後 watermark、完整視窗與 timeout 消耗；READY evidence 或完整 echo 前綴／尾 prompt 互證可建立 evidence，寫回原子驗證 revision／profile／watermark／epoch。同行 suffix 僅適用已找到 echo 的已知完整 prompt；無 echo／無 human 不要求 evidence，只接受最後一行真實行首到 tail 的 profile match。Path => 輸出不完成，router =>／router=> 可由可信來源證實。candidate＝最後一行完整 regex match、已知字面 suffix 或純符號短 suffix；無 human 且無候選採 9af187ca baseline recovery，同一 timeout_recovery_keys 設定下逐位元組相同，預設依 BC-09 為 [CTRL_C]；有候選但身分不足走 PROMPT_TIMEOUT／partial／NONE、零 rescue。NUL、跨接管與修剪 partial 保留。
+  bc:BC-22:
+    nodeids:
+    - cargo:sw-core::command_completion::tests::complete_echo_and_prefix_prompt_share_snapshot
+    - cargo:sw-core::command_completion::tests::echo_boundary_preserves_command_like_output_lines
+    - cargo:sw-core::command_completion::tests::i294_r8_ambiguous_fold_search_has_linear_work_bound
+    - cargo:sw-core::command_completion::tests::i294_end_anchored_prompt_prefix_keeps_echo_stdout_boundary
+    - cargo:sw-core::command_completion::tests::i294_long_rx_echo_search_is_bounded
+    - cargo:sw-core::command_completion::tests::no_echo_human_tx_is_uncertain_but_clean_no_echo_tail_prompt_completes
+    - cargo:sw-core::command_completion::tests::raw_half_line_is_not_accepted_as_clean_echo
+    - cargo:sw-core::command_completion::tests::i294_r8_snapshot_evaluator_that_finishes_after_deadline_is_timed_out
+    - cargo:sw-core::tx_writer::observed_tx_submit_tests::command_boundary_retries_after_would_block
+    - cargo:sw-core::tx_writer::observed_tx_submit_tests::human_tx_observation_tracks_only_accepted_segments
+    - cargo:sw-core::tx_writer::observed_tx_submit_tests::i294_r8_os_accepted_before_deadline_is_pending_until_observer_registration
+    - cargo:sw-core::tx_writer::observed_tx_submit_tests::i294_r8_submit_started_after_timeout_is_not_in_deadline_snapshot
+    - cargo:sw-core::command_exec::i294_background_uses_command_echo_boundary
+    - cargo:sw-core::command_exec::i294_completion_before_deadline_still_completes
+    - cargo:sw-core::command_exec::i294_late_echo_and_prompt_after_deadline_do_not_complete
+    - cargo:sw-core::command_exec::i294_deferred_human_prompt_between_queued_commands_does_not_complete_next
+    - cargo:sw-core::command_exec::i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line
+    - cargo:sw-core::command_exec::i294_fragmented_wrapped_echo_waits_for_complete_command
+    - cargo:sw-core::command_exec::i294_human_prompt_before_agent_echo_does_not_complete
+    - cargo:sw-core::command_exec::i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx
+    - cargo:sw-core::command_exec::i294_no_echo_without_pending_human_tx_uses_tail_prompt
+    - cargo:sw-core::command_exec::i294_prompt_before_command_tx_is_outside_no_echo_window
+    - cargo:sw-core::command_exec::i294_r8_completion_decided_before_deadline_remains_done
+    - cargo:sw-core::command_exec::i294_r8_expired_before_first_wait_returns_timeout_partial
+    - cargo:sw-core::command_exec::i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery
+    - cargo:sw-core::command_exec::i294_r8_tx_submit_pending_at_settlement_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_silence_timeout_full_echo_with_human_tx_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_silence_timeout_full_echo_with_pending_submit_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_silence_timeout_without_echo_with_human_tx_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_silence_timeout_without_echo_with_pending_submit_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_deadline_timeout_full_echo_with_human_tx_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_deadline_timeout_full_echo_with_pending_submit_suppresses_recovery
+    - cargo:sw-core::command_exec::i294_r9_stale_no_echo_completion_rechecked_after_human_tx
+    - cargo:sw-core::command_exec::i294_r9_stale_no_echo_completion_rechecked_after_pending_submit
+    - cargo:sw-core::command_exec::i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit
+    - cargo:sw-core::command_exec::i294_r10_snapshot_pending_then_submit_completes_before_settlement_with_echo
+    - cargo:sw-core::command_exec::i294_r10_snapshot_pending_then_submit_completes_before_settlement_without_echo
+    - cargo:sw-core::command_exec::i294_r10_submit_before_cutoff_observed_after_cutoff_before_snapshot_with_echo
+    - cargo:sw-core::command_exec::i294_r10_submit_before_cutoff_observed_after_cutoff_before_snapshot_without_echo
+    - cargo:sw-core::command_exec::i294_r10_submit_starts_after_cutoff_before_decision_with_echo
+    - cargo:sw-core::command_exec::i294_r10_submit_starts_after_cutoff_before_decision_without_echo
+    - cargo:sw-core::command_exec::i294_r11_human_job_queued_before_command_submit_suppresses_rescue
+    - cargo:sw-core::command_exec::i294_r11_human_tx_registered_before_timeout_decision_suppresses_rescue
+    - cargo:sw-core::command_exec::i294_r11_fence_rejected_human_job_before_report_suppresses_rescue
+    - cargo:sw-core::command_exec::i294_r12_human_job_guarded_before_pump_take_suppresses_rescue
+    - cargo:sw-core::command_exec::i294_r12_human_job_guarded_after_pump_take_suppresses_rescue
+    - cargo:sw-core::command_exec::i294_r13_actor_transition_effect_barrier_holds_unstarted_guard
+    - cargo:sw-core::command_exec::i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states
+    - cargo:sw-core::command_exec::i294_r13_transition_to_effect_barrier_guards_both_timeout_entries
+    - cargo:sw-core::human_tx_lane::i294_r13_handoff_replay_is_included_in_preflight
+    - cargo:sw-core::human_tx_lane::i294_r13_human_completion_preflight_covers_later_backlog_job
+    - cargo:sw-core::human_tx_lane::i294_r13_overprediction_without_effect_drops_guard_and_history
+    - cargo:sw-core::human_tx_lane::i294_r13_pre_event_guard_cleans_up_on_panic_refusal_and_cancel
+    - cargo:sw-core::human_tx_lane::i294_r13_pre_event_guard_does_not_record_submit_without_human_tx
+    - cargo:sw-core::human_console::human_tx::tests::i294_r12_pump_full_and_writer_channel_closed_drop_guards
+    - cargo:sw-core::command_completion::tests::i294_r9_direct_echo_search_has_linear_work_bound
+    - cargo:sw-core::i294_r9_baseline_diff::i294_r9_no_human_timeout_stdout_matches_baseline_for_both_echo_states
+    - cargo:sw-core::command_exec::i294_raw_half_line_does_not_anchor_agent_echo
+    - cargo:sw-core::command_exec::i294_raw_half_line_does_not_poison_next_agent_echo
+    - cargo:sw-core::command_exec::i294_shipped_prefix_prompts_handle_split_and_co_packed_rx
+    - cargo:sw-core::command_exec::i294_completion_snapshot_ignores_later_rx
+    - cargo:sw-daemon::rpc_console::i294_rpc_human_prompt_before_agent_echo_does_not_complete
+    - cargo:sw-core::command_exec::i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full
+    - cargo:sw-core::command_exec::i294_r15_human_line_full_queue_timeout_entries_finish_before_writer_release
+    - cargo:sw-core::session_manager::i294_r15_handoff_replay_keeps_effect_guard_and_timeout_gate_on_current_rx
+    - cargo:sw-core::uart_bridge::r15_tests::i294_r15_blocked_human_enqueue_does_not_hold_rescue_gate
+    - cargo:sw-core::command_exec::i294_r17_human_prompt_must_follow_tx_boundary
+    - cargo:sw-core::command_exec::i294_r17_profile_switch_new_prompt_settles_old_human
+    - cargo:sw-core::command_exec::i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts
+    - cargo:sw-core::command_exec::i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands
+    - cargo:sw-core::command_exec::i294_r18_prompt_received_before_human_os_write_return_is_before_boundary
+    - cargo:sw-core::command_exec::i294_r18_split_prompt_settles_only_after_complete_post_boundary_line
+    - cargo:sw-core::command_exec::i294_r18_prompt_line_start_before_tx_boundary_does_not_settle
+    - cargo:sw-core::command_exec::i294_r18_trimmed_line_start_does_not_settle
+    - cargo:sw-core::command_exec::i294_r18_cross_boundary_prompt_silence_timeout_has_no_rescue_tx
+    - cargo:sw-core::command_exec::i294_r18_cross_boundary_prompt_operation_deadline_has_no_rescue_tx
+    - cargo:sw-core::command_exec::i294_r18_late_old_writer_accepted_prompt_uses_active_epoch
+    - cargo:sw-core::command_exec::i294_r18_real_human_writer_handoff_result_matrix
+    - cargo:sw-core::command_exec::i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands
+    - cargo:sw-core::command_exec::i294_r19_trimmed_window_head_never_counts_as_a_real_line_start
+    - cargo:sw-core::command_exec::i294_r19_stale_pending_timeout_consumes_after_one_partial
+    - cargo:sw-core::command_exec::i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout
+    - cargo:sw-core::command_exec::i294_r19_pending_timeout_keeps_inflight_human_writer
+    - cargo:sw-core::command_exec::i294_r19_timeout_submit_interleavings_preserve_pending
+    - cargo:sw-core::command_exec::i262_arrow_output_segments_are_preserved
+    - cargo:sw-core::command_exec::i271_no_newline_stdout_and_nul_are_exact
+    - cargo:sw-core::command_exec::i294_trimmed_no_echo_completion_is_partial
+    - cargo:sw-core::command_exec::i271_unknown_prompt_keeps_output_partial
+    - cargo:sw-core::command_exec::i271_short_prompt_does_not_cut_inline_stdout
+    - cargo:sw-core::command_exec::i271_complete_echo_prefix_updates_changed_prompt_evidence
+    - cargo:sw-core::command_exec::i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix
+    - cargo:sw-core::command_exec::i294_r1_ready_evidence_rejects_probe_echo_old_prompt_and_async_output
+    - cargo:sw-core::command_exec::i294_r1_no_echo_known_prompt_requires_true_last_line_start
+    - cargo:sw-core::command_exec::i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery
+    - cargo:sw-core::command_exec::i294_r1_prompt_evidence_writeback_clear_profile_and_takeover_barriers
+    - cargo:sw-core::command_exec::i294_r1_exact_router_arrow_prompt_supports_ready_echo_and_no_echo
+    - cargo:sw-core::command_exec::i294_r1_path_arrow_output_cannot_become_echo_prefix_evidence
+    - cargo:sw-core::command_exec::i271_r1_shipped_prefix_profiles_preserve_inline_stdout_and_nul
+    - cargo:sw-core::command_exec::i294_r2_clear_without_evidence_completes_then_reestablishes_from_echo
+    - cargo:sw-core::command_exec::i294_r2_rejected_ready_evidence_recovers_no_echo_then_echo_sequence
+    - cargo:sw-core::command_exec::i294_r2_exact_spaced_and_compact_router_arrow_matrix
+    - cargo:sw-core::command_exec::i294_r2_path_arrow_output_never_completes_or_becomes_evidence
+    - cargo:sw-core::command_exec::i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier
+    - cargo:sw-core::command_exec::i294_r3_cross_boundary_prefix_yields_to_human_path
+    - cargo:sw-core::command_exec::i294_r3_contiguous_prompt_prefix_must_not_replace_evidence_with_suffix
+    - cargo:sw-core::command_exec::i294_r3_barriers_never_revive_stale_evidence_with_human_or_without_human
+    - cargo:sw-core::command_exec::i294_r3_long_prefix_with_different_tail_never_completes_or_learns
+    - cargo:sw-core::command_exec::i294_r3_trimmed_echo_prefix_line_start_never_mutually_confirms
+    - cargo:sw-core::command_exec::i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard
+    - cargo:sw-core::command_exec::i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_submit
+    - cargo:sw-core::command_exec::i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue
+    - cargo:sw-daemon::rpc_console::i262_rpc_arrow_output_is_complete
+    - cargo:sw-daemon::rpc_console::i271_rpc_no_newline_and_nul_stdout
+    owner_phase: P5
   bc:BC-23:
     nodeids:
     - cargo:sw-core::tcp_console_lease::tcp_mirror_lifecycle_and_guards
@@ -168,6 +461,44 @@ entries:
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_socket_foreground_refresh_and_replay
     - cargo:sw-daemon::tcp_console_lease::p279_tcp_rpc_source_policy
     owner_phase: P6
+  bc:BC-24:
+    nodeids:
+    - cargo:sw-cli::endpoint_resolve::local_management_endpoint_accepts_loopback_only_for_tcp
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_environment_precedes_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_explicit_precedes_environment_and_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_rejects_non_loopback_config
+    - cargo:sw-cli::endpoint_resolve::management_endpoint_uses_config_when_environment_is_absent
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_preserves_every_other_byte
+    - cargo:sw-cli::endpoint_resolve::windows_target_on_demand_uses_configured_socket_path
+    - cargo:sw-cli::mgmt_service::service_stop_uses_configured_loopback_endpoint
+    - cargo:sw-cli::mgmt_supervision_switch::supervision_set_preserves_configured_windows_endpoint
+    - cargo:sw-cli::mgmt_daemon::start_uses_configured_windows_endpoint_for_spawn_and_health_check
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_updates_quoted_root_key_without_duplicate
+    - cargo:sw-cli::mgmt_setup::inst4_windows_default_port_selects_first_bindable_port
+    - cargo:sw-cli::mgmt_setup::inst4_windows_explicit_port_bind_failure_does_not_fall_back
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_held_lock_prevents_second_daemon
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_released_lock_allows_setup
+    - cargo:sw-cli::mgmt_setup::inst4_setup_ping_timeout_with_unknown_lock_fails_closed
+    - cargo:sw-cli::mgmt_setup::inst4_windows_port_probe_uses_configured_loopback_host
+    - cargo:sw-daemon::windows_bind_error::windows_loopback_bind_failure_has_actionable_reserved_port_hint
+    - cargo:sw-cli::mgmt_setup::bundle_setup_auto_selects_port_when_default_port_is_unavailable
+    - cargo:sw-cli::mgmt_setup::bundle_setup_explicit_port_bind_failure_does_not_auto_select
+    - cargo:sw-cli::mgmt_setup::bundle_setup_ping_timeout_with_released_lock_proceeds
+    - cargo:sw-cli::mgmt_setup::bundle_setup_uses_explicit_endpoint_over_config
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_empty_value_with_comment_without_panic
+    - cargo:sw-cli::endpoint_resolve::socket_path_yaml_patch_handles_flow_mapping_without_invalid_yaml
+    - cargo:sw-pal::rpc_listener::tcp_loopback_accepts_127_0_0_2
+    - cargo:sw-cli::mgmt_update::update_refusal_lists_all_busy_sessions_with_reasons_and_suggestions
+    - cargo:sw-cli::mgmt_update::update_allows_unlisted_bundle_pycache_and_reports_warning
+    - cargo:sw-cli::mgmt_update::update_release_then_rollback_keeps_released
+    - cargo:sw-cli::mgmt_doctor::doctor_bundle_python_probes_disable_bytecode_writes
+    - cargo:sw-cli::delegate_resolve::resolves_bundle_python_entry_adding_no_bytecode_flag
+    - cargo:sw-cli::sw_cli::user_path::tests::bundle_path_moves_ahead_of_old_install_and_keeps_unrelated_entries
+    - cargo:sw-cli::sw_cli::user_path::tests::path_reorder_is_idempotent_and_only_deduplicates_same_directory
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_exact_value_and_registry_kind
+    - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_absent_registry_value
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
+    owner_phase: P4
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -2791,8 +3122,20 @@ l1_only_approvals:
   "bc:BC-08": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-08 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-09": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-09 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-10": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-10 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-11": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-11 的 L1 必要節點只有 Rust Cargo；另有以真 Rust daemon 執行的 Python 黑箱 tests/contract_blackbox/test_bb_never_rx.py，依 2026-11-29 裁決不列入 L1 必要集合（s3_release_contract 為 Stage 3 凍結基準），也不宣稱 Python 等價。"}
+  "bc:BC-12": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-12 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-13": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-13 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-14": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-14 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-15": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-15 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-16": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-16 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-17": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-25 Python 凍結）：bc:BC-17 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-18": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-18 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-19": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-19 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-20": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-20 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-21": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-21 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-22": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-22 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-24": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-24 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

@@ -539,6 +539,7 @@ def _rollback_while_push(
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.parametrize("timing", ["before_probe", "after_probe"])
 def test_rollback_refuses_while_push(sw_env, shell_target, tmp_path, timing, request):
     _rollback_while_push(
@@ -554,6 +555,7 @@ def test_rollback_refuses_while_push(sw_env, shell_target, tmp_path, timing, req
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.parametrize(("entry", "timing"), [
     pytest.param("rollback", "before_probe", id="rollback"),
     pytest.param("update", "before_probe", id="update"),
@@ -652,12 +654,14 @@ def _rollback_while_flashing(sw_env, fake_mcu, tmp_path, *, force: bool, entry: 
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 def test_rollback_refuses_while_flashing(sw_env, fake_mcu, tmp_path):
     _rollback_while_flashing(sw_env, fake_mcu, tmp_path, force=False, entry="rollback")
 
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 @pytest.mark.parametrize("entry", ["rollback", "update"])
 def test_rollback_force_refuses_while_flashing(sw_env, fake_mcu, tmp_path, entry):
     _rollback_while_flashing(sw_env, fake_mcu, tmp_path, force=True, entry=entry)
@@ -669,6 +673,7 @@ def test_rollback_force_refuses_while_flashing(sw_env, fake_mcu, tmp_path, entry
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 def test_rollback_refuses_while_interactive_send(sw_env, shell_target, tmp_path, request):
     pid = _ready(sw_env, shell_target)
     inst = Installed(tmp_path, sw_env, previous=True)
@@ -731,6 +736,7 @@ def _last_json(stdout: str):
 
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
+@pytest.mark.usefixtures("update_bundles")
 def test_supervision_set_force_refuses_while_push(sw_env, shell_target, tmp_path):
     """計畫 `supervision_set_force_refuses_rust_daemon_pushing`：舊模式 on-demand、file push 進行中，
     `supervision-mode set systemd-user --force` 由 safety_check 拒絕（`--force` 只記 `force_ignored:true`）：

@@ -40,6 +40,7 @@ fn start_login(effs: &[Effect]) -> Option<(u64, u64, &'static str)> {
             match plan {
                 LoginPlan::Probe => "Probe",
                 LoginPlan::EnsureReady { .. } => "EnsureReady",
+                LoginPlan::VerifyUnlockedConsole { .. } => "VerifyUnlockedConsole",
                 LoginPlan::None => "None",
                 LoginPlan::CredentialsUnresolved { .. } => "CredentialsUnresolved",
             },
@@ -58,6 +59,7 @@ fn login_permit(epoch: u64, fsm_gen: u64) -> TxPermit {
         source: "system".into(),
         cmd_id: None,
         log: true,
+        secret_tx: None,
         input_epoch: None,
         replay_hold: None,
         probe_id: None,

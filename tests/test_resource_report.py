@@ -1193,7 +1193,11 @@ def test_workflow_ci_l1_gates() -> None:
     # （docs/rust-refactor/reviews/s1x-unauthorized-removals.md）；順序與 tests.yml 完全一致。
     # OD-56（rulings/p7.md P7-BO-1）僅核准 s21_core.linux 兩個舊 nodeid，由替換測試承擔。
     # OD-95 與編排者 2026-11-16 補記逐名核准 F2/F3 的 17 個 Windows nodeid。
+    # OD-115（2026-11-24，擁有者）：DF-23 黑箱只在 Rust 執行，從 P7 A、Python 全套、Slice 21 Python 全套移除，保留在 P7 B。
     allowed_removals = (
+        "p7_gate:contract-blackbox-p7-a:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
+        "p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
+        "s21_gate:pytest_full:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
         "s0_win_pytest:windows:tests/test_cli_stderr_full_error.py::TestRunRpcStderrKeepsMessage::test_socket_error_stderr_includes_error_code_and_message",
         "s0_win_pytest:windows:tests/test_contracts_catalog.py::test_ec_passthrough_single_meta_entry",
         "s0_win_pytest:windows:tests/test_docker_l15.py::test_longrun_and_supervision_isolated",

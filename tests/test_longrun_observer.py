@@ -54,13 +54,21 @@ class StubSwCli:
         raise AssertionError(f"observer 使用了非唯讀或未核准命令：{args!r}")
 
 
-def _run(observer, sw, out: Path, *, interval_s: float = 0.05, duration_s: float = 0.3, **kwargs):
+def _run(observer, sw, out: Path, *, interval_s: float = 0.05, duration_s: float | None = 0.3,
+         stop=None, **kwargs):
     return observer.run_observer(sw, ["COM0", "COM1"], interval_s=interval_s, out=out,
-                                 stop=threading.Event(), duration_s=duration_s, **kwargs)
+                                 stop=stop if stop is not None else threading.Event(),
+                                 duration_s=duration_s, **kwargs)
 
 
 def _read_rows(path: Path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _has_minimum_samples_in_window(samples: list[dict], *, started: float, window_s: float) -> bool:
+    """取樣開始時間嚴格早於窗口終點的樣本至少須有四筆。"""
+    deadline = started + window_s
+    return sum(sample["t_mono"] < deadline for sample in samples) >= 4
 
 
 def test_observer_readonly_calls(tmp_path):
@@ -72,13 +80,45 @@ def test_observer_readonly_calls(tmp_path):
     assert "interactive-status" not in source
 
 
-def test_observer_writes_samples(tmp_path):
+def test_observer_writes_samples(tmp_path, monkeypatch):
     observer = _observer()
     out = tmp_path / "observer.ndjson"
-    _run(observer, StubSwCli(), out)
+    now = [0.0]
+    sample_window_s = 0.3
+    started = now[0]
+
+    class FakeStop:
+        """以同一虛擬時鐘等待，完成第六次取樣後停止 observer。"""
+
+        def __init__(self):
+            self.waits = 0
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, timeout):
+            now[0] += timeout
+            self.waits += 1
+            if self.waits == 6:
+                self.stopped = True
+            return self.stopped
+
+    stop = FakeStop()
+    monkeypatch.setattr(observer.time, "monotonic", lambda: now[0])
+    _run(observer, StubSwCli(), out, interval_s=0.05, duration_s=None, stop=stop)
     rows = _read_rows(out)
     samples = [row for row in rows if row.get("kind") == "sample"]
-    assert len(samples) >= 4
+    assert _has_minimum_samples_in_window(samples, started=started, window_s=sample_window_s)
+    assert len(samples) == 6
+    assert stop.waits == 6
+    # 邊界反例：`t_mono == 0.3` 等於窗口終點，不算在該 0.3 秒窗口內完成；原迴圈在 sample 前先檢查
+    # `elapsed >= duration_s`，因此如果下次取樣剛好等於 deadline，必須當作「已過界」而不是「已內含」.
+    boundary_samples = [{"t_mono": t} for t in (0.0, 0.05, 0.25, 0.30)]
+    assert boundary_samples[3]["t_mono"] == started + sample_window_s
+    assert not _has_minimum_samples_in_window(boundary_samples, started=started, window_s=sample_window_s)
+    normal_samples = [{"t_mono": t} for t in (0.0, 0.06, 0.12, 0.18, 0.24, 0.3)]
+    assert _has_minimum_samples_in_window(normal_samples, started=started, window_s=sample_window_s)
     assert all("wall_ts" in row and "pid" in row["daemon"] and "sessions" in row for row in samples)
 
 

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sw_core::arbiter::CommandRegistry;
-use sw_core::session_manager::{ManagerDeps, SessionManager};
+use sw_core::session_manager::{ManagerDeps, PersistObserver, SessionManager};
 use sw_core::state_store::{LoadedState, StateStore};
 use sw_core::wal::{WalConfig, WalWriter};
 use sw_daemon::service::{Service, ServiceDeps, TestAllowlist};
@@ -86,6 +86,22 @@ pub struct RigFs {
     /// 接續 `next_write_error` 之後的連續失敗（錯誤、剩餘次數）；模擬持續 ENOSPC。
     repeat_write_error: Mutex<Option<(PalError, usize)>>,
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+struct ReleaseCommitReceipt {
+    committed: crossbeam_channel::Sender<()>,
+}
+
+impl PersistObserver for ReleaseCommitReceipt {
+    fn before_release_commit(&self) -> Result<(), PalError> {
+        Ok(())
+    }
+
+    fn after_commit(&self, release: bool) {
+        if release {
+            let _ = self.committed.send(());
+        }
+    }
 }
 
 impl RigFs {
@@ -411,6 +427,15 @@ pub struct ServiceRig {
     pub flash: Option<FlashParts>,
 }
 
+struct ServiceRigBuildOptions {
+    console: Option<Arc<RigPtyFactory>>,
+    code_fingerprint: Option<String>,
+    code_path: Option<String>,
+    serial_backend: Option<Arc<dyn SerialBackend>>,
+    loaded: LoadedState,
+    env: Option<Arc<FakeEnv>>,
+}
+
 /// `targets:` 一列。
 fn target_line(com: &str, by_id: &str) -> String {
     format!("  - {{com: {com}, profile: t, device_by_id: {by_id}}}\n")
@@ -419,6 +444,18 @@ fn target_line(com: &str, by_id: &str) -> String {
 impl ServiceRig {
     pub fn build(spec: RigSpec) -> ServiceRig {
         ServiceRig::build_with_console(spec, None)
+    }
+
+    pub fn build_with_pty_console(spec: RigSpec) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_console(spec, Some(console))
     }
 
     /// 以指定環境變數建構 rig，供憑證與 console unlock 測試使用。
@@ -431,6 +468,63 @@ impl ServiceRig {
             None,
             LoadedState::default(),
             Some(env),
+        )
+    }
+
+    /// 以指定環境與 console 替身建構 rig，供登入失敗後從真實 RPC 接入人工 console 的測試使用。
+    pub fn build_with_env_console_backend(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        kind: &str,
+    ) -> ServiceRig {
+        let kind = match kind {
+            "pty" => ConsoleKind::Pty,
+            "tcp" => ConsoleKind::TcpTelnet,
+            other => panic!("未知 console 後端 {other}"),
+        };
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(kind),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity(
+            spec,
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            Some(env),
+        )
+    }
+
+    /// 以自訂 UART、環境、PTY console 與 RX observer 建構 rig；observer 會在 bootstrap attach 前註冊。
+    pub fn build_with_env_serial_console_observers(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+    ) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity_and_observers(
+            spec,
+            Some(console),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+            observers,
         )
     }
 
@@ -635,6 +729,31 @@ impl ServiceRig {
         )
     }
 
+    /// 以原生 loopback TCP console、指定 FakeSerialBackend 與測試環境建構 rig。
+    pub fn build_with_native_tcp_console_and_serial_backend(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+    ) -> ServiceRig {
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()),
+            native_tcp: true,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        ServiceRig::build_with_code_identity(
+            spec,
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+        )
+    }
+
     fn build_with_code_identity(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
@@ -644,6 +763,90 @@ impl ServiceRig {
         loaded: LoadedState,
         env: Option<Arc<FakeEnv>>,
     ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs(
+            spec,
+            ServiceRigBuildOptions {
+                console,
+                code_fingerprint,
+                code_path,
+                serial_backend,
+                loaded,
+                env,
+            },
+            Arc::new(RigFs::default()),
+        )
+    }
+
+    /// 以既有的 state filesystem 重建 service，模擬同一 state.json 下的 daemon 重啟。
+    pub fn build_with_state_fs(spec: RigSpec, fs: Arc<RigFs>) -> ServiceRig {
+        let (loaded, _) = sw_core::state_store::load_state(Path::new(STATE_PATH), fs.as_ref())
+            .expect("同一 state filesystem 內的 state.json 應可重載");
+        Self::build_with_code_identity_and_state_fs(
+            spec,
+            ServiceRigBuildOptions {
+                console: None,
+                code_fingerprint: None,
+                code_path: Some("/fake/bundle".to_string()),
+                serial_backend: None,
+                loaded,
+                env: None,
+            },
+            fs,
+        )
+    }
+
+    fn build_with_code_identity_and_state_fs(
+        spec: RigSpec,
+        options: ServiceRigBuildOptions,
+        fs: Arc<RigFs>,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            options,
+            fs,
+            Vec::new(),
+        )
+    }
+
+    fn build_with_code_identity_and_observers(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            ServiceRigBuildOptions {
+                console,
+                code_fingerprint,
+                code_path,
+                serial_backend,
+                loaded,
+                env,
+            },
+            Arc::new(RigFs::default()),
+            observers,
+        )
+    }
+
+    fn build_with_code_identity_and_state_fs_and_observers(
+        spec: RigSpec,
+        options: ServiceRigBuildOptions,
+        fs: Arc<RigFs>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+    ) -> ServiceRig {
+        let ServiceRigBuildOptions {
+            console,
+            code_fingerprint,
+            code_path,
+            serial_backend,
+            loaded,
+            env,
+        } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
         let mut devices = BTreeMap::new();
@@ -662,7 +865,6 @@ impl ServiceRig {
         }
         let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: spec.yaml })
             .expect("測試 YAML 應可載入");
-        let fs = Arc::new(RigFs::default());
         let wfs = FakeWalFs::new();
         let clock = FakeClock::new();
         let wal = Arc::new(WalWriter::open(
@@ -703,6 +905,9 @@ impl ServiceRig {
             warn: Arc::new(|_msg: String| {}),
         });
         let procs = FakeProcScan::new(Vec::new());
+        for observer in observers {
+            mgr.add_rx_observer(observer);
+        }
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         let svc = Arc::new(Service::new(ServiceDeps {
@@ -865,6 +1070,34 @@ impl ServiceRig {
             self.fs.bytes(STATE_PATH),
             self.devices.values().map(FakeDevice::write_calls).sum(),
         )
+    }
+
+    pub fn release_commit_receipt(&self) -> crossbeam_channel::Receiver<()> {
+        let (committed, receipt) = crossbeam_channel::unbounded();
+        self.mgr
+            .set_persist_observer(Arc::new(ReleaseCommitReceipt { committed }));
+        receipt
+    }
+
+    pub fn wal_row_count_since(
+        &self,
+        after_seq: u64,
+        com: &str,
+        dir: &str,
+        source: &str,
+        payload_b64: &str,
+    ) -> usize {
+        self.wal
+            .tail_raw_with_meta(Some(i128::from(after_seq)), Some(com), 10_000)
+            .expect("讀 WAL")
+            .0
+            .iter()
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some(dir)
+                    && row.get("source").and_then(PyValue::as_str) == Some(source)
+                    && row.get("payload_b64").and_then(PyValue::as_str) == Some(payload_b64)
+            })
+            .count()
     }
 
     /// 等待背景寫入（state.json sticky 持久化、WAL META）穩定。

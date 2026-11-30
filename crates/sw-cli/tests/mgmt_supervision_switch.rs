@@ -304,7 +304,7 @@ fn supervision_set_idle_uses_handoff_not_daemon_stop() {
     let base = TestEnv::posix()
         .with_systemd(true)
         .with_var("USER", "alice")
-        .with_config("supervision_mode: on-demand\n");
+        .with_config("supervision_mode: on-demand\nwal_dir: ../audit/wal\n");
     let ep = base.default_socket();
     let t = base.with_idle_daemon(&ep, 4321);
     let (rc, out, _) = t.run(&["supervision-mode", "set", "systemd-user"]);
@@ -315,6 +315,11 @@ fn supervision_set_idle_uses_handoff_not_daemon_stop() {
     assert!(methods(&t).iter().all(|m| m != "daemon.stop"));
     assert_eq!(handoffs(&t), 1);
     assert_eq!(rpc_params(&t, "daemon.handoff_stop")["reason"], "supervision_set");
+    let config = String::from_utf8(t.config_bytes()).expect("config 必須是 UTF-8");
+    assert!(
+        config.contains("wal_dir: ../audit/wal"),
+        "supervision-mode set 不得改掉 wal_dir：{config}"
+    );
     let o = t.event_order();
     assert!(o.index_of("rpc:daemon.handoff_stop") < o.index_of("run:systemctl --user start serialwrap"));
 }
@@ -865,6 +870,31 @@ fn supervision_set_force_idle_same_result_as_without() {
     assert_eq!(handoffs(&t2), 1);
     assert_eq!(t1.event_order().count_prefix("service:hard_stop"), 0);
     assert_eq!(t2.event_order().count_prefix("service:hard_stop"), 0);
+}
+
+#[test]
+fn supervision_set_preserves_configured_windows_endpoint() {
+    const CONFIGURED_EP: &str = "tcp://127.0.0.1:49001";
+    let t = TestEnv::windows()
+        .with_config("supervision_mode: windows-task\nsocket_path: tcp://127.0.0.1:49001\n")
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(CONFIGURED_EP, 4242);
+
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(json(&out)["setup"]["mode"], "on-demand", "{out}");
+    assert!(
+        t.config_bytes()
+            .windows(CONFIGURED_EP.len())
+            .any(|window| window == CONFIGURED_EP.as_bytes()),
+        "supervision-mode set 必須保留 config.yaml 的 Windows RPC endpoint"
+    );
+    assert!(
+        t.rpc().requests().iter().any(|(endpoint, method, _)| {
+            endpoint == &t.isolated_endpoint(CONFIGURED_EP) && method == "health.ping"
+        }),
+        "本機安全檢查必須連到 config.yaml 指定的 endpoint"
+    );
 }
 
 #[test]
