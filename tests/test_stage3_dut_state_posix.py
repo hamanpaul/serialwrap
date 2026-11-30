@@ -114,6 +114,84 @@ def _remove_owned_path(path: Path, rmtree: Any) -> None:
         path.unlink()
 
 
+_DEEP_LEVELS = 1100
+_DEEP_NAME = "d"
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
+
+def _make_deep_tree(root: Path, *, leaf: str | None = None, target: Path | None = None) -> None:
+    """以目錄 fd 逐層建立深樹，不組合超過 PATH_MAX 的路徑字串。"""
+    fd = os.open(str(root), _DIR_FLAGS)
+    try:
+        for _ in range(_DEEP_LEVELS):
+            os.mkdir(_DEEP_NAME, dir_fd=fd)
+            child_fd = os.open(_DEEP_NAME, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        if leaf == "file":
+            leaf_fd = os.open("leaf", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            os.close(leaf_fd)
+        elif leaf == "symlink":
+            assert target is not None
+            os.symlink(str(target), "external", dir_fd=fd)
+        elif leaf is not None:
+            raise AssertionError(f"unsupported deep tree leaf: {leaf}")
+    finally:
+        os.close(fd)
+
+
+def _remove_deep_tree(root: Path) -> None:
+    """只清理由本測試建立的單鏈深樹，採 fd 與明確迴圈，不呼叫遞迴清理。"""
+    try:
+        fd = os.open(str(root), _DIR_FLAGS)
+    except FileNotFoundError:
+        return
+
+    depth = 0
+    while True:
+        try:
+            child_fd = os.open(_DEEP_NAME, _DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            break
+        os.close(fd)
+        fd = child_fd
+        depth += 1
+
+    with os.scandir(fd) as entries:
+        leaves = list(entries)
+    for entry in leaves:
+        if entry.is_dir(follow_symlinks=False):
+            raise AssertionError("test cleanup encountered an unexpected directory")
+        os.unlink(entry.name, dir_fd=fd)
+    os.close(fd)
+
+    for level in reversed(range(depth)):
+        parent_fd = os.open(str(root), _DIR_FLAGS)
+        try:
+            for _ in range(level):
+                child_fd = os.open(_DEEP_NAME, _DIR_FLAGS, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = child_fd
+            os.rmdir(_DEEP_NAME, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    os.rmdir(root)
+
+
+def _force_rmtree_recursion(monkeypatch: Any, dut: Any, target: Path) -> None:
+    """固定觸發 shutil.rmtree 的遞迴失敗分支，避免依賴執行期遞迴細節。"""
+    wanted = os.path.normcase(os.path.abspath(str(target)))
+    original = dut.shutil.rmtree
+
+    def fail_deep_target(path: Any, *args: Any, **kwargs: Any) -> None:
+        candidate = os.path.normcase(os.path.abspath(os.fspath(path)))
+        if candidate == wanted:
+            raise RecursionError("injected deep rmtree failure")
+        original(path, *args, **kwargs)
+
+    monkeypatch.setattr(dut.shutil, "rmtree", fail_deep_target)
+
+
 # ---------------------------------------------------------------- plan 列出的測試與 p9a 移植
 
 
@@ -595,3 +673,159 @@ def test_run_dir_branch_follows_host_not_manifest(tmp_path, instances):
     inst = _fresh(m, tmp_path)
     instances.append(inst)
     assert Path(inst.env["SERIALWRAP_RUN_DIR"]).parent == Path("/tmp")
+
+
+# ---------------------------------------------------------------- R7-01：深層 WAL 與 RUN_DIR
+
+
+def test_l15_deep_wal_file_is_not_empty_without_recursion_error(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    wal = inst.root / "wal"
+    _make_deep_tree(wal, leaf="file")
+    try:
+        clock = fakes.FakeClock()
+        assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["wal not empty"]
+    finally:
+        _remove_deep_tree(wal)
+
+
+def test_l15_deep_empty_wal_is_clean(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    wal = inst.root / "wal"
+    _make_deep_tree(wal)
+    try:
+        clock = fakes.FakeClock()
+        assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == []
+    finally:
+        _remove_deep_tree(wal)
+
+
+def test_cleanup_removes_deep_run_dir_tree_after_rmtree_recursion_error(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    _make_deep_tree(run_dir)
+    _force_rmtree_recursion(monkeypatch, _dut(), run_dir)
+    try:
+        assert _dut().cleanup_instance(inst) == []
+        assert not os.path.lexists(str(run_dir))
+    finally:
+        _remove_deep_tree(run_dir)
+
+
+def test_cleanup_deep_run_dir_does_not_follow_bottom_symlink(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    private = tmp_path / "private-target"
+    private.mkdir()
+    (private / "keep.txt").write_text("preserve", encoding="utf-8")
+    _make_deep_tree(run_dir, leaf="symlink", target=private)
+    _force_rmtree_recursion(monkeypatch, _dut(), run_dir)
+    try:
+        assert _dut().cleanup_instance(inst) == []
+        assert not os.path.lexists(str(run_dir))
+        assert private.is_dir()
+        assert (private / "keep.txt").read_text(encoding="utf-8") == "preserve"
+    finally:
+        _remove_deep_tree(run_dir)
+
+
+def test_cleanup_reports_iterative_removal_oserror(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    _make_deep_tree(run_dir, leaf="file")
+    dut = _dut()
+    _force_rmtree_recursion(monkeypatch, dut, run_dir)
+    original_unlink = dut.os.unlink
+
+    def fail_leaf(path: Any, *args: Any, **kwargs: Any) -> None:
+        if path == "leaf":
+            raise OSError("injected iterative unlink failure")
+        original_unlink(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as item_patch:
+            item_patch.setattr(dut.os, "unlink", fail_leaf)
+            assert dut.cleanup_instance(inst) == ["run dir cleanup failed"]
+    finally:
+        _remove_deep_tree(run_dir)
+
+
+def test_fresh_instance_uses_iterative_cleanup_after_rmtree_recursion_error(tmp_path, monkeypatch):
+    import tempfile
+
+    m = _load(tmp_path)
+    dut = _dut()
+    real_mkdtemp = tempfile.mkdtemp
+    created: list[Path] = []
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    def fail_copy_profiles(_manifest: Any, _destination: Path) -> None:
+        assert len(created) == 1
+        _make_deep_tree(created[0])
+        raise HarnessError("HARNESS_MANIFEST_DRIFT", "injected profile copy failure")
+
+    def fail_rmtree(_path: Any, *_args: Any, **_kwargs: Any) -> None:
+        raise RecursionError("injected deep rmtree failure")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    monkeypatch.setattr(dut, "_copy_profiles", fail_copy_profiles)
+    monkeypatch.setattr(dut.shutil, "rmtree", fail_rmtree)
+    try:
+        with pytest.raises(HarnessError) as caught:
+            dut.fresh_instance(m, m.sides[0], round=1, base_dir=tmp_path / "out", base_env={})
+        assert caught.value.code == "HARNESS_MANIFEST_DRIFT"
+        assert "run dir cleanup failed" not in str(caught.value)
+        assert len(created) == 1 and not os.path.lexists(str(created[0]))
+    finally:
+        for path in created:
+            _remove_deep_tree(path)
+
+
+# ---------------------------------------------------------------- R7-03：RUN_DIR 的 dev/ 僅允許為空真目錄
+
+
+def test_run_dir_dev_symlink_is_not_followed_during_cleanup(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    private = tmp_path / "private-dev-target"
+    private.mkdir()
+    (private / "keep.txt").write_text("preserve", encoding="utf-8")
+    (run_dir / "dev").mkdir()
+    os.symlink(str(private), run_dir / "dev" / "link")
+
+    clock = fakes.FakeClock()
+    assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["run dir not empty"]
+    assert _dut().cleanup_instance(inst) == []
+    assert private.is_dir() and (private / "keep.txt").read_text(encoding="utf-8") == "preserve"
+
+
+def test_run_dir_dev_symlink_is_not_an_allowed_directory(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    private = tmp_path / "private-dev-target"
+    private.mkdir()
+    (private / "keep.txt").write_text("preserve", encoding="utf-8")
+    os.symlink(str(private), run_dir / "dev")
+
+    clock = fakes.FakeClock()
+    assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["run dir not empty"]
+    assert _dut().cleanup_instance(inst) == []
+    assert private.is_dir() and (private / "keep.txt").read_text(encoding="utf-8") == "preserve"

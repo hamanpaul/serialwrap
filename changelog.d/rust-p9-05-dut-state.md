@@ -23,3 +23,5 @@ R1 修正補強：AB label 拒收會撞到既有 gate 的保留 run_slug；state
 R3 修正補強：建立實例失敗後，只有 RUN_DIR 明確不存在或本次建立的安全真目錄已成功移除才算清理完成；安全路徑檢查、lstat、目錄型態或 rmtree 任一步失敗都保留原始錯誤碼，附加 `run dir cleanup failed` 並串接原始例外。跨實例 cleanup 反例使用與記錄格式一致的精確 RUN_DIR 字串，確認不會刪除另一側目錄。
 
 SPEC-GAP：L1.5 的 T5 檢查只證明新建實例的 state、WAL 與 RUN_DIR 沒有殘留；真正隔離證據來自 func-test 每個 case 的隔離及 T5B 的 `dut_generation`。BO-P9-02／03 的實機 reset、fingerprint 與 READY 行為待擁有者提供設定並在 bench 實跑，本次不宣稱取得實機證據。
+
+R7 審查修正：WAL 以不跟隨 symlink 的迭代走訪完成檢查；深層 RUN_DIR 清理在 `shutil.rmtree` 遇到 `RecursionError` 時改用迭代後序刪除，並確認路徑已移除；state.json 限定為有界讀取的普通檔；RUN_DIR 僅容許空的真 `dev/` 目錄。

@@ -920,6 +920,12 @@ def test_hardware_state_missing_is_clean(tmp_path):
     assert _verify(m, inst, _hw_runner()) == []
 
 
+def test_hardware_state_directory_is_unreadable(tmp_path):
+    m, inst = _hw_with_state(tmp_path, None)
+    (Path(inst.env["SERIALWRAP_STATE_DIR"]) / "state.json").mkdir()
+    assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
+
+
 @pytest.mark.parametrize("bindings", [
     {"COM0": {"device": "/tmp/fake-ttyUSB"}},
     {"COM0": {"device": "C:\\Users\\x\\AppData\\Local\\Temp\\sw-pytest-iso-abc\\by-id\\dev"}},
@@ -1316,3 +1322,32 @@ def test_dut_state_has_no_product_import():
                 assert (node.module or "").split(".")[0] != "sw_core", path
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert not re.search(r"\b(?:import|from)\s+sw_core\b", node.value), path
+
+
+# ---------------------------------------------------------------- R7-03：RUN_DIR 的 dev/ 僅允許為空真目錄
+
+
+def test_l15_empty_real_dev_directory_is_allowed(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    (Path(inst.env["SERIALWRAP_RUN_DIR"]) / "dev").mkdir()
+    assert _verify(m, inst) == []
+
+
+def test_l15_dev_stale_file_is_not_allowed(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    dev = Path(inst.env["SERIALWRAP_RUN_DIR"]) / "dev"
+    dev.mkdir()
+    (dev / "stale").write_text("stale", encoding="utf-8")
+    assert _verify(m, inst) == ["run dir not empty"]
+
+
+def test_l15_dev_empty_child_directory_is_not_allowed(tmp_path, instances):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    (Path(inst.env["SERIALWRAP_RUN_DIR"]) / "dev" / "child").mkdir(parents=True)
+    assert _verify(m, inst) == ["run dir not empty"]

@@ -21,6 +21,8 @@ from .ab_manifest import AbManifest, AbSide
 from .proc import Runner, run_cmd
 from .reason_codes import HarnessError
 
+_FS_OS = os
+
 ISOLATED_DIR_KEYS: tuple[str, ...] = (
     "SERIALWRAP_STATE_DIR",
     "SERIALWRAP_RUN_DIR",
@@ -54,6 +56,8 @@ READY_POLL_S = 1
 _RUN_DIR_PREFIX = "sw-ab-"
 _RUN_DIR_RECORD = "run-dir.txt"
 _SHORT_TMP = Path("/tmp")
+_STATE_JSON_MAX_BYTES = 16 * 1024 * 1024
+_TREE_PATH_LIMIT = 2048
 _ENV_MISSING = object()
 _ENV_AMBIGUOUS = object()
 _RESET_TIMEOUT_S = 120.0
@@ -276,7 +280,10 @@ def cleanup_instance(inst: Instance) -> list[str]:
     """只刪除記錄檔與 env 完全相符的 POSIX 暫存 RUN_DIR。"""
     if os.name == "nt":
         return []
-    return _cleanup_run_dir(inst.root, inst.env, inst.run_dir_identity)
+    try:
+        return _cleanup_run_dir(inst.root, inst.env, inst.run_dir_identity)
+    except Exception:
+        return ["run dir cleanup failed"]
 
 
 def _side_position(m: AbManifest, side: AbSide) -> int:
@@ -362,25 +369,34 @@ def _verify_l15(inst: Instance) -> list[str]:
     violations: list[str] = []
     try:
         os.lstat(str(inst.root / "state" / "state.json"))
-    except OSError as exc:
-        if not _is_enoent(exc):
-            violations.append("state unreadable")
+    except FileNotFoundError:
+        pass
+    except Exception:
+        violations.append("state unreadable")
     else:
         violations.append("state.json present")
 
     try:
         wal_has_files = _has_files(inst.root / "wal")
-    except (OSError, ValueError):
+    except Exception:
         violations.append("wal unreadable")
     else:
         if wal_has_files:
             violations.append("wal not empty")
 
-    for path in _run_dirs(inst):
-        run_violation = _run_dir_violation(path)
-        if run_violation is not None:
-            violations.append(run_violation)
-            break
+    try:
+        run_dirs = _run_dirs(inst)
+    except Exception:
+        violations.append("run dir unreadable")
+    else:
+        for path in run_dirs:
+            try:
+                run_violation = _run_dir_violation(path)
+            except Exception:
+                run_violation = "run dir unreadable"
+            if run_violation is not None:
+                violations.append(run_violation)
+                break
     return violations
 
 
@@ -404,7 +420,7 @@ def _run_dirs(inst: Instance) -> list[Path]:
 
 
 def _has_files(directory: Path, *, root: bool = True) -> bool:
-    """檢查 WAL 樹是否有非目錄項目；symlink 不跟隨，查詢錯誤由呼叫端收斂。"""
+    """以明確 stack 完整檢查 WAL 樹；非目錄項目含 symlink，且不跟隨。"""
     try:
         metadata = os.lstat(str(directory))
     except OSError as exc:
@@ -414,16 +430,96 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "WAL root is not a real directory", str(directory))
 
-    with os.scandir(str(directory)) as entries:
-        for entry in entries:
-            child_metadata = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(child_metadata.st_mode):
-                if _has_files(Path(entry.path), root=False):
-                    return True
-            else:
-                # 檔案與 symlink 都是非目錄項目，應視為 WAL 不乾淨。
-                return True
-    return False
+    root_fd: int | None = None
+    try:
+        if os.name == "posix":
+            root_fd = os.open(str(directory), _directory_open_flags())
+            if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "WAL root is not a real directory", str(directory))
+
+        # 深層樹的路徑字串會超過作業系統限制；超過安全長度後以相對 fd
+        # 走訪。每 64 層保留一個目錄 fd，兼顧深度與檔案描述符上限。
+        frames: list[dict[str, Any]] = [{
+            "path": str(directory), "parts": (), "fd": root_fd,
+            "owns_fd": False, "entries": None, "index": 0,
+        }]
+        has_non_directory = False
+        while frames:
+            frame = frames[-1]
+            parts = frame["parts"]
+            if frame["entries"] is None:
+                scan_fd = frame["fd"]
+                close_scan_fd = False
+                if scan_fd is None:
+                    anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
+                    scan_fd = _open_directory_from_fd(anchor["fd"], parts[len(anchor["parts"]):])
+                    close_scan_fd = True
+                try:
+                    target: str | int = frame["path"] if frame["path"] is not None else scan_fd
+                    with os.scandir(target) as entries:
+                        frame["entries"] = [
+                            (entry.name, entry.is_dir(follow_symlinks=False))
+                            for entry in entries
+                        ]
+                finally:
+                    if close_scan_fd:
+                        os.close(scan_fd)
+
+            if frame["index"] >= len(frame["entries"]):
+                completed = frames.pop()
+                if completed["owns_fd"]:
+                    os.close(completed["fd"])
+                continue
+
+            name, is_directory = frame["entries"][frame["index"]]
+            frame["index"] += 1
+            if not is_directory:
+                # 即使已看到檔案，也繼續完成整棵樹的走訪；後續 I/O
+                # 錯誤必須回報 unreadable，不能以局部結果判乾淨。
+                has_non_directory = True
+                continue
+
+            child_parts = parts + (name,)
+            current_path = frame["path"]
+            child_path = None
+            if current_path is not None:
+                candidate_path = os.path.join(current_path, name)
+                if os.name != "posix" or len(candidate_path) < _TREE_PATH_LIMIT:
+                    child_path = candidate_path
+
+            child_fd: int | None = None
+            if os.name == "posix" and len(child_parts) % 64 == 0:
+                anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
+                child_fd = _open_directory_from_fd(
+                    anchor["fd"], child_parts[len(anchor["parts"]):],
+                )
+            frames.append({
+                "path": child_path, "parts": child_parts, "fd": child_fd,
+                "owns_fd": child_fd is not None, "entries": None, "index": 0,
+            })
+        return has_non_directory
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+def _directory_open_flags() -> int:
+    """回傳 POSIX 目錄 fd 開啟旗標，禁止跟隨最後一段 symlink。"""
+    return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _open_directory_from_fd(root_fd: int, parts: tuple[str, ...]) -> int:
+    """從可信根 fd 以單一暫存 fd 逐段開啟相對目錄。"""
+    current_fd = os.dup(root_fd)
+    try:
+        for component in parts:
+            next_fd = os.open(component, _directory_open_flags(), dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
 
 
 def _run_dir_violation(directory: Path) -> str | None:
@@ -436,17 +532,24 @@ def _run_dir_violation(directory: Path) -> str | None:
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         return "run dir unreadable"
 
+    run_not_empty = False
     try:
         with os.scandir(str(directory)) as entries:
             for entry in entries:
-                if entry.name == "dev":
-                    child_metadata = entry.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(child_metadata.st_mode):
-                        continue
-                return "run dir not empty"
-    except (OSError, ValueError):
+                if entry.name != "dev":
+                    run_not_empty = True
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    run_not_empty = True
+                    continue
+                # dev/ 是唯一例外，但只能是空的真目錄；完全列舉以免
+                # 在發生 OSError 時用局部結果回報為乾淨或不乾淨。
+                with os.scandir(entry.path) as dev_entries:
+                    for _ in dev_entries:
+                        run_not_empty = True
+    except Exception:
         return "run dir unreadable"
-    return None
+    return "run dir not empty" if run_not_empty else None
 
 
 def _verify_hardware(
@@ -618,26 +721,51 @@ def _not_ready_boards(document: Mapping[str, Any], boards: tuple[str, ...]) -> l
 
 
 def _state_violation(env: Mapping[str, str], state_dir: Path | str | None) -> str | None:
-    directory = _resolve_state_dir(env, state_dir)
-    if directory is None:
-        return "state dir unknown"
-    path = directory / "state.json"
     try:
-        os.lstat(str(path))
-    except OSError as exc:
-        return None if _is_enoent(exc) else "state unreadable"
-    except ValueError:
+        directory = _resolve_state_dir(env, state_dir)
+        if directory is None:
+            return "state dir unknown"
+        path = directory / "state.json"
+        try:
+            os.lstat(str(path))
+        except FileNotFoundError:
+            return None
+        except Exception:
+            return "state unreadable"
+
+        # lstat 已確認路徑項目存在；stat 跟隨 symlink，但懸空 symlink
+        # 在這裡仍是 unreadable，而不是「state.json 不存在」。
+        try:
+            metadata = _FS_OS.stat(str(path))
+        except Exception:
+            return "state unreadable"
+        if not stat.S_ISREG(metadata.st_mode):
+            return "state unreadable"
+
+        fd: int | None = None
+        try:
+            fd = _FS_OS.open(str(path), _FS_OS.O_RDONLY | getattr(_FS_OS, "O_NONBLOCK", 0))
+            opened_metadata = _FS_OS.fstat(fd)
+            if not stat.S_ISREG(opened_metadata.st_mode):
+                return "state unreadable"
+            with _FS_OS.fdopen(fd, "rb") as state_file:
+                fd = None
+                raw = state_file.read(_STATE_JSON_MAX_BYTES + 1)
+            if len(raw) > _STATE_JSON_MAX_BYTES:
+                return "state unreadable"
+            document = json.loads(raw.decode("utf-8"))
+        finally:
+            if fd is not None:
+                try:
+                    _FS_OS.close(fd)
+                except OSError:
+                    pass
+    except Exception:
         return "state unreadable"
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
-        return "state unreadable"
+
     if not isinstance(document, dict):
         return "state unreadable"
-    if "bindings" not in document:
-        bindings: Any = {}
-    else:
-        bindings = document["bindings"]
+    bindings: Any = document.get("bindings", {})
     if not isinstance(bindings, dict):
         return "state unreadable"
     try:
@@ -794,29 +922,137 @@ def _cleanup_run_dir(
     if (run_dir_identity is None
             or (current_metadata.st_dev, current_metadata.st_ino) != run_dir_identity):
         return ["run dir cleanup failed"]
-    try:
-        shutil.rmtree(target)
-    except OSError:
+    if not _delete_run_dir(target):
         return ["run dir cleanup failed"]
     return []
 
 
-def _remove_created_run_dir(path: Path, run_dir_identity: tuple[int, int] | None) -> bool:
-    """fresh_instance 失敗時只移除本次 mkdtemp 回傳的安全目錄。"""
-    if path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX):
+def _delete_run_dir(path: Path) -> bool:
+    """先用 rmtree 清理；只有遞迴深度不足時才改用迭代刪除。"""
+    try:
+        try:
+            shutil.rmtree(path)
+        except RecursionError:
+            _iterative_rmtree(path)
+    except Exception:
         return False
+    try:
+        os.lstat(str(path))
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def _iterative_rmtree(path: Path) -> None:
+    """以明確 stack 後序刪除樹，不跟隨 symlink，也不依賴 Python 遞迴。"""
     try:
         metadata = os.lstat(str(path))
     except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not stat.S_ISDIR(metadata.st_mode):
-        return False
-    if run_dir_identity is None or (metadata.st_dev, metadata.st_ino) != run_dir_identity:
-        return False
+        return
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        os.unlink(str(path))
+        return
+
+    if os.name == "posix":
+        root_fd = os.open(str(path), _directory_open_flags())
+        try:
+            if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "run dir is not a directory", str(path))
+            frames: list[dict[str, Any]] = [{
+                "parts": (), "fd": root_fd, "owns_fd": False,
+                "entries": None, "index": 0,
+            }]
+            while frames:
+                frame = frames[-1]
+                parts = frame["parts"]
+                if frame["entries"] is None:
+                    scan_fd = frame["fd"]
+                    close_scan_fd = False
+                    if scan_fd is None:
+                        anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
+                        scan_fd = _open_directory_from_fd(anchor["fd"], parts[len(anchor["parts"]):])
+                        close_scan_fd = True
+                    try:
+                        with os.scandir(scan_fd) as entries:
+                            child_directories: list[str] = []
+                            for entry in entries:
+                                if entry.is_dir(follow_symlinks=False):
+                                    child_directories.append(entry.name)
+                                else:
+                                    os.unlink(entry.name, dir_fd=scan_fd)
+                        frame["entries"] = child_directories
+                    finally:
+                        if close_scan_fd:
+                            os.close(scan_fd)
+
+                if frame["index"] >= len(frame["entries"]):
+                    completed = frames.pop()
+                    if completed["owns_fd"]:
+                        os.close(completed["fd"])
+                    completed_parts = completed["parts"]
+                    if completed_parts:
+                        anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
+                        parent_fd = _open_directory_from_fd(
+                            anchor["fd"], completed_parts[:-1][len(anchor["parts"]):],
+                        )
+                        try:
+                            os.rmdir(completed_parts[-1], dir_fd=parent_fd)
+                        finally:
+                            os.close(parent_fd)
+                    continue
+
+                name = frame["entries"][frame["index"]]
+                frame["index"] += 1
+                child_parts = parts + (name,)
+                child_fd: int | None = None
+                if len(child_parts) % 64 == 0:
+                    anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
+                    child_fd = _open_directory_from_fd(
+                        anchor["fd"], child_parts[len(anchor["parts"]):],
+                    )
+                frames.append({
+                    "parts": child_parts, "fd": child_fd,
+                    "owns_fd": child_fd is not None, "entries": None, "index": 0,
+                })
+        finally:
+            os.close(root_fd)
+        os.rmdir(str(path))
+        return
+
+    stack_paths: list[tuple[Path, bool]] = [(path, False)]
+    while stack_paths:
+        current, post_order = stack_paths.pop()
+        if post_order:
+            os.rmdir(str(current))
+            continue
+        current_metadata = os.lstat(str(current))
+        if stat.S_ISLNK(current_metadata.st_mode) or not stat.S_ISDIR(current_metadata.st_mode):
+            os.unlink(str(current))
+            continue
+        with os.scandir(str(current)) as entries:
+            children = [(entry.path, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        stack_paths.append((current, True))
+        for child, is_directory in reversed(children):
+            stack_paths.append((Path(child), False))
+
+
+def _remove_created_run_dir(path: Path, run_dir_identity: tuple[int, int] | None) -> bool:
+    """fresh_instance 失敗時只移除本次 mkdtemp 回傳的安全目錄。"""
     try:
-        shutil.rmtree(path)
-    except OSError:
+        if path.parent != _SHORT_TMP or not path.name.startswith(_RUN_DIR_PREFIX):
+            return False
+        try:
+            metadata = os.lstat(str(path))
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+        if not stat.S_ISDIR(metadata.st_mode):
+            return False
+        if run_dir_identity is None or (metadata.st_dev, metadata.st_ino) != run_dir_identity:
+            return False
+        return _delete_run_dir(path)
+    except Exception:
         return False
-    return True

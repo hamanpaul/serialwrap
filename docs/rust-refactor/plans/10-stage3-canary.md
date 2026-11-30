@@ -1487,8 +1487,8 @@ L1.5 的 DUT 與 daemon 由 func-test runner 每個 case 自行啟停（P2 Task 
 
 **Files:**
 - Create: `tools/stage3/dut_state.py`
-- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_dut_state.py: {class: core_portable, resources: [memory_only]}`、`test_stage3_dut_state_posix.py: {class: posix_only, resources: [memory_only]}`）
-- Test: `tests/test_stage3_dut_state.py`（替身驅動，Linux 與 Windows CI 都跑）、`tests/test_stage3_dut_state_posix.py`（/tmp 暫存 RUN_DIR、權限、symlink 與 cleanup，2026-12-01 編排者裁決「T5（乾淨 DUT 狀態與實例隔離）設計對照」第 12 項）
+- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_dut_state.py: {class: core_portable, resources: [memory_only]}`、`test_stage3_dut_state_posix.py: {class: posix_only, resources: [memory_only]}`、`test_stage3_dut_state_posix_process.py: {class: posix_only, resources: [process_rpc]}`）
+- Test: `tests/test_stage3_dut_state.py`（替身驅動，Linux 與 Windows CI 都跑）、`tests/test_stage3_dut_state_posix.py`（/tmp 暫存 RUN_DIR、權限、symlink 與 cleanup，2026-12-01 編排者裁決「T5（乾淨 DUT 狀態與實例隔離）設計對照」第 12 項）、`tests/test_stage3_dut_state_posix_process.py`（FIFO、state symlink 有界子程序探測）
 
 **Interfaces — Consumes:** `ab_manifest.AbManifest`／`AbSide`／`render_argv`、`proc.Runner`。
 **Interfaces — Produces:**
@@ -1550,7 +1550,7 @@ READY_POLL_S: float = 1.0
     - `rust-linux`：`scripts/rust/gate_shared.sh:237`。
     - 之後新增 gate 專用 label 時，必須同步更新這份清單、`dut_state` 的保留前綴與對應測試；該 gate 若以 `startswith` 判斷，對應項目不得要求分界。
 - `verify_clean` 回傳違規清單；`side.label` 與 `inst.side` 不一致時 `HARNESS_MANIFEST_INVALID`。
-  - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`root/state/state.json` 的 lstat 成功（含懸空 symlink）→ `"state.json present"`；只有明確 ENOENT（`FileNotFoundError`）才算不存在，其他查詢錯誤 → `"state unreadable"`。`root/wal` 根目錄不存在（ENOENT）不違規；根目錄是 symlink／非目錄，或走訪任何層發生 OSError → `"wal unreadable"`；不跟隨 symlink 遞迴走訪，任何非目錄項目（含 symlink）→ `"wal not empty"`。RUN_DIR 候選路徑只有 ENOENT 算不存在；本身是 symlink／非目錄，或列舉及判斷子項時發生 OSError → `"run dir unreadable"`；除真正目錄 `dev/` 外有項目 → `"run dir not empty"`。同次檢查可回傳 state、WAL、RUN_DIR 多項，依此順序排列。不執行任何命令。
+  - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`root/state/state.json` 的 lstat 成功（含懸空 symlink）→ `"state.json present"`；只有明確 ENOENT（`FileNotFoundError`）才算不存在，其他查詢錯誤 → `"state unreadable"`。`root/wal` 根目錄不存在（ENOENT）不違規；根目錄是 symlink／非目錄，或走訪任何層發生 OSError → `"wal unreadable"`；不跟隨 symlink 遞迴走訪，任何非目錄項目（含 symlink）→ `"wal not empty"`。RUN_DIR 候選路徑只有 ENOENT 算不存在；本身是 symlink／非目錄，或列舉及判斷子項時發生 OSError → `"run dir unreadable"`；RUN_DIR 除空的 `dev/` 目錄外有任何項目，或 `dev/` 不是空的真目錄 → `"run dir not empty"`。同次檢查可回傳 state、WAL、RUN_DIR 多項，依此順序排列。不執行任何命令。
   - `l2`／`l3`，依序：
     1. 執行任何命令之前：endpoint 必須非空；`dut.boards` 不得含空字串；展開 reset、fingerprint 與 session list 的全部 argv，並以 `re.ASCII` 編譯 `expected_fingerprint` 的每個 pattern。任一失敗 → `HARNESS_MANIFEST_INVALID`，不執行任何命令。模板值：`{repo_root}=m.repo_root`、`{out_dir}=inst.root.parent`（即 Task 6 的 `out_dir`）、`{endpoint}=m.endpoint`。
     2. 設定檢查：`reset_argv` 為空 → `"dut reset not configured"`；`fingerprint_argv` 或 `expected_fingerprint` 為空 → `"dut fingerprint not configured"`。BO-P9-02／03 的實機指令由擁有者提供。
