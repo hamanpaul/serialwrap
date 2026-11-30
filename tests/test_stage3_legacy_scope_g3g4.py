@@ -484,6 +484,34 @@ def test_timestamp_patterns_match_the_handwritten_validator(name):
         (
             SCOPE_SCHEMA,
             _scope_doc,
+            lambda doc, value: doc["review"].update(approved_at=value),
+        ),
+        (
+            RECORD_SCHEMA,
+            _record_doc,
+            lambda doc, value: doc.update(approved_at=value),
+        ),
+    ],
+    ids=["scope-review", "review-record"],
+)
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_timestamp_schema_rejects_trailing_line_ending_without_format_assertion(
+    name, document_factory, mutate, line_ending,
+):
+    timestamp = "2026-11-02T00:00:00+00:00" + line_ending
+    _assert_schema_rejects_mutation(
+        name,
+        document_factory(),
+        lambda doc: mutate(doc, timestamp),
+    )
+
+
+@pytest.mark.parametrize(
+    "name,document_factory,mutate",
+    [
+        (
+            SCOPE_SCHEMA,
+            _scope_doc,
             lambda doc: doc["review"].update(approved_at="2026-02-30T00:00:00+00:00"),
         ),
         (
@@ -684,7 +712,29 @@ def test_g4_validate_rejects_calendar_invalid_timestamp(tmp_path, location):
     assert _mentions(errors, "review", "approved_at")
 
 
-# ---------------------------------------------------------------- R2-02 畸形欄位不得中斷驗證
+# ---------------------------------------------------------------- R3-02 時間 pattern 必須嚴格到字串結尾
+
+
+@pytest.mark.parametrize("location", ["outer-review", "review-record"])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_g4_validate_rejects_trailing_line_ending_timestamp(tmp_path, location, line_ending):
+    _baseline_must_be_clean(tmp_path)
+    invalid_timestamp = "2026-11-02T00:00:00+00:00" + line_ending
+    if location == "outer-review":
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            scope_mutation=lambda scope: scope["review"].update(approved_at=invalid_timestamp),
+        )
+    else:
+        idx, evidence_root = _install_scope(
+            tmp_path / "case",
+            review_mutation=lambda record, _outer: record.update(approved_at=invalid_timestamp),
+        )
+    errors = _validate(idx, evidence_root)
+    assert _mentions(errors, "review", "approved_at")
+
+
+# ---------------------------------------------------------------- R2-02／R3-01 畸形欄位不得中斷或遮蔽拒收原因
 
 
 _MALFORMED_VALUES = (None, True, 1, 1.5, "x", [], ["x"], {}, {"x": 1})
@@ -709,11 +759,50 @@ _MALFORMED_TARGETS = [
     )
 ] + [("source_hashes", "element")]
 
+# obligation 欄位以原列 key 對應；source 欄位以 source 錯誤對應；review 欄位
+# 同時要求 review 與欄位／規則字樣，避免讓其他欄位的錯誤替目標欄位背書。
+_MALFORMED_OBLIGATION_ERROR_RULES = {
+    (group, field): "original_row_key"
+    for group in ("legacy_obligation", "catalog_obligation")
+    for field in _OBLIGATION_FIELDS
+}
+_MALFORMED_REVIEW_ERROR_RULES = {
+    ("source", "source_id"): (("source",),),
+    ("source", "version"): (("source",),),
+    ("source", "snapshot"): (("source", "snapshot"),),
+    ("outer_review", "reviewer_id"): (("review", "reviewer_id"),),
+    ("outer_review", "approved_at"): (("review", "approved_at"),),
+    ("outer_review", "decision_ref"): (("review", "decision_ref"),),
+    ("outer_review", "record"): (("review", "FrozenFile"),),
+    ("review_record", "schema_version"): (("review", "schema_version"),),
+    ("review_record", "scope_sha256"): (("review", "scope_sha256"),),
+    ("review_record", "source_hashes"): (("review", "source_hashes"),),
+    ("review_record", "reviewer_id"): (("review", "reviewer_id"),),
+    ("review_record", "approved_at"): (("review", "approved_at"),),
+    ("review_record", "decision"): (("review", "decision"), ("review", "rejected")),
+    ("review_record", "decision_ref"): (("review", "decision_ref"),),
+    ("source_hashes", "element"): (("review", "source_hashes"),),
+}
+
+# 只允許下列「目標欄位本身」引起的雜湊／綁定連鎖：required_scope_sha256 與
+# scope_sha256 正是該組合測試的目標；source_hashes 變異會同時違反它與快照的比對。
+_MALFORMED_ALLOWED_BINDING_ERRORS = {
+    ("legacy_obligation", "required_scope_sha256"): ("required_scope_sha256 mismatch",),
+    ("catalog_obligation", "required_scope_sha256"): ("required_scope_sha256 mismatch",),
+    ("review_record", "scope_sha256"): ("legacy review scope_sha256 mismatch",),
+    ("review_record", "source_hashes"): ("legacy review source_hashes do not match the source snapshots",),
+    ("source_hashes", "element"): ("legacy review source_hashes do not match the source snapshots",),
+    # snapshot 是該組合的目標時，快照自身的 SHA 不匹配屬於預期的綁定錯誤。
+    ("source", "snapshot"): ("legacy source ", "snapshot hash mismatch"),
+}
+
 
 @pytest.fixture(scope="module")
 def malformed_field_template(tmp_path_factory):
     root = tmp_path_factory.mktemp("malformed-legacy-scope")
     index_path, evidence_root = _install_scope(root)
+    # 此 fixture 在建立時即驗證全綠基準，單獨選跑任一矩陣案例也有正向對照。
+    assert _validate(index_path, evidence_root) == []
     index = json.loads(index_path.read_bytes())
     pointer = index["legacy_obligations"]["scope"]
     scope_path = evidence_root / pointer["path"]
@@ -731,7 +820,7 @@ def malformed_field_template(tmp_path_factory):
     }
 
 
-def _mutate_malformed_target(scope: dict, record: dict, group: str, field: str, value: Any) -> None:
+def _mutate_malformed_target(scope: dict, record: dict, group: str, field: str, value: Any) -> dict | None:
     value = copy.deepcopy(value)
     if group in {"legacy_obligation", "catalog_obligation"}:
         row = _legacy_rows(scope)[0] if group == "legacy_obligation" else _catalog_row(scope)
@@ -740,6 +829,7 @@ def _mutate_malformed_target(scope: dict, record: dict, group: str, field: str, 
             row[parent][child] = value
         else:
             row[field] = value
+        return row
     elif group == "source":
         scope["sources"][0][field] = value
     elif group == "outer_review":
@@ -750,6 +840,113 @@ def _mutate_malformed_target(scope: dict, record: dict, group: str, field: str, 
         record["source_hashes"][0] = value
     else:
         raise AssertionError(f"unknown malformed-field target: {group}.{field}")
+    return None
+
+
+def _source_hashes_after_mutation(scope: dict, evidence_root: Path) -> list[dict[str, str]]:
+    """鏡像來源列可加入 validator source_hashes 的規則，隔離其他 source 變異。"""
+    sources = scope.get("sources")
+    if not isinstance(sources, list):
+        return []
+    hashes: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for source in sources:
+        if not isinstance(source, dict) or set(source) != {"source_id", "version", "snapshot"}:
+            continue
+        source_id = source.get("source_id")
+        version = source.get("version")
+        snapshot = source.get("snapshot")
+        if (
+            not isinstance(source_id, str)
+            or not source_id
+            or source_id in seen_ids
+            or not isinstance(version, str)
+            or not version
+            or not isinstance(snapshot, dict)
+            or set(snapshot) != {"path", "sha256"}
+        ):
+            continue
+        snapshot_path = snapshot.get("path")
+        snapshot_sha256 = snapshot.get("sha256")
+        if (
+            not isinstance(snapshot_path, str)
+            or not evidence_index._relative_public_path(snapshot_path)
+            or not isinstance(snapshot_sha256, str)
+            or not evidence_index._SHA256.fullmatch(snapshot_sha256)
+        ):
+            continue
+        snapshot_bytes, snapshot_error = evidence_index._read_evidence_file(evidence_root, snapshot_path)
+        if snapshot_error or snapshot_bytes is None:
+            continue
+        seen_ids.add(source_id)
+        hashes.append({"source_id": source_id, "sha256": snapshot_sha256})
+    return sorted(hashes, key=lambda row: row["source_id"])
+
+
+def _refresh_malformed_bindings(
+    template: dict,
+    scope: dict,
+    record: dict,
+    group: str,
+    field: str,
+    target_row: dict | None,
+) -> None:
+    """重算所有未被本組合刻意變異的雜湊與重複核定欄位。"""
+    if (group, field) not in {
+        ("review_record", "source_hashes"),
+        ("source_hashes", "element"),
+    }:
+        record["source_hashes"] = _source_hashes_after_mutation(scope, template["evidence_root"])
+    if target_row is not None and field in {"required_scope", "required_scope.case_ids"}:
+        target_row["required_scope_sha256"] = _json_sha256(target_row.get("required_scope"))
+    if group == "outer_review" and field in {"reviewer_id", "approved_at", "decision_ref"}:
+        record[field] = copy.deepcopy(scope["review"].get(field))
+    # required_scope_sha256 本身是 scope body 的一部分，須先更新它再算核定摘要。
+    if (group, field) != ("review_record", "scope_sha256"):
+        record["scope_sha256"] = _json_sha256(
+            {key: value for key, value in scope.items() if key != "review"}
+        )
+
+
+def _assert_malformed_target_error(
+    errors: list[str],
+    group: str,
+    field: str,
+    row_key: str | None,
+) -> None:
+    if (group, field) in _MALFORMED_OBLIGATION_ERROR_RULES:
+        assert row_key is not None
+        if field == "key":
+            # key 本身被覆寫時，無效列被略過，缺列診斷會以原 key 定位該目標列。
+            assert any(row_key in error for error in errors)
+        else:
+            assert any(row_key in error for error in errors)
+        return
+
+    rule_options = _MALFORMED_REVIEW_ERROR_RULES[(group, field)]
+    assert any(
+        all(token.casefold() in error.casefold() for token in rule)
+        for error in errors
+        for rule in rule_options
+    ), f"{group}.{field} 未命中對應錯誤：{errors!r}"
+
+
+def _assert_no_unintended_hash_binding_error(errors: list[str], group: str, field: str) -> None:
+    allowed = _MALFORMED_ALLOWED_BINDING_ERRORS.get((group, field), ())
+    hash_binding_errors = (
+        "legacy scope file hash mismatch",
+        "legacy scope review attachment hash mismatch",
+        "legacy review scope_sha256 mismatch",
+        "legacy review source_hashes do not match the source snapshots",
+        "required_scope_sha256 mismatch",
+        "snapshot hash mismatch",
+    )
+    for error in errors:
+        for fragment in hash_binding_errors:
+            if fragment in error:
+                assert any(allowed_fragment in error for allowed_fragment in allowed), (
+                    f"{group}.{field} 出現非目標雜湊／綁定錯誤：{error}"
+                )
 
 
 def _write_malformed_candidate(template: dict, scope: dict, record: dict) -> None:
@@ -806,11 +1003,19 @@ def test_malformed_field_types_never_raise(malformed_field_template, group, fiel
             continue
         scope = copy.deepcopy(template["scope"])
         record = copy.deepcopy(template["record"])
-        record["scope_sha256"] = _json_sha256({key: item for key, item in scope.items() if key != "review"})
-        _mutate_malformed_target(scope, record, group, field, value)
+        if group == "legacy_obligation":
+            row_key = _legacy_rows(scope)[0]["key"]
+        elif group == "catalog_obligation":
+            row_key = _catalog_row(scope)["key"]
+        else:
+            row_key = None
+        target_row = _mutate_malformed_target(scope, record, group, field, value)
+        _refresh_malformed_bindings(template, scope, record, group, field, target_row)
         _write_malformed_candidate(template, scope, record)
         try:
             errors = _validate(template["index_path"], template["evidence_root"])
         except Exception as exc:
             pytest.fail(f"{group}.{field}={value!r} made validate_legacy_scope raise {type(exc).__name__}: {exc}")
         assert errors, f"{group}.{field}={value!r} must return a non-empty error list"
+        _assert_malformed_target_error(errors, group, field, row_key)
+        _assert_no_unintended_hash_binding_error(errors, group, field)
