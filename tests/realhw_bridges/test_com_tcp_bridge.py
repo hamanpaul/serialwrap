@@ -66,7 +66,13 @@ def _wait_for(predicate, *, timeout: float = 2.0) -> None:
         except PermissionError:
             pass
         time.sleep(0.01)
-    assert predicate(), "等待橋接器狀態逾時"
+    # 最後一次判定也可能落在狀態檔原子替換的窗口（Windows 上讀取會得到 PermissionError）；
+    # 視為暫時狀態並轉成一致的逾時診斷，而不是以例外中斷。
+    try:
+        satisfied = predicate()
+    except PermissionError as exc:
+        raise AssertionError(f"等待橋接器狀態逾時（最後一次讀取遇到狀態檔替換：{exc}）") from exc
+    assert satisfied, "等待橋接器狀態逾時"
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:

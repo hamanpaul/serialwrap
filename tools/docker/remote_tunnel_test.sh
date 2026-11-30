@@ -339,7 +339,9 @@ topology_direct() {
 
   # 斷言⑤：loopback 不變量 + 獨立 attacker 容器連不到
   assert_loopback_bind "$agent" 7777
-  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${agent}:7777" daemon status)
+  # BC-24：daemon 子指令屬本機管理，非 loopback endpoint 在連線前即回 REMOTE_NOT_SUPPORTED，驗不到可達性；
+  # 改用一般 RPC（session list），由實際連線失敗（SOCKET_ERROR）證明 daemon 只綁 loopback。
+  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${agent}:7777" session list)
   assert_ok_false "$atk_out" "拓樸1 attacker 應無法連 ${agent}:7777"
   [[ "$(jpath "$atk_out" error_code)" == "SOCKET_ERROR" ]] \
     || fail "拓樸1 attacker：預期 error_code=SOCKET_ERROR，實得：$atk_out"
@@ -384,7 +386,9 @@ topology_nat_host() {
   # attacker 是與 relay 同網段（net_a）的獨立容器，直連 relay 的「非 loopback」容器位址
   # （tcp://<relay-container>:7777，不是合法 agent 用的 relay 自身 127.0.0.1）應失敗，
   # 證明轉發真的只綁 relay loopback、network 上其他 host 連不進來。
-  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${relay}:7777" daemon status)
+  # BC-24：daemon 子指令屬本機管理，非 loopback endpoint 在連線前即回 REMOTE_NOT_SUPPORTED，驗不到可達性；
+  # 改用一般 RPC（session list），由實際連線失敗（SOCKET_ERROR）證明 daemon 只綁 loopback。
+  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${relay}:7777" session list)
   assert_ok_false "$atk_out" "拓樸2 attacker（net_a，非 loopback 位址）應無法連 ${relay}:7777"
   [[ "$(jpath "$atk_out" error_code)" == "SOCKET_ERROR" ]] \
     || fail "拓樸2 attacker（net_a）：預期 error_code=SOCKET_ERROR，實得：$atk_out"
@@ -485,7 +489,9 @@ except OSError:
 
   # 斷言⑤延伸（R2 review finding：雙 NAT 拓樸也補真攻擊者連線隔離斷言）——
   # attacker 與 relay/uart 同 net_a，直連 relay 的「非 loopback」容器位址應失敗。
-  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${relay}:7777" daemon status)
+  # BC-24：daemon 子指令屬本機管理，非 loopback endpoint 在連線前即回 REMOTE_NOT_SUPPORTED，驗不到可達性；
+  # 改用一般 RPC（session list），由實際連線失敗（SOCKET_ERROR）證明 daemon 只綁 loopback。
+  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${relay}:7777" session list)
   assert_ok_false "$atk_out" "拓樸3 attacker（net_a，非 loopback 位址）應無法連 ${relay}:7777"
   [[ "$(jpath "$atk_out" error_code)" == "SOCKET_ERROR" ]] \
     || fail "拓樸3 attacker（net_a）：預期 error_code=SOCKET_ERROR，實得：$atk_out"
@@ -559,7 +565,9 @@ topology_agent_pull() {
 
   # 斷言⑤：loopback 不變量（-L 轉發只綁 agent 自身 127.0.0.1）+ 獨立 attacker 容器連不到
   assert_loopback_bind "$agent" 7777
-  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${agent}:7777" daemon status)
+  # BC-24：daemon 子指令屬本機管理，非 loopback endpoint 在連線前即回 REMOTE_NOT_SUPPORTED，驗不到可達性；
+  # 改用一般 RPC（session list），由實際連線失敗（SOCKET_ERROR）證明 daemon 只綁 loopback。
+  local atk_out; atk_out=$(endpoint_exec "$attacker" root "tcp://${agent}:7777" session list)
   assert_ok_false "$atk_out" "拓樸4 attacker 應無法連 ${agent}:7777"
   [[ "$(jpath "$atk_out" error_code)" == "SOCKET_ERROR" ]] \
     || fail "拓樸4 attacker：預期 error_code=SOCKET_ERROR，實得：$atk_out"
