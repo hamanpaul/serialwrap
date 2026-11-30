@@ -2225,7 +2225,10 @@ def validate_legacy_scope(
             expected[f"{item.stage}:{item.item_id}:{platform}"] = (item, platform)
     for key, obligation in obligations_by_key.items():
         if obligation.get("stage") != "legacy" and key not in expected:
-            errors.append(f"legacy obligation {key} is not a required Stage 0～2 catalog obligation")
+            errors.append(
+                f"legacy obligation {key} (stage {obligation.get('stage')!r}, item_id {obligation.get('item_id')!r}) "
+                "is not a required Stage 0～2 catalog obligation"
+            )
     for key, (item, platform) in expected.items():
         obligation = obligations_by_key.get(key)
         if obligation is None:

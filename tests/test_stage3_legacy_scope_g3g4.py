@@ -420,7 +420,7 @@ def test_g3_validate_rejects_extra_non_legacy_row_outside_required_catalog_set(t
 
     idx, evidence_root = _install_scope(tmp_path / "case", scope_mutation=mutate)
     errors = _validate(idx, evidence_root)
-    assert _mentions(errors, key)
+    assert _mentions(errors, key, "item_id", item_id)
 
 
 def test_g3_validate_rejects_unknown_root_stage_value(tmp_path):
