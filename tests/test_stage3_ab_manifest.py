@@ -702,6 +702,17 @@ def test_load_rejects_missing_release_flags(tmp_path, field):
     assert caught.value.code == "HARNESS_MANIFEST_INVALID"
 
 
+@pytest.mark.parametrize(("section", "field"), [("release", "timeout_s"), ("release", "poll_s"), ("suite", "timeout_s")])
+@pytest.mark.parametrize("value", [float("inf"), float("nan")], ids=["inf", "nan"])
+def test_load_rejects_non_finite_numbers(tmp_path, section, field, value):
+    """T4 裁決 7 的 SPEC-GAP：_number 原本接受 inf／NaN，T4 的輪詢會無限等待或只評估一次。"""
+    path = fakes.write_ab_manifest(tmp_path)
+    _edit_manifest(path, lambda doc: doc[section].__setitem__(field, value))
+    with pytest.raises(HarnessError) as caught:
+        _load(path)
+    assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+
+
 LOAD_REJECT_CASES = [
     ("a_not_baseline", {"sides.0.role": "candidate"}),
     ("l3_missing_acceptance", {"layer": "l3", "acceptance": None}),

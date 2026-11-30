@@ -464,7 +464,7 @@ def test_resource_report_cli_without_daemon_env_unmeasured(tmp_path: Path) -> No
 def test_windows_com_never_counted_without_device(tmp_path: Path) -> None:
     """無 SW_TEST_COM_PAIR 時，windows_com 項目不得計為 passed（P0 T14 第 6 條；§11.2 不以模擬代替 windows_com）。
 
-    P2-T13 審查修正：原測試只餵空清單（空轉）。現況 tests/ 有七個檔使用 windows_com（已知清單鎖定，新增者須審閱），
+    P2-T13 審查修正：原測試只餵空清單（空轉）。現況 tests/ 有八個檔使用 windows_com（已知清單鎖定，新增者須審閱），
     本測試實際以缺 device 的環境執行它們，斷言 resources.windows_com.passed == 0 且至少有一個 skipped。
     （計畫 Task 13 寫「本 Stage 無 windows_com 的 tests/ item」與現況不符，差異已於 PR 說明記錄。）
     """
@@ -488,6 +488,9 @@ def test_windows_com_never_counted_without_device(tmp_path: Path) -> None:
         "tests/test_spike1_remaining.py",
         # Stage 0 UART exclusive 案例開啟並檢查 SW_TEST_COM_PAIR 的 Windows COM handle。
         "tests/test_stage0_uart_exclusive.py",
+        # P9-T4（BO-P9-15）：子程序以 CreateFileW share=0 獨占 SW_TEST_COM_PAIR 的 COMa，WindowsProbe 以真實
+        # CreateFileW 驗證 ERROR_ACCESS_DENIED；缺 pair 時 conftest skip，不計為 passed。
+        "tests/test_stage3_release_check_windows_com.py",
     }
     users: set[str] = set()
     for path in sorted(Path("tests").rglob("test_*.py")):
