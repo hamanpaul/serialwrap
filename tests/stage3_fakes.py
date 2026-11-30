@@ -1060,6 +1060,7 @@ class FakeProbe:
         holders: dict[str, list[tuple[tuple[int, ...], int] | None]] | None = None,
         exclusive: dict[str, list[bool | None]] | None = None,
         by_exe: dict[str, list[tuple[int, ...] | None]] | None = None,
+        images: dict[int, list[tuple[str, ...] | None]] | None = None,
     ) -> None:
         self._sequences = {
             "pid_alive": pid_alive or {},
@@ -1069,6 +1070,7 @@ class FakeProbe:
             "holders": holders or {},
             "exclusive": exclusive or {},
             "by_exe": by_exe or {},
+            "images": images or {},
         }
         self._indices: dict[tuple[str, object], int] = {}
         self.calls: list[tuple[str, object]] = []
@@ -1092,6 +1094,10 @@ class FakeProbe:
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None:
         key = match_paths[0] if match_paths else ""
         return self._next("by_exe", key, ())
+
+    def process_images(self, pid: int) -> tuple[str, ...] | None:
+        # T4 裁決 3：停 A 前實測 daemon 映像；預設回空 tuple（沒有額外映像）。
+        return self._next("images", pid, ())
 
     def endpoint_connectable(self, endpoint: str) -> bool | None:
         return self._next("endpoint", endpoint, False)
