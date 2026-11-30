@@ -235,8 +235,9 @@ class StallFakeBridge:
     def rx_total_bytes(self) -> int:
         return self.rx_total
 
-    def rx_tail(self) -> str:
-        return self.rx_tail_text
+    def rx_tail(self, max_chars: int = 4096) -> str:
+        # 與 UARTBridge.rx_tail(max_chars) 同簽章：SessionManager 會帶字數上限呼叫。
+        return self.rx_tail_text[-max_chars:] if max_chars > 0 else ""
 
 
 def _make_profile(**overrides: Any) -> SessionProfile:
