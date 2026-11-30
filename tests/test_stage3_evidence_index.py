@@ -2280,7 +2280,7 @@ def test_legacy_scope_covers_all_required_obligations(tmp_path):
             scope["obligations"].remove(target_row)
         elif scenario == "missing-source-obligation":
             scope["obligations"] = [
-                row for row in scope["obligations"] if not row["item_id"].startswith("LEGACY-")
+                row for row in scope["obligations"] if row["stage"] != "legacy"
             ]
         elif scenario == "duplicate-key":
             scope["obligations"].append(dict(scope["obligations"][0]))

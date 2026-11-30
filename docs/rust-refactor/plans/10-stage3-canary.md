@@ -262,7 +262,7 @@ M6 後 → M3 選配工具 4～7；Canary 累積時間另列，不擋預設 1.0.
 - Create: `tests/acceptance/stage_exits.json`、`tests/acceptance/stage3_evidence_index.schema.json`（P2 03 Task 12 已有 `evidence_index.schema.json` 驗 `stage0_evidence_index.yaml`，不得覆寫）
 - Create: `tests/acceptance/stage3_required_cases.lock.json`、`tests/acceptance/stage3_required_cases.schema.json`、`tools/stage3/required_cases.py`（逐出口／平台案例分母及 add-only 檢查；初始來源快照連同種子來源 manifest 放 `docs/rust-refactor/evidence/denominators/`，均列必要附件，見下方 R4-01 契約）
 - Modify: `.github/workflows/tests.yml`（每個 PR 以 PR base 執行案例分母鎖 add-only 檢查；沿用 P2 的 L1 鎖守門，不等到 target 才查）
-- Create: `tests/acceptance/legacy_obligations_scope.schema.json`、`tests/acceptance/legacy_obligations_resolutions.schema.json`（T14 的 S3-E／B5 正式資料契約；本 Task 交 schema／fixtures，真實清冊由 S3-E 建立，不手寫已解決）
+- Create: `tests/acceptance/legacy_obligations_scope.schema.json`、`tests/acceptance/legacy_obligations_resolutions.schema.json`、`tests/acceptance/legacy_review_record.schema.json`（T14 的 S3-E／B5 正式資料契約；本 Task 交 schema／fixtures，真實清冊由 S3-E 建立，不手寫已解決；此 schema 由 G4 補上）
 - Create: `docs/rust-refactor/evidence/index.json`（初始 `{"candidate_rounds":[],"current_candidate_round_id":null,"entries":[],"legacy_obligations":{"scope":null,"resolutions":null},"schema_version":2,"stage_targets":{},"target_history":[]}` 加換行；兩指標後續均為相對 evidence_root 的 FrozenFile；round／context／entry 欄位依 T14、共享 Derived 依 T14B 定 schema 與正反例）
 - 不建立 `docs/rust-refactor/owner-decisions-addenda.md`：該附加式紀錄檔由 P2 Task 16 建立（Stage 0 的 OD-09 凍結已附加一列）；本計畫 Task 12 的 Canary policy 凍結只附加列，不重建、不改寫既有列（R4-F2）
 - Create: `packaging/python_daemon_retirement.json`
@@ -270,7 +270,7 @@ M6 後 → M3 選配工具 4～7；Canary 累積時間另列，不擋預設 1.0.
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：`test_stage3_contracts.py`、`test_stage3_base.py`、`test_stage3_consumes.py` 皆 `{class: core_portable, resources: [memory_only]}`；另拆 `test_stage3_proc.py: {class: core_portable, resources: [process_rpc]}`，承接真正啟動子程序的測試，`memory_only` 不與其他資源並存（R3-04）。
 - Test: `tests/test_stage3_contracts.py`、`tests/test_stage3_base.py`、`tests/test_stage3_consumes.py`、`tests/test_stage3_proc.py`
 
-新增 schema（`ab_manifest`、`canary_policy`、`canary_ledger_record`、`stage3_evidence_index`、`stage3_required_cases`、`legacy_obligations_scope`、`legacy_obligations_resolutions`）皆為 draft 2020-12，帶 `"$schema": "https://json-schema.org/draft/2020-12/schema"` 與 `"$id": "https://serialwrap.local/schemas/<檔名去掉 .schema.json>"`（P2 `test_all_acceptance_schemas_are_valid_draft2020`）。遺留義務 schema 拒絕未知欄位、重複 key 與無來源的人工 PASS；index 的清冊指標、Stage 3 target 的 `legacy_scope_sha256` 與 T14 規則同步。index schema 同時定義 T14 的 restricted FAIL 最小分支，拒絕缺欄／未知欄位及任何非 FAIL 結果（R8-01）。
+新增 schema（`ab_manifest`、`canary_policy`、`canary_ledger_record`、`stage3_evidence_index`、`stage3_required_cases`、`legacy_obligations_scope`、`legacy_review_record`、`legacy_obligations_resolutions`）皆為 draft 2020-12，帶 `"$schema": "https://json-schema.org/draft/2020-12/schema"` 與 `"$id": "https://serialwrap.local/schemas/<檔名去掉 .schema.json>"`（P2 `test_all_acceptance_schemas_are_valid_draft2020`）。遺留義務 schema 拒絕未知欄位、重複 key 與無來源的人工 PASS；index 的清冊指標、Stage 3 target 的 `legacy_scope_sha256` 與 T14 規則同步。index schema 同時定義 T14 的 restricted FAIL 最小分支，拒絕缺欄／未知欄位及任何非 FAIL 結果（R8-01）。
 
 **Interfaces — Produces:**
 
@@ -3276,7 +3276,7 @@ def render_report(index: dict, catalog: Mapping[str, ExitItem], *, evidence_root
 
 | 檔案／欄位 | 必要契約 |
 |---|---|
-| `legacy-obligations-scope.json` | RC 前由 S3-E 產出並經獨立審閱／擁有者核定；記 `schema_version`、`exit_catalog_sha256`、`sources`（spec／OD／歷史索引與鎖檔的來源識別、版本及完整快照 FrozenFile）、`obligations`、`review`（正式核定紀錄 FrozenFile）。每個 obligation 有唯一 `key`、`stage`、`platform`、`item_id`（非目錄義務可為 null）、`source_refs`、原始必要範圍與其 hash、`safety_invariant` 及允許的證據類型／案例範圍。 |
+| `legacy-obligations-scope.json` | RC 前由 S3-E 產出並經獨立審閱／擁有者核定；使用 `schema_version: 2`，記 `exit_catalog_sha256`、`sources`（spec／OD／歷史索引與鎖檔的來源識別、版本及完整快照 FrozenFile）、`obligations`、`review`（正式核定紀錄 FrozenFile）。每個 obligation 有唯一 `key`、`stage`、`platform`、`item_id`：僅 `stage=legacy` 時為 null（合成 ID 一律拒收）；非 legacy 列只能是 Stage 0～2 必要目錄項目的逐平台義務。另有 `source_refs`、原始必要範圍與其 hash、`safety_invariant` 及允許的證據類型／案例範圍。review 附件符合 `legacy_review_record` 七欄結構（`schema_version`、`scope_sha256`、`source_hashes`、`reviewer_id`、`approved_at`、`decision`、`decision_ref`）。 |
 | 範圍覆蓋 | 以 frozen catalog 動態展開所有 Stage 0～2.4 required item×適用平台（both 展開兩列），必須全部出現在 scope；不接受只列未解或只列已有證據的項目。另逐筆映射來源盤點中不在目錄內的必要義務至獨立 key；來源每筆必要義務都須有映射，不能因無 item_id 丟棄。review 紀錄須有具名核定人、時間、decision_ref、來源 hash 清單及 scope 去掉 review 欄位後的 canonical payload hash；核定人／OD 與範圍須相符，無此正式紀錄即 BLOCKED。機器驗覆蓋與 hash，歷史文字是否完整解讀由這份具名審閱負責，不能用任意 `approved:true` 代替。 |
 | target 綁定 | Stage 3 `set_target` 必先呼叫 validate_legacy_scope 驗 scope 及上述覆蓋／核定紀錄（evidence_root 為 index 所在的正式證據根），兩平台 target 均凍結 `legacy_scope_sha256`（scope 全檔 hash）。此時允許 resolutions 未齊；缺 scope 不可凍結正式 target。凍結後改範圍／來源／核定即不符 target，須重設 target、全套重跑，不得為放行刪義務；不得修改歷史索引或案例分母。 |
 | `legacy-obligations-resolutions.json` | 記 `schema_version`、`scope_sha256`、逐 key 解決列，鍵集合須與 scope 完全相等且無重複；尚未解決者 method 為 `pending`。每列 method 僅可為 `pending`／`retest`／`reuse`／`new_od`，附正式 entry_id、適用歷史 target 快照／hash、必要附件 FrozenFile，或具名裁定及替代證據引用；不接受人工 `result:PASS`。清冊內容更新後須更新 index 的 FrozenFile hash，M6 核准的 index hash 再封存此版本。 |
