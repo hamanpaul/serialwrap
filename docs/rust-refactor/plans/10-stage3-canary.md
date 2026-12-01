@@ -145,7 +145,7 @@ OD-113 已指定 a250113 有完整環境；下表的設備缺口改為 M0 逐案
 | S3-E 遺留清冊 | 逐項核對 Stage 0～2.4 原義務、現有證據身分、補驗／沿用／新 OD、缺口工期；交付 T14 所定可驗證範圍及解決清冊 | **2～4**（只含清冊）；額外補驗為 ΔE，不能用清冊天數包辦 | 編排者；與 M0b／M1 並行，M4R 前收斂 |
 | M0c a250113 移交確認 | 逐案確認 Windows 兩板、TestPilot、remote、原生 runner、權限與證據回收 | **1～2**；既有完整環境的交接核對，不再估 2～4 週建置／長跑基線 | a250113＋編排者；與 M1 並行；缺能力則逐案阻擋 |
 | M1 基礎與判定 | T1／2／3／7B／7／14／15，含出口角色、案例分母 add-only 鎖、候選 ID 清理、歷史帳本、B11 安全反例、遺留義務清冊判定及 index 跨提交只增檢查／PR CI | **10～16.5**；7 PR，第 9 輪 9.5～16 天另加逐提交／各父節點檢查 0.5 天 | gb10；Linux／Windows 原生 L1 收集由編排者／a250113 隨各 Task 紅燈 commit 回收 |
-| M2 A/B 與全部 runner | T4／5／5B／6；同 CLI A 包、Windows 入口、完整 runner、釋放實測，整合契約 1～5 | **7～12**；4 PR，原 6～10 天另加產生端輪次接線／原始來源驗證 1～2 天 | gb10 單線；a250113 原生／COM／短預演另排；M0c 確認完成 |
+| M2 A/B 與全部 runner | T4／5／5B／6；同 CLI A 包、Windows 入口、完整 runner、釋放實測，整合契約 1～5 | **7～12**；7 PR（T5B 依 2026-12-01 編排者裁決拆成 4 個子 PR；天數暫不變，5B-1 合併後校準），原 6～10 天另加產生端輪次接線／原始來源驗證 1～2 天 | gb10 單線；a250113 原生／COM／短預演另排；M0c 確認完成 |
 | M4 回滾與發布工具 | T13／16／14B／17；資產驗證、RC 建置上傳、stage／archive、promote、完整引用檔案及遺留義務 hosted gate，含 Windows COM 逐案傳輸來源正反例；全部必要工具 gate 與 Phase 獨立審查 | **12～20.5**；4 PR，第 11 輪 11.5～20 天另加本輪 COM ingest／hosted 驗收 0.5 天；BO-P9-19 替代驗證另估 | gb10；cargo／heavy-slot 交編排者，Windows 原生交 a250113；安裝文件及版號批次在 RC 前 |
 | S3-R 監管修補（條件項） | B3 若選補 OD-83 B，含 Rust、BC、Windows restart／EDR 驗收 | **5～10**，另計 ΔR；若已於 0.5.1 完成則為 0，不能預稱已納入 | 擁有者定版本／資源；未完成的必要 restart 案仍阻擋 |
 | M4R 實機與發布彩排 | 第一組 0.5.1↔0.5.0 的 D0～D8 約 1～2 天；第二組可丟棄 Stage 3 候選↔0.5.1，走全必要 runner／ingest／正向及負向 RC→promote 約 6～9 天 | **7～11**；不含長跑、collector 部署期或 Canary 配額，不保留因配額而設的數週 shakedown | 0.5.1、M4、S3-E、M0c、必要修補均完成；a250113 執行；隔離彩排索引／資產，不能替正式證據 |
@@ -929,6 +929,8 @@ class FakeProbe:   # duck typing：方法集合同 Task 4 ReleaseProbe（pid_ali
                  by_exe: dict[str, list[tuple[int, ...] | None]] | None = None) -> None
     # 每次呼叫取序列下一個值，耗盡後重複最後一個；pids_by_exe 以 match_paths[0] 為鍵；holders 值為 (pids, unreadable_count)；
     # 未設定的鍵：pid_alive→False、descendants→()、endpoint→False、lock→True、holders→((), 0)、exclusive→True、by_exe→()
+    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：另有 scan 序列（以 match_paths[0] 為鍵，值為 ExeScan、None 或任意值）與 scan_by_exe(match_paths, *, not_before)；
+    # 該鍵沒有 scan 序列時由 by_exe 導出 ExeScan(pids, excluded=())，by_exe 為 None 則回 None；scan_not_before 依序記錄收到的 not_before
     calls: list[tuple[str, object]]
 class FakeProc:
     pid: int
@@ -1279,6 +1281,7 @@ R12-01 另加下表（主檔 `core_portable` 的合成資料驗 manifest／凍�
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：`test_stage3_release_check.py` 為 core_portable／memory_only；`test_stage3_release_check_posix.py` 為 posix_only／posix_pty／process_rpc；`test_stage3_release_check_windows.py` 為 windows_native／process_rpc；`test_stage3_release_check_windows_com.py` 不設模組層 marker，`TestComPairFormat` 為 core_portable／memory_only，`TestRealComPair` 為 windows_native／process_rpc／windows_com。
 - Test: `tests/test_stage3_release_check.py`（替身驅動的判定邏輯）、`tests/test_stage3_release_check_posix.py`（`PosixProbe` 實測）、`tests/test_stage3_release_check_windows.py`（鎖／PID 子程序實測）、`tests/test_stage3_release_check_windows_com.py`（可攜格式檢查與真 COM 獨占實測，依 class 分層）
 - Modify（2026-11-30 編排者裁決「T4（A→B 資源釋放）設計對照」）：`tests/test_resource_report.py` 的 windows_com 已知清單（`users == known` 鎖）加入 `tests/test_stage3_release_check_windows_com.py`，註明真 COM 測試在 `TestRealComPair`、格式檢查為 core_portable；`tests/stage3_fakes.py` 的 `FakeProbe` 只增 `images` 序列與 `process_images`；`tools/stage3/ab_manifest.py` 的 `_number` 拒收 inf／NaN（T3 SPEC-GAP，併入本 Task，測試只增於 `tests/test_stage3_ab_manifest.py`）。
+- Modify（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項，於 T5B 5B-1 以獨立 commit 實作）：`tools/stage3/release_check.py` 新增依啟動時間排除（見下方「行為變更」）；`tests/stage3_fakes.py` 的 `FakeProbe` 增 `scan` 序列、`scan_not_before` 與 `scan_by_exe`；`tests/fakes_suites.py` 的 `RecordingProbe` 同步記錄 `scan_by_exe` 的 match_paths。
 
 **Interfaces — Consumes:** `ab_manifest.ReleaseSpec`、`proc.run_json`。
 **Interfaces — Produces:**
@@ -1294,6 +1297,16 @@ class PreStopSnapshot:
     lock_paths: tuple[str, ...]
     captured_at: float
     evidence_gaps: tuple[str, ...] = ()   # L1.5 缺 endpoints.json 時記其路徑；每項在 verify_released 產生一個 unknown 的 endpoint check
+    not_before: int | None = None         # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：boot-relative clock ticks；None 表示不依啟動時間排除
+@dataclass(frozen=True)
+class ExcludedProcess:                    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項
+    pid: int
+    comm: str
+    starttime: int                        # boot-relative clock ticks（/proc/<pid>/stat 第 22 欄）
+@dataclass(frozen=True)
+class ExeScan:                            # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項
+    pids: tuple[int, ...]
+    excluded: tuple[ExcludedProcess, ...]
 @dataclass(frozen=True)
 class CheckOutcome:
     name: str        # "daemon_pid" | "descendant" | "leaked_daemon" | "endpoint" | "lock" | "device_holders" | "device_exclusive"
@@ -1309,6 +1322,7 @@ class ReleaseProbe(Protocol):
     def pid_alive(self, pid: int) -> bool | None: ...
     def descendants(self, pid: int) -> tuple[int, ...] | None: ...
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None: ...
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None: ...   # 見「行為變更」；pids_by_exe(p) 等同 scan_by_exe(p, not_before=None) 的 pids
     def process_images(self, pid: int) -> tuple[str, ...] | None: ...   # 該程序實際映像（POSIX 含 cmdline 中的 .py）；已結束或讀不到 → None
     def endpoint_connectable(self, endpoint: str) -> bool | None: ...
     def lock_acquirable(self, path: str) -> bool | None: ...
@@ -1319,17 +1333,23 @@ class WindowsProbe: ...   # 實作 ReleaseProbe（ctypes）
 def default_probe() -> ReleaseProbe        # os.name == "nt" → WindowsProbe()，否則 PosixProbe()
 def capture_pre_stop(cli_exe: Path, env: Mapping[str, str], spec: ReleaseSpec, *, daemon_exe: Path, entry_scripts: Sequence[str] = (),
                      endpoint: str | None = None, status_timeout_s: float = 15.0,
-                     run: Runner = run_cmd, probe: ReleaseProbe | None = None, clock: Callable[[], float] = time.monotonic) -> PreStopSnapshot
+                     run: Runner = run_cmd, probe: ReleaseProbe | None = None, clock: Callable[[], float] = time.monotonic,
+                     not_before: int | None = None) -> PreStopSnapshot
     # endpoint 對應 manifest 頂層 endpoint；None 時採 spec.endpoints[0]。argv 固定為 [cli, "--endpoint", 查詢端點, "daemon", "status"]；
     # status_timeout_s 只作為 runner 的 timeout，argv 不帶 --timeout。entry_scripts 只放 daemon.entry 中位於 bundle 內的路徑
     # （Windows Python daemon 含 py/python.exe；不得含 bundle 外的系統直譯器）。
 def snapshot_from_endpoints(endpoints_json: Path | None, spec: ReleaseSpec, *, match_paths: Sequence[str],
-                            clock: Callable[[], float] = time.monotonic) -> PreStopSnapshot
+                            clock: Callable[[], float] = time.monotonic, not_before: int | None = None) -> PreStopSnapshot
     # L1.5：func-test 自管 daemon，suite 結束時 daemon 已停；daemon_pid=None，endpoints／device_paths／lock_paths 取 spec 與
     # suite adapter 寫的 endpoints.json（{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}，Task 5B）之聯集（保序去重）；spec
     # 的空字串保留並由 verify 判 unknown；endpoints.json 欄位仍拒收空字串。
     # None 或缺檔記 evidence gap（None 的 target 固定為 <endpoints.json:none>），存在檔案必須包含三個字串陣列欄位。
     # POSIX 下會檢查 match_paths 中存在檔案的 setuid／setgid 位元；Linux 另拒絕有 security.capability 的檔案。
+    # 兩個快照建構函式的 not_before 原樣存入快照；不是 None 也不是非負整數（bool 不算）→ HARNESS_RELEASE_UNCONFIRMED，訊息含 not_before。
+def boot_ticks_now() -> int | None
+    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：floor(time.clock_gettime(time.CLOCK_BOOTTIME) × os.sysconf("SC_CLK_TCK"))，與 /proc/<pid>/stat 第 22 欄同一時鐘。
+    # 必須向下取整：同一 tick 內稍後啟動的程序 starttime 等於 not_before，不會被排除。沒有 CLOCK_BOOTTIME（非 Linux）、
+    # 任一呼叫丟例外、tick 率不是正整數，或時鐘值為負、NaN、inf → None。
 def verify_released(snap: PreStopSnapshot, spec: ReleaseSpec, *, probe: ReleaseProbe | None = None,
                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> ReleaseResult
 PRODUCT_DEVICE_FLOCK: bool = True   # 前提證據：Python tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open（close 先 TIOCNXCL 再 LOCK_UN）與 ::test_external_open_without_flock_is_rejected；Rust crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open 及 crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 序。False 時 root 或具 CAP_SYS_ADMIN 下 device_exclusive 一律 unknown
@@ -1355,7 +1375,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 - **timing**：`timeout_s`、`poll_s` 必須是有限正數，否則 `HARNESS_RELEASE_UNCONFIRMED`；以 `deadline = start + timeout_s` 截斷睡眠，`elapsed_s = min(timeout_s, max(0.0, now - start))`，不超過 timeout。
 - **L1.5 證據缺口**：suite adapter 的端點清單檔（Task 5B 寫的 endpoints.json）缺檔時，`evidence_gaps` 記其路徑，每項產生一個 name 為 endpoint、target 為該路徑、status 為 unknown 的 `CheckOutcome`，detail 寫明缺檔；格式錯誤則 `HARNESS_RELEASE_UNCONFIRMED`。
 - **SPEC-GAP**：
-  - L1.5 使用 docker 時，PID namespace 與路徑以哪一側為準，延到 T5B 決定；T4 先只支援 host。
+  - L1.5 使用 docker 時，A/B 只用 DUT 單獨進容器的拓樸，daemon 留在 harness 端，PID namespace 與路徑以 harness 端為準（2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 2 項）。T4 維持只支援 host。
   - root 或具 CAP_SYS_ADMIN 權限時的 TIOCEXCL 與 flock 判定只有受控反例，沒有實測（目前沒有 root 實測環境），待 a250113 或具 root／CAP_SYS_ADMIN 權限的 runner 驗證。驗證完成前 `ROOT_DEVICE_PROBE_VERIFIED` 維持 False：release gate 的 L1.5／L2 若以 root 或具 CAP_SYS_ADMIN 權限執行，沒有持有證據時 `device_exclusive` 判 unknown，有持有證據時判 held，永不判 released。
   - COM pair 分層：可攜的 `TestComPairFormat` 使用固定反例呼叫 `_com_pair()`，驗證格式、兩端重複與缺埠判定，不檢查執行環境的 `SW_TEST_COM_PAIR`。實際環境值由原生 Windows 的 `TestRealComPair` 呼叫 `_com_pair()` 檢查，非空格式錯誤即 FAIL；空字串依 `tests/conftest.py` 視同未設定並 skip，記為證據不足。
 - **殘留 TIOCEXCL**（2026-11-30 實測）：持有者被 SIGKILL 而 pty master 仍開著時，TIOCEXCL 旗標殘留，新 open 仍是 EBUSY，`/proc/locks` 卻是空的、也掃不到持有者。此時判 held（fail closed），與 B 也開不了裝置的事實一致。處理方式是先關閉殘留的 pty master，或對該 session 重新 attach；`release_check` 的 docstring 與 T17 runbook 都須寫明。
@@ -1366,7 +1386,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 |---|---|---|---|
 | `daemon_pid` | `pid_alive(pid) is False` | `True` | `None` |
 | `descendant`（每個 pid） | `pid_alive is False` | `True` | `None` |
-| `leaked_daemon` | `pids_by_exe(match_paths) == ()`（排除本程序 pid） | 非空 | `None` |
+| `leaked_daemon` | `scan_by_exe(match_paths, not_before=snap.not_before)` 的 `pids == ()`（排除本程序 pid），且 `excluded` 合法（見「行為變更」） | `pids` 非空 | `None`、不是 `ExeScan`，或 `excluded` 不合法 |
 | `endpoint`（每個） | `endpoint_connectable is False` | `True` | `None`（例如連線逾時） |
 | `lock`（每個） | `lock_acquirable is True` | `False` | `None` |
 | `device_holders`（probe 支援時，每個；WindowsProbe 不支援） | `((), 0)`；或 `((), n>0)` 且 `spec.accept_unreadable_holders` | pids 非空（即使設了 accept） | `None`；或 `unreadable>0` 且未設 `accept_unreadable_holders`（部分掃描不是安全證明，§6.2） |
@@ -1377,6 +1397,20 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 平台實作（本段為現行規則）：
 - `PosixProbe.pid_alive`：讀 `/proc/<pid>/stat`；狀態 `Z` → False；程序不存在時以 `kill(pid, 0)` 複核，`ESRCH` → False、成功或 `EPERM` → True；`PermissionError` → True，其他不可確認錯誤 → None。`descendants` 以 `/proc/[0-9]*/stat` 建 ppid 樹。`descendants`、`pids_by_exe`、`device_holders` 在 `/proc` 掛載帶非零／非 `off` 的 `hidepid=`，或 mountinfo 不可讀時一律回 None。
 - `PosixProbe.pids_by_exe`：以 `/proc/<pid>/exe` 正規化映像或 `/proc/<pid>/cmdline` 的參數比對 `match_paths`；exe 的 ` (deleted)` 尾綴先移除。若 exe 不可讀，先檢查 cmdline；cmdline 不相符時讀 `Uid:` 的 real、effective、saved、fs 四欄。只有四欄都不等於 harness 的 euid 與 ruid，才可排除候選 PID；任一欄相等、UID 資料不可讀／格式錯誤，或 harness euid 為 0，都使整體掃描回 None。POSIX 的 `capture_pre_stop` 與 `snapshot_from_endpoints` 共用啟動鏈檢查：檢查各自啟動鏈或 `match_paths` 中存在的檔案，帶 setuid／setgid 位元即拒絕；Linux 另以 `os.getxattr(path, "security.capability")` 檢查檔案 capability，有屬性即拒絕。`ENODATA`、`ENOTSUP`、`EOPNOTSUPP` 視為沒有 capability；其他錯誤一律 `HARNESS_RELEASE_UNCONFIRMED`；不存在的路徑忽略，無法檢查權限位元則拒絕。
+- **行為變更：leaked daemon 掃描依啟動時間排除（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項，於 T5B 5B-1 以獨立 commit 實作）**：
+  - **背景**：一般使用者的 session 常有同 uid、但不可 dump 的程序，例如 systemd --user、(sd-pam)、gpg-agent、ssh-agent，以及 setuid 的 fusermount3。這些程序的 exe 讀不到，依上一條規則整體掃描恆為 None；即使 harness 不是 root，leaked daemon 也無法判定。
+  - **新增 `scan_by_exe(match_paths, *, not_before)`**：`pids_by_exe(match_paths)` 等同 `scan_by_exe(match_paths, not_before=None)` 的 `pids`（None 時為 None），行為不變。
+  - **時鐘**：`not_before` 與程序啟動時間都用 boot-relative clock ticks。`not_before` 由 `boot_ticks_now()` 取得；程序啟動時間取 /proc/<pid>/stat 第 22 欄，comm 取同檔第 2 欄。以最後一個 `)` 切分（comm 可含空白與括號），第 22 欄必須是 ASCII 十進位數字（不接受正負號、底線）。
+  - **排除條件**：只適用於「exe 讀不到、cmdline 不相符，且依上一條規則原本會使掃描回 None」的候選程序。
+    - 啟動時間嚴格早於 `not_before` → 排除，記為 `ExcludedProcess(pid, comm, starttime)`。
+    - stat 缺檔或讀取失敗、格式不符、第 22 欄不是十進位整數，或啟動時間不早於 `not_before` → 照舊使整體回 None。
+    - `not_before` 為 None → 不排除。
+  - **不受影響的部分**：exe 讀得到的程序照舊比對，不受 `not_before` 影響；cmdline 不可讀的直譯器程序、相對 `.py` 參數無法解析等其他 unknown 條件不變。
+  - **釋放證據**：`verify_released` 的 leaked_daemon 檢查改用 `scan_by_exe(snap.match_paths, not_before=snap.not_before)`，detail 為 JSON：`{"pids":[…],"excluded":[{"pid":…,"comm":…,"starttime":…}],"not_before":…}`（excluded 依 probe 回傳順序），被排除的程序逐一留在釋放證據中，供稽核。
+    - 結果不是 `ExeScan`、`excluded` 不是序列，或任一項不是 `ExcludedProcess`、pid 不是正整數、comm 不是字串、starttime 不是非負整數（bool 不算）→ unknown。
+    - `snap.not_before` 為 None 卻有排除項，或任一排除項的 starttime 不早於 `snap.not_before` → unknown（防止 probe 與快照不一致時默默放行）。
+  - **Windows**：`WindowsProbe.scan_by_exe` 以 `self.pids_by_exe` 實作（子類覆寫 `pids_by_exe` 時一併生效），不使用 `not_before`，`excluded` 恆為空，判定不變。
+  - **T6 的用法**：見 Task 6 執行序第 1 步的 `not_before`。
 - `PosixProbe.endpoint_connectable`：`unix://` 或絕對路徑走 `AF_UNIX`，數字 IPv4／IPv6 的 `tcp://ip:p` 走一次 TCP 連線；hostname、相對 `unix://` 路徑及解析錯誤不合法／回 None，連線拒絕／路徑不存在回 False，逾時回 None。`lock_acquirable` 不得以 `O_CREAT` 開檔；不存在回 True，既有檔以 `flock(LOCK_EX|LOCK_NB)` 探測，成功解鎖回 True、`BlockingIOError` 回 False，其他錯誤回 None。
 - `PosixProbe.device_holders`：以 `/proc/<pid>/fd/N` 與裝置的 `(st_dev, st_ino)` 比對；讀取權限不足的程序計入 `unreadable`，proc 掃描本身失敗回 None。`device_exclusive_open` 開啟後必須關閉 fd；非 root 且不具 CAP_SYS_ADMIN 時以 `TIOCEXCL`／flock 的持有證據判 False，無持有證據判 True。euid 為 0 或 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1 時，`PRODUCT_DEVICE_FLOCK` 為 False 就直接回 None、不開檔；否則因 TIOCEXCL 不足以保護 open，改讀 TIOCGEXCL，再以產品在裝置 fd 上取 flock 的前提（`PRODUCT_DEVICE_FLOCK`）檢查；TIOCGEXCL=1 或 flock 被持有判 False。沒有持有證據時，只有 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 都為 True 才判 True，否則回 None；能力資料格式錯誤／不可讀或 TIOCGEXCL 不可讀也回 None。
 - `WindowsProbe.pid_alive` 以 `WaitForSingleObject(h, 0)` 判斷，避免 `GetExitCodeProcess` 的 259 結束碼歧義；存取被拒判 True。`descendants`／`pids_by_exe` 以 Toolhelp snapshot 與 `QueryFullProcessImageNameW` 取得程序資訊。`endpoint_connectable` 只接受數字 IPv4／IPv6 TCP 端點，且只建立一次連線；hostname 不合法，逾時為 5 秒且回 None。`lock_acquirable` 以 `msvcrt.locking(fd, LK_NBLCK, 1)` 與 SC-10 的 `LockFileEx` 互斥，且實際開檔前要求帶磁碟機的絕對路徑或完整 UNC；無磁碟機的根目錄路徑回 None。`device_holders` 恆回 None 且不納入 Windows 判定；`device_exclusive_open` 使用 `CreateFileW` 獨占開 COM，成功後關閉 handle；錯誤碼 5／32 判 False，檔案不存在或其他無法確認錯誤回 None，COM 前綴不得重複加。
@@ -1507,6 +1541,20 @@ def test_posix_probe_sees_pty_holder_then_release():
 | `test_posix_lock_probe` | posix | 子程序 `flock` 持有暫存檔 → `lock_acquirable is False`；子程序結束 → `True` |
 | `test_posix_unix_socket_probe` | posix | 綁定 AF_UNIX 監聽 → `True`；關閉並刪檔 → `False` |
 | `test_posix_pids_by_exe_matches_cmdline_script` | posix | 子程序 `python3 /tmp/x/serialwrapd.py` → `pids_by_exe(["/tmp/x/serialwrapd.py"])` 含其 pid |
+| `test_verify_released_records_excluded_processes` | core | 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項。FakeProbe 的 scan 回 `pids=()` 且有兩筆 excluded、快照 `not_before=12345` → released；detail JSON 含兩筆 excluded 與 `not_before`；probe 收到 12345，未呼叫 by_exe。快照沒有 `not_before` 時 probe 收到 None、detail 的 `not_before` 為 null |
+| `test_verify_released_leaked_pid_with_exclusions_is_held` | core | `pids=(77,)` 加一筆 excluded → held，detail 同時列出兩者 |
+| `test_verify_released_rejects_inconsistent_exclusions` | core | 快照沒有 `not_before` 卻有排除項、starttime 等於或晚於 `not_before`、pid 為 0 或 bool、comm 為 None、starttime 為負數、bool 或浮點數、排除項不是 `ExcludedProcess` → unknown |
+| `test_verify_released_malformed_scan_is_unknown` | core | scan 回 None、bare tuple，或 `excluded` 為 None → unknown |
+| `test_snapshot_builders_store_not_before` | core | `snapshot_from_endpoints`／`capture_pre_stop` 原樣保存 `not_before`（含 0），未傳時為 None |
+| `test_snapshot_builders_reject_invalid_not_before` | core | `not_before` 為 -1、True、1.5、"100" → 兩個建構函式都 `HARNESS_RELEASE_UNCONFIRMED`，訊息含 not_before |
+| `test_boot_ticks_now_is_portable` | core | 回 None 或非負整數，不拋例外 |
+| `test_posix_scan_excludes_unreadable_started_before_run` | posix | 同 uid、exe 讀不到的候選，stat 第 22 欄為 100，comm 為 `daemon` 或含括號的 `x) 9 9 (y`，`not_before=101` → `scan_by_exe(...).pids == ()`、`excluded == (ExcludedProcess(321, comm, 100),)`；同一候選 `pids_by_exe(...)` 與 `not_before=None` 的掃描仍為 None |
+| `test_posix_scan_unreadable_started_at_or_after_run_is_unknown` | posix | 同上，但 starttime 為 101 或 150（不早於 `not_before=101`）→ None |
+| `test_posix_scan_unreadable_starttime_is_unknown` | posix | stat 缺檔、是目錄（讀取失敗）、第 22 欄為 `abc`、負數、`1_00`、`+100`、欄位不足、沒有括號，或 `not_before=None` → None |
+| `test_posix_scan_starttime_does_not_affect_readable_exe` | posix | 真實子程序（複製的 sleep 映像）exe 可讀：`not_before` 為 0 或 2**62 時 `pids` 都含其 pid、`excluded` 為空；不相符的路徑 → `pids == ()`、`excluded == ()` |
+| `test_posix_boot_ticks_now_matches_proc_starttime_clock` | posix | 本程序 stat 第 22 欄 < `boot_ticks_now()` ≤ 之後啟動的子程序 stat 第 22 欄（同一時鐘） |
+| `test_posix_boot_ticks_now_uses_boottime` | posix | 替換 `clock_gettime`／`sysconf`：12.349 秒 × 100 → 1234（向下取整）、× 1000 → 12349、0.0 → 0，且只以 `CLOCK_BOOTTIME` 呼叫；時鐘丟 OSError、sysconf 丟 OSError 或 ValueError、tick 率為 0 或 -1、時鐘為負、NaN、inf → None |
+| `test_posix_boot_ticks_now_without_boottime_is_none` | posix | `time` 沒有 `CLOCK_BOOTTIME` → None |
 | `test_windows_lock_probe` | windows | 子程序 `msvcrt.locking` 持有 → `False`；結束 → `True` |
 | `test_windows_pid_alive` | windows | 子程序存活 `True`、結束後 `False` |
 | `TestComPairFormat` | core_portable | 使用固定反例呼叫 `_com_pair()`，驗證格式、兩端重複及缺埠判定；不讀取環境中的 `SW_TEST_COM_PAIR`，也不開 COM |
@@ -1665,9 +1713,9 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 
 ## Task 5B：Suite adapter（`tools/stage3/suites/`）
 
-**測試責任：** gb10 的 Claude session（先提交紅燈測試）
-**實作責任：** gb10 的 Claude session；terra 獨立審查一至兩輪，重型／原生執行交編排者或 a250113
-**Changelog fragment:** `changelog.d/rust-p9-05b-suite-adapters.md`
+**測試責任：** 協調者（Claude，先提交紅燈測試）
+**實作責任：** luna 實作，terra 獨立審查至無範圍內 High／Medium；重型／原生執行交編排者或 a250113
+**Changelog fragment:** 各子 PR 一份，見下方「拆分與順序」
 **BLOCKED-OWNER:** BO-P9-01（Windows 原生 COM L1.5）、BO-P9-02／03／18（L2／L3 實跑）、BO-P9-18（release candidate 的 L3 P0＋P1＋remote）。
 
 把既有引擎包成「一側一次」的固定呼叫，讓 Task 6 不用自由形式的 `suite_argv`（引擎各自決定報告位置、L3 還需 observer 與 gate）。adapter 只用 subprocess 呼叫既有引擎，不重寫排程、重試或報告（§3.2、§11.4）。
@@ -1678,19 +1726,98 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 
 **Windows 逐案來源驗收（R12-01）**：依 T3 的 manifest 與凍結映射傳入逐案 transport，原始產生端／相應 schema 在本 Task 補齊實際平台、transport、backend 開埠與端點、當側 artifact／輪次的 context 及佐證關聯；`verify_run_identity` 交叉核對兩側原始來源，不能從 manifest 的預定值回填實測值。需 COM 案的 docker／PTY／local-process、缺 transport、只宣稱 Windows 均不能通過；原生 pair／OD-08 核准實體替代及不需 COM 案按映射的對照保留。既有可信 FAIL 先保全，不因來源完整性診斷而降級。
 
-**Files:**
-- Create: `tools/stage3/suites/__init__.py`、`tools/stage3/suites/l15_functest.py`、`tools/stage3/suites/l2_regression.py`、`tools/stage3/suites/l3_realhw.py`
-- Modify: Windows L1.5 逐案 runner 的原始 context／報告產生端及對應 schema（僅該出口的 R12-01 傳輸與實際 backend 開埠來源接線，不改產品 backend）
-- Create: `tests/fakes_suites.py`（L1.5 報告樹、TestPilot `tp-*` 目錄、realhw 報告與 release-gate.json 的產生器，供 `RecordingRunner.on` 使用；遵守 T7B 已交付的觀測資料契約，不讓 T7B 反向 import 本檔。另提供 Task 6 用的 `ab_env(root, *, layer="l1.5", a_functest_rc=0, b_functest_rc=0, b_product_fail_rounds=(), acceptance_state="current", functest_identity="per_env"|"python_default", a_pid=4101, b_pid=4202, **manifest_overrides) -> AbEnv`；rc 參數可為整數或 `{round: rc}`（未列輪次為 0），只控制程序退出碼，**不隱含產生逐案 FAIL**。`b_product_fail_rounds` 明列輪次時，從凍結 required 集合選一個 `expected: PASS`、無有效 sentinel／BC 豁免的案例，A 同案 PASS，該輪 B 的 `comparison.json.verdict="FAIL"` 並記具體產品失敗原因、可核對的 CLI 觀測及當側 manifest／前後量測；安全不變量維持 PASS。`AbEnv` 屬性 `repo`、`manifest`、`m`（已載入的 `AbManifest`）、`runner`、`a_daemon_pid`、`b_daemon_pid`、`recorded()`，另有 `failure_sources(side, round)` 回傳實際已寫入的 `{side,case,source_ref,reason}` 清單，`source_ref` 相對該側 report_dir，可定位原始 FAIL 檔。`acceptance_state` 原樣傳給 T2 的 manifest helper，歷史資料在 SHA 凍結前準備。所有產生器預設以 P2 `realhw.deployed_content.measure(<該側 cli_exe>)` 寫入真實量測的 `deployed_content` start／end（R5-F4），故 happy path 的 `verify_run_identity` 仍為 `[]`；`deployed_content=None` 參數可省略該鍵供負向測試）
-- Modify: `tools/stage3/stage3_reason_codes.json`（無新碼；沿用 `HARNESS_ARTIFACT_MISMATCH`、`HARNESS_SUITE_INFRA_ERROR`、`HARNESS_FAILURE_RETENTION_UNVERIFIED`）
-- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_suites.py: {class: core_portable, resources: [memory_only]}`）
-- Test: `tests/test_stage3_suites.py`
+**拆分與順序（2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 4 項；依 OD-112，擁有者可推翻）**：本 Task 拆成四個子 PR，作為「每個 Task 一個 PR」的例外。T6 在 5B-1 合併後即可開工；T6 的 L2／L3 測試等 5B-3。
 
-**Interfaces — Consumes:** Task 3、5；已交付的 Task 7B 報告資料契約（測試亦用其比較器驗串接）；P2 func-test／TestPilot／realhw／`realhw.acceptance.{observer,gate}` 的 CLI（§0 表）。
+| 子 PR | 分支 | 範圍 | 解除的下游 |
+|---|---|---|---|
+| 5B-1 | `feature/stage3-t5b-core-functest` | 核心：`SuiteRun`、依案例種類分派的 `run_side`、`verify_run_identity`、endpoints.json 寫出、`release_match_paths`；L1.5 func-test（Linux local-process 與 D1 docker）；func-test 產生端的 R3-01 context；`fakes_suites` 的 L1.5 部分 | T6 開工 |
+| 5B-2 | `feature/stage3-t5b-contract-blackbox` | contract-blackbox runner；`stage3-cli-observations.v1`、`stage3-invariant-evidence.v1` 產生端；`case_map`；Linux 各 runner 合併後等於分母；pytest 收集器的 context | `S3-L15-RELEASE-AB-LINUX` 完整分母 |
+| 5B-3 | `feature/stage3-t5b-l2-l3` | L2 regression 與 L3 realhw（不含長跑）；引擎產生端以 TDD 重寫（testbed、`cli_identity`、daemon 版本、endpoint、context）；`fakes_suites` 的 L2／L3 部分 | T6 的 L2／L3 測試、T14B |
+| 5B-4 | `feature/stage3-t5b-windows` | windows-native、rust-l1、R12-01 逐案 transport context、func-test 的 Windows 參數，以及擁有者對第 10 項的裁決 | `S3-L15-RELEASE-AB-WINDOWS`（實機仍屬 BO-P9-01） |
+
+- runner 由 5B 內部依案例在 `tests/acceptance/cases.yaml` 的 `suite` 分派，T3 manifest 格式不變，一層仍只指定一個 `suite.adapter`。
+- 尚未交付的 runner 一律 fail closed：該側 `INFRA_ERROR`，notes 記 `"unsupported runner: <suite> (<n> cases)"`。已支援部分的成功不能代表整個出口。
+- 每個子 PR 各有一份 changelog fragment：`changelog.d/rust-p9-05b1-suite-core-functest.md`、rust-p9-05b2-contract-blackbox.md、rust-p9-05b3-l2-l3.md、rust-p9-05b4-windows.md（後三份隨各子 PR 新增）。
+
+**2026-12-01 裁決的落實**（編排者裁決「T5B（suite adapter）設計對照」13 項，以及擁有者裁決「T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」）。本段與下方舊文字衝突時，以本段為準：
+
+1. **harness 身分**：非 root 檢查放在 Task 6 第 1 步之後，見 Task 6。5B 不重複檢查。
+2. **L1.5 docker 拓樸**：
+   - A/B 只用 D1：func-test `--dut-mode docker`，DUT 單獨進容器，daemon 與 bridge 留在 harness 端。PID namespace 與路徑以 harness 端為準（回填 Task 4 SPEC-GAP）。
+   - `--dut-image` 傳 `m.dut.image_digest`，即 T3 以 `docker image inspect --format {{.Id}}` 凍結的 image ID。每個 run 的 `manifest.json.dut.image_id` 必須等於它，否則 `INFRA_ERROR`。
+   - `scripts/docker/run-l15.sh` 與 `tools/docker/compose.l15.yaml`（D2）維持 OD-15 的單側 Rust 前置，不接進 A/B。下方「L1.5 的 docker 兩容器拓樸」一段作廢。
+   - suite 結束後，以每個 run 的 `manifest.json.run_id` 查 `sw-dut-<run_id>-g*` 容器，必須查無，否則 `INFRA_ERROR`。docker 查詢一律在 suite 之後，不得在 `verify_frozen` 之前呼叫 docker。
+3. **endpoints.json**：
+   - 三個鍵只列 case 結束後仍存在的資源：com0com 埠、實體替代埠、宣告的持久鎖。
+   - 每案暫存資源（每案 socket、每案 lock、每案 TCP 端點）放在 `ephemeral` 鍵，T4 不讀，只供稽核。
+   - L1.5 的釋放證據以 func-test 每案的收尾紀錄為準，即 `bridge-manifest.json.closed_cleanly` 與 leaked-daemon 掃描。
+   - 每條路徑都要寫出這個檔，含 `INFRA_ERROR`、一般例外與 `KeyboardInterrupt`（`try/finally`）。
+   - 寫出前依 Task 4 的合法性規則自檢：endpoint 為絕對 unix 路徑或數字 IP 的 `tcp://`；device 為絕對路徑或 COM 名稱；不得含 `~`、`{`、`}`。
+   - Task 6 的對應文字改為「缺檔即 unknown」。
+4. **拆 PR**：見上表。
+5. **凍結 context 的傳遞（R3-01）**：
+   - env 鍵沿用 Task 14 `run_context` 已定的 `SW_STAGE3_RUN_CONTEXT`（前綴 `SW_STAGE3_`），只傳凍結 context 檔的絕對路徑。它不以 `SERIALWRAP_` 開頭，所以 func-test 刪除外層 `SERIALWRAP_*` 時不會被刪。adapter 以 `inst.env` 加上這個鍵呼叫 runner，不改 `inst.env` 本身。
+   - `m.candidate_context` 為 None 時，該側直接 `INFRA_ERROR`，notes 記 `"run context unavailable"`，不呼叫任何 runner。Stage 3 必填 context，由 T3 核對。
+   - 產生端在選案前讀取並驗證：七個欄位精確、值為非空字串。檔案不可讀或格式不符時以退出碼 2 結束，不執行任何案例。
+   - 報告記錄 `stage3_context: {"sha256": <檔案原位元組 SHA256>, "context": <七個欄位>}`。
+   - 未設 env 時行為與現行相同：報告不含 `stage3_context`，選案與判定不變。
+   - 產生端改動不得改變案例選擇與判定語意，每個產生端都要有對應測試，含未設 env 的回歸對照。
+   - 分工：5B-1 改 func-test（每個 run 的 manifest.json、root func-test-report.json，以及 `tests/acceptance/l15_manifest.schema.json`）；5B-2 改 `tests/resource_report_plugin.py`；5B-3 改 TestPilot plugin 與 realhw；5B-4 改 `scripts/rust/cargo_l1_results.py` 與 Windows 產生端。
+6. **L1.5 身分**：
+   - 兩側都比 `artifacts.daemon.sha256 == components.daemon.launcher.sha256`。func-test 依 daemon argv 判定 implementation，把 A 側 bundle launcher 也記成 `rust`，所以只在「預期 rust、實際不是 rust」時報 `"daemon implementation mismatch"`。
+   - 另外兩側都必須 `artifacts.release_manifest_sha256 == side.release_manifest.sha256`（L1.5 必填，缺值即 `"release manifest mismatch"`），且 deployed tree 等於 `expected_trees`。
+   - 下方「Python：`daemon.tree_sha256` 等於 `components.daemon.package.tree_sha256`」一句刪除。func-test 原始報告的鍵是 `artifacts.daemon.package_tree_sha256`；`daemon.tree_sha256` 只是 T7B 讀取視圖的欄名。
+7. **L2／L3 引擎缺口**：在 5B-3 以 TDD 重寫引擎端改動，p9a-wip 只作參考。監管檢查改用 `supervision-mode`，再直接查詢 systemd／schtasks，不用 `service status`。下方 L2／L3 行為描述在 5B-3 紅燈前依本項與第 9 項改寫。
+8. **`dut_generation` 的 restart 例外**：
+   - 從該 case 的 scenario YAML 推導，不動凍結的 `tests/acceptance/cases.yaml`：步驟中 `dut_control` 且 `action_name: logical_reboot` 的次數為 N 時，`wire.ndjson` 的 `dut_generation` 必須從 1 開始，且最大值不超過 1＋N。
+   - 沒有 logical_reboot 步驟的 case 只能出現 1。
+9. **L3 longrun**：依 OD-113，1.0.0 不實作。`m.suite.tier` 含 `longrun` 時該側直接 `INFRA_ERROR`，notes 記 `"longrun tier not supported (OD-113)"`，不呼叫任何引擎。下方兩個長跑測試改為一個拒絕測試，於 5B-3 交付。
+10. **Windows 出口的 BLOCKED-OWNER 案例**：依擁有者裁決，全部在 5B-4 落實。
+    - cargo 類 5 案（`cap-windows-com--p7-event-fire`、`cap-windows-com--p7-login-ready`、`cap-windows-com--p7-quiet-banner-zero-tx`、`sc29-com0com-serial-console`、`s24-sup-wintask-runtime`）只當 B 側證據：
+      - cargo 必須在 release artifact 的來源 commit 上執行；
+      - `l1-results.v1` 記錄 commit 與 tree sha，5B 核對它與 release manifest 一致；
+      - A 側記為 NOT_APPLICABLE，不算進差分；
+      - 不把 P7 三案改寫為黑箱。
+    - WAL 防毒／索引服務 4 案（`win-wal-av-reader-handle`、`win-wal-av-rotate`、`win-wal-av-unlink`、`win-wal-f12-progress`）：
+      - 以外部程序用不同 share mode 持有或刪除 WAL 來模擬，A、B 兩側都跑；
+      - F12 一案放在 serialwrap_regression，用同樣的外部 handle 模擬；
+      - 真實防毒軟體的行為列 SPEC-GAP。
+    - `win-task-72h`：依 OD-113 判為 NOT_APPLICABLE，延到 1.0.0 之後。這項擁有者裁決即為分母鎖例外的特批。
+    - 排程工作 4 案（`s24-sup-wintask-runtime`、`win-task-restart-on-failure`、`win-task-single-instance`、`win-task-logon-trigger`）：
+      - 只在 a250113 上以 `SW_TEST_ALLOW_SCHTASKS=1` 建立及清除測試用排程工作；
+      - 只限測試用名稱，結束時必須 0 殘留，不得動到正式的 serialwrap 排程工作；
+      - `win-task-logon-trigger` 改用 `schtasks /run` 模擬並列 SPEC-GAP，報告不得宣稱已驗證登入觸發。
+11. **func-test 呼叫方式**：
+    - 逐案呼叫：`--case <case_id>`，`l15-scenario` 案另加 `--scenarios`。`--report-dir` 傳 `inst.report_dir` 依 adapter 起始工作目錄解析後的絕對路徑，避免子程序 cwd 不同時落到另一處。
+    - 每次呼叫結束後，把 root 的 func-test-report.json 改名保存為 `<report_dir>/<case_id>/func-test-report.json`。T7B loader 只讀 `<case>/<runner>/<run>` 目錄，不受影響。
+    - 不改 P2 的案例選擇語意。
+    - SKIP、FAIL 與 INSUFFICIENT_EVIDENCE 依保存的 root 報告逐案區分，不依 rc 判斷。
+12. **替身與簽章**：
+    - `fakes_suites` 以 main 的 `fakes_ab_diff` 為基礎重寫，單向 import。
+    - `run_side` 補 `probe` 參數。
+    - spawn 與 terminate 的記錄由 `fakes_suites` 包一層，不改 T2 的 `RecordingRunner`。
+    - Files 補列 `tests/test_stage3_suites_posix.py`。
+13. **COM port mapping**：5B 只從 `m.case_transport_map_doc`、`case_transports`、`m.dut.com_pair` 與注入的 `trusted_pair_map` 接收，不自行推導。
+
+**Files（5B-1）：**
+- Create: `tools/stage3/suites/__init__.py`、`tools/stage3/suites/l15_functest.py`
+- Modify: `tools/stage3/ab_diff.py`（bridge run 的 `run_index` 改為接受 0：真實 func-test 的 run 目錄自 0 起算；仍只收不帶前導零的十進位；其他 runner 的 envelope 規則不變）與 `tests/test_stage3_ab_diff.py`（對應反例）
+- Modify: `func-test/runner.py`（只加 `SW_STAGE3_RUN_CONTEXT` 的讀取與寫入，不動選案與判定）、`tests/acceptance/l15_manifest.schema.json`（新增選填的 `stage3_context`）
+- Create: `tests/fakes_suites.py`（5B-1 只交付 `layer="l1.5"` 的 `ab_env` 與 L1.5 報告樹，報告樹改以 `fakes_ab_diff` 的產生器為基礎（裁決第 12 項）；L2／L3 部分在 5B-3 補齊。L1.5 報告樹、TestPilot `tp-*` 目錄、realhw 報告與 release-gate.json 的產生器，供 `RecordingRunner.on` 使用；遵守 T7B 已交付的觀測資料契約，不讓 T7B 反向 import 本檔。另提供 Task 6 用的 `ab_env(root, *, layer="l1.5", a_functest_rc=0, b_functest_rc=0, b_product_fail_rounds=(), acceptance_state="current", functest_identity="per_env"|"python_default", a_pid=4101, b_pid=4202, **manifest_overrides) -> AbEnv`；rc 參數可為整數或 `{round: rc}`（未列輪次為 0），只控制程序退出碼，**不隱含產生逐案 FAIL**。`b_product_fail_rounds` 明列輪次時，從凍結 required 集合選一個 `expected: PASS`、無有效 sentinel／BC 豁免的案例，A 同案 PASS，該輪 B 的 `comparison.json.verdict="FAIL"` 並記具體產品失敗原因、可核對的 CLI 觀測及當側 manifest／前後量測；安全不變量維持 PASS。`AbEnv` 屬性 `repo`、`manifest`、`m`（已載入的 `AbManifest`）、`runner`、`a_daemon_pid`、`b_daemon_pid`、`recorded()`，另有 `failure_sources(side, round)` 回傳實際已寫入的 `{side,case,source_ref,reason}` 清單，`source_ref` 相對該側 report_dir，可定位原始 FAIL 檔。`acceptance_state` 原樣傳給 T2 的 manifest helper，歷史資料在 SHA 凍結前準備。所有產生器預設以 P2 `realhw.deployed_content.measure(<該側 cli_exe>)` 寫入真實量測的 `deployed_content` start／end（R5-F4），故 happy path 的 `verify_run_identity` 仍為 `[]`；`deployed_content=None` 參數可省略該鍵供負向測試）
+- Modify: `tools/stage3/stage3_reason_codes.json`（無新碼；沿用 `HARNESS_ARTIFACT_MISMATCH`、`HARNESS_SUITE_INFRA_ERROR`、`HARNESS_FAILURE_RETENTION_UNVERIFIED`）
+- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_suites.py: {class: core_portable, resources: [memory_only]}`、`test_stage3_suites_posix.py: {class: posix_only, resources: [process_rpc]}`、`test_stage3_suites_producers.py: {class: core_portable, resources: [memory_only]}`）
+- Test: `tests/test_stage3_suites.py`（替身驅動，Linux 與 Windows CI 都跑）、`tests/test_stage3_suites_posix.py`（真實 `PosixProbe` 的 leaked-daemon 掃描）、`tests/test_stage3_suites_producers.py`（func-test 產生端的 context 讀寫與未設 env 的回歸對照）
+
+**Files（5B-2～5B-4）**：各子 PR 紅燈前補列。舊清單中的 `tools/stage3/suites/l2_regression.py`、`tools/stage3/suites/l3_realhw.py` 屬 5B-3；「Windows L1.5 逐案 runner 的原始 context／報告產生端及對應 schema（僅該出口的 R12-01 傳輸與實際 backend 開埠來源接線，不改產品 backend）」屬 5B-4。
+
+**Interfaces — Consumes:** Task 3、4（`ReleaseProbe`、endpoints.json 的合法性規則）、5；已交付的 Task 7B 報告資料契約（測試亦用其比較器驗串接）；P2 func-test／TestPilot／realhw／`realhw.acceptance.{observer,gate}` 的 CLI（§0 表）。
 **Interfaces — Produces:**
 
 ```python
 # tools/stage3/suites/__init__.py
+RUNNER_BY_SUITE: Mapping[str, str]
+    # cases.yaml suite → T7B runner 名：func-test、l15-scenario → "bridge"；contract-blackbox、windows-native、rust-l1 同名；
+    # regression、realhw 各自同名。5B-1 只實作 "bridge"，其餘依子 PR 逐步交付，未交付者 fail closed
 @dataclass(frozen=True)
 class SuiteRun:
     status: str                  # "PASS" | "FAIL" | "INFRA_ERROR"
@@ -1698,63 +1825,132 @@ class SuiteRun:
     report_dir: Path             # 本側證據根目錄（adapter 保證所有引擎產出都在這裡）
     identity: Mapping[str, Any]  # 實際受測身分（自引擎報告讀出）
     notes: tuple[str, ...]
-def run_side(m: AbManifest, side: AbSide, inst: Instance, *, run: Runner, spawn: Spawner, now: Callable[[], str]) -> SuiteRun
-    # 依 m.suite.adapter 分派到下列三個模組
+def run_side(m: AbManifest, side: AbSide, inst: Instance, *, run: Runner, spawn: Spawner, now: Callable[[], str],
+             probe: ReleaseProbe, not_before: int | None = None,
+             clock: Callable[[], float] = time.monotonic) -> SuiteRun
+    # not_before：2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項；原樣交給 leaked-daemon 掃描，Task 6 傳入，未傳為 None
+    # clock：單調時鐘；Task 6 使用預設值。run_side 一進入就取 started_at，涵蓋建目錄、讀 cases.yaml、adapter、檢查及 endpoints 收尾
+    # probe 必填，不退回 default_probe()；依 m.case_ids 各案在 cases.yaml 的 suite 分派（裁決第 4、12 項）
+    # 一般 Exception → INFRA_ERROR（notes 記例外型別與訊息）；若已有已核對產品 FAIL 則維持 FAIL；KeyboardInterrupt／SystemExit 往外拋
+    # endpoints.json 寫完後再次檢查 deadline；逾時或 clock 無效時 PASS→INFRA_ERROR，既有 FAIL 與 INFRA_ERROR 保持
+def release_match_paths(m: AbManifest, side: AbSide) -> tuple[str, ...]
+    # 第一項固定為 str(side.daemon_exe)；其後依序為 cli_exe 的 realpath、components.daemon.entry 中的腳本與直譯器（存在者）
+    # T6 呼叫 snapshot_from_endpoints 時與 5B 的 leaked-daemon 掃描共用
 def verify_run_identity(m: AbManifest, side: AbSide, run: SuiteRun, *, expected_trees: Mapping[str, str]) -> list[str]
     # 比對 run.identity 與 side.manifest_doc.components；違規字串：
     # "cli sha256 mismatch"、"daemon implementation mismatch"、"daemon sha256 mismatch"、"cli not pinned"、"release manifest mismatch"、
-    # "deployed content unmeasured"、"deployed content changed during suite"、"deployed tree mismatch"（R5-F4）
+    # "deployed content unmeasured"、"deployed content changed during suite"、"deployed tree mismatch"（R5-F4）、
+    # "run context missing"、"run context mismatch"（R3-01，裁決第 5 項）
     # expected_trees：Task 6 第 2 步凍結的 trees[side.label]（{"bundle_tree_sha256","runtime_tree_sha256"}），必填無預設
-REPORT_ENDPOINTS = "endpoints.json"   # 由 adapter 寫在 report_dir：{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}
+REPORT_ENDPOINTS = "endpoints.json"
+    # 由 adapter 寫在 report_dir：{"endpoints":[…],"device_paths":[…],"lock_paths":[…],
+    #   "ephemeral":{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}}（裁決第 3 項）
 
-# l15_functest.py
-def run(m, side, inst, *, run, spawn, now) -> SuiteRun
-# l2_regression.py
-def run(m, side, inst, *, run, spawn, now) -> SuiteRun
-# l3_realhw.py
-def run(m, side, inst, *, run, spawn, now) -> SuiteRun
+# l15_functest.py（5B-1）
+def run(m, side, inst, *, run, spawn, now, probe, case_ids, started_at: float | None = None) -> SuiteRun
+    # started_at=None 時由 adapter 自行取 clock()，供直接呼叫測試；run_side 傳入其入口時刻
+# l2_regression.py、l3_realhw.py（5B-3）
+def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 ```
 
 各 adapter 行為：
-- **L1.5 的 docker 兩容器拓樸（OD-15）**：`m.dut.kind == "docker"` 時可改用 P2 Task 17 的 `tools/docker/compose.l15.yaml`（`serialwrap` ⇄ bridge ⇄ `dut-sim`，假 COM 為 socat PTY pair，`SERIALWRAP_BY_ID_DIR` 指向只放假 by-id 的 sandbox），以 `scripts/docker/run-l15.sh` 執行同一批案例；兩側都必須同為 docker 拓樸且 `image_digest` 記入 manifest（`docker_without_digest` 規則照舊），報告寫 `evidence_layer:"L1.5-docker"`，僅可滿足允許該模式的其他 L1.5 項，**不能滿足 `S3-L15-RELEASE-AB-WINDOWS` 原生 COM 出口**。該出口逐案依 R12-01 核實，不需 COM 案的合法傳輸仍照凍結映射驗證，docker 前置不取代此出口。
-- **L1.5（`l15_functest`）**：`run([sys.executable, repo/"func-test/runner.py", "--mode", "bridge", "--dut-mode", <docker 時 "docker" 否則 "local-process">, "--report-dir", report_dir, "--selftest-report", m.suite.selftest_report.path, *case 選擇旗標, *extra_args], env=inst.env, timeout=m.suite.timeout_s)`；rc 0 且完整逐案報告全綠→PASS；rc 0／1 且有 T7 規則可核對的逐案 FAIL→FAIL（受測身分仍須 T6 驗證）；rc 1 但無充分逐案 FAIL、其他退出碼或逾時→INFRA_ERROR。rc 與產品證據分開保存；已有產品／安全 FAIL 時，即使其他完整性或清理問題令 suite.status 為 INFRA_ERROR，T7／T6 仍保全該失敗並優先判 FAIL。之後四項檢查（任一不符→INFRA_ERROR，notes 列出）：(1) leaked-daemon 掃描——以 Task 4 `pids_by_exe([side.daemon_exe, side.cli_exe 的 realpath, 及 entry 腳本])` 為空；(2) 每個 `<case>/<mode>/<n>/bridge-manifest.json` 的 `closed_cleanly is True` 且 `failure is None`；(3) 每個 case 的 `wire.ndjson` 中 `dut_generation` 只出現 1（該 case 宣告 DUT restart／reboot 的除外：`cases.yaml` 的 case 屬性決定），即 DUT 為每 case 全新；(4) 收集所有 `manifest.json.transport.port_id`／daemon socket 路徑寫入 `report_dir/endpoints.json` 供 Task 4 `snapshot_from_endpoints`。`identity`：所有 case `manifest.json.artifacts` 必須一致，取 `cli.sha256`、`daemon.implementation`、`daemon.sha256`、`daemon.tree_sha256`、`release_manifest_sha256`、`transport.mode`、`tool.tree_sha256`。
-- **L2（`l2_regression`）**：從 `m.suite.testbed_template` 產生本側 `inst.root/testbed.yaml`（只覆寫 `serialwrap_exe=side.cli_exe`、`bench_lock_path`；其他鍵原樣）；記錄 `<TestPilot 報告根>/` 下既有 `tp-*` 清單；`run(["testpilot","run","serialwrap_regression","--testbed",testbed, *case 選擇旗標, *extra_args], env=inst.env, timeout=...)`；結束後找出**新出現且唯一**的 `tp-*` 目錄（0 或 >1 個 → INFRA_ERROR `"testpilot report dir ambiguous"`），整個複製到 `report_dir/testpilot/`。status 依 `report.json` 逐案判定交給 Task 7（rc 只作 INFRA 判斷：非 0 且無 report.json → INFRA_ERROR）。`identity`：`report.json.meta.cli_identity`（`resolved`、`sha256`、`pinned`）與 preflight 記錄的 `daemon status.version`。
-- **L3（`l3_realhw`）**：依 P2 Task 15 README 的固定程序：(1) 從 `m.suite.realhw_config_template` 產生 `inst.root/realhw-config.json`（覆寫 `serialwrap_exe`、`endpoint=m.endpoint`、`bench_lock_path`）；(2) 監管檢查——`[cli,"supervision-mode"]` stdout 必須為 `on-demand`，且 `[cli,"service","status"]` 回報無已註冊監管（Linux 無 systemd unit 啟用；Windows 另以 `schtasks /Query /TN serialwrap*` 確認無工作），否則 `HARNESS_FAILURE_RETENTION_UNVERIFIED`；全部 RPC 類 CLI 呼叫（`daemon`／`session`／`cmd`）與引擎設定皆帶明確 `--endpoint m.endpoint`，使 SC-18 首次需求自動啟動不觸發（死掉的 daemon 不會被 worker 下一個命令救活）；(3) `spawn([sys.executable,"-m","realhw.acceptance.observer","--serialwrap-exe",side.cli_exe,"--boards",",".join(m.dut.boards),"--interval-s",str(workload.observer_interval_s),"--out",report_dir/"observer.ndjson"])`（`m.platform=="windows"` 另加 `"--excl-dir",report_dir/"excl","--excl-probe-interval-s",str(workload.windows_excl_probe_interval_s)`）；(3a) Windows：`run([sys.executable,"-m","realhw.acceptance.winexcl","handoff","--phase","pre","--serialwrap-exe",side.cli_exe,"--boards",…,"--observer-header",report_dir/"observer.ndjson","--excl-dir",report_dir/"excl"])`，exit 0 才進 (4)；exit 1（`violated`）→ 不跑 (4)、證據照存並直接執行 (7)，由 gate 判 `safety_double_holder` FAIL；exit 4 → `INFRA_ERROR`（不得跳過 pre 直接長跑）（P2 Task 15 Windows 獨占證據契約，R1-F7）；(4) `run([sys.executable,"-m","realhw","--config",cfg,"--tier",m.suite.tier,"--report-dir",report_dir/"realhw", *extra_args], timeout=m.suite.timeout_s)`；(4a) Windows：同 (3a) 但 `--phase post`，結果照存（判定交給 gate）；(5) 停止 observer（terminate→wait 10 s→kill）；(6) 複製 daemon `wal_path` 所在目錄到 `report_dir/wal/`；(7) `run([sys.executable,"-m","realhw.acceptance.gate","--report-dir",report_dir/"realhw","--case-dir",<lr-mixed case dir>,"--acceptance",m.acceptance.path,"--platform",m.platform,"--mode","baseline" if side.role=="baseline" else "candidate","--observer",…,"--wal-dir",…,("--baseline-gate",<A 側 release-gate.json>) 僅 B 側,("--excl-evidence",report_dir/"excl") 僅 Windows,"--out",report_dir/"release-gate.json"])`。gate exit 0／1／4／5 皆屬正常完成（判定交給 Task 7），其他 → INFRA_ERROR。`identity`：`report.json.meta.cli_identity` 與 `release-gate.json.run.{cli_identity,daemon_version}`；報告記錄 `"explicit_endpoint": m.endpoint`、`"supervisor_absent": true`。`m.suite.tier` 不是 `longrun`（例如 `p0,p1,remote`）時跳過 (3)、(3a)、(4a)、(6)、(7)，供 `S3-L3-P0P1-REMOTE-*` 以 `evidence ingest --kind realhw-report` 登錄。
-- `verify_run_identity`：`identity.cli.sha256 != components.cli.sha256` → `"cli sha256 mismatch"`；L1.5 的 `daemon.implementation` 或 `daemon.sha256`（Rust：等於 `components.daemon.launcher.sha256`；Python：`daemon.tree_sha256` 等於 `components.daemon.package.tree_sha256`）不符 → 對應字串；L2／L3 `pinned is not True` → `"cli not pinned"`；`release_manifest_sha256`（有記錄時）≠ `side.release_manifest.sha256` → `"release manifest mismatch"`。**實際部署內容（R5-F4）**：`identity.deployed_content` 為 suite 產生端自己的量測（L1.5 取所有 case run 的 `manifest.json.artifacts.deployed_content`、L2／L3 取 `report.json.meta.deployed_content`，adapter 原樣放入 `identity`，L1.5 為各 run 的清單）；任一 start／end 缺漏、`error` 非 None 或 digest 為 None → `"deployed content unmeasured"`；同一 bracket 的 start 與 end（或 L1.5 各 run 之間）`bundle_tree_sha256`／`runtime_tree_sha256` 不同 → `"deployed content changed during suite"`；與 `expected_trees` 不同 → `"deployed tree mismatch"`（L2／L3 的 `activate_argv` 可能把 bundle 安裝到另一個 `versions/<v>/` 目錄再執行，`side.bundle_dir` 的指紋不能代表那份安裝；旁載檔只在這裡現形）。
+- **L1.5 的 docker 兩容器拓樸（OD-15）**：作廢。L1.5 docker 的 A/B 只用 D1，見上方裁決第 2 項；`scripts/docker/run-l15.sh` 與 `tools/docker/compose.l15.yaml` 維持單側 Rust 前置。D1 的報告仍不能滿足 `S3-L15-RELEASE-AB-WINDOWS` 原生 COM 出口，該出口逐案依 R12-01 核實。
+- **L1.5（`l15_functest`，5B-1；2026-12-01 裁決第 2、3、5、6、8、11 項）**：
+  - **呼叫**：`run_side` 在建立 report_dir 或讀取 cases.yaml 前取得 `started_at=clock()`，並傳給 adapter；adapter 以 `deadline = started_at + m.suite.timeout_s` 計算期限。直接呼叫 adapter 且 `started_at=None` 時，由 adapter 取時鐘。對 `case_ids` 中每個 bridge 案（`tests/acceptance/cases.yaml` 的 suite 為 `func-test` 或 `l15-scenario`）依序呼叫
+    `run([sys.executable, repo/"func-test/runner.py", "--mode", "bridge", "--dut-mode", <docker 時 "docker" 否則 "local-process">, *(["--dut-image", m.dut.image_digest] if docker), "--report-dir", report_dir, "--selftest-report", m.suite.selftest_report.path, "--case", case_id, *(["--scenarios"] if suite == "l15-scenario"), *allowed_extra_args], env=inst.env ∪ {"SW_STAGE3_RUN_CONTEXT": <m.candidate_context 的絕對路徑>}, timeout=remaining)`。
+    - `allowed_extra_args` 只接受 `--verbose` 與 `-v`。任何其他 token（含 runner 選項、`--name=value`、argparse 縮寫及非選項 token）都必須在第一次 func-test 呼叫前拒絕整個 suite，status 為 `INFRA_ERROR`，notes 記 `unsupported func-test extra argument: <token>`；仍寫出 endpoints.json。
+    - 每次 func-test 或 docker 查詢前取 `remaining = min(m.suite.timeout_s - 子程序 elapsed 累計, deadline - clock())`。`remaining <= 0` 時不呼叫，notes 記 `suite timeout`；傳給 runner 的 timeout 為 `remaining`。endpoints.json 寫出後作最後期限檢查；`clock() > deadline` 記 `suite timeout`，clock 無效或檢查拋一般例外記 `suite timeout clock is invalid`。PASS 轉 INFRA，既有 FAIL 保持 FAIL。
+    - `report_dir` 為 `inst.report_dir` 對 adapter 起始 cwd 解析後的絕對路徑，並以相同絕對路徑傳給 func-test。`timeout_s` 是整個 suite 的上限，不是每案上限；同時以子程序 elapsed 累計與單調時鐘截止時間計算。
+    - 每次呼叫後，把 root 的 func-test-report.json 移到 `<report_dir>/<case_id>/func-test-report.json`。
+  - **逐案判定**（讀保存的 root 報告，不依 rc）：
+    - 報告缺檔、不可解析、`complete` 不是 True，或 `results` 為空、不是全屬該 case → 該案 INFRA；但可解析的 `results` 若含該案 `FAIL`，仍逐筆核對產品失敗。
+    - PASS 與 FAIL 共用單筆 result→run 核對：`case_id` 必須相符、`mode == "bridge"`、`run_index` 必須是非 bool 的非負 int，`evidence_dir` 解析後恰等於 `<report_dir>/<case_id>/bridge/<run_index>`，且 run 目錄名恰為 `str(run_index)`（不接受前導零）。run 需有可解析 JSON object 的 `manifest.json`，其 `case_id` 與 `mode == "bridge"` 必須相符。PASS 證據不可核對時記 `func-test PASS evidence is not verifiable` 並判 INFRA；FAIL 證據不可核對時記 `func-test FAIL evidence is not verifiable` 並判 INFRA，只有可核對 FAIL 才保全為產品 FAIL。
+    - `<report_dir>/<case_id>`、`bridge`、run 目錄與 `manifest.json` 均不得為 symlink；report_dir 本身及其上層 symlink 不限制。列舉 run 時遇到 symlink、非正規名稱或非目錄項目即判 INFRA，避免證據跳到 report_dir 外或另一案例。
+    - `complete == True` 時，results 的 `run_index` 不得重複，其集合必須恰等於共用 run 列舉函式在 `<report_dir>/<case_id>/bridge/` 找到的實際項目；缺 run、多 run、未引用 run、重複引用或非目錄／非正規項目皆判 INFRA。func-test 在 bridge 下只建立 `<run_index>` 目錄，沒有其他合法同層項目。已有可核對 FAIL 時，以上 INFRA 不降級 FAIL。
+    - `complete != True` 時不要求 results 集合等於所有實際 run，也不因重複 index 單獨判 INFRA；仍逐筆套用同一個 PASS／FAIL 證據核對，並依報告不完整規則判 INFRA，已核對 FAIL 保持 FAIL。
+    - repeat 報告按所有結果合併：全部 `PASS` 才通過；任一可核對 `FAIL` 即保全產品失敗；任一 `SKIP` 或 `INSUFFICIENT_EVIDENCE` 判 INFRA，即使另有可核對 FAIL，suite status 仍為 `FAIL`。
+    - 每筆 result 開始核對前先驗證 `verdict` 是字串且屬 func-test 的 `{PASS, FAIL, SKIP, INSUFFICIENT_EVIDENCE}`；不符合時一律記 `func-test result has an invalid verdict` 並令該案 INFRA，後續只使用驗證後的值。任何位置的可核對 FAIL 仍使結果為 FAIL；沒有可核對 FAIL 時，非法 verdict 為 INFRA。
+    - `SKIP` → 必要案例被 SKIP 一律 INFRA，notes 記 `"required case skipped: <id>"`。
+    - rc 只用於一致性檢查：全 `PASS` 需 rc=0；含 `FAIL` 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA；已核對 FAIL 仍保全。elapsed 以共用安全轉換核對：bool、非數值、溢位、非有限或負值均無效；案例迴圈與 docker 查詢共用。
+    - 單筆 result 證據核對或其後判定遇一般例外時，收斂為含例外型別與訊息的 INFRA note；若此前已核對到 FAIL，仍回傳該 FAIL。案例處理或最後狀態組裝遇一般例外時，收斂為 `<階段>: <型別>: <訊息>` notes、停止後續案例；已有可核對 FAIL 時 status 維持 FAIL。KeyboardInterrupt 與 SystemExit 照舊往外拋。
+  - **suite 狀態**：
+    - 有任一可核對的產品 FAIL → `FAIL`。即使其他案例或檢查為 INFRA，T7／T6 仍保全該失敗並優先判 FAIL。
+    - 否則有任一 INFRA → `INFRA_ERROR`。
+    - 否則 `PASS`。
+    - rc 與產品證據分開保存。
+  - **之後的檢查**（任一不符即 `INFRA_ERROR`，notes 列出；已有產品 FAIL 時 status 仍為 FAIL，notes 照記）：
+    1. leaked-daemon：`probe.scan_by_exe(release_match_paths(m, side), not_before=not_before)` 的 `pids` 必須為空。None 或不合法記 `"leaked daemon unknown"`，有 pid 記 `"leaked daemon"`。
+       - 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：被排除的程序逐筆記入 notes：`leaked daemon scan excluded: pid=<pid> comm=<comm> starttime=<ticks>`。這些是稽核紀錄，不影響 status；其餘 notes 照舊使 status 為 `INFRA_ERROR`。
+    2. 每個 `<case>/bridge/<n>/bridge-manifest.json` 都必須 `closed_cleanly is True` 且 `failure is None`。
+    3. `dut_generation`：依裁決第 8 項。
+    4. docker：每個 run 的 `manifest.json.dut.image_id == m.dut.image_digest`，且 `sw-dut-<run_id>-g*` 容器查無（裁決第 2 項）。
+    5. 寫出 endpoints.json（裁決第 3 項）。Linux local-process 沒有持久資源，三個鍵為空清單；每案 socket 與 lock 列入 `ephemeral`。
+  - **`identity`**：
+    - 各 run 的 manifest.json 只比對下列欄位：`artifacts.cli.sha256`、`artifacts.daemon.implementation`、`artifacts.daemon.sha256`、`artifacts.daemon.package_tree_sha256`、`artifacts.release_manifest_sha256`、`transport.mode`、`tool.tree_sha256`。不比整個物件，因為 `deployed_content` 含 `measured_at` 與 `daemon_live` 的 pid。
+    - 這些欄位在各 run 間不一致即 INFRA。
+    - `deployed_content` 依 R5-F4 放各 run 的清單，`stage3_context.sha256` 也放各 run 的清單。
+- **L2（`l2_regression`，5B-3；紅燈前依裁決第 7 項改寫）**：從 `m.suite.testbed_template` 產生本側 `inst.root/testbed.yaml`（只覆寫 `serialwrap_exe=side.cli_exe`、`bench_lock_path`；其他鍵原樣）；記錄 `<TestPilot 報告根>/` 下既有 `tp-*` 清單；`run(["testpilot","run","serialwrap_regression","--testbed",testbed, *case 選擇旗標, *extra_args], env=inst.env, timeout=...)`；結束後找出**新出現且唯一**的 `tp-*` 目錄（0 或 >1 個 → INFRA_ERROR `"testpilot report dir ambiguous"`），整個複製到 `report_dir/testpilot/`。status 依 `report.json` 逐案判定交給 Task 7（rc 只作 INFRA 判斷：非 0 且無 report.json → INFRA_ERROR）。`identity`：`report.json.meta.cli_identity`（`resolved`、`sha256`、`pinned`）與 preflight 記錄的 `daemon status.version`。
+- **L3（`l3_realhw`，5B-3；紅燈前依裁決第 7、9 項改寫，長跑步驟 (3)、(3a)、(4a)、(6)、(7) 不實作）**：依 P2 Task 15 README 的固定程序：(1) 從 `m.suite.realhw_config_template` 產生 `inst.root/realhw-config.json`（覆寫 `serialwrap_exe`、`endpoint=m.endpoint`、`bench_lock_path`）；(2) 監管檢查——`[cli,"supervision-mode"]` stdout 必須為 `on-demand`，且 `[cli,"service","status"]` 回報無已註冊監管（Linux 無 systemd unit 啟用；Windows 另以 `schtasks /Query /TN serialwrap*` 確認無工作），否則 `HARNESS_FAILURE_RETENTION_UNVERIFIED`；全部 RPC 類 CLI 呼叫（`daemon`／`session`／`cmd`）與引擎設定皆帶明確 `--endpoint m.endpoint`，使 SC-18 首次需求自動啟動不觸發（死掉的 daemon 不會被 worker 下一個命令救活）；(3) `spawn([sys.executable,"-m","realhw.acceptance.observer","--serialwrap-exe",side.cli_exe,"--boards",",".join(m.dut.boards),"--interval-s",str(workload.observer_interval_s),"--out",report_dir/"observer.ndjson"])`（`m.platform=="windows"` 另加 `"--excl-dir",report_dir/"excl","--excl-probe-interval-s",str(workload.windows_excl_probe_interval_s)`）；(3a) Windows：`run([sys.executable,"-m","realhw.acceptance.winexcl","handoff","--phase","pre","--serialwrap-exe",side.cli_exe,"--boards",…,"--observer-header",report_dir/"observer.ndjson","--excl-dir",report_dir/"excl"])`，exit 0 才進 (4)；exit 1（`violated`）→ 不跑 (4)、證據照存並直接執行 (7)，由 gate 判 `safety_double_holder` FAIL；exit 4 → `INFRA_ERROR`（不得跳過 pre 直接長跑）（P2 Task 15 Windows 獨占證據契約，R1-F7）；(4) `run([sys.executable,"-m","realhw","--config",cfg,"--tier",m.suite.tier,"--report-dir",report_dir/"realhw", *extra_args], timeout=m.suite.timeout_s)`；(4a) Windows：同 (3a) 但 `--phase post`，結果照存（判定交給 gate）；(5) 停止 observer（terminate→wait 10 s→kill）；(6) 複製 daemon `wal_path` 所在目錄到 `report_dir/wal/`；(7) `run([sys.executable,"-m","realhw.acceptance.gate","--report-dir",report_dir/"realhw","--case-dir",<lr-mixed case dir>,"--acceptance",m.acceptance.path,"--platform",m.platform,"--mode","baseline" if side.role=="baseline" else "candidate","--observer",…,"--wal-dir",…,("--baseline-gate",<A 側 release-gate.json>) 僅 B 側,("--excl-evidence",report_dir/"excl") 僅 Windows,"--out",report_dir/"release-gate.json"])`。gate exit 0／1／4／5 皆屬正常完成（判定交給 Task 7），其他 → INFRA_ERROR。`identity`：`report.json.meta.cli_identity` 與 `release-gate.json.run.{cli_identity,daemon_version}`；報告記錄 `"explicit_endpoint": m.endpoint`、`"supervisor_absent": true`。`m.suite.tier` 不是 `longrun`（例如 `p0,p1,remote`）時跳過 (3)、(3a)、(4a)、(6)、(7)，供 `S3-L3-P0P1-REMOTE-*` 以 `evidence ingest --kind realhw-report` 登錄。
+- `verify_run_identity`：`identity.cli.sha256 != components.cli.sha256` → `"cli sha256 mismatch"`；L1.5 兩側都比 `artifacts.daemon.sha256 == components.daemon.launcher.sha256`，不符 → `"daemon sha256 mismatch"`；預期 rust、實際不是 rust → `"daemon implementation mismatch"`（裁決第 6 項）；L2／L3 `pinned is not True` → `"cli not pinned"`；`release_manifest_sha256` ≠ `side.release_manifest.sha256` → `"release manifest mismatch"`（L1.5 必填，缺值同判；L2／L3 有記錄時比對）；L1.5 任一 run 缺 `stage3_context` → `"run context missing"`，SHA 或內容與 `m.candidate_context` 不同 → `"run context mismatch"`。**實際部署內容（R5-F4）**：`identity.deployed_content` 為 suite 產生端自己的量測（L1.5 取所有 case run 的 `manifest.json.artifacts.deployed_content`、L2／L3 取 `report.json.meta.deployed_content`，adapter 原樣放入 `identity`，L1.5 為各 run 的清單）；任一 start／end 缺漏、`error` 非 None 或 digest 為 None → `"deployed content unmeasured"`；同一 bracket 的 start 與 end（或 L1.5 各 run 之間）`bundle_tree_sha256`／`runtime_tree_sha256` 不同 → `"deployed content changed during suite"`；與 `expected_trees` 不同 → `"deployed tree mismatch"`（L2／L3 的 `activate_argv` 可能把 bundle 安裝到另一個 `versions/<v>/` 目錄再執行，`side.bundle_dir` 的指紋不能代表那份安裝；旁載檔只在這裡現形）。
 
 **Steps:**
 
-- [ ] **Step 1：寫失敗測試**（haiku）`tests/test_stage3_suites.py`（`pytestmark = [core_portable, memory_only]`），以 `fakes_suites` 透過 `RecordingRunner.on` 產生引擎輸出：
+- [ ] **Step 1：寫失敗測試**：由協調者（Claude）先提交紅燈測試，各子 PR 交付自己那幾列。5B-1 為 `tests/test_stage3_suites.py`、`tests/test_stage3_suites_posix.py`、`tests/test_stage3_suites_producers.py`、`tests/test_stage3_ab_diff.py`，以 `fakes_suites` 透過 `RecordingRunner.on` 產生引擎輸出；被測模組的 import 放在測試函式內，讓紅燈逐案失敗。「子 PR」欄標出每列由哪個子 PR 交付；5B-2～5B-4 紅燈前可依裁決補列，不得刪減既有列的驗收。
 
-| 測試名 | 斷言 |
-|---|---|
-| `test_l15_passes_artifact_env_and_report_dir` | functest 呼叫的 env 含兩側各自的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE`，argv 含 `--report-dir <inst.report_dir>` |
-| `test_l15_identity_mismatch_detected` | 替身 functest 一律寫 Python 基線身分（模擬兩側都跑到預設 Python）→ B 側 `verify_run_identity` 含 `"daemon implementation mismatch"` |
-| `test_l15_rc_does_not_create_product_failure` | 分別設定 rc=1＋完整逐案 PASS、rc=1＋缺報告，皆 INFRA_ERROR 且無產品失敗來源；明示 `b_product_fail_rounds` 才產生可歸屬 B 的逐案 FAIL 與原始檔，rc=0／1 均保全，`failure_sources` 可逐筆核對。rc／產品證據兩個參數不得互相偷改 |
-| `test_l15_unclean_bridge_is_infra` | 某 case `bridge-manifest.json.closed_cleanly=false` → `status == "INFRA_ERROR"` |
-| `test_l15_reused_dut_is_infra` | 某 case `wire.ndjson` 出現 `dut_generation: 2` 且該 case 未宣告 restart → INFRA_ERROR |
-| `test_l15_leaked_daemon_is_infra` | FakeProbe `by_exe` 回 `(91,)` → INFRA_ERROR、notes 含 `leaked daemon` |
-| `test_l15_writes_endpoints_json` | `report_dir/endpoints.json` 存在且列出 case 的 socket 路徑 |
-| `test_l2_copies_new_tp_dir` | 替身在 `regression-reports/` 新建 `tp-1`（既有 `tp-0`）→ `report_dir/testpilot/report.json` 存在，且 `tp-0` 未被複製 |
-| `test_l2_ambiguous_tp_dir` | 新建兩個 `tp-*` → INFRA_ERROR `"testpilot report dir ambiguous"` |
-| `test_l2_testbed_pins_side_exe` | 產生的 `testbed.yaml` 的 `serialwrap_exe == str(side.cli_exe)`，其餘鍵與模板相同 |
-| `test_l3_runs_observer_engine_wal_gate_in_order` | 呼叫序：`supervision-mode` → `service status` → observer spawn → `realhw` → observer terminate → gate；B 側 gate argv 含 `--baseline-gate` 指向 A 側檔案；`m.platform=="linux"` 時 argv 皆不含 `winexcl`／`--excl-dir`／`--excl-evidence` |
-| `test_l3_windows_exclusive_evidence_steps`（R1-F7） | `m.platform=="windows"`：呼叫序為 observer spawn（argv 含 `--excl-dir <report>/excl` 與 `--excl-probe-interval-s 300`）→ `winexcl handoff --phase pre` → `realhw` → `winexcl handoff --phase post` → observer terminate → gate（argv 含 `--excl-evidence <report>/excl`）；pre exit 4 → 結果 `INFRA_ERROR` 且 `realhw` 未被呼叫；pre exit 1 → `realhw` 未被呼叫、gate 仍被呼叫 |
-| `test_l3_explicit_endpoint_everywhere` | 所有 `daemon`／`session`／`cmd` 類 `cli` 呼叫 argv 含 `--endpoint m.endpoint`；`realhw-config.json.endpoint == m.endpoint` |
-| `test_l3_supervisor_present_refused` | `service status` 回已註冊 unit → `HARNESS_FAILURE_RETENTION_UNVERIFIED`，不執行 realhw |
-| `test_l3_unpinned_cli_mismatch` | `report.json.meta.cli_identity.pinned=false` → `verify_run_identity` 含 `"cli not pinned"` |
-| `test_suite_deployed_tree_sideload_detected`（R5-F4，failing-first） | `b = make_bundle(...)`、`expected = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(b), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(b)}`；替身 activate 把 b 複製到 `inst.root/"versions"/"v"` 並加寫 `bin/version.dll`（manifest、`bin/serialwrap` 位元組不變），替身 realhw 以 P2 `realhw.deployed_content.measure(<該安裝>/bin/serialwrap)` 寫 `meta.deployed_content` → `verify_run_identity(m, side, suite, expected_trees=expected) == ["deployed tree mismatch"]`（`cli sha256`／`release manifest` 皆相符，不產生其他字串）；同法對 L1.5（`manifest.json.artifacts.deployed_content`）與 L2（TestPilot `report.json.meta.deployed_content`）各一次得相同結果；未加旁載檔 → `[]` |
-| `test_suite_deployed_content_missing_or_unstable`（R5-F4） | `meta.deployed_content` 鍵刪除、`start.error=="unresolved"`、或 `end` 為 None → 含 `"deployed content unmeasured"`；start 與 end 的 `bundle_tree_sha256` 不同（suite 期間有人加檔）→ 含 `"deployed content changed during suite"`；L1.5 兩個 case run 的 tree 不同 → 同一字串；`verify_run_identity(m, side, suite)` 未傳 `expected_trees` → `TypeError` |
-| `test_windows_loader_adapter_measurement_chain` | 覆蓋穩定入口／版本根與 L1.5／L2／L3 adapter，正常時 CLI／daemon component、前後 tree、原始報告／source_ref 全對應當側 artifact；錯複本／偽 sidecar／換版本／旁載檔／未宣告 daemon 都拒絕。本 Task 不呼叫 ingest；T14B 以同一批可重建情境補完整登錄正反例 |
-| `test_all_runner_reports_match_frozen_required_set` | 逐案表的 bridge／contract-blackbox／rust-l1／native／TestPilot／realhw 合併集合等於該出口 frozen required；每案可追溯至 runner、artifact 與原始檔；缺 runner／一案／remote、重複或錯 artifact 均拒絕，不以工具自測充產品報告 |
-| `test_windows_l15_adapter_preserves_actual_transport`（R12-01） | 完整 case ID／正確 artifact／輪次，原始 runner 實際回報需 COM 案為 docker／pty、缺 transport 或只有外層 Windows → 身分核對拒絕，不以 manifest 預定值回填；原生 pair／OD-08 核准實體替代的 context、backend 開埠／port_id 及來源相符才通過，不需 COM 案依映射。合成替身只驗接線，a250113 在 M4R 回收兩側真實開埠證據；另有可信 FAIL 時保全原失敗 |
-| `test_adapter_reports_follow_t7b_observation_contract` | 本 Task adapter 實際產生的 L1.5 各來源報告交已完成的 T7B loader／diff，完整相同觀測可比較，錯 artifact／缺觀測／逐案 FAIL 均保留正確結果與來源；不只驗兩份手寫 fixture 相同 |
-| `test_l3_p0p1_tier_skips_gate` | `tier="p0,p1,remote"` → 無 observer、無 gate 呼叫 |
+| 測試名 | 子 PR | 斷言 |
+|---|---|---|
+| `test_l15_passes_artifact_env_and_report_dir`、`test_l15_report_dir_is_absolute_across_child_working_directory` | 5B-1 | 每個 bridge 案一次呼叫，argv 含 `--case <id>`（scenario 案另含 `--scenarios`）與 adapter cwd 解析後的絕對 `--report-dir`；即使 func-test cwd 不同，報告仍落在同一處；env 含該側的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE` 與 `SW_STAGE3_RUN_CONTEXT`，`inst.env` 本身未被修改；timeout 依子程序 elapsed 與 suite 入口 deadline 取剩餘值 |
+| `test_l15_root_report_preserved_per_case` | 5B-1 | 兩案各自的 root 報告保存在 `<report_dir>/<case_id>/func-test-report.json`，內容互不覆蓋；T7B `load_case_runs` 讀到的案例集合恰為所跑的案例 |
+| `test_l15_verdict_from_report_not_rc` | 5B-1 | rc=1＋報告全 PASS → INFRA_ERROR（rc 與報告不一致，fail closed）；rc=0＋有可核對 FAIL → FAIL；必要案例 SKIP → INFRA_ERROR 且 notes 含 `required case skipped`；INSUFFICIENT_EVIDENCE、報告缺檔、`complete` 為 False、`results` 含其他案 → INFRA_ERROR；rc=3 或逾時 → 該案 INFRA |
+| `test_l15_rejects_unsupported_extra_args_before_functest`、`test_l15_allows_verbose_extra_args_verbatim` | 5B-1 | 只允許 `--verbose`／`-v`；各種其他 token 在任何 func-test 前使 suite INFRA_ERROR、notes 記拒絕 token、零案例呼叫且仍有 endpoints.json；允許 token 原樣進 argv |
+| `test_l15_incomplete_repeat_timeout_preserves_completed_iteration_verdict` | 5B-1 | 第一 iteration 為可核對 FAIL、第二 iteration 逾時且報告 `complete:false` → FAIL 並記逾時；第一 iteration PASS、第二 iteration 逾時 → INFRA_ERROR |
+| `test_l15_complete_repeat_aggregates_all_iteration_verdicts` | 5B-1 | 多筆全 PASS → PASS；含可核對 FAIL → FAIL；含 SKIP／INSUFFICIENT_EVIDENCE → INFRA，另有可核對 FAIL 時仍為 FAIL |
+| `test_l15_pass_requires_verifiable_result_run`、`test_l15_complete_report_missing_or_mismatched_manifest_is_infra`、`test_l15_pass_manifest_identity_must_match_result_case` | 5B-1 | PASS 的 run_index／evidence_dir 不存在、mode 不為 bridge、index 為 bool／負數／字串、run 名帶前導零，或 manifest 缺少／case_id 或 mode 不符 → INFRA_ERROR，notes 記 PASS evidence 不可核對 |
+| `test_l15_complete_report_requires_one_to_one_run_set`、`test_l15_complete_report_rejects_non_directory_bridge_item`、`test_l15_repeat_passes_with_exact_one_to_one_evidence` | 5B-1 | complete=true 的結果不得重複引用，且 index 集合恰與 bridge 底下實際 run 項目相同；少 run、多出未引用 run、非目錄項目 → INFRA_ERROR；多筆全 PASS 且一對一 → PASS |
+| `test_l15_fail_requires_exact_existing_case_run_evidence`、`test_l15_verified_fail_survives_invalid_pass_run_reference` | 5B-1 | PASS 與 FAIL 共用單筆證據判定；FAIL 的 evidence_dir 指向不存在 run 或 manifest、其他案例、report_dir 外或帶前導零 → 該筆不可核對；另有可核對 FAIL 時仍維持 FAIL |
+| `test_l15_result_evidence_rejects_symlink_paths`（`tests/test_stage3_suites_posix.py`） | 5B-1 | bridge 指向 report_dir 外、run 指向另一案例、manifest.json 或 case 目錄為 symlink 時，PASS 與 FAIL 都不可核對並判 INFRA_ERROR；FAIL 報告不完整時也不得被認成產品 FAIL |
+| `test_l15_verified_complete_fail_survives_runner_infra_paths`、`test_l15_second_case_overflowing_elapsed_preserves_first_product_fail`、`test_l15_second_case_verdict_exception_preserves_first_product_fail`、`test_l15_late_inspection_exception_preserves_first_product_fail` | 5B-1 | 已核對 FAIL 遇 runner 例外、缺 command result、elapsed 溢位、後續 `_case_verdict`／identity／release_match_paths 例外仍為 FAIL，notes 保留階段、例外型別與訊息；停止後續案例 |
+| `test_l15_repeat_invalid_verdict_preserves_verified_fail`、`test_l15_repeat_invalid_verdict_without_verified_fail_is_infra`、`test_l15_repeat_verification_exception_preserves_verified_fail`、`test_l15_repeat_verification_exception_without_verified_fail_is_infra` | 5B-1 | 每筆 verdict 先驗證型別與合法值；array／object、None、數字及未知字串都記 `func-test result has an invalid verdict`。非法值在可核對 FAIL 前或後均維持 FAIL；下一筆 `_result_run_is_verifiable` 拋一般例外也保全此前 FAIL；沒有可核對 FAIL 時上述非法值或例外均為 INFRA。KeyboardInterrupt／SystemExit 照舊往外拋 |
+| `test_l15_run_side_outer_exception_preserves_only_product_fail` | 5B-1 | l15 回傳後外層合併例外：已有產品 FAIL 則維持 FAIL；沒有產品 FAIL 則 INFRA_ERROR |
+| `test_l15_elapsed_validation_rejects_invalid_values`、`test_l15_docker_elapsed_validation_rejects_invalid_values` | 5B-1 | 案例迴圈與 docker 查詢共用 elapsed 安全轉換；bool、非數值、溢位、非有限值與負值一律無效並判 INFRA |
+| `test_l15_clock_deadline_stops_next_case_after_first_case`、`test_l15_clock_deadline_is_checked_after_post_run_inspection`、`test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite` | 5B-1 | 案例間越過 deadline 時不啟動下一案；事後檢查越過 deadline 時一般案為 INFRA、有可核對 FAIL 仍為 FAIL；未逾時 PASS，傳給 runner 的 timeout 等於子程序 elapsed 與 deadline 剩餘值的較小者 |
+| `test_l15_run_side_deadline_starts_before_case_table_load`、`test_l15_run_side_deadline_is_checked_after_endpoints_write`、`test_l15_run_side_deadline_converts_final_clock_exception_to_infra`、`test_l15_adapter_direct_call_without_started_at_keeps_clock_fallback` | 5B-1 | 分派前超時時不呼叫 func-test；endpoints 收尾超時或 clock 無效時 PASS→INFRA、既有 FAIL 維持 FAIL；未超時仍 PASS；直接呼叫 adapter 未傳 started_at 時沿用內部 clock |
+| `test_l15_identity_mismatch_detected` | 5B-1 | 替身 functest 一律寫 Python 基線身分（`functest_identity="python_default"`）→ B 側 `verify_run_identity` 含 `"daemon implementation mismatch"`；A 側在 launcher sha、release manifest 與 tree 都相符時為 `[]` |
+| `test_l15_release_manifest_required` | 5B-1 | L1.5 任一 run 缺 `release_manifest_sha256` 或值不同 → `"release manifest mismatch"` |
+| `test_l15_rc_does_not_create_product_failure` | 5B-1 | 分別設定 rc=1＋完整逐案 PASS、rc=1＋缺報告，皆 INFRA_ERROR 且無產品失敗來源；明示 `b_product_fail_rounds` 才產生可歸屬 B 的逐案 FAIL 與原始檔，rc=0／1 均保全，`failure_sources` 可逐筆核對。rc／產品證據兩個參數不得互相偷改 |
+| `test_l15_unclean_bridge_is_infra` | 5B-1 | 某 case `bridge-manifest.json.closed_cleanly=false` → `status == "INFRA_ERROR"` |
+| `test_l15_reused_dut_is_infra` | 5B-1 | 沒有 logical_reboot 步驟的案例出現 `dut_generation: 2` → INFRA_ERROR；`l15-reboot-min-guard`（scenario 有 1 次 logical_reboot）出現 1、2 → 通過，出現 3 → INFRA_ERROR；generation 不從 1 開始 → INFRA_ERROR |
+| `test_l15_leaked_daemon_is_infra` | 5B-1 | FakeProbe `by_exe` 回 `(91,)` → INFRA_ERROR、notes 含 `leaked daemon`；回 None → notes 含 `leaked daemon unknown`；`pids_by_exe` 收到的第一個路徑為 `str(side.daemon_exe)` |
+| `test_l15_leaked_daemon_scan_uses_not_before` | 5B-1 | 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項。`not_before=12345`、scan 回 `pids=()` 加兩筆 excluded → PASS；probe 收到 12345，match_paths 為 `release_match_paths(m, side)`；notes 逐筆含 `leaked daemon scan excluded: pid=… comm=… starttime=…`。不傳 → probe 收到 None、PASS、沒有 excluded 紀錄 |
+| `test_l15_writes_endpoints_json` | 5B-1 | Linux local-process：三個鍵為空清單，`ephemeral` 列出每案 socket；T4 `snapshot_from_endpoints` 可讀且 `evidence_gaps == ()`；INFRA_ERROR、一般例外與 `KeyboardInterrupt`（往外拋）三條路徑也都寫出；相對路徑或含 `~` 的值不寫入三個鍵 |
+| `test_l15_docker_image_id_and_leftover` | 5B-1 | `dut.kind=="docker"`：argv 含 `--dut-image <image_digest>`；某 run 的 `dut.image_id` 不同 → INFRA_ERROR；docker 查詢回報 `sw-dut-<run_id>-g1` 仍存在 → INFRA_ERROR；docker 呼叫都在全部 functest 呼叫之後 |
+| `test_l15_run_context_verified` | 5B-1 | 報告缺 `stage3_context` → `"run context missing"`；SHA 或內容與 `m.candidate_context` 不同（含只改外層 ID）→ `"run context mismatch"`；相符 → 不產生這兩個字串；`m.candidate_context` 為 None → INFRA_ERROR 且沒有任何 functest 呼叫 |
+| `test_run_side_unsupported_runner_fails_closed` | 5B-1 | `case_ids` 含 contract-blackbox 案 → 該側 INFRA_ERROR、notes 含 `unsupported runner: contract-blackbox`，bridge 案仍照常執行並保存報告，endpoints.json 仍寫出 |
+| `test_run_side_requires_probe` | 5B-1 | 不傳 `probe` → `TypeError`；模組不呼叫 `default_probe()` |
+| `test_l15_real_probe_detects_leaked_daemon`（`tests/test_stage3_suites_posix.py`） | 5B-1 | 以真實 `PosixProbe`：替身 functest 留下一個以 `side.daemon_exe` 啟動、未結束的子程序 → INFRA_ERROR、notes 含 `leaked daemon`；子程序結束後重跑 → 不含；測試結束時 0 殘留程序 |
+| `test_functest_run_context_recorded`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 設 `SW_STAGE3_RUN_CONTEXT` 時，每個 run 的 manifest.json 與 root 報告都含 `stage3_context`，SHA 為檔案原位元組的 SHA256，manifest 通過更新後的 schema；檔案不可讀、多欄或缺欄 → 退出碼 2 且沒有任何案例目錄；未設 env → 不含此鍵，選出的案例集合與現行相同 |
+| `test_functest_without_run_context_is_unchanged`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 未設 env 時 spy 委派呼叫原函式，`TestRunner.__init__` 與每次 `_write_summary_report` 收到的 context 都是 None；省略與明確 None 的 summary 輸出逐位元組相同，manifest 正規化內容相同且不含該鍵；PASS／FAIL／SKIP 的未設／已設 env 退出碼與報告、manifest 正規化內容相同，退出碼另符合固定預期；保留原選案、`--list` 與不讀 context 斷言 |
+| `test_l15_manifest_schema_rejects_trailing_newlines`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 七個 context 欄位與 `stage3_context.sha256` 各附加換行時 schema 拒絕；七個 context 值交叉驗證 `load_run_context_bytes` 同樣拒絕；合法值兩側接受 |
+| `test_bridge_run_index_zero_matches_real_functest`（`tests/test_stage3_ab_diff.py`） | 5B-1 | 兩側 bridge run 目錄為 0 → 兩側完整性為真、無差異；目錄改為 00 → 兩側完整性為假 |
+| `test_suite_deployed_tree_sideload_detected`（R5-F4，failing-first） | 5B-1（L1.5）／5B-3（L2、L3） | `b = make_bundle(...)`、`expected = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(b), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(b)}`；替身 activate 把 b 複製到 `inst.root/"versions"/"v"` 並加寫 `bin/version.dll`（manifest、`bin/serialwrap` 位元組不變），替身 realhw 以 P2 `realhw.deployed_content.measure(<該安裝>/bin/serialwrap)` 寫 `meta.deployed_content` → `verify_run_identity(m, side, suite, expected_trees=expected) == ["deployed tree mismatch"]`（`cli sha256`／`release manifest` 皆相符，不產生其他字串）；同法對 L1.5（`manifest.json.artifacts.deployed_content`）與 L2（TestPilot `report.json.meta.deployed_content`）各一次得相同結果；未加旁載檔 → `[]` |
+| `test_suite_deployed_content_missing_or_unstable`（R5-F4） | 5B-1（L1.5）／5B-3（L2、L3） | `meta.deployed_content` 鍵刪除、`start.error=="unresolved"`、或 `end` 為 None → 含 `"deployed content unmeasured"`；start 與 end 的 `bundle_tree_sha256` 不同（suite 期間有人加檔）→ 含 `"deployed content changed during suite"`；L1.5 兩個 case run 的 tree 不同 → 同一字串；`verify_run_identity(m, side, suite)` 未傳 `expected_trees` → `TypeError` |
+| `test_adapter_reports_follow_t7b_observation_contract` | 5B-1（bridge）／5B-2（其餘 runner） | 本 Task adapter 實際產生的 L1.5 各來源報告交已完成的 T7B loader／diff，完整相同觀測可比較，錯 artifact／缺觀測／逐案 FAIL 均保留正確結果與來源；不只驗兩份手寫 fixture 相同 |
+| `test_all_runner_reports_match_frozen_required_set` | 5B-2（Linux）／5B-4（Windows） | 逐案表的 bridge／contract-blackbox／rust-l1／native／TestPilot／realhw 合併集合等於該出口 frozen required；每案可追溯至 runner、artifact 與原始檔；缺 runner／一案／remote、重複或錯 artifact 均拒絕，不以工具自測充產品報告 |
+| `test_l2_copies_new_tp_dir` | 5B-3 | 替身在 `regression-reports/` 新建 `tp-1`（既有 `tp-0`）→ `report_dir/testpilot/report.json` 存在，且 `tp-0` 未被複製 |
+| `test_l2_ambiguous_tp_dir` | 5B-3 | 新建兩個 `tp-*` → INFRA_ERROR `"testpilot report dir ambiguous"` |
+| `test_l2_testbed_pins_side_exe` | 5B-3 | 產生的 `testbed.yaml` 的 `serialwrap_exe == str(side.cli_exe)`，其餘鍵與模板相同 |
+| `test_l3_longrun_tier_rejected` | 5B-3 | `m.suite.tier` 含 `longrun` → 該側 INFRA_ERROR、notes 含 `longrun tier not supported (OD-113)`，observer、winexcl、realhw 與 gate 都未被呼叫（取代原長跑呼叫序的兩個測試，裁決第 9 項） |
+| `test_l3_explicit_endpoint_everywhere` | 5B-3 | 所有 `daemon`／`session`／`cmd` 類 `cli` 呼叫 argv 含 `--endpoint m.endpoint`；`realhw-config.json.endpoint == m.endpoint` |
+| `test_l3_supervisor_present_refused` | 5B-3 | `supervision-mode` 不是 `on-demand`，或直接查詢 systemd／schtasks 發現已註冊的 serialwrap 監管 → `HARNESS_FAILURE_RETENTION_UNVERIFIED`，不執行 realhw（裁決第 7 項，不用 `service status`） |
+| `test_l3_unpinned_cli_mismatch` | 5B-3 | `report.json.meta.cli_identity.pinned=false` → `verify_run_identity` 含 `"cli not pinned"` |
+| `test_l3_p0p1_tier_skips_gate` | 5B-3 | `tier="p0,p1,remote"` → 無 observer、無 gate 呼叫 |
+| `test_windows_loader_adapter_measurement_chain` | 5B-4 | 覆蓋穩定入口／版本根與 L1.5／L2／L3 adapter，正常時 CLI／daemon component、前後 tree、原始報告／source_ref 全對應當側 artifact；錯複本／偽 sidecar／換版本／旁載檔／未宣告 daemon 都拒絕。本 Task 不呼叫 ingest；T14B 以同一批可重建情境補完整登錄正反例 |
+| `test_windows_l15_adapter_preserves_actual_transport`（R12-01） | 5B-4 | 完整 case ID／正確 artifact／輪次，原始 runner 實際回報需 COM 案為 docker／pty、缺 transport 或只有外層 Windows → 身分核對拒絕，不以 manifest 預定值回填；原生 pair／OD-08 核准實體替代的 context、backend 開埠／port_id 及來源相符才通過，不需 COM 案依映射。合成替身只驗接線，a250113 在 M4R 回收兩側真實開埠證據；另有可信 FAIL 時保全原失敗 |
 
-- [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_suites.py` → Expected: FAIL（`ImportError`）。
-- [ ] **Step 3：實作**（luna）依行為；`case 選擇旗標` 依各引擎既有參數（func-test `--case`、TestPilot 的 case filter、realhw `--case`）由 `m.case_ids` 產生，引擎無單案選擇時改以完整集合執行並在 notes 記錄。依 P0 T14 在測試檔頭寫 `pytestmark`。
+- [ ] **Step 2：Run** 各子 PR 的測試檔（5B-1：`python3 -m pytest -q tests/test_stage3_suites.py tests/test_stage3_suites_posix.py tests/test_stage3_suites_producers.py tests/test_stage3_ab_diff.py`）→ Expected: FAIL（`ImportError` 或 `AttributeError`，逐案失敗）。
+- [ ] **Step 3：實作**（luna）依行為。5B-1 依裁決第 11 項逐案呼叫 func-test；其餘引擎的案例選擇在各子 PR 依引擎實際參數訂定（例如 realhw 為 `--only`，不是 `--case`），引擎無單案選擇時改以完整集合執行並在 notes 記錄。依 P0 T14 在測試檔頭寫 `pytestmark`。
 - [ ] **Step 4：Run** 同上 → Expected: PASS；本 Task 的 loader／adapter／量測及報告驗收可在沒有 T14B 時獨立完成，不以未交付 ingest 為 SKIP 理由。M4 T14B 再交付完整 ingest 串接。
-- [ ] **Step 5：commit** `feat(stage3): 新增 L1.5／L2／L3 suite adapter 與實際受測身分核對`（files 含 `tests/fakes_suites.py`）。
+- [ ] **Step 5：commit**（每個子 PR 各自 commit，files 含該子 PR 交付的 `tests/fakes_suites.py` 部分）5B-1：`feat(stage3): 新增 suite adapter 核心與 L1.5 func-test adapter`。
 
 ---
 
@@ -1828,6 +2024,8 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
 **執行序（逐字實作；任何 abort 都寫出 `out_dir/ab-report.json` 後回傳）：**
 
 1. `m = load_manifest(manifest_path, repo_root=repo_root)`；`out_dir.mkdir(parents=True, exist_ok=False)`（已存在 → `HARNESS_MANIFEST_INVALID`，避免覆寫舊證據）。載入與後續 `verify_frozen` 必須使用同一個 `repo_root`；不傳根目錄會綁定執行模組所在 checkout，之後會被 fail closed 拒絕。
+   - **harness 身分（2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 1 項）**：第 1 步之後、任何一側開跑前檢查。POSIX 上 harness 的 euid 為 0，或 /proc/self/status 的 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1，或能力資料讀不到時，verdict `INFRA_ERROR`、`HARNESS_RELEASE_UNCONFIRMED`，寫出 ab-report 後回傳。原因：root harness 讀不到 kernel thread 的 exe，`pids_by_exe` 回 None，leaked-daemon 恆為 unknown。5B 不重複這項檢查。`ROOT_DEVICE_PROBE_VERIFIED` 維持 False；日後若做 root 驗證，必須連同以 PF_KTHREAD 排除 kernel thread 一起做，並登錄為 Task 4 的行為變更。測試另加 `test_root_harness_refused_before_any_side`（注入 euid／CapEff；斷言 reason，且沒有任何 functest 呼叫）。
+   - **not_before（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項）**：harness 身分檢查通過後、A 側啟動任何程序之前，取一次 `not_before = release_check.boot_ticks_now()`。同一個值傳給兩側、各輪的 `snapshot_from_endpoints`／`capture_pre_stop`（keyword `not_before`）與 `suites.run_side`。回 None 時照傳，掃描不排除任何程序。
 2. `violations = verify_frozen(m, repo_root=repo_root, run=run)`；非空 → verdict `INFRA_ERROR`，reason 依第一筆違規類別：案例涵蓋類 → `HARNESS_CASE_SET_INCOMPLETE`、授權類 → `HARNESS_AUTHORIZATION_MISSING`、其他 → `HARNESS_MANIFEST_DRIFT`；此時**不得**執行任何 `activate`、suite、`cli` 命令。通過後對兩側各記一次受測內容指紋（R3-F2）：`trees[label] = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir)}`；拋 `HARNESS_ARTIFACT_MISMATCH`（非一般檔）→ `INFRA_ERROR`、`HARNESS_MANIFEST_DRIFT`，同樣不執行任何命令。
 3. Stage 3 非長跑（含 P0＋P1＋remote）不呼叫候選長跑 registration。只有歷史／未來另經裁決的長跑路徑，才先核對 acceptance 已凍結，並在第一次 B 前向 §0.4-2 的受控外部帳本登記一次；run context 固定帳本與歷史錨點，複驗不重複，登記失敗不啟動 B。不得替 1.0.0 恢復已撤銷的長跑 item。
 4. `rounds = [("A","B")] + ([("B","A")] if m.reverify.enabled else [])`。複驗是否執行在 manifest 預先決定，不看第一輪結果。
@@ -1837,7 +2035,7 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
    3. `l2`／`l3`：`run(side.activate_argv, env=inst.env, timeout=600)`，rc≠0 → `abort_code = "HARNESS_SUITE_INFRA_ERROR"`。
    4. `clean = dut_state.verify_clean(...)`；非空 → `HARNESS_DUT_NOT_CLEAN`。T5 交接（2026-12-01 裁決第 1、8 項）：l1.5 的結果只是實例新鮮度自檢，報告欄位用 `instance_fresh` 之類的名稱，不得寫成「DUT 乾淨」；l2／l3 呼叫時以 `state_dir=` 傳入該側 testbed 的 `state_dir`。
    5. 無 abort 時 `suite = suites.run_side(m, side, inst, ...)`（L3 的監管檢查在 adapter 內，失敗回 `HARNESS_FAILURE_RETENTION_UNVERIFIED`）；`identity_violations = suites.verify_run_identity(m, side, suite, expected_trees=trees[label])`，非空 → `abort_code = "HARNESS_ARTIFACT_MISMATCH"`（兩側都跑到預設 Python 基線屬此類；suite 實際執行的安裝含旁載檔而與第 2 步凍結 tree 不同亦屬此類，R5-F4）。
-   6. 不論前面成敗（`try/finally`）：`l1.5` → `pre = snapshot_from_endpoints(inst.report_dir/"endpoints.json", m.release, match_paths=…)`（檔案不存在時只用 spec，並在 notes 記 `"endpoints.json missing"`）；`l2`／`l3` → `pre = capture_pre_stop(...)` 後執行 `deactivate_argv`；`rel = verify_released(pre, m.release, ...)`；`cleanup = dut_state.cleanup_instance(inst)`。
+   6. 不論前面成敗（`try/finally`）：`l1.5` → `pre = snapshot_from_endpoints(inst.report_dir/"endpoints.json", m.release, match_paths=suites.release_match_paths(m, side))`（缺檔時 Task 4 記為 evidence gap，該側 endpoint 為 unknown，不放行；2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 3 項）；`l2`／`l3` → `pre = capture_pre_stop(...)` 後執行 `deactivate_argv`；`rel = verify_released(pre, m.release, ...)`；`cleanup = dut_state.cleanup_instance(inst)`。
    7. `rel.released is False` 或 `cleanup` 非空 → `abort_code = "HARNESS_RELEASE_UNCONFIRMED"`（若已有 abort_code，保留原碼並在 notes 加 `"release unconfirmed"`）。
    8. 有 `abort_code` → **不啟動下一側**、不跑比較；但已取得的產品結果不得遺失：若本輪 candidate 的身分已驗證且原始逐案證據已有依 T7 規則成立的產品 FAIL（即使 suite.status 因其他案失敗而為 INFRA_ERROR），或已驗證側的自身證據已有安全違規（L1.5 任一 `comparison.json.invariants[*].result == "FAIL"`；L3 `release-gate.json` 的 safety check FAIL），最終 verdict 為 `FAIL`、`reason_code` 為該 abort 碼、notes 加 `"aborted after product failure"`；否則 verdict `INFRA_ERROR`。
    9. `KeyboardInterrupt`：仍完成第 6 步的停止與釋放驗證，verdict `ABORTED`、`HARNESS_ABORTED`（若已有第 8 步的產品 FAIL，verdict 仍為 `FAIL`），然後重新拋出。

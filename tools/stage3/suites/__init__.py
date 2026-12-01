@@ -1,0 +1,412 @@
+"""Stage 3 各案例 runner 的 suite adapter 共用介面。"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from tools.stage3 import release_check
+
+
+RUNNER_BY_SUITE: Mapping[str, str] = {
+    "func-test": "bridge",
+    "l15-scenario": "bridge",
+    "contract-blackbox": "contract-blackbox",
+    "windows-native": "windows-native",
+    "rust-l1": "rust-l1",
+    "regression": "regression",
+    "realhw": "realhw",
+}
+
+REPORT_ENDPOINTS = "endpoints.json"
+_SUPPORTED_RUNNERS = frozenset({"bridge"})
+_ENDPOINT_KEYS = ("endpoints", "device_paths", "lock_paths")
+
+
+@dataclass(frozen=True)
+class SuiteRun:
+    """單側 suite 執行結果及原始 runner 身分。"""
+
+    status: str
+    rc: int | None
+    report_dir: Path
+    identity: Mapping[str, Any]
+    notes: tuple[str, ...]
+
+
+def _read_case_rows(m: Any) -> dict[str, Mapping[str, Any]]:
+    """讀取 manifest 凍結的案例表，不啟動 git 或其他子程序。"""
+    path = Path(m.repo_root) / Path(m.case_list.path)
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(f"cannot read frozen cases: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(document, Mapping) or not isinstance(document.get("cases"), list):
+        raise ValueError("frozen cases must contain a cases list")
+    rows: dict[str, Mapping[str, Any]] = {}
+    for index, row in enumerate(document["cases"]):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"frozen cases[{index}] must be an object")
+        case_id = row.get("case_id")
+        suite = row.get("suite")
+        if not isinstance(case_id, str) or not case_id or not isinstance(suite, str) or not suite:
+            raise ValueError(f"frozen cases[{index}] has an invalid case_id or suite")
+        if case_id in rows:
+            raise ValueError(f"duplicate frozen case_id: {case_id}")
+        rows[case_id] = row
+    return rows
+
+
+def _unique_notes(values: Sequence[str]) -> tuple[str, ...]:
+    result: list[str] = []
+    for value in values:
+        if value not in result:
+            result.append(value)
+    return tuple(result)
+
+
+def _finite_clock_value(value: Any) -> float | None:
+    """安全轉換單調時鐘值；非數值、bool、溢位與非有限值均視為無效。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def _suite_budget(value: Any) -> float | None:
+    """回傳合法的 suite timeout budget，供 adapter 與外層收尾共用。"""
+    converted = _finite_clock_value(value)
+    return converted if converted is not None and converted > 0 else None
+
+
+def _write_json(path: Path, value: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _endpoint_document(report_dir: Path) -> dict[str, Any]:
+    """由引擎實際記錄的 CLI 呼叫收集每案暫存端點。"""
+    ephemeral: dict[str, list[str]] = {key: [] for key in _ENDPOINT_KEYS}
+    for cli_path in sorted(report_dir.glob("*/bridge/*/cli.ndjson")):
+        try:
+            lines = cli_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            argv = record.get("argv") if isinstance(record, Mapping) else None
+            if not isinstance(argv, list):
+                continue
+            for index, token in enumerate(argv):
+                if not isinstance(token, str):
+                    continue
+                value: Any = None
+                if token in {"--socket", "--endpoint"} and index + 1 < len(argv):
+                    value = argv[index + 1]
+                elif isinstance(token, str) and token.startswith(("--socket=", "--endpoint=")):
+                    value = token.partition("=")[2]
+                if release_check._valid_endpoint(value) and value not in ephemeral["endpoints"]:
+                    ephemeral["endpoints"].append(value)
+    # 5B-1 的 Linux local-process 與 D1 沒有跨案例保留的端點、裝置或鎖。
+    return {
+        "endpoints": [],
+        "device_paths": [],
+        "lock_paths": [],
+        "ephemeral": ephemeral,
+    }
+
+
+def _case_label(m: Any) -> str:
+    case_ids = getattr(m, "case_ids", ())
+    return ",".join(str(value) for value in case_ids) or "suite"
+
+
+def run_side(
+    m: Any,
+    side: Any,
+    inst: Any,
+    *,
+    run: Callable[..., Any],
+    spawn: Callable[..., Any],
+    now: Callable[[], str],
+    probe: Any,
+    not_before: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> SuiteRun:
+    """依凍結 cases.yaml 分派本側工作；尚未交付的 runner 一律 fail closed。"""
+    try:
+        raw_started_at = clock()
+    except Exception:
+        raw_started_at = None
+    started_at = _finite_clock_value(raw_started_at)
+    report_dir = Path(inst.report_dir).resolve()
+    result = SuiteRun("INFRA_ERROR", None, report_dir, {}, ())
+    outer_notes: list[str] = []
+    try:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        if started_at is None:
+            result = SuiteRun("INFRA_ERROR", None, report_dir, {},
+                              (f"suite timeout clock is invalid ({_case_label(m)})",))
+        elif not m.case_ids:
+            result = SuiteRun("INFRA_ERROR", None, report_dir, {}, ("empty case set",))
+        elif m.candidate_context is None:
+            result = SuiteRun("INFRA_ERROR", None, report_dir, {},
+                              (f"run context unavailable (cases: {_case_label(m)})",))
+        else:
+            rows = _read_case_rows(m)
+            grouped: dict[str, list[str]] = defaultdict(list)
+            for case_id in m.case_ids:
+                row = rows.get(case_id)
+                if row is None:
+                    raise ValueError(f"case is missing from frozen cases: {case_id}")
+                grouped[str(row["suite"])].append(case_id)
+
+            bridge_cases: list[str] = []
+            for suite, case_ids in grouped.items():
+                runner_name = RUNNER_BY_SUITE.get(suite)
+                if runner_name in _SUPPORTED_RUNNERS:
+                    bridge_cases.extend(case_ids)
+                else:
+                    outer_notes.append(
+                        f"unsupported runner: {suite} ({len(case_ids)} cases): {', '.join(case_ids)}"
+                    )
+
+            if bridge_cases:
+                if m.layer != "l1.5":
+                    outer_notes.append(f"unsupported layer for bridge runner: {m.layer} ({', '.join(bridge_cases)})")
+                else:
+                    from . import l15_functest
+
+                    result = l15_functest.run(
+                        m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
+                        case_ids=tuple(bridge_cases), not_before=not_before, clock=clock,
+                        started_at=started_at,
+                    )
+            elif not outer_notes:
+                outer_notes.append(f"no supported cases (cases: {_case_label(m)})")
+
+            if outer_notes:
+                combined_notes = _unique_notes((*result.notes, *outer_notes))
+                status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
+                result = SuiteRun(status, result.rc, report_dir, result.identity, combined_notes)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:
+        status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
+        result = SuiteRun(
+            status,
+            result.rc,
+            report_dir,
+            result.identity,
+            tuple(dict.fromkeys((*result.notes, f"run_side: {type(exc).__name__}: {exc} ({_case_label(m)})"))),
+        )
+    finally:
+        try:
+            _write_json(report_dir / REPORT_ENDPOINTS, _endpoint_document(report_dir))
+        except Exception as exc:
+            note = f"endpoints.json write failed: {type(exc).__name__}: {exc} (cases: {_case_label(m)})"
+            status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
+            result = SuiteRun(status, result.rc, report_dir, result.identity,
+                              tuple(dict.fromkeys((*result.notes, note))))
+        budget = _suite_budget(getattr(getattr(m, "suite", None), "timeout_s", None))
+        if budget is not None and started_at is not None:
+            try:
+                deadline = started_at + budget
+                finished_at = _finite_clock_value(clock())
+                if not math.isfinite(deadline) or finished_at is None:
+                    note = f"suite timeout clock is invalid ({_case_label(m)})"
+                elif finished_at > deadline:
+                    note = f"suite timeout ({_case_label(m)})"
+                else:
+                    note = None
+            except Exception:
+                note = f"suite timeout clock is invalid ({_case_label(m)})"
+            if note is not None:
+                status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
+                result = SuiteRun(status, result.rc, report_dir, result.identity,
+                                  tuple(dict.fromkeys((*result.notes, note))))
+    return result
+
+
+def release_match_paths(m: Any, side: Any) -> tuple[str, ...]:
+    """列出側別 daemon、CLI 與 bundle 內宣告的 daemon entry 映像。"""
+    paths = [str(side.daemon_exe), os.path.realpath(side.cli_exe)]
+    bundle = Path(side.bundle_dir).resolve()
+    components = side.manifest_doc.get("components") if isinstance(side.manifest_doc, Mapping) else None
+    daemon = components.get("daemon") if isinstance(components, Mapping) else None
+    entries = daemon.get("entry") if isinstance(daemon, Mapping) else None
+    if isinstance(entries, (list, tuple)):
+        for entry in entries:
+            if not isinstance(entry, str) or not entry or entry.startswith("-"):
+                continue
+            try:
+                candidate = (bundle / Path(entry)).resolve(strict=True)
+                candidate.relative_to(bundle)
+                if candidate.is_file():
+                    paths.append(os.path.realpath(candidate))
+            except (OSError, RuntimeError, ValueError):
+                continue
+    unique: list[str] = []
+    for value in paths:
+        if value not in unique:
+            unique.append(value)
+    return tuple(unique)
+
+
+def _nested(value: Any, *keys: str) -> Any:
+    current = value
+    for key in keys:
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _append_once(values: list[str], value: str) -> None:
+    if value not in values:
+        values.append(value)
+
+
+def _run_rows(identity: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    rows = identity.get("runs")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
+def _deployed_brackets(identity: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> list[Any]:
+    if rows:
+        return [row.get("deployed_content") for row in rows]
+    value = identity.get("deployed_content")
+    return value if isinstance(value, list) else [value]
+
+
+def verify_run_identity(
+    m: Any,
+    side: Any,
+    run: SuiteRun,
+    *,
+    expected_trees: Mapping[str, str],
+) -> list[str]:
+    """核對原始 runner 報告中的 artifact、context 與實際部署樹。"""
+    violations: list[str] = []
+    identity = run.identity if isinstance(run.identity, Mapping) else {}
+    rows = _run_rows(identity)
+    components = side.manifest_doc.get("components") if isinstance(side.manifest_doc, Mapping) else None
+    expected_cli = _nested(components, "cli", "sha256")
+    expected_daemon_impl = _nested(components, "daemon", "implementation")
+    expected_daemon_sha = _nested(components, "daemon", "launcher", "sha256")
+    expected_release_sha = getattr(side.release_manifest, "sha256", None)
+
+    if not rows:
+        if m.layer == "l1.5":
+            _append_once(violations, "cli sha256 mismatch")
+            _append_once(violations, "daemon sha256 mismatch")
+            _append_once(violations, "release manifest mismatch")
+            _append_once(violations, "run context missing")
+        else:
+            _append_once(violations, "cli not pinned")
+
+    context_expected = None
+    if m.candidate_context is not None and isinstance(m.candidate_context_doc, Mapping):
+        context_expected = {
+            "sha256": m.candidate_context.sha256,
+            "context": dict(m.candidate_context_doc),
+        }
+    contexts_seen = 0
+    for row in rows:
+        artifacts = row.get("artifacts")
+        if not isinstance(artifacts, Mapping):
+            artifacts = {}
+        actual_cli = _nested(artifacts, "cli", "sha256")
+        if not isinstance(expected_cli, str) or actual_cli != expected_cli:
+            _append_once(violations, "cli sha256 mismatch")
+
+        daemon = artifacts.get("daemon")
+        if not isinstance(daemon, Mapping):
+            daemon = {}
+        actual_impl = daemon.get("implementation")
+        if expected_daemon_impl == "rust" and actual_impl != "rust":
+            _append_once(violations, "daemon implementation mismatch")
+        actual_daemon_sha = daemon.get("sha256")
+        if not isinstance(expected_daemon_sha, str) or actual_daemon_sha != expected_daemon_sha:
+            _append_once(violations, "daemon sha256 mismatch")
+
+        actual_release_sha = artifacts.get("release_manifest_sha256")
+        if (not isinstance(actual_release_sha, str) or not isinstance(expected_release_sha, str)
+                or actual_release_sha != expected_release_sha):
+            _append_once(violations, "release manifest mismatch")
+
+        if m.layer in {"l2", "l3"}:
+            cli_identity = row.get("cli_identity")
+            if not isinstance(cli_identity, Mapping) or cli_identity.get("pinned") is not True:
+                _append_once(violations, "cli not pinned")
+
+        stage3_context = row.get("stage3_context")
+        if stage3_context is None:
+            _append_once(violations, "run context missing")
+        else:
+            contexts_seen += 1
+            if (context_expected is None or not isinstance(stage3_context, Mapping)
+                    or dict(stage3_context) != context_expected):
+                _append_once(violations, "run context mismatch")
+
+    if rows and contexts_seen != len(rows):
+        _append_once(violations, "run context missing")
+
+    brackets = _deployed_brackets(identity, rows)
+    if not brackets or any(not isinstance(item, Mapping) for item in brackets):
+        _append_once(violations, "deployed content unmeasured")
+        return violations
+
+    measured_pairs: list[tuple[str, str]] = []
+    for bracket in brackets:
+        pair_values: list[tuple[str, str]] = []
+        valid = True
+        for endpoint in ("start", "end"):
+            measurement = bracket.get(endpoint)
+            if not isinstance(measurement, Mapping) or measurement.get("error") is not None:
+                valid = False
+                continue
+            bundle_tree = measurement.get("bundle_tree_sha256")
+            runtime_tree = measurement.get("runtime_tree_sha256")
+            if not isinstance(bundle_tree, str) or not bundle_tree or not isinstance(runtime_tree, str) or not runtime_tree:
+                valid = False
+                continue
+            pair_values.append((bundle_tree, runtime_tree))
+        if not valid or len(pair_values) != 2:
+            _append_once(violations, "deployed content unmeasured")
+            continue
+        if pair_values[0] != pair_values[1]:
+            _append_once(violations, "deployed content changed during suite")
+        measured_pairs.extend(pair_values)
+
+    if measured_pairs and any(pair != measured_pairs[0] for pair in measured_pairs[1:]):
+        _append_once(violations, "deployed content changed during suite")
+    expected_pair = (
+        expected_trees.get("bundle_tree_sha256") if isinstance(expected_trees, Mapping) else None,
+        expected_trees.get("runtime_tree_sha256") if isinstance(expected_trees, Mapping) else None,
+    )
+    if (not measured_pairs or not all(isinstance(value, str) and value for value in expected_pair)
+            or any(pair != expected_pair for pair in measured_pairs)):
+        _append_once(violations, "deployed tree mismatch")
+    return violations
+
+
+__all__ = ["REPORT_ENDPOINTS", "RUNNER_BY_SUITE", "SuiteRun", "release_match_paths", "run_side",
+           "verify_run_identity"]

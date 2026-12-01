@@ -31,6 +31,7 @@ PROBE_METHODS = {
     "pid_alive",
     "descendants",
     "pids_by_exe",
+    "scan_by_exe",
     "process_images",
     "endpoint_connectable",
     "lock_acquirable",
@@ -154,6 +155,12 @@ class _BareProbe:
 
     def pids_by_exe(self, paths: Any) -> Any:
         return self.values.get("by_exe", ())
+
+    def scan_by_exe(self, paths: Any, *, not_before: Any) -> Any:
+        if "scan" in self.values:
+            return self.values["scan"]
+        pids = self.values.get("by_exe", ())
+        return None if pids is None else _rc().ExeScan(pids=pids, excluded=())
 
     def process_images(self, pid: int) -> tuple[str, ...] | None:
         return self.values.get("images", (DAEMON_EXE,))
@@ -1235,3 +1242,117 @@ def test_windows_probe_skips_device_holders():
     assert _status(r, "device_holders") == []
     assert _outcomes(r, "device_exclusive") == [("COM7", "released")]
     assert r.released is True
+
+
+# ---------------------------------------------------------------- 2026-12-01 裁決（5B-1 第 3 項）：依啟動時間排除
+
+
+def _leaked_daemon_check(result: Any) -> Any:
+    [check] = [c for c in result.checks if c.name == "leaked_daemon"]
+    return check
+
+
+def test_verify_released_records_excluded_processes():
+    """被排除的程序逐筆寫入 leaked_daemon 的 detail，供稽核；probe 收到快照的 not_before。"""
+    rc = _rc()
+    excluded = (rc.ExcludedProcess(501, "gpg-agent", 7000), rc.ExcludedProcess(502, "(sd-pam)", 6000))
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [rc.ExeScan(pids=(), excluded=excluded)]})
+    r = _verify(_snap(not_before=12345), _spec(), probe)
+    assert r.released is True
+    check = _leaked_daemon_check(r)
+    assert check.status == "released"
+    assert json.loads(check.detail) == {
+        "pids": [],
+        "excluded": [
+            {"pid": 501, "comm": "gpg-agent", "starttime": 7000},
+            {"pid": 502, "comm": "(sd-pam)", "starttime": 6000},
+        ],
+        "not_before": 12345,
+    }
+    assert probe.scan_not_before == [12345]
+    assert ("by_exe", DAEMON_EXE) not in probe.calls
+
+    plain = _fakes().FakeProbe(by_exe={DAEMON_EXE: [()]})
+    r = _verify(_snap(), _spec(), plain)
+    assert r.released is True
+    assert plain.scan_not_before == [None]
+    assert json.loads(_leaked_daemon_check(r).detail) == {"pids": [], "excluded": [], "not_before": None}
+
+
+def test_verify_released_leaked_pid_with_exclusions_is_held():
+    rc = _rc()
+    scan = rc.ExeScan(pids=(77,), excluded=(rc.ExcludedProcess(501, "gpg-agent", 7000),))
+    r = _verify(_snap(not_before=12345), _spec(), _fakes().FakeProbe(scan={DAEMON_EXE: [scan]}))
+    check = _leaked_daemon_check(r)
+    assert check.status == "held"
+    detail = json.loads(check.detail)
+    assert detail["pids"] == [77]
+    assert detail["excluded"] == [{"pid": 501, "comm": "gpg-agent", "starttime": 7000}]
+
+
+@pytest.mark.parametrize(
+    ("not_before", "entry"),
+    [
+        (None, "valid"),
+        (7000, "valid"),
+        (6999, "valid"),
+        (12345, SimpleNamespace(pid=0, comm="x", starttime=1)),
+        (12345, SimpleNamespace(pid=True, comm="x", starttime=1)),
+        (12345, SimpleNamespace(pid=501, comm=None, starttime=1)),
+        (12345, SimpleNamespace(pid=501, comm="x", starttime=-1)),
+        (12345, SimpleNamespace(pid=501, comm="x", starttime=True)),
+        (12345, SimpleNamespace(pid=501, comm="x", starttime=1.5)),
+        (12345, (501, "x", 1)),
+    ],
+    ids=[
+        "no-not-before", "starttime-equal", "starttime-after", "pid-zero", "pid-bool", "comm-none",
+        "starttime-negative", "starttime-bool", "starttime-float", "not-excluded-process",
+    ],
+)
+def test_verify_released_rejects_inconsistent_exclusions(not_before: int | None, entry: Any):
+    """probe 回報的排除項與快照的 not_before 不一致或格式錯誤時，不得當成已釋放。"""
+    rc = _rc()
+    if entry == "valid":
+        entry = rc.ExcludedProcess(501, "gpg-agent", 7000)
+    scan = rc.ExeScan(pids=(), excluded=(entry,))
+    r = _verify(_snap(not_before=not_before), _spec(), _fakes().FakeProbe(scan={DAEMON_EXE: [scan]}))
+    assert r.released is False
+    assert _leaked_daemon_check(r).status == "unknown"
+
+
+@pytest.mark.parametrize("value", [None, (77,), SimpleNamespace(pids=(), excluded=None)], ids=["none", "bare-tuple", "excluded-none"])
+def test_verify_released_malformed_scan_is_unknown(value: Any):
+    r = _verify(_snap(not_before=12345), _spec(), _fakes().FakeProbe(scan={DAEMON_EXE: [value]}))
+    assert r.released is False
+    assert _leaked_daemon_check(r).status == "unknown"
+
+
+def test_snapshot_builders_store_not_before(tmp_path: Path):
+    path = _endpoints_json(tmp_path, {"endpoints": [], "device_paths": [], "lock_paths": []})
+    rc = _rc()
+    assert rc.snapshot_from_endpoints(path, _spec(), match_paths=(DAEMON_EXE,)).not_before is None
+    assert rc.snapshot_from_endpoints(path, _spec(), match_paths=(DAEMON_EXE,), not_before=777).not_before == 777
+    assert rc.snapshot_from_endpoints(path, _spec(), match_paths=(DAEMON_EXE,), not_before=0).not_before == 0
+    down = {"rc": 2, "stdout": SOCKET_ERROR_ENOENT + "\n", "stderr": ""}
+    assert _capture(_runner(down), probe=_fakes().FakeProbe()).not_before is None
+    assert _capture(_runner(down), probe=_fakes().FakeProbe(), not_before=777).not_before == 777
+
+
+@pytest.mark.parametrize("not_before", [-1, True, 1.5, "100"], ids=["negative", "bool", "float", "str"])
+def test_snapshot_builders_reject_invalid_not_before(tmp_path: Path, not_before: Any):
+    path = _endpoints_json(tmp_path, {"endpoints": [], "device_paths": [], "lock_paths": []})
+    _raises_unconfirmed(
+        lambda: _rc().snapshot_from_endpoints(path, _spec(), match_paths=(DAEMON_EXE,), not_before=not_before),
+        match="not_before",
+    )
+    down = {"rc": 2, "stdout": SOCKET_ERROR_ENOENT + "\n", "stderr": ""}
+    _raises_unconfirmed(
+        lambda: _capture(_runner(down), probe=_fakes().FakeProbe(), not_before=not_before),
+        match="not_before",
+    )
+
+
+def test_boot_ticks_now_is_portable():
+    """非 POSIX 或時鐘不可用時回 None，不拋例外；可用時回非負整數。"""
+    value = _rc().boot_ticks_now()
+    assert value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
