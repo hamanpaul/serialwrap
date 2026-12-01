@@ -432,6 +432,8 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
 
     root_fd: int | None = None
     frames: list[dict[str, Any]] = []
+    # close 回錯時 fd 已釋放；先記下，全部 fd 收尾後再拋出，使 WAL 判為 unreadable。
+    close_errors: list[OSError] = []
     try:
         if os.name == "posix":
             root_fd = os.open(str(directory), _directory_open_flags())
@@ -453,7 +455,9 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
                 close_scan_fd = False
                 if scan_fd is None and os.name == "posix":
                     anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
-                    scan_fd = _open_directory_from_fd(anchor["fd"], parts[len(anchor["parts"]):])
+                    scan_fd = _open_directory_from_fd(
+                        anchor["fd"], parts[len(anchor["parts"]):], close_errors,
+                    )
                     close_scan_fd = True
                 try:
                     target = frame["path"] if frame["path"] is not None else scan_fd
@@ -466,11 +470,11 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
                         ]
                 finally:
                     if close_scan_fd:
-                        _close_fd(scan_fd)
+                        _close_fd(scan_fd, close_errors)
 
             if frame["index"] >= len(frame["entries"]):
                 completed = frames[-1]
-                _close_frame_fd(completed)
+                _close_frame_fd(completed, close_errors)
                 frames.pop()
                 continue
 
@@ -494,17 +498,18 @@ def _has_files(directory: Path, *, root: bool = True) -> bool:
             if os.name == "posix" and len(child_parts) % 64 == 0:
                 anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
                 child_fd = _open_directory_from_fd(
-                    anchor["fd"], child_parts[len(anchor["parts"]):],
+                    anchor["fd"], child_parts[len(anchor["parts"]):], close_errors,
                 )
             frames.append({
                 "path": child_path, "parts": child_parts, "fd": child_fd,
                 "owns_fd": child_fd is not None, "entries": None, "index": 0,
             })
-        return has_non_directory
     finally:
-        _close_owned_frame_fds(frames)
-        if root_fd is not None:
-            _close_fd(root_fd)
+        _close_owned_frame_fds(frames, close_errors)
+        _close_fd(root_fd, close_errors)
+    if close_errors:
+        raise close_errors[0]
+    return has_non_directory
 
 
 def _directory_open_flags() -> int:
@@ -512,44 +517,55 @@ def _directory_open_flags() -> int:
     return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
-def _close_fd(fd: int | None) -> None:
-    """關閉暫存 fd；清理時的 OSError 不覆蓋原始判定或錯誤。"""
+def _close_fd(fd: int | None, errors: list[OSError] | None = None) -> None:
+    """每個 fd 只關一次；close 回錯時 fd 已釋放，不重試。
+
+    `errors` 不為 None 時記下錯誤，由呼叫端在全部 fd 收尾後拋出；
+    已有主要例外的收尾路徑傳 None，不覆蓋主要例外。
+    """
     if fd is None:
         return
     try:
         os.close(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if errors is not None:
+            errors.append(exc)
 
 
-def _close_frame_fd(frame: dict[str, Any]) -> None:
+def _close_frame_fd(frame: dict[str, Any], errors: list[OSError] | None = None) -> None:
     """釋放 frame 擁有的 fd，先清除所有權以免錯誤收尾重複關閉。"""
     if not frame["owns_fd"]:
         return
     fd = frame["fd"]
     frame["fd"] = None
     frame["owns_fd"] = False
-    _close_fd(fd)
+    _close_fd(fd, errors)
 
 
-def _close_owned_frame_fds(frames: list[dict[str, Any]]) -> None:
+def _close_owned_frame_fds(frames: list[dict[str, Any]], errors: list[OSError] | None = None) -> None:
     """逆序關閉仍由 stack frame 擁有的 fd。"""
     for frame in reversed(frames):
-        _close_frame_fd(frame)
+        _close_frame_fd(frame, errors)
 
 
-def _open_directory_from_fd(root_fd: int, parts: tuple[str, ...]) -> int:
+def _open_directory_from_fd(
+    root_fd: int, parts: tuple[str, ...], close_errors: list[OSError] | None = None,
+) -> int:
     """從可信根 fd 以單一暫存 fd 逐段開啟相對目錄。
 
     每段先把所有權交給新開的 fd，再關閉上一段；close 回錯時 fd 已釋放，
-    不重試也不中斷走訪。任何失敗只收尾目前持有的那一個 fd。
+    不重試，錯誤記入 `close_errors` 由走訪端回報。`close_errors` 為 None 時
+    close 錯誤直接拋出。任何失敗只收尾目前持有的那一個 fd。
     """
+    errors: list[OSError] = [] if close_errors is None else close_errors
     current_fd = os.dup(root_fd)
     try:
         for component in parts:
             next_fd = os.open(component, _directory_open_flags(), dir_fd=current_fd)
             previous_fd, current_fd = current_fd, next_fd
-            _close_fd(previous_fd)
+            _close_fd(previous_fd, errors)
+        if close_errors is None and errors:
+            raise errors[0]
         return current_fd
     except BaseException:
         _close_fd(current_fd)
@@ -992,6 +1008,8 @@ def _iterative_rmtree(path: Path) -> None:
     if os.name == "posix":
         root_fd = os.open(str(path), _directory_open_flags())
         frames: list[dict[str, Any]] = []
+        # 同 `_has_files`：close 錯誤記下，全部 fd 收尾後拋出，使清理判為失敗。
+        close_errors: list[OSError] = []
         try:
             if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
                 raise NotADirectoryError(errno.ENOTDIR, "run dir is not a directory", str(path))
@@ -1007,7 +1025,9 @@ def _iterative_rmtree(path: Path) -> None:
                     close_scan_fd = False
                     if scan_fd is None:
                         anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
-                        scan_fd = _open_directory_from_fd(anchor["fd"], parts[len(anchor["parts"]):])
+                        scan_fd = _open_directory_from_fd(
+                            anchor["fd"], parts[len(anchor["parts"]):], close_errors,
+                        )
                         close_scan_fd = True
                     try:
                         with os.scandir(scan_fd) as entries:
@@ -1020,22 +1040,22 @@ def _iterative_rmtree(path: Path) -> None:
                         frame["entries"] = child_directories
                     finally:
                         if close_scan_fd:
-                            _close_fd(scan_fd)
+                            _close_fd(scan_fd, close_errors)
 
                 if frame["index"] >= len(frame["entries"]):
                     completed = frames[-1]
-                    _close_frame_fd(completed)
+                    _close_frame_fd(completed, close_errors)
                     frames.pop()
                     completed_parts = completed["parts"]
                     if completed_parts:
                         anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
                         parent_fd = _open_directory_from_fd(
-                            anchor["fd"], completed_parts[:-1][len(anchor["parts"]):],
+                            anchor["fd"], completed_parts[:-1][len(anchor["parts"]):], close_errors,
                         )
                         try:
                             os.rmdir(completed_parts[-1], dir_fd=parent_fd)
                         finally:
-                            _close_fd(parent_fd)
+                            _close_fd(parent_fd, close_errors)
                     continue
 
                 name = frame["entries"][frame["index"]]
@@ -1045,15 +1065,17 @@ def _iterative_rmtree(path: Path) -> None:
                 if len(child_parts) % 64 == 0:
                     anchor = next(candidate for candidate in reversed(frames) if candidate["fd"] is not None)
                     child_fd = _open_directory_from_fd(
-                        anchor["fd"], child_parts[len(anchor["parts"]):],
+                        anchor["fd"], child_parts[len(anchor["parts"]):], close_errors,
                     )
                 frames.append({
                     "parts": child_parts, "fd": child_fd,
                     "owns_fd": child_fd is not None, "entries": None, "index": 0,
                 })
         finally:
-            _close_owned_frame_fds(frames)
-            _close_fd(root_fd)
+            _close_owned_frame_fds(frames, close_errors)
+            _close_fd(root_fd, close_errors)
+        if close_errors:
+            raise close_errors[0]
         os.rmdir(str(path))
         return
 

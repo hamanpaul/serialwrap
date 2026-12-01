@@ -26,4 +26,4 @@ SPEC-GAP：L1.5 的 T5 檢查只證明新建實例的 state、WAL 與 RUN_DIR �
 
 R7 審查修正：WAL 以不跟隨 symlink 的迭代走訪完成檢查；深層 RUN_DIR 清理在 `shutil.rmtree` 遇到 `RecursionError` 時改用迭代後序刪除，並確認路徑已移除；state.json 限定為有界讀取的普通檔；RUN_DIR 僅容許空的真 `dev/` 目錄。
 
-R8／R9 審查修正：Windows 主機的 WAL 走訪與迭代刪除只用路徑，不開目錄 fd；POSIX 走訪與刪除在正常和錯誤路徑都關閉所有自有 fd，逐層開目錄時 close 回錯也不重複關閉、不遺漏新 fd。
+R8／R9 審查修正：Windows 主機的 WAL 走訪與迭代刪除只用路徑，不開目錄 fd；POSIX 走訪與刪除在正常和錯誤路徑都關閉所有自有 fd，每個 fd 只關一次；close 回錯時不重複關閉、不遺漏新 fd，並在全部 fd 收尾後回報為 `wal unreadable` 或 `run dir cleanup failed`。

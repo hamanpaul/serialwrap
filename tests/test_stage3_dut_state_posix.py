@@ -968,26 +968,35 @@ def test_run_dir_dev_symlink_is_not_an_allowed_directory(tmp_path, instances):
     assert private.is_dir() and (private / "keep.txt").read_text(encoding="utf-8") == "preserve"
 
 
-# ---------------------------------------------------------------- R9-01：逐層開目錄時 close 回錯
+# ---------------------------------------------------------------- R9-01／R10-01：目錄 fd 的 close 回錯
 
 
 class _FdLedger:
     """記錄受測模組經 os.open／os.dup 取得的 fd，抓出重複關閉與遺漏。
 
-    `close` 只在 `_open_directory_from_fd`（直接或經一層收尾 helper）呼叫時注入一次「已釋放但回錯」；
+    `site` 指定在哪一種 close 注入一次「已實際釋放但回錯」：
+    - `helper`：`_open_directory_from_fd` 逐層關閉上一段（直接或經一層收尾 helper）；
+    - `frame`：stack frame 擁有的 fd（`_close_frame_fd`）；
+    - `root`：走訪的根 fd，即本帳本第一個由 os.open 取得的 fd；
+    - `scan`：走訪函式直接關閉的暫存 fd（掃描用或 rmdir 用），不含根 fd。
     重複關閉不會真的再關一次，避免誤關測試以外的 fd。
     """
 
-    def __init__(self, monkeypatch: Any, dut: Any) -> None:
+    def __init__(self, monkeypatch: Any, dut: Any, site: str) -> None:
         import sys
 
+        self.site = site
         self.live: set[int] = set()
         self.double_closed: list[int] = []
         self.injected = False
+        self.first_opened: int | None = None
         real_open, real_dup, real_close = os.open, os.dup, os.close
+        walkers = {"_has_files", "_iterative_rmtree"}
 
         def ledger_open(*args: Any, **kwargs: Any) -> int:
             fd = real_open(*args, **kwargs)
+            if self.first_opened is None:
+                self.first_opened = fd
             self.live.add(fd)
             return fd
 
@@ -996,14 +1005,28 @@ class _FdLedger:
             self.live.add(new_fd)
             return new_fd
 
+        def matches(fd: int, callers: tuple[str, ...]) -> bool:
+            if site == "helper":
+                return "_open_directory_from_fd" in callers[:2]
+            if site == "frame":
+                return "_close_frame_fd" in callers[:2]
+            if site == "root":
+                return fd == self.first_opened
+            if site == "scan":
+                return (callers[0] == "_close_fd" and callers[1] in walkers
+                        and fd != self.first_opened)
+            raise AssertionError(site)
+
         def ledger_close(fd: int) -> None:
             if fd not in self.live:
                 self.double_closed.append(fd)
                 return
             self.live.discard(fd)
             real_close(fd)
-            callers = {sys._getframe(depth).f_code.co_name for depth in (1, 2)}
-            if not self.injected and "_open_directory_from_fd" in callers:
+            caller = sys._getframe(1)
+            outer = caller.f_back
+            callers = (caller.f_code.co_name, outer.f_code.co_name if outer is not None else "")
+            if not self.injected and matches(fd, callers):
                 self.injected = True
                 raise OSError(5, "injected close error after release")
 
@@ -1012,71 +1035,108 @@ class _FdLedger:
         monkeypatch.setattr(dut.os, "close", ledger_close)
 
 
-def test_open_directory_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+def _assert_ledger_clean(ledger: _FdLedger) -> None:
+    assert ledger.injected, f"site {ledger.site} 未被觸發"
+    assert ledger.double_closed == []
+    assert ledger.live == set()
+
+
+def test_open_directory_close_error_is_reported_without_leak_or_double_close(tmp_path, monkeypatch):
     dut = _dut()
     base = tmp_path / "chain"
     (base / "a" / "b").mkdir(parents=True)
-    expected = os.stat(str(base / "a" / "b"))
     root_fd = os.open(str(base), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     result: Any = None
     try:
         with monkeypatch.context() as fd_patch:
-            ledger = _FdLedger(fd_patch, dut)
+            ledger = _FdLedger(fd_patch, dut, "helper")
             try:
                 result = dut._open_directory_from_fd(root_fd, ("a", "b"))
             except OSError as exc:
                 result = exc
-        assert ledger.injected
-        assert ledger.double_closed == []
-        if isinstance(result, int):
-            assert ledger.live == {result}
-            got = os.fstat(result)
-            assert (got.st_dev, got.st_ino) == (expected.st_dev, expected.st_ino)
-        else:
-            assert ledger.live == set()
+        _assert_ledger_clean(ledger)
+        assert isinstance(result, OSError)
     finally:
         if isinstance(result, int):
             os.close(result)
         os.close(root_fd)
 
 
-def test_deep_wal_walk_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("site", ["helper", "frame", "root", "scan"])
+def test_deep_wal_walk_close_error_is_reported_without_leak_or_double_close(tmp_path, monkeypatch, site):
     dut = _dut()
     wal = tmp_path / "deep-wal-close-error"
     wal.mkdir()
     _make_deep_tree(wal, levels=130)
     try:
         with monkeypatch.context() as fd_patch:
-            ledger = _FdLedger(fd_patch, dut)
+            ledger = _FdLedger(fd_patch, dut, site)
             try:
                 outcome: Any = dut._has_files(wal)
             except OSError as exc:
                 outcome = exc
-        assert ledger.injected
-        assert ledger.double_closed == []
-        assert ledger.live == set()
-        assert outcome is False
+        _assert_ledger_clean(ledger)
+        assert isinstance(outcome, OSError)
     finally:
         _remove_deep_tree(wal)
 
 
-def test_deep_iterative_delete_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+def test_l15_wal_close_error_reports_unreadable(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    wal = inst.root / "wal"
+    _make_deep_tree(wal, levels=3)
+    dut = _dut()
+    try:
+        with monkeypatch.context() as fd_patch:
+            ledger = _FdLedger(fd_patch, dut, "helper")
+            violations = dut._verify_l15(inst)
+        _assert_ledger_clean(ledger)
+        assert violations == ["wal unreadable"]
+    finally:
+        _remove_deep_tree(wal)
+
+
+@pytest.mark.parametrize("site", ["helper", "frame", "root", "scan"])
+def test_deep_iterative_delete_close_error_is_reported_without_leak_or_double_close(
+    tmp_path, monkeypatch, site,
+):
     dut = _dut()
     tree = tmp_path / "deep-delete-close-error"
     tree.mkdir()
     _make_deep_tree(tree, levels=130)
     try:
         with monkeypatch.context() as fd_patch:
-            ledger = _FdLedger(fd_patch, dut)
+            ledger = _FdLedger(fd_patch, dut, site)
             try:
                 outcome: Any = dut._iterative_rmtree(tree)
             except OSError as exc:
                 outcome = exc
-        assert ledger.injected
-        assert ledger.double_closed == []
-        assert ledger.live == set()
-        assert outcome is None
-        assert not os.path.lexists(str(tree))
+        _assert_ledger_clean(ledger)
+        assert isinstance(outcome, OSError)
     finally:
         if os.path.lexists(str(tree)):
             _remove_deep_tree(tree)
+
+
+def test_cleanup_iterative_close_error_reports_cleanup_failed(tmp_path, instances, monkeypatch):
+    m = _load(tmp_path)
+    inst = _fresh(m, tmp_path)
+    instances.append(inst)
+    run_dir = Path(inst.env["SERIALWRAP_RUN_DIR"])
+    _make_deep_tree(run_dir, levels=3)
+    dut = _dut()
+    try:
+        with monkeypatch.context() as fd_patch:
+            _force_rmtree_recursion(fd_patch, dut, run_dir)
+            ledger = _FdLedger(fd_patch, dut, "helper")
+            violations = dut.cleanup_instance(inst)
+        _assert_ledger_clean(ledger)
+        assert violations == ["run dir cleanup failed"]
+        # 正向對照：移除注入後，同一實例可正常清理。
+        assert dut.cleanup_instance(inst) == []
+        assert not os.path.lexists(str(run_dir))
+    finally:
+        if os.path.lexists(str(run_dir)):
+            _remove_owned_path(run_dir, shutil.rmtree)
