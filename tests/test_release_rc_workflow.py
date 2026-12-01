@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,11 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "rust"))
 
 import release_assets  # noqa: E402
+import com0com_digest  # noqa: E402
+import extract_com0com  # noqa: E402
 
 pytestmark = [pytest.mark.posix_only]
 # 目前版本取自 repo 的 VERSION；release_assets 以同一檔核對 tag，升版時不必改本檔。
 VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 COMMIT = "a" * 40
+COM0COM_FIXTURE = ROOT / "crates" / "sw-cli" / "tests" / "fixtures" / "com0com-component" / "optional" / "com0com"
 
 
 def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str = COMMIT) -> Path:
@@ -35,6 +40,28 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
             "daemon": {"implementation": "rust", "version": VERSION},
         },
     }
+    if platform == "windows":
+        component_dir = version_root / "optional" / "com0com"
+        shutil.copytree(COM0COM_FIXTURE, component_dir)
+        for payload_name in extract_com0com.REQUIRED_FILES:
+            (component_dir / payload_name).write_bytes(f"fixture-payload:{payload_name}".encode("ascii"))
+        helper = version_root / "bin" / "sw-com0com-helper.exe"
+        helper.write_bytes(b"fixture-helper")
+        manifest["components"]["com0com"] = {
+            "optional": True,
+            "default_selected": False,
+            "requires_elevation": True,
+            "experimental": True,
+            "version": "3.0.0.0",
+            "path": "optional/com0com/",
+            "sha256": com0com_digest.com0com_component_sha256(version_root),
+            "license": "GPL-2.0",
+            "license_file": "optional/com0com/LICENSE-GPLv2.txt",
+            "source_offer_file": "optional/com0com/SOURCE.md",
+            "provenance_file": "optional/com0com/PROVENANCE.json",
+            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(b"fixture-helper").hexdigest()},
+            "default_pair": ["COM20", "COM21"],
+        }
     (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (version_root / "bin" / "serialwrap").write_bytes(b"cli")
     (version_root / "bin" / "serialwrapd").write_bytes(b"daemon")
@@ -129,6 +156,91 @@ def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_p
         f"serialwrap-{VERSION}-windows-x86_64.zip",
         "RC-INSTALL.md",
     }
+
+
+@pytest.mark.memory_only
+def test_rc_windows_bundle_requires_com0com_and_rechecks_component_hashes(tmp_path: Path) -> None:
+    for mutation in ("missing", "component-sha256", "helper-sha256"):
+        assets = _assets(tmp_path / mutation)
+        windows_name = f"serialwrap-{VERSION}-windows-x86_64.zip"
+        windows_path = assets / windows_name
+        temp_zip = assets / "windows-mutated.zip"
+        manifest_path = f"serialwrap-{VERSION}-windows-x86_64/versions/{VERSION}/release-manifest.json"
+        with zipfile.ZipFile(windows_path) as source:
+            files = {name: source.read(name) for name in source.namelist()}
+        manifest = json.loads(files[manifest_path])
+        if mutation == "missing":
+            del manifest["components"]["com0com"]
+        elif mutation == "component-sha256":
+            manifest["components"]["com0com"]["sha256"] = "0" * 64
+        else:
+            manifest["components"]["com0com"]["helper"]["sha256"] = "1" * 64
+        files[manifest_path] = json.dumps(manifest).encode("utf-8")
+        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED) as target:
+            for name, body in files.items():
+                target.writestr(name, body)
+        temp_zip.replace(windows_path)
+        sums_path = assets / "SHA256SUMS"
+        rows = sums_path.read_text(encoding="utf-8").splitlines()
+        rows = [
+            f"{release_assets.sha256_file(windows_path)}  {windows_name}" if row.endswith(f"  {windows_name}") else row
+            for row in rows
+        ]
+        sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        with pytest.raises(release_assets.ReleaseValidationError, match="com0com"):
+            release_assets.validate_assets(
+                tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            )
+
+    for missing_payload in extract_com0com.REQUIRED_FILES:
+        assets = _assets(tmp_path / f"missing-{missing_payload}")
+        windows_name = f"serialwrap-{VERSION}-windows-x86_64.zip"
+        windows_path = assets / windows_name
+        temp_zip = assets / "windows-missing-payload.zip"
+        bundle_prefix = f"serialwrap-{VERSION}-windows-x86_64/"
+        version_prefix = bundle_prefix + f"versions/{VERSION}/"
+        manifest_path = version_prefix + "release-manifest.json"
+        internal_sums_path = version_prefix + "SHA256SUMS"
+        missing_path = version_prefix + f"optional/com0com/{missing_payload}"
+        with zipfile.ZipFile(windows_path) as source:
+            files = {name: source.read(name) for name in source.namelist()}
+        del files[missing_path]
+        manifest = json.loads(files[manifest_path])
+        records = [
+            (name[len(version_prefix + "optional/com0com/") :], body)
+            for name, body in files.items()
+            if name.startswith(version_prefix + "optional/com0com/")
+        ]
+        manifest["components"]["com0com"]["sha256"] = com0com_digest.digest_records(
+            "optional/com0com/", records
+        )
+        files[manifest_path] = json.dumps(manifest).encode("utf-8")
+        internal_rows = sorted(
+            (
+                name[len(version_prefix) :],
+                hashlib.sha256(body).hexdigest(),
+            )
+            for name, body in files.items()
+            if name.startswith(version_prefix) and name not in {manifest_path, internal_sums_path}
+        )
+        files[internal_sums_path] = "".join(f"{digest}  {name}\n" for name, digest in internal_rows).encode("ascii")
+        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED) as target:
+            for name, body in files.items():
+                target.writestr(name, body)
+        temp_zip.replace(windows_path)
+        sums_path = assets / "SHA256SUMS"
+        rows = sums_path.read_text(encoding="utf-8").splitlines()
+        rows = [
+            f"{release_assets.sha256_file(windows_path)}  {windows_name}" if row.endswith(f"  {windows_name}") else row
+            for row in rows
+        ]
+        sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        with pytest.raises(release_assets.ReleaseValidationError) as error:
+            release_assets.validate_assets(
+                tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            )
+        assert "com0com" in str(error.value)
+        assert missing_payload in str(error.value)
 
 
 @pytest.mark.memory_only

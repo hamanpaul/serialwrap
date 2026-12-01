@@ -371,24 +371,7 @@ assemble_bundle() {
     cp "$REPO_ROOT/packaging/com0com/LICENSE-GPLv2.txt" "$COM0COM_DIR/"
     cp "$REPO_ROOT/packaging/com0com/SOURCE.md" "$COM0COM_DIR/"
     cp "$REPO_ROOT/packaging/com0com/PROVENANCE.json" "$COM0COM_DIR/"
-    COM0COM_SHA="$(python3 - "$VERSION_DIR" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-files = sorted(
-    (path for path in (root / "optional/com0com").rglob("*") if path.is_file()),
-    key=lambda path: path.relative_to(root).as_posix().encode("utf-8"),
-)
-content = bytearray()
-for path in files:
-    content.extend(path.relative_to(root).as_posix().encode("utf-8"))
-    content.append(0)
-    content.extend(path.read_bytes())
-print(hashlib.sha256(content).hexdigest())
-PY
-    )"
+    COM0COM_SHA="$(python3 "$REPO_ROOT/scripts/rust/com0com_digest.py" "$VERSION_DIR" "optional/com0com/")"
     COM0COM_HELPER_SHA="$(sha256sum "$VERSION_DIR/$HELPER_MANIFEST_PATH" | cut -d ' ' -f 1)"
   fi
 
