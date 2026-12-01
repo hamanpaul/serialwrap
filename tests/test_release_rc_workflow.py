@@ -158,6 +158,7 @@ def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_p
     }
 
 
+@pytest.mark.memory_only
 def test_rc_windows_bundle_requires_com0com_and_rechecks_component_hashes(tmp_path: Path) -> None:
     for mutation in ("missing", "component-sha256", "helper-sha256"):
         assets = _assets(tmp_path / mutation)
