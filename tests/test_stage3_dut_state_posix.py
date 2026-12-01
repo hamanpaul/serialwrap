@@ -978,7 +978,8 @@ class _FdLedger:
     - `helper`：`_open_directory_from_fd` 逐層關閉上一段（直接或經一層收尾 helper）；
     - `frame`：stack frame 擁有的 fd（`_close_frame_fd`）；
     - `root`：走訪的根 fd，即本帳本第一個由 os.open 取得的 fd；
-    - `scan`：走訪函式直接關閉的暫存 fd（掃描用或 rmdir 用），不含根 fd。
+    - `scan`：走訪函式直接關閉的掃描用暫存 fd，不含根 fd 與 rmdir 用 fd；
+    - `parent`：迭代刪除中作為 `os.rmdir(..., dir_fd=...)` 的 parent fd。
     重複關閉不會真的再關一次，避免誤關測試以外的 fd。
     """
 
@@ -990,7 +991,8 @@ class _FdLedger:
         self.double_closed: list[int] = []
         self.injected = False
         self.first_opened: int | None = None
-        real_open, real_dup, real_close = os.open, os.dup, os.close
+        self.rmdir_fds: set[int] = set()
+        real_open, real_dup, real_close, real_rmdir = os.open, os.dup, os.close, os.rmdir
         walkers = {"_has_files", "_iterative_rmtree"}
 
         def ledger_open(*args: Any, **kwargs: Any) -> int:
@@ -1005,6 +1007,12 @@ class _FdLedger:
             self.live.add(new_fd)
             return new_fd
 
+        def ledger_rmdir(path: Any, *args: Any, **kwargs: Any) -> None:
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None:
+                self.rmdir_fds.add(dir_fd)
+            real_rmdir(path, *args, **kwargs)
+
         def matches(fd: int, callers: tuple[str, ...]) -> bool:
             if site == "helper":
                 return "_open_directory_from_fd" in callers[:2]
@@ -1012,9 +1020,11 @@ class _FdLedger:
                 return "_close_frame_fd" in callers[:2]
             if site == "root":
                 return fd == self.first_opened
+            direct = callers[0] == "_close_fd" and callers[1] in walkers
             if site == "scan":
-                return (callers[0] == "_close_fd" and callers[1] in walkers
-                        and fd != self.first_opened)
+                return direct and fd != self.first_opened and fd not in self.rmdir_fds
+            if site == "parent":
+                return direct and fd in self.rmdir_fds
             raise AssertionError(site)
 
         def ledger_close(fd: int) -> None:
@@ -1026,13 +1036,16 @@ class _FdLedger:
             caller = sys._getframe(1)
             outer = caller.f_back
             callers = (caller.f_code.co_name, outer.f_code.co_name if outer is not None else "")
-            if not self.injected and matches(fd, callers):
+            hit = not self.injected and matches(fd, callers)
+            self.rmdir_fds.discard(fd)
+            if hit:
                 self.injected = True
                 raise OSError(5, "injected close error after release")
 
         monkeypatch.setattr(dut.os, "open", ledger_open)
         monkeypatch.setattr(dut.os, "dup", ledger_dup)
         monkeypatch.setattr(dut.os, "close", ledger_close)
+        monkeypatch.setattr(dut.os, "rmdir", ledger_rmdir)
 
 
 def _assert_ledger_clean(ledger: _FdLedger) -> None:
@@ -1098,7 +1111,7 @@ def test_l15_wal_close_error_reports_unreadable(tmp_path, instances, monkeypatch
         _remove_deep_tree(wal)
 
 
-@pytest.mark.parametrize("site", ["helper", "frame", "root", "scan"])
+@pytest.mark.parametrize("site", ["helper", "frame", "root", "scan", "parent"])
 def test_deep_iterative_delete_close_error_is_reported_without_leak_or_double_close(
     tmp_path, monkeypatch, site,
 ):
@@ -1120,7 +1133,8 @@ def test_deep_iterative_delete_close_error_is_reported_without_leak_or_double_cl
             _remove_deep_tree(tree)
 
 
-def test_cleanup_iterative_close_error_reports_cleanup_failed(tmp_path, instances, monkeypatch):
+@pytest.mark.parametrize("site", ["helper", "parent"])
+def test_cleanup_iterative_close_error_reports_cleanup_failed(tmp_path, instances, monkeypatch, site):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
     instances.append(inst)
@@ -1130,7 +1144,7 @@ def test_cleanup_iterative_close_error_reports_cleanup_failed(tmp_path, instance
     try:
         with monkeypatch.context() as fd_patch:
             _force_rmtree_recursion(fd_patch, dut, run_dir)
-            ledger = _FdLedger(fd_patch, dut, "helper")
+            ledger = _FdLedger(fd_patch, dut, site)
             violations = dut.cleanup_instance(inst)
         _assert_ledger_clean(ledger)
         assert violations == ["run dir cleanup failed"]
