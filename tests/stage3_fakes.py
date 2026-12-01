@@ -1061,6 +1061,7 @@ class FakeProbe:
         exclusive: dict[str, list[bool | None]] | None = None,
         by_exe: dict[str, list[tuple[int, ...] | None]] | None = None,
         images: dict[int, list[tuple[str, ...] | None]] | None = None,
+        scan: dict[str, list[Any]] | None = None,
     ) -> None:
         self._sequences = {
             "pid_alive": pid_alive or {},
@@ -1071,9 +1072,12 @@ class FakeProbe:
             "exclusive": exclusive or {},
             "by_exe": by_exe or {},
             "images": images or {},
+            "scan": scan or {},
         }
         self._indices: dict[tuple[str, object], int] = {}
         self.calls: list[tuple[str, object]] = []
+        # scan_by_exe 每次收到的 not_before，依呼叫順序。
+        self.scan_not_before: list[int | None] = []
 
     def _next(self, method: str, key: object, default: T) -> T:
         self.calls.append((method, key))
@@ -1094,6 +1098,18 @@ class FakeProbe:
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None:
         key = match_paths[0] if match_paths else ""
         return self._next("by_exe", key, ())
+
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+        # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：scan 序列直接給 ExeScan（或任意值、None）；
+        # 該鍵沒有 scan 序列時由 by_exe 序列導出、excluded 為空，既有以 by_exe 驅動的測試不受影響。
+        from tools.stage3.release_check import ExeScan
+
+        key = match_paths[0] if match_paths else ""
+        self.scan_not_before.append(not_before)
+        if key in self._sequences["scan"]:
+            return self._next("scan", key, None)
+        pids = self._next("by_exe", key, ())
+        return None if pids is None else ExeScan(pids=pids, excluded=())
 
     def process_images(self, pid: int) -> tuple[str, ...] | None:
         # T4 裁決 3：停 A 前實測 daemon 映像；預設回空 tuple（沒有額外映像）。

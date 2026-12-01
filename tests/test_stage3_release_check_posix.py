@@ -1054,3 +1054,155 @@ def test_verify_released_with_real_posix_probe(tmp_path: Path):
         if child.poll() is None:
             child.kill()
             child.wait()
+
+
+# ---------------------------------------------------------------- 2026-12-01 裁決（5B-1 第 3 項）：依啟動時間排除
+
+
+def _write_proc_starttime(process: Path, starttime: object, *, comm: str = "daemon") -> None:
+    """寫入 /proc/<pid>/stat；第 22 欄是 boot-relative clock ticks 的啟動時間。"""
+    pid = process.name
+    fields_3_to_21 = f"S 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0"
+    (process / "stat").write_text(f"{pid} ({comm}) {fields_3_to_21} {starttime} 1000000 100\n", encoding="utf-8")
+
+
+def _stat_starttime(pid: int | str) -> int:
+    return int(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()[19])
+
+
+@pytest.mark.parametrize("comm", ["daemon", "x) 9 9 (y"], ids=["plain", "paren-in-comm"])
+def test_posix_scan_excludes_unreadable_started_before_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, comm: str):
+    rc = _rc()
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    _write_proc_starttime(process, 100, comm=comm)
+    scan = probe.scan_by_exe(("/expected/daemon",), not_before=101)
+    assert isinstance(scan, rc.ExeScan)
+    assert scan.pids == ()
+    assert scan.excluded == (rc.ExcludedProcess(321, comm, 100),)
+    # 既有語意不變：不帶 not_before 時同一候選仍使整體掃描不明。
+    assert probe.pids_by_exe(("/expected/daemon",)) is None
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=None) is None
+
+
+@pytest.mark.parametrize("starttime", [101, 150], ids=["equal", "after"])
+def test_posix_scan_unreadable_started_at_or_after_run_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, starttime: int
+):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    _write_proc_starttime(process, starttime)
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=101) is None
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["missing", "directory", "non-integer", "negative", "underscore", "plus-sign", "truncated", "no-paren", "not-before-none"],
+)
+def test_posix_scan_unreadable_starttime_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str):
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
+    stat_path = process / "stat"
+    not_before: int | None = 10**9
+    if variant == "directory":
+        stat_path.mkdir()  # 讀取時為 OSError
+    elif variant == "non-integer":
+        _write_proc_starttime(process, "abc")
+    elif variant == "negative":
+        _write_proc_starttime(process, -5)
+    elif variant == "underscore":
+        _write_proc_starttime(process, "1_00")
+    elif variant == "plus-sign":
+        _write_proc_starttime(process, "+100")
+    elif variant == "truncated":
+        stat_path.write_text("321 (daemon) S 1 321 321\n", encoding="utf-8")
+    elif variant == "no-paren":
+        stat_path.write_text("321 daemon S 1 321 321 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 100 1000000 100\n", encoding="utf-8")
+    elif variant == "not-before-none":
+        _write_proc_starttime(process, 100)
+        not_before = None
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=not_before) is None
+
+
+def test_posix_scan_starttime_does_not_affect_readable_exe(tmp_path: Path):
+    """exe 讀得到的程序照舊比對，不受 not_before 影響（裁決條件 4）。"""
+    rc = _rc()
+    probe = rc.PosixProbe()
+    sleep_bin = shutil.which("sleep")
+    assert sleep_bin, "需要 sleep 可執行檔"
+    copied = tmp_path / "serialwrapd"
+    shutil.copy2(sleep_bin, copied)
+    child = subprocess.Popen([str(copied), "30"])
+    _proc_view(probe, tmp_path, (child.pid,))
+    try:
+        assert _wait_until(lambda: child.pid in (probe.pids_by_exe((str(copied),)) or ()))
+        for not_before in (0, 2**62):
+            scan = probe.scan_by_exe((str(copied),), not_before=not_before)
+            assert scan is not None and scan.pids == (child.pid,) and scan.excluded == ()
+        other = probe.scan_by_exe(("/expected/daemon",), not_before=2**62)
+        assert other is not None and other.pids == () and other.excluded == ()
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_posix_boot_ticks_now_matches_proc_starttime_clock():
+    """not_before 與 /proc/<pid>/stat 第 22 欄必須是同一個時鐘（裁決條件 1）。"""
+    rc = _rc()
+    own_start = _stat_starttime("self")
+    not_before = rc.boot_ticks_now()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert isinstance(not_before, int)
+        assert own_start < not_before <= _stat_starttime(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize(
+    ("clock", "ticks", "expected"),
+    [
+        (12.349, 100, 1234),
+        (0.0, 100, 0),
+        (12.349, 1000, 12349),
+        (OSError(errno.EINVAL, "clock"), 100, None),
+        (12.349, OSError(errno.EINVAL, "sysconf"), None),
+        (12.349, ValueError("sysconf"), None),
+        (12.349, 0, None),
+        (12.349, -1, None),
+        (-1.0, 100, None),
+        (float("nan"), 100, None),
+        (float("inf"), 100, None),
+    ],
+    ids=[
+        "floor", "zero", "hz-1000", "clock-oserror", "sysconf-oserror", "sysconf-valueerror", "ticks-zero",
+        "ticks-negative", "clock-negative", "clock-nan", "clock-inf",
+    ],
+)
+def test_posix_boot_ticks_now_uses_boottime(monkeypatch: pytest.MonkeyPatch, clock: Any, ticks: Any, expected: int | None):
+    """以 CLOCK_BOOTTIME × SC_CLK_TCK 向下取整；同一 tick 內稍後啟動的程序因此不會被排除。"""
+    rc = _rc()
+    clock_ids: list[object] = []
+
+    def fake_clock_gettime(clock_id: object) -> float:
+        clock_ids.append(clock_id)
+        if isinstance(clock, BaseException):
+            raise clock
+        return clock
+
+    def fake_sysconf(name: object) -> int:
+        if name not in ("SC_CLK_TCK", os.sysconf_names["SC_CLK_TCK"]):
+            raise ValueError(name)
+        if isinstance(ticks, BaseException):
+            raise ticks
+        return ticks
+
+    monkeypatch.setattr(rc.time, "clock_gettime", fake_clock_gettime)
+    monkeypatch.setattr(rc.os, "sysconf", fake_sysconf)
+    assert rc.boot_ticks_now() == expected
+    if expected is not None:
+        assert clock_ids == [time.CLOCK_BOOTTIME]
+
+
+def test_posix_boot_ticks_now_without_boottime_is_none(monkeypatch: pytest.MonkeyPatch):
+    rc = _rc()
+    monkeypatch.delattr(rc.time, "CLOCK_BOOTTIME")
+    assert rc.boot_ticks_now() is None

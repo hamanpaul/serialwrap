@@ -929,6 +929,8 @@ class FakeProbe:   # duck typing：方法集合同 Task 4 ReleaseProbe（pid_ali
                  by_exe: dict[str, list[tuple[int, ...] | None]] | None = None) -> None
     # 每次呼叫取序列下一個值，耗盡後重複最後一個；pids_by_exe 以 match_paths[0] 為鍵；holders 值為 (pids, unreadable_count)；
     # 未設定的鍵：pid_alive→False、descendants→()、endpoint→False、lock→True、holders→((), 0)、exclusive→True、by_exe→()
+    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：另有 scan 序列（以 match_paths[0] 為鍵，值為 ExeScan、None 或任意值）與 scan_by_exe(match_paths, *, not_before)；
+    # 該鍵沒有 scan 序列時由 by_exe 導出 ExeScan(pids, excluded=())，by_exe 為 None 則回 None；scan_not_before 依序記錄收到的 not_before
     calls: list[tuple[str, object]]
 class FakeProc:
     pid: int
@@ -1279,6 +1281,7 @@ R12-01 另加下表（主檔 `core_portable` 的合成資料驗 manifest／凍�
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：`test_stage3_release_check.py` 為 core_portable／memory_only；`test_stage3_release_check_posix.py` 為 posix_only／posix_pty／process_rpc；`test_stage3_release_check_windows.py` 為 windows_native／process_rpc；`test_stage3_release_check_windows_com.py` 不設模組層 marker，`TestComPairFormat` 為 core_portable／memory_only，`TestRealComPair` 為 windows_native／process_rpc／windows_com。
 - Test: `tests/test_stage3_release_check.py`（替身驅動的判定邏輯）、`tests/test_stage3_release_check_posix.py`（`PosixProbe` 實測）、`tests/test_stage3_release_check_windows.py`（鎖／PID 子程序實測）、`tests/test_stage3_release_check_windows_com.py`（可攜格式檢查與真 COM 獨占實測，依 class 分層）
 - Modify（2026-11-30 編排者裁決「T4（A→B 資源釋放）設計對照」）：`tests/test_resource_report.py` 的 windows_com 已知清單（`users == known` 鎖）加入 `tests/test_stage3_release_check_windows_com.py`，註明真 COM 測試在 `TestRealComPair`、格式檢查為 core_portable；`tests/stage3_fakes.py` 的 `FakeProbe` 只增 `images` 序列與 `process_images`；`tools/stage3/ab_manifest.py` 的 `_number` 拒收 inf／NaN（T3 SPEC-GAP，併入本 Task，測試只增於 `tests/test_stage3_ab_manifest.py`）。
+- Modify（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項，於 T5B 5B-1 以獨立 commit 實作）：`tools/stage3/release_check.py` 新增依啟動時間排除（見下方「行為變更」）；`tests/stage3_fakes.py` 的 `FakeProbe` 增 `scan` 序列、`scan_not_before` 與 `scan_by_exe`；`tests/fakes_suites.py` 的 `RecordingProbe` 同步記錄 `scan_by_exe` 的 match_paths。
 
 **Interfaces — Consumes:** `ab_manifest.ReleaseSpec`、`proc.run_json`。
 **Interfaces — Produces:**
@@ -1294,6 +1297,16 @@ class PreStopSnapshot:
     lock_paths: tuple[str, ...]
     captured_at: float
     evidence_gaps: tuple[str, ...] = ()   # L1.5 缺 endpoints.json 時記其路徑；每項在 verify_released 產生一個 unknown 的 endpoint check
+    not_before: int | None = None         # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：boot-relative clock ticks；None 表示不依啟動時間排除
+@dataclass(frozen=True)
+class ExcludedProcess:                    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項
+    pid: int
+    comm: str
+    starttime: int                        # boot-relative clock ticks（/proc/<pid>/stat 第 22 欄）
+@dataclass(frozen=True)
+class ExeScan:                            # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項
+    pids: tuple[int, ...]
+    excluded: tuple[ExcludedProcess, ...]
 @dataclass(frozen=True)
 class CheckOutcome:
     name: str        # "daemon_pid" | "descendant" | "leaked_daemon" | "endpoint" | "lock" | "device_holders" | "device_exclusive"
@@ -1309,6 +1322,7 @@ class ReleaseProbe(Protocol):
     def pid_alive(self, pid: int) -> bool | None: ...
     def descendants(self, pid: int) -> tuple[int, ...] | None: ...
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None: ...
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None: ...   # 見「行為變更」；pids_by_exe(p) 等同 scan_by_exe(p, not_before=None) 的 pids
     def process_images(self, pid: int) -> tuple[str, ...] | None: ...   # 該程序實際映像（POSIX 含 cmdline 中的 .py）；已結束或讀不到 → None
     def endpoint_connectable(self, endpoint: str) -> bool | None: ...
     def lock_acquirable(self, path: str) -> bool | None: ...
@@ -1319,17 +1333,23 @@ class WindowsProbe: ...   # 實作 ReleaseProbe（ctypes）
 def default_probe() -> ReleaseProbe        # os.name == "nt" → WindowsProbe()，否則 PosixProbe()
 def capture_pre_stop(cli_exe: Path, env: Mapping[str, str], spec: ReleaseSpec, *, daemon_exe: Path, entry_scripts: Sequence[str] = (),
                      endpoint: str | None = None, status_timeout_s: float = 15.0,
-                     run: Runner = run_cmd, probe: ReleaseProbe | None = None, clock: Callable[[], float] = time.monotonic) -> PreStopSnapshot
+                     run: Runner = run_cmd, probe: ReleaseProbe | None = None, clock: Callable[[], float] = time.monotonic,
+                     not_before: int | None = None) -> PreStopSnapshot
     # endpoint 對應 manifest 頂層 endpoint；None 時採 spec.endpoints[0]。argv 固定為 [cli, "--endpoint", 查詢端點, "daemon", "status"]；
     # status_timeout_s 只作為 runner 的 timeout，argv 不帶 --timeout。entry_scripts 只放 daemon.entry 中位於 bundle 內的路徑
     # （Windows Python daemon 含 py/python.exe；不得含 bundle 外的系統直譯器）。
 def snapshot_from_endpoints(endpoints_json: Path | None, spec: ReleaseSpec, *, match_paths: Sequence[str],
-                            clock: Callable[[], float] = time.monotonic) -> PreStopSnapshot
+                            clock: Callable[[], float] = time.monotonic, not_before: int | None = None) -> PreStopSnapshot
     # L1.5：func-test 自管 daemon，suite 結束時 daemon 已停；daemon_pid=None，endpoints／device_paths／lock_paths 取 spec 與
     # suite adapter 寫的 endpoints.json（{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}，Task 5B）之聯集（保序去重）；spec
     # 的空字串保留並由 verify 判 unknown；endpoints.json 欄位仍拒收空字串。
     # None 或缺檔記 evidence gap（None 的 target 固定為 <endpoints.json:none>），存在檔案必須包含三個字串陣列欄位。
     # POSIX 下會檢查 match_paths 中存在檔案的 setuid／setgid 位元；Linux 另拒絕有 security.capability 的檔案。
+    # 兩個快照建構函式的 not_before 原樣存入快照；不是 None 也不是非負整數（bool 不算）→ HARNESS_RELEASE_UNCONFIRMED，訊息含 not_before。
+def boot_ticks_now() -> int | None
+    # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：floor(time.clock_gettime(time.CLOCK_BOOTTIME) × os.sysconf("SC_CLK_TCK"))，與 /proc/<pid>/stat 第 22 欄同一時鐘。
+    # 必須向下取整：同一 tick 內稍後啟動的程序 starttime 等於 not_before，不會被排除。沒有 CLOCK_BOOTTIME（非 Linux）、
+    # 任一呼叫丟例外、tick 率不是正整數，或時鐘值為負、NaN、inf → None。
 def verify_released(snap: PreStopSnapshot, spec: ReleaseSpec, *, probe: ReleaseProbe | None = None,
                     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> ReleaseResult
 PRODUCT_DEVICE_FLOCK: bool = True   # 前提證據：Python tests/test_stage0_uart_exclusive.py::test_close_clears_tiocexcl_reopen_with_master_open（close 先 TIOCNXCL 再 LOCK_UN）與 ::test_external_open_without_flock_is_rejected；Rust crates/sw-pal/tests/serial_posix_process.rs::cap_posix_pty__holder_exit_releases_flock_excl_persists_while_master_open 及 crates/sw-pal/src/serial/posix.rs 的 open→flock→TIOCEXCL 序。False 時 root 或具 CAP_SYS_ADMIN 下 device_exclusive 一律 unknown
@@ -1366,7 +1386,7 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 |---|---|---|---|
 | `daemon_pid` | `pid_alive(pid) is False` | `True` | `None` |
 | `descendant`（每個 pid） | `pid_alive is False` | `True` | `None` |
-| `leaked_daemon` | `pids_by_exe(match_paths) == ()`（排除本程序 pid） | 非空 | `None` |
+| `leaked_daemon` | `scan_by_exe(match_paths, not_before=snap.not_before)` 的 `pids == ()`（排除本程序 pid），且 `excluded` 合法（見「行為變更」） | `pids` 非空 | `None`、不是 `ExeScan`，或 `excluded` 不合法 |
 | `endpoint`（每個） | `endpoint_connectable is False` | `True` | `None`（例如連線逾時） |
 | `lock`（每個） | `lock_acquirable is True` | `False` | `None` |
 | `device_holders`（probe 支援時，每個；WindowsProbe 不支援） | `((), 0)`；或 `((), n>0)` 且 `spec.accept_unreadable_holders` | pids 非空（即使設了 accept） | `None`；或 `unreadable>0` 且未設 `accept_unreadable_holders`（部分掃描不是安全證明，§6.2） |
@@ -1377,6 +1397,20 @@ TIOCGEXCL: int                      # Linux 0x80045440（_IOR('T', 0x40, int)）
 平台實作（本段為現行規則）：
 - `PosixProbe.pid_alive`：讀 `/proc/<pid>/stat`；狀態 `Z` → False；程序不存在時以 `kill(pid, 0)` 複核，`ESRCH` → False、成功或 `EPERM` → True；`PermissionError` → True，其他不可確認錯誤 → None。`descendants` 以 `/proc/[0-9]*/stat` 建 ppid 樹。`descendants`、`pids_by_exe`、`device_holders` 在 `/proc` 掛載帶非零／非 `off` 的 `hidepid=`，或 mountinfo 不可讀時一律回 None。
 - `PosixProbe.pids_by_exe`：以 `/proc/<pid>/exe` 正規化映像或 `/proc/<pid>/cmdline` 的參數比對 `match_paths`；exe 的 ` (deleted)` 尾綴先移除。若 exe 不可讀，先檢查 cmdline；cmdline 不相符時讀 `Uid:` 的 real、effective、saved、fs 四欄。只有四欄都不等於 harness 的 euid 與 ruid，才可排除候選 PID；任一欄相等、UID 資料不可讀／格式錯誤，或 harness euid 為 0，都使整體掃描回 None。POSIX 的 `capture_pre_stop` 與 `snapshot_from_endpoints` 共用啟動鏈檢查：檢查各自啟動鏈或 `match_paths` 中存在的檔案，帶 setuid／setgid 位元即拒絕；Linux 另以 `os.getxattr(path, "security.capability")` 檢查檔案 capability，有屬性即拒絕。`ENODATA`、`ENOTSUP`、`EOPNOTSUPP` 視為沒有 capability；其他錯誤一律 `HARNESS_RELEASE_UNCONFIRMED`；不存在的路徑忽略，無法檢查權限位元則拒絕。
+- **行為變更：leaked daemon 掃描依啟動時間排除（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項，於 T5B 5B-1 以獨立 commit 實作）**：
+  - **背景**：一般使用者的 session 常有同 uid、但不可 dump 的程序，例如 systemd --user、(sd-pam)、gpg-agent、ssh-agent，以及 setuid 的 fusermount3。這些程序的 exe 讀不到，依上一條規則整體掃描恆為 None；即使 harness 不是 root，leaked daemon 也無法判定。
+  - **新增 `scan_by_exe(match_paths, *, not_before)`**：`pids_by_exe(match_paths)` 等同 `scan_by_exe(match_paths, not_before=None)` 的 `pids`（None 時為 None），行為不變。
+  - **時鐘**：`not_before` 與程序啟動時間都用 boot-relative clock ticks。`not_before` 由 `boot_ticks_now()` 取得；程序啟動時間取 /proc/<pid>/stat 第 22 欄，comm 取同檔第 2 欄。以最後一個 `)` 切分（comm 可含空白與括號），第 22 欄必須是 ASCII 十進位數字（不接受正負號、底線）。
+  - **排除條件**：只適用於「exe 讀不到、cmdline 不相符，且依上一條規則原本會使掃描回 None」的候選程序。
+    - 啟動時間嚴格早於 `not_before` → 排除，記為 `ExcludedProcess(pid, comm, starttime)`。
+    - stat 缺檔或讀取失敗、格式不符、第 22 欄不是十進位整數，或啟動時間不早於 `not_before` → 照舊使整體回 None。
+    - `not_before` 為 None → 不排除。
+  - **不受影響的部分**：exe 讀得到的程序照舊比對，不受 `not_before` 影響；cmdline 不可讀的直譯器程序、相對 `.py` 參數無法解析等其他 unknown 條件不變。
+  - **釋放證據**：`verify_released` 的 leaked_daemon 檢查改用 `scan_by_exe(snap.match_paths, not_before=snap.not_before)`，detail 為 JSON：`{"pids":[…],"excluded":[{"pid":…,"comm":…,"starttime":…}],"not_before":…}`（excluded 依 probe 回傳順序），被排除的程序逐一留在釋放證據中，供稽核。
+    - 結果不是 `ExeScan`、`excluded` 不是序列，或任一項不是 `ExcludedProcess`、pid 不是正整數、comm 不是字串、starttime 不是非負整數（bool 不算）→ unknown。
+    - `snap.not_before` 為 None 卻有排除項，或任一排除項的 starttime 不早於 `snap.not_before` → unknown（防止 probe 與快照不一致時默默放行）。
+  - **Windows**：`WindowsProbe.scan_by_exe` 以 `self.pids_by_exe` 實作（子類覆寫 `pids_by_exe` 時一併生效），不使用 `not_before`，`excluded` 恆為空，判定不變。
+  - **T6 的用法**：見 Task 6 執行序第 1 步的 `not_before`。
 - `PosixProbe.endpoint_connectable`：`unix://` 或絕對路徑走 `AF_UNIX`，數字 IPv4／IPv6 的 `tcp://ip:p` 走一次 TCP 連線；hostname、相對 `unix://` 路徑及解析錯誤不合法／回 None，連線拒絕／路徑不存在回 False，逾時回 None。`lock_acquirable` 不得以 `O_CREAT` 開檔；不存在回 True，既有檔以 `flock(LOCK_EX|LOCK_NB)` 探測，成功解鎖回 True、`BlockingIOError` 回 False，其他錯誤回 None。
 - `PosixProbe.device_holders`：以 `/proc/<pid>/fd/N` 與裝置的 `(st_dev, st_ino)` 比對；讀取權限不足的程序計入 `unreadable`，proc 掃描本身失敗回 None。`device_exclusive_open` 開啟後必須關閉 fd；非 root 且不具 CAP_SYS_ADMIN 時以 `TIOCEXCL`／flock 的持有證據判 False，無持有證據判 True。euid 為 0 或 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1 時，`PRODUCT_DEVICE_FLOCK` 為 False 就直接回 None、不開檔；否則因 TIOCEXCL 不足以保護 open，改讀 TIOCGEXCL，再以產品在裝置 fd 上取 flock 的前提（`PRODUCT_DEVICE_FLOCK`）檢查；TIOCGEXCL=1 或 flock 被持有判 False。沒有持有證據時，只有 `ROOT_DEVICE_PROBE_VERIFIED` 與 `PRODUCT_DEVICE_FLOCK` 都為 True 才判 True，否則回 None；能力資料格式錯誤／不可讀或 TIOCGEXCL 不可讀也回 None。
 - `WindowsProbe.pid_alive` 以 `WaitForSingleObject(h, 0)` 判斷，避免 `GetExitCodeProcess` 的 259 結束碼歧義；存取被拒判 True。`descendants`／`pids_by_exe` 以 Toolhelp snapshot 與 `QueryFullProcessImageNameW` 取得程序資訊。`endpoint_connectable` 只接受數字 IPv4／IPv6 TCP 端點，且只建立一次連線；hostname 不合法，逾時為 5 秒且回 None。`lock_acquirable` 以 `msvcrt.locking(fd, LK_NBLCK, 1)` 與 SC-10 的 `LockFileEx` 互斥，且實際開檔前要求帶磁碟機的絕對路徑或完整 UNC；無磁碟機的根目錄路徑回 None。`device_holders` 恆回 None 且不納入 Windows 判定；`device_exclusive_open` 使用 `CreateFileW` 獨占開 COM，成功後關閉 handle；錯誤碼 5／32 判 False，檔案不存在或其他無法確認錯誤回 None，COM 前綴不得重複加。
@@ -1507,6 +1541,20 @@ def test_posix_probe_sees_pty_holder_then_release():
 | `test_posix_lock_probe` | posix | 子程序 `flock` 持有暫存檔 → `lock_acquirable is False`；子程序結束 → `True` |
 | `test_posix_unix_socket_probe` | posix | 綁定 AF_UNIX 監聽 → `True`；關閉並刪檔 → `False` |
 | `test_posix_pids_by_exe_matches_cmdline_script` | posix | 子程序 `python3 /tmp/x/serialwrapd.py` → `pids_by_exe(["/tmp/x/serialwrapd.py"])` 含其 pid |
+| `test_verify_released_records_excluded_processes` | core | 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項。FakeProbe 的 scan 回 `pids=()` 且有兩筆 excluded、快照 `not_before=12345` → released；detail JSON 含兩筆 excluded 與 `not_before`；probe 收到 12345，未呼叫 by_exe。快照沒有 `not_before` 時 probe 收到 None、detail 的 `not_before` 為 null |
+| `test_verify_released_leaked_pid_with_exclusions_is_held` | core | `pids=(77,)` 加一筆 excluded → held，detail 同時列出兩者 |
+| `test_verify_released_rejects_inconsistent_exclusions` | core | 快照沒有 `not_before` 卻有排除項、starttime 等於或晚於 `not_before`、pid 為 0 或 bool、comm 為 None、starttime 為負數、bool 或浮點數、排除項不是 `ExcludedProcess` → unknown |
+| `test_verify_released_malformed_scan_is_unknown` | core | scan 回 None、bare tuple，或 `excluded` 為 None → unknown |
+| `test_snapshot_builders_store_not_before` | core | `snapshot_from_endpoints`／`capture_pre_stop` 原樣保存 `not_before`（含 0），未傳時為 None |
+| `test_snapshot_builders_reject_invalid_not_before` | core | `not_before` 為 -1、True、1.5、"100" → 兩個建構函式都 `HARNESS_RELEASE_UNCONFIRMED`，訊息含 not_before |
+| `test_boot_ticks_now_is_portable` | core | 回 None 或非負整數，不拋例外 |
+| `test_posix_scan_excludes_unreadable_started_before_run` | posix | 同 uid、exe 讀不到的候選，stat 第 22 欄為 100，comm 為 `daemon` 或含括號的 `x) 9 9 (y`，`not_before=101` → `scan_by_exe(...).pids == ()`、`excluded == (ExcludedProcess(321, comm, 100),)`；同一候選 `pids_by_exe(...)` 與 `not_before=None` 的掃描仍為 None |
+| `test_posix_scan_unreadable_started_at_or_after_run_is_unknown` | posix | 同上，但 starttime 為 101 或 150（不早於 `not_before=101`）→ None |
+| `test_posix_scan_unreadable_starttime_is_unknown` | posix | stat 缺檔、是目錄（讀取失敗）、第 22 欄為 `abc`、負數、`1_00`、`+100`、欄位不足、沒有括號，或 `not_before=None` → None |
+| `test_posix_scan_starttime_does_not_affect_readable_exe` | posix | 真實子程序（複製的 sleep 映像）exe 可讀：`not_before` 為 0 或 2**62 時 `pids` 都含其 pid、`excluded` 為空；不相符的路徑 → `pids == ()`、`excluded == ()` |
+| `test_posix_boot_ticks_now_matches_proc_starttime_clock` | posix | 本程序 stat 第 22 欄 < `boot_ticks_now()` ≤ 之後啟動的子程序 stat 第 22 欄（同一時鐘） |
+| `test_posix_boot_ticks_now_uses_boottime` | posix | 替換 `clock_gettime`／`sysconf`：12.349 秒 × 100 → 1234（向下取整）、× 1000 → 12349、0.0 → 0，且只以 `CLOCK_BOOTTIME` 呼叫；時鐘丟 OSError、sysconf 丟 OSError 或 ValueError、tick 率為 0 或 -1、時鐘為負、NaN、inf → None |
+| `test_posix_boot_ticks_now_without_boottime_is_none` | posix | `time` 沒有 `CLOCK_BOOTTIME` → None |
 | `test_windows_lock_probe` | windows | 子程序 `msvcrt.locking` 持有 → `False`；結束 → `True` |
 | `test_windows_pid_alive` | windows | 子程序存活 `True`、結束後 `False` |
 | `TestComPairFormat` | core_portable | 使用固定反例呼叫 `_com_pair()`，驗證格式、兩端重複及缺埠判定；不讀取環境中的 `SW_TEST_COM_PAIR`，也不開 COM |
@@ -1778,7 +1826,8 @@ class SuiteRun:
     identity: Mapping[str, Any]  # 實際受測身分（自引擎報告讀出）
     notes: tuple[str, ...]
 def run_side(m: AbManifest, side: AbSide, inst: Instance, *, run: Runner, spawn: Spawner, now: Callable[[], str],
-             probe: ReleaseProbe) -> SuiteRun
+             probe: ReleaseProbe, not_before: int | None = None) -> SuiteRun
+    # not_before：2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項；原樣交給 leaked-daemon 掃描，Task 6 傳入，未傳為 None
     # probe 必填，不退回 default_probe()；依 m.case_ids 各案在 cases.yaml 的 suite 分派（裁決第 4、12 項）
     # 一般 Exception → INFRA_ERROR（notes 記例外型別與訊息）；KeyboardInterrupt／SystemExit 往外拋；不論哪條路徑都先寫出 endpoints.json
 def release_match_paths(m: AbManifest, side: AbSide) -> tuple[str, ...]
@@ -1818,7 +1867,8 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
     - 否則 `PASS`。
     - rc 與產品證據分開保存。
   - **之後的檢查**（任一不符即 `INFRA_ERROR`，notes 列出；已有產品 FAIL 時 status 仍為 FAIL，notes 照記）：
-    1. leaked-daemon：`probe.pids_by_exe(release_match_paths(m, side))` 必須為空。None 記 `"leaked daemon unknown"`，有 pid 記 `"leaked daemon"`。
+    1. leaked-daemon：`probe.scan_by_exe(release_match_paths(m, side), not_before=not_before)` 的 `pids` 必須為空。None 或不合法記 `"leaked daemon unknown"`，有 pid 記 `"leaked daemon"`。
+       - 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：被排除的程序逐筆記入 notes：`leaked daemon scan excluded: pid=<pid> comm=<comm> starttime=<ticks>`。這些是稽核紀錄，不影響 status；其餘 notes 照舊使 status 為 `INFRA_ERROR`。
     2. 每個 `<case>/bridge/<n>/bridge-manifest.json` 都必須 `closed_cleanly is True` 且 `failure is None`。
     3. `dut_generation`：依裁決第 8 項。
     4. docker：每個 run 的 `manifest.json.dut.image_id == m.dut.image_digest`，且 `sw-dut-<run_id>-g*` 容器查無（裁決第 2 項）。
@@ -1846,6 +1896,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | `test_l15_unclean_bridge_is_infra` | 5B-1 | 某 case `bridge-manifest.json.closed_cleanly=false` → `status == "INFRA_ERROR"` |
 | `test_l15_reused_dut_is_infra` | 5B-1 | 沒有 logical_reboot 步驟的案例出現 `dut_generation: 2` → INFRA_ERROR；`l15-reboot-min-guard`（scenario 有 1 次 logical_reboot）出現 1、2 → 通過，出現 3 → INFRA_ERROR；generation 不從 1 開始 → INFRA_ERROR |
 | `test_l15_leaked_daemon_is_infra` | 5B-1 | FakeProbe `by_exe` 回 `(91,)` → INFRA_ERROR、notes 含 `leaked daemon`；回 None → notes 含 `leaked daemon unknown`；`pids_by_exe` 收到的第一個路徑為 `str(side.daemon_exe)` |
+| `test_l15_leaked_daemon_scan_uses_not_before` | 5B-1 | 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項。`not_before=12345`、scan 回 `pids=()` 加兩筆 excluded → PASS；probe 收到 12345，match_paths 為 `release_match_paths(m, side)`；notes 逐筆含 `leaked daemon scan excluded: pid=… comm=… starttime=…`。不傳 → probe 收到 None、PASS、沒有 excluded 紀錄 |
 | `test_l15_writes_endpoints_json` | 5B-1 | Linux local-process：三個鍵為空清單，`ephemeral` 列出每案 socket；T4 `snapshot_from_endpoints` 可讀且 `evidence_gaps == ()`；INFRA_ERROR、一般例外與 `KeyboardInterrupt`（往外拋）三條路徑也都寫出；相對路徑或含 `~` 的值不寫入三個鍵 |
 | `test_l15_docker_image_id_and_leftover` | 5B-1 | `dut.kind=="docker"`：argv 含 `--dut-image <image_digest>`；某 run 的 `dut.image_id` 不同 → INFRA_ERROR；docker 查詢回報 `sw-dut-<run_id>-g1` 仍存在 → INFRA_ERROR；docker 呼叫都在全部 functest 呼叫之後 |
 | `test_l15_run_context_verified` | 5B-1 | 報告缺 `stage3_context` → `"run context missing"`；SHA 或內容與 `m.candidate_context` 不同（含只改外層 ID）→ `"run context mismatch"`；相符 → 不產生這兩個字串；`m.candidate_context` 為 None → INFRA_ERROR 且沒有任何 functest 呼叫 |
@@ -1947,6 +1998,7 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
 
 1. `m = load_manifest(manifest_path, repo_root=repo_root)`；`out_dir.mkdir(parents=True, exist_ok=False)`（已存在 → `HARNESS_MANIFEST_INVALID`，避免覆寫舊證據）。載入與後續 `verify_frozen` 必須使用同一個 `repo_root`；不傳根目錄會綁定執行模組所在 checkout，之後會被 fail closed 拒絕。
    - **harness 身分（2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 1 項）**：第 1 步之後、任何一側開跑前檢查。POSIX 上 harness 的 euid 為 0，或 /proc/self/status 的 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1，或能力資料讀不到時，verdict `INFRA_ERROR`、`HARNESS_RELEASE_UNCONFIRMED`，寫出 ab-report 後回傳。原因：root harness 讀不到 kernel thread 的 exe，`pids_by_exe` 回 None，leaked-daemon 恆為 unknown。5B 不重複這項檢查。`ROOT_DEVICE_PROBE_VERIFIED` 維持 False；日後若做 root 驗證，必須連同以 PF_KTHREAD 排除 kernel thread 一起做，並登錄為 Task 4 的行為變更。測試另加 `test_root_harness_refused_before_any_side`（注入 euid／CapEff；斷言 reason，且沒有任何 functest 呼叫）。
+   - **not_before（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項）**：harness 身分檢查通過後、A 側啟動任何程序之前，取一次 `not_before = release_check.boot_ticks_now()`。同一個值傳給兩側、各輪的 `snapshot_from_endpoints`／`capture_pre_stop`（keyword `not_before`）與 `suites.run_side`。回 None 時照傳，掃描不排除任何程序。
 2. `violations = verify_frozen(m, repo_root=repo_root, run=run)`；非空 → verdict `INFRA_ERROR`，reason 依第一筆違規類別：案例涵蓋類 → `HARNESS_CASE_SET_INCOMPLETE`、授權類 → `HARNESS_AUTHORIZATION_MISSING`、其他 → `HARNESS_MANIFEST_DRIFT`；此時**不得**執行任何 `activate`、suite、`cli` 命令。通過後對兩側各記一次受測內容指紋（R3-F2）：`trees[label] = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir)}`；拋 `HARNESS_ARTIFACT_MISMATCH`（非一般檔）→ `INFRA_ERROR`、`HARNESS_MANIFEST_DRIFT`，同樣不執行任何命令。
 3. Stage 3 非長跑（含 P0＋P1＋remote）不呼叫候選長跑 registration。只有歷史／未來另經裁決的長跑路徑，才先核對 acceptance 已凍結，並在第一次 B 前向 §0.4-2 的受控外部帳本登記一次；run context 固定帳本與歷史錨點，複驗不重複，登記失敗不啟動 B。不得替 1.0.0 恢復已撤銷的長跑 item。
 4. `rounds = [("A","B")] + ([("B","A")] if m.reverify.enabled else [])`。複驗是否執行在 manifest 預先決定，不看第一輪結果。

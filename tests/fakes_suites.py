@@ -582,7 +582,7 @@ class SuitesRunner(RecordingRunner):
 
 
 class RecordingProbe(fakes.FakeProbe):
-    """記錄 ``pids_by_exe`` 收到的完整 match_paths。"""
+    """記錄 ``pids_by_exe``／``scan_by_exe`` 收到的完整 match_paths（``scan_by_exe`` 的 not_before 見 ``scan_not_before``）。"""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -591,6 +591,10 @@ class RecordingProbe(fakes.FakeProbe):
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None:
         self.match_paths.append(tuple(match_paths))
         return super().pids_by_exe(match_paths)
+
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+        self.match_paths.append(tuple(match_paths))
+        return super().scan_by_exe(match_paths, not_before=not_before)
 
 
 # ---------------------------------------------------------------- Task 6 用的整體環境

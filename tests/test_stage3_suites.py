@@ -75,12 +75,14 @@ class Ctx:
     def inst(self, label: str, round: int = 1) -> Any:
         return fs.make_instance(self.m, self.side(label), round=round, base_dir=self.tmp / "out")
 
-    def run(self, label: str, *, round: int = 1, probe: Any = None, m: Any = None) -> tuple[Any, Any]:
+    def run(
+        self, label: str, *, round: int = 1, probe: Any = None, m: Any = None, **extra: Any
+    ) -> tuple[Any, Any]:
         inst = self.inst(label, round)
         manifest = self.m if m is None else m
         result = _suites().run_side(
             manifest, self.side(label), inst, run=self.runner, spawn=self.runner.spawn, now=lambda: NOW,
-            probe=probe if probe is not None else fs.RecordingProbe(),
+            probe=probe if probe is not None else fs.RecordingProbe(), **extra,
         )
         return inst, result
 
@@ -448,6 +450,32 @@ def test_l15_leaked_daemon_is_infra(make_ctx):
     _, result = ctx.run("A", probe=unknown)
     assert result.status == "INFRA_ERROR"
     assert _has_note(result, "leaked daemon unknown")
+
+
+def test_l15_leaked_daemon_scan_uses_not_before(make_ctx):
+    """2026-12-01 裁決「5B-1 開工時的兩項」第 3 項：not_before 原樣交給 probe，被排除的程序逐筆記入 notes。"""
+    from tools.stage3 import release_check
+
+    ctx = make_ctx()
+    side = ctx.side("A")
+    excluded = (
+        release_check.ExcludedProcess(501, "gpg-agent", 7000),
+        release_check.ExcludedProcess(502, "(sd-pam)", 6000),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "PASS", result.notes
+    assert probe.scan_not_before == [12345]
+    assert probe.match_paths == [tuple(_suites().release_match_paths(ctx.m, side))]
+    assert _has_note(result, "leaked daemon scan excluded: pid=501 comm=gpg-agent starttime=7000")
+    assert _has_note(result, "leaked daemon scan excluded: pid=502 comm=(sd-pam) starttime=6000")
+    assert not _has_note(result, "leaked daemon unknown")
+
+    plain = fs.RecordingProbe()
+    _, result = ctx.run("B", probe=plain)
+    assert result.status == "PASS", result.notes
+    assert plain.scan_not_before == [None]
+    assert not _has_note(result, "leaked daemon scan excluded")
 
 
 def test_l15_leaked_daemon_is_infra_release_match_paths(make_ctx):
