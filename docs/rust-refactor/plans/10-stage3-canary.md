@@ -1869,9 +1869,10 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
     - `complete == True` 時，results 的 `run_index` 不得重複，其集合必須恰等於共用 run 列舉函式在 `<report_dir>/<case_id>/bridge/` 找到的實際項目；缺 run、多 run、未引用 run、重複引用或非目錄／非正規項目皆判 INFRA。func-test 在 bridge 下只建立 `<run_index>` 目錄，沒有其他合法同層項目。已有可核對 FAIL 時，以上 INFRA 不降級 FAIL。
     - `complete != True` 時不要求 results 集合等於所有實際 run，也不因重複 index 單獨判 INFRA；仍逐筆套用同一個 PASS／FAIL 證據核對，並依報告不完整規則判 INFRA，已核對 FAIL 保持 FAIL。
     - repeat 報告按所有結果合併：全部 `PASS` 才通過；任一可核對 `FAIL` 即保全產品失敗；任一 `SKIP` 或 `INSUFFICIENT_EVIDENCE` 判 INFRA，即使另有可核對 FAIL，suite status 仍為 `FAIL`。
+    - 每筆 result 開始核對前先驗證 `verdict` 是字串且屬 func-test 的 `{PASS, FAIL, SKIP, INSUFFICIENT_EVIDENCE}`；不符合時一律記 `func-test result has an invalid verdict` 並令該案 INFRA，後續只使用驗證後的值。任何位置的可核對 FAIL 仍使結果為 FAIL；沒有可核對 FAIL 時，非法 verdict 為 INFRA。
     - `SKIP` → 必要案例被 SKIP 一律 INFRA，notes 記 `"required case skipped: <id>"`。
     - rc 只用於一致性檢查：全 `PASS` 需 rc=0；含 `FAIL` 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA；已核對 FAIL 仍保全。elapsed 以共用安全轉換核對：bool、非數值、溢位、非有限或負值均無效；案例迴圈與 docker 查詢共用。
-    - 案例處理或最後狀態組裝遇一般例外時，收斂為 `<階段>: <型別>: <訊息>` notes、停止後續案例；已有可核對 FAIL 時 status 維持 FAIL。KeyboardInterrupt 與 SystemExit 照舊往外拋。
+    - 單筆 result 證據核對或其後判定遇一般例外時，收斂為含例外型別與訊息的 INFRA note；若此前已核對到 FAIL，仍回傳該 FAIL。案例處理或最後狀態組裝遇一般例外時，收斂為 `<階段>: <型別>: <訊息>` notes、停止後續案例；已有可核對 FAIL 時 status 維持 FAIL。KeyboardInterrupt 與 SystemExit 照舊往外拋。
   - **suite 狀態**：
     - 有任一可核對的產品 FAIL → `FAIL`。即使其他案例或檢查為 INFRA，T7／T6 仍保全該失敗並優先判 FAIL。
     - 否則有任一 INFRA → `INFRA_ERROR`。
@@ -1909,6 +1910,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | `test_l15_fail_requires_exact_existing_case_run_evidence`、`test_l15_verified_fail_survives_invalid_pass_run_reference` | 5B-1 | PASS 與 FAIL 共用單筆證據判定；FAIL 的 evidence_dir 指向不存在 run 或 manifest、其他案例、report_dir 外或帶前導零 → 該筆不可核對；另有可核對 FAIL 時仍維持 FAIL |
 | `test_l15_result_evidence_rejects_symlink_paths`（`tests/test_stage3_suites_posix.py`） | 5B-1 | bridge 指向 report_dir 外、run 指向另一案例、manifest.json 或 case 目錄為 symlink 時，PASS 與 FAIL 都不可核對並判 INFRA_ERROR；FAIL 報告不完整時也不得被認成產品 FAIL |
 | `test_l15_verified_complete_fail_survives_runner_infra_paths`、`test_l15_second_case_overflowing_elapsed_preserves_first_product_fail`、`test_l15_second_case_verdict_exception_preserves_first_product_fail`、`test_l15_late_inspection_exception_preserves_first_product_fail` | 5B-1 | 已核對 FAIL 遇 runner 例外、缺 command result、elapsed 溢位、後續 `_case_verdict`／identity／release_match_paths 例外仍為 FAIL，notes 保留階段、例外型別與訊息；停止後續案例 |
+| `test_l15_repeat_invalid_verdict_preserves_verified_fail`、`test_l15_repeat_invalid_verdict_without_verified_fail_is_infra`、`test_l15_repeat_verification_exception_preserves_verified_fail`、`test_l15_repeat_verification_exception_without_verified_fail_is_infra` | 5B-1 | 每筆 verdict 先驗證型別與合法值；array／object、None、數字及未知字串都記 `func-test result has an invalid verdict`。非法值在可核對 FAIL 前或後均維持 FAIL；下一筆 `_result_run_is_verifiable` 拋一般例外也保全此前 FAIL；沒有可核對 FAIL 時上述非法值或例外均為 INFRA。KeyboardInterrupt／SystemExit 照舊往外拋 |
 | `test_l15_run_side_outer_exception_preserves_only_product_fail` | 5B-1 | l15 回傳後外層合併例外：已有產品 FAIL 則維持 FAIL；沒有產品 FAIL 則 INFRA_ERROR |
 | `test_l15_elapsed_validation_rejects_invalid_values`、`test_l15_docker_elapsed_validation_rejects_invalid_values` | 5B-1 | 案例迴圈與 docker 查詢共用 elapsed 安全轉換；bool、非數值、溢位、非有限值與負值一律無效並判 INFRA |
 | `test_l15_clock_deadline_stops_next_case_after_first_case`、`test_l15_clock_deadline_is_checked_after_post_run_inspection`、`test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite` | 5B-1 | 案例間越過 deadline 時不啟動下一案；事後檢查越過 deadline 時一般案為 INFRA、有可核對 FAIL 仍為 FAIL；未逾時 PASS，傳給 runner 的 timeout 等於子程序 elapsed 與 deadline 剩餘值的較小者 |

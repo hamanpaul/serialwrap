@@ -19,6 +19,7 @@ from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
 
 
 _BRIDGE_SUITES = frozenset({"func-test", "l15-scenario"})
+_FUNCTEST_VERDICTS = frozenset({"PASS", "FAIL", "SKIP", "INSUFFICIENT_EVIDENCE"})
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
@@ -80,94 +81,103 @@ def _case_verdict(
     notes: list[str],
 ) -> tuple[bool, bool]:
     """回傳 (可核對的產品 FAIL, 有 INFRA)，統一處理報告、runner 與逾時狀態。"""
-    report = _json_object(report_path) if report_path is not None else None
-    if report is None:
-        _note_case(notes, case_id, "func-test report missing or invalid")
-        return False, True
-    results = report.get("results")
-    if not isinstance(results, list) or not results:
-        _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
-        return False, True
-    malformed_results = any(not isinstance(item, Mapping) for item in results)
-    if malformed_results:
-        _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
-    infra = malformed_results
-    results = [item for item in results if isinstance(item, Mapping)]
-    if not results:
-        return False, True
-    if any(item.get("case_id") != case_id for item in results):
-        _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
-        infra = True
-
-    verdicts = [item.get("verdict") for item in results]
-    if report.get("complete") is not True:
-        _note_case(notes, case_id, "func-test report incomplete")
-        infra = True
-
     product_fail = False
-    report_dir = report_path.parent.parent.resolve() if report_path is not None else Path.cwd()
-    run_directories = _run_directories(report_dir, case_id, notes)
-    actual_indexes = {path.name: path for path in run_directories}
-    referenced_indexes: list[int] = []
-    for item in results:
-        verdict = item.get("verdict")
-        run_index = item.get("run_index")
-        if isinstance(run_index, int) and not isinstance(run_index, bool) and run_index >= 0:
-            referenced_indexes.append(run_index)
-        if verdict not in {"PASS", "FAIL"}:
-            continue
-        valid = _result_run_is_verifiable(
-            report_dir, case_id, item, run_directories=actual_indexes,
-        )
-        if not valid:
-            detail = "func-test FAIL evidence is not verifiable" if verdict == "FAIL" else (
-                "func-test PASS evidence is not verifiable"
+    try:
+        report = _json_object(report_path) if report_path is not None else None
+        if report is None:
+            _note_case(notes, case_id, "func-test report missing or invalid")
+            return False, True
+        results = report.get("results")
+        if not isinstance(results, list) or not results:
+            _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+            return False, True
+        malformed_results = any(not isinstance(item, Mapping) for item in results)
+        if malformed_results:
+            _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+        infra = malformed_results
+        results = [item for item in results if isinstance(item, Mapping)]
+        if not results:
+            return False, True
+
+        # 先將每筆 verdict 收斂為合法字串或 None；後續不得再操作未驗證值。
+        verdicts: list[str | None] = []
+        for item in results:
+            verdict = item.get("verdict")
+            if isinstance(verdict, str) and verdict in _FUNCTEST_VERDICTS:
+                verdicts.append(verdict)
+            else:
+                verdicts.append(None)
+                _note_case(notes, case_id, "func-test result has an invalid verdict")
+                infra = True
+
+        if any(item.get("case_id") != case_id for item in results):
+            _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+            infra = True
+        if report.get("complete") is not True:
+            _note_case(notes, case_id, "func-test report incomplete")
+            infra = True
+
+        report_dir = report_path.parent.parent.resolve() if report_path is not None else Path.cwd()
+        run_directories = _run_directories(report_dir, case_id, notes)
+        actual_indexes = {path.name: path for path in run_directories}
+        referenced_indexes: list[int] = []
+        for item, verdict in zip(results, verdicts):
+            run_index = item.get("run_index")
+            if isinstance(run_index, int) and not isinstance(run_index, bool) and run_index >= 0:
+                referenced_indexes.append(run_index)
+            if verdict not in {"PASS", "FAIL"}:
+                continue
+            valid = _result_run_is_verifiable(
+                report_dir, case_id, item, run_directories=actual_indexes,
             )
-            _note_case(notes, case_id, detail)
+            if not valid:
+                detail = "func-test FAIL evidence is not verifiable" if verdict == "FAIL" else (
+                    "func-test PASS evidence is not verifiable"
+                )
+                _note_case(notes, case_id, detail)
+                infra = True
+                continue
+            if verdict == "FAIL":
+                product_fail = True
+
+        if report.get("complete") is True:
+            duplicated = len(referenced_indexes) != len(set(referenced_indexes))
+            expected_indexes = {str(value) for value in referenced_indexes}
+            actual_run_indexes = set(actual_indexes)
+            if duplicated or expected_indexes != actual_run_indexes or len(referenced_indexes) != len(results):
+                _note_case(notes, case_id, "func-test results do not map one-to-one to bridge runs")
+                infra = True
+
+        if "SKIP" in verdicts:
+            _note_case(notes, case_id, f"required case skipped: {case_id}")
             infra = True
-            continue
-        if verdict == "FAIL":
-            product_fail = True
-
-    if report.get("complete") is True:
-        duplicated = len(referenced_indexes) != len(set(referenced_indexes))
-        expected_indexes = {str(value) for value in referenced_indexes}
-        actual_run_indexes = set(actual_indexes)
-        if duplicated or expected_indexes != actual_run_indexes or len(referenced_indexes) != len(results):
-            _note_case(notes, case_id, "func-test results do not map one-to-one to bridge runs")
+        if "INSUFFICIENT_EVIDENCE" in verdicts:
+            _note_case(notes, case_id, "func-test reported INSUFFICIENT_EVIDENCE")
             infra = True
 
-    if "SKIP" in verdicts:
-        _note_case(notes, case_id, f"required case skipped: {case_id}")
-        infra = True
-    if "INSUFFICIENT_EVIDENCE" in verdicts:
-        _note_case(notes, case_id, "func-test reported INSUFFICIENT_EVIDENCE")
-        infra = True
-    known_verdicts = {"PASS", "FAIL", "SKIP", "INSUFFICIENT_EVIDENCE"}
-    unknown = [value for value in verdicts if not isinstance(value, str) or value not in known_verdicts]
-    if unknown:
-        _note_case(notes, case_id, f"func-test reported invalid verdict: {unknown!r}")
-        infra = True
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc not in {0, 1}:
+            _note_case(notes, case_id, f"func-test rc is outside {{0, 1}}: {rc!r}")
+            infra = True
+        elif product_fail:
+            # 可核對的 FAIL 由 suite 保全；rc=0 或 1 都不會抹除它。
+            pass
+        elif all(value == "PASS" for value in verdicts) and rc != 0:
+            _note_case(notes, case_id, f"func-test rc/report mismatch: PASS with rc={rc}")
+            infra = True
 
-    if isinstance(rc, bool) or not isinstance(rc, int) or rc not in {0, 1}:
-        _note_case(notes, case_id, f"func-test rc is outside {{0, 1}}: {rc!r}")
-        infra = True
-    elif product_fail:
-        # 可核對的 FAIL 由 suite 保全；rc=0 或 1 都不會抹除它。
-        pass
-    elif all(value == "PASS" for value in verdicts) and rc != 0:
-        _note_case(notes, case_id, f"func-test rc/report mismatch: PASS with rc={rc}")
-        infra = True
-
-    if timed_out is True:
-        _note_case(notes, case_id, "func-test timed out")
-        infra = True
-    elif timed_out is not False:
-        _note_case(notes, case_id, f"func-test timeout state is invalid: {timed_out!r}")
-        infra = True
-    if not product_fail and not all(value == "PASS" for value in verdicts):
-        infra = True
-    return product_fail, infra
+        if timed_out is True:
+            _note_case(notes, case_id, "func-test timed out")
+            infra = True
+        elif timed_out is not False:
+            _note_case(notes, case_id, f"func-test timeout state is invalid: {timed_out!r}")
+            infra = True
+        if not product_fail and not all(value == "PASS" for value in verdicts):
+            infra = True
+        return product_fail, infra
+    except Exception as exc:
+        # 逐筆掃描的後續例外不得遺失先前已核對的產品 FAIL。
+        _note_case(notes, case_id, f"func-test result inspection failed: {type(exc).__name__}: {exc}")
+        return product_fail, True
 
 
 def _case_reboot_count(repo_root: Path, case_id: str, rows: Mapping[str, Mapping[str, Any]]) -> int:

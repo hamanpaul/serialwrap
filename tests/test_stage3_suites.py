@@ -552,6 +552,90 @@ def test_l15_verified_fail_survives_invalid_pass_run_reference(make_ctx):
     assert _has_note(result, "func-test PASS evidence is not verifiable")
 
 
+@pytest.mark.parametrize("position", [0, 1], ids=["invalid-before-fail", "invalid-after-fail"])
+@pytest.mark.parametrize(
+    "invalid_verdict",
+    [([], "array"), ({}, "object"), (None, "none"), (7, "number"), ("NOT_A_VERDICT", "unknown-string")],
+    ids=lambda value: value[1],
+)
+def test_l15_repeat_invalid_verdict_preserves_verified_fail(make_ctx, position, invalid_verdict):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    verdicts = ("PASS", "FAIL") if position == 0 else ("FAIL", "PASS")
+    ctx.ft.set(PLAIN, runs=2, verdicts=verdicts, rc=1)
+    inst = ctx.inst("B")
+    invalid, _label = invalid_verdict
+
+    def mutate(report):
+        report["results"][position]["verdict"] = invalid
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "func-test result has an invalid verdict")
+
+
+@pytest.mark.parametrize(
+    "invalid_verdict",
+    [([], "array"), ({}, "object"), (None, "none"), (7, "number"), ("NOT_A_VERDICT", "unknown-string")],
+    ids=lambda value: value[1],
+)
+def test_l15_repeat_invalid_verdict_without_verified_fail_is_infra(make_ctx, invalid_verdict):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("B")
+    invalid, _label = invalid_verdict
+
+    def mutate(report):
+        report["results"][0]["verdict"] = invalid
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test result has an invalid verdict")
+
+
+def test_l15_repeat_verification_exception_preserves_verified_fail(make_ctx, monkeypatch):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=2, verdicts=("FAIL", "PASS"), rc=1)
+    original = l15_functest._result_run_is_verifiable
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("fixture run verification failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(l15_functest, "_result_run_is_verifiable", fail_second)
+    _, result = ctx.run("B")
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "RuntimeError: fixture run verification failed")
+
+
+def test_l15_repeat_verification_exception_without_verified_fail_is_infra(make_ctx, monkeypatch):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+
+    def fail_first(*_args, **_kwargs):
+        raise RuntimeError("fixture run verification failed")
+
+    monkeypatch.setattr(l15_functest, "_result_run_is_verifiable", fail_first)
+    _, result = ctx.run("B")
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "RuntimeError: fixture run verification failed")
+
+
 @pytest.mark.parametrize("inconsistency", ["duplicate", "extra-run", "missing-run", "manifest-case"])
 def test_l15_complete_mapping_infra_preserves_another_verified_fail(make_ctx, inconsistency):
     import shutil
