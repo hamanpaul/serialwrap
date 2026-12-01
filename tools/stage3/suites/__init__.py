@@ -126,6 +126,7 @@ def run_side(
     spawn: Callable[..., Any],
     now: Callable[[], str],
     probe: Any,
+    not_before: int | None = None,
 ) -> SuiteRun:
     """依凍結 cases.yaml 分派本側工作；尚未交付的 runner 一律 fail closed。"""
     report_dir = Path(inst.report_dir)
@@ -164,7 +165,8 @@ def run_side(
                     from . import l15_functest
 
                     result = l15_functest.run(
-                        m, side, inst, run=run, spawn=spawn, now=now, probe=probe, case_ids=tuple(bridge_cases),
+                        m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
+                        case_ids=tuple(bridge_cases), not_before=not_before,
                     )
             elif not outer_notes:
                 outer_notes.append(f"no supported cases (cases: {_case_label(m)})")

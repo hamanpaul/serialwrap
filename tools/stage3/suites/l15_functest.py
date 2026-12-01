@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -376,11 +377,13 @@ def run(
     now: Callable[[], str] | None,
     probe: Any,
     case_ids: Sequence[str],
+    not_before: int | None = None,
 ) -> SuiteRun:
     """逐案執行 func-test，將每次 root 報告移入對應案例目錄。"""
     del spawn, now
     report_dir = Path(inst.report_dir)
     notes: list[str] = []
+    audit_notes: list[str] = []
     product_fail = False
     elapsed_s = 0.0
     rc_values: list[int] = []
@@ -521,14 +524,23 @@ def run(
                        f"docker cleanup inspection failed: {type(exc).__name__}: {exc}")
 
     try:
-        raw_paths = probe.pids_by_exe(release_match_paths(m, side))
+        match_paths = release_match_paths(m, side)
+        raw_scan = release_check._safe_probe(
+            probe, "scan_by_exe", match_paths, not_before=not_before,
+        )
     except Exception:
-        raw_paths = None
-    paths = release_check._pid_values(raw_paths)
-    if paths is None:
+        raw_scan = None
+    scan = release_check.validate_exe_scan(raw_scan, not_before=not_before)
+    if scan is None:
         notes.append(f"leaked daemon unknown (cases: {', '.join(case_ids)})")
-    elif paths:
-        notes.append(f"leaked daemon: {paths!r} (cases: {', '.join(case_ids)})")
+    else:
+        leaked = tuple(pid for pid in scan.pids if pid != os.getpid())
+        if leaked:
+            notes.append(f"leaked daemon: {leaked!r} (cases: {', '.join(case_ids)})")
+        audit_notes.extend(
+            f"leaked daemon scan excluded: pid={item.pid} comm={item.comm} starttime={item.starttime}"
+            for item in scan.excluded
+        )
 
     if stopped_early and not notes:
         notes.append(f"suite stopped early (cases: {', '.join(case_ids)})")
@@ -547,7 +559,7 @@ def run(
         status = "INFRA_ERROR"
     else:
         status = "PASS"
-    return SuiteRun(status, rc_result, report_dir, identity, tuple(dict.fromkeys(notes)))
+    return SuiteRun(status, rc_result, report_dir, identity, tuple(dict.fromkeys((*notes, *audit_notes))))
 
 
 __all__ = ["run"]

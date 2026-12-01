@@ -37,6 +37,19 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class ExcludedProcess:
+    pid: int
+    comm: str
+    starttime: int
+
+
+@dataclass(frozen=True)
+class ExeScan:
+    pids: tuple[int, ...]
+    excluded: tuple[ExcludedProcess, ...]
+
+
+@dataclass(frozen=True)
 class PreStopSnapshot:
     daemon_pid: int | None
     descendant_pids: tuple[int, ...]
@@ -46,6 +59,7 @@ class PreStopSnapshot:
     lock_paths: tuple[str, ...]
     captured_at: float
     evidence_gaps: tuple[str, ...] = ()
+    not_before: int | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +89,8 @@ class ReleaseProbe(Protocol):
     def descendants(self, pid: int) -> tuple[int, ...] | None: ...
 
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None: ...
+
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None: ...
 
     def process_images(self, pid: int) -> tuple[str, ...] | None: ...
 
@@ -231,10 +247,10 @@ def _status(value: object, *, true_status: str, false_status: str) -> str:
     return "unknown"
 
 
-def _safe_probe(probe: ReleaseProbe, method: str, *args: object) -> object:
+def _safe_probe(probe: ReleaseProbe, method: str, *args: object, **kwargs: object) -> object:
     """把平台探測例外收斂成 unknown，避免例外被誤當成資源已釋放。"""
     try:
-        return getattr(probe, method)(*args)
+        return getattr(probe, method)(*args, **kwargs)
     except Exception:
         return None
 
@@ -249,6 +265,52 @@ def _pid_values(value: object) -> tuple[int, ...] | None:
             return None
         pids.add(pid)
     return tuple(sorted(pids))
+
+
+def _valid_not_before(value: object) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+
+
+def validate_exe_scan(value: object, *, not_before: int | None) -> ExeScan | None:
+    """驗證程序掃描與排除證據，供 T4 與 L1.5 共用。"""
+    if not isinstance(value, ExeScan) or not _valid_not_before(not_before):
+        return None
+    pids = _pid_values(value.pids)
+    excluded = value.excluded
+    if pids is None or not isinstance(excluded, Sequence) or isinstance(excluded, (str, bytes, bytearray)):
+        return None
+    checked_excluded: list[ExcludedProcess] = []
+    for entry in excluded:
+        if not isinstance(entry, ExcludedProcess):
+            return None
+        if (not isinstance(entry.pid, int) or isinstance(entry.pid, bool) or entry.pid <= 0
+                or not isinstance(entry.comm, str)
+                or not isinstance(entry.starttime, int) or isinstance(entry.starttime, bool) or entry.starttime < 0):
+            return None
+        if not_before is None or entry.starttime >= not_before:
+            return None
+        checked_excluded.append(entry)
+    return ExeScan(pids=pids, excluded=tuple(checked_excluded))
+
+
+def boot_ticks_now() -> int | None:
+    """以 /proc stat 使用的 boot-relative clock ticks 取得目前時間。"""
+    try:
+        clock_id = time.CLOCK_BOOTTIME
+        seconds = time.clock_gettime(clock_id)
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+        if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
+                or not math.isfinite(float(seconds)) or seconds < 0):
+            return None
+        if (not isinstance(ticks_per_second, int) or isinstance(ticks_per_second, bool)
+                or ticks_per_second <= 0):
+            return None
+        ticks = float(seconds) * ticks_per_second
+        if not math.isfinite(ticks):
+            return None
+        return math.floor(ticks)
+    except Exception:
+        return None
 
 
 class PosixProbe:
@@ -362,6 +424,38 @@ class PosixProbe:
             raise ValueError("proc stat 欄位不足")
         return fields[0], int(fields[1])
 
+    @staticmethod
+    def _read_starttime(proc_dir: str, pid: int) -> tuple[str, int] | None:
+        """讀取 proc stat 的 comm 與第 22 欄；格式或讀取不明時回傳 None。"""
+        try:
+            raw = (Path(proc_dir) / "stat").read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        open_paren = raw.find("(")
+        close_paren = raw.rfind(")")
+        if open_paren <= 0 or close_paren <= open_paren:
+            return None
+        pid_text = raw[:open_paren].strip()
+        if not pid_text.isascii() or not pid_text.isdecimal():
+            return None
+        try:
+            if int(pid_text, 10) != pid:
+                return None
+        except ValueError:
+            return None
+        fields = raw[close_paren + 1 :].split()
+        # 尾端欄位由第 3 欄開始，故第 22 欄位於索引 19。
+        if len(fields) <= 19:
+            return None
+        starttime_text = fields[19]
+        if not starttime_text or any(char < "0" or char > "9" for char in starttime_text):
+            return None
+        try:
+            starttime = int(starttime_text, 10)
+        except ValueError:
+            return None
+        return raw[open_paren + 1 : close_paren], starttime
+
     def pid_alive(self, pid: int) -> bool | None:
         if pid <= 0:
             return None
@@ -426,17 +520,24 @@ class PosixProbe:
         return tuple(sorted(found))
 
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None:
+        scan = self.scan_by_exe(match_paths, not_before=None)
+        return None if scan is None else scan.pids
+
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None:
+        if not _valid_not_before(not_before):
+            return None
         if self._proc_scans_available() is not True:
             return None
         wanted = {os.path.normcase(os.path.normpath(os.path.realpath(path))) for path in match_paths if path}
         if not wanted:
-            return ()
+            return ExeScan(pids=(), excluded=())
         try:
             entries = list(os.scandir(self._PROC_ROOT))
         except OSError:
             return None
 
         found: set[int] = set()
+        excluded: list[ExcludedProcess] = []
         unreadable = False
         for entry in entries:
             if not entry.name.isdigit():
@@ -512,11 +613,22 @@ class PosixProbe:
                 # Root 可啟動任意 UID 的程序；非 root 時也只有四欄都與 harness
                 # 的 effective／real UID 不同，才能排除這個映像不可讀的候選程序。
                 if current_euid == 0 or current_euid is None or current_ruid is None:
-                    unreadable = True
+                    needs_exclusion = True
                 else:
                     process_uids = self._status_uids(proc_dir)
-                    if process_uids is None or any(uid in (current_euid, current_ruid) for uid in process_uids):
+                    needs_exclusion = (
+                        process_uids is None
+                        or any(uid in (current_euid, current_ruid) for uid in process_uids)
+                    )
+                if needs_exclusion:
+                    if not_before is None:
                         unreadable = True
+                    else:
+                        start = self._read_starttime(proc_dir, pid)
+                        if start is None or start[1] >= not_before:
+                            unreadable = True
+                        else:
+                            excluded.append(ExcludedProcess(pid=pid, comm=start[0], starttime=start[1]))
             elif (
                 (cmdline_unreadable and (exe_missing or self._is_script_interpreter(exe_path)))
                 or script_argument_unresolved
@@ -524,7 +636,7 @@ class PosixProbe:
                 unreadable = True
         if unreadable:
             return None
-        return tuple(sorted(found))
+        return ExeScan(pids=tuple(sorted(found)), excluded=tuple(excluded))
 
     def process_images(self, pid: int) -> tuple[str, ...] | None:
         if pid <= 0:
@@ -966,6 +1078,12 @@ class WindowsProbe:
                 found.append(pid)
         return tuple(sorted(set(found)))
 
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None:
+        pids = self.pids_by_exe(match_paths)
+        if pids is None:
+            return None
+        return ExeScan(pids=pids, excluded=())
+
     def endpoint_connectable(self, endpoint: str) -> bool | None:
         if not _valid_endpoint(endpoint):
             return None
@@ -1073,8 +1191,11 @@ def capture_pre_stop(
     run: Runner = run_cmd,
     probe: ReleaseProbe | None = None,
     clock: Callable[[], float] = time.monotonic,
+    not_before: int | None = None,
 ) -> PreStopSnapshot:
     """在停止 A 前取得程序樹與需釋放資源的快照。"""
+    if not _valid_not_before(not_before):
+        raise _release_unconfirmed("not_before 必須是非負整數或 None")
     if endpoint is None:
         if not spec.endpoints:
             raise _release_unconfirmed("daemon status 沒有可信的端點查詢目標")
@@ -1186,6 +1307,7 @@ def capture_pre_stop(
         device_paths=tuple(spec.device_paths),
         lock_paths=tuple(spec.lock_paths),
         captured_at=clock(),
+        not_before=not_before,
     )
 
 
@@ -1195,8 +1317,11 @@ def snapshot_from_endpoints(
     *,
     match_paths: Sequence[str],
     clock: Callable[[], float] = time.monotonic,
+    not_before: int | None = None,
 ) -> PreStopSnapshot:
     """建立 L1.5 快照；合併 manifest 與 suite adapter 的端點資料。"""
+    if not _valid_not_before(not_before):
+        raise _release_unconfirmed("not_before 必須是非負整數或 None")
     evidence_gaps: tuple[str, ...] = ()
     missing_document = endpoints_json is None
     try:
@@ -1236,6 +1361,7 @@ def snapshot_from_endpoints(
         lock_paths=merged["lock_paths"],
         captured_at=clock(),
         evidence_gaps=evidence_gaps,
+        not_before=not_before,
     )
 
 
@@ -1267,14 +1393,28 @@ def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe)
     if not snapshot.match_paths:
         add("leaked_daemon", "", "unknown", "daemon 執行檔比對路徑為空")
     else:
-        pids = _safe_probe(probe, "pids_by_exe", snapshot.match_paths)
-        observed_pids = _pid_values(pids)
-        if observed_pids is None:
-            add("leaked_daemon", ",".join(snapshot.match_paths), "unknown", "程序掃描結果不明或含無效 PID")
+        raw_scan = _safe_probe(
+            probe, "scan_by_exe", snapshot.match_paths, not_before=snapshot.not_before,
+        )
+        scan = validate_exe_scan(raw_scan, not_before=snapshot.not_before)
+        if scan is None:
+            add("leaked_daemon", ",".join(snapshot.match_paths), "unknown", "程序掃描結果不明或含無效資料")
         else:
-            leaked = tuple(pid for pid in observed_pids if pid != os.getpid())
+            leaked = tuple(pid for pid in scan.pids if pid != os.getpid())
             status = "released" if not leaked else "held"
-            add("leaked_daemon", ",".join(snapshot.match_paths), status, f"pids={leaked!r}")
+            detail = json.dumps(
+                {
+                    "pids": list(leaked),
+                    "excluded": [
+                        {"pid": item.pid, "comm": item.comm, "starttime": item.starttime}
+                        for item in scan.excluded
+                    ],
+                    "not_before": snapshot.not_before,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            add("leaked_daemon", ",".join(snapshot.match_paths), status, detail)
 
     for endpoint in snapshot.endpoints:
         if not _valid_endpoint(endpoint):
