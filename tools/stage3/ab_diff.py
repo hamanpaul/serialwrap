@@ -601,8 +601,7 @@ def _load_bridge_run(run: _Run) -> None:
         identity_ok = (
             isinstance(run.run_index, str)
             and run.run_index.isascii()
-            and run.run_index.isdecimal()
-            and int(run.run_index) > 0
+            and re.fullmatch(r"(?:0|[1-9][0-9]*)", run.run_index) is not None
             and manifest_case == run.case_id
             and comparison_case == run.case_id
             and _nonempty_string(manifest_run)

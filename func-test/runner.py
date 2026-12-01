@@ -333,6 +333,7 @@ class TestRunner:
         daemon_com: str | None = None,
         bridge_com: str | None = None,
         transport_mode: str = "virtual_pty",
+        stage3_context: dict[str, Any] | None = None,
     ) -> None:
         self.tc = tc
         self.verbose = verbose
@@ -345,6 +346,7 @@ class TestRunner:
         self.daemon_com = daemon_com
         self.bridge_com = bridge_com
         self.transport_mode = transport_mode
+        self.stage3_context = stage3_context
         self.harness: DaemonHarness | None = None
         self.variables: dict[str, Any] = {}
         self.console_handles: dict[str, ConsoleHandle | TelnetConsole] = {}
@@ -1111,6 +1113,8 @@ class TestRunner:
                 "wal_dir": "wal" if wal_dir.is_dir() else None,
             },
         }
+        if self.stage3_context is not None:
+            manifest["stage3_context"] = self.stage3_context
         (self.run_dir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
@@ -2651,6 +2655,7 @@ def _write_summary_report(
     independent_cases: list[str] | None = None,
     secrets: list[str] | tuple[str, ...] = (),
     complete: bool = False,
+    stage3_context: dict[str, Any] | None = None,
 ) -> pathlib.Path:
     """寫出 func-test-report.json（先寫暫存檔再原子取代，避免讀到半寫入的報告）。
 
@@ -2658,6 +2663,8 @@ def _write_summary_report(
     """
     summary = build_summary_report(results, independent_cases=independent_cases, started_at=started_at, complete=complete)
     summary = _scrub_sensitive(summary, tuple(secrets))
+    if stage3_context is not None:
+        summary["stage3_context"] = stage3_context
     report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / "func-test-report.json"
     tmp_path = report_dir / "func-test-report.json.tmp"
@@ -2684,6 +2691,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bridge-com")
     parser.add_argument("--transport-mode", choices=("virtual_pty", "virtual_com0com", "physical_usb_uart"))
     args = parser.parse_args(argv)
+
+    stage3_context: dict[str, Any] | None = None
+    if "SW_STAGE3_RUN_CONTEXT" in os.environ:
+        try:
+            context_path = pathlib.Path(os.environ["SW_STAGE3_RUN_CONTEXT"])
+            context_bytes = context_path.read_bytes()
+            from tools.stage3.candidate_context import load_run_context_bytes
+
+            context = dict(load_run_context_bytes(context_bytes))
+            stage3_context = {
+                "sha256": hashlib.sha256(context_bytes).hexdigest(),
+                "context": context,
+            }
+        except Exception as exc:
+            print(f"無法讀取或驗證 SW_STAGE3_RUN_CONTEXT：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
 
     modes = ["pty", "bridge"] if args.mode == "both" else [args.mode]
     if args.scenarios and "bridge" not in modes:
@@ -2748,6 +2771,7 @@ def main(argv: list[str] | None = None) -> int:
                     daemon_com=args.daemon_com,
                     bridge_com=args.bridge_com,
                     transport_mode=transport_mode,
+                    stage3_context=stage3_context,
                 )
                 if mode == "pty" and os.name == "nt":
                     runner.last_result = runner._result("SKIP", "cap_missing:posix_pty")
@@ -2787,7 +2811,10 @@ def main(argv: list[str] | None = None) -> int:
                 if runner._secrets:
                     report_secrets.extend(secret.decode("utf-8", errors="replace") for secret in runner._secrets)
                 # 每案結束即寫出（原子取代）：後續案例若中止，已完成案例的報告仍存在。
-                _write_summary_report(report_dir, results, started_at=started_at, secrets=report_secrets)
+                _write_summary_report(
+                    report_dir, results, started_at=started_at, secrets=report_secrets,
+                    stage3_context=stage3_context,
+                )
 
     report_path = _write_summary_report(
         report_dir,
@@ -2796,6 +2823,7 @@ def main(argv: list[str] | None = None) -> int:
         independent_cases=[tc.name for tc in test_cases],
         secrets=report_secrets,
         complete=True,
+        stage3_context=stage3_context,
     )
     passed = sum(item.get("verdict") == "PASS" for item in results)
     skipped = sum(item.get("verdict") == "SKIP" for item in results)

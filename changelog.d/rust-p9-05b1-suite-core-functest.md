@@ -1,0 +1,12 @@
+---
+type: feat
+scope: stage3
+---
+
+交付 Stage 3 T5B 子 PR 5B-1 的 suite adapter 核心與 L1.5 func-test adapter，依凍結案例表分派 runner，逐案執行 func-test 並保存 root 報告；報告 PASS 要求 rc=0，FAIL 僅接受 rc=0 或 1 並保全產品 FAIL。另核對 bridge 收尾、依 scenario logical_reboot 推導的 DUT 世代、daemon 洩漏、docker image ID 與整批案例結束後的容器殘留，並提供 artifact、凍結 context、部署樹及 endpoints.json 的共用核對。
+
+T5B 拆為四個子 PR：5B-1 核心與 L1.5 func-test、5B-2 contract-blackbox、5B-3 L2／L3 非長跑、5B-4 Windows。依 2026-12-01 編排者裁決，本次只實作 bridge runner；未交付的 runner fail closed。endpoints.json 每條退出路徑都寫出，三個持久資源清單只收本側可確認的持久資源，每案端點列在 ephemeral。
+
+將 func-test 的凍結 run context 由 `SW_STAGE3_RUN_CONTEXT` 傳入，在選案前驗證，並把原始檔 SHA-256 與七欄 context 寫入每個 run 的 manifest.json 及 root func-test-report.json；未設定時維持原有報告與選案行為。另修正 T7B bridge run_index 接受 `0`，仍拒絕前導零，其他 runner 的 envelope 規則不變。
+
+SPEC-GAP：5B-1 對 contract-blackbox、windows-native、rust-l1 一律 fail closed，待各自子 PR 交付；ephemeral 目前不含每案 lock 與 device，因 func-test 未提供可核對來源。
