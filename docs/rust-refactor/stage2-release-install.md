@@ -76,4 +76,4 @@
    - Windows：daemon 沒有在執行時，`setup` 可能回 `TIMEOUT`。
    - Windows：`setup` 的安全檢查不會讀取 `config.yaml` 的 `socket_path`。使用非預設埠時，請以環境變數 `SERIALWRAP_TCP_PORT` 指定。
    - 若曾在解壓後的 bundle 目錄裡直接執行 `doctor`，產生的 `__pycache__` 會讓 checksum 驗證失敗。刪除該目錄後再安裝。
-6. **Windows 發佈 zip 不含 com0com 選用元件**，延到 0.5.1 提供。
+6. **Windows 發佈 zip 自 0.5.1 起內含 com0com 3.0.0.0 選用元件**；預設不安裝，可用 `serialwrap setup --with-com0com` 安裝。只有 helper 需要 UAC 提權，元件仍屬實驗性，並附 GPLv2 授權與原始碼提供說明。

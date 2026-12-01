@@ -11,7 +11,7 @@
   - runtime 為 python.org CPython 3.12.3 embeddable（SHA-256 見 win-python-3.12.3.sha256）；
     python312._pth 只含相對路徑（可搬移），sw_core 位於 py\sw_core（Rust install_layout 固定讀此處）。
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
-  - 不含 test-fakes、不含 com0com、不簽署。
+  - 正式發佈可選擇夾帶 com0com 元件；不含 test-fakes、不簽署。
   - 程式碼指紋比照 mkbundle.sh：cargo 期間改寫 crates\sw-cli\src\embedded_code_fingerprint.bin，結束或失敗都還原。
 
 .PARAMETER Out
@@ -21,6 +21,12 @@
 .PARAMETER PrebuiltBinDir
   已編好的 serialwrap.exe／serialwrapd.exe 目錄（略過 cargo；必須已蓋章程式碼指紋，腳本會以 --version 核對）。
   僅供無法在本機編譯時使用；release workflow 不使用。
+.PARAMETER Com0comZip
+  com0com 3.0.0.0 上游簽章 zip；提供時驗證來源雜湊並夾帶選用元件。
+.PARAMETER SevenZip
+  7z.exe 路徑；省略時先查 PATH，再查 Program Files\7-Zip。
+.PARAMETER Com0comFixture
+  僅供測試：略過上游 zip 雜湊驗證。
 .PARAMETER HostPython
   建置機 Python 3.12（跑 pip 與 manifest schema 驗證；需有 jsonschema）。
 .PARAMETER PythonEmbedArchive
@@ -38,6 +44,9 @@ param(
     [ValidateSet(1, 2)][int]$Stage = 1,
     [string]$SourceRoot,
     [string]$PrebuiltBinDir,
+    [string]$Com0comZip,
+    [string]$SevenZip,
+    [switch]$Com0comFixture,
     [string]$HostPython = 'python',
     [string]$PythonEmbedArchive,
     [string]$GitRevision,
@@ -65,6 +74,11 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$What) {
 
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+if ($Com0comFixture -and -not $Com0comZip) { Fail '-Com0comFixture 必須與 -Com0comZip 一起使用' }
+if ($Com0comZip -and -not (Test-Path -LiteralPath $Com0comZip -PathType Leaf)) {
+    Fail "找不到 com0com 上游 zip：$Com0comZip"
 }
 
 # ---- 版本與來源檢查 ----
@@ -164,6 +178,36 @@ if ($reparse) { Fail "py 內含 symlink／junction：$($reparse[0].FullName)" }
 # ---- runtime 隔離檢查：依賴與 sw_core 都必須由 bundle 載入 ----
 Invoke-Native $PyExe @('-I', '-B', $Helper, 'isolation', '--py-dir', $PyDir) 'runtime 隔離檢查' | Out-Host
 
+$Com0comDirectory = $null
+if ($Com0comZip) {
+    $sevenZipPath = $SevenZip
+    if (-not $sevenZipPath) {
+        $sevenZipCommand = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+        if (-not $sevenZipCommand) { $sevenZipCommand = Get-Command '7z' -ErrorAction SilentlyContinue }
+        if ($sevenZipCommand) {
+            $sevenZipPath = $sevenZipCommand.Source
+        } else {
+            $sevenZipPath = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+        }
+    }
+    if (-not (Test-Path -LiteralPath $sevenZipPath -PathType Leaf)) { Fail "找不到 7z.exe：$sevenZipPath" }
+    $sevenZipPath = (Resolve-Path -LiteralPath $sevenZipPath).Path
+    $Com0comDirectory = Join-Path $VersionDir 'optional\com0com'
+    $null = New-Item -ItemType Directory -Path $Com0comDirectory -Force
+    $extractArgs = @(
+        '-I', '-B', (Join-Path $ScriptRoot 'extract_com0com.py'),
+        $Com0comZip, $Com0comDirectory,
+        '--provenance', (Join-Path $SourceRoot 'packaging\com0com\PROVENANCE.json'),
+        '--seven-zip', $sevenZipPath
+    )
+    if ($Com0comFixture) { $extractArgs += '--fixture' }
+    Invoke-Native $HostPython $extractArgs 'com0com 上游雜湊驗證與 payload 抽取' | Out-Host
+    $com0comPackaging = Join-Path $SourceRoot 'packaging\com0com'
+    foreach ($file in 'LICENSE-GPLv2.txt', 'SOURCE.md', 'PROVENANCE.json') {
+        Copy-Item -LiteralPath (Join-Path $com0comPackaging $file) -Destination (Join-Path $Com0comDirectory $file) -Force
+    }
+}
+
 # ---- 程式碼指紋與 Rust 二進位 ----
 $fingerprint = $null
 if ($Stage -eq 1) {
@@ -192,11 +236,9 @@ if ($PrebuiltBinDir) {
             }
             if ($fingerprint -notmatch '^[0-9a-f]{12}$') { Fail "程式碼指紋格式不符：$fingerprint" }
             [System.IO.File]::WriteAllText($stampFile, "SWFP1:$fingerprint", [System.Text.UTF8Encoding]::new($false))
-            if ($Stage -eq 2) {
-                & cargo build --release --locked -p sw-cli
-            } else {
-                & cargo build --release --locked -p sw-cli -p sw-daemon
-            }
+            $releasePackages = if ($Stage -eq 2) { @('-p', 'sw-cli') } else { @('-p', 'sw-cli', '-p', 'sw-daemon') }
+            if ($Com0comZip) { $releasePackages += @('-p', 'sw-com0com-helper') }
+            & cargo build --release --locked @releasePackages
             if ($LASTEXITCODE -ne 0) { Fail "cargo build 失敗 (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location
@@ -211,6 +253,16 @@ foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $builtDir $name))) { Fail "找不到 $builtDir\$name" }
     Copy-Item -LiteralPath (Join-Path $builtDir $name) -Destination (Join-Path $VBin $name) -Force
     Copy-Item -LiteralPath (Join-Path $builtDir $name) -Destination (Join-Path $RootBin $name) -Force
+}
+
+$Com0comHelper = $null
+if ($Com0comZip) {
+    $helperSource = Join-Path $builtDir 'sw-com0com-helper.exe'
+    if (-not (Test-Path -LiteralPath $helperSource -PathType Leaf)) {
+        Fail "找不到 com0com helper：$helperSource"
+    }
+    $Com0comHelper = Join-Path $VBin 'sw-com0com-helper.exe'
+    Copy-Item -LiteralPath $helperSource -Destination $Com0comHelper -Force
 }
 
 # 離開 manifest 的 CLI 仍須回報同一份指紋（複製到沒有 manifest 的目錄再問）。
@@ -230,11 +282,18 @@ if ($versionOut -ne "serialwrap $Version (code $fingerprint)") { Fail "離開 ma
 [System.IO.File]::WriteAllText((Join-Path $RootBin 'current-release.json'),
     "{`"bundle_version`":`"$Version`",`"dir`":`"versions/$Version`"}`n", [System.Text.UTF8Encoding]::new($false))
 Get-ChildItem -LiteralPath $VersionDir -Recurse -Force -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
-Invoke-Native $PyExe @('-I', '-B', $Helper, 'manifest', '--version-dir', $VersionDir, '--source-root', $SourceRoot,
+$manifestArgs = @(
+    '-I', '-B', $Helper, 'manifest', '--version-dir', $VersionDir, '--source-root', $SourceRoot,
     '--version', $Version, '--git-revision', $GitRevision, '--contract-revision', $ContractRevision,
-    '--expected-fingerprint', $fingerprint, '--stage', "$Stage") 'manifest' | Out-Host
-Invoke-Native $HostPython @('-I', '-B', $Helper, 'validate', '--bundle-root', $Out, '--source-root', $SourceRoot,
-    '--version', $Version) 'validate' | Out-Host
+    '--expected-fingerprint', $fingerprint, '--stage', "$Stage"
+)
+$validateArgs = @('-I', '-B', $Helper, 'validate', '--bundle-root', $Out, '--source-root', $SourceRoot, '--version', $Version)
+if ($Com0comZip) {
+    $manifestArgs += @('--com0com-dir', $Com0comDirectory, '--com0com-helper', $Com0comHelper)
+    $validateArgs += '--require-com0com'
+}
+Invoke-Native $PyExe $manifestArgs 'manifest' | Out-Host
+Invoke-Native $HostPython $validateArgs 'validate' | Out-Host
 
 if ($ZipPath) {
     Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $Out, '--output', $ZipPath) 'zip' | Out-Host

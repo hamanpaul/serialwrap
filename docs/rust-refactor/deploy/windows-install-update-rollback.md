@@ -19,6 +19,10 @@
   │   │   ├── bin\
   │   │   │   ├── serialwrap.exe
   │   │   │   └── serialwrapd.exe
+  │   │   ├── optional\com0com\      # Windows zip 內的選用 com0com 3.0.0.0 元件
+  │   │   │   ├── LICENSE-GPLv2.txt
+  │   │   │   ├── SOURCE.md
+  │   │   │   └── PROVENANCE.json
   │   │   ├── py\                   # 內嵌 Python venv 執行期環境
   │   │   ├── release-manifest.json # 版本配對清單
   │   │   └── SHA256SUMS            # 元件雜湊校驗檔
@@ -32,6 +36,8 @@
 > [!NOTE]
 > Windows 上的 `bin\` 入口採用檔案複製（`EntryStyle::Copy`），切換時依序透過 `*.new` → `*.old.<ts>` → 正式檔名完成原子置換，而非使用符號連結或指標。
 
+0.5.1 起，正式 Windows zip 將 com0com 3.0.0.0 放在 `versions\<版本>\optional\com0com\`，並附 `LICENSE-GPLv2.txt`、`SOURCE.md` 與 `PROVENANCE.json`。元件預設不安裝；執行 `serialwrap setup --with-com0com` 時，只有 helper 需要 UAC 提權，元件仍屬實驗性。
+
 ---
 
 ## 2. 首次安裝
@@ -42,7 +48,7 @@
 # 1. 預設使用 Windows Task 排程監管安裝（無須管理員特權）
 serialwrap setup --windows-task
 
-# 2. 選用安裝 com0com 虛擬序列埠驅動（需要系統管理員提權，SC-36，OD-15）
+# 2. 選用安裝 com0com 虛擬序列埠驅動（只有 helper 需要 UAC 提權，SC-36，OD-15）
 serialwrap setup --with-com0com
 ```
 

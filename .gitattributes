@@ -12,6 +12,8 @@ contracts/** text eol=lf
 # profiles_fixtures 刻意保留 BOM／CRLF 等位元組差異，不做行尾轉換
 contracts/golden/profiles_fixtures/** -text
 crates/*/tests/golden/** text eol=lf
+# Rust 與 Python 共用的 com0com 摘要 fixture 以位元組計算，Windows checkout 固定 LF。
+crates/sw-cli/tests/fixtures/com0com-component/** text eol=lf
 # Rust 以原始位元組內嵌名稱表與安裝資產；CRLF 會破壞十六進位解析及 stdout 換行契約
 crates/sw-proto/src/pyre/unicode_names.tsv text eol=lf
 sw_core/assets/** text eol=lf

@@ -90,7 +90,8 @@ differ (`daemon_code_current`). See [spec §8.7](docs/serialwrap-spec.md).
 
 Releases also carry `serialwrap-<version>-windows-x86_64.zip` (Rust CLI and
 daemon, plus a private CPython runtime, so no system Python is needed). The zip
-is not code-signed and does not include com0com. In PowerShell:
+is not code-signed. It includes the signed com0com 3.0.0.0 files as an optional
+component; setup leaves it uninstalled by default. In PowerShell:
 
 ```powershell
 (Get-FileHash .\serialwrap-<version>-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()   # compare with SHA256SUMS
@@ -101,7 +102,7 @@ serialwrap.exe doctor            # install root: %LOCALAPPDATA%\Programs\serialw
 
 - `setup --windows-task` selects Task Scheduler supervision; it needs no administrator rights.
 - By default the daemon listens on `tcp://127.0.0.1:48700`. Each session's human console is a loopback Telnet listener (`console_endpoint` in `session list`) that you open with TeraTerm or PuTTY.
-- A Windows bundle can carry the signed com0com 3.0.0.0 virtual serial driver as an optional component; the published zip does not. Install it with `serialwrap setup --with-com0com` (UAC elevation, still experimental). Such a bundle includes the GPLv2 license, the source link, and a written source offer.
+- Install the optional driver with `serialwrap setup --with-com0com`; only the helper requests UAC elevation. It remains experimental while HVCI Spike 1 checks are incomplete. The bundle includes the GPLv2 license, the SourceForge source link, provenance details, and a written source offer.
 - Full procedure: [Windows installation, update, and rollback](docs/rust-refactor/deploy/windows-install-update-rollback.md). `serialwrap.exe skill --platform windows` prints the Windows operating guide.
 
 - On Windows, `setup` and updates put the install root's `bin` first in the User PATH and keep the original value in `<install-root>\user-path-original.json`; `setup --rollback` leaves PATH unchanged.
@@ -310,7 +311,7 @@ sudo usermod -aG dialout "$USER" # 取得序列埠權限（之後重新登入）
 
 ### Windows 發佈 zip（`serialwrap-<版本>-windows-x86_64.zip`）
 
-release 另附 `serialwrap-<版本>-windows-x86_64.zip`（Rust CLI 與 daemon，另含自帶的 CPython runtime，不需系統 Python）。zip 未做程式碼簽署，也不含 com0com。在 PowerShell：
+release 另附 `serialwrap-<版本>-windows-x86_64.zip`（Rust CLI 與 daemon，另含自帶的 CPython runtime，不需系統 Python）。zip 未做程式碼簽署，並內含已簽署的 com0com 3.0.0.0 檔案作為選用元件；setup 預設不安裝。在 PowerShell：
 
 ```powershell
 (Get-FileHash .\serialwrap-<版本>-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()   # 與 SHA256SUMS 比對
@@ -321,7 +322,7 @@ serialwrap.exe doctor            # 安裝根為 %LOCALAPPDATA%\Programs\serialwr
 
 - `setup --windows-task` 改用 Task Scheduler 監管，不需要系統管理員權限。
 - daemon 預設監聽 `tcp://127.0.0.1:48700`。每個 session 的 human console 是 loopback Telnet listener（`session list` 的 `console_endpoint`），用 TeraTerm 或 PuTTY 連線。
-- Windows bundle 可選擇性內含已簽署的 com0com 3.0.0.0 虛擬序列埠驅動；正式發佈的 zip 不含。以 `serialwrap setup --with-com0com` 安裝（需 UAC 提權，仍屬實驗性）。這種 bundle 附 GPLv2 授權、原始碼連結與書面原始碼提供聲明。
+- 以 `serialwrap setup --with-com0com` 安裝這個選用驅動；只有 helper 會要求 UAC 提權。HVCI Spike 1 尚未完成前仍屬實驗性。bundle 附 GPLv2 授權、SourceForge 原始碼連結、來源資訊與書面原始碼提供聲明。
 - 完整程序見 [Windows 安裝、更新與回滾作業指南](docs/rust-refactor/deploy/windows-install-update-rollback.md)。`serialwrap.exe skill --platform windows` 會印出 Windows 操作指南。
 
 - Windows 的 `setup` 與更新會把安裝根的 `bin` 放到使用者 PATH 最前面，原值保存在 `<安裝根>\user-path-original.json`；`setup --rollback` 不會改 PATH。

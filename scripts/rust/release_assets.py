@@ -15,6 +15,9 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
+from com0com_digest import digest_records
+from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES
+
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
 SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)$")
 BUNDLE_PLATFORMS = ("linux", "windows")
@@ -193,6 +196,109 @@ def _validate_archive_manifest(path: Path, platform: str, *, version: str, tag_c
     return _validate_manifest(raw, version=version, tag_commit=tag_commit, source=platform)
 
 
+def _validate_windows_com0com_archive(archive: Path, *, version: str, manifest: Mapping[str, Any]) -> None:
+    """拒絕缺少或內容與 manifest 不一致的 Windows com0com 元件。"""
+    components = manifest.get("components")
+    component = components.get("com0com") if isinstance(components, dict) else None
+    if not isinstance(component, dict):
+        raise ReleaseValidationError("Windows com0com 元件缺少 components.com0com manifest 區段")
+    expected_values = {
+        "optional": True,
+        "default_selected": False,
+        "requires_elevation": True,
+        "experimental": True,
+        "version": "3.0.0.0",
+        "path": "optional/com0com/",
+        "license": "GPL-2.0",
+        "license_file": "optional/com0com/LICENSE-GPLv2.txt",
+        "source_offer_file": "optional/com0com/SOURCE.md",
+        "provenance_file": "optional/com0com/PROVENANCE.json",
+        "default_pair": ["COM20", "COM21"],
+    }
+    for key, expected in expected_values.items():
+        if component.get(key) != expected:
+            raise ReleaseValidationError(
+                f"Windows com0com 元件 components.com0com.{key} 不符：{component.get(key)!r}"
+            )
+    component_sha = component.get("sha256")
+    if not isinstance(component_sha, str) or re.fullmatch(r"[0-9a-f]{64}", component_sha) is None:
+        raise ReleaseValidationError("Windows com0com 元件 sha256 格式不符")
+    helper = component.get("helper")
+    if not isinstance(helper, dict):
+        raise ReleaseValidationError("Windows com0com 元件 helper 區段缺少或不是 object")
+    helper_path = helper.get("path")
+    helper_sha = helper.get("sha256")
+    if helper_path != "bin/sw-com0com-helper.exe":
+        raise ReleaseValidationError(f"Windows com0com 元件 helper.path 不符：{helper_path!r}")
+    if not isinstance(helper_sha, str) or re.fullmatch(r"[0-9a-f]{64}", helper_sha) is None:
+        raise ReleaseValidationError("Windows com0com 元件 helper.sha256 格式不符")
+
+    root_prefix = f"serialwrap-{version}-windows-x86_64/versions/{version}/"
+    component_prefix = root_prefix + "optional/com0com/"
+    helper_member_name = root_prefix + helper_path
+    records: list[tuple[str, bytes]] = []
+    found: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(archive) as zipped:
+            names: set[str] = set()
+            for member in zipped.infolist():
+                if member.filename in names:
+                    raise ReleaseValidationError(
+                        f"Windows com0com 元件所在 archive 有重複路徑：{member.filename}"
+                    )
+                names.add(member.filename)
+                _safe_archive_path(member.filename.rstrip("/"), source=archive.name)
+                mode = member.external_attr >> 16
+                if mode & 0o170000 == 0o120000:
+                    raise ReleaseValidationError(
+                        f"Windows com0com 元件 archive 不得含 symlink：{member.filename}"
+                    )
+                if member.is_dir():
+                    continue
+                if member.filename.startswith(component_prefix):
+                    relative = member.filename[len(component_prefix) :]
+                    if not relative:
+                        raise ReleaseValidationError("Windows com0com 元件 archive 含空檔名")
+                    body = zipped.read(member)
+                    records.append((relative, body))
+                    found[member.filename] = body
+                elif member.filename == helper_member_name:
+                    found[member.filename] = zipped.read(member)
+    except ReleaseValidationError:
+        raise
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise ReleaseValidationError(f"Windows com0com 元件 archive 無法讀取：{exc}") from exc
+
+    required_members = {
+        root_prefix + f"optional/com0com/{name}" for name in COM0COM_REQUIRED_FILES
+    }
+    required_members.update(
+        root_prefix + relative
+        for relative in (
+            "optional/com0com/LICENSE-GPLv2.txt",
+            "optional/com0com/SOURCE.md",
+            "optional/com0com/PROVENANCE.json",
+        )
+    )
+    missing = sorted(required_members - set(found))
+    if missing:
+        raise ReleaseValidationError(f"Windows com0com 元件缺少必要檔案：{missing}")
+    if helper_member_name not in found:
+        raise ReleaseValidationError(f"Windows com0com 元件缺少 helper：{helper_member_name}")
+    if not records:
+        raise ReleaseValidationError("Windows com0com 元件目錄為空")
+    actual_component_sha = digest_records(component["path"], records)
+    if actual_component_sha != component_sha:
+        raise ReleaseValidationError(
+            f"Windows com0com 元件摘要不符：manifest={component_sha} actual={actual_component_sha}"
+        )
+    actual_helper_sha = hashlib.sha256(found[helper_member_name]).hexdigest()
+    if actual_helper_sha != helper_sha:
+        raise ReleaseValidationError(
+            f"Windows com0com 元件 helper SHA-256 不符：manifest={helper_sha} actual={actual_helper_sha}"
+        )
+
+
 def _parse_sums(path: Path) -> dict[str, str]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -253,6 +359,11 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
         )
         for platform in BUNDLE_PLATFORMS
     }
+    _validate_windows_com0com_archive(
+        root / _bundle_asset_name(parsed.version, "windows"),
+        version=parsed.version,
+        manifest=manifests["windows"],
+    )
     return {
         "kind": parsed.kind,
         "version": parsed.version,
