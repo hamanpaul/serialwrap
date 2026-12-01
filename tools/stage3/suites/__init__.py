@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -127,6 +128,7 @@ def run_side(
     now: Callable[[], str],
     probe: Any,
     not_before: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> SuiteRun:
     """依凍結 cases.yaml 分派本側工作；尚未交付的 runner 一律 fail closed。"""
     report_dir = Path(inst.report_dir)
@@ -166,7 +168,7 @@ def run_side(
 
                     result = l15_functest.run(
                         m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
-                        case_ids=tuple(bridge_cases), not_before=not_before,
+                        case_ids=tuple(bridge_cases), not_before=not_before, clock=clock,
                     )
             elif not outer_notes:
                 outer_notes.append(f"no supported cases (cases: {_case_label(m)})")

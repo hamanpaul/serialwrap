@@ -1713,7 +1713,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 
 ## Task 5B：Suite adapter（`tools/stage3/suites/`）
 
-**測試責任：** gb10 的 Claude session（先提交紅燈測試）
+**測試責任：** 協調者（Claude，先提交紅燈測試）
 **實作責任：** luna 實作，terra 獨立審查至無範圍內 High／Medium；重型／原生執行交編排者或 a250113
 **Changelog fragment:** 各子 PR 一份，見下方「拆分與順序」
 **BLOCKED-OWNER:** BO-P9-01（Windows 原生 COM L1.5）、BO-P9-02／03／18（L2／L3 實跑）、BO-P9-18（release candidate 的 L3 P0＋P1＋remote）。
@@ -1826,8 +1826,10 @@ class SuiteRun:
     identity: Mapping[str, Any]  # 實際受測身分（自引擎報告讀出）
     notes: tuple[str, ...]
 def run_side(m: AbManifest, side: AbSide, inst: Instance, *, run: Runner, spawn: Spawner, now: Callable[[], str],
-             probe: ReleaseProbe, not_before: int | None = None) -> SuiteRun
+             probe: ReleaseProbe, not_before: int | None = None,
+             clock: Callable[[], float] = time.monotonic) -> SuiteRun
     # not_before：2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項；原樣交給 leaked-daemon 掃描，Task 6 傳入，未傳為 None
+    # clock：單調時鐘；Task 6 使用預設值。L1.5 以 suite timeout 建截止時間，呼叫及後續檢查都計入預算
     # probe 必填，不退回 default_probe()；依 m.case_ids 各案在 cases.yaml 的 suite 分派（裁決第 4、12 項）
     # 一般 Exception → INFRA_ERROR（notes 記例外型別與訊息）；KeyboardInterrupt／SystemExit 往外拋；不論哪條路徑都先寫出 endpoints.json
 def release_match_paths(m: AbManifest, side: AbSide) -> tuple[str, ...]
@@ -1853,14 +1855,17 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 - **L1.5 的 docker 兩容器拓樸（OD-15）**：作廢。L1.5 docker 的 A/B 只用 D1，見上方裁決第 2 項；`scripts/docker/run-l15.sh` 與 `tools/docker/compose.l15.yaml` 維持單側 Rust 前置。D1 的報告仍不能滿足 `S3-L15-RELEASE-AB-WINDOWS` 原生 COM 出口，該出口逐案依 R12-01 核實。
 - **L1.5（`l15_functest`，5B-1；2026-12-01 裁決第 2、3、5、6、8、11 項）**：
   - **呼叫**：對 `case_ids` 中每個 bridge 案（`tests/acceptance/cases.yaml` 的 suite 為 `func-test` 或 `l15-scenario`）依序呼叫
-    `run([sys.executable, repo/"func-test/runner.py", "--mode", "bridge", "--dut-mode", <docker 時 "docker" 否則 "local-process">, *(["--dut-image", m.dut.image_digest] if docker), "--report-dir", report_dir, "--selftest-report", m.suite.selftest_report.path, "--case", case_id, *(["--scenarios"] if suite == "l15-scenario"), *extra_args], env=inst.env ∪ {"SW_STAGE3_RUN_CONTEXT": <m.candidate_context 的絕對路徑>}, timeout=<剩餘的 m.suite.timeout_s>)`。
-    - `report_dir` 即 `inst.report_dir`。`timeout_s` 是整個 suite 的上限，不是每案上限。
+    `run([sys.executable, repo/"func-test/runner.py", "--mode", "bridge", "--dut-mode", <docker 時 "docker" 否則 "local-process">, *(["--dut-image", m.dut.image_digest] if docker), "--report-dir", report_dir, "--selftest-report", m.suite.selftest_report.path, "--case", case_id, *(["--scenarios"] if suite == "l15-scenario"), *allowed_extra_args], env=inst.env ∪ {"SW_STAGE3_RUN_CONTEXT": <m.candidate_context 的絕對路徑>}, timeout=remaining)`。
+    - `allowed_extra_args` 只接受 `--verbose` 與 `-v`。任何其他 token（含 runner 選項、`--name=value`、argparse 縮寫及非選項 token）都必須在第一次 func-test 呼叫前拒絕整個 suite，status 為 `INFRA_ERROR`，notes 記 `unsupported func-test extra argument: <token>`；仍寫出 endpoints.json。
+    - 呼叫前建立 `deadline = clock() + m.suite.timeout_s`；每次 func-test 或 docker 查詢前取 `remaining = min(m.suite.timeout_s - 子程序 elapsed 累計, deadline - clock())`。`remaining <= 0` 時不呼叫，notes 記 `suite timeout`；傳給 runner 的 timeout 為 `remaining`。後續檢查結束若 `clock() > deadline` 也判 INFRA，notes 記 `suite timeout`。
+    - `report_dir` 即 `inst.report_dir`。`timeout_s` 是整個 suite 的上限，不是每案上限；同時以子程序 elapsed 累計與單調時鐘截止時間計算。
     - 每次呼叫後，把 root 的 func-test-report.json 移到 `<report_dir>/<case_id>/func-test-report.json`。
   - **逐案判定**（讀保存的 root 報告，不依 rc）：
-    - 報告缺檔、不可解析、`complete` 不是 True，或 `results` 不是恰好該 case → 該案 INFRA。
-    - verdict 為 `PASS` → 通過；`FAIL` → 產品 FAIL，原始檔保留供 T7 核對；`INSUFFICIENT_EVIDENCE` → INFRA。
+    - 報告缺檔、不可解析、`complete` 不是 True，或 `results` 為空、不是全屬該 case → 該案 INFRA；但可解析的 `results` 若含該案 `FAIL`，仍逐筆核對產品失敗。
+    - `FAIL` 只有在 `evidence_dir` 正規化後恰為 `<report_dir>/<case_id>/bridge/<n>`（`n` 為不帶前導零的十進位）且該目錄有 `manifest.json` 時才是可核對產品 FAIL；不符時該案仍 INFRA。不得接受其他案例或 report_dir 外的證據。
+    - repeat 報告按所有結果合併：全部 `PASS` 才通過；任一可核對 `FAIL` 即保全產品失敗；任一 `SKIP` 或 `INSUFFICIENT_EVIDENCE` 判 INFRA，即使另有可核對 FAIL，suite status 仍為 `FAIL`。
     - `SKIP` → 必要案例被 SKIP 一律 INFRA，notes 記 `"required case skipped: <id>"`。
-    - rc 只用於一致性檢查：報告 PASS 需 rc=0，報告 FAIL 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA。
+    - rc 只用於一致性檢查：全 `PASS` 需 rc=0；含 `FAIL` 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA；已核對 FAIL 仍保全。
   - **suite 狀態**：
     - 有任一可核對的產品 FAIL → `FAIL`。即使其他案例或檢查為 INFRA，T7／T6 仍保全該失敗並優先判 FAIL。
     - 否則有任一 INFRA → `INFRA_ERROR`。
@@ -1883,13 +1888,19 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 
 **Steps:**
 
-- [ ] **Step 1：寫失敗測試**（gb10 的 Claude session）各子 PR 先提交自己那幾列的紅燈測試。5B-1 為 `tests/test_stage3_suites.py`、`tests/test_stage3_suites_posix.py`、`tests/test_stage3_suites_producers.py`，以 `fakes_suites` 透過 `RecordingRunner.on` 產生引擎輸出；被測模組的 import 放在測試函式內，讓紅燈逐案失敗。「子 PR」欄標出每列由哪個子 PR 交付；5B-2～5B-4 紅燈前可依裁決補列，不得刪減既有列的驗收。
+- [ ] **Step 1：寫失敗測試**：由協調者（Claude）先提交紅燈測試，各子 PR 交付自己那幾列。5B-1 為 `tests/test_stage3_suites.py`、`tests/test_stage3_suites_posix.py`、`tests/test_stage3_suites_producers.py`、`tests/test_stage3_ab_diff.py`，以 `fakes_suites` 透過 `RecordingRunner.on` 產生引擎輸出；被測模組的 import 放在測試函式內，讓紅燈逐案失敗。「子 PR」欄標出每列由哪個子 PR 交付；5B-2～5B-4 紅燈前可依裁決補列，不得刪減既有列的驗收。
 
 | 測試名 | 子 PR | 斷言 |
 |---|---|---|
-| `test_l15_passes_artifact_env_and_report_dir` | 5B-1 | 每個 bridge 案一次呼叫，argv 含 `--case <id>`（scenario 案另含 `--scenarios`）與 `--report-dir <inst.report_dir>`；env 含該側的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE` 與 `SW_STAGE3_RUN_CONTEXT`，`inst.env` 本身未被修改；各次呼叫的 timeout 合計不超過 `m.suite.timeout_s` |
+| `test_l15_passes_artifact_env_and_report_dir` | 5B-1 | 每個 bridge 案一次呼叫，argv 含 `--case <id>`（scenario 案另含 `--scenarios`）與 `--report-dir <inst.report_dir>`；env 含該側的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE` 與 `SW_STAGE3_RUN_CONTEXT`，`inst.env` 本身未被修改；timeout 依子程序 elapsed 與單調時鐘截止時間取剩餘值，整個 suite 不超過 `m.suite.timeout_s` |
 | `test_l15_root_report_preserved_per_case` | 5B-1 | 兩案各自的 root 報告保存在 `<report_dir>/<case_id>/func-test-report.json`，內容互不覆蓋；T7B `load_case_runs` 讀到的案例集合恰為所跑的案例 |
-| `test_l15_verdict_from_report_not_rc` | 5B-1 | rc=1＋報告全 PASS → INFRA_ERROR（rc 與報告不一致，fail closed）；rc=0＋報告 FAIL → FAIL；必要案例 SKIP → INFRA_ERROR 且 notes 含 `required case skipped`；INSUFFICIENT_EVIDENCE、報告缺檔、`complete` 為 False、`results` 含其他案 → INFRA_ERROR；rc=3 或逾時 → 該案 INFRA |
+| `test_l15_verdict_from_report_not_rc` | 5B-1 | rc=1＋報告全 PASS → INFRA_ERROR（rc 與報告不一致，fail closed）；rc=0＋有可核對 FAIL → FAIL；必要案例 SKIP → INFRA_ERROR 且 notes 含 `required case skipped`；INSUFFICIENT_EVIDENCE、報告缺檔、`complete` 為 False、`results` 含其他案 → INFRA_ERROR；rc=3 或逾時 → 該案 INFRA |
+| `test_l15_rejects_unsupported_extra_args_before_functest`、`test_l15_allows_verbose_extra_args_verbatim` | 5B-1 | 只允許 `--verbose`／`-v`；各種其他 token 在任何 func-test 前使 suite INFRA_ERROR、notes 記拒絕 token、零案例呼叫且仍有 endpoints.json；允許 token 原樣進 argv |
+| `test_l15_incomplete_repeat_timeout_preserves_completed_iteration_verdict` | 5B-1 | 第一 iteration 為可核對 FAIL、第二 iteration 逾時且報告 `complete:false` → FAIL 並記逾時；第一 iteration PASS、第二 iteration 逾時 → INFRA_ERROR |
+| `test_l15_complete_repeat_aggregates_all_iteration_verdicts` | 5B-1 | 多筆全 PASS → PASS；含可核對 FAIL → FAIL；含 SKIP／INSUFFICIENT_EVIDENCE → INFRA，另有可核對 FAIL 時仍為 FAIL |
+| `test_l15_fail_requires_exact_existing_case_run_evidence` | 5B-1 | FAIL 的 evidence_dir 指向不存在 run 或 manifest、其他案例、report_dir 外或帶前導零的 run 目錄 → INFRA_ERROR |
+| `test_l15_verified_complete_fail_survives_runner_infra_paths` | 5B-1 | 完整且可核對的 FAIL 遇 runner 例外、缺 command result 或 elapsed 無效仍保全 FAIL，並在 notes 保留 INFRA 原因 |
+| `test_l15_clock_deadline_stops_next_case_after_first_case`、`test_l15_clock_deadline_is_checked_after_post_run_inspection`、`test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite` | 5B-1 | 案例間越過 deadline 時不啟動下一案；事後檢查越過 deadline 時一般案為 INFRA、有可核對 FAIL 仍為 FAIL；未逾時 PASS，傳給 runner 的 timeout 等於子程序 elapsed 與 deadline 剩餘值的較小者 |
 | `test_l15_identity_mismatch_detected` | 5B-1 | 替身 functest 一律寫 Python 基線身分（`functest_identity="python_default"`）→ B 側 `verify_run_identity` 含 `"daemon implementation mismatch"`；A 側在 launcher sha、release manifest 與 tree 都相符時為 `[]` |
 | `test_l15_release_manifest_required` | 5B-1 | L1.5 任一 run 缺 `release_manifest_sha256` 或值不同 → `"release manifest mismatch"` |
 | `test_l15_rc_does_not_create_product_failure` | 5B-1 | 分別設定 rc=1＋完整逐案 PASS、rc=1＋缺報告，皆 INFRA_ERROR 且無產品失敗來源；明示 `b_product_fail_rounds` 才產生可歸屬 B 的逐案 FAIL 與原始檔，rc=0／1 均保全，`failure_sources` 可逐筆核對。rc／產品證據兩個參數不得互相偷改 |
@@ -1904,7 +1915,8 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | `test_run_side_requires_probe` | 5B-1 | 不傳 `probe` → `TypeError`；模組不呼叫 `default_probe()` |
 | `test_l15_real_probe_detects_leaked_daemon`（`tests/test_stage3_suites_posix.py`） | 5B-1 | 以真實 `PosixProbe`：替身 functest 留下一個以 `side.daemon_exe` 啟動、未結束的子程序 → INFRA_ERROR、notes 含 `leaked daemon`；子程序結束後重跑 → 不含；測試結束時 0 殘留程序 |
 | `test_functest_run_context_recorded`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 設 `SW_STAGE3_RUN_CONTEXT` 時，每個 run 的 manifest.json 與 root 報告都含 `stage3_context`，SHA 為檔案原位元組的 SHA256，manifest 通過更新後的 schema；檔案不可讀、多欄或缺欄 → 退出碼 2 且沒有任何案例目錄；未設 env → 不含此鍵，選出的案例集合與現行相同 |
-| `test_functest_without_run_context_is_unchanged`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 2026-12-01 編排者放行條件：未設 `SW_STAGE3_RUN_CONTEXT` 時不呼叫 context 讀取函式，報告與 manifest 都不含 `stage3_context`；案例目錄樹、root 報告、各 run manifest 與 stdout 除 `stage3_context` 與 `started_at`、`created_at`、`run_id`、`evidence_dir` 外，與設 env 時逐欄相同；選出的案例集合與 `--list` 輸出也相同 |
+| `test_functest_without_run_context_is_unchanged`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 未設 env 時 spy 委派呼叫原函式，`TestRunner.__init__` 與每次 `_write_summary_report` 收到的 context 都是 None；省略與明確 None 的 summary 輸出逐位元組相同，manifest 正規化內容相同且不含該鍵；PASS／FAIL／SKIP 的未設／已設 env 退出碼與報告、manifest 正規化內容相同，退出碼另符合固定預期；保留原選案、`--list` 與不讀 context 斷言 |
+| `test_l15_manifest_schema_rejects_trailing_newlines`（`tests/test_stage3_suites_producers.py`） | 5B-1 | 七個 context 欄位與 `stage3_context.sha256` 各附加換行時 schema 拒絕；七個 context 值交叉驗證 `load_run_context_bytes` 同樣拒絕；合法值兩側接受 |
 | `test_bridge_run_index_zero_matches_real_functest`（`tests/test_stage3_ab_diff.py`） | 5B-1 | 兩側 bridge run 目錄為 0 → 兩側完整性為真、無差異；目錄改為 00 → 兩側完整性為假 |
 | `test_suite_deployed_tree_sideload_detected`（R5-F4，failing-first） | 5B-1（L1.5）／5B-3（L2、L3） | `b = make_bundle(...)`、`expected = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(b), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(b)}`；替身 activate 把 b 複製到 `inst.root/"versions"/"v"` 並加寫 `bin/version.dll`（manifest、`bin/serialwrap` 位元組不變），替身 realhw 以 P2 `realhw.deployed_content.measure(<該安裝>/bin/serialwrap)` 寫 `meta.deployed_content` → `verify_run_identity(m, side, suite, expected_trees=expected) == ["deployed tree mismatch"]`（`cli sha256`／`release manifest` 皆相符，不產生其他字串）；同法對 L1.5（`manifest.json.artifacts.deployed_content`）與 L2（TestPilot `report.json.meta.deployed_content`）各一次得相同結果；未加旁載檔 → `[]` |
 | `test_suite_deployed_content_missing_or_unstable`（R5-F4） | 5B-1（L1.5）／5B-3（L2、L3） | `meta.deployed_content` 鍵刪除、`start.error=="unresolved"`、或 `end` 為 None → 含 `"deployed content unmeasured"`；start 與 end 的 `bundle_tree_sha256` 不同（suite 期間有人加檔）→ 含 `"deployed content changed during suite"`；L1.5 兩個 case run 的 tree 不同 → 同一字串；`verify_run_identity(m, side, suite)` 未傳 `expected_trees` → `TypeError` |
@@ -1921,7 +1933,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | `test_windows_loader_adapter_measurement_chain` | 5B-4 | 覆蓋穩定入口／版本根與 L1.5／L2／L3 adapter，正常時 CLI／daemon component、前後 tree、原始報告／source_ref 全對應當側 artifact；錯複本／偽 sidecar／換版本／旁載檔／未宣告 daemon 都拒絕。本 Task 不呼叫 ingest；T14B 以同一批可重建情境補完整登錄正反例 |
 | `test_windows_l15_adapter_preserves_actual_transport`（R12-01） | 5B-4 | 完整 case ID／正確 artifact／輪次，原始 runner 實際回報需 COM 案為 docker／pty、缺 transport 或只有外層 Windows → 身分核對拒絕，不以 manifest 預定值回填；原生 pair／OD-08 核准實體替代的 context、backend 開埠／port_id 及來源相符才通過，不需 COM 案依映射。合成替身只驗接線，a250113 在 M4R 回收兩側真實開埠證據；另有可信 FAIL 時保全原失敗 |
 
-- [ ] **Step 2：Run** 各子 PR 的測試檔（5B-1：`python3 -m pytest -q tests/test_stage3_suites.py tests/test_stage3_suites_posix.py tests/test_stage3_suites_producers.py`）→ Expected: FAIL（`ImportError` 或 `AttributeError`，逐案失敗）。
+- [ ] **Step 2：Run** 各子 PR 的測試檔（5B-1：`python3 -m pytest -q tests/test_stage3_suites.py tests/test_stage3_suites_posix.py tests/test_stage3_suites_producers.py tests/test_stage3_ab_diff.py`）→ Expected: FAIL（`ImportError` 或 `AttributeError`，逐案失敗）。
 - [ ] **Step 3：實作**（luna）依行為。5B-1 依裁決第 11 項逐案呼叫 func-test；其餘引擎的案例選擇在各子 PR 依引擎實際參數訂定（例如 realhw 為 `--only`，不是 `--case`），引擎無單案選擇時改以完整集合執行並在 notes 記錄。依 P0 T14 在測試檔頭寫 `pytestmark`。
 - [ ] **Step 4：Run** 同上 → Expected: PASS；本 Task 的 loader／adapter／量測及報告驗收可在沒有 T14B 時獨立完成，不以未交付 ingest 為 SKIP 理由。M4 T14B 再交付完整 ingest 串接。
 - [ ] **Step 5：commit**（每個子 PR 各自 commit，files 含該子 PR 交付的 `tests/fakes_suites.py` 部分）5B-1：`feat(stage3): 新增 suite adapter 核心與 L1.5 func-test adapter`。

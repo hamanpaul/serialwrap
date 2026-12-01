@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +24,32 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 def _note_case(notes: list[str], case_id: str, detail: str) -> None:
     notes.append(f"{case_id}: {detail}")
+
+
+def _clock_value(clock: Callable[[], float]) -> float | None:
+    try:
+        value = clock()
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def _remaining_timeout(
+    budget_s: float,
+    elapsed_s: float,
+    deadline: float,
+    clock: Callable[[], float],
+) -> float:
+    now = _clock_value(clock)
+    if now is None:
+        return math.nan
+    return min(budget_s - elapsed_s, deadline - now)
 
 
 def _json_object(path: Path) -> dict[str, Any] | None:
@@ -53,26 +80,51 @@ def _case_verdict(
     timed_out: Any,
     notes: list[str],
 ) -> tuple[bool, bool]:
-    """回傳 (產品 FAIL, 有 INFRA)；只從完整且單案的 root 報告建立產品結果。"""
+    """回傳 (可核對的產品 FAIL, 有 INFRA)，統一處理報告、runner 與逾時狀態。"""
     report = _json_object(report_path) if report_path is not None else None
     if report is None:
         _note_case(notes, case_id, "func-test report missing or invalid")
         return False, True
     results = report.get("results")
-    exact_case = (
-        report.get("complete") is True
-        and isinstance(results, list)
-        and bool(results)
-        and all(isinstance(item, Mapping) for item in results)
-        and all(item.get("case_id") == case_id for item in results)
-    )
-    if not exact_case:
+    if (not isinstance(results, list) or not results
+            or not all(isinstance(item, Mapping) for item in results)):
+        _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+        return False, True
+    if not all(item.get("case_id") == case_id for item in results):
         _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
         return False, True
 
     verdicts = [item.get("verdict") for item in results]
-    product_fail = "FAIL" in verdicts
     infra = False
+    if report.get("complete") is not True:
+        _note_case(notes, case_id, "func-test report incomplete")
+        infra = True
+
+    product_fail = False
+    if "FAIL" in verdicts:
+        assert report_path is not None
+        expected_bridge_dir = (report_path.parent.parent / case_id / "bridge").resolve()
+        for item in results:
+            if item.get("verdict") != "FAIL":
+                continue
+            evidence_dir = item.get("evidence_dir")
+            evidence_path: Path | None = None
+            if isinstance(evidence_dir, str) and evidence_dir:
+                try:
+                    evidence_path = Path(evidence_dir).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    evidence_path = None
+            valid_run_name = (
+                evidence_path is not None
+                and re.fullmatch(r"(?:0|[1-9][0-9]*)", evidence_path.name) is not None
+            )
+            if (not valid_run_name or evidence_path.parent != expected_bridge_dir
+                    or not evidence_path.is_dir() or not (evidence_path / "manifest.json").is_file()):
+                _note_case(notes, case_id, "func-test FAIL evidence is not verifiable")
+                infra = True
+                continue
+            product_fail = True
+
     if "SKIP" in verdicts:
         _note_case(notes, case_id, f"required case skipped: {case_id}")
         infra = True
@@ -89,7 +141,7 @@ def _case_verdict(
         _note_case(notes, case_id, f"func-test rc is outside {{0, 1}}: {rc!r}")
         infra = True
     elif product_fail:
-        # 完整報告中的產品 FAIL 由上層保全；rc=0 或 1 都不會抹除它。
+        # 可核對的 FAIL 由 suite 保全；rc=0 或 1 都不會抹除它。
         pass
     elif all(value == "PASS" for value in verdicts) and rc != 0:
         _note_case(notes, case_id, f"func-test rc/report mismatch: PASS with rc={rc}")
@@ -306,6 +358,8 @@ def _docker_checks(
     *,
     elapsed_s: float,
     budget_s: float,
+    deadline: float,
+    clock: Callable[[], float],
     notes: list[str],
 ) -> float:
     """在全部 func-test 結束後核對 image ID 與每案 DUT 容器殘留。"""
@@ -331,10 +385,11 @@ def _docker_checks(
         return elapsed_s
 
     for run_id, case_id in run_ids.items():
-        remaining = budget_s - elapsed_s
+        remaining = _remaining_timeout(budget_s, elapsed_s, deadline, clock)
         if not math.isfinite(remaining) or remaining <= 0:
-            _note_case(notes, case_id, f"docker cleanup query skipped after suite timeout budget: {run_id}")
-            continue
+            detail = "suite timeout" if math.isfinite(remaining) else "suite timeout clock is invalid"
+            _note_case(notes, case_id, f"{detail}; docker cleanup query skipped: {run_id}")
+            break
         argv = ["docker", "ps", "-a", "--filter", f"name=sw-dut-{run_id}-g", "--format", "{{.Names}}"]
         try:
             result = run(argv, env=dict(inst.env), timeout=remaining)
@@ -347,6 +402,8 @@ def _docker_checks(
             _note_case(notes, case_id, f"docker cleanup elapsed time invalid for {run_id}")
         else:
             elapsed_s += float(elapsed)
+            if elapsed_s > budget_s:
+                _note_case(notes, case_id, "suite timeout")
         rc = getattr(result, "rc", None)
         if getattr(result, "timed_out", False) is True:
             _note_case(notes, case_id, f"docker cleanup query timed out for {run_id}")
@@ -378,6 +435,7 @@ def run(
     probe: Any,
     case_ids: Sequence[str],
     not_before: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> SuiteRun:
     """逐案執行 func-test，將每次 root 報告移入對應案例目錄。"""
     del spawn, now
@@ -411,6 +469,18 @@ def run(
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                         (f"suite timeout budget is invalid ({', '.join(case_ids)})",))
     budget = float(budget)
+    for token in m.suite.extra_args:
+        if token not in {"--verbose", "-v"}:
+            return SuiteRun("INFRA_ERROR", None, report_dir, identity,
+                            (f"unsupported func-test extra argument: {token}",))
+    started_at = _clock_value(clock)
+    if started_at is None:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity,
+                        (f"suite timeout clock is invalid ({', '.join(case_ids)})",))
+    deadline = started_at + budget
+    if not math.isfinite(deadline):
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity,
+                        (f"suite timeout clock is invalid ({', '.join(case_ids)})",))
     repo_root = Path(m.repo_root)
     selftest_path = Path(selftest.path)
     if not selftest_path.is_absolute():
@@ -426,10 +496,12 @@ def run(
 
     stopped_early = False
     for index, case_id in enumerate(case_ids):
-        remaining = budget - elapsed_s
+        remaining = _remaining_timeout(budget, elapsed_s, deadline, clock)
         if not math.isfinite(remaining) or remaining <= 0:
-            for skipped in case_ids[index:]:
-                _note_case(notes, skipped, "case not run because suite timeout budget was exhausted")
+            detail = "suite timeout" if math.isfinite(remaining) else "suite timeout clock is invalid"
+            _note_case(notes, case_id, detail)
+            for skipped in case_ids[index + 1:]:
+                _note_case(notes, skipped, "case not run after suite timeout")
             stopped_early = True
             break
         row = case_rows.get(case_id)
@@ -501,7 +573,7 @@ def run(
             break
         elapsed_s += float(elapsed)
         if elapsed_s > budget:
-            _note_case(notes, case_id, "func-test exceeded suite timeout budget")
+            _note_case(notes, case_id, "suite timeout")
 
         if infra and timed_out is True:
             for skipped in case_ids[index + 1:]:
@@ -517,7 +589,8 @@ def run(
     if m.dut.kind == "docker":
         try:
             elapsed_s = _docker_checks(
-                m, inst, run, identity.get("runs", ()), elapsed_s=elapsed_s, budget_s=budget, notes=notes,
+                m, inst, run, identity.get("runs", ()), elapsed_s=elapsed_s, budget_s=budget,
+                deadline=deadline, clock=clock, notes=notes,
             )
         except Exception as exc:
             _note_case(notes, case_ids[0] if case_ids else "suite",
@@ -541,6 +614,16 @@ def run(
             f"leaked daemon scan excluded: pid={item.pid} comm={item.comm} starttime={item.starttime}"
             for item in scan.excluded
         )
+
+    try:
+        finished_at = _clock_value(clock)
+        if finished_at is None:
+            _note_case(notes, case_ids[-1] if case_ids else "suite", "suite timeout clock is invalid")
+        elif finished_at > deadline:
+            _note_case(notes, case_ids[-1] if case_ids else "suite", "suite timeout")
+    except Exception as exc:
+        _note_case(notes, case_ids[-1] if case_ids else "suite",
+                   f"suite timeout clock check failed: {type(exc).__name__}: {exc}")
 
     if stopped_early and not notes:
         notes.append(f"suite stopped early (cases: {', '.join(case_ids)})")

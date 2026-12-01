@@ -172,6 +172,9 @@ class CaseBehavior:
     complete: bool = True                       # root 報告的 complete
     report_case_ids: tuple[str, ...] | None = None   # 覆寫 root 報告 results 的 case_id
     runs: int = 1
+    verdicts: tuple[str, ...] | None = None          # repeat 各 iteration 的 verdict；未提供時沿用 verdict
+    timed_out_after_runs: int | None = None           # 寫出指定數目的 iteration 後逾時
+    reported_evidence_dir: str | None = None          # 覆寫 root result 的 evidence_dir
     closed_cleanly: bool = True
     bridge_failure: str | None = None
     generations: tuple[int, ...] = (1,)         # wire.ndjson 逐筆 dut_generation
@@ -273,13 +276,20 @@ class FunctestFake:
         if self.product_fail.get((side, round_)) == case_id:
             verdict = "FAIL"
         rc = behavior.rc if behavior.rc is not None else self.rc_for(side, round_)
-        if behavior.timed_out:
+        if behavior.timed_out and behavior.timed_out_after_runs is None:
             self.last = _Outcome(rc=-1, timed_out=True, elapsed_s=behavior.elapsed_s)
             return
 
         context = _context_from_env(env) if behavior.stage3_context is AUTO else behavior.stage3_context
         results: list[dict[str, Any]] = []
-        for run_index in range(self.run_index_base, self.run_index_base + behavior.runs):
+        timed_out_after_runs = behavior.timed_out_after_runs
+        iteration_count = behavior.runs
+        if timed_out_after_runs is not None:
+            iteration_count = min(max(0, timed_out_after_runs), behavior.runs)
+        for offset, run_index in enumerate(range(self.run_index_base, self.run_index_base + iteration_count)):
+            verdict = behavior.verdicts[offset] if behavior.verdicts and offset < len(behavior.verdicts) else behavior.verdict
+            if self.product_fail.get((side, round_)) == case_id:
+                verdict = "FAIL"
             run_dir: Path | None = None
             if verdict != "SKIP":
                 run_dir = self._write_run(
@@ -293,14 +303,14 @@ class FunctestFake:
                     "run_index": run_index,
                     "verdict": verdict,
                     "message": behavior.fail_reason if verdict == "FAIL" else "",
-                    "evidence_dir": str(run_dir) if run_dir is not None else None,
+                    "evidence_dir": behavior.reported_evidence_dir or (str(run_dir) if run_dir is not None else None),
                     "comparison_verdict": verdict if verdict in {"PASS", "FAIL"} else None,
                 })
         if behavior.write_report:
             report = {
                 "schema_version": "func-test-report.v1",
                 "started_at": "2026-12-01T00:00:00+00:00",
-                "complete": bool(behavior.complete),
+                "complete": bool(behavior.complete and timed_out_after_runs is None),
                 "modes": {"bridge": {"runs": len(results)}},
                 "independent_cases": 1,
                 "results": results,
@@ -310,7 +320,11 @@ class FunctestFake:
             target = Path(report_dir) / "func-test-report.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        self.last = _Outcome(rc=rc, timed_out=False, elapsed_s=behavior.elapsed_s)
+        self.last = _Outcome(
+            rc=-1 if timed_out_after_runs is not None else rc,
+            timed_out=timed_out_after_runs is not None,
+            elapsed_s=behavior.elapsed_s,
+        )
 
     def _write_run(
         self,

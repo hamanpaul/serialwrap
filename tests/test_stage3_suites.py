@@ -287,6 +287,223 @@ def test_l15_passes_artifact_env_and_report_dir_timeout_is_suite_budget(make_ctx
     assert _has_note(result, second)
 
 
+@pytest.mark.parametrize(
+    "token",
+    [
+        "--repeat",
+        "--selftest-report",
+        "--case",
+        "--category",
+        "--mode",
+        "--repeat=5",
+        "--selftest-report=/other/report.json",
+        "--case=other-case",
+        "--self",
+        "unexpected-token",
+    ],
+)
+def test_l15_rejects_unsupported_extra_args_before_functest(make_ctx, token):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    m = dataclasses.replace(ctx.m, suite=dataclasses.replace(ctx.m.suite, extra_args=(token,)))
+
+    inst, result = ctx.run("A", m=m)
+
+    assert result.status == "INFRA_ERROR"
+    assert f"unsupported func-test extra argument: {token}" in result.notes
+    assert ctx.runner.functest_calls() == []
+    assert (inst.report_dir / "endpoints.json").is_file()
+
+
+@pytest.mark.parametrize("token", ["--verbose", "-v"])
+def test_l15_allows_verbose_extra_args_verbatim(make_ctx, token):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    m = dataclasses.replace(ctx.m, suite=dataclasses.replace(ctx.m.suite, extra_args=(token,)))
+
+    _, result = ctx.run("A", m=m)
+
+    assert result.status == "PASS", result.notes
+    calls = ctx.runner.functest_calls()
+    assert len(calls) == 1
+    assert calls[0]["argv"][-1] == token
+
+
+@pytest.mark.parametrize(
+    "first_verdict, expected",
+    [("FAIL", "FAIL"), ("PASS", "INFRA_ERROR")],
+)
+def test_l15_incomplete_repeat_timeout_preserves_completed_iteration_verdict(make_ctx, first_verdict, expected):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(
+        PLAIN,
+        runs=2,
+        verdicts=(first_verdict, "PASS"),
+        timed_out_after_runs=1,
+        complete=False,
+    )
+
+    inst, result = ctx.run("B")
+
+    report = json.loads((inst.report_dir / PLAIN / "func-test-report.json").read_text(encoding="utf-8"))
+    assert report["complete"] is False
+    assert [row["verdict"] for row in report["results"]] == [first_verdict]
+    assert result.status == expected, result.notes
+    assert _has_note(result, "func-test timed out")
+    assert len(ctx.runner.functest_calls()) == 1
+
+
+@pytest.mark.parametrize(
+    "verdicts, expected",
+    [
+        (("PASS", "PASS"), "PASS"),
+        (("PASS", "FAIL"), "FAIL"),
+        (("PASS", "SKIP"), "INFRA_ERROR"),
+        (("FAIL", "SKIP"), "FAIL"),
+        (("FAIL", "INSUFFICIENT_EVIDENCE"), "FAIL"),
+    ],
+)
+def test_l15_complete_repeat_aggregates_all_iteration_verdicts(make_ctx, verdicts, expected):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=len(verdicts), verdicts=verdicts)
+
+    inst, result = ctx.run("B")
+
+    report = json.loads((inst.report_dir / PLAIN / "func-test-report.json").read_text(encoding="utf-8"))
+    assert report["complete"] is True
+    assert [row["verdict"] for row in report["results"]] == list(verdicts)
+    assert result.status == expected, result.notes
+
+
+@pytest.mark.parametrize(
+    "evidence_kind", ["missing-run", "missing-manifest", "other-case", "outside", "leading-zero"]
+)
+def test_l15_fail_requires_exact_existing_case_run_evidence(make_ctx, evidence_kind):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("B")
+    report_dir = inst.report_dir
+    if evidence_kind == "missing-run":
+        evidence_dir = report_dir / PLAIN / "bridge" / "9"
+    elif evidence_kind == "missing-manifest":
+        evidence_dir = report_dir / PLAIN / "bridge" / "9"
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+    elif evidence_kind == "other-case":
+        evidence_dir = report_dir / REBOOT / "bridge" / "0"
+    elif evidence_kind == "outside":
+        evidence_dir = ctx.tmp / "outside" / PLAIN / "bridge" / "0"
+    else:
+        evidence_dir = report_dir / PLAIN / "bridge" / "00"
+    if evidence_kind in {"other-case", "outside", "leading-zero"}:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "manifest.json").write_text("{}\n", encoding="utf-8")
+    ctx.ft.set(PLAIN, verdict="FAIL", reported_evidence_dir=str(evidence_dir))
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=ctx.runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert not _has_note(result, "leaked daemon")
+
+
+@pytest.mark.parametrize("failure_mode", ["runner-exception", "missing-command-result", "invalid-elapsed"])
+def test_l15_verified_complete_fail_survives_runner_infra_paths(make_ctx, failure_mode):
+    from tools.stage3.proc import CmdResult
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, verdict="FAIL", rc=1)
+
+    def invoke(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        ctx.ft(argv, env or {})
+        if failure_mode == "runner-exception":
+            raise RuntimeError("fixture runner failure")
+        if failure_mode == "missing-command-result":
+            return None
+        return CmdResult(rc=1, stdout="", stderr="", elapsed_s=float("nan"), timed_out=False)
+
+    inst = ctx.inst("B")
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=invoke, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "FAIL", result.notes
+    assert (inst.report_dir / PLAIN / "func-test-report.json").is_file()
+    assert _has_note(result, "fixture runner failure" if failure_mode == "runner-exception"
+                     else "elapsed time is invalid" if failure_mode == "invalid-elapsed"
+                     else "returned no command result")
+
+
+def test_l15_empty_complete_results_are_infra(make_ctx):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=0)
+
+    _, result = ctx.run("B")
+
+    assert result.status == "INFRA_ERROR"
+    assert _has_note(result, "incomplete or contains a different case set")
+
+
+class _FakeClock:
+    def __init__(self, values: list[float] | None = None, initial: float = 0.0) -> None:
+        self.values = list(values or ())
+        self.value = initial
+
+    def __call__(self) -> float:
+        if self.values:
+            self.value = self.values.pop(0)
+        return self.value
+
+
+def _with_suite_budget(m: Any, timeout_s: float) -> Any:
+    return dataclasses.replace(m, suite=dataclasses.replace(m.suite, timeout_s=timeout_s))
+
+
+def test_l15_clock_deadline_stops_next_case_after_first_case(make_ctx):
+    ctx = make_ctx()
+    first, second = sorted(ctx.m.case_ids)
+    clock = _FakeClock([0.0, 0.0, 11.0, 11.0])
+
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=clock)
+
+    assert [_flag(call["argv"], "--case") for call in ctx.runner.functest_calls()] == [first]
+    assert result.status == "INFRA_ERROR"
+    assert _has_note(result, "suite timeout")
+    assert _has_note(result, second)
+
+
+@pytest.mark.parametrize("verdict, expected", [("PASS", "INFRA_ERROR"), ("FAIL", "FAIL")])
+def test_l15_clock_deadline_is_checked_after_post_run_inspection(make_ctx, monkeypatch, verdict, expected):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, verdict=verdict)
+    clock = _FakeClock(initial=0.0)
+    inspect = l15_functest._identity_from_reports
+
+    def slow_inspect(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        clock.value = 11.0
+        return result
+
+    monkeypatch.setattr(l15_functest, "_identity_from_reports", slow_inspect)
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=clock)
+
+    assert result.status == expected
+    assert _has_note(result, "suite timeout")
+
+
+def test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite(make_ctx):
+    ctx = make_ctx()
+    clock = _FakeClock([20.0, 24.0, 25.0, 26.0, 26.0])
+
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=clock)
+
+    calls = ctx.runner.functest_calls()
+    assert len(calls) == 2
+    assert [call["timeout"] for call in calls] == [6.0, 5.0]
+    assert result.status == "PASS", result.notes
+
+
 def test_l15_root_report_preserved_per_case(make_ctx):
     ctx = make_ctx()
     inst, result = ctx.run("A")

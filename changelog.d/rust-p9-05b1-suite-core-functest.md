@@ -12,3 +12,5 @@ T4 的 leaked-daemon 掃描新增依啟動時間排除：`not_before` 與 `/proc
 將 func-test 的凍結 run context 由 `SW_STAGE3_RUN_CONTEXT` 傳入，在選案前驗證，並把原始檔 SHA-256 與七欄 context 寫入每個 run 的 manifest.json 及 root func-test-report.json；未設定時維持原有報告與選案行為。另修正 T7B bridge run_index 接受 `0`，仍拒絕前導零，其他 runner 的 envelope 規則不變。
 
 SPEC-GAP：5B-1 對 contract-blackbox、windows-native、rust-l1 一律 fail closed，待各自子 PR 交付；ephemeral 目前不含每案 lock 與 device，因 func-test 未提供可核對來源。
+
+第 1 輪審查修正：L1.5 `extra_args` 僅允許 `--verbose`／`-v`；報告不完整或 runner 異常時仍逐筆核對已完成 iteration 的 FAIL 證據，只有 evidence_dir 精確對應該案例且含 manifest 才保全產品 FAIL。suite timeout 同時計入單調時鐘與子程序 elapsed；run context schema 拒絕結尾換行，producer 測試固定未設 env 的惰性與 PASS／FAIL／SKIP 退出碼。

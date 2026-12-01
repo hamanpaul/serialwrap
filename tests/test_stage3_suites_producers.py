@@ -17,7 +17,9 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -90,6 +92,7 @@ def runner_module(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "release_manifest_sha256": "3" * 64,
     }
     seen: list[str] = []
+    outcome = {"verdict": "PASS"}
 
     def fake_run(self: Any) -> tuple[bool, str]:
         seen.append(self.tc.name)
@@ -97,10 +100,12 @@ def runner_module(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         self._deployed_end = dict(_DEPLOYED)
         self._bridge_tool = {"name": "fixture", "version": "1", "tree_sha256": "6" * 64, "approved": True}
         self._write_manifest(artifacts, None)
-        self.last_result = self._result("PASS", "fixture")
-        return True, "fixture"
+        verdict = outcome["verdict"]
+        self.last_result = self._result(verdict, "fixture")
+        return verdict == "PASS", "fixture"
 
     monkeypatch.setattr(runner.TestRunner, "run", fake_run)
+    runner._fixture_outcome = outcome
     return runner, seen
 
 
@@ -219,11 +224,28 @@ def _stdout_lines(text: str, out: Path) -> list[str]:
 
 def test_functest_without_run_context_is_unchanged(runner_module, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                    capsys: pytest.CaptureFixture[str]):
-    """未設 SW_STAGE3_RUN_CONTEXT：不讀 context、不改選案，輸出除 stage3_context 外與設 env 時逐欄相同。"""
+    """未設 env 時維持舊路徑；以固定結果驗證選案、輸出及退出碼。"""
     import tools.stage3.candidate_context as candidate_context
 
     runner, seen = runner_module
     real_loader = candidate_context.load_run_context_bytes
+    real_init = runner.TestRunner.__init__
+    real_write_summary = runner._write_summary_report
+    unset_init_contexts: list[Any] = []
+    unset_report_contexts: list[Any] = []
+
+    def spy_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        if CONTEXT_ENV not in os.environ:
+            unset_init_contexts.append(kwargs.get("stage3_context", "<omitted>"))
+        real_init(self, *args, **kwargs)
+
+    def spy_write_summary(*args: Any, **kwargs: Any) -> Any:
+        if CONTEXT_ENV not in os.environ:
+            unset_report_contexts.append(kwargs.get("stage3_context", "<omitted>"))
+        return real_write_summary(*args, **kwargs)
+
+    monkeypatch.setattr(runner.TestRunner, "__init__", spy_init)
+    monkeypatch.setattr(runner, "_write_summary_report", spy_write_summary)
 
     def must_not_load(raw: bytes) -> Any:
         raise AssertionError("未設 SW_STAGE3_RUN_CONTEXT 時不得讀取 run context")
@@ -238,6 +260,8 @@ def test_functest_without_run_context_is_unchanged(runner_module, tmp_path: Path
     plain = _outputs(plain_out)
     assert "stage3_context" not in json.loads((plain_out / "func-test-report.json").read_text(encoding="utf-8"))
     assert all("stage3_context" not in manifest for manifest in _manifests(plain_out))
+    assert unset_init_contexts == [None]
+    assert unset_report_contexts == [None, None]
 
     listed_plain = tmp_path / "listed-plain"
     assert runner.main(_argv(tmp_path, listed_plain, list_only=True)) == 0
@@ -258,3 +282,106 @@ def test_functest_without_run_context_is_unchanged(runner_module, tmp_path: Path
     listed_context = tmp_path / "listed-context"
     assert runner.main(_argv(tmp_path, listed_context, list_only=True)) == 0
     assert _stdout_lines(capsys.readouterr().out, listed_context) == listed_plain_stdout
+
+
+@pytest.mark.parametrize("verdict, expected_rc", [("PASS", 0), ("FAIL", 1), ("SKIP", 1)])
+def test_functest_without_run_context_keeps_result_exit_and_reports(runner_module, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch,
+                                                                   verdict: str, expected_rc: int):
+    runner, _seen = runner_module
+    runner._fixture_outcome["verdict"] = verdict
+    context_path = tmp_path / "run-context.json"
+    _write_context(context_path, CONTEXT)
+
+    monkeypatch.delenv(CONTEXT_ENV, raising=False)
+    without_context = tmp_path / f"without-{verdict.lower()}"
+    no_env_rc = runner.main(_argv(tmp_path, without_context))
+    no_env_outputs = _outputs(without_context)
+
+    monkeypatch.setenv(CONTEXT_ENV, str(context_path))
+    with_context = tmp_path / f"with-{verdict.lower()}"
+    with_env_rc = runner.main(_argv(tmp_path, with_context))
+    with_env_outputs = _outputs(with_context)
+
+    assert no_env_rc == with_env_rc == expected_rc
+    assert no_env_outputs == with_env_outputs
+    assert no_env_rc == (0 if verdict == "PASS" else 1)
+
+
+def test_functest_context_none_is_byte_identical_to_omitted(runner_module, tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch):
+    runner, _seen = runner_module
+
+    class FixedDateTime:
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(runner, "datetime", FixedDateTime)
+    results = [{"case_id": CASE, "mode": "bridge", "verdict": "PASS"}]
+    report_none = runner._write_summary_report(
+        tmp_path / "summary-none", results, started_at="fixed", complete=True, stage3_context=None,
+    )
+    report_omitted = runner._write_summary_report(
+        tmp_path / "summary-omitted", results, started_at="fixed", complete=True,
+    )
+    assert report_none.read_bytes() == report_omitted.read_bytes()
+
+    tc = runner.discover_test_cases(runner.FUNC_TEST_DIR / "cases", case_name=CASE)[0]
+    artifacts = {
+        "cli": {"path": str(os.environ["SERIALWRAP_CLI_EXE"]), "sha256": "1" * 64,
+                "version_stdout": "serialwrap 1.0.0\n"},
+        "daemon": {"argv": [os.environ["SERIALWRAP_DAEMON_EXE"]], "sha256": "2" * 64,
+                    "implementation": "rust", "package_tree_sha256": None, "repo_tree_sha256": None},
+        "release_manifest_sha256": "3" * 64,
+    }
+
+    def write_manifest(path: Path, *, pass_none: bool) -> bytes:
+        kwargs = {"tc": tc, "mode": "bridge", "report_dir": path, "run_index": 0}
+        if pass_none:
+            kwargs["stage3_context"] = None
+        test_runner = runner.TestRunner(**kwargs)
+        test_runner._deployed_start = dict(_DEPLOYED)
+        test_runner._deployed_end = dict(_DEPLOYED)
+        test_runner._bridge_tool = {"name": "fixture", "version": "1", "tree_sha256": "6" * 64,
+                                    "approved": True}
+        test_runner._write_manifest(artifacts, None)
+        return test_runner.run_dir.joinpath("manifest.json").read_bytes()
+
+    monkeypatch.setattr(runner.uuid, "uuid4", lambda: SimpleNamespace(hex="fixed-run-id"))
+    explicit_none = write_manifest(tmp_path / "manifest-none", pass_none=True)
+    omitted = write_manifest(tmp_path / "manifest-omitted", pass_none=False)
+    assert explicit_none == omitted
+    manifest = json.loads(explicit_none)
+    assert "stage3_context" not in manifest
+
+
+def test_l15_manifest_schema_rejects_trailing_newlines(runner_module, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch):
+    jsonschema = pytest.importorskip("jsonschema")
+    from tools.stage3.candidate_context import load_run_context_bytes
+
+    runner, _seen = runner_module
+    context_path = tmp_path / "run-context.json"
+    raw = _write_context(context_path, CONTEXT)
+    monkeypatch.setenv(CONTEXT_ENV, str(context_path))
+    out = tmp_path / "schema-manifest"
+    assert runner.main(_argv(tmp_path, out)) == 0
+    manifest = _manifests(out)[0]
+    schema = json.loads((REPO_ROOT / "tests" / "acceptance" / "l15_manifest.schema.json").read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+
+    load_run_context_bytes(raw)
+    validator.validate(manifest)
+    for field, value in CONTEXT.items():
+        malformed = {**CONTEXT, field: value + "\n"}
+        malformed_raw = (json.dumps(malformed, sort_keys=True) + "\n").encode("utf-8")
+        with pytest.raises(ValueError):
+            load_run_context_bytes(malformed_raw)
+        altered = json.loads(json.dumps(manifest))
+        altered["stage3_context"]["context"][field] = malformed[field]
+        assert not validator.is_valid(altered), field
+
+    altered_sha = json.loads(json.dumps(manifest))
+    altered_sha["stage3_context"]["sha256"] += "\n"
+    assert not validator.is_valid(altered_sha), "stage3_context.sha256"
