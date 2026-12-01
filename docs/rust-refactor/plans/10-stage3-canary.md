@@ -1532,8 +1532,8 @@ L1.5 的 DUT 與 daemon 由 func-test runner 每個 case 自行啟停（P2 Task 
 
 **Files:**
 - Create: `tools/stage3/dut_state.py`
-- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_dut_state.py: {class: core_portable, resources: [memory_only]}`）
-- Test: `tests/test_stage3_dut_state.py`
+- Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_dut_state.py: {class: core_portable, resources: [memory_only]}`、`test_stage3_dut_state_posix.py: {class: posix_only, resources: [memory_only]}`、`test_stage3_dut_state_posix_process.py: {class: posix_only, resources: [process_rpc]}`）
+- Test: `tests/test_stage3_dut_state.py`（替身驅動，Linux 與 Windows CI 都跑）、`tests/test_stage3_dut_state_posix.py`（/tmp 暫存 RUN_DIR、權限、symlink 與 cleanup，2026-12-01 編排者裁決「T5（乾淨 DUT 狀態與實例隔離）設計對照」第 12 項）、`tests/test_stage3_dut_state_posix_process.py`（FIFO、state symlink 有界子程序探測）
 
 **Interfaces — Consumes:** `ab_manifest.AbManifest`／`AbSide`／`render_argv`、`proc.Runner`。
 **Interfaces — Produces:**
@@ -1552,22 +1552,76 @@ class Instance:
     root: Path
     env: Mapping[str, str]
     report_dir: Path
+    run_dir_identity: tuple[int, int] | None = field(default=None, repr=False)  # POSIX RUN_DIR 的 (st_dev, st_ino)
 def side_env(base_env: Mapping[str, str], *, side: str, round: int) -> dict[str, str]   # 加 SW_STAGE3_SIDE、SW_STAGE3_ROUND
 def artifact_env(m: AbManifest, side: AbSide) -> dict[str, str]
-    # {"SERIALWRAP_CLI_EXE": str(side.cli_exe), "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe), "SERIALWRAP_AB_LABEL": f"{m.run_id}-{side.label}"}
+    # {"SERIALWRAP_CLI_EXE": str(side.cli_exe), "SERIALWRAP_DAEMON_EXE": str(side.daemon_exe), "SERIALWRAP_AB_LABEL": f"{cli_kind}-{run_slug}-{side.label.lower()}"}；組法與保留前綴見下方行為段
 def fresh_instance(m: AbManifest, side: AbSide, *, round: int, base_dir: Path, base_env: Mapping[str, str] | None = None) -> Instance
-def verify_clean(m: AbManifest, inst: Instance, side: AbSide, *, run: Runner = run_cmd) -> list[str]
+def verify_clean(m: AbManifest, inst: Instance, side: AbSide, *, run: Runner = run_cmd,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 state_dir: Path | None = None) -> list[str]
 def cleanup_instance(inst: Instance) -> list[str]
+READY_TIMEOUT_S: float = 120.0   # reset 後等待全部板子 READY 的上限
+READY_POLL_S: float = 1.0
+# Instance.env 為唯讀 mapping（MappingProxyType）；repr 不輸出 env。
 ```
 
 行為：
-- `fresh_instance`：`root = base_dir / f"r{round}-{side.label}"`；`root` 已存在 → `HarnessError("HARNESS_DUT_NOT_CLEAN","instance root reused")`（保證 B 不沿用 A 的目錄）；`report_dir = root / "report"`。env＝`base_env` 去除 `POPPED_KEYS` 後加 `side_env` 與 `artifact_env`（三層皆設，避免任何層退回預設 Python 基線，Task 6 另以 `verify_run_identity` 核對）。
-  - `l1.5`：建立 `root/{state,run,wal,config,log,events,events-run,by-id,by-path,profiles,data}`；設定 9 個 `ISOLATED_DIR_KEYS` 與 `EXPLICIT_KEYS`（`TTYMCU_PATH=root/run/dev/ttyMCU`、`EVENTS_LOG_PATH=root/events/events.ndjson`）；POSIX `RUN_DIR` 改用 `tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp")`（AF_UNIX 107 字元上限，比照 regression `throwaway_env`）並記錄於 `root/run-dir.txt`；複製 `m.profile_files` 到 `root/profiles`；`platform=="windows"` 且 `m.test_device_allowlist` 非空 → `SERIALWRAP_TEST_DEVICE_ALLOWLIST=",".join(...)`（SC-19／OD-11）。
-  - `l2`／`l3`：不隔離目錄（使用 bench 已安裝實例），只設 side／artifact env；artifact 的實際選定由 Task 5B adapter 寫 testbed／realhw config 完成。
-- `verify_clean` 回傳違規清單：
-  - `l1.5`：`state.json` 存在 → `"state.json present"`；`wal/` 有檔 → `"wal not empty"`；`run/` 除 `dev/` 外有檔 → `"run dir not empty"`。
-  - `l2`／`l3`：先執行 `reset_argv`（rc≠0 → `"dut reset failed rc=<n>"`）；`fingerprint_argv` stdout 解析為 JSON object，對 `expected_fingerprint` 每鍵 `re.fullmatch`，不符 → `"fingerprint mismatch: <key>"`；`[cli,"session","list"]`（`--endpoint m.endpoint`，若有）中 `m.dut.boards` 每塊板 `state == "READY"`，否則 `"board not READY: <com>"`；`state.json` 的 `bindings` 不得含 `/tmp/`（與 realhw `_state_polluted` 同規則）→ `"state polluted"`。
-- `cleanup_instance`：POSIX 刪除 `run-dir.txt` 記錄的暫存 RUN_DIR；失敗回 `"run dir cleanup failed"`。
+以下行為已依2026-12-01 編排者裁決「T5（乾淨 DUT 狀態與實例隔離）設計對照」（依 OD-112，擁有者可推翻）改寫；舊版的「只去除 `POPPED_KEYS`」、「allowlist 為 `test_device_allowlist` 全部 join」、「AB_LABEL＝`{run_id}-{label}`」與 l2／l3 的舊檢查順序都已被取代。
+
+- `fresh_instance`：
+  - `round` 必須是正整數，不接受 bool；`side` 必須是 `m.sides` 之一，且 `side.label` 與其位置一致；否則 `HARNESS_MANIFEST_INVALID`，不建立任何目錄。
+  - `base_dir` 先 resolve；`root = base_dir / f"r{round}-{side.label}"`。`root` 已存在（含懸空 symlink）→ `HarnessError("HARNESS_DUT_NOT_CLEAN","instance root reused")`，保證 B 不沿用 A 的目錄。POSIX 的 `root` 權限為 0700。`report_dir = root / "report"`，各層都建立。
+  - 三層都設 `side_env` 與 `artifact_env`，避免任何層退回預設 Python 基線；Task 6 另以 `verify_run_identity` 核對。
+  - `l1.5`：
+    - env＝`base_env` 先刪除**全部** `SERIALWRAP_*`（鍵名大小寫不敏感，比照 P2 func-test 的 `build_isolated_env`），再放入 T5 管理的鍵；寫入每個 T5 管理鍵前，先移除同名大小寫變體。
+    - 建立 `root/{state,run,wal,config,log,events,events-run,by-id,by-path,profiles,data,install}`；設定 9 個 `ISOLATED_DIR_KEYS` 與 `EXPLICIT_KEYS`（`TTYMCU_PATH=root/run/dev/ttyMCU`、`EVENTS_LOG_PATH=root/events/events.ndjson`）。
+    - `SERIALWRAP_INSTALL_ROOT` 指向 `root/install`；`SERIALWRAP_TEST_SYSTEM_CONFIG_PATH` 指向實例內不存在的路徑（例如 `root/config/system-config.yaml`），避免產品退回讀系統設定。
+    - `SERIALWRAP_DAEMON_ENV_FILE` 指向實例內**內容為空的檔案**，不得設為空字串：產品可能把空字串當成「未設定」而退回讀預設帳密檔。外層 env 或預設路徑的帳密檔都不得被實例 env 指到，帳密內容也不得出現在實例 env 的值中。
+    - RUN_DIR 依**執行主機**決定，不依 manifest 的 platform：POSIX 主機用 `tempfile.mkdtemp(prefix="sw-ab-", dir="/tmp")`（權限 0700，AF_UNIX 107 字元上限，比照 regression `throwaway_env`），成功後立即以 `os.lstat` 記錄 `(st_dev, st_ino)` 至 `Instance.run_dir_identity`，並只把路徑寫入 `root/run-dir.txt`；Windows 主機用 `root/run`，identity 為 `None`。之後任何失敗都要先核對目錄身分，再清除已建立的暫存 RUN_DIR；身分缺失或不符視為清理未完成，沿用原錯誤碼並在訊息附加 `; run dir cleanup failed`。
+    - 複製 `m.profile_files` 到 `root/profiles`：來源可以是 repo 外的絕對路徑；攤平後檔名（不分大小寫）重複 → `HARNESS_MANIFEST_INVALID`；sha256 不符或缺檔 → `HARNESS_MANIFEST_DRIFT`。
+    - Windows 的 allowlist：只在 `m.platform == "windows"` 且 `dut.transport == "com0com-pair"` 有 `com_pair` 時設定，值只放 `com_pair.daemon_side`（與 func-test 及產品語意一致）。`test_device_allowlist` 的任一元素 strip 後為空，或不分大小寫重複，或沒有宣告 daemon 端 → `HARNESS_MANIFEST_INVALID`（產品遇到 `[""]` 會停用 allowlist）。T3 要求「宣告兩端」的規則保留，作為 manifest 的宣告。沒有 com_pair、或非 Windows 時不設定，外層值一律移除。
+    - Windows 的 TCP port 不由 T5 設定；消費端不得從 `inst.env` 推導 endpoint。
+  - `l2`／`l3`：不隔離目錄（使用 bench 已安裝實例），env＝`base_env` 以不分大小寫的鍵名去除 `POPPED_KEYS` 後加 side／artifact env；設定 side、artifact 或其他 T5 管理鍵前先移除相同鍵名的大小寫變體。`side_env` 單獨呼叫時亦遵守此規則；外層未管理且互相只差大小寫的鍵原樣保留。artifact 的實際選定由 Task 5B adapter 寫 testbed／realhw config 完成。`m.endpoint` 必須是非空字串，否則 `HARNESS_MANIFEST_INVALID`：Windows 上不帶 endpoint 的 `session list` 可能經 SC-18 自己拉起 daemon。
+- `artifact_env`：`SERIALWRAP_CLI_EXE`、`SERIALWRAP_DAEMON_EXE` 取該側路徑；`SERIALWRAP_AB_LABEL = f"{cli_kind}-{run_slug}-{side.label.lower()}"`。
+  - `cli_kind` 取自該側 release manifest 的 `components.cli.implementation`（`ab_manifest` 的 `_impl(manifest_doc, "cli")`），只接受 `"rust"` 或 `"python"`；其他值、缺欄位或非字串 → `HARNESS_MANIFEST_INVALID`。因此 label 是否以 `rust` 開頭，必然與 CLI artifact 種類一致；混合版（Rust CLI 搭 Python daemon）依 CLI 種類判斷，以 `rust` 開頭。
+  - `run_slug` 是 `m.run_id` 把 `.`、`_` 換成 `-` 的結果。組成的 label 必須符合 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，否則 `HARNESS_MANIFEST_INVALID`（例如 run_id 含 `..`）。不採封閉白名單：contract_blackbox 的 `is_rust()` 與 coverage 外掛只看 `rust` 前綴。
+  - **保留前綴**：正規化後的 `run_slug` 若符合 `^(?:(?:1a|1b|p7|linux)(?:-|$)|s2[0-9])` → `HARNESS_MANIFEST_INVALID`，兩側都拒收，與 CLI 種類無關。理由是既有 gate 以 label 字串選擇或延後節點，Stage 3 的 label 若撞上這些前綴，A/B 比對會靜默少跑。`1a`、`1b`、`p7`、`linux` 須以 `-` 或結尾分界；`s2[0-9]` 不要求分界，因為 slice21 以 `startswith("rust-s21")` 判斷，`s210`、`s21extra` 也會被誤認。例如 `s2x`、`linuxish`、`test-1b`、`p70` 都可通過。保留清單與來源：
+    - `rust-1a`：`scripts/rust/ab_blackbox.sh:335`；Windows 版 `rust-1a-win` 在 `scripts/rust/win-blackbox.sh:315`。
+    - `rust-1b`：`scripts/rust/ab_blackbox_1b.py:882`；`tests/contract_blackbox/conftest.py:144` 在 label 等於 `rust-1b` 時排除 `rust_daemon_only` 節點。
+    - `rust-s21`：`scripts/rust/slice21_gate.sh:625`；`tests/contract_blackbox/slice21/test_slice_scope.py:43` 與 `tests/contract_blackbox/slice21/ab_rows.py:39` 以 `startswith("rust-s21")` 決定執行或延後。
+    - `rust-s22`、`rust-s23`：`scripts/rust/run_p7_ab.sh:120`、`scripts/rust/run_p7_ab.sh:143`；`s2[0-9]` 一併保留給後續 slice。
+    - `rust-p7`：`scripts/rust/p7_gate.sh:376`、`scripts/rust/run_p7_ab.sh:92`。
+    - `rust-linux`：`scripts/rust/gate_shared.sh:237`。
+    - 之後新增 gate 專用 label 時，必須同步更新這份清單、`dut_state` 的保留前綴與對應測試；該 gate 若以 `startswith` 判斷，對應項目不得要求分界。
+- `verify_clean` 回傳違規清單；`side.label` 與 `inst.side` 不一致時 `HARNESS_MANIFEST_INVALID`。
+  - `l1.5`：只是**實例新鮮度自檢**，不是 DUT 乾淨證據。真正的證據來自 func-test 每個 case 自建的隔離，加上 T5B 的 `dut_generation`；T6 報告的欄位與文字不得寫成「DUT 乾淨」（例如欄位名用 `instance_fresh`）。`root/state/state.json` 的 lstat 成功（含懸空 symlink）→ `"state.json present"`；只有明確 ENOENT（`FileNotFoundError`）才算不存在，其他查詢錯誤 → `"state unreadable"`。`root/wal` 根目錄不存在（ENOENT）不違規；根目錄是 symlink／非目錄，或走訪任何層發生 OSError → `"wal unreadable"`；不跟隨 symlink 遞迴走訪，任何非目錄項目（含 symlink）→ `"wal not empty"`。RUN_DIR 候選路徑只有 ENOENT 算不存在；本身是 symlink／非目錄，或列舉及判斷子項時發生 OSError → `"run dir unreadable"`；RUN_DIR 除空的 `dev/` 目錄外有任何項目，或 `dev/` 不是空的真目錄 → `"run dir not empty"`。同次檢查可回傳 state、WAL、RUN_DIR 多項，依此順序排列。不執行任何命令。
+  - `l2`／`l3`，依序：
+    1. 執行任何命令之前：endpoint 必須非空；`dut.boards` 不得含空字串；展開 reset、fingerprint 與 session list 的全部 argv，並以 `re.ASCII` 編譯 `expected_fingerprint` 的每個 pattern。任一失敗 → `HARNESS_MANIFEST_INVALID`，不執行任何命令。模板值：`{repo_root}=m.repo_root`、`{out_dir}=inst.root.parent`（即 Task 6 的 `out_dir`）、`{endpoint}=m.endpoint`。
+    2. 設定檢查：`reset_argv` 為空 → `"dut reset not configured"`；`fingerprint_argv` 或 `expected_fingerprint` 為空 → `"dut fingerprint not configured"`。BO-P9-02／03 的實機指令由擁有者提供。
+    3. reset（有設定時）：逾時 → `"dut reset timed out"`；執行時拋 `OSError` → `"dut reset failed: <例外類別名>"`；rc≠0 → `"dut reset failed rc=<n>"`。reset 失敗即回傳，不再做後續檢查。
+    4. READY 等待：reset 成功後，以第一次 `clock()` 讀值 `start` 定義 `deadline = start + READY_TIMEOUT_S`；以 `[cli, "--endpoint", m.endpoint, "session", "list"]` 間隔 `READY_POLL_S` 輪詢，clock／sleep 可注入。每次輪詢前讀 `now = clock()`，剩餘時間 `deadline - now` 必須為有限正數才可啟動子程序；子程序 timeout 亦須為有限正數且不超過剩餘時間。輪詢回來後先讀 `now = clock()`：`now <= deadline` 才採用本次回應；每塊板恰有一列且 `state == "READY"` 才算就緒，`ok` 非 true、rc≠0、逾時、非 JSON、缺列或重複列都記為未就緒。截止前全部 READY 即成功；否則更新最後一次截止前回應的未就緒清單。`now > deadline` 時丟棄本次回應並逾時；用最後一次截止前的未就緒清單回報，若沒有截止前回應則全部板子未就緒。逐板回 `"board not READY: <com>"`，再加 `"dut not ready after reset"`，且不做 fingerprint。
+    5. fingerprint（有設定時）：以 `proc.run_json` 解析 stdout；rc≠0、逾時、`OSError`、非 JSON、非 object、超大整數或過深巢狀 → `"fingerprint unavailable"`。解析成功時，對 `expected_fingerprint` 每個鍵：值必須是字串，並以 `re.fullmatch`（`re.ASCII`、不 strip）比對，否則 `"fingerprint mismatch: <key>"`。
+    6. state.json：路徑依序取 `state_dir` 參數 → `inst.env["SERIALWRAP_STATE_DIR"]` → `inst.env["XDG_STATE_HOME"]/serialwrap` → `~/.local/state/serialwrap`。參數先 `str(...).strip()`，空白改用下一來源；`SERIALWRAP_STATE_DIR` 缺鍵或 strip 後空白改用下一來源，但採用原值；XDG 缺鍵或空字串改用下一來源，否則取 `<值>/serialwrap`。依 `sw_core/constants.py` 的 `_env_path`／`_xdg` 與 `realhw/preflight.py` 的 `resolve_state_dir`：只從 `inst.env` 取值、不查外層 `os.environ` 或 pwd；選定值展開開頭的 `~`（POSIX 僅接受 `/` 分隔，Windows 接受 `/`、`\`），`~user`、需展開但無家目錄、或展開後為相對路徑 → `"state dir unknown"`。家目錄依執行主機選 POSIX `HOME`，Windows `USERPROFILE`，缺少時用 `HOMEDRIVE`＋`HOMEPATH`；Windows 不讀 `HOME`。Windows 主機的環境鍵查詢以不分大小寫方式收集 `key.upper() == name` 的所有鍵：一個值或多個相同值時採用該值，多個不同值時回 `"state dir unknown"`；POSIX 維持精確鍵名。此規則涵蓋 `SERIALWRAP_STATE_DIR`、`XDG_STATE_HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH` 及 POSIX `HOME`。只有明確 ENOENT（`FileNotFoundError`）才算 state.json 不存在；lstat、讀取、UTF-8、JSON、object 結構或 `bindings` object 檢查的其他錯誤 → `"state unreadable"`；`bindings` 中任一字串含 `/tmp/`、`sw-pytest-iso-`，或含不分大小寫的 `\temp\` 路徑段 → `"state polluted"`。
+  - 所有命令都以 `inst.env` 執行，timeout 為有限正數。
+- `cleanup_instance`：POSIX 的 `run-dir.txt` 內容必須**等於** `inst.env["SERIALWRAP_RUN_DIR"]`，而且是 `/tmp` 下名稱以 `sw-ab-` 開頭、不是 symlink 的目錄，才繼續清理；既有檢查完成後、`rmtree` 前再以 `os.lstat` 核對目前目錄的 `(st_dev, st_ino)` 等於 `inst.run_dir_identity`，欄位為 `None` 或身分不符也回 `"run dir cleanup failed"` 且不刪除。身分檢查與 `shutil.rmtree` 之間的並行替換，依下方威脅模型不處理。其他不符、無法解碼、刪除失敗，或記錄檔不見而 env 的 RUN_DIR 仍存在，也回 `"run dir cleanup failed"`。再次呼叫回 `[]`（可重入）。
+- **威脅模型**（`fresh_instance`、`verify_clean` 的 l1.5 與 `cleanup_instance` 共用）：
+  - **實例獨占路徑**：實例建立後，`root`、其下各目錄與 POSIX 的 RUN_DIR 由該實例獨占，直到 `cleanup_instance` 結束。
+  - 要防範、必須拒絕或回報的情況：
+    - 記錄檔內容被竄改、損壞或無法解碼，或指向其他實例、其他路徑；
+    - 建立時 `root` 已存在，含懸空 symlink 或前次殘留；
+    - 查詢、讀取或刪除時發生 I/O 錯誤；
+    - 受測 daemon 在實例目錄中留下的任何內容，含檔案、symlink 與深層結構。
+  - 不防範：任何程序在實例建立後搬移、刪除或替換實例獨占路徑本身，不論發生在操作進行中或兩次呼叫之間。例如：
+    - 把 `root`、`root/state` 或 RUN_DIR 換成 symlink 或另一個目錄；
+    - 刪除後在同一路徑重建，可能重用 inode；
+    - `mkdir` 與 `chmod` 之間、身分核對與 `rmtree` 之間的替換。
+  - 理由：
+    - 本 Task 假設 POSIX 的 `/tmp` 是標準的 1777（sticky）目錄。在此前提下，其他一般 uid 無法搬移或刪除 `mkdtemp` 建立的 0700 目錄；
+    - 實例 `root` 位在呼叫端的 `base_dir` 之下，T6 的 `out_dir` 由 harness 自己建立，不得讓其他 uid 可寫；
+    - 能動到這些路徑的只剩同 uid 或特權程序，它們本來就能直接刪改這些目錄。以 handle 或 fd 為基礎的全程協定只會增加複雜度，不會提高實際保護。
+  - RUN_DIR 的 `(st_dev, st_ino)` 核對只是縱深防禦，用來攔下呼叫前仍存在的不同目錄，不構成跨刪除重建的身分保證。
+  - 後續若要支援多使用者共用的 `base_dir` 或不受信任的 `/tmp`，需重新評估本段。
 
 **Steps:**
 
@@ -1592,12 +1646,15 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 | `test_reused_root_rejected` | 對同一 side、round 呼叫兩次 → 第二次 `HarnessError.code == "HARNESS_DUT_NOT_CLEAN"` |
 | `test_l15_clean_passes` | 新實例 `verify_clean == []` |
 | `test_leftover_state_json_detected` | 在 `root/state/state.json` 寫入 `{}` → 清單含 `"state.json present"` |
-| `test_windows_allowlist_env` | `platform="windows"`、`dut.transport="com0com-pair"`、`test_device_allowlist=["COM20"]` → `env["SERIALWRAP_TEST_DEVICE_ALLOWLIST"] == "COM20"`；外層 env 帶舊值時被移除後重設 |
+| `test_windows_allowlist_env` | 依裁決第 2 項改用能載入的 manifest：`platform="windows"`、`stage="2.4"`、`dut.transport="com0com-pair"`、`com_pair={daemon_side:"COM20",bridge_side:"COM21"}`、`test_device_allowlist=["COM20","COM21"]` → `env["SERIALWRAP_TEST_DEVICE_ALLOWLIST"] == "COM20"`（只放 daemon 端）；外層 env 帶舊值時被移除後重設 |
 | `test_hardware_fingerprint_mismatch` | l2；fingerprint 回 `{"uptime_s":"9999"}`、expected `{"uptime_s":"[0-9]{1,3}"}` → `"fingerprint mismatch: uptime_s"` |
-| `test_hardware_board_not_ready` | l2、`dut.boards=["COM0","COM1"]`；`cli:session list` 回 COM1 `ATTACHED` → `"board not READY: COM1"` |
-| `test_hardware_reset_failure` | l2；reset rc=3 → `"dut reset failed rc=3"` |
+| `test_hardware_board_not_ready` | l2、`dut.boards=["COM0","COM1"]`，reset／fingerprint／endpoint 都已設定；`cli:session list` 一直回 COM1 `ATTACHED` → 輪詢逾時後恰為 `["board not READY: COM1", "dut not ready after reset"]`，且不做 fingerprint（裁決第 5、6、11 項） |
+| `test_hardware_reset_failure` | l2；reset rc=3 → 恰為 `["dut reset failed rc=3"]`，且不再執行後續命令 |
 | `test_side_env_marks_side` | `side_env({}, side="B", round=2) == {"SW_STAGE3_SIDE":"B","SW_STAGE3_ROUND":"2"}` |
-| `test_cleanup_removes_tmp_run_dir` | POSIX：`cleanup_instance` 後 `run-dir.txt` 指的目錄不存在 |
+| `test_cleanup_removes_tmp_run_dir` | POSIX（在 posix 檔）：`cleanup_instance` 後 `run-dir.txt` 指的目錄不存在 |
+| `test_ab_label_rejects_reserved_gate_run_slug` | run_id 為 `s21-x`、`1b`、`1a`、`p7`、`linux`、`s29-y`、`s210`、`s21extra` 等保留前綴（含正規化前的 `s21_x`、`1b.dev`）→ 兩側 `artifact_env` 都 `HARNESS_MANIFEST_INVALID`；正向對照 `s2x`、`linuxish`、`test-1b`、`p70` 可通過 |
+
+依同一裁決，紅燈另含各裁決項的反例，以及「外層 env 或預設路徑的帳密檔不得被實例 env 指到」的反例；完整清單見兩個測試檔。
 
 - [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_dut_state.py` → Expected: FAIL（`ImportError`）。
 - [ ] **Step 3：實作**（haiku）依行為描述；依 P0 T14 在測試檔頭寫 `pytestmark`。
@@ -1776,9 +1833,9 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
 4. `rounds = [("A","B")] + ([("B","A")] if m.reverify.enabled else [])`。複驗是否執行在 manifest 預先決定，不看第一輪結果。
 5. 每輪每側依序 `_run_side(label)`：
    1. 再次 `verify_frozen`（兩側之間的漂移，例如 bundle 檔案在 A 執行期間被改）；非空 → `abort_code = "HARNESS_MANIFEST_DRIFT"`，不執行本側。另重算本側 `bundle_tree_sha256`／`runtime_tree_sha256`，任一與第 2 步 `trees[label]` 不同 → 同樣 `HARNESS_MANIFEST_DRIFT`、不執行本側（`verify_frozen` 只核對 manifest 宣告的 component，未宣告的旁載檔例如 `bin/version.dll` 只在這裡現形，R3-F2）；本側第 6 步釋放驗證後再重算一次，不同 → `abort_code = "HARNESS_MANIFEST_DRIFT"`（已有 abort_code 時保留原碼並在 notes 加 `"bundle tree changed during side"`），且該側結果不得成為 PASS 依據。
-   2. `inst = dut_state.fresh_instance(...)`。
+   2. `inst = dut_state.fresh_instance(m, side, round=…, base_dir=out_dir, base_env=…)`。T5 交接（2026-12-01 裁決第 4 項）：`base_dir` 與模板的 `{out_dir}` 都等於本 Task 的 `out_dir`；`fresh_instance` 拋出的 `HarnessError` 直接作為 `abort_code`，此時 `inst` 尚未建立，finally 段不得引用它。
    3. `l2`／`l3`：`run(side.activate_argv, env=inst.env, timeout=600)`，rc≠0 → `abort_code = "HARNESS_SUITE_INFRA_ERROR"`。
-   4. `clean = dut_state.verify_clean(...)`；非空 → `HARNESS_DUT_NOT_CLEAN`。
+   4. `clean = dut_state.verify_clean(...)`；非空 → `HARNESS_DUT_NOT_CLEAN`。T5 交接（2026-12-01 裁決第 1、8 項）：l1.5 的結果只是實例新鮮度自檢，報告欄位用 `instance_fresh` 之類的名稱，不得寫成「DUT 乾淨」；l2／l3 呼叫時以 `state_dir=` 傳入該側 testbed 的 `state_dir`。
    5. 無 abort 時 `suite = suites.run_side(m, side, inst, ...)`（L3 的監管檢查在 adapter 內，失敗回 `HARNESS_FAILURE_RETENTION_UNVERIFIED`）；`identity_violations = suites.verify_run_identity(m, side, suite, expected_trees=trees[label])`，非空 → `abort_code = "HARNESS_ARTIFACT_MISMATCH"`（兩側都跑到預設 Python 基線屬此類；suite 實際執行的安裝含旁載檔而與第 2 步凍結 tree 不同亦屬此類，R5-F4）。
    6. 不論前面成敗（`try/finally`）：`l1.5` → `pre = snapshot_from_endpoints(inst.report_dir/"endpoints.json", m.release, match_paths=…)`（檔案不存在時只用 spec，並在 notes 記 `"endpoints.json missing"`）；`l2`／`l3` → `pre = capture_pre_stop(...)` 後執行 `deactivate_argv`；`rel = verify_released(pre, m.release, ...)`；`cleanup = dut_state.cleanup_instance(inst)`。
    7. `rel.released is False` 或 `cleanup` 非空 → `abort_code = "HARNESS_RELEASE_UNCONFIRMED"`（若已有 abort_code，保留原碼並在 notes 加 `"release unconfirmed"`）。
