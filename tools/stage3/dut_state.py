@@ -539,16 +539,20 @@ def _close_owned_frame_fds(frames: list[dict[str, Any]]) -> None:
 
 
 def _open_directory_from_fd(root_fd: int, parts: tuple[str, ...]) -> int:
-    """從可信根 fd 以單一暫存 fd 逐段開啟相對目錄。"""
+    """從可信根 fd 以單一暫存 fd 逐段開啟相對目錄。
+
+    每段先把所有權交給新開的 fd，再關閉上一段；close 回錯時 fd 已釋放，
+    不重試也不中斷走訪。任何失敗只收尾目前持有的那一個 fd。
+    """
     current_fd = os.dup(root_fd)
     try:
         for component in parts:
             next_fd = os.open(component, _directory_open_flags(), dir_fd=current_fd)
-            os.close(current_fd)
-            current_fd = next_fd
+            previous_fd, current_fd = current_fd, next_fd
+            _close_fd(previous_fd)
         return current_fd
     except BaseException:
-        os.close(current_fd)
+        _close_fd(current_fd)
         raise
 
 

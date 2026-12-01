@@ -25,3 +25,5 @@ R3 修正補強：建立實例失敗後，只有 RUN_DIR 明確不存在或本�
 SPEC-GAP：L1.5 的 T5 檢查只證明新建實例的 state、WAL 與 RUN_DIR 沒有殘留；真正隔離證據來自 func-test 每個 case 的隔離及 T5B 的 `dut_generation`。BO-P9-02／03 的實機 reset、fingerprint 與 READY 行為待擁有者提供設定並在 bench 實跑，本次不宣稱取得實機證據。
 
 R7 審查修正：WAL 以不跟隨 symlink 的迭代走訪完成檢查；深層 RUN_DIR 清理在 `shutil.rmtree` 遇到 `RecursionError` 時改用迭代後序刪除，並確認路徑已移除；state.json 限定為有界讀取的普通檔；RUN_DIR 僅容許空的真 `dev/` 目錄。
+
+R8／R9 審查修正：Windows 主機的 WAL 走訪與迭代刪除只用路徑，不開目錄 fd；POSIX 走訪與刪除在正常和錯誤路徑都關閉所有自有 fd，逐層開目錄時 close 回錯也不重複關閉、不遺漏新 fd。

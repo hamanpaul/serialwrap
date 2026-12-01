@@ -966,3 +966,117 @@ def test_run_dir_dev_symlink_is_not_an_allowed_directory(tmp_path, instances):
     assert _dut().verify_clean(m, inst, m.sides[0], clock=clock.now, sleep=clock.sleep) == ["run dir not empty"]
     assert _dut().cleanup_instance(inst) == []
     assert private.is_dir() and (private / "keep.txt").read_text(encoding="utf-8") == "preserve"
+
+
+# ---------------------------------------------------------------- R9-01：逐層開目錄時 close 回錯
+
+
+class _FdLedger:
+    """記錄受測模組經 os.open／os.dup 取得的 fd，抓出重複關閉與遺漏。
+
+    `close` 只在 `_open_directory_from_fd`（直接或經一層收尾 helper）呼叫時注入一次「已釋放但回錯」；
+    重複關閉不會真的再關一次，避免誤關測試以外的 fd。
+    """
+
+    def __init__(self, monkeypatch: Any, dut: Any) -> None:
+        import sys
+
+        self.live: set[int] = set()
+        self.double_closed: list[int] = []
+        self.injected = False
+        real_open, real_dup, real_close = os.open, os.dup, os.close
+
+        def ledger_open(*args: Any, **kwargs: Any) -> int:
+            fd = real_open(*args, **kwargs)
+            self.live.add(fd)
+            return fd
+
+        def ledger_dup(fd: int) -> int:
+            new_fd = real_dup(fd)
+            self.live.add(new_fd)
+            return new_fd
+
+        def ledger_close(fd: int) -> None:
+            if fd not in self.live:
+                self.double_closed.append(fd)
+                return
+            self.live.discard(fd)
+            real_close(fd)
+            callers = {sys._getframe(depth).f_code.co_name for depth in (1, 2)}
+            if not self.injected and "_open_directory_from_fd" in callers:
+                self.injected = True
+                raise OSError(5, "injected close error after release")
+
+        monkeypatch.setattr(dut.os, "open", ledger_open)
+        monkeypatch.setattr(dut.os, "dup", ledger_dup)
+        monkeypatch.setattr(dut.os, "close", ledger_close)
+
+
+def test_open_directory_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+    dut = _dut()
+    base = tmp_path / "chain"
+    (base / "a" / "b").mkdir(parents=True)
+    expected = os.stat(str(base / "a" / "b"))
+    root_fd = os.open(str(base), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    result: Any = None
+    try:
+        with monkeypatch.context() as fd_patch:
+            ledger = _FdLedger(fd_patch, dut)
+            try:
+                result = dut._open_directory_from_fd(root_fd, ("a", "b"))
+            except OSError as exc:
+                result = exc
+        assert ledger.injected
+        assert ledger.double_closed == []
+        if isinstance(result, int):
+            assert ledger.live == {result}
+            got = os.fstat(result)
+            assert (got.st_dev, got.st_ino) == (expected.st_dev, expected.st_ino)
+        else:
+            assert ledger.live == set()
+    finally:
+        if isinstance(result, int):
+            os.close(result)
+        os.close(root_fd)
+
+
+def test_deep_wal_walk_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+    dut = _dut()
+    wal = tmp_path / "deep-wal-close-error"
+    wal.mkdir()
+    _make_deep_tree(wal, levels=130)
+    try:
+        with monkeypatch.context() as fd_patch:
+            ledger = _FdLedger(fd_patch, dut)
+            try:
+                outcome: Any = dut._has_files(wal)
+            except OSError as exc:
+                outcome = exc
+        assert ledger.injected
+        assert ledger.double_closed == []
+        assert ledger.live == set()
+        assert outcome is False
+    finally:
+        _remove_deep_tree(wal)
+
+
+def test_deep_iterative_delete_close_error_neither_leaks_nor_double_closes(tmp_path, monkeypatch):
+    dut = _dut()
+    tree = tmp_path / "deep-delete-close-error"
+    tree.mkdir()
+    _make_deep_tree(tree, levels=130)
+    try:
+        with monkeypatch.context() as fd_patch:
+            ledger = _FdLedger(fd_patch, dut)
+            try:
+                outcome: Any = dut._iterative_rmtree(tree)
+            except OSError as exc:
+                outcome = exc
+        assert ledger.injected
+        assert ledger.double_closed == []
+        assert ledger.live == set()
+        assert outcome is None
+        assert not os.path.lexists(str(tree))
+    finally:
+        if os.path.lexists(str(tree)):
+            _remove_deep_tree(tree)

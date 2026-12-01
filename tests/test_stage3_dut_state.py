@@ -512,23 +512,31 @@ def test_windows_host_l15_wal_walk_and_iterative_delete_use_paths(tmp_path, inst
     inst = _fresh(m, tmp_path)
     instances.append(inst)
     dut = _dut()
-    _simulate_windows_os_module(monkeypatch, dut)
+    run_dir = inst.env["SERIALWRAP_RUN_DIR"]
+    # R9-02：代理只在 context 內生效；離開後才以主機分支清理本測試的 RUN_DIR。
+    with monkeypatch.context() as windows_patch:
+        _simulate_windows_os_module(windows_patch, dut)
 
-    wal = inst.root / "wal"
-    assert _verify(m, inst) == []
+        wal = inst.root / "wal"
+        assert _verify(m, inst) == []
 
-    nested = wal / "one" / "two" / "three"
-    nested.mkdir(parents=True)
-    assert _verify(m, inst) == []
+        nested = wal / "one" / "two" / "three"
+        nested.mkdir(parents=True)
+        assert _verify(m, inst) == []
 
-    (nested / "raw.wal.ndjson").write_text("{}\n", encoding="utf-8")
-    assert _verify(m, inst) == ["wal not empty"]
+        (nested / "raw.wal.ndjson").write_text("{}\n", encoding="utf-8")
+        assert _verify(m, inst) == ["wal not empty"]
 
-    delete_tree = tmp_path / "windows-path-delete"
-    (delete_tree / "one" / "two" / "three").mkdir(parents=True)
-    (delete_tree / "one" / "two" / "three" / "leaf").write_text("x", encoding="utf-8")
-    dut._iterative_rmtree(delete_tree)
-    assert not os.path.lexists(str(delete_tree))
+        delete_tree = tmp_path / "windows-path-delete"
+        (delete_tree / "one" / "two" / "three").mkdir(parents=True)
+        (delete_tree / "one" / "two" / "three" / "leaf").write_text("x", encoding="utf-8")
+        dut._iterative_rmtree(delete_tree)
+        assert not os.path.lexists(str(delete_tree))
+
+    assert dut.os is os
+    assert dut.cleanup_instance(inst) == []
+    if os.name != "nt":
+        assert not os.path.lexists(run_dir)
 
 
 def test_l15_run_dir_dev_subdir_is_allowed(tmp_path, instances):
