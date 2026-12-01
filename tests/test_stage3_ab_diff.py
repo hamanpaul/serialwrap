@@ -2090,6 +2090,33 @@ def test_paired_runs_follow_numeric_run_index_order(tmp_path: Path):
     assert order == ["2", "10"]
 
 
+def test_bridge_run_index_zero_matches_real_functest(tmp_path: Path):
+    # T5B 5B-1：真實 func-test 的 run 目錄自 0 起算（runner.py 以 run_index=iteration 建目錄），
+    # T7B 必須接受 bridge run 的 "0"；非正規寫法（前導零）仍判身分不符。
+    case_id = "functest-run-zero"
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    for side_dir, side in ((a_dir, "a"), (b_dir, "b")):
+        fakes.write_run(side_dir, case_id, side=side, run_index=0,
+                        calls=[_call(["session", "list"], {"state": "READY"})])
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+    bad_a = tmp_path / "bad-a"
+    bad_b = tmp_path / "bad-b"
+    for side_dir, side in ((bad_a, "a"), (bad_b, "b")):
+        fakes.write_run(side_dir, case_id, side=side, run_index=0,
+                        calls=[_call(["session", "list"], {"state": "READY"})])
+        (side_dir / case_id / "bridge" / "0").rename(side_dir / case_id / "bridge" / "00")
+
+    bad = _diff(bad_a, bad_b, {case_id})
+
+    assert bad["integrity"] == {"a": False, "b": False}
+
+
 def test_case_change_missing_from_registered_breaks_integrity(tmp_path: Path):
     # PR 330 review：case_changes 引用的變更 ID 必須存在於 registered，否則兩側完整性失敗。
     case_id = "unregistered-case-change"
