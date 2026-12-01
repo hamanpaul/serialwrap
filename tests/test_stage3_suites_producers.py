@@ -6,7 +6,7 @@
   ``stage3_context: {"sha256": <檔案原位元組 SHA256>, "context": <七個欄位>}``，manifest 須通過
   ``tests/acceptance/l15_manifest.schema.json``。
 - 檔案不可讀、多欄或缺欄 → 退出碼 2，不執行任何案例，不寫任何案例目錄或 root 報告。
-- 未設 env → 行為與現行相同：報告不含 ``stage3_context``，選出的案例集合不變。
+- 未設 env → 行為與現行相同：不讀 context，報告不含 ``stage3_context``，選出的案例集合不變；輸出除 ``stage3_context`` 與易變欄位外與設 env 時逐欄相同（``test_functest_without_run_context_is_unchanged``）。
 
 本檔以函式層在行程內呼叫 ``func-test/runner.py`` 的 ``main``：以替身取代 ``TestRunner.run``，只呼叫真實的
 ``_write_manifest``；git、平台查詢與子程序一律替換，不啟動 daemon、bridge 或 docker。
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -185,3 +186,75 @@ def test_functest_run_context_recorded_invalid_context_exits_2(runner_module, tm
     listed = tmp_path / "listed"
     assert runner.main(_argv(tmp_path, listed, list_only=True)) == 2
     assert not listed.exists() or list(listed.iterdir()) == []
+
+
+# 2026-12-01 編排者：5B-1 適用 Stage 3 放行的條件之一，是以測試鎖住 func-test 未設 env 時行為不變。
+_VOLATILE_KEYS = frozenset({"started_at", "created_at", "run_id", "evidence_dir"})
+
+
+def _normalized(value: Any) -> Any:
+    """移除 stage3_context，並把每次執行都不同的時間戳、run_id 與證據路徑換成固定記號。"""
+    if isinstance(value, dict):
+        return {
+            key: ("<volatile>" if key in _VOLATILE_KEYS else _normalized(item))
+            for key, item in value.items()
+            if key != "stage3_context"
+        }
+    if isinstance(value, list):
+        return [_normalized(item) for item in value]
+    return value
+
+
+def _outputs(out: Path) -> dict[str, Any]:
+    return {
+        "tree": sorted(path.relative_to(out).as_posix() for path in out.rglob("*")),
+        "report": _normalized(json.loads((out / "func-test-report.json").read_text(encoding="utf-8"))),
+        "manifests": [_normalized(manifest) for manifest in _manifests(out)],
+    }
+
+
+def _stdout_lines(text: str, out: Path) -> list[str]:
+    return [line.replace(str(out), "<out>") for line in text.splitlines()]
+
+
+def test_functest_without_run_context_is_unchanged(runner_module, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]):
+    """未設 SW_STAGE3_RUN_CONTEXT：不讀 context、不改選案，輸出除 stage3_context 外與設 env 時逐欄相同。"""
+    import tools.stage3.candidate_context as candidate_context
+
+    runner, seen = runner_module
+    real_loader = candidate_context.load_run_context_bytes
+
+    def must_not_load(raw: bytes) -> Any:
+        raise AssertionError("未設 SW_STAGE3_RUN_CONTEXT 時不得讀取 run context")
+
+    monkeypatch.setattr(candidate_context, "load_run_context_bytes", must_not_load)
+    assert CONTEXT_ENV not in os.environ
+
+    plain_out = tmp_path / "plain"
+    assert runner.main(_argv(tmp_path, plain_out)) == 0
+    plain_stdout = _stdout_lines(capsys.readouterr().out, plain_out)
+    plain_seen = list(seen)
+    plain = _outputs(plain_out)
+    assert "stage3_context" not in json.loads((plain_out / "func-test-report.json").read_text(encoding="utf-8"))
+    assert all("stage3_context" not in manifest for manifest in _manifests(plain_out))
+
+    listed_plain = tmp_path / "listed-plain"
+    assert runner.main(_argv(tmp_path, listed_plain, list_only=True)) == 0
+    listed_plain_stdout = _stdout_lines(capsys.readouterr().out, listed_plain)
+
+    monkeypatch.setattr(candidate_context, "load_run_context_bytes", real_loader)
+    context_path = tmp_path / "run-context.json"
+    _write_context(context_path, CONTEXT)
+    monkeypatch.setenv(CONTEXT_ENV, str(context_path))
+    seen.clear()
+    context_out = tmp_path / "with-context"
+    assert runner.main(_argv(tmp_path, context_out)) == 0
+    context_stdout = _stdout_lines(capsys.readouterr().out, context_out)
+    assert seen == plain_seen
+    assert _outputs(context_out) == plain
+    assert context_stdout == plain_stdout
+
+    listed_context = tmp_path / "listed-context"
+    assert runner.main(_argv(tmp_path, listed_context, list_only=True)) == 0
+    assert _stdout_lines(capsys.readouterr().out, listed_context) == listed_plain_stdout
