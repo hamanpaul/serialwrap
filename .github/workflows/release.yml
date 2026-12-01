@@ -660,14 +660,21 @@ jobs:
         run: |
           $provenancePath = Join-Path $env:SOURCE_DIR 'packaging/com0com/PROVENANCE.json'
           $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json
-          if (-not $provenance.upstream_url -or -not $provenance.upstream_file) {
-            throw "PROVENANCE.json 缺少 upstream_url 或 upstream_file"
+          if (-not $provenance.upstream_file) {
+            throw "PROVENANCE.json 缺少 upstream_file"
           }
-          if ($provenance.upstream_url -notlike 'https://sourceforge.net/projects/com0com/files/*') {
+          $upstreamUrl = $provenance.upstream_url
+          if (-not $upstreamUrl) {
+            if ($provenance.upstream_file -ne 'com0com-3.0.0.0-i386-and-x64-signed.zip') {
+              throw "PROVENANCE.json 缺少 upstream_url，且 upstream_file 不支援舊版補傳"
+            }
+            $upstreamUrl = 'https://sourceforge.net/projects/com0com/files/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip/download'
+          }
+          if ($upstreamUrl -notlike 'https://sourceforge.net/projects/com0com/files/*') {
             throw "PROVENANCE.json 的上游網址不是核准的 SourceForge 下載頁"
           }
           $archive = Join-Path $env:RUNNER_TEMP $provenance.upstream_file
-          Invoke-WebRequest -Uri $provenance.upstream_url -OutFile $archive
+          Invoke-WebRequest -Uri $upstreamUrl -OutFile $archive
           if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "com0com 上游 zip 下載失敗" }
           "COM0COM_ZIP=$archive" | Add-Content -LiteralPath $env:GITHUB_ENV
 

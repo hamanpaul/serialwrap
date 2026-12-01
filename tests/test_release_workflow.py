@@ -14,6 +14,7 @@ Windows bundle（OD-78）由 `publish-windows-bundle` job 在 hosted windows-lat
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -397,6 +398,19 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     provenance = _win_step("download-com0com")
     assert "PROVENANCE.json" in provenance["run"] and "upstream_url" in provenance["run"]
     assert "Invoke-WebRequest" in provenance["run"] or "curl.exe" in provenance["run"]
+    legacy_provenance = json.loads(
+        (REPO_ROOT / "tests/fixtures/com0com/provenance-v0.5.0.json").read_text(encoding="utf-8")
+    )
+    assert "upstream_url" not in legacy_provenance
+    assert legacy_provenance["upstream_file"] == "com0com-3.0.0.0-i386-and-x64-signed.zip"
+    assert re.fullmatch(r"[0-9a-f]{32}", legacy_provenance["md5"])
+    assert re.fullmatch(r"[0-9a-f]{64}", legacy_provenance["sha256"])
+    assert "if (-not $upstreamUrl)" in provenance["run"]
+    assert "https://sourceforge.net/projects/com0com/files/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip/download" in provenance["run"]
+    windows_script = (REPO_ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+    assert "extract_com0com.py" in windows_script and "--provenance" in windows_script
+    assert "(Join-Path $SourceRoot 'packaging\\com0com\\PROVENANCE.json')" in windows_script
+    assert "-SourceRoot $env:SOURCE_DIR" in _win_step("mkbundle")["run"]
     source_provenance = json.loads(
         (REPO_ROOT / "packaging/com0com/PROVENANCE.json").read_text(encoding="utf-8")
     )
@@ -470,6 +484,31 @@ def test_windows_bundle_job_uploads_zip_with_merged_sha256sums():
 
 @pytest.mark.memory_only
 def test_windows_bundle_scripts_enforce_release_invariants():
+    marker_tree = ast.parse((REPO_ROOT / "tests/test_mkbundle_windows_sums.py").read_text(encoding="utf-8"))
+    module_pytestmark = next(
+        node.value
+        for node in marker_tree.body
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
+    )
+    assert {item.attr for item in module_pytestmark.elts if isinstance(item, ast.Attribute)} == {"core_portable"}
+    marker_functions = {node.name: node for node in marker_tree.body if isinstance(node, ast.FunctionDef)}
+    pure_test_names = (
+        "test_valid_lines_are_parsed",
+        "test_duplicate_path_is_rejected",
+        "test_malformed_line_is_rejected",
+        "test_illegal_path_is_rejected",
+    )
+    for name in pure_test_names:
+        assert any(
+            isinstance(decorator, ast.Attribute) and decorator.attr == "memory_only"
+            for decorator in marker_functions[name].decorator_list
+        ), f"{name} 應明確標示 memory_only"
+    digest_decorators = marker_functions["test_com0com_component_digest_matches_rust_golden"].decorator_list
+    assert any(
+        isinstance(decorator, ast.Attribute) and decorator.attr == "process_rpc"
+        for decorator in digest_decorators
+    ), "會啟動子行程的摘要測試必須標示 process_rpc"
+
     build = (REPO_ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
     helper = (REPO_ROOT / "scripts/rust/mkbundle_windows.py").read_text(encoding="utf-8")
     smoke = (REPO_ROOT / "scripts/rust/smoke-windows-bundle.ps1").read_text(encoding="utf-8-sig")
@@ -506,6 +545,18 @@ def test_windows_bundle_scripts_enforce_release_invariants():
     assert "pyyaml==6.0.3" in requirements and "pyserial==" in requirements
     assert requirements.count("--hash=sha256:") == 2
 
+    lock = json.loads((REPO_ROOT / "tests/acceptance/l1_required.lock.json").read_text(encoding="utf-8"))
+    windows_only = "tests/test_stage0_fakes.py::test_windows_native_marker_only_runs_on_nt"
+    for set_id in ("p7_gate:python3-m-pytest-q-tests", "s21_gate:pytest_full"):
+        linux_nodeids = set(lock["sets"][set_id]["linux"]["nodeids"])
+        assert windows_only not in linux_nodeids, f"{set_id}.linux 不得凍結 Windows 專屬 SKIP 節點"
+        assert not any(
+            nodeid.startswith("tests/acceptance/l15/")
+            and any(marker in nodeid for marker in ("::test_case[", "::test_scenario_rust[", "::test_s23_scenario["))
+            for nodeid in linux_nodeids
+        ), (
+            f"{set_id}.linux 不得把需額外 daemon／bridge 證據的 L1.5 節點列為 pytest 必要項"
+        )
 
 def _fake_gh(bin_dir: Path, release_dir: Path, log: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
