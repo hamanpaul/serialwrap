@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from unittest import mock
 
 import yaml
 
@@ -493,8 +494,12 @@ def _deployed(behavior: CaseBehavior, cli_path: str, daemon_argv: list[str]) -> 
         else:
             cli = Path(cli_path)
             daemon = daemon_argv
-        start = deployed_content.measure(cli, daemon_argv=daemon)
-        end = deployed_content.measure(cli, daemon_argv=daemon)
+        # 替身 bundle 一律是 POSIX 佈局（install = cli.parent.parent，無 current-release.json）。
+        # 比照 tests/test_deployed_content.py 的 _pin_posix_layout，只在量測期間把 os.name 釘成 posix，
+        # 讓 Windows CI 也量得到替身安裝樹；Windows 安裝佈局的量測屬 5B-4。
+        with mock.patch.object(deployed_content.os, "name", "posix"):
+            start = deployed_content.measure(cli, daemon_argv=daemon)
+            end = deployed_content.measure(cli, daemon_argv=daemon)
         value = deployed_content.bracket(start, end, live=[])
     if behavior.deployed_patch is not None and value is not None:
         patched = behavior.deployed_patch(value)
