@@ -570,7 +570,7 @@ jobs:
 
   publish-windows-bundle:
     # Windows x86_64 Rust bundle（OD-78）：hosted windows-latest 以 gnu host toolchain 建置，不需擁有者 runner；
-    # scripts/rust/mkbundle-windows.ps1 組出 CPython 3.12.3 embeddable runtime 的 bundle（不含 com0com、不簽署、不含 test-fakes），
+    # scripts/rust/mkbundle-windows.ps1 組出 CPython 3.12.3 embeddable runtime 與 com0com 選用元件（不簽署、不含 test-fakes），
     # 解開後 smoke，再把 zip 列併入 Linux job 已上傳的 SHA256SUMS 後上傳。
     # needs: publish-linux-bundle —— 兩個 job 都會改寫同一個 SHA256SUMS，必須序列化。
     # workflow_dispatch：Linux job 被略過時仍執行，對 inputs.tag 補傳 zip（腳本取自觸發 ref，原始碼取自 tag）。
@@ -654,6 +654,23 @@ jobs:
           python -m pip install --disable-pip-version-check jsonschema==4.10.3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Download com0com upstream archive
+        id: download-com0com
+        shell: pwsh
+        run: |
+          $provenancePath = Join-Path $env:SOURCE_DIR 'packaging/com0com/PROVENANCE.json'
+          $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json
+          if (-not $provenance.upstream_url -or -not $provenance.upstream_file) {
+            throw "PROVENANCE.json 缺少 upstream_url 或 upstream_file"
+          }
+          if ($provenance.upstream_url -notlike 'https://sourceforge.net/projects/com0com/files/*') {
+            throw "PROVENANCE.json 的上游網址不是核准的 SourceForge 下載頁"
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $provenance.upstream_file
+          Invoke-WebRequest -Uri $provenance.upstream_url -OutFile $archive
+          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "com0com 上游 zip 下載失敗" }
+          "COM0COM_ZIP=$archive" | Add-Content -LiteralPath $env:GITHUB_ENV
+
       - name: Probe MinGW-w64 tools preinstalled on the image
         id: mingw-probe
         shell: pwsh
@@ -713,7 +730,7 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
-          .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -ZipPath "dist\$name.zip"
+          .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip"
           if (-not $?) { exit 1 }
           # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
           python scripts/rust/check_win_imports.py "$out\bin\serialwrap.exe" "$out\bin\serialwrapd.exe"

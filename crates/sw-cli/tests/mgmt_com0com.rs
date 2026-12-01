@@ -24,6 +24,9 @@ const EXPERIMENTAL_LINE: &str = "serialwrap: com0com 選用元件為實驗性（
 const PAIR_ARG: &str = "CNCA0=COM20,CNCB0=COM21";
 /// 提權 helper 的 bundle 相對路徑。
 const HELPER_REL: &str = "bin/sw-com0com-helper.exe";
+/// 與 Python `com0com_digest.py` 共用固定 fixture 的摘要。
+const SHARED_COMPONENT_GOLDEN: &str =
+    "ef755b785ab0a74b07bf413f2c0126146340b386d6a9802c95755e2b580a1a63";
 
 /// `optional/com0com/` 的 fixture 檔案（相對 bundle 根）；內容為測試替身，不是真的 com0com 套件。
 fn component_files() -> Vec<(&'static str, Vec<u8>)> {
@@ -47,6 +50,37 @@ fn component_digest(files: &[(&str, Vec<u8>)]) -> String {
         buf.extend_from_slice(body);
     }
     sw_proto::pycompat::sha256_hex(&buf)
+}
+
+fn write_shared_com0com_fixture(destination: &Path) {
+    let files: &[(&str, &[u8])] = &[
+        (
+            "LICENSE-GPLv2.txt",
+            include_bytes!("fixtures/com0com-component/optional/com0com/LICENSE-GPLv2.txt"),
+        ),
+        (
+            "PROVENANCE.json",
+            include_bytes!("fixtures/com0com-component/optional/com0com/PROVENANCE.json"),
+        ),
+        (
+            "SOURCE.md",
+            include_bytes!("fixtures/com0com-component/optional/com0com/SOURCE.md"),
+        ),
+        (
+            "com0com.sys",
+            include_bytes!("fixtures/com0com-component/optional/com0com/com0com.sys"),
+        ),
+        (
+            "nested/metadata.txt",
+            include_bytes!("fixtures/com0com-component/optional/com0com/nested/metadata.txt"),
+        ),
+    ];
+    for (relative, bytes) in files {
+        let path = destination.join(relative);
+        std::fs::create_dir_all(path.parent().expect("fixture 檔案缺少父目錄"))
+            .expect("fixture 父目錄建立失敗");
+        std::fs::write(path, bytes).expect("fixture 檔案寫入失敗");
+    }
 }
 
 /// 計畫 Task 19 Produces 的 `components.com0com` JSON 物件（`experimental` 預設 true）。
@@ -333,6 +367,24 @@ fn version_pairing_checks_optional_component_and_helper_digests() {
     );
     let component_changed = pairing_item(&manifest, &bundle, "0.9.1", Some("0.9.1"));
     assert!(names(&component_changed).iter().any(|name| name == "com0com_sha256"));
+
+    let component_dir = bundle.join("optional/com0com");
+    std::fs::remove_dir_all(&component_dir).expect("原始 com0com fixture 移除失敗");
+    write_shared_com0com_fixture(&component_dir);
+    let manifest_text = std::fs::read_to_string(bundle.join("release-manifest.json"))
+        .expect("release manifest 讀取失敗");
+    let inline_digest = component_digest(&component_files());
+    let shared_manifest_text = manifest_text.replacen(&inline_digest, SHARED_COMPONENT_GOLDEN, 1);
+    assert_ne!(manifest_text, shared_manifest_text, "manifest fixture 摘要必須替換");
+    let shared_manifest =
+        parse_manifest(&shared_manifest_text).expect("shared fixture manifest 必須解析");
+    let shared_fixture_pairing = pairing_item(&shared_manifest, &bundle, "0.9.1", Some("0.9.1"));
+    assert!(
+        !names(&shared_fixture_pairing)
+            .iter()
+            .any(|name| name == "com0com_sha256"),
+        "Rust 與 Python 必須對同一 fixture 算出 golden 摘要 {SHARED_COMPONENT_GOLDEN}"
+    );
 }
 
 #[test]

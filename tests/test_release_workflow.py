@@ -379,7 +379,7 @@ def test_workflow_dispatch_backfills_existing_tag_without_republishing_other_art
 
 @pytest.mark.process_rpc
 def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
-    order = ["verify-version", "refuse-dispatch-overwrite", "mkbundle", "smoke", "upload"]
+    order = ["verify-version", "refuse-dispatch-overwrite", "download-com0com", "mkbundle", "smoke", "upload"]
     indexes = [_win_step_index(step_id) for step_id in order]
     assert indexes == sorted(indexes), f"{WIN_JOB} 步驟順序必須為 {order}: {indexes}"
     guard = _win_step("refuse-dispatch-overwrite")
@@ -392,8 +392,21 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     assert "mkbundle-windows.ps1" in mkbundle and "-Stage 2" in mkbundle and "-ZipPath" in mkbundle
     assert "windows-x86_64" in mkbundle
     assert "check_win_imports.py" in mkbundle and "serialwrapd.exe" in mkbundle
-    for forbidden in ("-Prebuilt", "-AllowDirty", "test-fakes", "com0com", "signtool", "Authenticode", "win-blackbox", "New-WindowsDevBundle"):
+    for forbidden in ("-Prebuilt", "-AllowDirty", "test-fakes", "signtool", "Authenticode", "win-blackbox", "New-WindowsDevBundle"):
         assert forbidden not in mkbundle, f"正式 Windows bundle 不得使用 {forbidden}"
+    provenance = _win_step("download-com0com")
+    assert "PROVENANCE.json" in provenance["run"] and "upstream_url" in provenance["run"]
+    assert "Invoke-WebRequest" in provenance["run"] or "curl.exe" in provenance["run"]
+    source_provenance = json.loads(
+        (REPO_ROOT / "packaging/com0com/PROVENANCE.json").read_text(encoding="utf-8")
+    )
+    assert source_provenance["upstream_url"].startswith(
+        "https://sourceforge.net/projects/com0com/files/com0com/3.0.0.0/"
+    )
+    assert source_provenance["upstream_file"] == "com0com-3.0.0.0-i386-and-x64-signed.zip"
+    assert "extract_com0com.py" in (REPO_ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+    assert "-Com0comZip" in mkbundle and "-Com0comFixture" not in mkbundle
+    assert "-Com0comFixture" not in "\n".join(step.get("run", "") for step in steps)
     assert "VERSION=" in _win_step("verify-version")["run"]
     smoke = _win_step("smoke")["run"]
     assert "smoke-windows-bundle.ps1" in smoke and "-Zip" in smoke
@@ -475,8 +488,17 @@ def test_windows_bundle_scripts_enforce_release_invariants():
     code = "\n".join(
         line for line in re.sub(r"<#.*?#>", "", build, flags=re.S).splitlines() if not line.lstrip().startswith("#")
     )
-    for forbidden in ("win-blackbox", "New-WindowsDevBundle", "test-fakes", "--features", "com0com"):
+    for forbidden in ("win-blackbox", "New-WindowsDevBundle", "test-fakes", "--features"):
         assert forbidden not in code, f"mkbundle-windows.ps1 的程式碼不得使用 {forbidden}（註解除外）"
+    for needle in (
+        "Com0comZip",
+        "Com0comFixture",
+        "SevenZip",
+        "extract_com0com.py",
+        "--require-com0com",
+        "sw-com0com-helper.exe",
+    ):
+        assert needle in code, f"mkbundle-windows.ps1 缺少 com0com release 支援 {needle!r}"
     assert '"py/python.exe"' in helper and "bin/serialwrapd.exe" in helper
     assert "x86_64-pc-windows-gnu" in helper
     for needle in ("--version", "--help", "validate", "isolation", "setup --on-demand", "daemon start", "daemon stop", "COM999", "doctor"):

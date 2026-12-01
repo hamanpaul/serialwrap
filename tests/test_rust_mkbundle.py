@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,8 @@ MKBUNDLE = REPO / "scripts" / "rust" / "mkbundle.sh"
 SCHEMA = REPO / "contracts" / "release_manifest.schema.json"
 META = REPO / "contracts" / "cli_help" / "_meta.json"
 VERSION = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+COM0COM_FIXTURE = REPO / "crates" / "sw-cli" / "tests" / "fixtures" / "com0com-component" / "optional" / "com0com"
+COM0COM_GOLDEN = "ef755b785ab0a74b07bf413f2c0126146340b386d6a9802c95755e2b580a1a63"
 
 
 def _expected_python_version(version: str) -> str:
@@ -120,7 +123,9 @@ def _run_windows_bundle_helper(command: str, *args: str, pythonpath: Path | None
     )
 
 
-def _refresh_windows_stage2_validator_fixture(root: Path, daemon: bytes, cli: bytes) -> Path:
+def _refresh_windows_stage2_validator_fixture(
+    root: Path, daemon: bytes, cli: bytes, *, with_com0com: bool = False
+) -> Path:
     version_dir = root / "versions" / VERSION
     version_bin = version_dir / "bin"
     root_bin = root / "bin"
@@ -134,6 +139,13 @@ def _refresh_windows_stage2_validator_fixture(root: Path, daemon: bytes, cli: by
         json.dumps({"bundle_version": VERSION, "dir": f"versions/{VERSION}"}),
         encoding="utf-8",
     )
+    component_args: list[str] = []
+    if with_com0com:
+        component_dir = version_dir / "optional" / "com0com"
+        shutil.copytree(COM0COM_FIXTURE, component_dir, dirs_exist_ok=True)
+        helper = version_bin / "sw-com0com-helper.exe"
+        helper.write_bytes(b"fixture-helper")
+        component_args = ["--com0com-dir", str(component_dir), "--com0com-helper", str(helper)]
     fingerprint = _sha256(version_bin / "serialwrapd.exe")[:12]
     result = _run_windows_bundle_helper(
         "manifest",
@@ -144,13 +156,16 @@ def _refresh_windows_stage2_validator_fixture(root: Path, daemon: bytes, cli: by
         "--contract-revision", "89abcdef0123456789abcdef0123456789abcdef",
         "--expected-fingerprint", fingerprint,
         "--stage", "2",
+        *component_args,
         pythonpath=version_dir / "py",
     )
     assert result.returncode == 0, result.stderr
     return version_dir
 
 
-def _make_windows_stage2_validator_fixture(root: Path, daemon: bytes, cli: bytes) -> None:
+def _make_windows_stage2_validator_fixture(
+    root: Path, daemon: bytes, cli: bytes, *, with_com0com: bool = False
+) -> None:
     py_dir = root / "versions" / VERSION / "py"
     py_dir.mkdir(parents=True)
     shutil.copytree(
@@ -162,15 +177,16 @@ def _make_windows_stage2_validator_fixture(root: Path, daemon: bytes, cli: bytes
     (py_dir / "python312._pth").write_text(
         "python312.zip\n.\nLib\\site-packages\n", encoding="utf-8"
     )
-    _refresh_windows_stage2_validator_fixture(root, daemon, cli)
+    _refresh_windows_stage2_validator_fixture(root, daemon, cli, with_com0com=with_com0com)
 
 
-def _validate_windows_stage2_bundle(root: Path) -> subprocess.CompletedProcess:
+def _validate_windows_stage2_bundle(root: Path, *, require_com0com: bool = False) -> subprocess.CompletedProcess:
+    args = ["--bundle-root", str(root), "--source-root", str(REPO), "--version", VERSION]
+    if require_com0com:
+        args.append("--require-com0com")
     return _run_windows_bundle_helper(
         "validate",
-        "--bundle-root", str(root),
-        "--source-root", str(REPO),
-        "--version", VERSION,
+        *args,
     )
 
 
@@ -633,6 +649,156 @@ raise SystemExit(helper.main())
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     errors = list(jsonschema.validators.validator_for(schema)(schema).iter_errors(manifest))
     assert not errors, "; ".join(f"{list(error.absolute_path)}: {error.message}" for error in errors)
+
+
+def test_windows_stage2_manifest_records_com0com_and_sums_files(tmp_path: Path) -> None:
+    root = tmp_path / "windows-stage2-com0com"
+    _make_windows_stage2_validator_fixture(
+        root, b"rust-daemon-fixture", b"rust-cli-fixture", with_com0com=True
+    )
+    version_dir = root / "versions" / VERSION
+    manifest = json.loads((version_dir / "release-manifest.json").read_text(encoding="utf-8"))
+    component = manifest["components"]["com0com"]
+    assert component == {
+        "optional": True,
+        "default_selected": False,
+        "requires_elevation": True,
+        "experimental": True,
+        "version": "3.0.0.0",
+        "path": "optional/com0com/",
+        "sha256": COM0COM_GOLDEN,
+        "license": "GPL-2.0",
+        "license_file": "optional/com0com/LICENSE-GPLv2.txt",
+        "source_offer_file": "optional/com0com/SOURCE.md",
+        "provenance_file": "optional/com0com/PROVENANCE.json",
+        "helper": {
+            "path": "bin/sw-com0com-helper.exe",
+            "sha256": hashlib.sha256(b"fixture-helper").hexdigest(),
+        },
+        "default_pair": ["COM20", "COM21"],
+    }
+    sum_paths = {
+        line.split("  ", 1)[1]
+        for line in (version_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    }
+    expected_paths = {
+        f"optional/com0com/{path.relative_to(COM0COM_FIXTURE).as_posix()}"
+        for path in COM0COM_FIXTURE.rglob("*")
+        if path.is_file()
+    }
+    expected_paths.add("bin/sw-com0com-helper.exe")
+    assert expected_paths <= sum_paths
+    accepted = _validate_windows_stage2_bundle(root, require_com0com=True)
+    assert accepted.returncode == 0, accepted.stderr
+
+
+def test_windows_com0com_manifest_digest_loads_in_python_isolated_mode(tmp_path: Path) -> None:
+    root = tmp_path / "windows-stage2-isolated-com0com"
+    _make_windows_stage2_validator_fixture(
+        root, b"rust-daemon-fixture", b"rust-cli-fixture", with_com0com=True
+    )
+    version_dir = root / "versions" / VERSION
+    helper = version_dir / "bin" / "sw-com0com-helper.exe"
+    isolated_call = """
+import importlib.util
+import pathlib
+import sys
+
+module_path = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("mkbundle_windows", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+version_dir = pathlib.Path(sys.argv[2])
+record = module._com0com_manifest_record(
+    version_dir,
+    version_dir / "optional" / "com0com",
+    pathlib.Path(sys.argv[3]),
+)
+print(record["sha256"])
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            isolated_call,
+            str(REPO / "scripts/rust/mkbundle_windows.py"),
+            str(version_dir),
+            str(helper),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == COM0COM_GOLDEN
+
+
+def test_extract_com0com_uses_explicit_seven_zip_path(tmp_path: Path) -> None:
+    archive_path = tmp_path / "com0com-fixture.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("Setup_com0com_v3.0.0.0_W7_x64_signed.exe", b"fixture installer")
+    fake_7z = tmp_path / "fake-7z"
+    fake_7z.write_text(
+        "#!/bin/sh\n"
+        "for arg in \"$@\"; do case \"$arg\" in -o*) out=\"${arg#-o}\";; esac; done\n"
+        "mkdir -p \"$out\"\n"
+        "for name in setupc.exe setup.dll com0com.inf cncport.inf comport.inf com0com.sys com0com.cat; do\n"
+        "  printf '%s' \"fixture-$name\" > \"$out/$name\"\n"
+        "done\n",
+        encoding="utf-8",
+    )
+    fake_7z.chmod(0o755)
+    destination = tmp_path / "optional" / "com0com"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts/rust/extract_com0com.py"),
+            str(archive_path),
+            str(destination),
+            "--provenance",
+            str(REPO / "packaging/com0com/PROVENANCE.json"),
+            "--fixture",
+            "--seven-zip",
+            str(fake_7z),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (destination / "com0com.sys").read_bytes() == b"fixture-com0com.sys"
+
+
+def test_windows_stage2_validator_requires_com0com(tmp_path: Path) -> None:
+    root = tmp_path / "windows-stage2-without-com0com"
+    _make_windows_stage2_validator_fixture(root, b"rust-daemon-fixture", b"rust-cli-fixture")
+    rejected = _validate_windows_stage2_bundle(root, require_com0com=True)
+    assert rejected.returncode == 1
+    assert "com0com" in rejected.stderr.lower()
+
+
+def test_windows_stage2_validator_rejects_com0com_digest_mismatches(tmp_path: Path) -> None:
+    root = tmp_path / "windows-stage2-com0com-hashes"
+    _make_windows_stage2_validator_fixture(
+        root, b"rust-daemon-fixture", b"rust-cli-fixture", with_com0com=True
+    )
+    manifest_path = root / "versions" / VERSION / "release-manifest.json"
+    correct = json.loads(manifest_path.read_text(encoding="utf-8"))["components"]["com0com"]
+    for key in ("sha256", "helper.sha256"):
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        target = manifest["components"]["com0com"]
+        if key == "sha256":
+            target[key] = "0" * 64
+        else:
+            target["helper"]["sha256"] = "1" * 64
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        rejected = _validate_windows_stage2_bundle(root)
+        assert rejected.returncode == 1, rejected.stdout
+        assert "com0com" in rejected.stderr.lower(), rejected.stderr
+        manifest["components"]["com0com"] = correct
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def test_windows_stage2_validator_rejects_parity_hook_in_unknown_executable(tmp_path: Path) -> None:

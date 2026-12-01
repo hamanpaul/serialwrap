@@ -19,6 +19,7 @@ import argparse
 import ast
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -32,6 +33,17 @@ TARGET = "x86_64-pc-windows-gnu"
 SHA256SUMS_LINE = re.compile(r"([0-9a-f]{64})  (.+)")
 
 
+def _com0com_component_sha256(manifest_dir: pathlib.Path) -> str:
+    """從相鄰工具載入共用摘要函式，支援 `python -I` 的正式建置呼叫。"""
+    module_path = pathlib.Path(__file__).with_name("com0com_digest.py")
+    spec = importlib.util.spec_from_file_location("_serialwrap_com0com_digest", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"無法載入 com0com 摘要工具：{module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.com0com_component_sha256(manifest_dir, "optional/com0com/")
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -43,6 +55,112 @@ def sha256_file(path: pathlib.Path) -> str:
 def rust_daemon_fingerprint(path: pathlib.Path) -> str:
     """回傳 Rust daemon 執行檔 SHA-256 的前 12 位小寫十六進位。"""
     return sha256_file(path)[:12]
+
+
+def _com0com_manifest_record(vdir: pathlib.Path, component_dir: pathlib.Path, helper: pathlib.Path) -> dict:
+    """依 `Com0comComponent` 固定值產生 manifest 區段，並先確認必要檔案存在。"""
+    expected_component_dir = (vdir / "optional" / "com0com").resolve()
+    component_dir = component_dir.resolve()
+    if component_dir != expected_component_dir:
+        raise SystemExit(f"com0com 元件目錄必須是 {expected_component_dir}")
+    if helper.is_symlink():
+        raise SystemExit("com0com helper 不得為 symlink")
+    helper = helper.resolve()
+    try:
+        helper_relative = helper.relative_to(vdir.resolve()).as_posix()
+    except ValueError:
+        raise SystemExit("com0com helper 必須位於 bundle 版本目錄內") from None
+    if helper_relative != "bin/sw-com0com-helper.exe":
+        raise SystemExit(f"com0com helper 路徑不符：{helper_relative}")
+    if not component_dir.is_dir() or not helper.is_file():
+        raise SystemExit("com0com 元件目錄不存在，或 helper 缺少／不是一般檔案")
+    metadata_paths = (
+        "optional/com0com/LICENSE-GPLv2.txt",
+        "optional/com0com/SOURCE.md",
+        "optional/com0com/PROVENANCE.json",
+    )
+    for relative in metadata_paths:
+        path = vdir / relative
+        if not path.is_file() or path.is_symlink():
+            raise SystemExit(f"com0com 元件缺少一般檔：{relative}")
+    try:
+        component_sha = _com0com_component_sha256(vdir)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"com0com 元件摘要計算失敗：{error}") from error
+    return {
+        "optional": True,
+        "default_selected": False,
+        "requires_elevation": True,
+        "experimental": True,
+        "version": "3.0.0.0",
+        "path": "optional/com0com/",
+        "sha256": component_sha,
+        "license": "GPL-2.0",
+        "license_file": metadata_paths[0],
+        "source_offer_file": metadata_paths[1],
+        "provenance_file": metadata_paths[2],
+        "helper": {"path": helper_relative, "sha256": sha256_file(helper)},
+        "default_pair": ["COM20", "COM21"],
+    }
+
+
+def _validate_com0com_record(vdir: pathlib.Path, component: object, errors: list[str]) -> None:
+    """檢查 com0com 的固定欄位、三份授權來源檔、元件摘要與 helper 摘要。"""
+    if not isinstance(component, dict):
+        errors.append("manifest components.com0com 必須是物件")
+        return
+    expected_values = {
+        "optional": True,
+        "default_selected": False,
+        "requires_elevation": True,
+        "experimental": True,
+        "version": "3.0.0.0",
+        "path": "optional/com0com/",
+        "license": "GPL-2.0",
+        "license_file": "optional/com0com/LICENSE-GPLv2.txt",
+        "source_offer_file": "optional/com0com/SOURCE.md",
+        "provenance_file": "optional/com0com/PROVENANCE.json",
+        "default_pair": ["COM20", "COM21"],
+    }
+    for key, expected in expected_values.items():
+        if component.get(key) != expected:
+            errors.append(f"com0com 元件 components.com0com.{key} 不符：{component.get(key)!r}")
+    for relative in (
+        "optional/com0com/LICENSE-GPLv2.txt",
+        "optional/com0com/SOURCE.md",
+        "optional/com0com/PROVENANCE.json",
+    ):
+        path = vdir / relative
+        if not path.is_file() or path.is_symlink():
+            errors.append(f"com0com 元件缺少一般檔：{relative}")
+    declared_sha = component.get("sha256")
+    if not isinstance(declared_sha, str) or re.fullmatch(r"[0-9a-f]{64}", declared_sha) is None:
+        errors.append("com0com 元件 components.com0com.sha256 格式不符")
+    else:
+        try:
+            actual_sha = _com0com_component_sha256(vdir)
+        except (OSError, ValueError) as error:
+            errors.append(f"com0com 元件摘要無法計算：{error}")
+        else:
+            if actual_sha != declared_sha:
+                errors.append(f"com0com 元件摘要不符：{declared_sha} != {actual_sha}")
+    helper_record = component.get("helper")
+    if not isinstance(helper_record, dict):
+        errors.append("com0com 元件 helper 必須是物件")
+        return
+    helper_path = helper_record.get("path")
+    helper_sha = helper_record.get("sha256")
+    if helper_path != "bin/sw-com0com-helper.exe":
+        errors.append(f"com0com 元件 helper.path 不符：{helper_path!r}")
+        return
+    if not isinstance(helper_sha, str) or re.fullmatch(r"[0-9a-f]{64}", helper_sha) is None:
+        errors.append("com0com 元件 helper.sha256 格式不符")
+        return
+    helper_file = vdir / helper_path
+    if not helper_file.is_file() or helper_file.is_symlink():
+        errors.append("com0com 元件 helper 檔不存在或不是一般檔")
+    elif sha256_file(helper_file) != helper_sha:
+        errors.append("com0com 元件 helper SHA-256 不符")
 
 
 def _version_dir(path: str) -> pathlib.Path:
@@ -138,6 +256,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         source_name = "Rust daemon" if args.stage == "2" else "bundle sw_core"
         raise SystemExit(f"編譯時嵌入的指紋 {args.expected_fingerprint} 與 {source_name} 指紋 {fingerprint} 不一致")
 
+    if (args.com0com_dir is None) != (args.com0com_helper is None):
+        raise SystemExit("com0com 元件目錄與 helper 必須同時提供")
+
     package_tree = rm.package_tree_sha256()
     profiles_tree = rm.tree_sha256(str(package / "assets" / "profiles"))
     daemon_launcher_sha = sha256_file(launcher)
@@ -196,6 +317,10 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         },
         "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
     }
+    if args.com0com_dir is not None and args.com0com_helper is not None:
+        manifest["components"]["com0com"] = _com0com_manifest_record(
+            vdir, args.com0com_dir, args.com0com_helper
+        )
     with (vdir / "release-manifest.json").open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(manifest, handle, ensure_ascii=False, indent=2, sort_keys=True)
         handle.write("\n")
@@ -249,6 +374,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
     validator = jsonschema.validators.validator_for(schema)(schema)
     for error in sorted(validator.iter_errors(manifest), key=lambda e: list(e.absolute_path)):
         errors.append(f"manifest schema {list(error.absolute_path)}: {error.message}")
+    components = manifest.get("components")
+    component = components.get("com0com") if isinstance(components, dict) else None
+    if component is None:
+        if args.require_com0com:
+            errors.append("manifest 缺少 com0com 元件 components.com0com")
+    else:
+        _validate_com0com_record(vdir, component, errors)
     values = {
         "bundle_version": manifest.get("bundle_version"),
         "components.cli.version": manifest["components"]["cli"]["version"],
@@ -394,11 +526,14 @@ def main() -> int:
     p.add_argument("--contract-revision", required=True)
     p.add_argument("--expected-fingerprint", required=True)
     p.add_argument("--stage", choices=("1", "2"), default="1")
+    p.add_argument("--com0com-dir", type=pathlib.Path)
+    p.add_argument("--com0com-helper", type=pathlib.Path)
     p.set_defaults(func=cmd_manifest)
     p = sub.add_parser("validate")
     p.add_argument("--bundle-root", required=True)
     p.add_argument("--source-root", required=True)
     p.add_argument("--version", required=True)
+    p.add_argument("--require-com0com", action="store_true")
     p.set_defaults(func=cmd_validate)
     p = sub.add_parser("zip")
     p.add_argument("--bundle-root", required=True)

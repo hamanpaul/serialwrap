@@ -59,7 +59,13 @@ def _verify_archive(archive_path: Path, provenance_path: Path, fixture: bool) ->
         )
 
 
-def extract(archive_path: Path, destination: Path, provenance_path: Path, fixture: bool) -> None:
+def extract(
+    archive_path: Path,
+    destination: Path,
+    provenance_path: Path,
+    fixture: bool,
+    seven_zip: Path | None = None,
+) -> None:
     _verify_archive(archive_path, provenance_path, fixture)
     try:
         archive = zipfile.ZipFile(archive_path)
@@ -70,8 +76,8 @@ def extract(archive_path: Path, destination: Path, provenance_path: Path, fixtur
         if member.is_dir():
             _fail(f"x64 安裝程式不是一般檔案：{member.filename}")
         destination.mkdir(parents=True, exist_ok=True)
-        seven_zip = shutil.which("7z")
-        if seven_zip is None:
+        seven_zip_path = str(seven_zip) if seven_zip is not None else shutil.which("7z")
+        if seven_zip_path is None:
             _fail("找不到 7z；請安裝 7-Zip 後重試，未產生 com0com 套件")
         with tempfile.TemporaryDirectory(prefix=".com0com-extract-", dir=destination) as temporary:
             temporary_path = Path(temporary)
@@ -80,7 +86,7 @@ def extract(archive_path: Path, destination: Path, provenance_path: Path, fixtur
             payload_path = temporary_path / "payload"
             payload_path.mkdir()
             result = subprocess.run(
-                [seven_zip, "x", "-y", f"-o{payload_path}", str(installer_path)],
+                [seven_zip_path, "x", "-y", f"-o{payload_path}", str(installer_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -113,9 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("destination", type=Path)
     parser.add_argument("--provenance", type=Path, required=True)
     parser.add_argument("--fixture", action="store_true", help="僅供測試，略過上游 zip 雜湊比對")
+    parser.add_argument("--seven-zip", type=Path, help="7z 執行檔路徑；省略時依 PATH 搜尋")
     args = parser.parse_args(argv)
     try:
-        extract(args.archive, args.destination, args.provenance, args.fixture)
+        extract(args.archive, args.destination, args.provenance, args.fixture, args.seven_zip)
     except (OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         _fail(f"抽取失敗：{error}")
     return 0

@@ -1,5 +1,6 @@
 {
   "upstream_file": "com0com-3.0.0.0-i386-and-x64-signed.zip",
+  "upstream_url": "https://sourceforge.net/projects/com0com/files/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip/download",
   "md5": "a07aa80024cca837dacc75d3573285ff",
   "sha256": "6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1",
   "authenticode_signer": "CyberCircuits",
