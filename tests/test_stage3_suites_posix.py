@@ -15,6 +15,7 @@ cmdline 的絕對路徑參數），模擬 func-test 留下的 daemon；結束時
 from __future__ import annotations
 
 import importlib
+import shutil
 import subprocess
 import sys
 import time
@@ -44,6 +45,55 @@ class _ScopedProbe(release_check.PosixProbe):
 
 def _run(m, side, inst, runner, probe):
     return _suites().run_side(m, side, inst, run=runner, spawn=runner.spawn, now=lambda: NOW, probe=probe)
+
+
+@pytest.mark.parametrize("link_kind", ["bridge-outside", "run-other-case", "manifest", "case"])
+@pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
+def test_l15_result_evidence_rejects_symlink_paths(tmp_path: Path, link_kind: str, verdict: str):
+    """Per-result evidence must not cross a symlink, even when resolve() lands inside report_dir."""
+    repo = tmp_path / "repo"
+    _, m = fs.l15_manifest(repo, case_ids=(fs.PLAIN_CASE,))
+    side = next(item for item in m.sides if item.label == "A")
+    ft = fs.FunctestFake(repo)
+    ft.set(fs.PLAIN_CASE, verdict=verdict, rc=1 if verdict == "FAIL" else 0, complete=verdict == "PASS")
+    runner = fs.SuitesRunner(ft)
+    inst = fs.make_instance(m, side, round=1, base_dir=tmp_path / "out")
+    def invoke(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        result = runner(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        root_report = Path(next(argv[i + 1] for i, token in enumerate(argv) if token == "--report-dir"))
+        if "--case" not in argv:
+            return result
+        case_dir = root_report / fs.PLAIN_CASE
+        bridge_dir = case_dir / "bridge"
+        run_dir = bridge_dir / "0"
+        if link_kind == "bridge-outside":
+            target = tmp_path / "outside-bridge"
+            bridge_dir.rename(target)
+            bridge_dir.symlink_to(target, target_is_directory=True)
+        elif link_kind == "run-other-case":
+            target = root_report / "another-case" / "bridge" / "0"
+            target.parent.mkdir(parents=True)
+            shutil.copytree(run_dir, target)
+            shutil.rmtree(run_dir)
+            run_dir.symlink_to(target, target_is_directory=True)
+        elif link_kind == "manifest":
+            target = tmp_path / "outside-manifest.json"
+            shutil.copy2(run_dir / "manifest.json", target)
+            (run_dir / "manifest.json").unlink()
+            (run_dir / "manifest.json").symlink_to(target)
+        else:
+            target = tmp_path / "outside-case"
+            case_dir.rename(target)
+            case_dir.symlink_to(target, target_is_directory=True)
+        return result
+
+    result = _suites().run_side(
+        m, side, inst, run=invoke, spawn=runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    evidence_note = "func-test FAIL evidence is not verifiable" if verdict == "FAIL" else "func-test PASS evidence is not verifiable"
+    assert any(evidence_note in str(note) for note in result.notes), result.notes
 
 
 def test_l15_real_probe_detects_leaked_daemon(tmp_path: Path):

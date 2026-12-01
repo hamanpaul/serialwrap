@@ -14,3 +14,5 @@ T4 的 leaked-daemon 掃描新增依啟動時間排除：`not_before` 與 `/proc
 SPEC-GAP：5B-1 對 contract-blackbox、windows-native、rust-l1 一律 fail closed，待各自子 PR 交付；ephemeral 目前不含每案 lock 與 device，因 func-test 未提供可核對來源。
 
 第 1 輪審查修正：L1.5 `extra_args` 僅允許 `--verbose`／`-v`；報告不完整或 runner 異常時仍逐筆核對已完成 iteration 的 FAIL 證據，只有 evidence_dir 精確對應該案例且含 manifest 才保全產品 FAIL。suite timeout 同時計入單調時鐘與子程序 elapsed；run context schema 拒絕結尾換行，producer 測試固定未設 env 的惰性與 PASS／FAIL／SKIP 退出碼。
+
+第 2 輪審查修正：PASS 與 FAIL 共用逐筆結果至 run 證據核對，完整報告要求 run index 與實際目錄一對一；case、bridge、run 與 manifest 的 symlink、錯誤身分或非正規項目均判 INFRA。安全驗證 elapsed 並保全已成立的產品 FAIL；suite deadline 從 `run_side` 入口涵蓋 cases 載入至 endpoints.json 寫出後的最終檢查。

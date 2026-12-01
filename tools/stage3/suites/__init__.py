@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -73,6 +74,23 @@ def _unique_notes(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _finite_clock_value(value: Any) -> float | None:
+    """安全轉換單調時鐘值；非數值、bool、溢位與非有限值均視為無效。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def _suite_budget(value: Any) -> float | None:
+    """回傳合法的 suite timeout budget，供 adapter 與外層收尾共用。"""
+    converted = _finite_clock_value(value)
+    return converted if converted is not None and converted > 0 else None
+
+
 def _write_json(path: Path, value: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -131,12 +149,20 @@ def run_side(
     clock: Callable[[], float] = time.monotonic,
 ) -> SuiteRun:
     """依凍結 cases.yaml 分派本側工作；尚未交付的 runner 一律 fail closed。"""
-    report_dir = Path(inst.report_dir)
+    try:
+        raw_started_at = clock()
+    except Exception:
+        raw_started_at = None
+    started_at = _finite_clock_value(raw_started_at)
+    report_dir = Path(inst.report_dir).resolve()
     result = SuiteRun("INFRA_ERROR", None, report_dir, {}, ())
     outer_notes: list[str] = []
     try:
         report_dir.mkdir(parents=True, exist_ok=True)
-        if not m.case_ids:
+        if started_at is None:
+            result = SuiteRun("INFRA_ERROR", None, report_dir, {},
+                              (f"suite timeout clock is invalid ({_case_label(m)})",))
+        elif not m.case_ids:
             result = SuiteRun("INFRA_ERROR", None, report_dir, {}, ("empty case set",))
         elif m.candidate_context is None:
             result = SuiteRun("INFRA_ERROR", None, report_dir, {},
@@ -169,6 +195,7 @@ def run_side(
                     result = l15_functest.run(
                         m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
                         case_ids=tuple(bridge_cases), not_before=not_before, clock=clock,
+                        started_at=started_at,
                     )
             elif not outer_notes:
                 outer_notes.append(f"no supported cases (cases: {_case_label(m)})")
@@ -180,12 +207,13 @@ def run_side(
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
+        status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
         result = SuiteRun(
-            "INFRA_ERROR",
+            status,
             result.rc,
             report_dir,
             result.identity,
-            _unique_notes((*result.notes, f"{type(exc).__name__}: {exc} (cases: {_case_label(m)})")),
+            tuple(dict.fromkeys((*result.notes, f"run_side: {type(exc).__name__}: {exc} ({_case_label(m)})"))),
         )
     finally:
         try:
@@ -194,7 +222,24 @@ def run_side(
             note = f"endpoints.json write failed: {type(exc).__name__}: {exc} (cases: {_case_label(m)})"
             status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
             result = SuiteRun(status, result.rc, report_dir, result.identity,
-                              _unique_notes((*result.notes, note)))
+                              tuple(dict.fromkeys((*result.notes, note))))
+        budget = _suite_budget(getattr(getattr(m, "suite", None), "timeout_s", None))
+        if budget is not None and started_at is not None:
+            try:
+                deadline = started_at + budget
+                finished_at = _finite_clock_value(clock())
+                if not math.isfinite(deadline) or finished_at is None:
+                    note = f"suite timeout clock is invalid ({_case_label(m)})"
+                elif finished_at > deadline:
+                    note = f"suite timeout ({_case_label(m)})"
+                else:
+                    note = None
+            except Exception:
+                note = f"suite timeout clock is invalid ({_case_label(m)})"
+            if note is not None:
+                status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
+                result = SuiteRun(status, result.rc, report_dir, result.identity,
+                                  tuple(dict.fromkeys((*result.notes, note))))
     return result
 
 

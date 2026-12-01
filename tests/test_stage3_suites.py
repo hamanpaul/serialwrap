@@ -266,6 +266,33 @@ def test_l15_passes_artifact_env_and_report_dir(make_ctx):
             assert call["timeout"] is not None and 0 < call["timeout"] <= ctx.m.suite.timeout_s
 
 
+def test_l15_report_dir_is_absolute_across_child_working_directory(make_ctx, monkeypatch):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+    relative = inst.report_dir.relative_to(ctx.tmp)
+    inst = dataclasses.replace(inst, report_dir=relative)
+    child_cwd = ctx.tmp / "different-child-cwd"
+    child_cwd.mkdir()
+    monkeypatch.chdir(ctx.tmp)
+
+    def invoke(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        original_cwd = Path.cwd()
+        os.chdir(child_cwd)
+        try:
+            return ctx.runner(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        finally:
+            os.chdir(original_cwd)
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=invoke, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "PASS", result.notes
+    assert result.report_dir.is_absolute()
+    assert Path(_flag(_calls(ctx, "A")[0]["argv"], "--report-dir")).is_absolute()
+
+
 def test_l15_passes_artifact_env_and_report_dir_timeout_is_suite_budget(make_ctx):
     """timeout_s 是整個 suite 的上限：以前面各次 CmdResult.elapsed_s 累計扣除；用盡後不再呼叫其餘案例。"""
     ctx = make_ctx()
@@ -371,6 +398,315 @@ def test_l15_complete_repeat_aggregates_all_iteration_verdicts(make_ctx, verdict
     assert report["complete"] is True
     assert [row["verdict"] for row in report["results"]] == list(verdicts)
     assert result.status == expected, result.notes
+
+
+def _mutating_functest_runner(ctx, mutate):
+    """在替身寫出 root report 後改欄位，保留真實 adapter 呼叫流程。"""
+    def invoke(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        result = ctx.runner(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        report_path = Path(_flag(argv, "--report-dir")) / "func-test-report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        mutate(report)
+        report_path.write_text(json.dumps(report, ensure_ascii=False) + "\n", encoding="utf-8")
+        return result
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda row: row.update(run_index=999), id="missing-run-index"),
+        pytest.param(lambda row: row.update(evidence_dir="/missing/run"), id="missing-evidence-dir"),
+        pytest.param(lambda row: row.update(mode="pty"), id="wrong-mode"),
+        pytest.param(lambda row: row.update(run_index=True), id="bool-run-index"),
+        pytest.param(lambda row: row.update(run_index=-1), id="negative-run-index"),
+        pytest.param(lambda row: row.update(run_index="0"), id="string-run-index"),
+        pytest.param(lambda row: row.update(evidence_dir=str(Path(row["evidence_dir"]).with_name("00"))),
+                     id="leading-zero-evidence"),
+    ],
+)
+def test_l15_pass_requires_verifiable_result_run(make_ctx, mutation):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+    runner = _mutating_functest_runner(ctx, lambda report: mutation(report["results"][0]))
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test PASS evidence is not verifiable")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda report: report["results"][1].update(
+            run_index=report["results"][0]["run_index"],
+            evidence_dir=report["results"][0]["evidence_dir"],
+        ), id="duplicate-reference"),
+        pytest.param(lambda report: report["results"].pop(), id="unused-actual-run"),
+    ],
+)
+def test_l15_complete_report_requires_one_to_one_run_set(make_ctx, mutation):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=2)
+    inst = ctx.inst("A")
+    runner = _mutating_functest_runner(ctx, lambda report: mutation(report) if len(report["results"]) > 1 else None)
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test results do not map one-to-one to bridge runs")
+
+
+@pytest.mark.parametrize("mismatch", ["manifest-case", "missing-run"])
+def test_l15_complete_report_missing_or_mismatched_manifest_is_infra(make_ctx, mismatch):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+
+    def mutate(report):
+        if mismatch == "missing-run":
+            (inst.report_dir / PLAIN / "bridge" / "0").rename(inst.report_dir / PLAIN / "bridge" / "9")
+        else:
+            manifest = inst.report_dir / PLAIN / "bridge" / "0" / "manifest.json"
+            value = json.loads(manifest.read_text(encoding="utf-8"))
+            value["case_id"] = REBOOT
+            manifest.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+    runner = _mutating_functest_runner(ctx, mutate)
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test PASS evidence is not verifiable")
+
+
+@pytest.mark.parametrize("field, value", [("case_id", REBOOT), ("mode", "pty")])
+def test_l15_pass_manifest_identity_must_match_result_case(make_ctx, field, value):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+
+    def mutate(_report):
+        manifest = inst.report_dir / PLAIN / "bridge" / "0" / "manifest.json"
+        row = json.loads(manifest.read_text(encoding="utf-8"))
+        row[field] = value
+        manifest.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test PASS evidence is not verifiable")
+
+
+def test_l15_repeat_passes_with_exact_one_to_one_evidence(make_ctx):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=3)
+
+    inst, result = ctx.run("A")
+
+    report = json.loads((inst.report_dir / PLAIN / "func-test-report.json").read_text(encoding="utf-8"))
+    assert result.status == "PASS", result.notes
+    assert [row["run_index"] for row in report["results"]] == [0, 1, 2]
+    assert {path.name for path in (inst.report_dir / PLAIN / "bridge").iterdir()} == {"0", "1", "2"}
+
+
+def test_l15_complete_report_rejects_non_directory_bridge_item(make_ctx):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+
+    def mutate(_report):
+        (inst.report_dir / PLAIN / "bridge" / "extra.txt").write_text("unexpected\n", encoding="utf-8")
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+
+
+def test_l15_verified_fail_survives_invalid_pass_run_reference(make_ctx):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=2, verdicts=("FAIL", "PASS"))
+    inst = ctx.inst("B")
+
+    def mutate(report):
+        report["results"][1]["evidence_dir"] = str(inst.report_dir / PLAIN / "bridge" / "999")
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "func-test PASS evidence is not verifiable")
+
+
+@pytest.mark.parametrize("inconsistency", ["duplicate", "extra-run", "missing-run", "manifest-case"])
+def test_l15_complete_mapping_infra_preserves_another_verified_fail(make_ctx, inconsistency):
+    import shutil
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, runs=2, verdicts=("FAIL", "FAIL"), rc=1)
+    inst = ctx.inst("B")
+
+    def mutate(report):
+        if inconsistency == "duplicate":
+            report["results"][1].update(
+                run_index=report["results"][0]["run_index"],
+                evidence_dir=report["results"][0]["evidence_dir"],
+            )
+        elif inconsistency == "extra-run":
+            report["results"].pop()
+        elif inconsistency == "missing-run":
+            shutil.rmtree(inst.report_dir / PLAIN / "bridge" / "1")
+        else:
+            manifest = inst.report_dir / PLAIN / "bridge" / "1" / "manifest.json"
+            value = json.loads(manifest.read_text(encoding="utf-8"))
+            value["case_id"] = REBOOT
+            manifest.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+    result = _suites().run_side(
+        ctx.m, ctx.side("B"), inst, run=_mutating_functest_runner(ctx, mutate),
+        spawn=ctx.runner.spawn, now=lambda: NOW, probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "func-test results do not map one-to-one to bridge runs") or _has_note(
+        result, "func-test FAIL evidence is not verifiable",
+    )
+
+
+def test_l15_second_case_overflowing_elapsed_preserves_first_product_fail(make_ctx):
+    ctx = make_ctx()
+    first, second = sorted(ctx.m.case_ids)
+    ctx.ft.set(first, verdict="FAIL", rc=1)
+    ctx.ft.set(second, elapsed_s=10**400)
+
+    _, result = ctx.run("B")
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "func-test elapsed time is invalid")
+
+
+def test_l15_second_case_verdict_exception_preserves_first_product_fail(make_ctx, monkeypatch):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx()
+    first, _ = sorted(ctx.m.case_ids)
+    ctx.ft.set(first, verdict="FAIL", rc=1)
+    original = l15_functest._case_verdict
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("fixture verdict inspection failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(l15_functest, "_case_verdict", fail_second)
+    _, result = ctx.run("B")
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "RuntimeError: fixture verdict inspection failed")
+
+
+@pytest.mark.parametrize("stage", ["identity", "release-match-paths"])
+def test_l15_late_inspection_exception_preserves_first_product_fail(make_ctx, monkeypatch, stage):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx()
+    first, _ = sorted(ctx.m.case_ids)
+    ctx.ft.set(first, verdict="FAIL", rc=1)
+    target = l15_functest
+    name = "_identity_from_reports" if stage == "identity" else "release_match_paths"
+    monkeypatch.setattr(
+        target, name, lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("fixture inspect")),
+    )
+
+    _, result = ctx.run("B")
+
+    assert result.status == "FAIL", result.notes
+    assert _has_note(result, "RuntimeError: fixture inspect")
+
+
+@pytest.mark.parametrize("product_verdict, expected", [("FAIL", "FAIL"), ("PASS", "INFRA_ERROR")])
+def test_l15_run_side_outer_exception_preserves_only_product_fail(make_ctx, monkeypatch, product_verdict, expected):
+    import tools.stage3.suites as suites
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, verdict=product_verdict, rc=1 if product_verdict == "FAIL" else 0)
+    original_read = suites._read_case_rows
+
+    def include_unsupported(m):
+        rows = dict(original_read(m))
+        rows["unsupported-case"] = {"case_id": "unsupported-case", "suite": "contract-blackbox"}
+        return rows
+
+    monkeypatch.setattr(suites, "_read_case_rows", include_unsupported)
+    original_unique = suites._unique_notes
+    calls = 0
+
+    def fail_once(values):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("fixture outer merge failed")
+        return original_unique(values)
+
+    monkeypatch.setattr(suites, "_unique_notes", fail_once)
+    m = dataclasses.replace(ctx.m, case_ids=(PLAIN, "unsupported-case"))
+    inst, result = ctx.run("B", m=m)
+
+    assert result.status == expected, result.notes
+    assert _has_note(result, "RuntimeError: fixture outer merge failed")
+    assert (inst.report_dir / PLAIN / "func-test-report.json").is_file()
+
+
+@pytest.mark.parametrize("elapsed", [True, "1", 10**400, float("inf"), -1.0],
+                         ids=["bool", "nonnumeric", "overflow", "nonfinite", "negative"])
+def test_l15_elapsed_validation_rejects_invalid_values(make_ctx, elapsed):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, elapsed_s=elapsed)
+
+    _, result = ctx.run("A")
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "func-test elapsed time is invalid")
+
+
+@pytest.mark.parametrize("elapsed", [True, "1", 10**400, float("inf"), -1.0],
+                         ids=["bool", "nonnumeric", "overflow", "nonfinite", "negative"])
+def test_l15_docker_elapsed_validation_rejects_invalid_values(make_ctx, elapsed):
+    from tools.stage3.proc import CmdResult
+
+    ctx = make_ctx(case_ids=(PLAIN,), docker=True)
+
+    def invoke(argv, *, env=None, timeout=None, cwd=None, bytes_output=False):
+        result = ctx.runner(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        if argv[0] == "docker":
+            return CmdResult(result.rc, result.stdout, result.stderr, elapsed, result.timed_out)
+        return result
+
+    inst = ctx.inst("A")
+    result = _suites().run_side(
+        ctx.m, ctx.side("A"), inst, run=invoke, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(),
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "docker cleanup elapsed time invalid")
 
 
 @pytest.mark.parametrize(
@@ -502,6 +838,101 @@ def test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite(make_c
     assert len(calls) == 2
     assert [call["timeout"] for call in calls] == [6.0, 5.0]
     assert result.status == "PASS", result.notes
+
+
+def test_l15_run_side_deadline_starts_before_case_table_load(make_ctx, monkeypatch):
+    import tools.stage3.suites as suites
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    clock = _FakeClock(initial=0.0)
+    original = suites._read_case_rows
+
+    def slow_read(m):
+        rows = original(m)
+        clock.value = 11.0
+        return rows
+
+    monkeypatch.setattr(suites, "_read_case_rows", slow_read)
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=clock)
+
+    assert ctx.runner.functest_calls() == []
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "suite timeout")
+
+
+@pytest.mark.parametrize("verdict, expected", [("PASS", "INFRA_ERROR"), ("FAIL", "FAIL")])
+def test_l15_run_side_deadline_is_checked_after_endpoints_write(make_ctx, monkeypatch, verdict, expected):
+    import tools.stage3.suites as suites
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.ft.set(PLAIN, verdict=verdict, rc=1 if verdict == "FAIL" else 0)
+    clock = _FakeClock(initial=0.0)
+    original_write = suites._write_json
+
+    def write_and_expire(path, value):
+        original_write(path, value)
+        if path.name == "endpoints.json":
+            clock.value = 11.0
+
+    monkeypatch.setattr(suites, "_write_json", write_and_expire)
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=clock)
+
+    assert result.status == expected, result.notes
+    assert _has_note(result, "suite timeout")
+
+
+def test_l15_run_side_deadline_converts_final_clock_exception_to_infra(make_ctx, monkeypatch):
+    import tools.stage3.suites as suites
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    clock = _FakeClock(initial=0.0)
+    endpoints_written = False
+    original_write = suites._write_json
+
+    def write_then_arm(path, value):
+        nonlocal endpoints_written
+        original_write(path, value)
+        if path.name == "endpoints.json":
+            endpoints_written = True
+
+    def failing_clock():
+        if endpoints_written:
+            raise RuntimeError("fixture clock failure")
+        return clock()
+
+    monkeypatch.setattr(suites, "_write_json", write_then_arm)
+    _, result = ctx.run("A", m=_with_suite_budget(ctx.m, 10.0), clock=failing_clock)
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "suite timeout clock is invalid")
+
+
+def test_l15_adapter_direct_call_without_started_at_keeps_clock_fallback(make_ctx):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+    result = l15_functest.run(
+        ctx.m, ctx.side("A"), inst, run=ctx.runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(), case_ids=(PLAIN,), clock=lambda: 1.0,
+    )
+
+    assert result.status == "PASS", result.notes
+
+
+def test_l15_adapter_rejects_invalid_started_at_without_calling_runner(make_ctx):
+    from tools.stage3.suites import l15_functest
+
+    ctx = make_ctx(case_ids=(PLAIN,))
+    inst = ctx.inst("A")
+    result = l15_functest.run(
+        ctx.m, ctx.side("A"), inst, run=ctx.runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+        probe=fs.RecordingProbe(), case_ids=(PLAIN,), started_at=float("nan"), clock=lambda: 2.0,
+    )
+
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "suite timeout clock is invalid")
+    assert ctx.runner.functest_calls() == []
 
 
 def test_l15_root_report_preserved_per_case(make_ctx):

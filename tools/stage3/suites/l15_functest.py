@@ -15,7 +15,7 @@ from typing import Any, Callable
 import yaml
 
 from tools.stage3 import release_check
-from . import SuiteRun, release_match_paths
+from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
 
 
 _BRIDGE_SUITES = frozenset({"func-test", "l15-scenario"})
@@ -28,16 +28,15 @@ def _note_case(notes: list[str], case_id: str, detail: str) -> None:
 
 def _clock_value(clock: Callable[[], float]) -> float | None:
     try:
-        value = clock()
+        return _finite_clock_value(clock())
     except Exception:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        converted = float(value)
-    except (OverflowError, ValueError):
-        return None
-    return converted if math.isfinite(converted) else None
+
+
+def _elapsed_value(value: Any) -> float | None:
+    """安全轉換子程序 elapsed；bool、非數值、溢位、非有限及負值皆無效。"""
+    converted = _finite_clock_value(value)
+    return converted if converted is not None and converted >= 0 else None
 
 
 def _remaining_timeout(
@@ -86,44 +85,57 @@ def _case_verdict(
         _note_case(notes, case_id, "func-test report missing or invalid")
         return False, True
     results = report.get("results")
-    if (not isinstance(results, list) or not results
-            or not all(isinstance(item, Mapping) for item in results)):
+    if not isinstance(results, list) or not results:
         _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
         return False, True
-    if not all(item.get("case_id") == case_id for item in results):
+    malformed_results = any(not isinstance(item, Mapping) for item in results)
+    if malformed_results:
         _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+    infra = malformed_results
+    results = [item for item in results if isinstance(item, Mapping)]
+    if not results:
         return False, True
+    if any(item.get("case_id") != case_id for item in results):
+        _note_case(notes, case_id, "func-test report incomplete or contains a different case set")
+        infra = True
 
     verdicts = [item.get("verdict") for item in results]
-    infra = False
     if report.get("complete") is not True:
         _note_case(notes, case_id, "func-test report incomplete")
         infra = True
 
     product_fail = False
-    if "FAIL" in verdicts:
-        assert report_path is not None
-        expected_bridge_dir = (report_path.parent.parent / case_id / "bridge").resolve()
-        for item in results:
-            if item.get("verdict") != "FAIL":
-                continue
-            evidence_dir = item.get("evidence_dir")
-            evidence_path: Path | None = None
-            if isinstance(evidence_dir, str) and evidence_dir:
-                try:
-                    evidence_path = Path(evidence_dir).resolve()
-                except (OSError, RuntimeError, ValueError):
-                    evidence_path = None
-            valid_run_name = (
-                evidence_path is not None
-                and re.fullmatch(r"(?:0|[1-9][0-9]*)", evidence_path.name) is not None
+    report_dir = report_path.parent.parent.resolve() if report_path is not None else Path.cwd()
+    run_directories = _run_directories(report_dir, case_id, notes)
+    actual_indexes = {path.name: path for path in run_directories}
+    referenced_indexes: list[int] = []
+    for item in results:
+        verdict = item.get("verdict")
+        run_index = item.get("run_index")
+        if isinstance(run_index, int) and not isinstance(run_index, bool) and run_index >= 0:
+            referenced_indexes.append(run_index)
+        if verdict not in {"PASS", "FAIL"}:
+            continue
+        valid = _result_run_is_verifiable(
+            report_dir, case_id, item, run_directories=actual_indexes,
+        )
+        if not valid:
+            detail = "func-test FAIL evidence is not verifiable" if verdict == "FAIL" else (
+                "func-test PASS evidence is not verifiable"
             )
-            if (not valid_run_name or evidence_path.parent != expected_bridge_dir
-                    or not evidence_path.is_dir() or not (evidence_path / "manifest.json").is_file()):
-                _note_case(notes, case_id, "func-test FAIL evidence is not verifiable")
-                infra = True
-                continue
+            _note_case(notes, case_id, detail)
+            infra = True
+            continue
+        if verdict == "FAIL":
             product_fail = True
+
+    if report.get("complete") is True:
+        duplicated = len(referenced_indexes) != len(set(referenced_indexes))
+        expected_indexes = {str(value) for value in referenced_indexes}
+        actual_run_indexes = set(actual_indexes)
+        if duplicated or expected_indexes != actual_run_indexes or len(referenced_indexes) != len(results):
+            _note_case(notes, case_id, "func-test results do not map one-to-one to bridge runs")
+            infra = True
 
     if "SKIP" in verdicts:
         _note_case(notes, case_id, f"required case skipped: {case_id}")
@@ -207,15 +219,73 @@ def _case_reboot_count(repo_root: Path, case_id: str, rows: Mapping[str, Mapping
     return count
 
 
-def _run_directories(report_dir: Path, case_id: str, notes: list[str]) -> list[Path]:
-    bridge_root = report_dir / case_id / "bridge"
+def _result_run_is_verifiable(
+    report_dir: Path,
+    case_id: str,
+    result: Mapping[str, Any],
+    *,
+    run_directories: Mapping[str, Path],
+) -> bool:
+    """以單一規則核對 PASS／FAIL result、其 run 路徑與 run manifest。"""
+    run_index = result.get("run_index")
+    if (result.get("case_id") != case_id or result.get("mode") != "bridge"
+            or isinstance(run_index, bool) or not isinstance(run_index, int) or run_index < 0):
+        return False
+    run_name = str(run_index)
+    evidence_dir = result.get("evidence_dir")
+    if not isinstance(evidence_dir, str) or not evidence_dir:
+        return False
     try:
-        directories = sorted((path for path in bridge_root.iterdir() if path.is_dir()), key=lambda path: path.name)
+        evidence_path = Path(evidence_dir)
+        case_path = report_dir / case_id
+        bridge_path = case_path / "bridge"
+        run_path = bridge_path / run_name
+        manifest_path = run_path / "manifest.json"
+        if evidence_path.name != run_name:
+            return False
+        if case_path.is_symlink() or bridge_path.is_symlink() or run_path.is_symlink() or manifest_path.is_symlink():
+            return False
+        if evidence_path.resolve() != run_path.resolve():
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if run_directories.get(run_name) != run_path or not run_path.is_dir() or not manifest_path.is_file():
+        return False
+    manifest = _json_object(manifest_path)
+    return manifest is not None and manifest.get("case_id") == case_id and manifest.get("mode") == "bridge"
+
+
+def _run_directories(report_dir: Path, case_id: str, notes: list[str]) -> list[Path]:
+    """以唯一列舉規則讀取 bridge run，並拒絕連結、非正規名稱與非目錄項目。"""
+    report_dir = Path(report_dir).resolve()
+    case_path = report_dir / case_id
+    bridge_root = case_path / "bridge"
+    if case_path.is_symlink():
+        _note_case(notes, case_id, "case evidence directory is a symlink")
+        return []
+    if bridge_root.is_symlink():
+        _note_case(notes, case_id, "bridge evidence directory is a symlink")
+        return []
+    try:
+        entries = sorted(bridge_root.iterdir(), key=lambda path: path.name)
     except FileNotFoundError:
-        directories = []
+        entries = []
     except OSError as exc:
         _note_case(notes, case_id, f"cannot enumerate bridge runs: {type(exc).__name__}: {exc}")
         return []
+
+    directories: list[Path] = []
+    for path in entries:
+        if path.is_symlink():
+            _note_case(notes, case_id, f"bridge run entry is a symlink: {path.name}")
+            continue
+        if re.fullmatch(r"(?:0|[1-9][0-9]*)", path.name) is None:
+            _note_case(notes, case_id, f"bridge run entry has a non-canonical name: {path.name}")
+            continue
+        if not path.is_dir():
+            _note_case(notes, case_id, f"bridge run entry is not a directory: {path.name}")
+            continue
+        directories.append(path)
     if not directories:
         _note_case(notes, case_id, "missing bridge run evidence")
     return directories
@@ -264,6 +334,7 @@ def _identity_from_reports(
     case_ids: Sequence[str],
     notes: list[str],
 ) -> dict[str, Any]:
+    report_dir = Path(report_dir).resolve()
     expected_context = _expected_context(m)
     run_rows: list[dict[str, Any]] = []
     signatures: list[tuple[str, str]] = []
@@ -396,12 +467,11 @@ def _docker_checks(
         except Exception as exc:
             _note_case(notes, case_id, f"docker cleanup query failed for {run_id}: {type(exc).__name__}: {exc}")
             continue
-        elapsed = getattr(result, "elapsed_s", None)
-        if (isinstance(elapsed, bool) or not isinstance(elapsed, (int, float))
-                or not math.isfinite(float(elapsed)) or elapsed < 0):
+        elapsed = _elapsed_value(getattr(result, "elapsed_s", None))
+        if elapsed is None:
             _note_case(notes, case_id, f"docker cleanup elapsed time invalid for {run_id}")
         else:
-            elapsed_s += float(elapsed)
+            elapsed_s += elapsed
             if elapsed_s > budget_s:
                 _note_case(notes, case_id, "suite timeout")
         rc = getattr(result, "rc", None)
@@ -424,7 +494,7 @@ def _docker_checks(
     return elapsed_s
 
 
-def run(
+def _run_impl(
     m: Any,
     side: Any,
     inst: Any,
@@ -436,10 +506,12 @@ def run(
     case_ids: Sequence[str],
     not_before: int | None = None,
     clock: Callable[[], float] = time.monotonic,
+    started_at: float | None = None,
+    _guard_state: dict[str, Any] | None = None,
 ) -> SuiteRun:
     """逐案執行 func-test，將每次 root 報告移入對應案例目錄。"""
     del spawn, now
-    report_dir = Path(inst.report_dir)
+    report_dir = Path(inst.report_dir).resolve()
     notes: list[str] = []
     audit_notes: list[str] = []
     product_fail = False
@@ -447,6 +519,9 @@ def run(
     rc_values: list[int] = []
     identity: dict[str, Any] = {"runs": [], "deployed_content": [], "stage3_context": []}
     case_ids = tuple(case_ids)
+    if _guard_state is not None:
+        _guard_state.update(report_dir=report_dir, notes=notes, identity=identity,
+                            product_fail=False, case_ids=case_ids, rc=None)
 
     if m.candidate_context is None or m.candidate_context_doc is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
@@ -464,16 +539,15 @@ def run(
     if m.dut.kind == "docker" and (not isinstance(m.dut.image_digest, str) or not m.dut.image_digest):
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                         (f"docker image ID is not configured ({', '.join(case_ids)})",))
-    budget = m.suite.timeout_s
-    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(float(budget)) or budget <= 0:
+    budget = _suite_budget(m.suite.timeout_s)
+    if budget is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                         (f"suite timeout budget is invalid ({', '.join(case_ids)})",))
-    budget = float(budget)
     for token in m.suite.extra_args:
         if token not in {"--verbose", "-v"}:
             return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                             (f"unsupported func-test extra argument: {token}",))
-    started_at = _clock_value(clock)
+    started_at = _clock_value(clock) if started_at is None else _finite_clock_value(started_at)
     if started_at is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                         (f"suite timeout clock is invalid ({', '.join(case_ids)})",))
@@ -551,6 +625,8 @@ def run(
             saved_report, case_id=case_id, rc=rc, timed_out=timed_out, notes=notes,
         )
         product_fail = product_fail or failed
+        if _guard_state is not None:
+            _guard_state["product_fail"] = product_fail
         if launch_error is not None:
             _note_case(notes, case_id, f"func-test launch failed: {type(launch_error).__name__}: {launch_error}")
             for skipped in case_ids[index + 1:]:
@@ -564,14 +640,14 @@ def run(
         elapsed = getattr(command_result, "elapsed_s", None)
         if isinstance(rc, int) and not isinstance(rc, bool):
             rc_values.append(rc)
-        if (isinstance(elapsed, bool) or not isinstance(elapsed, (int, float))
-                or not math.isfinite(float(elapsed)) or elapsed < 0):
+        elapsed_value = _elapsed_value(elapsed)
+        if elapsed_value is None:
             _note_case(notes, case_id, "func-test elapsed time is invalid")
             for skipped in case_ids[index + 1:]:
                 _note_case(notes, skipped, "case not run because elapsed time is unknown")
             stopped_early = True
             break
-        elapsed_s += float(elapsed)
+        elapsed_s += elapsed_value
         if elapsed_s > budget:
             _note_case(notes, case_id, "suite timeout")
 
@@ -586,6 +662,8 @@ def run(
     except Exception as exc:
         _note_case(notes, case_ids[0] if case_ids else "suite",
                    f"cannot inspect L1.5 evidence: {type(exc).__name__}: {exc}")
+    if _guard_state is not None:
+        _guard_state["identity"] = identity
     if m.dut.kind == "docker":
         try:
             elapsed_s = _docker_checks(
@@ -596,13 +674,10 @@ def run(
             _note_case(notes, case_ids[0] if case_ids else "suite",
                        f"docker cleanup inspection failed: {type(exc).__name__}: {exc}")
 
-    try:
-        match_paths = release_match_paths(m, side)
-        raw_scan = release_check._safe_probe(
-            probe, "scan_by_exe", match_paths, not_before=not_before,
-        )
-    except Exception:
-        raw_scan = None
+    match_paths = release_match_paths(m, side)
+    raw_scan = release_check._safe_probe(
+        probe, "scan_by_exe", match_paths, not_before=not_before,
+    )
     scan = release_check.validate_exe_scan(raw_scan, not_before=not_before)
     if scan is None:
         notes.append(f"leaked daemon unknown (cases: {', '.join(case_ids)})")
@@ -636,6 +711,8 @@ def run(
         rc_result = 1
     else:
         rc_result = 0
+    if _guard_state is not None:
+        _guard_state["rc"] = rc_result
     if product_fail:
         status = "FAIL"
     elif notes:
@@ -643,6 +720,48 @@ def run(
     else:
         status = "PASS"
     return SuiteRun(status, rc_result, report_dir, identity, tuple(dict.fromkeys((*notes, *audit_notes))))
+
+
+def run(
+    m: Any,
+    side: Any,
+    inst: Any,
+    *,
+    run: Callable[..., Any],
+    spawn: Callable[..., Any] | None,
+    now: Callable[[], str] | None,
+    probe: Any,
+    case_ids: Sequence[str],
+    not_before: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    started_at: float | None = None,
+) -> SuiteRun:
+    """執行 L1.5，任何後續例外都保留已核對的產品 FAIL。"""
+    guard_state: dict[str, Any] = {}
+    try:
+        return _run_impl(
+            m, side, inst, run=run, spawn=spawn, now=now, probe=probe, case_ids=case_ids,
+            not_before=not_before, clock=clock, started_at=started_at, _guard_state=guard_state,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:
+        try:
+            report_dir = guard_state.get("report_dir", Path(inst.report_dir).resolve())
+        except Exception:
+            report_dir = Path.cwd()
+        notes = guard_state.get("notes")
+        if not isinstance(notes, list):
+            notes = []
+        case_ids_value = guard_state.get("case_ids", tuple(case_ids))
+        case_id = case_ids_value[-1] if case_ids_value else "suite"
+        _note_case(notes, str(case_id), f"l15 run: {type(exc).__name__}: {exc}")
+        identity = guard_state.get("identity")
+        if not isinstance(identity, Mapping):
+            identity = {"runs": [], "deployed_content": [], "stage3_context": []}
+        status = "FAIL" if guard_state.get("product_fail") is True else "INFRA_ERROR"
+        return SuiteRun(status, guard_state.get("rc"), report_dir, identity,
+                        tuple(dict.fromkeys(notes)))
 
 
 __all__ = ["run"]

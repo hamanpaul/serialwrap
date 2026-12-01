@@ -1788,7 +1788,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
       - 只限測試用名稱，結束時必須 0 殘留，不得動到正式的 serialwrap 排程工作；
       - `win-task-logon-trigger` 改用 `schtasks /run` 模擬並列 SPEC-GAP，報告不得宣稱已驗證登入觸發。
 11. **func-test 呼叫方式**：
-    - 逐案呼叫：`--case <case_id>`，`l15-scenario` 案另加 `--scenarios`。`--report-dir` 直接用 `inst.report_dir`。
+    - 逐案呼叫：`--case <case_id>`，`l15-scenario` 案另加 `--scenarios`。`--report-dir` 傳 `inst.report_dir` 依 adapter 起始工作目錄解析後的絕對路徑，避免子程序 cwd 不同時落到另一處。
     - 每次呼叫結束後，把 root 的 func-test-report.json 改名保存為 `<report_dir>/<case_id>/func-test-report.json`。T7B loader 只讀 `<case>/<runner>/<run>` 目錄，不受影響。
     - 不改 P2 的案例選擇語意。
     - SKIP、FAIL 與 INSUFFICIENT_EVIDENCE 依保存的 root 報告逐案區分，不依 rc 判斷。
@@ -1829,9 +1829,10 @@ def run_side(m: AbManifest, side: AbSide, inst: Instance, *, run: Runner, spawn:
              probe: ReleaseProbe, not_before: int | None = None,
              clock: Callable[[], float] = time.monotonic) -> SuiteRun
     # not_before：2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項；原樣交給 leaked-daemon 掃描，Task 6 傳入，未傳為 None
-    # clock：單調時鐘；Task 6 使用預設值。L1.5 以 suite timeout 建截止時間，呼叫及後續檢查都計入預算
+    # clock：單調時鐘；Task 6 使用預設值。run_side 一進入就取 started_at，涵蓋建目錄、讀 cases.yaml、adapter、檢查及 endpoints 收尾
     # probe 必填，不退回 default_probe()；依 m.case_ids 各案在 cases.yaml 的 suite 分派（裁決第 4、12 項）
-    # 一般 Exception → INFRA_ERROR（notes 記例外型別與訊息）；KeyboardInterrupt／SystemExit 往外拋；不論哪條路徑都先寫出 endpoints.json
+    # 一般 Exception → INFRA_ERROR（notes 記例外型別與訊息）；若已有已核對產品 FAIL 則維持 FAIL；KeyboardInterrupt／SystemExit 往外拋
+    # endpoints.json 寫完後再次檢查 deadline；逾時或 clock 無效時 PASS→INFRA_ERROR，既有 FAIL 與 INFRA_ERROR 保持
 def release_match_paths(m: AbManifest, side: AbSide) -> tuple[str, ...]
     # 第一項固定為 str(side.daemon_exe)；其後依序為 cli_exe 的 realpath、components.daemon.entry 中的腳本與直譯器（存在者）
     # T6 呼叫 snapshot_from_endpoints 時與 5B 的 leaked-daemon 掃描共用
@@ -1846,7 +1847,8 @@ REPORT_ENDPOINTS = "endpoints.json"
     #   "ephemeral":{"endpoints":[…],"device_paths":[…],"lock_paths":[…]}}（裁決第 3 項）
 
 # l15_functest.py（5B-1）
-def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
+def run(m, side, inst, *, run, spawn, now, probe, case_ids, started_at: float | None = None) -> SuiteRun
+    # started_at=None 時由 adapter 自行取 clock()，供直接呼叫測試；run_side 傳入其入口時刻
 # l2_regression.py、l3_realhw.py（5B-3）
 def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 ```
@@ -1854,18 +1856,22 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 各 adapter 行為：
 - **L1.5 的 docker 兩容器拓樸（OD-15）**：作廢。L1.5 docker 的 A/B 只用 D1，見上方裁決第 2 項；`scripts/docker/run-l15.sh` 與 `tools/docker/compose.l15.yaml` 維持單側 Rust 前置。D1 的報告仍不能滿足 `S3-L15-RELEASE-AB-WINDOWS` 原生 COM 出口，該出口逐案依 R12-01 核實。
 - **L1.5（`l15_functest`，5B-1；2026-12-01 裁決第 2、3、5、6、8、11 項）**：
-  - **呼叫**：對 `case_ids` 中每個 bridge 案（`tests/acceptance/cases.yaml` 的 suite 為 `func-test` 或 `l15-scenario`）依序呼叫
+  - **呼叫**：`run_side` 在建立 report_dir 或讀取 cases.yaml 前取得 `started_at=clock()`，並傳給 adapter；adapter 以 `deadline = started_at + m.suite.timeout_s` 計算期限。直接呼叫 adapter 且 `started_at=None` 時，由 adapter 取時鐘。對 `case_ids` 中每個 bridge 案（`tests/acceptance/cases.yaml` 的 suite 為 `func-test` 或 `l15-scenario`）依序呼叫
     `run([sys.executable, repo/"func-test/runner.py", "--mode", "bridge", "--dut-mode", <docker 時 "docker" 否則 "local-process">, *(["--dut-image", m.dut.image_digest] if docker), "--report-dir", report_dir, "--selftest-report", m.suite.selftest_report.path, "--case", case_id, *(["--scenarios"] if suite == "l15-scenario"), *allowed_extra_args], env=inst.env ∪ {"SW_STAGE3_RUN_CONTEXT": <m.candidate_context 的絕對路徑>}, timeout=remaining)`。
     - `allowed_extra_args` 只接受 `--verbose` 與 `-v`。任何其他 token（含 runner 選項、`--name=value`、argparse 縮寫及非選項 token）都必須在第一次 func-test 呼叫前拒絕整個 suite，status 為 `INFRA_ERROR`，notes 記 `unsupported func-test extra argument: <token>`；仍寫出 endpoints.json。
-    - 呼叫前建立 `deadline = clock() + m.suite.timeout_s`；每次 func-test 或 docker 查詢前取 `remaining = min(m.suite.timeout_s - 子程序 elapsed 累計, deadline - clock())`。`remaining <= 0` 時不呼叫，notes 記 `suite timeout`；傳給 runner 的 timeout 為 `remaining`。後續檢查結束若 `clock() > deadline` 也判 INFRA，notes 記 `suite timeout`。
-    - `report_dir` 即 `inst.report_dir`。`timeout_s` 是整個 suite 的上限，不是每案上限；同時以子程序 elapsed 累計與單調時鐘截止時間計算。
+    - 每次 func-test 或 docker 查詢前取 `remaining = min(m.suite.timeout_s - 子程序 elapsed 累計, deadline - clock())`。`remaining <= 0` 時不呼叫，notes 記 `suite timeout`；傳給 runner 的 timeout 為 `remaining`。endpoints.json 寫出後作最後期限檢查；`clock() > deadline` 記 `suite timeout`，clock 無效或檢查拋一般例外記 `suite timeout clock is invalid`。PASS 轉 INFRA，既有 FAIL 保持 FAIL。
+    - `report_dir` 為 `inst.report_dir` 對 adapter 起始 cwd 解析後的絕對路徑，並以相同絕對路徑傳給 func-test。`timeout_s` 是整個 suite 的上限，不是每案上限；同時以子程序 elapsed 累計與單調時鐘截止時間計算。
     - 每次呼叫後，把 root 的 func-test-report.json 移到 `<report_dir>/<case_id>/func-test-report.json`。
   - **逐案判定**（讀保存的 root 報告，不依 rc）：
     - 報告缺檔、不可解析、`complete` 不是 True，或 `results` 為空、不是全屬該 case → 該案 INFRA；但可解析的 `results` 若含該案 `FAIL`，仍逐筆核對產品失敗。
-    - `FAIL` 只有在 `evidence_dir` 正規化後恰為 `<report_dir>/<case_id>/bridge/<n>`（`n` 為不帶前導零的十進位）且該目錄有 `manifest.json` 時才是可核對產品 FAIL；不符時該案仍 INFRA。不得接受其他案例或 report_dir 外的證據。
+    - PASS 與 FAIL 共用單筆 result→run 核對：`case_id` 必須相符、`mode == "bridge"`、`run_index` 必須是非 bool 的非負 int，`evidence_dir` 解析後恰等於 `<report_dir>/<case_id>/bridge/<run_index>`，且 run 目錄名恰為 `str(run_index)`（不接受前導零）。run 需有可解析 JSON object 的 `manifest.json`，其 `case_id` 與 `mode == "bridge"` 必須相符。PASS 證據不可核對時記 `func-test PASS evidence is not verifiable` 並判 INFRA；FAIL 證據不可核對時記 `func-test FAIL evidence is not verifiable` 並判 INFRA，只有可核對 FAIL 才保全為產品 FAIL。
+    - `<report_dir>/<case_id>`、`bridge`、run 目錄與 `manifest.json` 均不得為 symlink；report_dir 本身及其上層 symlink 不限制。列舉 run 時遇到 symlink、非正規名稱或非目錄項目即判 INFRA，避免證據跳到 report_dir 外或另一案例。
+    - `complete == True` 時，results 的 `run_index` 不得重複，其集合必須恰等於共用 run 列舉函式在 `<report_dir>/<case_id>/bridge/` 找到的實際項目；缺 run、多 run、未引用 run、重複引用或非目錄／非正規項目皆判 INFRA。func-test 在 bridge 下只建立 `<run_index>` 目錄，沒有其他合法同層項目。已有可核對 FAIL 時，以上 INFRA 不降級 FAIL。
+    - `complete != True` 時不要求 results 集合等於所有實際 run，也不因重複 index 單獨判 INFRA；仍逐筆套用同一個 PASS／FAIL 證據核對，並依報告不完整規則判 INFRA，已核對 FAIL 保持 FAIL。
     - repeat 報告按所有結果合併：全部 `PASS` 才通過；任一可核對 `FAIL` 即保全產品失敗；任一 `SKIP` 或 `INSUFFICIENT_EVIDENCE` 判 INFRA，即使另有可核對 FAIL，suite status 仍為 `FAIL`。
     - `SKIP` → 必要案例被 SKIP 一律 INFRA，notes 記 `"required case skipped: <id>"`。
-    - rc 只用於一致性檢查：全 `PASS` 需 rc=0；含 `FAIL` 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA；已核對 FAIL 仍保全。
+    - rc 只用於一致性檢查：全 `PASS` 需 rc=0；含 `FAIL` 需 rc 為 0 或 1。rc 與報告不一致、rc 不在 0／1，或逾時 → 該案 INFRA；已核對 FAIL 仍保全。elapsed 以共用安全轉換核對：bool、非數值、溢位、非有限或負值均無效；案例迴圈與 docker 查詢共用。
+    - 案例處理或最後狀態組裝遇一般例外時，收斂為 `<階段>: <型別>: <訊息>` notes、停止後續案例；已有可核對 FAIL 時 status 維持 FAIL。KeyboardInterrupt 與 SystemExit 照舊往外拋。
   - **suite 狀態**：
     - 有任一可核對的產品 FAIL → `FAIL`。即使其他案例或檢查為 INFRA，T7／T6 仍保全該失敗並優先判 FAIL。
     - 否則有任一 INFRA → `INFRA_ERROR`。
@@ -1892,15 +1898,21 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 
 | 測試名 | 子 PR | 斷言 |
 |---|---|---|
-| `test_l15_passes_artifact_env_and_report_dir` | 5B-1 | 每個 bridge 案一次呼叫，argv 含 `--case <id>`（scenario 案另含 `--scenarios`）與 `--report-dir <inst.report_dir>`；env 含該側的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE` 與 `SW_STAGE3_RUN_CONTEXT`，`inst.env` 本身未被修改；timeout 依子程序 elapsed 與單調時鐘截止時間取剩餘值，整個 suite 不超過 `m.suite.timeout_s` |
+| `test_l15_passes_artifact_env_and_report_dir`、`test_l15_report_dir_is_absolute_across_child_working_directory` | 5B-1 | 每個 bridge 案一次呼叫，argv 含 `--case <id>`（scenario 案另含 `--scenarios`）與 adapter cwd 解析後的絕對 `--report-dir`；即使 func-test cwd 不同，報告仍落在同一處；env 含該側的 `SERIALWRAP_CLI_EXE`／`SERIALWRAP_DAEMON_EXE` 與 `SW_STAGE3_RUN_CONTEXT`，`inst.env` 本身未被修改；timeout 依子程序 elapsed 與 suite 入口 deadline 取剩餘值 |
 | `test_l15_root_report_preserved_per_case` | 5B-1 | 兩案各自的 root 報告保存在 `<report_dir>/<case_id>/func-test-report.json`，內容互不覆蓋；T7B `load_case_runs` 讀到的案例集合恰為所跑的案例 |
 | `test_l15_verdict_from_report_not_rc` | 5B-1 | rc=1＋報告全 PASS → INFRA_ERROR（rc 與報告不一致，fail closed）；rc=0＋有可核對 FAIL → FAIL；必要案例 SKIP → INFRA_ERROR 且 notes 含 `required case skipped`；INSUFFICIENT_EVIDENCE、報告缺檔、`complete` 為 False、`results` 含其他案 → INFRA_ERROR；rc=3 或逾時 → 該案 INFRA |
 | `test_l15_rejects_unsupported_extra_args_before_functest`、`test_l15_allows_verbose_extra_args_verbatim` | 5B-1 | 只允許 `--verbose`／`-v`；各種其他 token 在任何 func-test 前使 suite INFRA_ERROR、notes 記拒絕 token、零案例呼叫且仍有 endpoints.json；允許 token 原樣進 argv |
 | `test_l15_incomplete_repeat_timeout_preserves_completed_iteration_verdict` | 5B-1 | 第一 iteration 為可核對 FAIL、第二 iteration 逾時且報告 `complete:false` → FAIL 並記逾時；第一 iteration PASS、第二 iteration 逾時 → INFRA_ERROR |
 | `test_l15_complete_repeat_aggregates_all_iteration_verdicts` | 5B-1 | 多筆全 PASS → PASS；含可核對 FAIL → FAIL；含 SKIP／INSUFFICIENT_EVIDENCE → INFRA，另有可核對 FAIL 時仍為 FAIL |
-| `test_l15_fail_requires_exact_existing_case_run_evidence` | 5B-1 | FAIL 的 evidence_dir 指向不存在 run 或 manifest、其他案例、report_dir 外或帶前導零的 run 目錄 → INFRA_ERROR |
-| `test_l15_verified_complete_fail_survives_runner_infra_paths` | 5B-1 | 完整且可核對的 FAIL 遇 runner 例外、缺 command result 或 elapsed 無效仍保全 FAIL，並在 notes 保留 INFRA 原因 |
+| `test_l15_pass_requires_verifiable_result_run`、`test_l15_complete_report_missing_or_mismatched_manifest_is_infra`、`test_l15_pass_manifest_identity_must_match_result_case` | 5B-1 | PASS 的 run_index／evidence_dir 不存在、mode 不為 bridge、index 為 bool／負數／字串、run 名帶前導零，或 manifest 缺少／case_id 或 mode 不符 → INFRA_ERROR，notes 記 PASS evidence 不可核對 |
+| `test_l15_complete_report_requires_one_to_one_run_set`、`test_l15_complete_report_rejects_non_directory_bridge_item`、`test_l15_repeat_passes_with_exact_one_to_one_evidence` | 5B-1 | complete=true 的結果不得重複引用，且 index 集合恰與 bridge 底下實際 run 項目相同；少 run、多出未引用 run、非目錄項目 → INFRA_ERROR；多筆全 PASS 且一對一 → PASS |
+| `test_l15_fail_requires_exact_existing_case_run_evidence`、`test_l15_verified_fail_survives_invalid_pass_run_reference` | 5B-1 | PASS 與 FAIL 共用單筆證據判定；FAIL 的 evidence_dir 指向不存在 run 或 manifest、其他案例、report_dir 外或帶前導零 → 該筆不可核對；另有可核對 FAIL 時仍維持 FAIL |
+| `test_l15_result_evidence_rejects_symlink_paths`（`tests/test_stage3_suites_posix.py`） | 5B-1 | bridge 指向 report_dir 外、run 指向另一案例、manifest.json 或 case 目錄為 symlink 時，PASS 與 FAIL 都不可核對並判 INFRA_ERROR；FAIL 報告不完整時也不得被認成產品 FAIL |
+| `test_l15_verified_complete_fail_survives_runner_infra_paths`、`test_l15_second_case_overflowing_elapsed_preserves_first_product_fail`、`test_l15_second_case_verdict_exception_preserves_first_product_fail`、`test_l15_late_inspection_exception_preserves_first_product_fail` | 5B-1 | 已核對 FAIL 遇 runner 例外、缺 command result、elapsed 溢位、後續 `_case_verdict`／identity／release_match_paths 例外仍為 FAIL，notes 保留階段、例外型別與訊息；停止後續案例 |
+| `test_l15_run_side_outer_exception_preserves_only_product_fail` | 5B-1 | l15 回傳後外層合併例外：已有產品 FAIL 則維持 FAIL；沒有產品 FAIL 則 INFRA_ERROR |
+| `test_l15_elapsed_validation_rejects_invalid_values`、`test_l15_docker_elapsed_validation_rejects_invalid_values` | 5B-1 | 案例迴圈與 docker 查詢共用 elapsed 安全轉換；bool、非數值、溢位、非有限值與負值一律無效並判 INFRA |
 | `test_l15_clock_deadline_stops_next_case_after_first_case`、`test_l15_clock_deadline_is_checked_after_post_run_inspection`、`test_l15_clock_deadline_timeout_is_minimum_and_allows_unexpired_suite` | 5B-1 | 案例間越過 deadline 時不啟動下一案；事後檢查越過 deadline 時一般案為 INFRA、有可核對 FAIL 仍為 FAIL；未逾時 PASS，傳給 runner 的 timeout 等於子程序 elapsed 與 deadline 剩餘值的較小者 |
+| `test_l15_run_side_deadline_starts_before_case_table_load`、`test_l15_run_side_deadline_is_checked_after_endpoints_write`、`test_l15_run_side_deadline_converts_final_clock_exception_to_infra`、`test_l15_adapter_direct_call_without_started_at_keeps_clock_fallback` | 5B-1 | 分派前超時時不呼叫 func-test；endpoints 收尾超時或 clock 無效時 PASS→INFRA、既有 FAIL 維持 FAIL；未超時仍 PASS；直接呼叫 adapter 未傳 started_at 時沿用內部 clock |
 | `test_l15_identity_mismatch_detected` | 5B-1 | 替身 functest 一律寫 Python 基線身分（`functest_identity="python_default"`）→ B 側 `verify_run_identity` 含 `"daemon implementation mismatch"`；A 側在 launcher sha、release manifest 與 tree 都相符時為 `[]` |
 | `test_l15_release_manifest_required` | 5B-1 | L1.5 任一 run 缺 `release_manifest_sha256` 或值不同 → `"release manifest mismatch"` |
 | `test_l15_rc_does_not_create_product_failure` | 5B-1 | 分別設定 rc=1＋完整逐案 PASS、rc=1＋缺報告，皆 INFRA_ERROR 且無產品失敗來源；明示 `b_product_fail_rounds` 才產生可歸屬 B 的逐案 FAIL 與原始檔，rc=0／1 均保全，`failure_sources` 可逐筆核對。rc／產品證據兩個參數不得互相偷改 |
