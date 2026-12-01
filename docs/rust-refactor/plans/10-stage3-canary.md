@@ -1961,6 +1961,15 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 **Changelog fragment:** `changelog.d/rust-p9-06-ab-runner.md`
 **BLOCKED-OWNER:** BO-P9-01／02／03／15／16；需實機者整案由 a250113 執行，Linux 軟體 L1.5 由編排者安排。BO-P9-04／05 已撤銷，不安排長跑。
 
+**拆分（2026-12-02 編排者裁決「T6（ab_runner）設計對照」第 1 項；依 OD-112，擁有者可推翻）**：比照 5B，本 Task 拆成兩個子 PR。
+
+| 子 PR | 分支 | 範圍 |
+|---|---|---|
+| T6-1 | `feature/stage3-t6-ab-runner` | l1.5 全流程；l2／l3 manifest 在第 1 步之後、harness 身分檢查之前 fail closed（INFRA_ERROR、`HARNESS_SUITE_INFRA_ERROR`，notes 記 runner not delivered (5B-3)），寫出報告，不執行任何命令；`tests/fakes_suites.py` 的 Git 快照、seed 與執行工具身分 patch、小分母 fixture；ab_diff 新增 `collect_side_findings`；T15 交接第 1 個測試的 l1.5 版本 |
+| T6-2 | 5B-3 合併後另開 | 移除上述 l2／l3 防線；補 l2／l3 執行序（`render_argv`、activate／deactivate、`capture_pre_stop`）；測試表標「T6-2」的各項；長跑分支與 T15 交接第 2、3 個測試 |
+
+本段其餘標「2026-12-02 裁決第 N 項」的條文，都指同一份裁決（編排者裁決「T6（ab_runner）設計對照」，15 項全部採用建議方案）的第 N 項；依 OD-112，擁有者可推翻。
+
 **OD-113 移植驗收（M2／整合契約 2、3、5）**：T6／T7B 先對齊 `diff_l15` 的實際參數與欄位，再驗完整映射；以最後候選 CLI 製 A 包並核對 SHA／相容。一般 Stage 3 P0P1 remote 只執行非長跑路徑，不登記候選長跑、不產生長跑出口；歷史／另核准長跑的 registration 才走外部受控帳本，原歷史不變、工具樹重驗不漂移。所有 FAIL 及擾動輪照實保存，不能用後輪 PASS 抵銷。
 
 **T15 交接：帳本檢查點**（owner：gb10 的 Claude session，與本 Task 實作責任相同；依 2026-11-29 T15 威脅模型追認的條件 2）
@@ -1971,13 +1980,22 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
   - `test_stage3_nonlongrun_never_registers_longrun`（上表既有）：另外斷言 run context 沒有建立或開啟候選帳本與檢查點。
   - `test_run_context_pins_offcheckout_od09_checkpoint`：帳本或檢查點位於 checkout 內、缺檢查點、後綴不符時，在 A 之前拒絕；位置合法時固定寫入 run context，複驗不換位置。
   - `test_longrun_registration_advances_run_context_checkpoint`：歷史長跑或另經核准的長跑分支登記後，run context 保存的檢查點等於 P2 回傳值；以舊檢查點重登會被拒收，且帳本 bytes 不變。
+- **分配（2026-12-02 裁決第 11 項）**：
+  - candidate context 只有七個欄位，產生端拒收多餘欄位，不能夾帶帳本路徑；長跑只存在於 l3，T6-1 到不了長跑分支。
+  - T6-1 只交付 `test_stage3_nonlongrun_never_registers_longrun` 的 l1.5 版本：`od09_freeze` 的六個公開入口（`check_frozen_before`、`register_candidate_start`、`read_candidate_checkpoint`、`read_candidate_ledger`、`init_candidate_ledger`、`capture_candidate_path_snapshots`）呼叫次數為零；out_dir 下沒有帳本後綴與檢查點後綴的檔案；P2 帳本 bytes、假 repo 的 acceptance 檔與 `tools/stage3` 樹摘要前後相同。`ab_runner` 不在模組層 import `realhw`，長跑分支在 T6-2 才 lazy import。
+  - T6-2 以 `run_ab` 的 keyword-only 參數 `longrun_ledger`、`longrun_checkpoint` 定義長跑輸入：兩者都必須在 repo_root 之外、後綴正確且檔案存在，驗證後寫入 out_dir 內的長跑 context 檔並固定，複驗不換位置。另兩個固定名稱測試與 l3 版本的非長跑測試隨 T6-2 交付。
 
 **Files:**
 - Create: `tools/stage3/ab_runner.py`
+- Modify（T6-1，PR 本文逐一列出理由）：
+  - `tests/fakes_suites.py`：Git 快照、`AbEnv.frozen_checks()`、`ab_env(denominator=...)` 小分母 fixture、`layer_manifest`（2026-12-02 裁決第 2 項）；
+  - `tools/stage3/ab_diff.py`：新增公開的 `collect_side_findings`（第 3、4 項），只重用既有的 `_load_side` 與 `_collect_failures_and_safety`，不改 `diff_l15` 的語意；
+  - `tests/test_stage3_ab_diff.py`：`collect_side_findings` 的紅燈測試。
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_ab_runner.py: {class: core_portable, resources: [memory_only]}`）
 - Test: `tests/test_stage3_ab_runner.py`
 
-**Interfaces — Consumes:** Task 3、4、5、5B、7、7B；P2 Task 16 `realhw.acceptance.od09_freeze.{check_frozen_before, register_candidate_start, Od09Error}`（R4-F2：凍結工具屬 Stage 0，本 Task 只呼叫）。
+**Interfaces — Consumes:** Task 3、4、5、5B、7、7B（含 T6-1 新增的 `ab_diff.collect_side_findings`）；P2 Task 16 `realhw.acceptance.od09_freeze.{check_frozen_before, register_candidate_start, Od09Error}`（R4-F2：凍結工具屬 Stage 0，本 Task 只呼叫；T6-1 不呼叫）。
+**以模組屬性呼叫（測試 monkeypatch 的接點，L-06）**：`ab_manifest.load_manifest`／`verify_frozen`／`bundle_tree_sha256`／`runtime_tree_sha256`／`required_cases`、`dut_state.fresh_instance`／`verify_clean`／`cleanup_instance`、`suites.run_side`／`verify_run_identity`／`release_match_paths`、`release_check.boot_ticks_now`／`snapshot_from_endpoints`／`capture_pre_stop`／`verify_released`、`ab_diff.diff_l15`／`collect_side_findings`／`safety_tokens`、`ab_verdict.combine`，以及本模組的 `_harness_identity`，一律以 `module.name(...)` 呼叫，不在 import 時綁定名稱。
 **共同輪次驗收（R3-01）**：T6 在執行前核對 manifest 凍結的 candidate_context，傳給 T5B 的每一個原始 runner；報告及原始逐案來源都記同一 context／SHA（A 側保留自身 artifact 身分）。最後 ab-report 頂層複製原始 context 並列入 files；只改外層 ID 而來源仍舊的報告不能被 T14B 接受。這個候選輪次與 `RoundResult.round` 的 A/B 順序輪數不同，兩者不得混用。
 **分母鎖驗收（R4-01）**：T5B 每個 runner 的必要案例取 manifest 凍結的逐出口 ID 鎖，context 的鎖 SHA 須一致；T6 的 ab-report 記同 SHA，未涵蓋 remote／native 或只改 family 縮減的集合不能 PASS。此接線在 M2 自有原始報告 fixture 驗證，完整 ingest 串接仍由 M4 T14B 承接。
 **原始輸出邊界（R9-02）**：實際執行的 `out_dir` 及 T5B 各 runner 的 `report_dir` 均置於擁有者可控的非公開位置；完整報告樹、WAL／wire、CLI 輸出、log 與原始附件在該處保存並計算 hash。公開根只收依 §0.4 檢查的 manifest／去識別摘要／hash，不因彩排使用隔離索引而允許公開原件；測試暫存目錄的合成 fixture 不作真實資料公開授權。
@@ -1993,7 +2011,7 @@ class SideResult:
     suite: SuiteRun | None              # 未執行為 None
     identity_violations: tuple[str, ...]
     report_dir: Path
-    clean_violations: tuple[str, ...]
+    clean_violations: tuple[str, ...]   # 報告依層別寫成 instance_fresh_violations（l1.5）／dut_clean_violations（l2、l3）
     pre_stop: PreStopSnapshot | None
     release: ReleaseResult | None
     cleanup_violations: tuple[str, ...]
@@ -2016,17 +2034,49 @@ class AbRunResult:
     sides: tuple[SideResult, ...]
     rounds: tuple[RoundResult, ...]
     report_path: Path
+@dataclass(frozen=True)
+class HarnessIdentity:                  # 2026-12-02 裁決第 10 項
+    platform: str                       # "posix" | "nt"
+    euid: int | None                    # 讀不到為 None
+    cap_eff: int | None                 # /proc/self/status 的 CapEff（十六進位轉整數）；讀不到為 None
+def _harness_identity() -> HarnessIdentity  # 測試 monkeypatch 的唯一接點；判斷只看回傳值，不直接看 os.name
 def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner = run_cmd, spawn: Spawner = proc.spawn,
            probe: ReleaseProbe | None = None, clock: Callable[[], float] = time.monotonic,
-           sleep: Callable[[float], None] = time.sleep, now: Callable[[], str] = jsonio.utc_now_iso) -> AbRunResult
+           sleep: Callable[[float], None] = time.sleep, now: Callable[[], str] = jsonio.utc_now_iso,
+           trusted_pair_map: Mapping[str, Any] | None = None) -> AbRunResult
+# 第 6 項：trusted_pair_map 原樣傳給 load_manifest 與每一次 verify_frozen；probe=None 時解析成 release_check.default_probe()，
+# 同一個 probe 傳給 run_side 與 verify_released；clock 同時傳給 run_side（L-05，正式執行仍為單調時鐘）。
+
+# tools/stage3/ab_diff.py（T6-1 新增，第 3、4 項）
+def collect_side_findings(report_dir: Path, *, side: str, required_case_ids: set[str],
+                          round: int | None = None, report_ref: str | None = None) -> dict[str, list]
+# 回傳 {"failures", "unverified_failures", "safety_violations"}，以 _load_side 加 _collect_failures_and_safety 實作，
+# 不需要另一側報告。side="b" 的 failures 與 diff_l15 的 product_failures 逐筆相同；side="a" 對應 baseline_failures；
+# safety_violations 與 safety_tokens(report_dir, side.upper()) 相同。round 與 report_ref 必須同時提供或同時省略：
+# 提供時每筆 failures／unverified_failures 另加這兩鍵（round 為正整數，report_ref 為相對 out_dir 的路徑）。
+# side 不是 "a"／"b"、required_case_ids 不是非空字串集合，或上述參數不合法 → HarnessError("HARNESS_COMPARATOR_ERROR")。
 ```
 
 **執行序（逐字實作；任何 abort 都寫出 `out_dir/ab-report.json` 後回傳）：**
 
 1. `m = load_manifest(manifest_path, repo_root=repo_root)`；`out_dir.mkdir(parents=True, exist_ok=False)`（已存在 → `HARNESS_MANIFEST_INVALID`，避免覆寫舊證據）。載入與後續 `verify_frozen` 必須使用同一個 `repo_root`；不傳根目錄會綁定執行模組所在 checkout，之後會被 fail closed 拒絕。
+   - **順序與 out_dir 防線（2026-12-01 Task 5 威脅模型前提；2026-12-02 裁決第 15 項、L-04）**：先 load，再處理 out_dir。out_dir 解析後位於 repo_root 之內（R9-02 的非公開位置防線），或已經存在 → 直接拋 `HarnessError("HARNESS_MANIFEST_INVALID")`，不建立 out_dir、不寫報告、不執行任何命令；load 失敗時同樣原樣拋出。其餘 abort 一律寫出報告。POSIX 以 0700 建立 out_dir。run 開始時取一次 `dict(os.environ)` 快照，作為每側 `fresh_instance` 的 `base_env`。
+   - **層別防線（第 1 項，T6-1）**：`m.layer` 為 l2 或 l3 → verdict `INFRA_ERROR`、`HARNESS_SUITE_INFRA_ERROR`，報告頂層 notes 記 `layer <l2|l3> runner not delivered (5B-3)`；在 harness 身分檢查之前判定，不呼叫 `_harness_identity`、不取 not_before、不建立實例、不執行任何命令（含 git 與 docker）。T6-2 移除這條防線。
    - **harness 身分（2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 1 項）**：第 1 步之後、任何一側開跑前檢查。POSIX 上 harness 的 euid 為 0，或 /proc/self/status 的 `CapEff` 第 21 位（CAP_SYS_ADMIN）為 1，或能力資料讀不到時，verdict `INFRA_ERROR`、`HARNESS_RELEASE_UNCONFIRMED`，寫出 ab-report 後回傳。原因：root harness 讀不到 kernel thread 的 exe，`pids_by_exe` 回 None，leaked-daemon 恆為 unknown。5B 不重複這項檢查。`ROOT_DEVICE_PROBE_VERIFIED` 維持 False；日後若做 root 驗證，必須連同以 PF_KTHREAD 排除 kernel thread 一起做，並登錄為 Task 4 的行為變更。測試另加 `test_root_harness_refused_before_any_side`（注入 euid／CapEff；斷言 reason，且沒有任何 functest 呼叫）。
-   - **not_before（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項）**：harness 身分檢查通過後、A 側啟動任何程序之前，取一次 `not_before = release_check.boot_ticks_now()`。同一個值傳給兩側、各輪的 `snapshot_from_endpoints`／`capture_pre_stop`（keyword `not_before`）與 `suites.run_side`。回 None 時照傳，掃描不排除任何程序。
+     - **接點與時序（2026-12-02 裁決第 10 項）**：身分只由 `_harness_identity()` 取得；正式實作在 POSIX 讀 `os.geteuid()` 與 /proc/self/status 的 CapEff（複製 release_check 內同等的讀法，不呼叫 `PosixProbe` 的私有方法），Windows 回 `platform="nt"`。檢查在第 2 步 `verify_frozen` 之前，拒絕時不執行任何命令（含 git）、不取 not_before、不建立實例。
+     - **Windows（SPEC-GAP）**：不適用，放行；報告記 `checked: false`。是否要求非系統管理員權杖列為 SPEC-GAP，於 5B-4 評估；評估時一併處理 WSL interop 啟動的 Windows 程序以系統管理員權限執行的情況。
+     - **不擴大能力清單（L-10）**：其他 capability 只會讓釋放檢查稍後判 unknown、走 INFRA，不會誤放行。
+     - 報告頂層 `harness_identity` 為 `{"platform", "checked", "euid", "cap_eff"}`（`cap_eff` 為整數或 null）。
+   - **not_before（2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項）**：harness 身分檢查通過後、A 側啟動任何程序之前，取一次 `not_before = release_check.boot_ticks_now()`。同一個值傳給兩側、各輪的 `snapshot_from_endpoints`／`capture_pre_stop`（keyword `not_before`）與 `suites.run_side`。回 None 時照傳，掃描不排除任何程序。整個 run 只取一次，報告頂層記 `not_before`。
 2. `violations = verify_frozen(m, repo_root=repo_root, run=run)`；非空 → verdict `INFRA_ERROR`，reason 依第一筆違規類別：案例涵蓋類 → `HARNESS_CASE_SET_INCOMPLETE`、授權類 → `HARNESS_AUTHORIZATION_MISSING`、其他 → `HARNESS_MANIFEST_DRIFT`；此時**不得**執行任何 `activate`、suite、`cli` 命令。通過後對兩側各記一次受測內容指紋（R3-F2）：`trees[label] = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir)}`；拋 `HARNESS_ARTIFACT_MISMATCH`（非一般檔）→ `INFRA_ERROR`、`HARNESS_MANIFEST_DRIFT`，同樣不執行任何命令。
+   - **tool_revision（2026-12-02 裁決第 6 項）**：本步呼叫 `verify_frozen` 前，以 `run(["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"])` 取一次 HEAD（格式同 `ab_manifest._tool_revision_for_checks`），之後每一次 `verify_frozen` 都以 `tool_revision=` 固定傳入，報告的 `tool_revision` 也用同一值；取不到時照常傳 None，由 `verify_frozen` 回報 `tool revision unavailable`。`trusted_pair_map` 原樣傳入。
+   - **違規分類（第 8 項）**：只看第一筆違規的前綴；本步以外（第 5.1 步）的任何違規一律 `HARNESS_MANIFEST_DRIFT`。
+
+     | 第一筆違規的前綴 | reason |
+     |---|---|
+     | required case missing:、unknown case:、invariant not covered:、required cases invalid:、required cases lock sha256 mismatch: | `HARNESS_CASE_SET_INCOMPLETE` |
+     | destructive case without authorization:、authorization board not in dut:、windows com0com instance without test_device_allowlist | `HARNESS_AUTHORIZATION_MISSING` |
+     | 其他（含 case_list／tool tree／docker digest／trusted pair map） | `HARNESS_MANIFEST_DRIFT` |
 3. Stage 3 非長跑（含 P0＋P1＋remote）不呼叫候選長跑 registration。只有歷史／未來另經裁決的長跑路徑，才先核對 acceptance 已凍結，並在第一次 B 前向 §0.4-2 的受控外部帳本登記一次；run context 固定帳本與歷史錨點，複驗不重複，登記失敗不啟動 B。不得替 1.0.0 恢復已撤銷的長跑 item。
 4. `rounds = [("A","B")] + ([("B","A")] if m.reverify.enabled else [])`。複驗是否執行在 manifest 預先決定，不看第一輪結果。
 5. 每輪每側依序 `_run_side(label)`：
@@ -2036,13 +2086,23 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
    4. `clean = dut_state.verify_clean(...)`；非空 → `HARNESS_DUT_NOT_CLEAN`。T5 交接（2026-12-01 裁決第 1、8 項）：l1.5 的結果只是實例新鮮度自檢，報告欄位用 `instance_fresh` 之類的名稱，不得寫成「DUT 乾淨」；l2／l3 呼叫時以 `state_dir=` 傳入該側 testbed 的 `state_dir`。
    5. 無 abort 時 `suite = suites.run_side(m, side, inst, ...)`（L3 的監管檢查在 adapter 內，失敗回 `HARNESS_FAILURE_RETENTION_UNVERIFIED`）；`identity_violations = suites.verify_run_identity(m, side, suite, expected_trees=trees[label])`，非空 → `abort_code = "HARNESS_ARTIFACT_MISMATCH"`（兩側都跑到預設 Python 基線屬此類；suite 實際執行的安裝含旁載檔而與第 2 步凍結 tree 不同亦屬此類，R5-F4）。
    6. 不論前面成敗（`try/finally`）：`l1.5` → `pre = snapshot_from_endpoints(inst.report_dir/"endpoints.json", m.release, match_paths=suites.release_match_paths(m, side))`（缺檔時 Task 4 記為 evidence gap，該側 endpoint 為 unknown，不放行；2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 3 項）；`l2`／`l3` → `pre = capture_pre_stop(...)` 後執行 `deactivate_argv`；`rel = verify_released(pre, m.release, ...)`；`cleanup = dut_state.cleanup_instance(inst)`。
+      - **釋放檢查拋例外（2026-12-02 裁決第 7 項）**：`snapshot_from_endpoints`、`capture_pre_stop` 或 `verify_released` 拋 `HarnessError` 時，合成 `ReleaseResult(released=False, checks=(), elapsed_s=0.0)`，報告該側 release 物件另加 `error`（HarnessError 的 detail）；照常執行 `cleanup_instance`。
    7. `rel.released is False` 或 `cleanup` 非空 → `abort_code = "HARNESS_RELEASE_UNCONFIRMED"`（若已有 abort_code，保留原碼並在 notes 加 `"release unconfirmed"`）。
    8. 有 `abort_code` → **不啟動下一側**、不跑比較；但已取得的產品結果不得遺失：若本輪 candidate 的身分已驗證且原始逐案證據已有依 T7 規則成立的產品 FAIL（即使 suite.status 因其他案失敗而為 INFRA_ERROR），或已驗證側的自身證據已有安全違規（L1.5 任一 `comparison.json.invariants[*].result == "FAIL"`；L3 `release-gate.json` 的 safety check FAIL），最終 verdict 為 `FAIL`、`reason_code` 為該 abort 碼、notes 加 `"aborted after product failure"`；否則 verdict `INFRA_ERROR`。
+      - **單側收集（2026-12-02 裁決第 3 項）**：以 `ab_diff.collect_side_findings(inst.report_dir, side=<小寫 label>, required_case_ids=…, round=…, report_ref=…)` 取得本側依 T7 規則成立的 FAIL 與安全違規，不需要同輪另一側報告（複驗第二輪 B 先跑時亦同）；只在 `identity_violations` 為空時採用。
+      - **記錄格式（第 4 項）**：product_failures 每筆為 T7 欄位（`side` 維持小寫、`case`、`source_ref`、`reason`）加 `round` 與 `report_ref`（實例報告目錄相對 out_dir 的路徑，例如第 1 輪 B 為 r1-B/report）；同一筆來源只記一次。測試以 `(case, source_ref, round)` 比對。
+      - **abort 與複驗（第 9 項）**：任何 abort（釋放未確認、漂移、身分不符、實例不乾淨等）停止整個 run，不啟動後續任何一側，也不跑複驗輪；殘留程序或資源會汙染後續側。一般 FAIL（無 abort）照常跑完第二輪。
    9. `KeyboardInterrupt`：仍完成第 6 步的停止與釋放驗證，verdict `ABORTED`、`HARNESS_ABORTED`（若已有第 8 步的產品 FAIL，verdict 仍為 `FAIL`），然後重新拋出。
 6. 每輪兩側完成後產生差分：先以 required_cases 取完整必要集合與 case_changes；`l1.5` → `ab_diff.diff_l15(a.report_dir, b.report_dir, registered=…, case_changes=…, required_case_ids=…, rules_path=…)`（與 T7B 簽章一致）；L2 或非長跑 L3 → 對 T5B 合併的原生逐案報告使用 T7 完整性／差異判定（非長跑 L3 的 diff.kind="cases"，不讀 release-gate）；只有歷史／另核准長跑才 `compare_l3` 讀兩個 release-gate。差分前先保存可歸屬的產品／安全失敗來源；差分丟 HarnessError 且無已成立 FAIL 時才 INFRA_ERROR／HARNESS_COMPARATOR_ERROR，否則仍 FAIL，並保留比較器錯誤與缺案診斷。此收集不依賴另一側完整或比較器成功，不以 run rc 單獨判產品 FAIL。
-7. `round.verdict, reason, notes = ab_verdict.combine(m.layer, a_status=a.suite.status, b_status=b.suite.status, diff=<第 6 步輸出>, registered=load_registered_changes(repo_root / m.allowed_differences.path))`；`required_case_ids, cases = ab_manifest.required_cases(m, repo_root=repo_root)`；`registered_case_changes` 為 `behavior_changes.yaml` 中 `scope=="both"` 條目的 `case_ids` 展開（case_id → change_id）。
-8. 最終 verdict：所有輪 PASS 才 PASS；否則依 `VERDICT_PRECEDENCE` 取最嚴重者（FAIL 不被 INFRA 遮蔽）。
+   - **T6-1 的實際接線**：差分前以 `ab_diff.collect_side_findings` 對已驗證身分的 B 側保全 FAIL 與安全違規（第 3、4 項）；`rules_path` 固定為 repo_root 下的 `contracts/ab_normalization.yaml`（contracts 樹已由 `verify_frozen` 錨定到 tool_revision，L-07）；`case_changes` 取 `ab_verdict.case_changes(path)`，不過濾 scope（2026-11-28 編排者裁決，L-08）。比較器拋 HarnessError 且本輪沒有已成立 FAIL → 本輪 `INFRA_ERROR`、`HARNESS_COMPARATOR_ERROR`；有已成立 FAIL → 本輪仍為 `FAIL`。兩種情況都把比較器錯誤文字記入本輪 notes。
+7. `round.verdict, reason, notes = ab_verdict.combine(m.layer, a_status=a.suite.status, b_status=b.suite.status, diff=<第 6 步輸出>, registered=ab_verdict.load_registered_changes(repo_root / m.allowed_differences.path))`；`required_case_ids, cases = ab_manifest.required_cases(m, repo_root=repo_root)`；case_changes 依 2026-11-28 編排者裁決取 `ab_verdict.case_changes(path)`，不過濾 scope（L-08：原文「`scope=="both"` 條目展開」作廢）。
+8. 最終 verdict：所有輪 PASS 才 PASS；否則依 `VERDICT_PRECEDENCE` 取最嚴重者（FAIL 不被 INFRA 遮蔽）。最終 reason_code 取 verdict 最嚴重的那一輪；同級時取最早的一輪（L-09）。
 9. 寫 `ab-report.json`（`dumps_report`），鍵：`ab_manifest_sha256`、`run_id`、`layer`、`platform`、`stage`、`contract_revision`、`case_list_sha256`、`case_lock_sha256`、`required_cases_sha256`（Stage 3 取 manifest 凍結鎖 SHA）、`required_case_set`、`case_ids`、`product_failures`／`safety_violations`（含 abort／比較器失敗前保全的來源及完整性診斷）、`tools`（每項 path 與 sha256／tree_sha256）、`tool_revision`（`git rev-parse HEAD`）、`tools_stage3_tree_sha256`、`dut`（kind、transport、com_pair、image、image_digest、boards）、`authorization`、`endpoint`、`host`（`platform.platform()`、`platform.machine()`、hostname 的 sha256 前 16 hex）、`sides`（每側：`label`、`role`、`release_manifest_sha256`（artifact 身分）、`runtime_digest`、`bundle_tree_sha256`、`runtime_tree_sha256`（第 2 步記錄、第 5.1 步與釋放後皆已核對不變的實際受測內容指紋，R3-F2；Task 14B ingest 以它核對 target）、`cli_exe` realpath、`cli_sha256`（實算）、`daemon_exe` realpath、`daemon_sha256`（實算）、`bundle_version`、`daemon_status_version`（suite 期間觀測）、`suite.status`、`suite.rc`、`suite.identity`、`identity_violations`、`clean_violations`、`release.released`、`release.checks`、`cleanup_violations`）、`rounds`、`verdict`、`reason_code`、`started_at`、`finished_at`。鍵名一律 snake_case，報告與測試使用同一鍵 `release_manifest_sha256`。
+   - **補鍵與命名（2026-12-02 裁決第 5 項）**：
+     - 頂層加 `stage3_context`（`{"sha256", "context"}`，取 manifest 凍結的 candidate context 原檔 SHA 與內容，R3-01）、`files`（out_dir 內原始檔清單，每筆 `{"path", "sha256"}`，path 為相對 out_dir 的 POSIX 路徑；至少含 candidate context 原檔複本與各側報告目錄的 endpoints 檔，每輪差分另存檔時一併列入，L-12）、`not_before`、`harness_identity`、`notes`（run 層級診斷，L-09）。
+     - 每側加 `round`。上列 `clean_violations` 依層別改名：l1.5 為 `instance_fresh_violations`（T5 裁決第 1、8 項），l2／l3 為 `dut_clean_violations`。每側 release 物件在第 5.6 步拋例外時另有 `error`。
+     - `tool_revision` 取第 2 步的同一值（第 6 項）；`tools_stage3_tree_sha256` 取 `m.tools` 中 path 為 tools/stage3 的 FrozenTree 摘要，`verify_frozen` 已核對它與執行中 import 快照、磁碟樹三者一致（L-11）。
+   - **SPEC-GAP（第 12 項）**：L1.5 的 bridge runner 沒有產生 `daemon_status_version` 的來源；l1.5 一律記 null，報告頂層 notes 記 daemon_status_version not observed by bridge runner。L2／L3 由 5B-3 提供。
 
 **Steps:**
 
@@ -2052,50 +2112,72 @@ def run_ab(manifest_path: Path, *, out_dir: Path, repo_root: Path, run: Runner =
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
 import fakes_suites
 import stage3_fakes as fakes
-from tools.stage3 import ab_runner
+from tools.stage3 import ab_runner, release_check
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
+NON_ROOT = ab_runner.HarnessIdentity(platform="posix", euid=1000, cap_eff=0)
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_harness(monkeypatch):
+    # 第 10 項：harness 身分與 boot ticks 一律注入，Linux 與 Windows CI 結果相同。
+    monkeypatch.setattr(ab_runner, "_harness_identity", lambda: NON_ROOT)
+    monkeypatch.setattr(release_check, "boot_ticks_now", lambda: 123456)
+
+
+def _env(tmp_path, **kwargs):
+    # 第 2 項：分母只在假 repo 縮小；單輪測試關閉複驗（範本預設開啟）。
+    return fakes_suites.ab_env(tmp_path, denominator="fixture-small", **{"reverify.enabled": False, **kwargs})
+
 
 def _run(tmp_path, env, probe, clock):
-    return ab_runner.run_ab(env.manifest, out_dir=tmp_path / "out", repo_root=env.repo, run=env.runner,
-                            spawn=env.runner.spawn, probe=probe, clock=clock.now, sleep=clock.sleep, now=clock.iso)
+    with env.frozen_checks():   # 第 2 項：seed 讀取與執行中工具身分只在 context 內 patch
+        return ab_runner.run_ab(env.manifest, out_dir=tmp_path / "out", repo_root=env.repo, run=env.runner,
+                                spawn=env.runner.spawn, probe=probe, clock=clock.now, sleep=clock.sleep, now=clock.iso)
+
+
+def _key(path):
+    return os.path.realpath(str(path))   # L-02：釋放快照以 realpath 作鍵
 
 
 def test_happy_path_order(tmp_path):
-    env = fakes_suites.ab_env(tmp_path)
+    env = _env(tmp_path)
     res = _run(tmp_path, env, fakes.FakeProbe(), fakes.FakeClock())
     assert res.verdict == "PASS"
-    seq = [(c["kind"], c["side"]) for c in env.recorded() if c["kind"] == "functest"]
-    assert seq == [("functest", "A"), ("functest", "B")]
+    sides = [c["side"] for c in env.recorded() if c["kind"] == "functest"]
+    n = len(env.m.case_ids)
+    assert sides == ["A"] * n + ["B"] * n   # L-01：func-test 逐案呼叫
     a_env = [c["env"] for c in env.recorded() if c["kind"] == "functest"][0]
     assert a_env["SERIALWRAP_DAEMON_EXE"] == str(env.m.sides[0].daemon_exe)
 
 
 def test_b_not_started_when_a_release_unconfirmed(tmp_path):
-    env = fakes_suites.ab_env(tmp_path)
-    probe = fakes.FakeProbe(by_exe={str(env.m.sides[0].daemon_exe): [(env.a_daemon_pid,)]})
+    env = _env(tmp_path)
+    probe = fakes.FakeProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(env.a_daemon_pid,)]})
     res = _run(tmp_path, env, probe, fakes.FakeClock())
     assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
-    assert [c["side"] for c in env.recorded() if c["kind"] == "functest"] == ["A"]
+    sides = [c["side"] for c in env.recorded() if c["kind"] == "functest"]
+    assert sides and set(sides) == {"A"}
     report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
     assert report["verdict"] == "INFRA_ERROR"
     assert report["sides"][0]["release"]["released"] is False
 
 
 def test_both_sides_on_default_python_rejected(tmp_path):
-    env = fakes_suites.ab_env(tmp_path, functest_identity="python_default")
+    env = _env(tmp_path, functest_identity="python_default")
     res = _run(tmp_path, env, fakes.FakeProbe(), fakes.FakeClock())
     assert res.reason_code == "HARNESS_ARTIFACT_MISMATCH"
 
 
 def test_manifest_drift_runs_nothing(tmp_path):
-    env = fakes_suites.ab_env(tmp_path)
+    env = _env(tmp_path)
     p = env.repo / "tests" / "acceptance" / "cases.yaml"
     p.write_text(p.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
     res = _run(tmp_path, env, fakes.FakeProbe(), fakes.FakeClock())
@@ -2104,8 +2186,8 @@ def test_manifest_drift_runs_nothing(tmp_path):
 
 
 def test_b_product_fail_survives_release_unknown(tmp_path):
-    env = fakes_suites.ab_env(tmp_path, b_functest_rc=1, b_product_fail_rounds=(1,))
-    probe = fakes.FakeProbe(by_exe={str(env.m.sides[1].daemon_exe): [None]})
+    env = _env(tmp_path, b_functest_rc=1, b_product_fail_rounds=(1,))
+    probe = fakes.FakeProbe(by_exe={_key(env.m.sides[1].daemon_exe): [None]})
     res = _run(tmp_path, env, probe, fakes.FakeClock())
     assert res.verdict == "FAIL" and res.reason_code == "HARNESS_RELEASE_UNCONFIRMED"
     report = json.loads(res.report_path.read_text(encoding="utf-8"))
@@ -2113,8 +2195,9 @@ def test_b_product_fail_survives_release_unknown(tmp_path):
     assert b.identity_violations == ()
     expected = env.failure_sources("B", 1)
     assert expected
-    for failure in expected:
-        assert failure in report["product_failures"]
+    recorded = {(r["case"], r["source_ref"], r["round"]) for r in report["product_failures"] if r["side"] == "b"}
+    for failure in expected:   # M-01：fixture 的 side 是大寫標籤，T7 記錄是小寫 b，改比 (case, source_ref, round)
+        assert (failure["case"], failure["source_ref"], 1) in recorded
         assert failure["case"] in env.m.case_ids
         source = b.report_dir / failure["source_ref"]
         assert source.is_file()
@@ -2123,8 +2206,8 @@ def test_b_product_fail_survives_release_unknown(tmp_path):
 
 @pytest.mark.parametrize("release_unknown", [False, True])
 def test_b_rc1_without_product_evidence_is_infra(tmp_path, release_unknown):
-    env = fakes_suites.ab_env(tmp_path, b_functest_rc=1)  # 原始逐案報告完整 PASS，不隱含產品 FAIL
-    probe = fakes.FakeProbe(by_exe={str(env.m.sides[1].daemon_exe): [None]}) if release_unknown else fakes.FakeProbe()
+    env = _env(tmp_path, b_functest_rc=1)  # 原始逐案報告完整 PASS，不隱含產品 FAIL
+    probe = fakes.FakeProbe(by_exe={_key(env.m.sides[1].daemon_exe): [None]}) if release_unknown else fakes.FakeProbe()
     res = _run(tmp_path, env, probe, fakes.FakeClock())
     assert res.verdict == "INFRA_ERROR"
     assert res.reason_code == ("HARNESS_RELEASE_UNCONFIRMED" if release_unknown else "HARNESS_SUITE_INFRA_ERROR")
@@ -2134,7 +2217,7 @@ def test_b_rc1_without_product_evidence_is_infra(tmp_path, release_unknown):
 
 
 def test_release_checked_even_when_suite_raises(tmp_path):
-    env = fakes_suites.ab_env(tmp_path)
+    env = _env(tmp_path)
     env.runner.raise_on("functest:", RuntimeError("boom"))
     res = _run(tmp_path, env, fakes.FakeProbe(), fakes.FakeClock())
     assert res.sides[0].release is not None
@@ -2143,7 +2226,13 @@ def test_release_checked_even_when_suite_raises(tmp_path):
 
 （`fakes_suites.ab_env` 由 Task 5B 提供：建 manifest、`RecordingRunner`，並以 `on("functest:", …)` 依 env 中的 artifact 寫出報告樹；`functest_identity="python_default"` 時不論 env 一律寫 Python 基線身分。程序 rc 與 `b_product_fail_rounds` 獨立；只有明示失敗輪次才建立可歸屬 B 的逐案 FAIL 原始檔。上述來源與身分斷言也適用下表全部產品 FAIL 案例，不能只斷言最後 verdict。）
 
-其餘：
+（T6-1 對 `fakes_suites` 的補強，2026-12-02 裁決第 2 項：
+- **Git 快照**：`ab_env` 建好後，以當下假 repo 的全部位元組作為 index 與 tool_revision（`fakes_suites.TOOL_REVISION`）的內容；`SuitesRunner` 照常記錄 git 呼叫（kind 為 git），回應改由快照產生。模擬規則與 T3 測試的私有 helper 相同。
+- **`env.frozen_checks()`**：只在 context 內 patch T1 的 seed 讀取器與 T3 的執行中工具身分（指向假 repo 的 tools/stage3）；離開即還原，不影響其他測試檔。
+- **`ab_env(denominator="fixture-small")`**：只在假 repo 內把不在 `SMALL_DENOMINATOR_CASES` 的 L1.5 必要案改為 conditional，兩份 cases.yaml、兩份 cases.lock.json、source-manifest 與 T1 分母鎖同步改寫；Linux L1.5 分母變成 5 案（`BRIDGE_CASES` 加上涵蓋 L1.5／linux 六個 invariant 的最小 bridge 子集 `INVARIANT_COVER_CASES`）。預設 `"full"`，5B-1 測試語意不變。依 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 4 項，產品碼不得有任何縮小分母的路徑；2026-12-02 裁決第 2 項重申，小分母只存在於假 repo。
+- **`layer_manifest(repo, layer=…)`**：只供 T6-1 的 l2／l3 fail closed 測試建立 manifest；l2／l3 的 `ab_env` 仍屬 5B-3。）
+
+其餘（「T6-2」欄標示移到 T6-2 的項目；其餘都在 T6-1）：
 
 | 測試名 | 設定 | 斷言 |
 |---|---|---|
@@ -2155,19 +2244,40 @@ def test_release_checked_even_when_suite_raises(tmp_path):
 | `test_drift_between_sides_aborts_b` | A 執行期間（`on` effect）改寫 B 的 `bin/serialwrapd` | `reason_code == "HARNESS_MANIFEST_DRIFT"`、無 B functest |
 | `test_sideload_between_sides_aborts_b`（R3-F2） | A 執行期間（`on` effect）在 B 的 bundle 新增未列於 manifest 的 `bin/version.dll`（manifest 不動，`verify_frozen` 仍為 `[]`） | `reason_code == "HARNESS_MANIFEST_DRIFT"`、無 B functest、`verdict != "PASS"` |
 | `test_trimmed_case_ids_refused` | `case_ids` 少一個必要案例 | `reason_code == "HARNESS_CASE_SET_INCOMPLETE"`、無任何 functest |
-| `test_historical_longrun_od09_not_frozen_refuses_before_a` | 明示 `acceptance_state="historical-deferred"`，在隔離假 repo 準備合法 deferred 複本後才計算 manifest SHA；使用仍合法的 Stage 1B／2.4 歷史長跑 item，不恢復 S3 長跑 ID | `HARNESS_OD09_NOT_FROZEN`、無 activate／suite；正式 YAML／歷史帳本 bytes 不變，另建 current fixture 仍 frozen；Stage 3 非長跑另驗不觸發此長跑分支 |
-| `test_stage3_nonlongrun_never_registers_longrun` | Stage 3 `tier="p0,p1,remote"`；記錄 registration 呼叫及 frozen tree 前後 hash | registration 為零、工具樹不變，完整 required 集合仍被檢查；歷史／另核准長跑的外部帳本 A→登記→重驗→B、併發及拒絕分支另參數化 |
-| `test_l3_supervisor_present_refused` | `layer="l3"`、`cli:service status` 回已註冊 | `reason_code == "HARNESS_FAILURE_RETENTION_UNVERIFIED"`，A 仍執行停止與釋放驗證 |
-| `test_dut_not_clean_aborts_before_suite` | `layer="l2"`、`cli:session list` 回 COM1 ATTACHED | `reason_code == "HARNESS_DUT_NOT_CLEAN"`、無 testpilot 呼叫 |
+| `test_historical_longrun_od09_not_frozen_refuses_before_a`（T6-2） | 明示 `acceptance_state="historical-deferred"`，在隔離假 repo 準備合法 deferred 複本後才計算 manifest SHA；使用仍合法的 Stage 1B／2.4 歷史長跑 item，不恢復 S3 長跑 ID | `HARNESS_OD09_NOT_FROZEN`、無 activate／suite；正式 YAML／歷史帳本 bytes 不變，另建 current fixture 仍 frozen；Stage 3 非長跑另驗不觸發此長跑分支 |
+| `test_stage3_nonlongrun_never_registers_longrun` | Stage 3 `tier="p0,p1,remote"`；記錄 registration 呼叫及 frozen tree 前後 hash | registration 為零、工具樹不變，完整 required 集合仍被檢查；歷史／另核准長跑的外部帳本 A→登記→重驗→B、併發及拒絕分支另參數化。T6-1 只交付 l1.5 版本（斷言見上方「T15 交接」的分配），l3 版本與長跑參數化屬 T6-2 |
+| `test_l3_supervisor_present_refused`（T6-2） | `layer="l3"`、`cli:service status` 回已註冊 | `reason_code == "HARNESS_FAILURE_RETENTION_UNVERIFIED"`，A 仍執行停止與釋放驗證 |
+| `test_dut_not_clean_aborts_before_suite`（T6-2） | `layer="l2"`、`cli:session list` 回 COM1 ATTACHED | `reason_code == "HARNESS_DUT_NOT_CLEAN"`、無 testpilot 呼叫 |
 | `test_suite_rc_unknown_is_infra` | A functest rc=5 | 該側 `suite.status == "INFRA_ERROR"`、最終 `INFRA_ERROR` |
 | `test_out_dir_exists_refused` | 先建立 out 目錄 | `HarnessError.code == "HARNESS_MANIFEST_INVALID"` |
 | `test_side_env_propagated` | — | 所有 side 命令的 `side` 欄位非 None，B 的 `round` 為 `"1"` |
 | `test_report_records_identity` | — | `report["sides"][1]["release_manifest_sha256"] == m.sides[1].release_manifest.sha256`；`cli_sha256`、`daemon_sha256`、`runtime_digest`、`tool_revision`、`tools_stage3_tree_sha256`、`dut.transport` 存在；`report["sides"][1]["bundle_tree_sha256"] == ab_manifest.bundle_tree_sha256(m.sides[1].bundle_dir)`、`report["sides"][1]["runtime_tree_sha256"] == ab_manifest.runtime_tree_sha256(m.sides[1].bundle_dir)`（R3-F2） |
 | `test_keyboard_interrupt_still_releases` | functest 丟 `KeyboardInterrupt` | `pytest.raises(KeyboardInterrupt)`；之後 `ab-report.json` 存在且 verdict `ABORTED`，A 的釋放驗證已執行 |
 
-- [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_ab_runner.py` → Expected: FAIL（`ImportError`）。
-- [ ] **Step 3：實作**（luna）依執行序；依 P0 T14 在測試檔頭寫 `pytestmark`。
+T6-1 另加（2026-12-02 裁決，括號內為項次）：
+
+| 測試名 | 設定 | 斷言 |
+|---|---|---|
+| `test_root_harness_refused_before_any_side`（2026-12-01 T5B 裁決第 1 項） | 注入 euid=0、CapEff 第 21 位、euid 讀不到、CapEff 讀不到 | INFRA_ERROR、`HARNESS_RELEASE_UNCONFIRMED`；沒有任何命令（含 git）、未取 not_before、未建立實例；報告 `harness_identity.checked` 為 true |
+| `test_harness_identity_allowed_cases_run`（第 10 項） | POSIX 非 root 且只有其他 capability；Windows（`platform="nt"`） | PASS；`harness_identity.checked` 依序為 true、false |
+| `test_not_before_taken_once_and_propagated` | `boot_ticks_now` 回固定值或 None | 只呼叫一次；`suites.run_side` 與 `snapshot_from_endpoints` 每次收到同一值；probe 的每次掃描同值；報告頂層記錄 |
+| `test_l2_l3_fail_closed_before_any_command`（第 1 項） | `layer_manifest` 建 l2、l3 | INFRA_ERROR、`HARNESS_SUITE_INFRA_ERROR`；runner 與 probe 零呼叫；未呼叫 `_harness_identity`；未建立實例；notes 含 runner not delivered |
+| `test_out_dir_inside_repo_refused`、`test_out_dir_created_owner_only`（第 15 項） | out_dir 位於 repo_root 內；正常執行 | 前者拋 `HARNESS_MANIFEST_INVALID`、不建立目錄、零命令；後者在 POSIX 上 out_dir 沒有 group／other 權限 |
+| `test_release_harness_error_synthesizes_unreleased`（第 7 項） | `snapshot_from_endpoints` 或 `verify_released` 拋 HarnessError | INFRA_ERROR、`HARNESS_RELEASE_UNCONFIRMED`；A 的 release 為 released=False 且報告有 `error`；cleanup 照常；無 B functest |
+| `test_verify_frozen_violation_classification`（第 8 項） | 參數化第 2 步的違規清單，含前後順序互換 | 依第一筆前綴分類；無 functest、無實例 |
+| `test_frozen_violation_between_sides_is_drift`、`test_tree_hash_error_before_sides_is_drift` | 第 5.1 步才出現的違規；第 2 步樹摘要拋 `HARNESS_ARTIFACT_MISMATCH` | 都是 `HARNESS_MANIFEST_DRIFT`、無 functest |
+| `test_abort_stops_whole_run`（第 9 項） | 複驗開啟，第一輪 A 釋放未確認 | 只有第一輪 A 執行；`res.rounds` 只有第 1 輪 |
+| `test_keyboard_interrupt_after_product_fail_stays_fail` | 第一輪 B 產品 FAIL，第二輪 B 丟 KeyboardInterrupt | 重新拋出；報告 verdict FAIL，第 1 輪 product_failures 保留，第二輪 B 的釋放驗證已執行 |
+| `test_tool_revision_taken_once_and_inputs_forwarded`（第 6 項） | 傳入 `trusted_pair_map` | load 與三次 `verify_frozen` 都收到同一物件與同一 `tool_revision`；git 的 HEAD 查詢只有一次 |
+| `test_report_new_keys`（第 5、12 項） | — | `stage3_context`、`files`（相對路徑且 SHA 可核對，含 context 複本與兩側 endpoints 檔）、`not_before`、`harness_identity`、`notes`；每側 `round`、`instance_fresh_violations`（無 `clean_violations`）、`daemon_status_version` 為 null |
+| `test_verdict_precedence` | — | `VERDICT_PRECEDENCE` 與介面一致 |
+
+`tests/test_stage3_ab_diff.py` 另加 `collect_side_findings` 的紅燈（第 3、4 項）：與 `diff_l15` 的 product_failures、baseline_failures、unverified_failures 及 `safety_tokens` 逐筆相同；不需要另一側報告；不在必要集合的 FAIL 留在 unverified；`round`／`report_ref` 加註；不合法參數拋 `HARNESS_COMPARATOR_ERROR`。
+
+- [ ] **Step 2：Run** `python3 -m pytest -q tests/test_stage3_ab_runner.py` → Expected: FAIL（`ImportError`）。`tests/test_stage3_ab_diff.py` 只有新增的 `collect_side_findings` 測試失敗（`AttributeError`），其餘 T7B 測試照常通過。
+- [ ] **Step 3：實作**（luna）依執行序；依 P0 T14 在測試檔頭寫 `pytestmark`。時程依 2026-12-02 裁決第 14 項：codex 週額度已超過 Stage 3 上限，luna 實作與 terra 審查等 2026-12-07 額度重置後才執行；紅燈與 fixture 由 gb10 的 Claude session 先行。擁有者可改裁由 Claude 實作。
 - [ ] **Step 4：Run** 同上 → Expected: PASS。接著由編排者以 P2 func-test bridge 模式與 Linux 候選及同 CLI A 包實跑一次 Linux L1.5 A/B（manifest 範本 `tests/acceptance/examples/ab_manifest.l15.example.json` 的實際路徑僅填於非公開執行副本），完整彩排原始報告及附件存擁有者可控的非公開位置，保全原位元組及 SHA256；公開 `docs/rust-refactor/evidence/rehearsal/stage3-ab/<run_id>/` 只放依 §0.4 檢查的 manifest／去識別摘要／hash，以不含機敏資訊的來源 ID、雙 hash 與保管／後續責任 ID 對應，不寫私有位置或帳號。M2 尚無 T14B，完成非公開報告保全與下列程序檢查即為本 Task 此步驗收，不要求 ingest。T14B 交付後，使用另設彩排 target／隔離索引補驗 ingest 串接，公開正向仍須先滿足 BO-P9-19 的替代驗證；結果照實記錄，無可信 FAIL 的公開拒收不寫 entry，可信受限 FAIL 依 T14 分支保全。不得把彩排 entry 登入正式索引或代替最後 RC 重跑，PR 描述只寫上述可公開來源 ID、hash 與責任歸屬。
+  - **時程（2026-12-02 裁決第 13 項）**：Linux L1.5 出口 85 案中有 57 案要等 5B-2 的 contract-blackbox runner，5B-2 合併前的彩排必然是 INFRA_ERROR。T6-1 合併後可先做一次程序彩排，結果照實記錄為 INFRA_ERROR，只驗收非公開保全與下列 R9-02 程序；T6 的正式驗收（本步與程序檢查）等 5B-2 合併後重跑一次。
 - [ ] **程序檢查（R9-02）**：編排者核對非公開彩排報告及遞迴附件與原始 hash 一致，逐項檢查公開彩排檔案及所有引用只含允許的 manifest／去識別摘要／hash；不得有原始 WAL、wire、log、stdout／stderr、整棵原始報告樹、私有位置或識別資訊。將來源 ID、核對 hash 與檢查責任 ID 記於 PR 驗收，確認後續隔離 ingest 的 BO-P9-19 前提未被省略；未通過此檢查不得完成 T6。
 - [ ] **Step 5：commit** `feat(stage3): 新增 Sequential A/B 執行器`。
 
