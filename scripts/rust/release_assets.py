@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
 from com0com_digest import digest_records
+from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES
 
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
 SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)$")
@@ -269,13 +270,16 @@ def _validate_windows_com0com_archive(archive: Path, *, version: str, manifest: 
         raise ReleaseValidationError(f"Windows com0com 元件 archive 無法讀取：{exc}") from exc
 
     required_members = {
+        root_prefix + f"optional/com0com/{name}" for name in COM0COM_REQUIRED_FILES
+    }
+    required_members.update(
         root_prefix + relative
         for relative in (
             "optional/com0com/LICENSE-GPLv2.txt",
             "optional/com0com/SOURCE.md",
             "optional/com0com/PROVENANCE.json",
         )
-    }
+    )
     missing = sorted(required_members - set(found))
     if missing:
         raise ReleaseValidationError(f"Windows com0com 元件缺少必要檔案：{missing}")

@@ -24,6 +24,15 @@ REQUIRED_FILES = (
 )
 
 
+def missing_bundle_payload(component_dir: Path) -> tuple[str, ...]:
+    """回報 bundle 元件根目錄缺少或以 symlink 提供的必要 payload 檔名。"""
+    return tuple(
+        name
+        for name in REQUIRED_FILES
+        if (component_dir / name).is_symlink() or not (component_dir / name).is_file()
+    )
+
+
 def _fail(message: str) -> "NoReturn":
     raise SystemExit(f"extract_com0com.py: {message}")
 

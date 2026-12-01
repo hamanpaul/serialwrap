@@ -33,15 +33,25 @@ TARGET = "x86_64-pc-windows-gnu"
 SHA256SUMS_LINE = re.compile(r"([0-9a-f]{64})  (.+)")
 
 
-def _com0com_component_sha256(manifest_dir: pathlib.Path) -> str:
-    """從相鄰工具載入共用摘要函式，支援 `python -I` 的正式建置呼叫。"""
-    module_path = pathlib.Path(__file__).with_name("com0com_digest.py")
-    spec = importlib.util.spec_from_file_location("_serialwrap_com0com_digest", module_path)
+def _load_adjacent_module(name: str):
+    """從相鄰腳本載入共用工具，支援 `python -I` 的正式建置呼叫。"""
+    module_path = pathlib.Path(__file__).with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"_serialwrap_{name}", module_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"無法載入 com0com 摘要工具：{module_path}")
+        raise ImportError(f"無法載入相鄰工具：{module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.com0com_component_sha256(manifest_dir, "optional/com0com/")
+    return module
+
+
+def _com0com_component_sha256(manifest_dir: pathlib.Path) -> str:
+    return _load_adjacent_module("com0com_digest").com0com_component_sha256(
+        manifest_dir, "optional/com0com/"
+    )
+
+
+def _missing_com0com_payload(component_dir: pathlib.Path) -> tuple[str, ...]:
+    return _load_adjacent_module("extract_com0com").missing_bundle_payload(component_dir)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -105,7 +115,7 @@ def _com0com_manifest_record(vdir: pathlib.Path, component_dir: pathlib.Path, he
 
 
 def _validate_com0com_record(vdir: pathlib.Path, component: object, errors: list[str]) -> None:
-    """檢查 com0com 的固定欄位、三份授權來源檔、元件摘要與 helper 摘要。"""
+    """檢查 com0com 固定欄位、必要 payload、授權來源檔與摘要。"""
     if not isinstance(component, dict):
         errors.append("manifest components.com0com 必須是物件")
         return
@@ -133,6 +143,9 @@ def _validate_com0com_record(vdir: pathlib.Path, component: object, errors: list
         path = vdir / relative
         if not path.is_file() or path.is_symlink():
             errors.append(f"com0com 元件缺少一般檔：{relative}")
+    missing_payload = _missing_com0com_payload(vdir / "optional" / "com0com")
+    if missing_payload:
+        errors.append("com0com 元件缺少必要 driver payload：" + ", ".join(missing_payload))
     declared_sha = component.get("sha256")
     if not isinstance(declared_sha, str) or re.fullmatch(r"[0-9a-f]{64}", declared_sha) is None:
         errors.append("com0com 元件 components.com0com.sha256 格式不符")
