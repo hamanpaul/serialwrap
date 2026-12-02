@@ -825,6 +825,28 @@ mod tests {
     }
 
     #[test]
+    fn bc22_daily_empty_regex_match_is_pending_not_a_candidate() {
+        let prompt_pattern = r"(?m)^";
+        let prompt = compile(prompt_pattern, PyFlags(0)).expect("empty-match prompt regex");
+        assert!(
+            regex_tail_prompt_candidate_range("", &prompt).is_none(),
+            "空字串的 zero-width match 不得成為尾端 prompt 候選"
+        );
+
+        let evaluator = CompletionEvaluator::new("printf X", &prompt, prompt_pattern);
+        let (evaluation, learned) = evaluator.evaluate_snapshot(
+            "printf X\r\nOUT\r\n",
+            CompletionHumanContext::new(false, 0, false),
+            false,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(evaluation, Evaluation::Pending);
+        assert_eq!(learned, None);
+    }
+
+    #[test]
     fn i294_r8_snapshot_evaluator_that_finishes_after_deadline_is_timed_out() {
         let clock = sw_pal::fakes::clock::FakeClock::new();
         let rx = RxShared::new(4096, clock.mono_ns());
@@ -1231,6 +1253,16 @@ mod tests {
 
     #[test]
     fn i294_long_rx_echo_search_is_bounded() {
+        let started = std::time::Instant::now();
+        i294_long_rx_echo_search_deterministic_cases();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "長 RX 完成判定超過寬鬆上限：{:?}",
+            started.elapsed()
+        );
+    }
+
+    fn i294_long_rx_echo_search_deterministic_cases() {
         let evaluator = evaluator("echo x", r"(?m)^root@t:.*# ");
         let long_line = format!("{}\nroot@t:/# ", "e".repeat(100_000));
         let (cleaned, source_ranges) = clean_text_with_source_ranges(&long_line);
@@ -1238,7 +1270,6 @@ mod tests {
         let input_chars = cleaned.chars().count();
         let line_count = cleaned.chars().filter(|ch| *ch == '\n').count() + 1;
         let mut metrics = EchoSearchMetrics::default();
-        let started = std::time::Instant::now();
         let _ = find_command_echo(
             &cleaned,
             "echo x",
@@ -1313,11 +1344,6 @@ mod tests {
             Evaluation::Uncertain {
                 stdout: "human residue".into()
             }
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "長 RX 完成判定超過寬鬆上限：{:?}",
-            started.elapsed()
         );
     }
 
@@ -1463,6 +1489,13 @@ mod tests {
             evaluator.evaluate("root@t:/# echo x\r\nx\r\nroot@t:/# ", false, false),
             Evaluation::Complete { stdout: "x".into() }
         );
+    }
+
+    #[test]
+    fn bc22_daily_row_057_long_rx_echo_search_work_bounds() {
+        i294_long_rx_echo_search_deterministic_cases();
+        i294_r8_ambiguous_fold_search_has_linear_work_bound();
+        i294_r9_direct_echo_search_has_linear_work_bound();
     }
 
 }

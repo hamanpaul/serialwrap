@@ -27,6 +27,9 @@ use crate::Mono;
 
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitHook = Arc<dyn Fn(&RxSnapshot) + Send + Sync>;
+
+#[cfg(feature = "test-fakes")]
+type SnapshotWaitDecisionHook = Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>;
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitEnterHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(feature = "test-fakes")]
@@ -545,6 +548,9 @@ pub struct RxShared {
     /// 測試交錯：predicate 已依 snapshot 完成評估、等待器尚未重取 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_evaluated_hook: Mutex<Option<SnapshotWaitHook>>,
+    /// 測試同步：在明確暴露 predicate 命中／未命中後，允許測試推進注入時鐘。
+    #[cfg(feature = "test-fakes")]
+    snapshot_wait_decision_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -839,6 +845,8 @@ impl RxShared {
             snapshot_wait_enter_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_evaluated_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            snapshot_wait_decision_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1934,6 +1942,17 @@ impl RxShared {
     ) {
         *self
             .snapshot_wait_evaluated_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_snapshot_wait_decision_hook_for_test(
+        &self,
+        hook: Option<SnapshotWaitDecisionHook>,
+    ) {
+        *self
+            .snapshot_wait_decision_hook
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
@@ -3523,6 +3542,14 @@ impl RxShared {
             let value = matches(&snapshot);
             #[cfg(feature = "test-fakes")]
             {
+                let decision_hook = self
+                    .snapshot_wait_decision_hook
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(hook) = decision_hook {
+                    hook(value.is_some(), &snapshot);
+                }
                 let evaluated_hook = self
                     .snapshot_wait_evaluated_hook
                     .lock()
