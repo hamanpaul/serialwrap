@@ -21,3 +21,5 @@ p289 的 3 個 rust_only `test_doctor_profile_template_fields_*` 移出 Python �
 i294 登記的 18 個 lib 單元測試 nodeid 少了 `sw_core::`／`sw_proto::` 段，在 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`（linux）改為 cargo 測試清單中的真實 nodeid；CI 的 `regen_lock --check --base` 逐名核准舊名移除。
 
 上述 3 個 rust_only doctor 測試改由新的 `p7_gate:rust-only-doctor-profile-template-fields`（linux）承擔：`scripts/rust/p7_gate.sh` 新增「Rust-only doctor profile template fields」列，以 Rust CLI／daemon 執行 `-m rust_only tests/contract_blackbox/test_cli_mgmt_doctor.py -k test_doctor_profile_template_fields`，`p7_gate_report.py` 列為必要列。
+
+`contracts/state_file.schema.json` 再依「契約跟著實作改」補上 Rust 0.5.1（BC-18／i281）實際寫出的其餘 alias 列欄位：session 列的 `device_by_id`、兩種列的 `active:false`、`conflicting_session_ids`、`conflicting_device_by_ids`，以及 by-id 列的 `source:"by_id"`；這些欄位 0.5.0 都還沒有。新增 Rust 測試以 alias set／assign、by-id alias、衝突與舊列停用的情境產生 state.json，逐欄確認有寫出並以 schema 驗證。
