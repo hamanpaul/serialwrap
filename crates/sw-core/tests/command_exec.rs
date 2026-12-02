@@ -10599,6 +10599,14 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     // Recover 首鍵等待（shutdown-cancellable regex 等待）起算期限後才遞增 regex_wait_checks；
     // 推進 FakeClock 前以此為同步點，避免期限在推進之後才起算而永不到期。
     let recover_regex_checks_before = h.rx.regex_wait_checks_for_test();
+    // ActorRig 的 FakeClock 為非 threaded 模式：regex 等待在 `wait_until_or_cancel` 內每約 5 ms 實時自行推進
+    // 10 ms，2 s 的首鍵等待約 1 s 實時就自行到期。測試執行緒在注入 boot_done 前被搶占約 1 s 時，首鍵等待在
+    // U-Boot quiet 解除前到期，Ctrl-D 被 quiet 拒絕、Recover 落到 auto-fallback 而不回覆（rc.2 Windows 並行
+    // 加壓重現）。自行推進每片都先取 `FakeClock::sleeps` 鎖再推進，測試持有該鎖即凍結自行推進，讓
+    //「FakeClock 停在原時刻、首鍵等待不會自行逾時」在整段情境內成立，直到測試自己推進時鐘；判準不變。
+    // 持鎖期間不得有其他執行緒需要 FakeClock 的 sleep：reader 只在 Data(0)／EOF 時 sleep（fake 不會發生），
+    // actor 與 TX writer 不 sleep。
+    let frozen_clock = h.clock.sleeps.lock().unwrap_or_else(|e| e.into_inner());
     let recover = h.request_async(SessionRequest::Recover {
         timeout_s: 2.0,
         force: false,
@@ -10630,7 +10638,9 @@ fn self_test_during_recover_after_boot_done_is_passive() {
         timeout_s: 2.0,
         strict_human_lock: false,
     });
-    let passive_reply = self_test.recv_timeout(Duration::from_secs(1));
+    // FakeClock 凍結時 Recover 不可能送出後續鍵，被動回覆是否先於 Ctrl-D 由凍結保證；
+    // 此處逾時只作安全網（被動回覆若改為等 Recover 結束，凍結期間永遠等不到而判失敗）。
+    let passive_reply = self_test.recv_timeout(Duration::from_secs(10));
     let after_self_test = (
         h.dev.tx_len(),
         h.dev.write_calls(),
@@ -10642,6 +10652,11 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     h.wait_for("Recover 首鍵等待已起算期限", |h| {
         h.rx.regex_wait_checks_for_test() > recover_regex_checks_before
     });
+    assert!(
+        !wal_tx_has(&h, b"\x04"),
+        "FakeClock 凍結期間 Recover 不得送出後續鍵 Ctrl-D"
+    );
+    drop(frozen_clock);
     h.advance(Duration::from_secs(2));
     let recovered = recover
         .recv_timeout(Duration::from_secs(5))

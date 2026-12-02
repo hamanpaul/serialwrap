@@ -16,6 +16,6 @@ handoff 證據目錄改在執行期決定基底：執行期 `CARGO_TARGET_TMPDIR
 
 issue 281 的 alias.list JSON Schema 驗證器改由 `SW_TEST_PYTHON` 指定直譯器（預設 `python3`），先探測能否匯入 jsonschema；不可用時回報「直譯器不可用」，不再誤報為 schema 不符。`win-runner.sh` 轉送 `SW_TEST_PYTHON`（WSL 路徑轉成 Windows 路徑）。
 
-`i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 與 `self_test_during_recover_after_boot_done_is_passive` 推進 FakeClock 前，改以 regex 等待已起算期限（`regex_wait_checks`）為同步點，不再於救援等待起算前推進而永不到期；判準與實時逾時不變。
+`i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 與 `self_test_during_recover_after_boot_done_is_passive` 推進 FakeClock 前，改以 regex 等待已起算期限（`regex_wait_checks`）為同步點，不再於救援等待起算前推進而永不到期；判準與實時逾時不變。`self_test_during_recover_after_boot_done_is_passive` 另有一個成因：ActorRig 的非 threaded FakeClock 會在 regex 等待內自行推進（約 1 s 實時就耗盡 2 s 首鍵等待），測試執行緒在注入 boot_done 前被搶占時首鍵等待在 U-Boot quiet 解除前到期、Ctrl-D 被拒而 Recover 不回覆；改為情境期間持有 `FakeClock::sleeps` 鎖凍結自行推進，到測試自己推進時鐘前才釋放，self-test 被動回覆的 1 s 實時上限改為安全網。推進時 actor Tick 觸發的 READY 再確認 reprobe 若晚於 Ctrl-D 才清 RX 視窗，Recover 仍會看不到 prompt；此交錯涉及產品 reprobe 與 READY recover 並行，未以測試修正，轉觀察。
 
 rc.2 第 2 類偶發失敗（測試時序問題、產品行為正確）只改測試的等待時機與條件，判準不變：`issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order` 釋放 writer 前改等 reader 已把部分 echo 後的 RX 行尾發布到 WAL 與 human console，不再以 fake 讀取計數當作 daemon 已處理。`i294_r19_timeout_submit_interleavings_preserve_pending` 的「決策後新 human submit 可在 timeout hook 釋放前入列」改為在 hook 仍卡住時等待入列事件（10 s 安全網，短於 hook 自身 30 s 的自行釋放），不再以 100 ms 實時上限判定。
