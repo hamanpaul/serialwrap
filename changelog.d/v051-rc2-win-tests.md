@@ -6,7 +6,7 @@ scope: tests
 
 `ServiceRig` 新增 `RigPathStyle`：預設仍為 POSIX；把真實暫存路徑寫進 YAML 的 issue 311／312 測試改用 `Native`，在 Windows 依 `ntpath` 解析 `C:\…` 的 agent log 目錄，不再被接到 `/fake/profiles` 之後。
 
-issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent log 預期內容改依 Python 文字模式（Windows `\r\n`）比對；事件規則完成的同步點另等 counter 寫回，避免下一筆 match 遇到同規則仍 busy 而被丟棄；over-1024 逐 byte echo 驗證改為不 sleep 的輪詢且記憶體出口到齊後才讀 agent log 檔，縮短觀測延遲、判準不變；此案例在 Windows 原生負載下仍會超過產品實時 5 秒的手動窗口而失敗，待裁決。
+issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent log 預期內容改依 Python 文字模式（Windows `\r\n`）比對；事件規則完成的同步點另等 counter 寫回，避免下一筆 match 遇到同規則仍 busy 而被丟棄；over-1024 逐 byte echo 驗證依擁有者 2026-12-02 裁決改為結尾比對：逐 byte 只以不 sleep 的輪詢等 fake reader 恰讀出一 byte、EventEngine 之後的 observer 收到該次遮罩 chunk，console、WAL、mirror、agent log 與 event.tail 在整行結束後一次比對完整內容，不再因測試逐 byte 讀檔把 echo 拖過產品實時 5 秒的手動窗口（產品面加固另案處理）。
 
 `issue312_unfinished_wal_record_survives_abrupt_process_exit` 依 `session.console_attach` 回應的 `transport` 選擇 console 連線：Windows 原生（`tcp`）以 loopback TCP 連線並先讀掉 Telnet greeting，POSIX 照舊開 PTY。
 

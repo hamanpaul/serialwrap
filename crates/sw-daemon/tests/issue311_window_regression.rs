@@ -2662,88 +2662,28 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         .len();
     let echo_start = rig.device.rx_bytes_read();
     let observer_start = rig.rx_observer.chunk_count();
-    let wal_file_start = read_wal(&rig).len();
-    let mut wal_cursor = wal_file_start;
-    let mut observed_wal_rx = Vec::with_capacity(secret.len());
     let mut expected_rx = Vec::with_capacity(secret.len() + 2);
+    // 產品的 human secret 手動窗口以實時 5 s 為上限：整段 1061 byte 的逐 byte echo 必須在窗口內被 reader 處理完。
+    // 舊版每個 byte 都輪詢讀 agent log 檔與整份 WAL，觀測本身把 echo 拖過 5 s（Windows 原生每次讀檔約 8.65 ms，
+    // rc.2 調查 B1）。逐 byte 只保留記憶體內的同步點與判準：fake reader 恰好讀出一 byte（每次實體 read 只含
+    // 一 byte），以及 EventEngine 之後的 observer 收到這次 read 的遮罩 chunk（observer 在 WAL append 後依序呼叫，
+    // 代表 reader 已處理完這個 byte）；console、WAL、mirror、agent log 與 event.tail 改在整行結束後一次比對完整內容。
     for (index, byte) in secret.iter().enumerate() {
         rig.device.push_rx(&[*byte]);
         expected_rx.push(b'*');
         wait_until_yielding_within(
-            "over-cap 每個 echo byte 逐步到達四個 RX sink 與 EventEngine",
+            "over-cap 每個 echo byte 經 reader 處理並送達 EventEngine 後的 observer",
             Duration::from_secs(3),
-            || {
-                let console_bytes = console.written();
-                let wal = read_wal(&rig);
-                if let Some(appended) = wal.as_bytes().get(wal_cursor..) {
-                    let appended_rx = decode_rx_wal(
-                        std::str::from_utf8(appended).expect("WAL UTF-8"),
-                    );
-                    if !appended_rx.is_empty() {
-                        observed_wal_rx.extend_from_slice(&appended_rx);
-                        wal_cursor = wal.len();
-                    }
-                }
-                let mirror_bytes = rig
-                    .service
-                    .wfs
-                    .contents(&rig.service.wal.mirror_path())
-                    .unwrap_or_default();
-                let memory_sinks_ready = console_bytes.get(console_start..)
-                    == Some(expected_rx.as_slice())
-                    && observed_wal_rx == expected_rx
-                    && mirror_bytes.get(mirror_start..) == Some(expected_rx.as_slice())
-                    && rig.rx_observer.chunk_count() > observer_start + index;
-                // 記憶體內的出口都到齊後才讀 agent log 檔：每次輪詢都開檔讀取會拖慢 Windows 原生的整段 echo，
-                // 使其超過產品實時 5 s 的手動窗口；判準不變（四個出口與 EventEngine 都須到齊）。
-                memory_sinks_ready && {
-                    let log_bytes = std::fs::read_to_string(Path::new(&log_path))
-                        .unwrap_or_default();
-                    let expected_log_prefix = expected_rx.as_slice();
-                    log_bytes.as_bytes().get(log_start..) == Some(expected_log_prefix)
-                }
-            },
+            || rig.rx_observer.chunk_count() > observer_start + index,
         );
         assert_eq!(
             rig.device.rx_bytes_read(),
             echo_start + index + 1,
             "over-cap reader 必須逐 byte 按序消費 RX"
         );
-        let console_bytes = console.written();
-        let mirror_bytes = rig
-            .service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .expect("raw.mirror.log");
-        let log_bytes = std::fs::read_to_string(Path::new(&log_path)).expect("agent log");
-        assert_eq!(
-            console_bytes.get(console_start..),
-            Some(expected_rx.as_slice()),
-            "console 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            observed_wal_rx,
-            expected_rx,
-            "WAL 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            mirror_bytes.get(mirror_start..),
-            Some(expected_rx.as_slice()),
-            "mirror 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            log_bytes.as_bytes().get(log_start..),
-            Some(expected_rx.as_slice()),
-            "agent log 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
         assert!(
             rig.rx_observer.chunk_is(observer_start + index, b"*"),
             "EventEngine 處理後送往下一個 observer 的 over-cap RX byte {index} 必須已遮罩"
-        );
-        let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
-        assert!(
-            !event_text.contains('Z'),
-            "over-cap RX byte {index} 的 EventEngine event.tail 不得含明文 secret：{event_text}"
         );
     }
     rig.device.push_rx(b"\r\n");
