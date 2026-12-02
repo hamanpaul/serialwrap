@@ -9,7 +9,7 @@ use crossbeam_channel::{Receiver, Sender};
 use std::time::Duration;
 
 use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
-use sw_core::uart_bridge::RxObserver;
+use sw_core::uart_bridge::{RxObserver, RxShared};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend, FakeWriteStep};
 use sw_pal::traits::{Clock, HandlerSpawner, SerialBackend, SysEnv};
@@ -2404,6 +2404,37 @@ struct Issue312HumanRig {
     _log_dir: tempfile::TempDir,
 }
 
+fn issue312_rx_window_for_test(rig: &Issue312HumanRig) -> Arc<RxShared> {
+    let sid = rig.service.mgr.resolve("COM0").expect("COM0 session id");
+    rig.service
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor snapshot")
+        .0
+}
+
+fn issue312_wait_rx_window_contains(
+    rx: &RxShared,
+    after: u64,
+    total_bytes_before: u64,
+    raw_chunk_len: usize,
+    expected: &str,
+    label: &str,
+) {
+    let expected_end = after.saturating_add(expected.chars().count() as u64);
+    let published = rx.wait_for_reader_snapshot_for_test(
+        total_bytes_before.saturating_add(raw_chunk_len as u64),
+        expected_end,
+        Duration::from_secs(3),
+    );
+    let observed = rx.text_from(after);
+    assert!(
+        published && observed.contains(expected),
+        "{label}: 預期遮罩視窗 {expected:?}，reader_published={published}，實際視窗 {:?}",
+        observed.replace("vim", "***")
+    );
+}
+
 struct Issue312ReleaseBlockOnDrop(sw_pal::fakes::serial::FakeDevice);
 
 impl Drop for Issue312ReleaseBlockOnDrop {
@@ -2597,6 +2628,66 @@ fn issue312_attach_console(
 fn issue312_wait_tx(device: &sw_pal::fakes::serial::FakeDevice, expected_len: usize, label: &str) {
     support::wait_until_within(label, Duration::from_secs(3), || device.tx_len() >= expected_len);
     assert_eq!(device.tx_len(), expected_len, "{label} 不得多送 UART bytes");
+}
+
+struct Issue312AgentCompletion<'a> {
+    cmd_id: &'a str,
+    tx_before: usize,
+    expected_tx_len: usize,
+    rx_after: u64,
+    rx_total_before: u64,
+    agent_reply_bytes: usize,
+    expected_agent_reply: &'a str,
+}
+
+fn issue312_wait_tx_and_command_done(
+    rig: &Issue312HumanRig,
+    rx: &RxShared,
+    completion: Issue312AgentCompletion<'_>,
+    label: &str,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let expected_rx_total = completion
+        .rx_total_before
+        .saturating_add(completion.agent_reply_bytes as u64);
+    let expected_rx_end = completion
+        .rx_after
+        .saturating_add(completion.expected_agent_reply.chars().count() as u64);
+    let published = rx.wait_for_reader_snapshot_for_test(
+        expected_rx_total,
+        expected_rx_end,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    );
+    let observed_rx = rx.text_from(completion.rx_after);
+    assert!(
+        published && observed_rx.contains(completion.expected_agent_reply),
+        "{label}: reader 未發布預期 agent 回覆，reader_published={published}, rx_window={:?}",
+        observed_rx.replace("vim", "***")
+    );
+    loop {
+        let response = rig
+            .service
+            .call("command.get", &format!(r#"{{"cmd_id":"{}"}}"#, completion.cmd_id));
+        let status = response
+            .get("command")
+            .and_then(|row| row.get("status"))
+            .and_then(PyValue::as_str)
+            .unwrap_or("missing");
+        let tx_len = rig.device.tx_len();
+        if status == "done" && tx_len >= completion.expected_tx_len {
+            assert_eq!(tx_len, completion.expected_tx_len, "{label} 不得多送 UART bytes");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: command status={status:?}, tx_len={tx_len}, tx={:?}, rx_window={:?}, rx_bytes_read={}",
+            String::from_utf8_lossy(&rig.device.tx_since(completion.tx_before))
+                .replace("vim", "***"),
+            observed_rx.replace("vim", "***"),
+            rig.device.rx_bytes_read()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn issue312_wait_console_prompt(console: &sw_pal::fakes::console::FakeConsoleRef, prompt: &[u8]) {
@@ -3395,6 +3486,9 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
     rig.device
         .script_write(vec![FakeWriteStep::BlockForever]);
     let _release_block = Issue312ReleaseBlockOnDrop(rig.device.clone());
+    let rx = issue312_rx_window_for_test(&rig);
+    let rx_window_start = rx.snapshot_len();
+    let rx_total_start = rx.total_bytes();
     let tx_start = rig.device.tx_len();
     let rx_start = rig.device.rx_bytes_read();
     line_console.push_input(b"vim\r");
@@ -3404,6 +3498,14 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
         &rig.device,
         rx_start + b"vim\r\nroot@t:/# ".len(),
         "reader 已處理 writer 尚未回報時的 echo 與 prompt",
+    );
+    issue312_wait_rx_window_contains(
+        &rx,
+        rx_window_start,
+        rx_total_start,
+        b"vim\r\nroot@t:/# ".len(),
+        "***\r\nroot@t:/# ",
+        "reader 已把遮罩 echo 與完整 prompt 發布到 RxWindow",
     );
     support::wait_until_within(
         "reader 在 writer 回報前已發布遮罩 echo 與 prompt",
@@ -3471,6 +3573,7 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
 fn issue312_assert_forced_prompt_before_writer_report(
     prompt_regex: &str,
     password_reply: &'static [u8],
+    password_reply_window: &'static [u8],
     password_reply_tail: &'static [u8],
     agent_reply: &'static [u8],
     label: &str,
@@ -3492,6 +3595,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
     );
     assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
     rig.device.clear_replies();
+    let rx = issue312_rx_window_for_test(&rig);
 
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
@@ -3503,6 +3607,9 @@ fn issue312_assert_forced_prompt_before_writer_report(
     issue312_wait_console_prompt(&line_console, b"Password: ");
 
     let expected_password_reply_len = password_reply.len();
+    let mut expected_rx = String::from_utf8_lossy(password_reply_window).into_owned();
+    let rx_before_reply = rx.snapshot_len();
+    let rx_total_before_reply = rx.total_bytes();
     let password_reply = password_reply.to_vec();
     rig.device.on_tx_match("^vim$", Box::new(move |_| password_reply.clone()));
     rig.device
@@ -3518,15 +3625,43 @@ fn issue312_assert_forced_prompt_before_writer_report(
         rx_start + expected_password_reply_len,
         label,
     );
+    issue312_wait_rx_window_contains(
+        &rx,
+        rx_before_reply,
+        rx_total_before_reply,
+        expected_password_reply_len,
+        &expected_rx,
+        "遮罩 echo 與第一段 prompt 已發布到內部 RxWindow",
+    );
     if !password_reply_tail.is_empty() {
         let tail_rx_start = rig.device.rx_bytes_read();
+        let tail_window_start = rx.snapshot_len();
+        let tail_total_before = rx.total_bytes();
+        let tail_text = String::from_utf8_lossy(password_reply_tail).into_owned();
         rig.device.push_rx(password_reply_tail);
         wait_controlled_rx(
             &rig.device,
             tail_rx_start + password_reply_tail.len(),
-            "reader 已處理 writer 回報前的後續 prompt 尾隨空白 chunk",
+            "reader 已消耗 writer 回報前的後續 prompt 尾隨空白 chunk",
         );
+        issue312_wait_rx_window_contains(
+            &rx,
+            tail_window_start,
+            tail_total_before,
+            password_reply_tail.len(),
+            &tail_text,
+            "reader 已把後續尾隨空白 chunk 發布到內部 RxWindow",
+        );
+        expected_rx.push_str(&tail_text);
     }
+    issue312_wait_rx_window_contains(
+        &rx,
+        rx_before_reply,
+        rx_total_before_reply,
+        expected_password_reply_len + password_reply_tail.len(),
+        &expected_rx,
+        "writer 釋放前，完整遮罩 echo 與 prompt 已發布到內部 RxWindow",
+    );
     issue312_assert_all_sinks_masked(
         &rig,
         &["vim"],
@@ -3534,6 +3669,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
         &log_path,
     );
 
+    let agent_reply_window = String::from_utf8_lossy(agent_reply).into_owned();
     let agent_reply = agent_reply.to_vec();
     rig.device
         .on_tx_match("^agent-after-312$", Box::new(move |_| agent_reply.clone()));
@@ -3548,23 +3684,23 @@ fn issue312_assert_forced_prompt_before_writer_report(
         .expect("後續 agent command cmd_id")
         .to_string();
 
+    let agent_rx_start = rx.snapshot_len();
+    let agent_rx_total_start = rx.total_bytes();
     rig.device.release_block();
     issue312_wait_secret_writer_report(&rig, &line_id, 1);
-    support::wait_until_within(
-        "完成判定所需 prompt 應在 30 秒期限前完成後續 agent command",
-        Duration::from_secs(3),
-        || {
-            let state = rig
-                .service
-                .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
-            matches!(
-                state
-                    .get("command")
-                    .and_then(|row| row.get("status"))
-                    .and_then(PyValue::as_str),
-                Some("done")
-            )
+    issue312_wait_tx_and_command_done(
+        &rig,
+        &rx,
+        Issue312AgentCompletion {
+            cmd_id: &cmd_id,
+            tx_before: tx_start,
+            expected_tx_len: tx_start + b"vim\nagent-after-312\n".len(),
+            rx_after: agent_rx_start,
+            rx_total_before: agent_rx_total_start,
+            agent_reply_bytes: agent_reply_window.len(),
+            expected_agent_reply: &agent_reply_window,
         },
+        "writer 回報後，queued agent command 已送出並完成",
     );
     let completed = rig
         .service
@@ -3597,6 +3733,7 @@ fn issue312_line_buffer_bcm_prompt_trailing_space_before_writer_report_completes
     issue312_assert_forced_prompt_before_writer_report(
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
         b"vim\r\nrouter> ",
+        b"***\r\nrouter> ",
         b"",
         b"agent-after-312\r\nrouter> ",
         "BCM 尾隨空白 prompt 已在 writer 回報前由 reader 處理",
@@ -3608,6 +3745,7 @@ fn issue312_line_buffer_prompt_after_intermediate_line_before_writer_report_comp
     issue312_assert_forced_prompt_before_writer_report(
         "(?m)^root@t:/# ",
         b"vim\r\nWelcome\r\nroot@t:/# ",
+        b"***\r\n*******\r\nroot@t:/# ",
         b"",
         b"agent-after-312\r\nroot@t:/# ",
         "一般輸出行後的 prompt 已在 writer 回報前由 reader 處理",
@@ -3619,6 +3757,7 @@ fn issue312_line_buffer_bcm_prompt_trailing_space_next_chunk_completes() {
     issue312_assert_forced_prompt_before_writer_report(
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
         b"vim\r\nrouter>",
+        b"***\r\nrouter>",
         b" ",
         b"agent-after-312\r\nrouter> ",
         "BCM prompt 尾隨空白在後續 RX chunk 到達",
