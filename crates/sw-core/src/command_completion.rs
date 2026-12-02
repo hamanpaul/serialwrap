@@ -128,7 +128,7 @@ impl<'a> CompletionEvaluator<'a> {
                     .or(short_line_prompt.flatten())
                 else {
                     let has_candidate =
-                        echo_tail_prompt_range(&echo_cleaned, self.prompt).is_some()
+                        echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt).is_some()
                         || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
                         || prompt_evidence_suffix_range(
                             &echo_cleaned,
@@ -554,10 +554,10 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
         .then_some(line_start..len)
 }
 
-/// 有完整 command echo 後，允許未錨定 regex 命中最後一行的純符號尾端；
-/// 命中之前的內容也只能有空白與符號，避免把 `abc# ` 等輸出裁成 prompt。
-/// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為 prompt。
-fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
+/// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。
+/// 這裡只判斷候選存在；前綴含英數時仍交給上層回 Uncertain，不可直接完成或裁切。
+/// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為候選。
+fn echo_tail_prompt_candidate_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
     if let Some(range) = regex_tail_prompt_range(cleaned, prompt) {
         return Some(range);
     }
@@ -581,13 +581,25 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
     }
     let prefix = char_slice(&tail, 0..matched.start);
     if prefix.contains(['\0', '\r', '\n'])
-        || prefix.chars().any(char::is_alphanumeric)
         || prefix.trim_end().ends_with('=')
     {
         return None;
     }
 
     Some(line_start + matched.start..len)
+}
+
+/// 僅當同行候選足以安全裁切時回傳完成邊界；含英數前綴的候選保留為不確定。
+fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
+    let candidate = echo_tail_prompt_candidate_range(cleaned, prompt)?;
+    let line_start = cleaned
+        .chars()
+        .enumerate()
+        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
+        .last()
+        .unwrap_or(0);
+    let prefix = char_slice(cleaned, line_start..candidate.start);
+    (!prefix.chars().any(char::is_alphanumeric)).then_some(candidate)
 }
 
 fn char_slice(text: &str, range: Range<usize>) -> String {

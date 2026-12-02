@@ -1864,7 +1864,10 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf abc", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf abc\n");
-    h.inject_rx_processed(b"printf abc\r\nabc# ");
+    h.inject_rx_processed(b"printf abc\r\nabc");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.inject_rx_processed(b"# ");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     advance_until(&h, Duration::from_millis(200), "short prompt ambiguity", |h| {
         is_done(h, &id)
     });
@@ -1873,17 +1876,17 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     assert_eq!(result["status"], PyValue::from("error"));
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"));
     assert_eq!(result["partial"], PyValue::Bool(true));
-    assert!(
-        result["stdout"]
-            .as_str()
-            .is_some_and(|stdout| stdout.contains("abc")),
-        "短 prompt 同行候選不得刪掉 stdout：{result:?}"
+    assert_eq!(
+        result["stdout"],
+        PyValue::from("abc# "),
+        "完整 stdout 必須保留：{result:?}"
     );
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"printf abc\n",
         "短 prompt 歧義不得送 Ctrl-C／Ctrl-D"
     );
+    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
 
     let line_prompt = h.submit_ok("printf ok");
     wait_tx(&h, b"printf ok\n");
@@ -1892,6 +1895,73 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("ok"));
     assert_eq!(result["partial"], PyValue::Bool(false));
+
+    let broad_profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
+    for (candidate_tail, expected_stdout) in [("# ", "abc# "), (" # ", "abc # ")] {
+        let h = ActorRig::new(&broad_profile).ready();
+        let tx_count = h.wal_tx_payloads().len();
+        let command = "printf candidate";
+        let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf candidate\n");
+        h.inject_rx_processed(b"printf candidate\r\nabc");
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        h.inject_rx_processed(candidate_tail.as_bytes());
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+
+        advance_until(
+            &h,
+            Duration::from_millis(200),
+            "同行 prompt 候選逾時",
+            |h| is_done(h, &id),
+        );
+        let result = h.wait_done(&id);
+        assert_eq!(
+            result["status"],
+            PyValue::from("error"),
+            "{candidate_tail:?}: {result:?}"
+        );
+        assert_eq!(
+            result["error_code"],
+            PyValue::from("PROMPT_TIMEOUT"),
+            "{candidate_tail:?}: {result:?}"
+        );
+        assert_eq!(
+            result["partial"],
+            PyValue::Bool(true),
+            "{candidate_tail:?}: {result:?}"
+        );
+        assert_eq!(
+            result["recovery_action"],
+            PyValue::from("NONE"),
+            "{candidate_tail:?}: {result:?}"
+        );
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            b"printf candidate\n",
+            "候選身分不明不得送救援 TX：{candidate_tail:?}"
+        );
+        assert_eq!(
+            result["stdout"],
+            PyValue::from(expected_stdout),
+            "{candidate_tail:?}: {result:?}"
+        );
+        assert_eq!(h.get_state()["state"], PyValue::from("READY"), "{candidate_tail:?}");
+    }
+
+    let h = ActorRig::new(&broad_profile).ready();
+    let id = h.submit_ok("printf path");
+    wait_tx(&h, b"printf path\n");
+    h.inject_rx_processed(b"printf path\r\n/ ");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.inject_rx_processed(b"# ");
+    let result = h.wait_done(&id);
+    assert_eq!(
+        result["status"],
+        PyValue::from("done"),
+        "安全的 / # 候選仍須完成：{result:?}"
+    );
+    assert_eq!(result["stdout"], PyValue::from("/ "), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
 }
 
 #[test]
