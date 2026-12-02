@@ -3813,6 +3813,8 @@ fn issue312_assert_forced_prompt_before_writer_report(
     let completion_wait_started_before = rx.regex_wait_starts_for_test();
     let snapshot_progress_before = rx.snapshot_wait_progress_for_test();
     let prompt_evidence_before = rx.prompt_evidence_literal_for_test();
+    let prompt_evidence_at_submit = prompt_evidence_before.clone();
+    let agent_has_echo = agent_reply_window.starts_with("agent-after-312\r\n");
     let submitted = rig.service.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
@@ -3854,11 +3856,19 @@ fn issue312_assert_forced_prompt_before_writer_report(
         "writer 回報後，在途時提交的 agent command 已送出並完成",
     );
     issue312_assert_command_done_exact(&rig, &cmd_id, "result-312");
-    assert_eq!(
-        rx.prompt_evidence_literal_for_test().as_deref(),
-        Some(expected_prompt.as_str()),
-        "agent command 完成後 prompt evidence 為密碼行之後的 prompt"
-    );
+    if agent_has_echo {
+        assert_eq!(
+            rx.prompt_evidence_literal_for_test().as_deref(),
+            Some(expected_prompt.as_str()),
+            "agent command 完成後 prompt evidence 為密碼行之後的 prompt"
+        );
+    } else {
+        assert_eq!(
+            rx.prompt_evidence_literal_for_test(),
+            prompt_evidence_at_submit,
+            "無 echo 的完成不學習 prompt evidence"
+        );
+    }
     issue312_wait_tx(
         &rig.device,
         tx_start + b"vim\nagent-after-312\n".len(),
@@ -3939,33 +3949,136 @@ fn issue312_advance_fake_clock(rig: &Issue312HumanRig, seconds: u64) {
     }
 }
 
-/// 等 completion evaluator 再完成 `rounds` 次判定，且已評估到 `min_end`：
-/// 證明它看過目前的 RX 與時鐘。逾時只作安全網。
-fn issue312_wait_evaluator_rounds(rx: &RxShared, rounds: u64, min_end: u64, label: &str) {
-    let (before, _) = rx.snapshot_wait_progress_for_test();
-    support::wait_until_within(label, Duration::from_secs(3), || {
-        let (checks, end) = rx.snapshot_wait_progress_for_test();
-        checks >= before + rounds && end >= min_end
-    });
+/// 只串接 WAL 的 RX 列 payload：密碼回覆分段到達時，兩段之間會夾著 TX 與 META 列。
+fn issue312_decode_wal_rx_payloads(wal_json: &str) -> String {
+    let mut bytes = Vec::new();
+    for row in wal_json
+        .lines()
+        .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+    {
+        if row.get("dir").and_then(PyValue::as_str) != Some("RX") {
+            continue;
+        }
+        if let Some(payload) = row
+            .get("payload_b64")
+            .and_then(PyValue::as_str)
+            .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
+        {
+            bytes.extend_from_slice(&payload);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// DUT 的遮罩 echo 與 prompt 在 human 密碼行的 OS submit 返回之前（TX 邊界尚未登錄）就由 reader 發布。
-/// BC-22：prompt 位元組不在邊界之後，human pending 不由它結案；下一筆 agent command 帶著起點 pending：
-/// - echo 後尾端等於已知 prompt 字面：照常完成；
-/// - prompt 字面已改變：不完成，30 秒期限回 PROMPT_TIMEOUT、partial、零救援，且只影響這一筆。
-fn issue312_assert_prompt_before_human_tx_boundary(
-    prompt_regex: &str,
-    password_reply: &'static [u8],
-    password_reply_window: &str,
-    prompt: &str,
-    known_prompt: bool,
+/// 等 completion evaluator「接受」一份快照（已判定、未過期、仍為 running 的那一輪），
+/// 其內容等於 `expected_text` 且接受當下的 FakeClock 為 `expected_mono_ns`。
+/// 連續兩次都符合才返回：第二次那一輪的期限檢查必然在第一次接受之後，排除時鐘推進前就已開始的一輪。
+/// 用的是既有掛鉤 `set_snapshot_wait_accepted_hook_for_test`；逾時只作安全網。
+fn issue312_wait_accepted_snapshot(
+    rig: &Issue312HumanRig,
+    rx: &RxShared,
+    expected_text: &str,
+    expected_mono_ns: u64,
+    label: &str,
 ) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut qualified = 0;
+    let mut last = (String::new(), 0u64);
+    while qualified < 2 {
+        let (accepted_tx, accepted_rx) = crossbeam_channel::bounded::<(String, u64)>(1);
+        let clock = rig.service.clock.clone();
+        rx.set_snapshot_wait_accepted_hook_for_test(Some(Arc::new(
+            move |snapshot: &sw_core::uart_bridge::RxSnapshot| {
+                let _ = accepted_tx.try_send((snapshot.text.clone(), clock.mono_ns()));
+            },
+        )));
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match accepted_rx.recv_timeout(remaining) {
+            Ok(accepted) => {
+                if accepted.0 == expected_text && accepted.1 == expected_mono_ns {
+                    qualified += 1;
+                } else {
+                    qualified = 0;
+                }
+                last = accepted;
+            }
+            Err(_) => {
+                rx.set_snapshot_wait_accepted_hook_for_test(None);
+                panic!(
+                    "{label}: evaluator 未接受預期快照（text={expected_text:?}, mono_ns={expected_mono_ns}），最後一次接受 {last:?}"
+                );
+            }
+        }
+    }
+}
+
+/// 密碼回覆第二段（prompt 的尾隨空白）到達的時機。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue312TailTiming {
+    /// human TX 邊界已登錄、write 已返回，密碼窗口行尾尚未結算。
+    BeforeLineFinish,
+    /// 行尾已結算，writer 尚未回報（在途 guard 仍在）。
+    BeforeWriterReport,
+    /// writer 已回報、在途 guard 已釋放。
+    AfterWriterReport,
+}
+
+struct Issue312EarlyPromptCase {
+    prompt_regex: &'static str,
+    /// 密碼行之後 DUT 的 prompt（含尾隨空白）。
+    prompt: &'static str,
+    /// 去掉尾隨空白的第一段是否已符合 prompt regex（BCM 類為 true；要求尾隨空白的 shell 類為 false）。
+    head_matches_regex: bool,
+    /// `Some`：尾隨空白在下一個 chunk，於該時機到達；`None`：整個回覆同一個 chunk。
+    tail: Option<Issue312TailTiming>,
+    /// agent command 的回覆是否帶自身 echo。
+    agent_echo: bool,
+}
+
+/// 密碼回覆的第一段在 human 密碼行的 OS submit 返回之前（TX 邊界尚未登錄）就由 reader 處理。
+/// BC-22：human pending 只由「整行都在邊界之後」的 prompt 結案。
+/// - prompt 行首已進 RxWindow 才登錄邊界：pending 不結案，下一筆 agent command 帶著起點 pending——
+///   有 echo 且尾端等於已知字面則完成；否則 30 秒期限回 PROMPT_TIMEOUT、partial、零救援，且只影響一筆。
+/// - 第一段還不是 prompt（regex 要求尾隨空白）：reader 把它留在候選區，尾隨空白到了才整行進 RxWindow，
+///   行首不早於邊界，pending 照常結案，下一筆 agent command 正常完成。
+fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase) {
+    let prompt = case.prompt;
+    let known_prompt = prompt == PROMPT;
+    let split = case.tail.is_some();
+    let head = prompt.trim_end_matches(' ');
+    let first_chunk = if split {
+        format!("vim\r\n{head}")
+    } else {
+        format!("vim\r\n{prompt}")
+    };
+    let window_full = format!("***\r\n{prompt}");
+    let window_after_first = if !split {
+        window_full.clone()
+    } else if case.head_matches_regex {
+        format!("***\r\n{head}")
+    } else {
+        "***\r\n".to_string()
+    };
+    // prompt 行首在邊界之前就進了 RxWindow → 這個 prompt 永遠不能替 human 行結案。
+    let pending_stays = !split || case.head_matches_regex;
+    let pending_at_guard_release =
+        pending_stays || case.tail == Some(Issue312TailTiming::AfterWriterReport);
+    let external_masked = if split
+        && case.head_matches_regex
+        && case.tail != Some(Issue312TailTiming::BeforeLineFinish)
+    {
+        // 第一段在密碼窗口內全遮；行尾結算後才到的尾隨空白不在窗口內。
+        format!("***\r\n{} ", "*".repeat(head.len()))
+    } else {
+        format!("***\r\n{}", "*".repeat(prompt.len()))
+    };
+
     let rig = build_issue312_human_rig_with_prompt_regex(
         true,
         false,
         30,
         Vec::new(),
-        prompt_regex,
+        case.prompt_regex,
     );
     let log_path = start_log(&rig.service);
     issue312_set_event_probes(&rig, &["vim"]);
@@ -3987,46 +4100,74 @@ fn issue312_assert_prompt_before_human_tx_boundary(
         "reader 收到 password prompt",
     );
     issue312_wait_console_prompt(&line_console, b"Password: ");
+    let console_before = line_console.written().len();
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+
+    // 推一段密碼回覆並等 reader 處理完：raw bytes 已讀、RxWindow 尾端到達預期位置、內容精確相符。
+    let reply_start = rx.snapshot_len();
+    let publish = |bytes: &[u8], window: &str, label: &str| {
+        let total = rx.total_bytes();
+        let rx_start = rig.device.rx_bytes_read();
+        rig.device.push_rx(bytes);
+        wait_controlled_rx(&rig.device, rx_start + bytes.len(), label);
+        assert!(
+            rx.wait_for_reader_snapshot_for_test(
+                total + bytes.len() as u64,
+                reply_start + window.chars().count() as u64,
+                Duration::from_secs(3),
+            ),
+            "{label}: reader 未發布，實際視窗 {:?}",
+            rx.text_from(reply_start)
+        );
+        assert_eq!(rx.text_from(reply_start), window, "{label}: 內部 RxWindow 內容");
+    };
 
     let generation_before = rx.human_tx_state().generation;
-    rig.device
-        .script_write(vec![FakeWriteStep::PauseInsideSubmit]);
+    let hold_before_line_finish = case.tail == Some(Issue312TailTiming::BeforeLineFinish);
+    let (os_reached_tx, os_reached) = crossbeam_channel::bounded::<()>(1);
+    let (os_release, os_release_rx) = crossbeam_channel::bounded::<()>(1);
+    if hold_before_line_finish {
+        // 同一次 write 要先停在 OS submit 內、再停在行尾結算前：BlockForever 加既有的 on_os_submit 掛鉤。
+        let used = Arc::new(AtomicBool::new(false));
+        rig.device.on_os_submit(Box::new(move || {
+            if used.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let _ = os_reached_tx.send(());
+            let _ = os_release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        rig.device
+            .script_write(vec![FakeWriteStep::BlockForever]);
+    } else {
+        rig.device
+            .script_write(vec![FakeWriteStep::PauseInsideSubmit]);
+    }
+    let _release_block = Issue312ReleaseBlockOnDrop(rig.device.clone());
     let _release_pause = Issue312ReleasePauseOnDrop(rig.device.clone());
     let (report_reached, report_release) = issue312_hold_writer_before_human_report(&rx);
     let tx_start = rig.device.tx_len();
     line_console.push_input(b"vim\r");
     // writer 停在 OS submit 內：密碼窗口已開、TX 邊界尚未登錄。
-    assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
-        "writer 未進入密碼行的 OS submit"
-    );
+    if hold_before_line_finish {
+        os_reached
+            .recv_timeout(Duration::from_secs(3))
+            .expect("writer 未進入密碼行的 OS submit");
+    } else {
+        assert!(
+            rig.device.wait_paused(Duration::from_secs(3)),
+            "writer 未進入密碼行的 OS submit"
+        );
+    }
     assert_eq!(
         rx.human_tx_state().generation,
         generation_before,
         "OS submit 返回前 human TX 邊界尚未登錄"
     );
     assert_eq!(rx.human_in_flight_for_test(), 1, "human 行在途");
-    let reply_start = rx.snapshot_len();
-    let reply_total_start = rx.total_bytes();
-    let rx_start = rig.device.rx_bytes_read();
-    rig.device.push_rx(password_reply);
-    wait_controlled_rx(
-        &rig.device,
-        rx_start + password_reply.len(),
-        "reader 已處理 OS submit 返回前的 echo 與 prompt",
-    );
-    issue312_wait_rx_window_contains(
-        &rx,
-        reply_start,
-        reply_total_start,
-        password_reply.len(),
-        password_reply_window,
-        "OS submit 返回前，遮罩 echo 與完整 prompt 已發布到內部 RxWindow",
-    );
-    assert_eq!(
-        rx.text_from(reply_start),
-        password_reply_window,
-        "內部 RxWindow 只含遮罩 echo 與 prompt 原文"
+    publish(
+        first_chunk.as_bytes(),
+        &window_after_first,
+        "OS submit 返回前的密碼回覆第一段",
     );
     issue312_assert_all_sinks_masked(
         &rig,
@@ -4034,24 +4175,50 @@ fn issue312_assert_prompt_before_human_tx_boundary(
         &[&raw_console, &line_console],
         &log_path,
     );
+    let boundary = reply_start + window_after_first.chars().count() as u64;
+    let assert_boundary = |label: &str| {
+        let human = rx.human_tx_state();
+        assert_eq!(human.generation, generation_before + 1, "{label}: {human:?}");
+        assert!(human.pending_human, "{label}: {human:?}");
+        assert_eq!(
+            human.rx_offset, boundary,
+            "{label}: human TX 邊界在已發布的第一段之後：{human:?}"
+        );
+    };
 
-    rig.device.release_pause();
-    // writer 已寫出並停在回報前：邊界登錄在已發布的 prompt 之後。
+    if hold_before_line_finish {
+        os_release.send(()).expect("釋放 OS submit 停點");
+        // BlockForever 進入阻塞＝邊界已登錄、write 未返回、行尾未結算。
+        rig.device.wait_blocked();
+        assert_boundary("write 返回前");
+        publish(b" ", &window_full, "行尾結算前到達的尾隨空白");
+        assert!(rx.human_tx_state().pending_human, "在途期間 pending 不得結清");
+        rig.device.release_block();
+    } else {
+        rig.device.release_pause();
+    }
+    // writer 已寫出、行尾已結算，停在回報前。
     report_reached
         .recv_timeout(Duration::from_secs(3))
         .expect("writer 到達 human 回報前停點");
-    let human = rx.human_tx_state();
-    assert_eq!(human.generation, generation_before + 1, "{human:?}");
-    assert!(human.pending_human, "{human:?}");
-    assert_eq!(
-        human.rx_offset,
-        rx.snapshot_len(),
-        "human TX 邊界在已發布的 prompt 之後：{human:?}"
-    );
+    assert_boundary("writer 回報前");
     issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "密碼行已交 OS");
+    if case.tail == Some(Issue312TailTiming::BeforeWriterReport) {
+        publish(b" ", &window_full, "writer 回報前到達的尾隨空白");
+        assert!(rx.human_tx_state().pending_human, "在途期間 pending 不得結清");
+    }
 
-    let agent_reply = format!("agent-after-312\r\nresult-312\r\n{prompt}");
-    let second_reply = format!("agent-second-312\r\nresult-second\r\n{prompt}");
+    let (agent_reply, second_reply) = if case.agent_echo {
+        (
+            format!("agent-after-312\r\nresult-312\r\n{prompt}"),
+            format!("agent-second-312\r\nresult-second\r\n{prompt}"),
+        )
+    } else {
+        (
+            format!("result-312\r\n{prompt}"),
+            format!("result-second\r\n{prompt}"),
+        )
+    };
     {
         let reply = agent_reply.clone().into_bytes();
         rig.device
@@ -4060,37 +4227,83 @@ fn issue312_assert_prompt_before_human_tx_boundary(
         rig.device
             .on_tx_match("^agent-second-312$", Box::new(move |_| reply.clone()));
     }
-    // RX 基準在提交前取得：human 行仍在途，agent command 不可能已送出。
-    let agent_rx_start = rx.snapshot_len();
-    let agent_rx_total_start = rx.total_bytes();
-    let submitted = rig.service.call(
-        "command.submit",
-        r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
-    );
-    assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{submitted:?}");
-    let cmd_id = submitted
-        .get("cmd_id")
-        .and_then(PyValue::as_str)
-        .expect("agent command cmd_id")
-        .to_string();
-    assert_eq!(
-        rig.device.tx_len(),
-        tx_start + b"vim\n".len(),
-        "human 行在途時提交的 agent command 不得先送出"
-    );
+    // RX 基準與時鐘基準都在提交前取得。
+    let submit_agent = || {
+        let rx_start = rx.snapshot_len();
+        let total_start = rx.total_bytes();
+        let clock_base = rig.service.clock.mono_ns();
+        let submitted = rig.service.call(
+            "command.submit",
+            r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
+        );
+        assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{submitted:?}");
+        let cmd_id = submitted
+            .get("cmd_id")
+            .and_then(PyValue::as_str)
+            .expect("agent command cmd_id")
+            .to_string();
+        (cmd_id, rx_start, total_start, clock_base)
+    };
+    // 尾隨空白在 writer 回報之後才到的案例：human 行在第一段就可能結案，agent command 改在尾段發布後提交，
+    // 讓 agent TX 與尾段的先後固定；其餘案例都在 writer 在途時提交。
+    let mut agent = None;
+    if case.tail != Some(Issue312TailTiming::AfterWriterReport) {
+        agent = Some(submit_agent());
+        assert_eq!(
+            rig.device.tx_len(),
+            tx_start + b"vim\n".len(),
+            "human 行在途時提交的 agent command 不得先送出"
+        );
+    }
     report_release.send(()).expect("釋放 writer 的 human 回報");
     issue312_wait_secret_writer_report(&rig, &line_id, 1);
     issue312_wait_human_guard_released(&rx);
-    assert!(
+    assert_eq!(
         rx.human_tx_state().pending_human,
-        "prompt 在 human TX 邊界之前到達，guard 釋放時不得結清 pending"
+        pending_at_guard_release,
+        "guard 釋放時的 pending（prompt 整行都在 human TX 邊界之後才可結案）"
     );
+    if case.tail == Some(Issue312TailTiming::AfterWriterReport) {
+        publish(b" ", &window_full, "writer 回報後到達的尾隨空白");
+        assert_eq!(
+            rx.human_tx_state().pending_human,
+            pending_stays,
+            "尾隨空白發布後的 pending"
+        );
+        agent = Some(submit_agent());
+    }
+    let (cmd_id, agent_rx_start, agent_rx_total_start, clock_base) =
+        agent.expect("agent command 已提交");
+
+    // 外部出口：密碼窗口內的 prompt 以等長星號發布（console 與 WAL），不含 prompt 原文。
+    support::wait_until_within("console 已收到遮罩後的密碼回覆", Duration::from_secs(3), || {
+        String::from_utf8_lossy(&line_console.written()[console_before..]).contains(&external_masked)
+    });
+    let console_reply = String::from_utf8_lossy(&line_console.written()[console_before..])
+        .split("result-312")
+        .next()
+        .unwrap_or("")
+        .replace("agent-after-312", "");
+    assert!(
+        !console_reply.contains(head),
+        "console 不得出現密碼窗口內的 prompt 原文：{console_reply:?}"
+    );
+    let wal = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.wal_path())
+        .expect("raw.wal.ndjson");
+    let wal_rx = issue312_decode_wal_rx_payloads(&String::from_utf8_lossy(&wal));
+    assert!(
+        wal_rx.contains(&external_masked),
+        "WAL 的 RX 密碼回覆應為 {external_masked:?}，實際 RX {wal_rx:?}"
+    );
+
     // human 密碼行本身已由內部視窗的 prompt 完成（不需推進時鐘），agent command 才會送出並得到回覆。
-    let agent_rx_end = agent_rx_start + agent_reply.chars().count() as u64;
     assert!(
         rx.wait_for_reader_snapshot_for_test(
             agent_rx_total_start + agent_reply.len() as u64,
-            agent_rx_end,
+            agent_rx_start + agent_reply.chars().count() as u64,
             Duration::from_secs(3),
         ),
         "reader 未發布 agent 回覆，實際視窗 {:?}",
@@ -4103,22 +4316,35 @@ fn issue312_assert_prompt_before_human_tx_boundary(
         "密碼行完成後只送出 agent command",
     );
 
-    if known_prompt {
-        support::wait_until_within(
-            "已知 prompt 字面相等時 agent command 完成",
-            Duration::from_secs(3),
-            || issue312_command_status(&rig, &cmd_id) == "done",
-        );
+    let completes = !pending_stays || (case.agent_echo && known_prompt);
+    if completes {
+        support::wait_until_within("agent command 完成", Duration::from_secs(3), || {
+            issue312_command_status(&rig, &cmd_id) == "done"
+        });
         issue312_assert_command_done_exact(&rig, &cmd_id, "result-312");
     } else {
-        issue312_wait_evaluator_rounds(&rx, 2, agent_rx_end, "evaluator 已判定完整 agent 回覆");
+        // 屏障：evaluator 已接受「完整 agent 回覆、時鐘在命令起點」的快照，命令仍未完成。
+        issue312_wait_accepted_snapshot(
+            &rig,
+            &rx,
+            &agent_reply,
+            clock_base,
+            "命令起點的完整回覆",
+        );
         assert_eq!(
             issue312_command_status(&rig, &cmd_id),
             "running",
-            "起點 pending 且 prompt 字面改變：不得由不屬於自己的 prompt 身分完成"
+            "起點 pending：不屬於自己的 prompt 身分不得完成命令"
         );
         issue312_advance_fake_clock(&rig, 29);
-        issue312_wait_evaluator_rounds(&rx, 2, agent_rx_end, "evaluator 已看過 29 秒的時鐘");
+        // 屏障：evaluator 已接受「完整 agent 回覆、時鐘在 29 秒」的快照，才檢查 running。
+        issue312_wait_accepted_snapshot(
+            &rig,
+            &rx,
+            &agent_reply,
+            clock_base + 29_000_000_000,
+            "29 秒的完整回覆",
+        );
         assert_eq!(
             issue312_command_status(&rig, &cmd_id),
             "running",
@@ -4141,9 +4367,15 @@ fn issue312_assert_prompt_before_human_tx_boundary(
             Some(&PyValue::from("NONE")),
             "{row:?}"
         );
+        // 已知字面可從尾端裁掉；字面未知時整個尾行留在 partial stdout。
+        let timeout_stdout = if known_prompt {
+            "result-312".to_string()
+        } else {
+            format!("result-312\n{prompt}")
+        };
         assert_eq!(
             row.get("stdout"),
-            Some(&PyValue::from(format!("result-312\n{prompt}").as_str())),
+            Some(&PyValue::from(timeout_stdout.as_str())),
             "{row:?}"
         );
         issue312_wait_tx(
@@ -4168,11 +4400,19 @@ fn issue312_assert_prompt_before_human_tx_boundary(
         issue312_command_status(&rig, &second_id) == "done"
     });
     issue312_assert_command_done_exact(&rig, &second_id, "result-second");
-    assert_eq!(
-        rx.prompt_evidence_literal_for_test().as_deref(),
-        Some(prompt),
-        "下一筆完成後 prompt evidence 為目前的 prompt"
-    );
+    if case.agent_echo {
+        assert_eq!(
+            rx.prompt_evidence_literal_for_test().as_deref(),
+            Some(prompt),
+            "有 echo 的命令完成後 prompt evidence 為目前的 prompt"
+        );
+    } else {
+        assert_eq!(
+            rx.prompt_evidence_literal_for_test(),
+            evidence_before,
+            "無 echo 的命令不學習 prompt evidence"
+        );
+    }
     issue312_wait_tx(
         &rig.device,
         tx_start + b"vim\nagent-after-312\nagent-second-312\n".len(),
@@ -4187,25 +4427,275 @@ fn issue312_assert_prompt_before_human_tx_boundary(
     );
 }
 
+const ISSUE312_SHELL_PROMPT_REGEX: &str = "(?m)^root@t:/# ";
+const ISSUE312_BCM_PROMPT_REGEX: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
+
 #[test]
 fn issue312_line_buffer_prompt_before_tx_boundary_known_prompt_completes_next_command() {
-    issue312_assert_prompt_before_human_tx_boundary(
-        "(?m)^root@t:/# ",
-        b"vim\r\nroot@t:/# ",
-        "***\r\nroot@t:/# ",
-        "root@t:/# ",
-        true,
-    );
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: None,
+        agent_echo: true,
+    });
 }
 
 #[test]
 fn issue312_line_buffer_prompt_before_tx_boundary_changed_prompt_times_out_one_command() {
-    issue312_assert_prompt_before_human_tx_boundary(
-        r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: None,
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_prompt_before_tx_boundary_known_prompt_without_echo_times_out_one_command() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: None,
+        agent_echo: false,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_prompt_before_tx_boundary_changed_prompt_without_echo_times_out_one_command() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: None,
+        agent_echo: false,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_line_finish_settles_withheld_prompt() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: Some(Issue312TailTiming::BeforeLineFinish),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_line_finish_keeps_pending() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: Some(Issue312TailTiming::BeforeLineFinish),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_writer_report_settles_withheld_prompt() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: Some(Issue312TailTiming::BeforeWriterReport),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_writer_report_keeps_pending() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: Some(Issue312TailTiming::BeforeWriterReport),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_after_writer_report_settles_withheld_prompt() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: Some(Issue312TailTiming::AfterWriterReport),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_after_writer_report_keeps_pending() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: Some(Issue312TailTiming::AfterWriterReport),
+        agent_echo: true,
+    });
+}
+
+/// 起點無 pending、agent command 沒有自身 echo：以最後一行 prompt 完成，stdout 精確、不學習 prompt evidence。
+#[test]
+fn issue312_line_buffer_prompt_before_writer_report_completes_next_command_without_echo() {
+    issue312_assert_forced_prompt_before_writer_report(
+        ISSUE312_BCM_PROMPT_REGEX,
         b"vim\r\nrouter> ",
-        "***\r\nrouter> ",
-        "router> ",
+        b"***\r\nrouter> ",
+        b"",
+        b"result-312\r\nrouter> ",
+        "無 echo 案例：BCM prompt 已在 writer 回報前由 reader 處理",
+    );
+}
+
+/// 密碼回覆在「行尾已結算、writer 尚未回報」時到達：密碼窗口以 TX 換行後的第一個 RX 行尾結束，
+/// prompt 在內部視窗與外部出口都是原文；在途期間不結清 pending，guard 釋放時結清。
+#[test]
+fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_next_command() {
+    let prompt = "router> ";
+    let rig = build_issue312_human_rig_with_prompt_regex(
+        true,
         false,
+        30,
+        Vec::new(),
+        ISSUE312_BCM_PROMPT_REGEX,
+    );
+    let log_path = start_log(&rig.service);
+    issue312_set_event_probes(&rig, &["vim"]);
+    let (raw_id, raw_console) = issue312_attach_console(&rig);
+    let (line_id, line_console) = issue312_attach_console(&rig);
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    rig.device.clear_replies();
+    let rx = issue312_rx_window_for_test(&rig);
+
+    let rx_before_prompt = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"\r\nPassword: ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_prompt + b"\r\nPassword: ".len(),
+        "reader 收到 password prompt",
+    );
+    issue312_wait_console_prompt(&line_console, b"Password: ");
+    let console_before = line_console.written().len();
+
+    let generation_before = rx.human_tx_state().generation;
+    let (report_reached, report_release) = issue312_hold_writer_before_human_report(&rx);
+    let tx_start = rig.device.tx_len();
+    line_console.push_input(b"vim\r");
+    // writer 已寫出、行尾已結算、post-line drain 已做，停在回報前。
+    report_reached
+        .recv_timeout(Duration::from_secs(3))
+        .expect("writer 到達 human 回報前停點");
+    issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "密碼行已交 OS");
+    let (reply_start, reply_total_start) =
+        issue312_assert_human_boundary_registered(&rx, generation_before);
+    let password_reply = format!("vim\r\n{prompt}");
+    let reply_window = format!("***\r\n{prompt}");
+    let rx_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(password_reply.as_bytes());
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + password_reply.len(),
+        "reader 已處理行尾結算後、writer 回報前的 echo 與 prompt",
+    );
+    issue312_wait_rx_window_contains(
+        &rx,
+        reply_start,
+        reply_total_start,
+        password_reply.len(),
+        &reply_window,
+        "行尾結算後的遮罩 echo 與 prompt 已發布到內部 RxWindow",
+    );
+    assert_eq!(rx.text_from(reply_start), reply_window, "內部 RxWindow 內容");
+    assert!(
+        rx.human_tx_state().pending_human,
+        "writer 尚未回報，已發布的 prompt 不得提前結清 pending"
+    );
+    // 外部出口：echo 遮罩、行尾之後的 prompt 為原文。
+    support::wait_until_within("console 已收到密碼回覆", Duration::from_secs(3), || {
+        String::from_utf8_lossy(&line_console.written()[console_before..]).contains(&reply_window)
+    });
+    let wal = rig
+        .service
+        .wfs
+        .contents(&rig.service.wal.wal_path())
+        .expect("raw.wal.ndjson");
+    assert!(
+        issue312_decode_wal_payloads(&String::from_utf8_lossy(&wal)).contains(&reply_window),
+        "WAL 的密碼回覆應為 {reply_window:?}"
+    );
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+
+    let agent_reply = format!("agent-after-312\r\nresult-312\r\n{prompt}");
+    {
+        let reply = agent_reply.clone().into_bytes();
+        rig.device
+            .on_tx_match("^agent-after-312$", Box::new(move |_| reply.clone()));
+    }
+    let agent_rx_start = rx.snapshot_len();
+    let agent_rx_total_start = rx.total_bytes();
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
+    );
+    assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{submitted:?}");
+    let cmd_id = submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("agent command cmd_id")
+        .to_string();
+    assert_eq!(
+        rig.device.tx_len(),
+        tx_start + b"vim\n".len(),
+        "human 行在途時提交的 agent command 不得先送出"
+    );
+    report_release.send(()).expect("釋放 writer 的 human 回報");
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    issue312_wait_human_guard_released(&rx);
+    assert!(
+        !rx.human_tx_state().pending_human,
+        "prompt 全部在 human TX 邊界之後，guard 釋放時必須結清 pending"
+    );
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(
+            agent_rx_total_start + agent_reply.len() as u64,
+            agent_rx_start + agent_reply.chars().count() as u64,
+            Duration::from_secs(3),
+        ),
+        "reader 未發布 agent 回覆，實際視窗 {:?}",
+        rx.text_from(agent_rx_start)
+    );
+    assert_eq!(rx.text_from(agent_rx_start), agent_reply);
+    support::wait_until_within("agent command 完成", Duration::from_secs(3), || {
+        issue312_command_status(&rig, &cmd_id) == "done"
+    });
+    issue312_assert_command_done_exact(&rig, &cmd_id, "result-312");
+    assert_eq!(rx.prompt_evidence_literal_for_test().as_deref(), Some(prompt));
+    issue312_wait_tx(
+        &rig.device,
+        tx_start + b"vim\nagent-after-312\n".len(),
+        "只多送出 agent command",
+    );
+    issue312_assert_secret_wal(&rig, "vim", &line_id, b"\n");
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
     );
 }
 
