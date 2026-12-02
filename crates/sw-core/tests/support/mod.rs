@@ -1524,6 +1524,7 @@ impl EffectExecutor for RigExec {
                 client_id,
                 client_lifetime,
                 label,
+                ..
             } => {
                 let pair = self.pending_pty.lock().unwrap().remove(&token);
                 if let (Some(hub), Some(pair)) = (self.hub.as_ref(), pair) {

@@ -460,6 +460,8 @@ pub enum Effect {
         client_id: String,
         client_lifetime: u64,
         label: String,
+        /// 成功 handoff 後可供已逾時 handler 回傳的同一份 RPC 結果；哨兵沒有呼叫端。
+        response: Option<PyDict>,
     },
     /// P6 增補 #10：executor drop `pending_pty[token]`。
     ConsoleDiscard {
