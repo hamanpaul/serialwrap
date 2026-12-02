@@ -9,7 +9,7 @@ failures:
 ---- b stdout ----
 
 thread 'b' panicked at crates/sw-proto/tests/pyjson_golden.rs:9:13:
-child 未在普通未換行 TX 後建立 marker；status=exit code: 101; stdout=
+child did not create marker after plain unterminated TX; status=exit code: 101; stdout=
 running 1 test
 test b ... FAILED
 test a ... ok
@@ -19,7 +19,7 @@ failures:
 ---- b stdout ----
 
 thread 'b' panicked at crates/sw-proto/tests/pyjson_golden.rs:4:5:
-child 內部失敗
+child internal failure
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
