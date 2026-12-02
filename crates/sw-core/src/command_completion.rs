@@ -230,8 +230,19 @@ impl<'a> CompletionEvaluator<'a> {
     #[cfg(test)]
     fn evaluate(&self, raw: &str, human_tx_seen: bool, raw_half_line: bool) -> Evaluation {
         let (cleaned, _) = clean_text_with_source_ranges(raw);
-        let evidence = regex_tail_prompt_range(&cleaned, self.prompt)
-            .map(|prompt| char_slice(&cleaned, prompt));
+        let len = cleaned.chars().count();
+        let line_start = cleaned
+            .chars()
+            .enumerate()
+            .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
+            .last()
+            .unwrap_or(0);
+        let tail = char_slice(&cleaned, line_start..len);
+        let evidence = self
+            .prompt
+            .search(&tail)
+            .filter(|matched| matched.start == 0 && matched.end == tail.chars().count())
+            .map(|_| tail);
         self.evaluate_snapshot(
             raw,
             CompletionHumanContext::new(human_tx_seen, 0, false),
@@ -540,6 +551,7 @@ fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<us
         .then_some(suffix_start..chars.len())
 }
 
+/// 只檢查尚未換行的最後一行；非空行首 regex 命中作候選，回傳整行作完成邊界。
 fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
     let len = cleaned.chars().count();
     let line_start = cleaned
@@ -550,8 +562,7 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
         .unwrap_or(0);
     let tail = char_slice(cleaned, line_start..len);
     let matched = prompt.search(&tail)?;
-    (matched.start == 0 && matched.end == tail.chars().count())
-        .then_some(line_start..len)
+    (matched.start == 0 && matched.end > matched.start).then_some(line_start..len)
 }
 
 /// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。
@@ -598,6 +609,13 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
         .last()
         .unwrap_or(0);
+    let tail = char_slice(cleaned, line_start..cleaned.chars().count());
+    if prompt
+        .search(&tail)
+        .is_some_and(|matched| matched.start == 0 && matched.end < tail.chars().count())
+    {
+        return None;
+    }
     let prefix = char_slice(cleaned, line_start..candidate.start);
     (!prefix.chars().any(char::is_alphanumeric)).then_some(candidate)
 }
@@ -692,16 +710,18 @@ mod tests {
         );
 
         let prpl = evaluator("echo x", r"(?m)^root@prplOS:.*# ");
-        for raw in [
-            "echo x\r\nfirst\r\nroot@prplOS:~# \r\nmore",
-            "echo x\r\nfirst\r\nroot@prplOS:~# extra",
-        ] {
-            assert_eq!(
-                prpl.evaluate(raw, false, false),
-                Evaluation::Pending,
-                "prefix prompt 不完整或不在 snapshot 尾端時不得完成：{raw:?}"
-            );
-        }
+        assert_eq!(
+            prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# \r\nmore", false, false),
+            Evaluation::Pending,
+            "已換行 prompt 後續還有資料時不得完成"
+        );
+        assert_eq!(
+            prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
+            Evaluation::Uncertain {
+                stdout: "first\nroot@prplOS:~# extra".into()
+            },
+            "開放尾行的行首命中是候選，但尾端內容不明時不得裁切"
+        );
 
         let unanchored = evaluator("echo x", r"root@t:.*# ");
         assert_eq!(
@@ -913,6 +933,78 @@ mod tests {
         assert_eq!(
             evaluator.evaluate("x\nroot@prplOS:~# ", false, false),
             Evaluation::Complete { stdout: "x".into() }
+        );
+    }
+
+    #[test]
+    fn i294_r2_line_start_prefix_prompt_is_candidate_only_on_open_tail() {
+        let prefix_evaluator = evaluator("printf P7_COM_OK", "root@prplOS");
+        let open_tail = "\r\nP7_COM_OK\r\nroot@prplOS:/# ";
+        assert_eq!(
+            prefix_evaluator.evaluate(open_tail, false, false),
+            Evaluation::Complete {
+                stdout: "P7_COM_OK".into()
+            },
+            "最後一行從行首匹配 prompt regex 前綴時應完成並保留前段 stdout"
+        );
+
+        assert_eq!(
+            prefix_evaluator.evaluate("\r\nP7_COM_OK\r\nroot@prplOS:/# \r\n", false, false),
+            Evaluation::Pending,
+            "已換行結束的 prompt 字面不得成為最後一行候選"
+        );
+        assert_eq!(
+            prefix_evaluator.evaluate("\r\nP7_COM_OK\r\noutput root@prplOS:/# ", false, false),
+            Evaluation::Pending,
+            "非行首 prefix 不得成為無 echo 候選"
+        );
+        assert_eq!(
+            prefix_evaluator.evaluate(
+                "root@prplOS:/#\r\nprintf P7_COM_OK\r\nP7_COM_OK\r\n",
+                false,
+                false,
+            ),
+            Evaluation::Pending,
+            "完整命令 echo 前的舊 prompt 字面不得完成命令"
+        );
+
+        let human_pending = prefix_evaluator.evaluate_snapshot(
+            open_tail,
+            CompletionHumanContext::new(true, 0, false),
+            true,
+            None,
+            false,
+            Some(""),
+        );
+        assert!(
+            matches!(human_pending.0, Evaluation::Uncertain { .. }),
+            "human pending 半行必須保留不確定結果：{human_pending:?}"
+        );
+
+        let same_line = evaluator("printf P7_COM_OK", r"[>#]\s*$");
+        assert_eq!(
+            same_line.evaluate(
+                "printf P7_COM_OK\r\nP7_COM_OK\r\n/ # ",
+                false,
+                false,
+            ),
+            Evaluation::Complete {
+                stdout: "P7_COM_OK\n/ ".into()
+            },
+            "非行首命中仍交給第 1 項既有同行尾端候選規則"
+        );
+
+        let echo_prefix = evaluator("printf P7_COM_OK", "root@prplOS");
+        assert_eq!(
+            echo_prefix.evaluate(
+                "printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS:/# extra",
+                false,
+                false,
+            ),
+            Evaluation::Uncertain {
+                stdout: "P7_COM_OK\nroot@prplOS:/# extra".into()
+            },
+            "完整 echo 後的行首 prefix 是候選，但尾行尚有內容時不得裁切"
         );
     }
 

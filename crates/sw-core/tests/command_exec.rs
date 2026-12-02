@@ -1418,6 +1418,34 @@ fn i294_r1_no_echo_known_prompt_requires_true_last_line_start() {
 }
 
 #[test]
+fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+    h.dev
+        .on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
+    h.rx.clear();
+
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf P7_COM_OK\n");
+    h.inject_rx_processed(b"\r\nP7_COM_OK\r\nroot@prplOS:/# ");
+    advance_until(&h, Duration::from_millis(50), "no-echo prefix prompt completion", |rig| {
+        is_done(rig, &id)
+    });
+
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from("P7_COM_OK"));
+    assert_eq!(result["partial"], PyValue::Bool(false));
+    assert_eq!(
+        wal_tx_bytes_since(&h, tx_count),
+        b"printf P7_COM_OK\n",
+        "完成候選不得送出 timeout rescue"
+    );
+    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
+}
+
+#[test]
 fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
     for silence_entry in [false, true] {
         for echo_found in [false, true] {
