@@ -1522,6 +1522,19 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
         rx_start + prefix.len() + 2,
         "reader 收到部分 echo 後的行尾",
     );
+    // fake 讀取計數只代表 reader 已從 fake 取走 bytes，不代表 daemon 已遮罩並發布；主機忙時 reader 可能在
+    // 讀出後、遮罩前被搶占，先釋放 writer 會讓輸入行尾在 RX 行尾之前回報，變成另一種順序（rc.2 Windows 重現）。
+    // 釋放 writer 前改等 reader 已把這個 RX 行尾發布到 WAL 與 human console，判準不變。
+    support::wait_until_within(
+        "writer 釋放前 reader 已發布部分 echo 後的 RX 行尾",
+        Duration::from_secs(3),
+        || {
+            let console_tail = console.written()[console_start..].to_vec();
+            let wal_tail = decode_rx_wal(&read_wal(&rig))[wal_start..].to_vec();
+            console_tail.windows(2).any(|pair| pair == b"\r\n")
+                && wal_tail.windows(2).any(|pair| pair == b"\r\n")
+        },
+    );
     rig.device.release_block();
     wait_tx(
         &rig,
