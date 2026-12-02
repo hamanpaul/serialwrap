@@ -18,6 +18,7 @@ import io
 import json
 import os
 import stat
+import itertools
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,140 @@ def _assert_failures_preserved(res, report, env, *, side_round: int) -> None:
         assert json.loads(source.read_text(encoding="utf-8"))["verdict"] == "FAIL"
 
 
+_ORACLE_RANK = {name: index for index, name in enumerate(
+    ("FAIL", "BASELINE_INVALID", "INFRA_ERROR", "ABORTED", "PASS")
+)}
+
+
+def expected_decision(spec_events, planned_orders=()):
+    """測試側獨立參考判定；只讀宣告事件，不引用產品 reducer 或 verdict 表。"""
+    del planned_orders  # 規格中的輪完成事實以顯式 combine 事件表示。
+    candidates = [event for event in spec_events if event["verdict"] is not None]
+    if not candidates:
+        raise ValueError("預期事件必須包含顯式判定候選")
+    winner = min(candidates, key=lambda event: (_ORACLE_RANK[event["verdict"]], event["seq"]))
+    stop = any(event["stop"] in {"block_sides", "stop_run"} for event in spec_events)
+    if winner["verdict"] != "FAIL":
+        return (winner["verdict"], winner["reason_code"], winner["seq"], winner["seq"], stop)
+
+    winning_round = winner["round"]
+    same_round = [event for event in spec_events if event["round"] == winning_round]
+    aborts = [event for event in same_round if event["use"] == "round_abort"]
+    if aborts:
+        reason = min(aborts, key=lambda event: event["seq"])
+        return ("FAIL", reason["reason_code"], winner["seq"], reason["seq"], stop)
+    comparators = [event for event in same_round if event["use"] == "round_comparator"]
+    if comparators:
+        reason = min(comparators, key=lambda event: event["seq"])
+        return ("FAIL", "HARNESS_COMPARATOR_ERROR", winner["seq"], reason["seq"], stop)
+    combines = [event for event in same_round
+                if event["use"] == "round_combine" and event["verdict"] == "FAIL"]
+    if combines:
+        reason = min(combines, key=lambda event: event["seq"])
+        return ("FAIL", reason["reason_code"], winner["seq"], reason["seq"], stop)
+    return ("FAIL", None, winner["seq"], winner["seq"], stop)
+
+
+def _oracle_event(seq, verdict, reason_code=None, *, round=None, use="run_only", stop="none"):
+    return {"seq": seq, "verdict": verdict, "reason_code": reason_code, "round": round,
+            "use": use, "stop": stop}
+
+
+def _assert_candidate_events(report, expected):
+    """逐欄比對宣告事件，保留產品日誌中的相對發生順序。"""
+    actual = [
+        (event["point"], event["round"], event["side"], event["verdict"], event["reason_code"], event["stop"])
+        for event in report["events"] if event["verdict"] is not None
+    ]
+    cursor = 0
+    for row in expected:
+        try:
+            cursor = actual.index(row, cursor) + 1
+        except ValueError as exc:
+            raise AssertionError(f"未在事件紀錄依序找到 {row!r}；候選為 {actual!r}") from exc
+
+
+def test_expected_decision_has_hand_written_golden_vectors():
+    cases = [
+        ([_oracle_event(1, "PASS")], ("PASS", None, 1, 1, False)),
+        ([_oracle_event(1, "ABORTED", "HARNESS_ABORTED", stop="stop_run")],
+         ("ABORTED", "HARNESS_ABORTED", 1, 1, True)),
+        ([_oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED"),
+          _oracle_event(2, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT")],
+         ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", 1, 1, False)),
+        ([_oracle_event(1, "INFRA_ERROR", None),
+          _oracle_event(2, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT")],
+         ("INFRA_ERROR", None, 1, 1, False)),
+        ([_oracle_event(1, "FAIL", None, round=1, use="finding"),
+          _oracle_event(2, "INFRA_ERROR", "HARNESS_ABORTED", round=1, use="round_abort")],
+         ("FAIL", "HARNESS_ABORTED", 1, 2, False)),
+        ([_oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1,
+                        use="round_comparator"),
+          _oracle_event(2, "FAIL", None, round=1, use="finding")],
+         ("FAIL", "HARNESS_COMPARATOR_ERROR", 2, 1, False)),
+        ([_oracle_event(1, "BASELINE_INVALID", "HARNESS_BASELINE_INVALID", round=1,
+                        use="round_combine"),
+          _oracle_event(2, "FAIL", None, round=2, use="round_combine")],
+         ("FAIL", None, 2, 2, False)),
+    ]
+    for events, expected in cases:
+        assert expected_decision(events) == expected
+
+
+def test_expected_decision_is_order_and_grouping_independent_for_finite_event_set():
+    alphabet = (
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, use="run_only"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1,
+                      use="round_abort", stop="block_sides"),
+        _oracle_event(3, "FAIL", None, round=1, use="finding"),
+        _oracle_event(4, "PASS", None, round=2, use="round_combine"),
+    )
+    def join(left, right):
+        merged = {}
+        for event in (*left, *right):
+            previous = merged.get(event["seq"])
+            assert previous is None or previous == event
+            merged[event["seq"]] = event
+        return list(merged.values())
+
+    for length in range(1, len(alphabet) + 1):
+        for selected in itertools.combinations(alphabet, length):
+            expected = expected_decision(selected, planned_orders=((1, "A", "B"), (2, "B", "A")))
+            for traversal in itertools.permutations(selected):
+                assert expected_decision(traversal) == expected
+                for cuts in itertools.product((False, True), repeat=len(traversal) - 1):
+                    groups, current = [], []
+                    for index, event in enumerate(traversal):
+                        current.append(event)
+                        if index == len(traversal) - 1 or cuts[index]:
+                            groups.append(current)
+                            current = []
+                    combined = []
+                    for group in groups:
+                        combined = join(combined, group)
+                    assert expected_decision(combined) == expected
+                    assert expected_decision(join(combined, combined)) == expected
+
+
+def test_ab_env_template_clones_isolate_files_and_mutable_fake_state(tmp_path):
+    template = _env(tmp_path / "template")
+    first = template.isolated(tmp_path / "cell-one")
+    second = template.isolated(tmp_path / "cell-two")
+
+    assert first.repo != second.repo
+    assert first.runner is not second.runner
+    assert first.functest is not second.functest
+    assert first.m.source_sha256 == second.m.source_sha256
+    first.runner.calls.append({"kind": "fixture-only"})
+    first.functest.sources[("B", 1)] = [{"side": "b", "case": "one", "source_ref": "x", "reason": "x"}]
+    first.functest._counter = 99
+    assert second.runner.calls == []
+    assert second.functest.sources == {}
+    assert second.functest._counter == 0
+    assert template.runner.calls == []
+    assert template.functest.sources == {}
+
+
 # ---------------------------------------------------------------- plan 關鍵測試（依設計對照修正斷言）
 
 
@@ -174,7 +309,9 @@ def test_b_rc1_without_product_evidence_is_infra(tmp_path, release_unknown):
     )
     res = _run(tmp_path, env, probe)
     assert res.verdict == "INFRA_ERROR"
-    assert res.reason_code == ("HARNESS_RELEASE_UNCONFIRMED" if release_unknown else "HARNESS_SUITE_INFRA_ERROR")
+    assert res.reason_code == "HARNESS_SUITE_INFRA_ERROR"
+    if release_unknown:
+        assert next(side for side in res.sides if side.label == "B").abort_code == "HARNESS_SUITE_INFRA_ERROR"
     report = _report(res)
     assert report["product_failures"] == []
     assert env.failure_sources("B", 1) == []
@@ -452,6 +589,38 @@ def test_keyboard_interrupt_still_releases(tmp_path):
     assert not [call for call in _functest(env) if call["side"] == "B"]
 
 
+@pytest.mark.parametrize(
+    ("phase_name", "root_report_exists"),
+    [("after_run_files_before_root_report", False), ("after_root_report_before_return", True)],
+    ids=["files-before-root-report", "root-report-before-return"],
+)
+def test_functest_phase_hook_preserves_real_filesystem_timing(tmp_path, phase_name, root_report_exists):
+    env = _env(tmp_path)
+    injected = KeyboardInterrupt("fixture phase interruption")
+    calls = []
+
+    def interrupt(phase, argv, call_env, side, round_, run_index):
+        calls.append((phase, side, round_, run_index, tuple(argv), call_env.get("SW_STAGE3_SIDE")))
+        if side == "A" and round_ == 1:
+            raise injected
+
+    setattr(env.functest, phase_name, interrupt)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is injected
+    assert calls and calls[0][0] == phase_name
+    report_dir = tmp_path / "out" / "r1-A" / "report"
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] == "ABORTED"
+    case_id = env.m.case_ids[0]
+    run_dir = report_dir / case_id / "bridge" / "0"
+    assert run_dir.is_dir()
+    assert (run_dir / "manifest.json").is_file()
+    assert (report_dir / "func-test-report.json").is_file() is root_report_exists
+    assert (report_dir / "endpoints.json").is_file()
+
+
 # ---------------------------------------------------------------- 2026-12-02 編排者裁決「T6（ab_runner）設計對照」新增
 
 
@@ -570,6 +739,115 @@ def test_out_dir_created_owner_only(tmp_path):
         assert stat.S_IMODE(out.stat().st_mode) & 0o077 == 0
 
 
+def _posix_os_proxy():
+    class Proxy:
+        name = "posix"
+
+        def __getattr__(self, name):
+            if name == "geteuid":
+                return lambda: 1000
+            return getattr(os, name)
+
+    return Proxy()
+
+
+def _patch_out_dir_stat(monkeypatch, output: Path, *, mode: int):
+    original = Path.lstat
+
+    def lstat(path):
+        result = original(path)
+        if Path(path) == output:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | mode,
+                st_uid=1000,
+                st_dev=result.st_dev,
+                st_ino=result.st_ino,
+            )
+        return result
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+def test_out_dir_mkdir_failure_has_no_report(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    original = Path.mkdir
+
+    def fail_target(path, *args, **kwargs):
+        if Path(path) == output:
+            raise OSError("mkdir denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_target)
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value.code == "HARNESS_MANIFEST_INVALID"
+    assert not output.exists()
+    assert not env.recorded()
+
+
+def test_out_dir_unsecured_after_mkdir_has_fixed_rejection_detail(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, output, mode=0o755)
+
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value.code == "HARNESS_MANIFEST_INVALID"
+    assert excinfo.value.detail.startswith("out_dir not secured:")
+    assert not (output / "ab-report.json").exists()
+    assert not env.recorded()
+    assert not output.exists() or list(output.iterdir()) == []
+
+
+def test_out_dir_chmod_failure_with_verified_security_enters_reported_infra(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, output, mode=0o700)
+    original = Path.chmod
+
+    def fail_target(path, mode, *args, **kwargs):
+        if Path(path) == output:
+            raise OSError("chmod failed after secure creation")
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", fail_target)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert report["verdict"] == "INFRA_ERROR"
+    assert not _functest(env)
+    assert any(event["point"] == "out_dir.chmod" and event["verdict"] == "INFRA_ERROR"
+               for event in report["events"])
+
+
+def test_out_dir_security_metadata_failure_has_no_report(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    original = Path.lstat
+    count = 0
+
+    def fail_security_check(path):
+        nonlocal count
+        if Path(path) == output:
+            count += 1
+            if count >= 2:
+                raise OSError("metadata unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_security_check)
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value.code == "HARNESS_MANIFEST_INVALID"
+    assert excinfo.value.detail.startswith("out_dir not secured:")
+    assert not (output / "ab-report.json").exists()
+    assert not env.recorded()
+
+
 @pytest.mark.parametrize("target", ["snapshot_from_endpoints", "verify_released"])
 def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, target):
     """第 7 項：釋放檢查拋 HarnessError → 合成 released=False，記 detail，abort 為 RELEASE_UNCONFIRMED。"""
@@ -586,6 +864,102 @@ def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, tar
     assert report["sides"][0]["release"]["released"] is False
     assert "synthetic release failure" in report["sides"][0]["release"]["error"]
     assert report["sides"][0]["cleanup_violations"] == []
+
+
+def test_snapshot_failure_never_calls_verifier_and_records_synthetic_release(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    verifier_calls = []
+    original_verify = release_check.verify_released
+
+    def snapshot_error(*_args, **_kwargs):
+        raise HarnessError("HARNESS_RELEASE_UNCONFIRMED", "snapshot unavailable")
+
+    def track_verify(*args, **kwargs):
+        verifier_calls.append(args[0])
+        return original_verify(*args, **kwargs)
+
+    monkeypatch.setattr(release_check, "snapshot_from_endpoints", snapshot_error)
+    monkeypatch.setattr(release_check, "verify_released", track_verify)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert verifier_calls == []
+    assert result.sides[0].pre_stop is None
+    assert result.sides[0].release is not None and result.sides[0].release.released is False
+    _assert_candidate_events(report, [
+        ("side.snapshot", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+        ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+    ])
+
+
+def test_malformed_suite_endpoints_are_released_as_unknown(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    original_write = suites._write_json
+    injected = KeyboardInterrupt("after suite output")
+
+    def malformed_endpoints(path, document):
+        if Path(path).name == suites.REPORT_ENDPOINTS:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("{", encoding="utf-8")
+            return
+        return original_write(path, document)
+
+    monkeypatch.setattr(suites, "_write_json", malformed_endpoints)
+    env.functest.after_root_report_before_return = lambda *_args: (_ for _ in ()).throw(injected)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    side = next(item for item in report["sides"] if item["label"] == "A")
+    assert side["release"]["released"] is False
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert (tmp_path / "out" / "r1-A" / "report" / "endpoints.json").read_text(encoding="utf-8") == "{"
+
+
+def test_suite_endpoint_write_error_is_recorded_before_release_error(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    original_write = suites._write_json
+
+    def fail_endpoint(path, document):
+        if Path(path).name == suites.REPORT_ENDPOINTS:
+            raise OSError("endpoint write failed")
+        return original_write(path, document)
+
+    monkeypatch.setattr(suites, "_write_json", fail_endpoint)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert not _functest(env) or {call["side"] for call in _functest(env)} == {"A"}
+    _assert_candidate_events(report, [
+        ("side.suite_status", 1, "A", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "block_sides"),
+        ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+    ])
+    assert not [call for call in _functest(env) if call["side"] == "B"]
+
+
+def test_suite_endpoint_partial_write_is_visible_before_release_diagnosis(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    original_write = suites._write_json
+    interruption_state = {"partial_at_throw": False}
+
+    def interrupt_after_partial_endpoint(path, document):
+        if Path(path).name == suites.REPORT_ENDPOINTS:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("{", encoding="utf-8")
+            interruption_state["partial_at_throw"] = Path(path).read_text(encoding="utf-8") == "{"
+            raise OSError("endpoint write interrupted after partial bytes")
+        return original_write(path, document)
+
+    monkeypatch.setattr(suites, "_write_json", interrupt_after_partial_endpoint)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert interruption_state["partial_at_throw"]
+    assert (tmp_path / "out" / "r1-A" / "report" / "endpoints.json").read_text(encoding="utf-8") == "{"
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert report["sides"][0]["release"]["released"] is False
     assert not [call for call in _functest(env) if call["side"] == "B"]
 
 
@@ -666,7 +1040,135 @@ def test_keyboard_interrupt_after_product_fail_stays_fail(tmp_path):
         _run(tmp_path, env)
     report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
     assert report["verdict"] == "FAIL"
+    assert report["reason_code"] is None
     assert any(row["round"] == 1 for row in report["product_failures"])
+
+
+@pytest.mark.parametrize("baseline", ["pass", "fail"], ids=["r1-pass", "r1-established-fail"])
+@pytest.mark.parametrize("side", ["B", "A"], ids=["r2-b", "r2-a"])
+def test_second_round_side_preflight_uses_same_coordinate_and_keeps_winning_round_reason(
+    tmp_path, monkeypatch, baseline, side,
+):
+    env = _env(
+        tmp_path,
+        reverify=True,
+        b_product_fail_rounds=(1,) if baseline == "fail" else (),
+    )
+    injected = RuntimeError("second-round preflight fault")
+    state = _inject_exception_at(
+        monkeypatch,
+        env,
+        "manifest.verify_frozen",
+        injected,
+        round_number=2,
+        side_label=side,
+    )
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert state["injected"]
+    assert (result.verdict, result.reason_code) == (
+        ("FAIL", None) if baseline == "fail" else ("INFRA_ERROR", "HARNESS_MANIFEST_DRIFT")
+    )
+    event = next(event for event in report["events"]
+                 if event["point"] == "side.verify_frozen" and event["round"] == 2
+                 and event["side"] == side and event["exception_type"] == "RuntimeError")
+    assert event["verdict"] == "INFRA_ERROR" and event["reason_code"] == "HARNESS_MANIFEST_DRIFT"
+    assert not [call for call in _functest(env) if call["round"] == "2" and call["side"] == side]
+
+
+def test_second_round_real_command_interrupt_releases_and_stops_next_side(tmp_path):
+    env = _env(tmp_path, reverify=True)
+    interruption = KeyboardInterrupt("round two command interruption")
+    injected_calls = []
+
+    def interrupt_after_run_files(phase, argv, call_env, side, round_, run_index):
+        if side == "B" and round_ == 2:
+            injected_calls.append((phase, side, round_, run_index, tuple(argv)))
+            raise interruption
+
+    env.functest.after_run_files_before_root_report = interrupt_after_run_files
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    assert injected_calls and injected_calls[0][0] == "after_run_files_before_root_report"
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    side_b2 = next(row for row in report["sides"] if row["label"] == "B" and row["round"] == 2)
+    assert side_b2["release"]["released"] is True
+    assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
+    assert not [call for call in _functest(env) if call["round"] == "2" and call["side"] == "A"]
+
+
+def test_second_round_collect_errors_retry_then_continue_without_erasing_first_fail(tmp_path, monkeypatch):
+    env = _env(tmp_path, reverify=True, b_product_fail_rounds=(1,))
+    original = ab_diff.collect_side_findings
+    calls = 0
+
+    def fail_round_two_a_twice(*args, **kwargs):
+        nonlocal calls
+        if kwargs.get("side") == "a" and kwargs.get("round") == 2:
+            calls += 1
+            raise OSError(f"round two collect attempt {calls}")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", fail_round_two_a_twice)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert calls == 2
+    assert (result.verdict, result.reason_code) == ("FAIL", None)
+    assert len(result.rounds) == 2
+    assert {call["side"] for call in _functest(env) if call["round"] == "2"} == {"A", "B"}
+    events = [event for event in report["events"] if event["point"] == "side.collect_findings"
+              and event["round"] == 2 and event["side"] == "A"]
+    assert len(events) == 2
+    assert all(event["verdict"] == "INFRA_ERROR"
+               and event["reason_code"] == "HARNESS_COMPARATOR_ERROR" for event in events)
+
+
+def test_comparison_error_in_first_round_does_not_block_second_round_comparison(tmp_path, monkeypatch):
+    env = _env(tmp_path, reverify=True)
+    calls = []
+
+    def fail_both_comparisons(*args, **kwargs):
+        calls.append(len(calls) + 1)
+        raise OSError("comparison unavailable")
+
+    monkeypatch.setattr(ab_diff, "diff_l15", fail_both_comparisons)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert calls == [1, 2]
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    assert [round_.round for round_ in result.rounds] == [1, 2]
+    comparison_events = [event for event in report["events"]
+                         if event["point"] == "round.diff_l15"]
+    assert [event["round"] for event in comparison_events] == [1, 2]
+    assert all(event["reason_code"] == "HARNESS_COMPARATOR_ERROR" for event in comparison_events)
+
+
+def test_second_round_abort_reason_is_used_for_a_new_fail_but_not_old_fail(tmp_path):
+    env = _env(tmp_path, reverify=True, b_product_fail_rounds=(2,))
+    interruption = KeyboardInterrupt("second-round A interruption")
+
+    def interrupt_a_round_two(phase, _argv, _call_env, side, round_, _run_index):
+        if side == "A" and round_ == 2:
+            raise interruption
+
+    env.functest.after_run_files_before_root_report = interrupt_a_round_two
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+
+    assert (report["verdict"], report["reason_code"]) == ("FAIL", "HARNESS_ABORTED")
+    assert any(row["round"] == 2 for row in report["product_failures"])
+    assert any(call["round"] == "2" and call["side"] == "B" for call in _functest(env))
+    assert any(call["round"] == "2" and call["side"] == "A" for call in _functest(env))
+    abort_event = next(event for event in report["events"]
+                       if event["round"] == 2 and event["side"] == "A"
+                       and event["verdict"] == "ABORTED")
+    assert abort_event["reason_code"] == "HARNESS_ABORTED"
     second_b = next(side for side in report["sides"] if side["label"] == "B" and side["round"] == 2)
     assert second_b["release"] is not None
 
@@ -1405,6 +1907,312 @@ def test_report_new_keys(tmp_path):
     assert any("daemon_status_version" in note for note in report["notes"])
 
 
+def test_ab_report_v2_events_are_bounded_and_decision_is_traceable(tmp_path, monkeypatch):
+    secret = "serialwrap-event-secret-value"
+    monkeypatch.setenv("SERIALWRAP_EVENT_SECRET", secret)
+    env = _env(tmp_path)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert report["schema_version"] == 2
+    assert report["decision"] == {
+        "verdict": result.verdict,
+        "reason_code": result.reason_code,
+        "winner_seq": report["decision"]["winner_seq"],
+        "reason_seq": report["decision"]["reason_seq"],
+    }
+    assert report["decision"]["winner_seq"] is not None
+    assert report["decision"]["reason_seq"] is not None
+    assert report["events"]
+    expected_keys = {
+        "seq", "kind", "point", "round", "side", "attempt", "verdict", "reason_code",
+        "stop", "cause_seq", "exception_type",
+    }
+    for event in report["events"]:
+        assert expected_keys <= set(event)
+        assert set(event) <= expected_keys | {"exit_code"}
+        if event["exception_type"] == "SystemExit":
+            assert "exit_code" in event and (event["exit_code"] is None or isinstance(event["exit_code"], int))
+        else:
+            assert "exit_code" not in event
+    assert [event["seq"] for event in report["events"]] == list(range(1, len(report["events"]) + 1))
+
+    def reason_use(event):
+        if event["point"] == "round.combine":
+            return "round_combine"
+        if event["point"] == "side.collect_findings" and event["verdict"] == "FAIL":
+            return "finding"
+        if event["stop"] in {"block_sides", "round_only"}:
+            return "round_abort" if event["stop"] == "block_sides" else "round_comparator"
+        if event["stop"] == "stop_run" and event["round"] is not None:
+            return "round_abort"
+        return "run_only"
+
+    oracle_events = [
+        {"seq": event["seq"], "verdict": event["verdict"], "reason_code": event["reason_code"],
+         "round": event["round"], "stop": event["stop"], "use": reason_use(event)}
+        for event in report["events"]
+    ]
+    oracle = expected_decision(oracle_events)
+    assert (report["decision"]["verdict"], report["decision"]["reason_code"],
+            report["decision"]["winner_seq"], report["decision"]["reason_seq"]) == oracle[:4]
+
+    # 既有報告欄位名稱及 JSON 型別持續相容。
+    legacy_types = {
+        "ab_manifest_sha256": str, "run_id": str, "layer": str, "platform": str,
+        "stage": str, "contract_revision": str, "case_list_sha256": str,
+        "case_lock_sha256": str, "required_cases_sha256": str, "required_case_set": str,
+        "case_ids": list, "stage3_context": dict, "files": list, "tools": list,
+        "dut": dict, "host": dict, "harness_identity": dict, "sides": list,
+        "rounds": list, "product_failures": list, "baseline_failures": list,
+        "unverified_failures": list, "safety_violations": list, "safety_findings": list,
+        "verdict": str, "started_at": str, "finished_at": str, "notes": list,
+    }
+    for key, expected_type in legacy_types.items():
+        assert isinstance(report[key], expected_type), key
+
+    event_text = json.dumps(report["events"], ensure_ascii=False, sort_keys=True)
+    out_dir = str(Path(result.report_path).parent)
+    forbidden = [out_dir, str(env.repo.resolve()), os.environ.get("HOME", ""), secret,
+                 "git -C", "rev-parse --verify HEAD", "runner.py", "--report-dir"]
+    assert all(value not in event_text for value in forbidden if value)
+
+
+def test_collect_error_then_continuation_cannot_produce_clean_result(tmp_path, monkeypatch):
+    env = _env(tmp_path, reverify=True)
+    original = ab_diff.collect_side_findings
+    calls = []
+
+    def fail_a_first_attempt(*args, **kwargs):
+        calls.append((kwargs.get("round"), kwargs.get("side")))
+        if kwargs.get("round") == 1 and kwargs.get("side") == "a" and calls.count((1, "a")) == 1:
+            raise OSError("private collection fixture error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", fail_a_first_attempt)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    assert len(result.rounds) == 2
+    assert [(call["side"], call["round"]) for call in _functest(env)] == (
+        [("A", 1)] * len(env.m.case_ids) + [("B", 1)] * len(env.m.case_ids)
+        + [("B", 2)] * len(env.m.case_ids) + [("A", 2)] * len(env.m.case_ids)
+    )
+    assert any(event["point"] == "side.collect_findings" and event["verdict"] == "INFRA_ERROR"
+               for event in report["events"])
+    assert report["verdict"] != "PASS"
+
+
+@pytest.mark.parametrize("case_id", [pytest.param("r8-clock-g-then-frozen-v", id="r8-clock-g-then-frozen-v")])
+def test_r8_clock_g_then_frozen_v_uses_first_reason_and_records_both(tmp_path, monkeypatch, case_id):
+    assert case_id == "r8-clock-g-then-frozen-v"
+    env = _env(tmp_path)
+
+    def boot_error():
+        raise RuntimeError("private boot clock detail")
+
+    monkeypatch.setattr(release_check, "boot_ticks_now", boot_error)
+    monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: ["required case missing: absent"])
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert not _functest(env)
+    events = report["events"]
+    boot = next(event for event in events if event["point"] == "run.boot_ticks")
+    frozen = next(event for event in events if event["point"] == "run.verify_frozen")
+    assert boot["seq"] < frozen["seq"]
+    assert (boot["verdict"], boot["reason_code"]) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert (frozen["verdict"], frozen["reason_code"]) == ("INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE")
+    assert "private boot clock detail" not in json.dumps(events, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "case_id", [pytest.param("r8-collect-g-recovered-then-release-v", id="r8-collect-g-recovered-then-release-v")]
+)
+def test_r8_collect_g_recovered_then_release_v_keeps_earlier_reason(tmp_path, monkeypatch, case_id):
+    assert case_id == "r8-collect-g-recovered-then-release-v"
+    env = _env(tmp_path)
+    original = ab_diff.collect_side_findings
+    calls = 0
+
+    def collect_a_once_with_error(*args, **kwargs):
+        nonlocal calls
+        if kwargs.get("side") == "a" and kwargs.get("round") == 1:
+            calls += 1
+            if calls == 1:
+                raise OSError("private collection fixture error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", collect_a_once_with_error)
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    result = _run(tmp_path, env, probe)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    assert calls == 2
+    assert next(side for side in result.sides if side.label == "A").abort_code == "HARNESS_RELEASE_UNCONFIRMED"
+    assert not [call for call in _functest(env) if call["side"] == "B"]
+    collect = next(event for event in report["events"]
+                   if event["point"] == "side.collect_findings" and event["verdict"] == "INFRA_ERROR")
+    release = next(event for event in report["events"]
+                   if event["point"] == "side.release_result" and event["verdict"] == "INFRA_ERROR")
+    assert collect["seq"] < release["seq"]
+
+
+def test_triple_boot_g_frozen_v_inventory_g_keeps_first_infra_reason(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    monkeypatch.setattr(release_check, "boot_ticks_now", lambda: (_ for _ in ()).throw(RuntimeError("clock")))
+    monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: ["required case missing: x"])
+    monkeypatch.setattr(ab_runner, "_output_files", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("walk")))
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert report["rounds"] == []
+    _assert_candidate_events(report, [
+        ("run.boot_ticks", None, None, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+        ("run.verify_frozen", None, None, "INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE", "block_sides"),
+        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "run_only"),
+    ])
+
+
+def test_triple_collect_g_g_release_v_keeps_first_comparator_reason(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    monkeypatch.setattr(
+        ab_diff, "collect_side_findings", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("collect"))
+    )
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    result = _run(tmp_path, env, probe)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    assert not [call for call in _functest(env) if call["side"] == "B"]
+    _assert_candidate_events(report, [
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+    ])
+
+
+def test_triple_collect_k_g_release_v_rethrows_k_and_reduces_all(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    errors = [KeyboardInterrupt("collect first"), RuntimeError("collect retry")]
+    attempts = 0
+
+    def fail_a_twice(*args, **kwargs):
+        nonlocal attempts
+        if kwargs.get("side") == "a":
+            current = attempts
+            attempts += 1
+            if current < len(errors):
+                raise errors[current]
+        return {"failures": [], "unverified_failures": [], "safety_violations": []}
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", fail_a_twice)
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env, probe)
+    assert excinfo.value is errors[0]
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    _assert_candidate_events(report, [
+        ("side.collect_findings", 1, "A", "ABORTED", "HARNESS_ABORTED", "stop_run"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+    ])
+
+
+def test_triple_collect_g_system_exit_release_v_rethrows_system_exit(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    injected = SystemExit(42)
+    attempts = 0
+
+    def fail_a_twice(*args, **kwargs):
+        nonlocal attempts
+        if kwargs.get("side") == "a":
+            attempts += 1
+            if attempts == 1:
+                raise OSError("collect first")
+            if attempts == 2:
+                raise injected
+        return {"failures": [], "unverified_failures": [], "safety_violations": []}
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", fail_a_twice)
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env, probe)
+    assert excinfo.value is injected and excinfo.value.code == 42
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    _assert_candidate_events(report, [
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run"),
+        ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+    ])
+
+
+def test_verified_safety_failure_comes_from_real_comparison_file(tmp_path):
+    env = _env(tmp_path)
+    case_id = env.product_fail_case
+    assert case_id is not None
+    env.functest.set(case_id, side="B", round=1, invariants=(("zero_tx_on_reject", "FAIL"),))
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("FAIL", None)
+    safety = report["safety_findings"]
+    assert safety
+    side = next(item for item in result.sides if item.label == "B")
+    comparison = side.report_dir / case_id / "bridge" / "0" / "comparison.json"
+    assert comparison.is_file()
+    assert any(item["verdict"] == "FAIL" for item in json.loads(comparison.read_text(encoding="utf-8"))["invariants"])
+
+
+def test_verified_baseline_safety_failure_comes_from_real_comparison_file(tmp_path):
+    env = _env(tmp_path)
+    case_id = env.product_fail_case
+    assert case_id is not None
+    env.functest.set(case_id, side="A", round=1, invariants=(("zero_tx_on_reject", "FAIL"),))
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("FAIL", None)
+    assert report["safety_findings"]
+    side = next(item for item in result.sides if item.label == "A")
+    comparison = side.report_dir / case_id / "bridge" / "0" / "comparison.json"
+    assert comparison.is_file()
+    assert any(item["verdict"] == "FAIL" for item in json.loads(comparison.read_text(encoding="utf-8"))["invariants"])
+
+
+def test_malformed_collect_file_uses_real_parser_and_remains_comparator_infra(tmp_path, monkeypatch):
+    env = _env(tmp_path, reverify=True)
+    original_collect = ab_diff.collect_side_findings
+    calls = []
+
+    def corrupt_then_parse(report_dir, **kwargs):
+        if kwargs.get("side") == "a" and kwargs.get("round") == 1:
+            comparison = next(Path(report_dir).glob("*/bridge/0/comparison.json"))
+            comparison.write_text("{", encoding="utf-8")
+            calls.append((kwargs.get("round"), kwargs.get("side"), comparison.read_text(encoding="utf-8")))
+        return original_collect(report_dir, **kwargs)
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", corrupt_then_parse)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert len(calls) == 2
+    assert all(call[2] == "{" for call in calls)
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+    assert len(result.rounds) == 2
+    assert {call["round"] for call in _functest(env)} == {"1", "2"}
+    collect_events = [event for event in report["events"]
+                      if event["point"] == "side.collect_findings" and event["round"] == 1
+                      and event["side"] == "A"]
+    assert len(collect_events) == 2
+
+
 def test_verdict_precedence():
     assert ab_runner.VERDICT_PRECEDENCE == ("FAIL", "BASELINE_INVALID", "INFRA_ERROR", "ABORTED", "PASS")
 
@@ -1471,204 +2279,185 @@ _SAFETY_MATRIX_POINTS = (
 )
 
 
-def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException):
-    """在指定接點首次符合輪次／側別條件時拋出同一個例外物件。"""
+def _inject_exception_at(
+    monkeypatch, env, point: str, exception: BaseException, *, round_number=None, side_label=None, attempt_number=None,
+):
+    """以 (round, side, phase, attempt) 精確定位單次注入，不依賴全域呼叫序號。"""
     from tools.stage3 import ab_verdict, dut_state, jsonio
 
-    state = {"injected": False, "calls": 0}
-    b_bundle = Path(env.side("B").bundle_dir).resolve()
-
-    # 重用 fixture 建置時算好的凍結值，避免每格重掃整個假 repo／bundle。
-    tree_values = env._exception_matrix_tree_values
-    required_values = env._exception_matrix_required_values
-    original_bundle_hash = ab_manifest.bundle_tree_sha256
-    original_runtime_hash = ab_manifest.runtime_tree_sha256
-
-    def cached_hash(function, key):
-        def get(path):
-            resolved = Path(path).resolve()
-            for side in env.m.sides:
-                if resolved == Path(side.bundle_dir).resolve():
-                    return tree_values[side.label][key]
-            return function(path)
-        return get
-
-    monkeypatch.setattr(
-        ab_manifest, "bundle_tree_sha256",
-        cached_hash(original_bundle_hash, "bundle_tree_sha256"),
+    aliases = {
+        "context.copy": ("run.context_copy", None, None, 1),
+        "harness.identity": ("run.harness_identity", None, None, 1),
+        "release.boot_ticks": ("run.boot_ticks", None, None, 1),
+        "runner.tool_revision": ("run.tool_revision", None, None, 1),
+        "manifest.verify_frozen": ("side.verify_frozen", 1, "B", 1),
+        "manifest.verify_frozen_global": ("run.verify_frozen", None, None, 1),
+        "manifest.verify_frozen_a": ("side.verify_frozen", 1, "A", 1),
+        "manifest.bundle_tree_global": ("run.bundle_tree", None, None, 1),
+        "manifest.bundle_tree_pre_b": ("side.pre_bundle_tree", 1, "B", 1),
+        "manifest.bundle_tree_post_release": ("side.post_bundle_tree", 1, "B", 1),
+        "manifest.runtime_tree_post_release": ("side.post_runtime_tree", 1, "B", 1),
+        "release.default_probe": ("run.default_probe", None, None, 1),
+        "dut.fresh_instance": ("side.fresh_instance", 1, "B", 1),
+        "dut.verify_clean": ("side.verify_clean", 1, "B", 1),
+        "suites.run_side": ("side.suite", 1, "B", 1),
+        "suites.verify_run_identity": ("side.verify_identity", 1, "B", 1),
+        "suites.release_match_paths": ("side.release_match_paths", 1, "B", 1),
+        "release.snapshot_from_endpoints": ("side.snapshot", 1, "B", 1),
+        "release.verify_released": ("side.verify_released", 1, "B", 1),
+        "dut.cleanup_instance": ("side.cleanup", 1, "B", 1),
+        "manifest.required_cases": ("round.required_cases", 1, None, 1),
+        "verdict.load_registered_changes": ("round.load_registered", 1, None, 1),
+        "verdict.case_changes": ("round.case_changes", 1, None, 1),
+        "diff.collect_side_findings": ("side.collect_findings", 1, "B", 1),
+        "diff.diff_l15": ("round.diff_l15", 1, None, 1),
+        "verdict.collect_product_failures": ("round.collect_product_failures", 1, None, 1),
+        "verdict.combine": ("round.combine", 1, None, 1),
+        "runner.run_side_call": ("runner.run_side_call", 1, "B", 1),
+        "inventory.output_files": ("run.output_inventory", None, None, 1),
+        "report.build": ("run.report_build", None, None, 1),
+        "report.dumps": ("run.report_dumps", None, None, 1),
+        "report.atomic_write": ("run.report_atomic_write", None, None, 1),
+        "runner.timestamp_side_end": ("side.finished_at", 1, "A", 1),
+    }
+    if point not in aliases:
+        raise AssertionError(f"unknown fault point: {point}")
+    phase, alias_round, side, attempt = aliases[point]
+    target = (
+        round_number if round_number is not None else alias_round,
+        side_label if side_label is not None else side,
+        phase,
+        attempt_number if attempt_number is not None else attempt,
     )
-    monkeypatch.setattr(
-        ab_manifest, "runtime_tree_sha256",
-        cached_hash(original_runtime_hash, "runtime_tree_sha256"),
-    )
-    monkeypatch.setattr(
-        ab_manifest,
-        "required_cases",
-        lambda *_args, **_kwargs: (set(required_values[0]), required_values[1]),
-    )
-    if point not in {
-        "manifest.verify_frozen",
-        "manifest.verify_frozen_global",
-        "manifest.verify_frozen_a",
-    }:
-        # 專屬 verify_frozen 格走真實接點；其餘矩陣僅需凍結驗證通過。
-        monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: [])
+    state = {"injected": False, "calls": 0, "target": target}
 
-    def patch_once(module, name, matches=lambda _count, _args, _kwargs: True):
+    def inject_if_target():
+        current_fn = getattr(ab_runner, "_current_event_context", None)
+        current = current_fn() if callable(current_fn) else None
+        if current == target and not state["injected"]:
+            state["injected"] = True
+            state["calls"] += 1
+            state["recorded_calls_at_injection"] = len(env.recorded())
+            raise exception
+        return False
+
+    def patch(module, name, *, after=False):
         original = getattr(module, name)
 
         def wrapped(*args, **kwargs):
-            state["calls"] += 1
-            if not state["injected"] and matches(state["calls"], args, kwargs):
-                state["injected"] = True
-                state["recorded_calls_at_injection"] = len(env.recorded())
-                raise exception
+            if after:
+                value = original(*args, **kwargs)
+                inject_if_target()
+                return value
+            inject_if_target()
             return original(*args, **kwargs)
 
         monkeypatch.setattr(module, name, wrapped)
 
-    if point == "context.copy":
-        patch_once(ab_runner, "_copy_candidate_context")
-    elif point == "harness.identity":
-        patch_once(ab_runner, "_harness_identity")
-    elif point == "release.boot_ticks":
-        patch_once(release_check, "boot_ticks_now")
-    elif point == "runner.tool_revision":
-        patch_once(ab_runner, "_tool_revision")
-    elif point in {
-        "manifest.verify_frozen",
-        "manifest.verify_frozen_global",
-        "manifest.verify_frozen_a",
-    }:
-        # 第 1 次是全域檢查，第 2、3 次依序為 A、B 側複驗。
-        target_call = {
-            "manifest.verify_frozen_global": 1,
-            "manifest.verify_frozen_a": 2,
-            "manifest.verify_frozen": 3,
-        }[point]
-
-        def verify_at_target(count, _args, _kwargs):
-            return count == target_call
-
-        original = ab_manifest.verify_frozen
-        calls = 0
-
-        def verify_wrapper(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if not state["injected"] and verify_at_target(calls, args, kwargs):
-                state["injected"] = True
-                state["recorded_calls_at_injection"] = len(env.recorded())
-                raise exception
-            if point == "manifest.verify_frozen":
-                return original(*args, **kwargs)
-            return []
-
-        monkeypatch.setattr(ab_manifest, "verify_frozen", verify_wrapper)
-    elif point in {
-        "manifest.bundle_tree_global",
-        "manifest.bundle_tree_pre_b",
-        "manifest.bundle_tree_post_release",
-        "manifest.runtime_tree_post_release",
-    }:
-        if point == "manifest.bundle_tree_global":
-            patch_once(ab_manifest, "bundle_tree_sha256")
-            return state
-        tree_kind = "bundle" if point.startswith("manifest.bundle") else "runtime"
-        name = f"{tree_kind}_tree_sha256"
-        target_call = {
-            "manifest.bundle_tree_pre_b": 2,
-            "manifest.bundle_tree_post_release": 3,
-            "manifest.runtime_tree_post_release": 3,
-        }[point]
-        b_path_calls = 0
-
-        def is_target_b_call(_count, args, _kwargs):
-            nonlocal b_path_calls
-            if not args or Path(args[0]).resolve() != b_bundle:
-                return False
-            b_path_calls += 1
-            return b_path_calls == target_call
-
-        patch_once(
-            ab_manifest,
-            name,
-            is_target_b_call,
-        )
-    elif point == "release.default_probe":
-        patch_once(release_check, "default_probe")
-    elif point == "dut.fresh_instance":
-        patch_once(dut_state, "fresh_instance", lambda _count, args, _kwargs: args[1].label == "B")
-    elif point == "dut.verify_clean":
-        patch_once(dut_state, "verify_clean", lambda _count, args, _kwargs: args[1].side == "B")
-    elif point == "suites.run_side":
-        patch_once(suites, "run_side", lambda _count, args, _kwargs: args[1].label == "B")
-    elif point == "suites.verify_run_identity":
-        patch_once(suites, "verify_run_identity", lambda _count, args, _kwargs: args[1].label == "B")
-    elif point == "suites.release_match_paths":
-        patch_once(suites, "release_match_paths", lambda _count, args, _kwargs: args[1].label == "B")
-    elif point == "release.snapshot_from_endpoints":
-        patch_once(
-            release_check,
-            "snapshot_from_endpoints",
-            lambda _count, args, _kwargs: bool(args) and "r1-B" in os.fspath(args[0]),
-        )
-    elif point == "release.verify_released":
-        # A 側先呼叫一次，第二次是第一輪 B 側。
-        patch_once(release_check, "verify_released", lambda count, _args, _kwargs: count == 2)
-    elif point == "dut.cleanup_instance":
-        patch_once(dut_state, "cleanup_instance", lambda _count, args, _kwargs: args[0].side == "B")
-    elif point == "manifest.required_cases":
-        patch_once(ab_manifest, "required_cases")
-    elif point == "verdict.load_registered_changes":
-        patch_once(ab_verdict, "load_registered_changes")
-    elif point == "verdict.case_changes":
-        patch_once(ab_verdict, "case_changes")
-    elif point == "diff.collect_side_findings":
-        patch_once(ab_diff, "collect_side_findings", lambda _count, _args, kwargs: kwargs.get("side") == "b")
-    elif point == "diff.diff_l15":
-        patch_once(ab_diff, "diff_l15")
-    elif point == "verdict.collect_product_failures":
-        patch_once(ab_verdict, "collect_product_failures")
-    elif point == "verdict.combine":
-        patch_once(ab_verdict, "combine")
-    elif point == "runner.run_side_call":
-        original = ab_runner._run_side
-
-        def wrapped(*args, **kwargs):
-            state["calls"] += 1
-            result = original(*args, **kwargs)
-            if not state["injected"] and args[1] == "B":
-                state["injected"] = True
-                state["recorded_calls_at_injection"] = len(env.recorded())
-                raise exception
-            return result
-
-        monkeypatch.setattr(ab_runner, "_run_side", wrapped)
-    elif point == "inventory.output_files":
-        patch_once(ab_runner, "_output_files")
-    elif point == "report.build":
-        patch_once(ab_runner, "_build_report")
-    elif point == "report.dumps":
-        patch_once(jsonio, "dumps_report")
-    elif point == "report.atomic_write":
-        patch_once(jsonio, "atomic_write_text")
-    elif point == "runner.timestamp_side_end":
-        original = ab_runner._timestamp
-
-        def timestamp_wrapper(*args, **kwargs):
-            state["calls"] += 1
-            if not state["injected"] and state["calls"] == 3:
-                state["injected"] = True
-                state["recorded_calls_at_injection"] = len(env.recorded())
-                raise exception
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(ab_runner, "_timestamp", timestamp_wrapper)
-    else:
-        raise AssertionError(f"unknown fault point: {point}")
+    point_map = {
+        "context.copy": (ab_runner, "_copy_candidate_context", False),
+        "harness.identity": (ab_runner, "_harness_identity", False),
+        "release.boot_ticks": (release_check, "boot_ticks_now", False),
+        "runner.tool_revision": (ab_runner, "_tool_revision", False),
+        "manifest.verify_frozen": (ab_manifest, "verify_frozen", False),
+        "manifest.verify_frozen_global": (ab_manifest, "verify_frozen", False),
+        "manifest.verify_frozen_a": (ab_manifest, "verify_frozen", False),
+        "manifest.bundle_tree_global": (ab_manifest, "bundle_tree_sha256", False),
+        "manifest.bundle_tree_pre_b": (ab_manifest, "bundle_tree_sha256", False),
+        "manifest.bundle_tree_post_release": (ab_manifest, "bundle_tree_sha256", False),
+        "manifest.runtime_tree_post_release": (ab_manifest, "runtime_tree_sha256", False),
+        "release.default_probe": (release_check, "default_probe", False),
+        "dut.fresh_instance": (dut_state, "fresh_instance", False),
+        "dut.verify_clean": (dut_state, "verify_clean", False),
+        "suites.run_side": (suites, "run_side", False),
+        "suites.verify_run_identity": (suites, "verify_run_identity", False),
+        "suites.release_match_paths": (suites, "release_match_paths", False),
+        "release.snapshot_from_endpoints": (release_check, "snapshot_from_endpoints", False),
+        "release.verify_released": (release_check, "verify_released", False),
+        "dut.cleanup_instance": (dut_state, "cleanup_instance", False),
+        "manifest.required_cases": (ab_manifest, "required_cases", False),
+        "verdict.load_registered_changes": (ab_verdict, "load_registered_changes", False),
+        "verdict.case_changes": (ab_verdict, "case_changes", False),
+        "diff.collect_side_findings": (ab_diff, "collect_side_findings", False),
+        "diff.diff_l15": (ab_diff, "diff_l15", False),
+        "verdict.collect_product_failures": (ab_verdict, "collect_product_failures", False),
+        "verdict.combine": (ab_verdict, "combine", False),
+        "runner.run_side_call": (ab_runner, "_run_side", True),
+        "inventory.output_files": (ab_runner, "_output_files", False),
+        "report.build": (ab_runner, "_build_report", False),
+        "report.dumps": (jsonio, "dumps_report", False),
+        "report.atomic_write": (jsonio, "atomic_write_text", False),
+        "runner.timestamp_side_end": (ab_runner, "_timestamp", False),
+    }
+    module, name, after = point_map[point]
+    patch(module, name, after=after)
     return state
 
+
+def _expected_exception_matrix_result(point, exception_kind, verified_product_fail):
+    """§8.2 的單一事件金標；逐接點明列候選與其後真實衍生結果。"""
+    general_reasons = {
+        "context.copy": "HARNESS_SUITE_INFRA_ERROR",
+        "harness.identity": "HARNESS_RELEASE_UNCONFIRMED",
+        "release.boot_ticks": "HARNESS_RELEASE_UNCONFIRMED",
+        "runner.tool_revision": "HARNESS_SUITE_INFRA_ERROR",
+        "manifest.verify_frozen": "HARNESS_MANIFEST_DRIFT",
+        "manifest.verify_frozen_global": "HARNESS_MANIFEST_DRIFT",
+        "manifest.verify_frozen_a": "HARNESS_MANIFEST_DRIFT",
+        "manifest.bundle_tree_global": "HARNESS_MANIFEST_DRIFT",
+        "manifest.bundle_tree_pre_b": "HARNESS_MANIFEST_DRIFT",
+        "manifest.bundle_tree_post_release": "HARNESS_MANIFEST_DRIFT",
+        "manifest.runtime_tree_post_release": "HARNESS_MANIFEST_DRIFT",
+        "release.default_probe": "HARNESS_SUITE_INFRA_ERROR",
+        "dut.fresh_instance": "HARNESS_DUT_NOT_CLEAN",
+        "dut.verify_clean": "HARNESS_DUT_NOT_CLEAN",
+        "suites.run_side": "HARNESS_SUITE_INFRA_ERROR",
+        "suites.verify_run_identity": "HARNESS_ARTIFACT_MISMATCH",
+        "suites.release_match_paths": "HARNESS_RELEASE_UNCONFIRMED",
+        "release.snapshot_from_endpoints": "HARNESS_RELEASE_UNCONFIRMED",
+        "release.verify_released": "HARNESS_RELEASE_UNCONFIRMED",
+        "dut.cleanup_instance": "HARNESS_RELEASE_UNCONFIRMED",
+        "manifest.required_cases": "HARNESS_COMPARATOR_ERROR",
+        "verdict.load_registered_changes": "HARNESS_COMPARATOR_ERROR",
+        "verdict.case_changes": "HARNESS_COMPARATOR_ERROR",
+        "diff.collect_side_findings": "HARNESS_COMPARATOR_ERROR",
+        "diff.diff_l15": "HARNESS_COMPARATOR_ERROR",
+        "verdict.collect_product_failures": "HARNESS_COMPARATOR_ERROR",
+        "verdict.combine": "HARNESS_COMPARATOR_ERROR",
+        "runner.run_side_call": "HARNESS_SUITE_INFRA_ERROR",
+        "inventory.output_files": "HARNESS_SUITE_INFRA_ERROR",
+        "report.build": "HARNESS_SUITE_INFRA_ERROR",
+        "report.dumps": "HARNESS_SUITE_INFRA_ERROR",
+        "report.atomic_write": "HARNESS_SUITE_INFRA_ERROR",
+        "runner.timestamp_side_end": "HARNESS_SUITE_INFRA_ERROR",
+    }
+    run_only = {
+        "context.copy", "diff.collect_side_findings", "inventory.output_files",
+        "report.build", "report.dumps", "report.atomic_write",
+    }
+    release_followup = {
+        "dut.verify_clean", "suites.run_side", "suites.release_match_paths",
+        "release.snapshot_from_endpoints", "release.verify_released", "dut.cleanup_instance",
+    }
+    tree_followup = {"manifest.bundle_tree_post_release", "manifest.runtime_tree_post_release"}
+    if verified_product_fail:
+        if point in run_only:
+            return "FAIL", None
+        if exception_kind == "runtime-error":
+            return "FAIL", general_reasons[point]
+        return "FAIL", "HARNESS_ABORTED" if exception_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
+
+    if exception_kind == "runtime-error":
+        return "INFRA_ERROR", general_reasons[point]
+    if point in tree_followup:
+        return "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT" if exception_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
+    if point in release_followup:
+        return "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED"
+    if point in {"context.copy", "inventory.output_files"}:
+        return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+    return ("ABORTED", "HARNESS_ABORTED") if exception_kind == "keyboard-interrupt" else (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+    )
 
 def _install_cleanup_spies(monkeypatch):
     from tools.stage3 import dut_state
@@ -1700,15 +2489,26 @@ def _install_cleanup_spies(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def _exception_product_env(tmp_path_factory):
-    env = _env(tmp_path_factory.mktemp("stage3-ab-exception-product"), b_product_fail_rounds=(1,))
+def _exception_product_template(tmp_path_factory):
+    """只讀 repo 範本；每個參數格都由其建立獨立副本。"""
+    return _env(tmp_path_factory.mktemp("stage3-ab-exception-product-template"), b_product_fail_rounds=(1,))
+
+
+@pytest.fixture(scope="module")
+def _exception_safety_template(tmp_path_factory):
+    return _env(tmp_path_factory.mktemp("stage3-ab-exception-safety-template"))
+
+
+@pytest.fixture
+def _exception_product_env(tmp_path, _exception_product_template):
+    env = _exception_product_template.isolated(tmp_path / "exception-product")
     _prepare_exception_matrix_env(env)
     return env
 
 
-@pytest.fixture(scope="module")
-def _exception_safety_env(tmp_path_factory):
-    env = _env(tmp_path_factory.mktemp("stage3-ab-exception-safety"))
+@pytest.fixture
+def _exception_safety_env(tmp_path, _exception_safety_template):
+    env = _exception_safety_template.isolated(tmp_path / "exception-safety")
     _prepare_exception_matrix_env(env)
     return env
 
@@ -1775,6 +2575,8 @@ def test_exception_exit_matrix_preserves_report_failures_and_cleanup(
     assert state["injected"], point
     assert report_path.is_file(), point
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected_result = _expected_exception_matrix_result(point, exception_kind, after_identity)
+    assert (report["verdict"], report["reason_code"]) == expected_result, (point, exception_kind, report)
     if result is not None:
         assert (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
 
@@ -1874,6 +2676,15 @@ def test_pre_identity_exception_exit_matrix_is_fail_closed(
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if result is not None:
         assert (report["verdict"], report["reason_code"]) == (result.verdict, result.reason_code)
+    if exception_kind == "runtime-error":
+        expected_preflight = ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR") if point == "runner.timestamp_side_end" else (
+            "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT"
+        )
+    elif exception_kind == "keyboard-interrupt":
+        expected_preflight = ("ABORTED", "HARNESS_ABORTED")
+    else:
+        expected_preflight = ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert (report["verdict"], report["reason_code"]) == expected_preflight, (point, exception_kind, report)
     assert report["verdict"] not in {"PASS", "FAIL"}, (point, report["verdict"])
     assert not report["product_failures"]
     assert not report["safety_findings"]

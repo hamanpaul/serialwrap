@@ -489,6 +489,7 @@ class CaseBehavior:
     closed_cleanly: bool = True
     bridge_failure: str | None = None
     generations: tuple[int, ...] = (1,)         # wire.ndjson 逐筆 dut_generation
+    invariants: tuple[tuple[str, str], ...] = () # comparison.json 的真實 invariant 來源列
     image_id: Any = AUTO                        # docker：預設等於 --dut-image
     stage3_context: Any = AUTO                  # AUTO：讀 SW_STAGE3_RUN_CONTEXT；None：不寫；dict：原樣寫
     release_manifest_sha256: Any = AUTO
@@ -536,6 +537,10 @@ class FunctestFake:
         self.sources: dict[tuple[str, int], list[dict[str, str]]] = {}
         self.containers: list[str] = []
         self.invocations: list[dict[str, Any]] = []
+        self.phase_calls: list[dict[str, Any]] = []
+        self.before_command_effect: Callable[..., None] | None = None
+        self.after_run_files_before_root_report: Callable[..., None] | None = None
+        self.after_root_report_before_return: Callable[..., None] | None = None
         self.last: _Outcome | None = None
         self._counter = 0
 
@@ -597,6 +602,9 @@ class FunctestFake:
         iteration_count = behavior.runs
         if timed_out_after_runs is not None:
             iteration_count = min(max(0, timed_out_after_runs), behavior.runs)
+        run_indices = list(range(self.run_index_base, self.run_index_base + iteration_count))
+        self._phase("before_command_effect", self.before_command_effect, argv, env, side, round_,
+                    run_indices[0] if run_indices else None)
         for offset, run_index in enumerate(range(self.run_index_base, self.run_index_base + iteration_count)):
             verdict = behavior.verdicts[offset] if behavior.verdicts and offset < len(behavior.verdicts) else behavior.verdict
             if self.product_fail.get((side, round_)) == case_id:
@@ -617,6 +625,8 @@ class FunctestFake:
                     "evidence_dir": behavior.reported_evidence_dir or (str(run_dir) if run_dir is not None else None),
                     "comparison_verdict": verdict if verdict in {"PASS", "FAIL"} else None,
                 })
+        self._phase("after_run_files_before_root_report", self.after_run_files_before_root_report,
+                    argv, env, side, round_, run_indices[-1] if run_indices else None)
         if behavior.write_report:
             report = {
                 "schema_version": "func-test-report.v1",
@@ -631,11 +641,20 @@ class FunctestFake:
             target = Path(report_dir) / "func-test-report.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        self._phase("after_root_report_before_return", self.after_root_report_before_return,
+                    argv, env, side, round_, run_indices[-1] if run_indices else None)
         self.last = _Outcome(
             rc=-1 if timed_out_after_runs is not None else rc,
             timed_out=timed_out_after_runs is not None,
             elapsed_s=behavior.elapsed_s,
         )
+
+    def _phase(self, phase, hook, argv, env, side, round_, run_index):
+        call = {"phase": phase, "side": side, "round": round_, "run_index": run_index,
+                "argv": list(argv), "env": dict(env)}
+        self.phase_calls.append(call)
+        if hook is not None:
+            hook(phase, list(argv), env, side, round_, run_index)
 
     def _write_run(
         self,
@@ -658,6 +677,7 @@ class FunctestFake:
         run_dir = fakes_ab_diff.write_run(
             report_dir, case_id, side=side.lower(), runner="bridge", run_index=run_index,
             verdict=verdict, reason=behavior.fail_reason if verdict == "FAIL" else "fixture result", calls=calls,
+            invariants=behavior.invariants,
         )
         manifest = fakes_ab_diff.read_json(run_dir / "manifest.json")
         comparison = fakes_ab_diff.read_json(run_dir / "comparison.json")
@@ -949,6 +969,7 @@ class AbEnv:
     product_fail_case: str | None = None
     denominator: str = "full"
     tool_revision: str = TOOL_REVISION
+    template_repo: Path | None = None
     _instances: dict[tuple[str, int], dut_state.Instance] = field(default_factory=dict)
 
     def recorded(self) -> list[dict[str, Any]]:
@@ -994,6 +1015,41 @@ class AbEnv:
 
     def expected_trees(self, label: str) -> dict[str, str]:
         return expected_trees(self.side(label))
+
+    def isolated(self, root: Path) -> "AbEnv":
+        """從不可變 repo 範本建立本測試格專用的磁碟與可變替身。"""
+        root = Path(root)
+        repo = root / "repo"
+        source = self.template_repo or self.repo
+        shutil.copytree(source, repo, symlinks=True)
+        manifest = repo / self.manifest.relative_to(self.repo)
+        m = ab_manifest.load_manifest(manifest, repo_root=repo)
+        source_fake = self.functest
+        functest = FunctestFake(
+            repo,
+            identity=source_fake.identity,
+            rc=source_fake.rc,
+            product_fail=source_fake.product_fail,
+            pids=source_fake.pids,
+            run_index_base=source_fake.run_index_base,
+        )
+        git = GitSnapshot(repo, repo_snapshot(repo), contract_revision=m.contract_revision,
+                          tool_revision=self.tool_revision)
+        runner = SuitesRunner(functest, git=git)
+        return AbEnv(
+            root=root,
+            repo=repo,
+            manifest=manifest,
+            m=m,
+            runner=runner,
+            functest=functest,
+            a_daemon_pid=self.a_daemon_pid,
+            b_daemon_pid=self.b_daemon_pid,
+            product_fail_case=self.product_fail_case,
+            denominator=self.denominator,
+            tool_revision=self.tool_revision,
+            template_repo=source,
+        )
 
 
 def _product_fail_case(repo: Path, case_ids: Sequence[str]) -> str | None:
@@ -1058,6 +1114,7 @@ def ab_env(
         product_fail_case=fail_case,
         denominator=denominator,
         tool_revision=git.tool_revision,
+        template_repo=repo,
     )
 
 
