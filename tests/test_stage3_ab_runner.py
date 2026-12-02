@@ -19,6 +19,7 @@ import json
 import os
 import stat
 import itertools
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -151,17 +152,12 @@ def _oracle_event(seq, verdict, reason_code=None, *, round=None, use="run_only",
 
 
 def _assert_candidate_events(report, expected):
-    """逐欄比對宣告事件，保留產品日誌中的相對發生順序。"""
+    """逐筆比對宣告候選，不接受缺漏、額外事件或順序偏移。"""
     actual = [
         (event["point"], event["round"], event["side"], event["verdict"], event["reason_code"], event["stop"])
         for event in report["events"] if event["verdict"] is not None
     ]
-    cursor = 0
-    for row in expected:
-        try:
-            cursor = actual.index(row, cursor) + 1
-        except ValueError as exc:
-            raise AssertionError(f"未在事件紀錄依序找到 {row!r}；候選為 {actual!r}") from exc
+    assert actual == expected, f"宣告候選與事件紀錄不一致：expected={expected!r}, actual={actual!r}"
 
 
 def test_expected_decision_has_hand_written_golden_vectors():
@@ -206,6 +202,9 @@ def test_expected_decision_is_order_and_grouping_independent_for_finite_event_se
             assert previous is None or previous == event
             merged[event["seq"]] = event
         return list(merged.values())
+
+    with pytest.raises(ValueError, match="必須包含顯式判定候選"):
+        expected_decision(())
 
     for length in range(1, len(alphabet) + 1):
         for selected in itertools.combinations(alphabet, length):
@@ -590,11 +589,17 @@ def test_keyboard_interrupt_still_releases(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("phase_name", "root_report_exists"),
-    [("after_run_files_before_root_report", False), ("after_root_report_before_return", True)],
-    ids=["files-before-root-report", "root-report-before-return"],
+    ("phase_name", "root_report_exists", "run_files_exist"),
+    [
+        ("before_command_effect", False, False),
+        ("after_run_files_before_root_report", False, True),
+        ("after_root_report_before_return", True, True),
+    ],
+    ids=["before-command-effect", "files-before-root-report", "root-report-before-return"],
 )
-def test_functest_phase_hook_preserves_real_filesystem_timing(tmp_path, phase_name, root_report_exists):
+def test_functest_phase_hook_preserves_real_filesystem_timing(
+    tmp_path, phase_name, root_report_exists, run_files_exist,
+):
     env = _env(tmp_path)
     injected = KeyboardInterrupt("fixture phase interruption")
     calls = []
@@ -615,10 +620,38 @@ def test_functest_phase_hook_preserves_real_filesystem_timing(tmp_path, phase_na
     assert report["verdict"] == "ABORTED"
     case_id = env.m.case_ids[0]
     run_dir = report_dir / case_id / "bridge" / "0"
-    assert run_dir.is_dir()
-    assert (run_dir / "manifest.json").is_file()
-    assert (report_dir / "func-test-report.json").is_file() is root_report_exists
+    assert run_dir.is_dir() is run_files_exist
+    assert (run_dir / "manifest.json").is_file() is run_files_exist
+    saved_case_report = report_dir / case_id / "func-test-report.json"
+    assert saved_case_report.is_file() is root_report_exists
     assert (report_dir / "endpoints.json").is_file()
+
+
+def test_suite_interruption_collects_real_product_files_as_unverified(tmp_path):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    injected = KeyboardInterrupt("after B root report, before SuiteRun return")
+
+    def interrupt_after_b_report(phase, _argv, _call_env, side, round_, _run_index):
+        if phase == "after_root_report_before_return" and side == "B" and round_ == 1:
+            raise injected
+
+    env.functest.after_root_report_before_return = interrupt_after_b_report
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is injected
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    b_side = next(side for side in report["sides"] if side["label"] == "B")
+    assert b_side["suite"] is None
+    assert b_side["identity_verified"] is False
+    assert report["product_failures"] == []
+    unverified = [row for row in report["unverified_failures"]
+                  if row.get("side") == "b" and row.get("round") == 1]
+    assert len(unverified) == len(env.failure_sources("B", 1))
+    assert unverified
+    assert any(event["point"] == "side.collect_findings" and event["side"] == "B"
+               and event["round"] == 1 and event["verdict"] is None
+               for event in report["events"])
 
 
 # ---------------------------------------------------------------- 2026-12-02 編排者裁決「T6（ab_runner）設計對照」新增
@@ -786,11 +819,12 @@ def test_out_dir_mkdir_failure_has_no_report(tmp_path, monkeypatch):
     assert not env.recorded()
 
 
-def test_out_dir_unsecured_after_mkdir_has_fixed_rejection_detail(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", [0o755, 0o600], ids=["group-accessible", "owner-mode-not-0700"])
+def test_out_dir_unsecured_after_mkdir_has_fixed_rejection_detail(tmp_path, monkeypatch, mode):
     env = _env(tmp_path)
     output = tmp_path / "out"
     monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
-    _patch_out_dir_stat(monkeypatch, output, mode=0o755)
+    _patch_out_dir_stat(monkeypatch, output, mode=mode)
 
     with pytest.raises(HarnessError) as excinfo:
         _run(tmp_path, env)
@@ -935,6 +969,7 @@ def test_suite_endpoint_write_error_is_recorded_before_release_error(tmp_path, m
     _assert_candidate_events(report, [
         ("side.suite_status", 1, "A", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "block_sides"),
         ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
+        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "run_only"),
     ])
     assert not [call for call in _functest(env) if call["side"] == "B"]
 
@@ -1995,7 +2030,7 @@ def test_collect_error_then_continuation_cannot_produce_clean_result(tmp_path, m
 
     assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
     assert len(result.rounds) == 2
-    assert [(call["side"], call["round"]) for call in _functest(env)] == (
+    assert [(call["side"], int(call["round"])) for call in _functest(env)] == (
         [("A", 1)] * len(env.m.case_ids) + [("B", 1)] * len(env.m.case_ids)
         + [("B", 2)] * len(env.m.case_ids) + [("A", 2)] * len(env.m.case_ids)
     )
@@ -2046,7 +2081,7 @@ def test_r8_collect_g_recovered_then_release_v_keeps_earlier_reason(tmp_path, mo
         return original(*args, **kwargs)
 
     monkeypatch.setattr(ab_diff, "collect_side_findings", collect_a_once_with_error)
-    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(), None]})
     result = _run(tmp_path, env, probe)
     report = _report(result)
 
@@ -2083,7 +2118,7 @@ def test_triple_collect_g_g_release_v_keeps_first_comparator_reason(tmp_path, mo
     monkeypatch.setattr(
         ab_diff, "collect_side_findings", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("collect"))
     )
-    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(), None]})
     result = _run(tmp_path, env, probe)
     report = _report(result)
 
@@ -2111,7 +2146,7 @@ def test_triple_collect_k_g_release_v_rethrows_k_and_reduces_all(tmp_path, monke
         return {"failures": [], "unverified_failures": [], "safety_violations": []}
 
     monkeypatch.setattr(ab_diff, "collect_side_findings", fail_a_twice)
-    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(), None]})
     with pytest.raises(KeyboardInterrupt) as excinfo:
         _run(tmp_path, env, probe)
     assert excinfo.value is errors[0]
@@ -2140,7 +2175,7 @@ def test_triple_collect_g_system_exit_release_v_rethrows_system_exit(tmp_path, m
         return {"failures": [], "unverified_failures": [], "safety_violations": []}
 
     monkeypatch.setattr(ab_diff, "collect_side_findings", fail_a_twice)
-    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [None]})
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(), None]})
     with pytest.raises(SystemExit) as excinfo:
         _run(tmp_path, env, probe)
     assert excinfo.value is injected and excinfo.value.code == 42
@@ -2202,7 +2237,7 @@ def test_malformed_collect_file_uses_real_parser_and_remains_comparator_infra(tm
     result = _run(tmp_path, env)
     report = _report(result)
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert all(call[2] == "{" for call in calls)
     assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
     assert len(result.rounds) == 2
@@ -2210,7 +2245,7 @@ def test_malformed_collect_file_uses_real_parser_and_remains_comparator_infra(tm
     collect_events = [event for event in report["events"]
                       if event["point"] == "side.collect_findings" and event["round"] == 1
                       and event["side"] == "A"]
-    assert len(collect_events) == 2
+    assert len(collect_events) == 1
 
 
 def test_verdict_precedence():

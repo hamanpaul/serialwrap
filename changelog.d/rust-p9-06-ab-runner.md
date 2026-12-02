@@ -27,4 +27,6 @@ ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`�
 
 第 7 輪審查修正：每個側別 abort、收集／釋放／清理／漂移故障都形成獨立候選，並依 verdict 優先序合併；主執行與收尾共用依發生順序排列的非一般例外紀錄，結果合併中斷也會盡力寫報告後重拋最先發生的原例外。
 
+依 sol 設計重寫 T6-1 事件模型：所有可觀測結果追加到單一序列，由純事件 reducer 決定全域 verdict/reason；報告加入 schema v2 事件與勝出序號，out_dir 改採 ALLOCATED/SECURED 安全邊界。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。

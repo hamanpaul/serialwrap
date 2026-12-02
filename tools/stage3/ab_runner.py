@@ -10,9 +10,11 @@ import re
 import socket
 import stat
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from tools.stage3 import ab_diff, ab_manifest, ab_verdict, dut_state, jsonio, proc, release_check, suites
 from tools.stage3.ab_manifest import AbManifest, AbSide
@@ -36,14 +38,6 @@ _AUTHORIZATION_PREFIXES = (
     "authorization board not in dut:",
     "windows com0com instance without test_device_allowlist",
 )
-
-
-class _NonGeneralEvents(Exception):
-    """把收集重試中所有非一般例外按發生順序交回側別收尾。"""
-
-    def __init__(self, events: tuple[BaseException, ...]) -> None:
-        self.events = events
-        super().__init__("非一般例外已記錄")
 
 
 @dataclass(frozen=True)
@@ -93,6 +87,317 @@ class HarnessIdentity:
     cap_eff: int | None
 
 
+_EVENT_CONTEXT: ContextVar[tuple[int | None, str | None, str, int] | None] = ContextVar(
+    "stage3_ab_event_context", default=None,
+)
+_EVENT_FIELDS = (
+    "seq", "kind", "point", "round", "side", "attempt", "verdict", "reason_code",
+    "stop", "cause_seq", "exception_type",
+)
+
+
+@dataclass(frozen=True)
+class _Decision:
+    verdict: str
+    reason_code: str | None
+    winner_seq: int
+    reason_seq: int
+
+
+@dataclass
+class _EventJournal:
+    """單一追加事件序列；停止狀態與候選嚴重度分開保存。"""
+
+    events: list[dict[str, Any]]
+    non_general: list[tuple[int, BaseException]]
+    stop_run: bool = False
+    block_sides: bool = False
+
+    @classmethod
+    def create(cls) -> "_EventJournal":
+        return cls(events=[], non_general=[])
+
+    def emit(
+        self,
+        point: str,
+        *,
+        kind: str,
+        round: int | None = None,
+        side: str | None = None,
+        attempt: int = 1,
+        verdict: str | None = None,
+        reason_code: str | None = None,
+        stop: str = "none",
+        cause_seq: int | None = None,
+        reason_use: str = "run_only",
+        exception: BaseException | None = None,
+    ) -> dict[str, Any]:
+        seq = len(self.events) + 1
+        row: dict[str, Any] = {
+            "seq": seq,
+            "kind": kind,
+            "point": point,
+            "round": round,
+            "side": side,
+            "attempt": attempt,
+            "verdict": verdict,
+            "reason_code": reason_code,
+            "stop": stop,
+            "cause_seq": cause_seq,
+            "exception_type": type(exception).__name__ if exception is not None else None,
+            "_reason_use": reason_use,
+        }
+        if isinstance(exception, SystemExit):
+            code = exception.code
+            if code is None or (isinstance(code, int) and not isinstance(code, bool)):
+                row["exit_code"] = code
+        if exception is not None and not isinstance(exception, Exception):
+            self.non_general.append((seq, exception))
+        self.events.append(row)
+        if stop in {"block_sides", "stop_run"}:
+            self.block_sides = True
+        if stop == "stop_run":
+            self.stop_run = True
+        return row
+
+    def public_events(self) -> list[dict[str, Any]]:
+        return [
+            {key: event[key] for key in (*_EVENT_FIELDS, "exit_code") if key in event}
+            for event in self.events
+        ]
+
+    @property
+    def first_non_general(self) -> BaseException | None:
+        return min(self.non_general, key=lambda item: item[0])[1] if self.non_general else None
+
+
+@dataclass
+class _SideProgress:
+    label: str
+    role: str
+    round: int
+    report_dir: Path
+    suite: SuiteRun | None = None
+    identity_violations: list[str] | None = None
+    identity_verified: bool = False
+    clean_violations: list[str] | None = None
+    pre_stop: PreStopSnapshot | None = None
+    release: ReleaseResult | None = None
+    cleanup_violations: list[str] | None = None
+    started_at: str = ""
+    finished_at: str = ""
+    abort_code: str | None = None
+    notes: list[str] | None = None
+    release_error: str | None = None
+    instance: dut_state.Instance | None = None
+    suite_entered: bool = False
+    findings_collected: bool = False
+    release_cause_seq: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity_violations is None:
+            self.identity_violations = []
+        if self.clean_violations is None:
+            self.clean_violations = []
+        if self.cleanup_violations is None:
+            self.cleanup_violations = []
+        if self.notes is None:
+            self.notes = []
+
+    def abort(self, code: str | None, note: str | None = None) -> None:
+        if self.abort_code is None and code is not None:
+            self.abort_code = code
+        if note:
+            assert self.notes is not None
+            self.notes.append(note)
+
+    def result(self) -> SideResult:
+        return SideResult(
+            label=self.label,
+            role=self.role,
+            round=self.round,
+            suite=self.suite,
+            identity_violations=tuple(self.identity_violations or ()),
+            identity_verified=self.identity_verified,
+            report_dir=self.report_dir,
+            clean_violations=tuple(self.clean_violations or ()),
+            pre_stop=self.pre_stop,
+            release=self.release,
+            cleanup_violations=tuple(self.cleanup_violations or ()),
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+            abort_code=self.abort_code,
+            notes=tuple(_unique(self.notes or ())),
+            release_error=self.release_error,
+        )
+
+
+@dataclass
+class _RoundProgress:
+    round: int
+    order: tuple[str, str]
+    diff: dict[str, Any] | None = None
+    result: RoundResult | None = None
+    notes: list[str] | None = None
+    completed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.notes is None:
+            self.notes = []
+
+
+@dataclass
+class _RunState:
+    journal: _EventJournal
+    sides: dict[tuple[int, str], _SideProgress]
+    side_order: list[tuple[int, str]]
+    rounds: list[_RoundProgress]
+    notes: list[str]
+    product_failures: list[dict[str, Any]]
+    baseline_failures: list[dict[str, Any]]
+    unverified_failures: list[dict[str, Any]]
+    safety_violations: list[str]
+    safety_findings: list[dict[str, Any]]
+
+    @classmethod
+    def create(cls) -> "_RunState":
+        return cls(
+            journal=_EventJournal.create(), sides={}, side_order=[], rounds=[], notes=[],
+            product_failures=[], baseline_failures=[], unverified_failures=[],
+            safety_violations=[], safety_findings=[],
+        )
+
+    def add_side(self, progress: _SideProgress) -> None:
+        key = (progress.round, progress.label)
+        if key not in self.sides:
+            self.side_order.append(key)
+        self.sides[key] = progress
+
+    def side_results(self) -> list[SideResult]:
+        return [self.sides[key].result() for key in self.side_order]
+
+
+@contextmanager
+def _event_scope(round: int | None, side: str | None, phase: str, attempt: int = 1) -> Iterator[None]:
+    token = _EVENT_CONTEXT.set((round, side, phase, attempt))
+    try:
+        yield
+    finally:
+        _EVENT_CONTEXT.reset(token)
+
+
+def _current_event_context() -> tuple[int | None, str | None, str, int] | None:
+    """測試替身使用的穩定注入座標；不是候選來源。"""
+    return _EVENT_CONTEXT.get()
+
+
+def _emit_exception(
+    state: _RunState,
+    point: str,
+    exc: BaseException,
+    *,
+    round: int | None = None,
+    side: str | None = None,
+    attempt: int = 1,
+    general_reason: str,
+    general_stop: str,
+    reason_use: str,
+    harness_reason: bool = False,
+    side_progress: _SideProgress | None = None,
+) -> dict[str, Any]:
+    if isinstance(exc, KeyboardInterrupt):
+        verdict, reason, stop = "ABORTED", "HARNESS_ABORTED", "stop_run"
+        event_reason_use = "round_abort" if round is not None else reason_use
+    elif not isinstance(exc, Exception):
+        verdict, reason, stop = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run"
+        event_reason_use = "round_abort" if round is not None else reason_use
+    else:
+        verdict = "INFRA_ERROR"
+        reason = exc.code if harness_reason and isinstance(exc, HarnessError) else general_reason
+        stop = "run_only" if general_stop == "none" else general_stop
+        event_reason_use = reason_use
+    event = state.journal.emit(
+        point, kind="exception", round=round, side=side, attempt=attempt,
+        verdict=verdict, reason_code=reason, stop=stop, reason_use=event_reason_use,
+        exception=exc,
+    )
+    if side_progress is not None and stop in {"block_sides", "stop_run"}:
+        side_progress.abort(reason, f"{point} raised {type(exc).__name__}")
+    return event
+
+
+def _emit_candidate(
+    state: _RunState,
+    point: str,
+    verdict: str,
+    reason_code: str | None,
+    *,
+    round: int | None = None,
+    side: str | None = None,
+    attempt: int = 1,
+    stop: str = "run_only",
+    reason_use: str = "run_only",
+    kind: str = "value",
+    cause_seq: int | None = None,
+    side_progress: _SideProgress | None = None,
+) -> dict[str, Any]:
+    event = state.journal.emit(
+        point, kind=kind, round=round, side=side, attempt=attempt,
+        verdict=verdict, reason_code=reason_code, stop=stop,
+        reason_use=reason_use, cause_seq=cause_seq,
+    )
+    if side_progress is not None and stop in {"block_sides", "stop_run"}:
+        side_progress.abort(reason_code)
+    return event
+
+
+def _emit_observation(
+    state: _RunState,
+    point: str,
+    *,
+    round: int | None = None,
+    side: str | None = None,
+    attempt: int = 1,
+    kind: str = "observation",
+    cause_seq: int | None = None,
+) -> dict[str, Any]:
+    return state.journal.emit(
+        point, kind=kind, round=round, side=side, attempt=attempt,
+        stop="none", reason_use="run_only", cause_seq=cause_seq,
+    )
+
+
+def _call_dependency(
+    state: _RunState,
+    point: str,
+    function: Callable[..., Any],
+    *args: Any,
+    round: int | None = None,
+    side: str | None = None,
+    attempt: int = 1,
+    general_reason: str,
+    general_stop: str,
+    reason_use: str = "run_only",
+    harness_reason: bool = False,
+    side_progress: _SideProgress | None = None,
+    record_success: bool = True,
+    kwargs: Mapping[str, Any] | None = None,
+) -> tuple[bool, Any, dict[str, Any] | None]:
+    with _event_scope(round, side, point, attempt):
+        try:
+            value = function(*args, **dict(kwargs or {}))
+        except BaseException as exc:  # noqa: BLE001 - 每個可觀測依賴邊界只在此配一次序號
+            event = _emit_exception(
+                state, point, exc, round=round, side=side, attempt=attempt,
+                general_reason=general_reason, general_stop=general_stop,
+                reason_use=reason_use, harness_reason=harness_reason,
+                side_progress=side_progress,
+            )
+            return False, exc, event
+    event = _emit_observation(state, point, round=round, side=side, attempt=attempt) if record_success else None
+    return True, value, event
+
+
 def _harness_identity() -> HarnessIdentity:
     """讀取 harness 的最低限度身分；不依賴 release probe 的私有介面。"""
     if os.name == "nt":
@@ -131,544 +436,466 @@ def run_ab(
     now: Callable[[], str] = jsonio.utc_now_iso,
     trusted_pair_map: Mapping[str, Any] | None = None,
 ) -> AbRunResult:
-    """依凍結 manifest 順序執行 L1.5 A/B，並在所有可寫路徑產生報告。
-
-    T6-1 對 L2／L3 在任何 harness 命令前 fail closed；長跑帳本與檢查點完全
-    不載入、不讀取。`load_manifest` 失敗、輸出目錄已存在或位於 checkout 內時
-    直接拒絕，因為這些情況沒有安全的新報告位置。
-    """
+    """依單一追加事件序列執行 Stage 3 L1.5 的 A/B。"""
     root = Path(repo_root).resolve()
-    manifest = ab_manifest.load_manifest(
-        Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
-    )
-
-    requested_output = Path(out_dir)
-    output = requested_output.resolve()
-    if os.path.lexists(str(requested_output)):
+    manifest = ab_manifest.load_manifest(Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map)
+    requested = Path(out_dir)
+    output = requested.resolve()
+    if os.path.lexists(str(requested)):
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
     if output == root or root in output.parents:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄必須位於 repo_root 之外")
+
+    # ALLOCATED：mkdir 已成功。SECURED：以同一 inode 的 lstat 證明目錄、擁有者與權限。
     try:
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
-        if os.name == "posix":
-            output.chmod(0o700)
     except FileExistsError as exc:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在") from exc
     except OSError as exc:
         raise HarnessError("HARNESS_MANIFEST_INVALID", f"無法建立輸出目錄：{type(exc).__name__}") from exc
+    chmod_error: BaseException | None = None
+    try:
+        allocated = output.lstat()
+        if os.name == "posix":
+            try:
+                output.chmod(0o700)
+            except BaseException as exc:
+                chmod_error = exc
+        secured = output.lstat()
+        safe = (
+            stat.S_ISDIR(secured.st_mode)
+            and not stat.S_ISLNK(secured.st_mode)
+            and allocated.st_dev == secured.st_dev
+            and allocated.st_ino == secured.st_ino
+        )
+        if os.name == "posix":
+            safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
+        if not safe:
+            raise OSError("security metadata mismatch")
+    except BaseException as exc:
+        # 未能證明 SECURED 時，絕不在目錄內寫任何內容。
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(exc).__name__}") from exc
 
     report_path = output / "ab-report.json"
-    started_at = ""
+    state = _RunState.create()
+    if chmod_error is not None:
+        _emit_exception(state, "out_dir.chmod", chmod_error,
+                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                        reason_use="run_only")
+        state.notes.append("out_dir chmod failed; verified metadata permits report finalization")
     base_env: dict[str, str] = {}
-    initial_reason: str | None = None
-    initial_notes: list[str] = []
+    started_at = ""
+    finished_at = ""
     tool_revision: str | None = None
     not_before: int | None = None
     identity_doc: dict[str, Any] = {"platform": None, "checked": False, "euid": None, "cap_eff": None}
     trees: dict[str, dict[str, str]] = {}
-    side_results: list[SideResult] = []
-    round_results: list[RoundResult] = []
-    product_failures: list[dict[str, Any]] = []
-    baseline_failures: list[dict[str, Any]] = []
-    unverified_failures: list[dict[str, Any]] = []
-    safety_violations: list[str] = []
-    safety_findings: list[dict[str, Any]] = []
-    non_general_exceptions: list[BaseException] = []
-    active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
     stage3_context: dict[str, Any] | None = None
-    candidate_results: list[tuple[str, str | None]] = []
-
-    def record_non_general_exception(exc: BaseException) -> None:
-        non_general_exceptions.append(exc)
-        candidate_results.append(_exception_candidate(exc))
-
-    try:
-        # 輸出目錄建立後的所有執行步驟都落到下方唯一的報告收尾出口。
-        started_at = _timestamp(now)
-        base_env = dict(os.environ)
-        stage3_context = _copy_candidate_context(manifest, output, initial_notes)
-        if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
-            initial_reason = "HARNESS_MANIFEST_DRIFT"
-            initial_notes.append("candidate context copy is unavailable")
-            candidate_results.append(("INFRA_ERROR", "HARNESS_MANIFEST_DRIFT"))
-
-        # T6-1 層別防線刻意放在身分、boot clock、Git 與 suite 檢查之前。
-        if manifest.layer in {"l2", "l3"}:
-            initial_reason = "HARNESS_SUITE_INFRA_ERROR"
-            initial_notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")
-        else:
-            identity = _safe_harness_identity()
-            identity_doc = _identity_report(identity)
-            if not _harness_is_allowed(identity):
-                initial_reason = "HARNESS_RELEASE_UNCONFIRMED"
-                initial_notes.append("harness identity is root, privileged, or unavailable")
-            else:
-                # 兩側共用同一個 boot-relative 邊界，並在任何側程序啟動前取得。
-                try:
-                    not_before = release_check.boot_ticks_now()
-                except Exception as exc:  # noqa: BLE001 - 時鐘依賴違約時，無法確認釋放界線便停止執行
-                    not_before = None
-                    initial_notes.append(f"boot ticks unavailable: {type(exc).__name__}")
-                    initial_reason = "HARNESS_RELEASE_UNCONFIRMED"
-                    candidate_results.append(("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED"))
-
-                tool_revision = _tool_revision(run, root)
-                if tool_revision is None:
-                    initial_notes.append("tool revision unavailable")
-                try:
-                    violations = ab_manifest.verify_frozen(
-                        manifest,
-                        repo_root=root,
-                        run=run,
-                        tool_revision=tool_revision,
-                        trusted_pair_map=trusted_pair_map,
-                    )
-                except HarnessError as exc:
-                    violations = [exc.detail or str(exc)]
-                except Exception as exc:  # noqa: BLE001 - 凍結輸入驗證必須 fail closed
-                    violations = [f"verify_frozen failed: {type(exc).__name__}: {exc}"]
-                if violations:
-                    initial_reason = _initial_reason(violations[0])
-                    initial_notes.extend(_text(value) for value in violations)
-                else:
-                    for side in manifest.sides:
-                        try:
-                            trees[side.label] = {
-                                "bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir),
-                                "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir),
-                            }
-                        except Exception as exc:  # noqa: BLE001 - 非一般檔與讀取錯誤皆視為漂移
-                            initial_reason = "HARNESS_MANIFEST_DRIFT"
-                            initial_notes.append(f"{side.label}: bundle tree unavailable: {type(exc).__name__}: {exc}")
-                            break
-
-                if initial_reason is None:
-                    initial_notes.append("daemon_status_version not observed by bridge runner")
-                    selected_probe = probe if probe is not None else release_check.default_probe()
-                    orders = [("A", "B")]
-                    if manifest.reverify.enabled:
-                        orders.append(("B", "A"))
-                    stop_all = False
-                    for round_number, order in enumerate(orders, start=1):
-                        this_round: list[SideResult] = []
-                        active_round = (round_number, order, this_round)
-                        round_abort: str | None = None
-                        interrupted_in_round: KeyboardInterrupt | None = None
-                        recorded_sides: dict[tuple[str, int], int] = {}
-                        collected_sides: set[tuple[str, int]] = set()
-
-                        def record_side_result(side_result: SideResult, *, collect: bool) -> None:
-                            key = (side_result.label, side_result.round)
-                            position = recorded_sides.get(key)
-                            if position is None:
-                                position = len(side_results)
-                                recorded_sides[key] = position
-                                side_results.append(side_result)
-                                this_round.append(side_result)
-                            else:
-                                side_results[position] = side_result
-                                for index, existing in enumerate(this_round):
-                                    if (existing.label, existing.round) == key:
-                                        this_round[index] = side_result
-                                        break
-                            if collect and key not in collected_sides:
-                                # 先標記，避免收集本身中斷後在 finally 重複記錄來源。
-                                collected_sides.add(key)
-                                _collect_findings(
-                                    side_result,
-                                    set(manifest.case_ids),
-                                    output,
-                                    product_failures,
-                                    baseline_failures,
-                                    unverified_failures,
-                                    safety_violations,
-                                    safety_findings,
-                                    initial_notes,
-                                    candidate_results,
-                                )
-
-                        for label in order:
-                            side_result, side_exception = _run_side(
-                                manifest,
-                                label,
-                                round_number,
-                                output,
-                                root,
-                                trees,
-                                base_env=base_env,
-                                required_case_ids=set(manifest.case_ids),
-                                run=run,
-                                spawn=spawn,
-                                probe=selected_probe,
-                                clock=clock,
-                                sleep=sleep,
-                                now=now,
-                                not_before=not_before,
-                                tool_revision=tool_revision,
-                                trusted_pair_map=trusted_pair_map,
-                                record_side=record_side_result,
-                                exception_events=non_general_exceptions,
-                                candidate_results=candidate_results,
-                            )
-                            record_side_result(side_result, collect=True)
-                            if side_exception is not None:
-                                interrupted_in_round = side_exception
-                            if side_result.abort_code is not None:
-                                round_abort = side_result.abort_code
-                                break
-
-                        if round_abort is not None:
-                            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                                  safety_findings, round_number)
-                            if product_failed:
-                                verdict = "FAIL"
-                                round_notes = ["aborted after product failure"]
-                            elif round_abort == "HARNESS_ABORTED":
-                                verdict = "ABORTED"
-                                round_notes = ["執行期間收到 KeyboardInterrupt"]
-                            else:
-                                verdict = "INFRA_ERROR"
-                                round_notes = []
-                            round_notes.extend(
-                                f"{item.label}: aborted with {item.abort_code}"
-                                for item in this_round if item.abort_code
-                            )
-                            round_notes.extend(note for item in this_round for note in item.notes)
-                            round_results.append(RoundResult(
-                                round_number, order, None, verdict, round_abort, tuple(_unique(round_notes)),
-                            ))
-                            active_round = None
-                            stop_all = True
-                            break
-
-                        try:
-                            required_case_ids, cases = ab_manifest.required_cases(manifest, repo_root=root)
-                            changes_path = _input_path(root, manifest.allowed_differences.path)
-                            registered = ab_verdict.load_registered_changes(changes_path)
-                            case_change_map = ab_verdict.case_changes(changes_path)
-                            a_side = next(item for item in this_round if item.label == "A")
-                            b_side = next(item for item in this_round if item.label == "B")
-                            diff = ab_diff.diff_l15(
-                                a_side.report_dir,
-                                b_side.report_dir,
-                                registered=registered,
-                                case_changes=case_change_map,
-                                required_case_ids=required_case_ids,
-                                rules_path=root / "contracts" / "ab_normalization.yaml",
-                            )
-                            _collect_diff_product_failures(
-                                manifest.layer, diff, registered, round_number, product_failures,
-                            )
-                            verdict, reason_code, notes = ab_verdict.combine(
-                                manifest.layer,
-                                a_status=_suite_status(a_side.suite),
-                                b_status=_suite_status(b_side.suite),
-                                diff=diff,
-                                registered=registered,
-                            )
-                            round_results.append(RoundResult(
-                                round_number, order, diff, verdict, reason_code,
-                                tuple(_unique([*notes, *(note for side in this_round for note in side.notes)])),
-                            ))
-                            active_round = None
-                        except KeyboardInterrupt as exc:
-                            record_non_general_exception(exc)
-                            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                                  safety_findings, round_number)
-                            notes = ["比較階段收到 KeyboardInterrupt"]
-                            if product_failed:
-                                notes.append("comparison interrupted after product failure")
-                            round_notes = _unique([
-                                *notes,
-                                *(note for side in this_round for note in side.notes),
-                            ])
-                            round_results.append(RoundResult(
-                                round_number, order, None,
-                                "FAIL" if product_failed else "ABORTED",
-                                "HARNESS_ABORTED", tuple(round_notes),
-                            ))
-                            active_round = None
-                            stop_all = True
-                        except HarnessError as exc:
-                            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                                  safety_findings, round_number)
-                            notes = [exc.detail or str(exc)]
-                            if product_failed:
-                                notes.append("comparison failed after product failure")
-                            round_results.append(RoundResult(
-                                round_number, order, None,
-                                "FAIL" if product_failed else "INFRA_ERROR",
-                                "HARNESS_COMPARATOR_ERROR", tuple(_unique(notes)),
-                            ))
-                            active_round = None
-                        except Exception as exc:  # noqa: BLE001 - 比較錯誤不得抹除已保全 FAIL
-                            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                                  safety_findings, round_number)
-                            notes = [f"comparator failed: {type(exc).__name__}: {exc}"]
-                            if product_failed:
-                                notes.append("comparison failed after product failure")
-                            round_results.append(RoundResult(
-                                round_number, order, None,
-                                "FAIL" if product_failed else "INFRA_ERROR",
-                                "HARNESS_COMPARATOR_ERROR", tuple(_unique(notes)),
-                            ))
-                            active_round = None
-                        if interrupted_in_round is not None:
-                            stop_all = True
-                            break
-                        if stop_all:
-                            break
-    except KeyboardInterrupt as exc:
-        record_non_general_exception(exc)
-        if active_round is not None:
-            round_number, order, this_round = active_round
-            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                  safety_findings, round_number)
-            round_results.append(RoundResult(
-                round_number,
-                order,
-                None,
-                "FAIL" if product_failed else "ABORTED",
-                "HARNESS_ABORTED",
-                tuple(_unique([
-                    "執行期間收到 KeyboardInterrupt",
-                    *(["中斷前已有已核實產品或安全 FAIL"] if product_failed else []),
-                    *(note for side in this_round for note in side.notes),
-                ])),
-            ))
-            active_round = None
-        elif not any(item.verdict == "FAIL" for item in round_results):
-            round_results.append(RoundResult(
-                len(round_results) + 1, ("A", "B"), None, "ABORTED", "HARNESS_ABORTED",
-                ("執行期間收到 KeyboardInterrupt",),
-            ))
-    except HarnessError as exc:
-        initial_reason = exc.code
-        initial_notes.append(exc.detail or str(exc))
-        if active_round is not None:
-            round_number, order, this_round = active_round
-            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                  safety_findings, round_number)
-            round_results.append(RoundResult(
-                round_number, order, None,
-                "FAIL" if product_failed else "INFRA_ERROR",
-                exc.code,
-                tuple(_unique([exc.detail or str(exc), *(note for side in this_round for note in side.notes)])),
-            ))
-            active_round = None
-    except Exception as exc:  # noqa: BLE001 - 未預期 harness 錯誤仍須留下報告
-        initial_reason = "HARNESS_SUITE_INFRA_ERROR"
-        initial_notes.append(f"A/B 執行器錯誤：{type(exc).__name__}: {exc}")
-        candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
-        if active_round is not None:
-            round_number, order, this_round = active_round
-            product_failed = _has_product_failure(product_failures, baseline_failures,
-                                                  safety_findings, round_number)
-            round_results.append(RoundResult(
-                round_number, order, None,
-                "FAIL" if product_failed else "INFRA_ERROR",
-                "HARNESS_SUITE_INFRA_ERROR",
-                tuple(_unique([
-                    f"A/B 執行器錯誤：{type(exc).__name__}: {exc}",
-                    *(note for side in this_round for note in side.notes),
-                ])),
-            ))
-            active_round = None
-    except BaseException as exc:  # noqa: BLE001 - 系統級中斷也先走報告收尾再重拋
-        record_non_general_exception(exc)
-        initial_reason = "HARNESS_SUITE_INFRA_ERROR"
-        initial_notes.append(f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}")
-        if active_round is not None:
-            round_number, order, this_round = active_round
-            product_failed = _has_product_failure(
-                product_failures, baseline_failures, safety_findings, round_number,
-            )
-            round_results.append(RoundResult(
-                round_number,
-                order,
-                None,
-                "FAIL" if product_failed else "INFRA_ERROR",
-                "HARNESS_SUITE_INFRA_ERROR",
-                tuple(_unique([
-                    f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}",
-                    *(note for side in this_round for note in side.notes),
-                ])),
-            ))
-            active_round = None
-
-    # 唯一收尾出口：列冊、合併結果、組裝報告與寫入都在此處處理。
-    report_notes = _unique(initial_notes)
-    files: list[dict[str, str]] = []
-    inventory_error = False
-    try:
-        files, inventory_error = _output_files(
-            output,
-            report_notes,
-            required_paths=_required_output_paths(manifest, side_results, output),
-        )
-    except BaseException as exc:  # noqa: BLE001 - 收尾中斷也要留下可診斷報告
-        inventory_error = True
-        report_notes.append(f"附件列冊未完成：{type(exc).__name__}: {exc}")
-        if isinstance(exc, Exception):
-            report_notes.append("附件列冊例外已轉為 HARNESS_SUITE_INFRA_ERROR")
-        else:
-            record_non_general_exception(exc)
-    if inventory_error and not any("附件列冊未完成" in note for note in report_notes):
-        report_notes.append("附件列冊未完成：至少一項原始證據無法完整確認")
-    if inventory_error:
-        candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
-
-    def merge_known_candidates() -> tuple[str, str | None]:
-        if round_results:
-            merged = (round_results[0].verdict, round_results[0].reason_code)
-            for round_result in round_results[1:]:
-                merged = _merge_verdict_results(
-                    merged, (round_result.verdict, round_result.reason_code),
-                )
-            if initial_reason is not None:
-                merged = _merge_verdict_results(merged, ("INFRA_ERROR", initial_reason))
-        else:
-            merged = ("INFRA_ERROR", initial_reason)
-        if product_failures or safety_findings:
-            merged = _merge_verdict_results(merged, ("FAIL", merged[1]))
-        for candidate in candidate_results:
-            merged = _merge_verdict_results(merged, candidate)
-        if merged[0] == "INFRA_ERROR" and merged[1] is None:
-            merged = ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
-        return merged
+    selected_probe = probe
+    orders = [("A", "B")]
+    if manifest.reverify.enabled:
+        orders.append(("B", "A"))
 
     try:
-        verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
-        if product_failures or safety_findings:
-            verdict, reason_code = _merge_verdict_results(
-                (verdict, reason_code), ("FAIL", reason_code),
-            )
-        for candidate in candidate_results:
-            verdict, reason_code = _merge_verdict_results((verdict, reason_code), candidate)
-        if verdict == "INFRA_ERROR" and reason_code is None:
-            reason_code = "HARNESS_SUITE_INFRA_ERROR"
-        result = AbRunResult(
-            verdict=verdict,
-            reason_code=reason_code,
-            manifest_sha256=manifest.source_sha256,
-            sides=tuple(side_results),
-            rounds=tuple(round_results),
-            report_path=report_path,
-        )
-    except BaseException as exc:  # noqa: BLE001 - 結果合併失敗也必須保留候選並走報告出口
-        report_notes.append(f"結果合併或 AbRunResult 建立失敗：{type(exc).__name__}: {exc}")
-        if isinstance(exc, Exception):
-            candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
-        else:
-            record_non_general_exception(exc)
-        verdict, reason_code = merge_known_candidates()
-        result = AbRunResult(
-            verdict=verdict,
-            reason_code=reason_code,
-            manifest_sha256=manifest.source_sha256,
-            sides=tuple(side_results),
-            rounds=tuple(round_results),
-            report_path=report_path,
-        )
-
-    report_notes.append("報告組裝與原子寫入最多嘗試兩次；第二次失敗後不再重試。")
-    finished_at: str | None = None
-    report_written = False
-    report_error: BaseException | None = None
-    for attempt in range(2):
         try:
-            if finished_at is None:
-                finished_at = _timestamp(now)
-            report = _build_report(
-                manifest,
-                trees,
-                stage3_context,
-                side_results,
-                round_results,
-                product_failures=product_failures,
-                baseline_failures=baseline_failures,
-                unverified_failures=unverified_failures,
-                safety_violations=safety_violations,
-                safety_findings=safety_findings,
-                files=files,
-                verdict=verdict,
-                reason_code=reason_code,
-                started_at=started_at,
-                finished_at=finished_at,
-                tool_revision=tool_revision,
-                not_before=not_before,
-                harness_identity=identity_doc,
-                notes=report_notes,
-            )
-            jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
-            result = AbRunResult(
-                verdict=verdict,
-                reason_code=reason_code,
-                manifest_sha256=manifest.source_sha256,
-                sides=tuple(side_results),
-                rounds=tuple(round_results),
-                report_path=report_path,
-            )
-        except BaseException as exc:  # noqa: BLE001 - 中斷時重試一次後保留原始例外
-            detail = f"ab-report.json 收尾第 {attempt + 1} 次失敗：{type(exc).__name__}: {exc}"
-            report_error = exc
-            if isinstance(exc, Exception):
-                candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
-            else:
-                record_non_general_exception(exc)
-            if not isinstance(exc, Exception):
-                priority_exception = non_general_exceptions[0]
-                _append_exception_detail(priority_exception, detail)
+            started_at = _timestamp(now)
+        except BaseException as exc:
+            _emit_exception(state, "run.started_at", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                            general_stop="block_sides", reason_use="run_only")
+            started_at = jsonio.utc_now_iso()
+        base_env = dict(os.environ)
+        ok, value, _ = _call_dependency(
+            state, "run.context_copy", _copy_candidate_context, manifest, output, state.notes,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+        )
+        if ok:
+            stage3_context = value
+            if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
+                _emit_candidate(state, "run.context_copy", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                                stop="block_sides")
 
-                if attempt == 0:
-                    verdict, reason_code = _merge_verdict_results(
-                        (verdict, reason_code), _exception_candidate(exc),
-                    )
-                    report_notes.append(f"{detail}；已使用相同結果重試報告收尾。")
-                    continue
-
-                retry_detail = "報告收尾第二次仍失敗，已停止重試。"
-                report_notes.append(retry_detail)
-                if priority_exception is not None:
-                    _append_exception_detail(priority_exception, retry_detail)
-                break
-
-            if attempt == 0:
-                # 報告組裝、序列化或寫入的任何一般例外都成為 INFRA 候選並重試一次。
-                verdict, reason_code = _merge_verdict_results(
-                    (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
-                )
-                report_notes.append(f"{detail}；已轉為 INFRA_ERROR 並重試報告收尾。")
-                continue
-
-            report_notes.append(detail)
-            if attempt == 1:
-                report_notes.append("報告收尾第二次仍失敗，已停止重試。")
-                priority_exception = non_general_exceptions[0] if non_general_exceptions else None
-            if priority_exception is not None:
-                _append_exception_detail(priority_exception, detail)
-            break
+        if manifest.layer in {"l2", "l3"}:
+            state.notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")
+            _emit_candidate(state, "run.layer_guard", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="block_sides")
         else:
+            ok, identity, _ = _call_dependency(
+                state, "run.harness_identity", _safe_harness_identity,
+                general_reason="HARNESS_RELEASE_UNCONFIRMED", general_stop="block_sides",
+            )
+            identity_allowed = False
+            if ok:
+                identity_doc = _identity_report(identity)
+                identity_allowed = _harness_is_allowed(identity)
+                if not identity_allowed:
+                    state.notes.append("harness identity is root, privileged, or unavailable")
+                    _emit_candidate(state, "run.harness_identity", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                                    stop="block_sides")
+
+            if identity_allowed:
+                ok, ticks, _ = _call_dependency(
+                    state, "run.boot_ticks", release_check.boot_ticks_now,
+                    general_reason="HARNESS_RELEASE_UNCONFIRMED", general_stop="block_sides",
+                )
+                if ok:
+                    not_before = ticks
+                else:
+                    state.notes.append("boot ticks unavailable")
+
+                if not state.journal.stop_run:
+                    ok, revision, _ = _call_dependency(
+                        state, "run.tool_revision", _tool_revision, run, root,
+                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                    )
+                    if ok:
+                        tool_revision = revision
+                    if tool_revision is None:
+                        state.notes.append("tool revision unavailable")
+
+                if not state.journal.stop_run:
+                    ok, violations, event = _call_dependency(
+                        state, "run.verify_frozen", ab_manifest.verify_frozen, manifest,
+                        general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
+                        harness_reason=False,
+                        record_success=False,
+                        kwargs={"repo_root": root, "run": run, "tool_revision": tool_revision,
+                                 "trusted_pair_map": trusted_pair_map},
+                    )
+                    if ok and violations:
+                        detail = _text(violations[0])
+                        _emit_candidate(state, "run.verify_frozen", "INFRA_ERROR", _classify_frozen_violation(detail),
+                                        stop="block_sides")
+                        state.notes.extend(_text(item) for item in violations)
+                    elif ok:
+                        _emit_observation(state, "run.verify_frozen")
+                else:
+                    ok = False
+                    violations = []
+                if ok and not state.journal.block_sides:
+                    for side in manifest.sides:
+                        ok_tree, bundle, _ = _call_dependency(
+                            state, "run.bundle_tree", ab_manifest.bundle_tree_sha256, side.bundle_dir,
+                            general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
+                        )
+                        ok_runtime, runtime, _ = _call_dependency(
+                            state, "run.runtime_tree", ab_manifest.runtime_tree_sha256, side.bundle_dir,
+                            general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
+                        )
+                        if not ok_tree or not ok_runtime:
+                            break
+                        trees[side.label] = {"bundle_tree_sha256": bundle, "runtime_tree_sha256": runtime}
+
+                if not state.journal.block_sides:
+                    state.notes.append("daemon_status_version not observed by bridge runner")
+                    if selected_probe is None:
+                        ok, selected, _ = _call_dependency(
+                            state, "run.default_probe", release_check.default_probe,
+                            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                        )
+                        if ok:
+                            selected_probe = selected
+
+        if not state.journal.block_sides and not state.journal.stop_run:
+            for round_number, order in enumerate(orders, start=1):
+                round_progress = _RoundProgress(round_number, order)
+                state.rounds.append(round_progress)
+                for label in order:
+                    if state.journal.block_sides or state.journal.stop_run:
+                        break
+                    with _event_scope(round_number, label, "runner.run_side_call", 1):
+                        try:
+                            side_result = _run_side(
+                                manifest, label, round_number, output, root, trees,
+                                state=state, base_env=base_env, required_case_ids=set(manifest.case_ids),
+                                run=run, spawn=spawn, probe=selected_probe, clock=clock, sleep=sleep,
+                                now=now, not_before=not_before, tool_revision=tool_revision,
+                                trusted_pair_map=trusted_pair_map,
+                            )
+                        except BaseException as exc:
+                            _emit_exception(state, "runner.run_side_call", exc, round=round_number, side=label,
+                                            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                                            reason_use="round_abort")
+                            progress = state.sides.get((round_number, label))
+                            if progress is not None:
+                                progress.abort("HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt)
+                                               else "HARNESS_SUITE_INFRA_ERROR")
+                            break
+                    # Wrapper-style runner failure is captured at its return boundary.
+                    _emit_observation(state, "runner.run_side_call", round=round_number, side=label)
+                    if side_result.abort_code is not None:
+                        break
+
+                this_sides = [state.sides[(round_number, label)].result()
+                              for label in order if (round_number, label) in state.sides]
+                if state.journal.block_sides or state.journal.stop_run or len(this_sides) != 2:
+                    local = _round_decision(state.journal.events, round_number)
+                    round_progress.notes = [note for side in this_sides for note in side.notes]
+                    round_progress.completed = True
+                    round_progress.result = RoundResult(
+                        round_number, order, None,
+                        local.verdict if local else "INFRA_ERROR",
+                        local.reason_code if local else "HARNESS_SUITE_INFRA_ERROR",
+                        tuple(_unique([*round_progress.notes, "aborted after product failure"]
+                                      if local and local.verdict == "FAIL" else round_progress.notes)),
+                    )
+                    # Round summaries are projections of the journal and run-owned side state.
+                    state.notes.extend([])
+                    continue_after_round = False
+                else:
+                    continue_after_round = True
+                    round_result = _compare_round(
+                        manifest, round_progress, this_sides, state, root, output, trusted_pair_map,
+                    )
+                    round_progress.result = round_result
+                # Store the projection on the run object for final result/report compatibility.
+                if state.journal.stop_run:
+                    break
+                if state.journal.block_sides:
+                    break
+                # A round-only comparison failure permits the planned next round.
+                del continue_after_round
+    except BaseException as exc:
+        _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                        general_stop="stop_run", reason_use="run_only")
+        state.notes.append(f"A/B 執行器例外：{type(exc).__name__}")
+
+    round_results = [item.result for item in state.rounds if item.result is not None]
+    # Inventory is an event-bearing dependency. An exception or missing required output is run-only.
+    try:
+        ok, inventory, _ = _call_dependency(
+            state, "run.output_inventory", _output_files, output, state.notes,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+            kwargs={"required_paths": _required_output_paths(manifest, state.side_results(), output)},
+        )
+        files, inventory_error = inventory if ok else ([], True)
+        if ok and inventory_error:
+            _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+        if not ok:
+            state.notes.append("附件列冊未完成：output inventory failed")
+    except BaseException as exc:
+        _emit_exception(state, "run.output_inventory", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                        general_stop="none", reason_use="run_only")
+        state.notes.append(f"附件列冊未完成：{type(exc).__name__}")
+        files, inventory_error = [], True
+    if inventory_error and not any("output file inventory" in note for note in state.notes):
+        state.notes.append("output file inventory incomplete")
+
+    try:
+        finished_at = _timestamp(now)
+    except BaseException as exc:
+        _emit_exception(state, "run.finished_at", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                        general_stop="none", reason_use="run_only")
+        finished_at = jsonio.utc_now_iso()
+
+    report_written = False
+    report_failure: BaseException | None = None
+    result: AbRunResult | None = None
+    report_point = "run.report_build"
+    for report_attempt in (1, 2):
+        try:
+            with _event_scope(None, None, "run.result_reduce", report_attempt):
+                decision = _final_result(state.journal.events)
+            _emit_observation(state, "run.result_reduce", attempt=report_attempt)
+        except BaseException as exc:
+            _emit_exception(state, "run.result_reduce", exc, attempt=report_attempt,
+                            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                            reason_use="run_only")
+            decision = _reduce_events(state.journal.events)
+        report_kwargs = dict(
+            product_failures=state.product_failures,
+            baseline_failures=state.baseline_failures,
+            unverified_failures=state.unverified_failures,
+            safety_violations=state.safety_violations,
+            safety_findings=state.safety_findings,
+            files=files,
+            verdict=decision.verdict,
+            reason_code=decision.reason_code,
+            started_at=started_at,
+            finished_at=finished_at,
+            tool_revision=tool_revision,
+            not_before=not_before,
+            harness_identity=identity_doc,
+            notes=state.notes,
+        )
+        try:
+            with _event_scope(None, None, "run.report_build", report_attempt):
+                report = _build_report(
+                    manifest, trees, stage3_context, state.side_results(), round_results,
+                    events=state.journal.public_events(), decision=_decision_report(decision), **report_kwargs,
+                )
+            _emit_observation(state, "run.report_build", attempt=report_attempt)
+            report["events"] = state.journal.public_events()
+            report["decision"] = _decision_report(decision)
+            report_point = "run.report_dumps"
+            with _event_scope(None, None, "run.report_dumps", report_attempt):
+                serialized = jsonio.dumps_report(report)
+            _emit_observation(state, "run.report_dumps", attempt=report_attempt)
+            # Include the build/dump return records in the serialized document.
+            report["events"] = state.journal.public_events()
+            result = AbRunResult(
+                decision.verdict, decision.reason_code, manifest.source_sha256,
+                tuple(state.side_results()), tuple(round_results), report_path,
+            )
+            report_point = "run.report_atomic_write"
+            with _event_scope(None, None, "run.report_atomic_write", report_attempt):
+                jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
             report_written = True
+            break
+        except BaseException as exc:
+            report_failure = exc
+            _emit_exception(
+                state, report_point, exc, attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                general_stop="none", reason_use="run_only",
+            )
+            state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{type(exc).__name__}: {exc}")
+            if report_attempt == 1:
+                continue
             break
 
     if not report_written:
-        assert report_error is not None
-        detail = f"ab-report.json 收尾失敗：{type(report_error).__name__}: {report_error}"
-        priority_exception = non_general_exceptions[0] if non_general_exceptions else None
-        if priority_exception is not None:
-            _append_exception_detail(priority_exception, detail)
-            raise priority_exception
-        execution_details = "; ".join(report_notes)
-        if execution_details:
-            detail = f"{detail}；執行診斷：{execution_details}"
-        raise RuntimeError(detail) from report_error
-
-    if non_general_exceptions:
-        first_exception = non_general_exceptions[0]
-        _append_exception_detail(first_exception, "ab-report.json 已完成收尾；保留最先發生的原始例外物件重新拋出。")
-        raise first_exception
+        if state.journal.first_non_general is not None:
+            raise state.journal.first_non_general
+        if report_failure is not None:
+            raise RuntimeError(
+                f"ab-report.json 收尾失敗：{type(report_failure).__name__}: {report_failure}；"
+                + "; ".join(state.notes)
+            ) from report_failure
+    if state.journal.first_non_general is not None:
+        raise state.journal.first_non_general
+    assert result is not None
     return result
+
+
+def _decision_report(decision: _Decision) -> dict[str, Any]:
+    return {"verdict": decision.verdict, "reason_code": decision.reason_code,
+            "winner_seq": decision.winner_seq, "reason_seq": decision.reason_seq}
+
+
+def _final_result(events: list[dict[str, Any]]) -> _Decision:
+    """以完整事件序列計算決策。"""
+    return _reduce_events(events)
+
+
+def _reduce_events(events: list[dict[str, Any]]) -> _Decision:
+    candidates = [event for event in events if event.get("verdict") in VERDICT_PRECEDENCE]
+    if not candidates:
+        # An explicit synthetic candidate prevents an empty event journal from looking like PASS.
+        raise ValueError("event journal has no decision candidates")
+    ranks = {verdict: index for index, verdict in enumerate(VERDICT_PRECEDENCE)}
+    winner = min(candidates, key=lambda event: (ranks[event["verdict"]], event["seq"]))
+    verdict = winner["verdict"]
+    reason_code = winner.get("reason_code")
+    reason_seq = winner["seq"]
+    if verdict == "FAIL":
+        same_round = [event for event in events if event.get("round") == winner.get("round")]
+        aborts = [event for event in same_round if event.get("_reason_use") == "round_abort"]
+        comparators = [event for event in same_round if event.get("_reason_use") == "round_comparator"]
+        combines = [event for event in same_round if event.get("_reason_use") == "round_combine"
+                    and event.get("verdict") == "FAIL"]
+        if aborts:
+            chosen = min(aborts, key=lambda event: event["seq"])
+            reason_code, reason_seq = chosen.get("reason_code"), chosen["seq"]
+        elif comparators:
+            chosen = min(comparators, key=lambda event: event["seq"])
+            reason_code, reason_seq = "HARNESS_COMPARATOR_ERROR", chosen["seq"]
+        elif combines:
+            chosen = min(combines, key=lambda event: event["seq"])
+            reason_code, reason_seq = chosen.get("reason_code"), chosen["seq"]
+        else:
+            reason_code, reason_seq = None, winner["seq"]
+    return _Decision(verdict, reason_code, winner["seq"], reason_seq)
+
+
+def _round_decision(events: list[dict[str, Any]], round_number: int) -> _Decision | None:
+    candidates = [event for event in events if event.get("round") == round_number
+                  and event.get("verdict") in VERDICT_PRECEDENCE]
+    if not candidates:
+        return None
+    return _reduce_events(candidates)
+
+
+def _compare_round(
+    manifest: AbManifest,
+    progress: _RoundProgress,
+    sides: list[SideResult],
+    state: _RunState,
+    root: Path,
+    out_dir: Path,
+    trusted_pair_map: Mapping[str, Any] | None,
+) -> RoundResult:
+    round_number = progress.round
+    order = progress.order
+
+    def call(point: str, phase: str, function: Callable[..., Any], *args: Any, **kwargs: Any):
+        outcome = _call_dependency(
+            state, point, function, *args, round=round_number, attempt=1,
+            general_reason="HARNESS_COMPARATOR_ERROR", general_stop="round_only",
+            reason_use="round_comparator", kwargs=kwargs,
+        )
+        if not outcome[0]:
+            exc = outcome[1]
+            progress.notes.append(f"comparator failed: {type(exc).__name__}: {exc}")
+        return outcome
+
+    ok, required, _ = call("round.required_cases", "required_cases", ab_manifest.required_cases,
+                           manifest, repo_root=root)
+    if not ok:
+        return _round_error_result(progress, state, None)
+    required_case_ids, _cases = required
+    changes_path = _input_path(root, manifest.allowed_differences.path)
+    ok, registered, _ = call("round.load_registered", "load_registered", ab_verdict.load_registered_changes,
+                             changes_path)
+    if not ok:
+        return _round_error_result(progress, state, None)
+    ok, case_change_map, _ = call("round.case_changes", "case_changes", ab_verdict.case_changes,
+                                  changes_path)
+    if not ok:
+        return _round_error_result(progress, state, None)
+    a_side = next(side for side in sides if side.label == "A")
+    b_side = next(side for side in sides if side.label == "B")
+    ok, diff, _ = call("round.diff_l15", "diff_l15", ab_diff.diff_l15,
+                       a_side.report_dir, b_side.report_dir,
+                       registered=registered, case_changes=case_change_map,
+                       required_case_ids=required_case_ids,
+                       rules_path=root / "contracts" / "ab_normalization.yaml")
+    if not ok:
+        return _round_error_result(progress, state, None)
+    progress.diff = diff
+    # Product failures returned by T7 are diagnostics; the combine event is the decision source.
+    def collect_product_failures() -> list[dict[str, Any]]:
+        rows = ab_verdict.collect_product_failures(manifest.layer, diff=diff, registered=registered)
+        for row in rows:
+            side = row.get("side")
+            if side in {"a", "b"}:
+                _append_finding(state.product_failures, {
+                    **row, "round": round_number,
+                    "report_ref": f"r{round_number}-{side.upper()}/report",
+                })
+        return rows
+
+    ok, _rows, _ = call("round.collect_product_failures", "collect_product_failures",
+                        collect_product_failures)
+    if not ok:
+        return _round_error_result(progress, state, diff)
+    ok, combined, _ = call("round.combine", "combine", ab_verdict.combine, manifest.layer,
+                           a_status=_suite_status(a_side.suite), b_status=_suite_status(b_side.suite),
+                           diff=diff, registered=registered)
+    if not ok:
+        return _round_error_result(progress, state, diff)
+    verdict, reason, notes = combined
+    _emit_candidate(state, "round.combine", verdict, reason, round=round_number,
+                            stop="none", reason_use="round_combine", kind="decision")
+    progress.completed = True
+    combined_notes = _unique([*notes, *(note for side in sides for note in side.notes)])
+    return RoundResult(round_number, order, diff, verdict, reason, tuple(combined_notes))
+
+
+def _round_error_result(progress: _RoundProgress, state: _RunState, diff: dict | None) -> RoundResult:
+    decision = _round_decision(state.journal.events, progress.round)
+    verdict = "INFRA_ERROR" if decision is None else decision.verdict
+    reason = "HARNESS_COMPARATOR_ERROR" if decision is None else decision.reason_code
+    progress.completed = True
+    return RoundResult(progress.round, progress.order, diff, verdict, reason, tuple(progress.notes or ()))
 
 
 def _run_side(
@@ -679,6 +906,7 @@ def _run_side(
     repo_root: Path,
     trees: Mapping[str, Mapping[str, str]],
     *,
+    state: _RunState,
     base_env: Mapping[str, str],
     required_case_ids: set[str],
     run: Runner,
@@ -690,410 +918,287 @@ def _run_side(
     not_before: int | None,
     tool_revision: str | None,
     trusted_pair_map: Mapping[str, Any] | None,
-    record_side: Callable[..., None],
-    exception_events: list[BaseException],
-    candidate_results: list[tuple[str, str | None]],
-) -> tuple[SideResult, BaseException | None]:
-    exception_start = len(exception_events)
+) -> SideResult:
     side = _side(manifest, label)
-    started_at = ""
-    report_dir = out_dir / f"r{round_number}-{label}" / "report"
-    suite_run: SuiteRun | None = None
-    identity_violations: list[str] = []
-    identity_verified = False
-    clean_violations: list[str] = []
-    cleanup_violations: list[str] = []
-    pre_stop: PreStopSnapshot | None = None
-    release: ReleaseResult | None = None
-    release_error: str | None = None
-    notes: list[str] = []
-    abort_code: str | None = None
-    instance: dut_state.Instance | None = None
+    progress = _SideProgress(label, side.role, round_number, out_dir / f"r{round_number}-{label}" / "report")
+    state.add_side(progress)
 
-    def abort(code: str, note: str | None = None) -> None:
-        nonlocal abort_code
-        if abort_code is None:
-            abort_code = code
-        elif abort_code != code:
-            notes.append(f"additional abort condition: {code}")
-        candidate_results.append(_abort_candidate(code))
-        if note:
-            notes.append(note)
-
-    def catch_interrupt(exc: KeyboardInterrupt, detail: str) -> None:
-        exception_events.append(exc)
-        abort("HARNESS_ABORTED", detail)
-
-    def catch_non_general(exc: BaseException, detail: str) -> None:
-        if isinstance(exc, KeyboardInterrupt):
-            catch_interrupt(exc, detail)
-            return
-        exception_events.append(exc)
-        abort("HARNESS_SUITE_INFRA_ERROR", detail)
-
-    def catch_collected_events(events: _NonGeneralEvents) -> None:
-        for exc in events.events:
-            detail = f"側別收集重試收到 {type(exc).__name__}: {exc}"
-            if isinstance(exc, KeyboardInterrupt):
-                catch_interrupt(exc, detail)
-            else:
-                catch_non_general(exc, detail)
-
-    def side_result(finished_at: str) -> SideResult:
-        return SideResult(
-            label=label,
-            role=side.role,
-            round=round_number,
-            suite=suite_run,
-            identity_violations=tuple(identity_violations),
-            identity_verified=identity_verified,
-            report_dir=report_dir,
-            clean_violations=tuple(clean_violations),
-            pre_stop=pre_stop,
-            release=release,
-            cleanup_violations=tuple(cleanup_violations),
-            started_at=started_at,
-            finished_at=finished_at,
-            abort_code=abort_code,
-            notes=tuple(_unique(notes)),
-            release_error=release_error,
+    def dependency(
+        point: str, phase: str, function: Callable[..., Any], *args: Any,
+        reason: str = "HARNESS_SUITE_INFRA_ERROR", stop: str = "block_sides",
+        harness_reason: bool = False, kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, Any]:
+        ok, value, event = _call_dependency(
+            state, point, function, *args, round=round_number, side=label,
+            general_reason=reason, general_stop=stop,
+            reason_use="round_abort" if stop in {"block_sides", "stop_run"} else "run_only",
+            harness_reason=harness_reason, side_progress=progress, kwargs=kwargs,
         )
+        if not ok:
+            exc = value
+            if point in {
+                "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
+                "side.post_bundle_tree", "side.post_runtime_tree",
+            }:
+                progress.release_cause_seq = event["seq"] if event is not None else None
+                if isinstance(exc, HarnessError):
+                    progress.release_error = exc.detail or str(exc)
+                else:
+                    progress.release_error = f"{point} failed: {type(exc).__name__}: {exc}"
+            code = (exc.code if harness_reason and isinstance(exc, HarnessError) else
+                    "HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt) else
+                    "HARNESS_SUITE_INFRA_ERROR" if not isinstance(exc, Exception) else reason)
+            progress.abort(code, f"{point} raised {type(exc).__name__}")
+        return ok, value
 
-    try:
-        started_at = _timestamp(now)
-        try:
-            violations = ab_manifest.verify_frozen(
-                manifest,
-                repo_root=repo_root,
-                run=run,
-                tool_revision=tool_revision,
-                trusted_pair_map=trusted_pair_map,
-            )
-        except KeyboardInterrupt as exc:
-            catch_interrupt(exc, "凍結輸入複驗期間收到 KeyboardInterrupt")
-            violations = []
-        except Exception as exc:  # noqa: BLE001 - 側間重驗任何錯誤都拒絕執行
-            violations = [f"verify_frozen failed: {type(exc).__name__}: {exc}"]
-        if violations:
-            abort("HARNESS_MANIFEST_DRIFT", "; ".join(_text(item) for item in violations))
-        elif abort_code is None:
-            try:
-                current = {
-                    "bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir),
-                    "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir),
-                }
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "側別 bundle 指紋檢查期間收到 KeyboardInterrupt")
-            except Exception as exc:  # noqa: BLE001 - 非一般檔或讀取錯誤一律視為漂移
-                abort("HARNESS_MANIFEST_DRIFT", f"bundle tree unavailable: {type(exc).__name__}: {exc}")
+    ok, started = dependency("side.started_at", "started_at", _timestamp, now,
+                             reason="HARNESS_SUITE_INFRA_ERROR")
+    if ok:
+        progress.started_at = started
+    else:
+        progress.started_at = jsonio.utc_now_iso()
+
+    ok, violations = dependency(
+        "side.verify_frozen", "verify_frozen", ab_manifest.verify_frozen, manifest,
+        reason="HARNESS_MANIFEST_DRIFT", kwargs={"repo_root": repo_root, "run": run,
+        "tool_revision": tool_revision, "trusted_pair_map": trusted_pair_map},
+    )
+    if ok and violations:
+        reason = "HARNESS_MANIFEST_DRIFT"
+        _emit_candidate(state, "side.verify_frozen", "INFRA_ERROR", reason, round=round_number,
+                        side=label, stop="block_sides", reason_use="round_abort", side_progress=progress)
+        progress.abort(reason, "; ".join(_text(item) for item in violations))
+
+    if not progress.abort_code:
+        ok, bundle = dependency("side.pre_bundle_tree", "pre_bundle_tree",
+                                ab_manifest.bundle_tree_sha256, side.bundle_dir,
+                                reason="HARNESS_MANIFEST_DRIFT")
+        ok2, runtime = dependency("side.pre_runtime_tree", "pre_runtime_tree",
+                                  ab_manifest.runtime_tree_sha256, side.bundle_dir,
+                                  reason="HARNESS_MANIFEST_DRIFT")
+        if ok and ok2 and {"bundle_tree_sha256": bundle, "runtime_tree_sha256": runtime} != trees.get(label):
+            _emit_candidate(state, "side.pre_bundle_tree", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                            round=round_number, side=label, stop="block_sides",
+                            reason_use="round_abort", side_progress=progress)
+            progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
+
+    if not progress.abort_code:
+        ok, instance = dependency(
+            "side.fresh_instance", "fresh_instance", dut_state.fresh_instance,
+            manifest, side, reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True,
+            kwargs={"round": round_number, "base_dir": out_dir, "base_env": base_env},
+        )
+        if ok:
+            progress.instance = instance
+            progress.report_dir = instance.report_dir
+    instance = progress.instance
+
+    if instance is not None and not progress.abort_code:
+        ok, violations = dependency(
+            "side.verify_clean", "verify_clean", dut_state.verify_clean,
+            manifest, instance, side, reason="HARNESS_DUT_NOT_CLEAN",
+            harness_reason=True, kwargs={"run": run, "clock": clock, "sleep": sleep},
+        )
+        if ok:
+            progress.clean_violations = list(violations)
+            if violations:
+                _emit_candidate(state, "side.verify_clean", "INFRA_ERROR", "HARNESS_DUT_NOT_CLEAN",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", side_progress=progress)
+                progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(violations))
+
+    if instance is not None and not progress.abort_code:
+        progress.suite_entered = True
+        ok, suite_run = dependency(
+            "side.suite", "suite", suites.run_side, manifest, side, instance,
+            reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
+            kwargs={"run": run, "spawn": spawn, "now": now,
+            "probe": probe, "not_before": not_before, "clock": clock},
+        )
+        if ok:
+            progress.suite = suite_run
+            progress.notes.extend(suite_run.notes)
+            if suite_run.status == "INFRA_ERROR":
+                code = _suite_error_code(suite_run)
+                _emit_candidate(state, "side.suite_status", "INFRA_ERROR", code,
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", side_progress=progress)
+                progress.abort(code, "; ".join(suite_run.notes))
+            elif suite_run.status not in {"PASS", "FAIL"}:
+                _emit_candidate(state, "side.suite_status", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", side_progress=progress)
+                progress.abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")
             else:
-                if current != trees.get(label):
-                    abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
-
-        if abort_code is None:
-            try:
-                instance = dut_state.fresh_instance(
-                    manifest,
-                    side,
-                    round=round_number,
-                    base_dir=out_dir,
-                    base_env=base_env,
-                )
-                report_dir = instance.report_dir
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "建立實例期間收到 KeyboardInterrupt")
-            except HarnessError as exc:
-                abort(exc.code, exc.detail)
-            except Exception as exc:  # noqa: BLE001 - 未知實例建立失敗採 fail closed
-                abort("HARNESS_DUT_NOT_CLEAN", f"instance setup failed: {type(exc).__name__}: {exc}")
-
-        if instance is not None and abort_code is None:
-            try:
-                clean_violations = dut_state.verify_clean(
-                    manifest,
-                    instance,
-                    side,
-                    run=run,
-                    clock=clock,
-                    sleep=sleep,
-                )
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "實例新鮮度檢查期間收到 KeyboardInterrupt")
-            except HarnessError as exc:
-                clean_violations = [exc.detail or str(exc)]
-                abort(exc.code, exc.detail)
-            except Exception as exc:  # noqa: BLE001 - 無法證明新鮮度即拒絕 suite
-                clean_violations = [f"instance freshness check failed: {type(exc).__name__}: {exc}"]
-                abort("HARNESS_DUT_NOT_CLEAN", clean_violations[-1])
-            if clean_violations and abort_code is None:
-                abort("HARNESS_DUT_NOT_CLEAN", "; ".join(clean_violations))
-
-        if instance is not None and abort_code is None:
-            try:
-                suite_run = suites.run_side(
-                    manifest,
-                    side,
-                    instance,
-                    run=run,
-                    spawn=spawn,
-                    now=now,
-                    probe=probe,
-                    not_before=not_before,
-                    clock=clock,
-                )
-                notes.extend(suite_run.notes)
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "suite 執行期間收到 KeyboardInterrupt")
-            except HarnessError as exc:
-                abort(exc.code, exc.detail)
-            except Exception as exc:  # noqa: BLE001 - 例外仍進 finally 釋放路徑
-                abort("HARNESS_SUITE_INFRA_ERROR", f"suite execution failed: {type(exc).__name__}: {exc}")
-
-            if suite_run is not None:
-                try:
-                    identity_violations = suites.verify_run_identity(
-                        manifest,
-                        side,
-                        suite_run,
-                        expected_trees=trees[label],
-                    )
-                    identity_verified = identity_violations == []
-                except KeyboardInterrupt as exc:
-                    catch_interrupt(exc, "suite artifact 身分驗證期間收到 KeyboardInterrupt")
-                except Exception as exc:  # noqa: BLE001 - 無法核實身分不得使用報告
-                    identity_violations = [f"run identity verification failed: {type(exc).__name__}: {exc}"]
+                _emit_observation(state, "side.suite_status", round=round_number, side=label)
+            ok, identity_violations = dependency(
+                "side.verify_identity", "verify_identity", suites.verify_run_identity,
+                manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
+                kwargs={"expected_trees": trees[label]},
+            )
+            if ok:
+                progress.identity_violations = list(identity_violations)
+                progress.identity_verified = not identity_violations
                 if identity_violations:
-                    abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
-                elif suite_run.status not in {"PASS", "FAIL", "INFRA_ERROR"}:
-                    abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")
-                if identity_verified:
-                    # 身分一核實就先保全側別來源；後續釋放／清理例外不得抹除已成立 FAIL。
-                    record_side(side_result(started_at), collect=True)
-    except _NonGeneralEvents as exc:
-        catch_collected_events(exc)
-    except KeyboardInterrupt as exc:
-        catch_interrupt(exc, "側別執行期間收到 KeyboardInterrupt")
-    except HarnessError as exc:
-        abort(exc.code, exc.detail)
-    except Exception as exc:  # noqa: BLE001 - 外層例外也必須進 finally 釋放
-        abort("HARNESS_SUITE_INFRA_ERROR", f"side execution failed: {type(exc).__name__}: {exc}")
-    except BaseException as exc:  # noqa: BLE001 - 保留原始系統例外並繼續收尾
-        catch_non_general(exc, f"side execution raised {type(exc).__name__}: {exc}")
-    finally:
-        if instance is not None:
-            endpoint_path = instance.report_dir / suites.REPORT_ENDPOINTS
-            try:
-                match_paths = tuple(
-                    os.path.realpath(value)
-                    for value in suites.release_match_paths(manifest, side)
-                )
-                pre_stop = release_check.snapshot_from_endpoints(
-                    endpoint_path,
-                    manifest.release,
-                    match_paths=match_paths,
-                    clock=clock,
-                    not_before=not_before,
-                )
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "釋放快照期間收到 KeyboardInterrupt")
-                release = _unknown_release("釋放快照期間收到 KeyboardInterrupt")
-            except HarnessError as exc:
-                release_error = exc.detail or str(exc)
-                release = _failed_release()
-                abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
-            except Exception as exc:  # noqa: BLE001 - 釋放快照不明不得放行
-                release_error = f"snapshot failed: {type(exc).__name__}: {exc}"
-                release = _failed_release()
-                abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
-            except BaseException as exc:  # noqa: BLE001 - 非一般例外後仍須完成實例清理
-                catch_non_general(exc, f"release snapshot raised {type(exc).__name__}: {exc}")
-                release_error = f"snapshot interrupted: {type(exc).__name__}"
-                release = _failed_release()
+                    _emit_candidate(state, "side.verify_identity", "INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH",
+                                    round=round_number, side=label, stop="block_sides",
+                                    reason_use="round_abort", side_progress=progress)
+                    progress.abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
+    if progress.suite_entered:
+        # suite 未回傳時，仍只讀實際已落盤來源；身分尚未核實，來源只能進 unverified。
+        _collect_findings(state, progress, required_case_ids, out_dir)
 
-            if pre_stop is not None:
-                try:
-                    release = release_check.verify_released(
-                        pre_stop,
-                        manifest.release,
-                        probe=probe,
-                        clock=clock,
-                        sleep=sleep,
-                    )
-                except KeyboardInterrupt as exc:
-                    catch_interrupt(exc, "釋放驗證期間收到 KeyboardInterrupt")
-                    release = _unknown_release("釋放驗證期間收到 KeyboardInterrupt")
-                except HarnessError as exc:
-                    release_error = exc.detail or str(exc)
-                    release = _failed_release()
-                    abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
-                except Exception as exc:  # noqa: BLE001 - 探測例外不代表已釋放
-                    release_error = f"release verification failed: {type(exc).__name__}: {exc}"
-                    release = _failed_release()
-                    abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
-                except BaseException as exc:  # noqa: BLE001 - 仍繼續清理並保留原始例外
-                    catch_non_general(exc, f"release verification raised {type(exc).__name__}: {exc}")
-                    release_error = f"release verification interrupted: {type(exc).__name__}"
-                    release = _failed_release()
-
-            try:
-                cleanup_violations = dut_state.cleanup_instance(instance)
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "實例清理期間收到 KeyboardInterrupt")
-                cleanup_violations = ["instance cleanup interrupted"]
-            except Exception as exc:  # noqa: BLE001 - 清理失敗阻止下一側
-                cleanup_violations = [f"instance cleanup failed: {type(exc).__name__}: {exc}"]
-            except BaseException as exc:  # noqa: BLE001 - 記錄原例外後仍完成其餘收尾
-                catch_non_general(exc, f"instance cleanup raised {type(exc).__name__}: {exc}")
-                cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
-            if cleanup_violations:
-                abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup_violations))
-            if release is None or not release.released:
-                abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
-
-            try:
-                after = {
-                    "bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir),
-                    "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir),
-                }
-            except KeyboardInterrupt as exc:
-                catch_interrupt(exc, "釋放後 bundle 指紋檢查期間收到 KeyboardInterrupt")
-                abort("HARNESS_MANIFEST_DRIFT", "post-release bundle tree check interrupted")
-            except Exception as exc:  # noqa: BLE001 - 釋放後無法重算即視為漂移
-                notes.append(f"bundle tree unavailable after side: {type(exc).__name__}: {exc}")
-                abort("HARNESS_MANIFEST_DRIFT", "post-release bundle tree check failed")
-            except BaseException as exc:  # noqa: BLE001 - 樹檢查失敗不跳過已完成的清理
-                catch_non_general(exc, f"post-release bundle tree check raised {type(exc).__name__}: {exc}")
-                abort("HARNESS_MANIFEST_DRIFT", "post-release bundle tree check interrupted")
-            else:
-                if after != trees.get(label):
-                    notes.append("bundle tree changed during side")
-                    abort("HARNESS_MANIFEST_DRIFT")
-
-            # suite 的 INFRA 狀態要等停止、釋放與清理完成後才成為 abort 原因；
-            # 若釋放本身未確認，先保留資源釋放錯誤碼。
-            if suite_run is not None and suite_run.status == "INFRA_ERROR":
-                abort(_suite_error_code(suite_run), "; ".join(suite_run.notes))
-
-    try:
-        finished_at = _timestamp(now)
-    except KeyboardInterrupt as exc:
-        catch_interrupt(exc, "側別結束時間記錄期間收到 KeyboardInterrupt")
-        finished_at = started_at
-    except Exception as exc:  # noqa: BLE001 - 時間戳失敗不可丟棄已知側別結果
-        notes.append(f"side timestamp failed: {type(exc).__name__}")
-        abort("HARNESS_SUITE_INFRA_ERROR", "side timestamp unavailable")
-        finished_at = started_at
-    except BaseException as exc:  # noqa: BLE001 - 先記錄側別，再重新拋出原例外
-        catch_non_general(exc, f"side timestamp raised {type(exc).__name__}: {exc}")
-        finished_at = started_at
-
-    result = side_result(finished_at)
-    try:
-        # 身分已核實時早已收集；其餘側別於完成收尾後記錄（含未核實診斷）。
-        record_side(result, collect=True)
-    except _NonGeneralEvents as exc:
-        catch_collected_events(exc)
-    except KeyboardInterrupt as exc:
-        catch_interrupt(exc, "側別結果收集期間收到 KeyboardInterrupt")
-    except Exception as exc:  # noqa: BLE001 - 收集器例外轉成側別 INFRA 診斷
-        abort("HARNESS_SUITE_INFRA_ERROR", f"side result recording failed: {type(exc).__name__}: {exc}")
-    except BaseException as exc:  # noqa: BLE001 - 保留原始例外並保全部分側別狀態
-        catch_non_general(exc, f"side result recording raised {type(exc).__name__}: {exc}")
-
-    result = side_result(finished_at)
-    try:
-        record_side(result, collect=False)
-    except BaseException as exc:  # noqa: BLE001 - callback 更新失敗時仍重拋已記錄的原例外
-        catch_non_general(exc, f"side state update raised {type(exc).__name__}: {exc}")
-    first_exception = exception_events[exception_start] if len(exception_events) > exception_start else None
-    return result, first_exception
-
-
-def _collect_findings(
-    side: SideResult,
-    required_case_ids: set[str],
-    out_dir: Path,
-    product_failures: list[dict[str, Any]],
-    baseline_failures: list[dict[str, Any]],
-    unverified_failures: list[dict[str, Any]],
-    safety_violations: list[str],
-    safety_findings: list[dict[str, Any]],
-    notes: list[str],
-    candidate_results: list[tuple[str, str | None]],
-) -> None:
-    if side.suite is None:
-        return
-    report_ref = side.report_dir.relative_to(out_dir).as_posix()
-    found: dict[str, list] | None = None
-    first_exception: BaseException | None = None
-    non_general_events: list[BaseException] = []
-    for attempt in range(2):
+    if instance is not None:
+        # Release snapshot, verification and cleanup always run, including after a stop latch.
         try:
-            found = ab_diff.collect_side_findings(
-                side.report_dir,
-                side=side.label.lower(),
-                required_case_ids=required_case_ids,
-                round=side.round,
-                report_ref=report_ref,
+            match_paths_ok, match_paths = dependency(
+                "side.release_match_paths", "release_match_paths", suites.release_match_paths,
+                manifest, side, reason="HARNESS_RELEASE_UNCONFIRMED",
             )
-            break
-        except BaseException as exc:  # noqa: BLE001 - 單次故障重試以先保全已核實來源
-            if first_exception is None:
-                first_exception = exc
-            if isinstance(exc, Exception):
-                candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
+            if match_paths_ok:
+                ok, snapshot = dependency(
+                    "side.snapshot", "snapshot", release_check.snapshot_from_endpoints,
+                    instance.report_dir / suites.REPORT_ENDPOINTS, manifest.release,
+                    reason="HARNESS_RELEASE_UNCONFIRMED",
+                    kwargs={"match_paths": tuple(os.path.realpath(value) for value in match_paths),
+                    "clock": clock, "not_before": not_before},
+                )
+                if ok:
+                    progress.pre_stop = snapshot
+            elif progress.release_error is None:
+                progress.release_error = "release match paths unavailable"
+
+            if progress.pre_stop is not None:
+                ok, release_result = dependency(
+                    "side.verify_released", "verify_released", release_check.verify_released,
+                    progress.pre_stop, manifest.release, reason="HARNESS_RELEASE_UNCONFIRMED",
+                    kwargs={"probe": probe, "clock": clock, "sleep": sleep},
+                )
+                if ok:
+                    progress.release = release_result
+            if progress.release is None or not progress.release.released:
+                if progress.release_error is None and progress.release is None:
+                    progress.release_error = "release snapshot or verification unavailable"
+                progress.release = progress.release or _failed_release()
+                _emit_candidate(state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", side_progress=progress,
+                                cause_seq=progress.release_cause_seq, kind="derived")
+                progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
             else:
-                non_general_events.append(exc)
-            if attempt == 1:
-                detail = f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}"
-                notes.append(detail)
+                _emit_observation(state, "side.release_result", round=round_number, side=label)
+        except BaseException as exc:
+            # The dependency already emits the exception event. Synthesize the required failed release result.
+            progress.release_error = f"release check failed: {type(exc).__name__}"
+            progress.release = _failed_release()
+            if progress.abort_code is None:
+                progress.abort("HARNESS_RELEASE_UNCONFIRMED", progress.release_error)
+
+        ok, cleanup = dependency("side.cleanup", "cleanup", dut_state.cleanup_instance, instance,
+                                 reason="HARNESS_RELEASE_UNCONFIRMED")
+        if ok:
+            progress.cleanup_violations = list(cleanup)
+            if cleanup:
+                progress.abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup))
+                _emit_candidate(state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", cause_seq=progress.release_cause_seq,
+                                side_progress=progress, kind="derived")
+        else:
+            exc = cleanup
+            progress.cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
+            _emit_candidate(state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                            round=round_number, side=label, stop="block_sides",
+                            reason_use="round_abort", cause_seq=progress.release_cause_seq,
+                            side_progress=progress, kind="derived")
+        for point, function in (("side.post_bundle_tree", ab_manifest.bundle_tree_sha256),
+                                ("side.post_runtime_tree", ab_manifest.runtime_tree_sha256)):
+            ok, current = dependency(point, point, function, side.bundle_dir,
+                                     reason="HARNESS_MANIFEST_DRIFT")
+            if ok:
+                key = "bundle_tree_sha256" if point.endswith("bundle_tree") else "runtime_tree_sha256"
+                if current != trees.get(label, {}).get(key):
+                    _emit_candidate(state, point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                                    round=round_number, side=label, stop="block_sides",
+                                    reason_use="round_abort", side_progress=progress)
+                    progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed during side")
+            elif not isinstance(current, Exception):
+                _emit_candidate(state, f"{point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", cause_seq=progress.release_cause_seq,
+                                kind="derived", side_progress=progress)
+
+    ok, finished = dependency("side.finished_at", "finished_at", _timestamp, now,
+                              reason="HARNESS_SUITE_INFRA_ERROR", stop="none")
+    progress.finished_at = finished if ok else progress.started_at
+    return progress.result()
+
+
+def _collect_findings(state: _RunState, progress: _SideProgress, required_case_ids: set[str], out_dir: Path) -> None:
+    report_ref = progress.report_dir.relative_to(out_dir).as_posix()
+    found = None
+    for attempt in (1, 2):
+        with _event_scope(progress.round, progress.label, "side.collect_findings", attempt):
+            try:
+                found = ab_diff.collect_side_findings(
+                    progress.report_dir, side=progress.label.lower(), required_case_ids=required_case_ids,
+                    round=progress.round, report_ref=report_ref,
+                )
+            except BaseException as exc:
+                non_general = not isinstance(exc, Exception)
+                reason = ("HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt) else
+                          "HARNESS_SUITE_INFRA_ERROR" if non_general else "HARNESS_COMPARATOR_ERROR")
+                stop = "stop_run" if non_general else "none"
+                _emit_exception(state, "side.collect_findings", exc, round=progress.round,
+                                side=progress.label, attempt=attempt,
+                                general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
+                                reason_use="round_abort" if non_general else "run_only")
+                if non_general:
+                    progress.abort(reason, "side findings collection interrupted")
+                continue
+            _emit_observation(state, "side.collect_findings", round=progress.round,
+                              side=progress.label, attempt=attempt)
+            break
     if found is None:
-        if non_general_events:
-            raise _NonGeneralEvents(tuple(non_general_events))
+        progress.notes.append(f"{progress.label} side findings unavailable after two attempts")
         return
-
-    if first_exception is not None:
-        notes.append(
-            f"{side.label} side findings first attempt failed: "
-            f"{type(first_exception).__name__}; retry succeeded"
-        )
-
-    assert found is not None
-
-    if not side.identity_verified:
-        reason = "suite artifact 身分未核實"
+    if not progress.identity_verified:
+        why = "suite artifact identity was not verified"
         for row in [*found["failures"], *found["unverified_failures"]]:
-            diagnostic = {**row, "unverified_reason": reason}
-            _append_finding(unverified_failures, diagnostic)
-        if found["safety_violations"]:
-            notes.append(
-                f"{side.label} side safety findings not promoted because {reason}: "
-                + ", ".join(found["safety_violations"])
-            )
-        if not found["failures"] and not found["unverified_failures"] and not found["safety_violations"]:
-            notes.append(f"{side.label} side findings not promoted because {reason}")
-        if non_general_events:
-            # 即使未驗證側的診斷已收集，也須依序傳遞收集重試中的所有非一般例外。
-            raise _NonGeneralEvents(tuple(non_general_events))
+            _append_finding(state.unverified_failures, {**row, "unverified_reason": why})
         return
-
-    target = product_failures if side.label == "B" else baseline_failures
+    target = state.product_failures if progress.label == "B" else state.baseline_failures
     for row in found["failures"]:
         _append_finding(target, row)
-        if side.label == "B":
-            candidate_results.append(("FAIL", None))
+        if progress.label == "B":
+            _emit_candidate(state, "side.collect_findings", "FAIL", None, round=progress.round,
+                            side=progress.label, stop="none", reason_use="finding", kind="finding")
     for row in found["unverified_failures"]:
-        _append_finding(unverified_failures, row)
+        _append_finding(state.unverified_failures, row)
     for token in found["safety_violations"]:
-        if token not in safety_violations:
-            safety_violations.append(token)
-        record = {"token": token, "round": side.round, "report_ref": report_ref}
-        if record not in safety_findings:
-            safety_findings.append(record)
-            candidate_results.append(("FAIL", None))
-    if non_general_events:
-        # 重試成功不會消除中斷；先保存來源，再交由側別層按原順序記錄並收尾。
-        raise _NonGeneralEvents(tuple(non_general_events))
+        if token not in state.safety_violations:
+            state.safety_violations.append(token)
+        record = {"token": token, "round": progress.round, "report_ref": report_ref}
+        if record not in state.safety_findings:
+            state.safety_findings.append(record)
+            _emit_candidate(state, "side.collect_findings", "FAIL", None, round=progress.round,
+                            side=progress.label, stop="none", reason_use="finding", kind="finding")
+    progress.findings_collected = True
+
+
+def _suite_error_code(suite_run: SuiteRun) -> str:
+    for note in suite_run.notes:
+        for code in ("HARNESS_FAILURE_RETENTION_UNVERIFIED", "HARNESS_OD09_NOT_FROZEN"):
+            if note.startswith(code):
+                return code
+    return "HARNESS_SUITE_INFRA_ERROR"
+
+
+def _round_result_from_events(events: list[dict[str, Any]], round_number: int, order: tuple[str, str]) -> RoundResult:
+    decision = _round_decision(events, round_number)
+    if decision is None:
+        return RoundResult(round_number, order, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", ())
+    return RoundResult(round_number, order, None, decision.verdict, decision.reason_code, ())
 
 
 def _collect_diff_product_failures(
@@ -1158,6 +1263,8 @@ def _build_report(
     not_before: int | None,
     harness_identity: Mapping[str, Any],
     notes: list[str],
+    events: list[dict[str, Any]],
+    decision: Mapping[str, Any],
 ) -> dict[str, Any]:
     tool_rows: list[dict[str, Any]] = []
     for frozen in manifest.tools:
@@ -1175,6 +1282,9 @@ def _build_report(
     host_name = socket.gethostname()
     report_notes = list(notes)
     return {
+        "schema_version": 2,
+        "events": events,
+        "decision": dict(decision),
         "ab_manifest_sha256": manifest.source_sha256,
         "run_id": manifest.run_id,
         "layer": manifest.layer,
@@ -1468,20 +1578,12 @@ def _identity_report(identity: HarnessIdentity) -> dict[str, Any]:
     }
 
 
-def _initial_reason(violation: str) -> str:
+def _classify_frozen_violation(violation: str) -> str:
     if violation.startswith(_CASE_SET_PREFIXES):
         return "HARNESS_CASE_SET_INCOMPLETE"
     if violation.startswith(_AUTHORIZATION_PREFIXES):
         return "HARNESS_AUTHORIZATION_MISSING"
     return "HARNESS_MANIFEST_DRIFT"
-
-
-def _suite_error_code(suite_run: SuiteRun) -> str:
-    for note in suite_run.notes:
-        for code in ("HARNESS_FAILURE_RETENTION_UNVERIFIED", "HARNESS_OD09_NOT_FROZEN"):
-            if note.startswith(code):
-                return code
-    return "HARNESS_SUITE_INFRA_ERROR"
 
 
 def _suite_status(suite_run: SuiteRun | None) -> str:
@@ -1504,46 +1606,6 @@ def _unknown_release(detail: str) -> ReleaseResult:
 
 def _failed_release() -> ReleaseResult:
     return ReleaseResult(False, (), 0.0)
-
-
-def _final_result(
-    rounds: list[RoundResult],
-    default_verdict: str,
-    default_reason: str | None,
-) -> tuple[str, str | None]:
-    if not rounds:
-        return default_verdict, default_reason
-    result = (rounds[0].verdict, rounds[0].reason_code)
-    for item in rounds[1:]:
-        result = _merge_verdict_results(result, (item.verdict, item.reason_code))
-    if default_reason is not None:
-        result = _merge_verdict_results(result, (default_verdict, default_reason))
-    return result
-
-
-def _merge_verdict_results(
-    current: tuple[str, str | None],
-    candidate: tuple[str, str | None],
-) -> tuple[str, str | None]:
-    """依全域 verdict 優先序合併，平手時保留先成立結果及其 reason_code。"""
-    rank = {value: index for index, value in enumerate(VERDICT_PRECEDENCE)}
-    current_rank = rank.get(current[0], len(rank))
-    candidate_rank = rank.get(candidate[0], len(rank))
-    return candidate if candidate_rank < current_rank else current
-
-
-def _abort_candidate(code: str) -> tuple[str, str]:
-    """將每次側別 abort 轉成獨立候選；側別欄位仍由呼叫端保留首次代碼。"""
-    if code == "HARNESS_ABORTED":
-        return "ABORTED", code
-    return "INFRA_ERROR", code
-
-
-def _exception_candidate(exc: BaseException) -> tuple[str, str]:
-    """回傳非一般例外事件對應的候選 verdict。"""
-    if isinstance(exc, KeyboardInterrupt):
-        return "ABORTED", "HARNESS_ABORTED"
-    return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
 
 
 def _file_digest(path: Path) -> str | None:
