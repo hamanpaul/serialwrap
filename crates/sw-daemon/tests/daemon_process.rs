@@ -6,6 +6,7 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -223,6 +224,8 @@ fn last_wal_line(env: &IsolatedEnv) -> String {
     wal.lines().last().unwrap_or("").to_string()
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn config_wal_dir_is_used_by_daemon_startup_and_writes() {
     let mut env = isolated_env_with_pty_target();
@@ -259,6 +262,8 @@ fn config_wal_dir_is_used_by_daemon_startup_and_writes() {
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn daemon_reports_absolute_path_for_relative_environment_wal_dir() {
     let mut env = isolated_env_with_pty_target();
@@ -282,6 +287,8 @@ fn daemon_reports_absolute_path_for_relative_environment_wal_dir() {
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart() {
     let mut env = isolated_env_with_pty_target();
@@ -394,6 +401,8 @@ fn system_config_wal_dir_stays_stable_after_endpoint_copy_and_restart() {
     );
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn system_config_copy_preserves_internal_scalar_and_restarts() {
     let mut env = isolated_env_with_pty_target();
@@ -465,6 +474,8 @@ fn system_config_copy_preserves_internal_scalar_and_restarts() {
     );
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restarts() {
     let mut env = isolated_env_with_pty_target();
@@ -574,6 +585,8 @@ fn system_config_wal_dir_origin_is_invalidated_after_value_changes_across_restar
     assert_eq!(third.wait(LONG).code(), Some(0), "{}", third.stderr());
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn daemon_and_doctor_in_different_working_directories_do_not_match_relative_wal_paths() {
     let env = isolated_env_with_pty_target();
@@ -611,6 +624,7 @@ fn daemon_and_doctor_in_different_working_directories_do_not_match_relative_wal_
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
 }
 
+#[cfg(all(test, unix))]
 fn replace_config_wal_dir(config_path: &Path, old: &str, new: &str) {
     let contents = fs::read_to_string(config_path).expect("讀取待修改的隔離 config");
     let old_line = format!("wal_dir: {old}\n");
@@ -619,6 +633,8 @@ fn replace_config_wal_dir(config_path: &Path, old: &str, new: &str) {
     fs::write(config_path, updated).expect("更新隔離 config 的 wal_dir");
 }
 
+// OD-95：PTY 假 DUT（bb_faketarget.py）只在 POSIX 可用；跨平台 wal_dir 解析見 `in_process_wal_dir_*`。
+#[cfg(all(test, unix))]
 #[test]
 fn config_wal_dir_preserves_symlink_dotdot_filesystem_semantics() {
     let mut env = isolated_env_with_pty_target();
@@ -675,6 +691,350 @@ fn config_wal_dir_preserves_symlink_dotdot_filesystem_semantics() {
     );
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
+}
+
+// ---------------------------------------------------------------------------
+// wal_dir 解析的跨平台測試（OD-95 補位）：上面 7 個以 PTY 假 DUT 起真 daemon 的案例只在 POSIX 執行；
+// 以下改用 in-process daemon（`in_process_platform`＋`run_with_hooks`，FakeSerial ReadyShell，不需 PTY），
+// Windows 原生同樣執行，涵蓋相對路徑、`..`、系統設定與 symlink 解析。
+// daemon 一律在子行程（重新執行本測試執行檔）內以指定工作目錄啟動：相對路徑只依 daemon 工作目錄解析，
+// 不改測試行程的 cwd，也不會寫進 crate 目錄。
+// ---------------------------------------------------------------------------
+
+/// in-process wal_dir 子行程模式的 `S21_CHILD` 值。
+const WAL_DIR_CHILD: &str = "waldir-inproc";
+
+/// 子行程模式：以目前行程的隔離 vars 執行 in-process daemon，結束碼即 daemon 結束碼；非子行程時回傳。
+fn in_process_wal_dir_child() {
+    if std::env::var("S21_CHILD").as_deref() != Ok(WAL_DIR_CHILD) {
+        return;
+    }
+    let vars = process_vars();
+    let platform = in_process_platform(
+        &vars,
+        vec![device("usb-SER-WAL-if00", "/fake/serialwrap-wal-dir")],
+        Fixture::ReadyShell,
+    );
+    let code = run_with_hooks(
+        vec!["serialwrapd".to_string()],
+        platform,
+        DaemonHooks::default(),
+    );
+    std::process::exit(code);
+}
+
+/// parent 端的 in-process daemon 子行程（drop 時仍在執行即 kill）。
+struct InProcWalDaemon {
+    child: ChildGuard,
+    socket: PathBuf,
+    log: PathBuf,
+}
+
+impl InProcWalDaemon {
+    /// 以 `vars` 與工作目錄 `cwd` 啟動子行程 daemon，等到 COM0 READY。
+    fn start(
+        test_name: &str,
+        env: &IsolatedEnv,
+        vars: &BTreeMap<String, String>,
+        cwd: &Path,
+    ) -> InProcWalDaemon {
+        support::require_test_daemon_allowlist(sw_pal::native().caps, vars)
+            .unwrap_or_else(|message| panic!("{message}"));
+        let log = env.root.join(format!(
+            "waldir-child-{}.log",
+            INPROC_WAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let out = fs::File::create(&log).expect("建立子行程 daemon 輸出檔");
+        let err = out.try_clone().expect("複製子行程 daemon 輸出檔 handle");
+        let child = Command::new(std::env::current_exe().expect("測試執行檔路徑"))
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .envs(vars)
+            .env("S21_CHILD", WAL_DIR_CHILD)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(out))
+            .stderr(std::process::Stdio::from(err))
+            .spawn()
+            .expect("啟動 in-process daemon 子行程");
+        let mut daemon = InProcWalDaemon {
+            child: ChildGuard(child),
+            socket: endpoint_from_vars(vars),
+            log,
+        };
+        let deadline = Instant::now() + LONG;
+        loop {
+            if get_state(&daemon.socket, "COM0")["state"] == "READY" {
+                return daemon;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "in-process daemon COM0 未在 30 s 內 READY；子行程輸出：{}",
+                daemon.output()
+            );
+            if let Ok(Some(status)) = daemon.child.0.try_wait() {
+                panic!(
+                    "in-process daemon 子行程提早結束：{status}；輸出：{}",
+                    daemon.output()
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn output(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// `health.status` 回報的 WAL 路徑。
+    fn wal_path(&self) -> PathBuf {
+        PathBuf::from(
+            health_status(&self.socket)["wal_path"]
+                .as_str()
+                .expect("health.status wal_path 必須是字串"),
+        )
+    }
+
+    /// `daemon.stop` 後等待子行程以 0 結束。
+    fn stop(mut self) {
+        rpc_once(&self.socket, STOP);
+        let deadline = Instant::now() + LONG;
+        loop {
+            if let Some(status) = self.child.0.try_wait().expect("查詢子行程狀態") {
+                assert_eq!(
+                    status.code(),
+                    Some(0),
+                    "in-process daemon 應有序結束；輸出：{}",
+                    self.output()
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "in-process daemon 未在 30 s 內結束；輸出：{}",
+                self.output()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+static INPROC_WAL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 實際目錄比較（解析 symlink、`..` 與平台大小寫／分隔符差異）。
+fn same_dir(actual: &Path, expected: &Path) -> bool {
+    match (fs::canonicalize(actual), fs::canonicalize(expected)) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+fn assert_wal_written_in(daemon: &InProcWalDaemon, expected_dir: &Path, what: &str) {
+    let reported = daemon.wal_path();
+    assert!(
+        reported.is_absolute(),
+        "{what}：health.status 必須回報絕對 WAL 路徑：{}",
+        reported.display()
+    );
+    assert_eq!(
+        reported.file_name().and_then(|name| name.to_str()),
+        Some("raw.wal.ndjson"),
+        "{what}：{}",
+        reported.display()
+    );
+    let reported_dir = reported.parent().expect("WAL 路徑有父目錄");
+    assert!(
+        same_dir(reported_dir, expected_dir),
+        "{what}：回報目錄 {} 與預期實體目錄 {} 不同",
+        reported_dir.display(),
+        expected_dir.display()
+    );
+    let contents =
+        fs::read_to_string(expected_dir.join("raw.wal.ndjson")).unwrap_or_else(|error| {
+            panic!(
+                "{what}：WAL 未寫入預期目錄 {}（{error}）；子行程輸出：{}",
+                expected_dir.display(),
+                daemon.output()
+            )
+        });
+    assert!(
+        contents.lines().any(|line| pyjson::loads(line).is_ok()),
+        "{what}：WAL 至少須有一筆有效 JSON 紀錄"
+    );
+}
+
+/// config 檔中 `wal_dir:` 的值（去除 YAML 引號）。
+fn config_wal_dir_value(config: &str) -> Option<String> {
+    config.lines().find_map(|line| {
+        let value = line.strip_prefix("wal_dir:")?.trim();
+        let unquoted = if value.len() >= 2
+            && ((value.starts_with('\'') && value.ends_with('\''))
+                || (value.starts_with('"') && value.ends_with('"')))
+        {
+            value[1..value.len() - 1].replace("''", "'")
+        } else {
+            value.to_string()
+        };
+        Some(unquoted)
+    })
+}
+
+/// config 相對 wal_dir 含 `..`：以 config 目錄為基準解析，daemon 實際寫入該目錄。
+#[test]
+fn in_process_wal_dir_config_relative_dotdot_is_used_for_startup_and_writes() {
+    in_process_wal_dir_child();
+    let mut env = isolated_env();
+    env.vars
+        .insert("SERIALWRAP_WAL_DIR".to_string(), String::new());
+    fs::write(
+        env.config_dir.join("config.yaml"),
+        "wal_dir: ../audit/custom-wal\n",
+    )
+    .expect("寫入 config.yaml");
+    let daemon_cwd = env.root.join("daemon-cwd");
+    fs::create_dir_all(&daemon_cwd).expect("建立 daemon 工作目錄");
+    let expected_dir = env.root.join("audit").join("custom-wal");
+
+    let daemon = InProcWalDaemon::start(
+        "in_process_wal_dir_config_relative_dotdot_is_used_for_startup_and_writes",
+        &env,
+        &env.vars,
+        &daemon_cwd,
+    );
+    assert_wal_written_in(&daemon, &expected_dir, "config wal_dir `..`");
+    daemon.stop();
+    assert!(
+        !daemon_cwd.join("audit").exists() && !daemon_cwd.join("raw.wal.ndjson").exists(),
+        "config 相對 wal_dir 不得依 daemon 工作目錄解析"
+    );
+}
+
+/// 相對 `SERIALWRAP_WAL_DIR` 依 daemon 工作目錄解析；不同工作目錄下的同名 `wal` 不得被當成 daemon 的 WAL。
+#[test]
+fn in_process_wal_dir_relative_environment_resolves_against_daemon_cwd() {
+    in_process_wal_dir_child();
+    let mut env = isolated_env();
+    let daemon_cwd = env.root.join("daemon-cwd");
+    let other_cwd = env.root.join("doctor-cwd");
+    fs::create_dir_all(daemon_cwd.join("wal")).expect("建立 daemon 實際 WAL 目錄");
+    fs::create_dir_all(other_cwd.join("wal")).expect("建立其他工作目錄下的同名 WAL 目錄");
+    env.vars
+        .insert("SERIALWRAP_WAL_DIR".to_string(), "wal".to_string());
+
+    let daemon = InProcWalDaemon::start(
+        "in_process_wal_dir_relative_environment_resolves_against_daemon_cwd",
+        &env,
+        &env.vars,
+        &daemon_cwd,
+    );
+    assert_wal_written_in(&daemon, &daemon_cwd.join("wal"), "相對 SERIALWRAP_WAL_DIR");
+    let reported = daemon.wal_path();
+    assert!(
+        !same_dir(
+            reported.parent().expect("WAL 路徑有父目錄"),
+            &other_cwd.join("wal")
+        ),
+        "daemon 回報的 WAL 目錄不得指向其他工作目錄的同名目錄：{}",
+        reported.display()
+    );
+    daemon.stop();
+    assert!(
+        !other_cwd.join("wal").join("raw.wal.ndjson").exists(),
+        "其他工作目錄的同名 WAL 目錄不得被寫入"
+    );
+}
+
+/// system config 的相對 wal_dir 以 system config 所在目錄解析；複製成 user config 時固化為絕對路徑、
+/// 保留既有內部純量，重啟後仍寫入同一目錄。
+#[test]
+fn in_process_wal_dir_system_config_is_fixed_on_copy_and_stable_after_restart() {
+    in_process_wal_dir_child();
+    let mut env = isolated_env();
+    env.vars
+        .insert("SERIALWRAP_WAL_DIR".to_string(), String::new());
+    let system_dir = env
+        .system_config
+        .parent()
+        .expect("system config parent")
+        .to_path_buf();
+    fs::create_dir_all(&system_dir).expect("建立 system config 目錄");
+    fs::write(
+        &env.system_config,
+        "wal_dir: archive/wal\n__serialwrap_internal: keep-this\n",
+    )
+    .expect("寫入 system config");
+    let daemon_cwd = env.root.join("daemon-cwd");
+    fs::create_dir_all(&daemon_cwd).expect("建立 daemon 工作目錄");
+    let expected_dir = system_dir.join("archive").join("wal");
+    let test_name = "in_process_wal_dir_system_config_is_fixed_on_copy_and_stable_after_restart";
+
+    let first = InProcWalDaemon::start(test_name, &env, &env.vars, &daemon_cwd);
+    assert_wal_written_in(&first, &expected_dir, "system config 首次啟動");
+    first.stop();
+
+    let copied_path = env.config_dir.join("config.yaml");
+    let copied = fs::read_to_string(&copied_path)
+        .expect("daemon 綁定 endpoint 後必須複製 system config 到 user config");
+    let copied_wal_dir =
+        PathBuf::from(config_wal_dir_value(&copied).expect("user config 複本含 wal_dir"));
+    assert!(
+        copied_wal_dir.is_absolute(),
+        "複製 config 時必須將 system config 的相對 wal_dir 固化成絕對路徑：{copied}"
+    );
+    assert!(
+        same_dir(&copied_wal_dir, &expected_dir),
+        "固化後的 wal_dir 必須指向 system config 解析出的目錄：{copied}"
+    );
+    assert!(
+        copied
+            .lines()
+            .any(|line| line.trim() == "__serialwrap_internal: keep-this"),
+        "複製設定不得覆寫既有內部純量：{copied}"
+    );
+
+    let second = InProcWalDaemon::start(test_name, &env, &env.vars, &daemon_cwd);
+    assert_wal_written_in(&second, &expected_dir, "user config 複本重啟");
+    second.stop();
+    assert!(
+        !daemon_cwd.join("archive").exists(),
+        "system config 的相對 wal_dir 不得依 daemon 工作目錄解析"
+    );
+}
+
+/// config 目錄經 symlink（無法建立時為複本）指向時，wal_dir 的 `..` 由檔案系統在 symlink 解析後套用。
+#[test]
+fn in_process_wal_dir_dotdot_follows_filesystem_semantics_through_config_symlink() {
+    in_process_wal_dir_child();
+    let mut env = isolated_env();
+    env.vars
+        .insert("SERIALWRAP_WAL_DIR".to_string(), String::new());
+    let project = env.root.join("vault").join("project");
+    fs::create_dir_all(&project).expect("建立 config 實體目錄");
+    fs::write(project.join("config.yaml"), "wal_dir: ../wal\n").expect("寫入 config.yaml");
+    let config_link = env.root.join("linked-config");
+    let link_kind = sw_pal::native()
+        .fs
+        .symlink_or_copy_dir(&config_link, &project)
+        .expect("建立 config 目錄 symlink／複本");
+    env.vars.insert(
+        "SERIALWRAP_CONFIG".to_string(),
+        config_link.join("config.yaml").display().to_string(),
+    );
+    let expected_dir = match link_kind {
+        sw_pal::fs_ops::LinkKind::Symlink => env.root.join("vault").join("wal"),
+        sw_pal::fs_ops::LinkKind::Copied => env.root.join("wal"),
+    };
+    fs::create_dir_all(&expected_dir).expect("建立預期 WAL 目錄");
+    let daemon_cwd = env.root.join("daemon-cwd");
+    fs::create_dir_all(&daemon_cwd).expect("建立 daemon 工作目錄");
+
+    let daemon = InProcWalDaemon::start(
+        "in_process_wal_dir_dotdot_follows_filesystem_semantics_through_config_symlink",
+        &env,
+        &env.vars,
+        &daemon_cwd,
+    );
+    assert_wal_written_in(&daemon, &expected_dir, "symlink 後的 `..`");
+    daemon.stop();
 }
 
 #[test]

@@ -9,3 +9,5 @@ scope: tests
 issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent log 預期內容改依 Python 文字模式（Windows `\r\n`）比對；事件規則完成的同步點另等 counter 寫回，避免下一筆 match 遇到同規則仍 busy 而被丟棄；over-1024 逐 byte echo 驗證改為不 sleep 的輪詢且記憶體出口到齊後才讀 agent log 檔，讓整段 echo 落在產品實時 5 秒的手動窗口內，判準不變。
 
 `issue312_unfinished_wal_record_survives_abrupt_process_exit` 依 `session.console_attach` 回應的 `transport` 選擇 console 連線：Windows 原生（`tcp`）以 loopback TCP 連線並先讀掉 Telnet greeting，POSIX 照舊開 PTY。
+
+`daemon_process` 7 個依賴 PTY 假 DUT 的 wal_dir 測試依 OD-95 只在 POSIX 執行；另以 in-process daemon（FakeSerial）新增 4 個跨平台測試，在子行程以指定工作目錄啟動，涵蓋相對 `SERIALWRAP_WAL_DIR`、config 相對路徑的 `..`、system config 複製固化與重啟、config 目錄 symlink 後的 `..`。
