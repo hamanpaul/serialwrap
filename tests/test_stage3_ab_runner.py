@@ -19,6 +19,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1888,11 +1889,11 @@ def test_pre_identity_exception_exit_matrix_is_fail_closed(
 @pytest.mark.parametrize(
     ("position", "use_reverify"),
     [
-        ("a-suite", False),
+        ("a-suite-entry", False),
         ("before-b", False),
-        ("reverify-first-suite", True),
+        ("reverify-first-suite-entry", True),
     ],
-    ids=["first-round-a-suite", "before-first-round-b", "reverify-round-first-suite"],
+    ids=["first-round-a-suite-entry", "before-first-round-b", "reverify-round-b-suite-entry"],
 )
 @pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
 def test_non_general_exception_stops_all_later_sides_and_rounds(
@@ -1932,16 +1933,16 @@ def test_non_general_exception_stops_all_later_sides_and_rounds(
         state["suite_calls_at_injection"] = len(suite_calls)
         state["created_at_injection"] = len(created)
 
-    if position in {"a-suite", "reverify-first-suite"}:
+    if position in {"a-suite-entry", "reverify-first-suite-entry"}:
         original = suites.run_side
 
         def interrupt_suite(*args, **kwargs):
             side = args[1]
             instance = args[2]
             target = (
-                position == "a-suite" and side.label == "A" and instance.round == 1
+                position == "a-suite-entry" and side.label == "A" and instance.round == 1
             ) or (
-                position == "reverify-first-suite" and side.label == "B" and instance.round == 2
+                position == "reverify-first-suite-entry" and side.label == "B" and instance.round == 2
             )
             if target and not state["injected"]:
                 suite_calls.append((side.label, instance.round))
@@ -1976,7 +1977,7 @@ def test_non_general_exception_stops_all_later_sides_and_rounds(
     assert report_path.is_file()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     sides = report["sides"]
-    if position == "a-suite":
+    if position == "a-suite-entry":
         assert [(row["label"], row["round"]) for row in sides] == [("A", 1)]
         assert suite_calls == [("A", 1)]
     elif position == "before-b":
@@ -2252,3 +2253,441 @@ def test_comparison_interrupt_does_not_mask_attachment_inventory_infra(tmp_path,
         "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
     )
     assert any("附件列冊未完成" in note for note in report["notes"])
+
+
+def _patch_cached_r7_inputs(monkeypatch, env, *, drift_side=None):
+    """讓多事件矩陣共用假 repo 的凍結值，只在指定側注入釋放後漂移。"""
+    monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: [])
+    required_values = env._exception_matrix_required_values
+    monkeypatch.setattr(
+        ab_manifest,
+        "required_cases",
+        lambda *_args, **_kwargs: (set(required_values[0]), required_values[1]),
+    )
+    original_bundle = ab_manifest.bundle_tree_sha256
+    original_runtime = ab_manifest.runtime_tree_sha256
+    bundle_calls: dict[str, int] = {}
+
+    def bundle_hash(path):
+        resolved = Path(path).resolve()
+        for side in env.m.sides:
+            side_root = Path(side.bundle_dir).resolve()
+            if resolved == side_root:
+                value = env._exception_matrix_tree_values[side.label]["bundle_tree_sha256"]
+                bundle_calls[side.label] = bundle_calls.get(side.label, 0) + 1
+                if side.label == drift_side and bundle_calls[side.label] == 3:
+                    return "e" * 64
+                return value
+        return original_bundle(path)
+
+    def runtime_hash(path):
+        resolved = Path(path).resolve()
+        for side in env.m.sides:
+            if resolved == Path(side.bundle_dir).resolve():
+                return env._exception_matrix_tree_values[side.label]["runtime_tree_sha256"]
+        return original_runtime(path)
+
+    monkeypatch.setattr(ab_manifest, "bundle_tree_sha256", bundle_hash)
+    monkeypatch.setattr(ab_manifest, "runtime_tree_sha256", runtime_hash)
+
+
+def _mark_r7_injection(state, env, suite_calls, created):
+    state["injected"] = True
+    state["recorded_calls_at_injection"] = len(env.recorded())
+    state["suite_calls_at_injection"] = len(suite_calls)
+    state["created_at_injection"] = len(created)
+
+
+def _inject_r7_collect_interrupt(monkeypatch, env, target_side, interruption, state):
+    original = ab_diff.collect_side_findings
+
+    def collect(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if kwargs.get("side") == target_side.lower() and not state["injected"]:
+            state["calls"] = state.get("calls", 0) + 1
+            if state["calls"] == 1:
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                state["suite_calls_at_injection"] = len(state["suite_calls"])
+                state["created_at_injection"] = len(state["created"])
+                state["injected"] = True
+                raise interruption
+        return result
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", collect)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_reason"),
+    [
+        ("cleanup-violation", "HARNESS_RELEASE_UNCONFIRMED"),
+        ("release-unconfirmed", "HARNESS_RELEASE_UNCONFIRMED"),
+        ("post-release-drift", "HARNESS_MANIFEST_DRIFT"),
+    ],
+)
+@pytest.mark.parametrize("target_side", ["A", "B"], ids=["no-existing-fail", "verified-b-fail"])
+def test_r7_01_abort_and_later_release_events_merge_by_precedence(
+    tmp_path, monkeypatch, _exception_safety_env, _exception_product_env,
+    target_side, failure, expected_reason,
+):
+    """中斷與後續獨立釋放事件各自形成候選；已驗證 B FAIL 維持最高優先序。"""
+    from tools.stage3 import dut_state
+
+    env = _exception_product_env if target_side == "B" else _exception_safety_env
+    interruption = KeyboardInterrupt(f"R7-01 {failure} {target_side}")
+    _patch_cached_r7_inputs(monkeypatch, env, drift_side=target_side if failure == "post-release-drift" else None)
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls = []
+    state = {"injected": False, "suite_calls": suite_calls, "created": created}
+    original_suite = suites.run_side
+
+    def track_suite(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_suite(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite)
+
+    if failure == "cleanup-violation":
+        original_snapshot = release_check.snapshot_from_endpoints
+
+        def interrupt_snapshot(path, *args, **kwargs):
+            if f"r1-{target_side}" in os.fspath(path) and not state["injected"]:
+                _mark_r7_injection(state, env, suite_calls, created)
+                raise interruption
+            return original_snapshot(path, *args, **kwargs)
+
+        monkeypatch.setattr(release_check, "snapshot_from_endpoints", interrupt_snapshot)
+        original_cleanup = dut_state.cleanup_instance
+
+        def cleanup_with_violation(instance):
+            result = original_cleanup(instance)
+            if instance.side == target_side and instance.round == 1:
+                return ["synthetic cleanup violation"]
+            return result
+
+        monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_with_violation)
+    else:
+        _inject_r7_collect_interrupt(monkeypatch, env, target_side, interruption, state)
+        state["suite_calls"] = suite_calls
+        state["created"] = created
+        if failure == "release-unconfirmed":
+            original_verify = release_check.verify_released
+            target_path = os.path.realpath(str(env.side(target_side).daemon_exe))
+
+            def verify_unconfirmed(snapshot, *args, **kwargs):
+                result = original_verify(snapshot, *args, **kwargs)
+                if target_path in snapshot.match_paths:
+                    return type(result)(False, result.checks, result.elapsed_s)
+                return result
+
+            monkeypatch.setattr(release_check, "verify_released", verify_unconfirmed)
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    assert state["injected"]
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"]
+    assert len(created) == state["created_at_injection"]
+    assert all(key in cleaned for key in created)
+    assert len(released) >= len(created) - (1 if failure == "cleanup-violation" else 0)
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected_verdict = "FAIL" if target_side == "B" else "INFRA_ERROR"
+    expected_reason = "HARNESS_ABORTED" if target_side == "B" else expected_reason
+    assert (report["verdict"], report["reason_code"]) == (expected_verdict, expected_reason)
+    side_report = next(row for row in report["sides"] if row["label"] == target_side)
+    assert side_report["abort_code"] == "HARNESS_ABORTED"
+    assert side_report["release"]["released"] is (failure == "post-release-drift")
+    if failure == "cleanup-violation":
+        assert side_report["cleanup_violations"] == ["synthetic cleanup violation"]
+    else:
+        assert side_report["cleanup_violations"] == []
+    if target_side == "A":
+        assert not any(row["label"] == "B" for row in report["sides"])
+        assert not any(row["round"] > 1 for row in report["sides"])
+    else:
+        assert not any(row["round"] > 1 for row in report["sides"])
+        expected = env.failure_sources("B", 1)
+        assert expected
+        for failure_row in expected:
+            row = next(item for item in report["product_failures"]
+                       if item.get("round") == 1 and item.get("side") == "b"
+                       and item.get("case") == failure_row["case"]
+                       and item.get("source_ref") == failure_row["source_ref"])
+            source = report_path.parent / row["report_ref"] / row["source_ref"]
+            assert json.loads(source.read_text(encoding="utf-8"))["verdict"] == "FAIL"
+
+
+def test_r7_01_system_exit_with_cleanup_violation_is_infra_and_reraised(tmp_path, monkeypatch,
+                                                                         _exception_safety_env):
+    """SystemExit 與後續 cleanup violation 均留下候選，最後重拋 SystemExit 原物件。"""
+    from tools.stage3 import dut_state
+
+    env = _exception_safety_env
+    _patch_cached_r7_inputs(monkeypatch, env)
+    exit_error = SystemExit(42)
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    state = {"injected": False}
+    original_snapshot = release_check.snapshot_from_endpoints
+    original_cleanup = dut_state.cleanup_instance
+
+    def exit_snapshot(path, *args, **kwargs):
+        if "r1-A" in os.fspath(path) and not state["injected"]:
+            state["injected"] = True
+            raise exit_error
+        return original_snapshot(path, *args, **kwargs)
+
+    def cleanup_violation(instance):
+        result = original_cleanup(instance)
+        return ["synthetic cleanup violation"] if instance.side == "A" else result
+
+    monkeypatch.setattr(release_check, "snapshot_from_endpoints", exit_snapshot)
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_violation)
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is exit_error and excinfo.value.code == 42
+    assert state["injected"]
+    assert all(key in cleaned for key in created)
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert report["sides"][0]["release"]["released"] is False
+    assert report["sides"][0]["cleanup_violations"] == ["synthetic cleanup violation"]
+    assert len(released) + 1 >= len(created)
+
+
+_R7_DUAL_FAILURE_CONNECTIONS = (
+    pytest.param("suite-cleanup", id="suite-then-cleanup"),
+    pytest.param("suite-release", id="suite-then-verify-released"),
+    pytest.param("release-cleanup", id="verify-released-then-cleanup"),
+    pytest.param("b-suite-report", id="round-1-b-suite-then-report-build"),
+)
+_R7_EXCEPTION_ORDERS = (
+    pytest.param("interrupt-exit", id="keyboard-interrupt-then-system-exit"),
+    pytest.param("exit-interrupt", id="system-exit-then-keyboard-interrupt"),
+    pytest.param("two-interrupts", id="keyboard-interrupt-then-distinct-keyboard-interrupt"),
+)
+
+
+@pytest.mark.parametrize("connection", _R7_DUAL_FAILURE_CONNECTIONS)
+@pytest.mark.parametrize("order", _R7_EXCEPTION_ORDERS)
+def test_r7_02_cross_point_non_general_failures_reraise_first_event(
+    tmp_path, monkeypatch, _exception_safety_env, connection, order,
+):
+    """跨主執行、釋放、cleanup 與報告接點的雙故障依發生順序重拋第一物件。"""
+    from tools.stage3 import dut_state
+
+    env = _exception_safety_env
+    _patch_cached_r7_inputs(monkeypatch, env)
+    exceptions = {
+        "interrupt-exit": (KeyboardInterrupt("first interrupt"), SystemExit(42)),
+        "exit-interrupt": (SystemExit(42), KeyboardInterrupt("later interrupt")),
+        "two-interrupts": (KeyboardInterrupt("first interrupt"), KeyboardInterrupt("second interrupt")),
+    }[order]
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls: list[tuple[str, int]] = []
+    original_suite = suites.run_side
+    state: dict[str, Any] = {"events": [], "suite_calls": suite_calls, "created": created}
+
+    def inject(index: int) -> None:
+        if len(state["events"]) == index:
+            if index == 0:
+                _mark_r7_injection(state, env, suite_calls, created)
+            state["events"].append(exceptions[index])
+            raise exceptions[index]
+
+    def track_or_interrupt_suite(*args, **kwargs):
+        side, instance = args[1], args[2]
+        suite_calls.append((side.label, instance.round))
+        target = (connection == "b-suite-report" and side.label == "B" and instance.round == 1) or (
+            connection != "b-suite-report" and connection.startswith("suite-")
+            and side.label == "A" and instance.round == 1
+        )
+        result = original_suite(*args, **kwargs)
+        if target and not state["events"]:
+            inject(0)
+        return result
+
+    monkeypatch.setattr(suites, "run_side", track_or_interrupt_suite)
+
+    original_verify = release_check.verify_released
+    target_a_path = os.path.realpath(str(env.side("A").daemon_exe))
+
+    def verify_or_interrupt(snapshot, *args, **kwargs):
+        result = original_verify(snapshot, *args, **kwargs)
+        target = target_a_path in snapshot.match_paths
+        first_here = connection == "release-cleanup" and target and not state["events"]
+        second_here = connection == "suite-release" and target and len(state["events"]) == 1
+        if first_here:
+            inject(0)
+        if second_here:
+            inject(1)
+        return result
+
+    monkeypatch.setattr(release_check, "verify_released", verify_or_interrupt)
+
+    original_cleanup = dut_state.cleanup_instance
+
+    def cleanup_or_interrupt(instance):
+        result = original_cleanup(instance)
+        target = (connection in {"suite-cleanup", "release-cleanup"}
+                  and instance.side == "A" and instance.round == 1)
+        if target and len(state["events"]) == 1:
+            inject(1)
+        return result
+
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_or_interrupt)
+
+    original_build = ab_runner._build_report
+
+    def build_or_interrupt(*args, **kwargs):
+        if connection == "b-suite-report" and len(state["events"]) == 1:
+            inject(1)
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_build_report", build_or_interrupt)
+
+    with pytest.raises(type(exceptions[0])) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is exceptions[0]
+    if isinstance(exceptions[0], SystemExit):
+        assert excinfo.value.code == 42
+    assert state["events"] == list(exceptions)
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"]
+    assert len(created) == state["created_at_injection"]
+    assert all(key in cleaned for key in created), (connection, order, created, cleaned)
+    assert len(released) >= len(created)
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected = (
+        ("ABORTED", "HARNESS_ABORTED")
+        if connection == "b-suite-report" and order == "two-interrupts"
+        else ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+        if order == "two-interrupts"
+        else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    )
+    assert (report["verdict"], report["reason_code"]) == expected
+    if connection == "b-suite-report":
+        assert any(row["label"] == "B" and row["round"] == 1 for row in report["sides"])
+
+
+@pytest.mark.parametrize(
+    ("target", "reverify"),
+    [("A", False), ("B", True)],
+    ids=["first-round-a-after-command", "second-round-b-after-command"],
+)
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
+def test_r7_03_suite_mid_command_exception_stops_later_work(
+    tmp_path, monkeypatch, target, reverify, exception_kind,
+):
+    """在 fake runner 已記錄一筆目標命令後，於下一筆命令中斷並完成既有側別收尾。"""
+    env = _env(tmp_path, reverify=reverify, b_product_fail_rounds=(1,) if reverify else ())
+    _prepare_exception_matrix_env(env)
+    _patch_cached_r7_inputs(monkeypatch, env)
+    injected = (KeyboardInterrupt("mid-suite command") if exception_kind == "keyboard-interrupt"
+                else SystemExit(42))
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls: list[tuple[str, int]] = []
+    original_suite = suites.run_side
+
+    def track_suite(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_suite(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite)
+    target_round = 2 if reverify else 1
+    state: dict[str, Any] = {
+        "injected": False,
+        "target_commands": [],
+        "suite_calls": suite_calls,
+        "created": created,
+    }
+
+    def interrupt_next_target_command(argv, command_env):
+        if (command_env.get("SW_STAGE3_SIDE") != target
+                or int(command_env.get("SW_STAGE3_ROUND", "0")) != target_round):
+            return
+        state["target_commands"].append({"argv": list(argv), "env": dict(command_env)})
+        if len(state["target_commands"]) == 2 and not state["injected"]:
+            state["prior_target_command"] = state["target_commands"][0]
+            state["injected_command"] = env.recorded()[-1]
+            _mark_r7_injection(state, env, suite_calls, created)
+            raise injected
+
+    env.runner.on("functest:", interrupt_next_target_command)
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    if isinstance(injected, SystemExit):
+        assert excinfo.value.code == 42
+    assert state["injected"]
+    assert len(state["target_commands"]) == 2
+    for command in (state["prior_target_command"], state["injected_command"]):
+        assert command["env"]["SW_STAGE3_SIDE"] == target
+        assert int(command["env"]["SW_STAGE3_ROUND"]) == target_round
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"]
+    assert len(created) == state["created_at_injection"]
+    assert all(key in cleaned for key in created)
+    assert len(released) >= len(created)
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    target_report = next(row for row in report["sides"]
+                         if row["label"] == target and row["round"] == target_round)
+    assert target_report["release"]["released"] is True
+    assert target_report["cleanup_violations"] == []
+    assert report["verdict"] == ("FAIL" if reverify else
+                                  ("ABORTED" if exception_kind == "keyboard-interrupt" else "INFRA_ERROR"))
+    if reverify:
+        expected = env.failure_sources("B", 1)
+        assert expected
+        for failure in expected:
+            assert any(row.get("round") == 1 and row.get("side") == "b"
+                       and row.get("case") == failure["case"]
+                       and row.get("source_ref") == failure["source_ref"]
+                       for row in report["product_failures"])
+
+
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
+@pytest.mark.parametrize("has_fail", [False, True], ids=["no-fail", "existing-product-fail"])
+def test_r7_04_result_merge_interruption_still_writes_report_and_reraises(
+    tmp_path, monkeypatch, _exception_safety_env, _exception_product_env, exception_kind, has_fail,
+):
+    """_final_result 中斷時以已知候選降級合併，寫出報告後重拋原物件。"""
+    env = _exception_product_env if has_fail else _exception_safety_env
+    _patch_cached_r7_inputs(monkeypatch, env)
+    injected = (KeyboardInterrupt("final result interrupted") if exception_kind == "keyboard-interrupt"
+                else SystemExit(42))
+    original = ab_runner._final_result
+    state = {"calls": 0}
+
+    def interrupt_once(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise injected
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_final_result", interrupt_once)
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    if isinstance(injected, SystemExit):
+        assert excinfo.value.code == 42
+    assert state["calls"] == 1
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] == ("FAIL" if has_fail else
+                                  ("ABORTED" if exception_kind == "keyboard-interrupt" else "INFRA_ERROR"))
+    if has_fail:
+        assert env.failure_sources("B", 1)
+        assert any(row.get("side") == "b" and row.get("round") == 1
+                   for row in report["product_failures"])

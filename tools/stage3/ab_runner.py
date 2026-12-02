@@ -38,6 +38,14 @@ _AUTHORIZATION_PREFIXES = (
 )
 
 
+class _NonGeneralEvents(Exception):
+    """把收集重試中所有非一般例外按發生順序交回側別收尾。"""
+
+    def __init__(self, events: tuple[BaseException, ...]) -> None:
+        self.events = events
+        super().__init__("非一般例外已記錄")
+
+
 @dataclass(frozen=True)
 class SideResult:
     label: str
@@ -165,12 +173,14 @@ def run_ab(
     unverified_failures: list[dict[str, Any]] = []
     safety_violations: list[str] = []
     safety_findings: list[dict[str, Any]] = []
-    pending_interrupt: KeyboardInterrupt | None = None
-    pending_main_exception: BaseException | None = None
-    pending_cleanup_exception: BaseException | None = None
+    non_general_exceptions: list[BaseException] = []
     active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
     stage3_context: dict[str, Any] | None = None
     candidate_results: list[tuple[str, str | None]] = []
+
+    def record_non_general_exception(exc: BaseException) -> None:
+        non_general_exceptions.append(exc)
+        candidate_results.append(_exception_candidate(exc))
 
     try:
         # 輸出目錄建立後的所有執行步驟都落到下方唯一的報告收尾出口。
@@ -180,6 +190,7 @@ def run_ab(
         if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
             initial_reason = "HARNESS_MANIFEST_DRIFT"
             initial_notes.append("candidate context copy is unavailable")
+            candidate_results.append(("INFRA_ERROR", "HARNESS_MANIFEST_DRIFT"))
 
         # T6-1 層別防線刻意放在身分、boot clock、Git 與 suite 檢查之前。
         if manifest.layer in {"l2", "l3"}:
@@ -199,6 +210,7 @@ def run_ab(
                     not_before = None
                     initial_notes.append(f"boot ticks unavailable: {type(exc).__name__}")
                     initial_reason = "HARNESS_RELEASE_UNCONFIRMED"
+                    candidate_results.append(("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED"))
 
                 tool_revision = _tool_revision(run, root)
                 if tool_revision is None:
@@ -276,7 +288,7 @@ def run_ab(
                                 )
 
                         for label in order:
-                            side_result, interrupted = _run_side(
+                            side_result, side_exception = _run_side(
                                 manifest,
                                 label,
                                 round_number,
@@ -295,12 +307,12 @@ def run_ab(
                                 tool_revision=tool_revision,
                                 trusted_pair_map=trusted_pair_map,
                                 record_side=record_side_result,
+                                exception_events=non_general_exceptions,
+                                candidate_results=candidate_results,
                             )
                             record_side_result(side_result, collect=True)
-                            if interrupted is not None:
-                                pending_interrupt = pending_interrupt or interrupted
-                                pending_main_exception = pending_main_exception or interrupted
-                                interrupted_in_round = interrupted
+                            if side_exception is not None:
+                                interrupted_in_round = side_exception
                             if side_result.abort_code is not None:
                                 round_abort = side_result.abort_code
                                 break
@@ -360,8 +372,7 @@ def run_ab(
                             ))
                             active_round = None
                         except KeyboardInterrupt as exc:
-                            pending_interrupt = pending_interrupt or exc
-                            pending_main_exception = pending_main_exception or exc
+                            record_non_general_exception(exc)
                             product_failed = _has_product_failure(product_failures, baseline_failures,
                                                                   safety_findings, round_number)
                             notes = ["比較階段收到 KeyboardInterrupt"]
@@ -408,8 +419,7 @@ def run_ab(
                         if stop_all:
                             break
     except KeyboardInterrupt as exc:
-        pending_interrupt = pending_interrupt or exc
-        pending_main_exception = pending_main_exception or exc
+        record_non_general_exception(exc)
         if active_round is not None:
             round_number, order, this_round = active_round
             product_failed = _has_product_failure(product_failures, baseline_failures,
@@ -449,6 +459,7 @@ def run_ab(
     except Exception as exc:  # noqa: BLE001 - 未預期 harness 錯誤仍須留下報告
         initial_reason = "HARNESS_SUITE_INFRA_ERROR"
         initial_notes.append(f"A/B 執行器錯誤：{type(exc).__name__}: {exc}")
+        candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
         if active_round is not None:
             round_number, order, this_round = active_round
             product_failed = _has_product_failure(product_failures, baseline_failures,
@@ -464,7 +475,7 @@ def run_ab(
             ))
             active_round = None
     except BaseException as exc:  # noqa: BLE001 - 系統級中斷也先走報告收尾再重拋
-        pending_main_exception = pending_main_exception or exc
+        record_non_general_exception(exc)
         initial_reason = "HARNESS_SUITE_INFRA_ERROR"
         initial_notes.append(f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}")
         if active_round is not None:
@@ -498,45 +509,70 @@ def run_ab(
     except BaseException as exc:  # noqa: BLE001 - 收尾中斷也要留下可診斷報告
         inventory_error = True
         report_notes.append(f"附件列冊未完成：{type(exc).__name__}: {exc}")
-        if isinstance(exc, KeyboardInterrupt):
-            pending_interrupt = pending_interrupt or exc
-            pending_cleanup_exception = pending_cleanup_exception or exc
-        elif not isinstance(exc, Exception):
-            pending_cleanup_exception = pending_cleanup_exception or exc
-        else:
+        if isinstance(exc, Exception):
             report_notes.append("附件列冊例外已轉為 HARNESS_SUITE_INFRA_ERROR")
+        else:
+            record_non_general_exception(exc)
     if inventory_error and not any("附件列冊未完成" in note for note in report_notes):
         report_notes.append("附件列冊未完成：至少一項原始證據無法完整確認")
-
-    verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
-    has_product_or_safety_failure = bool(product_failures or safety_findings)
-    if has_product_or_safety_failure:
-        verdict, reason_code = _merge_verdict_results(
-            (verdict, reason_code), ("FAIL", reason_code),
-        )
-    if pending_interrupt is not None:
-        verdict, reason_code = _merge_verdict_results(
-            (verdict, reason_code), ("ABORTED", "HARNESS_ABORTED"),
-        )
     if inventory_error:
-        verdict, reason_code = _merge_verdict_results(
-            (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+        candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
+
+    def merge_known_candidates() -> tuple[str, str | None]:
+        if round_results:
+            merged = (round_results[0].verdict, round_results[0].reason_code)
+            for round_result in round_results[1:]:
+                merged = _merge_verdict_results(
+                    merged, (round_result.verdict, round_result.reason_code),
+                )
+            if initial_reason is not None:
+                merged = _merge_verdict_results(merged, ("INFRA_ERROR", initial_reason))
+        else:
+            merged = ("INFRA_ERROR", initial_reason)
+        if product_failures or safety_findings:
+            merged = _merge_verdict_results(merged, ("FAIL", merged[1]))
+        for candidate in candidate_results:
+            merged = _merge_verdict_results(merged, candidate)
+        if merged[0] == "INFRA_ERROR" and merged[1] is None:
+            merged = ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+        return merged
+
+    try:
+        verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
+        if product_failures or safety_findings:
+            verdict, reason_code = _merge_verdict_results(
+                (verdict, reason_code), ("FAIL", reason_code),
+            )
+        for candidate in candidate_results:
+            verdict, reason_code = _merge_verdict_results((verdict, reason_code), candidate)
+        if verdict == "INFRA_ERROR" and reason_code is None:
+            reason_code = "HARNESS_SUITE_INFRA_ERROR"
+        result = AbRunResult(
+            verdict=verdict,
+            reason_code=reason_code,
+            manifest_sha256=manifest.source_sha256,
+            sides=tuple(side_results),
+            rounds=tuple(round_results),
+            report_path=report_path,
         )
-    for candidate in candidate_results:
-        verdict, reason_code = _merge_verdict_results((verdict, reason_code), candidate)
-    if verdict == "INFRA_ERROR" and reason_code is None:
-        reason_code = "HARNESS_SUITE_INFRA_ERROR"
+    except BaseException as exc:  # noqa: BLE001 - 結果合併失敗也必須保留候選並走報告出口
+        report_notes.append(f"結果合併或 AbRunResult 建立失敗：{type(exc).__name__}: {exc}")
+        if isinstance(exc, Exception):
+            candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
+        else:
+            record_non_general_exception(exc)
+        verdict, reason_code = merge_known_candidates()
+        result = AbRunResult(
+            verdict=verdict,
+            reason_code=reason_code,
+            manifest_sha256=manifest.source_sha256,
+            sides=tuple(side_results),
+            rounds=tuple(round_results),
+            report_path=report_path,
+        )
 
     report_notes.append("報告組裝與原子寫入最多嘗試兩次；第二次失敗後不再重試。")
     finished_at: str | None = None
-    result = AbRunResult(
-        verdict=verdict,
-        reason_code=reason_code,
-        manifest_sha256=manifest.source_sha256,
-        sides=tuple(side_results),
-        rounds=tuple(round_results),
-        report_path=report_path,
-    )
     report_written = False
     report_error: BaseException | None = None
     for attempt in range(2):
@@ -565,25 +601,28 @@ def run_ab(
                 notes=report_notes,
             )
             jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
+            result = AbRunResult(
+                verdict=verdict,
+                reason_code=reason_code,
+                manifest_sha256=manifest.source_sha256,
+                sides=tuple(side_results),
+                rounds=tuple(round_results),
+                report_path=report_path,
+            )
         except BaseException as exc:  # noqa: BLE001 - 中斷時重試一次後保留原始例外
             detail = f"ab-report.json 收尾第 {attempt + 1} 次失敗：{type(exc).__name__}: {exc}"
             report_error = exc
+            if isinstance(exc, Exception):
+                candidate_results.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
+            else:
+                record_non_general_exception(exc)
             if not isinstance(exc, Exception):
-                pending_cleanup_exception = pending_cleanup_exception or exc
-                if isinstance(exc, KeyboardInterrupt):
-                    pending_interrupt = pending_interrupt or exc
-                priority_exception = pending_main_exception or pending_cleanup_exception
-                if priority_exception is not None:
-                    _append_exception_detail(priority_exception, detail)
+                priority_exception = non_general_exceptions[0]
+                _append_exception_detail(priority_exception, detail)
 
                 if attempt == 0:
-                    cleanup_candidate = (
-                        ("ABORTED", "HARNESS_ABORTED")
-                        if isinstance(exc, KeyboardInterrupt)
-                        else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
-                    )
                     verdict, reason_code = _merge_verdict_results(
-                        (verdict, reason_code), cleanup_candidate,
+                        (verdict, reason_code), _exception_candidate(exc),
                     )
                     report_notes.append(f"{detail}；已使用相同結果重試報告收尾。")
                     continue
@@ -605,26 +644,18 @@ def run_ab(
             report_notes.append(detail)
             if attempt == 1:
                 report_notes.append("報告收尾第二次仍失敗，已停止重試。")
-            priority_exception = pending_main_exception or pending_cleanup_exception
+                priority_exception = non_general_exceptions[0] if non_general_exceptions else None
             if priority_exception is not None:
                 _append_exception_detail(priority_exception, detail)
             break
         else:
             report_written = True
-            result = AbRunResult(
-                verdict=verdict,
-                reason_code=reason_code,
-                manifest_sha256=manifest.source_sha256,
-                sides=tuple(side_results),
-                rounds=tuple(round_results),
-                report_path=report_path,
-            )
             break
 
     if not report_written:
         assert report_error is not None
         detail = f"ab-report.json 收尾失敗：{type(report_error).__name__}: {report_error}"
-        priority_exception = pending_main_exception or pending_cleanup_exception
+        priority_exception = non_general_exceptions[0] if non_general_exceptions else None
         if priority_exception is not None:
             _append_exception_detail(priority_exception, detail)
             raise priority_exception
@@ -633,10 +664,10 @@ def run_ab(
             detail = f"{detail}；執行診斷：{execution_details}"
         raise RuntimeError(detail) from report_error
 
-    priority_exception = pending_main_exception or pending_cleanup_exception
-    if priority_exception is not None:
-        _append_exception_detail(priority_exception, "ab-report.json 已完成收尾；保留原始例外型別重新拋出。")
-        raise priority_exception
+    if non_general_exceptions:
+        first_exception = non_general_exceptions[0]
+        _append_exception_detail(first_exception, "ab-report.json 已完成收尾；保留最先發生的原始例外物件重新拋出。")
+        raise first_exception
     return result
 
 
@@ -660,7 +691,10 @@ def _run_side(
     tool_revision: str | None,
     trusted_pair_map: Mapping[str, Any] | None,
     record_side: Callable[..., None],
-) -> tuple[SideResult, KeyboardInterrupt | None]:
+    exception_events: list[BaseException],
+    candidate_results: list[tuple[str, str | None]],
+) -> tuple[SideResult, BaseException | None]:
+    exception_start = len(exception_events)
     side = _side(manifest, label)
     started_at = ""
     report_dir = out_dir / f"r{round_number}-{label}" / "report"
@@ -674,8 +708,6 @@ def _run_side(
     release_error: str | None = None
     notes: list[str] = []
     abort_code: str | None = None
-    interrupted: KeyboardInterrupt | None = None
-    fatal_exception: BaseException | None = None
     instance: dut_state.Instance | None = None
 
     def abort(code: str, note: str | None = None) -> None:
@@ -684,21 +716,28 @@ def _run_side(
             abort_code = code
         elif abort_code != code:
             notes.append(f"additional abort condition: {code}")
+        candidate_results.append(_abort_candidate(code))
         if note:
             notes.append(note)
 
     def catch_interrupt(exc: KeyboardInterrupt, detail: str) -> None:
-        nonlocal interrupted
-        interrupted = interrupted or exc
+        exception_events.append(exc)
         abort("HARNESS_ABORTED", detail)
 
     def catch_non_general(exc: BaseException, detail: str) -> None:
-        nonlocal fatal_exception
         if isinstance(exc, KeyboardInterrupt):
             catch_interrupt(exc, detail)
             return
-        fatal_exception = fatal_exception or exc
+        exception_events.append(exc)
         abort("HARNESS_SUITE_INFRA_ERROR", detail)
+
+    def catch_collected_events(events: _NonGeneralEvents) -> None:
+        for exc in events.events:
+            detail = f"側別收集重試收到 {type(exc).__name__}: {exc}"
+            if isinstance(exc, KeyboardInterrupt):
+                catch_interrupt(exc, detail)
+            else:
+                catch_non_general(exc, detail)
 
     def side_result(finished_at: str) -> SideResult:
         return SideResult(
@@ -830,6 +869,8 @@ def _run_side(
                 if identity_verified:
                     # 身分一核實就先保全側別來源；後續釋放／清理例外不得抹除已成立 FAIL。
                     record_side(side_result(started_at), collect=True)
+    except _NonGeneralEvents as exc:
+        catch_collected_events(exc)
     except KeyboardInterrupt as exc:
         catch_interrupt(exc, "側別執行期間收到 KeyboardInterrupt")
     except HarnessError as exc:
@@ -930,7 +971,7 @@ def _run_side(
 
             # suite 的 INFRA 狀態要等停止、釋放與清理完成後才成為 abort 原因；
             # 若釋放本身未確認，先保留資源釋放錯誤碼。
-            if suite_run is not None and suite_run.status == "INFRA_ERROR" and abort_code is None:
+            if suite_run is not None and suite_run.status == "INFRA_ERROR":
                 abort(_suite_error_code(suite_run), "; ".join(suite_run.notes))
 
     try:
@@ -950,6 +991,8 @@ def _run_side(
     try:
         # 身分已核實時早已收集；其餘側別於完成收尾後記錄（含未核實診斷）。
         record_side(result, collect=True)
+    except _NonGeneralEvents as exc:
+        catch_collected_events(exc)
     except KeyboardInterrupt as exc:
         catch_interrupt(exc, "側別結果收集期間收到 KeyboardInterrupt")
     except Exception as exc:  # noqa: BLE001 - 收集器例外轉成側別 INFRA 診斷
@@ -962,9 +1005,8 @@ def _run_side(
         record_side(result, collect=False)
     except BaseException as exc:  # noqa: BLE001 - callback 更新失敗時仍重拋已記錄的原例外
         catch_non_general(exc, f"side state update raised {type(exc).__name__}: {exc}")
-    if fatal_exception is not None:
-        raise fatal_exception
-    return result, interrupted
+    first_exception = exception_events[exception_start] if len(exception_events) > exception_start else None
+    return result, first_exception
 
 
 def _collect_findings(
@@ -984,7 +1026,7 @@ def _collect_findings(
     report_ref = side.report_dir.relative_to(out_dir).as_posix()
     found: dict[str, list] | None = None
     first_exception: BaseException | None = None
-    first_non_general_exception: BaseException | None = None
+    non_general_events: list[BaseException] = []
     for attempt in range(2):
         try:
             found = ab_diff.collect_side_findings(
@@ -998,29 +1040,23 @@ def _collect_findings(
         except BaseException as exc:  # noqa: BLE001 - 單次故障重試以先保全已核實來源
             if first_exception is None:
                 first_exception = exc
-            if not isinstance(exc, Exception) and first_non_general_exception is None:
-                first_non_general_exception = exc
+            if isinstance(exc, Exception):
+                candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
+            else:
+                non_general_events.append(exc)
             if attempt == 1:
                 detail = f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}"
                 notes.append(detail)
-                candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
-                if first_non_general_exception is not None:
-                    _append_collection_exception_candidate(
-                        candidate_results, first_non_general_exception,
-                    )
-                    raise first_non_general_exception
-                return
+    if found is None:
+        if non_general_events:
+            raise _NonGeneralEvents(tuple(non_general_events))
+        return
 
     if first_exception is not None:
         notes.append(
             f"{side.label} side findings first attempt failed: "
             f"{type(first_exception).__name__}; retry succeeded"
         )
-        candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
-        if first_non_general_exception is not None:
-            _append_collection_exception_candidate(
-                candidate_results, first_non_general_exception,
-            )
 
     assert found is not None
 
@@ -1036,14 +1072,16 @@ def _collect_findings(
             )
         if not found["failures"] and not found["unverified_failures"] and not found["safety_violations"]:
             notes.append(f"{side.label} side findings not promoted because {reason}")
-        if first_non_general_exception is not None:
-            # 即使未驗證側的診斷已收集，也必須傳遞中斷以停止後續側別。
-            raise first_non_general_exception
+        if non_general_events:
+            # 即使未驗證側的診斷已收集，也須依序傳遞收集重試中的所有非一般例外。
+            raise _NonGeneralEvents(tuple(non_general_events))
         return
 
     target = product_failures if side.label == "B" else baseline_failures
     for row in found["failures"]:
         _append_finding(target, row)
+        if side.label == "B":
+            candidate_results.append(("FAIL", None))
     for row in found["unverified_failures"]:
         _append_finding(unverified_failures, row)
     for token in found["safety_violations"]:
@@ -1052,19 +1090,10 @@ def _collect_findings(
         record = {"token": token, "round": side.round, "report_ref": report_ref}
         if record not in safety_findings:
             safety_findings.append(record)
-    if first_non_general_exception is not None:
-        # 重試成功不會消除中斷；先保存來源，再交由 run_ab 收尾並重拋原物件。
-        raise first_non_general_exception
-
-
-def _append_collection_exception_candidate(
-    candidates: list[tuple[str, str | None]],
-    exc: BaseException,
-) -> None:
-    if isinstance(exc, KeyboardInterrupt):
-        candidates.append(("ABORTED", "HARNESS_ABORTED"))
-    else:
-        candidates.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
+            candidate_results.append(("FAIL", None))
+    if non_general_events:
+        # 重試成功不會消除中斷；先保存來源，再交由側別層按原順序記錄並收尾。
+        raise _NonGeneralEvents(tuple(non_general_events))
 
 
 def _collect_diff_product_failures(
@@ -1501,6 +1530,20 @@ def _merge_verdict_results(
     current_rank = rank.get(current[0], len(rank))
     candidate_rank = rank.get(candidate[0], len(rank))
     return candidate if candidate_rank < current_rank else current
+
+
+def _abort_candidate(code: str) -> tuple[str, str]:
+    """將每次側別 abort 轉成獨立候選；側別欄位仍由呼叫端保留首次代碼。"""
+    if code == "HARNESS_ABORTED":
+        return "ABORTED", code
+    return "INFRA_ERROR", code
+
+
+def _exception_candidate(exc: BaseException) -> tuple[str, str]:
+    """回傳非一般例外事件對應的候選 verdict。"""
+    if isinstance(exc, KeyboardInterrupt):
+        return "ABORTED", "HARNESS_ABORTED"
+    return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
 
 
 def _file_digest(path: Path) -> str | None:
