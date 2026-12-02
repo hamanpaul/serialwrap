@@ -2343,6 +2343,21 @@ fn issue311_secret_split_across_one_byte_rx_chunks_is_masked() {
     let log_path = start_log(&rig.service);
     set_event_rules(&rig.service);
 
+    // ServiceRig 的 FakeClock 為非 threaded 模式：登入 FSM 送出密碼後等待 prompt 的 regex 等待，在沒有 RX 的
+    // 空檔每約 5 ms 實時自行推進 10 ms，2 s 的登入期限約 1 s 實時就耗盡。測試逐 byte 送 echo 並等待每個 byte 的
+    // 同步點，主機忙時累積的實時延遲被換成假時間，登入在 echo 送完前逾時，窗口結束使後續 byte 以明文落 WAL
+    //（逐 byte 停頓 150 ms／400 ms 決定性重現：該 byte 的 RX WAL row 為明文）。
+    // 自行推進每片都先取 `FakeClock::sleeps` 鎖，逐 byte 迴圈期間由測試持有
+    // 該鎖凍結自行推進，送完 secret echo 才解凍，讓假時間只隨 DUT 回應前進；判準不變。
+    // 密碼 TX 仍卡在 fake DUT（等 echo 釋放）時就凍結：登入的 prompt 等待在寫入完成後才開始，不會錯過起點。
+    // 持鎖期間不得有其他執行緒需要此 FakeClock 的 sleep：reader 只在 Data(0)／EOF 時 sleep（fake 不會發生），
+    // EventEngine 使用另一個 FakeClock。
+    let frozen_clock = rig
+        .service
+        .clock
+        .sleeps
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     rig.echo_release
         .send(Vec::new())
         .expect("先釋放 fake DUT 寫入");
@@ -2383,6 +2398,12 @@ fn issue311_secret_split_across_one_byte_rx_chunks_is_masked() {
             "下一個 secret byte 送出前，reader 必須恰好消耗一 byte"
         );
         read_bytes = expected;
+        // fake 讀取計數在 `read()` 交出 bytes 時就遞增，reader 隨後才遮罩並寫 WAL；主機忙時直接檢查會早於
+        // WAL append（rc.2 Linux 重現 row 4≠5）。改等這次 read 的 WAL row 寫出後再檢查；下一 byte 仍在檢查後才送，
+        // 若遮罩 row 被併到後一筆 RX，此處等不到而判失敗，判準不變。
+        support::wait_until("reader 為這次一 byte read 寫出 RX WAL row", || {
+            rx_payloads().len() >= rx_rows_before_secret + index + 1
+        });
         let rows = rx_payloads();
         assert_eq!(
             rows.len(),
@@ -2395,6 +2416,7 @@ fn issue311_secret_split_across_one_byte_rx_chunks_is_masked() {
             "未決的 secret 前綴只能以遮罩內容對應此 RX row"
         );
     }
+    drop(frozen_clock);
     rig.device.push_rx(format!("\r\n{PROMPT}").as_bytes());
     rig.service.wait_state("COM0", "READY");
     assert_echo_outputs_masked(&rig, &log_path, None);
