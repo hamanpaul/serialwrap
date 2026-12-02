@@ -2647,6 +2647,36 @@ fn issue312_attach_console(
     (client_id, io)
 }
 
+/// detach 一個 PTY console，並把「hub 已收養」「hub 已關閉」固定在 detach 的前後。
+///
+/// `session.console_attach` 與 `session.console_detach` 的回覆都不等 ConsoleHub：收養走 hub 的命令佇列，
+/// 關閉走 critical 旁路，hub 每輪先處理後者。hub 還沒收養就 detach 時，關閉請求會落空，這個 console
+/// 之後被收養並持續收到全部 RX（rc.1 起既有的產品行為，另案回報）。這裡用兩個事件把順序固定在
+/// 「已收養 → detach → 已關閉」這一側：
+/// - detach 之前：hub 每輪結尾發布的 client 清單已列出這個 console；
+/// - detach 之後：hub 已關閉它的 PTY master，之後的 fan-out 不再包含它。
+fn issue312_detach_console_closed(
+    rig: &Issue312HumanRig,
+    client_id: &str,
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+) {
+    support::wait_until_within("detach 前 ConsoleHub 已收養 console", Duration::from_secs(3), || {
+        rig.service
+            .mgr
+            .console_hub_diagnostics("COM0")
+            .iter()
+            .any(|(id, _, _)| id == client_id)
+    });
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{client_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    support::wait_until_within("detach 後 ConsoleHub 已關閉 console", Duration::from_secs(3), || {
+        console.closed()
+    });
+}
+
 fn issue312_wait_tx(device: &sw_pal::fakes::serial::FakeDevice, expected_len: usize, label: &str) {
     support::wait_until_within(label, Duration::from_secs(3), || device.tx_len() >= expected_len);
     assert_eq!(device.tx_len(), expected_len, "{label} 不得多送 UART bytes");
@@ -3502,11 +3532,7 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
     issue312_set_event_probes(&rig, &["vim"]);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     rig.device.clear_replies();
 
     let rx_before_prompt = rig.device.rx_bytes_read();
@@ -3787,7 +3813,7 @@ fn issue312_assert_password_reply_sinks_exact(
 
 /// 測試結束前：每個有檢查的外部出口在邊界之後的完整內容。
 /// - line console、WAL RX 列：等於預期的 RX 串流（密碼回覆的外部形狀加後續 agent 回覆）；
-/// - 已 detach 的 raw console：沒有新增，或與 line console 完全相同（見函式內說明）；
+/// - 已 detach 的 raw console：記邊界之前已由 hub 關閉（`issue312_detach_console_closed`），沒有新增；
 /// - WAL TX 列：只有密碼行的換行（secret 本身只記 META）與 agent command；
 /// - mirror：等於 WAL 各列 payload 依序串接；
 /// - agent log：這些回覆都落在前景操作期間，capture 不寫入，沒有新增；
@@ -3803,16 +3829,13 @@ fn issue312_assert_sinks_exact(
     expected_tx: &str,
 ) {
     issue312_console_delta_exact(line_console, mark, expected_rx, "結束前的外部 RX 串流");
-    // 已 detach 的 console 通常不再收到輸出；加壓時觀察到它偶爾仍收到同一份 RX（另案回報）。
-    // 這裡只接受兩個精確值：沒有新增，或與 line console 完全相同；其他形狀一律失敗。
-    support::wait_until_within("已 detach 的 console 內容穩定", Duration::from_secs(3), || {
-        let len = raw_console.written().len() - mark.raw_console;
-        len == 0 || len >= expected_rx.len()
-    });
-    let raw_delta = String::from_utf8_lossy(&raw_console.written()[mark.raw_console..]).into_owned();
-    assert!(
-        raw_delta.is_empty() || raw_delta == expected_rx,
-        "已 detach 的 console 若仍收到輸出，內容必須與 line console 完全相同：{raw_delta:?}"
+    // raw console 在記邊界之前已由 hub 關閉，不在 fan-out 名單內；line console 已收到完整串流，
+    // 表示 hub 對這些 RX 的 fan-out 都已做完。
+    assert!(raw_console.closed(), "已 detach 的 console 必須已由 ConsoleHub 關閉");
+    assert_eq!(
+        String::from_utf8_lossy(&raw_console.written()[mark.raw_console..]),
+        "",
+        "已 detach 的 console 在邊界之後不得再收到輸出"
     );
     let (wal_rx, wal_tx, wal_all, first_rx_seq) = issue312_wal_delta(rig, mark);
     assert_eq!(wal_rx, expected_rx, "WAL 的 RX 列在邊界之後的完整內容");
@@ -3940,11 +3963,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
     issue312_set_event_probes(&rig, &["vim"]);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     rig.device.clear_replies();
     let rx = issue312_rx_window_for_test(&rig);
 
@@ -4335,11 +4354,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     issue312_set_event_probes(&rig, &["vim"]);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     rig.device.clear_replies();
     let rx = issue312_rx_window_for_test(&rig);
 
@@ -4842,11 +4857,7 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
     issue312_set_event_probes(&rig, &["vim"]);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     rig.device.clear_replies();
     let rx = issue312_rx_window_for_test(&rig);
 
