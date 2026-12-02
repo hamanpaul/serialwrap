@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use support::*;
 use sw_core::session_core::SessionState;
+use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_proto::pyjson::{dumps, PyDict, PyValue, RPC_WIRE};
 
 fn j(d: &PyDict) -> String {
@@ -233,6 +234,128 @@ fn attach_request_timeout_closes_pty() {
         Some(&PyValue::Bool(true)),
         "之後的 attach 照常：{}",
         j(&ok)
+    );
+}
+
+/// timeout 後的遲到 adopt 若遇 control lane 滿載，清理仍須可靠完成，且不能留下 lease。
+#[test]
+fn attach_timeout_rollback_survives_full_control_lane() {
+    attach_timeout_rollback_with_full_lanes(false);
+}
+
+/// timeout 後的遲到 adopt 遇 control 與 data lane 同時滿載，清理仍須可靠完成。
+#[test]
+fn attach_timeout_rollback_survives_full_control_and_data_lanes() {
+    attach_timeout_rollback_with_full_lanes(true);
+}
+
+fn attach_timeout_rollback_with_full_lanes(fill_data_lane: bool) {
+    let r = ServiceRig::with_console_backend("pty");
+    let factory = r.console.as_ref().unwrap();
+    assert!(r.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
+    let sid = r.mgr.resolve("COM0").expect("COM0 session id");
+    let (_, data, _, _) = r
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor snapshot");
+    assert_eq!(data.len(), 0, "開始交錯前 data lane 已排空");
+    let (actor_entered, actor_resume) = r
+        .mgr
+        .pause_next_request_for_test("COM0")
+        .expect("COM0 actor probe");
+    let (timeout_entered, timeout_resume) = r
+        .mgr
+        .pause_after_console_attach_timeout_for_test("COM0")
+        .expect("COM0 timeout hook");
+    let mgr = Arc::clone(&r.mgr);
+    let attach_thread = std::thread::spawn(move || mgr.console_attach("COM0", None, Duration::ZERO));
+    actor_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor 收到並暫停 attach request");
+    timeout_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handler timeout 後暫停於 PTY 清理前");
+
+    let control = r
+        .mgr
+        .actor_control_for_test(&sid)
+        .expect("COM0 control lane");
+    loop {
+        let (reply, _response) = crossbeam_channel::bounded(1);
+        match control.try_send(ControlEvent::TestHumanLaneSnapshot { reply }) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => break,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                panic!("COM0 actor control lane 已關閉")
+            }
+        }
+    }
+
+    let desired_data_backlog = sw_core::resources::MAILBOX_DATA_CHUNKS_CAP
+        - usize::from(!fill_data_lane);
+    while data.len() < desired_data_backlog {
+        let (reply, _response) = crossbeam_channel::bounded(1);
+        match data.try_send(DataEvent::TestBarrier { reply }) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => break,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                panic!("COM0 actor data lane 已關閉")
+            }
+        }
+    }
+    assert_eq!(
+        data.len(),
+        desired_data_backlog,
+        "data lane 達到受控積壓容量"
+    );
+
+    timeout_resume.send(()).expect("完成 timeout 清理");
+    let err = attach_thread
+        .join()
+        .expect("attach thread")
+        .expect_err("應回 timeout");
+    assert_eq!(err.message, "internal timeout");
+    assert_eq!(r.mgr.pending_pty_count(), 0, "逾時後暫存 PTY 已移除");
+    assert!(factory.created().last().expect("human PTY").1.closed());
+
+    actor_resume.send(()).expect("讓 actor 處理遲到的 attach");
+    let (reply, response) = crossbeam_channel::bounded(1);
+    control
+        .send_timeout(
+            ControlEvent::TestHumanLaneSnapshot { reply },
+            Duration::from_secs(10),
+        )
+        .expect("在 attach 結算後追加 control 屏障");
+    response
+        .recv_timeout(Duration::from_secs(10))
+        .expect("actor 已處理 timeout attach 與此前 control backlog");
+    assert!(
+        r.mgr
+            .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(10)),
+        "data lane 已排空"
+    );
+    let list = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+    let rows = match list.get("consoles") {
+        Some(PyValue::List(rows)) => rows,
+        other => panic!("console_list consoles 欄位形狀錯誤：{other:?}"),
+    };
+    assert_eq!(rows.len(), 1, "timeout 後只保留內部 sentinel：{}", j(&list));
+    assert!(rows.iter().all(|row| match row {
+        PyValue::Dict(row) => row.get("interactive_owner") != Some(&PyValue::Bool(true)),
+        _ => false,
+    }), "timeout 後不得留下 raw owner：{}", j(&list));
+    assert_eq!(
+        r.session("COM0").unwrap().get("interactive_session_id"),
+        Some(&PyValue::Null),
+        "timeout 後不得留下 interactive lease"
+    );
+
+    let next = attach(&r, r#"{"selector":"COM0"}"#);
+    assert_eq!(
+        next.get("interactive_owner"),
+        Some(&PyValue::Bool(true)),
+        "之後的 attach 應重新取得 raw ownership：{}",
+        j(&next)
     );
 }
 
