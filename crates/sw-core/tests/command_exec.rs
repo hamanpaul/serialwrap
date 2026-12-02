@@ -14151,10 +14151,13 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                     .expect("timeout 交錯 human job 入列");
                 let _ = submitted_tx.send((report_rx, result.1));
             });
+            // 判準是「timeout hook 仍未釋放時新 submit 已入列」：hook 持續卡住到收到入列事件才釋放，
+            // 判定只看事件是否先到。原本 100 ms 的實時上限在高負載下（submit 執行緒晚排程）會誤判，
+            // 改為安全網逾時；仍須遠短於 hook 自身 30 s 的自行釋放，入列若被 hook 擋住即判失敗。
             let mut queued_before_release = if submit_before_decision {
                 None
             } else {
-                match submitted_rx.recv_timeout(Duration::from_millis(100)) {
+                match submitted_rx.recv_timeout(Duration::from_secs(10)) {
                     Ok(submitted) => Some(submitted),
                     Err(_) => {
                         failures.push(format!(

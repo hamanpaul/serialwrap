@@ -18,4 +18,4 @@ issue 281 的 alias.list JSON Schema 驗證器改由 `SW_TEST_PYTHON` 指定直�
 
 `i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 與 `self_test_during_recover_after_boot_done_is_passive` 推進 FakeClock 前，改以 regex 等待已起算期限（`regex_wait_checks`）為同步點，不再於救援等待起算前推進而永不到期；判準與實時逾時不變。
 
-rc.2 第 2 類偶發失敗（測試時序問題、產品行為正確）只改測試的等待時機與條件，判準不變：`issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order` 釋放 writer 前改等 reader 已把部分 echo 後的 RX 行尾發布到 WAL 與 human console，不再以 fake 讀取計數當作 daemon 已處理。
+rc.2 第 2 類偶發失敗（測試時序問題、產品行為正確）只改測試的等待時機與條件，判準不變：`issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order` 釋放 writer 前改等 reader 已把部分 echo 後的 RX 行尾發布到 WAL 與 human console，不再以 fake 讀取計數當作 daemon 已處理。`i294_r19_timeout_submit_interleavings_preserve_pending` 的「決策後新 human submit 可在 timeout hook 釋放前入列」改為在 hook 仍卡住時等待入列事件（10 s 安全網，短於 hook 自身 30 s 的自行釋放），不再以 100 ms 實時上限判定。
