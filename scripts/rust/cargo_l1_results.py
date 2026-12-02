@@ -285,7 +285,12 @@ def _parse_results(text: str, target: TargetRun) -> list[dict[str, Any]]:
         for line in text.splitlines()
         if line.startswith(EVIDENCE_INSUFFICIENT_PREFIX)
     }
+    # 結果行只採計第一個 `failures:` 段之前：失敗段內是 panic 訊息，可能內嵌子行程的 libtest stdout
+    # （例如以自身執行檔重跑單一測試的子行程模式），其中的 `test … FAILED／ok` 不是本次執行的結果。
+    # 能力不足標記仍掃描全文（見上）。
     for line in text.splitlines():
+        if _FAILURES_HEAD.match(line.strip()):
+            break
         matched = TEST_LINE.match(line.strip())
         if not matched:
             continue
