@@ -13,3 +13,5 @@ issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent l
 `daemon_process` 7 個依賴 PTY 假 DUT 的 wal_dir 測試依 OD-95 只在 POSIX 執行；另以 in-process daemon（FakeSerial）新增 4 個跨平台測試，在子行程以指定工作目錄啟動，涵蓋相對 `SERIALWRAP_WAL_DIR`、config 相對路徑的 `..`、system config 複製固化與重啟、config 目錄 symlink 後的 `..`。
 
 handoff 證據目錄改在執行期決定基底：執行期 `CARGO_TARGET_TMPDIR`（本平台絕對路徑）優先，其次為本平台是絕對路徑的編譯期值，否則改用 `std::env::temp_dir()`；交叉建置的 Windows 執行檔不再在 `C:\home\…` 留下目錄。
+
+issue 281 的 alias.list JSON Schema 驗證器改由 `SW_TEST_PYTHON` 指定直譯器（預設 `python3`），先探測能否匯入 jsonschema；不可用時回報「直譯器不可用」，不再誤報為 schema 不符。`win-runner.sh` 轉送 `SW_TEST_PYTHON`（WSL 路徑轉成 Windows 路徑）。

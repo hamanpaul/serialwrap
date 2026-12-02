@@ -4031,29 +4031,85 @@ fn i281_two_dynamic_spec() -> RigSpec {
     }
 }
 
+/// JSON Schema 驗證器使用的 Python 直譯器：`SW_TEST_PYTHON`（非空）優先，否則 `python3`。
+///
+/// Windows 原生的 `python3` 通常是 Microsoft Store 別名樁（無法執行 Python），win-runner 會把
+/// `SW_TEST_PYTHON` 轉送給 Windows 端，指向含 jsonschema 的直譯器（例如 release host venv）。
+fn i281_schema_python() -> String {
+    std::env::var("SW_TEST_PYTHON")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
 fn i281_validate_alias_list_schema(response: &PyDict) {
+    i281_validate_alias_list_schema_with(&i281_schema_python(), response);
+}
+
+/// 以指定直譯器驗證 alias.list 回應。
+///
+/// 先探測直譯器能否啟動並匯入 jsonschema；不可用時回報「直譯器不可用」，不得誤報成 schema 不符。
+/// 驗證本身只有 `jsonschema.ValidationError` 才算「不符合 rpc_schema.json」，其餘例外視為驗證器執行錯誤。
+fn i281_validate_alias_list_schema_with(python: &str, response: &PyDict) {
+    const PROBE_OK: &str = "SW_I281_JSONSCHEMA_OK";
+    const INVALID_EXIT: i32 = 3;
+    match std::process::Command::new(python)
+        .arg("-c")
+        .arg(format!("import jsonschema, sys; sys.stdout.write({PROBE_OK:?})"))
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Err(error) => panic!(
+            "JSON Schema 驗證器的直譯器不可用（{python}）：無法啟動（{error}）；請以 SW_TEST_PYTHON 指定含 jsonschema 的 Python 3"
+        ),
+        Ok(probe)
+            if !probe.status.success() || String::from_utf8_lossy(&probe.stdout) != PROBE_OK =>
+        {
+            panic!(
+                "JSON Schema 驗證器的直譯器不可用（{python}）：探測 status={} stdout={:?} stderr={:?}；請以 SW_TEST_PYTHON 指定含 jsonschema 的 Python 3",
+                probe.status,
+                String::from_utf8_lossy(&probe.stdout),
+                String::from_utf8_lossy(&probe.stderr)
+            )
+        }
+        Ok(_) => {}
+    }
+
     let schema_path = support::data_root().join("contracts/rpc_schema.json");
     let payload = dumps(&PyValue::Dict(response.clone()), &RPC_WIRE);
-    let script = r#"
+    let script = format!(
+        r#"
 import json, sys, jsonschema
 document = json.load(open(sys.argv[1], encoding="utf-8"))
-schema = {
+schema = {{
     "$schema": document.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
-    "$defs": document.get("$defs", {}),
+    "$defs": document.get("$defs", {{}}),
     **document["x-methods"]["alias.list"]["result"],
-}
-jsonschema.validate(instance=json.loads(sys.argv[2]), schema=schema)
-"#;
-    let output = std::process::Command::new("python3")
+}}
+try:
+    jsonschema.validate(instance=json.loads(sys.argv[2]), schema=schema)
+except jsonschema.ValidationError as error:
+    sys.stderr.write(str(error))
+    sys.exit({INVALID_EXIT})
+"#
+    );
+    let output = std::process::Command::new(python)
         .arg("-c")
         .arg(script)
         .arg(schema_path)
         .arg(payload)
+        .stdin(std::process::Stdio::null())
         .output()
-        .expect("執行 Python JSON Schema 驗證器");
+        .unwrap_or_else(|error| panic!("JSON Schema 驗證器的直譯器不可用（{python}）：無法啟動（{error}）"));
+    assert!(
+        output.status.code() != Some(INVALID_EXIT),
+        "Rust alias.list 實際回應不符合 rpc_schema.json：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         output.status.success(),
-        "Rust alias.list 實際回應不符合 rpc_schema.json：{}",
+        "JSON Schema 驗證器執行錯誤（{python}，非 schema 不符）：status={} stderr={}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -5680,6 +5736,26 @@ fn issue281_rust_alias_list_actual_response_validates_rpc_schema() {
     assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
     let actual = rig.call("alias.list", "{}");
     i281_validate_alias_list_schema(&actual);
+}
+
+/// issue 281 驗證器：直譯器無法啟動時必須回報「直譯器不可用」，不得誤報成 schema 不符
+/// （rc.1 Windows 原生的 `python3` 是 Store 別名樁，曾被報成「不符合 rpc_schema.json」）。
+#[test]
+fn issue281_schema_validator_reports_unavailable_interpreter() {
+    let missing = std::env::temp_dir().join("sw-i281-no-such-python").join("python3-missing");
+    assert!(!missing.exists(), "探測用直譯器路徑不得存在：{}", missing.display());
+    let response = PyDict::new();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i281_validate_alias_list_schema_with(&missing.display().to_string(), &response)
+    }))
+    .expect_err("不存在的直譯器必須使驗證失敗");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("直譯器不可用"), "{message}");
+    assert!(!message.contains("不符合 rpc_schema.json"), "{message}");
 }
 
 #[test]
