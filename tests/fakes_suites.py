@@ -106,6 +106,34 @@ def case_rows(repo_root: Path) -> dict[str, dict[str, Any]]:
     return copy.deepcopy(rows)
 
 
+@contextlib.contextmanager
+def yaml_parse_cache() -> Iterator[None]:
+    """測試專用：在 context 內以輸入內容為鍵快取 ``yaml.safe_load`` 的結果。
+
+    一次 ``run_ab`` 會在 required_cases、suites 與 ab_manifest 內反覆解析同一份 ``cases.yaml``
+    （約數十次）。產品一次只跑一個 run，這個成本可以接受；但 T6 測試檔有數十個 run，純 Python
+    解析佔了大半執行時間，會拖長 CI。
+    - 只快取 ``str``／``bytes`` 輸入，鍵為型別與內容本身；串流輸入照原樣交給原函式。
+    - ``safe_load`` 對這兩種輸入是純函式；每次回傳深複本，呼叫端改動結果不影響快取或其他呼叫端。
+    - 解析失敗不快取，每次照原樣拋出。
+    - 快取只活在單一 context 內，離開即丟棄，測試之間不共用。
+    - 產品碼一律以 ``yaml.safe_load(...)`` 呼叫，所以只 patch 這個模組屬性，不改產品碼。
+    """
+    original = yaml.safe_load
+    cache: dict[tuple[type, str | bytes], Any] = {}
+
+    def cached_safe_load(stream: Any) -> Any:
+        if not isinstance(stream, (str, bytes)):
+            return original(stream)
+        key = (type(stream), stream)
+        if key not in cache:
+            cache[key] = original(stream)
+        return copy.deepcopy(cache[key])
+
+    with mock.patch.object(yaml, "safe_load", cached_safe_load):
+        yield
+
+
 def cases_with_suite(repo_root: Path, suite: str, *, within: Iterable[str] | None = None) -> list[str]:
     rows = case_rows(repo_root)
     pool = rows if within is None else [case for case in within if case in rows]

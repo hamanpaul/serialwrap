@@ -42,6 +42,13 @@ def _deterministic_harness(monkeypatch):
     monkeypatch.setattr(release_check, "boot_ticks_now", lambda: NOT_BEFORE)
 
 
+@pytest.fixture(autouse=True)
+def _yaml_parse_cache():
+    """同一個測試內重複解析的 YAML 只解析一次（純測試加速，語意見 ``fakes_suites.yaml_parse_cache``）。"""
+    with fakes_suites.yaml_parse_cache():
+        yield
+
+
 def _env(tmp_path, *, reverify: bool = False, **kwargs):
     overrides = dict(REVERIFY if reverify else ONE_ROUND)
     overrides.update(kwargs)
@@ -657,3 +664,20 @@ def test_report_new_keys(tmp_path):
 
 def test_verdict_precedence():
     assert ab_runner.VERDICT_PRECEDENCE == ("FAIL", "BASELINE_INVALID", "INFRA_ERROR", "ABORTED", "PASS")
+
+
+def test_fixture_yaml_parse_cache_isolates_results():
+    """測試加速用的 YAML 快取：回傳值互不共享、解析失敗不快取、離開 context 即還原。"""
+    import yaml
+
+    before = yaml.safe_load
+    text = "a: [1, 2]\n"
+    with fakes_suites.yaml_parse_cache():
+        first = yaml.safe_load(text)
+        first["a"].append(3)
+        assert yaml.safe_load(text) == {"a": [1, 2]}
+        assert yaml.safe_load(text.encode("utf-8")) == {"a": [1, 2]}
+        for _ in range(2):
+            with pytest.raises(yaml.YAMLError):
+                yaml.safe_load("a: [\n")
+    assert yaml.safe_load is before
