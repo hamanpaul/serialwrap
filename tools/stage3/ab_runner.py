@@ -487,11 +487,17 @@ def run_ab(
     verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
     has_product_or_safety_failure = bool(product_failures or safety_findings)
     if has_product_or_safety_failure:
-        verdict = "FAIL"
-    elif pending_interrupt is not None and verdict not in {"FAIL", "BASELINE_INVALID", "INFRA_ERROR"}:
-        verdict, reason_code = "ABORTED", "HARNESS_ABORTED"
-    elif inventory_error and verdict not in {"FAIL", "BASELINE_INVALID"}:
-        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+        verdict, reason_code = _merge_verdict_results(
+            (verdict, reason_code), ("FAIL", reason_code),
+        )
+    elif pending_interrupt is not None:
+        verdict, reason_code = _merge_verdict_results(
+            (verdict, reason_code), ("ABORTED", "HARNESS_ABORTED"),
+        )
+    elif inventory_error:
+        verdict, reason_code = _merge_verdict_results(
+            (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+        )
     if verdict == "INFRA_ERROR" and reason_code is None:
         reason_code = "HARNESS_SUITE_INFRA_ERROR"
 
@@ -545,12 +551,14 @@ def run_ab(
                     _append_exception_detail(priority_exception, detail)
 
                 if attempt == 0:
-                    if has_product_or_safety_failure:
-                        verdict = "FAIL"
-                    elif pending_main_exception is None and isinstance(exc, KeyboardInterrupt):
-                        verdict, reason_code = "ABORTED", "HARNESS_ABORTED"
-                    elif pending_main_exception is None and not isinstance(exc, KeyboardInterrupt):
-                        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+                    cleanup_candidate = (
+                        ("ABORTED", "HARNESS_ABORTED")
+                        if isinstance(exc, KeyboardInterrupt)
+                        else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+                    )
+                    verdict, reason_code = _merge_verdict_results(
+                        (verdict, reason_code), cleanup_candidate,
+                    )
                     report_notes.append(f"{detail}；已使用相同結果重試報告收尾。")
                     continue
 
@@ -1327,11 +1335,23 @@ def _final_result(
 ) -> tuple[str, str | None]:
     if not rounds:
         return default_verdict, default_reason
-    rank = {value: index for index, value in enumerate(VERDICT_PRECEDENCE)}
-    candidates = [(item.verdict, item.reason_code) for item in rounds]
+    result = (rounds[0].verdict, rounds[0].reason_code)
+    for item in rounds[1:]:
+        result = _merge_verdict_results(result, (item.verdict, item.reason_code))
     if default_reason is not None:
-        candidates.append((default_verdict, default_reason))
-    return min(candidates, key=lambda item: rank.get(item[0], len(rank)))
+        result = _merge_verdict_results(result, (default_verdict, default_reason))
+    return result
+
+
+def _merge_verdict_results(
+    current: tuple[str, str | None],
+    candidate: tuple[str, str | None],
+) -> tuple[str, str | None]:
+    """依全域 verdict 優先序合併，平手時保留先成立結果及其 reason_code。"""
+    rank = {value: index for index, value in enumerate(VERDICT_PRECEDENCE)}
+    current_rank = rank.get(current[0], len(rank))
+    candidate_rank = rank.get(candidate[0], len(rank))
+    return candidate if candidate_rank < current_rank else current
 
 
 def _file_digest(path: Path) -> str | None:

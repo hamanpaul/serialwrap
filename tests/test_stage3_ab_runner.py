@@ -960,6 +960,128 @@ def test_report_cleanup_interrupt_retries_and_reraises_same_object(
 
 
 @pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
+@pytest.mark.parametrize(
+    ("existing_result", "expected_verdict", "expected_reason"),
+    [
+        ("infra", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+        ("baseline-invalid", "BASELINE_INVALID", "HARNESS_BASELINE_INVALID"),
+        ("pass", "ABORTED", "HARNESS_ABORTED"),
+    ],
+    ids=["preserve-infra", "preserve-baseline-invalid", "pass-becomes-aborted"],
+)
+def test_report_cleanup_interrupt_merges_by_verdict_precedence(
+    tmp_path, monkeypatch, phase, existing_result, expected_verdict, expected_reason,
+):
+    """收尾 KeyboardInterrupt 是新候選結果，與既有 verdict 依優先序合併。"""
+    from tools.stage3 import jsonio
+
+    if existing_result == "infra":
+        env = _env(tmp_path, a_functest_rc=5)
+    else:
+        env = _env(tmp_path)
+        if existing_result == "baseline-invalid":
+            assert env.product_fail_case is not None
+            env.functest.product_fail[("A", 1)] = env.product_fail_case
+
+    interruption = KeyboardInterrupt("synthetic first report interruption")
+    calls = 0
+    if phase == "build":
+        original = ab_runner._build_report
+
+        def interrupt_build_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_build_report", interrupt_build_once)
+    else:
+        original = jsonio.atomic_write_text
+
+        def interrupt_write_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(jsonio, "atomic_write_text", interrupt_write_once)
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is interruption
+    assert calls == 2
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == (expected_verdict, expected_reason)
+    if existing_result == "infra":
+        assert (report["rounds"][0]["verdict"], report["rounds"][0]["reason_code"]) == (
+            "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+        )
+    elif existing_result == "baseline-invalid":
+        assert report["baseline_failures"]
+        assert (report["rounds"][0]["verdict"], report["rounds"][0]["reason_code"]) == (
+            "BASELINE_INVALID", "HARNESS_BASELINE_INVALID",
+        )
+    else:
+        assert (report["rounds"][0]["verdict"], report["rounds"][0]["reason_code"]) == ("PASS", None)
+
+
+@pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
+def test_report_cleanup_system_exit_preserves_baseline_invalid_and_reraises_same_object(
+    tmp_path, monkeypatch, phase,
+):
+    """收尾 SystemExit 是 INFRA_ERROR 候選，但既有 BASELINE_INVALID 優先且原例外重拋。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    assert env.product_fail_case is not None
+    env.functest.product_fail[("A", 1)] = env.product_fail_case
+
+    interruption = SystemExit(42)
+    calls = 0
+    if phase == "build":
+        original = ab_runner._build_report
+
+        def exit_build_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_build_report", exit_build_once)
+    else:
+        original = jsonio.atomic_write_text
+
+        def exit_write_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(jsonio, "atomic_write_text", exit_write_once)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is interruption
+    assert excinfo.value.code == 42
+    assert calls == 2
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == (
+        "BASELINE_INVALID", "HARNESS_BASELINE_INVALID",
+    )
+    assert report["baseline_failures"]
+
+
+@pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
 @pytest.mark.parametrize("kind", ["system-exit", "custom-base-exception"])
 def test_report_cleanup_base_exception_retries_then_reraises_same_object(
     tmp_path, monkeypatch, phase, kind,

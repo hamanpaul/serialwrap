@@ -17,4 +17,8 @@ ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`�
 
 第 2 輪審查修正：輸出目錄建立後的 context 複製、執行、附件列冊及報告寫入共用單一收尾出口；列冊或收尾中斷仍盡力寫報告並重拋，已核實產品／安全 FAIL 優先保留。目錄或檔案類型、可存取性、路徑範圍及雜湊無法確認時均標記列冊不完整，無既有 FAIL 時回報 `HARNESS_SUITE_INFRA_ERROR`；僅刻意排除的執行器 `ab-report.json` 不影響原始證據完整性。
 
+第 3 輪審查修正：報告組裝與原子寫入首次遇到非一般例外時，使用相同已合併結果重試一次，成功後仍重拋原例外；已核實產品 FAIL 與安全違規維持 FAIL，無 FAIL 的 `KeyboardInterrupt` 記為 ABORTED。主執行區例外優先於收尾例外，`SystemExit.code` 與例外型別保持不變。報告最多嘗試兩次；第二次仍失敗時停止重試，若檔案系統或報告組裝持續失敗，最終報告可能無法產生，此為已知限制。
+
+第 4 輪審查修正：收尾 `KeyboardInterrupt`（ABORTED）與其他非一般例外（INFRA_ERROR）均作為候選結果，和既有合併結果依 `FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > PASS` 合併，保留優先序勝出結果的 reason_code。主執行區的輪次／預設結果也改由同一合併規則處理；例外重拋仍保留原物件。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。
