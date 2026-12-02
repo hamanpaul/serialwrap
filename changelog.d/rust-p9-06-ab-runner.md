@@ -13,4 +13,6 @@ scope: stage3
 
 ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`、`harness_identity`、`not_before` 與 run 層級 `notes`；每側加入 `round`，L1.5 的 `clean_violations` 改名為 `instance_fresh_violations`。`product_failures` 與 `unverified_failures` 記錄 `round`、`report_ref`；另記錄 `safety_findings`，方便定位原始報告。
 
+第 1 輪審查修正：比較階段中斷前已核實的產品 FAIL 與安全違規仍優先；側別身分驗證未成功時，逐案 FAIL 只留在未驗證診斷；T7 判出的可信差異失敗也登錄於頂層 `product_failures`。輸出報告在判定 verdict 前核實候選 context 複本及已執行側別的 `endpoints.json`，必要附件缺漏、非一般檔、無法雜湊或遍歷錯誤會 fail closed。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。

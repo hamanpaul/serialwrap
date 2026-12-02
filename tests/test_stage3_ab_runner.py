@@ -12,7 +12,9 @@ l2／l3 執行序、長跑分支與 T15 交接的第 2、3 個固定名稱測試
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import io
 import json
 import os
 import stat
@@ -307,19 +309,78 @@ def test_stage3_nonlongrun_never_registers_longrun(tmp_path, monkeypatch):
         monkeypatch.setattr(od09_freeze, name, lambda *args, _name=name, **kwargs: recorded.append(_name))
     ledger_before = od09_freeze.LEDGER_PATH.read_bytes() if od09_freeze.LEDGER_PATH.is_file() else None
     env = _env(tmp_path)
+    acceptance_root = env.repo / "realhw" / "acceptance"
+    fixed_ledger = acceptance_root / od09_freeze.LEDGER_PATH.name
+    alternate_ledger = acceptance_root / f"fixture-ledger{od09_freeze.LEDGER_SUFFIX}"
+    checkpoint = acceptance_root / f"fixture{od09_freeze.CHECKPOINT_SUFFIX}"
+    fixed_ledger.write_bytes(b"existing fixed candidate ledger\n")
+    alternate_ledger.write_bytes(b"existing alternate candidate ledger\n")
+    checkpoint.write_bytes(b"existing candidate checkpoint\n")
+    acceptance_files_before = sorted(
+        path.relative_to(acceptance_root).as_posix()
+        for path in acceptance_root.rglob("*")
+        if path.is_file()
+    )
+    opened_paths: list[str] = []
+    watched_paths = {
+        os.path.realpath(str(path))
+        for path in (fixed_ledger, alternate_ledger, checkpoint, od09_freeze.LEDGER_PATH)
+    }
+
+    def opened_path(value):
+        if isinstance(value, int):
+            return
+        try:
+            resolved = os.path.realpath(os.fsdecode(os.fspath(value)))
+        except (TypeError, ValueError, OSError):
+            return
+        if (resolved in watched_paths
+                or Path(resolved).name.endswith(od09_freeze.CHECKPOINT_SUFFIX)):
+            opened_paths.append(resolved)
+
+    original_builtin_open = builtins.open
+    original_io_open = io.open
+    original_os_open = os.open
+
+    def spy_builtin_open(file, *args, **kwargs):
+        opened_path(file)
+        return original_builtin_open(file, *args, **kwargs)
+
+    def spy_io_open(file, *args, **kwargs):
+        opened_path(file)
+        return original_io_open(file, *args, **kwargs)
+
+    def spy_os_open(path, *args, **kwargs):
+        opened_path(path)
+        return original_os_open(path, *args, **kwargs)
+
+    original_run_ab = ab_runner.run_ab
+
+    def run_with_open_spies(*args, **kwargs):
+        with monkeypatch.context() as spy:
+            spy.setattr(builtins, "open", spy_builtin_open)
+            spy.setattr(io, "open", spy_io_open)
+            spy.setattr(os, "open", spy_os_open)
+            return original_run_ab(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "run_ab", run_with_open_spies)
     acceptance = env.repo / "realhw" / "acceptance" / "longrun_acceptance.yaml"
     acceptance_before = acceptance.read_bytes()
     tools_before = fakes.tree_sha256(env.repo / "tools" / "stage3")
     res = _run(tmp_path, env)
     assert res.verdict == "PASS"
     assert recorded == []
+    assert opened_paths == []
     out = tmp_path / "out"
-    # LEDGER_SUFFIX 是通用的 .ndjson；A/B 原始報告本身也有多個 NDJSON，
-    # 因此以 P2 的候選帳本固定檔名確認未建立帳本。
     assert not list(out.rglob(od09_freeze.LEDGER_PATH.name))
     assert not list(out.rglob("*" + od09_freeze.CHECKPOINT_SUFFIX))
     assert (od09_freeze.LEDGER_PATH.read_bytes() if od09_freeze.LEDGER_PATH.is_file() else None) == ledger_before
     assert acceptance.read_bytes() == acceptance_before
+    assert sorted(
+        path.relative_to(acceptance_root).as_posix()
+        for path in acceptance_root.rglob("*")
+        if path.is_file()
+    ) == acceptance_files_before
     assert fakes.tree_sha256(env.repo / "tools" / "stage3") == tools_before
     # 完整必要集合仍被檢查：manifest 的 case_ids 等於假 repo 鎖的必要集合。
     assert set(env.m.case_ids) == set(fakes_suites.SMALL_DENOMINATOR_CASES)
@@ -603,6 +664,216 @@ def test_keyboard_interrupt_after_product_fail_stays_fail(tmp_path):
     assert any(row["round"] == 1 for row in report["product_failures"])
     second_b = next(side for side in report["sides"] if side["label"] == "B" and side["round"] == 2)
     assert second_b["release"] is not None
+
+
+@pytest.mark.parametrize("finding", ["product", "safety"])
+def test_comparison_interrupt_preserves_current_round_failures(tmp_path, monkeypatch, finding):
+    """比較階段中斷時，先保留 B 側已核實的產品或安全 FAIL，再重拋中斷。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if finding == "product" else ())
+    original_collect = ab_diff.collect_side_findings
+
+    if finding == "safety":
+        def collect_with_safety(*args, **kwargs):
+            result = original_collect(*args, **kwargs)
+            if kwargs.get("side") == "b":
+                result["safety_violations"].append("b:case:injected-safety-violation")
+            return result
+
+        monkeypatch.setattr(ab_diff, "collect_side_findings", collect_with_safety)
+
+    def interrupt_comparison(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab_diff, "diff_l15", interrupt_comparison)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, env)
+
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] == "FAIL"
+    assert report["rounds"][-1]["verdict"] == "FAIL"
+    if finding == "product":
+        expected = env.failure_sources("B", 1)
+        assert expected
+        for failure in expected:
+            assert any(
+                row["side"] == "b"
+                and row["case"] == failure["case"]
+                and row["source_ref"] == failure["source_ref"]
+                and row["round"] == 1
+                and row["report_ref"] == "r1-B/report"
+                for row in report["product_failures"]
+            )
+    else:
+        assert "b:case:injected-safety-violation" in report["safety_violations"]
+        assert any(
+            row["token"] == "b:case:injected-safety-violation"
+            and row["round"] == 1
+            and row["report_ref"] == "r1-B/report"
+            for row in report["safety_findings"]
+        )
+
+
+@pytest.mark.parametrize("interrupt_identity", [True, False], ids=["identity-interrupted", "identity-verified"])
+def test_candidate_failure_requires_completed_identity_verification(tmp_path, monkeypatch, interrupt_identity):
+    """身分驗證尚未完成時，逐案 FAIL 只進未驗證診斷；完成且無違規時仍成立。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    original_verify = suites.verify_run_identity
+
+    def verify_identity(*args, **kwargs):
+        if interrupt_identity and args[1].label == "B":
+            raise KeyboardInterrupt
+        return original_verify(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "verify_run_identity", verify_identity)
+    if interrupt_identity:
+        with pytest.raises(KeyboardInterrupt):
+            _run(tmp_path, env)
+        report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+        assert report["verdict"] == "ABORTED"
+        assert report["product_failures"] == []
+        assert any(row["side"] == "b" and row["round"] == 1 for row in report["unverified_failures"])
+        side_b = next(side for side in report["sides"] if side["label"] == "B")
+        assert side_b["identity_verified"] is False
+    else:
+        result = _run(tmp_path, env)
+        report = _report(result)
+        assert result.verdict == "FAIL"
+        assert report["product_failures"]
+        side_b = next(side for side in report["sides"] if side["label"] == "B")
+        assert side_b["identity_verified"] is True
+
+
+@pytest.mark.parametrize("with_product_failure", [False, True], ids=["no-existing-fail", "preserve-product-fail"])
+def test_missing_executed_endpoints_is_infrastructure_error(tmp_path, monkeypatch, with_product_failure):
+    """釋放快照後必要 endpoints.json 遺失不能 PASS，已成立產品 FAIL 仍優先。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if with_product_failure else ())
+    original_snapshot = release_check.snapshot_from_endpoints
+
+    def snapshot_then_remove(path, *args, **kwargs):
+        snapshot = original_snapshot(path, *args, **kwargs)
+        if Path(path).parent.parent.name == "r1-B":
+            Path(path).unlink()
+        return snapshot
+
+    monkeypatch.setattr(release_check, "snapshot_from_endpoints", snapshot_then_remove)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    if with_product_failure:
+        assert report["verdict"] == "FAIL"
+        assert report["product_failures"]
+    else:
+        assert report["verdict"] == "INFRA_ERROR"
+        assert report["reason_code"] == "HARNESS_SUITE_INFRA_ERROR"
+    assert "r1-B/report/endpoints.json" not in {item["path"] for item in report["files"]}
+
+
+def test_symlinked_required_context_is_infrastructure_error(tmp_path, monkeypatch):
+    """必要附件若成為 symlink，列冊不得略過後仍判 PASS。"""
+    env = _env(tmp_path)
+    original_diff = ab_diff.diff_l15
+    context_path = tmp_path / "out" / "stage3-context.json"
+    source_path = env.repo / env.m.candidate_context.path
+    original_lstat = os.lstat
+
+    def diff_then_replace_context(*args, **kwargs):
+        result = original_diff(*args, **kwargs)
+        context_path.unlink()
+        try:
+            context_path.symlink_to(source_path)
+        except (OSError, NotImplementedError):
+            # Windows hosted runners may lack symlink privilege; expose the same lstat type.
+            def lstat_as_symlink(path, *lstat_args, **lstat_kwargs):
+                if os.path.realpath(os.fsdecode(os.fspath(path))) == os.path.realpath(str(context_path)):
+                    actual = original_lstat(source_path)
+                    values = list(actual)
+                    values[0] = stat.S_IFLNK | stat.S_IMODE(actual.st_mode)
+                    return os.stat_result(values)
+                return original_lstat(path, *lstat_args, **lstat_kwargs)
+
+            monkeypatch.setattr(os, "lstat", lstat_as_symlink)
+        return result
+
+    monkeypatch.setattr(ab_diff, "diff_l15", diff_then_replace_context)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert "stage3-context.json" not in {item["path"] for item in report["files"]}
+
+
+def test_required_attachment_hash_failure_is_infrastructure_error(tmp_path, monkeypatch):
+    """必要附件無法雜湊不能被列冊為 PASS。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    original_digest = jsonio.sha256_file
+
+    def digest_with_context_failure(path):
+        if Path(path).name == "stage3-context.json":
+            raise OSError("synthetic required attachment hash failure")
+        return original_digest(path)
+
+    monkeypatch.setattr(jsonio, "sha256_file", digest_with_context_failure)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert "stage3-context.json" not in {item["path"] for item in report["files"]}
+
+
+def test_output_inventory_traversal_error_is_infrastructure_error(tmp_path, monkeypatch):
+    """即使已知附件可讀，輸出列冊遍歷出錯也不得 PASS。"""
+    original_walk = os.walk
+    env = _env(tmp_path)
+    output = (tmp_path / "out").resolve()
+
+    def walk_with_error(*args, **kwargs):
+        if os.path.realpath(os.fsdecode(os.fspath(args[0]))) == str(output):
+            kwargs["onerror"](PermissionError("synthetic inventory traversal failure"))
+        yield from original_walk(*args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", walk_with_error)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+
+
+def test_t7_difference_failure_is_recorded_in_top_level_product_failures(tmp_path, monkeypatch):
+    """兩側逐案都 PASS 時，可信 CLI 差異仍要登錄為帶輪次與報告路徑的產品 FAIL。"""
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    original_write_run = env.functest._write_run
+
+    def write_run(
+        report_dir, run_case_id, run_index, *, side, round_, verdict, behavior, parsed, env, context,
+    ):
+        run_dir = original_write_run(
+            report_dir, run_case_id, run_index, side=side, round_=round_, verdict=verdict,
+            behavior=behavior, parsed=parsed, env=env, context=context,
+        )
+        if side == "B" and run_case_id == case_id:
+            cli_path = run_dir / "cli.ndjson"
+            lines = cli_path.read_bytes().splitlines(keepends=True)
+            cli_path.write_bytes(b"".join(lines) + lines[-1])
+            manifest_path = run_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["evidence"]["cli_log"]["sha256"] = hashlib.sha256(cli_path.read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        return run_dir
+
+    monkeypatch.setattr(env.functest, "_write_run", write_run)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    diff = report["rounds"][0]["diff"]
+    assert diff["a_cases"][case_id] == "PASS"
+    assert diff["b_cases"][case_id] == "PASS"
+    assert any(row["kind"] == "call_count" and row["case"] == case_id and row["verified"] is True
+               for row in diff["differences"])
+    assert report["verdict"] == "FAIL"
+    failures = [row for row in report["product_failures"] if row.get("case") == case_id]
+    assert len(failures) == 1
+    assert failures[0]["round"] == 1
+    assert failures[0]["report_ref"] == "r1-B/report"
+    source_path = failures[0]["source_ref"].partition("#")[0]
+    assert (Path(result.report_path).parent / failures[0]["report_ref"] / source_path).is_file()
 
 
 def test_tool_revision_taken_once_and_inputs_forwarded(tmp_path, monkeypatch):

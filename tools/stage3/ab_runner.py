@@ -45,6 +45,7 @@ class SideResult:
     round: int
     suite: SuiteRun | None
     identity_violations: tuple[str, ...]
+    identity_verified: bool
     report_dir: Path
     clean_violations: tuple[str, ...]
     pre_stop: PreStopSnapshot | None
@@ -165,6 +166,7 @@ def run_ab(
     safety_violations: list[str] = []
     safety_findings: list[dict[str, Any]] = []
     pending_interrupt: KeyboardInterrupt | None = None
+    active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
 
     stage3_context = _copy_candidate_context(manifest, output, initial_notes)
     if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
@@ -229,6 +231,7 @@ def run_ab(
                     stop_all = False
                     for round_number, order in enumerate(orders, start=1):
                         this_round: list[SideResult] = []
+                        active_round = (round_number, order, this_round)
                         round_abort: str | None = None
                         interrupted_in_round: KeyboardInterrupt | None = None
                         for label in order:
@@ -291,6 +294,7 @@ def run_ab(
                             round_results.append(RoundResult(
                                 round_number, order, None, verdict, round_abort, tuple(_unique(round_notes)),
                             ))
+                            active_round = None
                             stop_all = True
                             break
 
@@ -309,6 +313,9 @@ def run_ab(
                                 required_case_ids=required_case_ids,
                                 rules_path=root / "contracts" / "ab_normalization.yaml",
                             )
+                            _collect_diff_product_failures(
+                                manifest.layer, diff, registered, round_number, product_failures,
+                            )
                             verdict, reason_code, notes = ab_verdict.combine(
                                 manifest.layer,
                                 a_status=_suite_status(a_side.suite),
@@ -320,6 +327,25 @@ def run_ab(
                                 round_number, order, diff, verdict, reason_code,
                                 tuple(_unique([*notes, *(note for side in this_round for note in side.notes)])),
                             ))
+                            active_round = None
+                        except KeyboardInterrupt as exc:
+                            pending_interrupt = pending_interrupt or exc
+                            product_failed = _has_product_failure(product_failures, baseline_failures,
+                                                                  safety_findings, round_number)
+                            notes = ["比較階段收到 KeyboardInterrupt"]
+                            if product_failed:
+                                notes.append("comparison interrupted after product failure")
+                            round_notes = _unique([
+                                *notes,
+                                *(note for side in this_round for note in side.notes),
+                            ])
+                            round_results.append(RoundResult(
+                                round_number, order, None,
+                                "FAIL" if product_failed else "ABORTED",
+                                "HARNESS_ABORTED", tuple(round_notes),
+                            ))
+                            active_round = None
+                            stop_all = True
                         except HarnessError as exc:
                             product_failed = _has_product_failure(product_failures, baseline_failures,
                                                                   safety_findings, round_number)
@@ -331,6 +357,7 @@ def run_ab(
                                 "FAIL" if product_failed else "INFRA_ERROR",
                                 "HARNESS_COMPARATOR_ERROR", tuple(_unique(notes)),
                             ))
+                            active_round = None
                         except Exception as exc:  # noqa: BLE001 - 比較錯誤不得抹除已保全 FAIL
                             product_failed = _has_product_failure(product_failures, baseline_failures,
                                                                   safety_findings, round_number)
@@ -342,41 +369,85 @@ def run_ab(
                                 "FAIL" if product_failed else "INFRA_ERROR",
                                 "HARNESS_COMPARATOR_ERROR", tuple(_unique(notes)),
                             ))
+                            active_round = None
                         if interrupted_in_round is not None:
                             stop_all = True
                             break
-                    if stop_all:
-                        pass
+                        if stop_all:
+                            break
     except KeyboardInterrupt as exc:
         pending_interrupt = pending_interrupt or exc
-        if not any(item.verdict == "FAIL" for item in round_results):
+        if active_round is not None:
+            round_number, order, this_round = active_round
+            product_failed = _has_product_failure(product_failures, baseline_failures,
+                                                  safety_findings, round_number)
             round_results.append(RoundResult(
-                len(round_results) + 1,
-                ("A", "B"),
+                round_number,
+                order,
                 None,
-                "ABORTED",
+                "FAIL" if product_failed else "ABORTED",
                 "HARNESS_ABORTED",
+                tuple(_unique([
+                    "執行期間收到 KeyboardInterrupt",
+                    *(["中斷前已有已核實產品或安全 FAIL"] if product_failed else []),
+                    *(note for side in this_round for note in side.notes),
+                ])),
+            ))
+            active_round = None
+        elif not any(item.verdict == "FAIL" for item in round_results):
+            round_results.append(RoundResult(
+                len(round_results) + 1, ("A", "B"), None, "ABORTED", "HARNESS_ABORTED",
                 ("執行期間收到 KeyboardInterrupt",),
             ))
     except HarnessError as exc:
         initial_reason = exc.code
         initial_notes.append(exc.detail or str(exc))
+        if active_round is not None:
+            round_number, order, this_round = active_round
+            product_failed = _has_product_failure(product_failures, baseline_failures,
+                                                  safety_findings, round_number)
+            round_results.append(RoundResult(
+                round_number, order, None,
+                "FAIL" if product_failed else "INFRA_ERROR",
+                exc.code,
+                tuple(_unique([exc.detail or str(exc), *(note for side in this_round for note in side.notes)])),
+            ))
+            active_round = None
     except Exception as exc:  # noqa: BLE001 - 未預期 harness 錯誤仍須留下報告
         initial_reason = "HARNESS_SUITE_INFRA_ERROR"
         initial_notes.append(f"A/B 執行器錯誤：{type(exc).__name__}: {exc}")
+        if active_round is not None:
+            round_number, order, this_round = active_round
+            product_failed = _has_product_failure(product_failures, baseline_failures,
+                                                  safety_findings, round_number)
+            round_results.append(RoundResult(
+                round_number, order, None,
+                "FAIL" if product_failed else "INFRA_ERROR",
+                "HARNESS_SUITE_INFRA_ERROR",
+                tuple(_unique([
+                    f"A/B 執行器錯誤：{type(exc).__name__}: {exc}",
+                    *(note for side in this_round for note in side.notes),
+                ])),
+            ))
+            active_round = None
 
+    report_notes = _unique(initial_notes)
+    files, inventory_error = _output_files(
+        output,
+        report_notes,
+        required_paths=_required_output_paths(manifest, side_results, output),
+    )
     verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
-    if pending_interrupt is not None and verdict != "FAIL":
+    if inventory_error and verdict != "FAIL":
+        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+    if pending_interrupt is not None and verdict not in {"FAIL", "BASELINE_INVALID", "INFRA_ERROR"}:
         verdict, reason_code = "ABORTED", "HARNESS_ABORTED"
     if verdict == "INFRA_ERROR" and reason_code is None:
         reason_code = "HARNESS_SUITE_INFRA_ERROR"
 
     finished_at = _timestamp(now)
-    report_notes = _unique(initial_notes)
     report = _build_report(
         manifest,
-        root,
-        output,
         trees,
         stage3_context,
         side_results,
@@ -386,6 +457,7 @@ def run_ab(
         unverified_failures=unverified_failures,
         safety_violations=safety_violations,
         safety_findings=safety_findings,
+        files=files,
         verdict=verdict,
         reason_code=reason_code,
         started_at=started_at,
@@ -435,6 +507,7 @@ def _run_side(
     report_dir = out_dir / f"r{round_number}-{label}" / "report"
     suite_run: SuiteRun | None = None
     identity_violations: list[str] = []
+    identity_verified = False
     clean_violations: list[str] = []
     cleanup_violations: list[str] = []
     pre_stop: PreStopSnapshot | None = None
@@ -556,6 +629,7 @@ def _run_side(
                         suite_run,
                         expected_trees=trees[label],
                     )
+                    identity_verified = identity_violations == []
                 except KeyboardInterrupt as exc:
                     catch_interrupt(exc, "suite artifact 身分驗證期間收到 KeyboardInterrupt")
                 except Exception as exc:  # noqa: BLE001 - 無法核實身分不得使用報告
@@ -657,6 +731,7 @@ def _run_side(
         round=round_number,
         suite=suite_run,
         identity_violations=tuple(identity_violations),
+        identity_verified=identity_verified,
         report_dir=report_dir,
         clean_violations=tuple(clean_violations),
         pre_stop=pre_stop,
@@ -682,7 +757,7 @@ def _collect_findings(
     safety_findings: list[dict[str, Any]],
     notes: list[str],
 ) -> None:
-    if side.suite is None or side.identity_violations:
+    if side.suite is None:
         return
     try:
         report_ref = side.report_dir.relative_to(out_dir).as_posix()
@@ -700,6 +775,20 @@ def _collect_findings(
         notes.append(f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}")
         return
 
+    if not side.identity_verified:
+        reason = "suite artifact 身分未核實"
+        for row in [*found["failures"], *found["unverified_failures"]]:
+            diagnostic = {**row, "unverified_reason": reason}
+            _append_finding(unverified_failures, diagnostic)
+        if found["safety_violations"]:
+            notes.append(
+                f"{side.label} side safety findings not promoted because {reason}: "
+                + ", ".join(found["safety_violations"])
+            )
+        if not found["failures"] and not found["unverified_failures"] and not found["safety_violations"]:
+            notes.append(f"{side.label} side findings not promoted because {reason}")
+        return
+
     target = product_failures if side.label == "B" else baseline_failures
     for row in found["failures"]:
         _append_finding(target, row)
@@ -711,6 +800,27 @@ def _collect_findings(
         record = {"token": token, "round": side.round, "report_ref": report_ref}
         if record not in safety_findings:
             safety_findings.append(record)
+
+
+def _collect_diff_product_failures(
+    layer: str,
+    diff: Any,
+    registered: Mapping[str, str],
+    round_number: int,
+    product_failures: list[dict[str, Any]],
+) -> None:
+    """合併 T7 由已核實差異判出的產品 FAIL，並補上輪次與原始側報告位置。"""
+    if not isinstance(diff, dict):
+        return
+    for row in ab_verdict.collect_product_failures(layer, diff=diff, registered=registered):
+        side = row.get("side")
+        if side not in {"a", "b"}:
+            continue
+        _append_finding(product_failures, {
+            **row,
+            "round": round_number,
+            "report_ref": f"r{round_number}-{side.upper()}/report",
+        })
 
 
 def _has_product_failure(
@@ -725,15 +835,16 @@ def _has_product_failure(
 
 
 def _append_finding(target: list[dict[str, Any]], row: Mapping[str, Any]) -> None:
-    key = (row.get("case"), row.get("source_ref"), row.get("round"))
-    if not any((item.get("case"), item.get("source_ref"), item.get("round")) == key for item in target):
+    key = (row.get("side"), row.get("case"), row.get("source_ref"), row.get("round"))
+    if not any(
+        (item.get("side"), item.get("case"), item.get("source_ref"), item.get("round")) == key
+        for item in target
+    ):
         target.append(dict(row))
 
 
 def _build_report(
     manifest: AbManifest,
-    repo_root: Path,
-    out_dir: Path,
     trees: Mapping[str, Mapping[str, str]],
     stage3_context: dict[str, Any] | None,
     side_results: list[SideResult],
@@ -744,6 +855,7 @@ def _build_report(
     unverified_failures: list[dict[str, Any]],
     safety_violations: list[str],
     safety_findings: list[dict[str, Any]],
+    files: list[dict[str, str]],
     verdict: str,
     reason_code: str | None,
     started_at: str,
@@ -768,7 +880,6 @@ def _build_report(
     )
     host_name = socket.gethostname()
     report_notes = list(notes)
-    files = _output_files(out_dir, report_notes)
     return {
         "ab_manifest_sha256": manifest.source_sha256,
         "run_id": manifest.run_id,
@@ -849,6 +960,7 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: Mapping[str, s
         "daemon_status_version": daemon_status_version,
         "suite": suite_doc,
         "identity_violations": list(result.identity_violations),
+        "identity_verified": result.identity_verified,
         "instance_fresh_violations": list(result.clean_violations),
         "pre_stop": _pre_stop_report(result.pre_stop),
         "release": release_doc,
@@ -908,42 +1020,82 @@ def _authorization_report(manifest: AbManifest) -> dict[str, Any] | None:
     }
 
 
-def _output_files(out_dir: Path, notes: list[str]) -> list[dict[str, str]]:
+def _required_output_paths(manifest: AbManifest, sides: list[SideResult], out_dir: Path) -> list[Path]:
+    """列出 PASS 報告必須保全的 context 複本與已建立側別端點快照。"""
+    required: list[Path] = []
+    if manifest.candidate_context is not None:
+        required.append(out_dir / "stage3-context.json")
+    for side in sides:
+        if side.suite is not None or side.pre_stop is not None or side.report_dir.is_dir():
+            required.append(side.report_dir / suites.REPORT_ENDPOINTS)
+    return required
+
+
+def _output_files(
+    out_dir: Path,
+    notes: list[str],
+    *,
+    required_paths: list[Path],
+) -> tuple[list[dict[str, str]], bool]:
     files: list[dict[str, str]] = []
+    inventory_error = False
+    required: set[str] = set()
+    for path in required_paths:
+        try:
+            relative = Path(path).relative_to(out_dir).as_posix()
+            if not relative or relative == "." or relative.startswith("../"):
+                raise ValueError("required output path is not a file beneath out_dir")
+            required.add(relative)
+        except (TypeError, ValueError):
+            inventory_error = True
+            notes.append("required output file is outside out_dir or has an invalid path")
 
     def onerror(exc: OSError) -> None:
+        nonlocal inventory_error
+        inventory_error = True
         notes.append(f"output file inventory incomplete: {type(exc).__name__}")
 
-    for current, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False, onerror=onerror):
-        current_path = Path(current)
-        safe_dirs: list[str] = []
-        for dirname in dirnames:
-            path = current_path / dirname
-            try:
-                if stat.S_ISDIR(path.lstat().st_mode):
-                    safe_dirs.append(dirname)
-                else:
-                    notes.append(f"output symlink or non-directory omitted: {path.relative_to(out_dir).as_posix()}")
-            except OSError:
-                notes.append(f"output directory unavailable: {path.relative_to(out_dir).as_posix()}")
-        dirnames[:] = safe_dirs
-        for filename in filenames:
-            path = current_path / filename
-            if path == out_dir / "ab-report.json":
-                continue
-            try:
-                metadata = path.lstat()
-                if not stat.S_ISREG(metadata.st_mode):
-                    notes.append(f"output symlink or non-regular file omitted: {path.relative_to(out_dir).as_posix()}")
+    try:
+        for current, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False, onerror=onerror):
+            current_path = Path(current)
+            safe_dirs: list[str] = []
+            for dirname in dirnames:
+                path = current_path / dirname
+                try:
+                    if stat.S_ISDIR(path.lstat().st_mode):
+                        safe_dirs.append(dirname)
+                    else:
+                        notes.append(f"output symlink or non-directory omitted: {path.relative_to(out_dir).as_posix()}")
+                except OSError:
+                    notes.append(f"output directory unavailable: {path.relative_to(out_dir).as_posix()}")
+            dirnames[:] = safe_dirs
+            for filename in filenames:
+                path = current_path / filename
+                if path == out_dir / "ab-report.json":
                     continue
-                resolved = path.resolve(strict=True)
-                resolved.relative_to(out_dir)
-                digest = jsonio.sha256_file(path)
-            except (OSError, RuntimeError, ValueError):
-                notes.append(f"output file could not be inventoried: {path.relative_to(out_dir).as_posix()}")
-                continue
-            files.append({"path": path.relative_to(out_dir).as_posix(), "sha256": digest})
-    return sorted(files, key=lambda item: item["path"])
+                try:
+                    metadata = path.lstat()
+                    if not stat.S_ISREG(metadata.st_mode):
+                        notes.append(f"output symlink or non-regular file omitted: {path.relative_to(out_dir).as_posix()}")
+                        continue
+                    resolved = path.resolve(strict=True)
+                    resolved.relative_to(out_dir)
+                    digest = jsonio.sha256_file(path)
+                    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                        raise ValueError("invalid SHA-256 result")
+                except Exception:  # noqa: BLE001 - 附件雜湊與路徑檢查皆 fail closed
+                    notes.append(f"output file could not be inventoried: {path.relative_to(out_dir).as_posix()}")
+                    continue
+                files.append({"path": path.relative_to(out_dir).as_posix(), "sha256": digest})
+    except Exception as exc:  # noqa: BLE001 - 列冊遍歷不完整不得判 PASS
+        inventory_error = True
+        notes.append(f"output file inventory incomplete: {type(exc).__name__}")
+
+    listed = {item["path"] for item in files}
+    for relative in sorted(required - listed):
+        inventory_error = True
+        notes.append(f"required output file unavailable: {relative}")
+    return sorted(files, key=lambda item: item["path"]), inventory_error
 
 
 def _copy_candidate_context(
