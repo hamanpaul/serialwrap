@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend};
@@ -225,7 +225,7 @@ fn build_window_rig_with_additional_observers(
     let mut observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
     observers.extend(additional_observers);
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -236,6 +236,7 @@ fn build_window_rig_with_additional_observers(
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     service.wait_state("COM0", if ready { "READY" } else { "ATTACHED" });
@@ -262,7 +263,7 @@ fn build_profile_race_rig() -> WindowRig {
     let rx_observer = Arc::new(RecordingRxObserver::default());
     let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -273,6 +274,7 @@ fn build_profile_race_rig() -> WindowRig {
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     support::wait_until_within("動態 COM0 session 建立", Duration::from_secs(5), || {

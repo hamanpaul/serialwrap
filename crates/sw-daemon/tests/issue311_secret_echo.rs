@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender};
 use std::time::Duration;
 
-use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::uart_bridge::RxObserver;
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend, FakeWriteStep};
@@ -364,7 +364,7 @@ fn build_login_rig(console_unlock: bool) -> LoginRig {
         );
     }
 
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -375,6 +375,7 @@ fn build_login_rig(console_unlock: bool) -> LoginRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     if let Err(error) = secret_seen.recv_timeout(Duration::from_secs(10)) {
@@ -449,7 +450,7 @@ fn build_prompt_prefix_overlap_rig(console_unlock: bool) -> LoginRig {
         }),
     );
 
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -460,6 +461,7 @@ fn build_prompt_prefix_overlap_rig(console_unlock: bool) -> LoginRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     if let Err(error) = secret_seen.recv_timeout(Duration::from_secs(10)) {
@@ -595,7 +597,7 @@ fn build_controlled_login_rig_with_step(
         }),
     );
 
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -606,6 +608,7 @@ fn build_controlled_login_rig_with_step(
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     if secret_tx_step.is_some() {
@@ -691,7 +694,7 @@ fn build_controlled_console_unlock_rig_with_pause(
             format!("__READY__{token}\r\n{initial_prompt}").into_bytes()
         }),
     );
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -702,6 +705,7 @@ fn build_controlled_console_unlock_rig_with_pause(
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
 
@@ -785,7 +789,7 @@ fn build_console_unlock_recovery_rig() -> ConsoleUnlockRig {
             format!("__READY__{token}\r\n{PROMPT}").into_bytes()
         }),
     );
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -796,6 +800,7 @@ fn build_console_unlock_recovery_rig() -> ConsoleUnlockRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
 
@@ -2441,7 +2446,7 @@ fn build_issue312_human_rig_with_observers(
     }
     let mut observers = observers;
     observers.push(event.engine.clone());
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -2456,6 +2461,7 @@ fn build_issue312_human_rig_with_observers(
         env,
         serial as Arc<dyn SerialBackend>,
         observers,
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     if !ready {
@@ -3370,7 +3376,7 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
     let device = serial.add_device(REAL_A);
     let event = event_rig();
     support::install_shell_replies(&device);
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -3381,6 +3387,7 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     let rig = Issue312HumanRig {
@@ -4388,7 +4395,7 @@ fn issue312_set_profile_updates_password_regex() {
     let serial = FakeSerialBackend::new();
     let device = serial.add_device(REAL_A);
     let event = event_rig();
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -4399,6 +4406,7 @@ fn issue312_set_profile_updates_password_regex() {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        RigPathStyle::Native,
     );
     support::wait_until("動態 COM0 session 建立", || {
         service.session("COM0").is_some()
