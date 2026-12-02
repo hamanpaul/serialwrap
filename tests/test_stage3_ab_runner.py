@@ -819,6 +819,115 @@ def test_required_attachment_hash_failure_is_infrastructure_error(tmp_path, monk
     assert "stage3-context.json" not in {item["path"] for item in report["files"]}
 
 
+@pytest.mark.parametrize("finding", ["product", "safety"])
+def test_inventory_interrupt_writes_report_and_preserves_failures(tmp_path, monkeypatch, finding):
+    """列冊中斷仍須報告已核實產品 FAIL 或安全違規，並重拋 KeyboardInterrupt。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if finding == "product" else ())
+    original_collect = ab_diff.collect_side_findings
+
+    if finding == "safety":
+        def collect_with_safety(*args, **kwargs):
+            result = original_collect(*args, **kwargs)
+            if kwargs.get("side") == "b":
+                result["safety_violations"].append("b:case:inventory-interrupt-safety")
+            return result
+
+        monkeypatch.setattr(ab_diff, "collect_side_findings", collect_with_safety)
+
+    def interrupt_inventory(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab_runner, "_output_files", interrupt_inventory)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, env)
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] == "FAIL"
+    assert any("附件列冊未完成" in note for note in report["notes"])
+    if finding == "product":
+        assert env.failure_sources("B", 1)
+        assert report["product_failures"]
+        assert report["safety_violations"] == []
+    else:
+        assert report["safety_violations"] == ["b:case:inventory-interrupt-safety"]
+        assert report["safety_findings"]
+
+
+def test_context_copy_interrupt_writes_aborted_report_and_reraises(tmp_path, monkeypatch):
+    """輸出目錄建立後的 context 複製中斷也會由共同收尾出口寫報告。"""
+    env = _env(tmp_path)
+
+    def interrupt_copy(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab_runner, "_copy_candidate_context", interrupt_copy)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, env)
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
+
+
+def test_report_write_failure_is_diagnostic_and_never_returns_pass(tmp_path, monkeypatch):
+    """報告原子寫入失敗需明確回報錯誤，不能回傳看似成功的 PASS。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+
+    def fail_write(_path, _text):
+        raise OSError("synthetic ab-report write failure")
+
+    monkeypatch.setattr(jsonio, "atomic_write_text", fail_write)
+    with pytest.raises(RuntimeError, match="synthetic ab-report write failure"):
+        _run(tmp_path, env)
+
+
+def test_case_directory_lstat_failure_is_infra_and_preserves_product_fail(tmp_path, monkeypatch):
+    """案例目錄 lstat 失敗不能 PASS，且第二次含既有產品 FAIL 的結果仍是 FAIL。"""
+    original_lstat = Path.lstat
+    original_diff = ab_diff.diff_l15
+
+    def run_with_case_lstat_failure(root: Path, *, product_failure: bool):
+        env = _env(root, b_product_fail_rounds=(1,) if product_failure else ())
+        injected = False
+        case_path = root / "out" / "r1-A" / "report" / env.m.case_ids[0]
+
+        def diff_then_enable(*args, **kwargs):
+            nonlocal injected
+            result = original_diff(*args, **kwargs)
+            injected = True
+            return result
+
+        def lstat_with_case_denied(path, *args, **kwargs):
+            if injected and os.path.realpath(os.fspath(path)) == os.path.realpath(os.fspath(case_path)):
+                raise PermissionError("synthetic case directory access denied")
+            return original_lstat(path, *args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ab_diff, "diff_l15", diff_then_enable)
+            scoped.setattr(Path, "lstat", lstat_with_case_denied)
+            result = _run(root, env)
+        return result, _report(result)
+
+    no_fail_root = tmp_path / "no-existing-fail"
+    no_fail_result, no_fail_report = run_with_case_lstat_failure(no_fail_root, product_failure=False)
+    fail_root = tmp_path / "existing-product-fail"
+    fail_result, fail_report = run_with_case_lstat_failure(fail_root, product_failure=True)
+
+    assert (no_fail_result.verdict, no_fail_result.reason_code) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert no_fail_report["verdict"] == "INFRA_ERROR"
+    assert any("output directory unavailable" in note for note in no_fail_report["notes"])
+    assert fail_result.verdict == "FAIL"
+    assert fail_report["verdict"] == "FAIL"
+    assert fail_report["product_failures"]
+
+
 def test_output_inventory_traversal_error_is_infrastructure_error(tmp_path, monkeypatch):
     """即使已知附件可讀，輸出列冊遍歷出錯也不得 PASS。"""
     original_walk = os.walk

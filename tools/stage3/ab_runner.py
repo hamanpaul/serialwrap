@@ -150,8 +150,8 @@ def run_ab(
         raise HarnessError("HARNESS_MANIFEST_INVALID", f"無法建立輸出目錄：{type(exc).__name__}") from exc
 
     report_path = output / "ab-report.json"
-    started_at = _timestamp(now)
-    base_env = dict(os.environ)
+    started_at = ""
+    base_env: dict[str, str] = {}
     initial_reason: str | None = None
     initial_notes: list[str] = []
     tool_revision: str | None = None
@@ -166,14 +166,19 @@ def run_ab(
     safety_violations: list[str] = []
     safety_findings: list[dict[str, Any]] = []
     pending_interrupt: KeyboardInterrupt | None = None
+    pending_base_exception: BaseException | None = None
     active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
-
-    stage3_context = _copy_candidate_context(manifest, output, initial_notes)
-    if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
-        initial_reason = "HARNESS_MANIFEST_DRIFT"
-        initial_notes.append("candidate context copy is unavailable")
+    stage3_context: dict[str, Any] | None = None
 
     try:
+        # 輸出目錄建立後的所有執行步驟都落到下方唯一的報告收尾出口。
+        started_at = _timestamp(now)
+        base_env = dict(os.environ)
+        stage3_context = _copy_candidate_context(manifest, output, initial_notes)
+        if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
+            initial_reason = "HARNESS_MANIFEST_DRIFT"
+            initial_notes.append("candidate context copy is unavailable")
+
         # T6-1 layer fence is deliberately before identity, boot clock, Git and suites.
         if manifest.layer in {"l2", "l3"}:
             initial_reason = "HARNESS_SUITE_INFRA_ERROR"
@@ -430,55 +435,117 @@ def run_ab(
                 ])),
             ))
             active_round = None
+    except BaseException as exc:  # noqa: BLE001 - 系統級中斷也先走報告收尾再重拋
+        pending_base_exception = exc
+        initial_reason = "HARNESS_SUITE_INFRA_ERROR"
+        initial_notes.append(f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}")
+        if active_round is not None:
+            round_number, order, this_round = active_round
+            product_failed = _has_product_failure(
+                product_failures, baseline_failures, safety_findings, round_number,
+            )
+            round_results.append(RoundResult(
+                round_number,
+                order,
+                None,
+                "FAIL" if product_failed else "INFRA_ERROR",
+                "HARNESS_SUITE_INFRA_ERROR",
+                tuple(_unique([
+                    f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}",
+                    *(note for side in this_round for note in side.notes),
+                ])),
+            ))
+            active_round = None
 
+    # 唯一收尾出口：列冊、合併結果、組裝報告與寫入都在此處處理。
     report_notes = _unique(initial_notes)
-    files, inventory_error = _output_files(
-        output,
-        report_notes,
-        required_paths=_required_output_paths(manifest, side_results, output),
-    )
+    files: list[dict[str, str]] = []
+    inventory_error = False
+    try:
+        files, inventory_error = _output_files(
+            output,
+            report_notes,
+            required_paths=_required_output_paths(manifest, side_results, output),
+        )
+    except BaseException as exc:  # noqa: BLE001 - 收尾中斷也要留下可診斷報告
+        inventory_error = True
+        report_notes.append(f"附件列冊未完成：{type(exc).__name__}: {exc}")
+        if isinstance(exc, KeyboardInterrupt):
+            pending_interrupt = pending_interrupt or exc
+        elif not isinstance(exc, Exception):
+            pending_base_exception = pending_base_exception or exc
+        else:
+            report_notes.append("附件列冊例外已轉為 HARNESS_SUITE_INFRA_ERROR")
+    if inventory_error and not any("附件列冊未完成" in note for note in report_notes):
+        report_notes.append("附件列冊未完成：至少一項原始證據無法完整確認")
+
     verdict, reason_code = _final_result(round_results, "INFRA_ERROR", initial_reason)
-    if inventory_error and verdict != "FAIL":
-        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
-    if pending_interrupt is not None and verdict not in {"FAIL", "BASELINE_INVALID", "INFRA_ERROR"}:
+    has_product_or_safety_failure = bool(product_failures or safety_findings)
+    if has_product_or_safety_failure:
+        verdict = "FAIL"
+    elif pending_interrupt is not None and verdict not in {"FAIL", "BASELINE_INVALID", "INFRA_ERROR"}:
         verdict, reason_code = "ABORTED", "HARNESS_ABORTED"
+    elif inventory_error and verdict not in {"FAIL", "BASELINE_INVALID"}:
+        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
     if verdict == "INFRA_ERROR" and reason_code is None:
         reason_code = "HARNESS_SUITE_INFRA_ERROR"
 
-    finished_at = _timestamp(now)
-    report = _build_report(
-        manifest,
-        trees,
-        stage3_context,
-        side_results,
-        round_results,
-        product_failures=product_failures,
-        baseline_failures=baseline_failures,
-        unverified_failures=unverified_failures,
-        safety_violations=safety_violations,
-        safety_findings=safety_findings,
-        files=files,
-        verdict=verdict,
-        reason_code=reason_code,
-        started_at=started_at,
-        finished_at=finished_at,
-        tool_revision=tool_revision,
-        not_before=not_before,
-        harness_identity=identity_doc,
-        notes=report_notes,
-    )
-    jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
+    try:
+        finished_at = _timestamp(now)
+        report = _build_report(
+            manifest,
+            trees,
+            stage3_context,
+            side_results,
+            round_results,
+            product_failures=product_failures,
+            baseline_failures=baseline_failures,
+            unverified_failures=unverified_failures,
+            safety_violations=safety_violations,
+            safety_findings=safety_findings,
+            files=files,
+            verdict=verdict,
+            reason_code=reason_code,
+            started_at=started_at,
+            finished_at=finished_at,
+            tool_revision=tool_revision,
+            not_before=not_before,
+            harness_identity=identity_doc,
+            notes=report_notes,
+        )
+        result = AbRunResult(
+            verdict=verdict,
+            reason_code=reason_code,
+            manifest_sha256=manifest.source_sha256,
+            sides=tuple(side_results),
+            rounds=tuple(round_results),
+            report_path=report_path,
+        )
+        jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
+    except BaseException as exc:  # noqa: BLE001 - 不得把報告收尾錯誤轉成 PASS
+        detail = f"ab-report.json 收尾失敗：{type(exc).__name__}: {exc}"
+        if pending_interrupt is not None:
+            _append_exception_detail(pending_interrupt, detail)
+            if pending_interrupt is exc:
+                raise pending_interrupt
+            raise pending_interrupt from exc
+        if pending_base_exception is not None:
+            _append_exception_detail(pending_base_exception, detail)
+            if pending_base_exception is exc:
+                raise pending_base_exception
+            raise pending_base_exception from exc
+        if isinstance(exc, KeyboardInterrupt):
+            _append_exception_detail(exc, detail)
+            raise
+        execution_details = "; ".join(report_notes)
+        if execution_details:
+            detail = f"{detail}；執行診斷：{execution_details}"
+        raise RuntimeError(detail) from exc
 
-    result = AbRunResult(
-        verdict=verdict,
-        reason_code=reason_code,
-        manifest_sha256=manifest.source_sha256,
-        sides=tuple(side_results),
-        rounds=tuple(round_results),
-        report_path=report_path,
-    )
     if pending_interrupt is not None:
         raise pending_interrupt
+    if pending_base_exception is not None:
+        raise pending_base_exception
     return result
 
 
@@ -1065,17 +1132,21 @@ def _output_files(
                     if stat.S_ISDIR(path.lstat().st_mode):
                         safe_dirs.append(dirname)
                     else:
+                        inventory_error = True
                         notes.append(f"output symlink or non-directory omitted: {path.relative_to(out_dir).as_posix()}")
                 except OSError:
+                    inventory_error = True
                     notes.append(f"output directory unavailable: {path.relative_to(out_dir).as_posix()}")
             dirnames[:] = safe_dirs
             for filename in filenames:
                 path = current_path / filename
                 if path == out_dir / "ab-report.json":
+                    # 本次執行器報告是列冊輸出本身，不屬於原始 suite 證據。
                     continue
                 try:
                     metadata = path.lstat()
                     if not stat.S_ISREG(metadata.st_mode):
+                        inventory_error = True
                         notes.append(f"output symlink or non-regular file omitted: {path.relative_to(out_dir).as_posix()}")
                         continue
                     resolved = path.resolve(strict=True)
@@ -1084,6 +1155,7 @@ def _output_files(
                     if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                         raise ValueError("invalid SHA-256 result")
                 except Exception:  # noqa: BLE001 - 附件雜湊與路徑檢查皆 fail closed
+                    inventory_error = True
                     notes.append(f"output file could not be inventoried: {path.relative_to(out_dir).as_posix()}")
                     continue
                 files.append({"path": path.relative_to(out_dir).as_posix(), "sha256": digest})
@@ -1242,6 +1314,19 @@ def _text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
+
+
+def _append_exception_detail(exc: BaseException, detail: str) -> None:
+    """讓無法寫出報告時的原始中斷例外也攜帶收尾失敗原因。"""
+    try:
+        exc.args = (*exc.args, detail)
+    except Exception:
+        add_note = getattr(exc, "add_note", None)
+        if callable(add_note):
+            try:
+                add_note(detail)
+            except Exception:
+                pass
 
 
 def _jsonable(value: Any) -> Any:

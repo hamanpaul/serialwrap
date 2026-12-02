@@ -15,4 +15,6 @@ ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`�
 
 第 1 輪審查修正：比較階段中斷前已核實的產品 FAIL 與安全違規仍優先；側別身分驗證未成功時，逐案 FAIL 只留在未驗證診斷；T7 判出的可信差異失敗也登錄於頂層 `product_failures`。輸出報告在判定 verdict 前核實候選 context 複本及已執行側別的 `endpoints.json`，必要附件缺漏、非一般檔、無法雜湊或遍歷錯誤會 fail closed。
 
+第 2 輪審查修正：輸出目錄建立後的 context 複製、執行、附件列冊及報告寫入共用單一收尾出口；列冊或收尾中斷仍盡力寫報告並重拋，已核實產品／安全 FAIL 優先保留。目錄或檔案類型、可存取性、路徑範圍及雜湊無法確認時均標記列冊不完整，無既有 FAIL 時回報 `HARNESS_SUITE_INFRA_ERROR`；僅刻意排除的執行器 `ab-report.json` 不影響原始證據完整性。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。
