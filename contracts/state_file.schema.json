@@ -34,6 +34,15 @@
                 "type": "string",
                 "description": "目標 session ID"
               },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "automatic",
+                  "session",
+                  "yaml"
+                ],
+                "description": "Rust session alias 來源（選填）"
+              },
               "updated_at": {
                 "type": "string",
                 "description": "更新時間 ISO 8601"

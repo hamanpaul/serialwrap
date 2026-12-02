@@ -1207,12 +1207,14 @@ fn alias_set_plan(
     } = input;
     let original_registry = registry.clone();
     if source == "yaml-target" {
+        registry.set_for_session(sid, requested_alias, now_iso);
+        let row = registry
+            .dump()
+            .shift_remove(requested_alias)
+            .unwrap_or_default();
         return (
             requested_alias.to_string(),
-            vec![(
-                requested_alias.to_string(),
-                alias_row(sid, requested_alias, now_iso),
-            )],
+            vec![(requested_alias.to_string(), row)],
         );
     }
 
