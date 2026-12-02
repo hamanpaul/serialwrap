@@ -122,12 +122,13 @@ impl<'a> CompletionEvaluator<'a> {
                     self.prompt,
                 )
                     .filter(|prompt| {
-                        if prompt.start < echo.after_line {
+                        if prompt.line.start < echo.after_line {
                             return false;
                         }
-                        let line = char_slice(&echo_cleaned, prompt.clone());
+                        let line = char_slice(&echo_cleaned, prompt.line.clone());
+                        let matched_end = prompt.matched.end - prompt.line.start;
                         !line.trim_end().ends_with("=>")
-                            && !has_arrow_output_value(&line)
+                            && !has_arrow_output_value_after_match(&line, matched_end)
                             && !has_prompt_literal_before_suffix(&line, prompt_evidence)
                             && !has_prompt_literal_before_suffix(
                                 &line,
@@ -142,7 +143,7 @@ impl<'a> CompletionEvaluator<'a> {
                 let Some(prompt) = existing_range
                     .clone()
                     .or(observed_range.clone())
-                    .or(row_start_prefix_prompt)
+                    .or(row_start_prefix_prompt.map(|prompt| prompt.line))
                     .or(short_line_prompt.flatten())
                 else {
                     let has_candidate =
@@ -543,14 +544,22 @@ fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option
     Some(start..chars.len())
 }
 
-/// 未錨定 prompt regex 命中 `=>` 後仍有值的行時，該行屬於 #262 輸出候選。
-fn has_arrow_output_value(line: &str) -> bool {
+/// 未錨定 prompt regex 命中 `=>`，而值落在實際匹配範圍之外時，該行屬於 #262 輸出候選。
+fn has_arrow_output_value_after_match(line: &str, matched_end: usize) -> bool {
+    let matched_end_byte = line
+        .char_indices()
+        .nth(matched_end)
+        .map_or(line.len(), |(byte, _)| byte);
     line.match_indices("=>").any(|(start, marker)| {
-        line[start + marker.len()..]
-            .trim_start_matches([' ', '\t'])
-            .chars()
-            .next()
-            .is_some()
+        let arrow_end = start + marker.len();
+        if arrow_end > matched_end_byte {
+            return false;
+        }
+        let after_arrow = &line[arrow_end..];
+        let leading_whitespace =
+            after_arrow.len() - after_arrow.trim_start_matches([' ', '\t']).len();
+        let value_start = arrow_end + leading_whitespace;
+        value_start < line.len() && value_start >= matched_end_byte
     })
 }
 
@@ -604,8 +613,16 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
     (matched.start == 0 && matched.end > matched.start).then_some(line_start..len)
 }
 
-/// 只接受尚未換行最後一行的行首 prefix；完整匹配維持 echo 路徑原有的 evidence 規則。
-fn regex_tail_prompt_prefix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
+/// 只接受尚未換行最後一行的行首 prefix，並保留 regex 實際命中範圍供輸出防線使用。
+struct RegexTailPromptPrefix {
+    line: Range<usize>,
+    matched: Range<usize>,
+}
+
+fn regex_tail_prompt_prefix_range(
+    cleaned: &str,
+    prompt: &PyRegex,
+) -> Option<RegexTailPromptPrefix> {
     let len = cleaned.chars().count();
     let line_start = cleaned
         .chars()
@@ -615,8 +632,12 @@ fn regex_tail_prompt_prefix_range(cleaned: &str, prompt: &PyRegex) -> Option<Ran
         .unwrap_or(0);
     let tail = char_slice(cleaned, line_start..len);
     let matched = prompt.search(&tail)?;
-    (matched.start == 0 && matched.end > 0 && matched.end < tail.chars().count())
-        .then_some(line_start..len)
+    (matched.start == 0 && matched.end > 0 && matched.end < tail.chars().count()).then_some(
+        RegexTailPromptPrefix {
+            line: line_start..len,
+            matched: line_start + matched.start..line_start + matched.end,
+        },
+    )
 }
 
 /// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。

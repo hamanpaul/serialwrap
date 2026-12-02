@@ -465,6 +465,32 @@ fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
 }
 
+#[test]
+fn i271_prpl_prefix_prompt_allows_arrow_in_working_directory() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+    let command = "printf CWD_ARROW";
+    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+
+    h.inject_rx_processed(format!("{command}\r\nroot@prplOS:/tmp/a=>b# ").as_bytes());
+    advance_until(
+        &h,
+        Duration::from_millis(10),
+        "prpl prefix prompt with => working directory",
+        |rig| is_done(rig, &id),
+    );
+    let result = h.wait_done(&id);
+    assert_eq!(
+        result["status"],
+        PyValue::from("done"),
+        "root@prplOS prefix 已命中，prompt 自身的 =>b 不應被當成 #262 輸出：{result:?}; snapshot={:?}",
+        h.rx.snapshot_from(0).text
+    );
+    assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+}
+
 fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool) {
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
