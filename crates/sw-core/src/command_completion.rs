@@ -554,7 +554,8 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
         .then_some(line_start..len)
 }
 
-/// 有完整 command echo 後，允許未錨定 regex 命中最後一行的純符號尾端。
+/// 有完整 command echo 後，允許未錨定 regex 命中最後一行的純符號尾端；
+/// 命中之前的內容也只能有空白與符號，避免把 `abc# ` 等輸出裁成 prompt。
 /// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為 prompt。
 fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
     if let Some(range) = regex_tail_prompt_range(cleaned, prompt) {
@@ -579,7 +580,10 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         return None;
     }
     let prefix = char_slice(&tail, 0..matched.start);
-    if prefix.trim_end().ends_with('=') {
+    if prefix.contains(['\0', '\r', '\n'])
+        || prefix.chars().any(char::is_alphanumeric)
+        || prefix.trim_end().ends_with('=')
+    {
         return None;
     }
 
@@ -789,6 +793,18 @@ mod tests {
             evaluator.evaluate("uname -a\r\nRESULT:kernel\r\nPath => ", false, false),
             Evaluation::Pending,
             "=> 輸出不得因未錨定 regex 命中而完成"
+        );
+    }
+
+    #[test]
+    fn i294_unanchored_text_suffix_remains_output_after_echo() {
+        let evaluator = evaluator("uname -a", r"(?m)[>#]\s*$");
+        assert_eq!(
+            evaluator.evaluate("uname -a\r\nRESULT:kernel\r\nabc# ", false, false),
+            Evaluation::Uncertain {
+                stdout: "RESULT:kernel\nabc# ".into()
+            },
+            "含文字的同行尾端可能仍是命令輸出，不得提前完成或裁切"
         );
     }
 
