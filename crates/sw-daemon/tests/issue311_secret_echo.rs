@@ -3386,11 +3386,7 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
         Some(&PyValue::Bool(false)),
         "第二個 console 應走 line-buffer"
     );
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     assert_eq!(
         rig.service
             .call("session.console_list", r#"{"selector":"COM0"}"#)
@@ -3468,11 +3464,7 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     issue312_set_event_probes(&rig, &["vim"]);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
 
     rig.device.on_tx_match("^before-line-312$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
     rig.device.on_tx_match("^after-cmd$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
@@ -4995,11 +4987,7 @@ fn issue312_line_buffer_batched_vim_after_secret_reopens_interactive_at_executio
     let rig = build_issue312_human_rig(true);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
@@ -5056,11 +5044,7 @@ fn issue312_line_buffer_vim_queued_before_prompt_is_secret_at_execution() {
     rig.device.clear_replies();
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     let tx_start = rig.device.tx_len();
     line_console.push_input(b"hold-312\rvim\r");
     issue312_wait_tx(
@@ -5497,15 +5481,7 @@ fn issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
     assert_ne!(raw_id, line_id);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(
-        detached.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "{detached:?}"
-    );
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     issue312_set_event_probes(&rig, &[ISSUE312_HUMAN_SECRET]);
     rig.device.on_tx_match(
         &format!("^{ISSUE312_HUMAN_SECRET}$"),
@@ -5874,11 +5850,7 @@ fn issue312_line_buffer_open_line_latches_prompt_before_enter() {
     let log_path = start_log(&rig.service);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
 
     let secret = "manual-password-312";
     let prefix = "manual-";
@@ -6065,11 +6037,7 @@ fn issue312_line_buffer_filters_echo_per_line_in_one_input_chunk() {
     let log_path = start_log(&rig.service);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
     let (line_id, line_console) = issue312_attach_console(&rig);
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&rig, &raw_id, &raw_console);
     issue312_set_event_probes(&rig, &[ISSUE312_HUMAN_SECRET]);
     rig.device.on_tx_match(
         &format!("^{ISSUE312_HUMAN_SECRET}$"),
@@ -6284,11 +6252,7 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
     let log_path = start_log(&manual.service);
     let (raw_id, raw_console) = issue312_attach_console(&manual);
     let (line_id, line_console) = issue312_attach_console(&manual);
-    let detached = manual.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
-    );
-    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue312_detach_console_closed(&manual, &raw_id, &raw_console);
     issue312_set_event_probes(&manual, &[ISSUE312_HUMAN_SECRET]);
     manual.device.on_tx_match(
         &format!("^{}$", ISSUE312_HUMAN_SECRET),
