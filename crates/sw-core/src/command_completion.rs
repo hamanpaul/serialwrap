@@ -118,7 +118,7 @@ impl<'a> CompletionEvaluator<'a> {
                 let existing_range = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
                     .filter(|prompt| prompt.start >= echo.after_line);
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
-                    regex_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
+                    echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
                         prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
                     })
                 });
@@ -128,7 +128,7 @@ impl<'a> CompletionEvaluator<'a> {
                     .or(short_line_prompt.flatten())
                 else {
                     let has_candidate =
-                        regex_tail_prompt_range(&echo_cleaned, self.prompt).is_some()
+                        echo_tail_prompt_range(&echo_cleaned, self.prompt).is_some()
                         || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
                         || prompt_evidence_suffix_range(
                             &echo_cleaned,
@@ -554,6 +554,38 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
         .then_some(line_start..len)
 }
 
+/// 有完整 command echo 後，允許未錨定 regex 命中最後一行的純符號尾端。
+/// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為 prompt。
+fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
+    if let Some(range) = regex_tail_prompt_range(cleaned, prompt) {
+        return Some(range);
+    }
+
+    let len = cleaned.chars().count();
+    let line_start = cleaned
+        .chars()
+        .enumerate()
+        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
+        .last()
+        .unwrap_or(0);
+    let tail = char_slice(cleaned, line_start..len);
+    let matched = prompt.search(&tail)?;
+    if matched.start == 0 || matched.end != tail.chars().count() {
+        return None;
+    }
+
+    let suffix = char_slice(&tail, matched.start..matched.end);
+    if !prompt_is_symbol_only(&suffix) {
+        return None;
+    }
+    let prefix = char_slice(&tail, 0..matched.start);
+    if prefix.trim_end().ends_with('=') {
+        return None;
+    }
+
+    Some(line_start + matched.start..len)
+}
+
 fn char_slice(text: &str, range: Range<usize>) -> String {
     text.chars()
         .skip(range.start)
@@ -724,6 +756,39 @@ mod tests {
             Evaluation::Uncertain {
                 stdout: "B => ".into()
             }
+        );
+    }
+
+    #[test]
+    fn i294_unanchored_same_line_prompt_suffix_completes_after_echo() {
+        let evaluator = evaluator("uname -a", r"(?m)[>#]\s*$");
+        let raw = "stale / # \r\nuname -a\r\nRESULT:kernel\r\n/ # ";
+        let evaluation = evaluator.evaluate(raw, false, false);
+        let Evaluation::Complete { stdout } = evaluation else {
+            panic!("完整 echo 後的未錨定同行 prompt suffix 應完成：{evaluation:?}");
+        };
+        assert!(
+            stdout.lines().any(|line| line == "RESULT:kernel"),
+            "完成時必須保留命令輸出：{stdout:?}"
+        );
+        assert!(
+            !stdout.contains("stale / #"),
+            "完整 echo 前的同型字面不得成為 stdout 或 prompt 候選：{stdout:?}"
+        );
+
+        assert_eq!(
+            evaluator.evaluate("stale / # ", false, false),
+            Evaluation::Pending,
+            "沒有完整 echo 時，同型字面不得成為候選"
+        );
+        assert!(
+            matches!(evaluator.evaluate(raw, true, true), Evaluation::Uncertain { .. }),
+            "human pending 半行不得因同行 prompt suffix 完成"
+        );
+        assert_eq!(
+            evaluator.evaluate("uname -a\r\nRESULT:kernel\r\nPath => ", false, false),
+            Evaluation::Pending,
+            "=> 輸出不得因未錨定 regex 命中而完成"
         );
     }
 
