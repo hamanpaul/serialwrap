@@ -4015,6 +4015,8 @@ fn issue312_wait_accepted_snapshot(
 /// 密碼回覆第二段（prompt 的尾隨空白）到達的時機。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue312TailTiming {
+    /// OS submit 返回之前：與第一段一樣早於 human TX 邊界登錄。
+    BeforeTxBoundary,
     /// human TX 邊界已登錄、write 已返回，密碼窗口行尾尚未結算。
     BeforeLineFinish,
     /// 行尾已結算，writer 尚未回報（在途 guard 仍在）。
@@ -4059,12 +4061,14 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     } else {
         "***\r\n".to_string()
     };
+    let tail_before_boundary = case.tail == Some(Issue312TailTiming::BeforeTxBoundary);
     // prompt 行首在邊界之前就進了 RxWindow → 這個 prompt 永遠不能替 human 行結案。
-    let pending_stays = !split || case.head_matches_regex;
+    let pending_stays = !split || case.head_matches_regex || tail_before_boundary;
     let pending_at_guard_release =
         pending_stays || case.tail == Some(Issue312TailTiming::AfterWriterReport);
     let external_masked = if split
         && case.head_matches_regex
+        && !tail_before_boundary
         && case.tail != Some(Issue312TailTiming::BeforeLineFinish)
     {
         // 第一段在密碼窗口內全遮；行尾結算後才到的尾隨空白不在窗口內。
@@ -4175,14 +4179,22 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
         &[&raw_console, &line_console],
         &log_path,
     );
-    let boundary = reply_start + window_after_first.chars().count() as u64;
+    if tail_before_boundary {
+        publish(b" ", &window_full, "OS submit 返回前到達的尾隨空白");
+    }
+    let boundary = reply_start
+        + if tail_before_boundary {
+            window_full.chars().count() as u64
+        } else {
+            window_after_first.chars().count() as u64
+        };
     let assert_boundary = |label: &str| {
         let human = rx.human_tx_state();
         assert_eq!(human.generation, generation_before + 1, "{label}: {human:?}");
         assert!(human.pending_human, "{label}: {human:?}");
         assert_eq!(
             human.rx_offset, boundary,
-            "{label}: human TX 邊界在已發布的第一段之後：{human:?}"
+            "{label}: human TX 邊界在邊界登錄前已發布的回覆之後：{human:?}"
         );
     };
 
@@ -4471,6 +4483,28 @@ fn issue312_line_buffer_prompt_before_tx_boundary_changed_prompt_without_echo_ti
         head_matches_regex: true,
         tail: None,
         agent_echo: false,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_tx_boundary_known_prompt_completes() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_SHELL_PROMPT_REGEX,
+        prompt: "root@t:/# ",
+        head_matches_regex: false,
+        tail: Some(Issue312TailTiming::BeforeTxBoundary),
+        agent_echo: true,
+    });
+}
+
+#[test]
+fn issue312_line_buffer_split_prompt_before_tx_boundary_tail_before_tx_boundary_changed_prompt_times_out() {
+    issue312_assert_prompt_before_human_tx_boundary(Issue312EarlyPromptCase {
+        prompt_regex: ISSUE312_BCM_PROMPT_REGEX,
+        prompt: "router> ",
+        head_matches_regex: true,
+        tail: Some(Issue312TailTiming::BeforeTxBoundary),
+        agent_echo: true,
     });
 }
 
