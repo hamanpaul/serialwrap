@@ -4056,8 +4056,8 @@ fn proven_line_prefix_before_from(
                 .trimmed
                 .saturating_add(before[..start_bytes].chars().count() as u64);
             (start_bytes, start)
-        } else if window.trimmed == 0 && window.epoch_start == 0 {
-            (0, 0)
+        } else if window.trimmed == from {
+            (0, window.trimmed)
         } else {
             return None;
         };

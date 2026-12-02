@@ -52,11 +52,16 @@ impl CompletionHumanContext {
 pub(crate) struct CompletionEvaluator<'a> {
     command: &'a str,
     prompt: &'a PyRegex,
+    prompt_pattern: &'a str,
 }
 
 impl<'a> CompletionEvaluator<'a> {
-    pub(crate) fn new(command: &'a str, prompt: &'a PyRegex) -> Self {
-        Self { command, prompt }
+    pub(crate) fn new(command: &'a str, prompt: &'a PyRegex, prompt_pattern: &'a str) -> Self {
+        Self {
+            command,
+            prompt,
+            prompt_pattern,
+        }
     }
 
     pub(crate) fn evaluate_snapshot(
@@ -145,6 +150,17 @@ impl<'a> CompletionEvaluator<'a> {
                     .as_ref()
                     .filter(|_| allow_row_start_prefix)
                     .filter(|prompt| prefix_prompt_is_complete(&echo_cleaned, prompt))
+                    .filter(|prompt| {
+                        echo_prefix_full_match_is_identified(
+                            &echo_cleaned,
+                            prompt,
+                            self.prompt_pattern,
+                            observed_prompt.as_deref(),
+                            prompt_evidence,
+                            trimmed_before_from,
+                            line_prefix_before_from,
+                        )
+                    })
                     .map(|prompt| prompt.line.clone());
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
                     echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
@@ -585,6 +601,83 @@ fn prefix_prompt_is_complete(cleaned: &str, prompt: &RegexTailPromptPrefix) -> b
     has_prompt_ending(&line) && !matched.contains("=>")
 }
 
+/// 完整 match 只有在 echo 已提供相同 prompt、既有 evidence 完全相同，或 regex 有固定字面身分前綴時才可走方案 B。
+/// 這保留無 evidence 的 anchored-prefix 啟發式，同時避免寬泛 regex 把輸出尾端誤認成 prompt。
+fn echo_prefix_full_match_is_identified(
+    cleaned: &str,
+    prompt: &RegexTailPromptPrefix,
+    pattern: &str,
+    observed_prompt: Option<&str>,
+    prompt_evidence: Option<&str>,
+    trimmed_before_from: bool,
+    line_prefix_before_from: Option<&str>,
+) -> bool {
+    if prompt.matched.end < prompt.line.end {
+        return true;
+    }
+    if trimmed_before_from {
+        return false;
+    }
+    if line_prefix_before_from.is_none() {
+        return false;
+    }
+
+    let line = char_slice(cleaned, prompt.line.clone());
+    if let Some(observed) = observed_prompt {
+        return observed == line;
+    }
+    if prompt_evidence == Some(line.as_str()) {
+        return true;
+    }
+
+    anchored_literal_prompt_prefix(pattern)
+        .is_some_and(|prefix| line.starts_with(&prefix))
+}
+
+/// 回傳 `^` 後、第一個 regex operator 前的固定字面前綴；分支或 wildcard 開頭不建立身分。
+fn anchored_literal_prompt_prefix(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0;
+    while chars.get(index) == Some(&'(') && chars.get(index.saturating_add(1)) == Some(&'?') {
+        let close = chars[index.saturating_add(2)..]
+            .iter()
+            .position(|ch| *ch == ')')?
+            .saturating_add(index)
+            .saturating_add(2);
+        let flags = &chars[index.saturating_add(2)..close];
+        if flags.is_empty()
+            || !flags
+                .iter()
+                .all(|ch| matches!(*ch, 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x'))
+        {
+            break;
+        }
+        index = close.saturating_add(1);
+    }
+    if chars.get(index) != Some(&'^') {
+        return None;
+    }
+
+    let mut prefix = String::new();
+    for ch in &chars[index.saturating_add(1)..] {
+        if matches!(
+            *ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '[' | ']' | '(' | ')' | '|'
+        ) || *ch == '\\'
+        {
+            break;
+        }
+        prefix.push(*ch);
+    }
+    let next = index
+        .saturating_add(1)
+        .saturating_add(prefix.chars().count());
+    if matches!(chars.get(next).copied(), Some('(' | '|')) {
+        return None;
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
 fn has_prompt_ending(line: &str) -> bool {
     let without_horizontal_space = line.trim_end_matches([' ', '\t']);
     matches!(without_horizontal_space.chars().next_back(), Some('#' | '$' | '>' | '%'))
@@ -724,8 +817,11 @@ mod tests {
     use std::time::Duration;
 
     fn evaluator<'a>(command: &'a str, prompt: &'static str) -> CompletionEvaluator<'a> {
-        let prompt = Box::leak(Box::new(compile(prompt, PyFlags(0)).expect("prompt regex")));
-        CompletionEvaluator::new(command, prompt)
+        let prompt_pattern = prompt;
+        let prompt = Box::leak(Box::new(
+            compile(prompt_pattern, PyFlags(0)).expect("prompt regex"),
+        ));
+        CompletionEvaluator::new(command, prompt, prompt_pattern)
     }
 
     #[test]

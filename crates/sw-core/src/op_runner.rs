@@ -1022,7 +1022,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     .then(|| compile_or_never(&t.prompt_regex));
     let echo_evaluator = echo_prompt_re
         .as_ref()
-        .map(|prompt_re| CompletionEvaluator::new(command, prompt_re));
+        .map(|prompt_re| CompletionEvaluator::new(command, prompt_re, &t.prompt_regex));
     let _completion_observation = echo_evaluator.as_ref().map(|_| {
         ctx.rx.begin_command_completion_observation(grant.op_id.0);
         CompletionObservationGuard {
