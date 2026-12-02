@@ -180,3 +180,24 @@ def test_rust_only_console_line_limit_is_owned_by_rust_p7_set() -> None:
     assert 'SERIALWRAP_DAEMON_EXE="$RUST_D"' in gate
     assert "SERIALWRAP_AB_LABEL=rust-p7" in gate
     assert 'SW_RESOURCE_REPORT="$LINE_LIMIT_DIR/l1-results.json"' in gate
+
+    # 2026-12-02 rc.2 裁決：p289 的 3 個 rust_only doctor 節點同樣移出兩個 Python 全套集合，由 Rust 獨立必要集合承擔。
+    doctor_file = "tests/contract_blackbox/test_cli_mgmt_doctor.py"
+    doctor_nodes = [
+        f"{doctor_file}::test_doctor_profile_template_fields_exact_payload",
+        f"{doctor_file}::test_doctor_profile_template_fields_invalid_yaml",
+        f"{doctor_file}::test_doctor_profile_template_fields_not_materialized",
+    ]
+    for set_id in ("p7_gate:python3-m-pytest-q-tests", "s21_gate:pytest_full"):
+        leaked = [node for node in doctor_nodes if node in lock[set_id]["linux"]["nodeids"]]
+        assert not leaked, f"{set_id}.linux 不得要求必定 skip 的 rust_only 節點：{leaked}"
+    doctor_set_id = "p7_gate:rust-only-doctor-profile-template-fields"
+    assert lock[doctor_set_id]["linux"]["nodeids"] == doctor_nodes
+    doctor_argv = ["-q", "-p", "no:cacheprovider", "-m", "rust_only", doctor_file,
+                   "-k", "test_doctor_profile_template_fields"]
+    assert lock[doctor_set_id]["linux"]["selector"] == {
+        "argv": doctor_argv, "paths": [doctor_file], "markexpr": "rust_only",
+    }
+    assert 'run_row "Rust-only doctor profile template fields" rust-only-doctor-profile-template-fields' in gate
+    assert 'SW_RESOURCE_REPORT="$DOCTOR_TEMPLATE_DIR/l1-results.json"' in gate
+    assert f"{doctor_file} -k test_doctor_profile_template_fields" in gate

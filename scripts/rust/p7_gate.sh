@@ -377,6 +377,16 @@ run_row "Rust-only console line limit" rust-only-console-line-limit \
   SW_RESOURCE_REPORT="$LINE_LIMIT_DIR/l1-results.json" \
   python3 -m pytest -q -p no:cacheprovider -m rust_only \
   tests/contract_blackbox/test_bb_console_line_limit.py --junitxml="$LINE_LIMIT_DIR/junit.xml"
+# 2026-12-02 rc.2 裁決：p289 的 rust_only doctor template 欄位測試移出 Python 全套，改由 Rust CLI／daemon 的獨立必要集合承擔。
+DOCTOR_TEMPLATE_DIR="$RUN/rust-only-doctor-profile-template-fields"
+mkdir -p "$DOCTOR_TEMPLATE_DIR"
+run_row "Rust-only doctor profile template fields" rust-only-doctor-profile-template-fields \
+  --l1 "$DOCTOR_TEMPLATE_DIR/l1-results.json" --evidence "$DOCTOR_TEMPLATE_DIR/junit.xml" -- \
+  env SERIALWRAP_CLI_EXE="$RUST_CLI" SERIALWRAP_DAEMON_EXE="$RUST_D" SERIALWRAP_AB_LABEL=rust-p7 \
+  SW_RESOURCE_REPORT="$DOCTOR_TEMPLATE_DIR/l1-results.json" \
+  python3 -m pytest -q -p no:cacheprovider -m rust_only \
+  tests/contract_blackbox/test_cli_mgmt_doctor.py -k test_doctor_profile_template_fields \
+  --junitxml="$DOCTOR_TEMPLATE_DIR/junit.xml"
 phase_row "OD-59 control latency 500x3 A" od59-contract-a
 phase_row "OD-59 control latency 500x3 B" od59-contract-b
 phase_row "contract_blackbox slice21 B" slice21-b

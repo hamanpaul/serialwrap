@@ -19,3 +19,5 @@ SC-30 比照 OD-115：`p7_gate:contract-blackbox-p7-a` 的 selector、`scripts/r
 p289 的 3 個 rust_only `test_doctor_profile_template_fields_*` 移出 Python 的 `p7_gate:python3-m-pytest-q-tests` 與 `s21_gate:pytest_full`（Python 輪必定 skip），CI 的 `regen_lock --check --base` 逐名核准這 6 筆移除。
 
 i294 登記的 18 個 lib 單元測試 nodeid 少了 `sw_core::`／`sw_proto::` 段，在 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`（linux）改為 cargo 測試清單中的真實 nodeid；CI 的 `regen_lock --check --base` 逐名核准舊名移除。
+
+上述 3 個 rust_only doctor 測試改由新的 `p7_gate:rust-only-doctor-profile-template-fields`（linux）承擔：`scripts/rust/p7_gate.sh` 新增「Rust-only doctor profile template fields」列，以 Rust CLI／daemon 執行 `-m rust_only tests/contract_blackbox/test_cli_mgmt_doctor.py -k test_doctor_profile_template_fields`，`p7_gate_report.py` 列為必要列。

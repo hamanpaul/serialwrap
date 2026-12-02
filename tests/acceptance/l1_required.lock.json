@@ -12072,6 +12072,31 @@
         }
       }
     },
+    "p7_gate:rust-only-doctor-profile-template-fields": {
+      "linux": {
+        "nodeids": [
+          "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload",
+          "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml",
+          "tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized"
+        ],
+        "selector": {
+          "argv": [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-m",
+            "rust_only",
+            "tests/contract_blackbox/test_cli_mgmt_doctor.py",
+            "-k",
+            "test_doctor_profile_template_fields"
+          ],
+          "markexpr": "rust_only",
+          "paths": [
+            "tests/contract_blackbox/test_cli_mgmt_doctor.py"
+          ]
+        }
+      }
+    },
     "p7_gate:win-test-sh-caps-windows-com": {
       "windows": {
         "nodeids": [
