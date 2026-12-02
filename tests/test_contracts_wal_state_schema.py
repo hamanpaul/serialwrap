@@ -492,3 +492,24 @@ def test_state_extra_top_key_rejected() -> None:
     doc["version"] = 1
     with pytest.raises(ValidationError):
         Draft202012Validator(_load_schema(STATE_SCHEMA)).validate(doc)
+
+
+def test_state_session_alias_row_source_bc18() -> None:
+    """BC-18（2026-12-02 擁有者決定）：session alias 列可帶選填 `source`，值以 Rust 實作寫出者為準
+    （`crates/sw-core/src/alias_registry.rs` 的 automatic／session／yaml）；未知值與其他額外欄位仍拒絕。"""
+    from jsonschema import Draft202012Validator, ValidationError
+
+    validator = Draft202012Validator(_load_schema(STATE_SCHEMA))
+    for source in ("automatic", "session", "yaml"):
+        doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+        doc["aliases"]["lab+1"]["source"] = source
+        validator.validate(doc)
+    for bad in ("unknown", 1, None):
+        doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+        doc["aliases"]["lab+1"]["source"] = bad
+        with pytest.raises(ValidationError):
+            validator.validate(doc)
+    doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+    doc["aliases"]["lab+1"]["extra"] = "x"
+    with pytest.raises(ValidationError):
+        validator.validate(doc)
