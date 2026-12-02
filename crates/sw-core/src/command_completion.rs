@@ -117,14 +117,23 @@ impl<'a> CompletionEvaluator<'a> {
                         .filter(|prompt| prompt.start >= echo.after_line);
                 let existing_range = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
                     .filter(|prompt| prompt.start >= echo.after_line);
+                let row_start_prefix_prompt = regex_tail_prompt_prefix_range(
+                    &echo_cleaned,
+                    self.prompt,
+                )
+                    .filter(|prompt| {
+                        prompt.start >= echo.after_line
+                            && !char_slice(&echo_cleaned, prompt.clone())
+                                .trim_end()
+                                .ends_with("=>")
+                    });
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
                     echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
                         prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
                     })
                 });
-                let Some(prompt) = existing_range
-                    .clone()
-                    .or(observed_range.clone())
+                let Some(prompt) = row_start_prefix_prompt
+                    .or(existing_range.clone().or(observed_range.clone()))
                     .or(short_line_prompt.flatten())
                 else {
                     let has_candidate =
@@ -565,6 +574,21 @@ fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usiz
     (matched.start == 0 && matched.end > matched.start).then_some(line_start..len)
 }
 
+/// 只接受尚未換行最後一行的行首 prefix；完整匹配維持 echo 路徑原有的 evidence 規則。
+fn regex_tail_prompt_prefix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
+    let len = cleaned.chars().count();
+    let line_start = cleaned
+        .chars()
+        .enumerate()
+        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
+        .last()
+        .unwrap_or(0);
+    let tail = char_slice(cleaned, line_start..len);
+    let matched = prompt.search(&tail)?;
+    (matched.start == 0 && matched.end > 0 && matched.end < tail.chars().count())
+        .then_some(line_start..len)
+}
+
 /// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。
 /// 這裡只判斷候選存在；前綴含英數時仍交給上層回 Uncertain，不可直接完成或裁切。
 /// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為候選。
@@ -717,10 +741,10 @@ mod tests {
         );
         assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
-            Evaluation::Uncertain {
-                stdout: "first\nroot@prplOS:~# extra".into()
+            Evaluation::Complete {
+                stdout: "first".into()
             },
-            "開放尾行的行首命中是候選，但尾端內容不明時不得裁切"
+            "完整 echo 後的開放尾行從行首命中 prompt prefix 時，以行首作完成邊界"
         );
 
         let unanchored = evaluator("echo x", r"root@t:.*# ");
@@ -1001,10 +1025,10 @@ mod tests {
                 false,
                 false,
             ),
-            Evaluation::Uncertain {
-                stdout: "P7_COM_OK\nroot@prplOS:/# extra".into()
+            Evaluation::Complete {
+                stdout: "P7_COM_OK".into()
             },
-            "完整 echo 後的行首 prefix 是候選，但尾行尚有內容時不得裁切"
+            "完整 echo 後的開放尾行從行首匹配 prompt prefix 時，以行首作完成邊界"
         );
     }
 

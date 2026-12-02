@@ -4914,7 +4914,7 @@ cases:
   source_ref: crates/sw-daemon/tests/cap_windows_com_p7.rs::cap_windows_com__p7_login_ready
   family: WIN
   title: 'Windows 原生 COM：prpl 腳本登入到 READY 後 cmd submit 成功'
-  contract: '08 Task 19（B-06）：peer 收到 bytes 與 WAL TX 逐筆一致，secret 只在 peer 端、不在 WAL。'
+  contract: '08 Task 19（B-06）：peer 收到 bytes 與 WAL TX 逐筆一致，secret 只在 peer 端、不在 WAL。BC-22：prompt_regex 為 root@prplOS 時，完整 echo 後的開放尾行 prefix 以行首作完成邊界。'
   invariants: []
   layer: L1.5
   platforms: [windows]
@@ -4927,11 +4927,14 @@ cases:
   prerequisites: [login_full]
   necessity: required
   issues: []
-  behavior_changes: []
+  behavior_changes: [BC-22]
   destructive: false
   expected: PASS
   sentinel: null
-  evidence: [target/win-test-report/<run_id>.json]
+  evidence:
+    - target/win-test-report/<run_id>.json
+    - 'cargo:sw-core::command_exec::i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue'
+    - 'cargo:sw-core::command_exec::i294_r2_echo_line_start_prefix_prompt_completes_without_rescue'
   implemented_by: 08-slice23-login-events.md
   cross_slice_reason: null
 - case_id: cap-windows-com--p7-quiet-banner-zero-tx

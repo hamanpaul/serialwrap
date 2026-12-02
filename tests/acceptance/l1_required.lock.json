@@ -25373,6 +25373,7 @@
           "cargo:sw-core::command_exec::i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_submit",
           "cargo:sw-core::command_exec::i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue",
           "cargo:sw-core::command_exec::i294_r2_clear_without_evidence_completes_then_reestablishes_from_echo",
+          "cargo:sw-core::command_exec::i294_r2_echo_line_start_prefix_prompt_completes_without_rescue",
           "cargo:sw-core::command_exec::i294_r2_exact_spaced_and_compact_router_arrow_matrix",
           "cargo:sw-core::command_exec::i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue",
           "cargo:sw-core::command_exec::i294_r2_path_arrow_output_never_completes_or_becomes_evidence",
