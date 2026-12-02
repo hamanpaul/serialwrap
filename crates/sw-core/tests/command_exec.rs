@@ -2371,15 +2371,24 @@ fn i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait() {
     entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("外層 deadline 已計算，等待器尚未起算");
+    // 命令自身的完成等待已在 enter hook 之前計入 regex_wait_starts；之後新增的 regex 等待只會是救援鍵的等待。
+    let recovery_waits_before = h.rx.regex_wait_starts_for_test();
 
     h.advance(Duration::from_millis(201));
     h.inject_rx_reader_processed(b"echo OUTER_DEADLINE\r\nOUTER_DEADLINE\r\nroot@t:/# ");
     resume_tx.send(()).expect("釋放等待器入口 barrier");
 
-    // 以救援 TX 的 WAL 作同步點，讓救援等待本身也透過 FakeClock 到期；late prompt 不得被當成
-    // 命令完成或救援回 prompt 的證據。
-    for key in h.timeout_recovery_keys() {
+    // 讓救援等待本身也透過 FakeClock 到期；late prompt 不得被當成命令完成或救援回 prompt 的證據。
+    // 同步點是「救援等待已開始並完成一次檢查」：救援等待在送出救援鍵（WAL TX）之後才以當下 FakeClock
+    // 起算期限，若在起算前推進，期限會落在推進之後而永不到期（rc.1 Windows 高負載下 4/12 重現）。
+    // regex 等待先遞增 starts、起算期限後才遞增 checks，且等待期間每 50 ms 實時重新檢查一次。
+    for (index, key) in h.timeout_recovery_keys().iter().enumerate() {
         wait_tx(&h, key.payload());
+        h.wait_for("救援等待已開始", |h| {
+            h.rx.regex_wait_starts_for_test() > recovery_waits_before + index as u64
+        });
+        let checks = h.rx.regex_wait_checks_for_test();
+        h.wait_for("救援等待已起算期限", |h| h.rx.regex_wait_checks_for_test() > checks);
         h.advance(Duration::from_secs(2));
     }
     let result = h.wait_done(&id);
@@ -10587,6 +10596,9 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     h.dev.on_tx_reply(b"\x03", BANNER);
     h.dev.on_tx_reply(b"\x04", b"\r\nroot@prplOS:~# ");
 
+    // Recover 首鍵等待（shutdown-cancellable regex 等待）起算期限後才遞增 regex_wait_checks；
+    // 推進 FakeClock 前以此為同步點，避免期限在推進之後才起算而永不到期。
+    let recover_regex_checks_before = h.rx.regex_wait_checks_for_test();
     let recover = h.request_async(SessionRequest::Recover {
         timeout_s: 2.0,
         force: false,
@@ -10627,6 +10639,9 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     );
 
     // FakeClock 仍停在原時刻時，Recover 的首鍵等待不會自行逾時；推進後須照常送 Ctrl-D。
+    h.wait_for("Recover 首鍵等待已起算期限", |h| {
+        h.rx.regex_wait_checks_for_test() > recover_regex_checks_before
+    });
     h.advance(Duration::from_secs(2));
     let recovered = recover
         .recv_timeout(Duration::from_secs(5))

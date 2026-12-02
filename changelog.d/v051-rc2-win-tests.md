@@ -15,3 +15,5 @@ issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent l
 handoff 證據目錄改在執行期決定基底：執行期 `CARGO_TARGET_TMPDIR`（本平台絕對路徑）優先，其次為本平台是絕對路徑的編譯期值，否則改用 `std::env::temp_dir()`；交叉建置的 Windows 執行檔不再在 `C:\home\…` 留下目錄。
 
 issue 281 的 alias.list JSON Schema 驗證器改由 `SW_TEST_PYTHON` 指定直譯器（預設 `python3`），先探測能否匯入 jsonschema；不可用時回報「直譯器不可用」，不再誤報為 schema 不符。`win-runner.sh` 轉送 `SW_TEST_PYTHON`（WSL 路徑轉成 Windows 路徑）。
+
+`i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 與 `self_test_during_recover_after_boot_done_is_passive` 推進 FakeClock 前，改以 regex 等待已起算期限（`regex_wait_checks`）為同步點，不再於救援等待起算前推進而永不到期；判準與實時逾時不變。
