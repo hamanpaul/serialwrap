@@ -618,7 +618,7 @@ struct SecretEchoWindow {
     human_last_rx_cr: bool,
     /// writer 尚未回報時已讀到的 RX 行尾數；只供 completion prompt 候選定位。
     human_rx_early_newlines: u32,
-    /// 等待 prompt regex 判定的非 secret 行；不進任何外部 sink。
+    /// 等待 prompt regex 判定的行，或已命中 prompt 後用來檢查尾隨空白；不進任何外部 sink。
     human_prompt_candidate: Vec<u8>,
     human_prompt_candidate_closed: bool,
     human_prompt_seen: bool,
@@ -2408,12 +2408,27 @@ impl RxShared {
         now: Instant,
         prompt_regex: Option<&PyRegex>,
     ) -> MaskedRxChunk {
+        const PROMPT_CANDIDATE_MAX: usize = 4096;
         let mut rx_window = Vec::with_capacity(data.len());
+        let prompt_candidate_matches = |candidate: &[u8]| {
+            std::str::from_utf8(candidate)
+                .ok()
+                .map(clean_text)
+                .is_some_and(|candidate| {
+                    prompt_regex.is_some_and(|prompt| {
+                        prompt.search(&candidate).is_some_and(|matched| {
+                            matched.start == 0 && matched.end == candidate.chars().count()
+                        })
+                    })
+                })
+        };
         if state
             .human_window_deadline
             .is_some_and(|deadline| now >= deadline)
         {
-            rx_window.resize(state.human_prompt_candidate.len(), b'*');
+            if !state.human_prompt_seen {
+                rx_window.resize(state.human_prompt_candidate.len(), b'*');
+            }
             state.human_prompt_candidate.clear();
             state.human_prompt_candidate_closed = true;
             state.human_prompt_seen = false;
@@ -2456,6 +2471,11 @@ impl RxShared {
                         state.human_prompt_candidate.clear();
                         state.human_prompt_candidate_closed = true;
                     }
+                    state.human_prompt_candidate.clear();
+                    if !state.human_prompt_seen {
+                        // 非 prompt 行仍完全遮罩，但不阻止後續行成為完成判定候選。
+                        state.human_prompt_candidate_closed = false;
+                    }
                     rx_window.push(byte);
                 }
                 b'\n' => {
@@ -2491,6 +2511,11 @@ impl RxShared {
                         state.human_prompt_candidate.clear();
                         state.human_prompt_candidate_closed = true;
                     }
+                    state.human_prompt_candidate.clear();
+                    if !state.human_prompt_seen {
+                        // 非 prompt 行仍完全遮罩，但不阻止後續行成為完成判定候選。
+                        state.human_prompt_candidate_closed = false;
+                    }
                     rx_window.push(byte);
                 }
                 _ => {
@@ -2502,7 +2527,6 @@ impl RxShared {
                             >= 1 + u32::from(state.human_rx_resync_extra_newline);
                     visible.push(if active { b'*' } else { byte });
                     if candidate_eligible {
-                        const PROMPT_CANDIDATE_MAX: usize = 4096;
                         if state.human_prompt_candidate.len() < PROMPT_CANDIDATE_MAX {
                             state.human_prompt_candidate.push(byte);
                         } else {
@@ -2517,19 +2541,10 @@ impl RxShared {
                             rx_window.push(b'*');
                         }
 
-                        let candidate_text = std::str::from_utf8(&state.human_prompt_candidate).ok();
-                        let cleaned_candidate = candidate_text.map(clean_text);
-                        let prompt_matched = cleaned_candidate.as_deref().is_some_and(|candidate| {
-                            prompt_regex.is_some_and(|prompt| {
-                                prompt.search(candidate).is_some_and(|matched| {
-                                    matched.start == 0
-                                        && matched.end == candidate.chars().count()
-                                })
-                            })
-                        });
+                        let prompt_matched =
+                            prompt_candidate_matches(&state.human_prompt_candidate);
                         if prompt_matched {
                             rx_window.extend_from_slice(&state.human_prompt_candidate);
-                            state.human_prompt_candidate.clear();
                             state.human_prompt_candidate_closed = true;
                             state.human_prompt_seen = true;
                             if !state.human_input_open {
@@ -2538,6 +2553,7 @@ impl RxShared {
                                 state.human_rx_resync_extra_newline = false;
                                 state.human_window_deadline = None;
                                 state.human_rx_early_newlines = 0;
+                                state.human_prompt_candidate.clear();
                                 state.human_prompt_candidate_closed = false;
                                 state.human_prompt_seen = false;
                             }
@@ -2547,7 +2563,29 @@ impl RxShared {
                             // 候選尚未判定；只保留於 reader 內存，命中後只交給完成判定窗口。
                         }
                     } else {
-                        rx_window.push(if active { b'*' } else { byte });
+                        let preserve_prompt_tail = state.human_prompt_seen
+                            && !state.human_prompt_candidate.is_empty()
+                            && state.human_prompt_candidate.len() < PROMPT_CANDIDATE_MAX
+                            && matches!(byte, b' ' | b'\t');
+                        let preserve_prompt_tail = if preserve_prompt_tail {
+                            state.human_prompt_candidate.push(byte);
+                            if prompt_candidate_matches(&state.human_prompt_candidate) {
+                                true
+                            } else {
+                                state.human_prompt_candidate.clear();
+                                false
+                            }
+                        } else {
+                            if state.human_prompt_seen {
+                                state.human_prompt_candidate.clear();
+                            }
+                            false
+                        };
+                        rx_window.push(if active && !preserve_prompt_tail {
+                            b'*'
+                        } else {
+                            byte
+                        });
                     }
                 }
             }

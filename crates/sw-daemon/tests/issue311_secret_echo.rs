@@ -2441,6 +2441,22 @@ fn build_issue312_human_rig_with_options(
     timeout_s: u64,
     observers: Vec<Arc<dyn RxObserver>>,
 ) -> Issue312HumanRig {
+    build_issue312_human_rig_with_prompt_regex(
+        ready,
+        unlock_prompt,
+        timeout_s,
+        observers,
+        "(?m)^root@t:/# ",
+    )
+}
+
+fn build_issue312_human_rig_with_prompt_regex(
+    ready: bool,
+    unlock_prompt: bool,
+    timeout_s: u64,
+    observers: Vec<Arc<dyn RxObserver>>,
+    prompt_regex: &str,
+) -> Issue312HumanRig {
     let event = event_rig();
     let log_dir = tempfile::tempdir().expect("agent log 目錄");
     let prompt_field = if unlock_prompt {
@@ -2449,7 +2465,7 @@ fn build_issue312_human_rig_with_options(
         "    password_regex: 'Password:'\n"
     };
     let profile = format!(
-        "profiles:\n  t:\n    platform: {}\n    prompt_regex: '(?m)^root@t:/# '\n{}    timeout_s: {timeout_s}.0\ndefaults:\n  log_dir: '{}'\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n",
+        "profiles:\n  t:\n    platform: {}\n    prompt_regex: '{prompt_regex}'\n{}    timeout_s: {timeout_s}.0\ndefaults:\n  log_dir: '{}'\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n",
         if ready { "shell" } else { "passthrough" },
         prompt_field,
         log_dir.path().display()
@@ -3449,6 +3465,163 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
         &["vim"],
         &[&raw_console, &line_console],
         &log_path,
+    );
+}
+
+fn issue312_assert_forced_prompt_before_writer_report(
+    prompt_regex: &str,
+    password_reply: &'static [u8],
+    password_reply_tail: &'static [u8],
+    agent_reply: &'static [u8],
+    label: &str,
+) {
+    let rig = build_issue312_human_rig_with_prompt_regex(
+        true,
+        false,
+        30,
+        Vec::new(),
+        prompt_regex,
+    );
+    let log_path = start_log(&rig.service);
+    issue312_set_event_probes(&rig, &["vim"]);
+    let (raw_id, raw_console) = issue312_attach_console(&rig);
+    let (line_id, line_console) = issue312_attach_console(&rig);
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    rig.device.clear_replies();
+
+    let rx_before_prompt = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"\r\nPassword: ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_prompt + b"\r\nPassword: ".len(),
+        "reader 收到受控交錯測試的 password prompt",
+    );
+    issue312_wait_console_prompt(&line_console, b"Password: ");
+
+    let expected_password_reply_len = password_reply.len();
+    let password_reply = password_reply.to_vec();
+    rig.device.on_tx_match("^vim$", Box::new(move |_| password_reply.clone()));
+    rig.device
+        .script_write(vec![FakeWriteStep::BlockForever]);
+    let _release_block = Issue312ReleaseBlockOnDrop(rig.device.clone());
+    let tx_start = rig.device.tx_len();
+    let rx_start = rig.device.rx_bytes_read();
+    line_console.push_input(b"vim\r");
+    rig.device.wait_blocked();
+    issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "writer 已送出密碼行並停在回報前");
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + expected_password_reply_len,
+        label,
+    );
+    if !password_reply_tail.is_empty() {
+        let tail_rx_start = rig.device.rx_bytes_read();
+        rig.device.push_rx(password_reply_tail);
+        wait_controlled_rx(
+            &rig.device,
+            tail_rx_start + password_reply_tail.len(),
+            "reader 已處理 writer 回報前的後續 prompt 尾隨空白 chunk",
+        );
+    }
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+
+    let agent_reply = agent_reply.to_vec();
+    rig.device
+        .on_tx_match("^agent-after-312$", Box::new(move |_| agent_reply.clone()));
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
+    );
+    assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{submitted:?}");
+    let cmd_id = submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("後續 agent command cmd_id")
+        .to_string();
+
+    rig.device.release_block();
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    support::wait_until_within(
+        "完成判定所需 prompt 應在 30 秒期限前完成後續 agent command",
+        Duration::from_secs(3),
+        || {
+            let state = rig
+                .service
+                .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+            matches!(
+                state
+                    .get("command")
+                    .and_then(|row| row.get("status"))
+                    .and_then(PyValue::as_str),
+                Some("done")
+            )
+        },
+    );
+    let completed = rig
+        .service
+        .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+    let command = match completed.get("command") {
+        Some(PyValue::Dict(command)) => command,
+        other => panic!("完成的 command record: {other:?}"),
+    };
+    assert_eq!(command.get("status"), Some(&PyValue::from("done")), "{command:?}");
+    assert!(
+        matches!(command.get("error_code"), None | Some(PyValue::Null)),
+        "prompt 完成不得記為 timeout：{command:?}"
+    );
+    issue312_wait_tx(
+        &rig.device,
+        tx_start + b"vim\nagent-after-312\n".len(),
+        "完成 prompt 後已送出排隊中的 agent command",
+    );
+    issue312_assert_secret_wal(&rig, "vim", &line_id, b"\n");
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+}
+
+#[test]
+fn issue312_line_buffer_bcm_prompt_trailing_space_before_writer_report_completes() {
+    issue312_assert_forced_prompt_before_writer_report(
+        r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
+        b"vim\r\nrouter> ",
+        b"",
+        b"agent-after-312\r\nrouter> ",
+        "BCM 尾隨空白 prompt 已在 writer 回報前由 reader 處理",
+    );
+}
+
+#[test]
+fn issue312_line_buffer_prompt_after_intermediate_line_before_writer_report_completes() {
+    issue312_assert_forced_prompt_before_writer_report(
+        "(?m)^root@t:/# ",
+        b"vim\r\nWelcome\r\nroot@t:/# ",
+        b"",
+        b"agent-after-312\r\nroot@t:/# ",
+        "一般輸出行後的 prompt 已在 writer 回報前由 reader 處理",
+    );
+}
+
+#[test]
+fn issue312_line_buffer_bcm_prompt_trailing_space_next_chunk_completes() {
+    issue312_assert_forced_prompt_before_writer_report(
+        r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
+        b"vim\r\nrouter>",
+        b" ",
+        b"agent-after-312\r\nrouter> ",
+        "BCM prompt 尾隨空白在後續 RX chunk 到達",
     );
 }
 
