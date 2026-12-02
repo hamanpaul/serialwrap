@@ -4167,6 +4167,7 @@ struct I281YamlAliasLifecycle {
     alias: String,
     keys: BTreeSet<String>,
     source: Option<String>,
+    prior_alias_active: Option<bool>,
     dynamic_alias: Option<String>,
     pinned_alias: Option<String>,
     pinned_profile: Option<String>,
@@ -4187,6 +4188,19 @@ fn i281_yaml_alias_lifecycle(alias: &str) -> I281YamlAliasLifecycle {
 
     let yaml_session = rig.session("COM0").expect("YAML COM0 session");
     let yaml_session_id = s(&yaml_session, "session_id").to_string();
+    let prior_alias = "prior-workbench";
+    rig.clock.set_wall_us(2_000_000);
+    let first = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_session_id}","alias":"{prior_alias}"}}"#),
+    );
+    assert_eq!(
+        first.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "第一次 YAML target alias.set 應成功：{}",
+        j(&first)
+    );
+    rig.clock.set_wall_us(1_000_000);
     let changed = rig.call(
         "alias.set",
         &format!(r#"{{"session_id":"{yaml_session_id}","alias":"{alias}"}}"#),
@@ -4210,6 +4224,11 @@ fn i281_yaml_alias_lifecycle(alias: &str) -> I281YamlAliasLifecycle {
         .get("source")
         .and_then(PyValue::as_str)
         .map(str::to_string);
+    let prior_alias_active = persisted
+        .aliases
+        .get(prior_alias)
+        .and_then(|row| row.get("active"))
+        .and_then(PyValue::as_bool);
 
     let dynamic = i281_restart(rig, i281_dynamic_spec());
     wait_until("dynamic 重啟後 COM0 session", || {
@@ -4250,6 +4269,7 @@ fn i281_yaml_alias_lifecycle(alias: &str) -> I281YamlAliasLifecycle {
         alias: alias.to_string(),
         keys,
         source,
+        prior_alias_active,
         dynamic_alias,
         pinned_alias,
         pinned_profile,
@@ -4387,6 +4407,11 @@ fn issue281_yaml_alias_set_is_custom_across_dynamic_and_pin_restarts() {
             outcome.source.as_deref(),
             Some("session"),
             "YAML alias.set 應持久化 source:session；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.prior_alias_active,
+            Some(false),
+            "較早的 YAML session alias claim 應保留但停用；{outcome:?}"
         );
         assert!(
             outcome.selector_ok,

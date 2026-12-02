@@ -205,9 +205,9 @@ impl AliasRegistry {
         self.set_for_session_with_source(sid, alias, SOURCE_YAML, now_iso);
     }
 
-    /// 寫入 YAML target 上由使用者設定的 session alias，明確保存其來源。
+    /// 寫入 YAML target 上由使用者設定的 session alias，停用同一 session 的舊自訂列並保留歷史列。
     pub fn set_custom_for_yaml_session(&mut self, sid: &str, alias: &str, now_iso: &str) {
-        self.set_for_session_with_source(sid, alias, SOURCE_SESSION, now_iso);
+        self.set_custom_for_session(sid, alias, None, now_iso);
     }
 
     /// `assign_by_id(by_id, alias, profile)`：`{"device_by_id", "updated_at"}`，profile 為真值時加 `"profile"`。

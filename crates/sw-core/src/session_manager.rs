@@ -1208,13 +1208,9 @@ fn alias_set_plan(
     let original_registry = registry.clone();
     if source == "yaml-target" {
         registry.set_custom_for_yaml_session(sid, requested_alias, now_iso);
-        let row = registry
-            .dump()
-            .shift_remove(requested_alias)
-            .unwrap_or_default();
         return (
             requested_alias.to_string(),
-            vec![(requested_alias.to_string(), row)],
+            changed_alias_rows(&original_registry, &registry),
         );
     }
 
