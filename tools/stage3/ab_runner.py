@@ -193,6 +193,15 @@ class _SideProgress:
     suite_entered: bool = False
     findings_collected: bool = False
     release_cause_seq: int | None = None
+    release_match_paths_attempted: bool = False
+    snapshot_attempted: bool = False
+    verify_released_attempted: bool = False
+    cleanup_attempted: bool = False
+    post_bundle_tree_attempted: bool = False
+    post_runtime_tree_attempted: bool = False
+    release_result_recorded: bool = False
+    finalized: bool = False
+    finish_owned: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         if self.identity_violations is None:
@@ -314,7 +323,7 @@ def _emit_exception(
     else:
         verdict = "INFRA_ERROR"
         reason = exc.code if harness_reason and isinstance(exc, HarnessError) else general_reason
-        stop = "run_only" if general_stop == "none" else general_stop
+        stop = "none" if general_stop in {"none", "round_only"} else general_stop
         event_reason_use = reason_use
     event = state.journal.emit(
         point, kind="exception", round=round, side=side, attempt=attempt,
@@ -335,7 +344,7 @@ def _emit_candidate(
     round: int | None = None,
     side: str | None = None,
     attempt: int = 1,
-    stop: str = "run_only",
+    stop: str = "none",
     reason_use: str = "run_only",
     kind: str = "value",
     cause_seq: int | None = None,
@@ -403,23 +412,17 @@ def _harness_identity() -> HarnessIdentity:
     if os.name == "nt":
         return HarnessIdentity(platform="nt", euid=None, cap_eff=None)
 
-    try:
-        euid = os.geteuid()
-        if isinstance(euid, bool) or not isinstance(euid, int) or euid < 0:
-            euid = None
-    except (AttributeError, OSError, TypeError, ValueError):
+    euid = os.geteuid()
+    if isinstance(euid, bool) or not isinstance(euid, int) or euid < 0:
         euid = None
 
     cap_eff: int | None = None
-    try:
-        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
-            if line.startswith("CapEff:"):
-                raw = line.partition(":")[2].strip()
-                if re.fullmatch(r"[0-9A-Fa-f]+", raw):
-                    cap_eff = int(raw, 16)
-                break
-    except (OSError, UnicodeError, ValueError):
-        cap_eff = None
+    for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+        if line.startswith("CapEff:"):
+            raw = line.partition(":")[2].strip()
+            if re.fullmatch(r"[0-9A-Fa-f]+", raw):
+                cap_eff = int(raw, 16)
+            break
     return HarnessIdentity(platform="posix", euid=euid, cap_eff=cap_eff)
 
 
@@ -439,50 +442,102 @@ def run_ab(
     """依單一追加事件序列執行 Stage 3 L1.5 的 A/B。"""
     root = Path(repo_root).resolve()
     manifest = ab_manifest.load_manifest(Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map)
-    requested = Path(out_dir)
-    output = requested.resolve()
-    if os.path.lexists(str(requested)):
+    try:
+        requested = Path(out_dir)
+        output = requested.resolve()
+        already_exists = os.path.lexists(str(requested))
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            raise
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(exc).__name__}") from exc
+    if already_exists:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
     if output == root or root in output.parents:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄必須位於 repo_root 之外")
+
+    # 在安全目錄建立前完成報告路徑與 journal 配置，避免 SECURED 後仍有未保護的建構步驟。
+    report_path = output / "ab-report.json"
+    state = _RunState.create()
 
     # ALLOCATED：mkdir 已成功。SECURED：以同一 inode 的 lstat 證明目錄、擁有者與權限。
     try:
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
     except FileExistsError as exc:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在") from exc
-    except OSError as exc:
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"無法建立輸出目錄：{type(exc).__name__}") from exc
-    chmod_error: BaseException | None = None
-    try:
-        allocated = output.lstat()
-        if os.name == "posix":
-            try:
-                output.chmod(0o700)
-            except BaseException as exc:
-                chmod_error = exc
-        secured = output.lstat()
-        safe = (
-            stat.S_ISDIR(secured.st_mode)
-            and not stat.S_ISLNK(secured.st_mode)
-            and allocated.st_dev == secured.st_dev
-            and allocated.st_ino == secured.st_ino
-        )
-        if os.name == "posix":
-            safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
-        if not safe:
-            raise OSError("security metadata mismatch")
     except BaseException as exc:
-        # 未能證明 SECURED 時，絕不在目錄內寫任何內容。
+        if not isinstance(exc, Exception):
+            raise
         raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(exc).__name__}") from exc
 
-    report_path = output / "ab-report.json"
-    state = _RunState.create()
-    if chmod_error is not None:
-        _emit_exception(state, "out_dir.chmod", chmod_error,
-                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
-                        reason_use="run_only")
-        state.notes.append("out_dir chmod failed; verified metadata permits report finalization")
+    chmod_error: BaseException | None = None
+    allocated = None
+    secured = None
+    security_error: BaseException | None = None
+    non_general_seen: list[BaseException] = []
+    try:
+        allocated = output.lstat()
+    except BaseException as exc:
+        security_error = exc
+        if not isinstance(exc, Exception):
+            non_general_seen.append(exc)
+
+    if allocated is not None and os.name == "posix":
+        try:
+            output.chmod(0o700)
+        except BaseException as exc:
+            chmod_error = exc
+            if security_error is None:
+                security_error = exc
+            if not isinstance(exc, Exception):
+                non_general_seen.append(exc)
+    if allocated is not None:
+        try:
+            secured = output.lstat()
+        except BaseException as exc:
+            if security_error is None:
+                security_error = exc
+            if not isinstance(exc, Exception):
+                non_general_seen.append(exc)
+
+    safe = False
+    if allocated is not None and secured is not None:
+        try:
+            safe = (
+                stat.S_ISDIR(secured.st_mode)
+                and not stat.S_ISLNK(secured.st_mode)
+                and allocated.st_dev == secured.st_dev
+                and allocated.st_ino == secured.st_ino
+            )
+            if os.name == "posix":
+                safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
+        except BaseException as exc:
+            safe = False
+            if security_error is None:
+                security_error = exc
+            if not isinstance(exc, Exception):
+                non_general_seen.append(exc)
+
+    if not safe:
+        # 只移除本次建立且仍是同一個空目錄；不接觸任何其他路徑。
+        if allocated is not None:
+            try:
+                current = output.lstat()
+                same_directory = (
+                    stat.S_ISDIR(current.st_mode)
+                    and not stat.S_ISLNK(current.st_mode)
+                    and current.st_dev == allocated.st_dev
+                    and current.st_ino == allocated.st_ino
+                )
+                if same_directory:
+                    output.rmdir()
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    non_general_seen.append(exc)
+        if non_general_seen:
+            raise non_general_seen[0]
+        cause = security_error or OSError("security metadata mismatch")
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(cause).__name__}") from cause
+
     base_env: dict[str, str] = {}
     started_at = ""
     finished_at = ""
@@ -492,45 +547,69 @@ def run_ab(
     trees: dict[str, dict[str, str]] = {}
     stage3_context: dict[str, Any] | None = None
     selected_probe = probe
-    orders = [("A", "B")]
-    if manifest.reverify.enabled:
-        orders.append(("B", "A"))
+    planned_orders: tuple[tuple[str, str], ...] = ()
 
     try:
-        try:
-            started_at = _timestamp(now)
-        except BaseException as exc:
-            _emit_exception(state, "run.started_at", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                            general_stop="block_sides", reason_use="run_only")
-            started_at = jsonio.utc_now_iso()
-        base_env = dict(os.environ)
-        ok, value, _ = _call_dependency(
-            state, "run.context_copy", _copy_candidate_context, manifest, output, state.notes,
+        if chmod_error is not None:
+            _emit_exception(state, "out_dir.chmod", chmod_error,
+                            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                            reason_use="run_only")
+            state.notes.append("out_dir chmod failed; verified metadata permits report finalization")
+
+        orders = [("A", "B")]
+        if manifest.reverify.enabled:
+            orders.append(("B", "A"))
+        planned_orders = tuple(orders)
+
+        ok, started, _ = _call_dependency(
+            state, "run.started_at", _timestamp, now,
             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
         )
         if ok:
-            stage3_context = value
-            if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
+            started_at = started
+        else:
+            fallback_ok, fallback, _ = _call_dependency(
+                state, "run.started_at_fallback", jsonio.utc_now_iso,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+            )
+            started_at = fallback if fallback_ok else ""
+        base_env = dict(os.environ)
+        ok, value, _ = _call_dependency(
+            state, "run.context_copy", _copy_and_verify_candidate_context, manifest, output, state.notes,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+        )
+        if ok:
+            stage3_context, context_copy_complete = value
+            if manifest.candidate_context is not None and not context_copy_complete:
                 _emit_candidate(state, "run.context_copy", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
                                 stop="block_sides")
 
-        if manifest.layer in {"l2", "l3"}:
+        if state.journal.stop_run:
+            pass
+        elif manifest.layer in {"l2", "l3"}:
             state.notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")
             _emit_candidate(state, "run.layer_guard", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                             stop="block_sides")
         else:
             ok, identity, _ = _call_dependency(
-                state, "run.harness_identity", _safe_harness_identity,
+                state, "run.harness_identity", _harness_identity,
                 general_reason="HARNESS_RELEASE_UNCONFIRMED", general_stop="block_sides",
             )
             identity_allowed = False
             if ok:
-                identity_doc = _identity_report(identity)
-                identity_allowed = _harness_is_allowed(identity)
+                projection_ok, projected_identity, _ = _call_dependency(
+                    state, "run.identity_projection", _project_harness_identity, identity,
+                    general_reason="HARNESS_RELEASE_UNCONFIRMED", general_stop="block_sides",
+                )
+                if projection_ok:
+                    identity_doc, identity_allowed = projected_identity
+                else:
+                    identity_allowed = False
                 if not identity_allowed:
                     state.notes.append("harness identity is root, privileged, or unavailable")
-                    _emit_candidate(state, "run.harness_identity", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                                    stop="block_sides")
+                    if projection_ok:
+                        _emit_candidate(state, "run.harness_identity", "INFRA_ERROR",
+                                        "HARNESS_RELEASE_UNCONFIRMED", stop="block_sides")
 
             if identity_allowed:
                 ok, ticks, _ = _call_dependency(
@@ -572,13 +651,15 @@ def run_ab(
                     ok = False
                     violations = []
                 if ok and not state.journal.block_sides:
-                    for side in manifest.sides:
+                    for side_index, side in enumerate(manifest.sides, start=1):
                         ok_tree, bundle, _ = _call_dependency(
                             state, "run.bundle_tree", ab_manifest.bundle_tree_sha256, side.bundle_dir,
+                            attempt=side_index,
                             general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
                         )
                         ok_runtime, runtime, _ = _call_dependency(
                             state, "run.runtime_tree", ab_manifest.runtime_tree_sha256, side.bundle_dir,
+                            attempt=side_index,
                             general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
                         )
                         if not ok_tree or not ok_runtime:
@@ -622,7 +703,7 @@ def run_ab(
                             break
                     # Wrapper-style runner failure is captured at its return boundary.
                     _emit_observation(state, "runner.run_side_call", round=round_number, side=label)
-                    if side_result.abort_code is not None:
+                    if state.journal.block_sides or state.journal.stop_run:
                         break
 
                 this_sides = [state.sides[(round_number, label)].result()
@@ -638,86 +719,146 @@ def run_ab(
                         tuple(_unique([*round_progress.notes, "aborted after product failure"]
                                       if local and local.verdict == "FAIL" else round_progress.notes)),
                     )
-                    # Round summaries are projections of the journal and run-owned side state.
-                    state.notes.extend([])
-                    continue_after_round = False
                 else:
-                    continue_after_round = True
-                    round_result = _compare_round(
-                        manifest, round_progress, this_sides, state, root, output, trusted_pair_map,
-                    )
+                    try:
+                        with _event_scope(round_number, None, "round.projection", 1):
+                            round_result = _compare_round(
+                                manifest, round_progress, this_sides, state, root, output, trusted_pair_map,
+                            )
+                    except BaseException as exc:
+                        _emit_exception(
+                            state, "round.projection", exc, round=round_number,
+                            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                            reason_use="run_only",
+                        )
+                        round_result = RoundResult(
+                            round_number, order, round_progress.diff,
+                            "ABORTED" if isinstance(exc, KeyboardInterrupt) else "INFRA_ERROR",
+                            "HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt)
+                            else "HARNESS_SUITE_INFRA_ERROR", tuple(round_progress.notes or ()),
+                        )
                     round_progress.result = round_result
                 # Store the projection on the run object for final result/report compatibility.
                 if state.journal.stop_run:
                     break
                 if state.journal.block_sides:
                     break
-                # A round-only comparison failure permits the planned next round.
-                del continue_after_round
     except BaseException as exc:
         _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
                         general_stop="stop_run", reason_use="run_only")
         state.notes.append(f"A/B 執行器例外：{type(exc).__name__}")
 
-    round_results = [item.result for item in state.rounds if item.result is not None]
-    # Inventory is an event-bearing dependency. An exception or missing required output is run-only.
-    try:
-        ok, inventory, _ = _call_dependency(
-            state, "run.output_inventory", _output_files, output, state.notes,
-            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-            kwargs={"required_paths": _required_output_paths(manifest, state.side_results(), output)},
-        )
-        files, inventory_error = inventory if ok else ([], True)
-        if ok and inventory_error:
-            _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
-        if not ok:
-            state.notes.append("附件列冊未完成：output inventory failed")
-    except BaseException as exc:
-        _emit_exception(state, "run.output_inventory", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                        general_stop="none", reason_use="run_only")
-        state.notes.append(f"附件列冊未完成：{type(exc).__name__}")
+    # _run_side owns a finally, and the run-owned registry is the last repair path if
+    # a T6 instruction interrupted that finally before every owned step was attempted.
+    for progress in list(state.sides.values()):
+        finish_owned = progress.finish_owned
+        if progress.instance is None or progress.finalized or finish_owned is None:
+            continue
+        try:
+            finish_owned()
+        except BaseException as exc:
+            _emit_exception(state, "run.finish_owned_side", exc, round=progress.round,
+                            side=progress.label, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                            general_stop="block_sides", reason_use="round_abort")
+
+    if not state.journal.block_sides and not state.journal.stop_run:
+        explained_rounds = {
+            event.get("round") for event in state.journal.events
+            if event.get("round") is not None and event.get("verdict") in VERDICT_PRECEDENCE
+        }
+        missing_rounds = [number for number in range(1, len(planned_orders) + 1)
+                          if number not in explained_rounds]
+        if missing_rounds:
+            _emit_candidate(state, "run.run_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="none", reason_use="run_only", kind="derived")
+            state.notes.append("planned round has no recorded completion or failure event")
+
+    round_results_ok, projected_round_results, _ = _call_dependency(
+        state, "run.round_results_projection", _project_round_results, state.rounds,
+        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+    )
+    round_results = projected_round_results if round_results_ok else []
+
+    def inventory() -> tuple[list[dict[str, str]], bool]:
+        required = _required_output_paths(manifest, state.side_results(), output)
+        return _output_files(output, state.notes, required_paths=required)
+
+    inventory_ok, inventory_result, inventory_event = _call_dependency(
+        state, "run.output_inventory", inventory,
+        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+    )
+    if inventory_ok:
+        files, inventory_error = inventory_result
+        if inventory_error:
+            _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="none", reason_use="run_only")
+    else:
+        exc = inventory_result
         files, inventory_error = [], True
+        state.notes.append(f"附件列冊未完成：{type(exc).__name__}")
+        if not isinstance(exc, Exception):
+            _emit_candidate(
+                state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                stop="none", reason_use="run_only", kind="derived",
+                cause_seq=inventory_event["seq"] if inventory_event is not None else None,
+            )
     if inventory_error and not any("output file inventory" in note for note in state.notes):
         state.notes.append("output file inventory incomplete")
 
-    try:
-        finished_at = _timestamp(now)
-    except BaseException as exc:
-        _emit_exception(state, "run.finished_at", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                        general_stop="none", reason_use="run_only")
-        finished_at = jsonio.utc_now_iso()
+    finished_ok, finished_at, _ = _call_dependency(
+        state, "run.finished_at", _timestamp, now,
+        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+    )
+    if not finished_ok:
+        fallback_ok, fallback, _ = _call_dependency(
+            state, "run.finished_at_fallback", jsonio.utc_now_iso,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+        )
+        finished_at = fallback if fallback_ok else started_at
 
     report_written = False
     report_failure: BaseException | None = None
     result: AbRunResult | None = None
-    report_point = "run.report_build"
     for report_attempt in (1, 2):
+        report_point = "run.result_reduce"
         try:
             with _event_scope(None, None, "run.result_reduce", report_attempt):
-                decision = _final_result(state.journal.events)
+                decision = _final_result(state.journal.events, planned_orders)
             _emit_observation(state, "run.result_reduce", attempt=report_attempt)
         except BaseException as exc:
             _emit_exception(state, "run.result_reduce", exc, attempt=report_attempt,
                             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                             reason_use="run_only")
-            decision = _reduce_events(state.journal.events)
-        report_kwargs = dict(
-            product_failures=state.product_failures,
-            baseline_failures=state.baseline_failures,
-            unverified_failures=state.unverified_failures,
-            safety_violations=state.safety_violations,
-            safety_findings=state.safety_findings,
-            files=files,
-            verdict=decision.verdict,
-            reason_code=decision.reason_code,
-            started_at=started_at,
-            finished_at=finished_at,
-            tool_revision=tool_revision,
-            not_before=not_before,
-            harness_identity=identity_doc,
-            notes=state.notes,
-        )
+            try:
+                with _event_scope(None, None, "run.result_reduce_fallback", report_attempt):
+                    decision = _reduce_events(state.journal.events, planned_orders=planned_orders)
+            except BaseException as fallback_exc:
+                _emit_exception(state, "run.result_reduce_fallback", fallback_exc,
+                                attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                general_stop="none", reason_use="run_only")
+                report_failure = fallback_exc
+                if report_attempt == 1:
+                    continue
+                break
+
+        report_point = "run.report_build"
         try:
+            report_kwargs = dict(
+                product_failures=state.product_failures,
+                baseline_failures=state.baseline_failures,
+                unverified_failures=state.unverified_failures,
+                safety_violations=state.safety_violations,
+                safety_findings=state.safety_findings,
+                files=files,
+                verdict=decision.verdict,
+                reason_code=decision.reason_code,
+                started_at=started_at,
+                finished_at=finished_at,
+                tool_revision=tool_revision,
+                not_before=not_before,
+                harness_identity=identity_doc,
+                notes=state.notes,
+            )
             with _event_scope(None, None, "run.report_build", report_attempt):
                 report = _build_report(
                     manifest, trees, stage3_context, state.side_results(), round_results,
@@ -729,16 +870,16 @@ def run_ab(
             report_point = "run.report_dumps"
             with _event_scope(None, None, "run.report_dumps", report_attempt):
                 serialized = jsonio.dumps_report(report)
-            _emit_observation(state, "run.report_dumps", attempt=report_attempt)
-            # Include the build/dump return records in the serialized document.
-            report["events"] = state.journal.public_events()
-            result = AbRunResult(
-                decision.verdict, decision.reason_code, manifest.source_sha256,
-                tuple(state.side_results()), tuple(round_results), report_path,
-            )
+            report_point = "run.result_projection"
+            with _event_scope(None, None, report_point, report_attempt):
+                result = AbRunResult(
+                    decision.verdict, decision.reason_code, manifest.source_sha256,
+                    tuple(state.side_results()), tuple(round_results), report_path,
+                )
+            _emit_observation(state, report_point, attempt=report_attempt)
             report_point = "run.report_atomic_write"
             with _event_scope(None, None, "run.report_atomic_write", report_attempt):
-                jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
+                jsonio.atomic_write_text(report_path, serialized)
             report_written = True
             break
         except BaseException as exc:
@@ -771,12 +912,21 @@ def _decision_report(decision: _Decision) -> dict[str, Any]:
             "winner_seq": decision.winner_seq, "reason_seq": decision.reason_seq}
 
 
-def _final_result(events: list[dict[str, Any]]) -> _Decision:
+def _project_round_results(rounds: list[_RoundProgress]) -> list[RoundResult]:
+    """把已完成的輪進度投影成報告與結果介面使用的 RoundResult 清單。"""
+    return [item.result for item in rounds if item.result is not None]
+
+
+def _final_result(
+    events: list[dict[str, Any]], planned_orders: tuple[tuple[str, str], ...] | None = None,
+) -> _Decision:
     """以完整事件序列計算決策。"""
-    return _reduce_events(events)
+    return _reduce_events(events, planned_orders=planned_orders)
 
 
-def _reduce_events(events: list[dict[str, Any]]) -> _Decision:
+def _reduce_events(
+    events: list[dict[str, Any]], *, planned_orders: tuple[tuple[str, str], ...] | None = None,
+) -> _Decision:
     candidates = [event for event in events if event.get("verdict") in VERDICT_PRECEDENCE]
     if not candidates:
         # An explicit synthetic candidate prevents an empty event journal from looking like PASS.
@@ -786,6 +936,16 @@ def _reduce_events(events: list[dict[str, Any]]) -> _Decision:
     verdict = winner["verdict"]
     reason_code = winner.get("reason_code")
     reason_seq = winner["seq"]
+    if verdict == "PASS" and planned_orders is not None:
+        pass_rounds = {
+            event.get("round") for event in events
+            if event.get("point") == "round.combine"
+            and event.get("verdict") == "PASS"
+            and event.get("_reason_use") == "round_combine"
+        }
+        expected_rounds = set(range(1, len(planned_orders) + 1))
+        if not expected_rounds <= pass_rounds:
+            raise ValueError("planned round lacks a completed PASS comparison")
     if verdict == "FAIL":
         same_round = [event for event in events if event.get("round") == winner.get("round")]
         aborts = [event for event in same_round if event.get("_reason_use") == "round_abort"]
@@ -861,16 +1021,25 @@ def _compare_round(
     if not ok:
         return _round_error_result(progress, state, None)
     progress.diff = diff
-    # Product failures returned by T7 are diagnostics; the combine event is the decision source.
+    # Preserve every trusted T7 FAIL before entering the later combine dependency.
     def collect_product_failures() -> list[dict[str, Any]]:
         rows = ab_verdict.collect_product_failures(manifest.layer, diff=diff, registered=registered)
         for row in rows:
             side = row.get("side")
-            if side in {"a", "b"}:
-                _append_finding(state.product_failures, {
-                    **row, "round": round_number,
-                    "report_ref": f"r{round_number}-{side.upper()}/report",
-                })
+            # T7 的 product_failures 契約只列 B；A 的失敗屬 baseline_failures，
+            # 由 combine 依既有 BASELINE_INVALID 優先規則處理，不轉成產品 FAIL。
+            if side != "b":
+                continue
+            recorded = _append_finding(state.product_failures, {
+                **row, "round": round_number,
+                "report_ref": f"r{round_number}-B/report",
+            })
+            if recorded:
+                _emit_candidate(
+                    state, "round.collect_product_failures", "FAIL", None,
+                    round=round_number, side="B", stop="none",
+                    reason_use="finding", kind="finding",
+                )
         return rows
 
     ok, _rows, _ = call("round.collect_product_failures", "collect_product_failures",
@@ -934,203 +1103,275 @@ def _run_side(
             reason_use="round_abort" if stop in {"block_sides", "stop_run"} else "run_only",
             harness_reason=harness_reason, side_progress=progress, kwargs=kwargs,
         )
+        if point in {
+            "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
+            "side.post_bundle_tree", "side.post_runtime_tree",
+        } and event is not None:
+            progress.release_cause_seq = event["seq"]
         if not ok:
             exc = value
             if point in {
                 "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
                 "side.post_bundle_tree", "side.post_runtime_tree",
             }:
-                progress.release_cause_seq = event["seq"] if event is not None else None
                 if isinstance(exc, HarnessError):
                     progress.release_error = exc.detail or str(exc)
                 else:
-                    progress.release_error = f"{point} failed: {type(exc).__name__}: {exc}"
-            code = (exc.code if harness_reason and isinstance(exc, HarnessError) else
-                    "HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt) else
-                    "HARNESS_SUITE_INFRA_ERROR" if not isinstance(exc, Exception) else reason)
-            progress.abort(code, f"{point} raised {type(exc).__name__}")
+                    progress.release_error = f"{point} failed: {type(exc).__name__}"
         return ok, value
 
-    ok, started = dependency("side.started_at", "started_at", _timestamp, now,
-                             reason="HARNESS_SUITE_INFRA_ERROR")
-    if ok:
-        progress.started_at = started
-    else:
-        progress.started_at = jsonio.utc_now_iso()
+    def finish_owned() -> None:
+        instance = progress.instance
+        if instance is None or progress.finalized:
+            return
 
-    ok, violations = dependency(
-        "side.verify_frozen", "verify_frozen", ab_manifest.verify_frozen, manifest,
-        reason="HARNESS_MANIFEST_DRIFT", kwargs={"repo_root": repo_root, "run": run,
-        "tool_revision": tool_revision, "trusted_pair_map": trusted_pair_map},
-    )
-    if ok and violations:
-        reason = "HARNESS_MANIFEST_DRIFT"
-        _emit_candidate(state, "side.verify_frozen", "INFRA_ERROR", reason, round=round_number,
-                        side=label, stop="block_sides", reason_use="round_abort", side_progress=progress)
-        progress.abort(reason, "; ".join(_text(item) for item in violations))
+        match_paths = None
+        if not progress.release_match_paths_attempted:
+            progress.release_match_paths_attempted = True
 
-    if not progress.abort_code:
-        ok, bundle = dependency("side.pre_bundle_tree", "pre_bundle_tree",
-                                ab_manifest.bundle_tree_sha256, side.bundle_dir,
-                                reason="HARNESS_MANIFEST_DRIFT")
-        ok2, runtime = dependency("side.pre_runtime_tree", "pre_runtime_tree",
-                                  ab_manifest.runtime_tree_sha256, side.bundle_dir,
-                                  reason="HARNESS_MANIFEST_DRIFT")
-        if ok and ok2 and {"bundle_tree_sha256": bundle, "runtime_tree_sha256": runtime} != trees.get(label):
-            _emit_candidate(state, "side.pre_bundle_tree", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                            round=round_number, side=label, stop="block_sides",
-                            reason_use="round_abort", side_progress=progress)
-            progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
+            def normalized_match_paths():
+                raw_paths = suites.release_match_paths(manifest, side)
+                return tuple(os.path.realpath(value) for value in raw_paths)
 
-    if not progress.abort_code:
-        ok, instance = dependency(
-            "side.fresh_instance", "fresh_instance", dut_state.fresh_instance,
-            manifest, side, reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True,
-            kwargs={"round": round_number, "base_dir": out_dir, "base_env": base_env},
-        )
-        if ok:
-            progress.instance = instance
-            progress.report_dir = instance.report_dir
-    instance = progress.instance
-
-    if instance is not None and not progress.abort_code:
-        ok, violations = dependency(
-            "side.verify_clean", "verify_clean", dut_state.verify_clean,
-            manifest, instance, side, reason="HARNESS_DUT_NOT_CLEAN",
-            harness_reason=True, kwargs={"run": run, "clock": clock, "sleep": sleep},
-        )
-        if ok:
-            progress.clean_violations = list(violations)
-            if violations:
-                _emit_candidate(state, "side.verify_clean", "INFRA_ERROR", "HARNESS_DUT_NOT_CLEAN",
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", side_progress=progress)
-                progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(violations))
-
-    if instance is not None and not progress.abort_code:
-        progress.suite_entered = True
-        ok, suite_run = dependency(
-            "side.suite", "suite", suites.run_side, manifest, side, instance,
-            reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
-            kwargs={"run": run, "spawn": spawn, "now": now,
-            "probe": probe, "not_before": not_before, "clock": clock},
-        )
-        if ok:
-            progress.suite = suite_run
-            progress.notes.extend(suite_run.notes)
-            if suite_run.status == "INFRA_ERROR":
-                code = _suite_error_code(suite_run)
-                _emit_candidate(state, "side.suite_status", "INFRA_ERROR", code,
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", side_progress=progress)
-                progress.abort(code, "; ".join(suite_run.notes))
-            elif suite_run.status not in {"PASS", "FAIL"}:
-                _emit_candidate(state, "side.suite_status", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", side_progress=progress)
-                progress.abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")
-            else:
-                _emit_observation(state, "side.suite_status", round=round_number, side=label)
-            ok, identity_violations = dependency(
-                "side.verify_identity", "verify_identity", suites.verify_run_identity,
-                manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
-                kwargs={"expected_trees": trees[label]},
+            match_ok, match_paths = dependency(
+                "side.release_match_paths", "release_match_paths", normalized_match_paths,
+                reason="HARNESS_RELEASE_UNCONFIRMED",
             )
-            if ok:
-                progress.identity_violations = list(identity_violations)
-                progress.identity_verified = not identity_violations
-                if identity_violations:
-                    _emit_candidate(state, "side.verify_identity", "INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH",
-                                    round=round_number, side=label, stop="block_sides",
-                                    reason_use="round_abort", side_progress=progress)
-                    progress.abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
-    if progress.suite_entered:
-        # suite 未回傳時，仍只讀實際已落盤來源；身分尚未核實，來源只能進 unverified。
-        _collect_findings(state, progress, required_case_ids, out_dir)
+            if not match_ok:
+                match_paths = None
+                progress.snapshot_attempted = True
+                progress.release_error = progress.release_error or "release match paths unavailable"
 
-    if instance is not None:
-        # Release snapshot, verification and cleanup always run, including after a stop latch.
-        try:
-            match_paths_ok, match_paths = dependency(
-                "side.release_match_paths", "release_match_paths", suites.release_match_paths,
-                manifest, side, reason="HARNESS_RELEASE_UNCONFIRMED",
+        if match_paths is not None and not progress.snapshot_attempted:
+            progress.snapshot_attempted = True
+
+            def snapshot_endpoints():
+                endpoint_path = Path(instance.report_dir) / suites.REPORT_ENDPOINTS
+                return release_check.snapshot_from_endpoints(
+                    endpoint_path, manifest.release, match_paths=match_paths,
+                    clock=clock, not_before=not_before,
+                )
+
+            snapshot_ok, snapshot = dependency(
+                "side.snapshot", "snapshot", snapshot_endpoints,
+                reason="HARNESS_RELEASE_UNCONFIRMED",
             )
-            if match_paths_ok:
-                ok, snapshot = dependency(
-                    "side.snapshot", "snapshot", release_check.snapshot_from_endpoints,
-                    instance.report_dir / suites.REPORT_ENDPOINTS, manifest.release,
-                    reason="HARNESS_RELEASE_UNCONFIRMED",
-                    kwargs={"match_paths": tuple(os.path.realpath(value) for value in match_paths),
-                    "clock": clock, "not_before": not_before},
-                )
-                if ok:
-                    progress.pre_stop = snapshot
-            elif progress.release_error is None:
-                progress.release_error = "release match paths unavailable"
+            if snapshot_ok:
+                progress.pre_stop = snapshot
 
-            if progress.pre_stop is not None:
-                ok, release_result = dependency(
-                    "side.verify_released", "verify_released", release_check.verify_released,
-                    progress.pre_stop, manifest.release, reason="HARNESS_RELEASE_UNCONFIRMED",
-                    kwargs={"probe": probe, "clock": clock, "sleep": sleep},
+        if progress.pre_stop is not None and not progress.verify_released_attempted:
+            progress.verify_released_attempted = True
+            release_ok, release_result = dependency(
+                "side.verify_released", "verify_released", release_check.verify_released,
+                progress.pre_stop, manifest.release, reason="HARNESS_RELEASE_UNCONFIRMED",
+                kwargs={"probe": probe, "clock": clock, "sleep": sleep},
+            )
+            if release_ok:
+                progress.release = release_result
+
+        if progress.release is None or not progress.release.released:
+            if progress.release_error is None and progress.release is None:
+                progress.release_error = "release snapshot or verification unavailable"
+            if progress.release is None:
+                progress.release = _failed_release()
+            if not progress.release_result_recorded:
+                normal_false = progress.pre_stop is not None and progress.verify_released_attempted \
+                    and progress.release is not None and progress.release_error is None
+                _emit_candidate(
+                    state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                    side_progress=progress, kind="value" if normal_false else "derived",
+                    cause_seq=None if normal_false else progress.release_cause_seq,
                 )
-                if ok:
-                    progress.release = release_result
-            if progress.release is None or not progress.release.released:
-                if progress.release_error is None and progress.release is None:
-                    progress.release_error = "release snapshot or verification unavailable"
-                progress.release = progress.release or _failed_release()
-                _emit_candidate(state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", side_progress=progress,
-                                cause_seq=progress.release_cause_seq, kind="derived")
-                progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
+                progress.release_result_recorded = True
+            progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
+        elif not progress.release_result_recorded:
+            _emit_observation(state, "side.release_result", round=round_number, side=label)
+            progress.release_result_recorded = True
+
+        if not progress.cleanup_attempted:
+            progress.cleanup_attempted = True
+            cleanup_ok, cleanup = dependency(
+                "side.cleanup", "cleanup", dut_state.cleanup_instance, instance,
+                reason="HARNESS_RELEASE_UNCONFIRMED",
+            )
+            if cleanup_ok:
+                progress.cleanup_violations = list(cleanup)
+                if cleanup:
+                    _emit_candidate(
+                        state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                        side_progress=progress,
+                    )
+                    progress.abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup))
             else:
-                _emit_observation(state, "side.release_result", round=round_number, side=label)
-        except BaseException as exc:
-            # The dependency already emits the exception event. Synthesize the required failed release result.
-            progress.release_error = f"release check failed: {type(exc).__name__}"
-            progress.release = _failed_release()
-            if progress.abort_code is None:
-                progress.abort("HARNESS_RELEASE_UNCONFIRMED", progress.release_error)
+                exc = cleanup
+                progress.cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
+                _emit_candidate(
+                    state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                    cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
+                )
 
-        ok, cleanup = dependency("side.cleanup", "cleanup", dut_state.cleanup_instance, instance,
-                                 reason="HARNESS_RELEASE_UNCONFIRMED")
-        if ok:
-            progress.cleanup_violations = list(cleanup)
-            if cleanup:
-                progress.abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup))
-                _emit_candidate(state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", cause_seq=progress.release_cause_seq,
-                                side_progress=progress, kind="derived")
-        else:
-            exc = cleanup
-            progress.cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
-            _emit_candidate(state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                            round=round_number, side=label, stop="block_sides",
-                            reason_use="round_abort", cause_seq=progress.release_cause_seq,
-                            side_progress=progress, kind="derived")
-        for point, function in (("side.post_bundle_tree", ab_manifest.bundle_tree_sha256),
-                                ("side.post_runtime_tree", ab_manifest.runtime_tree_sha256)):
-            ok, current = dependency(point, point, function, side.bundle_dir,
-                                     reason="HARNESS_MANIFEST_DRIFT")
-            if ok:
-                key = "bundle_tree_sha256" if point.endswith("bundle_tree") else "runtime_tree_sha256"
+        post_steps = (
+            ("side.post_bundle_tree", ab_manifest.bundle_tree_sha256, "bundle_tree_sha256",
+             "post_bundle_tree_attempted"),
+            ("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256",
+             "post_runtime_tree_attempted"),
+        )
+        for point, function, key, attempted_attr in post_steps:
+            if getattr(progress, attempted_attr):
+                continue
+            setattr(progress, attempted_attr, True)
+            tree_ok, current = dependency(point, point, function, side.bundle_dir,
+                                          reason="HARNESS_MANIFEST_DRIFT")
+            if tree_ok:
                 if current != trees.get(label, {}).get(key):
-                    _emit_candidate(state, point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                                    round=round_number, side=label, stop="block_sides",
-                                    reason_use="round_abort", side_progress=progress)
+                    _emit_candidate(
+                        state, point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                        side_progress=progress,
+                    )
                     progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed during side")
             elif not isinstance(current, Exception):
-                _emit_candidate(state, f"{point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                                round=round_number, side=label, stop="block_sides",
-                                reason_use="round_abort", cause_seq=progress.release_cause_seq,
-                                kind="derived", side_progress=progress)
+                _emit_candidate(
+                    state, f"{point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                    cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
+                )
 
-    ok, finished = dependency("side.finished_at", "finished_at", _timestamp, now,
-                              reason="HARNESS_SUITE_INFRA_ERROR", stop="none")
-    progress.finished_at = finished if ok else progress.started_at
+        progress.finalized = (
+            progress.release_match_paths_attempted and progress.snapshot_attempted
+            and progress.cleanup_attempted and progress.post_bundle_tree_attempted
+            and progress.post_runtime_tree_attempted
+        )
+
+    progress.finish_owned = finish_owned
+
+    started_ok = False
+    try:
+        started_ok, started = dependency("side.started_at", "started_at", _timestamp, now,
+                                         reason="HARNESS_SUITE_INFRA_ERROR")
+        progress.started_at = started if started_ok else ""
+
+        if not state.journal.block_sides and not state.journal.stop_run:
+            ok, violations = dependency(
+                "side.verify_frozen", "verify_frozen", ab_manifest.verify_frozen, manifest,
+                reason="HARNESS_MANIFEST_DRIFT", kwargs={"repo_root": repo_root, "run": run,
+                "tool_revision": tool_revision, "trusted_pair_map": trusted_pair_map},
+            )
+            if ok and violations:
+                reason = "HARNESS_MANIFEST_DRIFT"
+                _emit_candidate(state, "side.verify_frozen", "INFRA_ERROR", reason, round=round_number,
+                                side=label, stop="block_sides", reason_use="round_abort", side_progress=progress)
+                progress.abort(reason, "; ".join(_text(item) for item in violations))
+
+        if not state.journal.block_sides and not state.journal.stop_run:
+            ok, bundle = dependency("side.pre_bundle_tree", "pre_bundle_tree",
+                                    ab_manifest.bundle_tree_sha256, side.bundle_dir,
+                                    reason="HARNESS_MANIFEST_DRIFT")
+            ok2, runtime = dependency("side.pre_runtime_tree", "pre_runtime_tree",
+                                      ab_manifest.runtime_tree_sha256, side.bundle_dir,
+                                      reason="HARNESS_MANIFEST_DRIFT")
+            if ok and ok2 and {"bundle_tree_sha256": bundle, "runtime_tree_sha256": runtime} != trees.get(label):
+                _emit_candidate(state, "side.pre_bundle_tree", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                                round=round_number, side=label, stop="block_sides",
+                                reason_use="round_abort", side_progress=progress)
+                progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
+
+        if not state.journal.block_sides and not state.journal.stop_run:
+            ok, instance = dependency(
+                "side.fresh_instance", "fresh_instance", dut_state.fresh_instance,
+                manifest, side, reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True,
+                kwargs={"round": round_number, "base_dir": out_dir, "base_env": base_env},
+            )
+            if ok:
+                progress.instance = instance
+                progress.report_dir = instance.report_dir
+
+        instance = progress.instance
+        if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
+            ok, violations = dependency(
+                "side.verify_clean", "verify_clean", dut_state.verify_clean,
+                manifest, instance, side, reason="HARNESS_DUT_NOT_CLEAN",
+                harness_reason=True, kwargs={"run": run, "clock": clock, "sleep": sleep},
+            )
+            if ok:
+                progress.clean_violations = list(violations)
+                if violations:
+                    _emit_candidate(state, "side.verify_clean", "INFRA_ERROR", "HARNESS_DUT_NOT_CLEAN",
+                                    round=round_number, side=label, stop="block_sides",
+                                    reason_use="round_abort", side_progress=progress)
+                    progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(violations))
+
+        if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
+            progress.suite_entered = True
+            ok, suite_run = dependency(
+                "side.suite", "suite", suites.run_side, manifest, side, instance,
+                reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
+                kwargs={"run": run, "spawn": spawn, "now": now,
+                "probe": probe, "not_before": not_before, "clock": clock},
+            )
+            if ok:
+                progress.suite = suite_run
+                progress.notes.extend(suite_run.notes)
+                if suite_run.status == "INFRA_ERROR":
+                    code = _suite_error_code(suite_run)
+                    _emit_candidate(state, "side.suite_status", "INFRA_ERROR", code,
+                                    round=round_number, side=label, stop="block_sides",
+                                    reason_use="round_abort", side_progress=progress)
+                    progress.abort(code, "; ".join(suite_run.notes))
+                elif suite_run.status not in {"PASS", "FAIL"}:
+                    _emit_candidate(state, "side.suite_status", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                                    round=round_number, side=label, stop="block_sides",
+                                    reason_use="round_abort", side_progress=progress)
+                    progress.abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")
+                else:
+                    _emit_observation(state, "side.suite_status", round=round_number, side=label)
+                if not state.journal.stop_run:
+                    identity_ok, identity_violations = dependency(
+                        "side.verify_identity", "verify_identity", suites.verify_run_identity,
+                        manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
+                        kwargs={"expected_trees": trees[label]},
+                    )
+                    if identity_ok:
+                        progress.identity_violations = list(identity_violations)
+                        progress.identity_verified = not identity_violations
+                        if identity_violations:
+                            _emit_candidate(state, "side.verify_identity", "INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH",
+                                            round=round_number, side=label, stop="block_sides",
+                                            reason_use="round_abort", side_progress=progress)
+                            progress.abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
+
+        if progress.suite_entered:
+            try:
+                with _event_scope(round_number, label, "side.collect_findings_projection", 1):
+                    _collect_findings(state, progress, required_case_ids, out_dir)
+            except BaseException as exc:
+                non_general = not isinstance(exc, Exception)
+                _emit_exception(
+                    state, "side.collect_findings_projection", exc, round=round_number, side=label,
+                    general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
+                    reason_use="round_abort" if non_general else "run_only", side_progress=progress,
+                )
+    finally:
+        try:
+            finish_owned()
+        except BaseException as exc:
+            _emit_exception(
+                state, "side.finish_owned", exc, round=round_number, side=label,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                reason_use="round_abort", side_progress=progress,
+            )
+
+    if state.journal.stop_run or not started_ok:
+        progress.finished_at = progress.started_at
+    else:
+        finished_ok, finished = dependency(
+            "side.finished_at", "finished_at", _timestamp, now,
+            reason="HARNESS_SUITE_INFRA_ERROR", stop="block_sides",
+        )
+        progress.finished_at = finished if finished_ok else progress.started_at
     return progress.result()
 
 
@@ -1148,7 +1389,6 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
                 non_general = not isinstance(exc, Exception)
                 reason = ("HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt) else
                           "HARNESS_SUITE_INFRA_ERROR" if non_general else "HARNESS_COMPARATOR_ERROR")
-                stop = "stop_run" if non_general else "none"
                 _emit_exception(state, "side.collect_findings", exc, round=progress.round,
                                 side=progress.label, attempt=attempt,
                                 general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
@@ -1233,13 +1473,15 @@ def _has_product_failure(
             or any(row.get("round") == round_number for row in safety_findings))
 
 
-def _append_finding(target: list[dict[str, Any]], row: Mapping[str, Any]) -> None:
+def _append_finding(target: list[dict[str, Any]], row: Mapping[str, Any]) -> bool:
     key = (row.get("side"), row.get("case"), row.get("source_ref"), row.get("round"))
     if not any(
         (item.get("side"), item.get("case"), item.get("source_ref"), item.get("round")) == key
         for item in target
     ):
         target.append(dict(row))
+        return True
+    return False
 
 
 def _build_report(
@@ -1520,18 +1762,25 @@ def _copy_candidate_context(
     if not source.is_absolute():
         source = manifest.repo_root / source
     target = out_dir / "stage3-context.json"
-    try:
-        data = source.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if digest != frozen.sha256:
-            notes.append("candidate context changed after manifest load")
-            return {"sha256": frozen.sha256, "context": _jsonable(document)}
-        with target.open("xb") as stream:
-            stream.write(data)
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != frozen.sha256:
+        notes.append("candidate context changed after manifest load")
         return {"sha256": frozen.sha256, "context": _jsonable(document)}
-    except (OSError, RuntimeError, ValueError) as exc:
-        notes.append(f"candidate context copy failed: {type(exc).__name__}")
-        return {"sha256": frozen.sha256, "context": _jsonable(document)}
+    with target.open("xb") as stream:
+        stream.write(data)
+    return {"sha256": frozen.sha256, "context": _jsonable(document)}
+
+
+def _copy_and_verify_candidate_context(
+    manifest: AbManifest,
+    out_dir: Path,
+    notes: list[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """在 context_copy 接點內完成複製與必要檔案查驗，讓兩者共用例外邊界。"""
+    context = _copy_candidate_context(manifest, out_dir, notes)
+    complete = manifest.candidate_context is None or (out_dir / "stage3-context.json").is_file()
+    return context, complete
 
 
 def _tool_revision(run: Runner, repo_root: Path) -> str | None:
@@ -1559,16 +1808,6 @@ def _harness_is_allowed(identity: HarnessIdentity) -> bool:
     return identity.euid != 0 and not (identity.cap_eff & _CAP_SYS_ADMIN)
 
 
-def _safe_harness_identity() -> HarnessIdentity:
-    try:
-        identity = _harness_identity()
-    except Exception:
-        return HarnessIdentity(platform="posix", euid=None, cap_eff=None)
-    if not isinstance(identity, HarnessIdentity):
-        return HarnessIdentity(platform="posix", euid=None, cap_eff=None)
-    return identity
-
-
 def _identity_report(identity: HarnessIdentity) -> dict[str, Any]:
     return {
         "platform": identity.platform,
@@ -1576,6 +1815,11 @@ def _identity_report(identity: HarnessIdentity) -> dict[str, Any]:
         "euid": identity.euid,
         "cap_eff": identity.cap_eff,
     }
+
+
+def _project_harness_identity(identity: HarnessIdentity) -> tuple[dict[str, Any], bool]:
+    """在受保護的前置接點內完成身分報告與執行閘門投影。"""
+    return _identity_report(identity), _harness_is_allowed(identity)
 
 
 def _classify_frozen_violation(violation: str) -> str:
@@ -1609,10 +1853,7 @@ def _failed_release() -> ReleaseResult:
 
 
 def _file_digest(path: Path) -> str | None:
-    try:
-        return jsonio.sha256_file(path)
-    except OSError:
-        return None
+    return jsonio.sha256_file(path)
 
 
 def _timestamp(now: Callable[[], str]) -> str:
@@ -1629,16 +1870,6 @@ def _text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
-
-
-def _append_exception_detail(exc: BaseException, detail: str) -> None:
-    """可用時以 note 附加診斷，不修改原始例外的型別與參數。"""
-    try:
-        add_note = getattr(exc, "add_note", None)
-        if callable(add_note):
-            add_note(detail)
-    except BaseException:
-        pass
 
 
 def _jsonable(value: Any) -> Any:

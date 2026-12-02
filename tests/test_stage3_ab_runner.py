@@ -19,6 +19,7 @@ import json
 import os
 import stat
 import itertools
+from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ import pytest
 
 import fakes_suites
 import stage3_fakes as fakes
-from tools.stage3 import ab_diff, ab_manifest, release_check, suites
+from tools.stage3 import ab_diff, ab_manifest, ab_verdict, release_check, suites
 from tools.stage3 import ab_runner
 from tools.stage3.reason_codes import HarnessError
 
@@ -119,12 +120,20 @@ _ORACLE_RANK = {name: index for index, name in enumerate(
 
 def expected_decision(spec_events, planned_orders=()):
     """測試側獨立參考判定；只讀宣告事件，不引用產品 reducer 或 verdict 表。"""
-    del planned_orders  # 規格中的輪完成事實以顯式 combine 事件表示。
     candidates = [event for event in spec_events if event["verdict"] is not None]
     if not candidates:
         raise ValueError("預期事件必須包含顯式判定候選")
     winner = min(candidates, key=lambda event: (_ORACLE_RANK[event["verdict"]], event["seq"]))
     stop = any(event["stop"] in {"block_sides", "stop_run"} for event in spec_events)
+    if winner["verdict"] == "PASS" and planned_orders:
+        completed = {
+            event["round"] for event in spec_events
+            if event.get("point") == "round.combine"
+            and event["use"] == "round_combine"
+            and event["verdict"] == "PASS"
+        }
+        if not set(range(1, len(planned_orders) + 1)) <= completed:
+            raise ValueError("planned round lacks a completed PASS comparison")
     if winner["verdict"] != "FAIL":
         return (winner["verdict"], winner["reason_code"], winner["seq"], winner["seq"], stop)
 
@@ -146,9 +155,33 @@ def expected_decision(spec_events, planned_orders=()):
     return ("FAIL", None, winner["seq"], winner["seq"], stop)
 
 
-def _oracle_event(seq, verdict, reason_code=None, *, round=None, use="run_only", stop="none"):
-    return {"seq": seq, "verdict": verdict, "reason_code": reason_code, "round": round,
-            "use": use, "stop": stop}
+def _oracle_event(seq, verdict, reason_code=None, *, round=None, use="run_only", stop="none",
+                  point=None, side=None, kind="value", attempt=1, cause_seq=None,
+                  exception_type=None):
+    return {"seq": seq, "kind": kind, "point": point, "round": round, "side": side,
+            "attempt": attempt, "verdict": verdict, "reason_code": reason_code,
+            "stop": stop, "cause_seq": cause_seq, "use": use,
+            "exception_type": exception_type}
+
+
+def _product_reducer_input(spec_events):
+    """把手寫 oracle 事件轉成 reducer 公開接受的事件列；不參與 oracle 推導。"""
+    return [{
+        "seq": event["seq"], "kind": event["kind"], "point": event["point"],
+        "round": event["round"], "side": event["side"], "attempt": event["attempt"],
+        "verdict": event["verdict"], "reason_code": event["reason_code"],
+        "stop": event["stop"], "cause_seq": event["cause_seq"],
+        "_reason_use": event["use"],
+    } for event in spec_events]
+
+
+def _assert_product_matches_oracle(spec_events, planned_orders=()):
+    expected = expected_decision(spec_events, planned_orders)
+    # 這裡只把產品 reducer 當受測對象；上方 oracle 完全獨立手寫。
+    reducer = getattr(ab_runner, "_reduce_events")
+    actual = reducer(_product_reducer_input(spec_events), planned_orders=planned_orders or None)
+    assert (actual.verdict, actual.reason_code, actual.winner_seq, actual.reason_seq) == expected[:4]
+    return expected
 
 
 def _assert_candidate_events(report, expected):
@@ -158,6 +191,93 @@ def _assert_candidate_events(report, expected):
         for event in report["events"] if event["verdict"] is not None
     ]
     assert actual == expected, f"宣告候選與事件紀錄不一致：expected={expected!r}, actual={actual!r}"
+
+
+def _assert_public_events_match_oracle(report, expected_events, planned_orders=()):
+    """只用手寫 oracle 事件檢查完整候選序列與公開 decision 投影。"""
+    actual = [event for event in report["events"] if event["verdict"] is not None]
+    actual_rank = {event["seq"]: index for index, event in enumerate(actual, start=1)}
+    expected_rows = []
+    for index, event in enumerate(expected_events, start=1):
+        expected_rows.append({**event, "seq": index})
+    actual_rows = []
+    for event in actual:
+        actual_rows.append({
+            "point": event["point"], "round": event["round"], "side": event["side"],
+            "kind": event["kind"], "verdict": event["verdict"],
+            "reason_code": event["reason_code"], "stop": event["stop"],
+            "attempt": event["attempt"],
+            "cause_seq": actual_rank.get(event["cause_seq"]) if event["cause_seq"] is not None else None,
+            "exception_type": event["exception_type"],
+        })
+    expected_public = [{
+        "point": event["point"], "round": event["round"], "side": event["side"],
+        "kind": event["kind"], "verdict": event["verdict"],
+        "reason_code": event["reason_code"], "stop": event["stop"],
+        "attempt": event["attempt"], "cause_seq": event["cause_seq"],
+        "exception_type": event.get("exception_type"),
+    } for event in expected_rows]
+    assert actual_rows == expected_public, (
+        f"產品候選序列不符手寫接點規則：expected={expected_public!r}, actual={actual_rows!r}"
+    )
+
+    expected = expected_decision(expected_events, planned_orders)
+    decision = report["decision"]
+    actual_winner = actual_rank.get(decision["winner_seq"])
+    actual_reason = actual_rank.get(decision["reason_seq"])
+    assert (report["verdict"], report["reason_code"], actual_winner, actual_reason) == expected[:4]
+    assert (decision["verdict"], decision["reason_code"], actual_winner, actual_reason) == expected[:4]
+    return expected
+
+
+def _assert_run_journal_matches_oracle(journal, expected_events, planned_orders=()):
+    """無報告出口以執行時 journal 驗事件；由產品 reducer 重放後再與獨立 oracle 比較。"""
+    product = ab_runner._reduce_events(journal, planned_orders=planned_orders or None)
+    report = {
+        "events": [
+            {key: event[key] for key in (
+                "seq", "kind", "point", "round", "side", "attempt", "verdict",
+                "reason_code", "stop", "cause_seq", "exception_type", "exit_code",
+            ) if key in event}
+            for event in journal
+        ],
+        "verdict": product.verdict,
+        "reason_code": product.reason_code,
+        "decision": {
+            "verdict": product.verdict,
+            "reason_code": product.reason_code,
+            "winner_seq": product.winner_seq,
+            "reason_seq": product.reason_seq,
+        },
+    }
+    return _assert_public_events_match_oracle(report, expected_events, planned_orders)
+
+
+def _assert_a_release_status_and_event_order(report):
+    a_side = next(side for side in report["sides"] if side["label"] == "A")
+    assert a_side["release"]["released"] is False
+    assert any(check["name"] == "leaked_daemon" and check["status"] == "held"
+               for check in a_side["release"]["checks"])
+    assert not any(side["label"] == "B" for side in report["sides"])
+
+    suite = [event for event in report["events"] if event["side"] == "A"
+             and event["point"] == "side.suite_status" and event["verdict"] == "INFRA_ERROR"
+             and event["reason_code"] == "HARNESS_SUITE_INFRA_ERROR"]
+    release = [event for event in report["events"] if event["side"] == "A"
+               and event["point"] == "side.release_result" and event["verdict"] == "INFRA_ERROR"
+               and event["reason_code"] == "HARNESS_RELEASE_UNCONFIRMED"]
+    assert len(suite) == len(release) == 1
+    assert suite[0]["stop"] == release[0]["stop"] == "block_sides"
+    assert suite[0]["seq"] < release[0]["seq"]
+    assert not any(event["side"] == "B" for event in report["events"])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1,
+                      side="A", point="side.suite_status", kind="value", use="round_abort",
+                      stop="block_sides"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1,
+                      side="A", point="side.release_result", kind="value", use="round_abort",
+                      stop="block_sides"),
+    ], planned_orders=(("A", "B"),))
 
 
 def test_expected_decision_has_hand_written_golden_vectors():
@@ -185,15 +305,28 @@ def test_expected_decision_has_hand_written_golden_vectors():
     ]
     for events, expected in cases:
         assert expected_decision(events) == expected
+        assert _assert_product_matches_oracle(events) == expected
 
 
 def test_expected_decision_is_order_and_grouping_independent_for_finite_event_set():
-    alphabet = (
-        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, use="run_only"),
-        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1,
+    """固定金標集合窮舉每個子集、所有輸入排列、分組切點與重複合併；不做隨機抽樣。
+
+    每組事件同時交給獨立 oracle 與產品 _reduce_events，兩輪 PASS 完成事實固定在每次輸入。
+    """
+    planned = (("A", "B"), ("B", "A"))
+    required_pass_facts = (
+        _oracle_event(1, "PASS", None, round=1, use="round_combine",
+                      point="round.combine", kind="decision"),
+        _oracle_event(2, "PASS", None, round=2, use="round_combine",
+                      point="round.combine", kind="decision"),
+    )
+    optional = (
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, use="run_only"),
+        _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1,
                       use="round_abort", stop="block_sides"),
-        _oracle_event(3, "FAIL", None, round=1, use="finding"),
-        _oracle_event(4, "PASS", None, round=2, use="round_combine"),
+        _oracle_event(5, "FAIL", None, round=1, use="finding"),
+        _oracle_event(6, "BASELINE_INVALID", "HARNESS_BASELINE_INVALID", round=2,
+                      use="round_combine", point="round.combine", kind="decision"),
     )
     def join(left, right):
         merged = {}
@@ -206,11 +339,13 @@ def test_expected_decision_is_order_and_grouping_independent_for_finite_event_se
     with pytest.raises(ValueError, match="必須包含顯式判定候選"):
         expected_decision(())
 
-    for length in range(1, len(alphabet) + 1):
-        for selected in itertools.combinations(alphabet, length):
-            expected = expected_decision(selected, planned_orders=((1, "A", "B"), (2, "B", "A")))
-            for traversal in itertools.permutations(selected):
-                assert expected_decision(traversal) == expected
+    for length in range(0, len(optional) + 1):
+        for selected in itertools.combinations(optional, length):
+            events = (*required_pass_facts, *selected)
+            expected = expected_decision(events, planned)
+            for traversal in itertools.permutations(events):
+                assert expected_decision(traversal, planned) == expected
+                _assert_product_matches_oracle(traversal, planned)
                 for cuts in itertools.product((False, True), repeat=len(traversal) - 1):
                     groups, current = [], []
                     for index, event in enumerate(traversal):
@@ -221,8 +356,24 @@ def test_expected_decision_is_order_and_grouping_independent_for_finite_event_se
                     combined = []
                     for group in groups:
                         combined = join(combined, group)
-                    assert expected_decision(combined) == expected
-                    assert expected_decision(join(combined, combined)) == expected
+                    assert expected_decision(combined, planned) == expected
+                    duplicated = join(combined, combined)
+                    assert expected_decision(duplicated, planned) == expected
+                    _assert_product_matches_oracle(combined, planned)
+                    _assert_product_matches_oracle(duplicated, planned)
+
+
+def test_expected_decision_and_product_reducer_require_all_planned_pass_rounds():
+    planned = (("A", "B"), ("B", "A"))
+    incomplete = [_oracle_event(1, "PASS", round=1, use="round_combine",
+                                point="round.combine", kind="decision")]
+    with pytest.raises(ValueError, match="planned round lacks a completed PASS comparison"):
+        expected_decision(incomplete, planned)
+    with pytest.raises(ValueError, match="planned round lacks a completed PASS comparison"):
+        getattr(ab_runner, "_reduce_events")(_product_reducer_input(incomplete), planned_orders=planned)
+    complete = [*incomplete, _oracle_event(2, "PASS", round=2, use="round_combine",
+                                           point="round.combine", kind="decision")]
+    assert _assert_product_matches_oracle(complete, planned)[:2] == ("PASS", None)
 
 
 def test_ab_env_template_clones_isolate_files_and_mutable_fake_state(tmp_path):
@@ -263,12 +414,11 @@ def test_b_not_started_when_a_release_unconfirmed(tmp_path):
     env = _env(tmp_path)
     probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(env.a_daemon_pid,)]})
     res = _run(tmp_path, env, probe)
-    assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
     sides = [call["side"] for call in _functest(env)]
     assert sides and set(sides) == {"A"}
     report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
-    assert report["verdict"] == "INFRA_ERROR"
-    assert report["sides"][0]["release"]["released"] is False
+    _assert_a_release_status_and_event_order(report)
 
 
 def test_both_sides_on_default_python_rejected(tmp_path):
@@ -815,6 +965,7 @@ def test_out_dir_mkdir_failure_has_no_report(tmp_path, monkeypatch):
     with pytest.raises(HarnessError) as excinfo:
         _run(tmp_path, env)
     assert excinfo.value.code == "HARNESS_MANIFEST_INVALID"
+    assert excinfo.value.detail == "out_dir not secured: OSError"
     assert not output.exists()
     assert not env.recorded()
 
@@ -858,6 +1009,41 @@ def test_out_dir_chmod_failure_with_verified_security_enters_reported_infra(tmp_
                for event in report["events"])
 
 
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
+def test_out_dir_chmod_non_general_with_verified_security_reports_then_reraises(
+    tmp_path, monkeypatch, exception_kind,
+):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, output, mode=0o700)
+    injected = (KeyboardInterrupt(str(output)) if exception_kind == "keyboard-interrupt"
+                else SystemExit(str(output)))
+
+    def fail_chmod(path, *_args, **_kwargs):
+        if Path(path) == output:
+            raise injected
+
+    monkeypatch.setattr(Path, "chmod", fail_chmod)
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is injected
+    assert not env.recorded()
+    report_path = output / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    verdict, reason, stop, exception_type = (
+        ("ABORTED", "HARNESS_ABORTED", "stop_run", "KeyboardInterrupt")
+        if exception_kind == "keyboard-interrupt"
+        else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run", "SystemExit")
+    )
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, verdict, reason, point="out_dir.chmod", kind="exception",
+                      stop=stop, use="run_only", exception_type=exception_type),
+    ])
+
+
 def test_out_dir_security_metadata_failure_has_no_report(tmp_path, monkeypatch):
     env = _env(tmp_path)
     output = tmp_path / "out"
@@ -882,6 +1068,29 @@ def test_out_dir_security_metadata_failure_has_no_report(tmp_path, monkeypatch):
     assert not env.recorded()
 
 
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
+def test_out_dir_unsafe_after_chmod_non_general_reraises_original(tmp_path, monkeypatch, exception_kind):
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, output, mode=0o755)
+    injected = KeyboardInterrupt(str(output)) if exception_kind == "keyboard-interrupt" else SystemExit(str(output))
+
+    def fail_chmod(path, *_args, **_kwargs):
+        if Path(path) == output:
+            raise injected
+        return None
+
+    monkeypatch.setattr(Path, "chmod", fail_chmod)
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is injected
+    assert not (output / "ab-report.json").exists()
+    assert not env.recorded()
+    assert not output.exists() or list(output.iterdir()) == []
+
+
 @pytest.mark.parametrize("target", ["snapshot_from_endpoints", "verify_released"])
 def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, target):
     """第 7 項：釋放檢查拋 HarnessError → 合成 released=False，記 detail，abort 為 RELEASE_UNCONFIRMED。"""
@@ -898,6 +1107,15 @@ def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, tar
     assert report["sides"][0]["release"]["released"] is False
     assert "synthetic release failure" in report["sides"][0]["release"]["error"]
     assert report["sides"][0]["cleanup_violations"] == []
+    point = "side.snapshot" if target == "snapshot_from_endpoints" else "side.verify_released"
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point=point, kind="exception", stop="block_sides", use="round_abort",
+                      exception_type="HarnessError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="derived", stop="block_sides",
+                      use="round_abort", cause_seq=1),
+    ], (("A", "B"),))
 
 
 def test_snapshot_failure_never_calls_verifier_and_records_synthetic_release(tmp_path, monkeypatch):
@@ -969,7 +1187,7 @@ def test_suite_endpoint_write_error_is_recorded_before_release_error(tmp_path, m
     _assert_candidate_events(report, [
         ("side.suite_status", 1, "A", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "block_sides"),
         ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
-        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "run_only"),
+        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "none"),
     ])
     assert not [call for call in _functest(env) if call["side"] == "B"]
 
@@ -1058,9 +1276,12 @@ def test_abort_stops_whole_run(tmp_path):
     env = _env(tmp_path, reverify=True)
     probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(env.a_daemon_pid,)]})
     res = _run(tmp_path, env, probe)
-    assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
     assert [round_.round for round_ in res.rounds] == [1]
     assert {(call["side"], call["round"]) for call in _functest(env)} == {("A", "1")}
+    report = _report(res)
+    _assert_a_release_status_and_event_order(report)
+    assert not any(event["round"] == 2 for event in report["events"])
 
 
 def test_keyboard_interrupt_after_product_fail_stays_fail(tmp_path):
@@ -1081,15 +1302,16 @@ def test_keyboard_interrupt_after_product_fail_stays_fail(tmp_path):
 
 @pytest.mark.parametrize("baseline", ["pass", "fail"], ids=["r1-pass", "r1-established-fail"])
 @pytest.mark.parametrize("side", ["B", "A"], ids=["r2-b", "r2-a"])
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
 def test_second_round_side_preflight_uses_same_coordinate_and_keeps_winning_round_reason(
-    tmp_path, monkeypatch, baseline, side,
+    tmp_path, monkeypatch, baseline, side, exception_kind,
 ):
     env = _env(
         tmp_path,
         reverify=True,
         b_product_fail_rounds=(1,) if baseline == "fail" else (),
     )
-    injected = RuntimeError("second-round preflight fault")
+    injected, exception_type = _differential_exception(exception_kind)
     state = _inject_exception_at(
         monkeypatch,
         env,
@@ -1098,17 +1320,51 @@ def test_second_round_side_preflight_uses_same_coordinate_and_keeps_winning_roun
         round_number=2,
         side_label=side,
     )
-    result = _run(tmp_path, env)
-    report = _report(result)
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+    report = _report(result) if result is not None else json.loads(
+        (tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8")
+    )
 
     assert state["injected"]
-    assert (result.verdict, result.reason_code) == (
-        ("FAIL", None) if baseline == "fail" else ("INFRA_ERROR", "HARNESS_MANIFEST_DRIFT")
+    expected_result = (
+        ("FAIL", None) if baseline == "fail" else
+        ("INFRA_ERROR", "HARNESS_MANIFEST_DRIFT") if exception_kind == "runtime-error" else
+        ("ABORTED", "HARNESS_ABORTED") if exception_kind == "keyboard-interrupt" else
+        ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
     )
+    if result is not None:
+        assert (result.verdict, result.reason_code) == expected_result
+    failure_sources = env.failure_sources("B", 1) if baseline == "fail" else []
+    expected_events = []
+    for _source in failure_sources:
+        expected_events.append(_oracle_event(
+            len(expected_events) + 1, "FAIL", None, round=1, side="B", point="side.collect_findings",
+            kind="finding", use="finding",
+        ))
+    expected_events.append(_oracle_event(
+        len(expected_events) + 1, "FAIL" if baseline == "fail" else "PASS",
+        None, round=1, point="round.combine", kind="decision", use="round_combine",
+    ))
+    expected_events.append(_oracle_event(
+        len(expected_events) + 1,
+        "INFRA_ERROR" if exception_kind != "keyboard-interrupt" else "ABORTED",
+        {"runtime-error": "HARNESS_MANIFEST_DRIFT", "keyboard-interrupt": "HARNESS_ABORTED",
+         "system-exit": "HARNESS_SUITE_INFRA_ERROR"}[exception_kind],
+        round=2, side=side, point="side.verify_frozen", kind="exception",
+        stop="block_sides" if exception_kind == "runtime-error" else "stop_run",
+        use="round_abort", exception_type=exception_type,
+    ))
+    _assert_public_events_match_oracle(report, expected_events, (("A", "B"), ("B", "A")))
     event = next(event for event in report["events"]
                  if event["point"] == "side.verify_frozen" and event["round"] == 2
-                 and event["side"] == side and event["exception_type"] == "RuntimeError")
-    assert event["verdict"] == "INFRA_ERROR" and event["reason_code"] == "HARNESS_MANIFEST_DRIFT"
+                 and event["side"] == side and event["exception_type"] == exception_type)
+    assert event["exception_type"] == exception_type
     assert not [call for call in _functest(env) if call["round"] == "2" and call["side"] == side]
 
 
@@ -1132,6 +1388,13 @@ def test_second_round_real_command_interrupt_releases_and_stops_next_side(tmp_pa
     assert side_b2["release"]["released"] is True
     assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
     assert not [call for call in _functest(env) if call["round"] == "2" and call["side"] == "A"]
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine", kind="decision",
+                      use="round_combine"),
+        _oracle_event(2, "ABORTED", "HARNESS_ABORTED", round=2, side="B",
+                      point="side.suite", kind="exception", stop="stop_run",
+                      use="round_abort", exception_type="KeyboardInterrupt"),
+    ], (("A", "B"), ("B", "A")))
 
 
 def test_second_round_collect_errors_retry_then_continue_without_erasing_first_fail(tmp_path, monkeypatch):
@@ -1159,6 +1422,25 @@ def test_second_round_collect_errors_retry_then_continue_without_erasing_first_f
     assert len(events) == 2
     assert all(event["verdict"] == "INFRA_ERROR"
                and event["reason_code"] == "HARNESS_COMPARATOR_ERROR" for event in events)
+    expected = []
+    for _source in env.failure_sources("B", 1):
+        expected.append(_oracle_event(
+            len(expected) + 1, "FAIL", None, round=1, side="B",
+            point="side.collect_findings", kind="finding", use="finding",
+        ))
+    expected.append(_oracle_event(len(expected) + 1, "FAIL", None, round=1,
+                                  point="round.combine", kind="decision", use="round_combine"))
+    expected.extend([
+        _oracle_event(len(expected) + 1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR",
+                      round=2, side="A", point="side.collect_findings", kind="exception",
+                      use="run_only", attempt=1, exception_type="OSError"),
+        _oracle_event(len(expected) + 2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR",
+                      round=2, side="A", point="side.collect_findings", kind="exception",
+                      use="run_only", attempt=2, exception_type="OSError"),
+        _oracle_event(len(expected) + 3, "PASS", None, round=2,
+                      point="round.combine", kind="decision", use="round_combine"),
+    ])
+    _assert_public_events_match_oracle(report, expected, (("A", "B"), ("B", "A")))
 
 
 def test_comparison_error_in_first_round_does_not_block_second_round_comparison(tmp_path, monkeypatch):
@@ -1180,6 +1462,113 @@ def test_comparison_error_in_first_round_does_not_block_second_round_comparison(
                          if event["point"] == "round.diff_l15"]
     assert [event["round"] for event in comparison_events] == [1, 2]
     assert all(event["reason_code"] == "HARNESS_COMPARATOR_ERROR" for event in comparison_events)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1,
+                      point="round.diff_l15", kind="exception", use="round_comparator",
+                      exception_type="OSError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=2,
+                      point="round.diff_l15", kind="exception", use="round_comparator",
+                      exception_type="OSError"),
+    ], (("A", "B"), ("B", "A")))
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt"])
+def test_second_round_release_realpath_failure_is_recorded_and_prevents_pass(
+    tmp_path, monkeypatch, exception_kind,
+):
+    env = _env(tmp_path, reverify=True)
+    injected = RuntimeError("realpath failed") if exception_kind == "runtime-error" else KeyboardInterrupt("realpath interrupted")
+    original = os.path.realpath
+    target_path = os.fspath(env.side("B").daemon_exe)
+    original_release_paths = suites.release_match_paths
+    state = {"injected": False, "target_round_seen": False}
+
+    def count_second_round_b_release_paths(manifest, side):
+        result = original_release_paths(manifest, side)
+        context = ab_runner._current_event_context()
+        if side.label == "B" and context is not None and context[0] == 2:
+            state["target_round_seen"] = True
+        return result
+
+    def fail_second_b_realpath(path, *args, **kwargs):
+        if (state["target_round_seen"] and os.fspath(path) == target_path
+                and not state["injected"]):
+            state["injected"] = True
+            raise injected
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(suites, "release_match_paths", count_second_round_b_release_paths)
+    monkeypatch.setattr(os.path, "realpath", fail_second_b_realpath)
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+
+    assert state["injected"]
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected = ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert result is None or (result.verdict, result.reason_code) == expected
+    cause = next(event for event in report["events"]
+                 if event["point"] == "side.release_match_paths"
+                 and event["round"] == 2 and event["side"] == "B")
+    failed_release = next(event for event in report["events"]
+                          if event["point"] == "side.release_result"
+                          and event["round"] == 2 and event["side"] == "B"
+                          and event["verdict"] == "INFRA_ERROR")
+    assert failed_release["kind"] == "derived"
+    assert failed_release["cause_seq"] == cause["seq"]
+    assert cause["seq"] < failed_release["seq"]
+    assert not any(event["round"] == 2 and event["side"] == "A" for event in report["events"])
+    expected = [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine", kind="decision",
+                      use="round_combine"),
+        _oracle_event(2, "ABORTED" if exception_kind == "keyboard-interrupt" else "INFRA_ERROR",
+                      "HARNESS_ABORTED" if exception_kind == "keyboard-interrupt"
+                      else "HARNESS_RELEASE_UNCONFIRMED",
+                      round=2, side="B", point="side.release_match_paths", kind="exception",
+                      stop="stop_run" if exception_kind == "keyboard-interrupt" else "block_sides",
+                      use="round_abort", exception_type=type(injected).__name__),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=2, side="B",
+                      point="side.release_result", kind="derived", stop="block_sides",
+                      use="round_abort", cause_seq=2),
+    ]
+    _assert_public_events_match_oracle(report, expected, (("A", "B"), ("B", "A")))
+    assert not any(event["round"] == 2 and event["point"] == "round.combine"
+                   and event["verdict"] == "PASS" for event in report["events"])
+
+
+def test_pass_reducer_requires_each_planned_round_to_pass():
+    """主流程漏掉比較完成事實時，PASS reducer 不能接受不完整的計畫輪。"""
+    event = {
+        "seq": 1, "kind": "decision", "point": "round.combine", "round": 1, "side": None,
+        "attempt": 1, "verdict": "PASS", "reason_code": None, "stop": "none", "cause_seq": None,
+        "exception_type": None, "_reason_use": "round_combine",
+    }
+    with pytest.raises(ValueError, match="planned round lacks a completed PASS comparison"):
+        ab_runner._reduce_events([event], planned_orders=(("A", "B"), ("B", "A")))
+
+
+def test_unexplained_missing_planned_round_is_emitted_before_reduction(tmp_path, monkeypatch):
+    env = _env(tmp_path, reverify=True)
+
+    def omit_comparison(manifest, progress, sides, state, root, out_dir, trusted_pair_map):
+        return ab_runner.RoundResult(progress.round, progress.order, None, "PASS", None, ())
+
+    monkeypatch.setattr(ab_runner, "_compare_round", omit_comparison)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    incomplete = [event for event in report["events"] if event["point"] == "run.run_incomplete"]
+    assert len(incomplete) == 1
+    assert incomplete[0]["kind"] == "derived"
+    assert incomplete[0]["verdict"] == "INFRA_ERROR"
 
 
 def test_second_round_abort_reason_is_used_for_a_new_fail_but_not_old_fail(tmp_path):
@@ -1206,6 +1595,18 @@ def test_second_round_abort_reason_is_used_for_a_new_fail_but_not_old_fail(tmp_p
     assert abort_event["reason_code"] == "HARNESS_ABORTED"
     second_b = next(side for side in report["sides"] if side["label"] == "B" and side["round"] == 2)
     assert second_b["release"] is not None
+    expected = [_oracle_event(1, "PASS", None, round=1, point="round.combine",
+                              kind="decision", use="round_combine")]
+    for _source in env.failure_sources("B", 2):
+        expected.append(_oracle_event(
+            len(expected) + 1, "FAIL", None, round=2, side="B",
+            point="side.collect_findings", kind="finding", use="finding",
+        ))
+    expected.append(_oracle_event(len(expected) + 1, "ABORTED", "HARNESS_ABORTED",
+                                  round=2, side="A", point="side.suite", kind="exception",
+                                  stop="stop_run", use="round_abort",
+                                  exception_type="KeyboardInterrupt"))
+    _assert_public_events_match_oracle(report, expected, (("A", "B"), ("B", "A")))
 
 
 @pytest.mark.parametrize("finding", ["product", "safety"])
@@ -1457,6 +1858,228 @@ def test_report_oserror_retries_and_writes_infra_candidate(tmp_path, monkeypatch
         assert report["product_failures"]
     else:
         assert report["reason_code"] == "HARNESS_SUITE_INFRA_ERROR"
+
+
+def test_report_serializes_once_and_attributes_second_dump_failure(tmp_path, monkeypatch):
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    original_write = jsonio.atomic_write_text
+    original_dumps = jsonio.dumps_report
+    original_emit = ab_runner._emit_exception
+    dump_attempts = []
+    report_errors = []
+    write_attempts = []
+    emitted_journal = []
+
+    def fail_first_write(path, content):
+        write_attempts.append(content)
+        if len(write_attempts) == 1:
+            raise OSError("first atomic write failed")
+        return original_write(path, content)
+
+    def fail_second_dump(report):
+        context = ab_runner._current_event_context()
+        dump_attempts.append(context)
+        if context == (None, None, "run.report_dumps", 2):
+            raise OSError("second serialization failed")
+        return original_dumps(report)
+
+    def capture_report_error(state, point, exc, **kwargs):
+        if point.startswith("run.report_"):
+            report_errors.append((point, kwargs.get("attempt")))
+        event = original_emit(state, point, exc, **kwargs)
+        if point.startswith("run.report_"):
+            emitted_journal.append([dict(row) for row in state.journal.events])
+        return event
+
+    monkeypatch.setattr(jsonio, "atomic_write_text", fail_first_write)
+    monkeypatch.setattr(jsonio, "dumps_report", fail_second_dump)
+    monkeypatch.setattr(ab_runner, "_emit_exception", capture_report_error)
+    with pytest.raises(RuntimeError, match="second serialization failed"):
+        _run(tmp_path, env)
+
+    assert [item[3] for item in dump_attempts] == [1, 2]
+    assert len(write_attempts) == 1
+    assert report_errors == [("run.report_atomic_write", 1), ("run.report_dumps", 2)]
+    assert not (tmp_path / "out" / "ab-report.json").exists()
+    _assert_run_journal_matches_oracle(emitted_journal[-1], [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine",
+                      kind="decision", use="round_combine"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.report_atomic_write", kind="exception", use="run_only",
+                      attempt=1, exception_type="OSError"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.report_dumps", kind="exception", use="run_only",
+                      attempt=2, exception_type="OSError"),
+    ], (("A", "B"),))
+
+
+def test_report_point_resets_for_cross_stage_retry(tmp_path, monkeypatch):
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    original_build = ab_runner._build_report
+    original_dumps = jsonio.dumps_report
+    original_emit = ab_runner._emit_exception
+    errors = []
+    dumps = []
+    emitted_journal = []
+
+    def fail_second_build(*args, **kwargs):
+        context = ab_runner._current_event_context()
+        if context == (None, None, "run.report_build", 2):
+            raise OSError("second report build failed")
+        return original_build(*args, **kwargs)
+
+    def fail_first_dump(report):
+        context = ab_runner._current_event_context()
+        dumps.append(context)
+        if context == (None, None, "run.report_dumps", 1):
+            raise OSError("first dump failed")
+        return original_dumps(report)
+
+    def capture_report_error(state, point, exc, **kwargs):
+        if point.startswith("run.report_"):
+            errors.append((point, kwargs.get("attempt")))
+        event = original_emit(state, point, exc, **kwargs)
+        if point.startswith("run.report_"):
+            emitted_journal.append([dict(row) for row in state.journal.events])
+        return event
+
+    monkeypatch.setattr(ab_runner, "_build_report", fail_second_build)
+    monkeypatch.setattr(jsonio, "dumps_report", fail_first_dump)
+    monkeypatch.setattr(ab_runner, "_emit_exception", capture_report_error)
+    with pytest.raises(RuntimeError, match="second report build failed"):
+        _run(tmp_path, env)
+
+    assert dumps == [(None, None, "run.report_dumps", 1)]
+    assert errors == [("run.report_dumps", 1), ("run.report_build", 2)]
+    assert not (tmp_path / "out" / "ab-report.json").exists()
+    _assert_run_journal_matches_oracle(emitted_journal[-1], [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine",
+                      kind="decision", use="round_combine"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.report_dumps", kind="exception", use="run_only",
+                      attempt=1, exception_type="OSError"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.report_build", kind="exception", use="run_only",
+                      attempt=2, exception_type="OSError"),
+    ], (("A", "B"),))
+
+
+def test_run_finished_timestamp_fallback_failure_is_recorded_and_keeps_first_interrupt(tmp_path, monkeypatch):
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    injected = KeyboardInterrupt("finish timestamp interrupted")
+
+    def now():
+        context = ab_runner._current_event_context()
+        if context is not None and context[2] == "run.finished_at":
+            raise injected
+        return "2026-12-03T00:00:00+00:00"
+
+    monkeypatch.setattr(jsonio, "utc_now_iso", lambda: (_ for _ in ()).throw(OSError("timestamp fallback failed")))
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        clock = fakes.FakeClock()
+        with env.frozen_checks():
+            ab_runner.run_ab(
+                env.manifest, out_dir=tmp_path / "out", repo_root=env.repo,
+                run=env.runner, spawn=env.runner.spawn, probe=fakes_suites.RecordingProbe(),
+                clock=clock.now, sleep=clock.sleep, now=now,
+            )
+    assert excinfo.value is injected
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    first = next(event for event in report["events"] if event["point"] == "run.finished_at")
+    fallback = next(event for event in report["events"] if event["point"] == "run.finished_at_fallback")
+    assert first["exception_type"] == "KeyboardInterrupt"
+    assert fallback["exception_type"] == "OSError"
+    assert first["seq"] < fallback["seq"]
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert report["finished_at"] == report["started_at"]
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine",
+                      kind="decision", use="round_combine"),
+        _oracle_event(2, "ABORTED", "HARNESS_ABORTED", point="run.finished_at",
+                      kind="exception", stop="stop_run", use="run_only",
+                      exception_type="KeyboardInterrupt"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.finished_at_fallback", kind="exception", stop="none",
+                      use="run_only", exception_type="OSError"),
+    ], (("A", "B"),))
+
+
+@pytest.mark.parametrize(
+    ("first_kind", "second_kind"),
+    [
+        pytest.param("runtime-error", "keyboard-interrupt", id="g-then-k"),
+        pytest.param("keyboard-interrupt", "runtime-error", id="k-then-g"),
+        pytest.param("runtime-error", "system-exit", id="g-then-s"),
+        pytest.param("system-exit", "runtime-error", id="s-then-g"),
+    ],
+)
+def test_report_build_cross_attempt_pairs_match_oracle_and_reraise_first_non_general(
+    tmp_path, monkeypatch, first_kind, second_kind,
+):
+    """§8.3 報告重試 G↔K/S：每次失敗即記錄；無報告時以 journal 和 reducer 精確驗證。"""
+    env = _env(tmp_path)
+    exceptions = {
+        "runtime-error": RuntimeError("report build failed"),
+        "keyboard-interrupt": KeyboardInterrupt("report build interrupted"),
+        "system-exit": SystemExit("private report path"),
+    }
+    first, second = exceptions[first_kind], exceptions[second_kind]
+    emitted_journals = []
+    original_emit = ab_runner._emit_exception
+
+    def capture_emitted_journal(state, point, exc, **kwargs):
+        event = original_emit(state, point, exc, **kwargs)
+        if point == "run.report_build":
+            emitted_journals.append((event["attempt"], [dict(row) for row in state.journal.events]))
+        return event
+
+    def fail_build_on_each_attempt(*_args, **_kwargs):
+        context = ab_runner._current_event_context()
+        if context == (None, None, "run.report_build", 1):
+            raise first
+        if context == (None, None, "run.report_build", 2):
+            raise second
+        raise AssertionError(f"unexpected report-build context: {context!r}")
+
+    monkeypatch.setattr(ab_runner, "_emit_exception", capture_emitted_journal)
+    monkeypatch.setattr(ab_runner, "_build_report", fail_build_on_each_attempt)
+    expected_rethrow = first if first_kind != "runtime-error" else second
+    with pytest.raises(type(expected_rethrow)) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is expected_rethrow
+    assert [attempt for attempt, _journal in emitted_journals] == [1, 2]
+    journal = emitted_journals[-1][1]
+
+    def expected_exception(kind):
+        if kind == "runtime-error":
+            return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "none", "RuntimeError"
+        if kind == "keyboard-interrupt":
+            return "ABORTED", "HARNESS_ABORTED", "stop_run", "KeyboardInterrupt"
+        return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run", "SystemExit"
+
+    expected = [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine",
+                      kind="decision", use="round_combine"),
+    ]
+    for attempt, kind in enumerate((first_kind, second_kind), start=1):
+        verdict, reason, stop, exception_type = expected_exception(kind)
+        expected.append(_oracle_event(
+            len(expected) + 1, verdict, reason, point="run.report_build", kind="exception",
+            stop=stop, use="run_only", attempt=attempt, exception_type=exception_type,
+        ))
+    _assert_run_journal_matches_oracle(journal, expected, (("A", "B"),))
+    assert not (tmp_path / "out" / "ab-report.json").exists()
 
 
 @pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
@@ -1825,6 +2448,76 @@ def test_t7_difference_failure_is_recorded_in_top_level_product_failures(tmp_pat
     assert (Path(result.report_path).parent / failures[0]["report_ref"] / source_path).is_file()
 
 
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt"])
+def test_t7_difference_fail_is_emitted_before_combine_failure(
+    tmp_path, monkeypatch, exception_kind,
+):
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    original_write_run = env.functest._write_run
+
+    def write_run(
+        report_dir, run_case_id, run_index, *, side, round_, verdict, behavior, parsed, env, context,
+    ):
+        run_dir = original_write_run(
+            report_dir, run_case_id, run_index, side=side, round_=round_, verdict=verdict,
+            behavior=behavior, parsed=parsed, env=env, context=context,
+        )
+        if side == "B" and run_case_id == case_id:
+            cli_path = run_dir / "cli.ndjson"
+            lines = cli_path.read_bytes().splitlines(keepends=True)
+            cli_path.write_bytes(b"".join(lines) + lines[-1])
+            manifest_path = run_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["evidence"]["cli_log"]["sha256"] = hashlib.sha256(cli_path.read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n",
+                                     encoding="utf-8")
+        return run_dir
+
+    monkeypatch.setattr(env.functest, "_write_run", write_run)
+    injected = (RuntimeError("combine failed") if exception_kind == "runtime-error"
+                else KeyboardInterrupt("combine interrupted"))
+    monkeypatch.setattr(ab_verdict, "combine", lambda *_args, **_kwargs: (_ for _ in ()).throw(injected))
+
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    expected = ("FAIL", "HARNESS_COMPARATOR_ERROR") if exception_kind == "runtime-error" \
+        else ("FAIL", "HARNESS_ABORTED")
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert result is None or (result.verdict, result.reason_code) == expected
+    t7_failure = next(event for event in report["events"]
+                      if event["point"] == "round.collect_product_failures"
+                      and event["kind"] == "finding" and event["verdict"] == "FAIL")
+    combine_error = next(event for event in report["events"]
+                         if event["point"] == "round.combine"
+                         and event["exception_type"] == type(injected).__name__)
+    assert t7_failure["seq"] < combine_error["seq"]
+    assert any(row["side"] == "b" and row["case"] == case_id
+               for row in report["product_failures"])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "FAIL", None, round=1, side="B",
+                      point="round.collect_product_failures", kind="finding", use="finding"),
+        _oracle_event(
+            2,
+            "INFRA_ERROR" if exception_kind == "runtime-error" else "ABORTED",
+            "HARNESS_COMPARATOR_ERROR" if exception_kind == "runtime-error" else "HARNESS_ABORTED",
+            round=1,
+            point="round.combine",
+            kind="exception",
+            stop="none" if exception_kind == "runtime-error" else "stop_run",
+            use="round_comparator" if exception_kind == "runtime-error" else "round_abort",
+            exception_type="RuntimeError" if exception_kind == "runtime-error" else "KeyboardInterrupt",
+        ),
+    ], (("A", "B"),))
+
+
 def test_tool_revision_taken_once_and_inputs_forwarded(tmp_path, monkeypatch):
     """第 6 項：tool_revision 在第 2 步取一次後固定傳入；trusted_pair_map 原樣轉給 load／verify。"""
     sentinel = {"synthetic": "trusted pair map"}
@@ -1975,12 +2668,13 @@ def test_ab_report_v2_events_are_bounded_and_decision_is_traceable(tmp_path, mon
     def reason_use(event):
         if event["point"] == "round.combine":
             return "round_combine"
-        if event["point"] == "side.collect_findings" and event["verdict"] == "FAIL":
+        if event["kind"] == "finding":
             return "finding"
-        if event["stop"] in {"block_sides", "round_only"}:
-            return "round_abort" if event["stop"] == "block_sides" else "round_comparator"
-        if event["stop"] == "stop_run" and event["round"] is not None:
+        if event["round"] is not None and event["stop"] in {"block_sides", "stop_run"}:
             return "round_abort"
+        if event["round"] is not None and event["point"].startswith("round.") \
+                and event["exception_type"] is not None:
+            return "round_comparator"
         return "run_only"
 
     oracle_events = [
@@ -2011,6 +2705,51 @@ def test_ab_report_v2_events_are_bounded_and_decision_is_traceable(tmp_path, mon
     forbidden = [out_dir, str(env.repo.resolve()), os.environ.get("HOME", ""), secret,
                  "git -C", "rev-parse --verify HEAD", "runner.py", "--report-dir"]
     assert all(value not in event_text for value in forbidden if value)
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error-with-path", "system-exit-with-path"])
+def test_report_events_never_serialize_exception_path_or_string_exit_code(
+    tmp_path, monkeypatch, exception_kind,
+):
+    absolute = str((tmp_path / "private-exception-value").resolve())
+    injected = (RuntimeError(f"failure at {absolute}") if exception_kind == "runtime-error-with-path"
+                else SystemExit(absolute))
+    original = ab_runner._build_report
+    state = {"raised": False}
+
+    def fail_report_build_once(*args, **kwargs):
+        context = ab_runner._current_event_context()
+        if context == (None, None, "run.report_build", 1) and not state["raised"]:
+            state["raised"] = True
+            raise injected
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_build_report", fail_report_build_once)
+    env = _env(tmp_path)
+    if exception_kind == "runtime-error-with-path":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(SystemExit) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+
+    assert state["raised"]
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    event_text = json.dumps(report["events"], ensure_ascii=False, sort_keys=True)
+    assert absolute not in event_text
+    failure = next(event for event in report["events"] if event["point"] == "run.report_build"
+                   and event["exception_type"] == type(injected).__name__)
+    if exception_kind == "system-exit-with-path":
+        assert "exit_code" not in failure
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert result is None or (result.verdict, result.reason_code) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
 
 
 def test_collect_error_then_continuation_cannot_produce_clean_result(tmp_path, monkeypatch):
@@ -2061,6 +2800,12 @@ def test_r8_clock_g_then_frozen_v_uses_first_reason_and_records_both(tmp_path, m
     assert (boot["verdict"], boot["reason_code"]) == ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
     assert (frozen["verdict"], frozen["reason_code"]) == ("INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE")
     assert "private boot clock detail" not in json.dumps(events, ensure_ascii=False)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", point="run.boot_ticks",
+                      kind="exception", stop="block_sides", use="run_only", exception_type="RuntimeError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE", point="run.verify_frozen",
+                      kind="value", stop="block_sides", use="run_only"),
+    ])
 
 
 @pytest.mark.parametrize(
@@ -2094,6 +2839,14 @@ def test_r8_collect_g_recovered_then_release_v_keeps_earlier_reason(tmp_path, mo
     release = next(event for event in report["events"]
                    if event["point"] == "side.release_result" and event["verdict"] == "INFRA_ERROR")
     assert collect["seq"] < release["seq"]
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", use="run_only",
+                      exception_type="OSError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="value", stop="block_sides",
+                      use="round_abort"),
+    ], (("A", "B"),))
 
 
 def test_triple_boot_g_frozen_v_inventory_g_keeps_first_infra_reason(tmp_path, monkeypatch):
@@ -2109,8 +2862,70 @@ def test_triple_boot_g_frozen_v_inventory_g_keeps_first_infra_reason(tmp_path, m
     _assert_candidate_events(report, [
         ("run.boot_ticks", None, None, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
         ("run.verify_frozen", None, None, "INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE", "block_sides"),
-        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "run_only"),
+        ("run.output_inventory", None, None, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "none"),
     ])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", point="run.boot_ticks",
+                      kind="exception", stop="block_sides", use="run_only", exception_type="RuntimeError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE", point="run.verify_frozen",
+                      kind="value", stop="block_sides", use="run_only"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", point="run.output_inventory",
+                      kind="exception", use="run_only", exception_type="OSError"),
+    ])
+
+
+def test_pair_boot_g_then_global_frozen_g_keeps_first_infra_reason(tmp_path, monkeypatch):
+    """§8.3 同級 G→G：boot clock 後 frozen 仍是可達接點，較早原因勝出。"""
+    env = _env(tmp_path)
+
+    def fail_boot_ticks():
+        raise OSError("boot tick unavailable")
+
+    def fail_frozen(*_args, **_kwargs):
+        raise OSError("global frozen unavailable")
+
+    monkeypatch.setattr(release_check, "boot_ticks_now", fail_boot_ticks)
+    monkeypatch.setattr(ab_manifest, "verify_frozen", fail_frozen)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == (
+        "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+    )
+    assert not _functest(env)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", point="run.boot_ticks",
+                      kind="exception", stop="block_sides", use="run_only",
+                      exception_type="OSError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", point="run.verify_frozen",
+                      kind="exception", stop="block_sides", use="run_only",
+                      exception_type="OSError"),
+    ])
+
+
+def test_pair_release_false_then_inventory_g_keeps_first_infra_reason(tmp_path, monkeypatch):
+    """§8.3 反向跨級 V→G：release 不確定後仍執行收尾列冊並記錄一般錯誤。"""
+    env = _env(tmp_path)
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(), None]})
+    monkeypatch.setattr(
+        ab_runner, "_output_files",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("inventory unavailable")),
+    )
+    result = _run(tmp_path, env, probe)
+    report = _report(result)
+
+    assert (result.verdict, result.reason_code) == (
+        "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+    )
+    assert not [call for call in _functest(env) if call["side"] == "B"]
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="value", stop="block_sides",
+                      use="round_abort"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                      point="run.output_inventory", kind="exception", use="run_only",
+                      exception_type="OSError"),
+    ], (("A", "B"),))
 
 
 def test_triple_collect_g_g_release_v_keeps_first_comparator_reason(tmp_path, monkeypatch):
@@ -2125,10 +2940,21 @@ def test_triple_collect_g_g_release_v_keeps_first_comparator_reason(tmp_path, mo
     assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
     assert not [call for call in _functest(env) if call["side"] == "B"]
     _assert_candidate_events(report, [
-        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
-        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "none"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "none"),
         ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
     ])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", use="run_only",
+                      attempt=1, exception_type="OSError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", use="run_only",
+                      attempt=2, exception_type="OSError"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="value", stop="block_sides",
+                      use="round_abort"),
+    ], (("A", "B"),))
 
 
 def test_triple_collect_k_g_release_v_rethrows_k_and_reduces_all(tmp_path, monkeypatch):
@@ -2154,9 +2980,20 @@ def test_triple_collect_k_g_release_v_rethrows_k_and_reduces_all(tmp_path, monke
     assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
     _assert_candidate_events(report, [
         ("side.collect_findings", 1, "A", "ABORTED", "HARNESS_ABORTED", "stop_run"),
-        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "none"),
         ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
     ])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
+                      point="side.collect_findings", kind="exception", stop="stop_run",
+                      use="round_abort", attempt=1, exception_type="KeyboardInterrupt"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", use="run_only",
+                      attempt=2, exception_type="RuntimeError"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="value", stop="block_sides",
+                      use="round_abort"),
+    ], (("A", "B"),))
 
 
 def test_triple_collect_g_system_exit_release_v_rethrows_system_exit(tmp_path, monkeypatch):
@@ -2182,10 +3019,246 @@ def test_triple_collect_g_system_exit_release_v_rethrows_system_exit(tmp_path, m
     report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
     assert (report["verdict"], report["reason_code"]) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
     _assert_candidate_events(report, [
-        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "run_only"),
+        ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", "none"),
         ("side.collect_findings", 1, "A", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run"),
         ("side.release_result", 1, "A", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", "block_sides"),
     ])
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", use="run_only",
+                      attempt=1, exception_type="OSError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", stop="stop_run",
+                      use="round_abort", attempt=2, exception_type="SystemExit"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="value", stop="block_sides",
+                      use="round_abort"),
+    ], (("A", "B"),))
+
+
+@pytest.mark.parametrize(
+    ("first_point", "first_kind", "second_kind"),
+    [
+        pytest.param("release.verify_released", "keyboard-interrupt", "system-exit",
+                     id="verify-k-then-cleanup-s"),
+        pytest.param("release.snapshot_from_endpoints", "system-exit", "keyboard-interrupt",
+                     id="snapshot-s-then-cleanup-k"),
+    ],
+)
+def test_pair_release_and_cleanup_non_general_events_match_oracle(
+    tmp_path, monkeypatch, first_point, first_kind, second_kind,
+):
+    """§8.3 K→S 與 S→K：只有當側 cleanup 繼續，derived cause_seq 各指向直接來源。"""
+    env = _env(tmp_path)
+    first = (KeyboardInterrupt("first K") if first_kind == "keyboard-interrupt"
+             else SystemExit("first S path"))
+    second = (KeyboardInterrupt("second K") if second_kind == "keyboard-interrupt"
+              else SystemExit("second S path"))
+    first_state = _inject_exception_at(
+        monkeypatch, env, first_point, first, round_number=1, side_label="A",
+    )
+    second_state = _inject_exception_at(
+        monkeypatch, env, "dut.cleanup_instance", second, round_number=1, side_label="A",
+    )
+
+    with pytest.raises(type(first)) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is first
+    assert first_state["injected"] and second_state["injected"]
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    first_reason = (
+        "HARNESS_ABORTED" if first_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
+    )
+    first_verdict = "ABORTED" if first_kind == "keyboard-interrupt" else "INFRA_ERROR"
+    second_reason = (
+        "HARNESS_ABORTED" if second_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
+    )
+    second_verdict = "ABORTED" if second_kind == "keyboard-interrupt" else "INFRA_ERROR"
+    release_point = "side.verify_released" if first_point == "release.verify_released" else "side.snapshot"
+    release_cause_kind = "exception"
+    expected = [
+        _oracle_event(1, first_verdict, first_reason, round=1, side="A", point=release_point,
+                      kind=release_cause_kind, stop="stop_run", use="round_abort",
+                      exception_type=type(first).__name__),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.release_result", kind="derived", stop="block_sides",
+                      use="round_abort", cause_seq=1),
+        _oracle_event(3, second_verdict, second_reason, round=1, side="A", point="side.cleanup",
+                      kind="exception", stop="stop_run", use="round_abort",
+                      exception_type=type(second).__name__),
+        _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.cleanup_result", kind="derived", stop="block_sides",
+                      use="round_abort", cause_seq=3),
+    ]
+    _assert_public_events_match_oracle(report, expected, (("A", "B"),))
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR",
+        "HARNESS_RELEASE_UNCONFIRMED" if first_kind == "keyboard-interrupt"
+        else "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert not any(event["side"] == "B" for event in report["events"])
+
+
+def test_pair_suite_status_value_then_collection_general_matches_oracle(tmp_path, monkeypatch):
+    """§8.3 V→G：suite 回傳 INFRA 先 latch；本側純收集仍重試並保留比較器 G。"""
+    env = _env(tmp_path)
+    original_suite = suites.run_side
+    original_collect = ab_diff.collect_side_findings
+    collection_calls = []
+
+    def return_infra_suite(*args, **kwargs):
+        run = original_suite(*args, **kwargs)
+        if args[1].label == "A":
+            return replace(run, status="INFRA_ERROR", notes=("synthetic suite status",))
+        return run
+
+    def fail_first_a_collection(*args, **kwargs):
+        collection_calls.append((kwargs.get("side"), kwargs.get("round")))
+        if kwargs.get("side") == "a" and len(collection_calls) == 1:
+            raise OSError("synthetic collection error")
+        return original_collect(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", return_infra_suite)
+    monkeypatch.setattr(ab_diff, "collect_side_findings", fail_first_a_collection)
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert collection_calls == [("a", 1), ("a", 1)]
+    assert not any(call["side"] == "B" for call in _functest(env))
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
+                      point="side.suite_status", kind="value", stop="block_sides",
+                      use="round_abort"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", stop="none",
+                      use="run_only", attempt=1, exception_type="OSError"),
+    ], (("A", "B"),))
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+
+
+def test_pair_collection_keyboard_then_system_exit_matches_oracle(tmp_path, monkeypatch):
+    """§8.3 K→S：同一 collect 重試各記一筆，第一個原物件重拋且 stop latch 不解除。"""
+    env = _env(tmp_path)
+    first = KeyboardInterrupt("first collection interrupt")
+    second = SystemExit("second collection path")
+    first_state = _inject_exception_at(
+        monkeypatch, env, "diff.collect_side_findings", first,
+        round_number=1, side_label="A", attempt_number=1,
+    )
+    second_state = _inject_exception_at(
+        monkeypatch, env, "diff.collect_side_findings", second,
+        round_number=1, side_label="A", attempt_number=2,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is first
+    assert first_state["injected"] and second_state["injected"]
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
+                      point="side.collect_findings", kind="exception", stop="stop_run",
+                      use="round_abort", attempt=1, exception_type="KeyboardInterrupt"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
+                      point="side.collect_findings", kind="exception", stop="stop_run",
+                      use="round_abort", attempt=2, exception_type="SystemExit"),
+    ], (("A", "B"),))
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert not any(event["side"] == "B" for event in report["events"])
+
+
+def test_pair_suite_infra_value_then_cleanup_keyboard_matches_oracle(tmp_path, monkeypatch):
+    """§8.3 V→K 跨級：suite INFRA 先 latch，cleanup K 仍獨立入冊並重拋。"""
+    from tools.stage3 import dut_state
+
+    env = _env(tmp_path)
+    interrupt = KeyboardInterrupt("cleanup after suite INFRA")
+    original_suite = suites.run_side
+    original_cleanup = dut_state.cleanup_instance
+
+    def return_infra_for_a(*args, **kwargs):
+        run = original_suite(*args, **kwargs)
+        if args[1].label == "A":
+            return replace(run, status="INFRA_ERROR", notes=("synthetic suite INFRA",))
+        return run
+
+    def cleanup_then_interrupt(instance):
+        result = original_cleanup(instance)
+        if instance.side == "A" and instance.round == 1:
+            raise interrupt
+        return result
+
+    monkeypatch.setattr(suites, "run_side", return_infra_for_a)
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_then_interrupt)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interrupt
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
+                      point="side.suite_status", kind="value", stop="block_sides",
+                      use="round_abort"),
+        _oracle_event(2, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
+                      point="side.cleanup", kind="exception", stop="stop_run",
+                      use="round_abort", exception_type="KeyboardInterrupt"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.cleanup_result", kind="derived", stop="block_sides",
+                      use="round_abort", cause_seq=2),
+    ], (("A", "B"),))
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert not any(event["side"] == "B" for event in report["events"])
+
+
+def test_pair_report_build_two_distinct_interrupts_preserves_first_object_and_oracle(
+    tmp_path, monkeypatch,
+):
+    """§8.3 K→K′ 報告重試：兩個不同原物件都入 journal，最早者重拋。
+
+    雙事件格為固定列舉：release snapshot/verifier→cleanup 的 K/S 雙向、suite V→collect G、
+    collect G→release V、boot G→frozen G、release V→inventory G、報告 build/dumps/write 的
+    G↔K/S 與本格 K→K′；方向僅在設計允許的實際接點鏈上反轉。
+    """
+    first = KeyboardInterrupt("first report interrupt")
+    second = KeyboardInterrupt("second report interrupt")
+    env = _env(tmp_path)
+    emitted_journal = []
+    original_emit = ab_runner._emit_exception
+
+    def capture_report_events(state, point, exc, **kwargs):
+        event = original_emit(state, point, exc, **kwargs)
+        if point == "run.report_build":
+            emitted_journal.append([dict(row) for row in state.journal.events])
+        return event
+
+    def interrupt_both_build_attempts(*_args, **_kwargs):
+        attempt = ab_runner._current_event_context()[3]
+        raise first if attempt == 1 else second
+
+    monkeypatch.setattr(ab_runner, "_emit_exception", capture_report_events)
+    monkeypatch.setattr(ab_runner, "_build_report", interrupt_both_build_attempts)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is first and second is not first
+    assert len(emitted_journal) == 2
+    _assert_run_journal_matches_oracle(emitted_journal[-1], [
+        _oracle_event(1, "PASS", None, round=1, point="round.combine",
+                      kind="decision", use="round_combine"),
+        _oracle_event(2, "ABORTED", "HARNESS_ABORTED", point="run.report_build",
+                      kind="exception", stop="stop_run", use="run_only",
+                      attempt=1, exception_type="KeyboardInterrupt"),
+        _oracle_event(3, "ABORTED", "HARNESS_ABORTED", point="run.report_build",
+                      kind="exception", stop="stop_run", use="run_only",
+                      attempt=2, exception_type="KeyboardInterrupt"),
+    ], (("A", "B"),))
 
 
 def test_verified_safety_failure_comes_from_real_comparison_file(tmp_path):
@@ -2354,6 +3427,26 @@ def _inject_exception_at(
         "report.dumps": ("run.report_dumps", None, None, 1),
         "report.atomic_write": ("run.report_atomic_write", None, None, 1),
         "runner.timestamp_side_end": ("side.finished_at", 1, "A", 1),
+        "runner.timestamp_side_start": ("side.started_at", 1, "A", 1),
+        "runner.timestamp_run_start": ("run.started_at", None, None, 1),
+        "runner.timestamp_run_end": ("run.finished_at", None, None, 1),
+        "runner.timestamp_run_start_fallback": ("run.started_at_fallback", None, None, 1),
+        "runner.timestamp_run_end_fallback": ("run.finished_at_fallback", None, None, 1),
+        "runner.timestamp_side_start_b": ("side.started_at", 1, "B", 1),
+        "runner.timestamp_side_end_b": ("side.finished_at", 1, "B", 1),
+        "harness.identity_projection": ("run.identity_projection", None, None, 1),
+        "manifest.bundle_tree_global_b": ("run.bundle_tree", None, None, 2),
+        "manifest.runtime_tree_global": ("run.runtime_tree", None, None, 1),
+        "manifest.runtime_tree_global_b": ("run.runtime_tree", None, None, 2),
+        "manifest.runtime_tree_pre_b": ("side.pre_runtime_tree", 1, "B", 1),
+        "release.realpath": ("side.release_match_paths", 1, "B", 1),
+        "runner.collect_findings_projection": ("side.collect_findings_projection", 1, "A", 1),
+        "runner.required_output_paths": ("run.output_inventory", None, None, 1),
+        "runner.final_result": ("run.result_reduce", None, None, 1),
+        "runner.final_result_fallback": ("run.result_reduce_fallback", None, None, 1),
+        "runner.round_results_projection": ("run.round_results_projection", None, None, 1),
+        "runner.result_object_projection": ("run.result_projection", None, None, 1),
+        "runner.round_projection": ("round.projection", 1, None, 1),
     }
     if point not in aliases:
         raise AssertionError(f"unknown fault point: {point}")
@@ -2423,8 +3516,55 @@ def _inject_exception_at(
         "report.dumps": (jsonio, "dumps_report", False),
         "report.atomic_write": (jsonio, "atomic_write_text", False),
         "runner.timestamp_side_end": (ab_runner, "_timestamp", False),
+        "runner.timestamp_side_start": (ab_runner, "_timestamp", False),
+        "runner.timestamp_side_end_b": (ab_runner, "_timestamp", False),
+        "runner.timestamp_side_start_b": (ab_runner, "_timestamp", False),
+        "runner.timestamp_run_start": (ab_runner, "_timestamp", False),
+        "runner.timestamp_run_end": (ab_runner, "_timestamp", False),
+        "runner.timestamp_run_start_fallback": (jsonio, "utc_now_iso", False),
+        "runner.timestamp_run_end_fallback": (jsonio, "utc_now_iso", False),
+        "harness.identity_projection": (ab_runner, "_project_harness_identity", False),
+        "manifest.bundle_tree_global_b": (ab_manifest, "bundle_tree_sha256", False),
+        "manifest.runtime_tree_global": (ab_manifest, "runtime_tree_sha256", False),
+        "manifest.runtime_tree_global_b": (ab_manifest, "runtime_tree_sha256", False),
+        "manifest.runtime_tree_pre_b": (ab_manifest, "runtime_tree_sha256", False),
+        "release.realpath": (os.path, "realpath", False),
+        "runner.collect_findings_projection": (ab_runner, "_collect_findings", False),
+        "runner.required_output_paths": (ab_runner, "_required_output_paths", False),
+        "runner.final_result": (ab_runner, "_final_result", False),
+        "runner.final_result_fallback": (ab_runner, "_reduce_events", False),
+        "runner.round_results_projection": (ab_runner, "_project_round_results", False),
+        "runner.result_object_projection": (ab_runner, "AbRunResult", False),
+        "runner.round_projection": (ab_runner, "_compare_round", True),
     }
     module, name, after = point_map[point]
+    if point == "release.realpath":
+        # 只命中 T6 對 daemon 路徑的正規化；suite helper 自己的 CLI realpath 不算此格。
+        target_path = os.fspath(env.side(side_label or "B").daemon_exe)
+        original_realpath = os.path.realpath
+        original_release_paths = suites.release_match_paths
+        target_round_seen = {"value": False}
+
+        def count_target_release_paths(manifest, side):
+            result = original_release_paths(manifest, side)
+            context = ab_runner._current_event_context()
+            if (side.label == (side_label or "B") and context is not None
+                    and context[0] == (round_number or 1)):
+                target_round_seen["value"] = True
+            return result
+
+        def fail_t6_realpath(path, *args, **kwargs):
+            if (target_round_seen["value"] and os.fspath(path) == target_path
+                    and not state["injected"]):
+                state["injected"] = True
+                state["calls"] += 1
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                raise exception
+            return original_realpath(path, *args, **kwargs)
+
+        monkeypatch.setattr(suites, "release_match_paths", count_target_release_paths)
+        monkeypatch.setattr(os.path, "realpath", fail_t6_realpath)
+        return state
     patch(module, name, after=after)
     return state
 
@@ -2476,10 +3616,14 @@ def _expected_exception_matrix_result(point, exception_kind, verified_product_fa
     }
     tree_followup = {"manifest.bundle_tree_post_release", "manifest.runtime_tree_post_release"}
     if verified_product_fail:
+        if exception_kind == "runtime-error":
+            if point in run_only:
+                return "FAIL", None
+            return "FAIL", general_reasons[point]
+        if point == "diff.collect_side_findings":
+            return "FAIL", "HARNESS_ABORTED" if exception_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
         if point in run_only:
             return "FAIL", None
-        if exception_kind == "runtime-error":
-            return "FAIL", general_reasons[point]
         return "FAIL", "HARNESS_ABORTED" if exception_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
 
     if exception_kind == "runtime-error":
@@ -2487,12 +3631,392 @@ def _expected_exception_matrix_result(point, exception_kind, verified_product_fa
     if point in tree_followup:
         return "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT" if exception_kind == "keyboard-interrupt" else "HARNESS_SUITE_INFRA_ERROR"
     if point in release_followup:
+        if exception_kind == "system-exit" and point in {"dut.verify_clean", "suites.run_side"}:
+            return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
         return "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED"
     if point in {"context.copy", "inventory.output_files"}:
         return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
     return ("ABORTED", "HARNESS_ABORTED") if exception_kind == "keyboard-interrupt" else (
         "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
     )
+
+
+def _diff_rule(rule_id, inject, point, reason, stop, use, source, *, round=None, side=None,
+               attempt=1, sides=(), derived=(), completion="never", failure_ready=False,
+               missing_endpoints=False, harness_reason=False, probe_none=False):
+    return {
+        "id": rule_id, "inject": inject, "point": point, "reason": reason,
+        "stop": stop, "use": use, "source": source, "round": round, "side": side,
+        "attempt": attempt, "sides": sides, "derived": derived,
+        "completion": completion, "failure_ready": failure_ready,
+        "missing_endpoints": missing_endpoints, "harness_reason": harness_reason,
+        "probe_none": probe_none,
+    }
+
+
+# 測試側的手寫接點→事件表。reason_use 是 4.1/4.2 的類別；不讀產品表或 reducer。
+# 每一列的 source 欄直接對應設計稿 §3 的接點列；R9 新增的 T6 自有接點也明列。
+_DIFFERENTIAL_SINGLE_RULES = (
+    _diff_rule("run-start-time", "runner.timestamp_run_start", "run.started_at",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 run 開始時間 G/K/S"),
+    _diff_rule("context-copy", "context.copy", "run.context_copy",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 context 複本 G/K/S",
+               derived=("missing_context",)),
+    _diff_rule("harness-identity", "harness.identity", "run.harness_identity",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分接點 G/K/S"),
+    _diff_rule("harness-identity-projection", "harness.identity_projection", "run.identity_projection",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分投影 G/K/S"),
+    _diff_rule("boot-ticks", "release.boot_ticks", "run.boot_ticks",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 boot_ticks G/K/S"),
+    _diff_rule("tool-revision", "runner.tool_revision", "run.tool_revision",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 git revision G/K/S"),
+    _diff_rule("global-frozen", "manifest.verify_frozen_global", "run.verify_frozen",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 frozen G/K/S"),
+    _diff_rule("global-bundle-tree-a", "manifest.bundle_tree_global", "run.bundle_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 A bundle tree G/K/S",
+               attempt=1),
+    _diff_rule("global-bundle-tree-b", "manifest.bundle_tree_global_b", "run.bundle_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 B bundle tree G/K/S",
+               attempt=2),
+    _diff_rule("global-runtime-tree-a", "manifest.runtime_tree_global", "run.runtime_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 A runtime tree G/K/S",
+               attempt=1),
+    _diff_rule("global-runtime-tree-b", "manifest.runtime_tree_global_b", "run.runtime_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 B runtime tree G/K/S",
+               attempt=2),
+    _diff_rule("default-probe", "release.default_probe", "run.default_probe",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 default probe G/K/S",
+               probe_none=True),
+    _diff_rule("side-start-time", "runner.timestamp_side_start", "side.started_at",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", "§3.3 側別開始時間 G/K/S",
+               round=1, side="B", sides=("A", "B")),
+    _diff_rule("side-frozen", "manifest.verify_frozen", "side.verify_frozen",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側別 frozen G/K/S",
+               round=1, side="B", sides=("A", "B")),
+    _diff_rule("side-pre-bundle-tree", "manifest.bundle_tree_pre_b", "side.pre_bundle_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側前 bundle tree G/K/S",
+               round=1, side="B", sides=("A", "B")),
+    _diff_rule("side-pre-runtime-tree", "manifest.runtime_tree_pre_b", "side.pre_runtime_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側前 runtime tree G/K/S",
+               round=1, side="B", sides=("A", "B")),
+    _diff_rule("fresh-instance", "dut.fresh_instance", "side.fresh_instance",
+               "HARNESS_DUT_NOT_CLEAN", "block_sides", "round_abort", "§3.3 fresh_instance G/K/S",
+               round=1, side="B", sides=("A", "B"), harness_reason=True),
+    _diff_rule("verify-clean", "dut.verify_clean", "side.verify_clean",
+               "HARNESS_DUT_NOT_CLEAN", "block_sides", "round_abort", "§3.3 verify_clean G/K/S",
+               round=1, side="B", sides=("A", "B"), harness_reason=True,
+               derived=("release_value",), missing_endpoints=True),
+    _diff_rule("suite-entry", "suites.run_side", "side.suite",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", "§3.3 suites.run_side G/K/S",
+               round=1, side="B", sides=("A", "B"), harness_reason=True,
+               derived=("release_value",), missing_endpoints=True),
+    _diff_rule("verify-identity", "suites.verify_run_identity", "side.verify_identity",
+               "HARNESS_ARTIFACT_MISMATCH", "block_sides", "round_abort", "§3.3 identity G/K/S",
+               round=1, side="B", sides=("A", "B")),
+    _diff_rule("collect-findings-attempt-1", "diff.collect_side_findings", "side.collect_findings",
+               "HARNESS_COMPARATOR_ERROR", "none", "run_only", "§3.3 collect attempt 1 G/K/S",
+               round=1, side="B", sides=("A", "B"), attempt=1, completion="after_g"),
+    _diff_rule("collect-findings-projection", "runner.collect_findings_projection",
+               "side.collect_findings_projection", "HARNESS_COMPARATOR_ERROR", "none", "run_only",
+               "§3.3 T6 findings projection G/K/S", round=1, side="A", sides=("A", "B"),
+               completion="after_g"),
+    _diff_rule("release-realpath", "release.realpath", "side.release_match_paths",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
+               "§3.4 release_match_paths/realpath G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("release_error",), failure_ready=True),
+    _diff_rule("release-snapshot", "release.snapshot_from_endpoints", "side.snapshot",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
+               "§3.4 snapshot G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("release_error",), failure_ready=True),
+    _diff_rule("release-verifier", "release.verify_released", "side.verify_released",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
+               "§3.4 verify_released G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("release_error",), failure_ready=True),
+    _diff_rule("cleanup", "dut.cleanup_instance", "side.cleanup",
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
+               "§3.4 cleanup G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("cleanup_error",), failure_ready=True),
+    _diff_rule("post-bundle-tree", "manifest.bundle_tree_post_release", "side.post_bundle_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort",
+               "§3.4 post bundle tree G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("tree_error",), failure_ready=True),
+    _diff_rule("post-runtime-tree", "manifest.runtime_tree_post_release", "side.post_runtime_tree",
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort",
+               "§3.4 post runtime tree G/K/S", round=1, side="B", sides=("A", "B"),
+               derived=("tree_error",), failure_ready=True),
+    _diff_rule("side-finish-time", "runner.timestamp_side_end", "side.finished_at",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
+               "§3.3 側別結束時間 G/K/S", round=1, side="B", sides=("A", "B"),
+               failure_ready=True),
+    _diff_rule("side-return-boundary", "runner.run_side_call", "runner.run_side_call",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
+               "§3.3 _run_side 回傳邊界 G/K/S", round=1, side="B", sides=("A", "B"),
+               failure_ready=True),
+    _diff_rule("compare-required", "manifest.required_cases", "round.required_cases",
+               "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 required_cases G/K/S",
+               round=1, failure_ready=True),
+    _diff_rule("compare-registered", "verdict.load_registered_changes", "round.load_registered",
+               "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 load_registered G/K/S",
+               round=1, failure_ready=True),
+    _diff_rule("compare-case-changes", "verdict.case_changes", "round.case_changes",
+               "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 case_changes G/K/S",
+               round=1, failure_ready=True),
+    _diff_rule("compare-diff", "diff.diff_l15", "round.diff_l15",
+               "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 diff_l15 G/K/S",
+               round=1, failure_ready=True),
+    _diff_rule("compare-product-failures", "verdict.collect_product_failures",
+               "round.collect_product_failures", "HARNESS_COMPARATOR_ERROR", "none",
+               "round_comparator", "§3.5 collect_product_failures G/K/S", round=1,
+               failure_ready=True),
+    _diff_rule("compare-combine", "verdict.combine", "round.combine",
+               "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 combine G/K/S",
+               round=1, failure_ready=True),
+    _diff_rule("round-projection", "runner.round_projection", "round.projection",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only",
+               "§3.5 T6 輪投影 G/K/S", round=1, completion="before"),
+    _diff_rule("required-output-paths", "runner.required_output_paths", "run.output_inventory",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 required output projection G/K/S",
+               derived=("inventory_error",), completion="before", failure_ready=True),
+    _diff_rule("output-inventory", "inventory.output_files", "run.output_inventory",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 output inventory G/K/S",
+               derived=("inventory_error",), completion="before", failure_ready=True),
+    _diff_rule("run-finish-time", "runner.timestamp_run_end", "run.finished_at",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 run 結束時間 G/K/S",
+               completion="before", failure_ready=True),
+    _diff_rule("final-result-projection", "runner.final_result", "run.result_reduce",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 final result G/K/S",
+               completion="before", failure_ready=True),
+    _diff_rule("round-results-projection", "runner.round_results_projection",
+               "run.round_results_projection", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only",
+               "§3.5 RoundResult projection G/K/S", completion="before", failure_ready=True),
+    _diff_rule("result-object-projection", "runner.result_object_projection", "run.result_projection",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 AbRunResult projection G/K/S",
+               completion="before", failure_ready=True),
+    _diff_rule("report-build", "report.build", "run.report_build",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report build G/K/S",
+               completion="before", failure_ready=True),
+    _diff_rule("report-dumps", "report.dumps", "run.report_dumps",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report dumps G/K/S",
+               completion="before", failure_ready=True),
+    _diff_rule("report-write", "report.atomic_write", "run.report_atomic_write",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 atomic write G/K/S",
+               completion="before", failure_ready=True),
+)
+
+
+def _differential_rule_cases():
+    cases = []
+    for rule in _DIFFERENTIAL_SINGLE_RULES:
+        sides = rule["sides"] or (rule["side"],)
+        for side in sides:
+            expanded = {**rule, "side": side,
+                        "id": f"{rule['id']}-{side or 'run'}"}
+            cases.append((expanded, False))
+            if rule["failure_ready"] and side == "B":
+                cases.append((expanded, True))
+    return cases
+
+
+def _differential_exception(kind):
+    if kind == "runtime-error":
+        return RuntimeError("injected ordinary dependency failure"), "RuntimeError"
+    if kind == "keyboard-interrupt":
+        return KeyboardInterrupt("injected run interruption"), "KeyboardInterrupt"
+    if kind == "system-exit":
+        return SystemExit(29), "SystemExit"
+    raise AssertionError(kind)
+
+
+def _rule_expected_candidates(rule, kind, *, failure_sources=(), with_failure=False):
+    """依表列的 §3 規則組成完整候選序列；expected_decision 再套 §4 演算法。"""
+    rows = []
+
+    def emit(point, verdict, reason, *, round=rule["round"], side=rule["side"],
+             stop="none", use="run_only", kind="value", attempt=1, cause_seq=None,
+             exception_type=None):
+        rows.append(_oracle_event(len(rows) + 1, verdict, reason, round=round, side=side,
+                                  use=use, stop=stop, point=point, kind=kind, attempt=attempt,
+                                  cause_seq=cause_seq))
+        if exception_type is not None:
+            rows[-1]["exception_type"] = exception_type
+
+    finding_before = with_failure and not (
+        rule["point"] == "side.collect_findings" and rule["side"] == "B" and rule["attempt"] == 1
+    )
+
+    def emit_product_findings():
+        for _source in failure_sources:
+            emit("side.collect_findings", "FAIL", None, round=1, side="B",
+                 stop="none", use="finding", kind="finding")
+
+    def emit_round_combine():
+        emit("round.combine", "FAIL" if with_failure else "PASS", None, round=1,
+             side=None, stop="none", use="round_combine", kind="decision")
+
+    if finding_before:
+        emit_product_findings()
+    if rule["completion"] == "before":
+        emit_round_combine()
+
+    if kind == "runtime-error":
+        verdict, reason, stop = "INFRA_ERROR", rule["reason"], rule["stop"]
+    elif kind == "keyboard-interrupt":
+        verdict, reason, stop = "ABORTED", "HARNESS_ABORTED", "stop_run"
+    else:
+        verdict, reason, stop = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run"
+    if kind != "runtime-error" and rule["round"] is not None:
+        use = "round_abort"
+    else:
+        use = rule["use"]
+    fault_seq = len(rows) + 1
+    emit(rule["point"], verdict, reason, stop=stop, use=use, kind="exception",
+         attempt=rule["attempt"], exception_type={
+             "runtime-error": "RuntimeError", "keyboard-interrupt": "KeyboardInterrupt",
+             "system-exit": "SystemExit",
+         }[kind])
+
+    for derived in rule["derived"]:
+        if derived == "release_value":
+            emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                 stop="block_sides", use="round_abort", kind="value")
+        elif derived == "release_error":
+            emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                 stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
+        elif derived == "cleanup_error":
+            emit("side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                 stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
+        elif derived == "tree_error" and kind != "runtime-error":
+            point = f"{rule['point']}_unverified"
+            emit(point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", stop="block_sides",
+                 use="round_abort", kind="derived", cause_seq=fault_seq)
+        elif derived == "inventory_error" and kind != "runtime-error":
+            emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                 round=None, side=None, stop="none", use="run_only", kind="derived",
+                 cause_seq=fault_seq)
+        elif derived == "missing_context":
+            emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                 round=None, side=None, stop="none", use="run_only", kind="value")
+
+    if rule["missing_endpoints"]:
+        emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+             round=None, side=None, stop="none", use="run_only", kind="value")
+    if with_failure and not finding_before:
+        emit_product_findings()
+    if rule["completion"] == "after_g" and kind == "runtime-error":
+        emit_round_combine()
+    return rows
+
+
+@pytest.mark.parametrize(("rule", "with_failure"), _differential_rule_cases(),
+                         ids=lambda value: value["id"] if isinstance(value, dict) else None)
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+def test_run_ab_events_match_handwritten_rule_oracle_for_single_faults(
+    tmp_path, monkeypatch, rule, with_failure, exception_kind,
+):
+    """逐一測手寫 §3 接點表中的可達單點 G/K/S；規則明列 N/F、座標與 derived cause。
+
+    選格不是抽樣：前置、每側狀態、收集兩次、釋放/cleanup/tree、比較鏈、各結果投影與三個報告階段
+    全列在 _DIFFERENTIAL_SINGLE_RULES；側別共用狀態機的列固定測 A、B。B 已建立 FAIL 的
+    後續列另跑 F 前置。§8.3 的 G↔G、G↔V、V↔G、V↔V、K↔S、K→K′ 及 G/K/S 報告重試
+    分別列在 r8、test_pair_*、test_report_build_cross_attempt_pairs 與本檔 R7-02 格；
+    §8.4 的前置／收集／收尾三事件格逐名列在 test_triple_*；§8.5 的 A/B、N/F 側前與
+    第二輪命令、收集、比較、釋放格以固定參數列出。沒有用隨機或依執行結果挑格。
+    """
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if with_failure else ())
+    injected, exception_type = _differential_exception(exception_kind)
+    state = _inject_exception_at(
+        monkeypatch, env, rule["inject"], injected,
+        round_number=rule["round"], side_label=rule["side"], attempt_number=rule["attempt"],
+    )
+    if rule["probe_none"]:
+        run = lambda: _run_without_probe(tmp_path, env)
+    else:
+        run = lambda: _run(tmp_path, env)
+
+    if exception_kind == "runtime-error":
+        result = run()
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            run()
+        assert excinfo.value is injected
+        result = None
+    assert state["injected"], (rule["id"], state["target"])
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert report["events"]
+    assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+
+    sources = env.failure_sources("B", 1) if with_failure else []
+    if with_failure:
+        assert sources, rule["id"]
+    expected_events = _rule_expected_candidates(
+        rule, exception_kind, failure_sources=sources, with_failure=with_failure,
+    )
+    planned = (("A", "B"),) if rule["completion"] in {"before", "after_g"} else ()
+    _assert_public_events_match_oracle(report, expected_events, planned)
+    assert any(event["point"] == rule["point"]
+               and event["exception_type"] == exception_type for event in report["events"])
+
+
+_DIFFERENTIAL_HARNESS_RULES = (
+    # (id, injection, point, explicit HarnessError code, derived release/cleanup result)
+    ("fresh-instance", "dut.fresh_instance", "side.fresh_instance", "HARNESS_DUT_NOT_CLEAN", None),
+    ("verify-clean", "dut.verify_clean", "side.verify_clean", "HARNESS_DUT_NOT_CLEAN", None),
+    ("suite-entry", "suites.run_side", "side.suite", "HARNESS_SUITE_INFRA_ERROR", None),
+    ("release-paths", "suites.release_match_paths", "side.release_match_paths",
+     "HARNESS_RELEASE_UNCONFIRMED", "side.release_result"),
+    ("release-snapshot", "release.snapshot_from_endpoints", "side.snapshot",
+     "HARNESS_RELEASE_UNCONFIRMED", "side.release_result"),
+    ("release-verifier", "release.verify_released", "side.verify_released",
+     "HARNESS_RELEASE_UNCONFIRMED", "side.release_result"),
+    ("cleanup", "dut.cleanup_instance", "side.cleanup",
+     "HARNESS_RELEASE_UNCONFIRMED", "side.cleanup_result"),
+)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "inject", "point", "reason", "derived_point"),
+    _DIFFERENTIAL_HARNESS_RULES,
+    ids=[row[0] for row in _DIFFERENTIAL_HARNESS_RULES],
+)
+def test_run_ab_events_match_handwritten_rule_oracle_for_harness_errors(
+    tmp_path, monkeypatch, case_id, inject, point, reason, derived_point,
+):
+    """手寫 §3.3/3.4 HarnessError 規則表逐列執行；七個適用接點固定全列，非隨機抽樣。
+
+    釋放三接點與 cleanup 另驗 derived cause_seq；verify_clean／suite entry 保留實際缺 endpoints
+    與 release 後果，不把 H 壓成單一事件。
+    """
+    env = _env(tmp_path)
+    injected = HarnessError(reason, f"synthetic {case_id} rejection")
+    state = _inject_exception_at(
+        monkeypatch, env, inject, injected, round_number=1, side_label="B",
+    )
+    result = _run(tmp_path, env)
+    report = _report(result)
+
+    assert state["injected"]
+    expected = [
+        _oracle_event(1, "INFRA_ERROR", reason, round=1, side="B", point=point,
+                      kind="exception", stop="block_sides", use="round_abort",
+                      exception_type="HarnessError"),
+    ]
+    if case_id in {"verify-clean", "suite-entry"}:
+        expected.extend([
+            _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="B",
+                          point="side.release_result", kind="value", stop="block_sides",
+                          use="round_abort"),
+            _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                          point="run.output_inventory", kind="value", use="run_only"),
+        ])
+    if derived_point is not None:
+        expected.append(_oracle_event(
+            len(expected) + 1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="B",
+            point=derived_point, kind="derived", stop="block_sides", use="round_abort",
+            cause_seq=1,
+        ))
+    _assert_public_events_match_oracle(report, expected, (("A", "B"),))
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", reason)
+
 
 def _install_cleanup_spies(monkeypatch):
     from tools.stage3 import dut_state
@@ -2521,6 +4045,144 @@ def _install_cleanup_spies(monkeypatch):
     monkeypatch.setattr(release_check, "verify_released", verify_released)
     monkeypatch.setattr(dut_state, "cleanup_instance", cleanup)
     return created, released, cleaned
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+def test_side_started_at_failure_skips_frozen_git_and_later_sides(
+    tmp_path, monkeypatch, exception_kind,
+):
+    env = _env(tmp_path, reverify=True)
+    injected = {
+        "runtime-error": RuntimeError("start timestamp failed"),
+        "keyboard-interrupt": KeyboardInterrupt("start timestamp interrupted"),
+        "system-exit": SystemExit(17),
+    }[exception_kind]
+    state = _inject_exception_at(
+        monkeypatch, env, "runner.timestamp_side_start", injected, round_number=1, side_label="A",
+    )
+
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+
+    _assert_no_runner_commands_since_injection(env, state)
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected = {
+        "runtime-error": ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+        "keyboard-interrupt": ("ABORTED", "HARNESS_ABORTED"),
+        "system-exit": ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+    }[exception_kind]
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert result is None or (result.verdict, result.reason_code) == expected
+    assert any(event["point"] == "side.started_at" and event["side"] == "A"
+               and event["round"] == 1 for event in report["events"])
+    assert not any(event["point"] == "side.verify_frozen" for event in report["events"])
+    assert not any(event["side"] == "B" or event["round"] == 2 for event in report["events"])
+    assert not any(side["label"] == "B" for side in report["sides"])
+    verdict, reason, stop, type_name = {
+        "runtime-error": ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "RuntimeError"),
+        "keyboard-interrupt": ("ABORTED", "HARNESS_ABORTED", "stop_run", "KeyboardInterrupt"),
+        "system-exit": ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run", "SystemExit"),
+    }[exception_kind]
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, verdict, reason, round=1, side="A", point="side.started_at",
+                      kind="exception", stop=stop, use="round_abort",
+                      exception_type=type_name),
+    ], (("A", "B"), ("B", "A")))
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+def test_t6_findings_projection_failure_still_finishes_owned_instance(
+    tmp_path, monkeypatch, exception_kind,
+):
+    from tools.stage3 import ab_runner as runner_module
+
+    env = _env(tmp_path, reverify=True)
+    injected = {
+        "runtime-error": RuntimeError(f"projection failed under {tmp_path}"),
+        "keyboard-interrupt": KeyboardInterrupt("projection interrupted"),
+        "system-exit": SystemExit(18),
+    }[exception_kind]
+    original = runner_module._collect_findings
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    state: dict[str, Any] = {"injected": False}
+
+    def fail_projection(state_arg, progress, *args, **kwargs):
+        if progress.label == "A" and progress.round == 1 and not state["injected"]:
+            state["injected"] = True
+            state["recorded_calls_at_injection"] = len(env.recorded())
+            raise injected
+        return original(state_arg, progress, *args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "_collect_findings", fail_projection)
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        result = None
+
+    assert state["injected"]
+    assert created == [("A", 1)] if exception_kind != "runtime-error" else created[0] == ("A", 1)
+    assert ("A", 1) in cleaned
+    assert cleaned.count(("A", 1)) == 1
+    assert len(released) >= 1
+    if exception_kind != "runtime-error":
+        _assert_no_runner_commands_since_injection(env, state)
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    expected = {
+        "runtime-error": ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"),
+        "keyboard-interrupt": ("ABORTED", "HARNESS_ABORTED"),
+        "system-exit": ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+    }[exception_kind]
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert any(event["point"] == "side.collect_findings_projection"
+               and event["exception_type"] == type(injected).__name__ for event in report["events"])
+    assert result is None or (result.verdict, result.reason_code) == expected
+
+
+def test_run_common_exit_repairs_owned_side_without_duplicate_cleanup(tmp_path, monkeypatch):
+    from tools.stage3 import dut_state
+
+    env = _env(tmp_path)
+    probe = fakes_suites.RecordingProbe(by_exe={_key(env.m.sides[0].daemon_exe): [(env.a_daemon_pid,)]})
+    injected = KeyboardInterrupt("interrupt while projecting failed release")
+    original_emit = ab_runner._emit_candidate
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    state = {"injected": False}
+
+    def interrupt_release_projection(run_state, point, *args, **kwargs):
+        if point == "side.release_result" and not state["injected"]:
+            state["injected"] = True
+            raise injected
+        return original_emit(run_state, point, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_emit_candidate", interrupt_release_projection)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env, probe)
+    assert excinfo.value is injected
+    assert state["injected"]
+    assert created == [("A", 1)]
+    assert released == [1]
+    assert cleaned == [("A", 1)]
+
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    side_a = next(side for side in report["sides"] if side["label"] == "A")
+    assert side_a["release"]["released"] is False
+    assert any(event["point"] == "side.finish_owned"
+               and event["exception_type"] == "KeyboardInterrupt" for event in report["events"])
+    assert any(event["point"] == "side.release_result"
+               and event["verdict"] == "INFRA_ERROR" for event in report["events"])
+    assert not any(side["label"] == "B" for side in report["sides"])
 
 
 @pytest.fixture(scope="module")
@@ -3412,6 +5074,9 @@ def test_r7_02_cross_point_non_general_failures_reraise_first_event(
     assert report_path.is_file()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     expected = (
+        ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+        if connection == "release-cleanup" and order == "interrupt-exit"
+        else
         ("ABORTED", "HARNESS_ABORTED")
         if connection == "b-suite-report" and order == "two-interrupts"
         else ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
@@ -3419,6 +5084,32 @@ def test_r7_02_cross_point_non_general_failures_reraise_first_event(
         else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
     )
     assert (report["verdict"], report["reason_code"]) == expected
+    if connection == "release-cleanup" and order == "interrupt-exit":
+        verify_k = next(event for event in report["events"]
+                        if event["point"] == "side.verify_released"
+                        and event["exception_type"] == "KeyboardInterrupt")
+        derived_release = next(event for event in report["events"]
+                               if event["point"] == "side.release_result"
+                               and event["kind"] == "derived"
+                               and event["reason_code"] == "HARNESS_RELEASE_UNCONFIRMED")
+        cleanup_s = next(event for event in report["events"]
+                         if event["point"] == "side.cleanup" and event["exception_type"] == "SystemExit")
+        assert derived_release["cause_seq"] == verify_k["seq"]
+        assert verify_k["seq"] < derived_release["seq"] < cleanup_s["seq"]
+        _assert_public_events_match_oracle(report, [
+            _oracle_event(1, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
+                          point="side.verify_released", kind="exception", stop="stop_run",
+                          use="round_abort", exception_type="KeyboardInterrupt"),
+            _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                          point="side.release_result", kind="derived", stop="block_sides",
+                          use="round_abort", cause_seq=1),
+            _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
+                          point="side.cleanup", kind="exception", stop="stop_run",
+                          use="round_abort", exception_type="SystemExit"),
+            _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                          point="side.cleanup_result", kind="derived", stop="block_sides",
+                          use="round_abort", cause_seq=3),
+        ], (("A", "B"),))
     if connection == "b-suite-report":
         assert any(row["label"] == "B" and row["round"] == 1 for row in report["sides"])
 
