@@ -43,7 +43,9 @@ mkdir -p "$(dirname "$OUT")"
 cd "$ROOT"
 TESTS=(tests/contract_blackbox/test_p7_*.py)
 OD115_NODE="tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close"
-P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE")
+# 2026-12-02 rc.2 裁決（比照 OD-115）：SC-30 rust_only 節點已移出 p7-a 必要集合，A 輪同樣精確 deselect。
+SC30_NODE="tests/contract_blackbox/test_p7_quiet_reconfirm.py::test_rust_quiet_mid_login_aborts_sc30"
+P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE" "--deselect" "$SC30_NODE")
 PY_D="$ROOT/tests/contract_blackbox/bin/py-serialwrapd"
 RUST_ENV=(SERIALWRAP_DAEMON_EXE="$RUST_D" SERIALWRAP_CLI_EXE="$RUST_CLI")
 

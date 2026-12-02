@@ -4329,7 +4329,9 @@
             "tests/contract_blackbox/test_p7_selftest_recover.py",
             "tests/contract_blackbox/test_p7_stall.py",
             "--deselect",
-            "tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close"
+            "tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
+            "--deselect",
+            "tests/contract_blackbox/test_p7_quiet_reconfirm.py::test_rust_quiet_mid_login_aborts_sc30"
           ],
           "markexpr": "",
           "paths": [

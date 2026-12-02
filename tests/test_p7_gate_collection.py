@@ -16,6 +16,11 @@ OD115_NODE = (
     "tests/contract_blackbox/test_p7_invariants.py::"
     "test_release_during_login_waits_for_handle_close"
 )
+# 2026-12-02 rc.2 裁決（比照 OD-115）：SC-30 rust_only 節點只由 Rust B 輪承擔，Python A selector 精確 deselect。
+SC30_NODE = (
+    "tests/contract_blackbox/test_p7_quiet_reconfirm.py::"
+    "test_rust_quiet_mid_login_aborts_sc30"
+)
 
 
 def _lock() -> dict:
@@ -56,6 +61,16 @@ def test_p7_gate_frozen_nodes_are_collectable() -> None:
         argv = spec["selector"]["argv"]
         deselected = [argv[index + 1] for index, arg in enumerate(argv[:-1]) if arg == "--deselect"]
         assert OD115_NODE in deselected, f"Python selector 未精確排除 {OD115_NODE}: {argv}"
+
+    p7_a = sets["p7_gate:contract-blackbox-p7-a"]["linux"]
+    assert SC30_NODE in rust_set["nodeids"], "SC-30 Rust B 輪必須保留 rust_only 黑箱節點"
+    assert SC30_NODE not in p7_a["nodeids"], "SC-30 rust_only 節點不得留在 Python A 必要集合"
+    a_argv = p7_a["selector"]["argv"]
+    a_deselected = [a_argv[index + 1] for index, arg in enumerate(a_argv[:-1]) if arg == "--deselect"]
+    assert a_deselected == [OD115_NODE, SC30_NODE], f"Python A selector 未精確排除 OD-115 與 SC-30 節點：{a_argv}"
+    run_p7_ab = (ROOT / "scripts/rust/run_p7_ab.sh").read_text(encoding="utf-8")
+    assert f'SC30_NODE="{SC30_NODE}"' in run_p7_ab
+    assert 'P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE" "--deselect" "$SC30_NODE")' in run_p7_ab
 
     owner_sets = {
         f"{set_id}.linux"
