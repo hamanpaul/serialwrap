@@ -785,7 +785,7 @@ def test_symlinked_required_context_is_infrastructure_error(tmp_path, monkeypatc
         try:
             context_path.symlink_to(source_path)
         except (OSError, NotImplementedError):
-            # Windows hosted runners may lack symlink privilege; expose the same lstat type.
+            # Windows 託管 runner 可能沒有建立 symlink 的權限；改以相同 lstat 型別模擬。
             def lstat_as_symlink(path, *lstat_args, **lstat_kwargs):
                 if os.path.realpath(os.fsdecode(os.fspath(path))) == os.path.realpath(str(context_path)):
                     actual = original_lstat(source_path)
@@ -873,7 +873,9 @@ def test_context_copy_interrupt_writes_aborted_report_and_reraises(tmp_path, mon
     report_path = tmp_path / "out" / "ab-report.json"
     assert report_path.is_file()
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
 
 
 def test_report_write_failure_is_diagnostic_and_never_returns_pass(tmp_path, monkeypatch):
@@ -1332,3 +1334,411 @@ def test_fixture_yaml_parse_cache_isolates_results():
             with pytest.raises(yaml.YAMLError):
                 yaml.safe_load("a: [\n")
     assert yaml.safe_load is before
+
+
+# ---------------------------------------------------------------- 第 5 輪：例外出口故障注入矩陣
+
+
+_EXCEPTION_MATRIX_POINTS = (
+    pytest.param("manifest.load", False, id="manifest-load"),
+    pytest.param("context.copy", False, id="context-copy"),
+    pytest.param("harness.identity", False, id="harness-identity"),
+    pytest.param("release.boot_ticks", False, id="boot-ticks"),
+    pytest.param("runner.tool_revision", False, id="tool-revision"),
+    pytest.param("manifest.verify_frozen", False, id="verify-frozen-b"),
+    pytest.param("manifest.bundle_tree_post_release", True, id="bundle-tree-post-release-b"),
+    pytest.param("manifest.runtime_tree_post_release", True, id="runtime-tree-post-release-b"),
+    pytest.param("release.default_probe", False, id="default-probe"),
+    pytest.param("dut.fresh_instance", False, id="fresh-instance-b"),
+    pytest.param("dut.verify_clean", False, id="verify-clean-b"),
+    pytest.param("suites.run_side", False, id="run-side-b"),
+    pytest.param("suites.verify_run_identity", False, id="verify-identity-b"),
+    pytest.param("suites.release_match_paths", True, id="release-paths-b"),
+    pytest.param("release.snapshot_from_endpoints", True, id="release-snapshot-b"),
+    pytest.param("release.verify_released", True, id="verify-released-b"),
+    pytest.param("dut.cleanup_instance", True, id="cleanup-instance-b"),
+    pytest.param("manifest.required_cases", True, id="required-cases"),
+    pytest.param("verdict.load_registered_changes", True, id="registered-changes"),
+    pytest.param("verdict.case_changes", True, id="case-changes"),
+    pytest.param("diff.collect_side_findings", True, id="collect-side-findings-b"),
+    pytest.param("diff.diff_l15", True, id="diff-l15"),
+    pytest.param("verdict.collect_product_failures", True, id="collect-product-failures"),
+    pytest.param("verdict.combine", True, id="combine-verdict"),
+    pytest.param("runner.run_side_call", True, id="run-side-return-b"),
+    pytest.param("inventory.output_files", True, id="output-files"),
+    pytest.param("report.build", True, id="build-report"),
+    pytest.param("report.dumps", True, id="dumps-report"),
+    pytest.param("report.atomic_write", True, id="atomic-write"),
+)
+
+_SAFETY_MATRIX_POINTS = (
+    "manifest.bundle_tree_post_release",
+    "suites.release_match_paths",
+    "release.snapshot_from_endpoints",
+    "release.verify_released",
+    "dut.cleanup_instance",
+    "diff.collect_side_findings",
+    "inventory.output_files",
+)
+
+
+def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException):
+    """在指定接點首次符合輪次／側別條件時拋出同一個例外物件。"""
+    from tools.stage3 import ab_verdict, dut_state, jsonio
+
+    state = {"injected": False, "calls": 0}
+    b_bundle = Path(env.side("B").bundle_dir).resolve()
+
+    # 重用 fixture 建置時算好的凍結值，避免每格重掃整個假 repo／bundle。
+    tree_values = env._exception_matrix_tree_values
+    required_values = env._exception_matrix_required_values
+    original_bundle_hash = ab_manifest.bundle_tree_sha256
+    original_runtime_hash = ab_manifest.runtime_tree_sha256
+
+    def cached_hash(function, key):
+        def get(path):
+            resolved = Path(path).resolve()
+            for side in env.m.sides:
+                if resolved == Path(side.bundle_dir).resolve():
+                    return tree_values[side.label][key]
+            return function(path)
+        return get
+
+    monkeypatch.setattr(
+        ab_manifest, "bundle_tree_sha256",
+        cached_hash(original_bundle_hash, "bundle_tree_sha256"),
+    )
+    monkeypatch.setattr(
+        ab_manifest, "runtime_tree_sha256",
+        cached_hash(original_runtime_hash, "runtime_tree_sha256"),
+    )
+    monkeypatch.setattr(
+        ab_manifest,
+        "required_cases",
+        lambda *_args, **_kwargs: (set(required_values[0]), required_values[1]),
+    )
+    if point != "manifest.verify_frozen":
+        # 專屬 verify_frozen 格走真實接點；其餘矩陣僅需凍結驗證通過。
+        monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: [])
+
+    def patch_once(module, name, matches=lambda _count, _args, _kwargs: True):
+        original = getattr(module, name)
+
+        def wrapped(*args, **kwargs):
+            state["calls"] += 1
+            if not state["injected"] and matches(state["calls"], args, kwargs):
+                state["injected"] = True
+                raise exception
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, wrapped)
+
+    if point == "manifest.load":
+        patch_once(ab_manifest, "load_manifest")
+    elif point == "context.copy":
+        patch_once(ab_runner, "_copy_candidate_context")
+    elif point == "harness.identity":
+        patch_once(ab_runner, "_harness_identity")
+    elif point == "release.boot_ticks":
+        patch_once(release_check, "boot_ticks_now")
+    elif point == "runner.tool_revision":
+        patch_once(ab_runner, "_tool_revision")
+    elif point == "manifest.verify_frozen":
+        # 第 1 次是全域檢查，第 2、3 次依序為 A、B 側複驗。
+        patch_once(ab_manifest, "verify_frozen", lambda count, _args, _kwargs: count == 3)
+    elif point.startswith(("manifest.bundle_tree_", "manifest.runtime_tree_")):
+        tree_kind = "bundle" if point.startswith("manifest.bundle") else "runtime"
+        name = f"{tree_kind}_tree_sha256"
+        target_call = {
+            "manifest.bundle_tree_post_release": 3,
+            "manifest.runtime_tree_post_release": 3,
+        }[point]
+        b_path_calls = 0
+
+        def is_target_b_call(_count, args, _kwargs):
+            nonlocal b_path_calls
+            if not args or Path(args[0]).resolve() != b_bundle:
+                return False
+            b_path_calls += 1
+            return b_path_calls == target_call
+
+        patch_once(
+            ab_manifest,
+            name,
+            is_target_b_call,
+        )
+    elif point == "release.default_probe":
+        patch_once(release_check, "default_probe")
+    elif point == "dut.fresh_instance":
+        patch_once(dut_state, "fresh_instance", lambda _count, args, _kwargs: args[1].label == "B")
+    elif point == "dut.verify_clean":
+        patch_once(dut_state, "verify_clean", lambda _count, args, _kwargs: args[1].side == "B")
+    elif point == "suites.run_side":
+        patch_once(suites, "run_side", lambda _count, args, _kwargs: args[1].label == "B")
+    elif point == "suites.verify_run_identity":
+        patch_once(suites, "verify_run_identity", lambda _count, args, _kwargs: args[1].label == "B")
+    elif point == "suites.release_match_paths":
+        patch_once(suites, "release_match_paths", lambda _count, args, _kwargs: args[1].label == "B")
+    elif point == "release.snapshot_from_endpoints":
+        patch_once(
+            release_check,
+            "snapshot_from_endpoints",
+            lambda _count, args, _kwargs: bool(args) and "r1-B" in os.fspath(args[0]),
+        )
+    elif point == "release.verify_released":
+        # A 側先呼叫一次，第二次是第一輪 B 側。
+        patch_once(release_check, "verify_released", lambda count, _args, _kwargs: count == 2)
+    elif point == "dut.cleanup_instance":
+        patch_once(dut_state, "cleanup_instance", lambda _count, args, _kwargs: args[0].side == "B")
+    elif point == "manifest.required_cases":
+        patch_once(ab_manifest, "required_cases")
+    elif point == "verdict.load_registered_changes":
+        patch_once(ab_verdict, "load_registered_changes")
+    elif point == "verdict.case_changes":
+        patch_once(ab_verdict, "case_changes")
+    elif point == "diff.collect_side_findings":
+        patch_once(ab_diff, "collect_side_findings", lambda _count, _args, kwargs: kwargs.get("side") == "b")
+    elif point == "diff.diff_l15":
+        patch_once(ab_diff, "diff_l15")
+    elif point == "verdict.collect_product_failures":
+        patch_once(ab_verdict, "collect_product_failures")
+    elif point == "verdict.combine":
+        patch_once(ab_verdict, "combine")
+    elif point == "runner.run_side_call":
+        original = ab_runner._run_side
+
+        def wrapped(*args, **kwargs):
+            state["calls"] += 1
+            result = original(*args, **kwargs)
+            if not state["injected"] and args[1] == "B":
+                state["injected"] = True
+                raise exception
+            return result
+
+        monkeypatch.setattr(ab_runner, "_run_side", wrapped)
+    elif point == "inventory.output_files":
+        patch_once(ab_runner, "_output_files")
+    elif point == "report.build":
+        patch_once(ab_runner, "_build_report")
+    elif point == "report.dumps":
+        patch_once(jsonio, "dumps_report")
+    elif point == "report.atomic_write":
+        patch_once(jsonio, "atomic_write_text")
+    else:
+        raise AssertionError(f"unknown fault point: {point}")
+    return state
+
+
+def _install_cleanup_spies(monkeypatch):
+    from tools.stage3 import dut_state
+
+    created: list[tuple[str, int]] = []
+    released: list[int] = []
+    cleaned: list[tuple[str, int]] = []
+    original_fresh = dut_state.fresh_instance
+    original_release = release_check.verify_released
+    original_cleanup = dut_state.cleanup_instance
+
+    def fresh(*args, **kwargs):
+        instance = original_fresh(*args, **kwargs)
+        created.append((instance.side, instance.round))
+        return instance
+
+    def verify_released(*args, **kwargs):
+        released.append(len(released) + 1)
+        return original_release(*args, **kwargs)
+
+    def cleanup(instance):
+        cleaned.append((instance.side, instance.round))
+        return original_cleanup(instance)
+
+    monkeypatch.setattr(dut_state, "fresh_instance", fresh)
+    monkeypatch.setattr(release_check, "verify_released", verify_released)
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup)
+    return created, released, cleaned
+
+
+@pytest.fixture(scope="module")
+def _exception_product_env(tmp_path_factory):
+    env = _env(tmp_path_factory.mktemp("stage3-ab-exception-product"), b_product_fail_rounds=(1,))
+    _prepare_exception_matrix_env(env)
+    return env
+
+
+@pytest.fixture(scope="module")
+def _exception_safety_env(tmp_path_factory):
+    env = _env(tmp_path_factory.mktemp("stage3-ab-exception-safety"))
+    _prepare_exception_matrix_env(env)
+    return env
+
+
+def _prepare_exception_matrix_env(env):
+    tree_values = {}
+    for side in env.m.sides:
+        tree_values[side.label] = {
+            "bundle_tree_sha256": ab_manifest.bundle_tree_sha256(side.bundle_dir),
+            "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(side.bundle_dir),
+        }
+    with env.frozen_checks():
+        required_values = ab_manifest.required_cases(env.m, repo_root=env.repo)
+    env._exception_matrix_tree_values = tree_values
+    env._exception_matrix_required_values = required_values
+
+
+def _run_without_probe(tmp_path, env):
+    """只供 default_probe 接點測試；其餘矩陣維持共用的 recording probe。"""
+    clock = fakes.FakeClock()
+    with env.frozen_checks():
+        return ab_runner.run_ab(
+            env.manifest,
+            out_dir=tmp_path / "out",
+            repo_root=env.repo,
+            run=env.runner,
+            spawn=env.runner.spawn,
+            probe=None,
+            clock=clock.now,
+            sleep=clock.sleep,
+            now=clock.iso,
+        )
+
+
+@pytest.mark.parametrize(("point", "after_identity"), _EXCEPTION_MATRIX_POINTS)
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit", "runtime-error"])
+def test_exception_exit_matrix_preserves_report_failures_and_cleanup(
+    tmp_path, monkeypatch, _exception_product_env, point, after_identity, exception_kind,
+):
+    """單次故障逐一穿過 runner 接點，檢查報告、已核實 FAIL 與實例收尾。"""
+    env = _exception_product_env
+    injected = {
+        "keyboard-interrupt": KeyboardInterrupt("matrix interruption"),
+        "system-exit": SystemExit(42),
+        "runtime-error": RuntimeError("matrix runtime failure"),
+    }[exception_kind]
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    state = _inject_exception_at(monkeypatch, env, point, injected)
+    report_path = tmp_path / "out" / "ab-report.json"
+
+    if exception_kind == "runtime-error":
+        result = _run_without_probe(tmp_path, env) if point == "release.default_probe" else _run(tmp_path, env)
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            if point == "release.default_probe":
+                _run_without_probe(tmp_path, env)
+            else:
+                _run(tmp_path, env)
+        assert excinfo.value is injected
+        if isinstance(injected, SystemExit):
+            assert excinfo.value.code == 42
+        result = None
+
+    assert state["injected"], point
+    assert report_path.is_file(), point
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if result is not None:
+        assert (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+
+    if after_identity:
+        assert report["verdict"] == "FAIL", (point, report["verdict"], report["reason_code"])
+        expected = env.failure_sources("B", 1)
+        assert expected
+        for failure in expected:
+            matches = [row for row in report["product_failures"] if
+                row.get("side") == "b"
+                and row.get("case") == failure["case"]
+                and row.get("source_ref") == failure["source_ref"]
+                and row.get("round") == 1
+            ]
+            assert len(matches) == 1, (point, failure, matches)
+    else:
+        assert report["verdict"] not in {"PASS", "FAIL"}, (point, report["verdict"])
+        assert not any(row.get("side") == "b" and row.get("round") == 1
+                       for row in report["product_failures"]), point
+        assert all(row.get("unverified_reason") for row in report["unverified_failures"]
+                   if row.get("side") == "b" and row.get("round") == 1)
+
+    b_side_points = {
+        "manifest.verify_frozen", "dut.fresh_instance", "dut.verify_clean", "suites.run_side",
+        "suites.verify_run_identity", "suites.release_match_paths", "release.snapshot_from_endpoints",
+        "release.verify_released", "dut.cleanup_instance", "diff.collect_side_findings",
+        "runner.run_side_call", "manifest.bundle_tree_post_release", "manifest.runtime_tree_post_release",
+    }
+    if point in b_side_points:
+        b_side = next((side for side in report["sides"] if side["label"] == "B" and side["round"] == 1), None)
+        assert b_side is not None, point
+        assert b_side["started_at"] and b_side["finished_at"], point
+
+    release_point = point in {
+        "suites.release_match_paths", "release.snapshot_from_endpoints", "release.verify_released",
+    }
+    cleanup_point = point == "dut.cleanup_instance"
+    assert all(key in cleaned or (key[0] == "B" and cleanup_point)
+               for key in created), (point, created, cleaned)
+    created_a = sum(label == "A" for label, _round in created)
+    created_b = sum(label == "B" for label, _round in created)
+    assert len(released) >= created_a + (created_b if not release_point else 0), (point, created, released)
+
+
+@pytest.mark.parametrize("point", _SAFETY_MATRIX_POINTS)
+def test_verified_safety_failure_survives_system_exit_matrix(
+    tmp_path, monkeypatch, _exception_safety_env, point,
+):
+    """SystemExit 於已核實安全違規前後發生時，檢查 FAIL 保全與報告收尾。"""
+    env = _exception_safety_env
+    original_collect = ab_diff.collect_side_findings
+
+    def collect_with_safety(*args, **kwargs):
+        result = original_collect(*args, **kwargs)
+        if kwargs.get("side") == "b":
+            result["safety_violations"].append("b:matrix-case:matrix-safety")
+        return result
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", collect_with_safety)
+    injected = SystemExit(42)
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    state = _inject_exception_at(monkeypatch, env, point, injected)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected and excinfo.value.code == 42
+    assert state["injected"]
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] == "FAIL", (point, report["verdict"], report["reason_code"])
+    assert "b:matrix-case:matrix-safety" in report["safety_violations"]
+    assert any(row.get("token") == "b:matrix-case:matrix-safety" and row.get("round") == 1
+               for row in report["safety_findings"])
+
+    assert all(key in cleaned or (key[0] == "B" and point == "dut.cleanup_instance")
+               for key in created), (point, created, cleaned)
+    release_point = point in {
+        "suites.release_match_paths", "release.snapshot_from_endpoints", "release.verify_released",
+    }
+    created_a = sum(label == "A" for label, _round in created)
+    created_b = sum(label == "B" for label, _round in created)
+    assert len(released) >= created_a + (created_b if not release_point else 0), (point, created, released)
+
+
+def test_comparison_interrupt_does_not_mask_attachment_inventory_infra(tmp_path, monkeypatch):
+    """比較中斷與附件列冊錯誤是獨立候選，INFRA 優先於 ABORTED。"""
+    env = _env(tmp_path)
+    interruption = KeyboardInterrupt("comparison interrupted")
+
+    def interrupt_diff(*_args, **_kwargs):
+        raise interruption
+
+    def fail_inventory(*_args, **_kwargs):
+        raise PermissionError("synthetic endpoints inventory failure")
+
+    monkeypatch.setattr(ab_diff, "diff_l15", interrupt_diff)
+    monkeypatch.setattr(ab_runner, "_output_files", fail_inventory)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == (
+        "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+    )
+    assert any("附件列冊未完成" in note for note in report["notes"])

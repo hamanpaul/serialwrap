@@ -130,9 +130,20 @@ def run_ab(
     直接拒絕，因為這些情況沒有安全的新報告位置。
     """
     root = Path(repo_root).resolve()
-    manifest = ab_manifest.load_manifest(
-        Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
-    )
+    load_exception: BaseException | None = None
+    try:
+        manifest = ab_manifest.load_manifest(
+            Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
+        )
+    except BaseException as exc:  # noqa: BLE001 - 讀取失敗時安全重試一次以取得報告所需 manifest
+        load_exception = exc
+        try:
+            manifest = ab_manifest.load_manifest(
+                Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
+            )
+        except BaseException:
+            # 沒有可信 manifest 就無法安全判定輸出路徑或組裝報告，保留首次例外。
+            raise exc
 
     requested_output = Path(out_dir)
     output = requested_output.resolve()
@@ -170,17 +181,21 @@ def run_ab(
     pending_cleanup_exception: BaseException | None = None
     active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
     stage3_context: dict[str, Any] | None = None
+    candidate_results: list[tuple[str, str | None]] = []
 
     try:
         # 輸出目錄建立後的所有執行步驟都落到下方唯一的報告收尾出口。
         started_at = _timestamp(now)
         base_env = dict(os.environ)
+        if load_exception is not None:
+            # 讀取接點的一次性錯誤可在重試成功後記錄；中斷仍不啟動 harness 命令。
+            raise load_exception
         stage3_context = _copy_candidate_context(manifest, output, initial_notes)
         if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
             initial_reason = "HARNESS_MANIFEST_DRIFT"
             initial_notes.append("candidate context copy is unavailable")
 
-        # T6-1 layer fence is deliberately before identity, boot clock, Git and suites.
+        # T6-1 層別防線刻意放在身分、boot clock、Git 與 suite 檢查之前。
         if manifest.layer in {"l2", "l3"}:
             initial_reason = "HARNESS_SUITE_INFRA_ERROR"
             initial_notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")
@@ -197,6 +212,7 @@ def run_ab(
                 except Exception as exc:  # noqa: BLE001 - 不提供排除值時仍以 None 保守掃描
                     not_before = None
                     initial_notes.append(f"boot ticks unavailable: {type(exc).__name__}")
+                    initial_reason = "HARNESS_RELEASE_UNCONFIRMED"
 
                 tool_revision = _tool_revision(run, root)
                 if tool_revision is None:
@@ -240,6 +256,39 @@ def run_ab(
                         active_round = (round_number, order, this_round)
                         round_abort: str | None = None
                         interrupted_in_round: KeyboardInterrupt | None = None
+                        recorded_sides: dict[tuple[str, int], int] = {}
+                        collected_sides: set[tuple[str, int]] = set()
+
+                        def record_side_result(side_result: SideResult, *, collect: bool) -> None:
+                            key = (side_result.label, side_result.round)
+                            position = recorded_sides.get(key)
+                            if position is None:
+                                position = len(side_results)
+                                recorded_sides[key] = position
+                                side_results.append(side_result)
+                                this_round.append(side_result)
+                            else:
+                                side_results[position] = side_result
+                                for index, existing in enumerate(this_round):
+                                    if (existing.label, existing.round) == key:
+                                        this_round[index] = side_result
+                                        break
+                            if collect and key not in collected_sides:
+                                # 先標記，避免收集本身中斷後在 finally 重複記錄來源。
+                                collected_sides.add(key)
+                                _collect_findings(
+                                    side_result,
+                                    set(manifest.case_ids),
+                                    output,
+                                    product_failures,
+                                    baseline_failures,
+                                    unverified_failures,
+                                    safety_violations,
+                                    safety_findings,
+                                    initial_notes,
+                                    candidate_results,
+                                )
+
                         for label in order:
                             side_result, interrupted = _run_side(
                                 manifest,
@@ -259,24 +308,13 @@ def run_ab(
                                 not_before=not_before,
                                 tool_revision=tool_revision,
                                 trusted_pair_map=trusted_pair_map,
+                                record_side=record_side_result,
                             )
-                            side_results.append(side_result)
-                            this_round.append(side_result)
+                            record_side_result(side_result, collect=True)
                             if interrupted is not None:
                                 pending_interrupt = pending_interrupt or interrupted
                                 pending_main_exception = pending_main_exception or interrupted
                                 interrupted_in_round = interrupted
-                            _collect_findings(
-                                side_result,
-                                set(manifest.case_ids),
-                                output,
-                                product_failures,
-                                baseline_failures,
-                                unverified_failures,
-                                safety_violations,
-                                safety_findings,
-                                initial_notes,
-                            )
                             if side_result.abort_code is not None:
                                 round_abort = side_result.abort_code
                                 break
@@ -490,14 +528,16 @@ def run_ab(
         verdict, reason_code = _merge_verdict_results(
             (verdict, reason_code), ("FAIL", reason_code),
         )
-    elif pending_interrupt is not None:
+    if pending_interrupt is not None:
         verdict, reason_code = _merge_verdict_results(
             (verdict, reason_code), ("ABORTED", "HARNESS_ABORTED"),
         )
-    elif inventory_error:
+    if inventory_error:
         verdict, reason_code = _merge_verdict_results(
             (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
         )
+    for candidate in candidate_results:
+        verdict, reason_code = _merge_verdict_results((verdict, reason_code), candidate)
     if verdict == "INFRA_ERROR" and reason_code is None:
         reason_code = "HARNESS_SUITE_INFRA_ERROR"
 
@@ -568,6 +608,14 @@ def run_ab(
                     _append_exception_detail(priority_exception, retry_detail)
                 break
 
+            if isinstance(exc, RuntimeError) and attempt == 0:
+                # 一次性 RuntimeError 轉成 INFRA 候選後重試，讓單次故障仍能留下報告。
+                verdict, reason_code = _merge_verdict_results(
+                    (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
+                )
+                report_notes.append(f"{detail}；已轉為 INFRA_ERROR 並重試報告收尾。")
+                continue
+
             report_notes.append(detail)
             if attempt == 1:
                 report_notes.append("報告收尾第二次仍失敗，已停止重試。")
@@ -577,6 +625,14 @@ def run_ab(
             break
         else:
             report_written = True
+            result = AbRunResult(
+                verdict=verdict,
+                reason_code=reason_code,
+                manifest_sha256=manifest.source_sha256,
+                sides=tuple(side_results),
+                rounds=tuple(round_results),
+                report_path=report_path,
+            )
             break
 
     if not report_written:
@@ -617,9 +673,10 @@ def _run_side(
     not_before: int | None,
     tool_revision: str | None,
     trusted_pair_map: Mapping[str, Any] | None,
+    record_side: Callable[..., None],
 ) -> tuple[SideResult, KeyboardInterrupt | None]:
     side = _side(manifest, label)
-    started_at = _timestamp(now)
+    started_at = ""
     report_dir = out_dir / f"r{round_number}-{label}" / "report"
     suite_run: SuiteRun | None = None
     identity_violations: list[str] = []
@@ -632,6 +689,7 @@ def _run_side(
     notes: list[str] = []
     abort_code: str | None = None
     interrupted: KeyboardInterrupt | None = None
+    fatal_exception: BaseException | None = None
     instance: dut_state.Instance | None = None
 
     def abort(code: str, note: str | None = None) -> None:
@@ -648,7 +706,36 @@ def _run_side(
         interrupted = interrupted or exc
         abort("HARNESS_ABORTED", detail)
 
+    def catch_non_general(exc: BaseException, detail: str) -> None:
+        nonlocal fatal_exception
+        if isinstance(exc, KeyboardInterrupt):
+            catch_interrupt(exc, detail)
+            return
+        fatal_exception = fatal_exception or exc
+        abort("HARNESS_SUITE_INFRA_ERROR", detail)
+
+    def side_result(finished_at: str) -> SideResult:
+        return SideResult(
+            label=label,
+            role=side.role,
+            round=round_number,
+            suite=suite_run,
+            identity_violations=tuple(identity_violations),
+            identity_verified=identity_verified,
+            report_dir=report_dir,
+            clean_violations=tuple(clean_violations),
+            pre_stop=pre_stop,
+            release=release,
+            cleanup_violations=tuple(cleanup_violations),
+            started_at=started_at,
+            finished_at=finished_at,
+            abort_code=abort_code,
+            notes=tuple(_unique(notes)),
+            release_error=release_error,
+        )
+
     try:
+        started_at = _timestamp(now)
         try:
             violations = ab_manifest.verify_frozen(
                 manifest,
@@ -754,12 +841,17 @@ def _run_side(
                     abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
                 elif suite_run.status not in {"PASS", "FAIL", "INFRA_ERROR"}:
                     abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")
+                if identity_verified:
+                    # 身分一核實就先保全側別來源；後續釋放／清理例外不得抹除已成立 FAIL。
+                    record_side(side_result(started_at), collect=True)
     except KeyboardInterrupt as exc:
         catch_interrupt(exc, "側別執行期間收到 KeyboardInterrupt")
     except HarnessError as exc:
         abort(exc.code, exc.detail)
     except Exception as exc:  # noqa: BLE001 - 外層例外也必須進 finally 釋放
         abort("HARNESS_SUITE_INFRA_ERROR", f"side execution failed: {type(exc).__name__}: {exc}")
+    except BaseException as exc:  # noqa: BLE001 - 保留原始系統例外並繼續收尾
+        catch_non_general(exc, f"side execution raised {type(exc).__name__}: {exc}")
     finally:
         if instance is not None:
             endpoint_path = instance.report_dir / suites.REPORT_ENDPOINTS
@@ -786,6 +878,10 @@ def _run_side(
                 release_error = f"snapshot failed: {type(exc).__name__}: {exc}"
                 release = _failed_release()
                 abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
+            except BaseException as exc:  # noqa: BLE001 - 非一般例外後仍須完成實例清理
+                catch_non_general(exc, f"release snapshot raised {type(exc).__name__}: {exc}")
+                release_error = f"snapshot interrupted: {type(exc).__name__}"
+                release = _failed_release()
 
             if pre_stop is not None:
                 try:
@@ -807,6 +903,10 @@ def _run_side(
                     release_error = f"release verification failed: {type(exc).__name__}: {exc}"
                     release = _failed_release()
                     abort("HARNESS_RELEASE_UNCONFIRMED", release_error)
+                except BaseException as exc:  # noqa: BLE001 - 仍繼續清理並保留原始例外
+                    catch_non_general(exc, f"release verification raised {type(exc).__name__}: {exc}")
+                    release_error = f"release verification interrupted: {type(exc).__name__}"
+                    release = _failed_release()
 
             try:
                 cleanup_violations = dut_state.cleanup_instance(instance)
@@ -815,6 +915,9 @@ def _run_side(
                 cleanup_violations = ["instance cleanup interrupted"]
             except Exception as exc:  # noqa: BLE001 - 清理失敗阻止下一側
                 cleanup_violations = [f"instance cleanup failed: {type(exc).__name__}: {exc}"]
+            except BaseException as exc:  # noqa: BLE001 - 記錄原例外後仍完成其餘收尾
+                catch_non_general(exc, f"instance cleanup raised {type(exc).__name__}: {exc}")
+                cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
             if cleanup_violations:
                 abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup_violations))
             if release is None or not release.released:
@@ -831,6 +934,9 @@ def _run_side(
             except Exception as exc:  # noqa: BLE001 - 釋放後無法重算即視為漂移
                 notes.append(f"bundle tree unavailable after side: {type(exc).__name__}: {exc}")
                 abort("HARNESS_MANIFEST_DRIFT", "post-release bundle tree check failed")
+            except BaseException as exc:  # noqa: BLE001 - 樹檢查失敗不跳過已完成的清理
+                catch_non_general(exc, f"post-release bundle tree check raised {type(exc).__name__}: {exc}")
+                abort("HARNESS_MANIFEST_DRIFT", "post-release bundle tree check interrupted")
             else:
                 if after != trees.get(label):
                     notes.append("bundle tree changed during side")
@@ -841,24 +947,37 @@ def _run_side(
             if suite_run is not None and suite_run.status == "INFRA_ERROR" and abort_code is None:
                 abort(_suite_error_code(suite_run), "; ".join(suite_run.notes))
 
-    result = SideResult(
-        label=label,
-        role=side.role,
-        round=round_number,
-        suite=suite_run,
-        identity_violations=tuple(identity_violations),
-        identity_verified=identity_verified,
-        report_dir=report_dir,
-        clean_violations=tuple(clean_violations),
-        pre_stop=pre_stop,
-        release=release,
-        cleanup_violations=tuple(cleanup_violations),
-        started_at=started_at,
-        finished_at=_timestamp(now),
-        abort_code=abort_code,
-        notes=tuple(_unique(notes)),
-        release_error=release_error,
-    )
+    try:
+        finished_at = _timestamp(now)
+    except KeyboardInterrupt as exc:
+        catch_interrupt(exc, "側別結束時間記錄期間收到 KeyboardInterrupt")
+        finished_at = started_at
+    except Exception as exc:  # noqa: BLE001 - 時間戳失敗不可丟棄已知側別結果
+        notes.append(f"side timestamp failed: {type(exc).__name__}")
+        abort("HARNESS_SUITE_INFRA_ERROR", "side timestamp unavailable")
+        finished_at = started_at
+    except BaseException as exc:  # noqa: BLE001 - 先記錄側別，再重新拋出原例外
+        catch_non_general(exc, f"side timestamp raised {type(exc).__name__}: {exc}")
+        finished_at = started_at
+
+    result = side_result(finished_at)
+    try:
+        # 身分已核實時早已收集；其餘側別於完成收尾後記錄（含未核實診斷）。
+        record_side(result, collect=True)
+    except KeyboardInterrupt as exc:
+        catch_interrupt(exc, "側別結果收集期間收到 KeyboardInterrupt")
+    except Exception as exc:  # noqa: BLE001 - 收集器例外轉成側別 INFRA 診斷
+        abort("HARNESS_SUITE_INFRA_ERROR", f"side result recording failed: {type(exc).__name__}: {exc}")
+    except BaseException as exc:  # noqa: BLE001 - 保留原始例外並保全部分側別狀態
+        catch_non_general(exc, f"side result recording raised {type(exc).__name__}: {exc}")
+
+    result = side_result(finished_at)
+    try:
+        record_side(result, collect=False)
+    except BaseException as exc:  # noqa: BLE001 - callback 更新失敗時仍重拋已記錄的原例外
+        catch_non_general(exc, f"side state update raised {type(exc).__name__}: {exc}")
+    if fatal_exception is not None:
+        raise fatal_exception
     return result, interrupted
 
 
@@ -872,24 +991,48 @@ def _collect_findings(
     safety_violations: list[str],
     safety_findings: list[dict[str, Any]],
     notes: list[str],
+    candidate_results: list[tuple[str, str | None]],
 ) -> None:
     if side.suite is None:
         return
-    try:
-        report_ref = side.report_dir.relative_to(out_dir).as_posix()
-        found = ab_diff.collect_side_findings(
-            side.report_dir,
-            side=side.label.lower(),
-            required_case_ids=required_case_ids,
-            round=side.round,
-            report_ref=report_ref,
+    report_ref = side.report_dir.relative_to(out_dir).as_posix()
+    found: dict[str, list] | None = None
+    first_exception: BaseException | None = None
+    for attempt in range(2):
+        try:
+            found = ab_diff.collect_side_findings(
+                side.report_dir,
+                side=side.label.lower(),
+                required_case_ids=required_case_ids,
+                round=side.round,
+                report_ref=report_ref,
+            )
+            break
+        except BaseException as exc:  # noqa: BLE001 - 單次故障重試以先保全已核實來源
+            first_exception = first_exception or exc
+            if attempt == 1:
+                detail = f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}"
+                notes.append(detail)
+                candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
+                if not isinstance(first_exception, Exception):
+                    raise first_exception
+                return
+
+    if first_exception is not None:
+        notes.append(
+            f"{side.label} side findings first attempt failed: "
+            f"{type(first_exception).__name__}; retry succeeded"
         )
-    except HarnessError as exc:
-        notes.append(f"{side.label} side findings unavailable: {exc.detail or exc}")
-        return
-    except Exception as exc:  # noqa: BLE001 - 單側證據讀取失敗不能轉成 PASS
-        notes.append(f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}")
-        return
+        candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
+        if not isinstance(first_exception, Exception):
+            # 重試已完成來源收集；再向 run_ab 傳遞原始中斷，確保報告後原樣重拋。
+            saved_exception = first_exception
+        else:
+            saved_exception = None
+    else:
+        saved_exception = None
+
+    assert found is not None
 
     if not side.identity_verified:
         reason = "suite artifact 身分未核實"
@@ -916,6 +1059,8 @@ def _collect_findings(
         record = {"token": token, "round": side.round, "report_ref": report_ref}
         if record not in safety_findings:
             safety_findings.append(record)
+    if saved_exception is not None:
+        raise saved_exception
 
 
 def _collect_diff_product_failures(
@@ -1320,7 +1465,7 @@ def _input_path(repo_root: Path, value: str) -> Path:
 
 
 def _unknown_release(detail: str) -> ReleaseResult:
-    check = release_check.CheckOutcome("release", "", "unknown", detail)
+    check = release_check.CheckOutcome("leaked_daemon", "", "unknown", detail)
     return ReleaseResult(False, (check,), 0.0)
 
 

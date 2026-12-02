@@ -21,4 +21,6 @@ ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`�
 
 第 4 輪審查修正：收尾 `KeyboardInterrupt`（ABORTED）與其他非一般例外（INFRA_ERROR）均作為候選結果，和既有合併結果依 `FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > PASS` 合併，保留優先序勝出結果的 reason_code。主執行區的輪次／預設結果也改由同一合併規則處理；例外重拋仍保留原物件。
 
+第 5 輪審查修正：B 側身分核實後立即以來源鍵去重並保全單側結果，非一般例外時仍完成釋放與清理後原樣重拋；主執行中斷、列冊 INFRA 與已核實 FAIL 獨立依 verdict 優先序合併。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。
