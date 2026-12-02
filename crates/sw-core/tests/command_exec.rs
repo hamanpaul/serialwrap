@@ -255,7 +255,7 @@ fn run_i294_shipped_prefix_case(
         let packet = format!(
             "{prompt}\r\n{prompt}echo PREFIX\r\nPREFIX\r\n{prompt}"
         );
-        h.inject_rx_processed(packet.as_bytes());
+        h.inject_rx_reader_processed(packet.as_bytes());
         let (matched, snapshot) = classified_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("合包的完整 prompt 已由完成 predicate 分類");
@@ -266,7 +266,7 @@ fn run_i294_shipped_prefix_case(
     } else {
         let (old_prompt_rx, resume_old_prompt_tx) =
             bc22_daily_wait_for_snapshot_classification(&h, prompt);
-        h.inject_rx_processed(prompt.as_bytes());
+        h.inject_rx_reader_processed(prompt.as_bytes());
         let (matched, snapshot) = old_prompt_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("命令 echo 前的 human prompt 已分類");
@@ -283,7 +283,7 @@ fn run_i294_shipped_prefix_case(
         let response = format!("echo PREFIX\r\nPREFIX\r\n{prompt} extra\r\nmore");
         let (intermediate_rx, resume_intermediate_tx) =
             bc22_daily_wait_for_snapshot_classification(&h, "more");
-        h.inject_rx_processed(response.as_bytes());
+        h.inject_rx_reader_processed(response.as_bytes());
         let (matched, snapshot) = intermediate_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("尚未結尾的 prompt 樣式輸出已分類");
@@ -297,8 +297,8 @@ fn run_i294_shipped_prefix_case(
             "prefix 後仍有資料時，命令必須維持 running"
         );
         let (final_prompt_rx, resume_final_prompt_tx) =
-            bc22_daily_wait_for_snapshot_classification(&h, prompt);
-        h.inject_rx_processed(format!("\r\n{prompt}").as_bytes());
+            bc22_daily_wait_for_snapshot_suffix(&h, prompt);
+        h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
         let (matched, snapshot) = final_prompt_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("最後的完整 prompt 已分類");
@@ -2027,6 +2027,27 @@ fn bc22_daily_wait_for_snapshot_classification(
     crossbeam_channel::Sender<()>,
 ) {
     bc22_daily_watch_snapshot(Arc::clone(&h.rx), marker)
+}
+
+fn bc22_daily_wait_for_snapshot_suffix(
+    h: &ActorRig,
+    suffix: &str,
+) -> (
+    crossbeam_channel::Receiver<(bool, String)>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (event_tx, event_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let suffix = suffix.to_owned();
+    let watch = Arc::new(Bc22DailyDecisionWatch {
+        rx: Arc::clone(&h.rx),
+        events: event_tx,
+        resume: resume_rx,
+        matches: Arc::new(move |snapshot| snapshot.ends_with(&suffix)),
+    });
+    h.rx
+        .set_snapshot_wait_decision_hook_for_test(Some(watch.hook()));
+    (event_rx, resume_tx)
 }
 
 fn bc22_daily_watch_snapshot(
