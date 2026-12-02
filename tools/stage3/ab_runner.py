@@ -166,7 +166,8 @@ def run_ab(
     safety_violations: list[str] = []
     safety_findings: list[dict[str, Any]] = []
     pending_interrupt: KeyboardInterrupt | None = None
-    pending_base_exception: BaseException | None = None
+    pending_main_exception: BaseException | None = None
+    pending_cleanup_exception: BaseException | None = None
     active_round: tuple[int, tuple[str, str], list[SideResult]] | None = None
     stage3_context: dict[str, Any] | None = None
 
@@ -263,6 +264,7 @@ def run_ab(
                             this_round.append(side_result)
                             if interrupted is not None:
                                 pending_interrupt = pending_interrupt or interrupted
+                                pending_main_exception = pending_main_exception or interrupted
                                 interrupted_in_round = interrupted
                             _collect_findings(
                                 side_result,
@@ -335,6 +337,7 @@ def run_ab(
                             active_round = None
                         except KeyboardInterrupt as exc:
                             pending_interrupt = pending_interrupt or exc
+                            pending_main_exception = pending_main_exception or exc
                             product_failed = _has_product_failure(product_failures, baseline_failures,
                                                                   safety_findings, round_number)
                             notes = ["比較階段收到 KeyboardInterrupt"]
@@ -382,6 +385,7 @@ def run_ab(
                             break
     except KeyboardInterrupt as exc:
         pending_interrupt = pending_interrupt or exc
+        pending_main_exception = pending_main_exception or exc
         if active_round is not None:
             round_number, order, this_round = active_round
             product_failed = _has_product_failure(product_failures, baseline_failures,
@@ -436,7 +440,7 @@ def run_ab(
             ))
             active_round = None
     except BaseException as exc:  # noqa: BLE001 - 系統級中斷也先走報告收尾再重拋
-        pending_base_exception = exc
+        pending_main_exception = pending_main_exception or exc
         initial_reason = "HARNESS_SUITE_INFRA_ERROR"
         initial_notes.append(f"A/B 執行器非一般例外：{type(exc).__name__}: {exc}")
         if active_round is not None:
@@ -472,8 +476,9 @@ def run_ab(
         report_notes.append(f"附件列冊未完成：{type(exc).__name__}: {exc}")
         if isinstance(exc, KeyboardInterrupt):
             pending_interrupt = pending_interrupt or exc
+            pending_cleanup_exception = pending_cleanup_exception or exc
         elif not isinstance(exc, Exception):
-            pending_base_exception = pending_base_exception or exc
+            pending_cleanup_exception = pending_cleanup_exception or exc
         else:
             report_notes.append("附件列冊例外已轉為 HARNESS_SUITE_INFRA_ERROR")
     if inventory_error and not any("附件列冊未完成" in note for note in report_notes):
@@ -490,62 +495,98 @@ def run_ab(
     if verdict == "INFRA_ERROR" and reason_code is None:
         reason_code = "HARNESS_SUITE_INFRA_ERROR"
 
-    try:
-        finished_at = _timestamp(now)
-        report = _build_report(
-            manifest,
-            trees,
-            stage3_context,
-            side_results,
-            round_results,
-            product_failures=product_failures,
-            baseline_failures=baseline_failures,
-            unverified_failures=unverified_failures,
-            safety_violations=safety_violations,
-            safety_findings=safety_findings,
-            files=files,
-            verdict=verdict,
-            reason_code=reason_code,
-            started_at=started_at,
-            finished_at=finished_at,
-            tool_revision=tool_revision,
-            not_before=not_before,
-            harness_identity=identity_doc,
-            notes=report_notes,
-        )
-        result = AbRunResult(
-            verdict=verdict,
-            reason_code=reason_code,
-            manifest_sha256=manifest.source_sha256,
-            sides=tuple(side_results),
-            rounds=tuple(round_results),
-            report_path=report_path,
-        )
-        jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
-    except BaseException as exc:  # noqa: BLE001 - 不得把報告收尾錯誤轉成 PASS
-        detail = f"ab-report.json 收尾失敗：{type(exc).__name__}: {exc}"
-        if pending_interrupt is not None:
-            _append_exception_detail(pending_interrupt, detail)
-            if pending_interrupt is exc:
-                raise pending_interrupt
-            raise pending_interrupt from exc
-        if pending_base_exception is not None:
-            _append_exception_detail(pending_base_exception, detail)
-            if pending_base_exception is exc:
-                raise pending_base_exception
-            raise pending_base_exception from exc
-        if isinstance(exc, KeyboardInterrupt):
-            _append_exception_detail(exc, detail)
-            raise
+    report_notes.append("報告組裝與原子寫入最多嘗試兩次；第二次失敗後不再重試。")
+    finished_at: str | None = None
+    result = AbRunResult(
+        verdict=verdict,
+        reason_code=reason_code,
+        manifest_sha256=manifest.source_sha256,
+        sides=tuple(side_results),
+        rounds=tuple(round_results),
+        report_path=report_path,
+    )
+    report_written = False
+    report_error: BaseException | None = None
+    for attempt in range(2):
+        try:
+            if finished_at is None:
+                finished_at = _timestamp(now)
+            report = _build_report(
+                manifest,
+                trees,
+                stage3_context,
+                side_results,
+                round_results,
+                product_failures=product_failures,
+                baseline_failures=baseline_failures,
+                unverified_failures=unverified_failures,
+                safety_violations=safety_violations,
+                safety_findings=safety_findings,
+                files=files,
+                verdict=verdict,
+                reason_code=reason_code,
+                started_at=started_at,
+                finished_at=finished_at,
+                tool_revision=tool_revision,
+                not_before=not_before,
+                harness_identity=identity_doc,
+                notes=report_notes,
+            )
+            jsonio.atomic_write_text(report_path, jsonio.dumps_report(report))
+        except BaseException as exc:  # noqa: BLE001 - 中斷時重試一次後保留原始例外
+            detail = f"ab-report.json 收尾第 {attempt + 1} 次失敗：{type(exc).__name__}: {exc}"
+            report_error = exc
+            if not isinstance(exc, Exception):
+                pending_cleanup_exception = pending_cleanup_exception or exc
+                if isinstance(exc, KeyboardInterrupt):
+                    pending_interrupt = pending_interrupt or exc
+                priority_exception = pending_main_exception or pending_cleanup_exception
+                if priority_exception is not None:
+                    _append_exception_detail(priority_exception, detail)
+
+                if attempt == 0:
+                    if has_product_or_safety_failure:
+                        verdict = "FAIL"
+                    elif pending_main_exception is None and isinstance(exc, KeyboardInterrupt):
+                        verdict, reason_code = "ABORTED", "HARNESS_ABORTED"
+                    elif pending_main_exception is None and not isinstance(exc, KeyboardInterrupt):
+                        verdict, reason_code = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"
+                    report_notes.append(f"{detail}；已使用相同結果重試報告收尾。")
+                    continue
+
+                retry_detail = "報告收尾第二次仍失敗，已停止重試。"
+                report_notes.append(retry_detail)
+                if priority_exception is not None:
+                    _append_exception_detail(priority_exception, retry_detail)
+                break
+
+            report_notes.append(detail)
+            if attempt == 1:
+                report_notes.append("報告收尾第二次仍失敗，已停止重試。")
+            priority_exception = pending_main_exception or pending_cleanup_exception
+            if priority_exception is not None:
+                _append_exception_detail(priority_exception, detail)
+            break
+        else:
+            report_written = True
+            break
+
+    if not report_written:
+        assert report_error is not None
+        detail = f"ab-report.json 收尾失敗：{type(report_error).__name__}: {report_error}"
+        priority_exception = pending_main_exception or pending_cleanup_exception
+        if priority_exception is not None:
+            _append_exception_detail(priority_exception, detail)
+            raise priority_exception
         execution_details = "; ".join(report_notes)
         if execution_details:
             detail = f"{detail}；執行診斷：{execution_details}"
-        raise RuntimeError(detail) from exc
+        raise RuntimeError(detail) from report_error
 
-    if pending_interrupt is not None:
-        raise pending_interrupt
-    if pending_base_exception is not None:
-        raise pending_base_exception
+    priority_exception = pending_main_exception or pending_cleanup_exception
+    if priority_exception is not None:
+        _append_exception_detail(priority_exception, "ab-report.json 已完成收尾；保留原始例外型別重新拋出。")
+        raise priority_exception
     return result
 
 
@@ -1317,16 +1358,13 @@ def _text(value: Any) -> str:
 
 
 def _append_exception_detail(exc: BaseException, detail: str) -> None:
-    """讓無法寫出報告時的原始中斷例外也攜帶收尾失敗原因。"""
+    """可用時以 note 附加診斷，不修改原始例外的型別與參數。"""
     try:
-        exc.args = (*exc.args, detail)
-    except Exception:
         add_note = getattr(exc, "add_note", None)
         if callable(add_note):
-            try:
-                add_note(detail)
-            except Exception:
-                pass
+            add_note(detail)
+    except BaseException:
+        pass
 
 
 def _jsonable(value: Any) -> Any:

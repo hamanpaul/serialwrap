@@ -37,6 +37,10 @@ REVERIFY = {"reverify.enabled": True, "reverify.order": ["B", "A"]}
 HARNESS_KINDS = {"git", "docker"}
 
 
+class _SyntheticBaseException(BaseException):
+    pass
+
+
 @pytest.fixture(autouse=True)
 def _deterministic_harness(monkeypatch):
     """所有測試預設為非 root 的 POSIX harness，boot ticks 固定；個別測試再覆寫。"""
@@ -884,6 +888,151 @@ def test_report_write_failure_is_diagnostic_and_never_returns_pass(tmp_path, mon
     monkeypatch.setattr(jsonio, "atomic_write_text", fail_write)
     with pytest.raises(RuntimeError, match="synthetic ab-report write failure"):
         _run(tmp_path, env)
+
+
+@pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
+@pytest.mark.parametrize(
+    ("finding", "expected_verdict"),
+    [("product", "FAIL"), ("safety", "FAIL"), ("none", "ABORTED")],
+    ids=["verified-product-fail", "verified-safety-violation", "no-fail"],
+)
+def test_report_cleanup_interrupt_retries_and_reraises_same_object(
+    tmp_path, monkeypatch, phase, finding, expected_verdict,
+):
+    """報告組裝或原子寫入首次中斷時重試一次，保存已核實失敗並重拋原中斷。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if finding == "product" else ())
+    if finding == "safety":
+        original_collect = ab_diff.collect_side_findings
+
+        def collect_with_safety(*args, **kwargs):
+            result = original_collect(*args, **kwargs)
+            if kwargs.get("side") == "b":
+                result["safety_violations"].append("b:case:report-retry-safety")
+            return result
+
+        monkeypatch.setattr(ab_diff, "collect_side_findings", collect_with_safety)
+
+    interruption = KeyboardInterrupt("synthetic first report interruption")
+    calls = 0
+    if phase == "build":
+        original = ab_runner._build_report
+
+        def interrupt_build_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_build_report", interrupt_build_once)
+    else:
+        original = jsonio.atomic_write_text
+
+        def interrupt_write_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise interruption
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(jsonio, "atomic_write_text", interrupt_write_once)
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is interruption
+    assert calls == 2
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] == expected_verdict
+    if finding == "product":
+        assert env.failure_sources("B", 1)
+        assert report["product_failures"]
+    elif finding == "safety":
+        assert report["safety_violations"] == ["b:case:report-retry-safety"]
+        assert report["safety_findings"]
+    else:
+        assert report["product_failures"] == []
+        assert report["safety_violations"] == []
+
+
+@pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
+@pytest.mark.parametrize("kind", ["system-exit", "custom-base-exception"])
+def test_report_cleanup_base_exception_retries_then_reraises_same_object(
+    tmp_path, monkeypatch, phase, kind,
+):
+    """收尾重試也失敗時原樣重拋第一次非一般例外物件，且 SystemExit code 不變。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    interruption = SystemExit(42) if kind == "system-exit" else _SyntheticBaseException("synthetic stop")
+    calls = 0
+
+    def always_raise(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise interruption
+
+    if phase == "build":
+        monkeypatch.setattr(ab_runner, "_build_report", always_raise)
+    else:
+        monkeypatch.setattr(jsonio, "atomic_write_text", always_raise)
+
+    with pytest.raises(type(interruption)) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is interruption
+    assert calls == 2
+    if isinstance(interruption, SystemExit):
+        assert excinfo.value.code == 42
+
+
+@pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
+def test_main_base_exception_precedes_report_cleanup_exception(tmp_path, monkeypatch, phase):
+    """主執行區非一般例外優先於收尾重試期間發生的例外。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    main_exception = SystemExit(7)
+    cleanup_exception = _SyntheticBaseException("synthetic cleanup stop")
+    env.runner.raise_on("functest:", main_exception)
+    calls = 0
+
+    def fail_cleanup(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise cleanup_exception
+
+    if phase == "build":
+        monkeypatch.setattr(ab_runner, "_build_report", fail_cleanup)
+    else:
+        monkeypatch.setattr(jsonio, "atomic_write_text", fail_cleanup)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is main_exception
+    assert excinfo.value.code == 7
+    assert calls == 2
+
+
+def test_report_build_oserror_is_not_retried_and_is_diagnostic(tmp_path, monkeypatch):
+    """一般報告組裝錯誤不重試，且轉成可診斷 RuntimeError。"""
+    env = _env(tmp_path)
+    calls = 0
+
+    def fail_build(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise OSError("synthetic report build failure")
+
+    monkeypatch.setattr(ab_runner, "_build_report", fail_build)
+    with pytest.raises(RuntimeError, match="synthetic report build failure"):
+        _run(tmp_path, env)
+    assert calls == 1
 
 
 def test_case_directory_lstat_failure_is_infra_and_preserves_product_fail(tmp_path, monkeypatch):
