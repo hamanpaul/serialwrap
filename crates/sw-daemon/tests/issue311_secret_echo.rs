@@ -2404,6 +2404,14 @@ struct Issue312HumanRig {
     _log_dir: tempfile::TempDir,
 }
 
+struct Issue312ReleaseBlockOnDrop(sw_pal::fakes::serial::FakeDevice);
+
+impl Drop for Issue312ReleaseBlockOnDrop {
+    fn drop(&mut self) {
+        self.0.release_block();
+    }
+}
+
 fn build_issue312_human_rig(ready: bool) -> Issue312HumanRig {
     build_issue312_human_rig_with_unlock_prompt(ready, false)
 }
@@ -2412,12 +2420,25 @@ fn build_issue312_human_rig_with_unlock_prompt(
     ready: bool,
     unlock_prompt: bool,
 ) -> Issue312HumanRig {
-    build_issue312_human_rig_with_observers(ready, unlock_prompt, Vec::new())
+    build_issue312_human_rig_with_options(ready, unlock_prompt, 2, Vec::new())
 }
 
 fn build_issue312_human_rig_with_observers(
     ready: bool,
     unlock_prompt: bool,
+    observers: Vec<Arc<dyn RxObserver>>,
+) -> Issue312HumanRig {
+    build_issue312_human_rig_with_options(ready, unlock_prompt, 2, observers)
+}
+
+fn build_issue312_human_rig_with_timeout(ready: bool, timeout_s: u64) -> Issue312HumanRig {
+    build_issue312_human_rig_with_options(ready, false, timeout_s, Vec::new())
+}
+
+fn build_issue312_human_rig_with_options(
+    ready: bool,
+    unlock_prompt: bool,
+    timeout_s: u64,
     observers: Vec<Arc<dyn RxObserver>>,
 ) -> Issue312HumanRig {
     let event = event_rig();
@@ -2428,7 +2449,7 @@ fn build_issue312_human_rig_with_observers(
         "    password_regex: 'Password:'\n"
     };
     let profile = format!(
-        "profiles:\n  t:\n    platform: {}\n    prompt_regex: '(?m)^root@t:/# '\n{}    timeout_s: 2.0\ndefaults:\n  log_dir: '{}'\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n",
+        "profiles:\n  t:\n    platform: {}\n    prompt_regex: '(?m)^root@t:/# '\n{}    timeout_s: {timeout_s}.0\ndefaults:\n  log_dir: '{}'\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n",
         if ready { "shell" } else { "passthrough" },
         prompt_field,
         log_dir.path().display()
@@ -2585,6 +2606,71 @@ fn issue312_records(response: &sw_proto::pyjson::PyDict) -> Vec<PyValue> {
 
 fn issue312_assert_secret_wal(rig: &Issue312HumanRig, secret: &str, client_id: &str, visible_tx: &[u8]) {
     issue312_assert_secret_wal_chunks(rig, secret, &[secret.len()], client_id, visible_tx);
+}
+
+fn issue312_wait_secret_meta_count(rig: &Issue312HumanRig, client_id: &str, expected_count: usize) {
+    let source = format!("human:{client_id}");
+    support::wait_until_within(
+        "writer 回報後 secret META 已寫入 WAL",
+        Duration::from_secs(3),
+        || {
+            let bytes = rig
+                .service
+                .wfs
+                .contents(&rig.service.wal.wal_path())
+                .expect("raw.wal.ndjson");
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+                .filter(|row| {
+                    row.get("dir").and_then(PyValue::as_str) == Some("META")
+                        && row.get("source").and_then(PyValue::as_str)
+                            == Some(source.as_str())
+                        && row
+                            .get("meta")
+                            .and_then(|meta| meta.get("event"))
+                            .and_then(PyValue::as_str)
+                            == Some("secret_tx")
+                })
+                .count()
+                >= expected_count
+        },
+    );
+}
+
+fn issue312_wait_secret_writer_report(
+    rig: &Issue312HumanRig,
+    client_id: &str,
+    expected_count: usize,
+) {
+    issue312_wait_secret_meta_count(rig, client_id, expected_count);
+    let source = format!("human:{client_id}");
+    support::wait_until_within(
+        "writer 回報後 secret newline TX 已寫入 WAL",
+        Duration::from_secs(3),
+        || {
+            let bytes = rig
+                .service
+                .wfs
+                .contents(&rig.service.wal.wal_path())
+                .expect("raw.wal.ndjson");
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+                .filter(|row| {
+                    row.get("dir").and_then(PyValue::as_str) == Some("TX")
+                        && row.get("source").and_then(PyValue::as_str) == Some(source.as_str())
+                        && row
+                            .get("payload_b64")
+                            .and_then(PyValue::as_str)
+                            .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
+                            .as_deref()
+                            == Some(b"\n")
+                })
+                .count()
+                >= expected_count
+        },
+    );
 }
 
 fn issue312_assert_secret_wal_chunks(
@@ -3145,10 +3231,6 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
         "移除 raw owner 後保留的 console 仍走 line-buffer"
     );
     rig.device.on_tx_match("^before-line-312$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
-    rig.device.on_tx_match(
-        ISSUE312_HUMAN_SECRET,
-        Box::new(|_| format!("{ISSUE312_HUMAN_SECRET}\r\nroot@t:/# ").into_bytes()),
-    );
     rig.device.on_tx_match("^after-line-312$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
 
     let tx_start = rig.device.tx_len();
@@ -3167,6 +3249,15 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
     let secret_tx = [ISSUE312_HUMAN_SECRET.as_bytes(), b"\n"].concat();
     line_console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
     issue312_wait_tx(&rig.device, tx_start + b"before-line-312\n".len() + secret_tx.len(), "line-buffer password 送出");
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    let reply = format!("{ISSUE312_HUMAN_SECRET}\r\nroot@t:/# ");
+    let rx_before = rig.device.rx_bytes_read();
+    rig.device.push_rx(reply.as_bytes());
+    wait_controlled_rx(
+        &rig.device,
+        rx_before + reply.len(),
+        "writer 回報後 fake DUT 才回傳 line-buffer password echo 與 prompt",
+    );
     rig.service.settle();
     line_console.push_input(b"after-line-312\r");
     support::wait_until("窗口結算後 line-buffer 一般輸入完成本地回顯", || {
@@ -3211,7 +3302,6 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
 
     rig.device.on_tx_match("^before-line-312$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
-    rig.device.on_tx_match("^vim$", Box::new(|_| b"vim\r\nroot@t:/# ".to_vec()));
     rig.device.on_tx_match("^after-cmd$", Box::new(|_| b"\r\nroot@t:/# ".to_vec()));
 
     let tx_start = rig.device.tx_len();
@@ -3228,6 +3318,14 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     let secret = "vim";
     line_console.push_input(b"vim\r");
     issue312_wait_tx(&rig.device, tx_start + b"before-line-312\n".len() + b"vim\n".len(), "line-buffer vim 密碼送出");
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    let rx_before_echo = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"vim\r\nroot@t:/# ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_echo + b"vim\r\nroot@t:/# ".len(),
+        "writer 回報後 fake DUT 才回傳 command-shaped password echo 與 prompt",
+    );
     rig.service.settle();
 
     let state = rig.service.call("session.get_state", r#"{"selector":"COM0"}"#);
@@ -3255,18 +3353,115 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
 }
 
 #[test]
+fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_command() {
+    let rig = build_issue312_human_rig_with_timeout(true, 30);
+    let log_path = start_log(&rig.service);
+    issue312_set_event_probes(&rig, &["vim"]);
+    let (raw_id, raw_console) = issue312_attach_console(&rig);
+    let (line_id, line_console) = issue312_attach_console(&rig);
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    rig.device.clear_replies();
+
+    let rx_before_prompt = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"\r\nPassword: ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_prompt + b"\r\nPassword: ".len(),
+        "reader 收到強制交錯測試的 password prompt",
+    );
+    issue312_wait_console_prompt(&line_console, b"Password: ");
+
+    rig.device.on_tx_match("^vim$", Box::new(|_| b"vim\r\nroot@t:/# ".to_vec()));
+    rig.device
+        .script_write(vec![FakeWriteStep::BlockForever]);
+    let _release_block = Issue312ReleaseBlockOnDrop(rig.device.clone());
+    let tx_start = rig.device.tx_len();
+    let rx_start = rig.device.rx_bytes_read();
+    line_console.push_input(b"vim\r");
+    rig.device.wait_blocked();
+    issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "writer 已送出 vim 並停在回報前");
+    wait_controlled_rx(
+        &rig.device,
+        rx_start + b"vim\r\nroot@t:/# ".len(),
+        "reader 已處理 writer 尚未回報時的 echo 與 prompt",
+    );
+    support::wait_until_within(
+        "reader 在 writer 回報前已發布遮罩 echo 與 prompt",
+        Duration::from_secs(3),
+        || {
+            let wal = rig
+                .service
+                .wfs
+                .contents(&rig.service.wal.wal_path())
+                .expect("raw.wal.ndjson");
+            issue312_decode_wal_payloads(&String::from_utf8_lossy(&wal))
+                .contains("***\r\n**********")
+        },
+    );
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+
+    rig.device.on_tx_match(
+        "^agent-after-312$",
+        Box::new(|_| b"agent-after-312\r\nroot@t:/# ".to_vec()),
+    );
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
+    );
+    assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{submitted:?}");
+    let cmd_id = submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("後續 agent command cmd_id")
+        .to_string();
+
+    rig.device.release_block();
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    issue312_wait_tx(
+        &rig.device,
+        tx_start + b"vim\nagent-after-312\n".len(),
+        "完成 prompt 後佇列中的 agent command 已送出",
+    );
+    support::wait_until_within("後續 agent command 由 prompt 完成", Duration::from_secs(3), || {
+        let state = rig
+            .service
+            .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+        matches!(
+            state
+                .get("command")
+                .and_then(|row| row.get("status"))
+                .and_then(PyValue::as_str),
+            Some("done")
+        )
+    });
+    issue312_assert_secret_wal(&rig, "vim", &line_id, b"\n");
+    issue312_assert_all_sinks_masked(
+        &rig,
+        &["vim"],
+        &[&raw_console, &line_console],
+        &log_path,
+    );
+}
+
+#[test]
 fn issue312_line_buffer_batched_vim_after_secret_reopens_interactive_at_execution() {
     let rig = build_issue312_human_rig(true);
     let (raw_id, raw_console) = issue312_attach_console(&rig);
-    let (_line_id, line_console) = issue312_attach_console(&rig);
+    let (line_id, line_console) = issue312_attach_console(&rig);
     let detached = rig.service.call(
         "session.console_detach",
         &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
     );
     assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
-    rig.device
-        .on_tx_match("^vim$", Box::new(|_| b"vim\r\nroot@t:/# ".to_vec()));
-
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
@@ -3280,8 +3475,21 @@ fn issue312_line_buffer_batched_vim_after_secret_reopens_interactive_at_executio
     line_console.push_input(b"vim\rvim\r");
     issue312_wait_tx(
         &rig.device,
+        tx_start + b"vim\n".len(),
+        "command-shaped secret 先送出",
+    );
+    issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    let rx_before_echo = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"vim\r\nroot@t:/# ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_echo + b"vim\r\nroot@t:/# ".len(),
+        "writer 回報後 fake DUT 才回傳第一個 vim echo 與 prompt",
+    );
+    issue312_wait_tx(
+        &rig.device,
         tx_start + b"vim\nvim\n".len(),
-        "secret 後普通 vim 直接送出並開 lease",
+        "prompt 完成後第二個 vim 以一般輸入送出並開 lease",
     );
     rig.service.settle();
 
@@ -3309,15 +3517,12 @@ fn issue312_line_buffer_vim_queued_before_prompt_is_secret_at_execution() {
     let rig = build_issue312_human_rig(true);
     rig.device.clear_replies();
     let (raw_id, raw_console) = issue312_attach_console(&rig);
-    let (_line_id, line_console) = issue312_attach_console(&rig);
+    let (line_id, line_console) = issue312_attach_console(&rig);
     let detached = rig.service.call(
         "session.console_detach",
         &format!(r#"{{"selector":"COM0","client_id":"{raw_id}"}}"#),
     );
     assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)));
-    rig.device
-        .on_tx_match("^vim$", Box::new(|_| b"vim\r\nroot@t:/# ".to_vec()));
-
     let tx_start = rig.device.tx_len();
     line_console.push_input(b"hold-312\rvim\r");
     issue312_wait_tx(
@@ -3338,6 +3543,14 @@ fn issue312_line_buffer_vim_queued_before_prompt_is_secret_at_execution() {
         &rig.device,
         tx_start + b"hold-312\nvim\n".len(),
         "secret 窗口開啟後的排隊 vim 送出",
+    );
+    issue312_wait_secret_meta_count(&rig, &line_id, 1);
+    let rx_before_echo = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"vim\r\nroot@t:/# ");
+    wait_controlled_rx(
+        &rig.device,
+        rx_before_echo + b"vim\r\nroot@t:/# ".len(),
+        "writer 回報後 fake DUT 才回傳排隊 vim echo 與 prompt",
     );
     rig.service.settle();
 

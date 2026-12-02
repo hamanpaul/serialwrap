@@ -616,6 +616,12 @@ struct SecretEchoWindow {
     human_rx_resync_extra_newline: bool,
     human_window_deadline: Option<Instant>,
     human_last_rx_cr: bool,
+    /// writer 尚未回報時已讀到的 RX 行尾數；只供 completion prompt 候選定位。
+    human_rx_early_newlines: u32,
+    /// 等待 prompt regex 判定的非 secret 行；不進任何外部 sink。
+    human_prompt_candidate: Vec<u8>,
+    human_prompt_candidate_closed: bool,
+    human_prompt_seen: bool,
 }
 
 #[derive(Clone)]
@@ -628,6 +634,10 @@ struct HumanSecretMaskState {
     human_rx_resync_extra_newline: bool,
     human_window_deadline: Option<Instant>,
     human_last_rx_cr: bool,
+    human_rx_early_newlines: u32,
+    human_prompt_candidate: Vec<u8>,
+    human_prompt_candidate_closed: bool,
+    human_prompt_seen: bool,
 }
 
 impl From<&SecretEchoWindow> for HumanSecretMaskState {
@@ -641,6 +651,10 @@ impl From<&SecretEchoWindow> for HumanSecretMaskState {
             human_rx_resync_extra_newline: window.human_rx_resync_extra_newline,
             human_window_deadline: window.human_window_deadline,
             human_last_rx_cr: window.human_last_rx_cr,
+            human_rx_early_newlines: window.human_rx_early_newlines,
+            human_prompt_candidate: window.human_prompt_candidate.clone(),
+            human_prompt_candidate_closed: window.human_prompt_candidate_closed,
+            human_prompt_seen: window.human_prompt_seen,
         }
     }
 }
@@ -2263,6 +2277,10 @@ impl RxShared {
         if started_new_line {
             window.human_input_written = false;
             window.human_rx_newline_can_end = true;
+            window.human_rx_early_newlines = 0;
+            window.human_prompt_candidate.clear();
+            window.human_prompt_candidate_closed = false;
+            window.human_prompt_seen = false;
             if !reader_drained {
                 // drain 逾時時仍可能有一行舊 RX；追上前額外遮一行，避免錯把舊行尾當作本次 echo。
                 window.human_rx_resync_extra_newline = true;
@@ -2300,6 +2318,10 @@ impl RxShared {
             if window.human_rx_newlines_pending == 0 {
                 window.human_rx_newline_can_end = false;
                 window.human_rx_resync_extra_newline = false;
+                window.human_rx_early_newlines = 0;
+                window.human_prompt_candidate.clear();
+                window.human_prompt_candidate_closed = false;
+                window.human_prompt_seen = false;
             }
         }
         drop(window);
@@ -2322,7 +2344,17 @@ impl RxShared {
             return;
         }
         window.human_input_open = false;
-        if window.human_input_written {
+        if window.human_prompt_seen {
+            // reader 已在 writer 回報前看到完成 prompt；內部窗口已取得結案證據，不再把後續 RX 遮住。
+            window.human_rx_newlines_pending = 0;
+            window.human_rx_newline_can_end = false;
+            window.human_rx_resync_extra_newline = false;
+            window.human_window_deadline = None;
+            window.human_rx_early_newlines = 0;
+            window.human_prompt_candidate.clear();
+            window.human_prompt_candidate_closed = false;
+            window.human_prompt_seen = false;
+        } else if window.human_input_written {
             let pending = 1 + u32::from(window.human_rx_resync_extra_newline);
             window.human_rx_newlines_pending =
                 window.human_rx_newlines_pending.saturating_add(pending);
@@ -2341,15 +2373,20 @@ impl RxShared {
         window.human_rx_resync_extra_newline = false;
         window.human_window_deadline = None;
         window.human_last_rx_cr = false;
+        window.human_rx_early_newlines = 0;
+        window.human_prompt_candidate.clear();
+        window.human_prompt_candidate_closed = false;
+        window.human_prompt_seen = false;
     }
 
     fn mask_human_secret_window(
         window: &mut SecretEchoWindow,
         data: &[u8],
         now: Instant,
+        prompt_regex: Option<&PyRegex>,
     ) -> MaskedRxChunk {
         let mut state = HumanSecretMaskState::from(&*window);
-        let masked = Self::mask_human_secret_state(&mut state, data, now);
+        let masked = Self::mask_human_secret_state(&mut state, data, now, prompt_regex);
         window.human_input_open = state.human_input_open;
         window.human_input_written = state.human_input_written;
         window.human_writes_in_flight = state.human_writes_in_flight;
@@ -2358,6 +2395,10 @@ impl RxShared {
         window.human_rx_resync_extra_newline = state.human_rx_resync_extra_newline;
         window.human_window_deadline = state.human_window_deadline;
         window.human_last_rx_cr = state.human_last_rx_cr;
+        window.human_rx_early_newlines = state.human_rx_early_newlines;
+        window.human_prompt_candidate = state.human_prompt_candidate;
+        window.human_prompt_candidate_closed = state.human_prompt_candidate_closed;
+        window.human_prompt_seen = state.human_prompt_seen;
         masked
     }
 
@@ -2365,14 +2406,21 @@ impl RxShared {
         state: &mut HumanSecretMaskState,
         data: &[u8],
         now: Instant,
+        prompt_regex: Option<&PyRegex>,
     ) -> MaskedRxChunk {
+        let mut rx_window = Vec::with_capacity(data.len());
         if state
             .human_window_deadline
             .is_some_and(|deadline| now >= deadline)
         {
+            rx_window.resize(state.human_prompt_candidate.len(), b'*');
+            state.human_prompt_candidate.clear();
+            state.human_prompt_candidate_closed = true;
+            state.human_prompt_seen = false;
             state.human_rx_newlines_pending = 0;
             state.human_rx_newline_can_end = false;
             state.human_rx_resync_extra_newline = false;
+            state.human_rx_early_newlines = 0;
             state.human_window_deadline = None;
         }
         let mut visible = Vec::with_capacity(data.len());
@@ -2381,17 +2429,41 @@ impl RxShared {
                 b'\r' => {
                     visible.push(byte);
                     state.human_last_rx_cr = true;
+                    if state.human_input_open {
+                        state.human_rx_early_newlines =
+                            state.human_rx_early_newlines.saturating_add(1);
+                    }
                     if state.human_rx_newline_can_end && state.human_rx_newlines_pending > 0 {
                         state.human_rx_newlines_pending -= 1;
                         state.human_rx_resync_extra_newline = false;
                         if state.human_rx_newlines_pending == 0 {
                             state.human_window_deadline = None;
                             state.human_rx_newline_can_end = false;
+                            state.human_rx_early_newlines = 0;
+                            state.human_prompt_candidate_closed = false;
+                            state.human_prompt_seen = false;
                         }
                     }
+                    if !state.human_prompt_candidate.is_empty()
+                        && !state.human_prompt_candidate_closed
+                    {
+                        rx_window.resize(
+                            rx_window
+                                .len()
+                                .saturating_add(state.human_prompt_candidate.len()),
+                            b'*',
+                        );
+                        state.human_prompt_candidate.clear();
+                        state.human_prompt_candidate_closed = true;
+                    }
+                    rx_window.push(byte);
                 }
                 b'\n' => {
                     visible.push(byte);
+                    if state.human_input_open && !state.human_last_rx_cr {
+                        state.human_rx_early_newlines =
+                            state.human_rx_early_newlines.saturating_add(1);
+                    }
                     if state.human_rx_newline_can_end
                         && !state.human_last_rx_cr
                         && state.human_rx_newlines_pending > 0
@@ -2401,19 +2473,87 @@ impl RxShared {
                         if state.human_rx_newlines_pending == 0 {
                             state.human_window_deadline = None;
                             state.human_rx_newline_can_end = false;
+                            state.human_rx_early_newlines = 0;
+                            state.human_prompt_candidate_closed = false;
+                            state.human_prompt_seen = false;
                         }
                     }
                     state.human_last_rx_cr = false;
+                    if !state.human_prompt_candidate.is_empty()
+                        && !state.human_prompt_candidate_closed
+                    {
+                        rx_window.resize(
+                            rx_window
+                                .len()
+                                .saturating_add(state.human_prompt_candidate.len()),
+                            b'*',
+                        );
+                        state.human_prompt_candidate.clear();
+                        state.human_prompt_candidate_closed = true;
+                    }
+                    rx_window.push(byte);
                 }
                 _ => {
                     state.human_last_rx_cr = false;
                     let active = state.human_input_open || state.human_rx_newlines_pending > 0;
+                    let candidate_eligible = active
+                        && !state.human_prompt_candidate_closed
+                        && state.human_rx_early_newlines
+                            >= 1 + u32::from(state.human_rx_resync_extra_newline);
                     visible.push(if active { b'*' } else { byte });
+                    if candidate_eligible {
+                        const PROMPT_CANDIDATE_MAX: usize = 4096;
+                        if state.human_prompt_candidate.len() < PROMPT_CANDIDATE_MAX {
+                            state.human_prompt_candidate.push(byte);
+                        } else {
+                            rx_window.resize(
+                                rx_window
+                                    .len()
+                                    .saturating_add(state.human_prompt_candidate.len()),
+                                b'*',
+                            );
+                            state.human_prompt_candidate.clear();
+                            state.human_prompt_candidate_closed = true;
+                            rx_window.push(b'*');
+                        }
+
+                        let candidate_text = std::str::from_utf8(&state.human_prompt_candidate).ok();
+                        let cleaned_candidate = candidate_text.map(clean_text);
+                        let prompt_matched = cleaned_candidate.as_deref().is_some_and(|candidate| {
+                            prompt_regex.is_some_and(|prompt| {
+                                prompt.search(candidate).is_some_and(|matched| {
+                                    matched.start == 0
+                                        && matched.end == candidate.chars().count()
+                                })
+                            })
+                        });
+                        if prompt_matched {
+                            rx_window.extend_from_slice(&state.human_prompt_candidate);
+                            state.human_prompt_candidate.clear();
+                            state.human_prompt_candidate_closed = true;
+                            state.human_prompt_seen = true;
+                            if !state.human_input_open {
+                                state.human_rx_newlines_pending = 0;
+                                state.human_rx_newline_can_end = false;
+                                state.human_rx_resync_extra_newline = false;
+                                state.human_window_deadline = None;
+                                state.human_rx_early_newlines = 0;
+                                state.human_prompt_candidate_closed = false;
+                                state.human_prompt_seen = false;
+                            }
+                        } else if state.human_prompt_candidate_closed {
+                            // 上限溢位時已以遮罩資料追上 RxWindow。
+                        } else {
+                            // 候選尚未判定；只保留於 reader 內存，命中後只交給完成判定窗口。
+                        }
+                    } else {
+                        rx_window.push(if active { b'*' } else { byte });
+                    }
                 }
             }
         }
         MaskedRxChunk {
-            rx_window: visible.clone(),
+            rx_window,
             bytes: visible,
             wal_ready: true,
             unresolved_suffix_len: 0,
@@ -2508,9 +2648,23 @@ impl RxShared {
         }
 
         let now = Instant::now();
+        let prompt_regex = (window.human_input_open || window.human_rx_newlines_pending > 0)
+            .then(|| self.actor_dispatch_gate.prompt_regex())
+            .flatten();
         let mut immediate_human_state = HumanSecretMaskState::from(&*window);
-        immediate = Self::mask_human_secret_state(&mut immediate_human_state, &immediate, now).bytes;
-        let human_masked = Self::mask_human_secret_window(&mut window, &visible, now);
+        immediate = Self::mask_human_secret_state(
+            &mut immediate_human_state,
+            &immediate,
+            now,
+            prompt_regex.as_deref(),
+        )
+        .bytes;
+        let human_masked = Self::mask_human_secret_window(
+            &mut window,
+            &visible,
+            now,
+            prompt_regex.as_deref(),
+        );
         rx_window = human_masked.rx_window;
         let (wal_ready, unresolved_suffix_len) = window.armed.as_ref().map_or((true, 0), |armed| {
             (
