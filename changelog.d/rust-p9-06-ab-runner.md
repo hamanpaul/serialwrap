@@ -23,4 +23,6 @@ ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`�
 
 第 5 輪審查修正：B 側身分核實後立即以來源鍵去重並保全單側結果，非一般例外時仍完成釋放與清理後原樣重拋；主執行中斷、列冊 INFRA 與已核實 FAIL 獨立依 verdict 優先序合併。
 
+第 6 輪審查修正：單側收集重試保留並傳遞非一般例外、停止後續側別與輪次；manifest 載入失敗不重讀，報告首次遇到任何例外均重試一次並合併 INFRA 候選。
+
 SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。

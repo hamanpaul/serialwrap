@@ -130,20 +130,9 @@ def run_ab(
     直接拒絕，因為這些情況沒有安全的新報告位置。
     """
     root = Path(repo_root).resolve()
-    load_exception: BaseException | None = None
-    try:
-        manifest = ab_manifest.load_manifest(
-            Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
-        )
-    except BaseException as exc:  # noqa: BLE001 - 讀取失敗時安全重試一次以取得報告所需 manifest
-        load_exception = exc
-        try:
-            manifest = ab_manifest.load_manifest(
-                Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
-            )
-        except BaseException:
-            # 沒有可信 manifest 就無法安全判定輸出路徑或組裝報告，保留首次例外。
-            raise exc
+    manifest = ab_manifest.load_manifest(
+        Path(manifest_path), repo_root=root, trusted_pair_map=trusted_pair_map,
+    )
 
     requested_output = Path(out_dir)
     output = requested_output.resolve()
@@ -187,9 +176,6 @@ def run_ab(
         # 輸出目錄建立後的所有執行步驟都落到下方唯一的報告收尾出口。
         started_at = _timestamp(now)
         base_env = dict(os.environ)
-        if load_exception is not None:
-            # 讀取接點的一次性錯誤可在重試成功後記錄；中斷仍不啟動 harness 命令。
-            raise load_exception
         stage3_context = _copy_candidate_context(manifest, output, initial_notes)
         if manifest.candidate_context is not None and not (output / "stage3-context.json").is_file():
             initial_reason = "HARNESS_MANIFEST_DRIFT"
@@ -209,7 +195,7 @@ def run_ab(
                 # 兩側共用同一個 boot-relative 邊界，並在任何側程序啟動前取得。
                 try:
                     not_before = release_check.boot_ticks_now()
-                except Exception as exc:  # noqa: BLE001 - 不提供排除值時仍以 None 保守掃描
+                except Exception as exc:  # noqa: BLE001 - 時鐘依賴違約時，無法確認釋放界線便停止執行
                     not_before = None
                     initial_notes.append(f"boot ticks unavailable: {type(exc).__name__}")
                     initial_reason = "HARNESS_RELEASE_UNCONFIRMED"
@@ -608,8 +594,8 @@ def run_ab(
                     _append_exception_detail(priority_exception, retry_detail)
                 break
 
-            if isinstance(exc, RuntimeError) and attempt == 0:
-                # 一次性 RuntimeError 轉成 INFRA 候選後重試，讓單次故障仍能留下報告。
+            if attempt == 0:
+                # 報告組裝、序列化或寫入的任何一般例外都成為 INFRA 候選並重試一次。
                 verdict, reason_code = _merge_verdict_results(
                     (verdict, reason_code), ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"),
                 )
@@ -998,6 +984,7 @@ def _collect_findings(
     report_ref = side.report_dir.relative_to(out_dir).as_posix()
     found: dict[str, list] | None = None
     first_exception: BaseException | None = None
+    first_non_general_exception: BaseException | None = None
     for attempt in range(2):
         try:
             found = ab_diff.collect_side_findings(
@@ -1009,13 +996,19 @@ def _collect_findings(
             )
             break
         except BaseException as exc:  # noqa: BLE001 - 單次故障重試以先保全已核實來源
-            first_exception = first_exception or exc
+            if first_exception is None:
+                first_exception = exc
+            if not isinstance(exc, Exception) and first_non_general_exception is None:
+                first_non_general_exception = exc
             if attempt == 1:
                 detail = f"{side.label} side findings unavailable: {type(exc).__name__}: {exc}"
                 notes.append(detail)
                 candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
-                if not isinstance(first_exception, Exception):
-                    raise first_exception
+                if first_non_general_exception is not None:
+                    _append_collection_exception_candidate(
+                        candidate_results, first_non_general_exception,
+                    )
+                    raise first_non_general_exception
                 return
 
     if first_exception is not None:
@@ -1024,13 +1017,10 @@ def _collect_findings(
             f"{type(first_exception).__name__}; retry succeeded"
         )
         candidate_results.append(("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR"))
-        if not isinstance(first_exception, Exception):
-            # 重試已完成來源收集；再向 run_ab 傳遞原始中斷，確保報告後原樣重拋。
-            saved_exception = first_exception
-        else:
-            saved_exception = None
-    else:
-        saved_exception = None
+        if first_non_general_exception is not None:
+            _append_collection_exception_candidate(
+                candidate_results, first_non_general_exception,
+            )
 
     assert found is not None
 
@@ -1046,6 +1036,9 @@ def _collect_findings(
             )
         if not found["failures"] and not found["unverified_failures"] and not found["safety_violations"]:
             notes.append(f"{side.label} side findings not promoted because {reason}")
+        if first_non_general_exception is not None:
+            # 即使未驗證側的診斷已收集，也必須傳遞中斷以停止後續側別。
+            raise first_non_general_exception
         return
 
     target = product_failures if side.label == "B" else baseline_failures
@@ -1059,8 +1052,19 @@ def _collect_findings(
         record = {"token": token, "round": side.round, "report_ref": report_ref}
         if record not in safety_findings:
             safety_findings.append(record)
-    if saved_exception is not None:
-        raise saved_exception
+    if first_non_general_exception is not None:
+        # 重試成功不會消除中斷；先保存來源，再交由 run_ab 收尾並重拋原物件。
+        raise first_non_general_exception
+
+
+def _append_collection_exception_candidate(
+    candidates: list[tuple[str, str | None]],
+    exc: BaseException,
+) -> None:
+    if isinstance(exc, KeyboardInterrupt):
+        candidates.append(("ABORTED", "HARNESS_ABORTED"))
+    else:
+        candidates.append(("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"))
 
 
 def _collect_diff_product_failures(

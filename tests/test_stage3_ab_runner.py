@@ -859,7 +859,7 @@ def test_inventory_interrupt_writes_report_and_preserves_failures(tmp_path, monk
         assert report["safety_findings"]
 
 
-def test_context_copy_interrupt_writes_aborted_report_and_reraises(tmp_path, monkeypatch):
+def test_context_copy_interrupt_writes_infra_report_and_reraises(tmp_path, monkeypatch):
     """輸出目錄建立後的 context 複製中斷也會由共同收尾出口寫報告。"""
     env = _env(tmp_path)
 
@@ -890,6 +890,35 @@ def test_report_write_failure_is_diagnostic_and_never_returns_pass(tmp_path, mon
     monkeypatch.setattr(jsonio, "atomic_write_text", fail_write)
     with pytest.raises(RuntimeError, match="synthetic ab-report write failure"):
         _run(tmp_path, env)
+
+
+@pytest.mark.parametrize("has_product_fail", [False, True], ids=["infra-candidate", "existing-fail-wins"])
+def test_report_oserror_retries_and_writes_infra_candidate(tmp_path, monkeypatch, has_product_fail):
+    """報告首次寫入 OSError 也重試；INFRA 候選不得覆蓋既有產品 FAIL。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if has_product_fail else ())
+    original = jsonio.atomic_write_text
+    calls = 0
+
+    def fail_once(path, content):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("synthetic first report OSError")
+        return original(path, content)
+
+    monkeypatch.setattr(jsonio, "atomic_write_text", fail_once)
+    result = _run(tmp_path, env)
+    assert calls == 2
+    report = _report(result)
+    expected_verdict = "FAIL" if has_product_fail else "INFRA_ERROR"
+    assert report["verdict"] == expected_verdict
+    assert result.verdict == expected_verdict
+    if has_product_fail:
+        assert report["product_failures"]
+    else:
+        assert report["reason_code"] == "HARNESS_SUITE_INFRA_ERROR"
 
 
 @pytest.mark.parametrize("phase", ["build", "write"], ids=["report-build", "atomic-write"])
@@ -1143,8 +1172,8 @@ def test_main_base_exception_precedes_report_cleanup_exception(tmp_path, monkeyp
     assert calls == 2
 
 
-def test_report_build_oserror_is_not_retried_and_is_diagnostic(tmp_path, monkeypatch):
-    """一般報告組裝錯誤不重試，且轉成可診斷 RuntimeError。"""
+def test_report_build_oserror_retries_and_is_diagnostic(tmp_path, monkeypatch):
+    """報告組裝 OSError 依統一規則重試一次，兩次失敗後轉成可診斷 RuntimeError。"""
     env = _env(tmp_path)
     calls = 0
 
@@ -1156,7 +1185,7 @@ def test_report_build_oserror_is_not_retried_and_is_diagnostic(tmp_path, monkeyp
     monkeypatch.setattr(ab_runner, "_build_report", fail_build)
     with pytest.raises(RuntimeError, match="synthetic report build failure"):
         _run(tmp_path, env)
-    assert calls == 1
+    assert calls == 2
 
 
 def test_case_directory_lstat_failure_is_infra_and_preserves_product_fail(tmp_path, monkeypatch):
@@ -1288,6 +1317,66 @@ def test_tool_revision_taken_once_and_inputs_forwarded(tmp_path, monkeypatch):
     assert len(head_queries) == 1
 
 
+@pytest.mark.parametrize(
+    "exception_kind",
+    ["runtime-error", "keyboard-interrupt", "system-exit"],
+    ids=["general", "keyboard-interrupt", "system-exit"],
+)
+def test_manifest_load_failure_is_reraised_before_output_or_commands(
+    tmp_path, monkeypatch, exception_kind,
+):
+    """manifest 載入失敗不重讀；例外物件原樣穿出且不產生任何輸出或命令。"""
+    env = _env(tmp_path)
+    injected = {
+        "runtime-error": RuntimeError("manifest load failed"),
+        "keyboard-interrupt": KeyboardInterrupt("manifest load interrupted"),
+        "system-exit": SystemExit(42),
+    }[exception_kind]
+    calls = 0
+
+    def fail_load(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise injected
+
+    monkeypatch.setattr(ab_manifest, "load_manifest", fail_load)
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is injected
+    if isinstance(injected, SystemExit):
+        assert excinfo.value.code == 42
+    assert calls == 1
+    assert not (tmp_path / "out").exists()
+    assert env.recorded() == []
+    assert env.runner.calls == []
+
+
+def test_manifest_load_harness_error_is_not_retried_if_second_read_would_succeed(tmp_path, monkeypatch):
+    """首次 manifest 驗證錯誤即拒絕；即使第二次能成功也不再讀取。"""
+    env = _env(tmp_path)
+    original_load = ab_manifest.load_manifest
+    first = HarnessError("HARNESS_MANIFEST_INVALID", "first read rejected")
+    calls = 0
+
+    def fail_once_then_succeed(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise first
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(ab_manifest, "load_manifest", fail_once_then_succeed)
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+
+    assert excinfo.value is first
+    assert calls == 1
+    assert not (tmp_path / "out").exists()
+    assert env.recorded() == []
+    assert env.runner.calls == []
+
+
 def test_report_new_keys(tmp_path):
     """第 5、12 項：頂層 stage3_context／files／not_before／harness_identity／notes；每側 round 與 instance_fresh_violations。"""
     env = _env(tmp_path)
@@ -1340,7 +1429,6 @@ def test_fixture_yaml_parse_cache_isolates_results():
 
 
 _EXCEPTION_MATRIX_POINTS = (
-    pytest.param("manifest.load", False, id="manifest-load"),
     pytest.param("context.copy", False, id="context-copy"),
     pytest.param("harness.identity", False, id="harness-identity"),
     pytest.param("release.boot_ticks", False, id="boot-ticks"),
@@ -1417,7 +1505,11 @@ def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException)
         "required_cases",
         lambda *_args, **_kwargs: (set(required_values[0]), required_values[1]),
     )
-    if point != "manifest.verify_frozen":
+    if point not in {
+        "manifest.verify_frozen",
+        "manifest.verify_frozen_global",
+        "manifest.verify_frozen_a",
+    }:
         # 專屬 verify_frozen 格走真實接點；其餘矩陣僅需凍結驗證通過。
         monkeypatch.setattr(ab_manifest, "verify_frozen", lambda *_args, **_kwargs: [])
 
@@ -1428,14 +1520,13 @@ def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException)
             state["calls"] += 1
             if not state["injected"] and matches(state["calls"], args, kwargs):
                 state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
                 raise exception
             return original(*args, **kwargs)
 
         monkeypatch.setattr(module, name, wrapped)
 
-    if point == "manifest.load":
-        patch_once(ab_manifest, "load_manifest")
-    elif point == "context.copy":
+    if point == "context.copy":
         patch_once(ab_runner, "_copy_candidate_context")
     elif point == "harness.identity":
         patch_once(ab_runner, "_harness_identity")
@@ -1443,13 +1534,49 @@ def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException)
         patch_once(release_check, "boot_ticks_now")
     elif point == "runner.tool_revision":
         patch_once(ab_runner, "_tool_revision")
-    elif point == "manifest.verify_frozen":
+    elif point in {
+        "manifest.verify_frozen",
+        "manifest.verify_frozen_global",
+        "manifest.verify_frozen_a",
+    }:
         # 第 1 次是全域檢查，第 2、3 次依序為 A、B 側複驗。
-        patch_once(ab_manifest, "verify_frozen", lambda count, _args, _kwargs: count == 3)
-    elif point.startswith(("manifest.bundle_tree_", "manifest.runtime_tree_")):
+        target_call = {
+            "manifest.verify_frozen_global": 1,
+            "manifest.verify_frozen_a": 2,
+            "manifest.verify_frozen": 3,
+        }[point]
+
+        def verify_at_target(count, _args, _kwargs):
+            return count == target_call
+
+        original = ab_manifest.verify_frozen
+        calls = 0
+
+        def verify_wrapper(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if not state["injected"] and verify_at_target(calls, args, kwargs):
+                state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                raise exception
+            if point == "manifest.verify_frozen":
+                return original(*args, **kwargs)
+            return []
+
+        monkeypatch.setattr(ab_manifest, "verify_frozen", verify_wrapper)
+    elif point in {
+        "manifest.bundle_tree_global",
+        "manifest.bundle_tree_pre_b",
+        "manifest.bundle_tree_post_release",
+        "manifest.runtime_tree_post_release",
+    }:
+        if point == "manifest.bundle_tree_global":
+            patch_once(ab_manifest, "bundle_tree_sha256")
+            return state
         tree_kind = "bundle" if point.startswith("manifest.bundle") else "runtime"
         name = f"{tree_kind}_tree_sha256"
         target_call = {
+            "manifest.bundle_tree_pre_b": 2,
             "manifest.bundle_tree_post_release": 3,
             "manifest.runtime_tree_post_release": 3,
         }[point]
@@ -1512,6 +1639,7 @@ def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException)
             result = original(*args, **kwargs)
             if not state["injected"] and args[1] == "B":
                 state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
                 raise exception
             return result
 
@@ -1524,6 +1652,18 @@ def _inject_exception_at(monkeypatch, env, point: str, exception: BaseException)
         patch_once(jsonio, "dumps_report")
     elif point == "report.atomic_write":
         patch_once(jsonio, "atomic_write_text")
+    elif point == "runner.timestamp_side_end":
+        original = ab_runner._timestamp
+
+        def timestamp_wrapper(*args, **kwargs):
+            state["calls"] += 1
+            if not state["injected"] and state["calls"] == 3:
+                state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                raise exception
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_timestamp", timestamp_wrapper)
     else:
         raise AssertionError(f"unknown fault point: {point}")
     return state
@@ -1676,6 +1816,376 @@ def test_exception_exit_matrix_preserves_report_failures_and_cleanup(
     created_a = sum(label == "A" for label, _round in created)
     created_b = sum(label == "B" for label, _round in created)
     assert len(released) >= created_a + (created_b if not release_point else 0), (point, created, released)
+
+
+_PREFLIGHT_EXCEPTION_POINTS = (
+    pytest.param("manifest.verify_frozen_global", id="verify-frozen-global"),
+    pytest.param("manifest.verify_frozen_a", id="verify-frozen-a"),
+    pytest.param("manifest.bundle_tree_global", id="global-tree-hash"),
+    pytest.param("manifest.bundle_tree_pre_b", id="b-side-pre-run-tree-hash"),
+    pytest.param("runner.timestamp_side_end", id="side-finished-timestamp"),
+)
+
+
+def _assert_no_runner_commands_since_injection(env, state):
+    assert "recorded_calls_at_injection" in state
+    assert len(env.recorded()) == state["recorded_calls_at_injection"]
+    assert len(env.runner.calls) == state["recorded_calls_at_injection"]
+
+
+@pytest.mark.parametrize("point", _PREFLIGHT_EXCEPTION_POINTS)
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+def test_pre_identity_exception_exit_matrix_is_fail_closed(
+    tmp_path, monkeypatch, _exception_product_env, point, exception_kind,
+):
+    """全域／A 側凍結、tree hash 與側別時間戳三種例外均不得導致 PASS／FAIL。"""
+    env = _exception_product_env
+    injected = {
+        "runtime-error": RuntimeError(f"{point} general failure"),
+        "keyboard-interrupt": KeyboardInterrupt(f"{point} interrupted"),
+        "system-exit": SystemExit(42),
+    }[exception_kind]
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls = []
+    original_run_side = suites.run_side
+
+    def track_suite_call(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_run_side(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite_call)
+    state = _inject_exception_at(monkeypatch, env, point, injected)
+    report_path = tmp_path / "out" / "ab-report.json"
+
+    if exception_kind == "runtime-error":
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(type(injected)) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        if isinstance(injected, SystemExit):
+            assert excinfo.value.code == 42
+        result = None
+
+    assert state["injected"], point
+    _assert_no_runner_commands_since_injection(env, state)
+    assert report_path.is_file(), point
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if result is not None:
+        assert (report["verdict"], report["reason_code"]) == (result.verdict, result.reason_code)
+    assert report["verdict"] not in {"PASS", "FAIL"}, (point, report["verdict"])
+    assert not report["product_failures"]
+    assert not report["safety_findings"]
+    assert all(key in cleaned for key in created), (point, created, cleaned)
+    assert len(released) >= len(created), (point, created, released)
+    expected_sides = [("A", 1)] if point in {
+        "manifest.bundle_tree_pre_b", "runner.timestamp_side_end",
+    } else []
+    assert suite_calls == expected_sides, (point, suite_calls)
+    assert not any(label == "B" for label, _round in created), (point, created)
+
+
+@pytest.mark.parametrize(
+    ("position", "use_reverify"),
+    [
+        ("a-suite", False),
+        ("before-b", False),
+        ("reverify-first-suite", True),
+    ],
+    ids=["first-round-a-suite", "before-first-round-b", "reverify-round-first-suite"],
+)
+@pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
+def test_non_general_exception_stops_all_later_sides_and_rounds(
+    tmp_path, monkeypatch, position, use_reverify, exception_kind,
+):
+    """側內、側間與複驗輪中斷後，只完成既有實例收尾且不再送出 runner 命令。"""
+    env = _env(
+        tmp_path,
+        reverify=use_reverify,
+        b_product_fail_rounds=(1,) if use_reverify else (),
+    )
+    _prepare_exception_matrix_env(env)
+    injected = (
+        KeyboardInterrupt(f"stop at {position}")
+        if exception_kind == "keyboard-interrupt"
+        else SystemExit(42)
+    )
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls = []
+    original_tracked_suite = suites.run_side
+
+    def track_suite(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_tracked_suite(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite)
+    state = {
+        "injected": False,
+        "recorded_calls_at_injection": None,
+        "suite_calls_at_injection": None,
+        "created_at_injection": None,
+    }
+
+    def mark_injection():
+        state["injected"] = True
+        state["recorded_calls_at_injection"] = len(env.recorded())
+        state["suite_calls_at_injection"] = len(suite_calls)
+        state["created_at_injection"] = len(created)
+
+    if position in {"a-suite", "reverify-first-suite"}:
+        original = suites.run_side
+
+        def interrupt_suite(*args, **kwargs):
+            side = args[1]
+            instance = args[2]
+            target = (
+                position == "a-suite" and side.label == "A" and instance.round == 1
+            ) or (
+                position == "reverify-first-suite" and side.label == "B" and instance.round == 2
+            )
+            if target and not state["injected"]:
+                suite_calls.append((side.label, instance.round))
+                mark_injection()
+                raise injected
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(suites, "run_side", interrupt_suite)
+    else:
+        original = ab_runner._run_side
+
+        def interrupt_before_b(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[1] == "A" and args[2] == 1 and not state["injected"]:
+                mark_injection()
+                raise injected
+            return result
+
+        monkeypatch.setattr(ab_runner, "_run_side", interrupt_before_b)
+
+    with pytest.raises(type(injected)) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    if isinstance(injected, SystemExit):
+        assert excinfo.value.code == 42
+    assert state["injected"]
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"], suite_calls
+    assert len(created) == state["created_at_injection"], created
+
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    sides = report["sides"]
+    if position == "a-suite":
+        assert [(row["label"], row["round"]) for row in sides] == [("A", 1)]
+        assert suite_calls == [("A", 1)]
+    elif position == "before-b":
+        assert [(row["label"], row["round"]) for row in sides] == [("A", 1)]
+        assert suite_calls == [("A", 1)]
+    else:
+        assert not any(row["round"] > 2 for row in sides)
+        assert not any(row["label"] == "A" and row["round"] == 2 for row in sides)
+        assert suite_calls == [("A", 1), ("B", 1), ("B", 2)]
+        assert report["verdict"] == "FAIL"
+        assert any(row.get("side") == "b" and row.get("round") == 1
+                   for row in report["product_failures"])
+
+    assert all(key in cleaned for key in created), (position, created, cleaned)
+    assert len(released) >= len(created), (position, created, released)
+
+
+@pytest.mark.parametrize("identity_verified", [False, True], ids=["unverified-a", "verified-a"])
+def test_collect_findings_interrupt_on_first_or_retry_stops_before_b(
+    tmp_path, monkeypatch, identity_verified,
+):
+    """首次或重試收到 KeyboardInterrupt 時原物件重拋，A 收尾完成且不啟動 B。"""
+    env = _env(tmp_path)
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls = []
+    original_suite = suites.run_side
+
+    def track_suite(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_suite(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite)
+    if not identity_verified:
+        monkeypatch.setattr(suites, "verify_run_identity", lambda *_args, **_kwargs: ["synthetic identity mismatch"])
+    interruption = KeyboardInterrupt("collect findings interrupted")
+    original_collect = ab_diff.collect_side_findings
+    calls = 0
+    state = {"injected": False, "recorded_calls_at_injection": None, "suite_calls_at_injection": None,
+             "created_at_injection": None}
+
+    def interrupt_collect(*args, **kwargs):
+        nonlocal calls
+        if kwargs.get("side") == "a":
+            calls += 1
+            if not identity_verified and calls == 1:
+                state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                state["suite_calls_at_injection"] = len(suite_calls)
+                state["created_at_injection"] = len(created)
+                raise interruption
+            if identity_verified and calls == 1:
+                raise RuntimeError("first collect attempt failed")
+            if identity_verified and calls == 2:
+                state["injected"] = True
+                state["recorded_calls_at_injection"] = len(env.recorded())
+                state["suite_calls_at_injection"] = len(suite_calls)
+                state["created_at_injection"] = len(created)
+                raise interruption
+        result = original_collect(*args, **kwargs)
+        if not identity_verified and kwargs.get("side") == "a":
+            result["failures"].append({
+                "side": "a",
+                "case": env.m.case_ids[0],
+                "source_ref": "synthetic/unverified-failure.json",
+                "reason": "synthetic unverified product failure",
+                "round": 1,
+                "report_ref": "r1-A/report",
+            })
+        return result
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", interrupt_collect)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    assert state["injected"]
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"], suite_calls
+    assert len(created) == state["created_at_injection"], created
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert not any(row["label"] == "B" for row in report["sides"])
+    assert not any(row.get("side") == "a" for row in report["baseline_failures"])
+    assert not any(row.get("side") == "a" for row in report["product_failures"])
+    assert suite_calls == [("A", 1)]
+    if not identity_verified:
+        assert any(
+            row.get("source_ref") == "synthetic/unverified-failure.json"
+            and row.get("unverified_reason")
+            for row in report["unverified_failures"]
+        )
+    assert all(key in cleaned for key in created), (created, cleaned)
+    assert len(released) >= len(created), (created, released)
+
+
+def test_unverified_collect_system_exit_is_reraised_and_stops_before_b(tmp_path, monkeypatch):
+    """未驗證側收集器收到單次 SystemExit 時不得吞掉或升格其來源。"""
+    env = _env(tmp_path)
+    monkeypatch.setattr(suites, "verify_run_identity", lambda *_args, **_kwargs: ["synthetic identity mismatch"])
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    suite_calls = []
+    original_suite = suites.run_side
+
+    def track_suite(*args, **kwargs):
+        suite_calls.append((args[1].label, args[2].round))
+        return original_suite(*args, **kwargs)
+
+    monkeypatch.setattr(suites, "run_side", track_suite)
+    exit_error = SystemExit(42)
+    original_collect = ab_diff.collect_side_findings
+    state = {"injected": False, "recorded_calls_at_injection": None, "suite_calls_at_injection": None,
+             "created_at_injection": None}
+
+    def exit_collect(*args, **kwargs):
+        if kwargs.get("side") == "a" and not state["injected"]:
+            state["injected"] = True
+            state["recorded_calls_at_injection"] = len(env.recorded())
+            state["suite_calls_at_injection"] = len(suite_calls)
+            state["created_at_injection"] = len(created)
+            raise exit_error
+        result = original_collect(*args, **kwargs)
+        if kwargs.get("side") == "a":
+            result["failures"].append({
+                "side": "a", "case": env.m.case_ids[0],
+                "source_ref": "synthetic/unverified-exit-failure.json",
+                "reason": "synthetic unverified product failure", "round": 1,
+                "report_ref": "r1-A/report",
+            })
+        return result
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", exit_collect)
+    with pytest.raises(SystemExit) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is exit_error and excinfo.value.code == 42
+    assert state["injected"]
+    _assert_no_runner_commands_since_injection(env, state)
+    assert len(suite_calls) == state["suite_calls_at_injection"] == 1, suite_calls
+    assert len(created) == state["created_at_injection"], created
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert not any(row["label"] == "B" for row in report["sides"])
+    assert not any(row.get("side") == "a" for row in report["product_failures"])
+    assert suite_calls == [("A", 1)]
+    assert all(key in cleaned for key in created), (created, cleaned)
+    assert len(released) >= len(created), (created, released)
+
+
+@pytest.mark.parametrize(
+    "point",
+    ["collect", "build", "dumps", "atomic-write"],
+    ids=["collect-side-findings", "build-report", "dumps-report", "atomic-write"],
+)
+@pytest.mark.parametrize("first_failure", ["general", "non-general"], ids=["exception-then-interrupt", "interrupt-then-exception"])
+def test_retry_dual_failure_reraises_non_general_and_stops(
+    tmp_path, monkeypatch, point, first_failure,
+):
+    """重試接點的兩種雙故障順序都保留原非一般例外，且不再啟動 runner 步驟。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    interruption = KeyboardInterrupt(f"{point} retry interrupted")
+    errors = (
+        [RuntimeError(f"{point} first ordinary failure"), interruption]
+        if first_failure == "general"
+        else [interruption, RuntimeError(f"{point} second ordinary failure")]
+    )
+    state = {"calls": 0, "recorded_calls_at_injection": None}
+
+    def fail_twice(original, *, target_a_collection=False):
+        def wrapped(*args, **kwargs):
+            target = not target_a_collection or kwargs.get("side") == "a"
+            if target and state["calls"] < 2:
+                if state["recorded_calls_at_injection"] is None:
+                    state["recorded_calls_at_injection"] = len(env.recorded())
+                error = errors[state["calls"]]
+                state["calls"] += 1
+                raise error
+            return original(*args, **kwargs)
+        return wrapped
+
+    if point == "collect":
+        original = ab_diff.collect_side_findings
+        monkeypatch.setattr(ab_diff, "collect_side_findings", fail_twice(original, target_a_collection=True))
+    elif point == "build":
+        monkeypatch.setattr(ab_runner, "_build_report", fail_twice(ab_runner._build_report))
+    elif point == "dumps":
+        monkeypatch.setattr(jsonio, "dumps_report", fail_twice(jsonio.dumps_report))
+    else:
+        monkeypatch.setattr(jsonio, "atomic_write_text", fail_twice(jsonio.atomic_write_text))
+
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is interruption
+    assert state["calls"] == 2
+    _assert_no_runner_commands_since_injection(env, {
+        "recorded_calls_at_injection": state["recorded_calls_at_injection"],
+    })
+    if point == "collect":
+        report_path = tmp_path / "out" / "ab-report.json"
+        assert report_path.is_file()
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert not any(row["label"] == "B" for row in report["sides"])
+    else:
+        # 報告兩次都失敗時依 plan 已知限制，不要求 ab-report.json 存在。
+        assert not (tmp_path / "out" / "ab-report.json").exists()
+    assert all(key in cleaned for key in created), (point, created, cleaned)
+    assert len(released) >= len(created), (point, created, released)
 
 
 @pytest.mark.parametrize("point", _SAFETY_MATRIX_POINTS)
