@@ -4016,14 +4016,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
             r#"{"selector":"COM0"}"#,
         );
         assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
-        let vtty = attached
-            .get("vtty")
-            .and_then(PyValue::as_str)
-            .expect("隔離 PTY vtty");
-        let mut console_reader = OpenOptions::new()
-            .read(true)
-            .open(vtty)
-            .expect("讀取隔離 human console PTY");
+        let (mut console_reader, console_writer) = issue312_open_human_console(&attached);
         let (prompt_tx, prompt_rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let mut received = Vec::new();
@@ -4048,10 +4041,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         prompt_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("human 等待自己的 console 收到 shell prompt");
-        let mut console = OpenOptions::new()
-            .write(true)
-            .open(vtty)
-            .expect("開啟隔離 human console PTY");
+        let mut console = console_writer.open();
         console
             .write_all(b"ordinary-open")
             .expect("透過 human console 送出未換行輸入");
@@ -4143,6 +4133,71 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         wal_has_tx_payload(&wal, b"ordinary-open"),
         "human console 的普通未換行 TX WAL 必須在 child 異常終止後仍可還原：{wal}"
     );
+}
+
+/// human console 寫入端：TCP 與讀取端共用同一連線；PTY 照原流程在收到 prompt 後才開啟 `vtty`。
+enum Issue312ConsoleWriter {
+    Tcp(std::net::TcpStream),
+    Pty(String),
+}
+
+impl Issue312ConsoleWriter {
+    fn open(self) -> Box<dyn Write + Send> {
+        match self {
+            Issue312ConsoleWriter::Tcp(stream) => Box::new(stream),
+            Issue312ConsoleWriter::Pty(vtty) => Box::new(
+                OpenOptions::new()
+                    .write(true)
+                    .open(vtty)
+                    .expect("開啟隔離 human console PTY"),
+            ),
+        }
+    }
+}
+
+/// 依 `session.console_attach` 回應開啟 human console 的讀取端，並準備寫入端。
+///
+/// 回應帶 `transport: "tcp"`（Windows 原生 console）時以 loopback TCP 連 `endpoint`，先讀掉 12 bytes
+/// Telnet greeting；其餘（POSIX PTY，回應無 `transport`）照舊以檔案開 `vtty`。
+fn issue312_open_human_console(attached: &PyValue) -> (Box<dyn Read + Send>, Issue312ConsoleWriter) {
+    if attached.get("transport").and_then(PyValue::as_str) == Some("tcp") {
+        const TELNET_GREETING: &[u8] = &[
+            0xff, 0xfb, 0x01, 0xff, 0xfb, 0x03, 0xff, 0xfd, 0x03, 0xff, 0xfb, 0x00,
+        ];
+        let endpoint = attached
+            .get("endpoint")
+            .and_then(PyValue::as_str)
+            .expect("TCP console endpoint");
+        let (host, port) = endpoint.rsplit_once(':').expect("host:port endpoint");
+        assert_eq!(host, "127.0.0.1", "console listener 只能綁 loopback：{endpoint}");
+        let mut stream = std::net::TcpStream::connect((
+            host,
+            port.parse::<u16>().expect("TCP console port"),
+        ))
+        .expect("連線隔離 human console TCP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("設定 Telnet greeting 讀取逾時");
+        let mut greeting = [0u8; 12];
+        stream
+            .read_exact(&mut greeting)
+            .expect("讀取隔離 human console 的 Telnet greeting");
+        assert_eq!(&greeting, TELNET_GREETING);
+        stream
+            .set_read_timeout(None)
+            .expect("恢復 human console 阻塞讀取");
+        let writer = stream.try_clone().expect("複製 human console TCP 寫入端");
+        return (Box::new(stream), Issue312ConsoleWriter::Tcp(writer));
+    }
+    let vtty = attached
+        .get("vtty")
+        .and_then(PyValue::as_str)
+        .expect("隔離 PTY vtty");
+    let reader = OpenOptions::new()
+        .read(true)
+        .open(vtty)
+        .expect("讀取隔離 human console PTY");
+    (Box::new(reader), Issue312ConsoleWriter::Pty(vtty.to_string()))
 }
 
 fn wal_has_tx_payload(wal: &str, expected: &[u8]) -> bool {
