@@ -5,3 +5,5 @@ scope: tests
 0.5.1 rc.2 修正 Windows 原生 L1 的測試可攜性（不改產品碼）：`cargo_l1_results.py` 只採計 libtest `failures:` 段之前的結果行，父行程 panic 訊息內嵌的子行程輸出不再造成重複 nodeid。
 
 `ServiceRig` 新增 `RigPathStyle`：預設仍為 POSIX；把真實暫存路徑寫進 YAML 的 issue 311／312 測試改用 `Native`，在 Windows 依 `ntpath` 解析 `C:\…` 的 agent log 目錄，不再被接到 `/fake/profiles` 之後。
+
+issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent log 預期內容改依 Python 文字模式（Windows `\r\n`）比對；事件規則完成的同步點另等 counter 寫回，避免下一筆 match 遇到同規則仍 busy 而被丟棄；over-1024 逐 byte echo 驗證改為不 sleep 的輪詢且記憶體出口到齊後才讀 agent log 檔，讓整段 echo 落在產品實時 5 秒的手動窗口內，判準不變。
