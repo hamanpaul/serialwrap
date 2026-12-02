@@ -1194,6 +1194,7 @@ def test_workflow_ci_l1_gates() -> None:
     # OD-56（rulings/p7.md P7-BO-1）僅核准 s21_core.linux 兩個舊 nodeid，由替換測試承擔。
     # OD-95 與編排者 2026-11-16 補記逐名核准 F2/F3 的 17 個 Windows nodeid。
     # OD-115（2026-11-24，擁有者）：DF-23 黑箱只在 Rust 執行，從 P7 A、Python 全套、Slice 21 Python 全套移除，保留在 P7 B。
+    # 2026-12-02 編排者裁決（rc.2 修正批次）：p289 的 3 個 rust_only doctor 節點移出兩個 Python pytest-full 集合（6 筆）。
     allowed_removals = (
         "p7_gate:contract-blackbox-p7-a:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
         "p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
@@ -1770,6 +1771,12 @@ def test_workflow_ci_l1_gates() -> None:
         "s21_core:windows:cargo:sw-daemon::handoff_stop::handoff_drain_window_background_triggers_zero_tx",
         "s21_core:windows:cargo:sw-daemon::handoff_stop::handoff_then_successor_never_double_held",
         "s21_core:windows:cargo:sw-daemon::shutdown_order::second_sigterm_real_signal_exits_0",
+        "p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload",
+        "p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml",
+        "p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized",
+        "s21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload",
+        "s21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml",
+        "s21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized",
     )
     for nodeid in allowed_removals:
         assert nodeid in lock_command, f"L1 擁有者裁決清單缺少 {nodeid}"

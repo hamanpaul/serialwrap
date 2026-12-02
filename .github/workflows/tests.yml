@@ -63,6 +63,7 @@ jobs:
         # OD-56（2026-10-29，rulings/p7.md P7-BO-1）：僅核准 s21_core.linux 兩個舊 nodeid，由替換測試承擔；windows 集合待原生一對一替換。
         # OD-95（2026-11-15）與編排者 2026-11-16 補記：逐名撤回 F2/F3 的 17 個 POSIX 專屬 Windows nodeid；8 個屬凍結必要列，另 9 個撤回本批新增登記。
         # 其他移除仍由鎖檢查拒絕；逐列理由見 docs/rust-refactor/owner-decisions-addenda.md。
+        # 2026-12-02 編排者裁決（rc.2 修正批次）：p289 的 3 個 rust_only doctor 節點移出兩個 Python pytest-full 集合（6 筆）。
         run: >-
           python3 tests/acceptance/regen_lock.py --check --base "origin/$GITHUB_BASE_REF" --allow-removal
           'p7_gate:contract-blackbox-p7-a:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close'
@@ -640,6 +641,12 @@ jobs:
           's21_core:windows:cargo:sw-daemon::handoff_stop::handoff_drain_window_background_triggers_zero_tx'
           's21_core:windows:cargo:sw-daemon::handoff_stop::handoff_then_successor_never_double_held'
           's21_core:windows:cargo:sw-daemon::shutdown_order::second_sigterm_real_signal_exits_0'
+          'p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload'
+          'p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml'
+          'p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized'
+          's21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_exact_payload'
+          's21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_invalid_yaml'
+          's21_gate:pytest_full:linux:tests/contract_blackbox/test_cli_mgmt_doctor.py::test_doctor_profile_template_fields_not_materialized'
 
       - name: Stage 3 逐出口案例分母鎖只增檢查（對 PR base）
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}

@@ -15,3 +15,5 @@ L1.5 情境 `l15-dut-reboot-port-alive`：重開機輸出補上產品認得的 b
 L1 鎖檔更正（2026-12-02 編排者裁決，例外於 add-only）：`test_line_overflow_owner_change_keeps_full_diagnostics` 補登 `p7_gate:contract-blackbox-slice22-b` 與 `s22_gate:blackbox_rust`（linux）。
 
 SC-30 比照 OD-115：`p7_gate:contract-blackbox-p7-a` 的 selector、`scripts/rust/run_p7_ab.sh` 的 `P7_A_TESTS` 與 `tests/test_p7_gate_collection.py` 一起精確 `--deselect` `test_rust_quiet_mid_login_aborts_sc30`，Python A 輪 collect-only 不再多出這個 rust_only 節點；`tests/acceptance/regen_lock.py` 只放行這一個精確的 selector 遷移（不移除任何 nodeid）。
+
+p289 的 3 個 rust_only `test_doctor_profile_template_fields_*` 移出 Python 的 `p7_gate:python3-m-pytest-q-tests` 與 `s21_gate:pytest_full`（Python 輪必定 skip），CI 的 `regen_lock --check --base` 逐名核准這 6 筆移除。
