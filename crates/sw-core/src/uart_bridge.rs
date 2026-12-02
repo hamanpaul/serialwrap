@@ -514,6 +514,8 @@ pub struct RxShared {
     password_prompt: Mutex<PasswordPromptTracker>,
     /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
     reader_drain: Mutex<Option<RxReaderDrain>>,
+    #[cfg(feature = "test-fakes")]
+    post_line_drain_wait_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// P7 Task 7（SC-30）：login run 取消世代。`RunCancel` 建立時記下當時值，之後遞增即視為已取消
     /// （actor 在 quiet arm 的同一事件內呼叫 `cancel_login_runs`，不需新增 Effect 變體）。
     run_cancel_gen: AtomicU64,
@@ -820,6 +822,8 @@ impl RxShared {
             secret_echo_revision: AtomicU64::new(0),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            post_line_drain_wait_hook: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
@@ -2068,7 +2072,7 @@ impl RxShared {
             .unwrap_or_default()
     }
 
-    fn drain_reader_before_human_secret(&self, epoch: u64) -> bool {
+    fn drain_reader_before_human_secret(&self, epoch: u64, post_line: bool) -> bool {
         let drain = self
             .reader_drain
             .lock()
@@ -2084,9 +2088,31 @@ impl RxShared {
             return false;
         }
         waker.wake();
+        if post_line {
+            #[cfg(feature = "test-fakes")]
+            if let Some(hook) = self
+                .post_line_drain_wait_hook
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                hook();
+            }
+        }
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap_or(false)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_post_line_drain_wait_hook_for_test(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .post_line_drain_wait_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
     fn reader_drain_succeeded(&self) {
@@ -2220,7 +2246,7 @@ impl RxShared {
         if generation > 0 && line_finished {
             // 先公布輸入換行已寫出的邊界，再要求 reader 排空。DUT 可在 writer 返回前回顯，
             // 這些 RX 仍由窗口遮罩；排空時遇到的第一個 RX 換行則能結束窗口並顯示後續 prompt。
-            let _ = self.drain_reader_before_human_secret(epoch);
+            let _ = self.drain_reader_before_human_secret(epoch, true);
         }
         (result, secret_range.secret_len, confirmed)
     }
@@ -2231,7 +2257,7 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .human_input_open;
-        let reader_drained = !needs_drain || self.drain_reader_before_human_secret(epoch);
+        let reader_drained = !needs_drain || self.drain_reader_before_human_secret(epoch, false);
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
         let started_new_line = !window.human_input_open;
         if started_new_line {

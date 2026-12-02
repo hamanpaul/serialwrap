@@ -14,6 +14,7 @@ use sw_core::session_core::*;
 use sw_core::tx_writer::{FenceReject, TxClass, TxReport};
 use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
+use sw_proto::pyjson::PyValue;
 
 fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String, Vec<u8>)> {
     effects
@@ -55,6 +56,118 @@ fn single_job_in_flight() {
     assert!(human_txs(&fx2).is_empty(), "同時只有一筆在途");
     let fx3 = h.complete_human_tx(TxOutcome::Completed(1), None);
     assert_eq!(human_txs(&fx3), vec![(TxClass::HumanRaw, "human:c1".to_string(), b"b".to_vec())]);
+}
+
+#[test]
+fn tcp_disconnect_preserves_backlogged_input_until_the_lane_finishes() {
+    let mut control = manual(&["c1"]);
+    control.input("c1", b"first");
+    control.input("c1", b"status\r");
+    let control_next = control.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&control_next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())],
+        "不斷線對照仍依序送出 backlog"
+    );
+
+    let mut disconnected = manual(&["c1"]);
+    disconnected.input("c1", b"first");
+    disconnected.input("c1", b"status\r");
+    disconnected.disconnect("c1");
+    assert!(
+        disconnected.core.human_console().consoles.contains_key("c1"),
+        "backlog 尚未送出時不得移除 TCP console"
+    );
+
+    let next = disconnected.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())],
+        "斷線前已入 lane 的輸入仍依序送出"
+    );
+    let finished = disconnected.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(human_txs(&finished).is_empty());
+    assert!(
+        !disconnected.core.human_console().consoles.contains_key("c1"),
+        "最後一筆 TX 結算後才移除 TCP console"
+    );
+    assert_eq!(
+        disconnected
+            .human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        1,
+        "status 只能送出一次"
+    );
+}
+
+#[test]
+fn pty_console_detach_rpc_preserves_backlogged_input_until_the_lane_finishes() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+
+    let (reply, _) = h.rpc_full(SessionRequest::ConsoleDetach {
+        client_id: "c1".into(),
+    });
+    assert_eq!(reply.expect("detach RPC 回覆")["ok"], PyValue::Bool(true));
+    assert!(
+        h.core.human_console().consoles.contains_key("c1"),
+        "detach RPC 後仍需保留已受理輸入的 client"
+    );
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())]
+    );
+    h.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(
+        !h.core.human_console().consoles.contains_key("c1"),
+        "detach RPC 的 client 要在 backlog 結算後移除"
+    );
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        1,
+        "status 只能送出一次"
+    );
+}
+
+#[test]
+fn disconnect_pending_input_rejected_by_recovery_has_warning_and_wal() {
+    let mut h = manual(&["c1"]);
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+    h.disconnect("c1");
+
+    let invalidated = h.invalidate(InvalidateReason::Recovery);
+    assert!(
+        invalidated.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("recovery"))),
+        "recovery 拒絕待送輸入時必須有 WARNING"
+    );
+    assert!(
+        invalidated.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "recovery 拒絕待送輸入時必須有 WAL META"
+    );
+
+    let settled = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert!(human_txs(&settled).is_empty(), "失效輸入不得送到 UART");
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        0,
+        "不可送狀態中的 backlog 不得重送"
+    );
+    assert!(
+        !h.core.human_console().consoles.contains_key("c1"),
+        "拒絕待送輸入並結算在途 job 後移除已斷線 client"
+    );
 }
 
 #[test]

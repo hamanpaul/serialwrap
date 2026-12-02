@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use sw_pal::traits::TxOutcome;
 use sw_proto::pycompat::uuid4_hex;
 use sw_proto::pydict;
-use sw_proto::pyjson::PyValue;
+use sw_proto::pyjson::{PyInt, PyValue};
 
 use super::*;
 use crate::arbiter::{SubmitOrigin, SubmitReq};
@@ -329,7 +329,131 @@ impl SessionCore {
 
     // ---------------- BC-02 失效（D-02） ----------------
 
+    fn report_pending_input_rejections(
+        &mut self,
+        reason: InvalidateReason,
+        fx: &mut Vec<Effect>,
+    ) {
+        let pending: Vec<(String, u64)> = self.pending_console_removals.keys().cloned().collect();
+        for (client_id, lifetime) in pending {
+            let (lane_bytes, lane_items, lane_epoch) =
+                self.human.lane.pending_input_summary(&client_id, lifetime);
+            let deferred = self
+                .human
+                .deferred_summary_for(&client_id)
+                .filter(|(entry_lifetime, _, _)| *entry_lifetime == lifetime);
+            let (deferred_bytes, deferred_epoch) = deferred
+                .map(|(_, epoch, bytes)| (bytes, Some(epoch)))
+                .unwrap_or_default();
+            let bytes = lane_bytes.saturating_add(deferred_bytes);
+            let items = lane_items.saturating_add(usize::from(deferred_bytes > 0));
+            if bytes == 0 {
+                continue;
+            }
+            let input_epoch = lane_epoch
+                .or(deferred_epoch)
+                .unwrap_or(self.generations.input_epoch);
+            self.warn_drop(&client_id, reason.as_str(), input_epoch, bytes, fx);
+            let mut meta = PyDict::new();
+            meta.insert("event", PyValue::from("console_input_rejected"));
+            meta.insert("reason", PyValue::from(reason.as_str()));
+            meta.insert("client_id", PyValue::from(client_id));
+            meta.insert("client_lifetime", PyValue::Int(PyInt::Small(lifetime as i128)));
+            meta.insert("input_epoch", PyValue::Int(PyInt::Small(input_epoch as i128)));
+            meta.insert("bytes", PyValue::Int(PyInt::Small(bytes as i128)));
+            meta.insert("items", PyValue::Int(PyInt::Small(items as i128)));
+            fx.push(Effect::WalMeta { cmd_id: None, meta });
+        }
+    }
+
+    /// 註記 close/detach；只在尚有該 lifetime 的 Input backlog 時延後實際移除。
+    pub(super) fn start_pending_console_removal(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        mode: PendingConsoleRemoval,
+    ) -> bool {
+        let key = (client_id.to_string(), lifetime);
+        let already_pending = self.pending_console_removals.contains_key(&key);
+        if !already_pending && !self.human.lane.has_backlogged_input_for(client_id, lifetime) {
+            return false;
+        }
+        self.pending_console_removals
+            .entry(key)
+            .and_modify(|existing| {
+                if mode == PendingConsoleRemoval::Detach {
+                    *existing = PendingConsoleRemoval::Detach;
+                }
+            })
+            .or_insert(mode);
+        let removed = self.human.lane.remove_replays_for_client(client_id);
+        self.settle_removed_replays(&removed);
+        true
+    }
+
+    pub(super) fn is_console_removal_pending(&self, client_id: &str) -> bool {
+        self.pending_console_removals
+            .keys()
+            .any(|(pending_id, _)| pending_id == client_id)
+    }
+
+    fn finish_pending_console_removals(&mut self, fx: &mut Vec<Effect>) {
+        let ready: Vec<((String, u64), PendingConsoleRemoval)> = self
+            .pending_console_removals
+            .iter()
+            .filter(|((client_id, lifetime), _)| {
+                !self.human.lane.has_outstanding_for(client_id, *lifetime)
+                    && !self
+                        .human
+                        .deferred_summary_for(client_id)
+                        .is_some_and(|(entry_lifetime, _, _)| entry_lifetime == *lifetime)
+            })
+            .map(|(key, mode)| (key.clone(), *mode))
+            .collect();
+        for ((client_id, lifetime), mode) in ready {
+            self.pending_console_removals
+                .remove(&(client_id.clone(), lifetime));
+            if !self.human.is_live(&client_id, lifetime) {
+                continue;
+            }
+            let before = self.human.ownership.interactive_owner.clone();
+            match mode {
+                PendingConsoleRemoval::Drop => self.human.ownership.on_drop(&client_id),
+                PendingConsoleRemoval::Detach => self.human.ownership.on_detach(&client_id),
+            }
+            self.after_owner_change(before);
+            self.forget_tcp_console_mirror_for_client(&client_id, lifetime);
+            let deferred_bytes = self.human.deferred_mut().remove_client(&client_id);
+            if deferred_bytes > 0 {
+                fx.push(Effect::Warn(format!(
+                    "deferred input 因 console 關閉清空（com={} client_id={client_id} dropped={deferred_bytes}）",
+                    self.profile.com
+                )));
+            }
+            let removed = self.human.lane.remove_client(&client_id);
+            self.settle_removed_replays(&removed);
+            self.human.remove_console(&client_id);
+            if mode == PendingConsoleRemoval::Detach
+                && self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.owner == format!("human:{client_id}"))
+            {
+                self.close_lease_p6(false);
+            }
+            self.human.vtty_cache = self
+                .human
+                .primary_client_id
+                .as_ref()
+                .and_then(|primary| self.human.consoles.get(primary))
+                .map(|console| console.vtty.clone());
+            self.prune_tcp_mirror_revocations();
+            self.sync_tcp_console_lease(self.now_cache);
+        }
+    }
+
     pub(super) fn invalidate_input(&mut self, reason: InvalidateReason, fx: &mut Vec<Effect>) {
+        self.report_pending_input_rejections(reason, fx);
         self.generations.input_epoch = self.generations.input_epoch.saturating_add(1);
         let epoch = self.generations.input_epoch;
         let publish = self.deps.input_epoch_pub.clone();
@@ -356,6 +480,7 @@ impl SessionCore {
                 reason.as_str()
             )));
         }
+        self.finish_pending_console_removals(fx);
     }
 
     // ---------------- 回放保留（D-22） ----------------
@@ -617,6 +742,7 @@ impl SessionCore {
                     fx.push(Effect::SettleTx { epoch, op_id });
                 }
             }
+            self.finish_pending_console_removals(&mut fx);
             return fx;
         };
         if self.generations.conn_epoch == Some(report.epoch) {
@@ -667,6 +793,7 @@ impl SessionCore {
         }
         let released = job.hold.is_some() && self.hold_settled(1);
         self.pump_lane(now, &mut fx);
+        self.finish_pending_console_removals(&mut fx);
         if self.human.replay_after_revoked
             && !self.human.replay_hold.as_ref().is_some_and(|h| h.revoked)
             && self.deferred_replay_context_open()
@@ -1096,6 +1223,12 @@ impl SessionCore {
         if !self.human.is_live(client_id, lifetime) {
             return Vec::new();
         }
+        if self.start_pending_console_removal(client_id, lifetime, PendingConsoleRemoval::Drop) {
+            self.human.peer_present.insert(client_id.to_string(), false);
+            self.forget_tcp_console_mirror_for_client(client_id, lifetime);
+            self.sync_tcp_console_lease(self.now_cache);
+            return Vec::new();
+        }
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.on_drop(client_id);
         self.after_owner_change(before);
@@ -1163,6 +1296,7 @@ impl SessionCore {
             .values()
             .filter(|c| !c.internal && c.kind == ConsoleTransportKind::Pty)
             .filter(|c| !protected.iter().any(|p| p.as_deref() == Some(c.client_id.as_str())))
+            .filter(|c| !self.is_console_removal_pending(&c.client_id))
             .filter(|c| now.saturating_sub(c.attached_at) >= grace)
             .filter(|c| !held.contains(&c.vtty))
             .map(|c| c.client_id.clone())
@@ -1353,6 +1487,7 @@ impl SessionCore {
             fx.push(Effect::ConsoleCloseAll);
             self.human.close_gen += 1;
             self.human.consoles.clear();
+            self.pending_console_removals.clear();
             self.prune_tcp_mirror_revocations();
             self.human.peer_present.clear();
             self.human.primary_client_id = None;

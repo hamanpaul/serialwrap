@@ -618,6 +618,13 @@ pub struct PublicCtx {
     pub console_endpoint: Option<Option<String>>,
 }
 
+/// 等已接收的 HumanLane 輸入結算後才完成的 console 移除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingConsoleRemoval {
+    Drop,
+    Detach,
+}
+
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
@@ -797,6 +804,8 @@ pub struct SessionCore {
     panic_events_remaining: u8,
     /// P6：human console 狀態（ownership、line editor、DeferredBuffer、human TX lane、回放保留）。
     human: crate::human_console::HumanConsoleState,
+    /// 已要求關閉但仍有已接收 Input backlog 的 console，待輸入結算後依原路徑移除。
+    pending_console_removals: HashMap<(String, u64), PendingConsoleRemoval>,
     /// P6 增補 #11：drain Phase 1 時的 human lease owner 與 timeout（05 §3.1 第 1 步）。
     retained_human: Option<(String, f64, Option<u64>)>,
     /// P6 Task 6：目前前景命令的 admission（`fg_finish` 依此 resume）。
@@ -1167,6 +1176,7 @@ impl SessionCore {
             #[cfg(feature = "test-fakes")]
             panic_events_remaining: 0,
             human: crate::human_console::HumanConsoleState::new(),
+            pending_console_removals: HashMap::new(),
             retained_human: None,
             fg_adm: None,
             self_test_suspend_gen: 0,
