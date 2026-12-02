@@ -126,7 +126,7 @@ impl<'a> CompletionEvaluator<'a> {
                         .filter(|prompt| prompt.start >= echo.after_line);
                 let existing_range = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
                     .filter(|prompt| prompt.start >= echo.after_line);
-                let row_start_prefix_prompt = regex_tail_prompt_prefix_range(
+                let row_start_prompt_candidate = regex_tail_prompt_candidate_range(
                     &echo_cleaned,
                     self.prompt,
                 )
@@ -141,7 +141,7 @@ impl<'a> CompletionEvaluator<'a> {
                                 observed_prompt.as_deref(),
                             )
                     });
-                let row_start_prefix_boundary = row_start_prefix_prompt
+                let row_start_prefix_boundary = row_start_prompt_candidate
                     .as_ref()
                     .filter(|_| allow_row_start_prefix)
                     .filter(|prompt| prefix_prompt_is_complete(&echo_cleaned, prompt))
@@ -158,7 +158,7 @@ impl<'a> CompletionEvaluator<'a> {
                     .or(row_start_prefix_boundary)
                 else {
                     let has_candidate =
-                        row_start_prefix_prompt.is_some()
+                        row_start_prompt_candidate.is_some()
                         || echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt).is_some()
                         || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
                         || prompt_evidence_suffix_range(
@@ -651,15 +651,6 @@ fn regex_tail_prompt_candidate_range(
             matched: line_start + matched.start..line_start + matched.end,
         },
     )
-}
-
-/// 候選是開放尾行的真前綴時，保留該 match range 供方案 B 完成檢查。
-fn regex_tail_prompt_prefix_range(
-    cleaned: &str,
-    prompt: &PyRegex,
-) -> Option<RegexTailPromptPrefix> {
-    let candidate = regex_tail_prompt_candidate_range(cleaned, prompt)?;
-    (candidate.matched.end < candidate.line.end).then_some(candidate)
 }
 
 /// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。

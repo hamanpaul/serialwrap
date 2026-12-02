@@ -422,6 +422,8 @@ entries:
     - cargo:sw-core::command_exec::bc22_prefix_known_suffix_precedes_line_start
     - cargo:sw-core::command_exec::bc22_prefix_stale_snapshot_rechecks_suffix_boundary
     - cargo:sw-core::command_exec::bc22_prefix_echo_and_no_echo_completion_matrix
+    - cargo:sw-core::command_exec::bc22_prefix_empty_match_does_not_create_candidate_or_evidence
+    - cargo:sw-core::command_exec::bc22_prefix_full_match_without_evidence_uses_ending_heuristic
     - cargo:sw-core::command_exec::bc22_prefix_human_context_never_clears_pending
     - cargo:sw-core::command_exec::bc22_prefix_profile_epoch_and_clear_invalidate_decision
     - cargo:sw-core::command_exec::bc22_prefix_no_candidate_preserves_recovery

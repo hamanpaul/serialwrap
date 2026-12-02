@@ -605,6 +605,8 @@ fn bc22_prefix_identity_fragment_waits_for_prompt_end() {
     for echo in [false, true] {
         let label = if echo { "echo" } else { "no-echo" };
         let h = ActorRig::new(&profile).ready_with_prompt(prompt);
+        h.rx.clear();
+        assert!(h.rx.prompt_evidence_literal_for_test().is_none());
         let command = "printf BC22_IDENTITY";
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with(command, |request| request.timeout_s = 0.2);
@@ -626,6 +628,11 @@ fn bc22_prefix_identity_fragment_waits_for_prompt_end() {
             h.command_get(&id)["status"],
             PyValue::from("running"),
             "裸 root@prplOS 缺少固定尾端特徵，不得提前完成；{label}"
+        );
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test(),
+            None,
+            "regex prefix 候選不得自行建立 prompt evidence；{label}"
         );
 
         h.inject_rx_reader_processed(&prompt[b"root@prplOS".len()..]);
@@ -874,6 +881,66 @@ fn bc22_prefix_echo_and_no_echo_completion_matrix() {
 }
 
 #[test]
+fn bc22_prefix_full_match_without_evidence_uses_ending_heuristic() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^root@t:/#[ \t]*");
+    let prompt = "root@t:/# ";
+
+    for echo in [true, false] {
+        let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+        h.rx.clear();
+        assert!(
+            h.rx.prompt_evidence_literal_for_test().is_none(),
+            "測試開始前已清除 READY prompt evidence"
+        );
+        let command = format!("printf BC22_FULL_MATCH_{echo}");
+        let output = format!("OUTPUT_{echo}");
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_ok(&command);
+        wait_tx(&h, format!("{command}\n").as_bytes());
+
+        let response = if echo {
+            format!("{command}\r\n{output}\r\n{prompt}")
+        } else {
+            format!("\r\n{output}\r\n{prompt}")
+        };
+        h.inject_rx_reader_processed(response.as_bytes());
+        h.advance(Duration::from_millis(51));
+
+        let result = h.wait_done(&id);
+        assert_eq!(
+            result["status"],
+            PyValue::from("done"),
+            "echo={echo}: {result:?}"
+        );
+        assert_eq!(
+            result["stdout"],
+            PyValue::from(output),
+            "echo={echo}: {result:?}"
+        );
+        assert_eq!(
+            result["partial"],
+            PyValue::Bool(false),
+            "echo={echo}: {result:?}"
+        );
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test(),
+            None,
+            "未知 prefix 完成不可自行建立 prompt evidence；echo={echo}"
+        );
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            format!("{command}\n").as_bytes(),
+            "完整 match 的方案 B 判定不得增加 TX；echo={echo}"
+        );
+        assert_eq!(
+            state_of(&h),
+            "READY",
+            "echo={echo}: prefix 完成不得降級 READY"
+        );
+    }
+}
+
+#[test]
 fn bc22_prefix_human_context_never_clears_pending() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
@@ -937,6 +1004,11 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) {
         .recv_timeout(Duration::from_secs(5))
         .unwrap_or_else(|_| panic!("{kind}: prefix completion snapshot 未被 evaluator 檢查"));
     assert!(stale.ends_with("root@prplOS:/# "), "{kind}: {stale:?}");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test(),
+        None,
+        "{kind}: prefix 候選在 stale barrier 前不得自行寫回 evidence"
+    );
     match kind {
         "clear" => h.rx.clear(),
         "profile" => h
@@ -955,6 +1027,11 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) {
     let result = h.wait_done(&id);
     assert_eq!(result["partial"], PyValue::Bool(true), "{kind}: {result:?}");
     assert_ne!(result["stdout"], PyValue::from("BC22_STALE_OUTPUT"), "{kind}: stale completion 裁切了 stdout");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test(),
+        None,
+        "{kind}: clear/profile/epoch 失效後不得寫回 prefix evidence"
+    );
     assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n\x03").as_bytes(), "{kind}");
     assert_eq!(state_of(&h), "READY", "{kind}");
 }
@@ -1004,6 +1081,75 @@ fn bc22_prefix_no_candidate_preserves_recovery() {
         assert_eq!(recovered["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{recovered:?}");
         assert_eq!(state_of(&h), "READY");
     }
+}
+
+#[test]
+fn bc22_prefix_empty_match_does_not_create_candidate_or_evidence() {
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", r"(?m)^")
+        .replace(
+            "timeout_s: 2.0",
+            "timeout_s: 2.0\n    timeout_recovery_keys: []",
+        );
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    h.rx.clear();
+    assert!(h.rx.prompt_evidence_literal_for_test().is_none());
+
+    let command = "printf BC22_EMPTY_MATCH";
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf BC22_EMPTY_MATCH\n");
+    let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+    h.inject_rx_reader_processed(b"printf BC22_EMPTY_MATCH\r\nordinary output");
+    assert!(
+        h.rx.snapshot_from(0).text.contains("ordinary output"),
+        "ActorRig 的 RX window 保留了命令輸出"
+    );
+    h.clock.advance(Duration::from_millis(51));
+    assert!(
+        h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+        "空 regex match 的 tail snapshot 已由正式命令路徑檢查"
+    );
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "空 regex match 不得成為 prompt candidate"
+    );
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test(),
+        None,
+        "空 regex match 不得建立 prompt evidence"
+    );
+
+    advance_until(
+        &h,
+        Duration::from_millis(50),
+        "BC-22 empty match timeout",
+        |rig| is_done(rig, &id),
+    );
+    let result = h.wait_done(&id);
+    assert_eq!(
+        result["status"],
+        PyValue::from("error"),
+        "{result:?}"
+    );
+    assert_eq!(
+        result["error_code"],
+        PyValue::from("PROMPT_TIMEOUT"),
+        "{result:?}"
+    );
+    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+    assert_eq!(
+        result["recovery_action"],
+        PyValue::from("NONE"),
+        "{result:?}"
+    );
+    assert_eq!(
+        wal_tx_bytes_since(&h, tx_count),
+        b"printf BC22_EMPTY_MATCH\n",
+        "未設定救援鍵時，空 match 不得改變原 timeout TX"
+    );
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
 }
 
 #[test]
