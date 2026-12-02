@@ -3572,6 +3572,11 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
         Box::new(move |_| agent_reply.as_bytes().to_vec()),
     );
     // RX 基準在提交前取得：human 行仍在途，agent command 不可能已送出。
+    // agent command 的 write 先停在 OS submit 之前（既有 PauseBeforeSubmit）：
+    // guard 釋放時的 pending 要在 agent TX 與其回覆出現之前核對，回覆裡的 prompt 會讓 pending 結案。
+    rig.device
+        .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    let _release_agent_pause = Issue312ReleasePauseOnDrop(rig.device.clone());
     let agent_rx_start = rx.snapshot_len();
     let agent_rx_total_start = rx.total_bytes();
     let submitted = rig.service.call(
@@ -3597,6 +3602,7 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
         !rx.human_tx_state().pending_human,
         "prompt 全部在 human TX 邊界之後，guard 釋放時必須結清 pending"
     );
+    issue312_release_held_agent_write(&rig, tx_start + b"vim\n".len());
     issue312_wait_tx(
         &rig.device,
         tx_start + b"vim\nagent-after-312\n".len(),
@@ -3815,6 +3821,11 @@ fn issue312_assert_forced_prompt_before_writer_report(
     let prompt_evidence_before = rx.prompt_evidence_literal_for_test();
     let prompt_evidence_at_submit = prompt_evidence_before.clone();
     let agent_has_echo = agent_reply_window.starts_with("agent-after-312\r\n");
+    // agent command 的 write 先停在 OS submit 之前（既有 PauseBeforeSubmit）：
+    // guard 釋放時的 pending 要在 agent TX 與其回覆出現之前核對，回覆裡的 prompt 會讓 pending 結案。
+    rig.device
+        .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    let _release_agent_pause = Issue312ReleasePauseOnDrop(rig.device.clone());
     let submitted = rig.service.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"agent-after-312","source":"agent:issue312-forced-order","timeout_s":30}"#,
@@ -3838,6 +3849,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
         !rx.human_tx_state().pending_human,
         "prompt 全部在 human TX 邊界之後，guard 釋放時必須結清 pending"
     );
+    issue312_release_held_agent_write(&rig, tx_start + b"vim\n".len());
     issue312_wait_tx_and_command_done(
         &rig,
         &rx,
@@ -3947,6 +3959,21 @@ fn issue312_advance_fake_clock(rig: &Issue312HumanRig, seconds: u64) {
         rig.service.clock.advance(Duration::from_secs(1));
         rig.service.mgr.on_tick();
     }
+}
+
+/// agent command 的 write 已停在 OS submit 之前：human 密碼行已結案（不需推進時鐘），agent 尚未送出任何 byte。
+/// 核對後放行。
+fn issue312_release_held_agent_write(rig: &Issue312HumanRig, tx_before_agent: usize) {
+    assert!(
+        rig.device.wait_paused(Duration::from_secs(3)),
+        "agent command 的 write 未到達 OS submit 前停點（human 密碼行尚未結案）"
+    );
+    assert_eq!(
+        rig.device.tx_len(),
+        tx_before_agent,
+        "停點上 agent command 尚未送出任何 byte"
+    );
+    rig.device.release_pause();
 }
 
 /// 只串接 WAL 的 RX 列 payload：密碼回覆分段到達時，兩段之間會夾著 TX 與 META 列。
@@ -4241,6 +4268,10 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     }
     // RX 基準與時鐘基準都在提交前取得。
     let submit_agent = || {
+        // agent command 的 write 先停在 OS submit 之前（既有 PauseBeforeSubmit）：
+        // pending 要在 agent TX 與其回覆出現之前核對，回覆裡的 prompt 會讓 pending 結案。
+        rig.device
+            .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
         let rx_start = rx.snapshot_len();
         let total_start = rx.total_bytes();
         let clock_base = rig.service.clock.mono_ns();
@@ -4284,6 +4315,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
         );
         agent = Some(submit_agent());
     }
+    issue312_release_held_agent_write(&rig, tx_start + b"vim\n".len());
     let (cmd_id, agent_rx_start, agent_rx_total_start, clock_base) =
         agent.expect("agent command 已提交");
 
@@ -4680,6 +4712,11 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
         rig.device
             .on_tx_match("^agent-after-312$", Box::new(move |_| reply.clone()));
     }
+    // agent command 的 write 先停在 OS submit 之前（既有 PauseBeforeSubmit）：
+    // guard 釋放時的 pending 要在 agent TX 與其回覆出現之前核對，回覆裡的 prompt 會讓 pending 結案。
+    rig.device
+        .script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    let _release_agent_pause = Issue312ReleasePauseOnDrop(rig.device.clone());
     let agent_rx_start = rx.snapshot_len();
     let agent_rx_total_start = rx.total_bytes();
     let submitted = rig.service.call(
@@ -4704,6 +4741,7 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
         !rx.human_tx_state().pending_human,
         "prompt 全部在 human TX 邊界之後，guard 釋放時必須結清 pending"
     );
+    issue312_release_held_agent_write(&rig, tx_start + b"vim\n".len());
     assert!(
         rx.wait_for_reader_snapshot_for_test(
             agent_rx_total_start + agent_reply.len() as u64,
