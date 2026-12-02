@@ -3524,12 +3524,25 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     issue312_assert_all_sinks_masked(&rig, &[secret], &[&raw_console, &line_console], &log_path);
     // 邊界之後的 RX：密碼回覆加 `after-cmd` 的回覆；含遮罩的完整行只有 echo 那一行。
     let rx_after_mark = "***\r\nroot@t:/# \r\nroot@t:/# ";
-    support::wait_until_within("after-cmd 的回覆已寫入 WAL", Duration::from_secs(3), || {
-        issue312_wal_delta(&rig, &sink_mark).0.len() >= rx_after_mark.len()
-    });
+    // line console 在兩段 RX 之間另有 `after-cmd` 這一行的本地回顯（字元加 Enter 的單一 `\r`）。
+    // 等到最後一段回覆送到 line console（reader 已把它交給 observer）才讀 WAL、送 event 屏障；
+    // 只等 WAL 寫入並不保證 observer 已收到。
+    let console_after_mark = "***\r\nroot@t:/# after-cmd\r\r\nroot@t:/# ";
+    issue312_console_delta_exact(
+        &line_console,
+        &sink_mark,
+        console_after_mark,
+        "after-cmd 的回覆已送到 line console",
+    );
     let (wal_rx, _, _, first_rx_seq) = issue312_wal_delta(&rig, &sink_mark);
     assert_eq!(wal_rx, rx_after_mark, "WAL 的 RX 列在邊界之後的完整內容");
-    let masked_seqs = issue312_assert_events_exact(&rig, &sink_mark, issue312_masked_line_count(&wal_rx));
+    let masked_seqs = issue312_assert_events_exact(
+        &rig,
+        &sink_mark,
+        &line_console,
+        console_after_mark,
+        issue312_masked_line_count(&wal_rx),
+    );
     assert_eq!(
         masked_seqs,
         vec![first_rx_seq.as_ref().and_then(PyValue::as_i64).expect("第一筆 RX 列的 seq")],
@@ -3750,14 +3763,29 @@ fn issue312_masked_line_count(expected_rx: &str) -> usize {
 ///
 /// matcher 與 reader 非同步。比對前先送一行屏障：它排在所有 RX 行之後，屏障規則的命中出現時，
 /// 之前的每一行都已求值完畢，筆數不會因時序多一筆或少一筆。
+///
+/// 屏障必須晚於最後一段 RX 進入 EventEngine。reader 對每一段 RX 依序寫 WAL、通知 observer（EventEngine）、
+/// 發布 RxWindow，最後才交給 console hub；「WAL 已有該列」不代表 observer 已收到。所以送屏障之前先確認：
+/// - line console 在邊界之後的完整內容等於 `console_after_mark`（最後一段 RX 已送到 console）；
+/// - WAL 在邊界之後的每一筆 RX 列都依序出現在這份內容裡（WAL 沒有 console 還沒收到的 RX 列）。
+/// 兩者成立時，用來推算預期命中的每一筆 RX 列都已通過 observer。
 fn issue312_assert_events_exact(
     rig: &Issue312HumanRig,
     mark: &Issue312SinkMark,
+    line_console: &sw_pal::fakes::console::FakeConsoleRef,
+    console_after_mark: &str,
     expected_masked_lines: usize,
 ) -> Vec<i64> {
+    issue312_console_delta_exact(
+        line_console,
+        mark,
+        console_after_mark,
+        "送 event 屏障前 line console 已收到最後一段 RX",
+    );
     // 由 WAL 的 RX 列推出預期命中；`pending` 是 engine 行緩衝目前的殘行。
     let mut pending: Vec<u8> = Vec::new();
     let mut expected: Vec<(String, String, i64)> = Vec::new();
+    let mut console_cursor = 0;
     for (index, row) in issue312_wal_rows(rig).into_iter().enumerate() {
         if row.get("dir").and_then(PyValue::as_str) != Some("RX") {
             continue;
@@ -3768,6 +3796,15 @@ fn issue312_assert_events_exact(
             .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
             .expect("WAL RX 列的 payload");
         let seq = row.get("seq").and_then(PyValue::as_i64).expect("WAL RX 列的 seq");
+        if index >= mark.wal_rows {
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let found = console_after_mark[console_cursor..].find(text.as_str());
+            assert!(
+                found.is_some(),
+                "WAL 的 RX 列 seq={seq} {text:?} 尚未依序送到 line console：{console_after_mark:?}"
+            );
+            console_cursor += found.unwrap_or_default() + text.len();
+        }
         for byte in payload {
             if byte != b'\n' {
                 pending.push(byte);
@@ -3980,8 +4017,13 @@ fn issue312_assert_sinks_exact(
         "",
         "agent log 在前景操作期間不寫入"
     );
-    let masked_seqs =
-        issue312_assert_events_exact(rig, mark, issue312_masked_line_count(expected_rx));
+    let masked_seqs = issue312_assert_events_exact(
+        rig,
+        mark,
+        line_console,
+        expected_rx,
+        issue312_masked_line_count(expected_rx),
+    );
     assert_eq!(
         masked_seqs.first().copied(),
         first_rx_seq.as_ref().and_then(PyValue::as_i64),
