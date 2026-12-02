@@ -127,11 +127,17 @@ impl AliasRegistry {
             .is_some_and(|row| source(row) == Some(SOURCE_AUTOMATIC))
     }
 
-    /// 判斷同名列是否已有另一個 session／裝置宣告。
+    /// 判斷同名列是否已有另一個 session／裝置宣告。停用的 YAML 自訂歷史列不再參與解析，但仍保留 owner 佔位。
     pub fn conflicts_with_claim(&self, alias: &str, sid: &str, by_id: &str) -> bool {
-        let Some(row) = self.rows.get(alias).filter(|row| is_active(row)) else {
+        let Some(row) = self.rows.get(alias) else {
             return false;
         };
+        let inactive_yaml_session_claim = !is_active(row)
+            && source(row) == Some(SOURCE_SESSION)
+            && row.get("device_by_id").and_then(PyValue::as_str).is_none();
+        if !is_active(row) && !inactive_yaml_session_claim {
+            return false;
+        }
         let owner_sid = row.get("session_id").and_then(PyValue::as_str);
         let owner_by_id = row.get("device_by_id").and_then(PyValue::as_str);
         let same_session = owner_sid == Some(sid)
