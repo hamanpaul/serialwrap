@@ -11,3 +11,5 @@ L1.5 情境 `l15-dut-reboot-port-alive`：重開機輸出補上產品認得的 b
 `crates/sw-cli/tests/mgmt_update.rs` 的 journal recovery 測試改以同行程的 `set_mode`（chmod(2)）變更隔離 config 的權限位，不再 fork `chmod` 子行程。子行程在 exec 前持有測試行程所有 fd 的複本，會讓並行測試剛釋放的 `.install.lock` flock 延後放開，`rollback_twice_rolls_forward` 因而偶發 install_lock TIMEOUT。
 
 `tests/test_rust_win_scripts.py` 的 Windows 執行檔路徑改依 `CARGO_TARGET_DIR`（未設時為 `<repo>/target`），與 `scripts/rust/win-test.sh` 一致；gate 把 target 指到 worktree 外時不再找不到剛建好的執行檔，也不會誤用 worktree 內殘留的舊執行檔而假綠。
+
+L1 鎖檔更正（2026-12-02 編排者裁決，例外於 add-only）：`test_line_overflow_owner_change_keeps_full_diagnostics` 補登 `p7_gate:contract-blackbox-slice22-b` 與 `s22_gate:blackbox_rust`（linux）。
