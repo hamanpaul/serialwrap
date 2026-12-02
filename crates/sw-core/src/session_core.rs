@@ -8300,7 +8300,13 @@ impl SessionCore {
             return effects;
         }
         // 增補 #26：回放保留（07 D-22）期間同樣不出列。
-        if self.fg_slot_busy() || self.state != SessionState::Ready {
+        // DF-21／OD-37：有效的 READY Recover 在途時先留住佇列，待其結算後由既有接續呼叫派送。
+        if self.fg_slot_busy()
+            || self.state != SessionState::Ready
+            || self.pending_ops.iter().any(|(op_id, op)| {
+                matches!(op, PendingOp::Recover { .. }) && self.recover_side_op_may_submit(*op_id)
+            })
+        {
             return effects;
         }
         loop {
