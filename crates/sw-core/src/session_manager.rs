@@ -6390,6 +6390,85 @@ impl ManagerExec {
             _ => {}
         }
     }
+
+    fn adopt_console(
+        &mut self,
+        token: u64,
+        client_id: String,
+        client_lifetime: u64,
+        label: String,
+        response: Option<PyDict>,
+        feedback: &mut VecDeque<ControlEvent>,
+    ) {
+        let pending = lock(&self.io.pending_pty).remove(&token);
+        let adopted = match (self.hub.as_ref(), pending) {
+            (Some(hub), Some(pending)) => {
+                let mut pending_state = lock(&pending.state);
+                if !matches!(pending_state.outcome, PendingPtyOutcome::Pending) {
+                    false
+                } else if let Some(pair) = pending_state.pair.take() {
+                    let sent = hub
+                        .cmd
+                        .try_send(crate::human_console::hub::HubCmd::AdoptPty {
+                            client_id: client_id.clone(),
+                            client_lifetime,
+                            label,
+                            pair,
+                        })
+                        .is_ok();
+                    if sent {
+                        pending_state.outcome = PendingPtyOutcome::Adopted(response);
+                        hub.waker.wake();
+                    } else {
+                        pending_state.outcome = PendingPtyOutcome::Failed;
+                    }
+                    sent
+                } else {
+                    pending_state.outcome = PendingPtyOutcome::Failed;
+                    false
+                }
+            }
+            (None, Some(pending)) => {
+                let mut pending_state = lock(&pending.state);
+                pending_state.outcome = PendingPtyOutcome::Failed;
+                drop(pending_state.pair.take());
+                false
+            }
+            (_, None) => false,
+        };
+        if !adopted {
+            // 未交給 hub 的 client 只能用 detach 結算，才能一併清除 raw owner 與 human lease。
+            self.shared.warn(format!(
+                "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 佇列已滿",
+                self.com()
+            ));
+            let (reply, _ignored) = crossbeam_channel::bounded(1);
+            let detach = ControlEvent::Request {
+                req: SessionRequest::ConsoleDetach {
+                    client_id: client_id.clone(),
+                },
+                reply,
+            };
+            // 立即回饋先於 actor 下一筆 mailbox 事件處理，不會被有界 control/data lane 滿載丟棄。
+            feedback.push_back(detach);
+        }
+        #[cfg(feature = "test-fakes")]
+        if adopted {
+            let sid = lock(&self.io.sid).clone();
+            let hook = {
+                let mut slot = lock(&self.shared.console_adopt_after_handoff_hook);
+                match slot.as_ref() {
+                    Some((target, _)) if target == &sid => {
+                        slot.take().map(|(_, hook)| hook)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
 }
 
 impl EffectExecutor for ManagerExec {
@@ -6434,6 +6513,20 @@ impl EffectExecutor for ManagerExec {
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
+            Effect::ConsoleAdopt {
+                token,
+                client_id,
+                client_lifetime,
+                label,
+                response,
+            } => self.adopt_console(
+                token,
+                client_id,
+                client_lifetime,
+                label,
+                response,
+                feedback,
+            ),
             Effect::PrepareHandoffWorker => self.prepare_handoff_worker(feedback),
             Effect::RetirePlaceholder {
                 token,
@@ -6857,88 +6950,8 @@ impl EffectExecutor for ManagerExec {
                 }
             }
             Effect::ConsoleAdopt {
-                token,
-                client_id,
-                client_lifetime,
-                label,
-                response,
-            } => {
-                let pending = lock(&self.io.pending_pty).remove(&token);
-                let adopted = match (self.hub.as_ref(), pending) {
-                    (Some(hub), Some(pending)) => {
-                        let mut pending_state = lock(&pending.state);
-                        if !matches!(pending_state.outcome, PendingPtyOutcome::Pending) {
-                            false
-                        } else if let Some(pair) = pending_state.pair.take() {
-                            let sent = hub
-                                .cmd
-                                .try_send(crate::human_console::hub::HubCmd::AdoptPty {
-                                    client_id: client_id.clone(),
-                                    client_lifetime,
-                                    label,
-                                    pair,
-                                })
-                                .is_ok();
-                            if sent {
-                                pending_state.outcome = PendingPtyOutcome::Adopted(response);
-                                hub.waker.wake();
-                            } else {
-                                pending_state.outcome = PendingPtyOutcome::Failed;
-                            }
-                            sent
-                        } else {
-                            pending_state.outcome = PendingPtyOutcome::Failed;
-                            false
-                        }
-                    }
-                    (None, Some(pending)) => {
-                        let mut pending_state = lock(&pending.state);
-                        pending_state.outcome = PendingPtyOutcome::Failed;
-                        drop(pending_state.pair.take());
-                        false
-                    }
-                    (_, None) => false,
-                };
-                if !adopted {
-                    // PTY 已不在（RPC 逾時已丟棄）或 hub 佇列滿：讓 core 移除這個沒有 fd 的 console（含其 owner／lease），
-                    // 不留下幽靈 console（審查 1fb9612 Medium）。以 detach 語意（ERR-7.5-b：一併關閉自己的 human lease）
-                    // 送 control lane；斷線語意（`ConsoleDisconnected`）會保留 lease，使之後 attach 的 console 取不到
-                    // lease 與 raw ownership。此 console 從未交給 hub，data lane 上沒有它的輸入可被超車。
-                    self.shared.warn(format!(
-                        "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 佇列已滿",
-                        self.com()
-                    ));
-                    let (reply, _ignored) = crossbeam_channel::bounded(1);
-                    let detach = ControlEvent::Request {
-                        req: SessionRequest::ConsoleDetach {
-                            client_id: client_id.clone(),
-                        },
-                        reply,
-                    };
-                    if tx.try_send(detach).is_err() {
-                        let _ = self.data.try_send(DataEvent::ConsoleDisconnected {
-                            client_id,
-                            client_lifetime,
-                        });
-                    }
-                }
-                #[cfg(feature = "test-fakes")]
-                if adopted {
-                    let sid = lock(&self.io.sid).clone();
-                    let hook = {
-                        let mut slot = lock(&self.shared.console_adopt_after_handoff_hook);
-                        match slot.as_ref() {
-                            Some((target, _)) if target == &sid => {
-                                slot.take().map(|(_, hook)| hook)
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-            }
+                ..
+            } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
             Effect::ConsoleDiscard { token } => {
                 if let Some(pending) = lock(&self.io.pending_pty).remove(&token) {
                     pending.discard();

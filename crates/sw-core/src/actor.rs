@@ -723,7 +723,12 @@ pub fn try_spawn_actor_with_reaper(
                     if let Some(effects) = seeded {
                         exec.prepare_effects(&effects);
                         for effect in effects {
-                            exec.execute(effect, &thread_control, &thread_safety);
+                            exec.execute_with_feedback(
+                                effect,
+                                &thread_control,
+                                &thread_safety,
+                                &mut immediate_feedback,
+                            );
                         }
                         let _ = reply.try_send(true);
                     } else {
