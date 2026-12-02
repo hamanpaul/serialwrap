@@ -329,6 +329,28 @@ impl SessionCore {
 
     // ---------------- BC-02 失效（D-02） ----------------
 
+    fn record_console_input_rejection(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        reason: InvalidateReason,
+        input_epoch: u64,
+        bytes: usize,
+        items: usize,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.warn_drop(client_id, reason.as_str(), input_epoch, bytes, fx);
+        let mut meta = PyDict::new();
+        meta.insert("event", PyValue::from("console_input_rejected"));
+        meta.insert("reason", PyValue::from(reason.as_str()));
+        meta.insert("client_id", PyValue::from(client_id));
+        meta.insert("client_lifetime", PyValue::Int(PyInt::Small(lifetime as i128)));
+        meta.insert("input_epoch", PyValue::Int(PyInt::Small(input_epoch as i128)));
+        meta.insert("bytes", PyValue::Int(PyInt::Small(bytes as i128)));
+        meta.insert("items", PyValue::Int(PyInt::Small(items as i128)));
+        fx.push(Effect::WalMeta { cmd_id: None, meta });
+    }
+
     fn report_pending_input_rejections(
         &mut self,
         reason: InvalidateReason,
@@ -336,6 +358,26 @@ impl SessionCore {
     ) {
         let pending: Vec<(String, u64)> = self.pending_console_removals.keys().cloned().collect();
         for (client_id, lifetime) in pending {
+            let in_flight = self
+                .human
+                .lane
+                .in_flight_job()
+                .filter(|job| {
+                    job.tag.client_id == client_id && job.tag.client_lifetime == lifetime
+                })
+                .map(|job| PendingConsoleInputRejection {
+                    seq: job.tag.seq,
+                    client_id: job.tag.client_id.clone(),
+                    client_lifetime: job.tag.client_lifetime,
+                    input_epoch: job.tag.input_epoch,
+                    bytes: job.payload.len(),
+                    reason,
+                });
+            if let Some(in_flight) = in_flight {
+                self.pending_console_input_rejections
+                    .entry(in_flight.seq)
+                    .or_insert(in_flight);
+            }
             let (lane_bytes, lane_items, lane_epoch) =
                 self.human.lane.pending_input_summary(&client_id, lifetime);
             let deferred = self
@@ -353,16 +395,15 @@ impl SessionCore {
             let input_epoch = lane_epoch
                 .or(deferred_epoch)
                 .unwrap_or(self.generations.input_epoch);
-            self.warn_drop(&client_id, reason.as_str(), input_epoch, bytes, fx);
-            let mut meta = PyDict::new();
-            meta.insert("event", PyValue::from("console_input_rejected"));
-            meta.insert("reason", PyValue::from(reason.as_str()));
-            meta.insert("client_id", PyValue::from(client_id));
-            meta.insert("client_lifetime", PyValue::Int(PyInt::Small(lifetime as i128)));
-            meta.insert("input_epoch", PyValue::Int(PyInt::Small(input_epoch as i128)));
-            meta.insert("bytes", PyValue::Int(PyInt::Small(bytes as i128)));
-            meta.insert("items", PyValue::Int(PyInt::Small(items as i128)));
-            fx.push(Effect::WalMeta { cmd_id: None, meta });
+            self.record_console_input_rejection(
+                &client_id,
+                lifetime,
+                reason,
+                input_epoch,
+                bytes,
+                items,
+                fx,
+            );
         }
     }
 
@@ -386,8 +427,6 @@ impl SessionCore {
                 }
             })
             .or_insert(mode);
-        let removed = self.human.lane.remove_replays_for_client(client_id);
-        self.settle_removed_replays(&removed);
         true
     }
 
@@ -738,13 +777,30 @@ impl SessionCore {
         let Some(job) = self.human.lane.take_in_flight(tag.seq) else {
             // drain Phase 1 前在途者：只結算帳本（conn_epoch 仍相符時），不重新路由（D-15(6)）。
             if let Some((op_id, epoch)) = self.human.lane.take_orphan(tag.seq) {
-                if self.generations.conn_epoch == Some(epoch) && report.op_id == op_id {
+                let report_matches = report.op_id == op_id && report.epoch == epoch;
+                if self.generations.conn_epoch == Some(epoch) && report_matches {
                     fx.push(Effect::SettleTx { epoch, op_id });
+                }
+                if report_matches && report.result.outcome == TxOutcome::NotSubmitted {
+                    if let Some(rejection) = self.pending_console_input_rejections.remove(&tag.seq) {
+                        self.record_console_input_rejection(
+                            &rejection.client_id,
+                            rejection.client_lifetime,
+                            rejection.reason,
+                            rejection.input_epoch,
+                            rejection.bytes,
+                            1,
+                            &mut fx,
+                        );
+                    }
+                } else {
+                    self.pending_console_input_rejections.remove(&tag.seq);
                 }
             }
             self.finish_pending_console_removals(&mut fx);
             return fx;
         };
+        let pending_rejection = self.pending_console_input_rejections.remove(&tag.seq);
         if self.generations.conn_epoch == Some(report.epoch) {
             fx.push(Effect::SettleTx {
                 epoch: report.epoch,
@@ -759,7 +815,19 @@ impl SessionCore {
             TxOutcome::Unknown { confirmed } => fx.push(self.tx_incomplete_warn(&cid, "unknown", confirmed, len)),
             TxOutcome::NotSubmitted => {
                 if job.tag.input_epoch != self.generations.input_epoch {
-                    self.warn_drop(&cid, "stale_epoch", job.tag.input_epoch, len, &mut fx);
+                    if let Some(rejection) = pending_rejection {
+                        self.record_console_input_rejection(
+                            &rejection.client_id,
+                            rejection.client_lifetime,
+                            rejection.reason,
+                            rejection.input_epoch,
+                            rejection.bytes,
+                            1,
+                            &mut fx,
+                        );
+                    } else {
+                        self.warn_drop(&cid, "stale_epoch", job.tag.input_epoch, len, &mut fx);
+                    }
                 } else if job.tag.class == TxClass::HumanReplay {
                     // D-15(3)／D-22(4)：回放（含 ReplayRevoked）放回前端；同一 hold 尚未送出的也一併放回。
                     let mut items = vec![(job.tag.clone(), job.payload.clone())];

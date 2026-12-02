@@ -171,6 +171,143 @@ fn disconnect_pending_input_rejected_by_recovery_has_warning_and_wal() {
 }
 
 #[test]
+fn disconnect_preserves_replay_before_later_input_in_original_order() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+
+    let (adm, _) = h.fg_begin(true);
+    h.seed_deferred("c1", b"x");
+    let replayed = h.fg_finish(adm);
+    assert!(human_txs(&replayed).is_empty(), "first 尚在途，x 應排在 lane 中");
+
+    h.input("c1", b"y");
+    h.disconnect("c1");
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"x".to_vec())],
+        "已受理的 Replay x 必須先於後續 Input y"
+    );
+    let last = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert_eq!(
+        human_txs(&last),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"y".to_vec())]
+    );
+    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(1), None)).is_empty());
+    let sent = h.human_tx();
+    for payload in [b"first".as_slice(), b"x".as_slice(), b"y".as_slice()] {
+        assert_eq!(
+            sent.iter().filter(|(_, _, actual)| actual.as_slice() == payload).count(),
+            1,
+            "每段已受理輸入只送出一次：{sent:?}"
+        );
+    }
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
+
+    let mut invalidated = manual_lease();
+    invalidated.input("c1", b"first");
+    let (adm, _) = invalidated.fg_begin(true);
+    invalidated.seed_deferred("c1", b"x");
+    invalidated.fg_finish(adm);
+    invalidated.input("c1", b"y");
+    invalidated.disconnect("c1");
+    let rejected = invalidated.invalidate(InvalidateReason::Recovery);
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(2)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(2))),
+        "狀態失效須同時記錄待送 Replay x 與 Input y"
+    );
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("reason=recovery") && message.contains("bytes=2"))),
+        "狀態失效時不得無聲丟棄已受理輸入"
+    );
+    assert!(human_txs(&invalidated.complete_human_tx(TxOutcome::Completed(5), None)).is_empty());
+    assert_eq!(
+        invalidated.human_tx().iter().filter(|(_, _, payload)| payload == b"x" || payload == b"y").count(),
+        0,
+        "Recovery 後不得送出已拒絕的 Replay／Input"
+    );
+}
+
+#[test]
+fn disconnected_in_flight_input_rejection_tracks_recovery_outcome() {
+    let mut rejected = manual(&["c1"]);
+    rejected.input("c1", b"first");
+    rejected.input("c1", b"status\r");
+    rejected.disconnect("c1");
+    let started = rejected.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(human_txs(&started).len(), 1, "status 已出列並等待 writer 結算");
+    let invalidated = rejected.invalidate(InvalidateReason::Recovery);
+    assert!(
+        !invalidated.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "在途輸入的提交結果未明前不得先記為拒絕"
+    );
+
+    let not_submitted = rejected.complete_human_tx(TxOutcome::NotSubmitted, None);
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("reason=recovery") && message.contains("bytes=7"))),
+        "Recovery 下未提交的在途輸入必須有 WARNING"
+    );
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(7)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
+        "Recovery 下未提交的在途輸入必須寫入精確 WAL 拒絕紀錄"
+    );
+    assert!(human_txs(&not_submitted).is_empty(), "失效輸入不得重新送到 UART");
+    assert!(
+        !rejected.core.human_console().consoles.contains_key("c1"),
+        "在途輸入結算後移除已斷線 client"
+    );
+
+    let mut accepted = manual(&["c1"]);
+    accepted.input("c1", b"first");
+    accepted.input("c1", b"status\r");
+    accepted.disconnect("c1");
+    accepted.complete_human_tx(TxOutcome::Completed(5), None);
+    accepted.invalidate(InvalidateReason::Recovery);
+    let completed = accepted.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(
+        !completed.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "已完整提交的輸入不得誤記為拒絕"
+    );
+    assert!(
+        !completed.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("reason=recovery"))),
+        "已完整提交的輸入不得產生拒絕 WARNING"
+    );
+}
+
+#[test]
+fn disconnected_in_flight_input_rejection_survives_release_orphaning() {
+    let mut h = manual(&["c1"]);
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+    h.disconnect("c1");
+    h.complete_human_tx(TxOutcome::Completed(5), None);
+
+    h.begin_stop(sw_core::drain::StopKind::Release);
+    let not_submitted = h.complete_human_tx(TxOutcome::NotSubmitted, None);
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("reason=release") && message.contains("bytes=7"))),
+        "Release drain 將在途 job 轉為 orphan 後仍須 WARNING"
+    );
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("release")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(7)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
+        "Release drain 的 orphan 未提交輸入仍須寫入 WAL 拒絕紀錄"
+    );
+}
+
+#[test]
 fn rejected_then_new_input_keeps_order() {
     let mut h = manual(&["c1"]);
     h.input("c1", b"a");

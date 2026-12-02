@@ -256,7 +256,7 @@ impl HumanLane {
         out
     }
 
-    /// 待失效輸入的總 bytes 與項目數，供 WARNING／WAL 拒絕紀錄使用。
+    /// 待失效的已接收輸入（含 Input 與 Replay）總 bytes 與項目數，供 WARNING／WAL 拒絕紀錄使用。
     pub fn pending_input_summary(
         &self,
         client_id: &str,
@@ -267,7 +267,6 @@ impl HumanLane {
             .filter(|item| {
                 item.tag.client_id == client_id
                     && item.tag.client_lifetime == lifetime
-                    && item.kind == BacklogKind::Input
             })
             .fold((0usize, 0usize, None), |(bytes, count, epoch), item| {
                 (

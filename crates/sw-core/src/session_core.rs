@@ -625,6 +625,17 @@ pub(super) enum PendingConsoleRemoval {
     Detach,
 }
 
+/// 延後結算的 console TX 只有在 writer 回報 NotSubmitted 後才記拒絕。
+#[derive(Debug, Clone)]
+pub(super) struct PendingConsoleInputRejection {
+    seq: u64,
+    client_id: String,
+    client_lifetime: u64,
+    input_epoch: u64,
+    bytes: usize,
+    reason: InvalidateReason,
+}
+
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
@@ -806,6 +817,8 @@ pub struct SessionCore {
     human: crate::human_console::HumanConsoleState,
     /// 已要求關閉但仍有已接收 Input backlog 的 console，待輸入結算後依原路徑移除。
     pending_console_removals: HashMap<(String, u64), PendingConsoleRemoval>,
+    /// 已失效且待移除 console 的在途輸入，待 writer 結果確認是否真的未提交。
+    pending_console_input_rejections: HashMap<u64, PendingConsoleInputRejection>,
     /// P6 增補 #11：drain Phase 1 時的 human lease owner 與 timeout（05 §3.1 第 1 步）。
     retained_human: Option<(String, f64, Option<u64>)>,
     /// P6 Task 6：目前前景命令的 admission（`fg_finish` 依此 resume）。
@@ -1177,6 +1190,7 @@ impl SessionCore {
             panic_events_remaining: 0,
             human: crate::human_console::HumanConsoleState::new(),
             pending_console_removals: HashMap::new(),
+            pending_console_input_rejections: HashMap::new(),
             retained_human: None,
             fg_adm: None,
             self_test_suspend_gen: 0,
