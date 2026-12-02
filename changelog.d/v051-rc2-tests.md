@@ -7,3 +7,5 @@ scope: tests
 `contracts/state_file.schema.json` 的 session alias 列改為接受選填的 `source`（automatic／session／yaml，以 Rust 實作寫出的值為準），BC-18 補記 YAML target 列也會記 `source:"yaml"`、alias 行為不變、Python 0.4.x 讀到保留不動。孤立 surrogate 的 fail-closed 黑箱測試改依 BC-18 計算錯誤位置：Python 參考位置加上受測 artifact 在 aliases 區段插入的 `source` 欄位元組數；rc 1、Traceback 首行、原檔不動與不產生 `.corrupt` 的斷言不變。
 
 L1.5 情境 `l15-dut-reboot-port-alive`：重開機輸出補上產品認得的 boot banner（`U-Boot`／`Hit any key to stop autoboot`），在重開機期間的命令送出後才出現；原 fixture 只有 `boot done`，daemon 認不出重開機，重開機前未換行的 human 輸入會在重開後送上 wire。`no_stale_context_replay` 改在兩筆命令都到終態之後才判定，判定窗口從 DUT 重開那一刻起算；重開機期間送出的命令明確斷言以 `AUTOBOOT_QUIET` 結束且零 TX（Python 與 Rust 相同）；等待命令終態的上限放寬為 30 秒（命令 timeout 10 秒加 banner 延遲 3 秒再加餘裕）。
+
+`crates/sw-cli/tests/mgmt_update.rs` 的 journal recovery 測試改以同行程的 `set_mode`（chmod(2)）變更隔離 config 的權限位，不再 fork `chmod` 子行程。子行程在 exec 前持有測試行程所有 fd 的複本，會讓並行測試剛釋放的 `.install.lock` flock 延後放開，`rollback_twice_rolls_forward` 因而偶發 install_lock TIMEOUT。
