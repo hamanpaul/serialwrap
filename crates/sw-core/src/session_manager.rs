@@ -1207,7 +1207,7 @@ fn alias_set_plan(
     } = input;
     let original_registry = registry.clone();
     if source == "yaml-target" {
-        registry.set_for_session(sid, requested_alias, now_iso);
+        registry.set_custom_for_yaml_session(sid, requested_alias, now_iso);
         let row = registry
             .dump()
             .shift_remove(requested_alias)

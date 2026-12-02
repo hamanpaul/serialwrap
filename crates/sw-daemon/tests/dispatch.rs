@@ -4162,6 +4162,102 @@ fn i281_restart(rig: ServiceRig, spec: RigSpec) -> ServiceRig {
     ServiceRig::build_with_state_fs(spec, state_fs)
 }
 
+#[derive(Debug)]
+struct I281YamlAliasLifecycle {
+    alias: String,
+    keys: BTreeSet<String>,
+    source: Option<String>,
+    dynamic_alias: Option<String>,
+    pinned_alias: Option<String>,
+    pinned_profile: Option<String>,
+    selector_ok: bool,
+    effective: Option<PyValue>,
+}
+
+fn i281_yaml_alias_lifecycle(alias: &str) -> I281YamlAliasLifecycle {
+    let mut yaml_spec = i281_dynamic_spec();
+    yaml_spec.yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: yaml-default, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    yaml_spec.explicit_target_count = 1;
+    yaml_spec.wait_ready = vec!["COM0".into()];
+    let rig = ServiceRig::build(yaml_spec);
+    wait_until("YAML COM0 session", || rig.session("COM0").is_some());
+
+    let yaml_session = rig.session("COM0").expect("YAML COM0 session");
+    let yaml_session_id = s(&yaml_session, "session_id").to_string();
+    let changed = rig.call(
+        "alias.set",
+        &format!(r#"{{"session_id":"{yaml_session_id}","alias":"{alias}"}}"#),
+    );
+    assert_eq!(
+        changed.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "YAML target alias.set 應成功：{}",
+        j(&changed)
+    );
+
+    let persisted = sw_core::state_store::load_state(Path::new(support::STATE_PATH), rig.fs.as_ref())
+        .expect("state.json 可重載")
+        .0;
+    let alias_row = persisted
+        .aliases
+        .get(alias)
+        .expect("使用者 alias 應寫入 state.json");
+    let keys = alias_row.0.keys().cloned().collect::<BTreeSet<_>>();
+    let source = alias_row
+        .get("source")
+        .and_then(PyValue::as_str)
+        .map(str::to_string);
+
+    let dynamic = i281_restart(rig, i281_dynamic_spec());
+    wait_until("dynamic 重啟後 COM0 session", || {
+        dynamic.session("COM0").is_some()
+    });
+    let dynamic_alias = dynamic
+        .session("COM0")
+        .and_then(|session| session.get("alias").and_then(PyValue::as_str).map(str::to_string));
+
+    let pinned = dynamic.call("session.pin", r#"{"selector":"COM0","profile":"u"}"#);
+    assert_eq!(
+        pinned.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "session.pin 應成功：{}",
+        j(&pinned)
+    );
+    let restarted = i281_restart(dynamic, i281_dynamic_spec());
+    wait_until("pin 重啟後 COM0 session", || {
+        restarted.session("COM0").is_some()
+    });
+    let listed = restarted.call("session.list", "{}");
+    let after_pin = i281_session_from_list(&listed, "COM0");
+    let pinned_alias = after_pin
+        .as_ref()
+        .and_then(|session| session.get("alias").and_then(PyValue::as_str).map(str::to_string));
+    let pinned_profile = after_pin
+        .as_ref()
+        .and_then(|session| session.get("profile").and_then(PyValue::as_str).map(str::to_string));
+    let selector_state = restarted.call(
+        "session.get_state",
+        &format!(r#"{{"selector":"{alias}"}}"#),
+    );
+    let aliases = restarted.call("alias.list", "{}");
+    let effective = i281_alias_from_list(&aliases, alias)
+        .and_then(|row| row.get("effective").cloned());
+
+    I281YamlAliasLifecycle {
+        alias: alias.to_string(),
+        keys,
+        source,
+        dynamic_alias,
+        pinned_alias,
+        pinned_profile,
+        selector_ok: selector_state.get("ok") == Some(&PyValue::Bool(true)),
+        effective,
+    }
+}
+
 /// issue 281 現象一：動態 session 的 alias.set 經同一 state.json 重建 daemon 後仍可供 CLI selector 使用。
 #[test]
 fn issue281_dynamic_alias_set_survives_service_restart_and_cli_selector() {
@@ -4255,100 +4351,53 @@ fn issue281_dynamic_alias_set_survives_service_restart_and_cli_selector() {
     );
 }
 
-/// YAML target 的 alias.set 寫 Python 形狀列，切成 dynamic 並 pin 換 template 後仍保留自訂名稱。
+/// YAML target 的 alias.set 寫入 source=session，跨 dynamic／pin template 變更及重啟保留自訂名稱。
 #[test]
 fn issue281_yaml_alias_set_is_custom_across_dynamic_and_pin_restarts() {
-    let mut yaml_spec = i281_dynamic_spec();
-    yaml_spec.yaml = format!(
-        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: yaml-default, device_by_id: {BY_ID_A}}}\n",
-        I281_DYNAMIC_TEMPLATES
-    );
-    yaml_spec.explicit_target_count = 1;
-    yaml_spec.wait_ready = vec!["COM0".into()];
-    let rig = ServiceRig::build(yaml_spec);
-    wait_until("YAML COM0 session", || rig.session("COM0").is_some());
-
-    let yaml_session = rig.session("COM0").expect("YAML COM0 session");
-    let yaml_session_id = s(&yaml_session, "session_id").to_string();
-    let changed = rig.call(
-        "alias.set",
-        &format!(
-            r#"{{"session_id":"{yaml_session_id}","alias":"chosen-workbench"}}"#
-        ),
-    );
-    assert_eq!(
-        changed.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "YAML target alias.set 應成功：{}",
-        j(&changed)
-    );
-
-    let persisted = sw_core::state_store::load_state(Path::new(support::STATE_PATH), rig.fs.as_ref())
-        .expect("state.json 可重載")
-        .0;
-    let chosen_row = persisted
-        .aliases
-        .get("chosen-workbench")
-        .expect("使用者 alias 應寫入 state.json");
-    let actual_keys = chosen_row
-        .0
-        .keys()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        actual_keys,
-        BTreeSet::from(["session_id", "updated_at"]),
-        "YAML alias.set 列的鍵集合須與 Python 基線相同"
-    );
-    assert_eq!(
-        chosen_row.get("source"),
-        None,
-        "使用者設定的 YAML alias 不得標為 automatic 或帶其他 source"
-    );
-
-    let dynamic = i281_restart(rig, i281_dynamic_spec());
-    wait_until("dynamic 重啟後 COM0 session", || {
-        dynamic.session("COM0").is_some()
-    });
-    let after_dynamic = dynamic.session("COM0").expect("dynamic COM0 session");
-    assert_eq!(
-        after_dynamic.get("alias"),
-        Some(&PyValue::from("chosen-workbench")),
-        "YAML target 改為 dynamic 後應保留自訂 alias"
-    );
-
-    let pinned = dynamic.call("session.pin", r#"{"selector":"COM0","profile":"u"}"#);
-    assert_eq!(
-        pinned.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "session.pin 應成功：{}",
-        j(&pinned)
-    );
-    let restarted = i281_restart(dynamic, i281_dynamic_spec());
-    wait_until("pin 重啟後 COM0 session", || {
-        restarted.session("COM0").is_some()
-    });
-    let listed = restarted.call("session.list", "{}");
-    let after_pin = i281_session_from_list(&listed, "chosen-workbench");
-    assert_eq!(
-        after_pin.as_ref().and_then(|session| session.get("alias")),
-        Some(&PyValue::from("chosen-workbench")),
-        "pin template 並重啟後應保留自訂 alias：{}",
-        j(&listed)
-    );
-    assert_eq!(
-        after_pin.as_ref().and_then(|session| session.get("profile")),
-        Some(&PyValue::from("u")),
-        "重啟後應採用 pin 的 template：{}",
-        j(&listed)
-    );
-    assert_eq!(
-        restarted
-            .call("session.get_state", r#"{"selector":"chosen-workbench"}"#)
-            .get("ok"),
-        Some(&PyValue::Bool(true)),
-        "保留的自訂 alias 應可作為重啟後 selector"
-    );
+    let outcomes = [
+        i281_yaml_alias_lifecycle("workbench+42"),
+        i281_yaml_alias_lifecycle("chosen-workbench"),
+    ];
+    let python_keys_plus_source = BTreeSet::from([
+        "session_id".to_string(),
+        "updated_at".to_string(),
+        "source".to_string(),
+    ]);
+    for outcome in outcomes {
+        assert_eq!(
+            outcome.dynamic_alias.as_deref(),
+            Some(outcome.alias.as_str()),
+            "YAML → dynamic 重啟應保留自訂 alias；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.pinned_alias.as_deref(),
+            Some(outcome.alias.as_str()),
+            "YAML → dynamic → pin → 重啟應保留自訂 alias；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.pinned_profile.as_deref(),
+            Some("u"),
+            "pin 重啟後應採用 template u；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.keys, python_keys_plus_source,
+            "YAML alias.set 列鍵集合須為 Python 基線鍵加 source；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.source.as_deref(),
+            Some("session"),
+            "YAML alias.set 應持久化 source:session；{outcome:?}"
+        );
+        assert!(
+            outcome.selector_ok,
+            "保留的自訂 alias 應可作為重啟後 selector；{outcome:?}"
+        );
+        assert_eq!(
+            outcome.effective,
+            Some(PyValue::Bool(true)),
+            "保留的自訂 alias 應在 alias.list 標為 effective；{outcome:?}"
+        );
+    }
 }
 
 /// issue 281 現象二：by-id alias 立即生效，並跨 daemon 重啟及 pin 換 template 保留。
