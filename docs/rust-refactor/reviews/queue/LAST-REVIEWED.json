@@ -55,5 +55,6 @@
   "feature/c0c-com0com-release-bundle": "ac75516",
   "fix/v051-rc2-bc22-same-line": "f987944",
   "fix/v051-rc2-recover-flush": "8dfac37",
-  "fix/v051-rc2-yaml-alias-source": "a41c45d"
+  "fix/v051-rc2-yaml-alias-source": "a41c45d",
+  "fix/v051-rc2-attach-timeout": "e7474fc"
 }
