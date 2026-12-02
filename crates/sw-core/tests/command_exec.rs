@@ -369,6 +369,102 @@ Device.DNS.Diagnostics.HostName => 1"
     assert_eq!(result["partial"], PyValue::Bool(false));
 }
 
+fn run_i262_unanchored_arrow_output(co_packed: bool) {
+    let profile = SHELL_PROFILE.replace(
+        "(?m)^root@t:.*# ",
+        r"(?m)^.*[>#][ \t]*",
+    );
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let command = "obuspa -c get Device.DNS.Diagnostics.DNSServer";
+    let output = "Device.DNS.Diagnostics.DNSServer => 8";
+    let id = h.submit_ok(command);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+
+    if co_packed {
+        let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+        h.inject_rx_processed(format!("{command}\r\n{output}").as_bytes());
+        h.clock.advance(Duration::from_millis(51));
+        assert!(
+            h.rx
+                .wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+            "合包抵達的箭頭值已由 command evaluator 檢查"
+        );
+    } else {
+        h.inject_rx_processed(
+            format!("{command}\r\nDevice.DNS.Diagnostics.DNSServer => ").as_bytes(),
+        );
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+        h.inject_rx_reader_processed(b"8");
+        h.clock.advance(Duration::from_millis(51));
+        assert!(
+            h.rx
+                .wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+            "分段抵達的箭頭值已由 command evaluator 檢查"
+        );
+    }
+
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "=> 後的值仍是 #262 輸出；未收到真正 prompt 前不可完成"
+    );
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    h.advance(Duration::from_millis(51));
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from(output), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+}
+
+#[test]
+fn i262_unanchored_arrow_output_split_value_waits_for_prompt() {
+    run_i262_unanchored_arrow_output(false);
+}
+
+#[test]
+fn i262_unanchored_arrow_output_co_packed_waits_for_prompt() {
+    run_i262_unanchored_arrow_output(true);
+}
+
+#[test]
+fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
+    let prompt = "root@Speedport Smart 4 Typ A:~# ";
+    let profile = SHELL_PROFILE.replace(
+        "(?m)^root@t:.*# ",
+        r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+    );
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let command = "printf SPEEDPORT_DIAGNOSTIC";
+    let id = h.submit_ok(command);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+
+    let prompt_at_start = prompt.to_string();
+    let (evaluated_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
+        snapshot.text.contains(command) && snapshot.text.ends_with(&prompt_at_start)
+    });
+    h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let first = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ActorRig evaluator 已檢查分段到達的第一個 prompt 字面");
+    assert!(first.contains(command) && first.ends_with(prompt), "{first:?}");
+
+    h.inject_rx_reader_processed(b"diagnostic");
+    h.inject_rx_reader_processed(prompt.as_bytes());
+    resume_tx
+        .send(())
+        .expect("釋放第一個 prompt snapshot，讓 evaluator 重查完整 RX");
+
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(
+        result["stdout"],
+        PyValue::from(format!("{prompt}diagnostic")),
+        "完整 prompt suffix 必須先裁切，保留前面的 prompt 字面與診斷輸出：{result:?}"
+    );
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+}
+
 fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool) {
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",

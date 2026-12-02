@@ -122,18 +122,27 @@ impl<'a> CompletionEvaluator<'a> {
                     self.prompt,
                 )
                     .filter(|prompt| {
-                        prompt.start >= echo.after_line
-                            && !char_slice(&echo_cleaned, prompt.clone())
-                                .trim_end()
-                                .ends_with("=>")
+                        if prompt.start < echo.after_line {
+                            return false;
+                        }
+                        let line = char_slice(&echo_cleaned, prompt.clone());
+                        !line.trim_end().ends_with("=>")
+                            && !has_arrow_output_value(&line)
+                            && !has_prompt_literal_before_suffix(&line, prompt_evidence)
+                            && !has_prompt_literal_before_suffix(
+                                &line,
+                                observed_prompt.as_deref(),
+                            )
                     });
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
                     echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
                         prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
                     })
                 });
-                let Some(prompt) = row_start_prefix_prompt
-                    .or(existing_range.clone().or(observed_range.clone()))
+                let Some(prompt) = existing_range
+                    .clone()
+                    .or(observed_range.clone())
+                    .or(row_start_prefix_prompt)
                     .or(short_line_prompt.flatten())
                 else {
                     let has_candidate =
@@ -532,6 +541,27 @@ fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option
         return None;
     }
     Some(start..chars.len())
+}
+
+/// 未錨定 prompt regex 命中 `=>` 後仍有值的行時，該行屬於 #262 輸出候選。
+fn has_arrow_output_value(line: &str) -> bool {
+    line.match_indices("=>").any(|(start, marker)| {
+        line[start + marker.len()..]
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .next()
+            .is_some()
+    })
+}
+
+/// 已知 prompt 字面後仍有內容時，保護 #271 同行 stdout，不讓 prefix prompt 越過它裁切。
+fn has_prompt_literal_before_suffix(line: &str, evidence: Option<&str>) -> bool {
+    evidence
+        .filter(|literal| !literal.is_empty())
+        .is_some_and(|literal| {
+            line.match_indices(literal)
+                .any(|(start, matched)| start + matched.len() < line.len())
+        })
 }
 
 fn prompt_is_symbol_only(literal: &str) -> bool {
