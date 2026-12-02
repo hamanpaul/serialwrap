@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-11-29.1",
+  "cases_revision": "2026-12-02.1",
   "total": 242,
   "by_suite": {
     "contract-blackbox": 100,

@@ -1138,7 +1138,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
                     let (evaluation, observed_prompt) = evaluator.evaluate_snapshot(
                         &snapshot.text,
                         human,
@@ -1198,12 +1199,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         ctx.clock.mono_ns(),
                     );
                     let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+                    let human_tx_state = snapshot.human_tx_state;
                     let human = CompletionHumanContext::new(
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
-                    let human_tx_state = snapshot.human_tx_state;
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
                     let raw_half_line =
                         human_tx_before.raw_line_open || human_tx_state.raw_line_open;
                     let prompt_evidence = snapshot
@@ -1296,12 +1298,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 ctx.clock.mono_ns(),
             );
             let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+            let human_tx_state = snapshot.human_tx_state;
             let human = CompletionHumanContext::new(
                 human_tx_seen,
                 snapshot.human_in_flight,
                 snapshot.tx_submit_pending,
-            );
-            let human_tx_state = snapshot.human_tx_state;
+            )
+            .with_pending_human(pending_human_before || human_tx_state.pending_human);
             let raw_half_line =
                 human_tx_before.raw_line_open || human_tx_state.raw_line_open;
             let prompt_evidence = snapshot

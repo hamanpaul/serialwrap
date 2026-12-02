@@ -253,9 +253,12 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
    TX 閘門。`Path => ` 只作命令輸出時不能只因寬鬆 regex 命中而學習
 6. 已知完整 prompt 若含字母或數字，可作無換行 stdout 的尾端 suffix；只移除
    suffix。短／未知 prompt 不猜測，NUL 原樣保留
-7. 無 echo 且無 human 訊號時不要求 prompt evidence；目前 profile regex 由
-   真實最後一行行首完整匹配至 snapshot 尾端即可完成；必要 RX 已被窗口修剪
-   則回 `ok:true`、`partial:true`、無 error_code
+7. 無 echo 且無 human 訊號時不要求 prompt evidence；目前 profile regex 從真實
+   最後一行行首完整匹配至 snapshot 尾端，或通過方案 B 的 prefix 啟發式時即可
+   完成。未知 prefix 必須以 `[#$>%][ \t]*` 結尾，且 regex 實際 match 範圍不含
+   `=>`；這是啟發式，不證明 prompt 身分，human pending／submit 在途／raw 半行
+   仍走既有 human 規則。必要 RX 已被窗口修剪則回 `ok:true`、`partial:true`、無
+   error_code
 8. echo 前綴行首被修剪、prompt 與 echo 不在同一行，或同一行連續 prompt 時，
    不以後段 suffix 恢復 evidence；身分不足的候選保守回 partial
 9. `stdout` 寫回 `command.get`
@@ -934,7 +937,7 @@ targets:
 
 **Rust 0.5.1 差異（BC-11）**：Python 0.4.x 的 `PROMPT_UNAVAILABLE` 仍為 `last_error_detail=null`。Rust 0.5.1 僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零，且 session 自 attach 起沒有 RX 歷史時附方向提示；取消或 TX 拒絕不附提示。這是 detail 差異，不改 `last_error`、狀態或自動重探資格。提示把收發方向與可能原因分開，零 RX 不足以判定接線、鮑率或 USB 原因，也不證明 DUT 收到了 host TX。
 
-**`platform=prpl`**：prplOS 平台。`prompt_regex` 應匹配 prompt prefix，例如 `(?m)^root@prplOS:.*# `。不依賴行尾錨點，以適應 prompt 後接 driver / kernel log 的情境。`ready_probe` 保持最小 `echo __READY__${nonce}`。
+**`platform=prpl`**：prplOS 平台。`prompt_regex` 可匹配 prompt prefix，例如 `(?m)^root@prplOS:.*# `。未知 prefix 只有在最後一行以 `[#$>%][ \t]*` 結尾且 regex 實際 match 範圍不含 `=>` 時才依固定啟發式完成；其他候選保留輸出並回 partial，human pending 規則不變。`ready_probe` 保持最小 `echo __READY__${nonce}`。
 
 **`platform=passthrough`**：不做 `ready_probe` / login 流程（SC-35）。daemon 只建立 UART bridge 與 console PTY，attach 零 TX（已選定的 profile；動態偵測仍先送一個 `\n` 探測）停在 `ATTACHED`，由 human console 觀察設備型態；連續 30 秒沒有 RX 即自動升 `READY`（`PASSTHROUGH_READY_QUIET_S`），之後 `cmd submit` 可用，完成條件見 `docs/command-completion.md`（建議帶 `--completion-regex`）。
 
@@ -990,12 +993,15 @@ targets:
 - background mode 可用 `result-tail` 取得後續 chunk
 - background capture 建立前的 `result-tail` 回傳 `from_seq=0, last_seq=0` sentinel
 - prompt timeout 後 `result-tail` 仍可查 terminal status / error_code 與已緩衝 chunk
-- 未指定 `completion_regex` 時，tail completion candidate 是最後一行完整符合 profile
-  prompt regex、snapshot 尾端完整等於 epoch 內已知 prompt 字面，或可由 profile
-  辨識的純符號短 suffix；只有有候選但身分不足才走 `PROMPT_TIMEOUT`／partial／NONE，
-  無 human 且無候選則維持基線 recovery。無 echo 且無 human 時不要求既有 evidence，
-  但 prompt 只接受真實最後一行行首到 snapshot 尾端；同行 suffix 裁切只套用已
-  確認本命令 echo。
+- 未指定 `completion_regex` 時，tail completion candidate 包含最後一行從行首起的
+  非空 prompt regex match（完整匹配或 prefix）、snapshot 尾端完整等於 epoch 內已知
+  prompt 字面，或 profile 可辨識的純符號短 suffix。完整字面 evidence 優先；沒有
+  evidence 的行首 prefix 只在最後一行符合 `[#$>%][ \t]*$` 且 regex 實際 match 範圍
+  不含 `=>` 時，才以行首完成並裁切。此固定尾端集合是啟發式，不是 prompt 身分證明，
+  no-echo 與剛好匹配整段片段也套用相同條件。缺少條件的候選回
+  `PROMPT_TIMEOUT`／partial／NONE，保留 stdout、零救援且 READY 不降級；無 human
+  且無候選則維持基線 recovery。無 echo 且無 human 時不要求既有 evidence；同行
+  suffix 裁切只套用已確認本命令 echo。
 - `_recover_after_failure` 成功恢復 prompt 時回 `ok: true`（含 `PROMPT_TIMEOUT_RECOVERED`）
 - `expected_duration_s` 可延長前景命令總期限（靜默上限 `min(timeout_s, 30s)` 不變）
 - interactive lease 可建立、送 key、關閉

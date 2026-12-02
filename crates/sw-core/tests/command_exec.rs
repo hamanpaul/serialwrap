@@ -428,6 +428,585 @@ fn i262_unanchored_arrow_output_co_packed_waits_for_prompt() {
 }
 
 #[test]
+fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
+    let command = "obuspa -c get Device.DNS.Diagnostics.HostName";
+    let output = "Device.DNS.Diagnostics.HostName => a# b";
+
+    for co_packed in [false, true] {
+        let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_ok(command);
+        wait_tx(&h, format!("{command}\n").as_bytes());
+
+        if co_packed {
+            let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+            h.inject_rx_reader_processed(format!("{command}\r\n{output}").as_bytes());
+            h.clock.advance(Duration::from_millis(51));
+            assert!(
+                h.rx.wait_for_snapshot_wait_progress_for_test(
+                    checks,
+                    end,
+                    Duration::from_secs(5),
+                ),
+                "合包的貪婪箭頭輸出已由 evaluator 檢查"
+            );
+        } else {
+            let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+            h.inject_rx_reader_processed(
+                format!("{command}\r\nDevice.DNS.Diagnostics.HostName => a# ").as_bytes(),
+            );
+            h.clock.advance(Duration::from_millis(51));
+            assert!(
+                h.rx.wait_for_snapshot_wait_progress_for_test(
+                    checks,
+                    end,
+                    Duration::from_secs(5),
+                ),
+                "分包的箭頭與 prompt 樣式值已由 evaluator 檢查"
+            );
+        }
+
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "箭頭位於 greedy regex 的實際 match 範圍內時，真 prompt 前不得完成；co_packed={co_packed}"
+        );
+
+        if !co_packed {
+            let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+            h.inject_rx_reader_processed(b"b");
+            h.clock.advance(Duration::from_millis(51));
+            assert!(
+                h.rx.wait_for_snapshot_wait_progress_for_test(
+                    checks,
+                    end,
+                    Duration::from_secs(5),
+                ),
+                "分包補入箭頭值尾字元後已由 evaluator 檢查"
+            );
+            assert_eq!(
+                h.command_get(&id)["status"],
+                PyValue::from("running"),
+                "補入 b 後、真 prompt 前仍須等待"
+            );
+        }
+
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            format!("{command}\n").as_bytes(),
+            "歧義箭頭輸出期間不得送救援鍵或重送命令"
+        );
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        h.advance(Duration::from_millis(51));
+        let result = h.wait_done(&id);
+        assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+        assert_eq!(result["stdout"], PyValue::from(output), "{result:?}");
+        assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+        assert_eq!(
+            state_of(&h),
+            "READY",
+            "完成後 session 維持 READY；co_packed={co_packed}"
+        );
+    }
+}
+
+#[test]
+fn bc22_prefix_arrow_candidate_timeout_has_no_rescue() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
+
+    for silence_entry in [true, false] {
+        for (case_index, output) in [
+            "Device.DNS.Diagnostics.DNSServer => 8",
+            "Device.DNS.Diagnostics.HostName => a# b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("silence={silence_entry}, output={output}");
+            let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+            let command = format!("printf BC22_TIMEOUT_{silence_entry}_{case_index}");
+            let tx_count = h.wal_tx_payloads().len();
+            let id = h.submit_with(&command, |request| {
+                request.timeout_s = 0.2;
+                request.expected_duration_s = Some(if silence_entry { 1.0 } else { 0.45 });
+            });
+            wait_tx(&h, format!("{command}\n").as_bytes());
+
+            let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+            h.inject_rx_reader_processed(format!("{command}\r\n{output}").as_bytes());
+            h.clock.advance(Duration::from_millis(51));
+            assert!(
+                h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+                "歧義候選已進入 evaluator；{label}"
+            );
+            assert_eq!(
+                h.command_get(&id)["status"],
+                PyValue::from("running"),
+                "歧義箭頭候選在期限前須維持 running；{label}"
+            );
+
+            if silence_entry {
+                h.clock.advance(Duration::from_millis(201));
+            } else {
+                for _ in 0..2 {
+                    h.clock.advance(Duration::from_millis(100));
+                    let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+                    h.inject_rx_reader_processed(b" ");
+                    h.clock.advance(Duration::from_millis(51));
+                    assert!(
+                        h.rx.wait_for_snapshot_wait_progress_for_test(
+                            checks,
+                            end,
+                            Duration::from_secs(5),
+                        ),
+                        "期限前續到 RX 後 evaluator 應重判歧義候選；{label}"
+                    );
+                    assert_eq!(
+                        h.command_get(&id)["status"],
+                        PyValue::from("running"),
+                        "續到 RX 不得把歧義候選改成完成；{label}"
+                    );
+                }
+            }
+
+            advance_until(
+                &h,
+                Duration::from_millis(50),
+                &format!("BC-22 ambiguous timeout: {label}"),
+                |rig| is_done(rig, &id),
+            );
+            let result = h.wait_done(&id);
+            let expected_stdout = if silence_entry {
+                output.to_string()
+            } else {
+                format!("{output}  ")
+            };
+            assert_eq!(result["status"], PyValue::from("error"), "{label}: {result:?}");
+            assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{label}: {result:?}");
+            assert_eq!(result["partial"], PyValue::Bool(true), "{label}: {result:?}");
+            assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{label}: {result:?}");
+            assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{label}: {result:?}");
+            assert_eq!(
+                wal_tx_bytes_since(&h, tx_count),
+                format!("{command}\n").as_bytes(),
+                "Uncertain 在 silence 與 absolute deadline 都不得送救援鍵；{label}"
+            );
+            assert_eq!(state_of(&h), "READY", "歧義逾時不得降級 READY；{label}");
+        }
+    }
+}
+
+#[test]
+fn bc22_prefix_identity_fragment_waits_for_prompt_end() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let prompt = b"root@prplOS:/# ";
+
+    for echo in [false, true] {
+        let label = if echo { "echo" } else { "no-echo" };
+        let h = ActorRig::new(&profile).ready_with_prompt(prompt);
+        let command = "printf BC22_IDENTITY";
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf BC22_IDENTITY\n");
+
+        let first = if echo {
+            b"printf BC22_IDENTITY\r\nBC22_IDENTITY\r\nroot@prplOS".as_slice()
+        } else {
+            b"\r\nBC22_IDENTITY\r\nroot@prplOS".as_slice()
+        };
+        let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+        h.inject_rx_reader_processed(first);
+        h.clock.advance(Duration::from_millis(51));
+        assert!(
+            h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+            "裸 identity snapshot 已由 evaluator 檢查；{label}"
+        );
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "裸 root@prplOS 缺少固定尾端特徵，不得提前完成；{label}"
+        );
+
+        h.inject_rx_reader_processed(&prompt[b"root@prplOS".len()..]);
+        h.advance(Duration::from_millis(51));
+        let result = h.wait_done(&id);
+        assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
+        assert_eq!(result["stdout"], PyValue::from("BC22_IDENTITY"), "{label}: {result:?}");
+        assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            b"printf BC22_IDENTITY\n",
+            "補齊尾端特徵後只結算一次原命令；{label}"
+        );
+        assert_eq!(state_of(&h), "READY", "{label}: prefix 完成不得降級 READY");
+    }
+}
+
+#[test]
+fn bc22_prefix_unknown_tail_without_prompt_end_is_uncertain() {
+    let cases = [
+        (
+            "prpl # extra",
+            SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS"),
+            "P7 output\r\nroot@prplOS:/# extra",
+            "P7 output\nroot@prplOS:/# extra",
+        ),
+        (
+            "router arrow without ending",
+            SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^router =>[ \t]*$"),
+            "P7 output\r\nrouter =>",
+            "P7 output\nrouter =>",
+        ),
+    ];
+
+    for (index, (label, profile, response, expected_stdout)) in cases.into_iter().enumerate() {
+        let prompt = if index == 0 {
+            b"root@prplOS:/# ".as_slice()
+        } else {
+            b"router =>".as_slice()
+        };
+        let h = ActorRig::new(&profile).ready_with_prompt(prompt);
+        h.rx.clear();
+        let command = format!("printf BC22_UNKNOWN_{index}");
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with(&command, |request| request.timeout_s = 0.2);
+        wait_tx(&h, format!("{command}\n").as_bytes());
+        let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+        h.inject_rx_reader_processed(format!("{command}\r\n{response}").as_bytes());
+        h.clock.advance(Duration::from_millis(51));
+        assert!(
+            h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+            "缺少固定結尾的候選已由 evaluator 檢查；{label}"
+        );
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{label}");
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            format!("{command}\n").as_bytes(),
+            "候選仍不確定時不得送救援；{label}"
+        );
+        advance_until(&h, Duration::from_millis(50), label, |rig| is_done(rig, &id));
+        let result = h.wait_done(&id);
+        assert_eq!(result["status"], PyValue::from("error"), "{label}: {result:?}");
+        assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{label}: {result:?}");
+        assert_eq!(result["partial"], PyValue::Bool(true), "{label}: {result:?}");
+        assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{label}: {result:?}");
+        assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{label}: {result:?}");
+        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes(), "{label}");
+        assert_eq!(state_of(&h), "READY", "{label}: timeout 不得降級 READY");
+    }
+}
+
+#[test]
+fn bc22_prefix_cwd_arrow_match_range_matrix() {
+    let cwd_prompt = "root@prplOS:/tmp/a=>b# ";
+    let identity = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let greedy = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
+    let cases = [
+        ("identity without known suffix", identity.as_str(), false, true),
+        ("identity with known suffix", identity.as_str(), true, true),
+        ("greedy without known suffix", greedy.as_str(), false, false),
+        ("greedy with known suffix", greedy.as_str(), true, true),
+    ];
+
+    for (label, profile, known_suffix, should_complete) in cases {
+        let ready_prompt = if known_suffix { cwd_prompt } else { "root@prplOS:/# " };
+        let h = ActorRig::new(profile).ready_with_prompt(ready_prompt.as_bytes());
+        let command = format!("printf BC22_CWD_ARROW_{label}");
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_ok(&command);
+        wait_tx(&h, format!("{command}\n").as_bytes());
+        h.inject_rx_reader_processed(format!("{command}\r\n{cwd_prompt}").as_bytes());
+        h.advance(Duration::from_millis(51));
+
+        if should_complete {
+            let result = h.wait_done(&id);
+            assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
+            assert_eq!(result["stdout"], PyValue::from(""), "{label}: {result:?}");
+            assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
+        } else {
+            assert_eq!(
+                h.command_get(&id)["status"],
+                PyValue::from("running"),
+                "寬鬆 greedy match 吃入 cwd 箭頭時必須 Uncertain；{label}"
+            );
+            advance_until(&h, Duration::from_millis(50), label, |rig| is_done(rig, &id));
+            let result = h.wait_done(&id);
+            assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{label}: {result:?}");
+            assert_eq!(result["partial"], PyValue::Bool(true), "{label}: {result:?}");
+            assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{label}: {result:?}");
+            assert_eq!(result["stdout"], PyValue::from(cwd_prompt), "{label}: {result:?}");
+        }
+        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes(), "{label}");
+        assert_eq!(state_of(&h), "READY", "{label}: cwd arrow 不得降級 READY");
+    }
+}
+
+#[test]
+fn bc22_prefix_known_suffix_precedes_line_start() {
+    let prompt = "root@Speedport Smart 4 Typ A:~# ";
+    let profile = SHELL_PROFILE.replace(
+        "(?m)^root@t:.*# ",
+        r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+    );
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let command = "printf BC22_SUFFIX_NUL";
+    let output = format!("{prompt}diagnostic\0");
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_ok(command);
+    wait_tx(&h, b"printf BC22_SUFFIX_NUL\n");
+    h.inject_rx_reader_processed(format!("{command}\r\n{output}{prompt}").as_bytes());
+    h.advance(Duration::from_millis(51));
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from(output), "完整字面 suffix 必須優先，保留 NUL：{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_SUFFIX_NUL\n");
+    assert_eq!(state_of(&h), "READY");
+}
+
+#[test]
+fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
+    let prompt = "root@Speedport Smart 4 Typ A:~# ";
+    let profile = SHELL_PROFILE.replace(
+        "(?m)^root@t:.*# ",
+        r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+    );
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let command = "printf BC22_STALE_SUFFIX";
+    let prompt_at_start = prompt.to_string();
+    let id = h.submit_ok(command);
+    wait_tx(&h, b"printf BC22_STALE_SUFFIX\n");
+    let (evaluated_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
+        snapshot.text.contains(command) && snapshot.text.ends_with(&prompt_at_start)
+    });
+    h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let first_snapshot = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("第一個 suffix snapshot 已由命令路徑判定");
+    assert!(first_snapshot.ends_with(prompt), "{first_snapshot:?}");
+    h.inject_rx_reader_processed(format!("diagnostic\0{prompt}").as_bytes());
+    resume_tx.send(()).expect("釋放第一個 snapshot，觸發 stale 重查");
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(
+        result["stdout"],
+        PyValue::from(format!("{prompt}diagnostic\0")),
+        "新 RX 先於完成提交抵達時，必須以同一有效 snapshot 的最後 suffix 裁切"
+    );
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    assert_eq!(state_of(&h), "READY");
+}
+
+fn bc22_run_completion_matrix_case(
+    label: &str,
+    profile: &str,
+    prompt: &str,
+    echo: bool,
+    background: bool,
+) {
+    let h = ActorRig::new(profile).ready_with_prompt(prompt.as_bytes());
+    let command = format!("printf BC22_MATRIX_{label}");
+    let output = format!("OUTPUT_{label}");
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with(&command, |request| {
+        request.timeout_s = 0.2;
+        if background {
+            request.mode = "background".into();
+        }
+    });
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    let response = if echo {
+        format!("{command}\r\n{output}\r\n{prompt}")
+    } else {
+        format!("\r\n{output}\r\n{prompt}")
+    };
+    h.inject_rx_reader_processed(response.as_bytes());
+    h.advance(Duration::from_millis(51));
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
+    assert_eq!(result["execution_mode"], PyValue::from(if background { "background" } else { "line" }));
+    let actual_stdout = if background {
+        let tail = h.request(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 200,
+        });
+        assert_eq!(tail["status"], PyValue::from("active"), "{label}: {tail:?}");
+        i309_tail_text(&tail)
+    } else {
+        result["stdout"].as_str().unwrap_or_default().to_string()
+    };
+    let expected_stdout = if !background {
+        output.clone()
+    } else if echo {
+        format!("{command}\n{output}\n{prompt}")
+    } else {
+        format!("\n{output}\n{prompt}")
+    };
+    assert_eq!(actual_stdout, expected_stdout, "{label}: output capture must be exact");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes(), "{label}");
+    assert_eq!(state_of(&h), "READY", "{label}");
+}
+
+#[test]
+fn bc22_prefix_echo_and_no_echo_completion_matrix() {
+    let cases = [
+        ("prpl", "root@prplOS", "root@prplOS:/# "),
+        (
+            "speedport",
+            r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+            "root@Speedport Smart 4 Typ A:~# ",
+        ),
+    ];
+    for (profile_name, regex, prompt) in cases {
+        let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex);
+        for echo in [false, true] {
+            for background in [false, true] {
+                let label = format!(
+                    "{profile_name}/echo={echo}/background={background}"
+                );
+                bc22_run_completion_matrix_case(&label, &profile, prompt, echo, background);
+            }
+        }
+    }
+}
+
+#[test]
+fn bc22_prefix_human_context_never_clears_pending() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+    h.rx.clear();
+    let tx_count = h.wal_tx_payloads().len();
+    let command = "printf BC22_HUMAN_PENDING";
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    h.rx
+        .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+            entered_tx.send(()).expect("等待首次 completion snapshot");
+            resume_rx.recv().expect("釋放首次 completion snapshot");
+        })));
+    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf BC22_HUMAN_PENDING\n");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("command 已進入首次 snapshot wait");
+    h.rx
+        .record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
+    let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+    h.inject_rx_reader_processed(
+        b"printf BC22_HUMAN_PENDING\r\nBC22_HUMAN_PENDING\r\nroot@prplOS:/# ",
+    );
+    h.clock.advance(Duration::from_millis(51));
+    resume_tx.send(()).expect("釋放首次 snapshot wait");
+    assert!(
+        h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+        "pending human 的 echo prefix snapshot 已由 evaluator 檢查"
+    );
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_HUMAN_PENDING\n");
+    advance_until(&h, Duration::from_millis(50), "BC22 human pending timeout", |rig| is_done(rig, &id));
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
+    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_HUMAN_PENDING\n");
+    assert_eq!(state_of(&h), "READY", "prefix 不得清除 human pending 或降級 READY");
+}
+
+fn bc22_assert_stale_prefix_is_rejected(kind: &str) {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+    h.rx.clear();
+    h.dev
+        .on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
+    let command = format!("printf BC22_STALE_{kind}");
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with(&command, |request| request.timeout_s = 0.2);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    let matched_command = command.clone();
+    let (evaluated_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
+        snapshot.text.contains(&matched_command) && snapshot.text.ends_with("root@prplOS:/# ")
+    });
+    h.inject_rx_reader_processed(
+        format!("{command}\r\nBC22_STALE_OUTPUT\r\nroot@prplOS:/# ").as_bytes(),
+    );
+    let stale = evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{kind}: prefix completion snapshot 未被 evaluator 檢查"));
+    assert!(stale.ends_with("root@prplOS:/# "), "{kind}: {stale:?}");
+    match kind {
+        "clear" => h.rx.clear(),
+        "profile" => h
+            .rx
+            .set_human_prompt_regex_for_test("different@host:.*# "),
+        "epoch" => h.rx.activate_epoch_for_test(9),
+        other => panic!("未知 BC-22 stale barrier: {other}"),
+    }
+    resume_tx.send(()).expect("釋放已判定的候選，讓 stale 檢查重跑");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "{kind}: clear/profile/epoch 變更後不得提交舊 prefix 判定"
+    );
+    advance_until(&h, Duration::from_millis(50), kind, |rig| is_done(rig, &id));
+    let result = h.wait_done(&id);
+    assert_eq!(result["partial"], PyValue::Bool(true), "{kind}: {result:?}");
+    assert_ne!(result["stdout"], PyValue::from("BC22_STALE_OUTPUT"), "{kind}: stale completion 裁切了 stdout");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n\x03").as_bytes(), "{kind}");
+    assert_eq!(state_of(&h), "READY", "{kind}");
+}
+
+#[test]
+fn bc22_prefix_profile_epoch_and_clear_invalidate_decision() {
+    for kind in ["clear", "profile", "epoch"] {
+        bc22_assert_stale_prefix_is_rejected(kind);
+    }
+}
+
+#[test]
+fn bc22_prefix_no_candidate_preserves_recovery() {
+    let profile = shell_profile_with_two_recovery_keys();
+    for silence_entry in [false, true] {
+        let h = ActorRig::new(&profile).ready();
+        h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+        let command = format!("printf BC22_NO_CANDIDATE_{silence_entry}");
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with(&command, |request| {
+            request.timeout_s = 0.2;
+            request.expected_duration_s = Some(if silence_entry { 1.0 } else { 0.45 });
+        });
+        wait_tx(&h, format!("{command}\n").as_bytes());
+        let response = format!("{command}\r\nordinary output\r\n");
+        h.inject_rx_reader_processed(response.as_bytes());
+        advance_until(
+            &h,
+            Duration::from_millis(50),
+            "BC22 no-candidate recovery",
+            |rig| is_done(rig, &id),
+        );
+        let result = h.wait_done(&id);
+        assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+        assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+        assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            format!("{command}\n\x03").as_bytes(),
+            "無候選仍走原有救援矩陣；silence_entry={silence_entry}"
+        );
+        let recovered = h.request(SessionRequest::ResultTail {
+            cmd_id: id,
+            from_chunk: 0,
+            limit: 10,
+        });
+        assert_eq!(recovered["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{recovered:?}");
+        assert_eq!(state_of(&h), "READY");
+    }
+}
+
+#[test]
 fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
     let prompt = "root@Speedport Smart 4 Typ A:~# ";
     let profile = SHELL_PROFILE.replace(
@@ -1550,7 +2129,19 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf P7_COM_OK\n");
-    h.inject_rx_processed(b"\r\nP7_COM_OK\r\nroot@prplOS:/# ");
+    let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+    h.inject_rx_reader_processed(b"\r\nP7_COM_OK\r\nroot@prplOS");
+    h.clock.advance(Duration::from_millis(51));
+    assert!(
+        h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+        "完整匹配到裸 identity 的 no-echo snapshot 已由 evaluator 檢查"
+    );
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "無尾端特徵的裸 identity prefix 不得提前完成"
+    );
+    h.inject_rx_reader_processed(b":/# ");
     advance_until(&h, Duration::from_millis(50), "no-echo prefix prompt completion", |rig| {
         is_done(rig, &id)
     });
@@ -1576,7 +2167,19 @@ fn i294_r2_echo_line_start_prefix_prompt_completes_without_rescue() {
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf P7_COM_OK\n");
-    h.inject_rx_processed(b"printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS:/# ");
+    let (checks, end) = h.rx.snapshot_wait_progress_for_test();
+    h.inject_rx_reader_processed(b"printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS");
+    h.clock.advance(Duration::from_millis(51));
+    assert!(
+        h.rx.wait_for_snapshot_wait_progress_for_test(checks, end, Duration::from_secs(5)),
+        "完整匹配到裸 identity 的 echo snapshot 已由 evaluator 檢查"
+    );
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "echo 後的裸 identity prefix 缺少尾端特徵時不得提前完成"
+    );
+    h.inject_rx_reader_processed(b":/# ");
     advance_until(&h, Duration::from_millis(50), "echo prefix prompt completion", |rig| {
         is_done(rig, &id)
     });

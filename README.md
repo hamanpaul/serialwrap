@@ -141,7 +141,7 @@ serialwrap-minicom COM0          # human console through the broker
 - `--source agent:<name>` names the caller and decides what happens on a command timeout; `system` is reserved.
 - `--completion-regex` waits for a command-specific marker on consoles without a reliable prompt; see [command completion](docs/command-completion.md).
 
-- Without `--completion-regex`, a command completes only on a prompt found after its full echo. When the prompt cannot be proven, the result is `partial` instead of an early `done`.
+- Without `--completion-regex`, commands normally complete on a prompt found after their full echo; terminals that do not echo commands retain the no-echo path. A prompt prefix on the open final line is a heuristic: without a complete prompt literal, the line must end in `#`, `$`, `>`, or `%` (optionally followed by spaces or tabs), and the regex's actual match must not contain `=>`. It does not establish prompt evidence or clear pending human input. Other candidates keep their output and time out as partial without rescue keys or a READY downgrade.
 - A `background` capture stays open while its command runs and closes `quiet_window_s` after the later of completion and the last RX; reading it with `cmd result-tail` does not change that timing.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
@@ -361,7 +361,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `--source agent:<name>` 標示呼叫者，也決定命令逾時時的處理方式；`system` 為保留值。
 - `--completion-regex` 在沒有可靠 prompt 的 console 上等待命令專屬的完成標記，見[每命令完成條件](docs/command-completion.md)。
 
-- 沒有 `--completion-regex` 時，命令只在完整 echo 之後找到的 prompt 上完成；無法證明是 prompt 時回 `partial`，不會提前回 `done`。
+- 沒有 `--completion-regex` 時，命令通常在完整 echo 之後找到 prompt 才完成；不回顯命令的終端仍走既有 no-echo 路徑。開放尾行的 prompt prefix 是啟發式：沒有完整 prompt 字面時，該行須以 `#`、`$`、`>` 或 `%` 結尾（後面可有空格或 tab），且 regex 實際匹配範圍不得含 `=>`。它不建立 prompt evidence，也不清除 pending human 輸入。其他候選保留輸出，逾時回 partial，不送救援鍵，也不降級 READY。
 - `background` 的 capture 在命令執行期間持續開著，於命令完成與最後一筆 RX 兩者較晚者之後再過 `quiet_window_s` 才關閉；用 `cmd result-tail` 讀取不影響這個時間。
 
 會串接重開機或自行重開機的命令（例如 `firstboot -y && reboot`、`sysupgrade`）請用 `cmd submit --expect-reboot`，見[明示 reboot](docs/expect-reboot.md)。

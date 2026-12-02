@@ -51,14 +51,25 @@ echo 前的 human 殘餘不進入一般 stdout。
 - 已知短 prompt 與 stdout 黏在同一行，或尾端 regex 已命中、但 prompt 字面
   未知／變更而無可靠邊界時，等待原期限後回 `PROMPT_TIMEOUT`、
   `partial=true`、`recovery_action=NONE`；可用 stdout 保留，不重送命令、
-  不額外送 Ctrl-C／Ctrl-D。可檢驗的「候選」限定為：(1) 清理後最後一行從
-  行首到尾端完整符合 profile prompt regex；或 (2) snapshot 尾端完整等於
+  不額外送 Ctrl-C／Ctrl-D。可檢驗的「候選」限定為：(1) 清理後最後一行有
+  非空、從行首開始的 profile prompt regex match（完整匹配或 prefix）；或
+  (2) snapshot 尾端完整等於
   epoch 內已知 prompt 字面，包含不能安全裁切的同行 suffix；純符號短 suffix
   只要完整匹配 profile 也仍屬候選。三者皆不成立時才是無候選，無 human
   訊號的 timeout 沿用基線 rescue 結果與 TX。
+- 未知的行首 prefix 採固定方案 B：只有在最後一行符合 `[#$>%][ \t]*$`，且
+  regex 的**整個實際 match 範圍**不含 `=>` 時，才以該行行首完成並裁切。
+  有完整 prompt literal evidence 時先採用 evidence，不套用這兩項啟發式條件。
+  尾端集合不設 profile 欄位；它降低誤判機率，但不能證明 prompt 身分。沒有
+  完整 evidence 的情況都使用此條件，包括 no-echo 與 regex 剛好匹配整段片段；
+  不得用 `match.end == tail.len` 繞過。缺少尾端特徵或匹配範圍含箭頭時，候選
+  是 `Uncertain` 而非 `Pending`，保留整段可用 stdout，等待原期限後回
+  `PROMPT_TIMEOUT`／`partial=true`／`NONE`，零救援、不降級 READY，也不建立
+  prompt evidence。human 訊號、human submit 在途或 raw 半行仍沿既有 human 規則，
+  不由 prefix 啟發式完成或清除 pending。
 - 沒有 human TX 交錯的無 echo 終端不要求 prompt evidence，也不製造 echo：
-  目前 profile regex 必須從真實最後一行行首完整匹配到 snapshot 尾端，否則
-  不完成。若判斷視窗已修剪掉命令 TX 後的必要早期 RX，回
+  目前 profile regex 從真實最後一行行首匹配至 snapshot 尾端，或符合上述
+  行首 prefix 啟發式，才可完成。若判斷視窗已修剪掉命令 TX 後的必要早期 RX，回
   `ok:true`、`partial:true`、不帶 error_code，stdout 只含仍保留的部分；
   echo 仍在視窗內時維持 `partial=false`。
 - 已知限制：若 echo 前綴所在行首已被 RX window 修剪而無法證明，或 prompt

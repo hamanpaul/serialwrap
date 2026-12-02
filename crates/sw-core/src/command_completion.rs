@@ -24,8 +24,8 @@ pub(crate) enum Evaluation {
 
 #[derive(Clone, Copy)]
 pub(crate) struct CompletionHumanContext {
-    tx_seen: bool,
     cross_tx_prefix_blocked: bool,
+    prefix_evidence_blocked: bool,
 }
 
 impl CompletionHumanContext {
@@ -35,11 +35,16 @@ impl CompletionHumanContext {
         tx_submit_pending: bool,
     ) -> Self {
         Self {
-            tx_seen,
             cross_tx_prefix_blocked: tx_seen
                 || human_in_flight > 0
                 || tx_submit_pending,
+            prefix_evidence_blocked: human_in_flight > 0 || tx_submit_pending,
         }
+    }
+
+    pub(crate) fn with_pending_human(mut self, pending_human: bool) -> Self {
+        self.prefix_evidence_blocked |= pending_human;
+        self
     }
 }
 
@@ -74,9 +79,11 @@ impl<'a> CompletionEvaluator<'a> {
         );
         let mut echo = raw_echo;
         let mut echo_cleaned = cleaned.clone();
-        let mut may_observe_prefix = echo
-            .as_ref()
-            .is_some_and(|echo| echo.line_start > 0);
+        let mut may_observe_prefix = echo.as_ref().is_some_and(|echo| echo.line_start > 0)
+            && !human.prefix_evidence_blocked;
+        let mut allow_row_start_prefix = (!human.cross_tx_prefix_blocked
+            || echo.as_ref().is_some_and(|echo| echo.line_start > 0))
+            && !human.prefix_evidence_blocked;
         if echo.as_ref().is_some_and(|echo| echo.line_start == 0) {
             if let Some(prefix) = line_prefix_before_from {
                 let echo_raw = format!("{prefix}{raw}");
@@ -95,7 +102,9 @@ impl<'a> CompletionEvaluator<'a> {
                 if let Some(combined_echo) = combined_echo {
                     echo = Some(combined_echo);
                     echo_cleaned = combined_cleaned;
-                    may_observe_prefix = !human.cross_tx_prefix_blocked;
+                    may_observe_prefix =
+                        !human.cross_tx_prefix_blocked && !human.prefix_evidence_blocked;
+                    allow_row_start_prefix = may_observe_prefix;
                 }
             }
         }
@@ -126,15 +135,17 @@ impl<'a> CompletionEvaluator<'a> {
                             return false;
                         }
                         let line = char_slice(&echo_cleaned, prompt.line.clone());
-                        let matched_end = prompt.matched.end - prompt.line.start;
-                        !line.trim_end().ends_with("=>")
-                            && !has_arrow_output_value_after_match(&line, matched_end)
-                            && !has_prompt_literal_before_suffix(&line, prompt_evidence)
+                        !has_prompt_literal_before_suffix(&line, prompt_evidence)
                             && !has_prompt_literal_before_suffix(
                                 &line,
                                 observed_prompt.as_deref(),
                             )
                     });
+                let row_start_prefix_boundary = row_start_prefix_prompt
+                    .as_ref()
+                    .filter(|_| allow_row_start_prefix)
+                    .filter(|prompt| prefix_prompt_is_complete(&echo_cleaned, prompt))
+                    .map(|prompt| prompt.line.clone());
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
                     echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
                         prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
@@ -143,11 +154,12 @@ impl<'a> CompletionEvaluator<'a> {
                 let Some(prompt) = existing_range
                     .clone()
                     .or(observed_range.clone())
-                    .or(row_start_prefix_prompt.map(|prompt| prompt.line))
                     .or(short_line_prompt.flatten())
+                    .or(row_start_prefix_boundary)
                 else {
                     let has_candidate =
-                        echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt).is_some()
+                        row_start_prefix_prompt.is_some()
+                        || echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt).is_some()
                         || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
                         || prompt_evidence_suffix_range(
                             &echo_cleaned,
@@ -183,18 +195,38 @@ impl<'a> CompletionEvaluator<'a> {
             }
         }
 
-        if human.tx_seen {
+        if human.cross_tx_prefix_blocked || raw_half_line {
             let stdout = prompt_evidence_tail_range(&cleaned, prompt_evidence)
                 .map(|prompt| char_slice(&cleaned, 0..prompt.start).trim_matches('\n').to_string())
                 .unwrap_or_else(|| cleaned.clone());
             return (Evaluation::Uncertain { stdout }, None);
         }
 
-        let regex_prompt = regex_tail_prompt_range(&cleaned, self.prompt);
+        if let Some(prompt) = prompt_evidence_line_start_tail_range(&cleaned, prompt_evidence) {
+            let stdout = char_slice(&cleaned, 0..prompt.start)
+                .trim_matches('\n')
+                .to_string();
+            return if trimmed_before_from {
+                (Evaluation::Partial { stdout }, None)
+            } else {
+                (Evaluation::Complete { stdout }, None)
+            };
+        }
+
+        let regex_prompt = regex_tail_prompt_candidate_range(&cleaned, self.prompt);
+        let prefix_is_complete = regex_prompt
+            .as_ref()
+            .is_some_and(|prompt| prefix_prompt_is_complete(&cleaned, prompt));
         match regex_prompt {
+            Some(_) if !prefix_is_complete => (
+                Evaluation::Uncertain {
+                    stdout: cleaned.trim_matches('\n').to_string(),
+                },
+                None,
+            ),
             Some(prompt) if trimmed_before_from => (
                 Evaluation::Partial {
-                    stdout: char_slice(&cleaned, 0..prompt.start)
+                    stdout: char_slice(&cleaned, 0..prompt.line.start)
                         .trim_matches('\n')
                         .to_string(),
                 },
@@ -202,14 +234,13 @@ impl<'a> CompletionEvaluator<'a> {
             ),
             Some(prompt) => (
                 Evaluation::Complete {
-                    stdout: char_slice(&cleaned, 0..prompt.start)
+                    stdout: char_slice(&cleaned, 0..prompt.line.start)
                         .trim_matches('\n')
                         .to_string(),
                 },
                 None,
             ),
-            None if regex_tail_prompt_range(&cleaned, self.prompt).is_some()
-                || short_prompt_suffix_range(&cleaned, self.prompt).is_some()
+            None if short_prompt_suffix_range(&cleaned, self.prompt).is_some()
                 || prompt_evidence_suffix_range(&cleaned, prompt_evidence).is_some() =>
             (
                 Evaluation::Uncertain {
@@ -544,23 +575,19 @@ fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option
     Some(start..chars.len())
 }
 
-/// 未錨定 prompt regex 命中 `=>`，而值落在實際匹配範圍之外時，該行屬於 #262 輸出候選。
-fn has_arrow_output_value_after_match(line: &str, matched_end: usize) -> bool {
-    let matched_end_byte = line
-        .char_indices()
-        .nth(matched_end)
-        .map_or(line.len(), |(byte, _)| byte);
-    line.match_indices("=>").any(|(start, marker)| {
-        let arrow_end = start + marker.len();
-        if arrow_end > matched_end_byte {
-            return false;
-        }
-        let after_arrow = &line[arrow_end..];
-        let leading_whitespace =
-            after_arrow.len() - after_arrow.trim_start_matches([' ', '\t']).len();
-        let value_start = arrow_end + leading_whitespace;
-        value_start < line.len() && value_start >= matched_end_byte
-    })
+/// 未有完整字面證據時，prefix 必須同時通過固定尾端特徵與 match 範圍箭頭檢查。
+fn prefix_prompt_is_complete(cleaned: &str, prompt: &RegexTailPromptPrefix) -> bool {
+    let line = char_slice(cleaned, prompt.line.clone());
+    let matched = char_slice(
+        &line,
+        prompt.matched.start - prompt.line.start..prompt.matched.end - prompt.line.start,
+    );
+    has_prompt_ending(&line) && !matched.contains("=>")
+}
+
+fn has_prompt_ending(line: &str) -> bool {
+    let without_horizontal_space = line.trim_end_matches([' ', '\t']);
+    matches!(without_horizontal_space.chars().next_back(), Some('#' | '$' | '>' | '%'))
 }
 
 /// 已知 prompt 字面後仍有內容時，保護 #271 同行 stdout，不讓 prefix prompt 越過它裁切。
@@ -599,27 +626,13 @@ fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<us
         .then_some(suffix_start..chars.len())
 }
 
-/// 只檢查尚未換行的最後一行；非空行首 regex 命中作候選，回傳整行作完成邊界。
-fn regex_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    let len = cleaned.chars().count();
-    let line_start = cleaned
-        .chars()
-        .enumerate()
-        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
-        .last()
-        .unwrap_or(0);
-    let tail = char_slice(cleaned, line_start..len);
-    let matched = prompt.search(&tail)?;
-    (matched.start == 0 && matched.end > matched.start).then_some(line_start..len)
-}
-
-/// 只接受尚未換行最後一行的行首 prefix，並保留 regex 實際命中範圍供輸出防線使用。
+/// 只觀測尚未換行的最後一行，保存整行範圍及 regex 的實際 match 範圍。
 struct RegexTailPromptPrefix {
     line: Range<usize>,
     matched: Range<usize>,
 }
 
-fn regex_tail_prompt_prefix_range(
+fn regex_tail_prompt_candidate_range(
     cleaned: &str,
     prompt: &PyRegex,
 ) -> Option<RegexTailPromptPrefix> {
@@ -632,7 +645,7 @@ fn regex_tail_prompt_prefix_range(
         .unwrap_or(0);
     let tail = char_slice(cleaned, line_start..len);
     let matched = prompt.search(&tail)?;
-    (matched.start == 0 && matched.end > 0 && matched.end < tail.chars().count()).then_some(
+    (matched.start == 0 && matched.end > 0).then_some(
         RegexTailPromptPrefix {
             line: line_start..len,
             matched: line_start + matched.start..line_start + matched.end,
@@ -640,12 +653,21 @@ fn regex_tail_prompt_prefix_range(
     )
 }
 
+/// 候選是開放尾行的真前綴時，保留該 match range 供方案 B 完成檢查。
+fn regex_tail_prompt_prefix_range(
+    cleaned: &str,
+    prompt: &PyRegex,
+) -> Option<RegexTailPromptPrefix> {
+    let candidate = regex_tail_prompt_candidate_range(cleaned, prompt)?;
+    (candidate.matched.end < candidate.line.end).then_some(candidate)
+}
+
 /// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。
 /// 這裡只判斷候選存在；前綴含英數時仍交給上層回 Uncertain，不可直接完成或裁切。
 /// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為候選。
 fn echo_tail_prompt_candidate_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    if let Some(range) = regex_tail_prompt_range(cleaned, prompt) {
-        return Some(range);
+    if let Some(candidate) = regex_tail_prompt_candidate_range(cleaned, prompt) {
+        return Some(candidate.line);
     }
 
     let len = cleaned.chars().count();
@@ -792,10 +814,10 @@ mod tests {
         );
         assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
-            Evaluation::Complete {
-                stdout: "first".into()
+            Evaluation::Uncertain {
+                stdout: "first\nroot@prplOS:~# extra".into()
             },
-            "完整 echo 後的開放尾行從行首命中 prompt prefix 時，以行首作完成邊界"
+            "缺少固定尾端特徵的行首候選必須保留整行並維持不確定"
         );
 
         let unanchored = evaluator("echo x", r"root@t:.*# ");
@@ -1076,10 +1098,38 @@ mod tests {
                 false,
                 false,
             ),
-            Evaluation::Complete {
-                stdout: "P7_COM_OK".into()
+            Evaluation::Uncertain {
+                stdout: "P7_COM_OK\nroot@prplOS:/# extra".into()
             },
-            "完整 echo 後的開放尾行從行首匹配 prompt prefix 時，以行首作完成邊界"
+            "缺少固定尾端特徵的已知 echo prefix 候選不得完成或裁切"
+        );
+        assert_eq!(
+            echo_prefix.evaluate_snapshot(
+                "printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS",
+                CompletionHumanContext::new(false, 0, false),
+                false,
+                None,
+                false,
+                None,
+            ),
+            (Evaluation::Uncertain {
+                stdout: "P7_COM_OK\nroot@prplOS".into()
+            }, None),
+            "regex 恰好匹配整段裸 identity prefix 時也須套用尾端條件"
+        );
+        assert_eq!(
+            echo_prefix.evaluate_snapshot(
+                "P7_COM_OK\r\nroot@prplOS",
+                CompletionHumanContext::new(false, 0, false),
+                false,
+                None,
+                false,
+                None,
+            ),
+            (Evaluation::Uncertain {
+                stdout: "P7_COM_OK\nroot@prplOS".into()
+            }, None),
+            "無 echo 的完整片段匹配仍須套用尾端條件"
         );
     }
 

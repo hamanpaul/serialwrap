@@ -14,7 +14,7 @@
 #   - s24-*（P8 Task 1）：suite 新增 rust-l1、family 新增 S24（schema 列舉只增不改）；SC-33 依 OD-79 撤回，原列 SC-33 的案例改列 SC-03；
 #     s24-xfer-abort-on-release 依 OD-62 比照 BC-03；source_ref／evidence 中尚未建立的節點由承接 Task 依此命名建立。
 schema_version: 1
-revision: 2026-11-29.1
+revision: 2026-12-02.1
 spec: docs/rust-refactor/serialwrap-rust-spec-final.md
 invariant_ids: [zero_tx_on_reject, no_forbidden_interleave, no_stale_context_replay, no_reopen_before_handoff, no_auto_resend, insufficient_evidence_not_pass]
 features:
@@ -4914,7 +4914,7 @@ cases:
   source_ref: crates/sw-daemon/tests/cap_windows_com_p7.rs::cap_windows_com__p7_login_ready
   family: WIN
   title: 'Windows 原生 COM：prpl 腳本登入到 READY 後 cmd submit 成功'
-  contract: '08 Task 19（B-06）：peer 收到 bytes 與 WAL TX 逐筆一致，secret 只在 peer 端、不在 WAL。BC-22：prompt_regex 為 root@prplOS 時，完整 echo 後的開放尾行 prefix 以行首作完成邊界。'
+  contract: '08 Task 19（B-06）：peer 收到 bytes 與 WAL TX 逐筆一致，secret 只在 peer 端、不在 WAL。BC-22：Windows 原生 peer 不回顯命令，驗證 root@prplOS prefix；Linux ActorRig 另以完整 echo 作對照。未知 prefix 僅在尾端特徵與實際 match 範圍箭頭條件都符合時完成。'
   invariants: []
   layer: L1.5
   platforms: [windows]
