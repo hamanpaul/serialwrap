@@ -3481,9 +3481,15 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     rig.service.settle();
 
     let secret = "vim";
+    let rx = issue312_rx_window_for_test(&rig);
+    let console_before_input = line_console.written().len();
     line_console.push_input(b"vim\r");
     issue312_wait_tx(&rig.device, tx_start + b"before-line-312\n".len() + b"vim\n".len(), "line-buffer vim 密碼送出");
     issue312_wait_secret_writer_report(&rig, &line_id, 1);
+    // writer 已回報、在途 guard 已釋放：之後才到的回覆，echo 行尾結束密碼窗口，prompt 以原文發布。
+    issue312_wait_human_guard_released(&rx);
+    issue312_wait_console_enter_echo(&line_console, console_before_input);
+    let sink_mark = issue312_mark_sinks(&rig, &raw_console, &line_console, &log_path);
     let rx_before_echo = rig.device.rx_bytes_read();
     rig.device.push_rx(b"vim\r\nroot@t:/# ");
     wait_controlled_rx(
@@ -3491,6 +3497,7 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
         rx_before_echo + b"vim\r\nroot@t:/# ".len(),
         "writer 回報後 fake DUT 才回傳 command-shaped password echo 與 prompt",
     );
+    issue312_assert_password_reply_sinks_exact(&rig, &sink_mark, &line_console, "***\r\nroot@t:/# ");
     rig.service.settle();
 
     let state = rig.service.call("session.get_state", r#"{"selector":"COM0"}"#);
@@ -3515,6 +3522,19 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     issue312_assert_secret_wal(&rig, secret, &line_id, b"before-line-312\n\nafter-cmd\n");
     assert_eq!(rig.device.tx_since(tx_start), b"before-line-312\nvim\nafter-cmd\n", "送到 UART 的位元組不得改變");
     issue312_assert_all_sinks_masked(&rig, &[secret], &[&raw_console, &line_console], &log_path);
+    // 邊界之後的 RX：密碼回覆加 `after-cmd` 的回覆；含遮罩的完整行只有 echo 那一行。
+    let rx_after_mark = "***\r\nroot@t:/# \r\nroot@t:/# ";
+    support::wait_until_within("after-cmd 的回覆已寫入 WAL", Duration::from_secs(3), || {
+        issue312_wal_delta(&rig, &sink_mark).0.len() >= rx_after_mark.len()
+    });
+    let (wal_rx, _, _, first_rx_seq) = issue312_wal_delta(&rig, &sink_mark);
+    assert_eq!(wal_rx, rx_after_mark, "WAL 的 RX 列在邊界之後的完整內容");
+    let masked_seqs = issue312_assert_events_exact(&rig, &sink_mark, issue312_masked_line_count(&wal_rx));
+    assert_eq!(
+        masked_seqs,
+        vec![first_rx_seq.as_ref().and_then(PyValue::as_i64).expect("第一筆 RX 列的 seq")],
+        "event 只有一筆命中，指向帶遮罩 echo 的那一筆 RX 列"
+    );
 }
 
 #[test]
@@ -3706,6 +3726,122 @@ fn issue312_event_entries(rig: &Issue312HumanRig) -> Vec<PyValue> {
     }
 }
 
+/// event 屏障：只有屏障規則會命中的一行，直接餵給 EventEngine，不經 UART、不進 WAL。
+const ISSUE312_EVENT_BARRIER_TEXT: &str = "i312-event-barrier";
+/// 屏障那一行帶的 `wal_seq`；遠大於測試裡任何一筆 WAL 的 seq。
+const ISSUE312_EVENT_BARRIER_SEQ: u64 = 4_000_000_000;
+
+/// 表定的命中筆數：`expected_rx`（邊界之後的外部 RX 串流）中，以 `\n` 結尾且含 `***` 的行數。
+/// 最後沒有行尾的殘行（prompt）尚未成行，不計。邊界之前留在 engine 行緩衝的殘行是未遮罩的提示字樣，不影響計數。
+fn issue312_masked_line_count(expected_rx: &str) -> usize {
+    expected_rx
+        .split('\n')
+        .rev()
+        .skip(1)
+        .filter(|line| line.contains("***"))
+        .count()
+}
+
+/// event 出口：邊界之後的命中（`match_recorded`）逐筆精確比對，回傳遮罩規則各筆命中的 `wal_seq`。
+///
+/// EventEngine 把收到的 RX（與 WAL 的 RX 列一一對應）依 `\n` 切成完整行，依序交給單一 matcher 執行緒；
+/// 一條規則對一行至多命中一次，命中紀錄的 `wal_seq` 是「含該行行尾的那一筆 RX 列」。預期清單因此可由
+/// WAL 的 RX 列直接推得：邊界之後完成、且含 `***` 的每一行各一筆。
+///
+/// matcher 與 reader 非同步。比對前先送一行屏障：它排在所有 RX 行之後，屏障規則的命中出現時，
+/// 之前的每一行都已求值完畢，筆數不會因時序多一筆或少一筆。
+fn issue312_assert_events_exact(
+    rig: &Issue312HumanRig,
+    mark: &Issue312SinkMark,
+    expected_masked_lines: usize,
+) -> Vec<i64> {
+    // 由 WAL 的 RX 列推出預期命中；`pending` 是 engine 行緩衝目前的殘行。
+    let mut pending: Vec<u8> = Vec::new();
+    let mut expected: Vec<(String, String, i64)> = Vec::new();
+    for (index, row) in issue312_wal_rows(rig).into_iter().enumerate() {
+        if row.get("dir").and_then(PyValue::as_str) != Some("RX") {
+            continue;
+        }
+        let payload = row
+            .get("payload_b64")
+            .and_then(PyValue::as_str)
+            .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
+            .expect("WAL RX 列的 payload");
+        let seq = row.get("seq").and_then(PyValue::as_i64).expect("WAL RX 列的 seq");
+        for byte in payload {
+            if byte != b'\n' {
+                pending.push(byte);
+                continue;
+            }
+            if index >= mark.wal_rows && pending.windows(3).any(|part| part == b"***") {
+                expected.push(("o.i312-masked-0".to_string(), "***".to_string(), seq));
+            }
+            pending.clear();
+        }
+    }
+    assert_eq!(
+        expected.len(),
+        expected_masked_lines,
+        "邊界之後含遮罩的完整行數應等於情況表的預期：{expected:?}"
+    );
+    let masked_seqs = expected.iter().map(|(_, _, seq)| *seq).collect::<Vec<_>>();
+
+    // 屏障行＝目前的殘行接上屏障字樣；殘行若含遮罩，遮罩規則也會對這一行命中一次（規則依登記順序求值）。
+    let barrier_rule = format!(
+        r#"{{"schema_version":1,"owner":"o","name":"i312-barrier","kind":"tool","selectors":["COM0"],"pattern":{{"kind":"contains","value":"{ISSUE312_EVENT_BARRIER_TEXT}"}},"handler":{{"exec":["true"]}}}}"#
+    );
+    let response = rig.service.call("event.rule_set", &barrier_rule);
+    assert_eq!(
+        response.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "event 屏障規則：{response:?}"
+    );
+    if pending.windows(3).any(|part| part == b"***") {
+        expected.push((
+            "o.i312-masked-0".to_string(),
+            "***".to_string(),
+            ISSUE312_EVENT_BARRIER_SEQ as i64,
+        ));
+    }
+    expected.push((
+        "o.i312-barrier".to_string(),
+        ISSUE312_EVENT_BARRIER_TEXT.to_string(),
+        ISSUE312_EVENT_BARRIER_SEQ as i64,
+    ));
+    rig._event
+        .as_ref()
+        .expect("issue312 rig 的 EventEngine")
+        .engine
+        .feed_rx(
+            "COM0",
+            format!("{ISSUE312_EVENT_BARRIER_TEXT}\n").as_bytes(),
+            ISSUE312_EVENT_BARRIER_SEQ,
+        );
+    let recorded = || {
+        issue312_event_entries(rig)
+            .into_iter()
+            .skip(mark.events)
+            .filter(|row| row.get("type").and_then(PyValue::as_str) == Some("match_recorded"))
+            .map(|row| {
+                (
+                    row.get("rule_id").and_then(PyValue::as_str).unwrap_or("").to_string(),
+                    row.get("matched_text").and_then(PyValue::as_str).unwrap_or("").to_string(),
+                    row.get("wal_seq").and_then(PyValue::as_i64).unwrap_or(-1),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    support::wait_until_within("event 屏障行已由 matcher 求值", Duration::from_secs(3), || {
+        recorded().iter().any(|(rule_id, _, _)| rule_id == "o.i312-barrier")
+    });
+    assert_eq!(
+        recorded(),
+        expected,
+        "event 在邊界之後的命中：遮罩規則每個含遮罩的完整行各一筆，最後是屏障"
+    );
+    masked_seqs
+}
+
 /// line console 已收到 Enter 的本地回顯（單一 `\r`）；之後它只會再收到 DUT 的 RX。
 fn issue312_wait_console_enter_echo(
     console: &sw_pal::fakes::console::FakeConsoleRef,
@@ -3809,7 +3945,8 @@ fn issue312_assert_password_reply_sinks_exact(
 /// - WAL TX 列：只有密碼行的換行（secret 本身只記 META）與 agent command；
 /// - mirror：等於 WAL 各列 payload 依序串接；
 /// - agent log：這些回覆都落在前景操作期間，capture 不寫入，沒有新增；
-/// - event：邊界之後的命中都是遮罩規則、matched_text 為 `***`，第一筆指向帶遮罩 echo 的那一筆 RX 列。
+/// - event：邊界之後的命中逐筆精確（`issue312_assert_events_exact`）：每個含遮罩的完整行各一筆、
+///   matched_text 為 `***`、`wal_seq` 指向含該行行尾的 RX 列；第一筆指向帶遮罩 echo 的那一筆 RX 列。
 #[allow(clippy::too_many_arguments)]
 fn issue312_assert_sinks_exact(
     rig: &Issue312HumanRig,
@@ -3843,27 +3980,11 @@ fn issue312_assert_sinks_exact(
         "",
         "agent log 在前景操作期間不寫入"
     );
-    let matches = issue312_event_entries(rig)
-        .into_iter()
-        .skip(mark.events)
-        .filter(|row| row.get("type").and_then(PyValue::as_str) == Some("match_recorded"))
-        .collect::<Vec<_>>();
-    assert!(!matches.is_empty(), "event 應記錄遮罩後的 echo");
-    for row in &matches {
-        assert_eq!(
-            row.get("rule_id").and_then(PyValue::as_str),
-            Some("o.i312-masked-0"),
-            "{row:?}"
-        );
-        assert_eq!(
-            row.get("matched_text").and_then(PyValue::as_str),
-            Some("***"),
-            "{row:?}"
-        );
-    }
+    let masked_seqs =
+        issue312_assert_events_exact(rig, mark, issue312_masked_line_count(expected_rx));
     assert_eq!(
-        matches[0].get("wal_seq"),
-        first_rx_seq.as_ref(),
+        masked_seqs.first().copied(),
+        first_rx_seq.as_ref().and_then(PyValue::as_i64),
         "第一筆 event 命中指向帶遮罩 echo 的 RX 列"
     );
 }
