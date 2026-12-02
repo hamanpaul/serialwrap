@@ -674,6 +674,110 @@ fn ready_recover_flushes_queue_before_file_transfer_rejection() {
 }
 
 #[test]
+fn ready_recover_error_after_file_transfer_finishes_rejects_only_commands_queued_during_transfer() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    // Recover 在途時前景槽空出，file.push 可取得前景槽；其間 q5 應依原有規則拒絕。
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列命令");
+
+    // file.push 先完成；Recover 屏障仍應暫停派送，但須保留 q5 的 SESSION_BUSY 結算條件。
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送 q5");
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 尚未結算前 q5 保持 accepted"
+    );
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+
+    // 傳輸結束後的新命令不符合 file-transfer 期間的拒絕條件，Recover 失敗後仍須派送。
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q6")));
+    let q6 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送 q6");
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed")),
+        after_rx_seq: None,
+    });
+    assert!(recover_reply.try_recv().unwrap().is_err());
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["status"],
+        PyValue::from("error"),
+        "file.push 結束前已排隊的 q5 必須拒絕，不得延後派送"
+    );
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["error_code"],
+        PyValue::from("SESSION_BUSY"),
+        "q5 應保留 file-transfer 的 SESSION_BUSY 結算"
+    );
+    let grants = command_grants(&effects);
+    assert_eq!(grants.len(), 1, "Recover 失敗後只派送傳輸結束後的新 q6");
+    assert_eq!(grants[0].cmd_id.as_deref(), Some(q6.as_str()));
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 必須零 TX"
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: grants[0].op_id,
+        epoch: grants[0].epoch,
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true }),
+        after_rx_seq: None,
+    });
+}
+
+#[test]
 fn ready_recover_error_keeps_file_transfer_queue_rejection_semantics() {
     use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
 
