@@ -8294,19 +8294,21 @@ impl SessionCore {
             self.flush_shutdown_queue();
             return effects;
         }
+        // DF-21／OD-37：有效的 READY Recover 在途時先保留佇列，避免其他前景操作提前結算它。
+        if self.state == SessionState::Ready
+            && self.pending_ops.iter().any(|(op_id, op)| {
+                matches!(op, PendingOp::Recover { .. }) && self.recover_side_op_may_submit(*op_id)
+            })
+        {
+            return effects;
+        }
         // P8 Task 6（審查 P8X-7af8adc-1）：file transfer 占用前景槽時照常出列並以 SESSION_BUSY 結束，不延後。
         if self.state == SessionState::Ready && self.file_transfer_in_foreground() {
             self.reject_queued_during_file_transfer(now);
             return effects;
         }
         // 增補 #26：回放保留（07 D-22）期間同樣不出列。
-        // DF-21／OD-37：有效的 READY Recover 在途時先留住佇列，待其結算後由既有接續呼叫派送。
-        if self.fg_slot_busy()
-            || self.state != SessionState::Ready
-            || self.pending_ops.iter().any(|(op_id, op)| {
-                matches!(op, PendingOp::Recover { .. }) && self.recover_side_op_may_submit(*op_id)
-            })
-        {
+        if self.fg_slot_busy() || self.state != SessionState::Ready {
             return effects;
         }
         loop {

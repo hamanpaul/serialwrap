@@ -586,6 +586,183 @@ fn ready_recover_error_releases_queue_and_dispatches_each_command_once() {
 }
 
 #[test]
+fn ready_recover_flushes_queue_before_file_transfer_rejection() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let mut queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    queued.push(q5.clone());
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送新佇列命令");
+    assert_eq!(
+        h.reg.get(&queued[0]).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 成功前，file.push 不得先將 q0 結算為 SESSION_BUSY"
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Recovered {
+            key: "CTRL_C",
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+        after_rx_seq: None,
+    });
+    assert!(effects.iter().all(|effect| !matches!(effect, Effect::StartOp { .. })));
+    assert_recovery_flushed(&h, &queued);
+    assert_recovery_commands_not_transmitted(&h);
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 不得有 TX effect"
+    );
+    assert_eq!(
+        recover_reply.try_recv().unwrap().unwrap()["error_code"],
+        PyValue::from("PROMPT_TIMEOUT_RECOVERED")
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+}
+
+#[test]
+fn ready_recover_error_keeps_file_transfer_queue_rejection_semantics() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let mut queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    queued.push(q5);
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送新佇列命令");
+    assert_eq!(
+        h.reg.get(&queued[0]).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 結算前不應由 file.push 提早拒絕佇列"
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed")),
+        after_rx_seq: None,
+    });
+    assert!(recover_reply.try_recv().unwrap().is_err());
+    assert!(effects.iter().all(|effect| !matches!(effect, Effect::StartOp { .. })));
+    for id in &queued {
+        let row = h.reg.get(id).unwrap();
+        assert_eq!(row["status"], PyValue::from("error"), "{id}: {row:?}");
+        assert_eq!(
+            row["error_code"],
+            PyValue::from("SESSION_BUSY"),
+            "{id}: {row:?}"
+        );
+    }
+    assert_recovery_commands_not_transmitted(&h);
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 不得有 TX effect"
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+}
+
+#[test]
 fn stale_ready_recover_does_not_block_queue_after_bridge_restarts() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
