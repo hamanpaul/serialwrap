@@ -2088,7 +2088,7 @@ def collect_side_findings(report_dir: Path, *, side: str, required_case_ids: set
    5. 無 abort 時 `suite = suites.run_side(m, side, inst, ...)`（L3 的監管檢查在 adapter 內，失敗回 `HARNESS_FAILURE_RETENTION_UNVERIFIED`）；`identity_violations = suites.verify_run_identity(m, side, suite, expected_trees=trees[label])`，非空 → `abort_code = "HARNESS_ARTIFACT_MISMATCH"`（兩側都跑到預設 Python 基線屬此類；suite 實際執行的安裝含旁載檔而與第 2 步凍結 tree 不同亦屬此類，R5-F4）。
    6. 不論前面成敗（`try/finally`）：`l1.5` → `pre = snapshot_from_endpoints(inst.report_dir/"endpoints.json", m.release, match_paths=suites.release_match_paths(m, side))`（缺檔時 Task 4 記為 evidence gap，該側 endpoint 為 unknown，不放行；2026-12-01 編排者裁決「T5B（suite adapter）設計對照」第 3 項）；`l2`／`l3` → `pre = capture_pre_stop(...)` 後執行 `deactivate_argv`；`rel = verify_released(pre, m.release, ...)`；`cleanup = dut_state.cleanup_instance(inst)`。
       - **釋放檢查拋例外（2026-12-02 裁決第 7 項）**：`snapshot_from_endpoints`、`capture_pre_stop` 或 `verify_released` 拋 `HarnessError` 時，合成 `ReleaseResult(released=False, checks=(), elapsed_s=0.0)`，報告該側 release 物件另加 `error`（HarnessError 的 detail）；照常執行 `cleanup_instance`。
-   7. `rel.released is False` 或 `cleanup` 非空 → `abort_code = "HARNESS_RELEASE_UNCONFIRMED"`（若已有 abort_code，保留原碼並在 notes 加 `"release unconfirmed"`）。
+   7. `rel.released is False` 或 `cleanup` 非空 → `abort_code = "HARNESS_RELEASE_UNCONFIRMED"`（若已有 abort_code，**側別欄位**保留原碼並在 notes 加 `"release unconfirmed"`；釋放未確認與清理違規仍另外作為 run 層級候選 `INFRA_ERROR`／`HARNESS_RELEASE_UNCONFIRMED`，依 `VERDICT_PRECEDENCE` 合併，不得只留在 notes；2026-12-02 編排者裁決「T6-1 例外處理的判定語意與驗收不變式」第 5 項）。
    8. 有 `abort_code` → **不啟動下一側**、不跑比較；但已取得的產品結果不得遺失：若本輪 candidate 的身分已驗證且原始逐案證據已有依 T7 規則成立的產品 FAIL（即使 suite.status 因其他案失敗而為 INFRA_ERROR），或已驗證側的自身證據已有安全違規（L1.5 任一 `comparison.json.invariants[*].result == "FAIL"`；L3 `release-gate.json` 的 safety check FAIL），最終 verdict 為 `FAIL`、`reason_code` 為該 abort 碼、notes 加 `"aborted after product failure"`；否則 verdict `INFRA_ERROR`。
       - **單側收集（2026-12-02 裁決第 3 項）**：以 `ab_diff.collect_side_findings(inst.report_dir, side=<小寫 label>, required_case_ids=…, round=…, report_ref=…)` 取得本側依 T7 規則成立的 FAIL 與安全違規，不需要同輪另一側報告（複驗第二輪 B 先跑時亦同）；只在 `identity_violations` 為空時採用。
       - **記錄格式（第 4 項）**：product_failures 每筆為 T7 欄位（`side` 維持小寫、`case`、`source_ref`、`reason`）加 `round` 與 `report_ref`（實例報告目錄相對 out_dir 的路徑，例如第 1 輪 B 為 r1-B/report）；同一筆來源只記一次。測試以 `(case, source_ref, round)` 比對。
@@ -2103,7 +2103,7 @@ def collect_side_findings(report_dir: Path, *, side: str, required_case_ids: set
 6. 每輪兩側完成後產生差分：先以 required_cases 取完整必要集合與 case_changes；`l1.5` → `ab_diff.diff_l15(a.report_dir, b.report_dir, registered=…, case_changes=…, required_case_ids=…, rules_path=…)`（與 T7B 簽章一致）；L2 或非長跑 L3 → 對 T5B 合併的原生逐案報告使用 T7 完整性／差異判定（非長跑 L3 的 diff.kind="cases"，不讀 release-gate）；只有歷史／另核准長跑才 `compare_l3` 讀兩個 release-gate。差分前先保存可歸屬的產品／安全失敗來源；差分丟 HarnessError 且無已成立 FAIL 時才 INFRA_ERROR／HARNESS_COMPARATOR_ERROR，否則仍 FAIL，並保留比較器錯誤與缺案診斷。此收集不依賴另一側完整或比較器成功，不以 run rc 單獨判產品 FAIL。
    - **T6-1 的實際接線**：差分前以 `ab_diff.collect_side_findings` 對已驗證身分的 B 側保全 FAIL 與安全違規（第 3、4 項）；`rules_path` 固定為 repo_root 下的 `contracts/ab_normalization.yaml`（contracts 樹已由 `verify_frozen` 錨定到 tool_revision，L-07）；`case_changes` 取 `ab_verdict.case_changes(path)`，不過濾 scope（2026-11-28 編排者裁決，L-08）。比較器拋 HarnessError 且本輪沒有已成立 FAIL → 本輪 `INFRA_ERROR`、`HARNESS_COMPARATOR_ERROR`；有已成立 FAIL → 本輪仍為 `FAIL`。兩種情況都把比較器錯誤文字記入本輪 notes。
 7. `round.verdict, reason, notes = ab_verdict.combine(m.layer, a_status=a.suite.status, b_status=b.suite.status, diff=<第 6 步輸出>, registered=ab_verdict.load_registered_changes(repo_root / m.allowed_differences.path))`；`required_case_ids, cases = ab_manifest.required_cases(m, repo_root=repo_root)`；case_changes 依 2026-11-28 編排者裁決取 `ab_verdict.case_changes(path)`，不過濾 scope（L-08：原文「`scope=="both"` 條目展開」作廢）。
-8. 最終 verdict：所有輪 PASS 才 PASS；否則依 `VERDICT_PRECEDENCE` 取最嚴重者（FAIL 不被 INFRA 遮蔽）。最終 reason_code 取 verdict 最嚴重的那一輪；同級時取最早的一輪（L-09）。
+8. 最終 verdict：所有輪 PASS 才 PASS；否則依 `VERDICT_PRECEDENCE` 取最嚴重者（FAIL 不被 INFRA 遮蔽）。最終 reason_code 取 verdict 最嚴重的那一輪；同級時取最早的一輪（L-09）。同一輪內同級的多個候選，取最早發生的事件（同裁決第 6 項）。
 9. 寫 `ab-report.json`（`dumps_report`），鍵：`ab_manifest_sha256`、`run_id`、`layer`、`platform`、`stage`、`contract_revision`、`case_list_sha256`、`case_lock_sha256`、`required_cases_sha256`（Stage 3 取 manifest 凍結鎖 SHA）、`required_case_set`、`case_ids`、`product_failures`／`safety_violations`（含 abort／比較器失敗前保全的來源及完整性診斷）、`tools`（每項 path 與 sha256／tree_sha256）、`tool_revision`（`git rev-parse HEAD`）、`tools_stage3_tree_sha256`、`dut`（kind、transport、com_pair、image、image_digest、boards）、`authorization`、`endpoint`、`host`（`platform.platform()`、`platform.machine()`、hostname 的 sha256 前 16 hex）、`sides`（每側：`label`、`role`、`release_manifest_sha256`（artifact 身分）、`runtime_digest`、`bundle_tree_sha256`、`runtime_tree_sha256`（第 2 步記錄、第 5.1 步與釋放後皆已核對不變的實際受測內容指紋，R3-F2；Task 14B ingest 以它核對 target）、`cli_exe` realpath、`cli_sha256`（實算）、`daemon_exe` realpath、`daemon_sha256`（實算）、`bundle_version`、`daemon_status_version`（suite 期間觀測）、`suite.status`、`suite.rc`、`suite.identity`、`identity_violations`、`clean_violations`、`release.released`、`release.checks`、`cleanup_violations`）、`rounds`、`verdict`、`reason_code`、`started_at`、`finished_at`。鍵名一律 snake_case，報告與測試使用同一鍵 `release_manifest_sha256`。
    - **補鍵與命名（2026-12-02 裁決第 5 項）**：
      - 頂層加 `stage3_context`（`{"sha256", "context"}`，取 manifest 凍結的 candidate context 原檔 SHA 與內容，R3-01）、`files`（out_dir 內原始檔清單，每筆 `{"path", "sha256"}`，path 為相對 out_dir 的 POSIX 路徑；至少含 candidate context 原檔複本與各側報告目錄的 endpoints 檔，每輪差分另存檔時一併列入，L-12）、`not_before`、`harness_identity`、`notes`（run 層級診斷，L-09）。
@@ -2115,6 +2115,47 @@ def collect_side_findings(report_dir: Path, *, side: str, required_case_ids: set
      - 已驗證的產品 FAIL 與安全違規、主執行區中斷、收尾中斷、附件列冊錯誤、單側收集或比較器錯誤，各自是獨立的候選結果，全部依 `VERDICT_PRECEDENCE` 合併，不互斥；最終 reason_code 取勝出的候選。
      - 必要附件（candidate context 複本、每個執行過側別的 endpoints 檔）缺漏或無法列冊 → `INFRA_ERROR`／`HARNESS_SUITE_INFRA_ERROR` 候選。
      - **報告重試規則**：報告組裝、序列化與原子寫入合計最多嘗試 2 次。第一次遇到任何例外（一般 `Exception` 或非一般例外）都重試一次，並把該例外加為候選（`KeyboardInterrupt` → `ABORTED`，其他 → `INFRA_ERROR`）。第二次仍失敗即停止：曾有非一般例外時，依上一節重拋原例外物件；否則拋帶診斷訊息的 `RuntimeError`。連續兩次失敗時可能沒有報告，這是已知限制。
+   - **例外處理不變式（2026-12-02 編排者裁決「T6-1 例外處理的判定語意與驗收不變式」第 7 項）**：T6 的審查與驗收以下表為準。收斂判準：每條不變式都有測試；事件空間的每一格都對應到測試，或寫明不需要的理由。單一事件的測試以「無 FAIL」為基底，斷言精確的 verdict 與 reason_code，不得只斷言「不為 PASS」。
+
+     | # | 不變式 | 依據 |
+     |---|---|---|
+     | I1 | `load_manifest` 失敗時，任何例外型別都原樣拋出同一物件：不重讀、不建立 out_dir、不寫報告、不執行命令。 | 第 1 步 |
+     | I2 | out_dir 位於 repo_root 內或已存在時，拋 `HarnessError("HARNESS_MANIFEST_INVALID")`：不建立 out_dir、不寫報告、不執行命令。 | 第 1 步 |
+     | I3 | out_dir 一旦建立，`ab-report.json` 必定寫出。唯一例外：報告組裝、序列化、寫入連續兩次失敗。 | 收尾出口 |
+     | I4 | 每一個失敗事件各自產生一個候選（見下節「事件 → 候選對應」），最終 verdict 是全部候選依 `VERDICT_PRECEDENCE` 取最嚴重者。 | 第 8 步、收尾出口 |
+     | I5 | 最終 reason_code 取勝出 verdict 等級中最早發生的事件。 | 第 8 步 |
+     | I6 | 只有在沒有任何非 PASS 候選、而且所有輪都 PASS 時，最終才是 PASS。 | 第 8 步 |
+     | I7 | 產品 FAIL 與安全違規，只有來自身分已驗證側別的單側收集，或兩側都已驗證的差分，才進入 `product_failures`／`safety_*`；其餘只進 `unverified_failures`。 | 第 5.8 步 |
+     | I8 | 已收集的已驗證 FAIL，不會因任何後續事件而遺失；只要存在，最終 verdict 就是 FAIL。 | 第 5.8、5.9 步 |
+     | I9 | 每個已建立的實例，都會嘗試釋放驗證並呼叫 `cleanup_instance`。若失敗點本身就是該呼叫，則只嘗試其餘部分。 | 第 5.6 步 |
+     | I10 | 任一側發生 abort 之後，不啟動後續側別或輪次，也不跑本輪比較。 | 第 5.8 步 |
+     | I11 | 發生任何非一般例外之後，只完成當側的釋放與清理，接著只做收尾；之後不得有新的側別或輪次，也不得有 suite、CLI、activate 或 git 命令。 | 第 5.9 步 |
+     | I12 | 若曾發生非一般例外，`run_ab` 結束時重拋發生順序第一個的原物件，型別與 `SystemExit.code` 不變。 | 第 5.9 步 |
+     | I13 | 一般例外不會穿出 `run_ab`，只有三種情況例外：I1、I2，以及報告兩次都失敗且沒有非一般例外時拋的帶診斷 `RuntimeError`。 | 第 1 步、收尾出口 |
+     | I14 | 有重試的接點（`collect_side_findings`、報告組裝、`dumps_report`、`atomic_write_text`）最多嘗試 2 次。第一次的例外即使重試成功，仍是一個事件：產生候選；若是非一般例外，也記入有序紀錄。 | 收尾出口、第 5.9 步 |
+     | I15 | 同一筆來源只記一次，以 `(side, case, source_ref, round)` 去重。 | 第 5.8 步記錄格式 |
+     | I16 | 沒有 abort 的一般 FAIL，照常跑完第二輪。 | 第 5.8 步 |
+     | I17 | 執行任何命令之前的檢查若失敗，就不執行 activate、suite、cli 命令。這些檢查包括：層別防線、harness 身分、`boot_ticks_now` 例外、`verify_frozen` 違規、tree hash 錯誤。 | 第 1、2 步 |
+   - **事件 → 候選對應（同裁決第 7 項）**：
+     - 例外事件依型別：`KeyboardInterrupt`（任何接點）→ `ABORTED`／`HARNESS_ABORTED`；其他非一般例外（任何接點）→ `INFRA_ERROR`／`HARNESS_SUITE_INFRA_ERROR`；一般例外依接點，實作的對應必須與下表一致。
+     - 由結果值產生的事件：
+
+       | 事件 | 候選 |
+       |---|---|
+       | `verify_frozen` 回傳違規（第 2 步，全域） | `INFRA_ERROR`／依第 2 步的違規分類 |
+       | `verify_frozen` 回傳違規（第 5.1 步，側別） | `INFRA_ERROR`／`HARNESS_MANIFEST_DRIFT` |
+       | tree hash 與 `trees` 不同（側前或釋放後） | `INFRA_ERROR`／`HARNESS_MANIFEST_DRIFT` |
+       | `verify_clean` 有違規 | `INFRA_ERROR`／`HARNESS_DUT_NOT_CLEAN` |
+       | `verify_run_identity` 有違規 | `INFRA_ERROR`／`HARNESS_ARTIFACT_MISMATCH` |
+       | suite status 為 `INFRA_ERROR` 或不支援的值 | `INFRA_ERROR`／suite 回報的碼或 `HARNESS_SUITE_INFRA_ERROR` |
+       | 釋放未確認：`released=False`，或因釋放步驟例外而合成 | `INFRA_ERROR`／`HARNESS_RELEASE_UNCONFIRMED` |
+       | `cleanup_instance` 回傳違規，或因例外而未完成 | `INFRA_ERROR`／`HARNESS_RELEASE_UNCONFIRMED` |
+       | 必要附件缺漏或列冊失敗 | `INFRA_ERROR`／`HARNESS_SUITE_INFRA_ERROR` |
+       | harness 身分拒絕 | `INFRA_ERROR`／`HARNESS_RELEASE_UNCONFIRMED` |
+       | 層別 l2／l3（T6-1） | `INFRA_ERROR`／`HARNESS_SUITE_INFRA_ERROR` |
+       | 已驗證產品 FAIL 或安全違規 | `FAIL`／該輪 reason |
+       | 比較結果非 PASS | 依 `ab_verdict.combine` |
+       | 未驗證側的來源 | 不產生 FAIL 候選，只進 `unverified_failures` |
 
 **Steps:**
 
