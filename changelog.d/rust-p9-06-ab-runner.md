@@ -1,0 +1,16 @@
+---
+type: feat
+scope: stage3
+---
+
+交付 Stage 3 T6-1 的 L1.5 Sequential A/B 執行器：依凍結 manifest 順序執行 A、B 與預先設定的複驗輪，逐側核對凍結內容、artifact 身分、實例新鮮度及 UART 釋放；任一 abort 停止後續側別，並在可寫輸出目錄寫出 ab-report。已核實的 B 側產品 FAIL 與安全違規會在釋放失敗、比較器錯誤或中斷時保留。
+
+本次只做 T6-1。L2／L3 在任何命令前以 `HARNESS_SUITE_INFRA_ERROR` fail closed，並於 5B-3 交付後由 T6-2 移除防線、補上其執行序；長跑分支及 T15 交接第 2、3 個測試也屬 T6-2。測試專用 fixture 以 Git 快照、凍結輸入 patch 與 fixture-small 分母驗證 runner；產品路徑不縮小必要案例集合。
+
+依 2026-12-02 編排者裁決落實：harness 身分檢查透過 `_harness_identity`，POSIX 拒絕 root、CAP_SYS_ADMIN 與無法讀取的身分資料；身分通過後只取一次 `not_before`，`tool_revision` 只取一次並固定傳給每次凍結驗證；每側獨立收集已核實 FAIL，釋放檢查錯誤合成未釋放結果，abort 停止全 run，KeyboardInterrupt 完成收尾、寫報告後重拋。l2／l3 的層別防線在身分檢查前執行；非長跑不載入、不讀取或建立 OD-09 帳本與檢查點。
+
+新增 `ab_diff.collect_side_findings` 以支援 T6 在沒有另一側報告或比較器失敗時依 T7 規則收集單側證據；它重用既有 loader 與 FAIL／安全判定，不改動 `diff_l15` 語意，因此同步修改 T7B 模組與測試。收集記錄可附 `round` 與相對 `out_dir` 的 `report_ref`，`side` 維持小寫。
+
+ab-report 新增或補齊 `required_cases_sha256`、`stage3_context`、`files`、`harness_identity`、`not_before` 與 run 層級 `notes`；每側加入 `round`，L1.5 的 `clean_violations` 改名為 `instance_fresh_violations`。`product_failures` 與 `unverified_failures` 記錄 `round`、`report_ref`；另記錄 `safety_findings`，方便定位原始報告。
+
+SPEC-GAP：Windows harness 身分檢查記 `checked: false`，是否拒絕管理員權杖待評估，評估範圍包含以系統管理員權限啟動的 WSL interop Windows 程序；L1.5 bridge runner 未提供 `daemon_status_version`，報告記 null 並註記未觀測；5B-2 合併前 contract-blackbox 必要案例尚無 runner，Step 4 彩排會 fail closed 並回報 INFRA_ERROR。

@@ -134,6 +134,14 @@ def _install_schemas(root: Path) -> None:
         target.write_bytes((REPO_ROOT / "tests" / "acceptance" / name).read_bytes())
 
 
+def _install_comparison_rules(root: Path) -> None:
+    """在假 repo 凍結 manifest 前放入 T7B 使用的正規化規則。"""
+    target = Path(root) / "contracts" / "ab_normalization.yaml"
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPO_ROOT / "contracts" / "ab_normalization.yaml").read_bytes())
+
+
 def _dump_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
                     encoding="utf-8", newline="\n")
@@ -259,6 +267,7 @@ def l15_manifest(
     shrink = _small_denominator_repo() if denominator == "fixture-small" else contextlib.nullcontext()
     with shrink:
         fakes.write_fake_repo(repo, layer="l1.5", acceptance_state=acceptance_state)
+        _install_comparison_rules(repo)
         _copy_functest_sources(repo)
         _install_schemas(repo)
         values: dict[str, Any] = {}

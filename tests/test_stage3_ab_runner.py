@@ -307,7 +307,9 @@ def test_stage3_nonlongrun_never_registers_longrun(tmp_path, monkeypatch):
     assert res.verdict == "PASS"
     assert recorded == []
     out = tmp_path / "out"
-    assert not list(out.rglob("*" + od09_freeze.LEDGER_SUFFIX))
+    # LEDGER_SUFFIX 是通用的 .ndjson；A/B 原始報告本身也有多個 NDJSON，
+    # 因此以 P2 的候選帳本固定檔名確認未建立帳本。
+    assert not list(out.rglob(od09_freeze.LEDGER_PATH.name))
     assert not list(out.rglob("*" + od09_freeze.CHECKPOINT_SUFFIX))
     assert (od09_freeze.LEDGER_PATH.read_bytes() if od09_freeze.LEDGER_PATH.is_file() else None) == ledger_before
     assert acceptance.read_bytes() == acceptance_before
@@ -603,6 +605,7 @@ def test_tool_revision_taken_once_and_inputs_forwarded(tmp_path, monkeypatch):
     verifies: list[dict] = []
     original_load = ab_manifest.load_manifest
     original_verify = ab_manifest.verify_frozen
+    env = _env(tmp_path)
 
     def spy_load(*args, **kwargs):
         loads.append(dict(kwargs))
@@ -614,7 +617,6 @@ def test_tool_revision_taken_once_and_inputs_forwarded(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ab_manifest, "load_manifest", spy_load)
     monkeypatch.setattr(ab_manifest, "verify_frozen", spy_verify)
-    env = _env(tmp_path)
     res = _run(tmp_path, env, trusted_pair_map=sentinel)
     assert res.verdict == "PASS"
     assert loads and all(kwargs.get("trusted_pair_map") is sentinel for kwargs in loads)
