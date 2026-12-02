@@ -407,7 +407,7 @@ impl SessionCore {
         }
     }
 
-    /// 註記 close/detach；只在尚有該 lifetime 的 Input backlog 時延後實際移除。
+    /// 註記 close/detach；只在該 lifetime 尚有已受理輸入時延後實際移除。
     pub(super) fn start_pending_console_removal(
         &mut self,
         client_id: &str,
@@ -416,7 +416,7 @@ impl SessionCore {
     ) -> bool {
         let key = (client_id.to_string(), lifetime);
         let already_pending = self.pending_console_removals.contains_key(&key);
-        if !already_pending && !self.human.lane.has_backlogged_input_for(client_id, lifetime) {
+        if !already_pending && !self.human.lane.has_backlogged_for(client_id, lifetime) {
             return false;
         }
         self.pending_console_removals

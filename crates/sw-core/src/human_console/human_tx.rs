@@ -102,12 +102,11 @@ impl HumanLane {
             || self.backlog.iter().any(|b| b.tag.client_id == client_id)
     }
 
-    /// 該 console 尚有已接收、未出列的原始輸入。
-    pub fn has_backlogged_input_for(&self, client_id: &str, lifetime: u64) -> bool {
+    /// 該 console 尚有已受理、未出列的 Human TX backlog。
+    pub fn has_backlogged_for(&self, client_id: &str, lifetime: u64) -> bool {
         self.backlog.iter().any(|item| {
             item.tag.client_id == client_id
                 && item.tag.client_lifetime == lifetime
-                && item.kind == BacklogKind::Input
         })
     }
 
