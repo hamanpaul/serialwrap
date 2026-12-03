@@ -1255,16 +1255,10 @@ impl SessionCore {
         if self.human.vtty_cache.is_none() {
             self.human.vtty_cache = Some(pty.slave_path.clone());
         }
-        fx.push(Effect::ConsoleAdopt {
-            token: pty.token,
-            client_id: client_id.clone(),
-            client_lifetime: lifetime,
-            label: label.clone(),
-        });
         let mut payload = pydict! {
             "ok" => true,
             "client_id" => client_id.clone(),
-            "label" => label,
+            "label" => label.clone(),
             "vtty" => pty.slave_path,
         };
         self.refresh_lease(now);
@@ -1279,6 +1273,13 @@ impl SessionCore {
             payload.insert("interactive_owner", PyValue::Bool(!self.fg_slot_busy()));
         }
         payload.insert("session", self.session_value(now));
+        fx.push(Effect::ConsoleAdopt {
+            token: pty.token,
+            client_id: client_id.clone(),
+            client_lifetime: lifetime,
+            label: label.clone(),
+            response: Some(payload.clone()),
+        });
         fx.push(Effect::Reply(reply, Ok(payload)));
         fx
     }
@@ -1312,6 +1313,7 @@ impl SessionCore {
             client_id,
             client_lifetime: lifetime,
             label,
+            response: None,
         }]
     }
 
