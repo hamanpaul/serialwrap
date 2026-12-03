@@ -111,7 +111,8 @@ class _Decision:
 # 測試：基底內注入 G 時最終不得為 PASS、報告仍寫出）；K／S 可能在任何時點非同步到達，由兩條結構
 # 規則處理。清單以外的程式都屬於故障模型。
 #
-# 1. ``_EventJournal.emit``：配 seq、append 事件列、追加非一般例外與來源鍵、更新停止 latch。
+# 1. ``_EventJournal.emit``：配 seq、組好事件列（含內部鍵 ``_exception``／``_source_key``）後以單一
+#    ``events.append`` 提交；``non_general``、``registered_sources``、停止 latch 皆由事件推導（R12-01）。
 # 2. ``_EventJournal.record_interrupt``（經 ``_record_interrupt`` 呼叫）：「原始中斷」清單的追加
 #    （只追加；一般例外不進清單）；``_EventJournal.first_interrupt`` 讀取最早的一個。
 # 3. ``_emit_exception``／``_emit_candidate``／``_emit_observation``：依型別與接點規則組事件後呼叫
@@ -134,19 +135,37 @@ class _Decision:
 
 @dataclass
 class _EventJournal:
-    """單一追加事件序列；停止狀態與候選嚴重度分開保存。"""
+    """單一追加事件序列。
+
+    第 12 輪（R12-01）：``self.events.append(row)`` 是唯一的提交點。非一般例外、來源鍵、stop 都存在
+    row 裡（例外與來源鍵是內部鍵 ``_exception``／``_source_key``，不公開），``non_general``、
+    ``registered_sources``、``block_sides``／``stop_run`` 一律從 ``events`` 推導。append 之前到達的 K／S
+    什麼都沒提交；append 之後到達的，全部已提交。latch 沒有不經事件的寫入點。
+    """
 
     events: list[dict[str, Any]]
-    non_general: list[tuple[int, BaseException]]
-    stop_run: bool = False
-    block_sides: bool = False
-    # 原始中斷清單：(原物件, 接點, 輪, 側, attempt, 捕捉當下的事件數)；只追加。
+    # 原始中斷清單：(原物件, 接點, 輪, 側, attempt, 捕捉當下的事件數)；只追加，單一 append 即提交。
     interrupts: list[tuple[BaseException, str, int | None, str | None, int, int]] | None = None
-    registered_sources: set[tuple[Any, ...]] | None = None
 
     @classmethod
     def create(cls) -> "_EventJournal":
-        return cls(events=[], non_general=[], interrupts=[], registered_sources=set())
+        return cls(events=[], interrupts=[])
+
+    @property
+    def non_general(self) -> list[tuple[int, BaseException]]:
+        return [(row["seq"], row["_exception"]) for row in self.events if "_exception" in row]
+
+    @property
+    def registered_sources(self) -> set[tuple[Any, ...]]:
+        return {row["_source_key"] for row in self.events if "_source_key" in row}
+
+    @property
+    def stop_run(self) -> bool:
+        return any(row["stop"] == "stop_run" for row in self.events)
+
+    @property
+    def block_sides(self) -> bool:
+        return any(row["stop"] in {"block_sides", "stop_run"} for row in self.events)
 
     def record_interrupt(
         self, exc: BaseException, point: str, round: int | None, side: str | None, attempt: int,
@@ -177,36 +196,23 @@ class _EventJournal:
         source_key: tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         seq = len(self.events) + 1
+        # 內部排序鍵 _order（不公開）：一般事件為 (seq, 0)；補記事件為 (捕捉當下的事件數, 1 + 清單位置)。
         row: dict[str, Any] = {
-            "seq": seq,
-            "kind": kind,
-            "point": point,
-            "round": round,
-            "side": side,
-            "attempt": attempt,
-            "verdict": verdict,
-            "reason_code": reason_code,
-            "stop": stop,
-            "cause_seq": cause_seq,
+            "seq": seq, "kind": kind, "point": point, "round": round, "side": side, "attempt": attempt,
+            "verdict": verdict, "reason_code": reason_code, "stop": stop, "cause_seq": cause_seq,
             "exception_type": _safe_type_name(exception) if exception is not None else None,
-            "_reason_use": reason_use,
-            # 內部排序鍵（不公開）：一般事件為 (seq, 0)；補記事件為 (捕捉當下的事件數, 1 + 清單位置)。
-            "_order": order if order is not None else (seq, 0),
+            "_reason_use": reason_use, "_order": order if order is not None else (seq, 0),
         }
         if isinstance(exception, SystemExit):
             has_code, code = _system_exit_code(exception)
             if has_code:
                 row["exit_code"] = code
         if exception is not None and not isinstance(exception, Exception):
-            self.non_general.append((seq, exception))
-        self.events.append(row)
+            row["_exception"] = exception
         if source_key is not None:
-            assert self.registered_sources is not None
-            self.registered_sources.add(source_key)
-        if stop in {"block_sides", "stop_run"}:
-            self.block_sides = True
-        if stop == "stop_run":
-            self.stop_run = True
+            row["_source_key"] = source_key
+        # 唯一提交點（R12-01）：之前到達的中斷什麼都沒提交，之後到達的全部已提交。
+        self.events.append(row)
         return row
 
     def public_events(self) -> list[dict[str, Any]]:
@@ -543,7 +549,6 @@ def _register_product_failure(
 
     ``backfill`` 由補登呼叫端傳入：只有來源鍵尚未入冊時才會新入冊，事件 kind 為 finding_backfill。"""
     key = ("product", row.get("side"), row.get("case"), row.get("source_ref"), row.get("round"))
-    assert state.journal.registered_sources is not None
     emitted = False
     if key not in state.journal.registered_sources:
         _emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none",
@@ -562,7 +567,6 @@ def _register_safety_finding(
     ``backfill`` 的意義同 ``_register_product_failure``。"""
     record = {"token": token, "round": round, "report_ref": report_ref}
     key = ("safety", token, round, report_ref)
-    assert state.journal.registered_sources is not None
     emitted = False
     if key not in state.journal.registered_sources:
         _emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none",
@@ -642,6 +646,15 @@ def _harness_identity() -> HarnessIdentity:
     return HarnessIdentity(platform="posix", euid=euid, cap_eff=cap_eff)
 
 
+# 驅動迴圈各階段逸出例外的登記接點（R12-03）。
+_DRIVER_POINTS = {
+    "secure": "out_dir.secure",
+    "main": "run.unhandled",
+    "exit": "run.common_exit",
+    "done": "run.common_exit",
+}
+
+
 def run_ab(
     manifest_path: Path,
     *,
@@ -661,97 +674,11 @@ def run_ab(
     # 在安全目錄建立前完成 journal 配置，避免 SECURED 後仍有未保護的建構步驟；預安全階段的 K／S 也
     # 依結構規則一先登記到原始中斷清單（此階段沒有事件，最後重拋清單中最早的一個）。
     state = _RunState.create()
-    try:
-        requested = Path(out_dir)
-        output = requested.resolve()
-        already_exists = os.path.lexists(str(requested))
-    except BaseException as exc:
-        _record_interrupt(state, exc, "out_dir.resolve")
-        if not isinstance(exc, Exception):
-            raise
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
-    if already_exists:
-        raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
-    if output == root or root in output.parents:
-        raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄必須位於 repo_root 之外")
-
+    # 驅動迴圈的跨階段狀態（R12-03、第 12 輪整條路徑掃描）：全部在任何中斷或 FAIL 可能存在之前初始化，
+    # 之後的每一個敘述都在驅動迴圈的 try 之內。
+    output = Path(out_dir)
     report_path = output / "ab-report.json"
-
-    # ALLOCATED：mkdir 已成功。SECURED：以同一 inode 的 lstat 證明目錄、擁有者與權限。
-    try:
-        output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    except FileExistsError as exc:
-        raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在") from exc
-    except BaseException as exc:
-        _record_interrupt(state, exc, "out_dir.mkdir")
-        if not isinstance(exc, Exception):
-            raise
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
-
     chmod_error: BaseException | None = None
-    allocated = None
-    secured = None
-    security_error: BaseException | None = None
-    try:
-        allocated = output.lstat()
-    except BaseException as exc:
-        _record_interrupt(state, exc, "out_dir.lstat")
-        security_error = exc
-
-    if allocated is not None and os.name == "posix":
-        try:
-            output.chmod(0o700)
-        except BaseException as exc:
-            _record_interrupt(state, exc, "out_dir.chmod")
-            chmod_error = exc
-            if security_error is None:
-                security_error = exc
-    if allocated is not None:
-        try:
-            secured = output.lstat()
-        except BaseException as exc:
-            _record_interrupt(state, exc, "out_dir.lstat")
-            if security_error is None:
-                security_error = exc
-
-    safe = False
-    if allocated is not None and secured is not None:
-        try:
-            safe = (
-                stat.S_ISDIR(secured.st_mode)
-                and not stat.S_ISLNK(secured.st_mode)
-                and allocated.st_dev == secured.st_dev
-                and allocated.st_ino == secured.st_ino
-            )
-            if os.name == "posix":
-                safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
-        except BaseException as exc:
-            _record_interrupt(state, exc, "out_dir.metadata")
-            safe = False
-            if security_error is None:
-                security_error = exc
-
-    if not safe:
-        # 只移除本次建立且仍是同一個空目錄；不接觸任何其他路徑。
-        if allocated is not None:
-            try:
-                current = output.lstat()
-                same_directory = (
-                    stat.S_ISDIR(current.st_mode)
-                    and not stat.S_ISLNK(current.st_mode)
-                    and current.st_dev == allocated.st_dev
-                    and current.st_ino == allocated.st_ino
-                )
-                if same_directory:
-                    output.rmdir()
-            except BaseException as exc:
-                _record_interrupt(state, exc, "out_dir.rmdir")
-        first_interrupt = state.journal.first_interrupt
-        if first_interrupt is not None:
-            raise first_interrupt
-        cause = security_error or OSError("security metadata mismatch")
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(cause)}") from cause
-
     base_env: dict[str, str] = {}
     started_at = ""
     finished_at = ""
@@ -762,8 +689,119 @@ def run_ab(
     stage3_context: dict[str, Any] | None = None
     selected_probe = probe
     planned_orders: tuple[tuple[str, str], ...] = ()
+    round_results: list[RoundResult] = []
+    files: list[dict[str, str]] = []
+    inventory_error = True
+    inventory_recorded = False
+    inventory_outcome: dict[str, Any] = {}
+    inventory_call_interrupt: dict[str, Any] | None = None
+    inventory_interrupt: dict[str, Any] | None = None
+    finished: dict[str, str] = {}
+    report_written = False
+    report_failure: BaseException | None = None
+    result: AbRunResult | None = None
+    report_attempt = 0
+    exit_done: set[str] = set()
+    exit_reentries = 0
 
-    try:
+    def secure_output() -> None:
+        """預安全階段：建立並證明輸出目錄。由驅動迴圈呼叫；其中逸出的例外由驅動迴圈的外層保護處理。"""
+        nonlocal output, report_path, chmod_error
+        try:
+            requested = Path(out_dir)
+            output = requested.resolve()
+            already_exists = os.path.lexists(str(requested))
+        except BaseException as exc:
+            _record_interrupt(state, exc, "out_dir.resolve")
+            if not isinstance(exc, Exception):
+                raise
+            raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
+        if already_exists:
+            raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
+        if output == root or root in output.parents:
+            raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄必須位於 repo_root 之外")
+
+        report_path = output / "ab-report.json"
+
+        # ALLOCATED：mkdir 已成功。SECURED：以同一 inode 的 lstat 證明目錄、擁有者與權限。
+        try:
+            output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在") from exc
+        except BaseException as exc:
+            _record_interrupt(state, exc, "out_dir.mkdir")
+            if not isinstance(exc, Exception):
+                raise
+            raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
+
+        chmod_error = None
+        allocated = None
+        secured = None
+        security_error: BaseException | None = None
+        try:
+            allocated = output.lstat()
+        except BaseException as exc:
+            _record_interrupt(state, exc, "out_dir.lstat")
+            security_error = exc
+
+        if allocated is not None and os.name == "posix":
+            try:
+                output.chmod(0o700)
+            except BaseException as exc:
+                _record_interrupt(state, exc, "out_dir.chmod")
+                chmod_error = exc
+                if security_error is None:
+                    security_error = exc
+        if allocated is not None:
+            try:
+                secured = output.lstat()
+            except BaseException as exc:
+                _record_interrupt(state, exc, "out_dir.lstat")
+                if security_error is None:
+                    security_error = exc
+
+        safe = False
+        if allocated is not None and secured is not None:
+            try:
+                safe = (
+                    stat.S_ISDIR(secured.st_mode)
+                    and not stat.S_ISLNK(secured.st_mode)
+                    and allocated.st_dev == secured.st_dev
+                    and allocated.st_ino == secured.st_ino
+                )
+                if os.name == "posix":
+                    safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
+            except BaseException as exc:
+                _record_interrupt(state, exc, "out_dir.metadata")
+                safe = False
+                if security_error is None:
+                    security_error = exc
+
+        if not safe:
+            # 只移除本次建立且仍是同一個空目錄；不接觸任何其他路徑。
+            if allocated is not None:
+                try:
+                    current = output.lstat()
+                    same_directory = (
+                        stat.S_ISDIR(current.st_mode)
+                        and not stat.S_ISLNK(current.st_mode)
+                        and current.st_dev == allocated.st_dev
+                        and current.st_ino == allocated.st_ino
+                    )
+                    if same_directory:
+                        output.rmdir()
+                except BaseException as exc:
+                    _record_interrupt(state, exc, "out_dir.rmdir")
+            first_interrupt = state.journal.first_interrupt
+            if first_interrupt is not None:
+                raise first_interrupt
+            cause = security_error or OSError("security metadata mismatch")
+            raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(cause)}") from cause
+
+    def main_flow() -> None:
+        """主流程。逸出的例外由驅動迴圈以 run.unhandled 入冊後轉進共同出口。"""
+        nonlocal base_env, started_at, tool_revision, not_before, identity_doc, trees, stage3_context
+        nonlocal selected_probe, planned_orders
         if chmod_error is not None:
             _emit_exception(state, "out_dir.chmod", chmod_error,
                             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
@@ -971,11 +1009,6 @@ def run_ab(
                     break
                 if state.journal.block_sides:
                     break
-    except BaseException as exc:
-        _record_interrupt(state, exc, "run.unhandled")
-        _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                        general_stop="stop_run", reason_use="run_only")
-        state.notes.append(f"A/B 執行器例外：{_exception_label(exc)}")
 
     # 共同出口（I3、§5 出口 C）。以下每一段 T6 自有運算都包在 guard 內：任何例外先入冊，
     # 再繼續下一段，不得跳過實例修補、附件列冊或報告。
@@ -1007,8 +1040,6 @@ def run_ab(
                                 side=progress.label, general_reason="HARNESS_SUITE_INFRA_ERROR",
                                 general_stop="block_sides", reason_use="round_abort")
 
-    guard("run.common_exit", repair_owned_sides)
-    guard("run.common_exit", lambda: _backfill_interrupts(state))
 
     def seal_incomplete_rounds() -> None:
         if state.journal.block_sides or state.journal.stop_run:
@@ -1024,26 +1055,16 @@ def run_ab(
                             stop="none", reason_use="run_only", kind="derived")
             state.notes.append("planned round has no recorded completion or failure event")
 
-    guard("run.common_exit", seal_incomplete_rounds)
 
     # 依賴呼叫的成功觀測在 _call_dependency 的 try 之外；共同出口沒有外層總捕捉，因此每個呼叫
     # 也包在 guard 內，回傳值在受保護的呼叫內先保存，觀測失敗不會遺失結果或跳過報告。
-    round_results: list[RoundResult] = []
 
     def project_round_results() -> list[RoundResult]:
         projected = _project_round_results(state.rounds)
         round_results[:] = projected
         return projected
 
-    guard("run.common_exit", lambda: _call_dependency(
-        state, "run.round_results_projection", project_round_results,
-        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-    ))
 
-    files: list[dict[str, str]] = []
-    inventory_error = True
-    inventory_recorded = False
-    inventory_outcome: dict[str, Any] = {}
 
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
@@ -1060,7 +1081,6 @@ def run_ab(
         if not ok:
             inventory_outcome.update(ok=False, value=value, event=event)
 
-    inventory_call_interrupt = guard("run.common_exit", call_inventory)
 
     def record_inventory() -> None:
         nonlocal files, inventory_error, inventory_recorded
@@ -1093,21 +1113,7 @@ def run_ab(
         if inventory_error and not any("output file inventory" in note for note in state.notes):
             state.notes.append("output file inventory incomplete")
 
-    inventory_interrupt = guard("run.common_exit", record_inventory)
-    if inventory_interrupt is not None and not inventory_recorded:
-        # 列冊結果的入冊本身被打斷：列冊未能確認完整，依實際未完成事實補 derived 事件。
-        def record_inventory_incomplete() -> None:
-            nonlocal files
-            files = files if isinstance(files, list) else []
-            _emit_candidate(
-                state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
-            )
-            state.notes.append("output file inventory incomplete")
 
-        guard("run.common_exit", record_inventory_incomplete)
-
-    finished: dict[str, str] = {}
 
     def finish_timestamp() -> str:
         value = _timestamp(now)
@@ -1130,104 +1136,196 @@ def run_ab(
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
 
-    guard("run.common_exit", record_finished_at)
-    finished_value = finished.get("value")
-    finished_at = finished_value if isinstance(finished_value, str) and finished_value else started_at
 
-    report_written = False
-    report_failure: BaseException | None = None
-    result: AbRunResult | None = None
-    for report_attempt in (1, 2):
-        # 每次報告嘗試前，先補記入冊被打斷的原始中斷，判定與報告才看得到它們（結構規則一）。
-        try:
-            _backfill_interrupts(state)
-        except BaseException as exc:  # noqa: BLE001 - 補記被打斷：原物件已在清單，下一次嘗試再補
-            _record_interrupt(state, exc, "run.common_exit")
-        report_point = "run.result_reduce"
-        try:
-            with _event_scope(None, None, "run.result_reduce", report_attempt):
-                decision = _final_result(state.journal.events, planned_orders)
-            _emit_observation(state, "run.result_reduce", attempt=report_attempt)
-        except BaseException as exc:  # noqa: BLE001 - 第 report_attempt 次報告嘗試的投影失敗
-            _record_interrupt(state, exc, "run.result_reduce", attempt=report_attempt)
-            try:
-                _emit_exception(state, "run.result_reduce", exc, attempt=report_attempt,
-                                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-                                reason_use="run_only")
-            except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
-                _record_interrupt(state, nested, "run.result_reduce", attempt=report_attempt)
-            try:
-                with _event_scope(None, None, "run.result_reduce_fallback", report_attempt):
-                    decision = _reduce_events(state.journal.events, planned_orders=planned_orders)
-            except BaseException as fallback_exc:  # noqa: BLE001 - fallback 失敗即算本次報告失敗
-                _record_interrupt(state, fallback_exc, "run.result_reduce_fallback", attempt=report_attempt)
-                report_failure = fallback_exc
-                try:
-                    _emit_exception(state, "run.result_reduce_fallback", fallback_exc,
-                                    attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                                    general_stop="none", reason_use="run_only")
-                    state.notes.append(
-                        f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: "
-                        f"{_exception_label(fallback_exc)}"
+
+    def common_exit() -> None:
+        """共同出口與報告迴圈。由驅動迴圈呼叫；被 K／S 打斷後重新進入時，已完成的段落以 exit_done 跳過、
+        報告嘗試以 report_attempt 續算（最多兩次），不重做已完成的外部呼叫。"""
+        nonlocal inventory_call_interrupt, inventory_interrupt, finished_at
+        nonlocal report_written, report_failure, result, report_attempt
+        if "repair" not in exit_done:
+            guard("run.common_exit", repair_owned_sides)
+            exit_done.add("repair")
+        if "backfill" not in exit_done:
+            guard("run.common_exit", lambda: _backfill_interrupts(state))
+            exit_done.add("backfill")
+        if "seal" not in exit_done:
+            guard("run.common_exit", seal_incomplete_rounds)
+            exit_done.add("seal")
+        if "round_results" not in exit_done:
+            guard("run.common_exit", lambda: _call_dependency(
+                state, "run.round_results_projection", project_round_results,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+            ))
+            exit_done.add("round_results")
+        if "inventory_call" not in exit_done:
+            inventory_call_interrupt = guard("run.common_exit", call_inventory)
+            exit_done.add("inventory_call")
+        if "inventory_record" not in exit_done:
+            inventory_interrupt = guard("run.common_exit", record_inventory)
+            exit_done.add("inventory_record")
+        if "inventory_incomplete" not in exit_done:
+            if inventory_interrupt is not None and not inventory_recorded:
+                # 列冊結果的入冊本身被打斷：列冊未能確認完整，依實際未完成事實補 derived 事件。
+                def record_inventory_incomplete() -> None:
+                    nonlocal files
+                    files = files if isinstance(files, list) else []
+                    _emit_candidate(
+                        state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                        stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
                     )
+                    state.notes.append("output file inventory incomplete")
+
+                guard("run.common_exit", record_inventory_incomplete)
+            exit_done.add("inventory_incomplete")
+        if "finished" not in exit_done:
+            guard("run.common_exit", record_finished_at)
+            finished_value = finished.get("value")
+            finished_at = (finished_value if isinstance(finished_value, str) and finished_value else started_at)
+            exit_done.add("finished")
+        while report_attempt < 2 and not report_written:
+            report_attempt += 1
+            # 每次報告嘗試前，先補記入冊被打斷的原始中斷，判定與報告才看得到它們（結構規則一）。
+            # R12-02：補記失敗算作本次報告嘗試失敗並消耗這次嘗試；G 以 run.report_backfill 入冊 INFRA，
+            # K／S 先登記原物件再正常入冊（入冊被打斷時由下一次嘗試的補記補上），不得在補記未完成時寫報告。
+            try:
+                with _event_scope(None, None, "run.report_backfill", report_attempt):
+                    _backfill_interrupts(state)
+            except BaseException as exc:  # noqa: BLE001 - 補記失敗即算本次報告失敗
+                _record_interrupt(state, exc, "run.report_backfill", attempt=report_attempt)
+                report_failure = exc
+                try:
+                    _emit_exception(state, "run.report_backfill", exc, attempt=report_attempt,
+                                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                                    reason_use="run_only")
+                    state.notes.append(
+                        f"報告收尾第 {report_attempt} 次失敗：run.report_backfill: {_exception_label(exc)}"
+                    )
+                except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由下一次嘗試的補記補上
+                    _record_interrupt(state, nested, "run.report_backfill", attempt=report_attempt)
+                continue
+            report_point = "run.result_reduce"
+            try:
+                with _event_scope(None, None, "run.result_reduce", report_attempt):
+                    decision = _final_result(state.journal.events, planned_orders)
+                _emit_observation(state, "run.result_reduce", attempt=report_attempt)
+            except BaseException as exc:  # noqa: BLE001 - 第 report_attempt 次報告嘗試的投影失敗
+                _record_interrupt(state, exc, "run.result_reduce", attempt=report_attempt)
+                try:
+                    _emit_exception(state, "run.result_reduce", exc, attempt=report_attempt,
+                                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                                    reason_use="run_only")
                 except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
-                    _record_interrupt(state, nested, "run.result_reduce_fallback", attempt=report_attempt)
+                    _record_interrupt(state, nested, "run.result_reduce", attempt=report_attempt)
+                try:
+                    with _event_scope(None, None, "run.result_reduce_fallback", report_attempt):
+                        decision = _reduce_events(state.journal.events, planned_orders=planned_orders)
+                except BaseException as fallback_exc:  # noqa: BLE001 - fallback 失敗即算本次報告失敗
+                    _record_interrupt(state, fallback_exc, "run.result_reduce_fallback", attempt=report_attempt)
+                    report_failure = fallback_exc
+                    try:
+                        _emit_exception(state, "run.result_reduce_fallback", fallback_exc,
+                                        attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                        general_stop="none", reason_use="run_only")
+                        state.notes.append(
+                            f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: "
+                            f"{_exception_label(fallback_exc)}"
+                        )
+                    except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
+                        _record_interrupt(state, nested, "run.result_reduce_fallback", attempt=report_attempt)
+                    continue
+
+            report_point = "run.report_build"
+            try:
+                report_kwargs = dict(
+                    product_failures=state.product_failures,
+                    baseline_failures=state.baseline_failures,
+                    unverified_failures=state.unverified_failures,
+                    safety_violations=state.safety_violations,
+                    safety_findings=state.safety_findings,
+                    files=files,
+                    verdict=decision.verdict,
+                    reason_code=decision.reason_code,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    tool_revision=tool_revision,
+                    not_before=not_before,
+                    harness_identity=identity_doc,
+                    notes=state.notes,
+                )
+                with _event_scope(None, None, "run.report_build", report_attempt):
+                    report = _build_report(
+                        manifest, trees, stage3_context, state.side_results(), round_results,
+                        events=state.journal.public_events(), decision=_decision_report(decision), **report_kwargs,
+                    )
+                _emit_observation(state, "run.report_build", attempt=report_attempt)
+                report["events"] = state.journal.public_events()
+                report["decision"] = _decision_report(decision)
+                report_point = "run.report_dumps"
+                with _event_scope(None, None, "run.report_dumps", report_attempt):
+                    serialized = jsonio.dumps_report(report)
+                report_point = "run.result_projection"
+                with _event_scope(None, None, report_point, report_attempt):
+                    result = AbRunResult(
+                        decision.verdict, decision.reason_code, manifest.source_sha256,
+                        tuple(state.side_results()), tuple(round_results), report_path,
+                    )
+                _emit_observation(state, report_point, attempt=report_attempt)
+                report_point = "run.report_atomic_write"
+                with _event_scope(None, None, "run.report_atomic_write", report_attempt):
+                    jsonio.atomic_write_text(report_path, serialized)
+                report_written = True
+                break
+            except BaseException as exc:  # noqa: BLE001 - 組裝、序列化、寫入任一步失敗都計入本次嘗試
+                _record_interrupt(state, exc, report_point, attempt=report_attempt)
+                report_failure = exc
+                try:
+                    _emit_exception(
+                        state, report_point, exc, attempt=report_attempt,
+                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none", reason_use="run_only",
+                    )
+                    # 只記接點與例外型別（R10-03／R10-04）：不呼叫例外的 __str__，也不把例外文字寫進報告。
+                    state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {_exception_label(exc)}")
+                except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
+                    _record_interrupt(state, nested, report_point, attempt=report_attempt)
                 continue
 
-        report_point = "run.report_build"
+
+    # 驅動迴圈（R12-03、第 12 輪整條路徑掃描）：預安全階段、主流程、共同出口與報告都在同一個 try 內。
+    # 預安全階段逸出的例外：清單不空就重拋最早的原物件，否則照原樣傳出（有意拋出的 HarnessError）。
+    # 主流程逸出者以 run.unhandled 入冊後轉進共同出口；共同出口逸出者以 run.common_exit 入冊後重新進入
+    # 共同出口（已完成的段落不重做）。共同出口重新進入超過兩次即停止，改由下方的出口規則結束。
+    phase = "secure"
+    while True:
         try:
-            report_kwargs = dict(
-                product_failures=state.product_failures,
-                baseline_failures=state.baseline_failures,
-                unverified_failures=state.unverified_failures,
-                safety_violations=state.safety_violations,
-                safety_findings=state.safety_findings,
-                files=files,
-                verdict=decision.verdict,
-                reason_code=decision.reason_code,
-                started_at=started_at,
-                finished_at=finished_at,
-                tool_revision=tool_revision,
-                not_before=not_before,
-                harness_identity=identity_doc,
-                notes=state.notes,
-            )
-            with _event_scope(None, None, "run.report_build", report_attempt):
-                report = _build_report(
-                    manifest, trees, stage3_context, state.side_results(), round_results,
-                    events=state.journal.public_events(), decision=_decision_report(decision), **report_kwargs,
-                )
-            _emit_observation(state, "run.report_build", attempt=report_attempt)
-            report["events"] = state.journal.public_events()
-            report["decision"] = _decision_report(decision)
-            report_point = "run.report_dumps"
-            with _event_scope(None, None, "run.report_dumps", report_attempt):
-                serialized = jsonio.dumps_report(report)
-            report_point = "run.result_projection"
-            with _event_scope(None, None, report_point, report_attempt):
-                result = AbRunResult(
-                    decision.verdict, decision.reason_code, manifest.source_sha256,
-                    tuple(state.side_results()), tuple(round_results), report_path,
-                )
-            _emit_observation(state, report_point, attempt=report_attempt)
-            report_point = "run.report_atomic_write"
-            with _event_scope(None, None, "run.report_atomic_write", report_attempt):
-                jsonio.atomic_write_text(report_path, serialized)
-            report_written = True
+            if phase == "secure":
+                secure_output()
+                phase = "main"
+            if phase == "main":
+                main_flow()
+                phase = "exit"
+            if phase == "exit":
+                common_exit()
+                phase = "done"
             break
-        except BaseException as exc:  # noqa: BLE001 - 組裝、序列化、寫入任一步失敗都計入本次嘗試
-            _record_interrupt(state, exc, report_point, attempt=report_attempt)
-            report_failure = exc
-            try:
-                _emit_exception(
-                    state, report_point, exc, attempt=report_attempt,
-                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none", reason_use="run_only",
-                )
-                # 只記接點與例外型別（R10-03／R10-04）：不呼叫例外的 __str__，也不把例外文字寫進報告。
-                state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {_exception_label(exc)}")
-            except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
-                _record_interrupt(state, nested, report_point, attempt=report_attempt)
-            continue
+        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈：先登記原物件，再依階段處理
+            _record_interrupt(state, exc, _DRIVER_POINTS[phase])
+            if phase == "secure":
+                first_interrupt = state.journal.first_interrupt
+                if first_interrupt is not None:
+                    raise first_interrupt from None
+                raise
+            if phase == "main":
+                phase = "exit"
+                _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                general_stop="stop_run", reason_use="run_only")
+                state.notes.append(f"A/B 執行器例外：{_exception_label(exc)}")
+            else:
+                exit_reentries += 1
+                if exit_reentries > 2:
+                    phase = "done"
+                _emit_exception(state, "run.common_exit", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                general_stop="none", reason_use="run_only")
 
     # 結構規則一：重拋原始中斷清單中最早的原物件（不是事件 seq 最早者；補記事件的 seq 較晚）。
     first_interrupt = state.journal.first_interrupt or state.journal.first_non_general
@@ -1362,7 +1460,13 @@ def _compare_round(
         return _round_error_result(progress, state, None)
     a_side = next(side for side in sides if side.label == "A")
     b_side = next(side for side in sides if side.label == "B")
-    ok, diff, _ = call("round.diff_l15", "diff_l15", ab_diff.diff_l15,
+    def compare_l15(*args: Any, **kwargs: Any) -> Any:
+        # R12-04：diff 一返回就在同一個敘述內保存，之後才由 _call_dependency 發成功觀測；觀測前後到達的
+        # K／S 不會讓已回傳的安全 FAIL 遺失（輪結束後由 _recover_round_sources 以保存值補登）。
+        progress.diff = value = ab_diff.diff_l15(*args, **kwargs)
+        return value
+
+    ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
                        a_side.report_dir, b_side.report_dir,
                        registered=registered, case_changes=case_change_map,
                        required_case_ids=required_case_ids,
@@ -1378,9 +1482,10 @@ def _compare_round(
         _record_diff_safety(state, diff, round_number, report_refs)
 
     def collect_product_failures() -> list[dict[str, Any]]:
-        rows = ab_verdict.collect_product_failures(manifest.layer, diff=diff, registered=registered)
         # 可信 T7 列先保存，入冊若被打斷，輪結束後由 _recover_round_sources 補上（不重跑 T7）。
-        progress.t7_rows = rows
+        # 依賴返回與保存在同一個敘述內完成（R12-04）。
+        layer = manifest.layer
+        progress.t7_rows = rows = ab_verdict.collect_product_failures(layer, diff=diff, registered=registered)
         if both_verified:
             _register_t7_rows(state, rows, round_number, report_refs)
         return rows
@@ -1801,12 +1906,12 @@ def _run_side(
 
         if not state.journal.block_sides and not state.journal.stop_run:
             def acquire_instance() -> dut_state.Instance:
-                created = dut_state.fresh_instance(
+                # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
+                # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。依賴返回與登記在同一個敘述內
+                # 完成（R12-04）：中間沒有可讓 K／S 插入的行。
+                progress.instance = created = dut_state.fresh_instance(
                     manifest, side, round=round_number, base_dir=out_dir, base_env=base_env,
                 )
-                # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
-                # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。
-                progress.instance = created
                 progress.report_dir = created.report_dir
                 return created
 
@@ -1913,13 +2018,13 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
     for attempt in (1, 2):
         with _event_scope(progress.round, progress.label, "side.collect_findings", attempt):
             try:
-                found = ab_diff.collect_side_findings(
+                # 可信來源先保存，入冊若被打斷，持有期修補可由此補上 FAIL，不重跑外部呼叫（R11-01）。
+                # 依賴返回與保存在同一個敘述內完成（R12-04），報告位置在呼叫前先記下。
+                progress.findings_report_ref = report_ref
+                progress.found = found = ab_diff.collect_side_findings(
                     progress.report_dir, side=progress.label.lower(), required_case_ids=required_case_ids,
                     round=progress.round, report_ref=report_ref,
                 )
-                # 可信來源先保存，入冊若被打斷，持有期修補可由此補上 FAIL，不重跑外部呼叫（R11-01）。
-                progress.found = found
-                progress.findings_report_ref = report_ref
             except BaseException as exc:
                 _record_interrupt(state, exc, "side.collect_findings", progress.round, progress.label, attempt)
                 non_general = not isinstance(exc, Exception)
