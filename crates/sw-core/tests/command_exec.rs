@@ -208,15 +208,40 @@ fn wait_tx(h: &ActorRig, payload: &[u8]) {
     h.wait_for("TX 寫出", |h| wal_tx_has(h, payload));
 }
 
+/// 等 reader 收齊累計 `expected_total` 個位元組，並且把它們的文字追加到 RX 視窗（視窗結尾到達
+/// `expected_end`）。
+///
+/// reader 讀到位元組後先累計 `total_bytes`（`record_rx_activity`），接著寫 WAL，最後才把文字追加到視窗；
+/// 只等 `wait_for_reader_bytes_for_test` 會在「已計數、尚未追加」的窗口提前返回。兩個條件都是產品狀態，
+/// 不是實時延遲。
+fn wait_reader_published(
+    rx: &sw_core::uart_bridge::RxShared,
+    expected_total: u64,
+    expected_end: u64,
+    what: &str,
+) {
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, Duration::from_secs(5)),
+        "{what}：reader 未完成位元組計數與視窗追加：total={expected_total}（目前 {}）、end={expected_end}（目前 {}）",
+        rx.total_bytes(),
+        rx.snapshot_len(),
+    );
+}
+
 /// 讓 peer 對每筆 TX 的自動回覆（`on_tx_reply`／`on_tx_match`），在 writer 回報該筆 TX 之前就已由 reader
 /// 追加到 RX 視窗。OpRunner 送出命令後才取 silence chunk 的 RX 基準；沒有這個屏障時，自動回覆落在
 /// 基準之前或之後取決於排程，silence 逾時需要一個還是兩個 chunk 也跟著不定，測試只推進一次 FakeClock
-/// 就會偶發等不到逾時決策。這裡等待的是 reader 的累計位元組數（產品狀態），不是實時延遲。
+/// 就會偶發等不到逾時決策。這裡等待的是 reader 收齊並發布（見 `wait_reader_published`；產品狀態），不是實時延遲。
 /// 會佔用 `FakeDevice` 唯一的 `on_os_submit_after_write` 掛鉤，已自行使用該掛鉤的測試不可再呼叫。
 fn settle_auto_replies_before_tx_report(h: &ActorRig) {
     h.wait_for("reader 已消化 READY 前後的全部 RX", |rig| {
         rig.dev.rx_bytes_pending() == 0 && rig.rx.total_bytes() == rig.dev.rx_bytes_read() as u64
     });
+    // 呼叫端都在 `ready()` 之後、送出任何 TX 之前呼叫：READY 的回覆已在視窗裡（READY 由視窗內容判定），
+    // 此時「已計數」與「已追加」一致，可作為基準。這些 fixture 的 RX 全是 ASCII、沒有 secret 遮罩，
+    // 之後視窗多出的字元數等於多收的位元組數。
+    let base_total = h.rx.total_bytes();
+    let base_end = h.rx.snapshot_len();
     let dev = h.dev.clone();
     let rx = Arc::clone(&h.rx);
     h.dev.on_os_submit_after_write(Box::new(move || {
@@ -229,9 +254,11 @@ fn settle_auto_replies_before_tx_report(h: &ActorRig) {
                 break (read_before + pending) as u64;
             }
         };
-        assert!(
-            rx.wait_for_reader_bytes_for_test(pushed, Duration::from_secs(5)),
-            "peer 的自動回覆應在 TX 回報前由 reader 追加"
+        wait_reader_published(
+            &rx,
+            pushed,
+            base_end + pushed.saturating_sub(base_total),
+            "peer 的自動回覆應在 TX 回報前由 reader 追加到視窗",
         );
     }));
 }
@@ -8914,8 +8941,13 @@ fn i294_r10_run_silence_submit_race(
     let dev = h.dev.clone();
     h.dev.on_os_submit_after_write(Box::new(move || {
         let expected = rx.total_bytes().saturating_add(response.len() as u64);
+        let expected_end = rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(&response).chars().count() as u64);
         dev.push_rx(&response);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        // 回應必須在 TX 回報之前就進到視窗：OpRunner 在 TX 回報之後才取 silence chunk 的基準，
+        // 回應的文字若在基準之後才追加，靜默逾時會重新起算，本測試只推進一個 chunk 的時間。
+        wait_reader_published(&rx, expected, expected_end, "命令的回應應在 TX 回報前追加到視窗");
     }));
 
     let (timeout_tx, timeout_rx) = crossbeam_channel::bounded(1);
@@ -9087,8 +9119,13 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
     let dev = h.dev.clone();
     h.dev.on_os_submit_after_write(Box::new(move || {
         let expected = rx.total_bytes().saturating_add(response.len() as u64);
+        let expected_end = rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(&response).chars().count() as u64);
         dev.push_rx(&response);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        // 回應必須在 TX 回報之前就進到視窗：OpRunner 在 TX 回報之後才取 silence chunk 的基準，
+        // 回應的文字若在基準之後才追加，靜默逾時會重新起算，本測試只推進一個 chunk 的時間。
+        wait_reader_published(&rx, expected, expected_end, "命令的回應應在 TX 回報前追加到視窗");
     }));
     let (wait_started_tx, wait_started_rx) = crossbeam_channel::bounded(1);
     h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
@@ -9838,6 +9875,7 @@ fn i294_r11_run_timeout_case(
         "partial output\r\n".to_string()
     };
     let rx_before_command = h.rx.total_bytes();
+    let rx_end_before_command = h.rx.snapshot_len();
     h.dev
         .on_tx_reply(format!("{command}\n").as_bytes(), response.as_bytes());
     let (command_write_tx, command_write_rx) = crossbeam_channel::bounded(1);
@@ -9934,10 +9972,13 @@ fn i294_r11_run_timeout_case(
     command_write_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("command 已到 OS submit 後置 barrier");
-    assert!(h.rx.wait_for_reader_bytes_for_test(
+    // 同 `i294_r10_run_silence_submit_race`：回應的文字要在 TX 回報（silence 基準）之前就在視窗裡。
+    wait_reader_published(
+        &h.rx,
         rx_before_command + response.len() as u64,
-        Duration::from_secs(5),
-    ));
+        rx_end_before_command + response.chars().count() as u64,
+        "命令的回應應在 TX 回報前追加到視窗",
+    );
     release_command_tx
         .send(())
         .expect("釋放 command OS submit barrier");
