@@ -1296,8 +1296,28 @@ def run_ab(
     # 主流程逸出者以 run.unhandled 入冊後轉進共同出口；共同出口逸出者以 run.common_exit 入冊後重新進入
     # 共同出口（已完成的段落不重做）。共同出口重新進入超過兩次即停止，改由下方的出口規則結束。
     phase = "secure"
+    caught: list[BaseException] = []
+    final_raise: BaseException | None = None
     while True:
         try:
+            if caught:
+                # 上一輪逸出到驅動迴圈的例外：except 本體只做登記（第一個敘述），其餘處理都在 try 內，
+                # 處理期間再到達的中斷也由同一個 except 接住（第 12 輪補丁，雙注入 handler 掃描）。
+                escaped = caught.pop()
+                if phase == "secure":
+                    final_raise = state.journal.first_interrupt or escaped
+                    break
+                if phase == "main":
+                    phase = "exit"
+                    _emit_exception(state, "run.unhandled", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                    general_stop="stop_run", reason_use="run_only")
+                    state.notes.append(f"A/B 執行器例外：{_exception_label(escaped)}")
+                else:
+                    exit_reentries += 1
+                    if exit_reentries > 2:
+                        phase = "done"
+                    _emit_exception(state, "run.common_exit", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                    general_stop="none", reason_use="run_only")
             if phase == "secure":
                 secure_output()
                 phase = "main"
@@ -1308,24 +1328,12 @@ def run_ab(
                 common_exit()
                 phase = "done"
             break
-        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈：先登記原物件，再依階段處理
-            _record_interrupt(state, exc, _DRIVER_POINTS[phase])
-            if phase == "secure":
-                first_interrupt = state.journal.first_interrupt
-                if first_interrupt is not None:
-                    raise first_interrupt from None
-                raise
-            if phase == "main":
-                phase = "exit"
-                _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                                general_stop="stop_run", reason_use="run_only")
-                state.notes.append(f"A/B 執行器例外：{_exception_label(exc)}")
-            else:
-                exit_reentries += 1
-                if exit_reentries > 2:
-                    phase = "done"
-                _emit_exception(state, "run.common_exit", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                                general_stop="none", reason_use="run_only")
+        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈：先登記原物件，再於下一輪的 try 內處理
+            # 登記與暫存在同一個敘述內完成（list.append 是 C 呼叫，中間沒有 line 事件）。
+            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)
+    if final_raise is not None:
+        # 預安全階段逸出：原始中斷清單不空就重拋最早的原物件，否則照原樣傳出（有意拋出的 HarnessError）。
+        raise final_raise
 
     # 結構規則一：重拋原始中斷清單中最早的原物件（不是事件 seq 最早者；補記事件的 seq 較晚）。
     first_interrupt = state.journal.first_interrupt or state.journal.first_non_general
@@ -1599,10 +1607,10 @@ def _run_side(
     def dependency(
         point: str, phase: str, function: Callable[..., Any], *args: Any,
         reason: str = "HARNESS_SUITE_INFRA_ERROR", stop: str = "block_sides",
-        harness_reason: bool = False, kwargs: Mapping[str, Any] | None = None,
+        harness_reason: bool = False, kwargs: Mapping[str, Any] | None = None, attempt: int = 1,
     ) -> tuple[bool, Any]:
         ok, value, event = _call_dependency(
-            state, point, function, *args, round=round_number, side=label,
+            state, point, function, *args, round=round_number, side=label, attempt=attempt,
             general_reason=reason, general_stop=stop,
             reason_use="round_abort" if stop in {"block_sides", "stop_run"} else "run_only",
             harness_reason=harness_reason, side_progress=progress, kwargs=kwargs,
@@ -1725,14 +1733,20 @@ def _run_side(
                 return
 
             def cleanup_instance() -> list[str]:
-                progress.cleanup_entered = True
-                returned = dut_state.cleanup_instance(instance)
+                # I9（第 12 輪補丁）：「已進入」旗標與外部 cleanup 呼叫在同一行，兩者之間沒有 line 事件可讓 K／S 插入。
+                progress.cleanup_entered = True; returned = dut_state.cleanup_instance(instance)  # noqa: E702
                 progress.cleanup_returned = [_text(item) for item in returned]
                 return progress.cleanup_returned
 
             cleanup_ok, cleanup_value = dependency(
                 "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
             )
+            if not cleanup_ok and not progress.cleanup_entered:
+                # 依賴邊界在進入外部 cleanup 之前就收到中斷（尚未進入）：依 R10-02「進入前被打斷就補做」，
+                # 以 attempt 2 重做一次，不把這一段當成已完成。
+                cleanup_ok, cleanup_value = dependency(
+                    "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED", attempt=2,
+                )
             if not cleanup_ok:
                 progress.cleanup_failure = _exception_label(cleanup_value)
 
