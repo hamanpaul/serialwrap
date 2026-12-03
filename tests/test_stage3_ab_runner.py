@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import itertools
 from dataclasses import replace
@@ -163,12 +164,17 @@ _ORACLE_RANK = {name: index for index, name in enumerate(
 )}
 
 
+def _oracle_order(event):
+    """發生順序：一般事件 (seq, 0)；共同出口補記的事件帶 order（原始中斷清單的位置）。"""
+    return event.get("order") or (event["seq"], 0)
+
+
 def expected_decision(spec_events, planned_orders=()):
     """測試側獨立參考判定；只讀宣告事件，不引用產品 reducer 或 verdict 表。"""
     candidates = [event for event in spec_events if event["verdict"] is not None]
     if not candidates:
         raise ValueError("預期事件必須包含顯式判定候選")
-    winner = min(candidates, key=lambda event: (_ORACLE_RANK[event["verdict"]], event["seq"]))
+    winner = min(candidates, key=lambda event: (_ORACLE_RANK[event["verdict"]], _oracle_order(event)))
     stop = any(event["stop"] in {"block_sides", "stop_run"} for event in spec_events)
     if winner["verdict"] == "PASS" and planned_orders:
         completed = {
@@ -186,27 +192,30 @@ def expected_decision(spec_events, planned_orders=()):
     same_round = [event for event in spec_events if event["round"] == winning_round]
     aborts = [event for event in same_round if event["use"] == "round_abort"]
     if aborts:
-        reason = min(aborts, key=lambda event: event["seq"])
+        reason = min(aborts, key=_oracle_order)
         return ("FAIL", reason["reason_code"], winner["seq"], reason["seq"], stop)
     comparators = [event for event in same_round if event["use"] == "round_comparator"]
     if comparators:
-        reason = min(comparators, key=lambda event: event["seq"])
+        reason = min(comparators, key=_oracle_order)
         return ("FAIL", "HARNESS_COMPARATOR_ERROR", winner["seq"], reason["seq"], stop)
     combines = [event for event in same_round
                 if event["use"] == "round_combine" and event["verdict"] == "FAIL"]
     if combines:
-        reason = min(combines, key=lambda event: event["seq"])
+        reason = min(combines, key=_oracle_order)
         return ("FAIL", reason["reason_code"], winner["seq"], reason["seq"], stop)
     return ("FAIL", None, winner["seq"], winner["seq"], stop)
 
 
 def _oracle_event(seq, verdict, reason_code=None, *, round=None, use="run_only", stop="none",
                   point=None, side=None, kind="value", attempt=1, cause_seq=None,
-                  exception_type=None):
-    return {"seq": seq, "kind": kind, "point": point, "round": round, "side": side,
-            "attempt": attempt, "verdict": verdict, "reason_code": reason_code,
-            "stop": stop, "cause_seq": cause_seq, "use": use,
-            "exception_type": exception_type}
+                  exception_type=None, order=None):
+    event = {"seq": seq, "kind": kind, "point": point, "round": round, "side": side,
+             "attempt": attempt, "verdict": verdict, "reason_code": reason_code,
+             "stop": stop, "cause_seq": cause_seq, "use": use,
+             "exception_type": exception_type}
+    if order is not None:
+        event["order"] = order
+    return event
 
 
 def _product_reducer_input(spec_events):
@@ -217,6 +226,7 @@ def _product_reducer_input(spec_events):
         "verdict": event["verdict"], "reason_code": event["reason_code"],
         "stop": event["stop"], "cause_seq": event["cause_seq"],
         "_reason_use": event["use"],
+        **({"_order": event["order"]} if event.get("order") else {}),
     } for event in spec_events]
 
 
@@ -4360,6 +4370,17 @@ def _inject_t6_fault(monkeypatch, mode, point, exception, *, round_number=None, 
             return original_record(run_state, event_point, exc, **kwargs)
 
         monkeypatch.setattr(ab_runner, "_emit_exception", emit_exception)
+    elif mode == "emit_after":
+        original_after = ab_runner._emit_candidate
+
+        def emit_candidate_then_raise(run_state, event_point, *args, **kwargs):
+            event = original_after(run_state, event_point, *args, **kwargs)
+            if matches(event_point, kwargs):
+                state["injected"] = True
+                raise exception
+            return event
+
+        monkeypatch.setattr(ab_runner, "_emit_candidate", emit_candidate_then_raise)
     elif mode == "emit":
         original_emit = ab_runner._emit_candidate
 
@@ -4401,7 +4422,7 @@ def _assert_owned_instances_finished(events, created, cleaned, *, lost_observati
         def count(point):
             # 只數「該步的嘗試」：成功觀測或例外；同一接點名的值違規候選（如 tree 漂移）不算嘗試。
             return sum(1 for event in events if event["point"] == point
-                       and event["kind"] in {"observation", "exception"}
+                       and event["kind"] in {"observation", "exception", "exception_backfill"}
                        and event["side"] == label and event["round"] == round_number)
         for point in ("side.release_match_paths", "side.cleanup", "side.post_bundle_tree",
                       "side.post_runtime_tree"):
@@ -5261,7 +5282,7 @@ def _oracle_rows(rows):
         events.append(_oracle_event(
             index, row["verdict"], row["reason_code"], round=row["round"], side=row["side"], use=row["use"],
             stop=row["stop"], point=row["point"], kind=row["kind"], attempt=row["attempt"],
-            cause_seq=row.get("cause"), exception_type=row.get("exception_type"),
+            cause_seq=row.get("cause"), exception_type=row.get("exception_type"), order=row.get("order"),
         ))
     return events
 
@@ -5528,11 +5549,6 @@ _FINISH_PATH_SCENARIOS = (
             attempt=2),
     ], [("value", "release-false", "A", 1), ("t6", "emit", "side.release_result", S, 1, "A"),
         ("t6", "emit", "side.release_result", K, 1, "A")], rethrow=2),
-    _scenario("finish-fault-recording-interrupted-then-common-exit-repairs", [
-        _xf(S, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
-        _xrelease("A"),
-    ], [("value", "release-false", "A", 1), ("t6", "emit", "side.release_result", K, 1, "A"),
-        ("t6", "record", "side.finish_owned", S, 1, "A")], rethrow=2),
 )
 
 # §8.4 三事件代表格（含已知更正：collect K→G→cleanup V 為 COMPARATOR_ERROR，重拋 K）
@@ -5638,6 +5654,8 @@ def _expand_rows(rows, env):
             expanded.extend(_xfind("side.collect_findings", "B", r=2) for _source in env.failure_sources("B", 2))
             continue
         row = dict(row)
+        if isinstance(row.get("order"), tuple) and row["order"][0] == "FINDINGS":
+            row["order"] = (len(env.failure_sources("B", 1)), row["order"][1])
         if row["kind"] == "exception" and fault_index is None:
             fault_index = len(expanded) + 1
         if row.get("cause") == "FAULT":
@@ -6019,6 +6037,363 @@ def test_reason_use_observability_is_explicit_for_every_cell():
     assert not missing, f"這些規則沒有任何一格能觀察 reason_use：{missing}"
     assert counts["observable"] > 0
     test_reason_use_observability_is_explicit_for_every_cell.counts = counts
+
+
+# ---- 第 11 輪裁決實作（2026-12-03「T6-1 第 11 輪」）：可信基底、原始中斷清單、先入冊後登記來源 ----
+
+
+def _xbackfill(kind, point, *, r=None, s=None, attempt=1, order):
+    """共同出口補記的事件（kind=exception_backfill）；order 是以「預期候選位置」表示的原始發生順序：
+    (在它之前的候選數, 1 + 原始中斷清單位置)，使獨立 oracle 依原始順序而不是補記的 seq 判定。"""
+    row = _xf(kind, point, "HARNESS_SUITE_INFRA_ERROR", "stop_run", "round_abort" if r is not None else "run_only",
+              r=r, s=s, attempt=attempt)
+    row["kind"] = "exception_backfill"
+    row["order"] = order
+    return row
+
+
+def _assert_sources_backed_by_fail_events(report):
+    """報告自洽：product_failures／safety_findings 有來源列時，events 必須有對應的 FAIL finding。"""
+    findings = [event for event in report["events"] if event["verdict"] == "FAIL" and event["kind"] == "finding"]
+    sources = len(report["product_failures"]) + len(report["safety_findings"])
+    assert len(findings) >= sources, (sources, findings)
+
+
+def _r11_01_env(tmp_path, monkeypatch, scenario):
+    """R11-01 的五個情境，全部用真實 func-test 檔、真實 parser 與真實 T7。"""
+    from tools.stage3 import dut_state
+
+    if scenario in {"side-product", "t7-b"}:
+        env = _env(tmp_path, b_product_fail_rounds=(1,))
+    else:
+        env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    if scenario in {"side-safety", "diff-safety"}:
+        env.functest.set(case_id, side="B", invariants=(("zero_tx_on_reject", "FAIL"),))
+    if scenario == "a-cross":
+        _add_extra_cli_call(env, side_label="A", case_id=case_id)
+    if scenario in {"diff-safety", "t7-b"}:
+        for attempt in (1, 2):
+            _inject_exception_at(monkeypatch, env, "diff.collect_side_findings", RuntimeError(_SECRET_MESSAGE),
+                                 round_number=1, side_label="B", attempt_number=attempt)
+    if scenario in {"side-product", "side-safety"}:
+        # terra 的重現：之後再讓 B cleanup 回非空違規（後續收尾故障）。
+        _value_at(monkeypatch, dut_state, "cleanup_instance", (1, "B", "side.cleanup", 1), _v_cleanup_leftover)
+    return env
+
+
+_R11_01_POINTS = {
+    # 情境：(FAIL 入冊接點, 側, 中斷被誰捕捉的接點)
+    "side-product": ("side.collect_findings", "B", "side.collect_findings_projection"),
+    "side-safety": ("side.collect_findings", "B", "side.collect_findings_projection"),
+    "diff-safety": ("round.diff_l15", "B", "round.projection"),
+    "a-cross": ("round.collect_product_failures", "A", "round.collect_product_failures"),
+    "t7-b": ("round.collect_product_failures", "B", "round.collect_product_failures"),
+}
+
+
+def _r11_01_rows(scenario, timing, kind):
+    point, side, catcher = _R11_01_POINTS[scenario]
+    rows = []
+    if scenario in {"diff-safety", "t7-b"}:
+        rows += [_xcollect(G, "B", attempt=1), _xcollect(G, "B", attempt=2)]
+    finding = _xfind(point, side)
+    catcher_side = "B" if catcher.startswith("side.") else None
+    if catcher == "round.projection":
+        fault = _xf(kind, catcher, "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", r=1)
+    elif catcher == "round.collect_product_failures":
+        fault = _xcompare(kind, catcher)
+    else:
+        fault = _xf(kind, catcher, "HARNESS_COMPARATOR_ERROR", "none", "run_only", r=1, s=catcher_side)
+    rows += [finding, fault] if timing == "after" else [fault, finding]
+    if scenario in {"side-product", "side-safety"}:
+        rows.append(_xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B"))
+    return rows
+
+
+@pytest.mark.parametrize("kind", [K, S])
+@pytest.mark.parametrize("timing", ["before", "after"])
+@pytest.mark.parametrize("scenario", sorted(_R11_01_POINTS))
+def test_r11_01_trusted_source_survives_interrupt_around_fail_registration(
+    tmp_path, monkeypatch, scenario, timing, kind,
+):
+    """R11-01／第 11 輪裁決結構規則二：可信來源的 FAIL 事件入冊前（before）或入冊後、來源列追加前
+    （after）收到 K／S。原物件先進原始中斷清單；修補流程由已保存的來源補登，同一來源不重複入冊；
+    最終依 I5b 為 FAIL，reason 是該中斷（K→ABORTED、S→SUITE_INFRA_ERROR）；重拋原物件；報告寫出且自洽。
+    五個情境：單側產品 FAIL、單側 safety、diff safety、A 側跨側差異、比較區 T7 列（B）。
+    """
+    env = _r11_01_env(tmp_path, monkeypatch, scenario)
+    point, side, _catcher = _R11_01_POINTS[scenario]
+    injected, _type = _differential_exception(kind)
+    state = _inject_t6_fault(monkeypatch, "emit" if timing == "before" else "emit_after", point, injected,
+                             round_number=1, side_label=side)
+    captured = _capture_run_state(monkeypatch)
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    _run_expecting(tmp_path, env, injected)
+    assert state["injected"]
+    report = _read_out_report(tmp_path)
+    expected = _assert_public_events_match_oracle(report, _oracle_rows(_r11_01_rows(scenario, timing, kind)), _ONE)
+    assert expected[:2] == ("FAIL", "HARNESS_ABORTED" if kind == K else "HARNESS_SUITE_INFRA_ERROR")
+    assert report["product_failures"] or report["safety_findings"]
+    _assert_sources_backed_by_fail_events(report)
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
+
+
+_INTERRUPT_ORDER_SCENARIOS = (
+    # R11-05 的錯誤金標更正（裁決）：收尾段捕捉 K，入冊 K 時再被 S 打斷。改前預期只記 S 並重拋 S；
+    # 改後預期重拋 K（最早的原物件），K、S 都在報告中（K 由共同出口補記，kind=exception_backfill）。
+    _scenario("finish-fault-recording-interrupted-then-common-exit-repairs", [
+        _xf(S, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xrelease("A"),
+        _xbackfill(K, "side.finish_owned", r=1, s="A", order=(0, 1)),
+    ], [("value", "release-false", "A", 1), ("t6", "emit", "side.release_result", K, 1, "A"),
+        ("t6", "record", "side.finish_owned", S, 1, "A")], rethrow=1),
+    _scenario("finish-k-recording-interrupted-by-k2", [
+        _xf(K, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xbackfill(K, "side.finish_owned", r=1, s="A", order=(0, 1)),
+    ], [("t6", "observation", "side.release_result", K, 1, "A"), ("t6", "record", "side.finish_owned", K, 1, "A")],
+        rethrow=0),
+    _scenario("finish-k-recording-interrupted-by-k2-with-b-fail", [
+        "B_FINDINGS",
+        _xf(K, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="B"),
+        _xbackfill(K, "side.finish_owned", r=1, s="B", order=("FINDINGS", 1)),
+    ], [("t6", "observation", "side.release_result", K, 1, "B"), ("t6", "record", "side.finish_owned", K, 1, "B")],
+        prestate="F", rethrow=0),
+    _scenario("finish-s-recording-interrupted-by-k", [
+        _xf(K, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xbackfill(S, "side.finish_owned", r=1, s="A", order=(0, 1)),
+    ], [("t6", "observation", "side.release_result", S, 1, "A"), ("t6", "record", "side.finish_owned", K, 1, "A")],
+        rethrow=0),
+    _scenario("dependency-k-recording-interrupted-by-s", [
+        _xf(S, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="A", kind="derived", cause=1),
+        _xbackfill(K, "side.cleanup", r=1, s="A", order=(0, 1)),
+    ], [("dep", "dut.cleanup_instance", K, 1, "A", None), ("t6", "record", "side.cleanup", S, 1, "A")],
+        rethrow=0),
+    _scenario("report-k-recording-interrupted-by-k2", [
+        _xcomb("PASS"),
+        _xbackfill(K, "run.report_build", order=(1, 1)),
+        _xbackfill(K, "run.report_build", order=(1, 2)),
+    ], [("dep", "report.build", K, None, None, None), ("t6", "record", "run.report_build", K, None, None)],
+        rethrow=0),
+    _scenario("common-exit-k-recording-interrupted-by-s", [
+        _xcomb("PASS"),
+        _xv("run.output_inventory_incomplete", "HARNESS_SUITE_INFRA_ERROR", stop="none", use="run_only",
+            kind="derived"),
+        _xbackfill(K, "run.common_exit", order=(1, 1)),
+        _xbackfill(S, "run.common_exit", order=(1, 2)),
+    ], [("value", "inventory", None, None), ("t6", "emit", "run.output_inventory", K, None, None),
+        ("t6", "record", "run.common_exit", S, None, None)], rethrow=1),
+)
+
+
+@pytest.mark.parametrize("scenario", _INTERRUPT_ORDER_SCENARIOS)
+def test_r11_05_first_interrupt_survives_interrupted_recording(tmp_path, monkeypatch, scenario):
+    """R11-05／結構規則一：每個會處理 K／S 的 except 第一個敘述就把原物件追加到原始中斷清單；
+    原物件的入冊再被 K／S 打斷時，共同出口依清單補記 ``kind="exception_backfill"`` 事件。
+
+    斷言：重拋原始中斷清單中最早的原物件；兩個中斷都在報告 events 中；補記事件可辨認；任何「最早的
+    非一般例外」語意（重拋、decision 的勝出與 FAIL reason 事件）都依原始發生順序，而不是補記的 seq。
+    報告的公開 events 無法逐一表達補記事件的原始位置（Q5 不新增鍵）：補記事件以 kind 標示、seq 排在
+    後面；decision 的 winner_seq／reason_seq 依原始順序指向補記事件，以此看出原始順序。
+    涵蓋 K→S（收尾段、依賴邊界、共同出口）、K→K（收尾段、報告 catch）、S→K，以及同輪已有 B FAIL 時
+    FAIL reason 取原始較早的 K。
+    """
+    _run_scenario(tmp_path, monkeypatch, scenario)
+
+
+def test_r11_05_backfilled_first_interrupt_wins_over_later_recorded_interrupt(tmp_path, monkeypatch):
+    """編排者條件 2：K 的入冊被打斷、K′ 正常入冊、K 由共同出口補記之後，發生順序以原始中斷清單為準。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    first = KeyboardInterrupt(_SECRET_MESSAGE)
+    second = KeyboardInterrupt("second interrupt")
+    _inject_t6_fault(monkeypatch, "observation", "side.release_result", first, round_number=1, side_label="B")
+    _inject_t6_fault(monkeypatch, "record", "side.finish_owned", second, round_number=1, side_label="B")
+    captured = _capture_run_state(monkeypatch)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is first
+    report = _read_out_report(tmp_path)
+    journal = captured["state"].journal
+    assert [item[0] for item in journal.interrupts] == [first, second]
+    by_object = {id(exc): seq for seq, exc in journal.non_general}
+    first_event = next(event for event in report["events"] if event["seq"] == by_object[id(first)])
+    second_event = next(event for event in report["events"] if event["seq"] == by_object[id(second)])
+    assert first_event["kind"] == "exception_backfill" and second_event["kind"] == "exception"
+    assert first_event["seq"] > second_event["seq"]
+    # FAIL 輪的 reason 事件與 decision 都取原始較早的 K，而不是 seq 較早的 K′。
+    assert (report["verdict"], report["reason_code"]) == ("FAIL", "HARNESS_ABORTED")
+    assert report["decision"]["reason_seq"] == first_event["seq"]
+
+
+@pytest.mark.parametrize("scenario", sorted(_R11_01_POINTS))
+def test_r11_01_double_interrupt_keeps_report_consistent(tmp_path, monkeypatch, scenario):
+    """結構規則二的自洽性：FAIL 事件入冊前收到 K，修補時的補登入冊又收到 S；兩次都沒有入冊 FAIL，
+    因此來源列也不得出現（先入冊事件、再登記來源）。重拋 K；K、S 都在報告中。"""
+    env = _r11_01_env(tmp_path, monkeypatch, scenario)
+    point, side, _catcher = _R11_01_POINTS[scenario]
+    first, _ = _differential_exception(K)
+    second, _ = _differential_exception(S)
+    # 後安裝者先觸發：第 1 次入冊拋 K，修補時的第 2 次入冊拋 S。
+    _inject_t6_fault(monkeypatch, "emit", point, second, round_number=1, side_label=side)
+    _inject_t6_fault(monkeypatch, "emit", point, first, round_number=1, side_label=side)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is first
+    report = _read_out_report(tmp_path)
+    _assert_sources_backed_by_fail_events(report)
+    types = [event["exception_type"] for event in report["events"] if event["kind"] in {"exception",
+                                                                                         "exception_backfill"}]
+    assert "KeyboardInterrupt" in types and "SystemExit" in types
+    assert report["verdict"] != "PASS"
+
+
+@pytest.mark.parametrize("target", ["emit-candidate", "register-helper"])
+@pytest.mark.parametrize("scenario", sorted(_R11_01_POINTS))
+def test_model_outside_safety_net_general_error_in_trusted_base_never_passes(
+    tmp_path, monkeypatch, scenario, target,
+):
+    """模型外的安全網（2026-12-03 第 11 輪裁決第 1 項）：可信基底內的一般例外（G）視為 T6 的 bug，
+    不列入故障模型；即使發生，最終也不得判 PASS，且報告要寫出。只斷言這兩件事，不斷言 FAIL 是否保住。
+    包含 terra R11-01 的 G 注入情境（FAIL 候選入冊拋 RuntimeError）。"""
+    env = _r11_01_env(tmp_path, monkeypatch, scenario)
+    point, side, _catcher = _R11_01_POINTS[scenario]
+    injected = RuntimeError(_SECRET_MESSAGE)
+    if target == "emit-candidate":
+        state = _inject_t6_fault(monkeypatch, "emit", point, injected, round_number=1, side_label=side)
+    else:
+        name = "_register_safety_finding" if scenario in {"side-safety", "diff-safety"} else "_register_product_failure"
+        original = getattr(ab_runner, name)
+        state = {"injected": False}
+
+        def broken(*args, **kwargs):
+            if not state["injected"]:
+                state["injected"] = True
+                raise injected
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, name, broken)
+    result = _run(tmp_path, env)
+    assert state["injected"]
+    assert (tmp_path / "out" / "ab-report.json").is_file()
+    assert result.verdict != "PASS"
+    assert _read_out_report(tmp_path)["verdict"] != "PASS"
+
+
+# ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
+
+_R11_02_SENTINEL = "/r11-leak-root/operator/.config/secret --password=r11-leak-sentinel"
+# 已知來源（2026-12-03「T6-1 第 11 輪」裁決第 2 項）：T5B SuiteRun.notes、T3 verify_frozen 違規字串。
+_R11_02_KNOWN_PREFIXES = (
+    "run_side:",
+    "endpoints.json write failed:",
+    "required cases invalid:",
+    "trusted pair map invalid:",
+)
+_R11_02_NOTE_PATH = re.compile(r"^\$\.(notes|sides\[\d+\]\.notes|rounds\[\d+\]\.notes)\[\d+\]$")
+
+
+def _sentinel_occurrences(value, path="$"):
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found += _sentinel_occurrences(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += _sentinel_occurrences(item, f"{path}[{index}]")
+    elif isinstance(value, str) and "r11-leak" in value:
+        found.append((path, value))
+    return found
+
+
+def _r11_02_scenarios():
+    def boundary(monkeypatch, env):
+        _inject_exception_at(monkeypatch, env, "diff.diff_l15", RuntimeError(_R11_02_SENTINEL), round_number=1)
+        return {}
+
+    def boundary_release(monkeypatch, env):
+        _inject_exception_at(monkeypatch, env, "release.snapshot_from_endpoints",
+                             HarnessError("HARNESS_RELEASE_UNCONFIRMED", _R11_02_SENTINEL),
+                             round_number=1, side_label="A")
+        return {}
+
+    def run_side_internal(monkeypatch, env):
+        from tools.stage3.suites import l15_functest
+
+        original = l15_functest.run
+
+        def broken(*args, **kwargs):
+            if args[1].label == "B":
+                raise RuntimeError(_R11_02_SENTINEL)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(l15_functest, "run", broken)
+        return {}
+
+    def endpoints_write(monkeypatch, env):
+        original = suites._write_json
+
+        def broken(path, *args, **kwargs):
+            if Path(path).name == suites.REPORT_ENDPOINTS and Path(path).parent.parent.name == "r1-B":
+                raise OSError(_R11_02_SENTINEL)
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(suites, "_write_json", broken)
+        return {}
+
+    def required_cases_invalid(monkeypatch, env):
+        original = ab_manifest.verify_case_coverage
+
+        def broken(*args, **kwargs):
+            context = ab_runner._current_event_context()
+            if context is not None and context[2] == "side.verify_frozen" and context[1] == "B":
+                raise HarnessError("HARNESS_MANIFEST_INVALID", _R11_02_SENTINEL)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_manifest, "verify_case_coverage", broken)
+        return {}
+
+    def trusted_pair_invalid(monkeypatch, env):
+        original = ab_manifest.load_manifest
+        monkeypatch.setattr(ab_manifest, "load_manifest", lambda *args, **kwargs: replace(
+            original(*args, **kwargs), exit_item_id="S3-L15-RELEASE-AB-WINDOWS"))
+
+        def broken(*_args, **_kwargs):
+            raise HarnessError("HARNESS_MANIFEST_INVALID", _R11_02_SENTINEL)
+
+        monkeypatch.setattr(ab_manifest, "_validate_windows_l15_transport", broken)
+        return {"trusted_pair_map": {}}
+
+    return (("boundary-comparator", boundary), ("boundary-release", boundary_release),
+            ("t5b-run-side", run_side_internal), ("t5b-endpoints-write", endpoints_write),
+            ("t3-required-cases", required_cases_invalid), ("t3-trusted-pair", trusted_pair_invalid))
+
+
+def test_r11_02_dependency_returned_exception_text_is_pinned_to_known_sources(tmp_path, monkeypatch):
+    """R11-02 已知缺口（2026-12-03「T6-1 第 11 輪」裁決第 2 項；來源端由排在 T6-1 之後的 T5B／T3 小 PR 修）。
+
+    以帶絕對路徑與假密碼的哨兵，從兩種路徑注入：穿越 T6 邊界的例外（比較器、release snapshot），以及
+    依賴自己捕捉後放進正常回傳的文字（T5B run_side 內部例外、endpoints 寫入失敗；T3 verify_frozen 的
+    required cases 與 trusted pair map detail）。掃描整份報告 JSON，以 JSON 路徑加字串開頭記錄每一處：
+    - T6 自己產生的欄位都不得有哨兵；
+    - 哨兵只容許出現在 notes（頂層、側別、輪），且字串開頭必須是兩個已知來源的四個開頭之一；
+    - 四個開頭現在都確實帶有哨兵（釘住現狀；來源端修好後這支測試會紅，提醒更新）。
+    不整批略過任何欄位：每一處都逐一比對路徑與開頭。
+    """
+    observed_prefixes = set()
+    for name, install in _r11_02_scenarios():
+        with monkeypatch.context() as patch:
+            cell = tmp_path / name
+            cell.mkdir()
+            env = _env(cell)
+            kwargs = install(patch, env)
+            result = _run(cell, env, out_dir=cell / "out", **kwargs)
+            report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
+        for path, text in _sentinel_occurrences(report):
+            prefix = next((item for item in _R11_02_KNOWN_PREFIXES if text.startswith(item)), None)
+            assert prefix is not None and _R11_02_NOTE_PATH.match(path), (name, path, text[:60])
+            observed_prefixes.add(prefix)
+    assert observed_prefixes == set(_R11_02_KNOWN_PREFIXES), observed_prefixes
 
 
 _DIFFERENTIAL_HARNESS_RULES = (
