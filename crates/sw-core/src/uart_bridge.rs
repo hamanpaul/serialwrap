@@ -316,6 +316,11 @@ struct RxWindow {
     total_bytes: u64,
     last_rx_mono: Mono,
     watermark: (u64, u64),
+    /// 最近一次重設 prompt evidence 時的絕對 RX 字元 offset。
+    prompt_evidence_barrier_offset: u64,
+    /// 測試接管 epoch 後，讓同一 fake reader 的後續 RX 使用新 epoch。
+    #[cfg(feature = "test-fakes")]
+    test_epoch_override: Option<u64>,
     /// 最近 append 到視窗中的 RX WAL 序號。
     last_wal_seq: u64,
     revision: u64,
@@ -563,6 +568,8 @@ pub struct RxShared {
     /// 測試交錯：snapshot wait 確認逾時後、呼叫端收回結果前暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_deadline_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "test-fakes")]
+    regex_wait_enter_hook: Mutex<Option<SnapshotWaitEnterHook>>,
     /// 測試交錯：期限已到、deadline snapshot 尚未取得 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_before_deadline_snapshot_hook: Mutex<Option<SnapshotWaitDeadlineHook>>,
@@ -856,6 +863,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             snapshot_wait_deadline_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            regex_wait_enter_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             snapshot_wait_before_deadline_snapshot_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             timeout_rescue_decision_hook: Mutex::new(None),
@@ -914,6 +923,9 @@ impl RxShared {
         state.prompt_revision = state.prompt_revision.saturating_add(1);
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.prompt_evidence = None;
+        window.prompt_evidence_barrier_offset = window
+            .trimmed
+            .saturating_add(window.text.chars().count() as u64);
         window.revision = window.revision.saturating_add(1);
         drop(window);
         drop(state);
@@ -943,6 +955,7 @@ impl RxShared {
         window.epoch_start = end_offset;
         window.watermark.0 = epoch;
         window.prompt_evidence = None;
+        window.prompt_evidence_barrier_offset = end_offset;
         window.revision = window.revision.saturating_add(1);
         let now = window.last_rx_mono;
         settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
@@ -954,6 +967,8 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn activate_epoch_for_test(self: &Arc<Self>, epoch: u64) {
         self.activate_epoch(epoch);
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.test_epoch_override = Some(epoch);
     }
 
     /// human line submit 的在途 guard；實際成功排入 TX writer 後才更新 submit 起點計數。
@@ -2002,6 +2017,14 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
+    #[cfg(feature = "test-fakes")]
+    pub fn set_regex_wait_enter_hook_for_test(&self, hook: Option<SnapshotWaitEnterHook>) {
+        *self
+            .regex_wait_enter_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
     pub fn set_password_prompt_matcher(
         &self,
         password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
@@ -2721,6 +2744,8 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         let prompt_regex = self.actor_dispatch_gate.prompt_regex();
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(feature = "test-fakes")]
+        let epoch = window.test_epoch_override.unwrap_or(epoch);
         if human.active_rx_epoch.is_none()
             && human
                 .active_rx
@@ -2829,6 +2854,7 @@ impl RxShared {
             .saturating_add(window.text.chars().count() as u64);
         window.text.clear();
         window.prompt_evidence = None;
+        window.prompt_evidence_barrier_offset = window.trimmed;
         window.clear_rx_events();
         window.revision = window.revision.saturating_add(1);
         drop(window);
@@ -2852,6 +2878,9 @@ impl RxShared {
         let prompt_revision = state.prompt_revision;
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.prompt_evidence = None;
+        window.prompt_evidence_barrier_offset = window
+            .trimmed
+            .saturating_add(window.text.chars().count() as u64);
         let probe_output = (before_probe_offset >= window.trimmed)
             .then(|| window.text_from(before_probe_offset).to_string());
         let Some(probe_output) = probe_output else {
@@ -2954,8 +2983,9 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
         let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        snapshot_from_window(&window, from, &human)
+        snapshot_from_window(&window, from, &human, active_prompt_regex)
     }
 
     #[cfg(feature = "test-fakes")]
@@ -2966,6 +2996,18 @@ impl RxShared {
             .prompt_evidence
             .as_ref()
             .map(|evidence| evidence.literal.clone())
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn clear_prompt_evidence_for_test(&self) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.prompt_evidence = None;
+        window.prompt_evidence_barrier_offset = window
+            .trimmed
+            .saturating_add(window.text.chars().count() as u64);
+        window.revision = window.revision.saturating_add(1);
+        drop(window);
+        self.wake_all();
     }
 
     /// 回傳最近可信 human TX 世代、其 TX 前 RX offset 與目前 raw 輸入是否仍是半行。
@@ -3517,6 +3559,7 @@ impl RxShared {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if clock.mono_ns() >= deadline {
                 drop(window);
@@ -3534,7 +3577,7 @@ impl RxShared {
                 drop(next);
                 continue;
             }
-            let snapshot = snapshot_from_window(&window, from, &human);
+            let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex);
             let revision = window.revision;
             drop(window);
             drop(human);
@@ -3658,6 +3701,7 @@ impl RxShared {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             snapshot_from_window_at(
                 &window,
@@ -3666,6 +3710,7 @@ impl RxShared {
                 human_tx_before,
                 watermark_before,
                 &human,
+                active_prompt_regex,
             )
         };
         #[cfg(feature = "test-fakes")]
@@ -3732,6 +3777,16 @@ impl RxShared {
         let deadline = clock.mono_ns().saturating_add(timeout_ns);
         if clock.mono_ns() >= deadline {
             return None;
+        }
+
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = self
+            .regex_wait_enter_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            hook();
         }
 
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -3829,16 +3884,34 @@ pub struct RxMatch {
     pub rx_seq: u64,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotPromptRegex(pub(crate) Option<Arc<sw_proto::pyre::PyRegex>>);
+
+impl std::fmt::Debug for SnapshotPromptRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SnapshotPromptRegex")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RxSnapshot {
     /// 此 snapshot 實際保留文字的絕對起點。
     pub base: u64,
     /// `from` 前同一 epoch 且可證明真實行首的 raw 前綴；`None` 表示起點行首無法證明。
     pub line_prefix_before_from: Option<String>,
+    /// 行首前綴在最近一次 evidence 重設後收到，可用於與命令 echo 互證學習。
+    pub line_prefix_fresh_for_evidence: bool,
     /// 已解碼的 RX 文字。
     pub text: String,
     /// 同一把鎖下讀取的 `(epoch, rx_seq)`。
     pub watermark: (u64, u64),
+    /// 同一把鎖下目前生效的 RX window epoch；逾時 snapshot 的 `watermark` 為事件時間點，
+    /// 此欄反映建立 snapshot 當下是否已切換至較新 epoch。
+    pub(crate) active_epoch: u64,
+    /// 同一把鎖下目前生效的 profile prompt regex，供過期逾時快照依當下 profile 判定。
+    pub(crate) active_prompt_regex: SnapshotPromptRegex,
     /// 同一個 RX watermark 下的 human TX 狀態。
     pub human_tx_state: HumanTxState,
     /// 同一個 RX watermark 下的單調 human submit 開始計數。
@@ -3887,12 +3960,20 @@ pub struct CommandTxBoundary {
     pub human_tx_state: HumanTxState,
     /// command OS submit 起點當下的 human submit 開始計數。
     pub human_submit_start_count: u64,
+    /// command OS submit 起點的 human writer 在途數。
+    pub human_in_flight: usize,
+    /// command OS submit 起點是否已有尚未完成 observer 登錄的 submit。
+    pub tx_submit_pending: bool,
     /// command TX 前 RX watermark，供 deadline settlement 作為無後續事件時的基線。
     pub watermark: (u64, u64),
     /// 與 RX 字元 offset、watermark 同一臨界區讀取的 WAL capture 起點。
     pub last_wal_seq: u64,
     /// command TX 前的 profile revision；profile 切換後舊 evaluator 不可完成。
     pub prompt_revision: u64,
+    /// command TX 前凍結的真實行首來源；後續 clear／epoch 變更不可重建它。
+    pub line_prefix_before_from: Option<String>,
+    /// 命令 TX 前的行首前綴是否比最近一次 evidence 重設更新。
+    pub line_prefix_fresh_for_evidence: bool,
 }
 
 struct TxSubmitPendingGuard<'a> {
@@ -3982,24 +4063,35 @@ fn snapshot_from_window(
     window: &RxWindow,
     from: u64,
     human: &ActorDispatchGateState,
+    active_prompt_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
 ) -> RxSnapshot {
     let base = from.max(window.trimmed);
     let watermark = window.watermark;
     let prompt_revision = human.prompt_revision;
+    let line_prefix_before_from = snapshot_line_prefix_before_from(
+        window,
+        from,
+        watermark,
+        prompt_revision,
+    );
     RxSnapshot {
         base,
-        line_prefix_before_from: proven_line_prefix_before_from(
-            window,
-            from,
-            watermark.0,
-        ),
+        line_prefix_fresh_for_evidence: line_prefix_before_from.is_some()
+            && snapshot_line_prefix_fresh_for_evidence(
+                window,
+                from,
+                line_prefix_before_from.as_deref(),
+            ),
+        line_prefix_before_from,
         text: window.text_from(base).to_string(),
         watermark,
+        active_epoch: window.watermark.0,
+        active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state(human, window.watermark.0),
         human_submit_start_count: human.human_submit_start_count,
         human_in_flight: human.human_in_flight,
         tx_submit_pending: window.tx_submit_pending,
-        trimmed_before_from: base > from,
+        trimmed_before_from: base > from || window.trimmed > from,
         revision: window.revision,
         prompt_revision,
         prompt_evidence: snapshot_prompt_evidence(window, watermark, prompt_revision),
@@ -4013,6 +4105,7 @@ fn snapshot_from_window_at(
     human_tx_before: HumanTxState,
     watermark_before: (u64, u64),
     human: &ActorDispatchGateState,
+    active_prompt_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
 ) -> RxSnapshot {
     let events: Vec<_> = window
         .rx_events
@@ -4039,16 +4132,30 @@ fn snapshot_from_window_at(
         .map(|event| event.watermark)
         .unwrap_or(watermark_before);
     let prompt_revision = human.prompt_revision;
+    let line_prefix_before_from = snapshot_line_prefix_before_from(
+        window,
+        from,
+        watermark,
+        prompt_revision,
+    );
     RxSnapshot {
         base,
-        line_prefix_before_from: proven_line_prefix_before_from(window, from, watermark.0),
+        line_prefix_fresh_for_evidence: line_prefix_before_from.is_some()
+            && snapshot_line_prefix_fresh_for_evidence(
+                window,
+                from,
+                line_prefix_before_from.as_deref(),
+            ),
+        line_prefix_before_from,
         text,
         watermark,
+        active_epoch: window.watermark.0,
+        active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state_for_epoch(human_tx_state, window.watermark.0),
         human_submit_start_count: human.human_submit_start_count,
         human_in_flight: human.human_in_flight,
         tx_submit_pending: window.tx_submit_pending || window.completion_tx_submit_crossed_deadline,
-        trimmed_before_from: base > from,
+        trimmed_before_from: base > from || window.trimmed > from,
         revision: window.revision,
         prompt_revision,
         prompt_evidence: snapshot_prompt_evidence(window, watermark, prompt_revision),
@@ -4058,9 +4165,10 @@ fn snapshot_from_window_at(
 fn proven_line_prefix_before_from(
     window: &RxWindow,
     from: u64,
-    epoch: u64,
+    watermark: (u64, u64),
+    prompt_revision: u64,
 ) -> Option<String> {
-    if window.watermark.0 != epoch || from < window.trimmed {
+    if window.watermark.0 != watermark.0 || from < window.trimmed {
         return None;
     }
     let end = window
@@ -4076,22 +4184,107 @@ fn proven_line_prefix_before_from(
         .nth(relative_chars)
         .map_or(window.text.len(), |(index, _)| index);
     let before = &window.text[..before_end];
-    let (line_start_bytes, line_start) =
-        if let Some(newline) = before.rfind('\n') {
-            let start_bytes = newline.saturating_add(1);
-            let start = window
-                .trimmed
-                .saturating_add(before[..start_bytes].chars().count() as u64);
-            (start_bytes, start)
-        } else if window.trimmed == from {
-            (0, window.trimmed)
-        } else {
-            return None;
-        };
-    if line_start < window.epoch_start {
+    if let Some(newline) = before.rfind('\n') {
+        let line_start_bytes = newline.saturating_add(1);
+        let line_start = window
+            .trimmed
+            .saturating_add(before[..line_start_bytes].chars().count() as u64);
+        return (line_start >= window.epoch_start)
+            .then(|| before[line_start_bytes..].to_string());
+    }
+
+    // A prompt that ends exactly at the command TX cursor is a proven line prefix only when
+    // the prompt was independently authenticated and its full literal still occupies that
+    // position. Cursor/window offset equality alone cannot establish a line start after clear
+    // or trim.
+    let evidence = window.prompt_evidence.as_ref()?;
+    if evidence.watermark.0 != watermark.0
+        || evidence.watermark.1 > watermark.1
+        || evidence.prompt_revision != prompt_revision
+    {
         return None;
     }
-    Some(before[line_start_bytes..].to_string())
+    let evidence_chars = evidence.literal.chars().count();
+    let line_start = from.checked_sub(u64::try_from(evidence_chars).ok()?)?;
+    if line_start < window.trimmed || line_start < window.epoch_start {
+        return None;
+    }
+    let line_start_relative = usize::try_from(line_start.saturating_sub(window.trimmed)).ok()?;
+    let from_relative = relative_chars;
+    if line_start_relative > from_relative {
+        return None;
+    }
+    if line_start_relative == 0 {
+        if line_start != window.epoch_start {
+            return None;
+        }
+    } else {
+        let before_literal = window.text.char_indices().nth(line_start_relative - 1)?;
+        if before_literal.1 != '\n' {
+            return None;
+        }
+    }
+    let literal_start_byte = window
+        .text
+        .char_indices()
+        .nth(line_start_relative)
+        .map_or(window.text.len(), |(index, _)| index);
+    let literal_end_byte = window
+        .text
+        .char_indices()
+        .nth(from_relative)
+        .map_or(window.text.len(), |(index, _)| index);
+    (window.text[literal_start_byte..literal_end_byte] == evidence.literal)
+        .then(|| evidence.literal.clone())
+}
+
+fn snapshot_line_prefix_before_from(
+    window: &RxWindow,
+    from: u64,
+    watermark: (u64, u64),
+    prompt_revision: u64,
+) -> Option<String> {
+    if let Some((_, boundary)) = window
+        .command_tx_boundary
+        .as_ref()
+        .filter(|(_, boundary)| boundary.rx_offset == from)
+    {
+        let prefix = boundary.line_prefix_before_from.as_ref()?;
+        let prefix_start = from.saturating_sub(prefix.chars().count() as u64);
+        return (prefix_start >= window.trimmed).then(|| prefix.clone());
+    }
+
+    proven_line_prefix_before_from(window, from, watermark, prompt_revision)
+}
+
+fn snapshot_line_prefix_fresh_for_evidence(
+    window: &RxWindow,
+    from: u64,
+    line_prefix_before_from: Option<&str>,
+) -> bool {
+    if let Some((_, boundary)) = window
+        .command_tx_boundary
+        .as_ref()
+        .filter(|(_, boundary)| boundary.rx_offset == from)
+    {
+        return boundary.line_prefix_fresh_for_evidence;
+    }
+
+    line_prefix_fresh_after_barrier(window, from, line_prefix_before_from)
+}
+
+fn line_prefix_fresh_after_barrier(
+    window: &RxWindow,
+    from: u64,
+    line_prefix_before_from: Option<&str>,
+) -> bool {
+    let Some(prefix) = line_prefix_before_from else {
+        return false;
+    };
+    let Some(prefix_start) = from.checked_sub(prefix.chars().count() as u64) else {
+        return false;
+    };
+    prefix_start >= window.prompt_evidence_barrier_offset
 }
 
 fn snapshot_prompt_evidence(
@@ -4207,15 +4400,31 @@ fn human_tx_state_for_epoch(mut state: HumanTxState, rx_epoch: u64) -> HumanTxSt
 
 fn command_boundary(human: &ActorDispatchGateState, window: &RxWindow) -> CommandTxBoundary {
     let human_tx_state = human_tx_state(human, window.watermark.0);
+    let rx_offset = window
+        .trimmed
+        .saturating_add(window.text.chars().count() as u64);
+    let line_prefix_before_from = proven_line_prefix_before_from(
+        window,
+        rx_offset,
+        window.watermark,
+        human.prompt_revision,
+    );
+    let line_prefix_fresh_for_evidence = line_prefix_fresh_after_barrier(
+        window,
+        rx_offset,
+        line_prefix_before_from.as_deref(),
+    );
     CommandTxBoundary {
-        rx_offset: window
-            .trimmed
-            .saturating_add(window.text.chars().count() as u64),
+        rx_offset,
         human_tx_state,
         human_submit_start_count: human.human_submit_start_count,
+        human_in_flight: human.human_in_flight,
+        tx_submit_pending: window.tx_submit_pending || window.completion_tx_submit_crossed_deadline,
         watermark: window.watermark,
         last_wal_seq: window.last_wal_seq,
         prompt_revision: human.prompt_revision,
+        line_prefix_before_from,
+        line_prefix_fresh_for_evidence,
     }
 }
 

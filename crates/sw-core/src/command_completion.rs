@@ -46,24 +46,37 @@ impl CompletionHumanContext {
         self.prefix_evidence_blocked |= pending_human;
         self
     }
+
+    pub(crate) fn permits_tx_boundary_echo_assumption(self) -> bool {
+        !self.cross_tx_prefix_blocked && !self.prefix_evidence_blocked
+    }
 }
 
 /// 以 snapshot 本身計算 echo、prompt 與 stdout 邊界，命中後不再讀取或搜尋較新的 RX。
 pub(crate) struct CompletionEvaluator<'a> {
     command: &'a str,
     prompt: &'a PyRegex,
-    prompt_pattern: &'a str,
+}
+
+struct ClassifiedSnapshot {
+    evaluation: Evaluation,
+    learned_prompt: Option<String>,
+    /// 分類路徑是否已依可證明行首剝除命令 echo；若為 true，外層不得再套用 TX 邊界假設二次剝除。
+    echo_stripped: bool,
+    /// stdout 開頭是否保留了未證明來源的命令樣式內容（無法分離 echo 與輸出）。
+    retained_unproven_command_like_prefix: bool,
 }
 
 impl<'a> CompletionEvaluator<'a> {
-    pub(crate) fn new(command: &'a str, prompt: &'a PyRegex, prompt_pattern: &'a str) -> Self {
-        Self {
-            command,
-            prompt,
-            prompt_pattern,
-        }
+    pub(crate) fn new(command: &'a str, prompt: &'a PyRegex) -> Self {
+        Self { command, prompt }
     }
 
+    pub(crate) fn prompt(&self) -> &'a PyRegex {
+        self.prompt
+    }
+
+    #[cfg(test)]
     pub(crate) fn evaluate_snapshot(
         &self,
         raw: &str,
@@ -73,8 +86,74 @@ impl<'a> CompletionEvaluator<'a> {
         trimmed_before_from: bool,
         line_prefix_before_from: Option<&str>,
     ) -> (Evaluation, Option<String>) {
+        self.evaluate_snapshot_with_tx_boundary_assumption(
+            raw,
+            human,
+            raw_half_line,
+            prompt_evidence,
+            trimmed_before_from,
+            line_prefix_before_from,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_snapshot_with_tx_boundary_assumption(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        trimmed_before_from: bool,
+        line_prefix_before_from: Option<&str>,
+        line_prefix_fresh_for_evidence: bool,
+        tx_boundary_echo_eligible: bool,
+    ) -> (Evaluation, Option<String>) {
+        let classified = self.evaluate_snapshot_classified(
+            raw,
+            human,
+            raw_half_line,
+            prompt_evidence,
+            trimmed_before_from,
+            line_prefix_before_from,
+            line_prefix_fresh_for_evidence,
+        );
+        let assume_echo = !classified.echo_stripped
+            && tx_boundary_echo_eligible
+            && raw_command_starts_complete_line(raw, self.command);
+        let evaluation = strip_assumed_tx_echo(classified.evaluation, self.command, assume_echo);
+        let evaluation = if classified.retained_unproven_command_like_prefix && !assume_echo {
+            match evaluation {
+                Evaluation::Complete { stdout } => Evaluation::Partial { stdout },
+                other => other,
+            }
+        } else {
+            evaluation
+        };
+        (evaluation, classified.learned_prompt)
+    }
+
+    /// 逾時快照因 epoch／profile 變更而過期無法提交時，依當下生效的 profile 判斷：
+    /// 若仍有「已證明行首來源的完整命令 echo（不含 TX 邊界假設）」與其後的 prompt 候選，
+    /// 回傳保留尾行的 Uncertain stdout 並抑制救援鍵；否則回傳 None，交由既有 recovery 處理。
+    pub(crate) fn stale_timeout_proven_candidate_stdout(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        line_prefix_before_from: Option<&str>,
+        line_prefix_fresh_for_evidence: bool,
+    ) -> Option<String> {
+        if raw_half_line {
+            return None;
+        }
         let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
         let wraps = WrapEvidence::from_raw(raw, &cleaned, &source_ranges);
+        if starts_with_multiwrapped_command(&cleaned, self.command, &wraps) {
+            return None;
+        }
         let raw_echo = find_command_echo(
             &cleaned,
             self.command,
@@ -83,12 +162,9 @@ impl<'a> CompletionEvaluator<'a> {
             &mut EchoSearchMetrics::default(),
         );
         let mut echo = raw_echo;
-        let mut echo_cleaned = cleaned.clone();
-        let mut may_observe_prefix = echo.as_ref().is_some_and(|echo| echo.line_start > 0)
-            && !human.prefix_evidence_blocked;
-        let mut allow_row_start_prefix = (!human.cross_tx_prefix_blocked
-            || echo.as_ref().is_some_and(|echo| echo.line_start > 0))
-            && !human.prefix_evidence_blocked;
+        let mut echo_cleaned = cleaned;
+        let mut echo_start_proven = false;
+        let mut may_observe_prefix = false;
         if echo.as_ref().is_some_and(|echo| echo.line_start == 0) {
             if let Some(prefix) = line_prefix_before_from {
                 let echo_raw = format!("{prefix}{raw}");
@@ -107,14 +183,126 @@ impl<'a> CompletionEvaluator<'a> {
                 if let Some(combined_echo) = combined_echo {
                     echo = Some(combined_echo);
                     echo_cleaned = combined_cleaned;
-                    may_observe_prefix =
-                        !human.cross_tx_prefix_blocked && !human.prefix_evidence_blocked;
-                    allow_row_start_prefix = may_observe_prefix;
+                    echo_start_proven = true;
+                    may_observe_prefix = !human.cross_tx_prefix_blocked
+                        && !human.prefix_evidence_blocked
+                        && (line_prefix_fresh_for_evidence || prompt_evidence.is_some());
                 }
             }
         }
+        if let Some(echo) = echo.as_ref() {
+            if echo.line_start > 0 {
+                echo_start_proven = true;
+                may_observe_prefix = !human.prefix_evidence_blocked;
+            }
+        }
+        if !echo_start_proven {
+            return None;
+        }
+        let echo = echo?;
+        let observed_literal = if may_observe_prefix {
+            echo.prompt_evidence
+        } else {
+            None
+        };
+        let observed_prompt = observed_literal
+            .and_then(|literal| validate_echo_prompt_prefix(literal, self.prompt));
+        let has_candidate = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
+            .is_some_and(|prompt| prompt.start >= echo.after_line)
+            || prompt_evidence_line_start_tail_range(&echo_cleaned, observed_prompt.as_deref())
+                .is_some_and(|prompt| prompt.start >= echo.after_line)
+            || regex_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                .is_some_and(|prompt| prompt.line.start >= echo.after_line)
+            || echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                .is_some_and(|prompt| prompt.start >= echo.after_line)
+            || short_prompt_suffix_range(&echo_cleaned, self.prompt)
+                .is_some_and(|prompt| prompt.start >= echo.after_line)
+            || prompt_evidence_suffix_range(&echo_cleaned, observed_prompt.as_deref())
+                .is_some_and(|prompt| prompt.start >= echo.after_line)
+            || prompt_evidence_suffix_range(&echo_cleaned, prompt_evidence)
+                .is_some_and(|prompt| prompt.start >= echo.after_line);
+        has_candidate.then(|| {
+            char_slice(&echo_cleaned, echo.after_line..echo_cleaned.chars().count())
+                .trim_matches('\n')
+                .to_string()
+        })
+    }
 
-        if !raw_half_line {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_snapshot_classified(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        trimmed_before_from: bool,
+        line_prefix_before_from: Option<&str>,
+        line_prefix_fresh_for_evidence: bool,
+    ) -> ClassifiedSnapshot {
+        let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
+        let wraps = WrapEvidence::from_raw(raw, &cleaned, &source_ranges);
+        let untrusted_multiwrapped_echo =
+            starts_with_multiwrapped_command(&cleaned, self.command, &wraps);
+        let raw_echo = (!untrusted_multiwrapped_echo)
+            .then(|| {
+                find_command_echo(
+                    &cleaned,
+                    self.command,
+                    self.prompt,
+                    &wraps,
+                    &mut EchoSearchMetrics::default(),
+                )
+            })
+            .flatten();
+        let mut echo = raw_echo;
+        let mut echo_cleaned = cleaned.clone();
+        let mut echo_start_proven = false;
+        let mut may_observe_prefix = false;
+        let mut allow_prefix_heuristic = false;
+        if echo.as_ref().is_some_and(|echo| echo.line_start == 0) {
+            if let Some(prefix) = line_prefix_before_from {
+                let echo_raw = format!("{prefix}{raw}");
+                let (combined_cleaned, combined_ranges) =
+                    clean_text_with_source_ranges(&echo_raw);
+                let combined_wraps =
+                    WrapEvidence::from_raw(&echo_raw, &combined_cleaned, &combined_ranges);
+                let combined_echo = find_command_echo(
+                    &combined_cleaned,
+                    self.command,
+                    self.prompt,
+                    &combined_wraps,
+                    &mut EchoSearchMetrics::default(),
+                )
+                .filter(|echo| echo.line_start == 0);
+                if let Some(combined_echo) = combined_echo {
+                    echo = Some(combined_echo);
+                    echo_cleaned = combined_cleaned;
+                    echo_start_proven = true;
+                    may_observe_prefix = !human.cross_tx_prefix_blocked
+                        && !human.prefix_evidence_blocked
+                        && (line_prefix_fresh_for_evidence || prompt_evidence.is_some());
+                    allow_prefix_heuristic =
+                        !human.cross_tx_prefix_blocked && !human.prefix_evidence_blocked;
+                }
+            }
+        }
+        if let Some(echo) = echo.as_ref() {
+            if echo.line_start > 0 {
+                echo_start_proven = true;
+                may_observe_prefix = !human.prefix_evidence_blocked;
+                allow_prefix_heuristic = !human.prefix_evidence_blocked;
+            } else if !echo_start_proven {
+                // A command at snapshot offset zero may be cropped output. It can support a
+                // completion heuristic, but cannot establish an echo boundary or evidence.
+                allow_prefix_heuristic =
+                    !human.cross_tx_prefix_blocked && !human.prefix_evidence_blocked;
+            }
+        }
+
+        if !raw_half_line
+            && (echo_start_proven
+                || (!human.cross_tx_prefix_blocked && !human.prefix_evidence_blocked))
+        {
             if let Some(echo) = echo {
                 let observed_literal = if may_observe_prefix {
                     echo.prompt_evidence
@@ -131,165 +319,248 @@ impl<'a> CompletionEvaluator<'a> {
                         .filter(|prompt| prompt.start >= echo.after_line);
                 let existing_range = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
                     .filter(|prompt| prompt.start >= echo.after_line);
-                let row_start_prompt_candidate = regex_tail_prompt_candidate_range(
-                    &echo_cleaned,
-                    self.prompt,
-                )
-                    .filter(|prompt| {
-                        if prompt.line.start < echo.after_line {
-                            return false;
-                        }
-                        let line = char_slice(&echo_cleaned, prompt.line.clone());
-                        !has_prompt_literal_before_suffix(&line, prompt_evidence)
-                            && !has_prompt_literal_before_suffix(
-                                &line,
-                                observed_prompt.as_deref(),
-                            )
-                    });
-                let row_start_prefix_boundary = row_start_prompt_candidate
-                    .as_ref()
-                    .filter(|_| allow_row_start_prefix)
-                    .filter(|prompt| prefix_prompt_is_complete(&echo_cleaned, prompt))
-                    .filter(|prompt| {
-                        echo_prefix_full_match_is_identified(
-                            &echo_cleaned,
-                            prompt,
-                            self.prompt_pattern,
-                            observed_prompt.as_deref(),
-                            prompt_evidence,
-                            trimmed_before_from,
-                            line_prefix_before_from,
-                        )
-                    })
-                    .map(|prompt| prompt.line.clone());
+                let tail_candidate = regex_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                    .filter(|prompt| prompt.line.start >= echo.after_line);
                 let short_line_prompt = (observed_prompt.is_none()).then(|| {
                     echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
                         prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
                     })
                 });
-                let Some(prompt) = existing_range
+                let exact_boundary = existing_range
                     .clone()
                     .or(observed_range.clone())
-                    .or(short_line_prompt.flatten())
-                    .or(row_start_prefix_boundary)
-                else {
-                    let has_candidate =
-                        row_start_prompt_candidate.is_some()
-                        || echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt).is_some()
-                        || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
-                        || prompt_evidence_suffix_range(
-                            &echo_cleaned,
-                            observed_prompt.as_deref(),
-                        )
-                            .is_some()
-                        || prompt_evidence_suffix_range(
-                            &echo_cleaned,
-                            prompt_evidence,
-                        )
-                        .is_some();
-                    if !has_candidate {
-                        return (Evaluation::Pending, None);
-                    }
-                    let stdout = char_slice(
-                        &echo_cleaned,
-                        echo.after_line..echo_cleaned.chars().count(),
-                    )
-                            .trim_matches('\n')
-                            .to_string();
-                    return (Evaluation::Uncertain { stdout }, None);
+                    .or(short_line_prompt.flatten());
+                let output_start = if echo_start_proven {
+                    echo.after_line
+                } else {
+                    0
                 };
-                let body = char_slice(&echo_cleaned, echo.after_line..prompt.start);
-                let learned_prompt = observed_range.and_then(|_| {
-                    observed_prompt.filter(|literal| prompt_evidence != Some(literal.as_str()))
-                });
-                return (
-                    Evaluation::Complete {
-                        stdout: strip_repeated_echo_compat(&body, self.command),
+                let required_rx_was_trimmed = trimmed_before_from;
+
+                if let Some(boundary) = exact_boundary {
+                    let body = char_slice(&echo_cleaned, output_start..boundary.start);
+                    let stdout = if echo_start_proven {
+                        strip_repeated_echo_compat(&body, self.command)
+                    } else {
+                        body.trim_matches('\n').to_string()
+                    };
+                    let learned_prompt = observed_range
+                        .filter(|observed| observed.start == boundary.start)
+                        .and_then(|_| {
+                            observed_prompt
+                                .filter(|literal| prompt_evidence != Some(literal.as_str()))
+                        });
+                    let evaluation = if required_rx_was_trimmed {
+                        Evaluation::Partial { stdout }
+                    } else {
+                        Evaluation::Complete { stdout }
+                    };
+                    return ClassifiedSnapshot {
+                        evaluation,
+                        learned_prompt,
+                        echo_stripped: echo_start_proven,
+                        retained_unproven_command_like_prefix: !echo_start_proven,
+                    };
+                }
+
+                if let Some(candidate) = tail_candidate {
+                    let body_start = output_start;
+                    let body_end = echo_cleaned.chars().count();
+                    if !prefix_prompt_is_complete(&echo_cleaned, &candidate) {
+                        return ClassifiedSnapshot {
+                            evaluation: Evaluation::Uncertain {
+                                stdout: char_slice(&echo_cleaned, body_start..body_end)
+                                    .trim_matches('\n')
+                                    .to_string(),
+                            },
+                            learned_prompt: None,
+                            echo_stripped: echo_start_proven,
+                            retained_unproven_command_like_prefix: false,
+                        };
+                    }
+                    if !allow_prefix_heuristic {
+                        return ClassifiedSnapshot {
+                            evaluation: Evaluation::Uncertain {
+                                stdout: char_slice(&echo_cleaned, body_start..body_end)
+                                    .trim_matches('\n')
+                                    .to_string(),
+                            },
+                            learned_prompt: None,
+                            echo_stripped: echo_start_proven,
+                            retained_unproven_command_like_prefix: false,
+                        };
+                    }
+
+                    let match_starts_line = candidate.matched.start == candidate.line.start;
+                    let stdout = if match_starts_line {
+                        let body = char_slice(&echo_cleaned, body_start..candidate.line.start);
+                        if echo_start_proven {
+                            strip_repeated_echo_compat(&body, self.command)
+                        } else {
+                            body.trim_matches('\n').to_string()
+                        }
+                    } else {
+                        let body = char_slice(&echo_cleaned, body_start..body_end);
+                        if echo_start_proven {
+                            strip_repeated_echo_compat(&body, self.command)
+                        } else {
+                            body.trim_matches('\n').to_string()
+                        }
+                    };
+                    let partial = required_rx_was_trimmed || !match_starts_line;
+                    let evaluation = if partial {
+                        Evaluation::Partial { stdout }
+                    } else {
+                        Evaluation::Complete { stdout }
+                    };
+                    return ClassifiedSnapshot {
+                        evaluation,
+                        learned_prompt: None,
+                        echo_stripped: echo_start_proven,
+                        retained_unproven_command_like_prefix: !echo_start_proven,
+                    };
+                }
+
+                let has_candidate = echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                    .is_some()
+                    || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
+                    || prompt_evidence_suffix_range(&echo_cleaned, observed_prompt.as_deref())
+                        .is_some()
+                    || prompt_evidence_suffix_range(&echo_cleaned, prompt_evidence).is_some();
+                if !has_candidate {
+                    return ClassifiedSnapshot {
+                        evaluation: Evaluation::Pending,
+                        learned_prompt: None,
+                        echo_stripped: false,
+                        retained_unproven_command_like_prefix: false,
+                    };
+                }
+                return ClassifiedSnapshot {
+                    evaluation: Evaluation::Uncertain {
+                        stdout: char_slice(
+                            &echo_cleaned,
+                            output_start..echo_cleaned.chars().count(),
+                        )
+                        .trim_matches('\n')
+                        .to_string(),
                     },
-                    learned_prompt,
-                );
+                    learned_prompt: None,
+                    echo_stripped: echo_start_proven,
+                    retained_unproven_command_like_prefix: false,
+                };
             }
         }
 
-        if human.cross_tx_prefix_blocked || raw_half_line {
+        if human.cross_tx_prefix_blocked || human.prefix_evidence_blocked || raw_half_line {
+            // human 否決完成；已知字面仍可獨立界定 stdout。
             let stdout = prompt_evidence_tail_range(&cleaned, prompt_evidence)
                 .map(|prompt| char_slice(&cleaned, 0..prompt.start).trim_matches('\n').to_string())
                 .unwrap_or_else(|| cleaned.clone());
-            return (Evaluation::Uncertain { stdout }, None);
+            return ClassifiedSnapshot {
+                evaluation: Evaluation::Uncertain { stdout },
+                learned_prompt: None,
+                echo_stripped: false,
+                retained_unproven_command_like_prefix: false,
+            };
         }
 
-        if let Some(prompt) = prompt_evidence_line_start_tail_range(&cleaned, prompt_evidence) {
+        let retained_unproven_command_like_prefix = untrusted_multiwrapped_echo
+            || starts_with_interrupted_command_echo(&cleaned, self.command);
+
+        if let Some(prompt) = prompt_evidence_tail_range(&cleaned, prompt_evidence) {
             let stdout = char_slice(&cleaned, 0..prompt.start)
                 .trim_matches('\n')
                 .to_string();
-            return if trimmed_before_from {
-                (Evaluation::Partial { stdout }, None)
+            let evaluation = if trimmed_before_from || retained_unproven_command_like_prefix {
+                Evaluation::Partial { stdout }
             } else {
-                (Evaluation::Complete { stdout }, None)
+                Evaluation::Complete { stdout }
+            };
+            return ClassifiedSnapshot {
+                evaluation,
+                learned_prompt: None,
+                echo_stripped: false,
+                retained_unproven_command_like_prefix,
             };
         }
 
         let regex_prompt = regex_tail_prompt_candidate_range(&cleaned, self.prompt);
-        let prefix_is_complete = regex_prompt
-            .as_ref()
-            .is_some_and(|prompt| prefix_prompt_is_complete(&cleaned, prompt));
-        match regex_prompt {
-            Some(_) if !prefix_is_complete => (
+        let evaluation = match regex_prompt {
+            Some(prompt) if !prefix_prompt_is_complete(&cleaned, &prompt) => {
                 Evaluation::Uncertain {
                     stdout: cleaned.trim_matches('\n').to_string(),
-                },
-                None,
-            ),
-            Some(prompt) if trimmed_before_from => (
-                Evaluation::Partial {
-                    stdout: char_slice(&cleaned, 0..prompt.line.start)
+                }
+            }
+            Some(prompt) => {
+                let match_starts_line = prompt.matched.start == prompt.line.start;
+                let stdout = if match_starts_line {
+                    char_slice(&cleaned, 0..prompt.line.start)
                         .trim_matches('\n')
-                        .to_string(),
-                },
-                None,
-            ),
-            Some(prompt) => (
-                Evaluation::Complete {
-                    stdout: char_slice(&cleaned, 0..prompt.line.start)
-                        .trim_matches('\n')
-                        .to_string(),
-                },
-                None,
-            ),
+                        .to_string()
+                } else {
+                    cleaned.trim_matches('\n').to_string()
+                };
+                if trimmed_before_from
+                    || !match_starts_line
+                    || retained_unproven_command_like_prefix
+                {
+                    Evaluation::Partial { stdout }
+                } else {
+                    Evaluation::Complete { stdout }
+                }
+            }
             None if short_prompt_suffix_range(&cleaned, self.prompt).is_some()
                 || prompt_evidence_suffix_range(&cleaned, prompt_evidence).is_some() =>
-            (
+            {
                 Evaluation::Uncertain {
                     stdout: cleaned.trim_matches('\n').to_string(),
-                },
-                None,
-            ),
-            None => (Evaluation::Pending, None),
+                }
+            }
+            None => Evaluation::Pending,
+        };
+        ClassifiedSnapshot {
+            evaluation,
+            learned_prompt: None,
+            echo_stripped: false,
+            retained_unproven_command_like_prefix,
         }
     }
 
-    /// 從逾時 snapshot 留下可用輸出；此回傳值只用於 partial，不得將 timeout 改判為 Complete。
-    pub(crate) fn partial_stdout(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn partial_stdout_with_tx_boundary_assumption(
         &self,
         raw: &str,
         human: CompletionHumanContext,
         raw_half_line: bool,
         prompt_evidence: Option<&str>,
+        trimmed_before_from: bool,
         line_prefix_before_from: Option<&str>,
+        line_prefix_fresh_for_evidence: bool,
+        tx_boundary_echo_eligible: bool,
     ) -> String {
-        let (evaluation, _) = self.evaluate_snapshot(
+        let (evaluation, _) = self.evaluate_snapshot_with_tx_boundary_assumption(
             raw,
             human,
             raw_half_line,
             prompt_evidence,
-            false,
+            trimmed_before_from,
             line_prefix_before_from,
+            line_prefix_fresh_for_evidence,
+            tx_boundary_echo_eligible,
         );
         match evaluation {
             Evaluation::Complete { stdout }
             | Evaluation::Partial { stdout }
             | Evaluation::Uncertain { stdout } => stdout,
-            Evaluation::Pending => clean_text(raw).trim_matches('\n').to_string(),
+            Evaluation::Pending => {
+                let stdout = clean_text(raw).trim_matches('\n').to_string();
+                strip_assumed_tx_echo_text(
+                    stdout,
+                    self.command,
+                    tx_boundary_echo_eligible
+                        && raw_command_starts_complete_line(raw, self.command),
+                )
+            }
         }
     }
 
@@ -423,9 +694,12 @@ fn find_command_echo(
                     metrics.prefix_scan_chars =
                         metrics.prefix_scan_chars.saturating_add(prefix_chars);
                     let prefix: String = chars[command_line_start..command_start].iter().collect();
-                    prompt
-                        .search(&prefix)
-                        .is_some_and(|matched| matched.start == 0 && matched.end == prefix_chars)
+                    prompt.search(&prefix).is_some_and(|matched| {
+                        (matched.start == 0
+                            && matched.end > matched.start
+                            && (matched.end == prefix_chars || has_prompt_ending(&prefix)))
+                            || (matched.end == prefix_chars && has_prompt_ending(&prefix))
+                    })
                 };
 
             let direct_start = line_end.checked_sub(command_chars.len()).filter(|start| {
@@ -536,6 +810,38 @@ fn echo_prompt_prefix(chars: &[char], line_start: usize, command_start: usize) -
     prompt_evidence_literal_is_identifiable(&literal).then_some(literal)
 }
 
+fn starts_with_multiwrapped_command(cleaned: &str, command: &str, wraps: &WrapEvidence) -> bool {
+    let input: Vec<char> = cleaned.chars().collect();
+    let command: Vec<char> = command.chars().collect();
+    if command.is_empty() {
+        return false;
+    }
+    let (mut input_index, mut command_index, mut wrap_count) = (0usize, 0usize, 0usize);
+    while command_index < command.len() && input_index < input.len() {
+        if input[input_index] == command[command_index] {
+            input_index = input_index.saturating_add(1);
+            command_index = command_index.saturating_add(1);
+        } else if wraps.is_wrap_at(input_index, input[input_index]) {
+            input_index = input_index.saturating_add(1);
+            wrap_count = wrap_count.saturating_add(1);
+        } else {
+            return false;
+        }
+    }
+    command_index == command.len()
+        && wrap_count > 1
+        && input.get(input_index) == Some(&'\n')
+}
+
+/// 首行是命令的真前綴且完整 echo 不成立（例如 echo 被非同步輸出打斷）；
+/// 不得刪除插入內容重組 echo，保留全部內容並由外層標為 partial=true。
+fn starts_with_interrupted_command_echo(cleaned: &str, command: &str) -> bool {
+    let Some((first_line, _)) = cleaned.split_once('\n') else {
+        return false;
+    };
+    !first_line.is_empty() && first_line.len() < command.len() && command.starts_with(first_line)
+}
+
 fn validate_echo_prompt_prefix(
     literal: String,
     prompt: &PyRegex,
@@ -591,106 +897,69 @@ fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option
     Some(start..chars.len())
 }
 
-/// 未有完整字面證據時，prefix 必須同時通過固定尾端特徵與 match 範圍箭頭檢查。
+fn raw_command_starts_complete_line(raw: &str, command: &str) -> bool {
+    raw.strip_prefix(command).is_some_and(|suffix| {
+        suffix.starts_with('\n') || suffix.starts_with("\r\n")
+    })
+}
+
+fn strip_assumed_tx_echo(
+    evaluation: Evaluation,
+    command: &str,
+    assume_echo: bool,
+) -> Evaluation {
+    match evaluation {
+        Evaluation::Complete { stdout } => Evaluation::Complete {
+            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
+        },
+        Evaluation::Partial { stdout } => Evaluation::Partial {
+            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
+        },
+        Evaluation::Uncertain { stdout } => Evaluation::Uncertain {
+            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
+        },
+        Evaluation::Pending => Evaluation::Pending,
+    }
+}
+
+fn strip_assumed_tx_echo_text(stdout: String, command: &str, assume_echo: bool) -> String {
+    if !assume_echo {
+        return stdout;
+    }
+    let Some(suffix) = stdout.strip_prefix(command) else {
+        return stdout;
+    };
+    if let Some(suffix) = suffix.strip_prefix("\r\n") {
+        suffix.to_string()
+    } else if let Some(suffix) = suffix.strip_prefix('\n') {
+        suffix.to_string()
+    } else if suffix.is_empty() {
+        String::new()
+    } else {
+        stdout
+    }
+}
+
+/// heuristic 候選須以 prompt 符號結尾；純 U-Boot 箭頭須由完整 match 證明。
 fn prefix_prompt_is_complete(cleaned: &str, prompt: &RegexTailPromptPrefix) -> bool {
     let line = char_slice(cleaned, prompt.line.clone());
-    let matched = char_slice(
-        &line,
-        prompt.matched.start - prompt.line.start..prompt.matched.end - prompt.line.start,
-    );
-    has_prompt_ending(&line) && !matched.contains("=>")
-}
-
-/// 完整 match 只有在 echo 已提供相同 prompt、既有 evidence 完全相同，或 regex 有固定字面身分前綴時才可走方案 B。
-/// 這保留無 evidence 的 anchored-prefix 啟發式，同時避免寬泛 regex 把輸出尾端誤認成 prompt。
-fn echo_prefix_full_match_is_identified(
-    cleaned: &str,
-    prompt: &RegexTailPromptPrefix,
-    pattern: &str,
-    observed_prompt: Option<&str>,
-    prompt_evidence: Option<&str>,
-    trimmed_before_from: bool,
-    line_prefix_before_from: Option<&str>,
-) -> bool {
-    if prompt.matched.end < prompt.line.end {
-        return true;
-    }
-    if trimmed_before_from {
-        return false;
-    }
-    if line_prefix_before_from.is_none() {
+    if !has_prompt_ending(&line) {
         return false;
     }
 
-    let line = char_slice(cleaned, prompt.line.clone());
-    if let Some(observed) = observed_prompt {
-        return observed == line;
-    }
-    if prompt_evidence == Some(line.as_str()) {
+    let without_horizontal_space = line.trim_end_matches([' ', '\t']);
+    if !without_horizontal_space.ends_with("=>") {
         return true;
     }
 
-    anchored_literal_prompt_prefix(pattern)
-        .is_some_and(|prefix| line.starts_with(&prefix))
-}
-
-/// 回傳 `^` 後、第一個 regex operator 前的固定字面前綴；分支或 wildcard 開頭不建立身分。
-fn anchored_literal_prompt_prefix(pattern: &str) -> Option<String> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut index = 0;
-    while chars.get(index) == Some(&'(') && chars.get(index.saturating_add(1)) == Some(&'?') {
-        let close = chars[index.saturating_add(2)..]
-            .iter()
-            .position(|ch| *ch == ')')?
-            .saturating_add(index)
-            .saturating_add(2);
-        let flags = &chars[index.saturating_add(2)..close];
-        if flags.is_empty()
-            || !flags
-                .iter()
-                .all(|ch| matches!(*ch, 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x'))
-        {
-            break;
-        }
-        index = close.saturating_add(1);
-    }
-    if chars.get(index) != Some(&'^') {
-        return None;
-    }
-
-    let mut prefix = String::new();
-    for ch in &chars[index.saturating_add(1)..] {
-        if matches!(
-            *ch,
-            '.' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '[' | ']' | '(' | ')' | '|'
-        ) || *ch == '\\'
-        {
-            break;
-        }
-        prefix.push(*ch);
-    }
-    let next = index
-        .saturating_add(1)
-        .saturating_add(prefix.chars().count());
-    if matches!(chars.get(next).copied(), Some('(' | '|')) {
-        return None;
-    }
-    (!prefix.is_empty()).then_some(prefix)
+    without_horizontal_space == "=>"
+        && prompt.matched.start == prompt.line.start
+        && prompt.matched.end == prompt.line.end
 }
 
 fn has_prompt_ending(line: &str) -> bool {
     let without_horizontal_space = line.trim_end_matches([' ', '\t']);
     matches!(without_horizontal_space.chars().next_back(), Some('#' | '$' | '>' | '%'))
-}
-
-/// 已知 prompt 字面後仍有內容時，保護 #271 同行 stdout，不讓 prefix prompt 越過它裁切。
-fn has_prompt_literal_before_suffix(line: &str, evidence: Option<&str>) -> bool {
-    evidence
-        .filter(|literal| !literal.is_empty())
-        .is_some_and(|literal| {
-            line.match_indices(literal)
-                .any(|(start, matched)| start + matched.len() < line.len())
-        })
 }
 
 fn prompt_is_symbol_only(literal: &str) -> bool {
@@ -706,17 +975,23 @@ fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<us
         .iter()
         .rposition(|ch| *ch == '\n')
         .map_or(0, |index| index + 1);
-    let suffix_start = chars[line_start..]
+    let suffix_start_min = chars[line_start..]
         .iter()
         .rposition(|ch| ch.is_alphanumeric())
-        .map_or(line_start, |index| line_start + index + 1);
-    let suffix: String = chars.get(suffix_start..)?.iter().collect();
-    if !prompt_is_symbol_only(&suffix) {
-        return None;
+        .map_or(line_start, |index| line_start.saturating_add(index + 1));
+    for suffix_start in suffix_start_min..chars.len() {
+        let suffix: String = chars[suffix_start..].iter().collect();
+        if !prompt_is_symbol_only(&suffix) {
+            continue;
+        }
+        let Some(matched) = prompt.search(&suffix) else {
+            continue;
+        };
+        if matched.start == 0 && matched.end == suffix.chars().count() {
+            return Some(suffix_start..chars.len());
+        }
     }
-    let matched = prompt.search(&suffix)?;
-    (matched.start == 0 && matched.end == suffix.chars().count())
-        .then_some(suffix_start..chars.len())
+    None
 }
 
 /// 只觀測尚未換行的最後一行，保存整行範圍及 regex 的實際 match 範圍。
@@ -738,7 +1013,7 @@ fn regex_tail_prompt_candidate_range(
         .unwrap_or(0);
     let tail = char_slice(cleaned, line_start..len);
     let matched = prompt.search(&tail)?;
-    (matched.start == 0 && matched.end > 0).then_some(
+    (matched.end > matched.start).then_some(
         RegexTailPromptPrefix {
             line: line_start..len,
             matched: line_start + matched.start..line_start + matched.end,
@@ -746,9 +1021,7 @@ fn regex_tail_prompt_candidate_range(
     )
 }
 
-/// 有完整 command echo 後，辨認 regex 是否命中最後一行尾端的同行候選。
-/// 這裡只判斷候選存在；前綴含英數時仍交給上層回 Uncertain，不可直接完成或裁切。
-/// 不供無 echo 路徑使用；`=> ` 輸出也不能藉此成為候選。
+/// 判斷 echo 後的 snapshot 是否含 prompt 樣式尾行或符號 suffix。
 fn echo_tail_prompt_candidate_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
     if let Some(candidate) = regex_tail_prompt_candidate_range(cleaned, prompt) {
         return Some(candidate.line);
@@ -783,7 +1056,6 @@ fn echo_tail_prompt_candidate_range(cleaned: &str, prompt: &PyRegex) -> Option<R
 
 /// 僅當同行候選足以安全裁切時回傳完成邊界；含英數前綴的候選保留為不確定。
 fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    let candidate = echo_tail_prompt_candidate_range(cleaned, prompt)?;
     let line_start = cleaned
         .chars()
         .enumerate()
@@ -791,14 +1063,16 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         .last()
         .unwrap_or(0);
     let tail = char_slice(cleaned, line_start..cleaned.chars().count());
-    if prompt
-        .search(&tail)
-        .is_some_and(|matched| matched.start == 0 && matched.end < tail.chars().count())
-    {
+    let matched = prompt.search(&tail)?;
+    if matched.end != tail.chars().count() {
         return None;
     }
-    let prefix = char_slice(cleaned, line_start..candidate.start);
-    (!prefix.chars().any(char::is_alphanumeric)).then_some(candidate)
+    let suffix = char_slice(&tail, matched.start..matched.end);
+    let prefix = char_slice(&tail, 0..matched.start);
+    (prompt_is_symbol_only(&suffix)
+        && !prefix.chars().any(char::is_alphanumeric)
+        && !prefix.trim_end().ends_with('='))
+        .then_some(line_start + matched.start..cleaned.chars().count())
 }
 
 fn char_slice(text: &str, range: Range<usize>) -> String {
@@ -821,7 +1095,7 @@ mod tests {
         let prompt = Box::leak(Box::new(
             compile(prompt_pattern, PyFlags(0)).expect("prompt regex"),
         ));
-        CompletionEvaluator::new(command, prompt, prompt_pattern)
+        CompletionEvaluator::new(command, prompt)
     }
 
     #[test]
@@ -833,7 +1107,7 @@ mod tests {
             "空字串的 zero-width match 不得成為尾端 prompt 候選"
         );
 
-        let evaluator = CompletionEvaluator::new("printf X", &prompt, prompt_pattern);
+        let evaluator = CompletionEvaluator::new("printf X", &prompt);
         let (evaluation, learned) = evaluator.evaluate_snapshot(
             "printf X\r\nOUT\r\n",
             CompletionHumanContext::new(false, 0, false),
@@ -932,8 +1206,10 @@ mod tests {
         let unanchored = evaluator("echo x", r"root@t:.*# ");
         assert_eq!(
             unanchored.evaluate("echo x\r\nfirst root@t:/# ", false, false),
-            Evaluation::Pending,
-            "未錨定的 prompt regex 不得在最後一行中間命中"
+            Evaluation::Partial {
+                stdout: "first root@t:/# ".into()
+            },
+            "非零 match 完成時須保留整個尾行"
         );
     }
 
@@ -1020,8 +1296,10 @@ mod tests {
 
         assert_eq!(
             evaluator.evaluate("stale / # ", false, false),
-            Evaluation::Pending,
-            "沒有完整 echo 時，同型字面不得成為候選"
+            Evaluation::Partial {
+                stdout: "stale / # ".into()
+            },
+            "無 echo 的符號 suffix 依同一尾行規則完成並保留"
         );
         assert!(
             matches!(evaluator.evaluate(raw, true, true), Evaluation::Uncertain { .. }),
@@ -1029,8 +1307,10 @@ mod tests {
         );
         assert_eq!(
             evaluator.evaluate("uname -a\r\nRESULT:kernel\r\nPath => ", false, false),
-            Evaluation::Pending,
-            "=> 輸出不得因未錨定 regex 命中而完成"
+            Evaluation::Uncertain {
+                stdout: "RESULT:kernel\nPath => ".into()
+            },
+            "文字箭頭尾行須保留為不確定輸出"
         );
     }
 
@@ -1039,10 +1319,10 @@ mod tests {
         let evaluator = evaluator("uname -a", r"(?m)[>#]\s*$");
         assert_eq!(
             evaluator.evaluate("uname -a\r\nRESULT:kernel\r\nabc# ", false, false),
-            Evaluation::Uncertain {
+            Evaluation::Partial {
                 stdout: "RESULT:kernel\nabc# ".into()
             },
-            "含文字的同行尾端可能仍是命令輸出，不得提前完成或裁切"
+            "非零 match 可完成，但須保留完整同行輸出"
         );
     }
 
@@ -1148,10 +1428,10 @@ mod tests {
         let open_tail = "\r\nP7_COM_OK\r\nroot@prplOS:/# ";
         assert_eq!(
             prefix_evaluator.evaluate(open_tail, false, false),
-            Evaluation::Uncertain {
-                stdout: "P7_COM_OK\nroot@prplOS".into()
+            Evaluation::Complete {
+                stdout: "P7_COM_OK".into()
             },
-            "行首來源不完整時保留 command echo 樣式行與未閉合 prompt 前綴"
+            "最後一行從行首匹配 prompt regex 前綴時應完成並保留前段 stdout"
         );
 
         assert_eq!(
@@ -1161,8 +1441,10 @@ mod tests {
         );
         assert_eq!(
             prefix_evaluator.evaluate("\r\nP7_COM_OK\r\noutput root@prplOS:/# ", false, false),
-            Evaluation::Pending,
-            "非行首 prefix 不得成為無 echo 候選"
+            Evaluation::Partial {
+                stdout: "P7_COM_OK\noutput root@prplOS:/# ".into()
+            },
+            "非行首 prefix 完成時須保留整個尾行"
         );
         assert_eq!(
             prefix_evaluator.evaluate(
@@ -1213,18 +1495,20 @@ mod tests {
             "缺少固定尾端特徵的已知 echo prefix 候選不得完成或裁切"
         );
         assert_eq!(
-            echo_prefix.evaluate_snapshot(
+            echo_prefix.evaluate_snapshot_with_tx_boundary_assumption(
                 "printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS",
                 CompletionHumanContext::new(false, 0, false),
                 false,
                 None,
                 false,
                 None,
+                false,
+                true,
             ),
             (Evaluation::Uncertain {
                 stdout: "P7_COM_OK\nroot@prplOS".into()
             }, None),
-            "regex 恰好匹配整段裸 identity prefix 時也須套用尾端條件"
+            "TX 邊界 echo 假設只剝 stdout，不得建立行首證據或改變分類"
         );
         assert_eq!(
             echo_prefix.evaluate_snapshot(
