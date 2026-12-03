@@ -436,7 +436,7 @@ RX/WAL 欄記錄該子例所列 RX bytes 的順序與 mirror 期望；META 全�
 
 | 列 | 節點實際呼叫的測試 | 尚未斷言的欄位或與表不同之處 |
 |---|---|---|
-| 001 | `i294_r2_echo_line_start_prefix_prompt_completes_without_rescue`（指定保護，本體不改） | 沒有斷言 error_code、recovery_action、E=∅；送出前先 `rx.clear()` |
+| 001 | `i294_r2_echo_line_start_prefix_prompt_completes_without_rescue`（指定保護；依裁決 NR-2 只改了同步，刺激與斷言值未動） | 沒有斷言 error_code、recovery_action、E=∅；送出前先 `rx.clear()` |
 | 002 | `i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue` | 沒有斷言 error_code、recovery_action、E=∅；送出前先 `rx.clear()` |
 | 003 | `bc22_daily_row_003_human_contexts_preserve_pending` | 「pending 不由 prefix 清除」沒有 `pending_human`／in-flight 的斷言；送出前先 `rx.clear()` |
 | 004 | `bc22_daily_row_004_closed_prefix_prompt_uses_recovery` | `等待→` 的中途只斷言分類事件 matched=false，沒有斷言 status=running |
@@ -447,6 +447,7 @@ RX/WAL 欄記錄該子例所列 RX bytes 的順序與 mirror 期望；META 全�
 | 030、127、140 | `bc22_prefix_unknown_tail_without_prompt_end_is_uncertain`、`bc22_daily_row_127_…`、`bc22_daily_row_140_…` | 沒有 evidence 斷言 |
 | 033、100 | `bc22_daily_row_033`、`bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent` | 送出前先 `rx.clear()`（表列預設是行首已知） |
 | 034.01～034.03 | `bc22_daily_row_034_stale_barrier_case` | fixture 用前線上=Q、E=Q（表列預設是 P）；表內已照實寫 |
+| 034.03 | `bc22_daily_row_034_stale_barrier_case("epoch")` | 表內的 `R("X\nroot@t:/new# ^C")` 是目前產品的值；`f611abed` 在這一格是 `U("X\nroot@t:/new# ")`、零救援（修前欄因此是 FAIL）。與列 049.05 的 takeover 第一筆是同一種形狀卻鎖在相反的值，待裁決（`h1d/needs-ruling.md` NR-12） |
 | 045 | `i271_complete_echo_prefix_updates_changed_prompt_evidence`（指定保護，本體不改） | 「學 N」沒有直接斷言 evidence；兩筆只斷言 status／stdout／partial |
 | 046.01、046.02 | 兩支 `i294_r2_*` liveness sequence | E 用 `is_none()`／`is_some()` 斷言，不是精確值；沒有 error_code、recovery_action、session |
 | 050 | `i271_short_prompt_does_not_cut_inline_stdout` | `printf ok` 那筆只斷言 status／stdout／partial；前一筆逾時後線上留有 `abc# ` |
