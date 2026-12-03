@@ -4817,7 +4817,21 @@ fn issue312_manual_window_expires_five_seconds_after_input_newline() {
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
-    thread::sleep(Duration::from_millis(5_200));
+    // 窗口門檻用注入的 FakeClock 計時：推進假時鐘 5.2 秒，再等 reader 的一次有效讀空把窗口結算掉。
+    let (window_rx, _, _, _) = rig
+        .service
+        .mgr
+        .actor_snapshot_for_test("t:COM0")
+        .expect("COM0 actor snapshot");
+    assert_eq!(
+        window_rx.r2f4_human_state_for_test(),
+        (false, 0, 1, false),
+        "推進時鐘前窗口仍等待結束邊界"
+    );
+    rig.service.clock.advance(Duration::from_millis(5_200));
+    support::wait_until("5 秒門檻後 reader 的有效讀空已結算窗口", || {
+        window_rx.r2f4_human_state_for_test() == (false, 0, 0, false)
+    });
 
     let ordinary_output = b"Access granted\r\n";
     let rx_start = rig.device.rx_bytes_read();
