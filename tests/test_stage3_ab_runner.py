@@ -54,9 +54,54 @@ def _deterministic_harness(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _yaml_parse_cache():
-    """同一個測試內重複解析的 YAML 只解析一次（純測試加速，語意見 ``fakes_suites.yaml_parse_cache``）。"""
+    """相同內容的 YAML 只解析一次（純測試加速，語意見 ``fakes_suites.yaml_parse_cache``）。"""
     with fakes_suites.yaml_parse_cache():
         yield
+
+
+class _RunDirRecorder:
+    """R10-07：只記錄本測試經由 ``dut_state`` 建立的 ``sw-ab-*`` RUN_DIR，測試結束後收拾。
+
+    產品在 cleanup 被注入故障時依 §3.4 保留目錄（不重試 cleanup）；這是產品語意，不改。
+    測試自己建立的目錄由受控清單回收：只刪清單內、仍是同一個（dev, inode）且非 symlink 的目錄。
+    """
+
+    def __init__(self, module):
+        self._module = module
+        self.created: list[tuple[str, int, int]] = []
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def mkdtemp(self, *args, **kwargs):
+        created = self._module.mkdtemp(*args, **kwargs)
+        metadata = os.lstat(created)
+        self.created.append((created, metadata.st_dev, metadata.st_ino))
+        return created
+
+    def cleanup(self):
+        import shutil
+
+        for path, device, inode in self.created:
+            try:
+                metadata = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode)
+                    and (metadata.st_dev, metadata.st_ino) == (device, inode)):
+                shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _reclaim_test_run_dirs(monkeypatch):
+    import tempfile
+
+    from tools.stage3 import dut_state
+
+    recorder = _RunDirRecorder(tempfile)
+    monkeypatch.setattr(dut_state, "tempfile", recorder)
+    yield recorder
+    recorder.cleanup()
 
 
 def _env(tmp_path, *, reverify: bool = False, **kwargs):
@@ -361,6 +406,59 @@ def test_expected_decision_is_order_and_grouping_independent_for_finite_event_se
                     assert expected_decision(duplicated, planned) == expected
                     _assert_product_matches_oracle(combined, planned)
                     _assert_product_matches_oracle(duplicated, planned)
+
+
+def _join_events(left, right):
+    merged = {}
+    for event in (*left, *right):
+        previous = merged.get(event["seq"])
+        assert previous is None or previous == event
+        merged[event["seq"]] = event
+    return list(merged.values())
+
+
+def test_expected_decision_and_product_reducer_agree_on_every_subset_order_and_grouping():
+    """R10-09：補回 43b943ab 的窮舉面「任意非空子集 × 全排列 × 分組 × 重複」，不限含 PASS 完成事實。
+
+    字母表包含 43b943ab 原本的 4 個事件（run_only 的 COMPARATOR、round_abort 的 RELEASE、FAIL finding、
+    第 2 輪 PASS combine），另加第 2 輪 round_abort 的 ABORTED，覆蓋面是原本的超集：
+    原本 15 個子集／64 種排列／316 種分組；本測試 31 個子集／325 種排列／3165 種分組，每組都同時以
+    獨立 oracle 與產品 _reduce_events 比對（原本只驗 oracle 自身）。上一支測試保留新的完成性檢查。
+    """
+    alphabet = (
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, use="run_only"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1,
+                      use="round_abort", stop="block_sides"),
+        _oracle_event(3, "FAIL", None, round=1, use="finding"),
+        _oracle_event(4, "PASS", None, round=2, use="round_combine", point="round.combine", kind="decision"),
+        _oracle_event(5, "ABORTED", "HARNESS_ABORTED", round=2, use="round_abort", stop="stop_run"),
+    )
+    counted = {"subsets": 0, "traversals": 0, "groupings": 0}
+    for length in range(1, len(alphabet) + 1):
+        for selected in itertools.combinations(alphabet, length):
+            counted["subsets"] += 1
+            expected = expected_decision(selected)
+            for traversal in itertools.permutations(selected):
+                counted["traversals"] += 1
+                assert expected_decision(traversal) == expected
+                assert _assert_product_matches_oracle(traversal) == expected
+                for cuts in itertools.product((False, True), repeat=len(traversal) - 1):
+                    counted["groupings"] += 1
+                    groups, current = [], []
+                    for index, event in enumerate(traversal):
+                        current.append(event)
+                        if index == len(traversal) - 1 or cuts[index]:
+                            groups.append(current)
+                            current = []
+                    combined = []
+                    for group in groups:
+                        combined = _join_events(combined, group)
+                    duplicated = _join_events(combined, combined)
+                    assert expected_decision(combined) == expected
+                    assert expected_decision(duplicated) == expected
+                    assert _assert_product_matches_oracle(combined) == expected
+                    assert _assert_product_matches_oracle(duplicated) == expected
+    assert counted == {"subsets": 31, "traversals": 325, "groupings": 3165}
 
 
 def test_expected_decision_and_product_reducer_require_all_planned_pass_rounds():
@@ -1007,6 +1105,30 @@ def test_out_dir_chmod_failure_with_verified_security_enters_reported_infra(tmp_
     assert not _functest(env)
     assert any(event["point"] == "out_dir.chmod" and event["verdict"] == "INFRA_ERROR"
                for event in report["events"])
+
+
+def test_out_dir_chmod_general_failure_with_verified_security_matches_oracle(tmp_path, monkeypatch):
+    """§3.7／R10-06：out_dir 前置的一般例外（chmod 失敗但安全可證明）也做完整序列比對與報告文字檢查。"""
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, output, mode=0o700)
+    original = Path.chmod
+
+    def fail_target(path, mode, *args, **kwargs):
+        if Path(path) == output:
+            raise PermissionError(13, _SECRET_MESSAGE, _SECRET_PATH)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", fail_target)
+    result = _run(tmp_path, env)
+    report_text = Path(result.report_path).read_text(encoding="utf-8")
+    _assert_report_has_no_exception_text(report_text)
+    _assert_public_events_match_oracle(json.loads(report_text), [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", point="out_dir.chmod", kind="exception",
+                      stop="block_sides", use="run_only", exception_type="PermissionError"),
+    ])
+    assert not _functest(env)
 
 
 @pytest.mark.parametrize("exception_kind", ["keyboard-interrupt", "system-exit"])
@@ -3641,320 +3763,1908 @@ def _expected_exception_matrix_result(point, exception_kind, verified_product_fa
     )
 
 
-def _diff_rule(rule_id, inject, point, reason, stop, use, source, *, round=None, side=None,
-               attempt=1, sides=(), derived=(), completion="never", failure_ready=False,
-               missing_endpoints=False, harness_reason=False, probe_none=False):
+# ---- 差分：手寫接點規則 × 前置狀態（R10-06 擴充） ----------------------------------------------
+
+# R10-04：所有差分格注入的例外都帶絕對路徑與假密碼（str() 與 args 都含）；整份報告不得出現這些字。
+_SECRET_PATH = "/r10-private-root/operator/.ssh/id_ed25519"
+_SECRET_TOKEN = "--password=r10-hunter2-secret"
+_SECRET_MESSAGE = f"open {_SECRET_PATH} failed: helper {_SECRET_TOKEN}"
+_SECRET_MARKERS = (_SECRET_PATH, _SECRET_TOKEN, "r10-hunter2", "r10-private-root")
+
+
+def _assert_report_has_no_exception_text(text):
+    """2026-12-03 裁決：報告任何欄位（notes、detail、events、側別／輪欄位）都不得含完整例外字串。"""
+    leaked = [marker for marker in _SECRET_MARKERS if marker in text]
+    assert not leaked, f"報告含例外文字：{leaked!r}"
+
+
+def _diff_rule(rule_id, inject, point, reason, stop, use, source, *, phase, round=None, side=None,
+               attempt=1, sides=(), derived=(), prestates=None, missing_endpoints=False,
+               harness_reason=False, probe_none=False, mode="dependency", precondition=None):
+    """一列手寫規則。
+
+    - ``phase``：故障在時間軸上的位置（global／side_pre／side_collect／side_post／compare:<位置>／finish）；
+      前置狀態的事件依此決定出現在故障之前或之後。
+    - ``mode``：dependency 以 ``_inject_exception_at`` 的座標注入依賴；observation／entry／emit 是 T6
+      自有運算的故障（依賴已回傳後的觀測、進入依賴邊界之前、候選入冊），``inject`` 為產品接點名。
+    - ``precondition``：雙事件格的前一個故障（fallback、第 2 次嘗試必須先有第 1 次失敗才可達）。
+    """
     return {
         "id": rule_id, "inject": inject, "point": point, "reason": reason,
-        "stop": stop, "use": use, "source": source, "round": round, "side": side,
-        "attempt": attempt, "sides": sides, "derived": derived,
-        "completion": completion, "failure_ready": failure_ready,
+        "stop": stop, "use": use, "source": source, "phase": phase, "round": round, "side": side,
+        "attempt": attempt, "sides": sides, "derived": derived, "prestates": prestates,
         "missing_endpoints": missing_endpoints, "harness_reason": harness_reason,
-        "probe_none": probe_none,
+        "probe_none": probe_none, "mode": mode, "precondition": precondition,
     }
 
 
-# 測試側的手寫接點→事件表。reason_use 是 4.1/4.2 的類別；不讀產品表或 reducer。
-# 每一列的 source 欄直接對應設計稿 §3 的接點列；R9 新增的 T6 自有接點也明列。
+def _pre(inject, kind, point, reason, stop, use, *, attempt=1, round=None, side=None):
+    return {"inject": inject, "kind": kind, "point": point, "reason": reason, "stop": stop,
+            "use": use, "attempt": attempt, "round": round, "side": side}
+
+
+_SIDE_AB = ("A", "B")
+_FINISH_OWNED = ("side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort")
+
+# 測試側的手寫接點→事件表。reason_use 是 §4.1／§4.2 的類別；不讀產品表或 reducer。
+# 每一列的 source 欄直接對應設計稿 §3 的接點列；T6 自有接點（觀測、進入邊界前、入冊、修補）也明列。
 _DIFFERENTIAL_SINGLE_RULES = (
+    # §3.2 前置（無側別；全部 block_sides，故障後不啟動任何側別，前置狀態只有 N）
     _diff_rule("run-start-time", "runner.timestamp_run_start", "run.started_at",
-               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 run 開始時間 G/K/S"),
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 run 開始時間 G/K/S",
+               phase="global"),
+    _diff_rule("run-start-time-fallback", "runner.timestamp_run_start_fallback", "run.started_at_fallback",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only",
+               "§3.2 run 開始時間 fallback（前置：開始時間 G）", phase="global",
+               precondition=_pre("runner.timestamp_run_start", "runtime-error", "run.started_at",
+                                 "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only")),
     _diff_rule("context-copy", "context.copy", "run.context_copy",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 context 複本 G/K/S",
-               derived=("missing_context",)),
+               phase="global", derived=("missing_context",)),
     _diff_rule("harness-identity", "harness.identity", "run.harness_identity",
-               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分接點 G/K/S"),
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分接點 G/K/S",
+               phase="global"),
     _diff_rule("harness-identity-projection", "harness.identity_projection", "run.identity_projection",
-               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分投影 G/K/S"),
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 身分投影 G/K/S",
+               phase="global"),
     _diff_rule("boot-ticks", "release.boot_ticks", "run.boot_ticks",
-               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 boot_ticks G/K/S"),
+               "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only", "§3.2 boot_ticks G/K/S",
+               phase="global"),
     _diff_rule("tool-revision", "runner.tool_revision", "run.tool_revision",
-               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 git revision G/K/S"),
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 git revision G/K/S",
+               phase="global"),
     _diff_rule("global-frozen", "manifest.verify_frozen_global", "run.verify_frozen",
-               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 frozen G/K/S"),
+               "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 frozen G/K/S",
+               phase="global"),
+    _diff_rule("run-unhandled", "run.verify_frozen", "run.unhandled",
+               "HARNESS_SUITE_INFRA_ERROR", "stop_run", "run_only",
+               "§5 主流程總捕捉：全域 frozen 回傳後 T6 觀測失敗", phase="global", mode="observation"),
     _diff_rule("global-bundle-tree-a", "manifest.bundle_tree_global", "run.bundle_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 A bundle tree G/K/S",
-               attempt=1),
+               phase="global", attempt=1),
     _diff_rule("global-bundle-tree-b", "manifest.bundle_tree_global_b", "run.bundle_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 B bundle tree G/K/S",
-               attempt=2),
+               phase="global", attempt=2),
     _diff_rule("global-runtime-tree-a", "manifest.runtime_tree_global", "run.runtime_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 A runtime tree G/K/S",
-               attempt=1),
+               phase="global", attempt=1),
     _diff_rule("global-runtime-tree-b", "manifest.runtime_tree_global_b", "run.runtime_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only", "§3.2 全域 B runtime tree G/K/S",
-               attempt=2),
+               phase="global", attempt=2),
     _diff_rule("default-probe", "release.default_probe", "run.default_probe",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 default probe G/K/S",
-               probe_none=True),
+               phase="global", probe_none=True),
+    # §3.3 每側：收集之前（block_sides；B 的 FAIL 尚未建立，只有 verify-identity 的 B 有「FAIL 檔存在但未驗證」）
     _diff_rule("side-start-time", "runner.timestamp_side_start", "side.started_at",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", "§3.3 側別開始時間 G/K/S",
-               round=1, side="B", sides=("A", "B")),
+               phase="side_pre", round=1, sides=_SIDE_AB),
     _diff_rule("side-frozen", "manifest.verify_frozen", "side.verify_frozen",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側別 frozen G/K/S",
-               round=1, side="B", sides=("A", "B")),
+               phase="side_pre", round=1, sides=_SIDE_AB),
     _diff_rule("side-pre-bundle-tree", "manifest.bundle_tree_pre_b", "side.pre_bundle_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側前 bundle tree G/K/S",
-               round=1, side="B", sides=("A", "B")),
+               phase="side_pre", round=1, sides=_SIDE_AB),
     _diff_rule("side-pre-runtime-tree", "manifest.runtime_tree_pre_b", "side.pre_runtime_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort", "§3.3 側前 runtime tree G/K/S",
-               round=1, side="B", sides=("A", "B")),
+               phase="side_pre", round=1, sides=_SIDE_AB),
     _diff_rule("fresh-instance", "dut.fresh_instance", "side.fresh_instance",
                "HARNESS_DUT_NOT_CLEAN", "block_sides", "round_abort", "§3.3 fresh_instance G/K/S",
-               round=1, side="B", sides=("A", "B"), harness_reason=True),
+               phase="side_pre", round=1, sides=_SIDE_AB, harness_reason=True),
+    _diff_rule("fresh-instance-observation", "side.fresh_instance", "runner.run_side_call",
+               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
+               "§3.3 fresh_instance 正常列＋發布觀測列（R10-02：所有權先於觀測）", phase="side_pre",
+               round=1, sides=_SIDE_AB, mode="observation", derived=("release_value",),
+               missing_endpoints=True),
     _diff_rule("verify-clean", "dut.verify_clean", "side.verify_clean",
                "HARNESS_DUT_NOT_CLEAN", "block_sides", "round_abort", "§3.3 verify_clean G/K/S",
-               round=1, side="B", sides=("A", "B"), harness_reason=True,
+               phase="side_pre", round=1, sides=_SIDE_AB, harness_reason=True,
                derived=("release_value",), missing_endpoints=True),
     _diff_rule("suite-entry", "suites.run_side", "side.suite",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", "§3.3 suites.run_side G/K/S",
-               round=1, side="B", sides=("A", "B"), harness_reason=True,
+               phase="side_pre", round=1, sides=_SIDE_AB, harness_reason=True,
                derived=("release_value",), missing_endpoints=True),
     _diff_rule("verify-identity", "suites.verify_run_identity", "side.verify_identity",
                "HARNESS_ARTIFACT_MISMATCH", "block_sides", "round_abort", "§3.3 identity G/K/S",
-               round=1, side="B", sides=("A", "B")),
+               phase="side_pre", round=1, sides=_SIDE_AB, prestates={"A": ("N",), "B": ("N", "F")}),
+    # §3.3 單側收集（一般例外 stop=none、run_only；K/S 仍允許剩餘一次純讀取）
     _diff_rule("collect-findings-attempt-1", "diff.collect_side_findings", "side.collect_findings",
                "HARNESS_COMPARATOR_ERROR", "none", "run_only", "§3.3 collect attempt 1 G/K/S",
-               round=1, side="B", sides=("A", "B"), attempt=1, completion="after_g"),
+               phase="side_collect", round=1, sides=_SIDE_AB, attempt=1),
+    _diff_rule("collect-findings-attempt-2-after-g", "diff.collect_side_findings", "side.collect_findings",
+               "HARNESS_COMPARATOR_ERROR", "none", "run_only",
+               "§3.3 collect attempt 2 G/K/S（前置：attempt 1 G）", phase="side_collect", round=1,
+               sides=_SIDE_AB, attempt=2,
+               precondition=_pre("diff.collect_side_findings", "runtime-error", "side.collect_findings",
+                                 "HARNESS_COMPARATOR_ERROR", "none", "run_only", attempt=1, round=1)),
+    _diff_rule("collect-findings-attempt-2-after-k", "diff.collect_side_findings", "side.collect_findings",
+               "HARNESS_COMPARATOR_ERROR", "none", "run_only",
+               "§3.3 collect attempt 2 G/K/S（前置：attempt 1 K，剩餘一次純讀取）", phase="side_collect",
+               round=1, sides=_SIDE_AB, attempt=2, prestates={"A": ("N",), "B": ("N", "F")},
+               precondition=_pre("diff.collect_side_findings", "keyboard-interrupt", "side.collect_findings",
+                                 "HARNESS_COMPARATOR_ERROR", "none", "run_only", attempt=1, round=1)),
     _diff_rule("collect-findings-projection", "runner.collect_findings_projection",
                "side.collect_findings_projection", "HARNESS_COMPARATOR_ERROR", "none", "run_only",
-               "§3.3 T6 findings projection G/K/S", round=1, side="A", sides=("A", "B"),
-               completion="after_g"),
+               "§3.3 T6 findings projection G/K/S", phase="side_collect", round=1, sides=_SIDE_AB),
+    # §3.4 當側釋放與清理（每步各自保護；A 用已驗證安全 FAIL「Sa」、B 用已成立產品 FAIL「F」作 FAIL 前置）
     _diff_rule("release-realpath", "release.realpath", "side.release_match_paths",
                "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
-               "§3.4 release_match_paths/realpath G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("release_error",), failure_ready=True),
+               "§3.4 release_match_paths/realpath G/K/S", phase="side_post", round=1, sides=_SIDE_AB,
+               derived=("release_error",)),
     _diff_rule("release-snapshot", "release.snapshot_from_endpoints", "side.snapshot",
                "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
-               "§3.4 snapshot G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("release_error",), failure_ready=True),
+               "§3.4 snapshot G/K/S", phase="side_post", round=1, sides=_SIDE_AB, derived=("release_error",)),
     _diff_rule("release-verifier", "release.verify_released", "side.verify_released",
                "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
-               "§3.4 verify_released G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("release_error",), failure_ready=True),
+               "§3.4 verify_released G/K/S", phase="side_post", round=1, sides=_SIDE_AB,
+               derived=("release_error",)),
     _diff_rule("cleanup", "dut.cleanup_instance", "side.cleanup",
                "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort",
-               "§3.4 cleanup G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("cleanup_error",), failure_ready=True),
+               "§3.4 cleanup G/K/S", phase="side_post", round=1, sides=_SIDE_AB, derived=("cleanup_error",)),
     _diff_rule("post-bundle-tree", "manifest.bundle_tree_post_release", "side.post_bundle_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort",
-               "§3.4 post bundle tree G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("tree_error",), failure_ready=True),
+               "§3.4 post bundle tree G/K/S", phase="side_post", round=1, sides=_SIDE_AB, derived=("tree_error",)),
     _diff_rule("post-runtime-tree", "manifest.runtime_tree_post_release", "side.post_runtime_tree",
                "HARNESS_MANIFEST_DRIFT", "block_sides", "round_abort",
-               "§3.4 post runtime tree G/K/S", round=1, side="B", sides=("A", "B"),
-               derived=("tree_error",), failure_ready=True),
+               "§3.4 post runtime tree G/K/S", phase="side_post", round=1, sides=_SIDE_AB, derived=("tree_error",)),
+    # §3.4 T6 自有收尾運算（R10-02）：進入外部呼叫前被打斷 → 入冊後補做；已回傳後觀測被打斷 → 不重做
+    *(
+        _diff_rule(f"{name}-entry", target, *_FINISH_OWNED,
+                   f"§3.4／§5 {target} 進入依賴邊界前 T6 中斷（R10-02 已嘗試旗標）", phase="side_post",
+                   round=1, sides=_SIDE_AB, mode="entry")
+        for name, target in (
+            ("release-paths", "side.release_match_paths"), ("snapshot", "side.snapshot"),
+            ("verifier", "side.verify_released"), ("cleanup", "side.cleanup"),
+            ("post-bundle", "side.post_bundle_tree"), ("post-runtime", "side.post_runtime_tree"),
+        )
+    ),
+    *(
+        _diff_rule(f"{name}-observation", target, *_FINISH_OWNED,
+                   f"§3.4／§5 {target} 已回傳後 T6 觀測中斷（結果已保存，不重做外部呼叫）",
+                   phase="side_post", round=1, sides=_SIDE_AB, mode="observation")
+        for name, target in (
+            ("release-paths", "side.release_match_paths"), ("release-result", "side.release_result"),
+            ("cleanup", "side.cleanup"), ("post-runtime", "side.post_runtime_tree"),
+        )
+    ),
     _diff_rule("side-finish-time", "runner.timestamp_side_end", "side.finished_at",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
-               "§3.3 側別結束時間 G/K/S", round=1, side="B", sides=("A", "B"),
-               failure_ready=True),
+               "§3.3 側別結束時間 G/K/S", phase="side_post", round=1, sides=_SIDE_AB),
     _diff_rule("side-return-boundary", "runner.run_side_call", "runner.run_side_call",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
-               "§3.3 _run_side 回傳邊界 G/K/S", round=1, side="B", sides=("A", "B"),
-               failure_ready=True),
+               "§3.3 _run_side 回傳邊界 G/K/S", phase="side_post", round=1, sides=_SIDE_AB),
+    # §3.5 比較區（N／F／Fa＝A 來源跨側差異／Sd＝只在 diff 出現的 B 安全來源）
     _diff_rule("compare-required", "manifest.required_cases", "round.required_cases",
                "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 required_cases G/K/S",
-               round=1, failure_ready=True),
+               phase="compare:required", round=1),
     _diff_rule("compare-registered", "verdict.load_registered_changes", "round.load_registered",
                "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 load_registered G/K/S",
-               round=1, failure_ready=True),
+               phase="compare:registered", round=1),
     _diff_rule("compare-case-changes", "verdict.case_changes", "round.case_changes",
                "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 case_changes G/K/S",
-               round=1, failure_ready=True),
+               phase="compare:case_changes", round=1),
     _diff_rule("compare-diff", "diff.diff_l15", "round.diff_l15",
                "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 diff_l15 G/K/S",
-               round=1, failure_ready=True),
+               phase="compare:diff", round=1),
     _diff_rule("compare-product-failures", "verdict.collect_product_failures",
                "round.collect_product_failures", "HARNESS_COMPARATOR_ERROR", "none",
-               "round_comparator", "§3.5 collect_product_failures G/K/S", round=1,
-               failure_ready=True),
+               "round_comparator", "§3.5 collect_product_failures G/K/S", phase="compare:products", round=1),
     _diff_rule("compare-combine", "verdict.combine", "round.combine",
                "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", "§3.5 combine G/K/S",
-               round=1, failure_ready=True),
+               phase="compare:combine", round=1),
     _diff_rule("round-projection", "runner.round_projection", "round.projection",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only",
-               "§3.5 T6 輪投影 G/K/S", round=1, completion="before"),
+               "§3.5 T6 輪投影 G/K/S", phase="compare:projection", round=1),
+    # §3.5 run 收尾（N／F；fallback 與第 2 次以前一個故障為前置）
     _diff_rule("required-output-paths", "runner.required_output_paths", "run.output_inventory",
                "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 required output projection G/K/S",
-               derived=("inventory_error",), completion="before", failure_ready=True),
+               phase="finish", derived=("inventory_error",)),
     _diff_rule("output-inventory", "inventory.output_files", "run.output_inventory",
                "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 output inventory G/K/S",
-               derived=("inventory_error",), completion="before", failure_ready=True),
+               phase="finish", derived=("inventory_error",)),
     _diff_rule("run-finish-time", "runner.timestamp_run_end", "run.finished_at",
-               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 run 結束時間 G/K/S",
-               completion="before", failure_ready=True),
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 run 結束時間 G/K/S", phase="finish"),
+    *(
+        _diff_rule(f"run-finish-time-fallback-after-{tag}", "runner.timestamp_run_end_fallback",
+                   "run.finished_at_fallback", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only",
+                   f"§3.5 run 結束時間 fallback G/K/S（前置：結束時間 {tag.upper()}）", phase="finish",
+                   precondition=_pre("runner.timestamp_run_end", kind, "run.finished_at",
+                                     "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"))
+        for tag, kind in (("g", "runtime-error"), ("k", "keyboard-interrupt"))
+    ),
     _diff_rule("final-result-projection", "runner.final_result", "run.result_reduce",
-               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 final result G/K/S",
-               completion="before", failure_ready=True),
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 final result G/K/S", phase="finish"),
+    *(
+        _diff_rule(f"final-result-fallback-after-{tag}", "runner.final_result_fallback",
+                   "run.result_reduce_fallback", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only",
+                   f"§3.5 result reducer fallback G/K/S（前置：主投影 {tag.upper()}；本次報告失敗後第 2 次重建）",
+                   phase="finish",
+                   precondition=_pre("runner.final_result", kind, "run.result_reduce",
+                                     "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"))
+        for tag, kind in (("g", "runtime-error"), ("k", "keyboard-interrupt"))
+    ),
+    # §5 共同出口的 T6 自有運算（R10 稽核 2.2 第 148、149 列）：依賴回傳後觀測失敗、進入邊界前被打斷
+    *(
+        _diff_rule(f"common-exit-{name}-{mode}", target, "run.common_exit", "HARNESS_SUITE_INFRA_ERROR", "none",
+                   "run_only", f"§5 共同出口 {target} {mode} 故障（入冊後續行，不跳過列冊與報告）",
+                   phase="finish", mode=mode, derived=derived)
+        for name, target, mode, derived in (
+            ("round-results", "run.round_results_projection", "observation", ()),
+            ("inventory", "run.output_inventory", "observation", ()),
+            ("inventory", "run.output_inventory", "entry", ("inventory_not_attempted",)),
+            ("finish-time", "run.finished_at", "observation", ()),
+        )
+    ),
     _diff_rule("round-results-projection", "runner.round_results_projection",
                "run.round_results_projection", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only",
-               "§3.5 RoundResult projection G/K/S", completion="before", failure_ready=True),
+               "§3.5 RoundResult projection G/K/S", phase="finish"),
     _diff_rule("result-object-projection", "runner.result_object_projection", "run.result_projection",
                "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 AbRunResult projection G/K/S",
-               completion="before", failure_ready=True),
+               phase="finish"),
     _diff_rule("report-build", "report.build", "run.report_build",
-               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report build G/K/S",
-               completion="before", failure_ready=True),
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report build G/K/S", phase="finish"),
     _diff_rule("report-dumps", "report.dumps", "run.report_dumps",
-               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report dumps G/K/S",
-               completion="before", failure_ready=True),
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report dumps G/K/S", phase="finish"),
     _diff_rule("report-write", "report.atomic_write", "run.report_atomic_write",
-               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 atomic write G/K/S",
-               completion="before", failure_ready=True),
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 atomic write G/K/S", phase="finish"),
 )
+
+# 前置狀態依可達性展開；不可達者的理由（R10-06）：
+# - global：所有前置故障都 block_sides 或 stop_run，故障後不啟動側別，FAIL 不可能建立。
+# - side_pre：B 的 FAIL 只在 B 收集時建立，收集前的故障（block_sides／stop_run）之後不會再收集為已驗證；
+#   唯一例外是 verify-identity 的 B：suite 已寫出 FAIL 檔，但身分未驗證只能進 unverified（列為 F 格）。
+#   A 側收集前的故障都阻擋 B，Sa（A 的已驗證安全 FAIL）也尚未建立。
+# - side_collect：B 側用 F；A 側用 F（一般例外後 B 照跑並建立 FAIL，K/S 則 B 不啟動，F 不改結果）。
+# - side_post：B 用 F；A 用 Sa（A 收尾故障一律 block_sides／stop_run，B 不會啟動，只有 A 自己的安全 FAIL 可達）。
+# - compare：N／F／Fa／Sd 都可達；finish：N／F（run 收尾的 reason_use 為 run_only，與 FAIL 前置無交互）。
+_PRESTATES_BY_PHASE = {
+    "global": ("N",),
+    "side_pre": ("N",),
+    "side_collect": ("N", "F"),
+    "finish": ("N", "F"),
+}
+
+
+def _rule_prestates(rule, side):
+    if rule["prestates"] is not None:
+        return rule["prestates"].get(side, ("N",))
+    phase = rule["phase"]
+    if phase.startswith("compare:"):
+        return ("N", "F", "Fa", "Sd")
+    if phase == "side_post":
+        return ("N", "F") if side == "B" else ("N", "Sa")
+    return _PRESTATES_BY_PHASE[phase]
 
 
 def _differential_rule_cases():
     cases = []
     for rule in _DIFFERENTIAL_SINGLE_RULES:
-        sides = rule["sides"] or (rule["side"],)
-        for side in sides:
-            expanded = {**rule, "side": side,
-                        "id": f"{rule['id']}-{side or 'run'}"}
-            cases.append((expanded, False))
-            if rule["failure_ready"] and side == "B":
-                cases.append((expanded, True))
+        for side in (rule["sides"] or (rule["side"],)):
+            for prestate in _rule_prestates(rule, side):
+                cases.append({**rule, "side": side, "prestate": prestate,
+                              "id": f"{rule['id']}-{side or 'run'}-{prestate}"})
     return cases
 
 
 def _differential_exception(kind):
     if kind == "runtime-error":
-        return RuntimeError("injected ordinary dependency failure"), "RuntimeError"
+        return RuntimeError(_SECRET_MESSAGE, _SECRET_PATH), "RuntimeError"
     if kind == "keyboard-interrupt":
-        return KeyboardInterrupt("injected run interruption"), "KeyboardInterrupt"
+        return KeyboardInterrupt(_SECRET_MESSAGE, _SECRET_PATH), "KeyboardInterrupt"
     if kind == "system-exit":
-        return SystemExit(29), "SystemExit"
+        # 字串 code：不得出現在 exit_code 或報告任何欄位（R10-04）。
+        return SystemExit(_SECRET_MESSAGE), "SystemExit"
     raise AssertionError(kind)
 
 
-def _rule_expected_candidates(rule, kind, *, failure_sources=(), with_failure=False):
-    """依表列的 §3 規則組成完整候選序列；expected_decision 再套 §4 演算法。"""
-    rows = []
+_TYPE_NAMES = {"runtime-error": "RuntimeError", "keyboard-interrupt": "KeyboardInterrupt",
+               "system-exit": "SystemExit"}
+_COMPARE_POSITIONS = ("required", "registered", "case_changes", "diff", "products", "combine", "projection")
 
-    def emit(point, verdict, reason, *, round=rule["round"], side=rule["side"],
-             stop="none", use="run_only", kind="value", attempt=1, cause_seq=None,
-             exception_type=None):
-        rows.append(_oracle_event(len(rows) + 1, verdict, reason, round=round, side=side,
-                                  use=use, stop=stop, point=point, kind=kind, attempt=attempt,
-                                  cause_seq=cause_seq))
-        if exception_type is not None:
-            rows[-1]["exception_type"] = exception_type
 
-    finding_before = with_failure and not (
-        rule["point"] == "side.collect_findings" and rule["side"] == "B" and rule["attempt"] == 1
-    )
-
-    def emit_product_findings():
-        for _source in failure_sources:
-            emit("side.collect_findings", "FAIL", None, round=1, side="B",
-                 stop="none", use="finding", kind="finding")
-
-    def emit_round_combine():
-        emit("round.combine", "FAIL" if with_failure else "PASS", None, round=1,
-             side=None, stop="none", use="round_combine", kind="decision")
-
-    if finding_before:
-        emit_product_findings()
-    if rule["completion"] == "before":
-        emit_round_combine()
-
+def _fault_fields(kind, reason, stop, use, round):
+    """§3.1 E1／E2／E3 的手寫對應：K、S 不看接點；G 依接點列。"""
     if kind == "runtime-error":
-        verdict, reason, stop = "INFRA_ERROR", rule["reason"], rule["stop"]
-    elif kind == "keyboard-interrupt":
-        verdict, reason, stop = "ABORTED", "HARNESS_ABORTED", "stop_run"
-    else:
-        verdict, reason, stop = "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run"
-    if kind != "runtime-error" and rule["round"] is not None:
-        use = "round_abort"
-    else:
-        use = rule["use"]
-    fault_seq = len(rows) + 1
-    emit(rule["point"], verdict, reason, stop=stop, use=use, kind="exception",
-         attempt=rule["attempt"], exception_type={
-             "runtime-error": "RuntimeError", "keyboard-interrupt": "KeyboardInterrupt",
-             "system-exit": "SystemExit",
-         }[kind])
+        return "INFRA_ERROR", reason, stop, use
+    abort_use = "round_abort" if round is not None else use
+    if kind == "keyboard-interrupt":
+        return "ABORTED", "HARNESS_ABORTED", "stop_run", abort_use
+    return "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "stop_run", abort_use
 
-    for derived in rule["derived"]:
-        if derived == "release_value":
-            emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                 stop="block_sides", use="round_abort", kind="value")
-        elif derived == "release_error":
-            emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                 stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
-        elif derived == "cleanup_error":
-            emit("side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                 stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
-        elif derived == "tree_error" and kind != "runtime-error":
-            point = f"{rule['point']}_unverified"
-            emit(point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", stop="block_sides",
-                 use="round_abort", kind="derived", cause_seq=fault_seq)
-        elif derived == "inventory_error" and kind != "runtime-error":
-            emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                 round=None, side=None, stop="none", use="run_only", kind="derived",
-                 cause_seq=fault_seq)
-        elif derived == "missing_context":
-            emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                 round=None, side=None, stop="none", use="run_only", kind="value")
 
-    if rule["missing_endpoints"]:
-        emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-             round=None, side=None, stop="none", use="run_only", kind="value")
-    if with_failure and not finding_before:
-        emit_product_findings()
-    if rule["completion"] == "after_g" and kind == "runtime-error":
-        emit_round_combine()
+def _rule_expected_candidates(rule, kind, *, prestate="N", failure_sources=()):
+    """依表列 §3 規則與前置狀態組成完整候選序列；expected_decision 再套 §4 演算法。"""
+    rows = []
+    side = rule["side"]
+    phase = rule["phase"]
+
+    def emit(point, verdict, reason, *, round=None, side=None, stop="none", use="run_only",
+             kind="value", attempt=1, cause_seq=None, exception_type=None):
+        rows.append(_oracle_event(len(rows) + 1, verdict, reason, round=round, side=side, use=use,
+                                  stop=stop, point=point, kind=kind, attempt=attempt,
+                                  cause_seq=cause_seq, exception_type=exception_type))
+        return len(rows)
+
+    b_findings = {"recorded": False}
+
+    def a_side_events():
+        if prestate == "Sa":
+            emit("side.collect_findings", "FAIL", None, round=1, side="A", use="finding", kind="finding")
+
+    def b_side_events(*, collected=True):
+        if prestate == "F" and collected:
+            for _source in failure_sources:
+                emit("side.collect_findings", "FAIL", None, round=1, side="B", use="finding", kind="finding")
+            b_findings["recorded"] = True
+        if prestate == "Sd":
+            for attempt in (1, 2):
+                emit("side.collect_findings", "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="B",
+                     kind="exception", attempt=attempt, exception_type="RuntimeError")
+
+    def compare_events(until):
+        position = _COMPARE_POSITIONS.index(until)
+        if prestate == "Sd" and position > _COMPARE_POSITIONS.index("diff"):
+            emit("round.diff_l15", "FAIL", None, round=1, side="B", use="finding", kind="finding")
+        if position > _COMPARE_POSITIONS.index("products"):
+            if prestate == "Fa":
+                emit("round.collect_product_failures", "FAIL", None, round=1, side="A",
+                     use="finding", kind="finding")
+            if prestate == "F" and not b_findings["recorded"]:
+                # B 單側收集沒有成功時，同一批來源由 T7 的 diff.product_failures 在比較區保全。
+                for _source in failure_sources:
+                    emit("round.collect_product_failures", "FAIL", None, round=1, side="B",
+                         use="finding", kind="finding")
+        if position > _COMPARE_POSITIONS.index("combine"):
+            emit("round.combine", "PASS" if prestate == "N" else "FAIL", None, round=1,
+                 use="round_combine", kind="decision")
+
+    def fault_events():
+        precondition = rule["precondition"]
+        stops = []
+        if precondition is not None:
+            verdict, reason, stop, use = _fault_fields(
+                precondition["kind"], precondition["reason"], precondition["stop"], precondition["use"],
+                precondition["round"])
+            emit(precondition["point"], verdict, reason, round=precondition["round"],
+                 side=side if precondition["round"] is not None else None, stop=stop, use=use,
+                 kind="exception", attempt=precondition["attempt"],
+                 exception_type=_TYPE_NAMES[precondition["kind"]])
+            stops.append(stop)
+        verdict, reason, stop, use = _fault_fields(kind, rule["reason"], rule["stop"], rule["use"], rule["round"])
+        fault_seq = emit(rule["point"], verdict, reason, round=rule["round"], side=side, stop=stop, use=use,
+                         kind="exception", attempt=rule["attempt"], exception_type=_TYPE_NAMES[kind])
+        stops.append(stop)
+        for derived in rule["derived"]:
+            if derived == "release_value":
+                emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side=side,
+                     stop="block_sides", use="round_abort", kind="value")
+            elif derived == "release_error":
+                emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side=side,
+                     stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
+            elif derived == "cleanup_error":
+                emit("side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side=side,
+                     stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
+            elif derived == "tree_error" and kind != "runtime-error":
+                emit(f"{rule['point']}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", round=1,
+                     side=side, stop="block_sides", use="round_abort", kind="derived", cause_seq=fault_seq)
+            elif derived == "inventory_error" and kind != "runtime-error":
+                emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                     kind="derived", cause_seq=fault_seq)
+            elif derived == "inventory_not_attempted":
+                # 列冊依賴沒有被呼叫：不論故障型別，列冊都未確認完整（§3.5 列冊列、§3.6 最後一列）。
+                emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                     kind="derived", cause_seq=fault_seq)
+            elif derived == "missing_context":
+                emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+        if rule["missing_endpoints"]:
+            emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+        return "stop_run" if "stop_run" in stops else "block_sides" if "block_sides" in stops else "none"
+
+    if phase == "global":
+        fault_events()
+    elif phase == "side_pre":
+        if side == "B":
+            a_side_events()
+        fault_events()
+    elif phase == "side_collect":
+        if side == "B":
+            a_side_events()
+        overall = fault_events()
+        own_collected = rule["precondition"] is None and rule["inject"] != "runner.collect_findings_projection"
+        if side == "B" and own_collected:
+            b_side_events()
+        if overall == "none":
+            if side == "A":
+                b_side_events()
+            compare_events("projection")
+    elif phase == "side_post":
+        a_side_events()
+        if side == "B":
+            b_side_events()
+        fault_events()
+    elif phase.startswith("compare:"):
+        a_side_events()
+        b_side_events()
+        compare_events(phase.partition(":")[2])
+        fault_events()
+    elif phase == "finish":
+        a_side_events()
+        b_side_events()
+        compare_events("projection")
+        fault_events()
+    else:
+        raise AssertionError(phase)
     return rows
 
 
-@pytest.mark.parametrize(("rule", "with_failure"), _differential_rule_cases(),
-                         ids=lambda value: value["id"] if isinstance(value, dict) else None)
+def _write_run_hook(env, mutate):
+    """包住 FunctestFake 寫 run 目錄的步驟：用真實檔案改寫，不替換 parser 或 T7。"""
+    original = env.functest._write_run
+
+    def write_run(report_dir, run_case_id, run_index, *, side, round_, verdict, behavior, parsed, env, context):
+        run_dir = original(report_dir, run_case_id, run_index, side=side, round_=round_, verdict=verdict,
+                           behavior=behavior, parsed=parsed, env=env, context=context)
+        mutate(run_dir, run_case_id, side, round_)
+        return run_dir
+
+    env.functest._write_run = write_run
+
+
+def _add_extra_cli_call(env, *, side_label, case_id, round_number=1):
+    """在指定側、案例的真實 cli.ndjson 多加一筆有效呼叫並更新 manifest 雜湊（T7 判為該側來源差異）。"""
+    def mutate(run_dir, run_case_id, side, round_):
+        if side != side_label or run_case_id != case_id or round_ != round_number:
+            return
+        cli_path = run_dir / "cli.ndjson"
+        lines = cli_path.read_bytes().splitlines(keepends=True)
+        cli_path.write_bytes(b"".join(lines) + lines[-1])
+        manifest_path = run_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["evidence"]["cli_log"]["sha256"] = hashlib.sha256(cli_path.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+
+    _write_run_hook(env, mutate)
+
+
+def _prestate_env(tmp_path, monkeypatch, prestate, **kwargs):
+    """前置狀態一律以真實 func-test 檔案、真實 parser 與真實 T7 建立。
+
+    - N：無 FAIL；F：B 第 1 輪一個逐案 FAIL（單側收集即成立）；
+    - Fa：A 一個案例多一筆有效 CLI 呼叫，只有 T7 跨側差異（source_refs.b 為 None）判 FAIL；
+    - Sd：B 的真實 comparison.json 含 invariant FAIL，且 B 單側收集兩次一般例外，只能由 diff 保全；
+    - Sa：A 的真實 comparison.json 含 invariant FAIL（A 側已驗證安全 FAIL）。
+    """
+    env = _env(tmp_path, b_product_fail_rounds=(1,) if prestate == "F" else (), **kwargs)
+    case_id = env.m.case_ids[0]
+    if prestate == "Fa":
+        _add_extra_cli_call(env, side_label="A", case_id=case_id)
+    elif prestate == "Sd":
+        env.functest.set(case_id, side="B", invariants=(("zero_tx_on_reject", "FAIL"),))
+        for attempt in (1, 2):
+            _inject_exception_at(monkeypatch, env, "diff.collect_side_findings",
+                                 RuntimeError(_SECRET_MESSAGE, _SECRET_PATH),
+                                 round_number=1, side_label="B", attempt_number=attempt)
+    elif prestate == "Sa":
+        env.functest.set(case_id, side="A", invariants=(("zero_tx_on_reject", "FAIL"),))
+    elif prestate not in {"N", "F"}:
+        raise AssertionError(prestate)
+    return env
+
+
+def _inject_t6_fault(monkeypatch, mode, point, exception, *, round_number=None, side_label=None):
+    """T6 自有運算的確定性故障：observation（依賴回傳後的觀測）、entry（進入依賴邊界前）、emit（候選入冊）。"""
+    state = {"injected": False}
+
+    def matches(event_point, kwargs):
+        return (event_point == point and not state["injected"]
+                and kwargs.get("round") == round_number and kwargs.get("side") == side_label)
+
+    if mode == "observation":
+        original = ab_runner._emit_observation
+
+        def observation(run_state, event_point, **kwargs):
+            if matches(event_point, kwargs):
+                state["injected"] = True
+                raise exception
+            return original(run_state, event_point, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_emit_observation", observation)
+    elif mode == "entry":
+        original_call = ab_runner._call_dependency
+
+        def call_dependency(run_state, event_point, function, *args, **kwargs):
+            if matches(event_point, kwargs):
+                state["injected"] = True
+                raise exception
+            return original_call(run_state, event_point, function, *args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_call_dependency", call_dependency)
+    elif mode == "record":
+        original_record = ab_runner._emit_exception
+
+        def emit_exception(run_state, event_point, exc, **kwargs):
+            if matches(event_point, kwargs):
+                state["injected"] = True
+                raise exception
+            return original_record(run_state, event_point, exc, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_emit_exception", emit_exception)
+    elif mode == "emit":
+        original_emit = ab_runner._emit_candidate
+
+        def emit_candidate(run_state, event_point, *args, **kwargs):
+            if matches(event_point, kwargs):
+                state["injected"] = True
+                raise exception
+            return original_emit(run_state, event_point, *args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_emit_candidate", emit_candidate)
+    else:
+        raise AssertionError(mode)
+    return state
+
+
+def _capture_run_state(monkeypatch):
+    """取得 run_ab 內部的事件 journal；只供無報告出口重放與修補檢查，不影響產品流程。"""
+    captured = {}
+    original = ab_runner._RunState.create.__func__
+
+    def create(cls):
+        run_state = original(cls)
+        captured["state"] = run_state
+        return run_state
+
+    monkeypatch.setattr(ab_runner._RunState, "create", classmethod(create))
+    return captured
+
+
+def _assert_owned_instances_finished(events, created, cleaned, *, lost_observation=None):
+    """I9：每個已建立的實例都嘗試釋放與 cleanup，每個外部收尾步驟至多一次、cleanup 恰一次。
+
+    ``lost_observation`` 是本格注入「依賴已回傳後觀測失敗」的 (point, side, round)：該步外部呼叫
+    已發生（cleanup spy 仍計一次），但成功觀測被故障取代，事件數為 0。
+    """
+    assert sorted(created) == sorted(set(created)), created
+    assert sorted(cleaned) == sorted(created), (created, cleaned)
+    for label, round_number in created:
+        def count(point):
+            # 只數「該步的嘗試」：成功觀測或例外；同一接點名的值違規候選（如 tree 漂移）不算嘗試。
+            return sum(1 for event in events if event["point"] == point
+                       and event["kind"] in {"observation", "exception"}
+                       and event["side"] == label and event["round"] == round_number)
+        for point in ("side.release_match_paths", "side.cleanup", "side.post_bundle_tree",
+                      "side.post_runtime_tree"):
+            expected = 0 if lost_observation == (point, label, round_number) else 1
+            assert count(point) == expected, (label, round_number, point, count(point))
+        for point in ("side.snapshot", "side.verify_released"):
+            assert count(point) <= 1, (label, round_number, point, count(point))
+
+
+def _install_injection(monkeypatch, env, rule, inject, exception, *, attempt, round_number, side_label):
+    mode = rule["mode"]
+    if mode == "dependency":
+        return _inject_exception_at(monkeypatch, env, inject, exception, round_number=round_number,
+                                    side_label=side_label, attempt_number=attempt)
+    return _inject_t6_fault(monkeypatch, mode, inject, exception, round_number=round_number,
+                            side_label=side_label)
+
+
+@pytest.mark.parametrize("rule", _differential_rule_cases(), ids=lambda value: value["id"])
 @pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
 def test_run_ab_events_match_handwritten_rule_oracle_for_single_faults(
-    tmp_path, monkeypatch, rule, with_failure, exception_kind,
+    tmp_path, monkeypatch, rule, exception_kind,
 ):
-    """逐一測手寫 §3 接點表中的可達單點 G/K/S；規則明列 N/F、座標與 derived cause。
+    """逐一測手寫 §3 接點表的可達故障；規則列明接點、座標、前置狀態與 derived cause。
 
-    選格不是抽樣：前置、每側狀態、收集兩次、釋放/cleanup/tree、比較鏈、各結果投影與三個報告階段
-    全列在 _DIFFERENTIAL_SINGLE_RULES；側別共用狀態機的列固定測 A、B。B 已建立 FAIL 的
-    後續列另跑 F 前置。§8.3 的 G↔G、G↔V、V↔G、V↔V、K↔S、K→K′ 及 G/K/S 報告重試
-    分別列在 r8、test_pair_*、test_report_build_cross_attempt_pairs 與本檔 R7-02 格；
-    §8.4 的前置／收集／收尾三事件格逐名列在 test_triple_*；§8.5 的 A/B、N/F 側前與
-    第二輪命令、收集、比較、釋放格以固定參數列出。沒有用隨機或依執行結果挑格。
+    選格規則（不抽樣、不依執行結果挑格）：
+    - 接點：_DIFFERENTIAL_SINGLE_RULES 全列，含前置、每側（A、B 都測）、收集第 1／2 次、釋放／cleanup／tree、
+      T6 自有收尾運算（進入依賴邊界前、依賴回傳後觀測）、比較鏈、輪投影、結果投影、fallback 與三個報告階段。
+      fallback 與第 2 次嘗試必須先有前一個故障才可達，寫成明列前置條件的雙事件列（precondition 欄）。
+    - 型別：每列 G／K／S 三種；H 另見 test_run_ab_events_match_handwritten_rule_oracle_for_harness_errors，
+      V 另見 test_run_ab_value_violations_match_handwritten_rule_oracle。
+    - 前置狀態：依 _rule_prestates 的可達性展開（理由見 _PRESTATES_BY_PHASE 上方註解）；比較區與 run 收尾
+      的 F 前置一起展開，不限 side == "B"。FAIL 前置讓 reason_use 改變 FAIL reason（I5b），所以 reason_use
+      錯置會在這些格變紅。
+    - 每格比對：完整候選序列與 decision（獨立 oracle）、非一般例外重拋原物件、I9 收尾（每個實例 cleanup
+      恰一次、每個外部收尾步驟至多一次）、整份報告不含注入例外的路徑與密碼（R10-04）。
     """
-    env = _env(tmp_path, b_product_fail_rounds=(1,) if with_failure else ())
+    env = _prestate_env(tmp_path, monkeypatch, rule["prestate"])
+    captured = _capture_run_state(monkeypatch)
     injected, exception_type = _differential_exception(exception_kind)
-    state = _inject_exception_at(
-        monkeypatch, env, rule["inject"], injected,
-        round_number=rule["round"], side_label=rule["side"], attempt_number=rule["attempt"],
-    )
-    if rule["probe_none"]:
-        run = lambda: _run_without_probe(tmp_path, env)
-    else:
-        run = lambda: _run(tmp_path, env)
+    first_non_general = None
+    precondition = rule["precondition"]
+    if precondition is not None:
+        pre_exception, _pre_type = _differential_exception(precondition["kind"])
+        _inject_exception_at(monkeypatch, env, precondition["inject"], pre_exception,
+                             round_number=precondition["round"],
+                             side_label=rule["side"] if precondition["round"] is not None else None,
+                             attempt_number=precondition["attempt"])
+        if not isinstance(pre_exception, Exception):
+            first_non_general = pre_exception
+    if first_non_general is None and not isinstance(injected, Exception):
+        first_non_general = injected
+    state = _install_injection(monkeypatch, env, rule, rule["inject"], injected, attempt=rule["attempt"],
+                               round_number=rule["round"], side_label=rule["side"])
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    run = (lambda: _run_without_probe(tmp_path, env)) if rule["probe_none"] else (lambda: _run(tmp_path, env))
 
-    if exception_kind == "runtime-error":
+    if first_non_general is None:
         result = run()
     else:
-        with pytest.raises(type(injected)) as excinfo:
+        with pytest.raises(BaseException) as excinfo:
             run()
-        assert excinfo.value is injected
+        assert excinfo.value is first_non_general
         result = None
-    assert state["injected"], (rule["id"], state["target"])
-    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert state["injected"], (rule["id"], state.get("target"))
+    report_path = tmp_path / "out" / "ab-report.json"
+    report_text = report_path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
     assert report["events"]
     assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
 
-    sources = env.failure_sources("B", 1) if with_failure else []
-    if with_failure:
+    sources = env.failure_sources("B", 1) if rule["prestate"] == "F" else []
+    if rule["prestate"] == "F" and (rule["side"] != "A" or first_non_general is None):
+        # A 側 K/S 之後 B 不啟動，F 前置不會建立（同一列的 G 格會建立並驗證）。
         assert sources, rule["id"]
     expected_events = _rule_expected_candidates(
-        rule, exception_kind, failure_sources=sources, with_failure=with_failure,
+        rule, exception_kind, prestate=rule["prestate"], failure_sources=sources,
     )
-    planned = (("A", "B"),) if rule["completion"] in {"before", "after_g"} else ()
-    _assert_public_events_match_oracle(report, expected_events, planned)
+    _assert_public_events_match_oracle(report, expected_events, (("A", "B"),))
     assert any(event["point"] == rule["point"]
                and event["exception_type"] == exception_type for event in report["events"])
+    lost = ((rule["inject"], rule["side"], rule["round"]) if rule["mode"] == "observation" else None)
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned, lost_observation=lost)
+    _assert_report_has_no_exception_text(report_text)
+
+
+# ---- 差分：正常回傳的違規值（V）× 側別 × 前置狀態 --------------------------------------------------
+
+
+def _value_at(monkeypatch, module, name, target, make_value):
+    """在 (round, side, phase, attempt) 座標讓依賴正常回傳違規值；其他呼叫照原樣。"""
+    original = getattr(module, name)
+    state = {"injected": False}
+
+    def wrapped(*args, **kwargs):
+        if ab_runner._current_event_context() == target and not state["injected"]:
+            state["injected"] = True
+            return make_value(original, *args, **kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, wrapped)
+    return state
+
+
+def _v_suite_infra(original, *args, **kwargs):
+    return replace(original(*args, **kwargs), status="INFRA_ERROR")
+
+
+def _v_cleanup_leftover(original, *args, **kwargs):
+    return [*original(*args, **kwargs), "synthetic leftover after cleanup"]
+
+
+def _install_value_violation(monkeypatch, env, rule_id, side):
+    from tools.stage3 import dut_state
+
+    if rule_id == "global-frozen":
+        return _value_at(monkeypatch, ab_manifest, "verify_frozen", (None, None, "run.verify_frozen", 1),
+                         lambda *_a, **_k: ["required case missing: synthetic-case"])
+    if rule_id == "context-copy":
+        def copy_without_file(manifest, out_dir, notes):
+            return {"sha256": manifest.candidate_context.sha256, "context": {}}
+        monkeypatch.setattr(ab_runner, "_copy_candidate_context", copy_without_file)
+        return {"injected": True}
+    if rule_id == "harness-identity":
+        monkeypatch.setattr(ab_runner, "_harness_identity",
+                            lambda: ab_runner.HarnessIdentity(platform="posix", euid=0, cap_eff=0))
+        return {"injected": True}
+    target = (1, side, {
+        "side-frozen": "side.verify_frozen", "side-pre-tree": "side.pre_bundle_tree",
+        "verify-clean": "side.verify_clean", "suite-status": "side.suite", "verify-identity": "side.verify_identity",
+        "release-false": "side.verify_released", "cleanup": "side.cleanup", "post-tree": "side.post_bundle_tree",
+    }.get(rule_id, ""), 1)
+    if rule_id == "side-frozen":
+        return _value_at(monkeypatch, ab_manifest, "verify_frozen", target, lambda *_a, **_k: ["synthetic drift"])
+    if rule_id in {"side-pre-tree", "post-tree"}:
+        return _value_at(monkeypatch, ab_manifest, "bundle_tree_sha256", target, lambda *_a, **_k: "e" * 64)
+    if rule_id == "verify-clean":
+        return _value_at(monkeypatch, dut_state, "verify_clean", target, lambda *_a, **_k: ["synthetic not fresh"])
+    if rule_id == "suite-status":
+        return _value_at(monkeypatch, suites, "run_side", target, _v_suite_infra)
+    if rule_id == "verify-identity":
+        return _value_at(monkeypatch, suites, "verify_run_identity", target,
+                         lambda *_a, **_k: ["synthetic identity mismatch"])
+    if rule_id == "release-false":
+        return _value_at(monkeypatch, release_check, "verify_released", target,
+                         lambda *_a, **_k: release_check.ReleaseResult(False, (), 0.0))
+    if rule_id == "cleanup":
+        return _value_at(monkeypatch, dut_state, "cleanup_instance", target, _v_cleanup_leftover)
+    if rule_id == "inventory":
+        original_snapshot = release_check.snapshot_from_endpoints
+
+        def snapshot_then_remove(path, *args, **kwargs):
+            snapshot = original_snapshot(path, *args, **kwargs)
+            if Path(path).parent.parent.name == "r1-B":
+                Path(path).unlink()
+            return snapshot
+
+        monkeypatch.setattr(release_check, "snapshot_from_endpoints", snapshot_then_remove)
+        return {"injected": True}
+    if rule_id == "combine-baseline":
+        env.functest.set(env.m.case_ids[0], side="A", verdict="FAIL")
+        return {"injected": True}
+    raise AssertionError(rule_id)
+
+
+# (id, 側別, 各側前置狀態, 手寫 §3 值事件列；每列 (point, reason, kind, 階段))
+_VALUE_RULES = (
+    ("global-frozen", (None,), {None: ("N",)}, "global",
+     (("run.verify_frozen", "HARNESS_CASE_SET_INCOMPLETE", "value", "block_sides", "run_only"),)),
+    ("context-copy", (None,), {None: ("N",)}, "global",
+     (("run.context_copy", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "run_only"),
+      ("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "value", "none", "run_only"))),
+    ("harness-identity", (None,), {None: ("N",)}, "global",
+     (("run.harness_identity", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "run_only"),)),
+    ("side-frozen", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+     (("side.verify_frozen", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "round_abort"),)),
+    ("side-pre-tree", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+     (("side.pre_bundle_tree", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "round_abort"),)),
+    ("verify-clean", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+     (("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", "value", "block_sides", "round_abort"),
+      ("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "round_abort"),
+      ("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "value", "none", "run_only"))),
+    # suite INFRA 值後仍完成身分驗證與收集（Q3）：B 的已驗證 FAIL 在 suite 事件之後入冊，FAIL reason 取該 abort。
+    ("suite-status", _SIDE_AB, {"A": ("N",), "B": ("N", "F")}, "side_collect_after",
+     (("side.suite_status", "HARNESS_SUITE_INFRA_ERROR", "value", "block_sides", "round_abort"),)),
+    ("verify-identity", _SIDE_AB, {"A": ("N",), "B": ("N", "F")}, "side_pre",
+     (("side.verify_identity", "HARNESS_ARTIFACT_MISMATCH", "value", "block_sides", "round_abort"),)),
+    ("release-false", _SIDE_AB, {"A": ("N", "Sa"), "B": ("N", "F")}, "side_post",
+     (("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "round_abort"),)),
+    ("cleanup", _SIDE_AB, {"A": ("N", "Sa"), "B": ("N", "F")}, "side_post",
+     (("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "round_abort"),)),
+    ("post-tree", _SIDE_AB, {"A": ("N", "Sa"), "B": ("N", "F")}, "side_post",
+     (("side.post_bundle_tree", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "round_abort"),)),
+    ("inventory", (None,), {None: ("N", "F")}, "finish",
+     (("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "value", "none", "run_only"),)),
+    ("combine-baseline", (None,), {None: ("N",)}, "combine",
+     (("round.combine", "HARNESS_BASELINE_INVALID", "decision", "none", "round_combine"),)),
+)
+
+
+def _value_rule_cases():
+    cases = []
+    for rule_id, sides, prestates, phase, rows in _VALUE_RULES:
+        for side in sides:
+            for prestate in prestates[side]:
+                cases.append(pytest.param(rule_id, side, prestate, phase, rows,
+                                          id=f"{rule_id}-{side or 'run'}-{prestate}"))
+    return cases
+
+
+@pytest.mark.parametrize(("rule_id", "side", "prestate", "phase", "rows"), _value_rule_cases())
+def test_run_ab_value_violations_match_handwritten_rule_oracle(
+    tmp_path, monkeypatch, rule_id, side, prestate, phase, rows,
+):
+    """§3.2～§3.6 的 V 列（正常回傳的違規值）依可達性逐側、逐前置狀態做完整序列比對。
+
+    不可達者：全域 V 之後不啟動側別（只有 N）；收集前的 V 都 block_sides，B 的 FAIL 不會成為已驗證
+    （verify-identity 的 B 以 F 檔案驗證「存在但未驗證」）；A 收尾 V 之後 B 不啟動，A 用 Sa 作 FAIL 前置；
+    combine 的 BASELINE_INVALID 與 F 同時存在時 combine 依 T7 判 FAIL，另列於 F 格以外。
+    """
+    env = _prestate_env(tmp_path, monkeypatch, prestate)
+    state = _install_value_violation(monkeypatch, env, rule_id, side)
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    captured = _capture_run_state(monkeypatch)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    assert state["injected"], rule_id
+    sources = env.failure_sources("B", 1) if prestate == "F" else []
+
+    expected = []
+
+    def emit(point, verdict, reason, *, round=None, row_side=None, stop="none", use="run_only", kind="value"):
+        expected.append(_oracle_event(len(expected) + 1, verdict, reason, round=round, side=row_side,
+                                      use=use, stop=stop, point=point, kind=kind))
+
+    def a_events():
+        if prestate == "Sa":
+            emit("side.collect_findings", "FAIL", None, round=1, row_side="A", use="finding", kind="finding")
+
+    def b_events():
+        for _source in sources:
+            emit("side.collect_findings", "FAIL", None, round=1, row_side="B", use="finding", kind="finding")
+
+    def value_rows():
+        for point, reason, kind, stop, use in rows:
+            round_number = 1 if use != "run_only" else None
+            row_side = side if point.startswith("side.") else None
+            emit(point, "BASELINE_INVALID" if kind == "decision" else "INFRA_ERROR", reason,
+                 round=round_number, row_side=row_side, stop=stop, use=use, kind=kind)
+
+    if phase == "global":
+        value_rows()
+    elif phase == "side_pre":
+        if side == "B":
+            a_events()
+        value_rows()
+    elif phase == "side_collect_after":
+        if side == "B":
+            a_events()
+        value_rows()
+        if side == "B":
+            b_events()
+    elif phase == "side_post":
+        a_events()
+        if side == "B":
+            b_events()
+        value_rows()
+    elif phase == "finish":
+        a_events()
+        b_events()
+        emit("round.combine", "FAIL" if prestate != "N" else "PASS", None, round=1, use="round_combine",
+             kind="decision")
+        value_rows()
+    elif phase == "combine":
+        value_rows()
+    else:
+        raise AssertionError(phase)
+    _assert_public_events_match_oracle(report, expected, (("A", "B"),))
+    assert (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
+
+
+# ---- 第 10 輪：審查重現（R10-01～R10-05），先紅後修 ----------------------------------------------
+
+
+def _combine_then_raise(monkeypatch, injected):
+    """先以同一份 diff 跑真實 T7 combine 記下其判定，再拋出注入故障（模擬 combine 依賴失敗）。"""
+    original = ab_verdict.combine
+    real = []
+
+    def combine(*args, **kwargs):
+        real.append(original(*args, **kwargs))
+        raise injected
+
+    monkeypatch.setattr(ab_verdict, "combine", combine)
+    return real
+
+
+def _run_expecting(tmp_path, env, injected, **kwargs):
+    if isinstance(injected, Exception):
+        return _run(tmp_path, env, **kwargs)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env, **kwargs)
+    assert excinfo.value is injected
+    return None
+
+
+def _read_out_report(tmp_path):
+    text = (tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8")
+    _assert_report_has_no_exception_text(text)
+    return json.loads(text)
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt"])
+def test_r10_01_a_only_cross_side_difference_survives_combine_failure(tmp_path, monkeypatch, exception_kind):
+    """R10-01：A 多一筆有效 CLI 呼叫；真實 T7 回 side=a、source_refs.b=None 的產品 FAIL。
+
+    T7 combine 對任何 collect_product_failures 列都先判 FAIL（優先於 INFRA／BASELINE_INVALID），所以這一列必須
+    在 combine 前入冊、保留 A 來源方向與 r1-A 報告位置；combine 的 G 只讓 reason 變 COMPARATOR_ERROR（I5b），
+    K 讓 reason 變 ABORTED 並重拋原 K。
+    """
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    _add_extra_cli_call(env, side_label="A", case_id=case_id)
+    rows_seen = []
+    original_collect = ab_verdict.collect_product_failures
+
+    def collect(*args, **kwargs):
+        rows = original_collect(*args, **kwargs)
+        rows_seen.append(rows)
+        return rows
+
+    monkeypatch.setattr(ab_verdict, "collect_product_failures", collect)
+    injected, exception_type = _differential_exception(exception_kind)
+    real_combine = _combine_then_raise(monkeypatch, injected)
+    result = _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    # 第 1 次是 T6 在 combine 前的呼叫；真實 combine 內部也會呼叫一次同一函式。
+    assert rows_seen and len(rows_seen[0]) == 1
+    t7_row = rows_seen[0][0]
+    assert (t7_row["side"], t7_row["case"], t7_row["kind"], t7_row["source_refs"]["b"]) == (
+        "a", case_id, "call_count", None)
+    assert real_combine and real_combine[0][:2] == ("FAIL", None)
+    expected = ("FAIL", "HARNESS_COMPARATOR_ERROR") if exception_kind == "runtime-error" else (
+        "FAIL", "HARNESS_ABORTED")
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert result is None or (result.verdict, result.reason_code) == expected
+    rows = [row for row in report["product_failures"] if row["case"] == case_id]
+    assert len(rows) == 1
+    assert (rows[0]["side"], rows[0]["round"], rows[0]["report_ref"]) == ("a", 1, "r1-A/report")
+    assert rows[0]["source_ref"] == t7_row["source_ref"]
+    source = Path(rows[0]["source_ref"].partition("#")[0])
+    assert (tmp_path / "out" / rows[0]["report_ref"] / source).is_file()
+    assert report["baseline_failures"] == []
+    general = exception_kind == "runtime-error"
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "FAIL", None, round=1, side="A", point="round.collect_product_failures",
+                      kind="finding", use="finding"),
+        _oracle_event(2, "INFRA_ERROR" if general else "ABORTED",
+                      "HARNESS_COMPARATOR_ERROR" if general else "HARNESS_ABORTED", round=1,
+                      point="round.combine", kind="exception", stop="none" if general else "stop_run",
+                      use="round_comparator" if general else "round_abort", exception_type=exception_type),
+    ], (("A", "B"),))
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt"])
+def test_r10_01_diff_safety_source_survives_side_collection_errors_and_combine_failure(
+    tmp_path, monkeypatch, exception_kind,
+):
+    """R10-01：B 的真實 comparison.json 有 invariant FAIL，B 單側收集兩次 G，只有 diff 的 safety_violations 帶它。
+
+    diff 已核實的安全來源在 combine 前立即入冊（T7 combine 對 safety_violations 一律判 FAIL）；combine G →
+    FAIL／COMPARATOR_ERROR，K → FAIL／ABORTED 並重拋原 K。收集 G 是 run_only，不改 FAIL reason。
+    """
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    env.functest.set(case_id, side="B", invariants=(("zero_tx_on_reject", "FAIL"),))
+    for attempt in (1, 2):
+        _inject_exception_at(monkeypatch, env, "diff.collect_side_findings",
+                             RuntimeError(_SECRET_MESSAGE, _SECRET_PATH),
+                             round_number=1, side_label="B", attempt_number=attempt)
+    injected, exception_type = _differential_exception(exception_kind)
+    real_combine = _combine_then_raise(monkeypatch, injected)
+    result = _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    token = f"B:{case_id}:zero_tx_on_reject"
+    assert real_combine and real_combine[0][:2] == ("FAIL", None)
+    expected = ("FAIL", "HARNESS_COMPARATOR_ERROR") if exception_kind == "runtime-error" else (
+        "FAIL", "HARNESS_ABORTED")
+    assert (report["verdict"], report["reason_code"]) == expected
+    assert result is None or (result.verdict, result.reason_code) == expected
+    assert report["safety_violations"] == [token]
+    assert report["safety_findings"] == [{"token": token, "round": 1, "report_ref": "r1-B/report"}]
+    general = exception_kind == "runtime-error"
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="B",
+                      point="side.collect_findings", kind="exception", attempt=1, exception_type="RuntimeError"),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_COMPARATOR_ERROR", round=1, side="B",
+                      point="side.collect_findings", kind="exception", attempt=2, exception_type="RuntimeError"),
+        _oracle_event(3, "FAIL", None, round=1, side="B", point="round.diff_l15", kind="finding", use="finding"),
+        _oracle_event(4, "INFRA_ERROR" if general else "ABORTED",
+                      "HARNESS_COMPARATOR_ERROR" if general else "HARNESS_ABORTED", round=1,
+                      point="round.combine", kind="exception", stop="none" if general else "stop_run",
+                      use="round_comparator" if general else "round_abort", exception_type=exception_type),
+    ], (("A", "B"),))
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_r10_02_instance_observation_interrupt_still_finishes_owned_instance(
+    tmp_path, monkeypatch, label, exception_kind,
+):
+    """R10-02：fresh_instance 已回傳後，T6 的成功觀測被打斷；所有權已在同一受保護呼叫內登記。
+
+    finally 看得到 instance：照常 snapshot／verifier／cleanup／post-tree，各一次；故障先入冊（回傳邊界列）。
+    suite 未進入、endpoints 不存在 → 真實 verifier false 與必要附件缺漏另有值事件。
+    """
+    env = _env(tmp_path)
+    injected, exception_type = _differential_exception(exception_kind)
+    state = _inject_t6_fault(monkeypatch, "observation", "side.fresh_instance", injected,
+                             round_number=1, side_label=label)
+    created, released, cleaned = _install_cleanup_spies(monkeypatch)
+    captured = _capture_run_state(monkeypatch)
+    result = _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    assert state["injected"]
+    assert created == [*([("A", 1)] if label == "B" else []), (label, 1)]
+    assert cleaned == created
+    assert len(released) == len(created)
+    verdict, reason, stop, use = _fault_fields(exception_kind, "HARNESS_SUITE_INFRA_ERROR", "block_sides",
+                                               "round_abort", 1)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, verdict, reason, round=1, side=label, point="runner.run_side_call", kind="exception",
+                      stop=stop, use=use, exception_type=exception_type),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side=label,
+                      point="side.release_result", kind="value", stop="block_sides", use="round_abort"),
+        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", point="run.output_inventory"),
+    ], (("A", "B"),))
+    assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_r10_02_cleanup_interrupted_before_entry_is_completed_exactly_once(
+    tmp_path, monkeypatch, label, exception_kind,
+):
+    """R10-02：T6 在進入 cleanup 的依賴邊界之前被打斷；「已進入外部 cleanup」旗標尚未設定。
+
+    故障先入冊（side.finish_owned），修補流程補做 cleanup；cleanup 恰呼叫一次、不留 RUN_DIR。
+    """
+    env = _env(tmp_path)
+    injected, exception_type = _differential_exception(exception_kind)
+    state = _inject_t6_fault(monkeypatch, "entry", "side.cleanup", injected, round_number=1, side_label=label)
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    captured = _capture_run_state(monkeypatch)
+    _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    assert state["injected"]
+    assert cleaned == created and (label, 1) in cleaned
+    verdict, reason, stop, use = _fault_fields(exception_kind, "HARNESS_SUITE_INFRA_ERROR", "block_sides",
+                                               "round_abort", 1)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, verdict, reason, round=1, side=label, point="side.finish_owned", kind="exception",
+                      stop=stop, use=use, exception_type=exception_type),
+    ], (("A", "B"),))
+    events = captured["state"].journal.events
+    cleanup_events = [event for event in events if event["point"] == "side.cleanup" and event["side"] == label]
+    assert [event["kind"] for event in cleanup_events] == ["observation"]
+    _assert_owned_instances_finished(events, created, cleaned)
+
+
+@pytest.mark.parametrize("exception_kind", ["runtime-error", "keyboard-interrupt", "system-exit"])
+def test_r10_02_cleanup_result_saved_before_observation_interrupt_is_recorded_without_second_call(
+    tmp_path, monkeypatch, exception_kind,
+):
+    """R10-02：外部 cleanup 已進入並回傳違規，T6 觀測才被打斷；不重複呼叫，依已保存的實際結果記值事件。"""
+    from tools.stage3 import dut_state
+
+    env = _env(tmp_path)
+    _value_at(monkeypatch, dut_state, "cleanup_instance", (1, "A", "side.cleanup", 1), _v_cleanup_leftover)
+    injected, exception_type = _differential_exception(exception_kind)
+    _inject_t6_fault(monkeypatch, "observation", "side.cleanup", injected, round_number=1, side_label="A")
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    assert created == cleaned == [("A", 1)]
+    verdict, reason, stop, use = _fault_fields(exception_kind, "HARNESS_SUITE_INFRA_ERROR", "block_sides",
+                                               "round_abort", 1)
+    _assert_public_events_match_oracle(report, [
+        _oracle_event(1, verdict, reason, round=1, side="A", point="side.finish_owned", kind="exception",
+                      stop=stop, use=use, exception_type=exception_type),
+        _oracle_event(2, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+                      point="side.cleanup_result", kind="value", stop="block_sides", use="round_abort"),
+    ], (("A", "B"),))
+    side_a = next(side for side in report["sides"] if side["label"] == "A")
+    assert side_a["cleanup_violations"] == ["synthetic leftover after cleanup"]
+
+
+class _UnprintableInterrupt(KeyboardInterrupt):
+    """R10-03：__str__／__repr__ 本身會拋錯的中斷物件。"""
+
+    def __str__(self):
+        raise RuntimeError("__str__ must not be called in a catch")
+
+    def __repr__(self):
+        raise RuntimeError("__repr__ must not be called in a catch")
+
+
+class _UnprintableError(RuntimeError):
+    def __str__(self):
+        raise ValueError("__str__ must not be called in a catch")
+
+    def __repr__(self):
+        raise ValueError("__repr__ must not be called in a catch")
+
+
+@pytest.mark.parametrize("case", ["report-build-interrupt", "report-build-error", "comparator-error",
+                                  "release-error", "two-report-failures"])
+def test_r10_03_catch_blocks_never_format_unprintable_exceptions(tmp_path, monkeypatch, case):
+    """R10-03：catch 內的診斷只用型別與受控碼；例外的 __str__ 拋錯不得蓋過首個中斷或繞過重試。"""
+    env = _env(tmp_path)
+    if case == "report-build-interrupt":
+        injected = _UnprintableInterrupt()
+        _inject_exception_at(monkeypatch, env, "report.build", injected)
+        with pytest.raises(BaseException) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+        report = _read_out_report(tmp_path)
+        _assert_public_events_match_oracle(report, [
+            _oracle_event(1, "PASS", None, round=1, point="round.combine", kind="decision", use="round_combine"),
+            _oracle_event(2, "ABORTED", "HARNESS_ABORTED", point="run.report_build", kind="exception",
+                          stop="stop_run", exception_type="_UnprintableInterrupt"),
+        ], (("A", "B"),))
+        return
+    if case == "two-report-failures":
+        def fail_build(*_args, **_kwargs):
+            raise _UnprintableError()
+
+        monkeypatch.setattr(ab_runner, "_build_report", fail_build)
+        with pytest.raises(RuntimeError) as excinfo:
+            _run(tmp_path, env)
+        assert type(excinfo.value) is RuntimeError
+        assert isinstance(excinfo.value.__cause__, _UnprintableError)
+        assert "_UnprintableError" in excinfo.value.args[0]
+        return
+    target = {"report-build-error": "report.build", "comparator-error": "diff.diff_l15",
+              "release-error": "release.snapshot_from_endpoints"}[case]
+    _inject_exception_at(monkeypatch, env, target, _UnprintableError(), side_label="A" if case == "release-error" else None,
+                         round_number=1 if case != "report-build-error" else None)
+    result = _run(tmp_path, env)
+    report = _read_out_report(tmp_path)
+    assert (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+    assert any(event["exception_type"] == "_UnprintableError" for event in report["events"])
+    assert any("_UnprintableError" in note for note in [
+        *report["notes"], *(note for item in report["rounds"] for note in item["notes"]),
+        *(side["release"]["error"] for side in report["sides"] if side["release"] and "error" in side["release"]),
+    ])
+
+
+_R10_04_CASES = (
+    # H：HarnessError.detail 含路徑與密碼（plan 第 5.6 步的 release.error 也只記型別與受控碼）
+    *((f"harness-{name}", alias, round_number, side) for name, alias, round_number, side in (
+        ("fresh-instance", "dut.fresh_instance", 1, "B"), ("verify-clean", "dut.verify_clean", 1, "B"),
+        ("suite", "suites.run_side", 1, "B"), ("release-paths", "suites.release_match_paths", 1, "A"),
+        ("snapshot", "release.snapshot_from_endpoints", 1, "A"), ("verifier", "release.verify_released", 1, "B"),
+        ("cleanup", "dut.cleanup_instance", 1, "B"), ("collect", "diff.collect_side_findings", 1, "B"),
+        ("diff", "diff.diff_l15", 1, None), ("combine", "verdict.combine", 1, None),
+        ("global-frozen", "manifest.verify_frozen_global", None, None),
+    )),
+    # 報告重試（各階段第 1 次失敗、第 2 次寫出）、比較錯誤、collect 重試，各以 G 與字串 code 的 SystemExit 注入
+    *((f"{kind}-{name}", alias, round_number, side) for kind in ("general", "exit-text")
+      for name, alias, round_number, side in (
+          ("report-build", "report.build", None, None), ("report-dumps", "report.dumps", None, None),
+          ("report-write", "report.atomic_write", None, None), ("result-projection", "runner.final_result", None, None),
+          ("compare-registered", "verdict.load_registered_changes", 1, None),
+          ("compare-products", "verdict.collect_product_failures", 1, None),
+          ("collect-retry", "diff.collect_side_findings", 1, "B"),
+          ("release-verifier", "release.verify_released", 1, "A"),
+      )),
+)
+
+
+@pytest.mark.parametrize(("case_id", "alias", "round_number", "side"), _R10_04_CASES,
+                         ids=[case[0] for case in _R10_04_CASES])
+def test_r10_04_report_never_serializes_exception_text(tmp_path, monkeypatch, case_id, alias, round_number, side):
+    """R10-04（2026-12-03 裁決）：報告任何欄位都不得寫入完整例外字串，只記型別名稱與受控原因碼。
+
+    規則表的每個接點已在 test_run_ab_events_match_handwritten_rule_oracle_for_single_faults 以帶路徑與密碼的
+    G／K／S（SystemExit 為字串 code）注入並做同一個整份報告斷言；HarnessError 規則表格亦同。本測試補：
+    每個 H 接點的 detail、報告三個階段與結果投影的重試、比較錯誤、collect 重試與 release.error 欄位。
+    """
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    if case_id.startswith("harness-"):
+        code = {"harness-fresh-instance": "HARNESS_DUT_NOT_CLEAN", "harness-verify-clean": "HARNESS_DUT_NOT_CLEAN",
+                "harness-global-frozen": "HARNESS_MANIFEST_DRIFT"}.get(case_id, "HARNESS_RELEASE_UNCONFIRMED")
+        if case_id in {"harness-collect", "harness-diff", "harness-combine"}:
+            code = "HARNESS_COMPARATOR_ERROR"
+        injected = HarnessError(code, _SECRET_MESSAGE)
+    elif case_id.startswith("exit-text-"):
+        injected = SystemExit(_SECRET_MESSAGE)
+    else:
+        injected = RuntimeError(_SECRET_MESSAGE, _SECRET_PATH)
+    state = _inject_exception_at(monkeypatch, env, alias, injected, round_number=round_number, side_label=side)
+    _run_expecting(tmp_path, env, injected)
+    assert state["injected"], case_id
+    report = _read_out_report(tmp_path)
+    for event in report["events"]:
+        assert set(event) <= {"seq", "kind", "point", "round", "side", "attempt", "verdict", "reason_code",
+                              "stop", "cause_seq", "exception_type", "exit_code"}
+        if event.get("exception_type") == "SystemExit":
+            assert "exit_code" not in event
+    if case_id in {"harness-snapshot", "general-release-verifier", "exit-text-release-verifier",
+                   "harness-release-paths"}:
+        side_a = next(item for item in report["sides"] if item["label"] == "A")
+        assert side_a["release"]["error"].endswith(("HarnessError(HARNESS_RELEASE_UNCONFIRMED)", "RuntimeError",
+                                                    "SystemExit"))
+
+
+@pytest.mark.parametrize("stimulus", ["keyboard-interrupt", "runtime-error", "violations"])
+def test_r10_05_unverified_side_keeps_real_safety_source_as_unverified_diagnostic(
+    tmp_path, monkeypatch, stimulus,
+):
+    """R10-05：B 的真實 comparison.json 有 invariant FAIL，但身分驗證被打斷／失敗；真實 parser 回的安全來源
+    以明確的未驗證狀態（token、輪、側、報告位置）保留，不升格為 safety FAIL。"""
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    env.functest.set(case_id, side="B", invariants=(("zero_tx_on_reject", "FAIL"),))
+    parsed = []
+    original_collect = ab_diff.collect_side_findings
+
+    def collect(*args, **kwargs):
+        found = original_collect(*args, **kwargs)
+        parsed.append((kwargs.get("side"), list(found["safety_violations"])))
+        return found
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", collect)
+    if stimulus == "violations":
+        _value_at(monkeypatch, suites, "verify_run_identity", (1, "B", "side.verify_identity", 1),
+                  lambda *_a, **_k: ["synthetic identity mismatch"])
+        injected = None
+    else:
+        injected, _type = _differential_exception(stimulus)
+        _inject_exception_at(monkeypatch, env, "suites.verify_run_identity", injected, round_number=1,
+                             side_label="B")
+    if injected is None or isinstance(injected, Exception):
+        _run(tmp_path, env)
+    else:
+        _run_expecting(tmp_path, env, injected)
+    report = _read_out_report(tmp_path)
+
+    token = f"B:{case_id}:zero_tx_on_reject"
+    assert ("b", [token]) in parsed
+    assert report["safety_violations"] == []
+    assert report["safety_findings"] == []
+    assert report["product_failures"] == []
+    rows = [row for row in report["unverified_failures"] if row.get("token") == token]
+    assert len(rows) == 1
+    assert {key: rows[0][key] for key in ("side", "case", "invariant", "round", "report_ref", "status", "kind")} == {
+        "side": "b", "case": case_id, "invariant": "zero_tx_on_reject", "round": 1,
+        "report_ref": "r1-B/report", "status": "unverified", "kind": "safety_violation",
+    }
+    assert rows[0]["unverified_reason"]
+    assert report["verdict"] != "FAIL"
+
+
+# ---- §8.3／§8.4／§8.5：多事件整合格（完整候選序列＋decision＋原物件＋I9） ------------------------
+
+G, K, S = "runtime-error", "keyboard-interrupt", "system-exit"
+_ONE = (("A", "B"),)
+_TWO = (("A", "B"), ("B", "A"))
+
+
+def _xf(kind, point, reason, stop, use, *, r=None, s=None, attempt=1):
+    """手寫故障列：K／S 套 E1／E2，G 依接點列（point, reason, stop, use）。"""
+    verdict, code, fault_stop, fault_use = _fault_fields(kind, reason, stop, use, r)
+    return {"point": point, "verdict": verdict, "reason_code": code, "round": r, "side": s,
+            "stop": fault_stop, "use": fault_use, "kind": "exception", "attempt": attempt,
+            "exception_type": _TYPE_NAMES[kind]}
+
+
+def _xv(point, reason, *, r=None, s=None, stop="block_sides", use="round_abort", kind="value", cause=None,
+        verdict="INFRA_ERROR", attempt=1):
+    """手寫值／derived 列；cause 為同一預期序列內的 1 起算位置。"""
+    return {"point": point, "verdict": verdict, "reason_code": reason, "round": r, "side": s, "stop": stop,
+            "use": use, "kind": kind, "attempt": attempt, "cause": cause}
+
+
+def _xfind(point, s, r=1):
+    return _xv(point, None, r=r, s=s, stop="none", use="finding", kind="finding", verdict="FAIL")
+
+
+def _xcomb(verdict, r=1, reason=None):
+    return _xv("round.combine", reason, r=r, stop="none", use="round_combine", kind="decision", verdict=verdict)
+
+
+def _xcollect(kind, s, r=1, attempt=1):
+    return _xf(kind, "side.collect_findings", "HARNESS_COMPARATOR_ERROR", "none", "run_only", r=r, s=s,
+               attempt=attempt)
+
+
+def _xrelease(s, r=1, *, cause=None):
+    if cause is None:
+        return _xv("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", r=r, s=s)
+    return _xv("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", r=r, s=s, kind="derived", cause=cause)
+
+
+def _xinventory(*, cause=None, kind=None):
+    if cause is not None:
+        return _xv("run.output_inventory_incomplete", "HARNESS_SUITE_INFRA_ERROR", stop="none", use="run_only",
+                   kind="derived", cause=cause)
+    return _xv("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", stop="none", use="run_only")
+
+
+def _xcompare(kind, point, r=1):
+    return _xf(kind, point, "HARNESS_COMPARATOR_ERROR", "none", "round_comparator", r=r)
+
+
+def _xreport(kind, stage, attempt):
+    return _xf(kind, f"run.report_{stage}", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", attempt=attempt)
+
+
+def _oracle_rows(rows):
+    events = []
+    for index, row in enumerate(rows, start=1):
+        events.append(_oracle_event(
+            index, row["verdict"], row["reason_code"], round=row["round"], side=row["side"], use=row["use"],
+            stop=row["stop"], point=row["point"], kind=row["kind"], attempt=row["attempt"],
+            cause_seq=row.get("cause"), exception_type=row.get("exception_type"),
+        ))
+    return events
+
+
+def _install_scenario_injection(monkeypatch, env, spec):
+    """注入規格：("dep", 別名, 型別, 輪, 側, 次)、("t6", 模式, 接點, 型別, 輪, 側)、("value", 規則, 側, 輪)、
+    ("cmd", 側, 輪, 型別)（真 func-test 命令中途）。回傳 (注入物件或 None, 狀態)。"""
+    tag = spec[0]
+    if tag == "dep":
+        _tag, alias, kind, round_number, side, attempt = spec
+        exception, _type = _differential_exception(kind)
+        return exception, _inject_exception_at(monkeypatch, env, alias, exception, round_number=round_number,
+                                               side_label=side, attempt_number=attempt)
+    if tag == "t6":
+        _tag, mode, point, kind, round_number, side = spec
+        exception, _type = _differential_exception(kind)
+        return exception, _inject_t6_fault(monkeypatch, mode, point, exception, round_number=round_number,
+                                           side_label=side)
+    if tag == "value":
+        _tag, rule_id, side, round_number = spec
+        if round_number == 1 or rule_id in {"global-frozen", "harness-identity", "context-copy", "inventory",
+                                             "combine-baseline"}:
+            return None, _install_value_violation(monkeypatch, env, rule_id, side)
+        from tools.stage3 import dut_state
+        phase, module, name, make = {
+            "release-false": ("side.verify_released", release_check, "verify_released",
+                              lambda *_a, **_k: release_check.ReleaseResult(False, (), 0.0)),
+            "cleanup": ("side.cleanup", dut_state, "cleanup_instance", _v_cleanup_leftover),
+            "verify-clean": ("side.verify_clean", dut_state, "verify_clean", lambda *_a, **_k: ["synthetic not fresh"]),
+        }[rule_id]
+        return None, _value_at(monkeypatch, module, name, (round_number, side, phase, 1), make)
+    if tag == "suite-code":
+        _tag, side, code = spec
+
+        def infra_with_code(original, *args, **kwargs):
+            return replace(original(*args, **kwargs), status="INFRA_ERROR", notes=(f"{code}: synthetic",))
+
+        return None, _value_at(monkeypatch, suites, "run_side", (1, side, "side.suite", 1), infra_with_code)
+    if tag == "cmd":
+        _tag, side, round_number, kind = spec
+        exception, _type = _differential_exception(kind)
+        state = {"injected": False}
+
+        def interrupt(phase, argv, call_env, call_side, round_, run_index):
+            if call_side == side and round_ == round_number and not state["injected"]:
+                state["injected"] = True
+                raise exception
+
+        env.functest.after_run_files_before_root_report = interrupt
+        return exception, state
+    if tag == "a-fail":
+        _tag, round_number = spec
+        env.functest.set(env.m.case_ids[0], side="A", round=round_number, verdict="FAIL")
+        return None, {"injected": True}
+    raise AssertionError(spec)
+
+
+def _scenario(scenario_id, rows, injections, *, prestate="N", reverify=False, rethrow=None, no_report=False,
+              b_fail_rounds=None):
+    """多事件格：rows 為手寫預期列（佔位見 _expand_rows），rethrow 為應重拋的注入序號。"""
+    return pytest.param({"rows": rows, "injections": injections, "prestate": prestate, "reverify": reverify,
+                         "rethrow": rethrow, "no_report": no_report, "b_fail_rounds": b_fail_rounds},
+                        id=scenario_id)
+
+
+_SECTION_PAIR_SCENARIOS = (
+    # §8.3 G→V／V→G、G→G、V→V（同級與跨級），以及六個區段（P 前置、S 側別本體、C 收集、R 釋放、
+    # M 比較、F 收尾）的區段對。兩種順序都列；不可達的逆序理由見 test 的 docstring。
+    _scenario("p-p-boot-g-then-frozen-v", [
+        _xf(G, "run.boot_ticks", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only"),
+        _xv("run.verify_frozen", "HARNESS_CASE_SET_INCOMPLETE", use="run_only"),
+    ], [("dep", "release.boot_ticks", G, None, None, None), ("value", "global-frozen", None, None)]),
+    _scenario("p-p-context-g-then-boot-g", [
+        _xf(G, "run.context_copy", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only"),
+        _xf(G, "run.boot_ticks", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only"),
+        _xinventory(),
+    ], [("dep", "context.copy", G, None, None, None), ("dep", "release.boot_ticks", G, None, None, None)]),
+    _scenario("p-p-boot-g-then-frozen-g", [
+        _xf(G, "run.boot_ticks", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only"),
+        _xf(G, "run.verify_frozen", "HARNESS_MANIFEST_DRIFT", "block_sides", "run_only"),
+    ], [("dep", "release.boot_ticks", G, None, None, None),
+        ("dep", "manifest.verify_frozen_global", G, None, None, None)]),
+    _scenario("p-f-boot-g-then-inventory-g", [
+        _xf(G, "run.boot_ticks", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only"),
+        _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+    ], [("dep", "release.boot_ticks", G, None, None, None), ("dep", "inventory.output_files", G, None, None, None)]),
+    _scenario("s-s-suite-v-then-identity-g", [
+        _xv("side.suite_status", "HARNESS_SUITE_INFRA_ERROR", r=1, s="A"),
+        _xf(G, "side.verify_identity", "HARNESS_ARTIFACT_MISMATCH", "block_sides", "round_abort", r=1, s="A"),
+    ], [("value", "suite-status", "A", 1), ("dep", "suites.verify_run_identity", G, 1, "A", None)]),
+    _scenario("s-c-suite-v-then-collect-g", [
+        _xv("side.suite_status", "HARNESS_SUITE_INFRA_ERROR", r=1, s="A"),
+        _xcollect(G, "A"),
+    ], [("value", "suite-status", "A", 1), ("dep", "diff.collect_side_findings", G, 1, "A", 1)]),
+    _scenario("c-s-collect-a-g-then-b-verify-clean-v", [
+        _xcollect(G, "A"),
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=1, s="B"),
+        _xrelease("B"),
+        _xinventory(),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("value", "verify-clean", "B", 1)]),
+    _scenario("s-r-suite-v-code-then-release-v", [
+        _xv("side.suite_status", "HARNESS_OD09_NOT_FROZEN", r=1, s="A"),
+        _xrelease("A"),
+    ], [("suite-code", "A", "HARNESS_OD09_NOT_FROZEN"), ("value", "release-false", "A", 1)]),
+    _scenario("s-r-verify-clean-v-then-release-v", [
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=1, s="A"),
+        _xrelease("A"),
+        _xinventory(),
+    ], [("value", "verify-clean", "A", 1)]),
+    _scenario("s-f-verify-clean-v-then-report-g", [
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=1, s="B"),
+        _xrelease("B"),
+        _xinventory(),
+        _xreport(G, "build", 1),
+    ], [("value", "verify-clean", "B", 1), ("dep", "report.build", G, None, None, None)]),
+    _scenario("c-c-collect-a-g-then-collect-b-g", [
+        _xcollect(G, "A"), _xcollect(G, "B"), _xcomb("PASS"),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("dep", "diff.collect_side_findings", G, 1, "B", 1)]),
+    _scenario("c-c-r2-collect-b-g-then-collect-a-g", [
+        _xcomb("PASS"), _xcollect(G, "B", r=2), _xcollect(G, "A", r=2), _xcomb("PASS", r=2),
+    ], [("dep", "diff.collect_side_findings", G, 2, "B", 1), ("dep", "diff.collect_side_findings", G, 2, "A", 1)],
+        reverify=True),
+    _scenario("c-c-collect-s-then-g", [
+        _xcollect(S, "A"), _xcollect(G, "A", attempt=2),
+    ], [("dep", "diff.collect_side_findings", S, 1, "A", 1), ("dep", "diff.collect_side_findings", G, 1, "A", 2)],
+        rethrow=0),
+    _scenario("c-r-collect-g-recovered-then-release-v", [
+        _xcollect(G, "A"), _xrelease("A"),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("value", "release-false", "A", 1)]),
+    _scenario("c-m-collect-a-g-then-combine-g", [
+        _xcollect(G, "A"), _xcompare(G, "round.combine"),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("dep", "verdict.combine", G, 1, None, None)]),
+    _scenario("c-m-collect-a-g-then-combine-g-with-b-fail", [
+        _xcollect(G, "A"), "B_FINDINGS", _xcompare(G, "round.combine"),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("dep", "verdict.combine", G, 1, None, None)],
+        prestate="F"),
+    _scenario("c-f-collect-g-then-report-g", [
+        _xcollect(G, "A"), _xcomb("PASS"), _xreport(G, "build", 1),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("dep", "report.build", G, None, None, None)]),
+    _scenario("r-r-release-v-then-post-tree-v", [
+        _xrelease("A"), _xv("side.post_bundle_tree", "HARNESS_MANIFEST_DRIFT", r=1, s="A"),
+    ], [("value", "release-false", "A", 1), ("value", "post-tree", "A", 1)]),
+    _scenario("r-r-cleanup-v-then-post-tree-v", [
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B"),
+        _xv("side.post_bundle_tree", "HARNESS_MANIFEST_DRIFT", r=1, s="B"),
+    ], [("value", "cleanup", "B", 1), ("value", "post-tree", "B", 1)]),
+    _scenario("r-r-snapshot-k-then-cleanup-k", [
+        _xf(K, "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="A"),
+        _xrelease("A", cause=1),
+        _xf(K, "side.cleanup", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="A"),
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="A", kind="derived", cause=3),
+    ], [("dep", "release.snapshot_from_endpoints", K, 1, "A", None), ("dep", "dut.cleanup_instance", K, 1, "A", None)],
+        rethrow=0),
+    _scenario("r-r-verifier-s-then-cleanup-k", [
+        _xf(S, "side.verify_released", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+        _xrelease("B", cause=1),
+        _xf(K, "side.cleanup", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B", kind="derived", cause=3),
+    ], [("dep", "release.verify_released", S, 1, "B", None), ("dep", "dut.cleanup_instance", K, 1, "B", None)],
+        rethrow=0),
+    _scenario("r-f-release-v-then-inventory-g", [
+        _xrelease("A"), _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+    ], [("value", "release-false", "A", 1), ("dep", "inventory.output_files", G, None, None, None)]),
+    _scenario("s-f-suite-k-then-inventory-s", [
+        _xf(K, "side.suite", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xrelease("A"),
+        _xf(S, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        _xinventory(cause=3),
+    ], [("dep", "suites.run_side", K, 1, "A", None), ("dep", "inventory.output_files", S, None, None, None)],
+        rethrow=0),
+    _scenario("m-s-r1-combine-g-then-r2-normal", [
+        _xcompare(G, "round.combine"), _xcomb("PASS", r=2),
+    ], [("dep", "verdict.combine", G, 1, None, None)], reverify=True),
+    _scenario("m-s-r1-diff-g-then-r2-b-verify-clean-v", [
+        _xcompare(G, "round.diff_l15"),
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=2, s="B"),
+        _xrelease("B", r=2),
+        _xinventory(),
+    ], [("dep", "diff.diff_l15", G, 1, None, None), ("value", "verify-clean", "B", 2)], reverify=True),
+    *(
+        _scenario(f"m-s-r1-combine-g-then-r2-b-suite-{tag}", [
+            _xcompare(G, "round.combine"),
+            _xf(kind, "side.suite", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=2, s="B"),
+            _xrelease("B", r=2),
+            _xinventory(),
+        ], [("dep", "verdict.combine", G, 1, None, None), ("dep", "suites.run_side", kind, 2, "B", None)],
+            reverify=True, rethrow=None if kind == G else 1)
+        for tag, kind in (("g", G), ("k", K), ("s", S))
+    ),
+    _scenario("m-c-r1-combine-g-then-r2-collect-g", [
+        _xcompare(G, "round.combine"), _xcollect(G, "B", r=2), _xcomb("PASS", r=2),
+    ], [("dep", "verdict.combine", G, 1, None, None), ("dep", "diff.collect_side_findings", G, 2, "B", 1)],
+        reverify=True),
+    _scenario("m-r-r1-combine-g-then-r2-release-v", [
+        _xcompare(G, "round.combine"), _xrelease("B", r=2),
+    ], [("dep", "verdict.combine", G, 1, None, None), ("value", "release-false", "B", 2)], reverify=True),
+    _scenario("m-m-r1-diff-g-then-r2-combine-g", [
+        _xcompare(G, "round.diff_l15"), _xcompare(G, "round.combine", r=2),
+    ], [("dep", "diff.diff_l15", G, 1, None, None), ("dep", "verdict.combine", G, 2, None, None)], reverify=True),
+    _scenario("m-m-r1-combine-g-then-r2-diff-g", [
+        _xcompare(G, "round.combine"), _xcompare(G, "round.diff_l15", r=2),
+    ], [("dep", "verdict.combine", G, 1, None, None), ("dep", "diff.diff_l15", G, 2, None, None)], reverify=True),
+    _scenario("m-f-combine-g-then-inventory-g", [
+        _xcompare(G, "round.combine"), _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+    ], [("dep", "verdict.combine", G, 1, None, None), ("dep", "inventory.output_files", G, None, None, None)]),
+    _scenario("f-f-inventory-g-then-report-g", [
+        _xcomb("PASS"), _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        _xreport(G, "build", 1),
+    ], [("dep", "inventory.output_files", G, None, None, None), ("dep", "report.build", G, None, None, None)]),
+    _scenario("f-f-report-g-then-reduce-g", [
+        _xcomb("PASS"), _xreport(G, "build", 1),
+        _xf(G, "run.result_reduce", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", attempt=2),
+    ], [("dep", "report.build", G, None, None, None), ("dep", "runner.final_result", G, None, None, 2)]),
+    # §8.3 K/S→V、V→K/S（F／N 各一）
+    *(
+        _scenario(f"c-r-collect-k-then-verifier-false-{prestate}", [
+            _xcollect(K, "B"), *(["B_FINDINGS"] if prestate == "F" else []), _xrelease("B"),
+        ], [("dep", "diff.collect_side_findings", K, 1, "B", 1), ("value", "release-false", "B", 1)],
+            prestate=prestate, rethrow=0)
+        for prestate in ("N", "F")
+    ),
+    *(
+        _scenario(f"r-r-snapshot-k-then-cleanup-v-{prestate}", [
+            *(["B_FINDINGS"] if prestate == "F" else []),
+            _xf(K, "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+            _xrelease("B", cause="FAULT"),
+            _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B"),
+        ], [("dep", "release.snapshot_from_endpoints", K, 1, "B", None), ("value", "cleanup", "B", 1)],
+            prestate=prestate, rethrow=0)
+        for prestate in ("N", "F")
+    ),
+    *(
+        _scenario(f"r-r-cleanup-s-then-post-tree-v-{prestate}", [
+            *(["B_FINDINGS"] if prestate == "F" else []),
+            _xf(S, "side.cleanup", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+            _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B", kind="derived",
+                cause="FAULT"),
+            _xv("side.post_bundle_tree", "HARNESS_MANIFEST_DRIFT", r=1, s="B"),
+        ], [("dep", "dut.cleanup_instance", S, 1, "B", None), ("value", "post-tree", "B", 1)],
+            prestate=prestate, rethrow=0)
+        for prestate in ("N", "F")
+    ),
+    *(
+        _scenario(f"s-c-identity-v-then-unverified-collect-{tag}", [
+            _xv("side.verify_identity", "HARNESS_ARTIFACT_MISMATCH", r=1, s="B"),
+            _xcollect(kind, "B"),
+        ], [("value", "verify-identity", "B", 1), ("dep", "diff.collect_side_findings", kind, 1, "B", 1)],
+            prestate="F", rethrow=1)
+        for tag, kind in (("k", K), ("s", S))
+    ),
+)
+
+# §5／§3.4：T6 自有收尾運算的多重故障（每段各自保護、有界重做、共同出口修補）
+_FINISH_PATH_SCENARIOS = (
+    _scenario("finish-inventory-candidate-emission-k", [
+        "B_FINDINGS", _xcomb("FAIL"),
+        _xf(K, "run.common_exit", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        _xinventory(cause="FAULT"),
+    ], [("value", "inventory", None, None), ("t6", "emit", "run.output_inventory", K, None, None)],
+        prestate="F", rethrow=1),
+    _scenario("finish-stage-fails-twice-then-abandoned", [
+        _xf(K, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xf(S, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A",
+            attempt=2),
+    ], [("value", "release-false", "A", 1), ("t6", "emit", "side.release_result", S, 1, "A"),
+        ("t6", "emit", "side.release_result", K, 1, "A")], rethrow=2),
+    _scenario("finish-fault-recording-interrupted-then-common-exit-repairs", [
+        _xf(S, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
+        _xrelease("A"),
+    ], [("value", "release-false", "A", 1), ("t6", "emit", "side.release_result", K, 1, "A"),
+        ("t6", "record", "side.finish_owned", S, 1, "A")], rethrow=2),
+)
+
+# §8.4 三事件代表格（含已知更正：collect K→G→cleanup V 為 COMPARATOR_ERROR，重拋 K）
+_TRIPLE_SCENARIOS = (
+    _scenario("t1-boot-g-frozen-v-inventory-g", [
+        _xf(G, "run.boot_ticks", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "run_only"),
+        _xv("run.verify_frozen", "HARNESS_CASE_SET_INCOMPLETE", use="run_only"),
+        _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+    ], [("dep", "release.boot_ticks", G, None, None, None), ("value", "global-frozen", None, None),
+        ("dep", "inventory.output_files", G, None, None, None)]),
+    _scenario("t1-collect-g-recovered-normal-round-report-g", [
+        _xcollect(G, "A"), _xcomb("PASS"), _xreport(G, "build", 1),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("dep", "report.build", G, None, None, None)]),
+    *(
+        _scenario(f"t2-collect-{first_tag}-{second_tag}-cleanup-v", [
+            _xcollect(first, "A"), _xcollect(second, "A", attempt=2),
+            _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="A"),
+        ], [("dep", "diff.collect_side_findings", first, 1, "A", 1),
+            ("dep", "diff.collect_side_findings", second, 1, "A", 2), ("value", "cleanup", "A", 1)],
+            rethrow=0 if first != G else (1 if second != G else None))
+        for first_tag, first, second_tag, second in (("g", G, "g", G), ("k", K, "g", G), ("g", G, "s", S))
+    ),
+    *(
+        _scenario(f"t2-f-collect-{tag}-recovered-cleanup-v", [
+            _xcollect(kind, "B"), "B_FINDINGS", _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B"),
+        ], [("dep", "diff.collect_side_findings", kind, 1, "B", 1), ("value", "cleanup", "B", 1)],
+            prestate="F", rethrow=None if kind == G else 0)
+        for tag, kind in (("g", G), ("k", K))
+    ),
+    _scenario("t3-fail-k-release-v", [
+        "B_FINDINGS",
+        _xf(K, "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+        _xrelease("B", cause="FAULT"),
+    ], [("dep", "release.snapshot_from_endpoints", K, 1, "B", None)], prestate="F", rethrow=0),
+    _scenario("t3-fail-k-cleanup-v", [
+        "B_FINDINGS",
+        _xf(K, "side.verify_released", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+        _xrelease("B", cause="FAULT"),
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B"),
+    ], [("dep", "release.verify_released", K, 1, "B", None), ("value", "cleanup", "B", 1)], prestate="F", rethrow=0),
+    _scenario("t3-suite-infra-fail-k", [
+        _xv("side.suite_status", "HARNESS_SUITE_INFRA_ERROR", r=1, s="B"),
+        "B_FINDINGS",
+        _xf(K, "side.cleanup", "HARNESS_RELEASE_UNCONFIRMED", "block_sides", "round_abort", r=1, s="B"),
+        _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=1, s="B", kind="derived", cause="FAULT"),
+    ], [("value", "suite-status", "B", 1), ("dep", "dut.cleanup_instance", K, 1, "B", None)], prestate="F", rethrow=1),
+    _scenario("t4-k-inventory-g-report-s", [
+        _xcollect(K, "A"),
+        _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        _xreport(S, "build", 1),
+    ], [("dep", "diff.collect_side_findings", K, 1, "A", 1), ("dep", "inventory.output_files", G, None, None, None),
+        ("dep", "report.build", S, None, None, None)], rethrow=0),
+    _scenario("t4-f-k-inventory-g-report-s", [
+        _xcollect(K, "B"), "B_FINDINGS",
+        _xf(G, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        _xreport(S, "build", 1),
+    ], [("dep", "diff.collect_side_findings", K, 1, "B", 1), ("dep", "inventory.output_files", G, None, None, None),
+        ("dep", "report.build", S, None, None, None)], prestate="F", rethrow=0),
+    *(
+        _scenario(f"t5-r1-{base}-r2-b-command-k-r2-cleanup-v", [
+            *(["B_FINDINGS"] if base == "fail" else []),
+            _xcomb("FAIL" if base == "fail" else "PASS"),
+            _xf(K, "side.suite", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=2, s="B"),
+            _xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=2, s="B"),
+        ], [("cmd", "B", 2, K), ("value", "cleanup", "B", 2)], reverify=True, rethrow=0,
+            b_fail_rounds=(1,) if base == "fail" else ())
+        for base in ("fail", "pass")
+    ),
+)
+
+# §8.5 同級 reason 專測（其餘第二輪不對稱格見 _SECOND_ROUND_RULES）
+_SECOND_ROUND_REASON_SCENARIOS = (
+    _scenario("r1-collect-g-then-r2-release-v", [
+        _xcollect(G, "A"), _xcomb("PASS"), _xrelease("B", r=2),
+    ], [("dep", "diff.collect_side_findings", G, 1, "A", 1), ("value", "release-false", "B", 2)], reverify=True),
+    _scenario("r1-pass-r2-b-fail-r2-a-abort", [
+        _xcomb("PASS"), "B_FINDINGS_R2",
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=2, s="A"), _xrelease("A", r=2), _xinventory(),
+    ], [("value", "verify-clean", "A", 2)], reverify=True, b_fail_rounds=(2,)),
+    _scenario("r1-fail-r2-fail-with-abort", [
+        "B_FINDINGS", _xcomb("FAIL"), "B_FINDINGS_R2",
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=2, s="A"), _xrelease("A", r=2), _xinventory(),
+    ], [("value", "verify-clean", "A", 2)], reverify=True, b_fail_rounds=(1, 2)),
+    _scenario("r1-baseline-invalid-r2-infra", [
+        _xcomb("BASELINE_INVALID", reason="HARNESS_BASELINE_INVALID"),
+        _xv("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", r=2, s="B"), _xrelease("B", r=2), _xinventory(),
+    ], [("a-fail", 1), ("value", "verify-clean", "B", 2)], reverify=True),
+    _scenario("r1-pass-r2-pass-run-finish-g", [
+        _xcomb("PASS"), _xcomb("PASS", r=2), _xreport(G, "build", 1),
+    ], [("dep", "report.build", G, None, None, None)], reverify=True),
+)
+
+
+def _expand_rows(rows, env):
+    """把 "B_FINDINGS"（第 1 輪 B 的已驗證來源）／"FAULT"（第一個故障列）佔位換成實際列。"""
+    expanded = []
+    fault_index = None
+    for row in rows:
+        if row == "B_FINDINGS":
+            expanded.extend(_xfind("side.collect_findings", "B") for _source in env.failure_sources("B", 1))
+            continue
+        if row == "B_FINDINGS_R2":
+            expanded.extend(_xfind("side.collect_findings", "B", r=2) for _source in env.failure_sources("B", 2))
+            continue
+        row = dict(row)
+        if row["kind"] == "exception" and fault_index is None:
+            fault_index = len(expanded) + 1
+        if row.get("cause") == "FAULT":
+            row["cause"] = fault_index
+        expanded.append(row)
+    return expanded
+
+
+@pytest.mark.parametrize("scenario", [*_SECTION_PAIR_SCENARIOS, *_FINISH_PATH_SCENARIOS, *_TRIPLE_SCENARIOS,
+                                      *_SECOND_ROUND_REASON_SCENARIOS])
+def test_multi_event_cells_match_handwritten_oracle(tmp_path, monkeypatch, scenario):
+    """§8.3 雙事件、§8.4 三事件與 §8.5 同級 reason 專測；每格完整候選序列＋decision＋原物件＋I9。
+
+    區段對（P 前置、S 側別本體、C 收集、R 釋放、M 比較、F 收尾）兩種順序的可達性：
+    - P→P（boot→frozen、context→boot）、P→F 可達；P→S/C/R/M 不可達（前置故障一律 block_sides，不啟動側別）；
+      S/C/R/M/F→P 不可達（前置在任何側別之前）。
+    - S→S（suite V→identity G）可達；逆序不可達（同側 identity 在 suite 之後，跨側被 block_sides 擋下）。
+    - S→C 與 C→S（A 收集 G 不停止，B 側別本體再故障）都可達。S→R 可達（A2、suite V→release V）；
+      R→S 不可達（釋放故障 block_sides，不啟動下一側）。
+    - C→C 兩種順序都可達（第 1 輪 A→B；第 2 輪 B→A）。C→R 可達；R→C 不可達（同側收集在釋放之前，跨側被擋）。
+    - C→M、M→C（第 1 輪比較 G 後第 2 輪收集）可達；C→F 可達，F→C 不可達（收尾在最後）。
+    - R→R（release V→post-tree V、cleanup V→post-tree V、K→K′、S→K）可達；R→M 不可達（釋放故障阻擋比較），
+      M→R（第 1 輪比較 G、第 2 輪釋放）可達；R→F 可達，F→R 不可達。
+    - M→M 兩種順序（r1 diff→r2 combine、r1 combine→r2 diff）可達；M→S（r1 比較 G→r2 側別）可達。
+    - F→F：列冊 G→報告 G，以及報告第 1 次 G→第 2 次結果投影 G（逆序）都可達。
+    §8.3 不可達逆序：boot G→frozen V 的逆序（frozen 在 boot 之後，改以 context G→boot G 的逆原因代表）；
+    collect G→release V 的逆序（同側收集先於釋放，釋放 block_sides）；V→V 的「真接點逆序」不可達，以
+    suite code／後續值對調原因代表（設計 §8.3 V→V 列）。§8.4 第 2 項依裁決更正：K→G→cleanup V 為
+    COMPARATOR_ERROR、重拋 K。
+    """
+    _run_scenario(tmp_path, monkeypatch, scenario)
+
+
+def _run_scenario(tmp_path, monkeypatch, scenario):
+    if scenario["b_fail_rounds"] is not None:
+        env = _env(tmp_path, reverify=scenario["reverify"], b_product_fail_rounds=scenario["b_fail_rounds"])
+    else:
+        env = _prestate_env(tmp_path, monkeypatch, scenario["prestate"], reverify=scenario["reverify"])
+    captured = _capture_run_state(monkeypatch)
+    injected = [_install_scenario_injection(monkeypatch, env, spec) for spec in scenario["injections"]]
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    expected_raise = injected[scenario["rethrow"]][0] if scenario["rethrow"] is not None else None
+    if expected_raise is None and not scenario["no_report"]:
+        result = _run(tmp_path, env)
+    else:
+        with pytest.raises(BaseException) as excinfo:
+            _run(tmp_path, env)
+        if expected_raise is not None:
+            assert excinfo.value is expected_raise
+        else:
+            assert type(excinfo.value) is RuntimeError
+        result = None
+    for _exception, state in injected:
+        assert state["injected"], scenario["injections"]
+    planned = _TWO if scenario["reverify"] else _ONE
+    expected = _oracle_rows(_expand_rows(scenario["rows"], env))
+    journal = captured["state"].journal.events
+    if scenario["no_report"]:
+        assert not (tmp_path / "out" / "ab-report.json").exists()
+        _assert_run_journal_matches_oracle(journal, expected, planned)
+    else:
+        report = _read_out_report(tmp_path)
+        _assert_public_events_match_oracle(report, expected, planned)
+        assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
+    _assert_owned_instances_finished(journal, created, cleaned)
+    return env
+
+
+_REPORT_STAGES = ("build", "dumps", "write")
+_REPORT_ALIASES = {"build": "report.build", "dumps": "report.dumps", "write": "report.atomic_write"}
+_REPORT_POINTS = {"build": "run.report_build", "dumps": "run.report_dumps", "write": "run.report_atomic_write"}
+
+
+def _report_attempt_cases():
+    cases = []
+    for first_stage in _REPORT_STAGES:
+        for second_stage in _REPORT_STAGES:
+            for first in (G, K, S):
+                seconds = (G, K, S) if first_stage == second_stage else (G,)
+                for second in seconds:
+                    cases.append(pytest.param(first_stage, first, second_stage, second,
+                                              id=f"{first_stage}-{first}-then-{second_stage}-{second}"))
+    return cases
+
+
+@pytest.mark.parametrize(("first_stage", "first", "second_stage", "second"), _report_attempt_cases())
+def test_report_second_attempt_failures_match_journal_oracle(
+    tmp_path, monkeypatch, first_stage, first, second_stage, second,
+):
+    """報告組裝／序列化／寫入第 2 次失敗（必須先有第 1 次失敗才可達）：無報告出口以 journal 精確比對。
+
+    同階段 G／K／S × G／K／S 全組合（含 G→K、K→G、G→S、S→G、K→K′）；跨階段以第 1 次任一型別 × 第 2 次 G
+    覆蓋 report_point 重設。有非一般例外時重拋最早原物件，否則拋帶診斷的 RuntimeError。
+    """
+    env = _env(tmp_path)
+    captured = _capture_run_state(monkeypatch)
+    first_exception, _ = _differential_exception(first)
+    second_exception, _ = _differential_exception(second)
+    _inject_exception_at(monkeypatch, env, _REPORT_ALIASES[first_stage], first_exception, attempt_number=1)
+    _inject_exception_at(monkeypatch, env, _REPORT_ALIASES[second_stage], second_exception, attempt_number=2)
+    expected_raise = first_exception if first != G else (second_exception if second != G else None)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    if expected_raise is not None:
+        assert excinfo.value is expected_raise
+    else:
+        assert type(excinfo.value) is RuntimeError
+        assert excinfo.value.__cause__ is second_exception
+    assert not (tmp_path / "out" / "ab-report.json").exists()
+    expected = _oracle_rows([
+        _xcomb("PASS"),
+        _xf(first, _REPORT_POINTS[first_stage], "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", attempt=1),
+        _xf(second, _REPORT_POINTS[second_stage], "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", attempt=2),
+    ])
+    _assert_run_journal_matches_oracle(captured["state"].journal.events, expected, _ONE)
+
+
+# §8.5 第二輪不對稱：兩種第一輪基底（PASS、已成立 FAIL）× r2-B 與 r2-A × 側前、suite 入口、真命令中途、
+# 收集重試、release／cleanup、回傳邊界，另加 r2 比較 G／K／S。第一輪逐接點矩陣在 _DIFFERENTIAL_SINGLE_RULES。
+_SECOND_ROUND_RULE_IDS = (
+    "side-frozen", "suite-entry", "collect-findings-attempt-1", "release-verifier", "cleanup",
+    "side-return-boundary",
+)
+
+
+def _second_round_cases():
+    rules = {rule["id"]: rule for rule in _DIFFERENTIAL_SINGLE_RULES}
+    cases = []
+    for rule_id in _SECOND_ROUND_RULE_IDS:
+        for side in ("B", "A"):
+            for base in ("pass", "fail"):
+                for kind in (G, K, S):
+                    cases.append(pytest.param({**rules[rule_id], "round": 2, "side": side}, base, kind,
+                                              id=f"{rule_id}-r2-{side}-{base}-{kind}"))
+    for side in ("B", "A"):
+        for base in ("pass", "fail"):
+            for kind in (K, S):
+                cases.append(pytest.param({"id": "suite-command", "point": "side.suite", "round": 2, "side": side,
+                                           "phase": "side_command"}, base, kind,
+                                          id=f"suite-command-r2-{side}-{base}-{kind}"))
+    for base in ("pass", "fail"):
+        for kind in (G, K, S):
+            cases.append(pytest.param({**rules["compare-combine"], "round": 2, "side": None}, base, kind,
+                                      id=f"compare-combine-r2-{base}-{kind}"))
+    return cases
+
+
+@pytest.mark.parametrize(("rule", "base", "kind"), _second_round_cases())
+def test_second_round_asymmetric_cells_match_handwritten_oracle(tmp_path, monkeypatch, rule, base, kind):
+    """§8.5：第二輪 B→A 順序下，同一狀態機在 r2-B、r2-A 的分派與第一輪相同；較晚的輪不改變較早 FAIL 的 reason。"""
+    env = _env(tmp_path, reverify=True, b_product_fail_rounds=(1,) if base == "fail" else ())
+    captured = _capture_run_state(monkeypatch)
+    injected, exception_type = _differential_exception(kind)
+    if rule["id"] == "suite-command":
+        state = {"injected": False}
+
+        def interrupt(phase, argv, call_env, side, round_, run_index):
+            if side == rule["side"] and round_ == 2 and not state["injected"]:
+                state["injected"] = True
+                raise injected
+
+        env.functest.after_run_files_before_root_report = interrupt
+    else:
+        state = _inject_exception_at(monkeypatch, env, rule["inject"], injected, round_number=2,
+                                     side_label=rule["side"], attempt_number=rule["attempt"])
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    if isinstance(injected, Exception):
+        _run(tmp_path, env)
+    else:
+        with pytest.raises(BaseException) as excinfo:
+            _run(tmp_path, env)
+        assert excinfo.value is injected
+    assert state["injected"]
+    report = _read_out_report(tmp_path)
+
+    rows = [*(_xfind("side.collect_findings", "B") for _source in env.failure_sources("B", 1))]
+    rows.append(_xcomb("FAIL" if base == "fail" else "PASS"))
+    side = rule["side"]
+    if rule["id"] == "suite-command":
+        # 真 func-test 命令中途 K/S：T5B finally 已寫 endpoints，釋放與清理照常成功（§3.6 第 2 列）。
+        rows.append(_xf(kind, "side.suite", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=2, s=side))
+    elif rule["phase"].startswith("compare:"):
+        rows.append(_xcompare(kind, "round.combine", r=2))
+    else:
+        fault = _xf(kind, rule["point"], rule["reason"], rule["stop"], rule["use"], r=2, s=side, attempt=rule["attempt"])
+        rows.append(fault)
+        fault_index = len(rows)
+        for derived in rule["derived"]:
+            if derived == "release_value":
+                rows.append(_xrelease(side, r=2))
+            elif derived == "release_error":
+                rows.append(_xrelease(side, r=2, cause=fault_index))
+            elif derived == "cleanup_error":
+                rows.append(_xv("side.cleanup_result", "HARNESS_RELEASE_UNCONFIRMED", r=2, s=side, kind="derived",
+                                cause=fault_index))
+        if rule["missing_endpoints"]:
+            rows.append(_xinventory())
+        if rule["phase"] == "side_collect" and kind == G:
+            rows.append(_xcomb("PASS", r=2))
+    _assert_public_events_match_oracle(report, _oracle_rows(rows), _TWO)
+    assert any(event["round"] == 2 and event["exception_type"] == exception_type for event in report["events"])
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
+    r2_a_ran = any(item["label"] == "A" and item["round"] == 2 for item in report["sides"])
+    assert r2_a_ran == (side == "A" or (rule["phase"] in {"side_collect"} and kind == G)
+                        or rule["phase"].startswith("compare:"))
 
 
 _DIFFERENTIAL_HARNESS_RULES = (
@@ -3987,12 +5697,16 @@ def test_run_ab_events_match_handwritten_rule_oracle_for_harness_errors(
     與 release 後果，不把 H 壓成單一事件。
     """
     env = _env(tmp_path)
-    injected = HarnessError(reason, f"synthetic {case_id} rejection")
+    injected = HarnessError(reason, f"synthetic {case_id} rejection: {_SECRET_MESSAGE}")
     state = _inject_exception_at(
         monkeypatch, env, inject, injected, round_number=1, side_label="B",
     )
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    captured = _capture_run_state(monkeypatch)
     result = _run(tmp_path, env)
     report = _report(result)
+    _assert_report_has_no_exception_text(Path(result.report_path).read_text(encoding="utf-8"))
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
 
     assert state["injected"]
     expected = [

@@ -144,12 +144,12 @@ class _EventJournal:
             "reason_code": reason_code,
             "stop": stop,
             "cause_seq": cause_seq,
-            "exception_type": type(exception).__name__ if exception is not None else None,
+            "exception_type": _safe_type_name(exception) if exception is not None else None,
             "_reason_use": reason_use,
         }
         if isinstance(exception, SystemExit):
-            code = exception.code
-            if code is None or (isinstance(code, int) and not isinstance(code, bool)):
+            has_code, code = _system_exit_code(exception)
+            if has_code:
                 row["exit_code"] = code
         if exception is not None and not isinstance(exception, Exception):
             self.non_general.append((seq, exception))
@@ -191,17 +191,27 @@ class _SideProgress:
     release_error: str | None = None
     instance: dut_state.Instance | None = None
     suite_entered: bool = False
+    findings_attempted: bool = False
     findings_collected: bool = False
     release_cause_seq: int | None = None
-    release_match_paths_attempted: bool = False
-    snapshot_attempted: bool = False
-    verify_released_attempted: bool = False
-    cleanup_attempted: bool = False
-    post_bundle_tree_attempted: bool = False
-    post_runtime_tree_attempted: bool = False
+    # 收尾各步以「已進入外部呼叫」標記，而不是「T6 打算呼叫」：旗標在受保護的依賴呼叫內、
+    # 進入外部函式前一刻才設定；結果也在同一個呼叫內先保存。T6 在進入前被打斷時，修補流程
+    # 會補做；已進入的呼叫不重複，改依已保存的實際結果（或結果未知）記事件。
+    match_paths_entered: bool = False
+    match_paths: tuple[str, ...] | None = None
+    snapshot_entered: bool = False
+    verify_entered: bool = False
     release_result_recorded: bool = False
+    cleanup_entered: bool = False
+    cleanup_returned: list[str] | None = None
+    cleanup_failure: str | None = None
+    cleanup_recorded: bool = False
+    post_tree_entered: dict[str, bool] | None = None
+    post_tree_value: dict[str, Any] | None = None
+    post_tree_failure: dict[str, BaseException] | None = None
+    post_tree_recorded: dict[str, bool] | None = None
     finalized: bool = False
-    finish_owned: Callable[[], None] | None = None
+    finish_owned: Callable[..., None] | None = None
 
     def __post_init__(self) -> None:
         if self.identity_violations is None:
@@ -212,6 +222,14 @@ class _SideProgress:
             self.cleanup_violations = []
         if self.notes is None:
             self.notes = []
+        if self.post_tree_entered is None:
+            self.post_tree_entered = {}
+        if self.post_tree_value is None:
+            self.post_tree_value = {}
+        if self.post_tree_failure is None:
+            self.post_tree_failure = {}
+        if self.post_tree_recorded is None:
+            self.post_tree_recorded = {}
 
     def abort(self, code: str | None, note: str | None = None) -> None:
         if self.abort_code is None and code is not None:
@@ -286,6 +304,67 @@ class _RunState:
         return [self.sides[key].result() for key in self.side_order]
 
 
+_REASON_CODE_SHAPE = re.compile(r"HARNESS_[A-Z0-9_]+")
+_UNSET: Any = object()
+
+
+def _safe_type_name(exc: BaseException) -> str:
+    """例外型別名稱；只讀類別屬性，不呼叫例外物件的 __str__／__repr__。"""
+    try:
+        name = type(exc).__name__
+    except Exception:  # noqa: BLE001 - 診斷文字不得再拋錯
+        return "BaseException"
+    return name if type(name) is str and name else "BaseException"
+
+
+def _harness_code(exc: BaseException) -> str | None:
+    """HarnessError 的受控原因碼；形狀不合時回 None，不讀 detail。"""
+    if not isinstance(exc, HarnessError):
+        return None
+    try:
+        code = exc.__dict__.get("code")
+    except Exception:  # noqa: BLE001 - 診斷文字不得再拋錯
+        return None
+    if type(code) is str and _REASON_CODE_SHAPE.fullmatch(code):
+        return code
+    return None
+
+
+def _exception_label(exc: BaseException) -> str:
+    """報告與診斷唯一允許的例外表示：型別名稱，加上 HarnessError 的受控原因碼。
+
+    2026-12-03 裁決：報告任何欄位都不寫完整例外字串（含 HarnessError.detail），以免路徑、
+    命令或密碼外洩；也不在 catch 內呼叫任意例外的 __str__／__repr__，避免診斷本身再拋錯。
+    """
+    name = _safe_type_name(exc)
+    code = _harness_code(exc)
+    return f"{name}({code})" if code is not None else name
+
+
+def _diagnostic_message(exc: BaseException) -> str:
+    """只用於 run_ab 最後拋給呼叫端的 RuntimeError（不寫入報告）：型別與受控碼，加上例外文字。
+
+    例外的 __str__ 若自身拋錯（任何型別），只回安全表示，不讓格式化取代原本的出口。
+    """
+    label = _exception_label(exc)
+    try:
+        text = str(exc)
+    except BaseException:  # noqa: BLE001 - 診斷格式化不得改變 run_ab 的出口物件
+        return label
+    return f"{label}: {text}" if type(text) is str and text else label
+
+
+def _system_exit_code(exc: SystemExit) -> tuple[bool, int | None]:
+    """只接受整數或 None 的 SystemExit.code；字串 code 不入報告。"""
+    try:
+        code = exc.code
+    except Exception:  # noqa: BLE001 - 診斷文字不得再拋錯
+        return False, None
+    if code is None or (isinstance(code, int) and not isinstance(code, bool)):
+        return True, code
+    return False, None
+
+
 @contextmanager
 def _event_scope(round: int | None, side: str | None, phase: str, attempt: int = 1) -> Iterator[None]:
     token = _EVENT_CONTEXT.set((round, side, phase, attempt))
@@ -322,7 +401,8 @@ def _emit_exception(
         event_reason_use = "round_abort" if round is not None else reason_use
     else:
         verdict = "INFRA_ERROR"
-        reason = exc.code if harness_reason and isinstance(exc, HarnessError) else general_reason
+        code = _harness_code(exc) if harness_reason else None
+        reason = code if code is not None else general_reason
         stop = "none" if general_stop in {"none", "round_only"} else general_stop
         event_reason_use = reason_use
     event = state.journal.emit(
@@ -331,7 +411,7 @@ def _emit_exception(
         exception=exc,
     )
     if side_progress is not None and stop in {"block_sides", "stop_run"}:
-        side_progress.abort(reason, f"{point} raised {type(exc).__name__}")
+        side_progress.abort(reason, f"{point} raised {_exception_label(exc)}")
     return event
 
 
@@ -449,7 +529,7 @@ def run_ab(
     except BaseException as exc:
         if not isinstance(exc, Exception):
             raise
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(exc).__name__}") from exc
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
     if already_exists:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
     if output == root or root in output.parents:
@@ -467,7 +547,7 @@ def run_ab(
     except BaseException as exc:
         if not isinstance(exc, Exception):
             raise
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(exc).__name__}") from exc
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(exc)}") from exc
 
     chmod_error: BaseException | None = None
     allocated = None
@@ -536,7 +616,7 @@ def run_ab(
         if non_general_seen:
             raise non_general_seen[0]
         cause = security_error or OSError("security metadata mismatch")
-        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {type(cause).__name__}") from cause
+        raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(cause)}") from cause
 
     base_env: dict[str, str] = {}
     started_at = ""
@@ -746,22 +826,36 @@ def run_ab(
     except BaseException as exc:
         _emit_exception(state, "run.unhandled", exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
                         general_stop="stop_run", reason_use="run_only")
-        state.notes.append(f"A/B 執行器例外：{type(exc).__name__}")
+        state.notes.append(f"A/B 執行器例外：{_exception_label(exc)}")
 
-    # _run_side owns a finally, and the run-owned registry is the last repair path if
-    # a T6 instruction interrupted that finally before every owned step was attempted.
-    for progress in list(state.sides.values()):
-        finish_owned = progress.finish_owned
-        if progress.instance is None or progress.finalized or finish_owned is None:
-            continue
+    # 共同出口（I3、§5 出口 C）。以下每一段 T6 自有運算都包在 guard 內：任何例外先入冊，
+    # 再繼續下一段，不得跳過實例修補、附件列冊或報告。
+    def guard(point: str, function: Callable[[], None]) -> dict[str, Any] | None:
         try:
-            finish_owned()
-        except BaseException as exc:
-            _emit_exception(state, "run.finish_owned_side", exc, round=progress.round,
-                            side=progress.label, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                            general_stop="block_sides", reason_use="round_abort")
+            function()
+        except BaseException as exc:  # noqa: BLE001 - 收尾段的 T6 自有運算在此入冊後續行
+            return _emit_exception(state, point, exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                   general_stop="none", reason_use="run_only")
+        return None
 
-    if not state.journal.block_sides and not state.journal.stop_run:
+    # _run_side 擁有 finally；run 持有的登記表是 T6 指令打斷該 finally 後的最後修補路徑。
+    def repair_owned_sides() -> None:
+        for progress in list(state.sides.values()):
+            finish_owned = progress.finish_owned
+            if progress.instance is None or progress.finalized or finish_owned is None:
+                continue
+            try:
+                finish_owned("run.finish_owned_side")
+            except BaseException as exc:  # noqa: BLE001 - 修補失敗入冊，續修下一側
+                _emit_exception(state, "run.finish_owned_side", exc, round=progress.round,
+                                side=progress.label, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                general_stop="block_sides", reason_use="round_abort")
+
+    guard("run.common_exit", repair_owned_sides)
+
+    def seal_incomplete_rounds() -> None:
+        if state.journal.block_sides or state.journal.stop_run:
+            return
         explained_rounds = {
             event.get("round") for event in state.journal.events
             if event.get("round") is not None and event.get("verdict") in VERDICT_PRECEDENCE
@@ -773,48 +867,115 @@ def run_ab(
                             stop="none", reason_use="run_only", kind="derived")
             state.notes.append("planned round has no recorded completion or failure event")
 
-    round_results_ok, projected_round_results, _ = _call_dependency(
-        state, "run.round_results_projection", _project_round_results, state.rounds,
+    guard("run.common_exit", seal_incomplete_rounds)
+
+    # 依賴呼叫的成功觀測在 _call_dependency 的 try 之外；共同出口沒有外層總捕捉，因此每個呼叫
+    # 也包在 guard 內，回傳值在受保護的呼叫內先保存，觀測失敗不會遺失結果或跳過報告。
+    round_results: list[RoundResult] = []
+
+    def project_round_results() -> list[RoundResult]:
+        projected = _project_round_results(state.rounds)
+        round_results[:] = projected
+        return projected
+
+    guard("run.common_exit", lambda: _call_dependency(
+        state, "run.round_results_projection", project_round_results,
         general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-    )
-    round_results = projected_round_results if round_results_ok else []
+    ))
+
+    files: list[dict[str, str]] = []
+    inventory_error = True
+    inventory_recorded = False
+    inventory_outcome: dict[str, Any] = {}
 
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
-        return _output_files(output, state.notes, required_paths=required)
+        files_found, error = _output_files(output, state.notes, required_paths=required)
+        inventory_outcome["ok"] = True
+        inventory_outcome["value"] = (list(files_found), bool(error))
+        return inventory_outcome["value"]
 
-    inventory_ok, inventory_result, inventory_event = _call_dependency(
-        state, "run.output_inventory", inventory,
-        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-    )
-    if inventory_ok:
-        files, inventory_error = inventory_result
-        if inventory_error:
-            _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                            stop="none", reason_use="run_only")
-    else:
-        exc = inventory_result
-        files, inventory_error = [], True
-        state.notes.append(f"附件列冊未完成：{type(exc).__name__}")
-        if not isinstance(exc, Exception):
-            _emit_candidate(
-                state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                stop="none", reason_use="run_only", kind="derived",
-                cause_seq=inventory_event["seq"] if inventory_event is not None else None,
-            )
-    if inventory_error and not any("output file inventory" in note for note in state.notes):
-        state.notes.append("output file inventory incomplete")
-
-    finished_ok, finished_at, _ = _call_dependency(
-        state, "run.finished_at", _timestamp, now,
-        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-    )
-    if not finished_ok:
-        fallback_ok, fallback, _ = _call_dependency(
-            state, "run.finished_at_fallback", jsonio.utc_now_iso,
+    def call_inventory() -> None:
+        ok, value, event = _call_dependency(
+            state, "run.output_inventory", inventory,
             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
         )
-        finished_at = fallback if fallback_ok else started_at
+        if not ok:
+            inventory_outcome.update(ok=False, value=value, event=event)
+
+    inventory_call_interrupt = guard("run.common_exit", call_inventory)
+
+    def record_inventory() -> None:
+        nonlocal files, inventory_error, inventory_recorded
+        inventory_ok = inventory_outcome.get("ok")
+        inventory_result = inventory_outcome.get("value")
+        inventory_event = inventory_outcome.get("event")
+        if inventory_ok is None:
+            # 列冊依賴根本沒有完成（呼叫前被 T6 自己打斷）：列冊未確認完整。
+            files, inventory_error = [], True
+            state.notes.append("附件列冊未完成：not attempted")
+            _emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="none", reason_use="run_only", kind="derived",
+                            cause_seq=inventory_call_interrupt["seq"] if inventory_call_interrupt else None)
+        elif inventory_ok:
+            files, inventory_error = inventory_result
+            if inventory_error:
+                _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                                stop="none", reason_use="run_only")
+        else:
+            exc = inventory_result
+            files, inventory_error = [], True
+            state.notes.append(f"附件列冊未完成：{_exception_label(exc)}")
+            if not isinstance(exc, Exception):
+                _emit_candidate(
+                    state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                    stop="none", reason_use="run_only", kind="derived",
+                    cause_seq=inventory_event["seq"] if inventory_event is not None else None,
+                )
+        inventory_recorded = True
+        if inventory_error and not any("output file inventory" in note for note in state.notes):
+            state.notes.append("output file inventory incomplete")
+
+    inventory_interrupt = guard("run.common_exit", record_inventory)
+    if inventory_interrupt is not None and not inventory_recorded:
+        # 列冊結果的入冊本身被打斷：列冊未能確認完整，依實際未完成事實補 derived 事件。
+        def record_inventory_incomplete() -> None:
+            nonlocal files
+            files = files if isinstance(files, list) else []
+            _emit_candidate(
+                state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
+            )
+            state.notes.append("output file inventory incomplete")
+
+        guard("run.common_exit", record_inventory_incomplete)
+
+    finished: dict[str, str] = {}
+
+    def finish_timestamp() -> str:
+        value = _timestamp(now)
+        finished["value"] = value
+        return value
+
+    def fallback_timestamp() -> str:
+        value = jsonio.utc_now_iso()
+        finished["value"] = value
+        return value
+
+    def record_finished_at() -> None:
+        finished_ok, _value, _event = _call_dependency(
+            state, "run.finished_at", finish_timestamp,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+        )
+        if not finished_ok:
+            _call_dependency(
+                state, "run.finished_at_fallback", fallback_timestamp,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+            )
+
+    guard("run.common_exit", record_finished_at)
+    finished_value = finished.get("value")
+    finished_at = finished_value if isinstance(finished_value, str) and finished_value else started_at
 
     report_written = False
     report_failure: BaseException | None = None
@@ -825,21 +986,23 @@ def run_ab(
             with _event_scope(None, None, "run.result_reduce", report_attempt):
                 decision = _final_result(state.journal.events, planned_orders)
             _emit_observation(state, "run.result_reduce", attempt=report_attempt)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - 第 report_attempt 次報告嘗試的投影失敗
             _emit_exception(state, "run.result_reduce", exc, attempt=report_attempt,
                             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                             reason_use="run_only")
             try:
                 with _event_scope(None, None, "run.result_reduce_fallback", report_attempt):
                     decision = _reduce_events(state.journal.events, planned_orders=planned_orders)
-            except BaseException as fallback_exc:
+            except BaseException as fallback_exc:  # noqa: BLE001 - fallback 失敗即算本次報告失敗
                 _emit_exception(state, "run.result_reduce_fallback", fallback_exc,
                                 attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
                                 general_stop="none", reason_use="run_only")
                 report_failure = fallback_exc
-                if report_attempt == 1:
-                    continue
-                break
+                state.notes.append(
+                    f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: "
+                    f"{_exception_label(fallback_exc)}"
+                )
+                continue
 
         report_point = "run.report_build"
         try:
@@ -882,28 +1045,25 @@ def run_ab(
                 jsonio.atomic_write_text(report_path, serialized)
             report_written = True
             break
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - 組裝、序列化、寫入任一步失敗都計入本次嘗試
             report_failure = exc
             _emit_exception(
                 state, report_point, exc, attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
                 general_stop="none", reason_use="run_only",
             )
-            state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{type(exc).__name__}: {exc}")
-            if report_attempt == 1:
-                continue
-            break
+            # 只記接點與例外型別（R10-03／R10-04）：不呼叫例外的 __str__，也不把例外文字寫進報告。
+            state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {_exception_label(exc)}")
+            continue
 
-    if not report_written:
-        if state.journal.first_non_general is not None:
-            raise state.journal.first_non_general
-        if report_failure is not None:
-            raise RuntimeError(
-                f"ab-report.json 收尾失敗：{type(report_failure).__name__}: {report_failure}；"
-                + "; ".join(state.notes)
-            ) from report_failure
-    if state.journal.first_non_general is not None:
-        raise state.journal.first_non_general
-    assert result is not None
+    first_non_general = state.journal.first_non_general
+    if first_non_general is not None:
+        raise first_non_general
+    if not report_written or result is None:
+        # 兩次都失敗且沒有非一般例外時，帶診斷的 RuntimeError 是唯一出口（I13）。它不是報告欄位；
+        # 原例外文字以不會再拋錯的方式格式化，格式化失敗只留型別，不得蓋掉此出口（R10-03）。
+        failure_text = _diagnostic_message(report_failure) if report_failure is not None else "unknown"
+        diagnostics = "; ".join(note for note in state.notes if isinstance(note, str))
+        raise RuntimeError(f"ab-report.json 收尾失敗：{failure_text}；{diagnostics}") from report_failure
     return result
 
 
@@ -993,9 +1153,15 @@ def _compare_round(
             reason_use="round_comparator", kwargs=kwargs,
         )
         if not outcome[0]:
-            exc = outcome[1]
-            progress.notes.append(f"comparator failed: {type(exc).__name__}: {exc}")
+            # 只記接點與例外型別／受控原因碼；不把例外文字寫進報告（2026-12-03 裁決）。
+            progress.notes.append(f"comparator failed: {point}: {_exception_label(outcome[1])}")
         return outcome
+
+    report_refs = {
+        side.label: _report_ref(side.report_dir, out_dir, f"r{round_number}-{side.label}/report")
+        for side in sides
+    }
+    both_verified = all(side.identity_verified for side in sides) and len(sides) == 2
 
     ok, required, _ = call("round.required_cases", "required_cases", ab_manifest.required_cases,
                            manifest, repo_root=root)
@@ -1021,23 +1187,31 @@ def _compare_round(
     if not ok:
         return _round_error_result(progress, state, None)
     progress.diff = diff
-    # Preserve every trusted T7 FAIL before entering the later combine dependency.
+    # 設計 §3.5／§2.1：取得可信 diff 後立即保全已成立的 FAIL，不等 combine 成功。
+    # T7 combine 的判定順序是「diff.safety_violations 非空 → FAIL」、「collect_product_failures
+    # 有任一列 → FAIL」，兩者都先於 INFRA／BASELINE_INVALID 等判斷；因此提前入冊與 combine 的
+    # 優先序一致。只在兩側身分都已驗證時保全（I7；比較區本來只在兩側無 abort 時進入）。
+    if both_verified:
+        _record_diff_safety(state, diff, round_number, report_refs)
+
     def collect_product_failures() -> list[dict[str, Any]]:
         rows = ab_verdict.collect_product_failures(manifest.layer, diff=diff, registered=registered)
+        if not both_verified:
+            return rows
         for row in rows:
-            side = row.get("side")
-            # T7 的 product_failures 契約只列 B；A 的失敗屬 baseline_failures，
-            # 由 combine 依既有 BASELINE_INVALID 優先規則處理，不轉成產品 FAIL。
-            if side != "b":
-                continue
+            # T7 回傳的每一列都是判定成立的產品 FAIL，包括 source_refs.b 為 None 的 A 來源跨側
+            # 差異（side="a"）。保留來源方向與該側報告位置；A 單側 suite FAIL 屬 diff 的
+            # baseline_failures，不在此回傳值內，仍是 baseline。
+            side_value = row.get("side") if isinstance(row, Mapping) else None
+            label = side_value.upper() if side_value in {"a", "b"} else None
             recorded = _append_finding(state.product_failures, {
-                **row, "round": round_number,
-                "report_ref": f"r{round_number}-B/report",
+                **(row if isinstance(row, Mapping) else {"row": row}), "round": round_number,
+                "report_ref": report_refs.get(label) if label is not None else None,
             })
             if recorded:
                 _emit_candidate(
                     state, "round.collect_product_failures", "FAIL", None,
-                    round=round_number, side="B", stop="none",
+                    round=round_number, side=label, stop="none",
                     reason_use="finding", kind="finding",
                 )
         return rows
@@ -1057,6 +1231,36 @@ def _compare_round(
     progress.completed = True
     combined_notes = _unique([*notes, *(note for side in sides for note in side.notes)])
     return RoundResult(round_number, order, diff, verdict, reason, tuple(combined_notes))
+
+
+def _report_ref(report_dir: Path, out_dir: Path, fallback: str) -> str:
+    """側別報告目錄相對 out_dir 的 POSIX 路徑；無法計算時用固定形狀，不讓投影拋錯。"""
+    try:
+        return Path(report_dir).relative_to(out_dir).as_posix()
+    except Exception:  # noqa: BLE001 - 只影響 report_ref 文字
+        return fallback
+
+
+def _record_diff_safety(
+    state: _RunState, diff: Any, round_number: int, report_refs: Mapping[str, str],
+) -> None:
+    """把 diff 已核實的安全來源立即入冊為 FAIL（與 T7 combine 讀取 safety_violations 的規則相同）。"""
+    rows = diff.get("safety_violations") if isinstance(diff, Mapping) else None
+    if not isinstance(rows, list):
+        return
+    for token in rows:
+        if not isinstance(token, str) or not token:
+            continue
+        label = token.partition(":")[0]
+        side = label if label in {"A", "B"} else None
+        record = {"token": token, "round": round_number,
+                  "report_ref": report_refs.get(side) if side is not None else None}
+        if token not in state.safety_violations:
+            state.safety_violations.append(token)
+        if record not in state.safety_findings:
+            state.safety_findings.append(record)
+            _emit_candidate(state, "round.diff_l15", "FAIL", None, round=round_number, side=side,
+                            stop="none", reason_use="finding", kind="finding")
 
 
 def _round_error_result(progress: _RoundProgress, state: _RunState, diff: dict | None) -> RoundResult:
@@ -1091,6 +1295,10 @@ def _run_side(
     side = _side(manifest, label)
     progress = _SideProgress(label, side.role, round_number, out_dir / f"r{round_number}-{label}" / "report")
     state.add_side(progress)
+    release_points = {
+        "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
+        "side.post_bundle_tree", "side.post_runtime_tree",
+    }
 
     def dependency(
         point: str, phase: str, function: Callable[..., Any], *args: Any,
@@ -1103,79 +1311,102 @@ def _run_side(
             reason_use="round_abort" if stop in {"block_sides", "stop_run"} else "run_only",
             harness_reason=harness_reason, side_progress=progress, kwargs=kwargs,
         )
-        if point in {
-            "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
-            "side.post_bundle_tree", "side.post_runtime_tree",
-        } and event is not None:
+        if point in release_points and event is not None:
             progress.release_cause_seq = event["seq"]
-        if not ok:
-            exc = value
-            if point in {
-                "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
-                "side.post_bundle_tree", "side.post_runtime_tree",
-            }:
-                if isinstance(exc, HarnessError):
-                    progress.release_error = exc.detail or str(exc)
-                else:
-                    progress.release_error = f"{point} failed: {type(exc).__name__}"
+        if not ok and point in release_points:
+            # 只記接點與例外型別／受控原因碼；HarnessError.detail 也不寫入報告（2026-12-03 裁決）。
+            progress.release_error = f"{point} failed: {_exception_label(value)}"
         return ok, value
 
-    def finish_owned() -> None:
+    def finish_owned(point: str = "side.finish_owned") -> None:
+        """當側釋放與清理（設計 §3.4：每個步驟各自保護，不以一個 try 包住全部）。
+
+        每一段都可重入：外部呼叫以「已進入」旗標避免重複，結果在受保護的呼叫內先保存。
+        T6 自己在某段拋出時，先以 ``point`` 入冊（G 依本側收尾列：INFRA／SUITE_INFRA_ERROR、
+        block_sides；K/S 依 E1／E2），立即重做該段一次；仍失敗才放棄該段，並由後續段依
+        實際未完成的事實記 derived 事件。任何一段失敗都不跳過後面的釋放、清理與 tree 核對。
+        """
         instance = progress.instance
         if instance is None or progress.finalized:
             return
+        assert progress.post_tree_entered is not None and progress.post_tree_value is not None
+        assert progress.post_tree_failure is not None and progress.post_tree_recorded is not None
 
-        match_paths = None
-        if not progress.release_match_paths_attempted:
-            progress.release_match_paths_attempted = True
+        def stage_match_paths() -> None:
+            if progress.match_paths_entered:
+                return
 
-            def normalized_match_paths():
+            def normalized_match_paths() -> tuple[str, ...]:
+                progress.match_paths_entered = True
                 raw_paths = suites.release_match_paths(manifest, side)
-                return tuple(os.path.realpath(value) for value in raw_paths)
+                paths = tuple(os.path.realpath(value) for value in raw_paths)
+                progress.match_paths = paths
+                return paths
 
-            match_ok, match_paths = dependency(
+            match_ok, _ = dependency(
                 "side.release_match_paths", "release_match_paths", normalized_match_paths,
                 reason="HARNESS_RELEASE_UNCONFIRMED",
             )
             if not match_ok:
-                match_paths = None
-                progress.snapshot_attempted = True
+                progress.match_paths = None
                 progress.release_error = progress.release_error or "release match paths unavailable"
 
-        if match_paths is not None and not progress.snapshot_attempted:
-            progress.snapshot_attempted = True
+        def abandon_match_paths() -> None:
+            progress.match_paths_entered = True
+            progress.match_paths = None
+            progress.release_error = progress.release_error or "release match paths not attempted"
 
-            def snapshot_endpoints():
+        def stage_snapshot() -> None:
+            if progress.match_paths is None or progress.snapshot_entered:
+                return
+            match_paths = progress.match_paths
+
+            def snapshot_endpoints() -> PreStopSnapshot:
+                progress.snapshot_entered = True
                 endpoint_path = Path(instance.report_dir) / suites.REPORT_ENDPOINTS
-                return release_check.snapshot_from_endpoints(
+                snapshot = release_check.snapshot_from_endpoints(
                     endpoint_path, manifest.release, match_paths=match_paths,
                     clock=clock, not_before=not_before,
                 )
-
-            snapshot_ok, snapshot = dependency(
-                "side.snapshot", "snapshot", snapshot_endpoints,
-                reason="HARNESS_RELEASE_UNCONFIRMED",
-            )
-            if snapshot_ok:
                 progress.pre_stop = snapshot
+                return snapshot
 
-        if progress.pre_stop is not None and not progress.verify_released_attempted:
-            progress.verify_released_attempted = True
-            release_ok, release_result = dependency(
-                "side.verify_released", "verify_released", release_check.verify_released,
-                progress.pre_stop, manifest.release, reason="HARNESS_RELEASE_UNCONFIRMED",
-                kwargs={"probe": probe, "clock": clock, "sleep": sleep},
-            )
-            if release_ok:
+            dependency("side.snapshot", "snapshot", snapshot_endpoints, reason="HARNESS_RELEASE_UNCONFIRMED")
+
+        def abandon_snapshot() -> None:
+            progress.snapshot_entered = True
+            progress.release_error = progress.release_error or "release snapshot not attempted"
+
+        def stage_verify() -> None:
+            if progress.pre_stop is None or progress.verify_entered:
+                return
+            pre_stop = progress.pre_stop
+
+            def verify_released() -> ReleaseResult:
+                progress.verify_entered = True
+                release_result = release_check.verify_released(
+                    pre_stop, manifest.release, probe=probe, clock=clock, sleep=sleep,
+                )
                 progress.release = release_result
+                return release_result
 
-        if progress.release is None or not progress.release.released:
+            dependency("side.verify_released", "verify_released", verify_released,
+                       reason="HARNESS_RELEASE_UNCONFIRMED")
+
+        def abandon_verify() -> None:
+            progress.verify_entered = True
+            progress.release_error = progress.release_error or "release verification not attempted"
+
+        def stage_release_result() -> None:
+            if progress.release is not None and progress.release.released:
+                if not progress.release_result_recorded:
+                    _emit_observation(state, "side.release_result", round=round_number, side=label)
+                    progress.release_result_recorded = True
+                return
             if progress.release_error is None and progress.release is None:
                 progress.release_error = "release snapshot or verification unavailable"
-            if progress.release is None:
-                progress.release = _failed_release()
             if not progress.release_result_recorded:
-                normal_false = progress.pre_stop is not None and progress.verify_released_attempted \
+                normal_false = progress.pre_stop is not None and progress.verify_entered \
                     and progress.release is not None and progress.release_error is None
                 _emit_candidate(
                     state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
@@ -1184,18 +1415,40 @@ def _run_side(
                     cause_seq=None if normal_false else progress.release_cause_seq,
                 )
                 progress.release_result_recorded = True
+            if progress.release is None:
+                progress.release = _failed_release()
             progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
-        elif not progress.release_result_recorded:
-            _emit_observation(state, "side.release_result", round=round_number, side=label)
-            progress.release_result_recorded = True
 
-        if not progress.cleanup_attempted:
-            progress.cleanup_attempted = True
-            cleanup_ok, cleanup = dependency(
-                "side.cleanup", "cleanup", dut_state.cleanup_instance, instance,
-                reason="HARNESS_RELEASE_UNCONFIRMED",
+        def abandon_release_result() -> None:
+            progress.release_result_recorded = True
+            if progress.release is None:
+                progress.release = _failed_release()
+
+        def stage_cleanup() -> None:
+            if progress.cleanup_entered:
+                return
+
+            def cleanup_instance() -> list[str]:
+                progress.cleanup_entered = True
+                returned = dut_state.cleanup_instance(instance)
+                progress.cleanup_returned = [_text(item) for item in returned]
+                return progress.cleanup_returned
+
+            cleanup_ok, cleanup_value = dependency(
+                "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
             )
-            if cleanup_ok:
+            if not cleanup_ok:
+                progress.cleanup_failure = _exception_label(cleanup_value)
+
+        def abandon_cleanup() -> None:
+            progress.cleanup_entered = True
+            progress.cleanup_failure = progress.cleanup_failure or "not attempted"
+
+        def stage_cleanup_result() -> None:
+            if progress.cleanup_recorded:
+                return
+            if progress.cleanup_returned is not None:
+                cleanup = progress.cleanup_returned
                 progress.cleanup_violations = list(cleanup)
                 if cleanup:
                     _emit_candidate(
@@ -1205,48 +1458,107 @@ def _run_side(
                     )
                     progress.abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup))
             else:
-                exc = cleanup
-                progress.cleanup_violations = [f"instance cleanup interrupted: {type(exc).__name__}"]
+                # 已進入（或已放棄）外部 cleanup 卻沒有結果：不重複呼叫，記 cleanup 未完成的事實。
+                failure = progress.cleanup_failure or "result unavailable"
+                progress.cleanup_violations = [f"instance cleanup interrupted: {failure}"]
                 _emit_candidate(
                     state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
                     round=round_number, side=label, stop="block_sides", reason_use="round_abort",
                     cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
                 )
+            progress.cleanup_recorded = True
 
-        post_steps = (
-            ("side.post_bundle_tree", ab_manifest.bundle_tree_sha256, "bundle_tree_sha256",
-             "post_bundle_tree_attempted"),
-            ("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256",
-             "post_runtime_tree_attempted"),
-        )
-        for point, function, key, attempted_attr in post_steps:
-            if getattr(progress, attempted_attr):
-                continue
-            setattr(progress, attempted_attr, True)
-            tree_ok, current = dependency(point, point, function, side.bundle_dir,
-                                          reason="HARNESS_MANIFEST_DRIFT")
-            if tree_ok:
-                if current != trees.get(label, {}).get(key):
+        def abandon_cleanup_result() -> None:
+            progress.cleanup_recorded = True
+
+        def tree_stages(tree_point: str, function: Callable[[Path], str], key: str):
+            def stage_call() -> None:
+                if progress.post_tree_entered.get(tree_point):
+                    return
+
+                def tree_digest() -> str:
+                    progress.post_tree_entered[tree_point] = True
+                    digest = function(side.bundle_dir)
+                    progress.post_tree_value[tree_point] = digest
+                    return digest
+
+                tree_ok, tree_value = dependency(tree_point, tree_point, tree_digest,
+                                                 reason="HARNESS_MANIFEST_DRIFT")
+                if not tree_ok:
+                    progress.post_tree_failure[tree_point] = tree_value
+
+            def abandon_call() -> None:
+                progress.post_tree_entered[tree_point] = True
+
+            def stage_record() -> None:
+                if progress.post_tree_recorded.get(tree_point):
+                    return
+                current = progress.post_tree_value.get(tree_point, _UNSET)
+                if current is not _UNSET:
+                    if current != trees.get(label, {}).get(key):
+                        _emit_candidate(
+                            state, tree_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                            side_progress=progress,
+                        )
+                        progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed during side")
+                elif not isinstance(progress.post_tree_failure.get(tree_point), Exception):
+                    # K/S 打斷、或已進入卻沒有結果：本次 tree 未核對（一般例外本身已是 DRIFT 候選）。
                     _emit_candidate(
-                        state, point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                        state, f"{tree_point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
                         round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                        side_progress=progress,
+                        cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
                     )
-                    progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed during side")
-            elif not isinstance(current, Exception):
-                _emit_candidate(
-                    state, f"{point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                    cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
-                )
+                progress.post_tree_recorded[tree_point] = True
 
-        progress.finalized = (
-            progress.release_match_paths_attempted and progress.snapshot_attempted
-            and progress.cleanup_attempted and progress.post_bundle_tree_attempted
-            and progress.post_runtime_tree_attempted
-        )
+            def abandon_record() -> None:
+                progress.post_tree_recorded[tree_point] = True
+
+            return (stage_call, abandon_call), (stage_record, abandon_record)
+
+        stages = [
+            (stage_match_paths, abandon_match_paths),
+            (stage_snapshot, abandon_snapshot),
+            (stage_verify, abandon_verify),
+            (stage_release_result, abandon_release_result),
+            (stage_cleanup, abandon_cleanup),
+            (stage_cleanup_result, abandon_cleanup_result),
+            *tree_stages("side.post_bundle_tree", ab_manifest.bundle_tree_sha256, "bundle_tree_sha256"),
+            *tree_stages("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256"),
+        ]
+        for stage, abandon in stages:
+            for stage_attempt in (1, 2):
+                try:
+                    stage()
+                    break
+                except BaseException as exc:  # noqa: BLE001 - T6 自有收尾運算：入冊後重做一次
+                    event = _emit_exception(
+                        state, point, exc, round=round_number, side=label, attempt=stage_attempt,
+                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                        reason_use="round_abort", side_progress=progress,
+                    )
+                    progress.release_cause_seq = event["seq"]
+            else:
+                abandon()
+        progress.finalized = True
 
     progress.finish_owned = finish_owned
+
+    def collect_findings_once() -> None:
+        """身分驗證完成（或 suite 已進入）後、釋放前的單側純讀取保全；只做一次。"""
+        if not progress.suite_entered or progress.findings_attempted:
+            return
+        progress.findings_attempted = True
+        try:
+            with _event_scope(round_number, label, "side.collect_findings_projection", 1):
+                _collect_findings(state, progress, required_case_ids, out_dir)
+        except BaseException as exc:  # noqa: BLE001 - T6 投影失敗入冊後仍收尾
+            non_general = not isinstance(exc, Exception)
+            _emit_exception(
+                state, "side.collect_findings_projection", exc, round=round_number, side=label,
+                general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
+                reason_use="round_abort" if non_general else "run_only", side_progress=progress,
+            )
 
     started_ok = False
     try:
@@ -1280,14 +1592,18 @@ def _run_side(
                 progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
 
         if not state.journal.block_sides and not state.journal.stop_run:
-            ok, instance = dependency(
-                "side.fresh_instance", "fresh_instance", dut_state.fresh_instance,
-                manifest, side, reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True,
-                kwargs={"round": round_number, "base_dir": out_dir, "base_env": base_env},
-            )
-            if ok:
-                progress.instance = instance
-                progress.report_dir = instance.report_dir
+            def acquire_instance() -> dut_state.Instance:
+                created = dut_state.fresh_instance(
+                    manifest, side, round=round_number, base_dir=out_dir, base_env=base_env,
+                )
+                # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
+                # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。
+                progress.instance = created
+                progress.report_dir = created.report_dir
+                return created
+
+            dependency("side.fresh_instance", "fresh_instance", acquire_instance,
+                       reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True)
 
         instance = progress.instance
         if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
@@ -1302,15 +1618,16 @@ def _run_side(
                     _emit_candidate(state, "side.verify_clean", "INFRA_ERROR", "HARNESS_DUT_NOT_CLEAN",
                                     round=round_number, side=label, stop="block_sides",
                                     reason_use="round_abort", side_progress=progress)
-                    progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(violations))
+                    progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(_text(item) for item in violations))
 
         if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
-            progress.suite_entered = True
+            def run_suite() -> SuiteRun:
+                progress.suite_entered = True
+                return suites.run_side(manifest, side, instance, run=run, spawn=spawn, now=now,
+                                       probe=probe, not_before=not_before, clock=clock)
+
             ok, suite_run = dependency(
-                "side.suite", "suite", suites.run_side, manifest, side, instance,
-                reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
-                kwargs={"run": run, "spawn": spawn, "now": now,
-                "probe": probe, "not_before": not_before, "clock": clock},
+                "side.suite", "suite", run_suite, reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
             )
             if ok:
                 progress.suite = suite_run
@@ -1343,21 +1660,25 @@ def _run_side(
                                             reason_use="round_abort", side_progress=progress)
                             progress.abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))
 
-        if progress.suite_entered:
-            try:
-                with _event_scope(round_number, label, "side.collect_findings_projection", 1):
-                    _collect_findings(state, progress, required_case_ids, out_dir)
-            except BaseException as exc:
-                non_general = not isinstance(exc, Exception)
-                _emit_exception(
-                    state, "side.collect_findings_projection", exc, round=round_number, side=label,
-                    general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
-                    reason_use="round_abort" if non_general else "run_only", side_progress=progress,
-                )
+        collect_findings_once()
+    except BaseException as exc:  # noqa: BLE001 - 持有期間 T6 自有運算的例外：先入冊，再收尾
+        # 依賴本身的例外已由 _call_dependency 在各接點入冊；能到這裡的是 T6 自己的觀測或投影
+        # （設計 §3.3「發布觀測／回傳邊界」列）。先記事件，再保全來源、釋放與清理（§2.1 第 1 項）。
+        _emit_exception(state, "runner.run_side_call", exc, round=round_number, side=label,
+                        general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+                        reason_use="round_abort", side_progress=progress)
     finally:
         try:
+            # 身分已驗證側別的來源在釋放前保全；主體被 T6 例外打斷時也補做一次純讀取。
+            collect_findings_once()
+        except BaseException as exc:  # noqa: BLE001 - 保全段的例外入冊後仍釋放與清理
+            _emit_exception(state, "side.collect_findings_projection", exc, round=round_number, side=label,
+                            general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
+                            reason_use="round_abort" if not isinstance(exc, Exception) else "run_only",
+                            side_progress=progress)
+        try:
             finish_owned()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - 收尾中斷入冊；共同出口依旗標補做
             _emit_exception(
                 state, "side.finish_owned", exc, round=round_number, side=label,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
@@ -1376,7 +1697,7 @@ def _run_side(
 
 
 def _collect_findings(state: _RunState, progress: _SideProgress, required_case_ids: set[str], out_dir: Path) -> None:
-    report_ref = progress.report_dir.relative_to(out_dir).as_posix()
+    report_ref = _report_ref(progress.report_dir, out_dir, f"r{progress.round}-{progress.label}/report")
     found = None
     for attempt in (1, 2):
         with _event_scope(progress.round, progress.label, "side.collect_findings", attempt):
@@ -1406,6 +1727,11 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
         why = "suite artifact identity was not verified"
         for row in [*found["failures"], *found["unverified_failures"]]:
             _append_finding(state.unverified_failures, {**row, "unverified_reason": why})
+        # 設計 §3.3／§3.6：身分未驗證時，parser 回傳的安全來源只作未驗證診斷保留，
+        # 不升格為已核實的 safety FAIL（I7），也不得丟棄（R10-05）。
+        for token in found["safety_violations"]:
+            _append_unverified_safety(state.unverified_failures, token, side_label=progress.label,
+                                      round_number=progress.round, report_ref=report_ref, why=why)
         return
     target = state.product_failures if progress.label == "B" else state.baseline_failures
     for row in found["failures"]:
@@ -1424,6 +1750,38 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
             _emit_candidate(state, "side.collect_findings", "FAIL", None, round=progress.round,
                             side=progress.label, stop="none", reason_use="finding", kind="finding")
     progress.findings_collected = True
+
+
+def _append_unverified_safety(
+    target: list[dict[str, Any]],
+    token: Any,
+    *,
+    side_label: str,
+    round_number: int,
+    report_ref: str,
+    why: str,
+) -> bool:
+    """以明確的未驗證狀態保留安全來源（token、輪、側、報告位置），以 token＋輪＋位置去重。"""
+    if not isinstance(token, str) or not token:
+        return False
+    parts = token.split(":", 2)
+    row = {
+        "side": side_label.lower(),
+        "case": parts[1] if len(parts) == 3 else None,
+        "invariant": parts[2] if len(parts) == 3 else None,
+        "token": token,
+        "kind": "safety_violation",
+        "status": "unverified",
+        "reason": "invariant FAIL from side without completed identity verification",
+        "round": round_number,
+        "report_ref": report_ref,
+        "unverified_reason": why,
+    }
+    key = (token, round_number, report_ref)
+    if any((item.get("token"), item.get("round"), item.get("report_ref")) == key for item in target):
+        return False
+    target.append(row)
+    return True
 
 
 def _suite_error_code(suite_run: SuiteRun) -> str:
@@ -1699,7 +2057,7 @@ def _output_files(
     def onerror(exc: OSError) -> None:
         nonlocal inventory_error
         inventory_error = True
-        notes.append(f"output file inventory incomplete: {type(exc).__name__}")
+        notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}")
 
     try:
         for current, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False, onerror=onerror):
@@ -1712,10 +2070,10 @@ def _output_files(
                         safe_dirs.append(dirname)
                     else:
                         inventory_error = True
-                        notes.append(f"output symlink or non-directory omitted: {path.relative_to(out_dir).as_posix()}")
+                        notes.append(f"output symlink or non-directory omitted: {_relative_text(path, out_dir)}")
                 except OSError:
                     inventory_error = True
-                    notes.append(f"output directory unavailable: {path.relative_to(out_dir).as_posix()}")
+                    notes.append(f"output directory unavailable: {_relative_text(path, out_dir)}")
             dirnames[:] = safe_dirs
             for filename in filenames:
                 path = current_path / filename
@@ -1726,7 +2084,7 @@ def _output_files(
                     metadata = path.lstat()
                     if not stat.S_ISREG(metadata.st_mode):
                         inventory_error = True
-                        notes.append(f"output symlink or non-regular file omitted: {path.relative_to(out_dir).as_posix()}")
+                        notes.append(f"output symlink or non-regular file omitted: {_relative_text(path, out_dir)}")
                         continue
                     resolved = path.resolve(strict=True)
                     resolved.relative_to(out_dir)
@@ -1735,18 +2093,26 @@ def _output_files(
                         raise ValueError("invalid SHA-256 result")
                 except Exception:  # noqa: BLE001 - 附件雜湊與路徑檢查皆 fail closed
                     inventory_error = True
-                    notes.append(f"output file could not be inventoried: {path.relative_to(out_dir).as_posix()}")
+                    notes.append(f"output file could not be inventoried: {_relative_text(path, out_dir)}")
                     continue
                 files.append({"path": path.relative_to(out_dir).as_posix(), "sha256": digest})
     except Exception as exc:  # noqa: BLE001 - 列冊遍歷不完整不得判 PASS
         inventory_error = True
-        notes.append(f"output file inventory incomplete: {type(exc).__name__}")
+        notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}")
 
     listed = {item["path"] for item in files}
     for relative in sorted(required - listed):
         inventory_error = True
         notes.append(f"required output file unavailable: {relative}")
     return sorted(files, key=lambda item: item["path"]), inventory_error
+
+
+def _relative_text(path: Path, out_dir: Path) -> str:
+    """列冊診斷用的相對路徑；在 except 區塊內呼叫，因此本身不得拋錯。"""
+    try:
+        return Path(path).relative_to(out_dir).as_posix()
+    except Exception:  # noqa: BLE001 - 診斷文字不得再拋錯
+        return "<path outside out_dir>"
 
 
 def _copy_candidate_context(
