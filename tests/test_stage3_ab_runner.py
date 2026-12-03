@@ -8505,8 +8505,8 @@ _SCAN_SCENARIOS = {
 def _scan_prepare(tmp_path, monkeypatch, scenario):
     from tools.stage3 import dut_state, jsonio
 
-    flags = {"verified_fail": False, "renamed": False, "instances": []}
-    env = _SCAN_SCENARIOS[scenario](tmp_path, monkeypatch)
+    flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": []}
+    env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
     captured = _capture_run_state(monkeypatch)
     original_fresh = dut_state.fresh_instance
 
@@ -8516,6 +8516,13 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
         return instance
 
     monkeypatch.setattr(dut_state, "fresh_instance", fresh_instance)
+    original_cleanup = dut_state.cleanup_instance
+
+    def cleanup_instance(instance, *args, **kwargs):
+        flags["cleaned"].append(id(instance))
+        return original_cleanup(instance, *args, **kwargs)
+
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_instance)
     _scan_install_fail_flags(monkeypatch, flags, captured)
     original_write = jsonio.atomic_write_text
 
@@ -8535,11 +8542,12 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
 
     1. 注入 K／S 時不得正常返回（更不會返回 PASS）。
     2. 重拋的是最早的原物件：情境本身沒有 K／S，必須是注入的那個物件（identity）。
-    3. 注入前已核實的 FAIL 不遺失：注入當下旗標已立，報告就必須存在且為 FAIL；沒有報告也算違反。
+    3. （2026-12-03 裁決）已核實的 FAIL 不得以非 FAIL 出現在報告或回傳值中；沒有報告時 run_ab 必須拋出例外。
     4. 同一來源沒有重複的 FAIL 事件：以內部來源鍵分組，finding＋finding_backfill 恰好一筆。
     5. 報告本名只會是完整的報告或不存在：存在時能完整 json.loads 且有 verdict。
     6. （OD-112 PASS 證據規則）以例外結束而磁碟上的報告是 PASS 時，注入必須在報告 rename 之後
        （已知限制二）；rename 之前到達的中斷不得留下 PASS 報告。
+    7. （I9，第 12 輪補丁）fresh_instance 建立的每一個 instance，在 run_ab 結束時都已呼叫過 cleanup_instance。
     """
     violations = []
     if "result" in outcome:
@@ -8555,8 +8563,16 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
         except Exception:  # noqa: BLE001 - 不完整即違反第 5 條
             violations.append("5:報告不完整")
             report = None
-    if flags.get("fail_at_injection") and (report is None or report["verdict"] != "FAIL"):
-        violations.append("3:已核實 FAIL 遺失")
+    if flags.get("fail_at_injection"):
+        if report is not None and report["verdict"] != "FAIL":
+            violations.append("3:已核實 FAIL 在報告中不是 FAIL")
+        if outcome.get("result") is not None and outcome["result"].verdict != "FAIL":
+            violations.append("3:已核實 FAIL 在回傳值中不是 FAIL")
+    if report is None and "raised" not in outcome:
+        violations.append("3:沒有報告卻沒有拋出例外")
+    cleaned = flags.get("cleaned", [])
+    if any(id(instance) not in cleaned for instance in flags.get("instances", [])):
+        violations.append("7:instance 沒有呼叫 cleanup")
     events = captured["state"].journal.events if "state" in captured else []
     if any(count > 1 for count in _source_event_counts(calls, events).values()):
         violations.append("4:同一來源重複 FAIL 事件")
@@ -8598,8 +8614,8 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
 
 
 def _scan_remove_leaked_run_dirs(instances):
-    """測試衛生：注入可能讓 instance 的 run 目錄留在 /tmp（I9 的已知窗口，見 fix10-report.md §16 待決）；
-    掃描每格結束後移除本格建立、仍存在的 /tmp/sw-ab-* run 目錄，不影響不變式的判斷。"""
+    """測試衛生：掃描每格結束後移除本格建立、仍存在的 /tmp/sw-ab-* run 目錄（例如情境本身讓 cleanup 失敗），
+    不影響不變式的判斷；I9 本身由不變式 7 檢查。"""
     for instance in instances:
         run_dir = instance.env.get("SERIALWRAP_RUN_DIR") if hasattr(instance, "env") else None
         if run_dir and Path(run_dir).name.startswith("sw-ab-") and Path(run_dir).parent == Path("/tmp"):
@@ -8613,15 +8629,6 @@ _SCAN_EXCLUSIONS = (
 )
 _KNOWN_LIMITS = {"已知限制一", "已知限制二", "已知限制三"}
 
-# 待裁決（不屬已知限制一～三，已回報編排者；fix10-report.md §16 待決事項 1）：情境本身已讓第 1 次報告嘗試失敗時，
-# 注入落在第 2 次（最後一次）報告嘗試內；依「報告最多兩次嘗試」的既有裁決不再寫報告，注入前已核實的 FAIL
-# 因此不在磁碟上（run_ab 仍拋出注入的 K／S，沒有 PASS 結果）。以 (情境, 事件 scope 的 attempt, 違反條目) 定位，
-# 只容許第 3 條不變式；其他任何違反照常失敗。裁決後改為排除清單的一列或修改產品。
-_SCAN_PENDING_RULING = {("report-first-write-fails", 2, ("3:已核實 FAIL 遺失",))}
-_REPORT_ATTEMPT_POINTS = {"run.report_backfill", "run.result_reduce", "run.result_reduce_fallback", "run.report_build",
-                          "run.report_dumps", "run.result_projection", "run.report_atomic_write"}
-
-
 def _scan_excluded(qualname, lineno, span):
     locator = _line_locator(qualname, lineno, span)
     return any(entry[1:4] == locator for entry in _SCAN_EXCLUSIONS)
@@ -8632,11 +8639,6 @@ def _scan_cells(scan, *, sample=None, seed="1203"):
     if sample is not None and sample < len(keys):
         keys = random.Random(seed).sample(keys, sample)
     return keys
-
-
-def _scan_pending(scenario, scope, found):
-    return (scope is not None and scope[2] in _REPORT_ATTEMPT_POINTS
-            and (scenario, scope[3], tuple(found)) in _SCAN_PENDING_RULING)
 
 
 def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, scan):
@@ -8651,7 +8653,7 @@ def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, sc
             continue
         qualname, lineno, scope = key
         entry = (qualname, lineno, scope, _line_text(lineno), found)
-        if _scan_excluded(qualname, lineno, scan.spans[qualname]) or _scan_pending(scenario, scope, found):
+        if _scan_excluded(qualname, lineno, scan.spans[qualname]):
             excluded.append(entry)
         else:
             violations.append(entry)
@@ -8671,8 +8673,7 @@ def test_r12_scan_whole_path_fixed_subset(tmp_path, monkeypatch, scenario):
     只掃 tools/stage3/ab_runner.py 自己的行；依賴（suites、ab_diff、ab_verdict、jsonio、dut_state 等）的
     內部行不掃：K 落在依賴內部，等同依賴邊界收到 K，已由依賴邊界格涵蓋。每個情境先跑一次記錄執行路徑，
     以「(函式, 行號, 事件 scope)」為鍵取每個鍵的第一次出現，在該行之前注入一次 K（或 S）。每次注入只檢查
-    _scan_violations 的全域不變式，不寫逐格預期。違反者必須落在 _SCAN_EXCLUSIONS（已知限制一～三）或
-    _SCAN_PENDING_RULING（待裁決，已回報）。
+    _scan_violations 的全域不變式，不寫逐格預期。違反者必須落在 _SCAN_EXCLUSIONS（已知限制一～三）。
     """
     scan = _scan_record(tmp_path / "record", monkeypatch, scenario)
     assert scan.keys
@@ -8690,7 +8691,7 @@ _SCAN_FULL_ENV = "SERIALWRAP_AB_FULL_SCAN"
 
 @_settrace_only
 @pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1",
-                    reason=f"全量逐行掃描需時數十分鐘；設 {_SCAN_FULL_ENV}=1 才執行（見 fix10-report.md §16）")
+                    reason=f"全量掃描需設定 {_SCAN_FULL_ENV}=1")
 @pytest.mark.parametrize("scenario", list(_SCAN_SCENARIOS))
 def test_r12_scan_whole_path_full(tmp_path, monkeypatch, scenario):
     """整條執行路徑的逐行注入掃描（全量）：每個鍵注入 K；S 以固定種子抽 1/5 的鍵。規則同固定子集。
@@ -8708,7 +8709,6 @@ def test_r12_scan_whole_path_full(tmp_path, monkeypatch, scenario):
     elapsed = time.perf_counter() - started
     summary = {"scenario": scenario, "k_cells": len(keys), "s_cells": len(s_keys), "seconds": round(elapsed, 1),
                "excluded": len(excluded) + len(s_excluded),
-               "pending": sum(1 for item in excluded + s_excluded if _scan_pending(scenario, item[2], item[4])),
                "violations": [(q, l, s, t, f) for q, l, s, t, f in violations + s_violations]}
     out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
     if out:
@@ -9357,8 +9357,9 @@ _EXCEPTION_HANDLER_AUDIT = (
     ("run_ab.<locals>.common_exit", "BaseException",
      "_record_interrupt(state, nested, report_point, attempt=report_attempt)", 1,
      "入冊事件", "入冊被打斷：由下一次嘗試的補記補上", ""),
-    ("run_ab", "BaseException", "_record_interrupt(state, exc, _DRIVER_POINTS[phase])", 1,
-     "入冊事件", "驅動迴圈：預安全階段重拋最早原物件或原樣傳出；主流程 run.unhandled（G：INFRA_ERROR、"
+    ("run_ab", "BaseException", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)", 1,
+     "入冊事件", "驅動迴圈（except 本體只登記並暫存，處理在下一輪 try 內）：預安全階段重拋最早原物件或原樣傳出；"
+     "主流程 run.unhandled（G：INFRA_ERROR、"
      "stop_run）；共同出口 run.common_exit（G：INFRA_ERROR、none）；K／S：E1／E2", ""),
     ("_report_ref", "Exception", "return fallback", 1, "刻意忽略",
      "只影響報告中的 report_ref 文字（固定形狀的後備值）；判定不讀它", f"{_IGNORED}[report-ref]"),
@@ -9590,3 +9591,306 @@ def test_r12_audit_ignored_handler_never_turns_fail_into_pass(tmp_path, monkeypa
         assert outcome["result"].verdict == expected
     report = _read_out_report(tmp_path)
     assert report["verdict"] == expected != "PASS"
+
+
+# ==== 第 12 輪補丁（2026-12-03 編排者裁決 OD-112）：I9 收尾窗口、雙注入 handler 掃描 ===========================
+
+
+@_settrace_only
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line(tmp_path, monkeypatch, label):
+    """I9（第 12 輪補丁）：在該側 cleanup 段（stage_cleanup、cleanup 包裝、point 為 side.cleanup 的
+    _call_dependency）的每一行注入 K；fresh_instance 建立的每一個 instance 在 run_ab 結束時都已呼叫過
+    cleanup_instance，且重拋 K。敏感度：變異 cleanup-flag-separate-statement。"""
+    from tools.stage3 import dut_state
+
+    def install(root, patch):
+        env = _env(root)
+        ctx = {"env": env, "out": root / "out", "created": [], "cleaned": []}
+        original_fresh, original_cleanup = dut_state.fresh_instance, dut_state.cleanup_instance
+
+        def fresh(*args, **kwargs):
+            instance = original_fresh(*args, **kwargs)
+            ctx["created"].append(id(instance))
+            return instance
+
+        def cleanup(instance, *args, **kwargs):
+            ctx["cleaned"].append(id(instance))
+            return original_cleanup(instance, *args, **kwargs)
+
+        patch.setattr(dut_state, "fresh_instance", fresh)
+        patch.setattr(dut_state, "cleanup_instance", cleanup)
+        return ctx
+
+    def accept(_ctx, frame):
+        name = frame.f_code.co_qualname
+        if name == "_call_dependency":
+            return frame.f_locals.get("point") == "side.cleanup" and frame.f_locals.get("side") == label
+        if name.endswith("finish_owned.<locals>.stage_cleanup") or name.endswith("stage_cleanup.<locals>.cleanup_instance"):
+            return getattr(frame.f_locals.get("progress"), "label", None) == label
+        return False
+
+    def check(ctx, injected, outcome, _out):
+        problems = [] if outcome.get("raised") is injected else ["重拋的不是 K"]
+        if sorted(ctx["cleaned"]) != sorted(ctx["created"]) or len(ctx["created"]) < 1:
+            problems.append(f"I9：created={len(ctx['created'])} cleaned={len(ctx['cleaned'])}")
+        return problems
+
+    results = _sweep_lines(tmp_path, monkeypatch, install, accept=accept,
+                           exception_factory=lambda: KeyboardInterrupt("K in cleanup"), check=check)
+    assert len(results) >= 8
+    assert [(key[0], text, problems) for key, text, problems in results if problems] == []
+
+
+# ---- 雙注入 handler 掃描 --------------------------------------------------------------------------------------
+
+
+def _hscan_unsafe_out_dir(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
+    _patch_out_dir_stat(monkeypatch, tmp_path / "out", mode=0o755)
+    return env
+
+
+def _hscan_guard_g(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _inject_t6_fault(monkeypatch, "entry", "run.round_results_projection", RuntimeError("guard G"))
+    return env
+
+
+def _hscan_report_backfill_g(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _fail_report_backfill(monkeypatch, [RuntimeError("report backfill G")])
+    return env
+
+
+def _hscan_result_reduce_g(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _inject_exception_at(monkeypatch, env, "runner.final_result", RuntimeError("reduce G"))
+    return env
+
+
+def _hscan_reduce_and_fallback_g(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _inject_exception_at(monkeypatch, env, "runner.final_result", RuntimeError("reduce G"))
+    _inject_exception_at(monkeypatch, env, "runner.final_result_fallback", RuntimeError("fallback G"))
+    return env
+
+
+# 只為了讓某些 handler 的 try 本體執行而加的情境（都在故障模型內：依賴或 T6 自有運算拋 G，或安全條件不成立）。
+_HSCAN_SCENARIOS = {
+    "unsafe-out-dir": _hscan_unsafe_out_dir,
+    "guard-g": _hscan_guard_g,
+    "report-backfill-g": _hscan_report_backfill_g,
+    "result-reduce-g": _hscan_result_reduce_g,
+    "reduce-and-fallback-g": _hscan_reduce_and_fallback_g,
+}
+_HSCAN_ORDER = ("side-product-fail", "report-first-write-fails", "dependency-g", "cleanup-failure", "guard-g",
+                "report-backfill-g", "result-reduce-g", "reduce-and-fallback-g", "unsafe-out-dir", "all-pass",
+                "comparison-safety-fail")
+
+# 任何情境都無法讓單一 K 進入的 handler（以「函式, 第一個敘述原文, 第幾次」定位）與理由。
+_HSCAN_UNREACHABLE = {
+    ("run_ab.<locals>.repair_owned_sides",
+     '_record_interrupt(state, exc, "run.finish_owned_side", progress.round, progress.label)', 1):
+        "try 本體只在共同出口仍有未收尾的側別時執行；這需要先有一個中斷讓 _run_side 的 finish_owned 沒做完，"
+        "K 進入此 handler 已是第二次中斷，再加 S 就是第三次",
+    ("_run_side.<locals>.collect_findings_once",
+     '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 2):
+        "try 本體（單側補登）只在前一次入冊被中斷時執行；K 進入此 handler 已是第二次中斷",
+}
+
+
+def _baseexception_handlers():
+    """AST：ab_runner.py 中 except BaseException 的處理段。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    found = []
+
+    def visit(node, qualname):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, f"{qualname}.<locals>.{child.name}" if qualname else child.name)
+                continue
+            if isinstance(child, ast.ClassDef):
+                visit(child, f"{qualname}.{child.name}" if qualname else child.name)
+                continue
+            if isinstance(child, ast.Try):
+                for handler in child.handlers:
+                    if isinstance(handler.type, ast.Name) and handler.type.id == "BaseException":
+                        first = handler.body[0]
+                        found.append({
+                            "qualname": qualname,
+                            "text": ast.get_source_segment(source, first).splitlines()[0].strip(),
+                            "try": (child.body[0].lineno, child.body[-1].end_lineno),
+                            "body": (handler.body[0].lineno, handler.body[-1].end_lineno),
+                            "first": (first.lineno, first.end_lineno),
+                        })
+            visit(child, qualname)
+
+    visit(tree, "")
+    counts = {}
+    for item in found:
+        key = (item["qualname"], item["text"])
+        counts[key] = counts.get(key, 0) + 1
+        item["locator"] = (item["qualname"], item["text"], counts[key])
+    return found
+
+
+class _DoubleScan(_LineScan):
+    """第一個中斷 K 在 key_k（含 scope 的單注入鍵）注入；K 被 handler H 的第一個敘述登記之後，記錄（或在 key_s
+    注入 S）H 本體內、以及 H 呼叫的 ab_runner 函式內執行的行，直到 K 離開 H（H 的 frame 跑出本體範圍或返回）。"""
+
+    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None):
+        super().__init__(key_k, k_exc)
+        self.handler = handler
+        self.key_s, self.s_exc = key_s, s_exc
+        self.window_keys = []
+        self._window_seen = set()
+        self.phase = "before"
+        self.hframe = None
+        self.injected_s = False
+
+    def record_hook(self, original):
+        def record(state, exc, point, *args, **kwargs):
+            caller = sys._getframe(1)
+            result = original(state, exc, point, *args, **kwargs)
+            first, last = self.handler["first"]
+            if (self.phase == "before" and exc is self.exception
+                    and caller.f_code.co_qualname == self.handler["qualname"] and first <= caller.f_lineno <= last):
+                self.phase = "window"
+                self.hframe = caller
+                sys.settrace(self._global)
+                caller.f_trace = self._local
+            return result
+
+        return record
+
+    def _local(self, frame, event, arg):
+        if self.phase != "window":
+            return super()._local(frame, event, arg)
+        if frame is self.hframe and event == "return":
+            self.phase = "after"
+            return None
+        if event != "line":
+            return self._local
+        body_first, body_last = self.handler["body"]
+        if frame is self.hframe and not body_first <= frame.f_lineno <= body_last:
+            self.phase = "after"
+            return None
+        key = (frame.f_code.co_qualname, frame.f_lineno)
+        if key in self._window_seen:
+            return self._local
+        self._window_seen.add(key)
+        self.window_keys.append(key)
+        if key == self.key_s and not self.injected_s:
+            self.injected_s = True
+            self.phase = "after"
+            raise self.s_exc
+        return self._local
+
+
+def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None):
+    """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。"""
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
+        k_exc = KeyboardInterrupt("handler scan K")
+        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11))
+        patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
+
+        def on_inject():
+            flags["fail_at_injection"] = flags["verified_fail"]
+            flags["renamed_at_injection"] = flags["renamed"]
+
+        scan.on_inject = on_inject
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        if key_s is not None and not scan.injected_s:
+            return scan, ["0:S 未注入"]
+        return scan, _scan_violations(outcome, k_exc, flags, calls, captured, tmp_path / "out")
+
+
+def _hscan_find_entry(tmp_path, monkeypatch, handler, recordings):
+    """找一個讓 K 被 handler 接住的單注入鍵：依 _HSCAN_ORDER 的情境，取 H 的 try 本體內的行；回傳
+    (情境, 鍵, 視窗行) 或 None。"""
+    first, last = handler["try"]
+    for scenario in _HSCAN_ORDER:
+        if scenario not in recordings:
+            recordings[scenario] = _scan_record(tmp_path / f"rec-{scenario}", monkeypatch, scenario)
+        candidates = [key for key in recordings[scenario].keys
+                      if key[0] == handler["qualname"] and first <= key[1] <= last]
+        for attempt, key in enumerate(candidates[:3]):
+            cell = tmp_path / f"find-{scenario}-{attempt}-{handler['first'][0]}"
+            cell.mkdir(parents=True)
+            scan, _found = _hscan_run(cell, monkeypatch, scenario, handler, key)
+            shutil.rmtree(cell, ignore_errors=True)
+            if scan.phase != "before":
+                return scenario, key, list(scan.window_keys)
+    return None
+
+
+def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None):
+    recordings = {}
+    coverage, violations, cells = [], [], 0
+    for index, handler in enumerate(handlers):
+        entry = _hscan_find_entry(tmp_path / f"h{index}", monkeypatch, handler, recordings)
+        if entry is None:
+            coverage.append((handler["locator"], None, 0))
+            continue
+        scenario, key_k, window = entry
+        targets = window if s_per_handler is None else random.Random(f"{handler['locator']}-1203").sample(
+            window, min(s_per_handler, len(window)))
+        coverage.append((handler["locator"], scenario, len(window)))
+        for number, key_s in enumerate(targets):
+            cell = tmp_path / f"h{index}" / f"s{number}"
+            cell.mkdir(parents=True)
+            _scan, found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s)
+            shutil.rmtree(cell, ignore_errors=True)
+            cells += 1
+            if found:
+                violations.append((handler["locator"], key_s, _line_text(key_s[1]), found))
+    return coverage, violations, cells
+
+
+_HSCAN_FIXED = 6
+
+
+@_settrace_only
+def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
+    """雙注入 handler 掃描（固定子集）：會接住 K／S 的 handler（except BaseException，含驅動迴圈）以固定種子
+    抽 6 個（驅動迴圈必選），每個 S 抽 2 行。K 先被 H 的第一個敘述登記，S 再落在 H 本體（含 H 呼叫的
+    ab_runner 函式）的行；檢查同一套不變式，第 2 條改為重拋第一個 K。H 的第一個敘述本身與記帳原語中
+    append 之前的行屬已知限制一，不在視窗內。全量見 test_r12b_handler_scan_full。"""
+    handlers = _baseexception_handlers()
+    driver = [item for item in handlers if item["qualname"] == "run_ab"]
+    others = [item for item in handlers if item["qualname"] != "run_ab"
+              and item["locator"] not in _HSCAN_UNREACHABLE]
+    chosen = driver + random.Random("handler-scan-1203").sample(others, _HSCAN_FIXED - len(driver))
+    coverage, violations, cells = _hscan(tmp_path, monkeypatch, chosen, s_per_handler=2)
+    assert all(scenario is not None for _locator, scenario, _size in coverage), coverage
+    assert cells >= 6
+    assert violations == []
+
+
+@_settrace_only
+@pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1", reason=f"全量掃描需設定 {_SCAN_FULL_ENV}=1")
+def test_r12b_handler_scan_full(tmp_path, monkeypatch):
+    """雙注入 handler 掃描（全量）：所有 except BaseException handler，每個 S 注入點都跑。無法讓 K 進入的
+    handler 必須正好是 _HSCAN_UNREACHABLE 列出的那些（附理由）。結果寫入 SERIALWRAP_AB_FULL_SCAN_OUT。"""
+    handlers = _baseexception_handlers()
+    started = time.perf_counter()
+    coverage, violations, cells = _hscan(tmp_path, monkeypatch, handlers)
+    elapsed = round(time.perf_counter() - started, 1)
+    out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"handler_scan": True, "handlers": len(handlers), "cells": cells,
+                                     "seconds": elapsed, "coverage": coverage, "violations": violations},
+                                    ensure_ascii=False, default=str) + "\n")
+    uncovered = {locator for locator, scenario, _size in coverage if scenario is None}
+    assert uncovered == set(_HSCAN_UNREACHABLE)
+    assert violations == []
