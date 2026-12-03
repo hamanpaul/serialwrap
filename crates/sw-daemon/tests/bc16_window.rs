@@ -439,6 +439,16 @@ fn mirror_bytes(rig: &SinkRig) -> Vec<u8> {
         .expect("mirror 內容")
 }
 
+/// 等 mirror 從樣本起點起的增量剛好是 `expected`。
+///
+/// TX 的 WAL 列在 writer 回報之後才寫入，fake DUT 的回覆卻在 TX 寫出當下就排入 RX。要讓 mirror 的 TX／RX
+/// 順序確定，必須在 reader 停住（或沒有新 RX）的期間等到 TX 列寫入，再讓後面的 RX 發布。
+fn wait_mirror_delta(rig: &SinkRig, marks: &SinkMarks, expected: &[u8], what: &str) {
+    support::wait_until(what, || {
+        mirror_bytes(rig).get(marks.mirror..) == Some(expected)
+    });
+}
+
 /// 出口 3：EventEngine 已記錄的 `match_recorded.matched_text`，依記錄順序。
 fn event_match_texts(rig: &SinkRig) -> Vec<String> {
     let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
@@ -1212,6 +1222,12 @@ fn run_command_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) ->
         cmd_id = submit_background_reply(rig, &reply);
         wait_background_tx(rig, &cmd_id, tx_start, b"r2f4-bg\n");
     });
+    wait_mirror_delta(
+        rig,
+        &marks,
+        b"r2f4-bg\n",
+        "命令的 TX 列已寫入 mirror（reader 仍停住，回覆尚未發布）",
+    );
     let stepped = release_reader(rig, idle, reply.len(), spec.continuous_len > 0);
     wait_background_done(rig, &cmd_id, "background command 完成");
     wait_foreground(rig, false, "背景命令已離開前景，之後的 RX 會寫入 agent log");
@@ -1560,6 +1576,19 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     // line-buffer 的密碼行是前景 human 命令：writer 回報後它依已看到的 prompt 完成。等它離開前景再送收尾標記，
     // 標記是否寫入 agent log 才是確定的（raw 輸入不是前景命令，本來就不在前景）。
     wait_foreground(&rig, false, "密碼行已依 prompt-seen 完成並離開前景");
+    // mirror 依 WAL 順序：line-buffer 密碼行的行尾 `\n` 在 writer 回報時記成一筆 human TX（secret 只記 META），
+    // 排在回報前已發布的 RX 之後；raw 密碼行整行只記 META，mirror 沒有 TX。等這筆 TX 寫入後才送收尾標記。
+    let human_mirror = if line_buffer {
+        format!("{secret_mask}\r\n{prompt_mask}\n")
+    } else {
+        format!("{secret_mask}\r\n{prompt_mask}")
+    };
+    wait_mirror_delta(
+        &rig,
+        &marks,
+        human_mirror.as_bytes(),
+        "human RX 與密碼行的行尾 TX 都已寫入 mirror",
+    );
     let human_delta = close_sample(
         &rig,
         &route,
@@ -1576,17 +1605,7 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     .concat();
     assert_exact("C13 WAL", &human_delta.wal_rx, &expected_rx);
     oracle_rejects_reordered_actual("C13 WAL", &human_delta.wal_rx, &expected_rx);
-    // mirror 依 WAL 順序：line-buffer 密碼行的行尾 `\n` 在 writer 回報時記成一筆 human TX（secret 只記 META），
-    // 排在回報前已發布的 RX 之後；raw 密碼行整行只記 META，mirror 沒有 TX。
-    let expected_mirror = if line_buffer {
-        [
-            format!("{secret_mask}\r\n{prompt_mask}\n").as_bytes(),
-            END_RX_WITH_PROMPT,
-        ]
-        .concat()
-    } else {
-        expected_rx.clone()
-    };
+    let expected_mirror = [human_mirror.as_bytes(), END_RX_WITH_PROMPT].concat();
     assert_exact("C13 mirror", &human_delta.mirror, &expected_mirror);
     oracle_rejects_reordered_actual("C13 mirror", &human_delta.mirror, &expected_mirror);
     assert_exact("C13 console", &human_delta.console, &expected_rx);
@@ -1655,7 +1674,9 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     );
 
     // prompt-seen 結案後，後續命令正常完成；其回覆是下一段明文。
+    // reader 先停在一次讀空之後再提交命令：命令的 TX 列寫入 mirror 後才放行，回覆的 RX 一定排在 TX 之後。
     let command_marks = sink_marks(&rig, &route);
+    let command_idle = hold_reader_after_idle(&rig, WINDOW_CLOSED);
     let next_reply = format!("{FOLLOWING_PLAIN}\r\n{PROMPT}");
     rig.device
         .on_tx_reply(b"r2f4-after\n", next_reply.as_bytes());
@@ -1675,6 +1696,13 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
         .expect("後續 command id")
         .to_string();
     wait_background_tx(&rig, &cmd_id, command_tx_start, b"r2f4-after\n");
+    wait_mirror_delta(
+        &rig,
+        &command_marks,
+        b"r2f4-after\n",
+        "後續命令的 TX 列已寫入 mirror（reader 仍停住）",
+    );
+    release_reader(&rig, command_idle, next_reply.len(), false);
     wait_background_done(&rig, &cmd_id, "prompt-seen 後的後續命令完成");
     wait_foreground(&rig, false, "後續命令已離開前景");
     assert_eq!(
