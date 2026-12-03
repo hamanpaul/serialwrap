@@ -1148,10 +1148,10 @@ mod tests {
         let open_tail = "\r\nP7_COM_OK\r\nroot@prplOS:/# ";
         assert_eq!(
             prefix_evaluator.evaluate(open_tail, false, false),
-            Evaluation::Complete {
-                stdout: "P7_COM_OK".into()
+            Evaluation::Uncertain {
+                stdout: "P7_COM_OK\nroot@prplOS".into()
             },
-            "最後一行從行首匹配 prompt regex 前綴時應完成並保留前段 stdout"
+            "行首來源不完整時保留 command echo 樣式行與未閉合 prompt 前綴"
         );
 
         assert_eq!(

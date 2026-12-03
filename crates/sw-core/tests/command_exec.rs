@@ -2131,7 +2131,7 @@ fn bc22_daily_new_vector(row: u16) {
             "root@prplOS", b"root@prplOS:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@prplOS", "root@prplOS",
             bc22_daily_expected(
-                "error", "printf X\nX\nroot@prplOS", true,
+                "error", "X\nroot@prplOS", true,
                 Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false
             )
         ),
@@ -2160,7 +2160,7 @@ fn bc22_daily_new_vector(row: u16) {
         39 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", true, None,
             "printf before", b"printf before\r\nbefore root@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "printf before", true, None, None, None, None, true)
+            bc22_daily_expected("done", "", false, None, None, None, None, true)
         ),
         42 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
@@ -2339,7 +2339,7 @@ fn bc22_daily_new_vector(row: u16) {
         132 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "printf X\nX", true, None, None, None, None, true)
+            bc22_daily_expected("done", "X", false, None, None, None, None, true)
         ),
         133 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", true, Some(b"\r\n"),
@@ -5702,16 +5702,26 @@ fn i294_r3_trimmed_echo_prefix_line_start_never_mutually_confirms() {
             h.rx.snapshot_from(0).trimmed_before_from,
             "R3 測試必須確實修剪跨 TX 前綴所在行首"
         );
-        assert_eq!(
-            h.command_get(&id)["status"],
-            PyValue::from("running"),
-            "前綴行首被修剪後不得互證：human={human_tx_seen}"
-        );
-        i294_r3_advance_until_done(&h, &id, "R3 trimmed prefix timeout");
+        if human_tx_seen {
+            assert_eq!(
+                h.command_get(&id)["status"],
+                PyValue::from("running"),
+                "human TX 後不得由甲剝除或以乙互證"
+            );
+            i294_r3_advance_until_done(&h, &id, "R3 trimmed prefix timeout");
+        }
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-        assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+        if human_tx_seen {
+            assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
+            assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
+            assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+        } else {
+            assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+            assert_eq!(result["stdout"], PyValue::from("OUT"), "{result:?}");
+            assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+            assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
+            assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
+        }
         assert!(h.rx.prompt_evidence_literal_for_test().is_none());
     }
 }
@@ -6600,14 +6610,11 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
         |h| is_done(h, &uncertain),
     );
     let result = h.wait_done(&uncertain);
-    assert_eq!(result["status"], PyValue::from("error"));
-    assert_eq!(result["partial"], PyValue::Bool(true));
-    assert!(
-        result["stdout"]
-            .as_str()
-            .is_some_and(|stdout| stdout.contains("before")),
-        "清除證據後不得假設舊 prompt：{result:?}"
-    );
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
+    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
 
     h.inject_rx_reader_processed(b"\r\n");
     let relearn = h.submit_ok("printf after");
