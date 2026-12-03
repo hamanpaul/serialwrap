@@ -6476,6 +6476,7 @@ mod issue311_window_tests {
         }
     }
 
+    #[cfg(feature = "test-fakes")]
     #[test]
     fn r2f4_bc16_human_idle_does_not_disarm_login_matcher() {
         let rx = RxShared::new(1024, 0);
