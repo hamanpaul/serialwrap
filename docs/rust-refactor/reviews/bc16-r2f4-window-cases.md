@@ -32,7 +32,7 @@ ServiceRig 各列的順序都由 barrier 固定：窗口由正式的 Password pr
 
 ### 情況表
 
-證據欄的寫法：「紅燈（變異）」是最終測試檔對產品變異的紅燈，列出會讓該列節點變紅的變異編號（變異定義、diff 與 log 見 mutation.md）；「綠燈 log」是最終測試檔在最終產品上的綠燈。兩者所記的測試檔 sha256 都與最終提交相同。修前產品上的歷史紅燈另列在表尾，只供追溯。
+證據欄的寫法：「紅燈（變異）」是對產品變異的紅燈，列出會讓該列節點變紅的變異編號（變異定義、diff 與 log 見 mutation.md；M01～M14 為 i3c 第四輪在既有測試檔上的實測，M06e、M06f 為 i3d 在新增 C19f／C19g 後的實測）；「綠燈 log」是最終測試檔在最終產品上的綠燈，其記錄的測試檔 sha256 與最終提交相同。修前產品上的歷史紅燈另列在表尾，只供追溯。
 
 | 列 | 前置狀態與事件順序 | 精確預期、結束事件與出口 | 完整 nodeid | 紅燈（變異） | 綠燈 log |
 |---|---|---|---|---|---|
@@ -91,6 +91,8 @@ ServiceRig 各列的順序都由 barrier 固定：窗口由正式的 Password pr
 | C19c | AwaitBoundary、FakeClock=D；設定 stop，下一次 read 回 Woken。 | stop 不走讀空結算；exit cleanup 後 Closed；RX bytes=0、WAL 無 RX。 | cargo:sw-core::bc16_window::r2f4_bc16_stop_does_not_settle_idle | M08c | final-core-bc16.log |
 | C19d | 純函式；InputOpen、待遮兩行、有門檻；呼叫 bridge epoch cleanup。 | 新 epoch 為 Closed：input_open=false、pending=0、deadline=None、候選為空。 | cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_terminal_events_keep_epoch_cleanup | M08c | final-unit.log |
 | C19e | 同 C10b：零期限 drain 迴圈取得 EOF。 | drain 的 EOF 結束 drain 但不結算窗口：狀態仍 (false,0,1,false)。 | cargo:sw-core::bc16_window::r2f4_bc16_drain_woken_and_eof_do_not_settle_idle | M01、M02a、M03、M06a、M06c、M06d、M08a、M10a、M10d | final-core-bc16.log |
+| C19f | 照 C15 建立未決 prompt candidate：InputOpen 下正式 reader 收到 `\rroot@t:/#`（外部發布 `\r*********`，內部 R=`\r`，九個位元組留在未決 candidate）；以正式行尾完成函式確認行尾；FakeClock 推進 6s 越過門檻；先經一次 Woken 讓主 reader 以新窗口 token 進入下一次 read；該次 read 回傳 ReadError::Read(Io, `scripted read failure`)。 | read error 不得當成有效讀空結算：exit cleanup 清除未決 candidate 並關閉窗口（Closed），內部 R 維持 `\r`（不得補入九個星號）；RX bytes=10、WAL 維持原先一筆 `\r*********`、沒有新增外部 RX event；ReaderExit 訊息為 `scripted read failure`。 | cargo:sw-core::bc16_window::r2f4_bc16_read_error_with_pending_candidate_does_not_settle | M06e | final-core-bc16.log |
+| C19g | 同 C19f 建立未決 prompt candidate、推進 6s 越過門檻並以新窗口 token 進入下一次 read；設定 stop=true 後，該次 read 分別回傳 Woken、TimedOut、Data(0)。 | 三種返回下的 stop 均不得當成有效讀空結算：exit cleanup 清除未決 candidate 並關閉窗口（Closed），內部 R 維持 `\r`（不得補入九個星號）；RX bytes=10、WAL 維持原先一筆 `\r*********`、沒有新增外部 RX event；ReaderExit.error=None。 | cargo:sw-core::bc16_window::r2f4_bc16_stop_with_pending_candidate_does_not_settle | M06f | final-core-bc16.log |
 | C20a | ServiceRig、raw 入口；先跑期限未到的六出口控制樣本；正式密碼行建立窗口；`first\r` 卡在 fake writer、`second\r` 已受理進 backlog；窗口仍等待邊界時 detach 輸入 console；之後 reader 在門檻前的讀空之後停住，echo `S\r\nNEXT-PLAIN\r\nP` 排入（門檻前），推進 6s，放行；放行 writer；送收尾標記。 | detach 前後狀態都是 (false,0,1,false)、TX 都是 `first\r`。TX 最終精確為 `first\rsecond\r`。WAL、console 精確為 `M(S)\r\nNEXT-PLAIN\r\nP`+END；mirror 精確為 `M(S)\r\nNEXT-PLAIN\r\nP`+`first\rsecond\r`+END；EventEngine 精確為 [M(S), `NEXT-PLAIN`, `R2F4-END`]；raw agent log 精確為 `M(S)\nNEXT-PLAIN\nP\nR2F4-END\n`；human 輸入沒有 command id，result_tail 不適用（控制樣本已驗該出口）。 | cargo:sw-daemon::bc16_window::r2f4_bc16_raw_disconnect_backlog_survives_window_expiry | M01、M02a、M03、M04b、M07b、M08a、M10a、M10b、M10c、M10d | final-daemon-bc16.log |
 | C20b | ServiceRig、line-buffer 入口；先以 raw owner 跑六出口控制樣本，再接 line-buffer console 並 detach raw owner；line-buffer 密碼行建立窗口（前景 human 命令，尚待 DUT 回覆）；`first\r`、`second\r` 都已受理、排在密碼行之後（TX 為空）；窗口仍等待邊界時 detach line-buffer 輸入 console；之後 reader 在門檻前的讀空之後停住，echo `S\r\nNEXT-PLAIN\r\nP` 排入（門檻前），推進 6s，放行；prompt 結束密碼行後 `first\n` 送出；再送一個 P，`second\n` 送出；送收尾標記。 | detach 前後狀態都是 (false,0,1,false)、TX 都為空：窗口跨過 detach 與門檻。TX 最終精確為 `first\nsecond\n`。WAL、console 精確為 `M(S)\r\nNEXT-PLAIN\r\nP`+`P`+END；mirror 精確為 `M(S)\r\nNEXT-PLAIN\r\nP`+`first\n`+`P`+`second\n`+END；EventEngine 精確為 [M(S), `NEXT-PLAIN`, `R2F4-END`]；agent log 精確為空；result_tail 不適用。 | cargo:sw-daemon::bc16_window::r2f4_bc16_line_buffer_disconnect_backlog_survives_window_expiry | M01、M02a、M03、M04b、M07b、M08a、M10a、M10b、M10c、M10d | final-daemon-bc16.log |
 | C21 | 自動登入 matcher 已 armed（`secret`）；human AwaitBoundary、FakeClock=D；正式 reader 收到 `sec`（未決前綴，不發布）；FakeClock+1ns，reader 取得 TimedOut；之後收到 `ret`。 | matcher 未決長度 3→3→0；human 的讀空只結算 human 窗口（Closed），不發布 bytes、WAL、event；之後外部 RX 精確為兩筆 `***`，R=`******`，WAL=[`***`,`***`]。純函式另確認 human 結算後 matcher 仍為 3，並完成同一個 secret。 | cargo:sw-core::bc16_window::r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix；cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_human_idle_does_not_disarm_login_matcher | M03、M04a、M10a、M10d、M13b | final-core-bc16.log、final-unit.log |
@@ -122,7 +124,7 @@ ServiceRig 的每個樣本，六個出口各自做兩種自檢：把該出口實
 - 精確的 D−1ns／D 邊界只在 CoreHarness（FakeClock 完全由測試推進）驗；ServiceRig 只驗「門檻前」與「門檻後」。
 - C09 的 70KiB、40s 是有限樣本，不是「永遠不放行」的證明；時間上限與位元組上限各有一個產品變異確認測試會變紅（見 mutation.md）。
 - C18 的寫入結果只在純函式層驗窗口邊界；TX／META 的紀錄由 issue 311、issue 312 既有的 ServiceRig 測試涵蓋。
-- C19b（read error）與 C19c（stop）：reader 直接結束並由既有 exit cleanup 關閉窗口，「當成讀空結算」與「exit cleanup 關閉」從外部看不出差別，所以只驗最終狀態與沒有多出的 RX。
+- C19b（read error）與 C19c（stop）只涵蓋無未決 prompt candidate 的基本終止路徑；未決 candidate 存在時「誤走讀空結算（補入九個星號進內部 RxWindow）」與「既有 exit cleanup（清除 candidate、RxWindow 維持 `\r`）」的區分，已由 C19f、C19g 與變異 M06e、M06f 覆蓋。
 
 ### 證據位置
 
@@ -141,4 +143,4 @@ ServiceRig 的每個樣本，六個出口各自做兩種自檢：把該出口實
 | red-disconnect-backlog.log | C20a |
 | red-unit.log | C02、C03a、C03b、C03c、C03d、C09a、C14b、C14c、C16a、C17a、C17b、C18a、C18b、C18c、C18d、C19d |
 
-沒有歷史修前紅燈的列（測試在產品修正後才加入）：C02b、C03e、C04b、C04c、C05c、C05d、C05e、C05f、C05g、C06c、C09c、C10b、C11c、C12a、C12b、C12c、C15、C19e、C20b、C21。
+沒有歷史修前紅燈的列（測試在產品修正後才加入）：C02b、C03e、C04b、C04c、C05c、C05d、C05e、C05f、C05g、C06c、C09c、C10b、C11c、C12a、C12b、C12c、C15、C19e、C19f、C19g、C20b、C21。
