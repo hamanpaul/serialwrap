@@ -38,9 +38,10 @@
 
 ```python
 Verdict = Literal['FAIL', 'BASELINE_INVALID', 'INFRA_ERROR', 'ABORTED', 'PASS']
-EventKind = Literal['exception', 'value', 'derived', 'observation']
+EventKind = Literal['exception', 'value', 'derived', 'observation', 'decision', 'finding',
+                    'exception_backfill', 'finding_backfill']  # 後四者見 §3.9
 Stop = Literal['none', 'block_sides', 'stop_run']
-ReasonUse = Literal['run_only', 'round_abort', 'round_comparator', 'round_combine']
+ReasonUse = Literal['run_only', 'round_abort', 'round_comparator', 'round_combine', 'finding']
 
 @dataclass(frozen=True)
 class Candidate:
@@ -244,7 +245,7 @@ class RunState:
 2. `_EventJournal.record_interrupt`（經 `_record_interrupt` 呼叫）：原始中斷清單的追加，只追加，一般例外不進清單；`_EventJournal.first_interrupt` 讀取清單中最早的一個。
 3. `_emit_exception`、`_emit_candidate`、`_emit_observation`：依型別與接點規則組事件，再呼叫 `emit`。`_SideProgress.abort` 只追加 abort 碼與 note；note 由呼叫端先組好。
 4. `_register_product_failure`、`_register_safety_finding`：結構規則二的 helper。
-5. 上述原語使用的純函式：`_safe_type_name`、`_harness_code`、`_exception_label`、`_system_exit_code`、`_append_finding`、`_append_unverified_safety`。`_harness_code` 讀取原因碼登錄表。登錄表經 `lru_cache` 快取，在建構 `HarnessError` 時就已載入，所以讀取只是查 dict。
+5. 上述原語使用的純函式：`_safe_type_name`、`_harness_code`、`_exception_label`、`_system_exit_code`、`_append_finding`、`_append_unverified_safety`、`_finding_kind`。`_harness_code` 讀取原因碼登錄表。登錄表經 `lru_cache` 快取，在建構 `HarnessError` 時就已載入，所以讀取只是查 dict。
 
 清單以外的程式都屬於故障模型。基底內的一般例外（G）視為 T6 的 bug，不列入故障模型。對此另有一組測試，名稱與 docstring 標明「模型外的安全網」（`test_model_outside_safety_net_general_error_in_trusted_base_never_passes`）。這組測試只斷言兩件事：最終不是 PASS，報告有寫出；不斷言 FAIL 是否保住。依賴回傳的值若讓基底內拋出例外，不屬於「在基底內注入故障」，仍在故障模型內。
 
@@ -252,7 +253,61 @@ class RunState:
 
 - 每個 `except BaseException` 的第一個敘述是 `_record_interrupt(...)`。它在同一個 append 內記下：原物件、接點、輪、側、attempt，以及捕捉當下的事件數。
 - `run_ab` 最後重拋清單中最早的原物件。預安全階段無法證明目錄安全時，也重拋同一個。
-- K／S 若在 except 的第一個敘述之前到達，被捕捉的原物件仍會遺失。這是結構規則的界線，無法以確定性注入測到，列為已知限制。
+- **已知限制一**：K／S 若在 except 的第一個敘述之前到達，被捕捉的原物件仍會遺失。這是結構規則的界線。
+  - 最終仍不會是 PASS。到達的 K′ 以新的非一般例外離開該 except，之後只有兩種結果：
+    - 被外層 except 接住：外層的第一個敘述會把 K′ 記入清單，K′ 因此有事件或補記事件，判定至少是 ABORTED 或 INFRA_ERROR；
+    - 沒有外層 except：K′ 直接離開 `run_ab`，呼叫端拿不到回傳值。
+  - 測試 `test_r11_ratified_known_limit_boundary_never_passes`：在 5 個代表性 except 上，讓 `_record_interrupt` 第一次被呼叫時就拋出 K′，以此等同 K′ 在第一個敘述到達；原本被捕捉的分別是 G 與 K，共 10 格。斷言四件事：
+    - 原物件已遺失；
+    - 拋出的是 K′；
+    - 沒有回傳值；
+    - 若有寫出報告，報告不是 PASS。
+
+**報告與實際結果不一致（2026-12-03 編排者裁決）：**
+
+- **已知限制二：報告寫入後才到的中斷。**
+  - 現象：報告 rename 完成後，K／S 在報告 catch 的第一個敘述到達，或在任何 except 之外到達（例如離開報告迴圈之後、`return` 之前）。磁碟上留下 PASS 報告，但 `run_ab` 拋出例外、沒有回傳值。
+  - 規則：**PASS 證據必須同時具備 PASS 報告，以及 `run_ab` 正常返回（CLI 結束碼 0）。** `run_ab` 拋出例外時，磁碟上的報告不得當作 PASS 證據。T6-2 的 CLI 與 14B 的證據留存由 s3.md「待辦」落實。
+  - 理由：
+    - 最後一次持久寫入之後一定有時窗，再加保護只會把時窗往後移；
+    - 這條規則只會讓真的 PASS 被丟掉重跑，不會放進假的 PASS。
+  - 測試：下表 #1a、#1b、#2。
+- **已知限制三：報告暫存檔殘留**（不改 `jsonio.py`；jsonio 是共用的既有元件，不屬 T6-1 範圍）。
+  - 現象：`jsonio.atomic_write_text` 寫入失敗後，刪除暫存檔的步驟沒做到。out_dir 留下 `ab-report.json.<隨機>.tmp`，內容是該次嘗試序列化的報告：可能是完整的報告（verdict 可能是 PASS），也可能只寫了一半。
+  - 成因有兩種：
+    - (i) K／S 落在 jsonio `except BaseException` 的第一個敘述（`os.unlink` 之前），或落在 `mkstemp` 與 `try` 之間。與已知限制一同類，只以推理說明，不加測試。
+    - (ii) `os.unlink` 本身拋 OSError，jsonio 吞掉。兩個例子：
+      - 檔案系統已轉唯讀：第 2 次寫入通常也會失敗，結果是沒有報告、留下殘留檔。
+      - 刪除失敗、但新檔仍寫得進去：例如暫存檔被其他行程（防毒掃描、索引）持有時，Windows 上該檔的改名與刪除都會失敗，第 2 次嘗試另開新的暫存檔名仍可成功。結果是 INFRA 報告旁邊留著 PASS 內容的暫存檔。**這是推論的情境，沒有實測。**
+  - `ab-report.json` 本身不受影響：只會是 INFRA，或不存在；不會是半成品，也不會是舊報告。依已知限制二的規則，殘留檔不構成 PASS 證據。
+  - 命名約定：殘留檔以 `ab-report.json.` 開頭、以 `.tmp` 結尾，不等於報告本名。
+    - 14B ingest 只讀本名；
+    - 證據打包不得把殘留檔當成報告收進證據；要收的話，另列為殘留檔並標明不是報告。
+
+    兩條都記在 s3.md「待辦」。
+  - 測試：下表 #15。兩格斷言兩件事：報告本名只會是 INFRA 或不存在；殘留檔的命名符合上述約定。日後 jsonio 改了清理方式或命名，這兩格會變紅。
+- **同一類情況一次列完。** 下表的新測試省略共同前綴 `test_r11_report_disk_`；其餘是既有測試。「修前已綠」的格是釘住現有行為，不是紅燈證據。
+
+| # | 情況 | `run_ab` 的出口 | 磁碟上的狀態 | 分類 | 測試 |
+|---|---|---|---|---|---|
+| 1a | 第 1 次寫入 rename 完成後 K 到達；報告 catch 捕捉 K 時，K′ 在第一個敘述到達 | 拋 K′，沒有回傳值 | 第 1 次的 PASS 報告 | 已知限制二 | `known_limit_interrupt_after_rename_at_report_catch_first_statement` |
+| 1b | 報告寫入成功、離開報告迴圈之後、`return` 之前 K 到達 | 拋 K，沒有回傳值 | PASS 報告 | 已知限制二 | `known_limit_interrupt_at_return_line` |
+| 2 | 第 1 次 rename 後 K（正常入冊）；第 2 次寫入在 `os.replace` 失敗 | 重拋 K，沒有回傳值 | 第 1 次的 PASS 報告；第 2 次的暫存檔已刪 | 已知限制二（變體） | `known_limit_rename_interrupted_then_second_write_fails` |
+| 3 | 第 1 次 rename 後 K（正常入冊）；第 2 次寫入成功 | 重拋 K | 覆寫為 ABORTED／HARNESS_ABORTED，含 K 的事件 | 有測試 | `guarantee_rename_interrupted_then_second_write_overwrites` |
+| 4 | 輸出目錄已存在，裡面有上一次的 PASS 報告 | `HarnessError(HARNESS_MANIFEST_INVALID)` | 原檔位元組不變，沒有新檔；沒有執行任何命令 | 有測試 | `guarantee_existing_out_dir_with_pass_report_is_refused`、`test_out_dir_exists_refused` |
+| 5a | 兩次執行依序共用同一個輸出目錄 | 第 2 次 `HarnessError(HARNESS_MANIFEST_INVALID)` | 第一次的報告與附件位元組不變 | 有測試 | `guarantee_sequential_runs_cannot_share_out_dir` |
+| 5b | 競態：`lexists` 檢查後目錄被搶先建立，裡面有 PASS 報告 | `HarnessError(HARNESS_MANIFEST_INVALID)`，`__cause__` 為 `FileExistsError` | 不變；沒有執行任何命令 | 有測試 | `guarantee_out_dir_created_after_existence_check_is_refused` |
+| 6 | 真實寫入兩次都失敗（`os.replace` ENOSPC，或 `os.fsync` EACCES） | `RuntimeError`，沒有回傳值 | 沒有報告、沒有殘留暫存檔；附件不變 | 有測試 | `guarantee_report_write_failure_leaves_no_report_or_temp[*]`、`test_report_write_failure_is_diagnostic_and_never_returns_pass` |
+| 6c | 真實寫入第 1 次失敗、第 2 次成功 | 正常返回 INFRA_ERROR | INFRA 報告；沒有殘留暫存檔 | 有測試 | `guarantee_first_real_write_fails_second_succeeds`、`test_report_oserror_retries_and_writes_infra_candidate[*]` |
+| 7 | 預安全階段失敗：目錄在 repo 內、mkdir 失敗、mkdir 後不安全、metadata 讀取失敗 | `HarnessError(HARNESS_MANIFEST_INVALID)` | 沒有報告；沒有執行任何命令 | 有測試 | `test_out_dir_inside_repo_refused`、`test_out_dir_mkdir_failure_has_no_report`、`test_out_dir_unsecured_after_mkdir_has_fixed_rejection_detail[*]`、`test_out_dir_security_metadata_failure_has_no_report` |
+| 8 | 預安全階段收到 K／S | 重拋原物件 | 沒有報告 | 有測試 | `test_out_dir_unsafe_after_chmod_non_general_reraises_original[*]` |
+| 9 | chmod 失敗，但安全條件已證明 | G：正常返回 INFRA_ERROR；K／S：寫報告後重拋 | INFRA 報告，含 `out_dir.chmod` 事件 | 有測試 | `test_out_dir_chmod_failure_with_verified_security_enters_reported_infra`、`test_out_dir_chmod_general_failure_with_verified_security_matches_oracle`、`test_out_dir_chmod_non_general_with_verified_security_reports_then_reraises[*]` |
+| 10 | 第 1 次報告的組裝、序列化或寫入在寫檔前失敗，第 2 次成功 | G：正常返回非 PASS；K／S：重拋 | 第 2 次的報告，含失敗事件 | 有測試 | `test_run_ab_events_match_handwritten_rule_oracle_for_single_faults[*-report-*]`、`test_report_serializes_once_and_attributes_second_dump_failure`、`test_report_cleanup_interrupt_retries_and_reraises_same_object[*]`、`test_report_cleanup_interrupt_merges_by_verdict_precedence[*]`、`test_report_point_resets_for_cross_stage_retry` |
+| 11 | 兩次報告嘗試都失敗（組裝、序列化、寫入任一步） | 有非一般例外時重拋最早的原物件，否則 `RuntimeError` | 沒有報告 | 有測試 | `test_report_second_attempt_failures_match_journal_oracle[*]`、`test_report_build_cross_attempt_pairs_match_oracle_and_reraise_first_non_general[*]`、`test_report_build_oserror_retries_and_is_diagnostic` |
+| 12 | 判定 reducer 失敗走 fallback；fallback 也失敗則走第 2 次嘗試 | 依事件 | 報告含 `run.result_reduce`／`run.result_reduce_fallback` 事件 | 有測試 | `test_run_ab_events_match_handwritten_rule_oracle_for_single_faults[*-final-result-*]` |
+| 13 | 結果物件投影失敗（在寫檔之前） | 走第 2 次嘗試 | 第 2 次的報告 | 有測試 | `test_run_ab_events_match_handwritten_rule_oracle_for_single_faults[*-result-object-projection-*]` |
+| 14 | rename 完成後、`report_written = True` 之前 K 到達（報告 catch 正常捕捉） | 重拋 K | 同 #3，第 2 次覆寫 | 有測試（與 #3 同機制） | 同 #3 |
+| 15 | 寫入失敗後暫存檔沒刪掉（成因 (i)／(ii)） | (ii)：第 2 次成功時正常返回 INFRA_ERROR；兩次都失敗時 `RuntimeError` | 留下 `ab-report.json.<隨機>.tmp`，內容可能是 PASS；`ab-report.json` 只會是 INFRA 或不存在 | 已知限制三 | (ii)：`known_limit_temp_residue_after_first_write_and_unlink_fail`、`known_limit_temp_residue_after_both_writes_and_unlinks_fail`；(i)：推理，不加測試 |
 
 **共同出口補記：**
 
@@ -271,7 +326,14 @@ class RunState:
   - 下列選擇都依這個排序鍵，不依 seq，所以發生順序以原始中斷清單為準：
     - 全 run 勝出事件；
     - FAIL 輪的 abort、比較器、combine 事件。
-  - 公開 events 無法逐筆表達補記事件的原始位置。讀者靠 kind，以及 `decision.winner_seq`／`reason_seq` 指向的補記事件，看出它被視為較早發生。若要逐筆表達原始位置，須新增事件鍵（待編排者決定，目前不新增）。
+  - 公開 events 無法逐筆表達補記事件的原始位置。編排者已追認不新增事件鍵（2026-12-03）。
+  - **`exception_backfill` 的 seq 是記錄順序，不是發生順序。** 讀報告的人與 Task 14B ingest 都不得用這類事件的 seq 推斷先後，一律以 `decision.winner_seq`／`reason_seq` 為準。
+  - 只拿公開 events 依「嚴重度、seq」自行重算判定時，若有補記事件，結果會與 decision 不同。例如 K 的入冊被 K′ 打斷時，依 seq 會選到 K′，decision 選的是較早發生的 K。
+    - 目前 repo 內沒有程式這樣重算：
+      - 產品 reducer 讀內部 journal；
+      - 差分測試的參考 oracle 用手寫的發生順序（`order`），不是從公開 events 重算。
+    - 日後的 ingest 或驗證工具不得從公開 events 重算判定，只能讀 decision。
+  - 內部排序鍵 `_order`，以及 `_reason_use` 等所有 `_` 開頭的內部鍵，都不寫入報告。測試 `test_r11_ratified_report_events_have_no_internal_keys` 讀回序列化後的原文確認。
 - **測試**：`test_r11_05_backfilled_first_interrupt_wins_over_later_recorded_interrupt`。
   - 情境：K 的入冊被 K′ 打斷。
   - 斷言：
@@ -287,11 +349,20 @@ class RunState:
   - T7 的每一列（`_register_t7_rows`）。
 - **helper 的順序**：helper 先以來源鍵呼叫 `emit`，`emit` 在 append 事件之後才把鍵加入已登記集合；之後才追加來源列。
 - **去重鍵**：產品為 (side, case, source_ref, round)，safety 為 (token, round, report_ref)。同一來源在重試或修補時不重複入冊。
-- **補登（待編排者確認，超出裁決原文）**：
-  - 入冊在事件之前就被打斷時，由依賴回傳後已保存的可信來源補登一次，外部呼叫不重跑：
+- **補登**：這一項超出第 11 輪裁決原文，是增補，編排者已於 2026-12-03 追認。
+  - 理由：已核實的 FAIL 在依賴回傳時就成立；之後被 K／S 打斷，不應讓它消失。
+  - 做法：入冊在事件之前就被打斷時，由依賴回傳後已保存的可信來源補登，外部呼叫不重跑。
     - 單側：`progress.found`，由 `collect_findings_once` 補登；
     - 比較區：`_RoundProgress` 的 diff、T7 列、報告位置、雙側已驗證，由 `_recover_round_sources` 補登。
-  - 因此依賴回傳後才到的 K／S，不會讓已回傳的 FAIL 遺失；最終依 I5b 為 FAIL，reason 取該輪的 abort。
+  - 追認條件與對應測試：
+    - 只補登已核實的來源：單側要身分已驗證，比較區要 `both_verified`。未驗證的安全來源列不補登成 FAIL。測試：`test_r11_ratified_unverified_side_source_is_not_backfilled`、`test_r11_ratified_unverified_comparison_source_is_not_backfilled`。
+    - 用保存的回傳值本身，外部呼叫恰好一次；同一來源最多入冊一次。測試：`test_r11_01_trusted_source_survives_interrupt_around_fail_registration` 的入冊前、入冊後共 20 格，都斷言呼叫次數與「每個來源恰好一筆 FAIL 事件」。
+    - 補登路徑新入冊的 FAIL 事件是 `kind="finding_backfill"`，只用既有的公開鍵；正常路徑仍是 `finding`。兩者在判定中的地位相同，`_reason_use` 都是 finding。
+    - 原始的 K／S 照舊重拋；判定為 FAIL 不影響重拋。
+  - `finding_backfill` 以補登當下的記錄順序參與判定，不另調排序。補登都在同一側或同一輪內完成，下一輪開始前就結束，所以 FAIL 勝出的輪與輪內 reason 不受影響。
+  - 結果：依賴回傳後才到的 K／S，不會讓已回傳的 FAIL 遺失。最終依 I5b 為 FAIL，reason 取該輪的 abort。
+  - 補登本身又被 K／S 打斷而 FAIL 遺失，屬於已知限制；最終仍不得為 PASS。
+  - 「入冊後」10 格是回歸防護，修前已綠，不列入紅燈證據。它們守的是兩件事：同一來源不重複入冊、來源列有補齊。「先入冊事件、再登記來源」這個順序的敏感度證據，是變異 `helper-source-before-event`；抓到它的是 `test_r11_01_double_interrupt_keeps_report_consistent` 的 3 格。
 
 ### 3.7 out_dir 的安全提交界線（R8-03）
 
