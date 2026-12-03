@@ -13,6 +13,7 @@ l2／l3 執行序、長跑分支與 T15 交接的第 2、3 個固定名稱測試
 from __future__ import annotations
 
 import builtins
+import errno
 import hashlib
 import io
 import json
@@ -6523,6 +6524,326 @@ def test_r11_ratified_known_limit_boundary_never_passes(tmp_path, monkeypatch, w
     if report_path.is_file():
         report = json.loads(report_path.read_text(encoding="utf-8"))
         assert report["verdict"] != "PASS" and report["decision"]["verdict"] != "PASS"
+
+
+# ---- 報告與實際結果不一致的情況（2026-12-03 編排者裁決 OD-112「報告寫入後才到的中斷」） ----------------
+# 裁決：「報告寫入後才到的中斷」接受為 §3.9 的已知限制；PASS 證據必須同時有 PASS 報告與 run_ab 正常返回
+# （CLI 結束碼 0）。run_ab 拋出例外時，磁碟上的報告不得當作 PASS 證據。下列每一格標明「有測試的保證」
+# 或「已知限制」。
+
+
+class _JsonioOs:
+    """只替換 jsonio 模組看到的 os；真實的 atomic_write_text 照常執行，其他模組不受影響。"""
+
+    def __init__(self, **overrides):
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(os, name)
+
+
+def _report_write_attempt():
+    """目前是否在第幾次報告原子寫入內（不在時為 None）。"""
+    context = ab_runner._current_event_context()
+    if context is not None and context[2] == "run.report_atomic_write":
+        return context[3]
+    return None
+
+
+def _rename_then_raise(monkeypatch, exception, *, attempt=1):
+    """第 attempt 次報告寫入：真實 atomic_write_text 完成 rename 後立刻拋 exception（模擬中斷在 rename 之後到達）。"""
+    from tools.stage3 import jsonio
+
+    original = jsonio.atomic_write_text
+    state = {"injected": False}
+
+    def write(target, content, *args, **kwargs):
+        result = original(target, content, *args, **kwargs)
+        if Path(target).name == "ab-report.json" and _report_write_attempt() == attempt and not state["injected"]:
+            state["injected"] = True
+            raise exception
+        return result
+
+    monkeypatch.setattr(jsonio, "atomic_write_text", write)
+    return state
+
+
+def _fail_jsonio_os(monkeypatch, name, error, *, attempts):
+    """讓真實 atomic_write_text 在第 attempts 次報告寫入時，於 jsonio 的 os.<name> 拋 error。"""
+    from tools.stage3 import jsonio
+
+    real = getattr(os, name)
+    hits = []
+
+    def failing(*args, **kwargs):
+        attempt = _report_write_attempt()
+        if attempt in attempts and (name != "replace" or Path(args[1]).name == "ab-report.json"):
+            hits.append(attempt)
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(jsonio, "os", _JsonioOs(**{name: failing}))
+    return hits
+
+
+def _report_temp_files(out_dir):
+    return sorted(path.name for path in Path(out_dir).rglob("ab-report.json.*"))
+
+
+def _tree_bytes(root):
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(Path(root).rglob("*")) if path.is_file()}
+
+
+def _assert_disk_pass_without_result(tmp_path, excinfo, outcome):
+    """已知限制的共同斷言：run_ab 拋非一般例外、沒有回傳值，但磁碟上留著 PASS 報告。"""
+    assert not isinstance(excinfo.value, Exception)
+    assert "result" not in outcome
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert (report["verdict"], report["decision"]["verdict"]) == ("PASS", "PASS")
+    assert _report_temp_files(tmp_path / "out") == []
+    return report
+
+
+def test_r11_report_disk_known_limit_interrupt_after_rename_at_report_catch_first_statement(tmp_path, monkeypatch):
+    """分類：已知限制（2026-12-03 編排者裁決 OD-112；§3.9 已知限制的界線）。
+
+    第 1 次報告嘗試用真實 atomic_write_text 完成 rename 後立刻拋 K（K 在 rename 之後到達）；報告 catch 捕捉 K
+    時，K′ 在第一個敘述到達（_record_interrupt 收到 K 時拋 K′，作法同 known_limit_boundary）。
+    磁碟上此時是 PASS 報告，屬已知限制；PASS 證據須同時有 run_ab 正常返回（CLI 結束碼 0）。
+    斷言：run_ab 拋 K′（非一般例外）、沒有回傳結果物件、ab-report.json 存在且 verdict 為 PASS。
+    若日後改了寫檔順序（例如先返回再寫檔），這格會變紅（變異 report-return-before-write）。
+    """
+    env = _env(tmp_path)
+    first = KeyboardInterrupt("after rename")
+    late = KeyboardInterrupt("late interrupt at report catch first statement")
+    state = _rename_then_raise(monkeypatch, first)
+    record_original = ab_runner._record_interrupt
+    hit = {"exc": None}
+
+    def record_interrupt(run_state, exc, point, *args, **kwargs):
+        if point == "run.report_atomic_write" and hit["exc"] is None:
+            hit["exc"] = exc
+            raise late
+        return record_original(run_state, exc, point, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_record_interrupt", record_interrupt)
+    outcome = {}
+    with pytest.raises(BaseException) as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert state["injected"] and hit["exc"] is first
+    assert excinfo.value is late
+    _assert_disk_pass_without_result(tmp_path, excinfo, outcome)
+
+
+def test_r11_report_disk_known_limit_interrupt_at_return_line(tmp_path, monkeypatch):
+    """分類：已知限制（2026-12-03 編排者裁決 OD-112）。
+
+    報告寫入成功、離開報告迴圈之後、return 之前，K 到達。注入點是報告迴圈之後第一個被讀取的屬性
+    ``_EventJournal.first_interrupt``：只在報告檔已存在時拋 K。與 return 那一行等價的理由：迴圈結束到
+    ``return result`` 之間只有讀 first_interrupt／first_non_general、兩個 if 判斷與 return，全都不在任何
+    try 內；K 在其中任一點到達，都直接離開 run_ab，報告已在本次嘗試寫入、沒有回傳值，結果相同。
+    磁碟上此時是 PASS 報告，屬已知限制；PASS 證據須同時有 run_ab 正常返回（CLI 結束碼 0）。
+    斷言：run_ab 拋 K、沒有回傳結果物件、ab-report.json 存在且 verdict 為 PASS。
+    """
+    env = _env(tmp_path)
+    interrupt = KeyboardInterrupt("at return line")
+    report_path = tmp_path / "out" / "ab-report.json"
+    original = ab_runner._EventJournal.first_interrupt
+    state = {"injected": False}
+
+    def first_interrupt(journal):
+        if report_path.is_file() and not state["injected"]:
+            state["injected"] = True
+            raise interrupt
+        return original.fget(journal)
+
+    monkeypatch.setattr(ab_runner._EventJournal, "first_interrupt", property(first_interrupt))
+    outcome = {}
+    with pytest.raises(BaseException) as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert state["injected"]
+    assert excinfo.value is interrupt
+    _assert_disk_pass_without_result(tmp_path, excinfo, outcome)
+
+
+def test_r11_report_disk_known_limit_rename_interrupted_then_second_write_fails(tmp_path, monkeypatch):
+    """分類：已知限制的變體（2026-12-03 編排者裁決 OD-112）。
+
+    第 1 次寫入完成 rename 後拋 K，K 正常入冊；第 2 次報告嘗試的真實寫入在 os.replace 拋 OSError(ENOSPC)。
+    磁碟留著第 1 次的 PASS 報告，run_ab 重拋 K。磁碟上此時是 PASS 報告，屬已知限制；PASS 證據須同時有
+    run_ab 正常返回（CLI 結束碼 0）。另斷言第 2 次的暫存檔已刪除。
+    """
+    env = _env(tmp_path)
+    interrupt = KeyboardInterrupt("after first rename")
+    state = _rename_then_raise(monkeypatch, interrupt)
+    hits = _fail_jsonio_os(monkeypatch, "replace", OSError(errno.ENOSPC, "synthetic no space"), attempts={2})
+    captured = _capture_run_state(monkeypatch)
+    outcome = {}
+    with pytest.raises(BaseException) as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert state["injected"] and hits == [2]
+    assert excinfo.value is interrupt
+    _assert_disk_pass_without_result(tmp_path, excinfo, outcome)
+    written = [(event["attempt"], event["exception_type"]) for event in captured["state"].journal.events
+               if event["point"] == "run.report_atomic_write" and event["kind"] == "exception"]
+    assert written == [(1, "KeyboardInterrupt"), (2, "OSError")]
+
+
+def test_r11_report_disk_guarantee_rename_interrupted_then_second_write_overwrites(tmp_path, monkeypatch):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    第 1 次 rename 完成後拋 K，K 正常入冊；第 2 次報告嘗試成功覆寫。磁碟上的報告 verdict 不是 PASS
+    （ABORTED／HARNESS_ABORTED），含 K 的事件；run_ab 重拋 K；沒有殘留暫存檔。既有的
+    test_report_cleanup_interrupt_retries_and_reraises_same_object 是在呼叫寫入前中斷，不含 rename 之後的情形。
+    """
+    env = _env(tmp_path)
+    interrupt = KeyboardInterrupt("after first rename")
+    state = _rename_then_raise(monkeypatch, interrupt)
+    outcome = {}
+    with pytest.raises(BaseException) as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert state["injected"]
+    assert excinfo.value is interrupt
+    assert "result" not in outcome
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
+    assert any(event["point"] == "run.report_atomic_write" and event["attempt"] == 1
+               and event["exception_type"] == "KeyboardInterrupt" for event in report["events"])
+    assert _report_temp_files(tmp_path / "out") == []
+
+
+def test_r11_report_disk_guarantee_existing_out_dir_with_pass_report_is_refused(tmp_path):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    輸出目錄已存在且裡面有上一次的 PASS 報告：run_ab 以 HarnessError(HARNESS_MANIFEST_INVALID) 拒絕；
+    沒有任何命令被執行；該檔位元組完全不變；目錄內沒有新增任何檔案。
+    """
+    env = _env(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "ab-report.json").write_bytes(json.dumps({"verdict": "PASS", "reason_code": None}).encode("utf-8"))
+    before = _tree_bytes(out)
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert (excinfo.value.code, excinfo.value.detail) == ("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
+    assert env.recorded() == []
+    assert _tree_bytes(out) == before
+    assert sorted(path.name for path in out.iterdir()) == ["ab-report.json"]
+
+
+def test_r11_report_disk_guarantee_sequential_runs_cannot_share_out_dir(tmp_path):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    兩次執行依序共用同一個輸出目錄：第一次正常 PASS 完成；第二次被拒絕（HARNESS_MANIFEST_INVALID），
+    沒有任何新命令，第一次的報告與所有附件位元組不變。
+    """
+    env = _env(tmp_path)
+    first = _run(tmp_path, env)
+    assert first.verdict == "PASS"
+    out = tmp_path / "out"
+    before = _tree_bytes(out)
+    recorded = len(env.recorded())
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert (excinfo.value.code, excinfo.value.detail) == ("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
+    assert len(env.recorded()) == recorded
+    assert _tree_bytes(out) == before
+
+
+def test_r11_report_disk_guarantee_out_dir_created_after_existence_check_is_refused(tmp_path, monkeypatch):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    競態：os.path.lexists 對 out_dir 回 False，但目錄其實已存在且有 PASS 報告（模擬另一個執行在檢查後
+    搶先建立）。由 mkdir(exist_ok=False) 的 FileExistsError 分支拒絕；沒有任何命令；既有檔案不變。
+    """
+    env = _env(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "ab-report.json").write_bytes(json.dumps({"verdict": "PASS", "reason_code": None}).encode("utf-8"))
+    before = _tree_bytes(out)
+    original = os.path.lexists
+    checked = []
+
+    def lexists(target):
+        if Path(target) == out:
+            checked.append(target)
+            return False
+        return original(target)
+
+    monkeypatch.setattr(os.path, "lexists", lexists)
+    with pytest.raises(HarnessError) as excinfo:
+        _run(tmp_path, env)
+    assert checked
+    assert (excinfo.value.code, excinfo.value.detail) == ("HARNESS_MANIFEST_INVALID", "輸出目錄已存在")
+    assert isinstance(excinfo.value.__cause__, FileExistsError)
+    assert env.recorded() == []
+    assert _tree_bytes(out) == before
+
+
+def _capture_inventory(monkeypatch):
+    original = ab_runner._output_files
+    captured = []
+
+    def output_files(*args, **kwargs):
+        files, error = original(*args, **kwargs)
+        captured.append(list(files))
+        return files, error
+
+    monkeypatch.setattr(ab_runner, "_output_files", output_files)
+    return captured
+
+
+@pytest.mark.parametrize(("name", "error"), [
+    ("replace", OSError(errno.ENOSPC, "synthetic no space at replace")),
+    ("fsync", OSError(errno.EACCES, "synthetic fsync denied")),
+], ids=["replace-enospc", "fsync-eacces"])
+def test_r11_report_disk_guarantee_report_write_failure_leaves_no_report_or_temp(tmp_path, monkeypatch, name, error):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    不換掉 atomic_write_text，而是在 jsonio 內讓真實寫入失敗：os.replace 拋 ENOSPC，或寫暫存檔的 os.fsync
+    拋 EACCES。兩次報告嘗試都失敗：run_ab 拋 RuntimeError、沒有回傳值；out_dir 內沒有 ab-report.json，
+    也沒有殘留的 ab-report.json.*.tmp；列冊過的其他附件仍在、內容不變。
+    """
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    inventory = _capture_inventory(monkeypatch)
+    hits = _fail_jsonio_os(monkeypatch, name, error, attempts={1, 2})
+    outcome = {}
+    with pytest.raises(RuntimeError, match="ab-report.json 收尾失敗") as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert excinfo.value.__cause__ is error
+    assert hits == [1, 2]
+    assert "result" not in outcome
+    out = tmp_path / "out"
+    assert not (out / "ab-report.json").exists()
+    assert _report_temp_files(out) == []
+    assert inventory and inventory[0]
+    for item in inventory[0]:
+        assert jsonio.sha256_file(out / item["path"]) == item["sha256"], item["path"]
+
+
+def test_r11_report_disk_guarantee_first_real_write_fails_second_succeeds(tmp_path, monkeypatch):
+    """分類：有測試的保證（2026-12-03 編排者裁決 OD-112 要求列舉）。
+
+    第 1 次真實寫入在 jsonio 的 os.replace 拋 ENOSPC、第 2 次成功：最終報告存在、沒有殘留暫存檔、判定不是
+    PASS（R10 的 INFRA 候選，INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR），回傳結果與報告一致。既有的
+    test_report_oserror_retries_and_writes_infra_candidate 整個換掉 atomic_write_text（寫入前就失敗，
+    不會產生暫存檔），因此另加此格走真實寫入。
+    """
+    env = _env(tmp_path)
+    hits = _fail_jsonio_os(monkeypatch, "replace", OSError(errno.ENOSPC, "synthetic no space"), attempts={1})
+    result = _run(tmp_path, env)
+    assert hits == [1]
+    report = _report(result)
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    assert (report["verdict"], report["reason_code"]) == (result.verdict, result.reason_code)
+    assert _report_temp_files(tmp_path / "out") == []
 
 
 # ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
