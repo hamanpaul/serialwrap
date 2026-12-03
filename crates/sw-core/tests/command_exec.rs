@@ -220,7 +220,15 @@ fn settle_auto_replies_before_tx_report(h: &ActorRig) {
     let dev = h.dev.clone();
     let rx = Arc::clone(&h.rx);
     h.dev.on_os_submit_after_write(Box::new(move || {
-        let pushed = (dev.rx_bytes_read() + dev.rx_bytes_pending()) as u64;
+        // 「已讀」與「待讀」是兩個計數；reader 在兩次讀取之間搬動位元組會讓總和少算或多算。
+        // FakeDevice 在同一把鎖下搬動並累計已讀數，所以前後兩次已讀數相同時，中間取得的待讀數與它一致。
+        let pushed = loop {
+            let read_before = dev.rx_bytes_read();
+            let pending = dev.rx_bytes_pending();
+            if dev.rx_bytes_read() == read_before {
+                break (read_before + pending) as u64;
+            }
+        };
         assert!(
             rx.wait_for_reader_bytes_for_test(pushed, Duration::from_secs(5)),
             "peer 的自動回覆應在 TX 回報前由 reader 追加"
