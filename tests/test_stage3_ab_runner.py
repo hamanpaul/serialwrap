@@ -238,10 +238,45 @@ def _assert_candidate_events(report, expected):
     assert actual == expected, f"宣告候選與事件紀錄不一致：expected={expected!r}, actual={actual!r}"
 
 
+def _cause_event(point, kind="observation"):
+    """預期側的因果指標：指向某個非候選公開事件（以接點與 kind 表示），例如成功觀測。"""
+    return ("event", point, kind)
+
+
+def _normalized_cause(event, *, by_seq, position, candidate_rank):
+    """R11-03：以完整公開 events 正規化 cause_seq，明確區分四種情況。
+
+    - None：沒有因果連結；
+    - 整數：指向第 N 個候選（與預期序列的候選位置對齊）；
+    - ("event", point, kind)：指向某個非候選事件（observation 等）；
+    - ("missing", seq)：指向不存在的 seq；("not-earlier", seq)：指向自己或之後的事件（因果順序錯誤）。
+    """
+    cause = event.get("cause_seq")
+    if cause is None:
+        return None
+    if cause not in by_seq:
+        return ("missing", cause)
+    if position[cause] >= position[event["seq"]]:
+        return ("not-earlier", cause)
+    if cause in candidate_rank:
+        return candidate_rank[cause]
+    target = by_seq[cause]
+    return ("event", target["point"], target["kind"])
+
+
 def _assert_public_events_match_oracle(report, expected_events, planned_orders=()):
-    """只用手寫 oracle 事件檢查完整候選序列與公開 decision 投影。"""
-    actual = [event for event in report["events"] if event["verdict"] is not None]
+    """只用手寫 oracle 事件檢查完整候選序列（含因果指標）與公開 decision 投影。"""
+    all_events = report["events"]
+    by_seq = {event["seq"]: event for event in all_events}
+    assert len(by_seq) == len(all_events), "公開事件 seq 重複"
+    position = {event["seq"]: index for index, event in enumerate(all_events, start=1)}
+    actual = [event for event in all_events if event["verdict"] is not None]
     actual_rank = {event["seq"]: index for index, event in enumerate(actual, start=1)}
+    # 非候選事件若帶因果指標，也必須指向既有且更早的事件。
+    for event in all_events:
+        if event["verdict"] is None and event.get("cause_seq") is not None:
+            normalized = _normalized_cause(event, by_seq=by_seq, position=position, candidate_rank=actual_rank)
+            assert not (isinstance(normalized, tuple) and normalized[0] in {"missing", "not-earlier"}), event
     expected_rows = []
     for index, event in enumerate(expected_events, start=1):
         expected_rows.append({**event, "seq": index})
@@ -252,7 +287,7 @@ def _assert_public_events_match_oracle(report, expected_events, planned_orders=(
             "kind": event["kind"], "verdict": event["verdict"],
             "reason_code": event["reason_code"], "stop": event["stop"],
             "attempt": event["attempt"],
-            "cause_seq": actual_rank.get(event["cause_seq"]) if event["cause_seq"] is not None else None,
+            "cause_seq": _normalized_cause(event, by_seq=by_seq, position=position, candidate_rank=actual_rank),
             "exception_type": event["exception_type"],
         })
     expected_public = [{
@@ -3821,11 +3856,15 @@ _DIFFERENTIAL_SINGLE_RULES = (
     _diff_rule("run-start-time", "runner.timestamp_run_start", "run.started_at",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 run 開始時間 G/K/S",
                phase="global"),
-    _diff_rule("run-start-time-fallback", "runner.timestamp_run_start_fallback", "run.started_at_fallback",
-               "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only",
-               "§3.2 run 開始時間 fallback（前置：開始時間 G）", phase="global",
-               precondition=_pre("runner.timestamp_run_start", "runtime-error", "run.started_at",
-                                 "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only")),
+    *(
+        _diff_rule(f"run-start-time-fallback{suffix}", "runner.timestamp_run_start_fallback",
+                   "run.started_at_fallback", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only",
+                   f"§3.2 run 開始時間 fallback（前置：開始時間 {tag}；R11-04(d)）", phase="global",
+                   precondition=_pre("runner.timestamp_run_start", kind, "run.started_at",
+                                     "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only"))
+        for suffix, tag, kind in (("", "G", "runtime-error"), ("-after-k", "K", "keyboard-interrupt"),
+                                  ("-after-s", "S", "system-exit"))
+    ),
     _diff_rule("context-copy", "context.copy", "run.context_copy",
                "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", "§3.2 context 複本 G/K/S",
                phase="global", derived=("missing_context",)),
@@ -3893,7 +3932,7 @@ _DIFFERENTIAL_SINGLE_RULES = (
                derived=("release_value",), missing_endpoints=True),
     _diff_rule("verify-identity", "suites.verify_run_identity", "side.verify_identity",
                "HARNESS_ARTIFACT_MISMATCH", "block_sides", "round_abort", "§3.3 identity G/K/S",
-               phase="side_pre", round=1, sides=_SIDE_AB, prestates={"A": ("N",), "B": ("N", "F")}),
+               phase="side_pre", round=1, sides=_SIDE_AB, prestates={"A": ("N",), "B": ("N", "F", "Sa")}),
     # §3.3 單側收集（一般例外 stop=none、run_only；K/S 仍允許剩餘一次純讀取）
     _diff_rule("collect-findings-attempt-1", "diff.collect_side_findings", "side.collect_findings",
                "HARNESS_COMPARATOR_ERROR", "none", "run_only", "§3.3 collect attempt 1 G/K/S",
@@ -3950,8 +3989,10 @@ _DIFFERENTIAL_SINGLE_RULES = (
                    f"§3.4／§5 {target} 已回傳後 T6 觀測中斷（結果已保存，不重做外部呼叫）",
                    phase="side_post", round=1, sides=_SIDE_AB, mode="observation")
         for name, target in (
-            ("release-paths", "side.release_match_paths"), ("release-result", "side.release_result"),
-            ("cleanup", "side.cleanup"), ("post-runtime", "side.post_runtime_tree"),
+            ("release-paths", "side.release_match_paths"), ("snapshot", "side.snapshot"),
+            ("verifier", "side.verify_released"), ("release-result", "side.release_result"),
+            ("cleanup", "side.cleanup"), ("post-bundle", "side.post_bundle_tree"),
+            ("post-runtime", "side.post_runtime_tree"),
         )
     ),
     _diff_rule("side-finish-time", "runner.timestamp_side_end", "side.finished_at",
@@ -4039,14 +4080,15 @@ _DIFFERENTIAL_SINGLE_RULES = (
 # 前置狀態依可達性展開；不可達者的理由（R10-06）：
 # - global：所有前置故障都 block_sides 或 stop_run，故障後不啟動側別，FAIL 不可能建立。
 # - side_pre：B 的 FAIL 只在 B 收集時建立，收集前的故障（block_sides／stop_run）之後不會再收集為已驗證；
-#   唯一例外是 verify-identity 的 B：suite 已寫出 FAIL 檔，但身分未驗證只能進 unverified（列為 F 格）。
-#   A 側收集前的故障都阻擋 B，Sa（A 的已驗證安全 FAIL）也尚未建立。
+#   verify-identity 的 B 另列 F 格（suite 已寫出 FAIL 檔，但身分未驗證只能進 unverified）。
+#   B 側前另列 Sa：A 在 B 之前已以真實 invariant 檔成立安全 FAIL，B 的側前故障決定同輪 FAIL reason
+#   （R11-04(b)：reason_use 可觀察）。A 側前在第一輪之前沒有任何 FAIL，改由
+#   test_second_round_a_side_preflight_after_established_b_fail（第二輪 B 已成立 FAIL 後的 A）覆蓋。
 # - side_collect：B 側用 F；A 側用 F（一般例外後 B 照跑並建立 FAIL，K/S 則 B 不啟動，F 不改結果）。
 # - side_post：B 用 F；A 用 Sa（A 收尾故障一律 block_sides／stop_run，B 不會啟動，只有 A 自己的安全 FAIL 可達）。
 # - compare：N／F／Fa／Sd 都可達；finish：N／F（run 收尾的 reason_use 為 run_only，與 FAIL 前置無交互）。
 _PRESTATES_BY_PHASE = {
     "global": ("N",),
-    "side_pre": ("N",),
     "side_collect": ("N", "F"),
     "finish": ("N", "F"),
 }
@@ -4060,6 +4102,8 @@ def _rule_prestates(rule, side):
         return ("N", "F", "Fa", "Sd")
     if phase == "side_post":
         return ("N", "F") if side == "B" else ("N", "Sa")
+    if phase == "side_pre":
+        return ("N", "Sa") if side == "B" else ("N",)
     return _PRESTATES_BY_PHASE[phase]
 
 
@@ -4068,7 +4112,7 @@ def _differential_rule_cases():
     for rule in _DIFFERENTIAL_SINGLE_RULES:
         for side in (rule["sides"] or (rule["side"],)):
             for prestate in _rule_prestates(rule, side):
-                cases.append({**rule, "side": side, "prestate": prestate,
+                cases.append({**rule, "side": side, "prestate": prestate, "base_id": rule["id"],
                               "id": f"{rule['id']}-{side or 'run'}-{prestate}"})
     return cases
 
@@ -4532,18 +4576,18 @@ _VALUE_RULES = (
       ("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "value", "none", "run_only"))),
     ("harness-identity", (None,), {None: ("N",)}, "global",
      (("run.harness_identity", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "run_only"),)),
-    ("side-frozen", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+    ("side-frozen", _SIDE_AB, {"A": ("N",), "B": ("N", "Sa")}, "side_pre",
      (("side.verify_frozen", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "round_abort"),)),
-    ("side-pre-tree", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+    ("side-pre-tree", _SIDE_AB, {"A": ("N",), "B": ("N", "Sa")}, "side_pre",
      (("side.pre_bundle_tree", "HARNESS_MANIFEST_DRIFT", "value", "block_sides", "round_abort"),)),
-    ("verify-clean", _SIDE_AB, {"A": ("N",), "B": ("N",)}, "side_pre",
+    ("verify-clean", _SIDE_AB, {"A": ("N",), "B": ("N", "Sa")}, "side_pre",
      (("side.verify_clean", "HARNESS_DUT_NOT_CLEAN", "value", "block_sides", "round_abort"),
       ("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "round_abort"),
       ("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "value", "none", "run_only"))),
     # suite INFRA 值後仍完成身分驗證與收集（Q3）：B 的已驗證 FAIL 在 suite 事件之後入冊，FAIL reason 取該 abort。
     ("suite-status", _SIDE_AB, {"A": ("N",), "B": ("N", "F")}, "side_collect_after",
      (("side.suite_status", "HARNESS_SUITE_INFRA_ERROR", "value", "block_sides", "round_abort"),)),
-    ("verify-identity", _SIDE_AB, {"A": ("N",), "B": ("N", "F")}, "side_pre",
+    ("verify-identity", _SIDE_AB, {"A": ("N",), "B": ("N", "F", "Sa")}, "side_pre",
      (("side.verify_identity", "HARNESS_ARTIFACT_MISMATCH", "value", "block_sides", "round_abort"),)),
     ("release-false", _SIDE_AB, {"A": ("N", "Sa"), "B": ("N", "F")}, "side_post",
      (("side.release_result", "HARNESS_RELEASE_UNCONFIRMED", "value", "block_sides", "round_abort"),)),
@@ -4568,25 +4612,8 @@ def _value_rule_cases():
     return cases
 
 
-@pytest.mark.parametrize(("rule_id", "side", "prestate", "phase", "rows"), _value_rule_cases())
-def test_run_ab_value_violations_match_handwritten_rule_oracle(
-    tmp_path, monkeypatch, rule_id, side, prestate, phase, rows,
-):
-    """§3.2～§3.6 的 V 列（正常回傳的違規值）依可達性逐側、逐前置狀態做完整序列比對。
-
-    不可達者：全域 V 之後不啟動側別（只有 N）；收集前的 V 都 block_sides，B 的 FAIL 不會成為已驗證
-    （verify-identity 的 B 以 F 檔案驗證「存在但未驗證」）；A 收尾 V 之後 B 不啟動，A 用 Sa 作 FAIL 前置；
-    combine 的 BASELINE_INVALID 與 F 同時存在時 combine 依 T7 判 FAIL，另列於 F 格以外。
-    """
-    env = _prestate_env(tmp_path, monkeypatch, prestate)
-    state = _install_value_violation(monkeypatch, env, rule_id, side)
-    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
-    captured = _capture_run_state(monkeypatch)
-    result = _run(tmp_path, env)
-    report = _report(result)
-    assert state["injected"], rule_id
-    sources = env.failure_sources("B", 1) if prestate == "F" else []
-
+def _value_expected_rows(side, prestate, phase, rows, sources):
+    """V 表的手寫預期序列（§3.2～§3.6）；也供 reason_use 可觀察性檢查共用。"""
     expected = []
 
     def emit(point, verdict, reason, *, round=None, row_side=None, stop="none", use="run_only", kind="value"):
@@ -4635,6 +4662,28 @@ def test_run_ab_value_violations_match_handwritten_rule_oracle(
         value_rows()
     else:
         raise AssertionError(phase)
+    return expected
+
+
+@pytest.mark.parametrize(("rule_id", "side", "prestate", "phase", "rows"), _value_rule_cases())
+def test_run_ab_value_violations_match_handwritten_rule_oracle(
+    tmp_path, monkeypatch, rule_id, side, prestate, phase, rows,
+):
+    """§3.2～§3.6 的 V 列（正常回傳的違規值）依可達性逐側、逐前置狀態做完整序列比對。
+
+    不可達者：全域 V 之後不啟動側別（只有 N）；收集前的 V 都 block_sides，B 的 FAIL 不會成為已驗證
+    （verify-identity 的 B 以 F 檔案驗證「存在但未驗證」）；A 收尾 V 之後 B 不啟動，A 用 Sa 作 FAIL 前置；
+    combine 的 BASELINE_INVALID 與 F 同時存在時 combine 依 T7 判 FAIL，另列於 F 格以外。
+    """
+    env = _prestate_env(tmp_path, monkeypatch, prestate)
+    state = _install_value_violation(monkeypatch, env, rule_id, side)
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    captured = _capture_run_state(monkeypatch)
+    result = _run(tmp_path, env)
+    report = _report(result)
+    assert state["injected"], rule_id
+    sources = env.failure_sources("B", 1) if prestate == "F" else []
+    expected = _value_expected_rows(side, prestate, phase, rows, sources)
     _assert_public_events_match_oracle(report, expected, (("A", "B"),))
     assert (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
     _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
@@ -5794,6 +5843,182 @@ def test_second_round_asymmetric_cells_match_handwritten_oracle(tmp_path, monkey
     r2_a_ran = any(item["label"] == "A" and item["round"] == 2 for item in report["sides"])
     assert r2_a_ran == (side == "A" or (rule["phase"] in {"side_collect"} and kind == G)
                         or rule["phase"].startswith("compare:"))
+
+
+# ---- 第 11 輪測試缺口（R11-04）：第二輪 B 已成立 FAIL 後的 A 側前、reason_use 可觀察性 ----------
+
+_R2_A_PREFLIGHT_RULE_IDS = (
+    "side-start-time", "side-frozen", "side-pre-bundle-tree", "side-pre-runtime-tree", "fresh-instance",
+    "fresh-instance-observation", "verify-clean", "suite-entry", "verify-identity",
+)
+
+
+def _second_round_a_preflight_cases():
+    rules = {rule["id"]: rule for rule in _DIFFERENTIAL_SINGLE_RULES}
+    return [pytest.param({**rules[rule_id], "round": 2, "side": "A", "prestate": "r1N-r2Fb"}, kind,
+                         id=f"{rule_id}-r2-A-{kind}")
+            for rule_id in _R2_A_PREFLIGHT_RULE_IDS for kind in (G, K, S)]
+
+
+def _second_round_a_preflight_rows(rule, kind, r2_sources):
+    """前置狀態（明列）：第一輪 PASS（N）；第二輪 B→A，B 以真實逐案 FAIL 完成收集並已成立 FAIL
+    （已驗證，不是只存在磁碟）。之後 A 的側前／身分接點故障；FAIL 勝出輪是第 2 輪，reason 取該輪最早
+    abort，所以這些格的 reason_use 可觀察（R11-04(a)）。"""
+    rows = [_xcomb("PASS")]
+    rows.extend(_xfind("side.collect_findings", "B", r=2) for _source in r2_sources)
+    fault = _xf(kind, rule["point"], rule["reason"], rule["stop"], rule["use"], r=2, s="A", attempt=rule["attempt"])
+    rows.append(fault)
+    for derived in rule["derived"]:
+        if derived == "release_value":
+            rows.append(_xrelease("A", r=2))
+    if rule["missing_endpoints"]:
+        rows.append(_xinventory())
+    return rows
+
+
+@pytest.mark.parametrize(("rule", "kind"), _second_round_a_preflight_cases())
+def test_second_round_a_side_preflight_after_established_b_fail(tmp_path, monkeypatch, rule, kind):
+    """R11-04(a)：第二輪順序 B→A；B 已成立可信 FAIL 之後，A 每個可達的側前接點與 identity 接點 G／K／S。
+
+    「僅磁碟存在、未驗證」的 B FAIL 不可達本表：B 身分未驗證會 block_sides，A 不會啟動。
+    """
+    env = _env(tmp_path, reverify=True, b_product_fail_rounds=(2,))
+    captured = _capture_run_state(monkeypatch)
+    injected, exception_type = _differential_exception(kind)
+    if rule["mode"] == "observation":
+        state = _inject_t6_fault(monkeypatch, "observation", rule["inject"], injected, round_number=2,
+                                 side_label="A")
+    else:
+        state = _inject_exception_at(monkeypatch, env, rule["inject"], injected, round_number=2, side_label="A",
+                                     attempt_number=rule["attempt"])
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    _run_expecting(tmp_path, env, injected)
+    assert state["injected"]
+    report = _read_out_report(tmp_path)
+    rows = _second_round_a_preflight_rows(rule, kind, env.failure_sources("B", 2))
+    assert env.failure_sources("B", 2)
+    expected = _assert_public_events_match_oracle(report, _oracle_rows(rows), _TWO)
+    assert expected[0] == "FAIL"
+    lost = (rule["inject"], "A", 2) if rule["mode"] == "observation" else None
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned, lost_observation=lost)
+
+
+_USE_FLIPS = {"run_only": ("round_abort", "round_comparator"), "round_abort": ("run_only",),
+              "round_comparator": ("run_only",)}
+_UNOBSERVABLE_REASONS = (
+    "run 層（round=None，依 I5b 不參與 FAIL 輪原因）",
+    "該輪沒有 FAIL",
+    "FAIL 勝出輪是其他輪",
+    "同輪已有更早的 abort",
+    "同輪有 abort（比較器原因被 abort 優先取代）",
+)
+
+
+def _use_observability(rows, index):
+    """把第 index 列的 reason_use 換成其他類別，看獨立 oracle 的 decision 是否改變。
+
+    回傳 (可觀察, 不可觀察的理由)。理由只能是 _UNOBSERVABLE_REASONS 之一；其他情況回「未分類」讓測試失敗。
+    """
+    row = rows[index]
+    base = expected_decision(rows)
+    for alternative in _USE_FLIPS.get(row["use"], ()):
+        flipped = [dict(item) for item in rows]
+        flipped[index]["use"] = alternative
+        if expected_decision(flipped) != base:
+            return True, None
+    if row["round"] is None:
+        return False, _UNOBSERVABLE_REASONS[0]
+    fails = [item for item in rows if item["verdict"] == "FAIL"]
+    same_round = [item for item in rows if item["round"] == row["round"]]
+    if not any(item["round"] == row["round"] for item in fails):
+        return False, (_UNOBSERVABLE_REASONS[1] if not fails else _UNOBSERVABLE_REASONS[2])
+    if min(fails, key=lambda item: item["seq"])["round"] != row["round"]:
+        return False, _UNOBSERVABLE_REASONS[2]
+    if any(item["use"] == "round_abort" and item["seq"] < row["seq"] for item in same_round):
+        return False, _UNOBSERVABLE_REASONS[3]
+    if row["use"] == "round_comparator" and any(item["use"] == "round_abort" for item in same_round):
+        return False, _UNOBSERVABLE_REASONS[4]
+    return False, "未分類"
+
+
+# 結構上整條規則都不可觀察 reason_use 的列（明列理由；其通過不算證明）。同一接點的 use 由其他列證明。
+_UNOBSERVABLE_RULES = {
+    ("single", "collect-findings-attempt-2-after-k"):
+        "前置 attempt 1 的 K 是同輪更早的 abort，FAIL reason 恆為 ABORTED；attempt 2 的 G 由 after-g 列證明",
+}
+
+
+class _OneSourceEnv:
+    """可觀察性檢查用：每個 FAIL 前置只放一筆來源（與 fixture 相同的筆數），不跑 run_ab。"""
+
+    def failure_sources(self, side, round):
+        return [{"side": side, "round": round}]
+
+
+def _reason_use_cells():
+    """列出每一格中「宣告 reason_use 的列」（故障、V 值），供可觀察性分類。"""
+    stub = _OneSourceEnv()
+    cells = []
+    for rule in _differential_rule_cases():
+        for kind in (G, K, S):
+            rows = _rule_expected_candidates(rule, kind, prestate=rule["prestate"],
+                                             failure_sources=[{}] if rule["prestate"] == "F" else [])
+            for index, row in enumerate(rows):
+                if row["kind"] == "exception" and row["point"] == rule["point"]:
+                    cells.append(("single", rule["base_id"], f"{rule['id']}[{kind}]", rows, index))
+    for rule_id, sides, prestates, phase, value_rows in _VALUE_RULES:
+        for side in sides:
+            for prestate in prestates[side]:
+                rows = _value_expected_rows(side, prestate, phase, value_rows,
+                                            [{}] if prestate == "F" else [])
+                for index, row in enumerate(rows):
+                    if row["kind"] in {"value", "decision"} and row["use"] in _USE_FLIPS:
+                        cells.append(("value", rule_id, f"{rule_id}-{side}-{prestate}", rows, index))
+    for param in _second_round_a_preflight_cases():
+        rule, kind = param.values
+        rows = _oracle_rows(_second_round_a_preflight_rows(rule, kind, [{}]))
+        index = next(i for i, row in enumerate(rows) if row["kind"] == "exception")
+        cells.append(("r2-a", rule["id"], f"{param.id}", rows, index))
+    for param in [*_SECTION_PAIR_SCENARIOS, *_FINISH_PATH_SCENARIOS, *_TRIPLE_SCENARIOS,
+                  *_SECOND_ROUND_REASON_SCENARIOS]:
+        rows = _oracle_rows(_expand_rows(param.values[0]["rows"], stub))
+        for index, row in enumerate(rows):
+            if row["kind"] in {"exception", "value"} and row["use"] in _USE_FLIPS:
+                cells.append(("multi", param.id, param.id, rows, index))
+    return cells
+
+
+def test_reason_use_observability_is_explicit_for_every_cell():
+    """R11-04(b)：reason_use 不是公開欄位，只能從 FAIL reason／reason_seq 觀察。
+
+    對每一格中宣告 reason_use 的列（單點故障列、V 值列、第二輪 A 側前故障列、多事件格的故障與值列），
+    以獨立 oracle 把該列的 reason_use 換成其他類別：decision 改變者為「可觀察」，其通過才算證明；
+    其餘必須落在 _UNOBSERVABLE_REASONS 的明列理由（run 層、該輪沒有 FAIL、FAIL 勝出輪是其他輪、
+    同輪已有更早 abort、比較器原因被 abort 取代），不得拿它們的通過當作 reason_use 的證明。
+    另要求：每一條使用輪內 reason_use 的規則至少有一格可觀察。
+    """
+    cells = _reason_use_cells()
+    unclassified = []
+    observable_rules = set()
+    round_scoped_rules = set()
+    counts = {"observable": 0, **{reason: 0 for reason in _UNOBSERVABLE_REASONS}}
+    for family, rule_id, cell_id, rows, index in cells:
+        observable, reason = _use_observability(rows, index)
+        if observable:
+            counts["observable"] += 1
+            observable_rules.add((family if family != "r2-a" else "single", rule_id))
+        elif reason in counts:
+            counts[reason] += 1
+        else:
+            unclassified.append((cell_id, rows[index]["point"]))
+        if family in {"single", "r2-a", "value"} and rows[index]["round"] is not None:
+            round_scoped_rules.add((family if family != "r2-a" else "single", rule_id))
+    assert not unclassified, unclassified
+    missing = sorted(round_scoped_rules - observable_rules - set(_UNOBSERVABLE_RULES))
+    assert not (set(_UNOBSERVABLE_RULES) & observable_rules), "明列為不可觀察的規則其實可觀察，請移出清單"
+    assert not missing, f"這些規則沒有任何一格能觀察 reason_use：{missing}"
+    assert counts["observable"] > 0
+    test_reason_use_observability_is_explicit_for_every_cell.counts = counts
 
 
 _DIFFERENTIAL_HARNESS_RULES = (
