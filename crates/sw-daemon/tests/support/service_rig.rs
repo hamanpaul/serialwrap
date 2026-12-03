@@ -30,6 +30,8 @@ use sw_proto::pypath::PathFlavor;
 
 /// 測試用 profile 目錄（只存在於記憶體 ProfileFs）。
 const PROFILE_DIR: &str = "/fake/profiles";
+/// `RigPathStyle::Native` 在 Windows 主機上的記憶體 profile 目錄（`ntpath` 絕對路徑）。
+const WINDOWS_PROFILE_DIR: &str = r"C:\fake\profiles";
 /// state.json 路徑（只存在於 RigFs）。
 pub const STATE_PATH: &str = "/fake/state/state.json";
 /// WAL 目錄（只存在於 FakeWalFs）。
@@ -54,17 +56,53 @@ pub fn json_string(value: &str) -> String {
 /// shell 模板 `t`（prompt `root@t:`）。
 const TEMPLATES: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n";
 
+/// 記憶體 profile 目錄的路徑格式（只影響 `load_profiles` 解析 YAML 內路徑的 `posixpath`／`ntpath` 語意）。
+///
+/// - `Posix`（預設）：profile 目錄 `/fake/profiles`、`posixpath` 語意；既有測試一律沿用。
+/// - `Native`：依執行主機的 `sw_pal::native().caps.path_flavor` 決定；Windows 主機改用 `ntpath` 與
+///   `C:\fake\profiles`，POSIX 主機與 `Posix` 完全相同。只給把真實暫存路徑（例如 `tempfile` 的 agent
+///   log 目錄）寫進 YAML 的測試使用：Windows 的 `C:\…` 在 `posixpath` 下不是絕對路徑，會被接到
+///   `/fake/profiles` 之後而無法開檔。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigPathStyle {
+    #[default]
+    Posix,
+    Native,
+}
+
+impl RigPathStyle {
+    /// `(路徑語意, 記憶體 profile 目錄)`。
+    fn profile_paths(self) -> (PathFlavor, &'static str) {
+        match self {
+            RigPathStyle::Posix => (PathFlavor::Posix, PROFILE_DIR),
+            RigPathStyle::Native => match sw_pal::native().caps.path_flavor {
+                sw_pal::PalPathFlavor::Posix => (PathFlavor::Posix, PROFILE_DIR),
+                sw_pal::PalPathFlavor::Windows => (PathFlavor::Windows, WINDOWS_PROFILE_DIR),
+            },
+        }
+    }
+}
+
 /// 記憶體 ProfileFs：單一 `profiles.yaml`。
 struct MemProfileFs {
     yaml: String,
+    flavor: PathFlavor,
+    dir: &'static str,
+}
+
+impl MemProfileFs {
+    fn new(yaml: String, paths: RigPathStyle) -> MemProfileFs {
+        let (flavor, dir) = paths.profile_paths();
+        MemProfileFs { yaml, flavor, dir }
+    }
 }
 
 impl ProfileFs for MemProfileFs {
     fn flavor(&self) -> PathFlavor {
-        PathFlavor::Posix
+        self.flavor
     }
     fn is_dir(&self, p: &str) -> bool {
-        p == PROFILE_DIR
+        p == self.dir
     }
     fn list_dir(&self, _p: &str) -> Result<Vec<String>, PyOsError> {
         Ok(vec!["profiles.yaml".to_string()])
@@ -434,6 +472,7 @@ struct ServiceRigBuildOptions {
     serial_backend: Option<Arc<dyn SerialBackend>>,
     loaded: LoadedState,
     env: Option<Arc<FakeEnv>>,
+    paths: RigPathStyle,
 }
 
 /// `targets:` 一列。
@@ -508,6 +547,24 @@ impl ServiceRig {
         serial_backend: Arc<dyn SerialBackend>,
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
     ) -> ServiceRig {
+        ServiceRig::build_with_env_serial_console_observers_and_paths(
+            spec,
+            env,
+            serial_backend,
+            observers,
+            RigPathStyle::Posix,
+        )
+    }
+
+    /// 同 `build_with_env_serial_console_observers`，另指定記憶體 profile 目錄的路徑格式；
+    /// YAML 含真實暫存路徑（例如 `defaults.log_dir`）的測試傳 `RigPathStyle::Native`。
+    pub fn build_with_env_serial_console_observers_and_paths(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        paths: RigPathStyle,
+    ) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
             created: Mutex::new(Vec::new()),
@@ -525,6 +582,7 @@ impl ServiceRig {
             LoadedState::default(),
             Some(env),
             observers,
+            paths,
         )
     }
 
@@ -772,6 +830,7 @@ impl ServiceRig {
                 serial_backend,
                 loaded,
                 env,
+                paths: RigPathStyle::Posix,
             },
             Arc::new(RigFs::default()),
         )
@@ -790,6 +849,7 @@ impl ServiceRig {
                 serial_backend: None,
                 loaded,
                 env: None,
+                paths: RigPathStyle::Posix,
             },
             fs,
         )
@@ -817,6 +877,7 @@ impl ServiceRig {
         loaded: LoadedState,
         env: Option<Arc<FakeEnv>>,
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        paths: RigPathStyle,
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs_and_observers(
             spec,
@@ -827,6 +888,7 @@ impl ServiceRig {
                 serial_backend,
                 loaded,
                 env,
+                paths,
             },
             Arc::new(RigFs::default()),
             observers,
@@ -846,6 +908,7 @@ impl ServiceRig {
             serial_backend,
             loaded,
             env,
+            paths,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -863,8 +926,8 @@ impl ServiceRig {
                 },
             ));
         }
-        let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: spec.yaml })
-            .expect("測試 YAML 應可載入");
+        let profile_fs = MemProfileFs::new(spec.yaml, paths);
+        let load = load_profiles(profile_fs.dir, &profile_fs).expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
         let clock = FakeClock::new();
         let wal = Arc::new(WalWriter::open(
@@ -1381,7 +1444,7 @@ impl ServiceRig {
                 },
             ));
         }
-        let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: setup.yaml })
+        let load = load_profiles(PROFILE_DIR, &MemProfileFs::new(setup.yaml, RigPathStyle::Posix))
             .expect("測試 YAML 應可載入");
         let explicit_target_count = load.profiles.len();
         let fs = Arc::new(RigFs::default());

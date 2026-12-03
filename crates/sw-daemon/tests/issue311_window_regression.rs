@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::{RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend};
@@ -225,7 +225,7 @@ fn build_window_rig_with_additional_observers(
     let mut observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
     observers.extend(additional_observers);
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -236,6 +236,7 @@ fn build_window_rig_with_additional_observers(
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     service.wait_state("COM0", if ready { "READY" } else { "ATTACHED" });
@@ -262,7 +263,7 @@ fn build_profile_race_rig() -> WindowRig {
     let rx_observer = Arc::new(RecordingRxObserver::default());
     let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
-    let service = ServiceRig::build_with_env_serial_console_observers(
+    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -273,6 +274,7 @@ fn build_profile_race_rig() -> WindowRig {
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
     support::wait_until_within("動態 COM0 session 建立", Duration::from_secs(5), || {
@@ -369,11 +371,26 @@ fn wait_event_rule_completed(rig: &WindowRig, rule_id: &str, expected: usize) {
                 count("match_recorded") >= expected && count("fire_completed") >= expected
             }
         );
-        if complete {
+        // `fire_completed` 先於 handler 收尾（`post_fire_counter_update` 寫回 counter 檔、再釋放 per-rule 名額）
+        // 發出；只等事件就推送下一筆 RX 時，下一個 match 可能遇到同一規則仍 busy 而以 `per_rule_busy` 丟棄
+        // （Windows 原生 counter 寫檔較慢，rc.2 r2w 重現）。另等 counter 已寫回第 `expected` 次 fire，
+        // 確認該次 handler 已走到收尾。
+        let counter_fires = || {
+            rig.service
+                .call("event.rule_get", &format!(r#"{{"rule_id":{}}}"#, support::json_string(rule_id)))
+                .get("counter")
+                .and_then(|counter| counter.get("fires"))
+                .and_then(PyValue::as_i64)
+                .unwrap_or(0)
+        };
+        if complete && counter_fires() >= expected as i64 {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("event sink 未完成 {rule_id} 的 {expected} 筆輸出：{tail:?}");
+            panic!(
+                "event sink 未完成 {rule_id} 的 {expected} 筆輸出（counter fires={}）：{tail:?}",
+                counter_fires()
+            );
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -771,6 +788,26 @@ fn wait_for_mask_or_plain_event(
     });
 }
 
+/// agent log 以 Python 文字模式寫入（Windows 的換行為 `\r\n`，見 `sw_pal::fs_ops::text_mode_bytes`）；
+/// 預期內容一律以 `\n` 撰寫，比對與計算長度前轉成本平台的文字模式位元組（POSIX 原樣不變）。
+fn agent_log_bytes(expected: &[u8]) -> Vec<u8> {
+    sw_pal::fs_ops::text_mode_bytes(std::str::from_utf8(expected).expect("agent log 預期內容為 UTF-8"))
+}
+
+/// 同 `support::wait_until_within`（真實時間上限不變），但輪詢之間以 `yield_now` 讓出、不 sleep。
+///
+/// 產品的 human secret 手動窗口以實時 5 s 為上限（`uart_bridge` 的 `human_window_deadline`）。逐 byte 驗證
+/// 1061 個 over-cap echo 時，每個 byte 以 2 ms sleep 輪詢：Linux 約 2.3 ms／byte，Windows 原生因每次輪詢讀檔
+/// 較慢約 5 ms／byte，第 927 byte 起已超過 5 s 窗口而以明文出現。改為不 sleep 的輪詢，只縮短觀測延遲，
+/// 每個 byte 的四個 sink 與 EventEngine 判準不變。
+fn wait_until_yielding_within(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !cond() {
+        assert!(Instant::now() < deadline, "等待逾時（{limit:?}）：{what}");
+        thread::yield_now();
+    }
+}
+
 fn wait_for_masked_echo(log_path: &str) {
     support::wait_until_within("agent log 收到 masked DUT echo", Duration::from_secs(3), || {
         std::fs::read_to_string(Path::new(log_path))
@@ -1099,11 +1136,11 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
         b"\r\n".to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; SECOND.len()],
         b"\n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_eq!(
         rig.device.tx_since(tx_start),
         expected_tx,
@@ -1284,7 +1321,7 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
     rig.service.settle();
 
     let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r\nstatus\r\n".to_vec()].concat();
-    let expected_log = [vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat();
+    let expected_log = agent_log_bytes(&[vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat());
     assert_eq!(rig.device.tx_since(tx_start), expected_tx, "UART 保留兩行原始輸入");
     assert_eq!(
         human_tx_payload(&rig, &client_id),
@@ -1485,6 +1522,19 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
         rx_start + prefix.len() + 2,
         "reader 收到部分 echo 後的行尾",
     );
+    // fake 讀取計數只代表 reader 已從 fake 取走 bytes，不代表 daemon 已遮罩並發布；主機忙時 reader 可能在
+    // 讀出後、遮罩前被搶占，先釋放 writer 會讓輸入行尾在 RX 行尾之前回報，變成另一種順序（rc.2 Windows 重現）。
+    // 釋放 writer 前改等 reader 已把這個 RX 行尾發布到 WAL 與 human console，判準不變。
+    support::wait_until_within(
+        "writer 釋放前 reader 已發布部分 echo 後的 RX 行尾",
+        Duration::from_secs(3),
+        || {
+            let console_tail = console.written()[console_start..].to_vec();
+            let wal_tail = decode_rx_wal(&read_wal(&rig))[wal_start..].to_vec();
+            console_tail.windows(2).any(|pair| pair == b"\r\n")
+                && wal_tail.windows(2).any(|pair| pair == b"\r\n")
+        },
+    );
     rig.device.release_block();
     wait_tx(
         &rig,
@@ -1555,12 +1605,12 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
         b"\r\nroot@t:/# \r\n".as_slice(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         b"***\n".as_slice(),
         vec![b'*'; ordinary_output.len() - 2].as_slice(),
         b"\nroot@t:/# \n".as_slice(),
     ]
-    .concat();
+    .concat());
     assert_eq!(wal_rx, expected, "RX WAL 必須維持遮罩前綴、行尾、後續資料順序");
     assert_eq!(
         console_rx, expected,
@@ -1656,13 +1706,13 @@ fn issue312_f7_overflow_keeps_masking_across_registered_secret_lines() {
         b"\r\n".to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_eq!(
         decode_rx_wal(&read_wal(&rig))[wal_start..],
         expected_rx,
@@ -1779,7 +1829,7 @@ fn issue312_f7_queued_matcher_preserves_partial_secret_for_later_echo() {
     rig.service.settle();
 
     let expected_rx = b"**\r\n*****\r\n*****\r\n".to_vec();
-    let expected_log = b"**\n*****\n*****\n".to_vec();
+    let expected_log = agent_log_bytes(b"**\n*****\n*****\n");
     assert_eq!(
         decode_rx_wal(&read_wal(&rig))[wal_start..],
         expected_rx,
@@ -1885,7 +1935,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     rig.service.settle();
 
     let first_expected_rx = [vec![b'*'; SECRET_LEN], b"\r\n".to_vec()].concat();
-    let first_expected_log = [vec![b'*'; SECRET_LEN], b"\n".to_vec()].concat();
+    let first_expected_log = agent_log_bytes(&[vec![b'*'; SECRET_LEN], b"\n".to_vec()].concat());
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -1911,7 +1961,7 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
     );
     wait_secret_meta_count(&rig, &client_id, 2);
 
-    let prompt_log_len = b"\nPassword: ".len();
+    let prompt_log_len = agent_log_bytes(b"\nPassword: ").len();
     wait_capture_len(
         &rig,
         &log_path,
@@ -1964,12 +2014,12 @@ fn issue312_f7_overflow_repaint_keeps_later_secret_echo_masked() {
         ordinary_output.to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
         b"Access granted\n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -2051,7 +2101,7 @@ fn issue312_f7_queued_matcher_masks_later_secret_before_earlier_echo() {
         log_start,
         b"**\r\n*****\r\n*****\r\n",
         b"**\r\n*****\r\n*****\r\n",
-        Some(b"**\n*****\n*****\n"),
+        Some(&agent_log_bytes(b"**\n*****\n*****\n")),
         "queued-reverse-masked",
         echoes.len(),
         &["queued-reverse-first-plain", "queued-reverse-second-plain"],
@@ -2143,7 +2193,7 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
     rig.service.settle();
 
     let expected_rx = [vec![b'*'; SECRET_LEN], b"\r\n".to_vec()].concat();
-    let expected_log = [vec![b'*'; SECRET_LEN], b"\n".to_vec()].concat();
+    let expected_log = agent_log_bytes(&[vec![b'*'; SECRET_LEN], b"\n".to_vec()].concat());
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -2200,13 +2250,13 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
         b"\r\n".to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; first_line.len()],
         b"\n".to_vec(),
         vec![b'*'; second_line.len()],
         b"\n".to_vec(),
     ]
-    .concat();
+    .concat());
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let mirror_start = rig
         .service
@@ -2295,7 +2345,7 @@ fn issue312_partial_write_would_block_keeps_rx_and_shutdown_moving() {
 
     let progress = [progress_line.as_slice(), b"\r\n".as_slice()].concat();
     let expected_rx = [vec![b'*'; progress_line.len()], b"\r\n".to_vec()].concat();
-    let expected_log = [vec![b'*'; progress_line.len()], b"\n".to_vec()].concat();
+    let expected_log = agent_log_bytes(&[vec![b'*'; progress_line.len()], b"\n".to_vec()].concat());
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let mirror_start = rig
         .service
@@ -2402,7 +2452,7 @@ fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
         .unwrap_or_default()
         .len();
     let first_echo = [vec![b'*'; RAW_SECRET.len()], b"\r\n".to_vec()].concat();
-    let first_echo_log = [vec![b'*'; RAW_SECRET.len()], b"\n".to_vec()].concat();
+    let first_echo_log = agent_log_bytes(&[vec![b'*'; RAW_SECRET.len()], b"\n".to_vec()].concat());
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(&[RAW_SECRET.as_bytes(), b"\r\n"].concat());
     wait_controlled_rx(
@@ -2485,12 +2535,12 @@ fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
         prompt_and_output.to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; access_content.len()],
         b"\n".to_vec(),
         b"root@t:/#\nordinary-output\n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -2612,88 +2662,33 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         .len();
     let echo_start = rig.device.rx_bytes_read();
     let observer_start = rig.rx_observer.chunk_count();
-    let wal_file_start = read_wal(&rig).len();
-    let mut wal_cursor = wal_file_start;
-    let mut observed_wal_rx = Vec::with_capacity(secret.len());
     let mut expected_rx = Vec::with_capacity(secret.len() + 2);
+    // 產品的 human secret 手動窗口以實時 5 s 為上限：整段 1061 byte 的逐 byte echo 必須在窗口內被 reader 處理完。
+    // 舊版每個 byte 都輪詢讀 agent log 檔與整份 WAL，觀測本身把 echo 拖過 5 s（Windows 原生每次讀檔約 8.65 ms，
+    // rc.2 調查 B1）。逐 byte 只保留記憶體內的同步點與判準：fake reader 恰好讀出一 byte（每次實體 read 只含
+    // 一 byte），以及 EventEngine 之後的 observer 收到這次 read 的遮罩 chunk（observer 在 WAL append 後依序呼叫，
+    // 代表 reader 已處理完這個 byte）；console、WAL、mirror、agent log 與 event.tail 改在整行結束後一次比對完整內容。
     for (index, byte) in secret.iter().enumerate() {
         rig.device.push_rx(&[*byte]);
         expected_rx.push(b'*');
-        support::wait_until_within(
-            "over-cap 每個 echo byte 逐步到達四個 RX sink 與 EventEngine",
+        wait_until_yielding_within(
+            "over-cap 每個 echo byte 經 reader 處理並送達 EventEngine 後的 observer",
             Duration::from_secs(3),
-            || {
-                let console_bytes = console.written();
-                let wal = read_wal(&rig);
-                if let Some(appended) = wal.as_bytes().get(wal_cursor..) {
-                    let appended_rx = decode_rx_wal(
-                        std::str::from_utf8(appended).expect("WAL UTF-8"),
-                    );
-                    if !appended_rx.is_empty() {
-                        observed_wal_rx.extend_from_slice(&appended_rx);
-                        wal_cursor = wal.len();
-                    }
-                }
-                let mirror_bytes = rig
-                    .service
-                    .wfs
-                    .contents(&rig.service.wal.mirror_path())
-                    .unwrap_or_default();
-                let log_bytes = std::fs::read_to_string(Path::new(&log_path))
-                    .unwrap_or_default();
-                let expected_log_prefix = expected_rx.as_slice();
-                console_bytes.get(console_start..) == Some(expected_rx.as_slice())
-                    && observed_wal_rx == expected_rx
-                    && mirror_bytes.get(mirror_start..) == Some(expected_rx.as_slice())
-                    && log_bytes.as_bytes().get(log_start..) == Some(expected_log_prefix)
-                    && rig.rx_observer.chunk_count() > observer_start + index
-            },
+            || rig.rx_observer.chunk_count() > observer_start + index,
         );
         assert_eq!(
             rig.device.rx_bytes_read(),
             echo_start + index + 1,
             "over-cap reader 必須逐 byte 按序消費 RX"
         );
-        let console_bytes = console.written();
-        let mirror_bytes = rig
-            .service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .expect("raw.mirror.log");
-        let log_bytes = std::fs::read_to_string(Path::new(&log_path)).expect("agent log");
-        assert_eq!(
-            console_bytes.get(console_start..),
-            Some(expected_rx.as_slice()),
-            "console 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            observed_wal_rx,
-            expected_rx,
-            "WAL 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            mirror_bytes.get(mirror_start..),
-            Some(expected_rx.as_slice()),
-            "mirror 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
-        assert_eq!(
-            log_bytes.as_bytes().get(log_start..),
-            Some(expected_rx.as_slice()),
-            "agent log 在 RX byte {index} 必須只有依序遮罩的前綴"
-        );
         assert!(
             rig.rx_observer.chunk_is(observer_start + index, b"*"),
             "EventEngine 處理後送往下一個 observer 的 over-cap RX byte {index} 必須已遮罩"
         );
-        let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
-        assert!(
-            !event_text.contains('Z'),
-            "over-cap RX byte {index} 的 EventEngine event.tail 不得含明文 secret：{event_text}"
-        );
     }
     rig.device.push_rx(b"\r\n");
     expected_rx.extend_from_slice(b"\r\n");
-    let expected_log = [vec![b'*'; secret.len()], b"\n".to_vec()].concat();
+    let expected_log = agent_log_bytes(&[vec![b'*'; secret.len()], b"\n".to_vec()].concat());
     support::wait_until_within(
         "over-cap 完整 echo 逐 byte 同步到四個 RX 出口",
         Duration::from_secs(3),
@@ -2911,7 +2906,7 @@ fn issue311_raw_same_chunk_stops_secret_tx_after_first_line() {
     let actual_tx_wal = human_tx_payload(&rig, &client_id);
     let meta_rows = secret_meta_rows_for(&rig, &client_id);
     let expected_rx = [vec![b'*'; RAW_SECRET.len()], b"\r\nstatus\r\n".to_vec()].concat();
-    let expected_log = [vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat();
+    let expected_log = agent_log_bytes(&[vec![b'*'; RAW_SECRET.len()], b"\nstatus\n".to_vec()].concat());
     let actual_rx_wal = decode_rx_wal(&read_wal(&rig))[wal_rx_start..].to_vec();
     assert_eq!(
         actual_tx_wal,
@@ -3613,7 +3608,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         1,
         "密碼行只寫一筆 secret META"
     );
-    let expected_log = vec![b'*'; RAW_SECRET.len()];
+    let expected_log = agent_log_bytes(&vec![b'*'; RAW_SECRET.len()]);
     wait_capture_len(&rig, &log_path, log_start + expected_log.len());
     let agent_log = std::fs::read(Path::new(&log_path)).expect("agent log");
     assert_eq!(
@@ -3974,14 +3969,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
             r#"{"selector":"COM0"}"#,
         );
         assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
-        let vtty = attached
-            .get("vtty")
-            .and_then(PyValue::as_str)
-            .expect("隔離 PTY vtty");
-        let mut console_reader = OpenOptions::new()
-            .read(true)
-            .open(vtty)
-            .expect("讀取隔離 human console PTY");
+        let (mut console_reader, console_writer) = issue312_open_human_console(&attached);
         let (prompt_tx, prompt_rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let mut received = Vec::new();
@@ -4006,10 +3994,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         prompt_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("human 等待自己的 console 收到 shell prompt");
-        let mut console = OpenOptions::new()
-            .write(true)
-            .open(vtty)
-            .expect("開啟隔離 human console PTY");
+        let mut console = console_writer.open();
         console
             .write_all(b"ordinary-open")
             .expect("透過 human console 送出未換行輸入");
@@ -4101,6 +4086,71 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         wal_has_tx_payload(&wal, b"ordinary-open"),
         "human console 的普通未換行 TX WAL 必須在 child 異常終止後仍可還原：{wal}"
     );
+}
+
+/// human console 寫入端：TCP 與讀取端共用同一連線；PTY 照原流程在收到 prompt 後才開啟 `vtty`。
+enum Issue312ConsoleWriter {
+    Tcp(std::net::TcpStream),
+    Pty(String),
+}
+
+impl Issue312ConsoleWriter {
+    fn open(self) -> Box<dyn Write + Send> {
+        match self {
+            Issue312ConsoleWriter::Tcp(stream) => Box::new(stream),
+            Issue312ConsoleWriter::Pty(vtty) => Box::new(
+                OpenOptions::new()
+                    .write(true)
+                    .open(vtty)
+                    .expect("開啟隔離 human console PTY"),
+            ),
+        }
+    }
+}
+
+/// 依 `session.console_attach` 回應開啟 human console 的讀取端，並準備寫入端。
+///
+/// 回應帶 `transport: "tcp"`（Windows 原生 console）時以 loopback TCP 連 `endpoint`，先讀掉 12 bytes
+/// Telnet greeting；其餘（POSIX PTY，回應無 `transport`）照舊以檔案開 `vtty`。
+fn issue312_open_human_console(attached: &PyValue) -> (Box<dyn Read + Send>, Issue312ConsoleWriter) {
+    if attached.get("transport").and_then(PyValue::as_str) == Some("tcp") {
+        const TELNET_GREETING: &[u8] = &[
+            0xff, 0xfb, 0x01, 0xff, 0xfb, 0x03, 0xff, 0xfd, 0x03, 0xff, 0xfb, 0x00,
+        ];
+        let endpoint = attached
+            .get("endpoint")
+            .and_then(PyValue::as_str)
+            .expect("TCP console endpoint");
+        let (host, port) = endpoint.rsplit_once(':').expect("host:port endpoint");
+        assert_eq!(host, "127.0.0.1", "console listener 只能綁 loopback：{endpoint}");
+        let mut stream = std::net::TcpStream::connect((
+            host,
+            port.parse::<u16>().expect("TCP console port"),
+        ))
+        .expect("連線隔離 human console TCP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("設定 Telnet greeting 讀取逾時");
+        let mut greeting = [0u8; 12];
+        stream
+            .read_exact(&mut greeting)
+            .expect("讀取隔離 human console 的 Telnet greeting");
+        assert_eq!(&greeting, TELNET_GREETING);
+        stream
+            .set_read_timeout(None)
+            .expect("恢復 human console 阻塞讀取");
+        let writer = stream.try_clone().expect("複製 human console TCP 寫入端");
+        return (Box::new(stream), Issue312ConsoleWriter::Tcp(writer));
+    }
+    let vtty = attached
+        .get("vtty")
+        .and_then(PyValue::as_str)
+        .expect("隔離 PTY vtty");
+    let reader = OpenOptions::new()
+        .read(true)
+        .open(vtty)
+        .expect("讀取隔離 human console PTY");
+    (Box::new(reader), Issue312ConsoleWriter::Pty(vtty.to_string()))
 }
 
 fn wal_has_tx_payload(wal: &str, expected: &[u8]) -> bool {
@@ -4275,12 +4325,12 @@ fn issue312_manual_window_masks_async_rx_until_next_newline() {
         next_prompt.to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; asynchronous_output.len() - 2],
         b"\n".to_vec(),
         b"root@t:/# \n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_eq!(
         &decode_rx_wal(&read_wal(&rig))[wal_start..],
         expected_rx,
@@ -4394,12 +4444,12 @@ fn issue312_manual_window_masks_bytewise_echo_and_async_output() {
         next_prompt.to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; RAW_SECRET.len() + asynchronous_suffix.len() - 2],
         b"\n".to_vec(),
         b"root@t:/# \n".to_vec(),
     ]
-    .concat();
+    .concat());
     let expected_mirror = [
         vec![b'*'; RAW_SECRET.len()],
         b"\r".to_vec(),
@@ -4590,13 +4640,13 @@ fn issue312_manual_window_over_1024_echo_keeps_following_output_plain() {
         next_prompt.to_vec(),
     ]
     .concat();
-    let expected_log = [
+    let expected_log = agent_log_bytes(&[
         vec![b'*'; SECRET_LEN],
         b"\n".to_vec(),
         b"Access granted\n".to_vec(),
         b"root@t:/# \n".to_vec(),
     ]
-    .concat();
+    .concat());
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -4667,7 +4717,7 @@ fn issue312_manual_window_expires_five_seconds_after_input_newline() {
     rig.service.settle();
 
     let expected_rx = [ordinary_output.as_slice(), next_prompt].concat();
-    let expected_log = b"Access granted\nroot@t:/# \n";
+    let expected_log = agent_log_bytes(b"Access granted\nroot@t:/# \n");
     assert_human_echo_outputs(
         &rig,
         &console,
@@ -4678,7 +4728,7 @@ fn issue312_manual_window_expires_five_seconds_after_input_newline() {
         log_start,
         &expected_rx,
         &expected_rx,
-        Some(expected_log),
+        Some(&expected_log),
         "manual-timeout-masked",
         0,
         &["manual-timeout-secret-plain"],

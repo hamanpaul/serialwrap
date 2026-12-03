@@ -169,8 +169,18 @@ append_wsl_env() {
   wsl_env="${wsl_env//::/:}"
 }
 
+# SW_TEST_PYTHON：Windows 端 JSON Schema 驗證器使用的 Python 直譯器（需含 jsonschema；Windows 的 `python3`
+# 常是 Store 別名樁）。只轉送、不預設；WSL 路徑先轉成 Windows 路徑，Windows 路徑原樣轉送。
+if [[ -n "${SW_TEST_PYTHON:-}" && "$SW_TEST_PYTHON" == /* ]]; then
+  if ! SW_TEST_PYTHON="$(wslpath -w "$SW_TEST_PYTHON" 2>/dev/null)"; then
+    echo "win-runner.sh: 無法轉換 SW_TEST_PYTHON 路徑" >&2
+    exit 2
+  fi
+  export SW_TEST_PYTHON
+fi
+
 # SW_TEST_ALLOW_SCHTASKS：P8 Task 13 擁有者授權旗標（建立暫時排程工作 sw-p8-test-<pid>），只轉送、不預設。
-for name in SW_TEST_CAPS SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_ALLOW_SCHTASKS RUST_BACKTRACE RUST_TEST_THREADS; do
+for name in SW_TEST_CAPS SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_ALLOW_SCHTASKS SW_TEST_PYTHON RUST_BACKTRACE RUST_TEST_THREADS; do
   [[ -v "$name" ]] && append_wsl_env "${name}"
 done
 while IFS= read -r name; do

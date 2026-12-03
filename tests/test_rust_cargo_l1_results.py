@@ -371,6 +371,29 @@ def test_duplicate_nodeid_preserved(tmp_path: Path) -> None:
 
 
 @pytest.mark.process_rpc
+def test_child_stdout_embedded_in_parent_panic_is_not_counted(tmp_path: Path) -> None:
+    """rc.1 Windows 分類：父行程以自身執行檔重跑單一測試（子行程模式），子行程失敗時父行程的 panic 訊息
+    內嵌子行程的 libtest stdout（含 `test b ... FAILED`、`test a ... ok`）。收集器只能採計 `failures:` 段之前的
+    結果行，內嵌輸出不得變成重複 nodeid 或額外結果。"""
+    _assert_script()
+    exe = _write_exe(tmp_path / "exe_a", TARGET, run_out="run_b_failed_embedded_child.txt", exit_code=101)
+    bin_dir = tmp_path / "bin"
+    _write_cargo(bin_dir, [_artifact(exe, TARGET)])
+    out = tmp_path / "l1.json"
+    r = _run(tmp_path, bin_dir, ["--platform", "linux", "--out", str(out)])
+    rep = _report(out, r)
+    nodeids = [row["nodeid"] for row in rep["results"]]
+    assert nodeids.count(B) == 1, nodeids
+    assert nodeids.count(A) == 1, nodeids
+    assert sorted(nodeids) == sorted([A, B, C])
+    assert _rows(rep)[A]["outcome"] == "passed"
+    assert _rows(rep)[B]["outcome"] == "failed"
+    res = _load_judge().judge(rep, [A, B], platform="linux")
+    assert res["verdict"] == "FAIL"
+    assert res["duplicates"] == []
+
+
+@pytest.mark.process_rpc
 def test_list_only_feeds_regen_lock(tmp_path: Path) -> None:
     _assert_script()
     exe = _write_exe(tmp_path / "exe_a", TARGET, run_out="run_a_ok.txt")

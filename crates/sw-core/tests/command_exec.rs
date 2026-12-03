@@ -2371,15 +2371,24 @@ fn i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait() {
     entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("外層 deadline 已計算，等待器尚未起算");
+    // 命令自身的完成等待已在 enter hook 之前計入 regex_wait_starts；之後新增的 regex 等待只會是救援鍵的等待。
+    let recovery_waits_before = h.rx.regex_wait_starts_for_test();
 
     h.advance(Duration::from_millis(201));
     h.inject_rx_reader_processed(b"echo OUTER_DEADLINE\r\nOUTER_DEADLINE\r\nroot@t:/# ");
     resume_tx.send(()).expect("釋放等待器入口 barrier");
 
-    // 以救援 TX 的 WAL 作同步點，讓救援等待本身也透過 FakeClock 到期；late prompt 不得被當成
-    // 命令完成或救援回 prompt 的證據。
-    for key in h.timeout_recovery_keys() {
+    // 讓救援等待本身也透過 FakeClock 到期；late prompt 不得被當成命令完成或救援回 prompt 的證據。
+    // 同步點是「救援等待已開始並完成一次檢查」：救援等待在送出救援鍵（WAL TX）之後才以當下 FakeClock
+    // 起算期限，若在起算前推進，期限會落在推進之後而永不到期（rc.1 Windows 高負載下 4/12 重現）。
+    // regex 等待先遞增 starts、起算期限後才遞增 checks，且等待期間每 50 ms 實時重新檢查一次。
+    for (index, key) in h.timeout_recovery_keys().iter().enumerate() {
         wait_tx(&h, key.payload());
+        h.wait_for("救援等待已開始", |h| {
+            h.rx.regex_wait_starts_for_test() > recovery_waits_before + index as u64
+        });
+        let checks = h.rx.regex_wait_checks_for_test();
+        h.wait_for("救援等待已起算期限", |h| h.rx.regex_wait_checks_for_test() > checks);
         h.advance(Duration::from_secs(2));
     }
     let result = h.wait_done(&id);
@@ -10587,6 +10596,17 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     h.dev.on_tx_reply(b"\x03", BANNER);
     h.dev.on_tx_reply(b"\x04", b"\r\nroot@prplOS:~# ");
 
+    // Recover 首鍵等待（shutdown-cancellable regex 等待）起算期限後才遞增 regex_wait_checks；
+    // 推進 FakeClock 前以此為同步點，避免期限在推進之後才起算而永不到期。
+    let recover_regex_checks_before = h.rx.regex_wait_checks_for_test();
+    // ActorRig 的 FakeClock 為非 threaded 模式：regex 等待在 `wait_until_or_cancel` 內每約 5 ms 實時自行推進
+    // 10 ms，2 s 的首鍵等待約 1 s 實時就自行到期。測試執行緒在注入 boot_done 前被搶占約 1 s 時，首鍵等待在
+    // U-Boot quiet 解除前到期，Ctrl-D 被 quiet 拒絕、Recover 落到 auto-fallback 而不回覆（rc.2 Windows 並行
+    // 加壓重現）。自行推進每片都先取 `FakeClock::sleeps` 鎖再推進，測試持有該鎖即凍結自行推進，讓
+    //「FakeClock 停在原時刻、首鍵等待不會自行逾時」在整段情境內成立，直到測試自己推進時鐘；判準不變。
+    // 持鎖期間不得有其他執行緒需要 FakeClock 的 sleep：reader 只在 Data(0)／EOF 時 sleep（fake 不會發生），
+    // actor 與 TX writer 不 sleep。
+    let frozen_clock = h.clock.sleeps.lock().unwrap_or_else(|e| e.into_inner());
     let recover = h.request_async(SessionRequest::Recover {
         timeout_s: 2.0,
         force: false,
@@ -10618,7 +10638,9 @@ fn self_test_during_recover_after_boot_done_is_passive() {
         timeout_s: 2.0,
         strict_human_lock: false,
     });
-    let passive_reply = self_test.recv_timeout(Duration::from_secs(1));
+    // FakeClock 凍結時 Recover 不可能送出後續鍵，被動回覆是否先於 Ctrl-D 由凍結保證；
+    // 此處逾時只作安全網（被動回覆若改為等 Recover 結束，凍結期間永遠等不到而判失敗）。
+    let passive_reply = self_test.recv_timeout(Duration::from_secs(10));
     let after_self_test = (
         h.dev.tx_len(),
         h.dev.write_calls(),
@@ -10627,6 +10649,14 @@ fn self_test_during_recover_after_boot_done_is_passive() {
     );
 
     // FakeClock 仍停在原時刻時，Recover 的首鍵等待不會自行逾時；推進後須照常送 Ctrl-D。
+    h.wait_for("Recover 首鍵等待已起算期限", |h| {
+        h.rx.regex_wait_checks_for_test() > recover_regex_checks_before
+    });
+    assert!(
+        !wal_tx_has(&h, b"\x04"),
+        "FakeClock 凍結期間 Recover 不得送出後續鍵 Ctrl-D"
+    );
+    drop(frozen_clock);
     h.advance(Duration::from_secs(2));
     let recovered = recover
         .recv_timeout(Duration::from_secs(5))
@@ -14136,10 +14166,13 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                     .expect("timeout 交錯 human job 入列");
                 let _ = submitted_tx.send((report_rx, result.1));
             });
+            // 判準是「timeout hook 仍未釋放時新 submit 已入列」：hook 持續卡住到收到入列事件才釋放，
+            // 判定只看事件是否先到。原本 100 ms 的實時上限在高負載下（submit 執行緒晚排程）會誤判，
+            // 改為安全網逾時；仍須遠短於 hook 自身 30 s 的自行釋放，入列若被 hook 擋住即判失敗。
             let mut queued_before_release = if submit_before_decision {
                 None
             } else {
-                match submitted_rx.recv_timeout(Duration::from_millis(100)) {
+                match submitted_rx.recv_timeout(Duration::from_secs(10)) {
                     Ok(submitted) => Some(submitted),
                     Err(_) => {
                         failures.push(format!(

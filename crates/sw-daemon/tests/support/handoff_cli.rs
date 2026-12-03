@@ -432,9 +432,23 @@ pub fn isolated_cli_env(
     vars
 }
 
+/// handoff 證據的基底暫存目錄（比照 `sw-cli` 的 `emitted_codes.rs`，執行期優先）：
+/// 1. 執行期 `CARGO_TARGET_TMPDIR`：非空且為本平台的絕對路徑時採用；
+/// 2. 編譯期 `env!("CARGO_TARGET_TMPDIR")`：Cargo 已依實際 target 解析成絕對路徑，不受測試程序工作目錄
+///    影響；只有在本平台是絕對路徑時採用（Linux 原生建置一律走這裡）；
+/// 3. 其餘改用 `std::env::temp_dir()`：交叉建置的 Windows 執行檔拿到的是 Linux 路徑（`/home/…`），
+///    在 Windows 上不是絕對路徑，若照用會解析到目前磁碟根目錄（`C:\home\…`）並留下殘留目錄。
+pub fn cargo_target_tmpdir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))).filter(|path| path.is_absolute()))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 pub fn artifact_dir_path() -> PathBuf {
-    // Cargo 提供的絕對暫存路徑已依實際 target 解析，不受測試程序工作目錄影響。
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s2-par/gpz/i4/handoff-stop")
+    cargo_target_tmpdir().join("s2-par/gpz/i4/handoff-stop")
 }
 
 pub fn artifact_dir() -> PathBuf {
