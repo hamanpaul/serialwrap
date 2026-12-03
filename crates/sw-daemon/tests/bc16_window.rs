@@ -1,9 +1,16 @@
 //! BC-16 r2f4：ServiceRig 六個外部出口接線與遮罩 oracle。
+//!
+//! 每個樣本的作法：
+//! 1. 窗口一律由正式入口建立（Password prompt＋human console 輸入的密碼行），不覆寫窗口狀態。
+//! 2. 順序由 barrier 固定：reader 先在「門檻前的一次有效讀空」之後停住，停住期間不會再取得任何讀空結果；
+//!    資料在這段期間排入 fake UART，假時鐘越過門檻後才放行 reader。
+//! 3. 樣本結束、窗口關閉後送出一行收尾標記；六個出口都拿「起點到收尾標記」的完整增量做精確序列比較，
+//!    重複、缺漏、順序對調都會讓比較失敗（見檔尾的 oracle 自檢）。
 #![cfg(feature = "test-fakes")]
 
 mod support;
 
-use std::path::Path;
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +27,23 @@ use sw_proto::pyjson::PyValue;
 
 const SECRET: &str = "r2f4-password";
 const FOLLOWING_PLAIN: &str = "NEXT-PLAIN";
-const EVENT_LINE_BUFFER_MAX_BYTES: usize = 16 * 1024;
+const PROMPT: &str = "root@t:/# ";
+const PASSWORD_PROMPT: &str = "Password: ";
+/// 收尾標記：窗口關閉後才送出的一行明文，用來界定每個出口本樣本的結尾。
+const END_MARK: &str = "R2F4-END";
+const END_RX: &[u8] = b"\r\nR2F4-END\r\n";
+/// 收尾標記後補回 shell prompt，供後面還要提交命令的樣本使用。
+const END_RX_WITH_PROMPT: &[u8] = b"\r\nR2F4-END\r\nroot@t:/# ";
+/// reader 單次讀取的緩衝區大小；連續資料樣本據此推算 chunk 數。
+const READ_CHUNK: usize = 8192;
+/// EventEngine 的單行上限；超過時每 16 KiB 切一段。
+const EVENT_LINE_MAX: usize = 16 * 1024;
+/// BC-16 的讀空結算門檻。
+const WINDOW_THRESHOLD_NS: u64 = 5_000_000_000;
+/// 沒有任何窗口保護時的狀態：`(input_open, writes_in_flight, rx_newlines_pending, prompt_seen)`。
+const WINDOW_CLOSED: (bool, usize, u32, bool) = (false, 0, 0, false);
+/// 密碼行已確認寫出、等待結束邊界。
+const WINDOW_AWAIT_BOUNDARY: (bool, usize, u32, bool) = (false, 0, 1, false);
 static R2F4_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
@@ -79,22 +102,17 @@ fn event_rig() -> EventRig {
     EventRig { engine, _dir: dir }
 }
 
+/// rig 啟動時的 reader barrier：reader 發布 `R2F4-HOLD` 這段 RX 時停在 observer。
 struct ReadBarrier {
     entered: Sender<()>,
     release: Receiver<()>,
     armed: AtomicBool,
-    trigger: Mutex<Vec<u8>>,
 }
 
 impl RxObserver for ReadBarrier {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
-        let trigger = self
-            .trigger
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if !trigger.is_empty()
-            && data.windows(trigger.len()).any(|window| window == trigger)
+        let trigger = b"R2F4-HOLD";
+        if data.windows(trigger.len()).any(|window| window == trigger)
             && self.armed.swap(false, Ordering::SeqCst)
         {
             let _ = self.entered.send(());
@@ -105,6 +123,7 @@ impl RxObserver for ReadBarrier {
     }
 }
 
+/// reader 已遮罩 echo 並發布外部 prompt（`\r\n` 後十個星號）時停住。
 struct PromptBarrier {
     entered: Sender<()>,
     release: Receiver<()>,
@@ -126,6 +145,24 @@ impl RxObserver for PromptBarrier {
     }
 }
 
+/// 連續資料樣本用：開啟後 reader 每發布一段 RX（已遮罩、已寫 WAL）就停住，等測試推進時鐘後再放行。
+struct StepBarrier {
+    stepping: AtomicBool,
+    entered: Sender<usize>,
+    release: Receiver<()>,
+}
+
+impl RxObserver for StepBarrier {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        if self.stepping.load(Ordering::SeqCst) {
+            let _ = self.entered.send(data.len());
+            self.release
+                .recv_timeout(Duration::from_secs(30))
+                .expect("測試逐段釋放連續資料的 reader barrier");
+        }
+    }
+}
+
 struct SinkRig {
     service: ServiceRig,
     device: sw_pal::fakes::serial::FakeDevice,
@@ -134,16 +171,33 @@ struct SinkRig {
     client_id: String,
     log_path: String,
     _event: EventRig,
-    read_barrier: Arc<ReadBarrier>,
     read_entered: Receiver<()>,
     release: Sender<()>,
     prompt_barrier: Arc<PromptBarrier>,
     prompt_entered: Receiver<()>,
     prompt_release: Sender<()>,
+    step_barrier: Arc<StepBarrier>,
+    step_entered: Receiver<usize>,
+    step_release: Sender<()>,
     _log_dir: tempfile::TempDir,
 }
 
+impl Drop for SinkRig {
+    fn drop(&mut self) {
+        // 測試中途失敗時放行所有 barrier，避免 reader thread 卡到 barrier 自己的安全網逾時。
+        self.step_barrier.stepping.store(false, Ordering::SeqCst);
+        self.rx.r2f4_set_idle_read_hook_for_test(None);
+        let _ = self.release.try_send(());
+        let _ = self.prompt_release.try_send(());
+        let _ = self.step_release.try_send(());
+    }
+}
+
 fn build_sink_rig() -> SinkRig {
+    build_sink_rig_with_clock(FakeClock::at(0, 0))
+}
+
+fn build_sink_rig_with_clock(service_clock: Arc<FakeClock>) -> SinkRig {
     let event = event_rig();
     let log_dir = tempfile::tempdir().expect("agent log 目錄");
     let profile = format!(
@@ -159,7 +213,6 @@ fn build_sink_rig() -> SinkRig {
         entered: entered_tx,
         release: release_rx,
         armed: AtomicBool::new(true),
-        trigger: Mutex::new(b"R2F4-HOLD".to_vec()),
     });
     let (prompt_entered_tx, prompt_entered) = bounded(1);
     let (prompt_release, prompt_release_rx) = bounded(1);
@@ -168,12 +221,20 @@ fn build_sink_rig() -> SinkRig {
         release: prompt_release_rx,
         armed: AtomicBool::new(false),
     });
+    let (step_entered_tx, step_entered) = bounded(1);
+    let (step_release, step_release_rx) = bounded(1);
+    let step_barrier = Arc::new(StepBarrier {
+        stepping: AtomicBool::new(false),
+        entered: step_entered_tx,
+        release: step_release_rx,
+    });
+    // EventEngine 排在最前：barrier 停住 reader 時，這段 RX 已交給 EventEngine。
     let observers: Vec<Arc<dyn RxObserver>> = vec![
         event.engine.clone(),
         read_barrier.clone(),
         prompt_barrier.clone(),
+        step_barrier.clone(),
     ];
-    let service_clock = FakeClock::at(0, 0);
     let service = ServiceRig::build_with_env_serial_console_observers_and_clock(
         RigSpec {
             yaml: profile,
@@ -244,12 +305,14 @@ fn build_sink_rig() -> SinkRig {
         client_id,
         log_path,
         _event: event,
-        read_barrier,
         read_entered: entered,
         release,
         prompt_barrier,
         prompt_entered,
         prompt_release,
+        step_barrier,
+        step_entered,
+        step_release,
         _log_dir: log_dir,
     }
 }
@@ -298,8 +361,11 @@ fn detach_console(rig: &SinkRig, client_id: &str) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 六個出口的讀取
+// ---------------------------------------------------------------------------
 
-fn wal_rx_payload(rig: &SinkRig) -> Vec<u8> {
+fn wal_rows(rig: &SinkRig) -> Vec<PyValue> {
     let wal = rig
         .service
         .wfs
@@ -308,6 +374,13 @@ fn wal_rx_payload(rig: &SinkRig) -> Vec<u8> {
     wal.split(|byte| *byte == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
         .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+        .collect()
+}
+
+/// 出口 1：WAL 中所有 RX 列解碼後依序串接的 payload。
+fn wal_rx_payload(rig: &SinkRig) -> Vec<u8> {
+    wal_rows(rig)
+        .iter()
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .filter_map(|row| {
             row.get("payload_b64")
@@ -318,6 +391,55 @@ fn wal_rx_payload(rig: &SinkRig) -> Vec<u8> {
         .collect()
 }
 
+/// WAL 中 human secret 的 META 列所記的 secret 長度總和；writer 完成整個密碼行寫出與回報後才會到齊。
+fn secret_meta_len_total(rig: &SinkRig) -> i64 {
+    wal_rows(rig)
+        .iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("META")
+                && row
+                    .get("meta")
+                    .and_then(|meta| meta.get("event"))
+                    .and_then(PyValue::as_str)
+                    == Some("secret_tx")
+        })
+        .filter_map(|row| {
+            row.get("meta")
+                .and_then(|meta| meta.get("secret_len"))
+                .and_then(PyValue::as_i64)
+        })
+        .sum()
+}
+
+/// WAL 中 human 來源 TX 列的 payload 總長度。secret 本身只記 META，不會出現在 TX payload。
+fn human_tx_payload_len(rig: &SinkRig) -> usize {
+    wal_rows(rig)
+        .iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("TX")
+                && row
+                    .get("source")
+                    .and_then(PyValue::as_str)
+                    .is_some_and(|source| source.starts_with("human:"))
+        })
+        .filter_map(|row| {
+            row.get("payload_b64")
+                .and_then(PyValue::as_str)
+                .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
+        })
+        .map(|payload| payload.len())
+        .sum()
+}
+
+/// 出口 2：WAL mirror（依 WAL 順序串接的 RX 與 TX payload）。
+fn mirror_bytes(rig: &SinkRig) -> Vec<u8> {
+    rig.service
+        .wfs
+        .contents(&rig.service.wal.mirror_path())
+        .expect("mirror 內容")
+}
+
+/// 出口 3：EventEngine 已記錄的 `match_recorded.matched_text`，依記錄順序。
 fn event_match_texts(rig: &SinkRig) -> Vec<String> {
     let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
     tail.get("entries")
@@ -330,12 +452,57 @@ fn event_match_texts(rig: &SinkRig) -> Vec<String> {
         .collect()
 }
 
+/// 出口 5：agent log 檔案全文。
+fn agent_log_bytes(rig: &SinkRig) -> Vec<u8> {
+    std::fs::read(&rig.log_path).expect("agent log")
+}
+
+/// 出口 6：`command.result_tail` 的 capture 狀態與全部 chunk 串接。
+fn result_tail(rig: &SinkRig, cmd_id: &str) -> (String, String) {
+    let tail = rig.service.call(
+        "command.result_tail",
+        &format!(r#"{{"cmd_id":"{cmd_id}","from_chunk":0,"limit":200}}"#),
+    );
+    let status = tail
+        .get("status")
+        .and_then(PyValue::as_str)
+        .unwrap_or_else(|| panic!("result_tail status：{tail:?}"))
+        .to_string();
+    let text = match tail.get("chunks") {
+        Some(PyValue::List(chunks)) => chunks
+            .iter()
+            .filter_map(PyValue::as_str)
+            .collect::<String>(),
+        other => panic!("result_tail chunks：{other:?}"),
+    };
+    (status, text)
+}
+
+fn result_tail_text(rig: &SinkRig, cmd_id: &str) -> String {
+    result_tail(rig, cmd_id).1
+}
+
+/// 背景命令的 capture 在命令終態後的 quiet window（預設 2 秒）內仍收尾端 RX（BC-15 既有語意）。
+/// 樣本比較完成、窗口已關閉後推進假時鐘讓 capture 結案，之後的樣本就不會再寫入這個 capture。
+fn finalize_background_capture(rig: &SinkRig, cmd_id: &str) {
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        WINDOW_CLOSED,
+        "只在沒有窗口時推進時鐘結案 capture，不影響任何門檻判定"
+    );
+    rig.service.clock.advance(Duration::from_secs(3));
+    support::wait_until("背景命令 capture 已結案", || {
+        result_tail(rig, cmd_id).0 == "done"
+    });
+}
+
 fn set_event_probes(rig: &ServiceRig) {
     for (name, value) in [
         ("baseline", "R2F4-BASELINE-READY".to_string()),
         ("secret-plain", SECRET.to_string()),
         ("secret-masked", "*".repeat(SECRET.len())),
         ("following-plain", FOLLOWING_PLAIN.to_string()),
+        ("end-mark", END_MARK.to_string()),
     ] {
         set_event_probe(rig, name, &value);
     }
@@ -355,607 +522,154 @@ fn set_event_probe(rig: &ServiceRig, name: &str, value: &str) {
     );
 }
 
-
-fn submit_reply_with_timeout(rig: &SinkRig, continuous_len: usize, timeout_s: f64) -> String {
-    let mut reply = SECRET.as_bytes().to_vec();
-    reply.extend(std::iter::repeat(b'Z').take(continuous_len));
-    reply.extend_from_slice(b"\r\n");
-    reply.extend_from_slice(FOLLOWING_PLAIN.as_bytes());
-    reply.extend_from_slice(b"\r\nroot@t:/# ");
-    rig.device.on_tx_reply(b"r2f4-bg\n", &reply);
-    let submitted = rig.service.call(
-        "command.submit",
-        &format!(r#"{{"selector":"COM0","cmd":"r2f4-bg","mode":"bg","timeout_s":{timeout_s},"completion_regex":"(?m)^root@t:/# "}}"#),
-    );
-    assert_eq!(
-        submitted.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "{submitted:?}"
-    );
-    submitted
-        .get("cmd_id")
-        .and_then(PyValue::as_str)
-        .expect("background cmd id")
-        .to_string()
+#[derive(Clone)]
+struct ConsoleRoute {
+    input_id: String,
+    input_console: sw_pal::fakes::console::FakeConsoleRef,
+    output_console: sw_pal::fakes::console::FakeConsoleRef,
+    line_buffer: bool,
 }
 
-
-fn run_six_exit_case(arrival_after_deadline: bool, continuous_len: usize, line_buffer: bool) {
-    let rig = build_sink_rig();
-    let route = prepare_console_route(&rig, line_buffer);
-    release_initial_reader_barrier(&rig);
-    let clock_advance_s = 6;
-    run_six_exit_sample(
-        &rig,
-        &route,
-        continuous_len,
-        clock_advance_s,
-        arrival_after_deadline,
-    );
+/// 各出口在樣本起點的位置。
+#[derive(Clone, Copy, Debug)]
+struct SinkMarks {
+    wal_rx: usize,
+    mirror: usize,
+    events: usize,
+    console: usize,
+    agent_log: usize,
 }
 
-fn run_line_buffer_c06_case() {
-    let rig = build_sink_rig();
-    let route = prepare_console_route(&rig, true);
-    release_initial_reader_barrier(&rig);
-    send_password_prompt(&rig, &route);
-    let _password_tx_start = submit_human_password_line(&rig, &route);
-    let marks = sink_marks(&rig, &route);
-    let (read_entered, read_release) = arm_reader_before_mask(&rig);
-    let target_rx = format!("{SECRET}\r\n{FOLLOWING_PLAIN}\r\n");
-    rig.device.push_rx(target_rx.as_bytes());
-    read_entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("line-buffer human password 後，reader 在資料遮罩前停住");
-    rig.service.clock.advance(Duration::from_secs(6));
-    read_release
-        .send(())
-        .expect("釋放 line-buffer C06 遮罩前 reader barrier");
+/// 各出口從樣本起點到收尾標記的完整增量。
+struct SinkDelta {
+    wal_rx: Vec<u8>,
+    mirror: Vec<u8>,
+    events: Vec<String>,
+    console: Vec<u8>,
+    agent_log: Vec<u8>,
+}
 
-    let masked_rx = format!("{}\r\n{FOLLOWING_PLAIN}\r\n", "*".repeat(SECRET.len()));
-    support::wait_until("line-buffer C06 WAL 收到完整 RX", || {
-        wal_rx_payload(&rig).len() >= marks.wal_rx + masked_rx.len()
-    });
-    support::wait_until("line-buffer C06 mirror 收到完整 RX", || {
-        rig.service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .is_some_and(|contents| contents.len() >= marks.mirror + masked_rx.len())
-    });
-    support::wait_until("line-buffer C06 console 收到完整 RX", || {
-        route.output_console.written().len() >= marks.console + masked_rx.len()
-    });
-    support::wait_until("line-buffer C06 EventEngine 命中下一段明文", || {
-        event_match_texts(&rig)
-            .get(marks.events..)
-            .is_some_and(|events| events.iter().any(|matched| matched == FOLLOWING_PLAIN))
-    });
-
-    let wal = wal_rx_payload(&rig);
-    let wal_slice = &wal[marks.wal_rx..marks.wal_rx + masked_rx.len()];
-    assert_eq!(wal_slice, masked_rx.as_bytes(), "line-buffer C06 WAL RX 精確值");
-    let mirror = rig
-        .service
-        .wfs
-        .contents(&rig.service.wal.mirror_path())
-        .expect("line-buffer C06 mirror");
-    let mirror_slice = &mirror[marks.mirror..];
-    assert_eq!(mirror_slice, masked_rx.as_bytes(), "line-buffer C06 mirror 精確值");
-    let console = route.output_console.written();
-    let console_slice = &console[marks.console..marks.console + masked_rx.len()];
-    assert_eq!(console_slice, masked_rx.as_bytes(), "line-buffer C06 console 精確值");
-    let events = event_match_texts(&rig);
-    let event_slice = events.get(marks.events..).expect("line-buffer C06 events");
-    assert_eq!(
-        event_slice,
-        ["*".repeat(SECRET.len()), FOLLOWING_PLAIN.to_string()],
-        "line-buffer C06 EventEngine 精確序列"
-    );
-    let log = std::fs::read(&rig.log_path).expect("line-buffer C06 agent log");
-    let log_slice = &log[marks.agent_log..];
-    assert!(
-        log_slice.is_empty(),
-        "line-buffer human RX 依既有前景語意不進 agent log"
-    );
-
-    let outputs = [
-        ("WAL", String::from_utf8_lossy(wal_slice).into_owned()),
-        ("mirror", String::from_utf8_lossy(mirror_slice).into_owned()),
-        ("console", String::from_utf8_lossy(console_slice).into_owned()),
-        ("EventEngine", event_slice.join("\n")),
-    ];
-    for (name, sample) in &outputs {
-        let mask = if *name == "EventEngine" {
-            "*".repeat(SECRET.len())
-        } else {
-            format!("{}\r\n", "*".repeat(SECRET.len()))
-        };
-        assert!(
-            audit_sink(sample, SECRET, &mask, FOLLOWING_PLAIN).is_ok(),
-            "line-buffer C06 {name} 遮罩正例、明文反例與下一段明文正例：{sample:?}"
-        );
-        assert!(
-            audit_sink(&format!("{sample}{SECRET}"), SECRET, &mask, FOLLOWING_PLAIN).is_err(),
-            "line-buffer C06 {name} oracle 必須拒絕合成明文反例"
-        );
+fn sink_marks(rig: &SinkRig, route: &ConsoleRoute) -> SinkMarks {
+    SinkMarks {
+        wal_rx: wal_rx_payload(rig).len(),
+        mirror: mirror_bytes(rig).len(),
+        events: event_match_texts(rig).len(),
+        console: route.output_console.written().len(),
+        agent_log: agent_log_bytes(rig).len(),
     }
-    // human console 輸入沒有 agent command id，且其 agent log 依既有前景語意排除；兩者在此列不適用。
 }
 
-
-
-fn run_secondary_six_exit_probe(rig: &SinkRig, route: &ConsoleRoute, continuous_len: usize) {
-    run_authenticated_six_exit_sample(rig, route, continuous_len, None);
+/// agent log 在收尾時的同步方式。
+#[derive(Clone, Copy)]
+enum AgentLogEnd {
+    /// 收尾標記會寫進 agent log：等到增量以這段 bytes 結尾。
+    EndsWith(&'static [u8]),
+    /// 收尾標記不進 agent log（前景擷取期間）：只以 actor data lane 屏障確認已處理完。
+    DataLaneOnly,
 }
 
-fn assert_six_exit_outputs(
+/// 收尾屏障。窗口已關閉後送出一行明文標記：
+/// - reader 側出口（WAL、mirror、EventEngine、console hub）各自看到標記，代表此前的發布都已完成；
+/// - actor 側出口（agent log、capture）以 data lane 屏障確認。
+/// 之後讀取的增量就是本樣本在各出口的完整內容，供呼叫端做精確序列比較。
+fn close_sample(
     rig: &SinkRig,
     route: &ConsoleRoute,
     marks: &SinkMarks,
-    cmd_id: &str,
-    continuous_len: usize,
-) {
-    let tail = rig.service.call(
-        "command.result_tail",
-        &format!(r#"{{"cmd_id":"{cmd_id}","from_chunk":0,"limit":200}}"#),
-    );
-    let capture = match tail.get("chunks") {
-        Some(PyValue::List(chunks)) => chunks
-            .iter()
-            .filter_map(PyValue::as_str)
-            .collect::<String>(),
-        other => panic!("result_tail chunks：{other:?}"),
-    };
-    let expected_mask = "*".repeat(SECRET.len() + continuous_len);
-    let expected_rx = format!("{expected_mask}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ");
-    let expected_result = format!("{expected_mask}\n{FOLLOWING_PLAIN}\nroot@t:/# ");
-    let expected_capture = expected_result.clone();
-    let expected_mirror_delta = format!("r2f4-bg\n{expected_rx}");
-    let target_arrived = || {
-        let wal_len = wal_rx_payload(rig).len();
-        let mirror_len = rig
-            .service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .is_some_and(|contents| contents.len() >= marks.mirror + expected_rx.len());
-        let console_len = route.output_console.written().len();
-        wal_len >= marks.wal_rx + expected_rx.len()
-            && mirror_len
-            && event_match_texts(rig)
-                .get(marks.events..)
-                .is_some_and(|matches| matches.iter().any(|matched| matched == FOLLOWING_PLAIN))
-            && console_len >= marks.console + expected_rx.len()
-    };
-    let target_deadline = Instant::now() + Duration::from_secs(10);
-    while !target_arrived() && Instant::now() < target_deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        target_arrived(),
-        "五出口 target RX 到達明確邊界：marks={marks:?}, expected_rx={expected_rx:?}, wal={:?}, mirror={:?}, events={:?}, console={:?}, result_tail={:?}",
-        wal_rx_payload(rig),
-        rig.service.wfs.contents(&rig.service.wal.mirror_path()),
-        event_match_texts(rig),
-        route.output_console.written(),
-        rig.service.call("command.result_tail", &format!(r#"{{"cmd_id":"{cmd_id}","from_chunk":0,"limit":200}}"#)),
-    );
-
-    let decoded_rx = wal_rx_payload(rig);
-    let mirror = rig
-        .service
-        .wfs
-        .contents(&rig.service.wal.mirror_path())
-        .expect("mirror 內容");
-    let event_matches = event_match_texts(rig);
-    let console_bytes = route.output_console.written();
-    let wal_slice = decoded_rx
-        .get(marks.wal_rx..marks.wal_rx + expected_rx.len())
-        .expect("WAL target 範圍");
-    assert_eq!(wal_slice, expected_rx.as_bytes(), "WAL RX 目標切片精確值");
-    let mirror_delta = mirror.get(marks.mirror..).expect("mirror baseline");
-    assert_eq!(
-        mirror_delta,
-        expected_mirror_delta.as_bytes(),
-        "mirror 本列完整切片含精確 RX、插入的 TX 命令與下一段明文"
-    );
-    let console_slice = console_bytes
-        .get(marks.console..marks.console + expected_rx.len())
-        .expect("human console target 範圍");
-    assert_eq!(
-        console_slice,
-        expected_rx.as_bytes(),
-        "human console 目標切片精確值"
-    );
-    assert_eq!(
-        capture, expected_capture,
-        "command.result_tail 目標切片精確值"
-    );
-    let event_delta = event_matches
-        .get(marks.events..)
-        .expect("EventEngine baseline");
-    let following_pos = event_delta
-        .iter()
-        .position(|matched| matched == FOLLOWING_PLAIN)
-        .expect("EventEngine 下一段明文事件");
-    let event_slice = &event_delta[..=following_pos];
-    let event_mask_count = (SECRET.len() + continuous_len)
-        .div_ceil(EVENT_LINE_BUFFER_MAX_BYTES);
-    let mut expected_events = vec!["*".repeat(SECRET.len()); event_mask_count];
-    expected_events.push(FOLLOWING_PLAIN.to_string());
-    assert_eq!(
-        event_slice,
-        expected_events,
-        "EventEngine target matched_text 精確序列"
-    );
-
-    let event_text = event_slice.join("\n");
-    let mirror_target = mirror_delta;
-    let sinks = [
-        (
-            "WAL decoded payload",
-            String::from_utf8_lossy(wal_slice).into_owned(),
-        ),
-        (
-            "WAL mirror target slice",
-            String::from_utf8_lossy(mirror_target).into_owned(),
-        ),
-        ("event match_recorded", event_text),
-        (
-            "human console",
-            String::from_utf8_lossy(console_slice).into_owned(),
-        ),
-        ("command.result_tail", capture),
-    ];
-    let event_mask = "*".repeat(SECRET.len());
-    for (name, sample) in &sinks {
-        let sink_mask = if *name == "event match_recorded" {
-            event_mask.as_str()
-        } else {
-            expected_mask.as_str()
-        };
-        assert!(
-            audit_sink(
-                &format!("{sample}{SECRET}{FOLLOWING_PLAIN}"),
-                SECRET,
-                sink_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "{name} oracle 必須拒絕合成的明文外洩樣本"
-        );
-        audit_sink(sample, SECRET, sink_mask, FOLLOWING_PLAIN)
-            .unwrap_or_else(|reason| panic!("{name}：{reason}; sample={sample:?}"));
-    }
-    assert_eq!(sinks.len(), 5, "前景 command target 精確涵蓋五個出口");
-}
-
-fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
-    let rig = build_sink_rig();
-    let (input_id, input_console, output_console) = if line_buffer {
-        let (line_id, line_console) = attach_console(&rig);
-        let (_output_id, output_console) = attach_console(&rig);
-        detach_console(&rig, &rig.client_id);
-        support::wait_until(
-            "raw owner 已關閉，line-buffer console 保持連線",
-            || rig.console.closed(),
-        );
-        (line_id, line_console, output_console)
-    } else {
-        let (_output_id, output_console) = attach_console(&rig);
-        (rig.client_id.clone(), rig.console.clone(), output_console)
-    };
-
-    rig.rx
-        .set_password_prompt_matcher(None, Some("Password:".into()));
-    set_event_probe(
-        &rig.service,
-        "prompt-masked",
-        &"*".repeat(b"root@t:/# ".len()),
-    );
-    release_initial_reader_barrier(&rig);
-    let rx_prompt_start = rig.rx.snapshot_len();
-    let event_start = event_match_texts(&rig).len();
-    rig.device.push_rx(b"Password: ");
-    support::wait_until("password prompt 已到 RxWindow 與 console", || {
-        rig.rx.text_from(rx_prompt_start).contains("Password: ")
-            && String::from_utf8_lossy(&output_console.written()).contains("Password: ")
-            && rig.rx.is_password_prompt_active()
-    });
-
-    rig.device.script_write(vec![FakeWriteStep::BlockForever]);
-    let tx_start = rig.device.tx_len();
-    let mut input = SECRET.as_bytes().to_vec();
-    input.push(b'\r');
-    input_console.push_input(&input);
-    rig.device.wait_blocked();
-    let expected_human_tx: &[u8] = if line_buffer {
-        b"r2f4-password\n"
-    } else {
-        b"r2f4-password\r"
-    };
-    assert_eq!(
-        rig.device.tx_since(tx_start),
-        expected_human_tx,
-        "human writer 已提交完整 secret line 並停在回報前"
-    );
-
-    let rx_start = rig.rx.snapshot_len();
-    rig.prompt_barrier.armed.store(true, Ordering::SeqCst);
-    rig.device.push_rx(b"r2f4-password\r\nroot@t:/# ");
-    rig.prompt_entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("reader 已遮罩回顯並辨識 writer 回報前的 prompt");
+    end_rx: &'static [u8],
+    agent_log_end: AgentLogEnd,
+) -> SinkDelta {
     assert_eq!(
         rig.rx.r2f4_human_state_for_test(),
-        (true, 1, 0, true),
-        "prompt candidate 已處理，但 human writer 仍在途"
+        WINDOW_CLOSED,
+        "收尾標記只能在窗口已關閉後送出，否則標記本身會被遮罩或提早結束窗口"
     );
-
-    let (idle_tx, idle_rx) = bounded(1);
-    let idle_armed = Arc::new(AtomicBool::new(false));
-    let idle_armed_hook = Arc::clone(&idle_armed);
-    let idle_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        if idle_armed_hook.swap(false, Ordering::SeqCst) {
-            let _ = idle_tx.try_send(());
-        }
+    rig.device.push_rx(end_rx);
+    support::wait_until("收尾標記已寫入 WAL", || {
+        wal_rx_payload(rig)
+            .get(marks.wal_rx..)
+            .is_some_and(|delta| delta.ends_with(end_rx))
     });
-    rig.rx.r2f4_set_idle_read_hook_for_test(Some(idle_hook));
-    rig.service.clock.advance(Duration::from_secs(60));
-    idle_armed.store(true, Ordering::SeqCst);
-    rig.prompt_release
-        .send(())
-        .expect("釋放已完成遮罩與 prompt 判定的 RX barrier");
-    idle_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Clock 前進後 reader 實際取得有效 TimedOut/Data(0)");
-    assert_eq!(
-        rig.rx.r2f4_human_state_for_test(),
-        (true, 1, 0, true),
-        "writer 未回報時，idle 與時鐘前進不結束輸入保護或 prompt 證據"
-    );
-    rig.rx.r2f4_set_idle_read_hook_for_test(None);
-
-    assert_eq!(
-        rig.device.tx_since(tx_start),
-        expected_human_tx,
-        "reader 確認 prompt 前，human writer 仍未回報"
-    );
-
-    rig.device.release_block();
-    support::wait_until("writer report 結束 prompt-seen 窗口", || {
-        rig.rx.r2f4_human_state_for_test() == (false, 0, 0, false)
+    support::wait_until("收尾標記已寫入 mirror", || {
+        mirror_bytes(rig)
+            .get(marks.mirror..)
+            .is_some_and(|delta| delta.ends_with(end_rx))
     });
-    let next_reply = format!("{FOLLOWING_PLAIN}\r\nroot@t:/# ");
-    rig.device
-        .on_tx_reply(b"r2f4-after\n", next_reply.as_bytes());
-    let submitted = rig.service.call(
-        "command.submit",
-        r#"{"selector":"COM0","cmd":"r2f4-after","mode":"bg","timeout_s":120.0}"#,
-    );
-    assert_eq!(
-        submitted.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "writer report 後提交的後續命令：{submitted:?}"
-    );
-    let cmd_id = submitted
-        .get("cmd_id")
-        .and_then(PyValue::as_str)
-        .expect("後續 command id")
-        .to_string();
-    support::wait_until("後續 agent command 已送 UART", || {
-        rig.device.tx_since(tx_start) == [expected_human_tx, b"r2f4-after\n"].concat()
+    support::wait_until("收尾標記已送到 human console", || {
+        route
+            .output_console
+            .written()
+            .get(marks.console..)
+            .is_some_and(|delta| delta.ends_with(end_rx))
     });
-    support::wait_until("prompt-seen 後的後續命令完成", || {
-        rig.service
-            .registry
-            .get(&cmd_id)
-            .and_then(|row| {
-                row.get("status")
-                    .and_then(PyValue::as_str)
-                    .map(str::to_string)
-            })
-            .as_deref()
-            == Some("done")
+    support::wait_until("EventEngine 已記錄收尾標記", || {
+        event_match_texts(rig)
+            .get(marks.events..)
+            .is_some_and(|delta| delta.last().map(String::as_str) == Some(END_MARK))
     });
-    assert!(rig
-        .service
-        .mgr
-        .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
-    rig.device
-        .push_rx(format!("{FOLLOWING_PLAIN}\r\n").as_bytes());
-    support::wait_until("command 完成後的非同步明文 RX 已發布", || {
-        rig.rx
-            .text_from(rx_start)
-            .ends_with(&format!("{FOLLOWING_PLAIN}\r\n"))
-    });
-    support::wait_until(
-        "command 完成後的非同步明文已進 agent log",
-        || {
-            std::fs::read_to_string(Path::new(&rig.log_path))
-                .is_ok_and(|text| text.contains(FOLLOWING_PLAIN))
-        },
-    );
-
-    let raw_internal = rig.rx.text_from(rx_start);
-    let secret_mask = "*".repeat(SECRET.len());
     assert!(
-        raw_internal.starts_with(&format!("{secret_mask}\r\nroot@t:/# ")),
-        "prompt 原文只留在內部 RxWindow，secret 逐 byte 遮罩：{raw_internal:?}"
+        rig.service
+            .mgr
+            .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)),
+        "actor 已處理到收尾標記的 RX watermark"
     );
     assert!(
-        raw_internal.contains(FOLLOWING_PLAIN),
-        "writer report 後的下一段 RX 進入 RxWindow：{raw_internal:?}"
-    );
-
-    let wal = String::from_utf8(
         rig.service
-            .wfs
-            .contents(&rig.service.wal.wal_path())
-            .expect("WAL 內容"),
-    )
-    .expect("WAL UTF-8");
-    let decoded_rx = wal
-        .lines()
-        .filter_map(|line| sw_proto::pyjson::loads(line).ok())
-        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
-        .filter_map(|row| {
-            row.get("payload_b64")
-                .and_then(PyValue::as_str)
-                .and_then(|payload| a2b_base64_lenient(payload.as_bytes()).ok())
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    let mirror = String::from_utf8(
-        rig.service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .expect("mirror 內容"),
-    )
-    .expect("mirror UTF-8");
-    let event_tail = rig.service.call("event.tail", r#"{"n":-1}"#);
-    let event_text = event_tail
-        .get("entries")
-        .and_then(PyValue::as_array)
-        .expect("event entries")
-        .iter()
-        .filter(|row| row.get("type").and_then(PyValue::as_str) == Some("match_recorded"))
-        .filter_map(|row| row.get("matched_text").and_then(PyValue::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let agent_log = std::fs::read_to_string(Path::new(&rig.log_path)).expect("agent log");
-    let tail = rig.service.call(
-        "command.result_tail",
-        &format!(r#"{{"cmd_id":"{cmd_id}","from_chunk":0,"limit":200}}"#),
+            .mgr
+            .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)),
+        "actor data lane 已處理完收尾標記之前的資料"
     );
-    let capture = match tail.get("chunks") {
-        Some(PyValue::List(chunks)) => chunks
-            .iter()
-            .filter_map(PyValue::as_str)
-            .collect::<String>(),
-        other => panic!("result_tail chunks：{other:?}"),
-    };
-    let prompt_mask = "*".repeat(b"root@t:/# ".len());
-    let sinks = [
-        (
-            "WAL decoded payload",
-            String::from_utf8_lossy(&decoded_rx).into_owned(),
-        ),
-        ("mirror", mirror),
-        ("event match_recorded", event_text),
-        (
-            "human console",
-            String::from_utf8_lossy(&output_console.written()).into_owned(),
-        ),
-    ];
-    for (name, sample) in &sinks {
-        assert!(
-            audit_sink(
-                &format!("{sample}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "{name} oracle 必須拒絕合成明文反例"
-        );
-        assert!(!sample.contains(SECRET), "{name} 出現 secret 明文");
-        assert!(
-            sample.contains(&secret_mask),
-            "{name} 缺少 secret 等長遮罩正例；sample={:?}",
-            sample.chars().take(256).collect::<String>()
-        );
-        assert!(
-            sample.contains(FOLLOWING_PLAIN),
-            "{name} 缺少下一段明文正例；sample={:?}",
-            sample.chars().take(256).collect::<String>()
-        );
-        assert!(
-            sample.contains(&prompt_mask),
-            "{name} 外部 prompt 必須等長遮罩"
-        );
+    if let AgentLogEnd::EndsWith(tail) = agent_log_end {
+        support::wait_until("收尾標記已寫入 agent log", || {
+            agent_log_bytes(rig)
+                .get(marks.agent_log..)
+                .is_some_and(|delta| delta.ends_with(tail))
+        });
     }
-    assert_eq!(
-        sinks.len(),
-        4,
-        "human RX 的 WAL、mirror、event 與 console 各自接受 oracle"
-    );
-    assert!(!agent_log.contains(SECRET), "agent log 不含 secret 明文");
-    if line_buffer {
-        assert!(
-            !agent_log.contains(&secret_mask) && !agent_log.contains(&prompt_mask),
-            "line-buffer writer 的 foreground capture 依既有語意排除該 RX：{agent_log:?}"
-        );
-        assert!(
-            audit_sink(
-                &format!("{agent_log}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "line-buffer agent log oracle 必須拒絕個別合成的明文反例"
-        );
-    } else {
-        assert!(
-            agent_log.contains(&secret_mask) && agent_log.contains(&prompt_mask),
-            "raw agent log 的 secret 與 prompt 都應有等長遮罩正例：{agent_log:?}"
-        );
-        assert!(
-            audit_sink(
-                &format!("{agent_log}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "raw agent log oracle 必須拒絕個別合成的明文反例"
-        );
-    }
-    assert!(
-        agent_log.contains(FOLLOWING_PLAIN),
-        "agent log 有非同步明文正例"
-    );
-    assert!(
-        capture.contains(FOLLOWING_PLAIN),
-        "command.result_tail 有明文正例"
-    );
-    assert!(
-        !capture.contains(SECRET),
-        "command.result_tail 無 secret 明文"
-    );
-    assert!(
-        audit_sink(
-            &format!("{capture}{SECRET}"),
-            SECRET,
-            &secret_mask,
-            FOLLOWING_PLAIN,
-        )
-        .is_err(),
-        "command.result_tail oracle 必須拒絕個別合成的明文反例"
-    );
-    let prompt_mask = "*".repeat(b"root@t:/# ".len());
-    support::wait_until("EventEngine prompt 證據已發布", || {
-        event_match_texts(&rig)
-            .get(event_start..)
-            .is_some_and(|events| events.iter().any(|matched| matched == &prompt_mask))
-    });
-    set_event_probe(&rig.service, "prompt-masked", "R2F4-PROMPT-PROBE-OFF");
-    rig.rx
-        .set_password_prompt_matcher(None, Some("Password:".into()));
-    let route = ConsoleRoute {
-        input_id,
-        input_console,
-        output_console,
-        line_buffer,
-    };
-    if line_buffer {
-        let raw_control_route = attach_raw_control_route(&rig);
-        run_secondary_six_exit_probe(&rig, &raw_control_route, 0);
-    } else {
-        run_secondary_six_exit_probe(&rig, &route, 0);
+    SinkDelta {
+        wal_rx: wal_rx_payload(rig)[marks.wal_rx..].to_vec(),
+        mirror: mirror_bytes(rig)[marks.mirror..].to_vec(),
+        events: event_match_texts(rig)[marks.events..].to_vec(),
+        console: route.output_console.written()[marks.console..].to_vec(),
+        agent_log: agent_log_bytes(rig)[marks.agent_log..].to_vec(),
     }
 }
 
+// ---------------------------------------------------------------------------
+// oracle：有邊界的精確序列比較、明文稽核與逐出口自檢
+// ---------------------------------------------------------------------------
+
+/// 有邊界的精確序列比較：筆數與每個位置都要相同。重複、缺漏、順序對調都會回 `Err`。
+fn exact_seq<T: PartialEq + Debug>(sink: &str, actual: &[T], expected: &[T]) -> Result<(), String> {
+    if actual == expected {
+        return Ok(());
+    }
+    let first = actual
+        .iter()
+        .zip(expected)
+        .position(|(left, right)| left != right)
+        .unwrap_or_else(|| actual.len().min(expected.len()));
+    let window = |items: &[T]| {
+        let start = first.saturating_sub(8);
+        let end = items.len().min(first + 24);
+        format!("{:?}", items.get(start..end).unwrap_or(&[]))
+    };
+    Err(format!(
+        "{sink}：精確序列不符；actual {} 筆、expected {} 筆、第一個差異在第 {first} 筆；actual 附近={}；expected 附近={}",
+        actual.len(),
+        expected.len(),
+        window(actual),
+        window(expected),
+    ))
+}
+
+fn assert_exact<T: PartialEq + Debug>(sink: &str, actual: &[T], expected: &[T]) {
+    if let Err(reason) = exact_seq(sink, actual, expected) {
+        panic!("{reason}");
+    }
+}
+
+/// 明文稽核：樣本不得出現 secret 明文，且必須同時有遮罩正例與下一段明文正例。
 fn audit_sink(
     sample: &str,
     secret: &str,
@@ -974,415 +688,102 @@ fn audit_sink(
     Ok(())
 }
 
-#[test]
-fn r2f4_bc16_six_exit_buffered_echo_after_deadline_is_masked() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_six_exit_case(false, 0, false);
-}
-
-#[test]
-fn r2f4_bc16_six_exit_unknown_nonempty_after_deadline_is_masked() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_six_exit_case(true, 0, false);
-}
-
-#[test]
-fn r2f4_bc16_six_exit_continuous_data_has_no_forced_cap() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_six_exit_case(false, 70 * 1024, false);
-}
-
-#[test]
-fn r2f4_bc16_six_exit_raw_prompt_candidate_stays_internal() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_six_exit_prompt_candidate_case(false);
-}
-
-#[test]
-fn r2f4_bc16_six_exit_line_buffer_prompt_candidate_stays_internal() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_six_exit_prompt_candidate_case(true);
-}
-
-fn run_disconnect_backlog_case(line_buffer: bool) {
-    let rig = build_sink_rig();
-    release_initial_reader_barrier(&rig);
-    let control_route = if line_buffer {
-        // 先用 rig 初始 raw owner 完成六出口控制樣本，再建立第二條 line-buffer route；
-        // 若先 attach line-buffer route，後接的控制 route 不是 raw owner。
-        ConsoleRoute {
-            input_id: rig.client_id.clone(),
-            input_console: rig.console.clone(),
-            output_console: rig.console.clone(),
-            line_buffer: false,
-        }
-    } else {
-        prepare_console_route(&rig, false)
-    };
-    run_authenticated_six_exit_sample(&rig, &control_route, 0, None);
-
-    let route = if line_buffer {
-        attach_line_buffer_route_preserving_raw_owner(&rig)
-    } else {
-        control_route.clone()
-    };
-
-    if line_buffer {
-        detach_console(&rig, &rig.client_id);
-        support::wait_until("raw control owner 關閉、line-buffer input 留存", || {
-            rig.console.closed()
-        });
-        let console_list = rig
-            .service
-            .call("session.console_list", r#"{"selector":"COM0"}"#);
-        let consoles = console_list
-            .get("consoles")
-            .and_then(PyValue::as_array)
-            .expect("C20b line-buffer console list");
-        let input = consoles
-            .iter()
-            .find(|row| {
-                row.get("client_id").and_then(PyValue::as_str) == Some(route.input_id.as_str())
-            })
-            .expect("C20b line-buffer input route remains attached");
-        assert_eq!(
-            input.get("interactive_owner"),
-            Some(&PyValue::Bool(false)),
-            "C20b password and backlog input use the line-buffer console after raw owner detach"
-        );
-    }
-    send_password_prompt(&rig, &route);
-    let _password_tx_start = submit_human_password_line(&rig, &route);
-    let marks = sink_marks(&rig, &route);
-    let expected_rx = format!(
-        "{}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ",
-        "*".repeat(SECRET.len())
+/// 逐出口自檢：拿這個出口實際收到的內容各做一次「重複、缺漏、順序對調」，確認精確比較都會失敗。
+fn oracle_rejects_reordered_actual<T: Clone + PartialEq + Debug>(
+    sink: &str,
+    actual: &[T],
+    expected: &[T],
+) {
+    assert!(
+        exact_seq(sink, actual, expected).is_ok(),
+        "{sink} 自檢前提：實際內容與預期相同"
     );
-    let (read_entered, read_release) = arm_reader_before_mask(&rig);
-    rig.device.script_write(vec![FakeWriteStep::BlockForever]);
-
-    let tx_start = rig.device.tx_len();
-    route.input_console.push_input(b"first\r");
-    support::wait_until("第一筆 line-buffer/raw input 離開 console buffer", || {
-        route.input_console.input_pending() == 0
-    });
-    assert!(rig
-        .service
-        .mgr
-        .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
-    if !line_buffer {
-        rig.device.wait_blocked();
-        assert_eq!(
-            rig.device.tx_since(tx_start),
-            b"first\r",
-            "第一筆 raw human TX 已進入明確的 fake writer barrier"
-        );
-    }
-
-    route.input_console.push_input(b"second\r");
-    support::wait_until("第二筆輸入已離開 console input buffer", || {
-        route.input_console.input_pending() == 0
-    });
-    assert!(rig
-        .service
-        .mgr
-        .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
-
-    if !line_buffer {
-        let detached = rig.service.call(
-            "session.console_detach",
-            &format!(r#"{{"selector":"COM0","client_id":"{}"}}"#, route.input_id),
-        );
-        assert_eq!(
-            detached.get("ok"),
-            Some(&PyValue::Bool(true)),
-            "{detached:?}"
-        );
-        support::wait_until("raw input console 已關閉", || route.input_console.closed());
-    }
-
-    if line_buffer {
-        assert_eq!(
-            rig.device.tx_since(tx_start),
-            b"",
-            "line-buffer password command 尚待 DUT prompt；兩筆已受理輸入仍在 backlog"
-        );
-    } else {
-        assert_eq!(
-            rig.device.tx_since(tx_start),
-            b"first\r",
-            "第一筆 raw 輸入在 writer 阻塞，第二筆已受理入 backlog"
-        );
-    }
-
-    rig.device
-        .push_rx(format!("{SECRET}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ").as_bytes());
-    read_entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("C20 主 reader 在遮罩前讀到正式 password echo");
-    rig.service.clock.advance(Duration::from_secs(6));
-    read_release
-        .send(())
-        .expect("釋放 C20 遮罩前 reader barrier");
-    assert!(rig
-        .service
-        .mgr
-        .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
-    support::wait_until("C20 EventEngine 下一段明文事件已發布", || {
-        event_match_texts(&rig)
-            .get(marks.events..)
-            .is_some_and(|events| events.iter().any(|matched| matched == FOLLOWING_PLAIN))
-    });
-    if line_buffer {
-        rig.device.wait_blocked();
-        assert_eq!(
-            rig.device.tx_since(tx_start),
-            b"first\n",
-            "DUT prompt 結案後第一筆 line-buffer backlog 到達 writer barrier"
-        );
-        let detached = rig.service.call(
-            "session.console_detach",
-            &format!(r#"{{"selector":"COM0","client_id":"{}"}}"#, route.input_id),
-        );
-        assert_eq!(
-            detached.get("ok"),
-            Some(&PyValue::Bool(true)),
-            "{detached:?}"
-        );
-        support::wait_until("line-buffer backlog input 已斷線", || {
-            route.input_console.closed()
-        });
-    }
-    rig.device.release_block();
-
-    if line_buffer {
-        let first_tx_mirror = format!("{expected_rx}first\n");
-        support::wait_until("C20b first TX 已完整寫入 mirror", || {
-            rig.service
-                .wfs
-                .contents(&rig.service.wal.mirror_path())
-                .and_then(|mirror| mirror.get(marks.mirror..).map(<[u8]>::to_vec))
-                .is_some_and(|delta| delta == first_tx_mirror.as_bytes())
-        });
-        rig.device.push_rx(b"root@t:/# ");
-        assert!(rig
-            .service
-            .mgr
-            .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
-    }
-
-    let expected_tx = if line_buffer {
-        b"first\nsecond\n".as_slice()
-    } else {
-        b"first\rsecond\r".as_slice()
-    };
-    support::wait_until("兩筆斷線前已收輸入都送入 UART", || {
-        rig.device.tx_since(tx_start) == expected_tx
-    });
-    assert_eq!(rig.device.tx_since(tx_start), expected_tx);
-
-    let decoded_rx = wal_rx_payload(&rig);
-    let c20_rx = decoded_rx
-        .get(marks.wal_rx..marks.wal_rx + expected_rx.len())
-        .expect("C20 WAL target 範圍");
-    assert_eq!(c20_rx, expected_rx.as_bytes(), "C20 WAL target 精確切片");
-    if line_buffer {
-        let prompt_start = marks.wal_rx + expected_rx.len();
-        let prompt_end = prompt_start + b"root@t:/# ".len();
-        assert_eq!(
-            decoded_rx.get(prompt_start..prompt_end),
-            Some(b"root@t:/# ".as_slice()),
-            "C20b 第一筆 line-buffer command 的 DUT prompt 精確 WAL 切片"
-        );
-    }
-
-    let mirror = rig
-        .service
-        .wfs
-        .contents(&rig.service.wal.mirror_path())
-        .expect("mirror 內容");
-    let mirror_delta = mirror.get(marks.mirror..).expect("C20 mirror baseline");
-    let expected_mirror_delta = if line_buffer {
-        format!("{expected_rx}first\nroot@t:/# second\n")
-    } else {
-        format!("{expected_rx}first\rsecond\r")
-    };
-    assert_eq!(
-        mirror_delta,
-        expected_mirror_delta.as_bytes(),
-        "C20 mirror 完整切片含遮罩 RX、下一段明文及兩筆 echo TX"
+    let last = actual
+        .last()
+        .unwrap_or_else(|| panic!("{sink} 自檢需要非空樣本"));
+    let mut duplicated = actual.to_vec();
+    duplicated.push(last.clone());
+    assert!(
+        exact_seq(sink, &duplicated, expected).is_err(),
+        "{sink} oracle 必須拒絕尾端重複一筆"
     );
-    let mirror_target = mirror_delta;
-
-    let matches = event_match_texts(&rig);
-    let event_delta = matches
-        .get(marks.events..)
-        .expect("C20 EventEngine baseline");
-    let following_pos = event_delta
-        .iter()
-        .position(|matched| matched == FOLLOWING_PLAIN)
-        .expect("C20 EventEngine 下一段明文事件");
-    let c20_matches = &event_delta[..=following_pos];
-    assert_eq!(
-        c20_matches,
-        ["*".repeat(SECRET.len()), FOLLOWING_PLAIN.to_string()],
-        "C20 EventEngine target matched_text 精確序列"
+    assert!(
+        exact_seq(sink, &actual[1..], expected).is_err(),
+        "{sink} oracle 必須拒絕缺少第一筆"
     );
-
-    let console_bytes = route.output_console.written();
-    let c20_output = console_bytes
-        .get(marks.console..marks.console + expected_rx.len())
-        .expect("C20 console target 範圍");
-    assert_eq!(
-        c20_output,
-        expected_rx.as_bytes(),
-        "C20 console target 精確切片"
+    let swap_at = actual
+        .windows(2)
+        .position(|pair| pair[0] != pair[1])
+        .unwrap_or_else(|| panic!("{sink} 自檢需要至少一組相鄰且不同的項目"));
+    let mut swapped = actual.to_vec();
+    swapped.swap(swap_at, swap_at + 1);
+    assert!(
+        exact_seq(sink, &swapped, expected).is_err(),
+        "{sink} oracle 必須拒絕相鄰兩筆對調"
     );
-    if line_buffer {
-        assert_eq!(
-            console_bytes.get(marks.console + expected_rx.len()..),
-            Some(b"root@t:/# ".as_slice()),
-            "C20b line-buffer command completion prompt 精確 console 切片"
-        );
-    }
+}
 
-    let agent_log_bytes = std::fs::read(&rig.log_path).expect("agent log");
-    let agent_log_slice = String::from_utf8_lossy(
-        agent_log_bytes
-            .get(marks.agent_log..)
-            .expect("C20 agent log baseline"),
-    )
-    .into_owned();
-    let secret_mask = "*".repeat(SECRET.len());
-    let direct_sinks = [
-        ("WAL", String::from_utf8_lossy(c20_rx).into_owned()),
-        (
-            "mirror",
-            String::from_utf8_lossy(mirror_target).into_owned(),
-        ),
-        ("event", c20_matches.join("\n")),
-        ("console", String::from_utf8_lossy(c20_output).into_owned()),
-    ];
-    for (name, sample) in &direct_sinks {
-        assert!(
-            audit_sink(sample, SECRET, &secret_mask, FOLLOWING_PLAIN).is_ok(),
-            "C20 {name} 遮罩正例、下一段明文正例與明文反例：{sample:?}"
-        );
-        assert!(
-            audit_sink(
-                &format!("{sample}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "C20 {name} oracle 必須拒絕合成明文反例"
-        );
-    }
-
-    if line_buffer {
-        assert_eq!(
-            agent_log_slice, "",
-            "line-buffer human RX 與 completion prompt 不進 agent log"
-        );
-        assert!(
-            !agent_log_slice.contains(SECRET),
-            "line-buffer foreground agent capture 不含 human RX 明文"
-        );
-        assert!(
-            audit_sink(
-                &format!("{agent_log_slice}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "line-buffer agent log oracle 必須拒絕合成明文反例"
-        );
-    } else {
-        let expected_agent = format!("{secret_mask}\n{FOLLOWING_PLAIN}\nroot@t:/# ");
-        assert_eq!(
-            agent_log_slice, expected_agent,
-            "raw agent log 目標切片使用 LF 正規化且精確"
-        );
-        assert!(
-            audit_sink(&agent_log_slice, SECRET, &secret_mask, FOLLOWING_PLAIN).is_ok(),
-            "raw agent log 遮罩正例與下一段明文正例"
-        );
-        assert!(
-            audit_sink(
-                &format!("{agent_log_slice}{SECRET}"),
-                SECRET,
-                &secret_mask,
-                FOLLOWING_PLAIN,
-            )
-            .is_err(),
-            "raw agent log oracle 必須拒絕合成明文反例"
-        );
-    }
-
-    assert_eq!(
-        direct_sinks.len(),
-        4,
-        "C20 WAL、mirror、event、console 四出口精確切片"
+/// 逐出口自檢：把 secret 明文放進這個出口實際收到的內容，稽核必須失敗；原內容必須通過。
+fn oracle_rejects_plaintext_in_actual(sink: &str, actual: &str, masked: &str) {
+    audit_sink(actual, SECRET, masked, FOLLOWING_PLAIN)
+        .unwrap_or_else(|reason| panic!("{sink}：{reason}；sample 前 256 字={:?}", head(actual)));
+    assert!(
+        audit_sink(
+            &format!("{actual}{SECRET}"),
+            SECRET,
+            masked,
+            FOLLOWING_PLAIN
+        )
+        .is_err(),
+        "{sink} oracle 必須拒絕插入的 secret 明文"
     );
-    assert_eq!(
-        rig.device.tx_since(tx_start),
-        expected_tx,
-        "console detach 不得丟棄已收 backlog"
+}
+
+fn head(text: &str) -> String {
+    text.chars().take(256).collect()
+}
+
+/// 對位元組型出口做精確比較＋兩種自檢。
+fn check_byte_sink(sink: &str, actual: &[u8], expected: &[u8], masked: &str) {
+    assert_exact(sink, actual, expected);
+    oracle_rejects_reordered_actual(sink, actual, expected);
+    oracle_rejects_plaintext_in_actual(sink, &String::from_utf8_lossy(actual), masked);
+}
+
+/// 對 EventEngine 出口做精確比較＋兩種自檢。
+fn check_event_sink(sink: &str, actual: &[String], expected: &[String], masked: &str) {
+    assert_exact(sink, actual, expected);
+    oracle_rejects_reordered_actual(sink, actual, expected);
+    oracle_rejects_plaintext_in_actual(sink, &actual.join("\n"), masked);
+}
+
+/// 本樣本不承載遮罩資料的位元組型出口：精確比較＋重排自檢，且插入 secret 明文必須被拒絕。
+fn check_unmasked_byte_sink(sink: &str, actual: &[u8], expected: &[u8]) {
+    assert_exact(sink, actual, expected);
+    oracle_rejects_reordered_actual(sink, actual, expected);
+    assert!(
+        !String::from_utf8_lossy(actual).contains(SECRET),
+        "{sink} 不得出現 secret 明文"
     );
-    // Human console RX 沒有 command id，因此 command.result_tail 在本列不適用。
+    let leaked = [actual, SECRET.as_bytes()].concat();
+    assert!(
+        exact_seq(sink, &leaked, expected).is_err(),
+        "{sink} oracle 必須拒絕插入的 secret 明文"
+    );
 }
 
-#[test]
-fn r2f4_bc16_raw_disconnect_backlog_survives_window_expiry() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_disconnect_backlog_case(false);
+/// 預期為空的出口：精確為空，且任何多出的 byte 都會被拒絕。
+fn check_empty_byte_sink(sink: &str, actual: &[u8]) {
+    assert_exact(sink, actual, b"");
+    assert!(
+        exact_seq(sink, SECRET.as_bytes(), b"").is_err(),
+        "{sink} oracle 必須拒絕任何多出的內容"
+    );
 }
 
-#[test]
-fn r2f4_bc16_line_buffer_disconnect_backlog_survives_window_expiry() {
-    let _test_lock = R2F4_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    run_disconnect_backlog_case(true);
-}
-
-impl Drop for SinkRig {
-    fn drop(&mut self) {
-        let _ = self.release.try_send(());
-        let _ = self.prompt_release.try_send(());
-    }
-}
-
-#[derive(Clone)]
-struct ConsoleRoute {
-    input_id: String,
-    input_console: sw_pal::fakes::console::FakeConsoleRef,
-    output_console: sw_pal::fakes::console::FakeConsoleRef,
-    line_buffer: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SinkMarks {
-    wal_rx: usize,
-    mirror: usize,
-    events: usize,
-    console: usize,
-    agent_log: usize,
-}
+// ---------------------------------------------------------------------------
+// 流程輔助：正式入口建立窗口、reader barrier、連續資料逐段放行
+// ---------------------------------------------------------------------------
 
 fn prepare_console_route(rig: &SinkRig, line_buffer: bool) -> ConsoleRoute {
     if line_buffer {
@@ -1445,52 +846,89 @@ fn release_initial_reader_barrier(rig: &SinkRig) {
                 .iter()
                 .any(|matched| matched == "R2F4-BASELINE-READY")
     });
+    assert!(
+        rig.read_entered.try_recv().is_err(),
+        "啟動 barrier 只觸發一次"
+    );
 }
 
 fn send_password_prompt(rig: &SinkRig, route: &ConsoleRoute) {
     rig.rx
         .set_password_prompt_matcher(None, Some("Password:".into()));
     let rx_start = rig.rx.snapshot_len();
+    let console_start = route.output_console.written().len();
     rig.device.push_rx(b"\r\nPassword: ");
     support::wait_until(
         "正式 reader 收到 password prompt 並啟用 matcher",
         || {
             rig.rx.text_from(rx_start).ends_with("\r\nPassword: ")
                 && rig.rx.is_password_prompt_active()
-                && String::from_utf8_lossy(&route.output_console.written()).contains("Password: ")
+                && route
+                    .output_console
+                    .written()
+                    .get(console_start..)
+                    .is_some_and(|delta| delta.ends_with(b"\r\nPassword: "))
         },
     );
 }
 
-fn arm_reader_at_masked_secret(rig: &SinkRig) {
-    *rig.read_barrier
-        .trigger
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = "*".repeat(SECRET.len()).into_bytes();
-    rig.read_barrier.armed.store(true, Ordering::SeqCst);
+/// 一個由正式密碼行建立的窗口。門檻 D＝writer 確認行尾當下的假時鐘＋5 秒，落在
+/// `[before_ns + 5s, after_ns + 5s]`：ServiceRig 的假時鐘可能被其他等待者推進，所以用前後兩次讀數夾住 D。
+struct WindowSpan {
+    before_ns: u64,
+    after_ns: u64,
 }
 
-fn arm_reader_before_mask(rig: &SinkRig) -> (Receiver<()>, Sender<()>) {
-    let (entered_tx, entered_rx) = bounded(1);
-    let (release_tx, release_rx) = bounded(1);
-    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = entered_tx.try_send(());
-        release_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("測試透過 before-mask hook 釋放正式 reader");
-    });
-    rig.rx.r2f4_set_before_mask_hook_for_test(Some(hook));
-    (entered_rx, release_tx)
+impl WindowSpan {
+    /// 現在一定還沒到門檻。
+    fn assert_before_threshold(&self, rig: &SinkRig, what: &str) {
+        let now = rig.service.clock.mono_ns();
+        assert!(
+            now < self.before_ns + WINDOW_THRESHOLD_NS,
+            "{what}：假時鐘 {now} 應早於門檻下界 {}",
+            self.before_ns + WINDOW_THRESHOLD_NS
+        );
+    }
+
+    /// 現在一定已過門檻。
+    fn assert_after_threshold(&self, rig: &SinkRig, what: &str) {
+        let now = rig.service.clock.mono_ns();
+        assert!(
+            now >= self.after_ns + WINDOW_THRESHOLD_NS,
+            "{what}：假時鐘 {now} 應不早於門檻上界 {}",
+            self.after_ns + WINDOW_THRESHOLD_NS
+        );
+    }
+}
+
+/// 以正式 Password prompt 與 human console 的密碼行建立窗口，回傳夾住門檻的兩個時鐘讀數。
+fn open_password_window(rig: &SinkRig, route: &ConsoleRoute) -> WindowSpan {
+    send_password_prompt(rig, route);
+    let before_ns = rig.service.clock.mono_ns();
+    submit_human_password_line(rig, route);
+    let after_ns = rig.service.clock.mono_ns();
+    WindowSpan {
+        before_ns,
+        after_ns,
+    }
 }
 
 fn submit_human_password_line(rig: &SinkRig, route: &ConsoleRoute) -> usize {
     let tx_start = rig.device.tx_len();
+    let meta_before = secret_meta_len_total(rig);
+    let human_tx_before = human_tx_payload_len(rig);
     let input = [SECRET.as_bytes(), b"\r"].concat();
     route.input_console.push_input(&input);
     let expected_tx: &[u8] = if route.line_buffer {
         b"r2f4-password\n"
     } else {
         b"r2f4-password\r"
+    };
+    // raw：整行（含行尾）只記 secret META；line-buffer：secret 記 META、行尾 `\n` 另記一筆 TX。
+    let (expected_meta, expected_human_tx) = if route.line_buffer {
+        (SECRET.len() as i64, 1)
+    } else {
+        (SECRET.len() as i64 + 1, 0)
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     while rig.device.tx_since(tx_start) != expected_tx && Instant::now() < deadline {
@@ -1499,33 +937,113 @@ fn submit_human_password_line(rig: &SinkRig, route: &ConsoleRoute) -> usize {
     assert_eq!(
         rig.device.tx_since(tx_start),
         expected_tx,
-        "human password line 寫至 fake DUT；human={:?} input_pending={} rx={:?}",
+        "human password line 寫至 fake DUT；human={:?} input_pending={} consoles={:?} session={:?} rx 尾端={:?}",
         rig.rx.r2f4_human_state_for_test(),
         route.input_console.input_pending(),
-        rig.rx.text_from(0),
+        rig.service
+            .call("session.console_list", r#"{"selector":"COM0"}"#)
+            .get("consoles"),
+        rig.service.session("COM0"),
+        tail_text(&rig.rx.text_from(0)),
     );
     support::wait_until("password writer report 建立 AwaitBoundary 窗口", || {
-        rig.rx.r2f4_human_state_for_test() == (false, 0, 1, false)
+        rig.rx.r2f4_human_state_for_test() == WINDOW_AWAIT_BOUNDARY
+    });
+    // secret META 與行尾 TX 在 writer 完成寫出、行尾後的 reader 排空與回報之後才寫入 WAL；等到它們，
+    // 之後停住 reader 就不會卡到 writer 的排空請求，樣本起點也不會夾到這一行的紀錄。
+    support::wait_until("human secret META 與行尾 TX 已寫入 WAL", || {
+        secret_meta_len_total(rig) == meta_before + expected_meta
+            && human_tx_payload_len(rig) == human_tx_before + expected_human_tx
     });
     assert_eq!(rig.device.tx_since(tx_start), expected_tx);
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "密碼行確認寫出後，窗口等待結束邊界"
+    );
     tx_start
 }
 
-fn sink_marks(rig: &SinkRig, route: &ConsoleRoute) -> SinkMarks {
-    SinkMarks {
-        wal_rx: wal_rx_payload(rig).len(),
-        mirror: rig
-            .service
-            .wfs
-            .contents(&rig.service.wal.mirror_path())
-            .expect("mirror baseline")
-            .len(),
-        events: event_match_texts(rig).len(),
-        console: route.output_console.written().len(),
-        agent_log: std::fs::read(&rig.log_path)
-            .expect("agent log baseline")
-            .len(),
+/// reader 停在「一次有效讀空之後」的 barrier。
+struct IdleBarrier {
+    release: Sender<()>,
+}
+
+impl IdleBarrier {
+    fn release(self) {
+        self.release.send(()).expect("釋放停在讀空之後的 reader");
     }
+}
+
+/// 讓正式 reader 在下一次有效讀空（`TimedOut`／`Data(0)`）處理完之後停住。
+///
+/// reader 停住期間不會再呼叫 read，所以不會取得任何讀空結果；呼叫端在這段期間排入資料、推進假時鐘。
+/// 回傳前確認窗口仍在等待邊界：這次讀空發生在門檻之前，沒有結算窗口。
+fn hold_reader_after_idle(rig: &SinkRig, expected_state: (bool, usize, u32, bool)) -> IdleBarrier {
+    let (entered_tx, entered) = bounded(1);
+    let (release, release_rx) = bounded::<()>(1);
+    let armed = AtomicBool::new(true);
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if armed.swap(false, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("測試釋放停在讀空之後的 reader");
+        }
+    });
+    rig.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("正式 reader 在一次有效讀空之後停住");
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        expected_state,
+        "reader 停住前的那次讀空發生在門檻之前，窗口狀態不變"
+    );
+    IdleBarrier { release }
+}
+
+/// 放行 reader。連續資料樣本逐段放行：每一段遮罩並寫入 WAL 後停住，推進 5 秒再放下一段。
+/// 回傳逐段放行的段數。
+fn release_reader(rig: &SinkRig, idle: IdleBarrier, queued_len: usize, step_chunks: bool) -> usize {
+    assert_eq!(
+        rig.device.rx_bytes_pending(),
+        queued_len,
+        "放行前整段資料仍排在 fake UART，reader 尚未讀取"
+    );
+    if !step_chunks {
+        idle.release();
+        return 0;
+    }
+    rig.step_barrier.stepping.store(true, Ordering::SeqCst);
+    idle.release();
+    let mut seen = 0usize;
+    let mut chunks = 0usize;
+    while seen < queued_len {
+        let len = rig
+            .step_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("連續資料的下一段已遮罩並寫入 WAL");
+        seen += len;
+        chunks += 1;
+        assert_eq!(
+            rig.device.rx_bytes_pending(),
+            queued_len - seen,
+            "連續資料期間 fake UART 一直有資料可讀，reader 不會取得讀空結果"
+        );
+        rig.service.clock.advance(Duration::from_secs(5));
+        if seen >= queued_len {
+            rig.step_barrier.stepping.store(false, Ordering::SeqCst);
+        }
+        rig.step_release.send(()).expect("放行連續資料的下一段");
+    }
+    assert_eq!(seen, queued_len, "逐段放行的總長度等於排入的資料長度");
+    assert_eq!(
+        chunks,
+        queued_len.div_ceil(READ_CHUNK),
+        "reader 以 {READ_CHUNK} bytes 為單位連續讀完，中間沒有其他 RX"
+    );
+    chunks
 }
 
 fn wait_background_done(rig: &SinkRig, cmd_id: &str, label: &str) {
@@ -1542,180 +1060,379 @@ fn wait_background_done(rig: &SinkRig, cmd_id: &str, label: &str) {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let capture = rig.service.call(
-        "command.result_tail",
-        &format!(r#"{{"cmd_id":"{cmd_id}","from_chunk":0,"limit":200}}"#),
-    );
     panic!(
-        "{label}: status={status:?}, registry={:?}, tx={:?}, rx={:?}, human_state={:?}, result_tail={capture:?}",
+        "{label}: status={status:?}, registry={:?}, tx={:?}, human_state={:?}, rx 尾端={:?}",
         rig.service.registry.get(cmd_id),
-        rig.device.tx_since(0),
-        rig.rx.text_from(0),
+        String::from_utf8_lossy(&rig.device.tx_since(0)),
         rig.rx.r2f4_human_state_for_test(),
+        tail_text(&rig.rx.text_from(0)),
     );
 }
 
-fn wait_background_tx(rig: &SinkRig, cmd_id: &str, tx_start: usize) {
-    let expected_len = tx_start + b"r2f4-bg\n".len();
+fn tail_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(256)..].iter().collect()
+}
+
+fn wait_background_tx(rig: &SinkRig, cmd_id: &str, tx_start: usize, command: &[u8]) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rig.device.tx_len() < expected_len && Instant::now() < deadline {
+    while rig.device.tx_since(tx_start) != command && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(
-        rig.device.tx_len() >= expected_len,
-        "background command TX event missing: cmd={:?}, sessions={:?}, tx={:?}, human={:?}, rx={:?}",
-        rig.service.registry.get(cmd_id),
-        rig.service.call("session.list", "{}"),
-        rig.device.tx_since(tx_start),
-        rig.rx.r2f4_human_state_for_test(),
-        rig.rx.text_from(0),
-    );
-}
-
-fn run_six_exit_sample(
-    rig: &SinkRig,
-    route: &ConsoleRoute,
-    continuous_len: usize,
-    clock_advance_s: u64,
-    arrival_after_deadline: bool,
-) {
-    send_password_prompt(rig, route);
-    let _password_tx_start = submit_human_password_line(rig, route);
-    let marks = sink_marks(rig, route);
-    let (read_entered, read_release) = arm_reader_before_mask(rig);
-    if continuous_len > 0 {
-        arm_reader_at_masked_secret(rig);
-    }
-    let command_tx_start = rig.device.tx_len();
-    if arrival_after_deadline {
-        rig.service
-            .clock
-            .advance(Duration::from_secs(clock_advance_s));
-    }
-    let cmd_id = submit_reply_with_timeout(rig, continuous_len, 120.0);
-    wait_background_tx(rig, &cmd_id, command_tx_start);
-    read_entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("主 reader 在正式 command 回覆遮罩前停住");
-    if !arrival_after_deadline {
-        rig.service
-            .clock
-            .advance(Duration::from_secs(clock_advance_s));
-    }
-    read_release.send(()).expect("釋放正式 reader 的遮罩前 barrier");
-    if continuous_len > 0 {
-        rig.read_entered
-            .recv_timeout(Duration::from_secs(5))
-            .expect("連續資料首段遮罩到達 observer barrier");
-        rig.release
-            .send(())
-            .expect("釋放連續資料首段 observer barrier");
-    }
-
-    wait_background_done(rig, &cmd_id, "background command 完成");
-    assert!(rig
-        .service
-        .mgr
-        .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
-    assert_six_exit_outputs(rig, route, &marks, &cmd_id, continuous_len);
-    run_agent_log_async_sample(rig, route, &cmd_id);
-}
-
-fn run_authenticated_six_exit_sample(
-    rig: &SinkRig,
-    route: &ConsoleRoute,
-    continuous_len: usize,
-    advance_after_queue_s: Option<u64>,
-) {
-    send_password_prompt(rig, route);
-    let _password_tx_start = submit_human_password_line(rig, route);
-    let marks = sink_marks(rig, route);
-    let (read_entered, read_release) = arm_reader_before_mask(rig);
-    let command_tx_start = rig.device.tx_len();
-    let cmd_id = submit_reply_with_timeout(rig, continuous_len, 120.0);
-    wait_background_tx(rig, &cmd_id, command_tx_start);
-    read_entered
-        .recv_timeout(Duration::from_secs(5))
-        .expect("主 reader 在已認證 command 回覆遮罩前停住");
-    if let Some(seconds) = advance_after_queue_s {
-        rig.service.clock.advance(Duration::from_secs(seconds));
-    }
-    read_release
-        .send(())
-        .expect("釋放已認證 sample 的遮罩前 barrier");
-    wait_background_done(rig, &cmd_id, "已認證 sample background command 完成");
-    assert!(rig
-        .service
-        .mgr
-        .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
-    assert_six_exit_outputs(rig, route, &marks, &cmd_id, continuous_len);
-    run_agent_log_async_sample(rig, route, &cmd_id);
-}
-
-fn run_agent_log_async_sample(rig: &SinkRig, route: &ConsoleRoute, cmd_id: &str) {
-    support::wait_until("前一背景命令已離開前景 busy 狀態", || {
-        rig.service
-            .registry
-            .get(cmd_id)
-            .is_some_and(|row| row.get("status").and_then(PyValue::as_str) == Some("done"))
-    });
-    set_event_probe(&rig.service, "secret-masked", &"*".repeat(SECRET.len()));
-    send_password_prompt(rig, route);
-    let _password_tx_start = submit_human_password_line(rig, route);
-    let baseline = std::fs::read(&rig.log_path)
-        .expect("agent log baseline")
-        .len();
-    let events_before = event_match_texts(rig).len();
-    let rx_start = rig.rx.snapshot_len();
-    let async_rx = format!("{SECRET}\r\n{FOLLOWING_PLAIN}\r\n");
-    rig.device.push_rx(async_rx.as_bytes());
-    let expected_rx = format!("{}\r\n{FOLLOWING_PLAIN}\r\n", "*".repeat(SECRET.len()));
-    support::wait_until("非前景 async RX 經正式 reader 遮罩發布", || {
-        rig.rx.text_from(rx_start).ends_with(&expected_rx)
-    });
-    let expected = format!("{}\n{FOLLOWING_PLAIN}\n", "*".repeat(SECRET.len()));
-    support::wait_until("非前景 async RX 寫入 agent log", || {
-        std::fs::read(&rig.log_path).is_ok_and(|bytes| bytes.len() >= baseline + expected.len())
-    });
-    support::wait_until("非前景 async RX EventEngine 命中已發布", || {
-        event_match_texts(rig)
-            .get(events_before..)
-            .is_some_and(|matches| matches.iter().any(|matched| matched == FOLLOWING_PLAIN))
-    });
-    let async_events = event_match_texts(rig);
     assert_eq!(
-        async_events.get(events_before..).expect("async EventEngine baseline"),
-        ["*".repeat(SECRET.len()), FOLLOWING_PLAIN.to_string()],
-        "async EventEngine 遮罩與下一段明文的精確序列"
+        rig.device.tx_since(tx_start),
+        command,
+        "background command 已寫到 fake UART：cmd={:?}, human={:?}",
+        rig.service.registry.get(cmd_id),
+        rig.rx.r2f4_human_state_for_test(),
     );
-    let log = std::fs::read(&rig.log_path).expect("agent log async sample");
-    let actual = log.get(baseline..).expect("agent log async baseline");
-    assert_eq!(actual, expected.as_bytes(), "agent log async slice 精確值");
-    assert!(
-        audit_sink(
-            &String::from_utf8_lossy(actual),
-            SECRET,
-            &"*".repeat(SECRET.len()),
-            FOLLOWING_PLAIN,
-        )
-        .is_ok(),
-        "agent log async slice 含遮罩正例與下一段明文正例"
+}
+
+/// 提交背景命令 `r2f4-bg`；fake DUT 收到命令後把 `reply` 整段排入 RX。
+fn submit_background_reply(rig: &SinkRig, reply: &[u8]) -> String {
+    rig.device.on_tx_reply(b"r2f4-bg\n", reply);
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"r2f4-bg","mode":"bg","timeout_s":120.0,"completion_regex":"(?m)^root@t:/# "}"#,
     );
-    assert!(
-        audit_sink(
-            &format!(
-                "{}{}{}",
-                String::from_utf8_lossy(actual),
-                SECRET,
-                FOLLOWING_PLAIN
-            ),
-            SECRET,
-            &"*".repeat(SECRET.len()),
-            FOLLOWING_PLAIN,
-        )
-        .is_err(),
-        "agent log oracle 拒絕個別合成的明文反例"
+    assert_eq!(
+        submitted.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{submitted:?}"
     );
+    submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("background cmd id")
+        .to_string()
+}
+
+/// 樣本的時序。
+#[derive(Clone, Copy)]
+struct SampleSpec {
+    /// secret 之後接續的無換行資料長度。
+    continuous_len: usize,
+    /// `None`：期限未到的控制樣本，不推進時鐘；`Some(秒)`：放行 reader 前推進的秒數（越過門檻）。
+    advance_s: Option<u64>,
+    /// `false`：資料在門檻前排入、越過門檻後才放行讀取；`true`：先越過門檻才排入（到達時間未知）。
+    arrival_after_threshold: bool,
+}
+
+impl SampleSpec {
+    fn masked(&self) -> String {
+        "*".repeat(SECRET.len() + self.continuous_len)
+    }
+
+    /// 遮罩規則在 EventEngine 的命中筆數：`Password: ` 與整段遮罩同一行，超過單行上限時每 16 KiB 一段。
+    fn masked_event_count(&self) -> usize {
+        (PASSWORD_PROMPT.len() + SECRET.len() + self.continuous_len).div_ceil(EVENT_LINE_MAX)
+    }
+}
+
+fn sample_rx(spec: &SampleSpec, with_prompt: bool) -> Vec<u8> {
+    let mut rx = SECRET.as_bytes().to_vec();
+    rx.extend(std::iter::repeat(b'Z').take(spec.continuous_len));
+    rx.extend_from_slice(b"\r\n");
+    rx.extend_from_slice(FOLLOWING_PLAIN.as_bytes());
+    rx.extend_from_slice(b"\r\n");
+    if with_prompt {
+        rx.extend_from_slice(PROMPT.as_bytes());
+    }
+    rx
+}
+
+/// 把資料排入 fake UART 並依 `spec` 推進時鐘，全程 reader 停在 `idle` barrier。
+fn queue_and_cross_threshold(
+    rig: &SinkRig,
+    span: &WindowSpan,
+    spec: &SampleSpec,
+    queued_len: usize,
+    queue: impl FnOnce(),
+) {
+    if spec.arrival_after_threshold {
+        let seconds = spec
+            .advance_s
+            .expect("先越過門檻再排入的樣本必須指定推進秒數");
+        rig.service.clock.advance(Duration::from_secs(seconds));
+        span.assert_after_threshold(rig, "資料排入前已越過門檻");
+        queue();
+    } else {
+        queue();
+        span.assert_before_threshold(rig, "資料排入時尚未到門檻");
+    }
+    support::wait_until("整段資料已排在 fake UART", || {
+        rig.device.rx_bytes_pending() == queued_len
+    });
+    if !spec.arrival_after_threshold {
+        match spec.advance_s {
+            Some(seconds) => {
+                span.assert_before_threshold(rig, "整段資料排入完成時尚未到門檻");
+                rig.service.clock.advance(Duration::from_secs(seconds));
+                span.assert_after_threshold(rig, "放行 reader 前已越過門檻");
+            }
+            None => span.assert_before_threshold(rig, "控制樣本放行 reader 時尚未到門檻"),
+        }
+    }
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "reader 停住期間沒有讀空結果，時鐘越過門檻本身不結束窗口"
+    );
+}
+
+/// 樣本一：真實密碼行開窗後提交背景命令，回覆 `S+Z^N\r\nNEXT-PLAIN\r\nP` 在 reader 停住期間排入。
+/// 精確比較 WAL、mirror、EventEngine、console、agent log、command.result_tail。
+fn run_command_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) -> String {
+    let span = open_password_window(rig, route);
+    let marks = sink_marks(rig, route);
+    let idle = hold_reader_after_idle(rig, WINDOW_AWAIT_BOUNDARY);
+    let reply = sample_rx(spec, true);
+    let mut cmd_id = String::new();
+    queue_and_cross_threshold(rig, &span, spec, reply.len(), || {
+        let tx_start = rig.device.tx_len();
+        cmd_id = submit_background_reply(rig, &reply);
+        wait_background_tx(rig, &cmd_id, tx_start, b"r2f4-bg\n");
+    });
+    let stepped = release_reader(rig, idle, reply.len(), spec.continuous_len > 0);
+    wait_background_done(rig, &cmd_id, "background command 完成");
+    if spec.continuous_len > 0 {
+        assert!(
+            rig.service.clock.mono_ns() >= span.after_ns + 40_000_000_000,
+            "連續資料樣本跨過 40 秒；逐段放行 {stepped} 段"
+        );
+        assert!(spec.continuous_len > 64 * 1024, "連續資料樣本超過 64 KiB");
+    }
+    let delta = close_sample(
+        rig,
+        route,
+        &marks,
+        END_RX,
+        AgentLogEnd::EndsWith(b"R2F4-END\n"),
+    );
+
+    let masked = spec.masked();
+    let secret_mask = "*".repeat(SECRET.len());
+    let expected_rx = format!("{masked}\r\n{FOLLOWING_PLAIN}\r\n{PROMPT}");
+    let expected_wal = [expected_rx.as_bytes(), END_RX].concat();
+    let expected_mirror = [b"r2f4-bg\n".as_slice(), expected_rx.as_bytes(), END_RX].concat();
+    let mut expected_events = vec![secret_mask.clone(); spec.masked_event_count()];
+    expected_events.push(FOLLOWING_PLAIN.to_string());
+    expected_events.push(END_MARK.to_string());
+    // 命令執行期間的 RX 歸該命令的 capture，不寫入 agent log（既有語意）；命令結束後的收尾標記才寫入，
+    // CRLF 依 clean_text 正規化成 LF。非前景的遮罩樣本由 `run_async_sample` 取得。
+    let expected_agent_log = format!("\n{END_MARK}\n");
+    // 收尾標記在命令終態後的 quiet window 內到達，仍屬這個 capture；它同時界定 capture 的結尾。
+    let expected_capture = format!("{masked}\n{FOLLOWING_PLAIN}\n{PROMPT}\n{END_MARK}\n");
+    let capture = result_tail_text(rig, &cmd_id);
+
+    check_byte_sink("WAL decoded payload", &delta.wal_rx, &expected_wal, &masked);
+    check_byte_sink("WAL mirror", &delta.mirror, &expected_mirror, &masked);
+    check_event_sink(
+        "EventEngine match_recorded",
+        &delta.events,
+        &expected_events,
+        &secret_mask,
+    );
+    check_byte_sink("human console", &delta.console, &expected_wal, &masked);
+    check_unmasked_byte_sink("agent log", &delta.agent_log, expected_agent_log.as_bytes());
+    check_byte_sink(
+        "command.result_tail",
+        capture.as_bytes(),
+        expected_capture.as_bytes(),
+        &masked,
+    );
+    finalize_background_capture(rig, &cmd_id);
+    assert_eq!(
+        result_tail_text(rig, &cmd_id),
+        expected_capture,
+        "capture 結案不改變已收內容"
+    );
+    cmd_id
+}
+
+/// 樣本二：命令結束後的非同步 RX `S+Z^N\r\nNEXT-PLAIN\r\n`，走與樣本一相同的排入、跨門檻與放行順序。
+/// 精確比較 WAL、mirror、EventEngine、console、agent log；已結束命令的 result_tail 不得因此改變。
+fn run_async_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec, finished_cmd_id: &str) {
+    let capture_before = result_tail_text(rig, finished_cmd_id);
+    let span = open_password_window(rig, route);
+    let marks = sink_marks(rig, route);
+    let idle = hold_reader_after_idle(rig, WINDOW_AWAIT_BOUNDARY);
+    let rx = sample_rx(spec, false);
+    queue_and_cross_threshold(rig, &span, spec, rx.len(), || rig.device.push_rx(&rx));
+    let stepped = release_reader(rig, idle, rx.len(), spec.continuous_len > 0);
+    support::wait_until("非同步樣本的 RX 行尾結束窗口", || {
+        rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
+    });
+    if spec.continuous_len > 0 {
+        assert!(
+            rig.service.clock.mono_ns() >= span.after_ns + 40_000_000_000,
+            "非同步連續資料樣本跨過 40 秒；逐段放行 {stepped} 段"
+        );
+    }
+    let delta = close_sample(
+        rig,
+        route,
+        &marks,
+        END_RX,
+        AgentLogEnd::EndsWith(b"R2F4-END\n"),
+    );
+
+    let masked = spec.masked();
+    let secret_mask = "*".repeat(SECRET.len());
+    let expected_rx = format!("{masked}\r\n{FOLLOWING_PLAIN}\r\n");
+    let expected_wal = [expected_rx.as_bytes(), END_RX].concat();
+    let mut expected_events = vec![secret_mask.clone(); spec.masked_event_count()];
+    expected_events.push(FOLLOWING_PLAIN.to_string());
+    expected_events.push(END_MARK.to_string());
+    let expected_agent_log = format!("{masked}\n{FOLLOWING_PLAIN}\n\n{END_MARK}\n");
+
+    check_byte_sink(
+        "async WAL decoded payload",
+        &delta.wal_rx,
+        &expected_wal,
+        &masked,
+    );
+    check_byte_sink("async WAL mirror", &delta.mirror, &expected_wal, &masked);
+    check_event_sink(
+        "async EventEngine match_recorded",
+        &delta.events,
+        &expected_events,
+        &secret_mask,
+    );
+    check_byte_sink(
+        "async human console",
+        &delta.console,
+        &expected_wal,
+        &masked,
+    );
+    check_byte_sink(
+        "async agent log",
+        &delta.agent_log,
+        expected_agent_log.as_bytes(),
+        &masked,
+    );
+    assert_eq!(
+        result_tail_text(rig, finished_cmd_id),
+        capture_before,
+        "已結束命令的 command.result_tail 不追加之後的非同步 RX"
+    );
+}
+
+/// 六出口樣本：命令樣本取得 result_tail，非同步樣本取得非前景的 agent log；兩者都走完整的六出口精確比較。
+fn run_six_exit_samples(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) {
+    let cmd_id = run_command_sample(rig, route, spec);
+    run_async_sample(rig, route, spec, &cmd_id);
+}
+
+/// 期限未到的控制樣本：同一個 rig 的六個出口確實接通，供 C13／C20 對照。
+const CONTROL_SAMPLE: SampleSpec = SampleSpec {
+    continuous_len: 0,
+    advance_s: None,
+    arrival_after_threshold: false,
+};
+
+fn run_six_exit_case(spec: SampleSpec) {
+    let rig = build_sink_rig();
+    let route = prepare_console_route(&rig, false);
+    release_initial_reader_barrier(&rig);
+    run_six_exit_samples(&rig, &route, &spec);
+}
+
+#[test]
+fn r2f4_bc16_six_exit_buffered_echo_after_deadline_is_masked() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_six_exit_case(SampleSpec {
+        continuous_len: 0,
+        advance_s: Some(6),
+        arrival_after_threshold: false,
+    });
+}
+
+#[test]
+fn r2f4_bc16_six_exit_unknown_nonempty_after_deadline_is_masked() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_six_exit_case(SampleSpec {
+        continuous_len: 0,
+        advance_s: Some(6),
+        arrival_after_threshold: true,
+    });
+}
+
+#[test]
+fn r2f4_bc16_six_exit_continuous_data_has_no_forced_cap() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_six_exit_case(SampleSpec {
+        continuous_len: 70 * 1024,
+        advance_s: Some(6),
+        arrival_after_threshold: false,
+    });
+}
+
+/// C06c：line-buffer 入口。密碼行由 line-buffer console 送出，echo 在門檻前排入、越過門檻後才放行讀取。
+fn run_line_buffer_c06_case() {
+    let rig = build_sink_rig();
+    let route = prepare_console_route(&rig, true);
+    release_initial_reader_barrier(&rig);
+    let span = open_password_window(&rig, &route);
+    let marks = sink_marks(&rig, &route);
+    let idle = hold_reader_after_idle(&rig, WINDOW_AWAIT_BOUNDARY);
+    let spec = SampleSpec {
+        continuous_len: 0,
+        advance_s: Some(6),
+        arrival_after_threshold: false,
+    };
+    let rx = sample_rx(&spec, false);
+    queue_and_cross_threshold(&rig, &span, &spec, rx.len(), || rig.device.push_rx(&rx));
+    release_reader(&rig, idle, rx.len(), false);
+    support::wait_until("line-buffer C06 的 RX 行尾結束窗口", || {
+        rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
+    });
+    let delta = close_sample(&rig, &route, &marks, END_RX, AgentLogEnd::DataLaneOnly);
+
+    let secret_mask = "*".repeat(SECRET.len());
+    let expected_rx = [
+        format!("{secret_mask}\r\n{FOLLOWING_PLAIN}\r\n").as_bytes(),
+        END_RX,
+    ]
+    .concat();
+    let expected_events = vec![
+        secret_mask.clone(),
+        FOLLOWING_PLAIN.to_string(),
+        END_MARK.to_string(),
+    ];
+    check_byte_sink(
+        "line-buffer C06 WAL",
+        &delta.wal_rx,
+        &expected_rx,
+        &secret_mask,
+    );
+    check_byte_sink(
+        "line-buffer C06 mirror",
+        &delta.mirror,
+        &expected_rx,
+        &secret_mask,
+    );
+    check_event_sink(
+        "line-buffer C06 EventEngine",
+        &delta.events,
+        &expected_events,
+        &secret_mask,
+    );
+    check_byte_sink(
+        "line-buffer C06 console",
+        &delta.console,
+        &expected_rx,
+        &secret_mask,
+    );
+    // line-buffer 的密碼行是前景 human 命令，尚未等到 DUT prompt；前景期間的 RX 不寫入 agent log（既有語意）。
+    // human 輸入沒有 command id，command.result_tail 在本列不適用。
+    check_empty_byte_sink("line-buffer C06 agent log", &delta.agent_log);
 }
 
 #[test]
@@ -1724,4 +1441,721 @@ fn r2f4_bc16_six_exit_line_buffered_echo_queued_before_deadline_stays_masked() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     run_line_buffer_c06_case();
+}
+
+/// C13／C14a：writer 尚未回報時 reader 已處理 echo 與 prompt。外部六出口的 prompt 仍是遮罩，
+/// 只有內部 RxWindow 保留 prompt 原文；時鐘前進與讀空都不撤回 prompt 證據。
+fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
+    let rig = build_sink_rig();
+    let route = prepare_console_route(&rig, line_buffer);
+    let secret_mask = "*".repeat(SECRET.len());
+    let prompt_mask = "*".repeat(PROMPT.len());
+    set_event_probe(&rig.service, "prompt-masked", &prompt_mask);
+    release_initial_reader_barrier(&rig);
+    send_password_prompt(&rig, &route);
+
+    // human writer 把整個密碼行交給 fake UART 後卡在回報前。
+    rig.device.script_write(vec![FakeWriteStep::BlockForever]);
+    let tx_start = rig.device.tx_len();
+    let input = [SECRET.as_bytes(), b"\r"].concat();
+    route.input_console.push_input(&input);
+    rig.device.wait_blocked();
+    let expected_human_tx: &[u8] = if line_buffer {
+        b"r2f4-password\n"
+    } else {
+        b"r2f4-password\r"
+    };
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        expected_human_tx,
+        "human writer 已提交完整 secret line 並停在回報前"
+    );
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        (true, 1, 0, false),
+        "writer 未回報：InputOpen、一筆寫出在途"
+    );
+
+    let marks = sink_marks(&rig, &route);
+    let rx_start = rig.rx.snapshot_len();
+    rig.prompt_barrier.armed.store(true, Ordering::SeqCst);
+    rig.device
+        .push_rx(format!("{SECRET}\r\n{PROMPT}").as_bytes());
+    rig.prompt_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已遮罩回顯並辨識 writer 回報前的 prompt");
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        (true, 1, 0, true),
+        "prompt candidate 已處理，但 human writer 仍在途"
+    );
+
+    // 時鐘前進 60 秒後，reader 取得一次有效讀空。
+    let (idle_tx, idle_rx) = bounded(1);
+    let idle_armed = Arc::new(AtomicBool::new(false));
+    let idle_armed_hook = Arc::clone(&idle_armed);
+    let idle_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if idle_armed_hook.swap(false, Ordering::SeqCst) {
+            let _ = idle_tx.try_send(());
+        }
+    });
+    rig.rx.r2f4_set_idle_read_hook_for_test(Some(idle_hook));
+    rig.service.clock.advance(Duration::from_secs(60));
+    idle_armed.store(true, Ordering::SeqCst);
+    rig.prompt_release
+        .send(())
+        .expect("釋放已完成遮罩與 prompt 判定的 RX barrier");
+    idle_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Clock 前進後 reader 實際取得有效 TimedOut/Data(0)");
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        (true, 1, 0, true),
+        "writer 未回報時，idle 與時鐘前進不結束輸入保護或 prompt 證據"
+    );
+    rig.rx.r2f4_set_idle_read_hook_for_test(None);
+    assert_eq!(
+        rig.rx.text_from(rx_start),
+        format!("{secret_mask}\r\n{PROMPT}"),
+        "內部 RxWindow：secret 逐 byte 遮罩、prompt 保留原文，讀空不重播也不撤回"
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        expected_human_tx,
+        "reader 確認 prompt 前後，human writer 都還沒回報"
+    );
+
+    rig.device.release_block();
+    support::wait_until("writer report 依 prompt-seen 結束窗口", || {
+        rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
+    });
+    let human_delta = close_sample(
+        &rig,
+        &route,
+        &marks,
+        END_RX_WITH_PROMPT,
+        AgentLogEnd::DataLaneOnly,
+    );
+
+    // human RX 的外部出口：secret 與 prompt 都是等長遮罩；收尾標記之後才是明文 prompt。
+    let expected_rx = [
+        format!("{secret_mask}\r\n{prompt_mask}").as_bytes(),
+        END_RX_WITH_PROMPT,
+    ]
+    .concat();
+    assert_exact("C13 WAL", &human_delta.wal_rx, &expected_rx);
+    oracle_rejects_reordered_actual("C13 WAL", &human_delta.wal_rx, &expected_rx);
+    // mirror 依 WAL 順序：line-buffer 密碼行的行尾 `\n` 在 writer 回報時記成一筆 human TX（secret 只記 META），
+    // 排在回報前已發布的 RX 之後；raw 密碼行整行只記 META，mirror 沒有 TX。
+    let expected_mirror = if line_buffer {
+        [
+            format!("{secret_mask}\r\n{prompt_mask}\n").as_bytes(),
+            END_RX_WITH_PROMPT,
+        ]
+        .concat()
+    } else {
+        expected_rx.clone()
+    };
+    assert_exact("C13 mirror", &human_delta.mirror, &expected_mirror);
+    oracle_rejects_reordered_actual("C13 mirror", &human_delta.mirror, &expected_mirror);
+    assert_exact("C13 console", &human_delta.console, &expected_rx);
+    oracle_rejects_reordered_actual("C13 console", &human_delta.console, &expected_rx);
+    // EventEngine 逐行比對：`Password: ` 與遮罩後的 secret 同一行，secret 遮罩（13 個星號）同時命中
+    // secret-masked 與 prompt-masked（10 個星號）兩條規則；遮罩後的 prompt 自成一行，只命中 prompt-masked。
+    let expected_events = vec![
+        secret_mask.clone(),
+        prompt_mask.clone(),
+        prompt_mask.clone(),
+        END_MARK.to_string(),
+    ];
+    assert_exact("C13 EventEngine", &human_delta.events, &expected_events);
+    oracle_rejects_reordered_actual("C13 EventEngine", &human_delta.events, &expected_events);
+    let expected_agent_log = if line_buffer {
+        String::new()
+    } else {
+        format!("{secret_mask}\n{prompt_mask}\n{END_MARK}\n{PROMPT}")
+    };
+    assert_exact(
+        "C13 agent log",
+        &human_delta.agent_log,
+        expected_agent_log.as_bytes(),
+    );
+    for (sink, sample) in [
+        (
+            "C13 WAL",
+            String::from_utf8_lossy(&human_delta.wal_rx).into_owned(),
+        ),
+        (
+            "C13 mirror",
+            String::from_utf8_lossy(&human_delta.mirror).into_owned(),
+        ),
+        ("C13 EventEngine", human_delta.events.join("\n")),
+        (
+            "C13 console",
+            String::from_utf8_lossy(&human_delta.console).into_owned(),
+        ),
+    ] {
+        // 這一段的「下一段明文正例」是收尾標記。
+        audit_sink(&sample, SECRET, &secret_mask, END_MARK)
+            .unwrap_or_else(|reason| panic!("{sink}：{reason}；sample={sample:?}"));
+        assert!(
+            audit_sink(&format!("{sample}{SECRET}"), SECRET, &secret_mask, END_MARK).is_err(),
+            "{sink} oracle 必須拒絕插入的 secret 明文"
+        );
+        assert!(
+            sample.contains(&prompt_mask)
+                && !sample.replace(END_MARK, "").contains("root@t:/# \r\n"),
+            "{sink} 外部 prompt 必須等長遮罩"
+        );
+    }
+    assert_eq!(
+        rig.rx.text_from(rx_start),
+        format!(
+            "{secret_mask}\r\n{PROMPT}{}",
+            String::from_utf8_lossy(END_RX_WITH_PROMPT)
+        ),
+        "內部 RxWindow 全程只有一份 prompt 原文，之後接收尾標記"
+    );
+
+    // prompt-seen 結案後，後續命令正常完成；其回覆是下一段明文。
+    let command_marks = sink_marks(&rig, &route);
+    let next_reply = format!("{FOLLOWING_PLAIN}\r\n{PROMPT}");
+    rig.device
+        .on_tx_reply(b"r2f4-after\n", next_reply.as_bytes());
+    let command_tx_start = rig.device.tx_len();
+    let submitted = rig.service.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"r2f4-after","mode":"bg","timeout_s":120.0}"#,
+    );
+    assert_eq!(
+        submitted.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "writer report 後提交的後續命令：{submitted:?}"
+    );
+    let cmd_id = submitted
+        .get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("後續 command id")
+        .to_string();
+    wait_background_tx(&rig, &cmd_id, command_tx_start, b"r2f4-after\n");
+    wait_background_done(&rig, &cmd_id, "prompt-seen 後的後續命令完成");
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        [expected_human_tx, b"r2f4-after\n"].concat(),
+        "human 密碼行與後續命令各送出一次"
+    );
+    let command_delta = close_sample(
+        &rig,
+        &route,
+        &command_marks,
+        END_RX,
+        AgentLogEnd::EndsWith(b"R2F4-END\n"),
+    );
+    let expected_command_rx = [next_reply.as_bytes(), END_RX].concat();
+    assert_exact(
+        "C13 後續命令 WAL",
+        &command_delta.wal_rx,
+        &expected_command_rx,
+    );
+    assert_exact(
+        "C13 後續命令 mirror",
+        &command_delta.mirror,
+        &[b"r2f4-after\n".as_slice(), &expected_command_rx].concat(),
+    );
+    assert_exact(
+        "C13 後續命令 console",
+        &command_delta.console,
+        &expected_command_rx,
+    );
+    assert_exact(
+        "C13 後續命令 EventEngine",
+        &command_delta.events,
+        &[FOLLOWING_PLAIN.to_string(), END_MARK.to_string()],
+    );
+    assert_exact(
+        "C13 後續命令 agent log",
+        &command_delta.agent_log,
+        format!("\n{END_MARK}\n").as_bytes(),
+    );
+    assert_exact(
+        "C13 後續命令 command.result_tail",
+        result_tail_text(&rig, &cmd_id).as_bytes(),
+        format!("{FOLLOWING_PLAIN}\n{PROMPT}\n{END_MARK}\n").as_bytes(),
+    );
+
+    // 同一個 rig 的六出口控制樣本（期限未到的背景回覆＋非同步 RX）。line-buffer 案例另接一組 raw console；
+    // 要在推進時鐘結案 capture 之前接上，新 console 才會取得 raw ownership。
+    set_event_probe(&rig.service, "prompt-masked", "R2F4-PROMPT-PROBE-OFF");
+    let control_route = if line_buffer {
+        attach_raw_control_route(&rig)
+    } else {
+        route.clone()
+    };
+    finalize_background_capture(&rig, &cmd_id);
+    run_six_exit_samples(&rig, &control_route, &CONTROL_SAMPLE);
+}
+
+#[test]
+fn r2f4_bc16_six_exit_raw_prompt_candidate_stays_internal() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_six_exit_prompt_candidate_case(false);
+}
+
+#[test]
+fn r2f4_bc16_six_exit_line_buffer_prompt_candidate_stays_internal() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_six_exit_prompt_candidate_case(true);
+}
+
+/// C20：密碼行之後還有已受理的輸入 backlog，console 在窗口仍等待邊界時 detach；窗口跨過 detach 與門檻。
+/// 第 1 項行為不變（已受理輸入依序送出），窗口與遮罩不綁 console 的存續。
+fn run_disconnect_backlog_case(line_buffer: bool) {
+    let rig = build_sink_rig();
+    release_initial_reader_barrier(&rig);
+    let control_route = if line_buffer {
+        // 先用 rig 初始的 raw owner 完成六出口控制樣本，再建立 line-buffer route；
+        // 若先 attach line-buffer route，之後接上的控制 route 不會是 raw owner。
+        ConsoleRoute {
+            input_id: rig.client_id.clone(),
+            input_console: rig.console.clone(),
+            output_console: rig.console.clone(),
+            line_buffer: false,
+        }
+    } else {
+        prepare_console_route(&rig, false)
+    };
+    run_six_exit_samples(&rig, &control_route, &CONTROL_SAMPLE);
+
+    let route = if line_buffer {
+        let route = attach_line_buffer_route_preserving_raw_owner(&rig);
+        detach_console(&rig, &rig.client_id);
+        support::wait_until(
+            "raw control owner 關閉、line-buffer input 留存",
+            || rig.console.closed(),
+        );
+        let console_list = rig
+            .service
+            .call("session.console_list", r#"{"selector":"COM0"}"#);
+        let consoles = console_list
+            .get("consoles")
+            .and_then(PyValue::as_array)
+            .expect("C20b console list");
+        let input = consoles
+            .iter()
+            .find(|row| {
+                row.get("client_id").and_then(PyValue::as_str) == Some(route.input_id.as_str())
+            })
+            .expect("C20b line-buffer input route 仍在");
+        assert_eq!(
+            input.get("interactive_owner"),
+            Some(&PyValue::Bool(false)),
+            "C20b 的密碼行與 backlog 都由 line-buffer console 輸入"
+        );
+        route
+    } else {
+        control_route.clone()
+    };
+
+    let span = open_password_window(&rig, &route);
+    let marks = sink_marks(&rig, &route);
+    let secret_mask = "*".repeat(SECRET.len());
+    let echo = format!("{SECRET}\r\n{FOLLOWING_PLAIN}\r\n{PROMPT}");
+    let masked_echo = format!("{secret_mask}\r\n{FOLLOWING_PLAIN}\r\n{PROMPT}");
+    let tx_start = rig.device.tx_len();
+
+    // 兩筆輸入在 detach 之前都已被受理。
+    if !line_buffer {
+        rig.device.script_write(vec![FakeWriteStep::BlockForever]);
+    }
+    route.input_console.push_input(b"first\r");
+    support::wait_until("第一筆輸入離開 console input buffer", || {
+        route.input_console.input_pending() == 0
+    });
+    assert!(rig
+        .service
+        .mgr
+        .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
+    if !line_buffer {
+        rig.device.wait_blocked();
+        assert_eq!(
+            rig.device.tx_since(tx_start),
+            b"first\r",
+            "第一筆 raw human TX 停在 fake writer barrier"
+        );
+    }
+    route.input_console.push_input(b"second\r");
+    support::wait_until("第二筆輸入離開 console input buffer", || {
+        route.input_console.input_pending() == 0
+    });
+    assert!(rig
+        .service
+        .mgr
+        .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
+    let tx_before_detach: &[u8] = if line_buffer {
+        // line-buffer 的密碼行是前景 human 命令，尚待 DUT 回覆；兩筆已受理輸入排在它後面。
+        b""
+    } else {
+        b"first\r"
+    };
+    assert_eq!(rig.device.tx_since(tx_start), tx_before_detach);
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "detach 前窗口仍等待邊界：密碼 echo 還沒到"
+    );
+
+    // 窗口仍開著時 detach 輸入 console。
+    detach_console(&rig, &route.input_id);
+    support::wait_until("輸入 console 已關閉", || route.input_console.closed());
+    assert_eq!(
+        rig.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "窗口不綁 console 存續：detach 之後仍等待邊界"
+    );
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        tx_before_detach,
+        "detach 本身不改變已送出的 TX"
+    );
+
+    // detach 之後才出現密碼 echo；reader 停住期間排入，越過門檻後放行。
+    let idle = hold_reader_after_idle(&rig, WINDOW_AWAIT_BOUNDARY);
+    let spec = SampleSpec {
+        continuous_len: 0,
+        advance_s: Some(6),
+        arrival_after_threshold: false,
+    };
+    queue_and_cross_threshold(&rig, &span, &spec, echo.len(), || {
+        rig.device.push_rx(echo.as_bytes())
+    });
+    release_reader(&rig, idle, echo.len(), false);
+    support::wait_until("密碼 echo 的 RX 行尾結束窗口", || {
+        rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
+    });
+
+    let (expected_tx, expected_mirror, expected_rx): (&[u8], Vec<u8>, Vec<u8>) = if line_buffer {
+        // echo 後的 prompt 結束密碼行這個前景命令，backlog 第一筆送出；它完成後第二筆才送出。
+        support::wait_until("C20b 第一筆 backlog 已送到 UART", || {
+            rig.device.tx_since(tx_start) == b"first\n"
+        });
+        let first_mirror = [masked_echo.as_bytes(), b"first\n".as_slice()].concat();
+        support::wait_until("C20b 第一筆 backlog 的 TX 已寫入 mirror", || {
+            mirror_bytes(&rig).get(marks.mirror..) == Some(first_mirror.as_slice())
+        });
+        rig.device.push_rx(PROMPT.as_bytes());
+        support::wait_until("C20b 第二筆 backlog 已送到 UART", || {
+            rig.device.tx_since(tx_start) == b"first\nsecond\n"
+        });
+        let second_mirror = [first_mirror.as_slice(), PROMPT.as_bytes(), b"second\n"].concat();
+        support::wait_until("C20b 第二筆 backlog 的 TX 已寫入 mirror", || {
+            mirror_bytes(&rig).get(marks.mirror..) == Some(second_mirror.as_slice())
+        });
+        (
+            b"first\nsecond\n",
+            [second_mirror.as_slice(), END_RX].concat(),
+            [masked_echo.as_bytes(), PROMPT.as_bytes(), END_RX].concat(),
+        )
+    } else {
+        rig.device.release_block();
+        support::wait_until(
+            "C20a 兩筆斷線前已受理的輸入都送到 UART",
+            || rig.device.tx_since(tx_start) == b"first\rsecond\r",
+        );
+        let tx_mirror = [masked_echo.as_bytes(), b"first\rsecond\r".as_slice()].concat();
+        support::wait_until("C20a 兩筆 TX 已寫入 mirror", || {
+            mirror_bytes(&rig).get(marks.mirror..) == Some(tx_mirror.as_slice())
+        });
+        (
+            b"first\rsecond\r",
+            [tx_mirror.as_slice(), END_RX].concat(),
+            [masked_echo.as_bytes(), END_RX].concat(),
+        )
+    };
+    let agent_log_end = if line_buffer {
+        AgentLogEnd::DataLaneOnly
+    } else {
+        AgentLogEnd::EndsWith(b"R2F4-END\n")
+    };
+    let delta = close_sample(&rig, &route, &marks, END_RX, agent_log_end);
+
+    assert_eq!(
+        rig.device.tx_since(tx_start),
+        expected_tx,
+        "console detach 不得丟棄、重複或對調已受理的 backlog"
+    );
+    let expected_events = vec![
+        secret_mask.clone(),
+        FOLLOWING_PLAIN.to_string(),
+        END_MARK.to_string(),
+    ];
+    check_byte_sink("C20 WAL", &delta.wal_rx, &expected_rx, &secret_mask);
+    check_byte_sink("C20 mirror", &delta.mirror, &expected_mirror, &secret_mask);
+    check_event_sink(
+        "C20 EventEngine",
+        &delta.events,
+        &expected_events,
+        &secret_mask,
+    );
+    check_byte_sink("C20 console", &delta.console, &expected_rx, &secret_mask);
+    if line_buffer {
+        // line-buffer 的 human 命令在前景期間，RX 不寫入 agent log（既有語意）。
+        check_empty_byte_sink("C20b agent log", &delta.agent_log);
+    } else {
+        let expected_agent_log =
+            format!("{secret_mask}\n{FOLLOWING_PLAIN}\n{PROMPT}\n{END_MARK}\n");
+        check_byte_sink(
+            "C20a agent log",
+            &delta.agent_log,
+            expected_agent_log.as_bytes(),
+            &secret_mask,
+        );
+    }
+    // human 輸入沒有 command id，command.result_tail 在本列不適用；控制樣本已驗證該出口。
+}
+
+#[test]
+fn r2f4_bc16_raw_disconnect_backlog_survives_window_expiry() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_disconnect_backlog_case(false);
+}
+
+#[test]
+fn r2f4_bc16_line_buffer_disconnect_backlog_survives_window_expiry() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_disconnect_backlog_case(true);
+}
+
+/// C05f／C05g：正式 writer 設門檻、正式 reader 比門檻，兩邊都只看注入時鐘的單調時間。
+/// wall clock 與單調時間相差百年，且在行尾確認後再跳到另一端；門檻前的讀空不結算，單調時間過門檻後的
+/// 讀空才結算，之後的 RX 是明文。
+fn run_wall_skew_case(wall_at_build_us: i64, wall_after_line_us: i64) {
+    // 單調時間從 1000 秒起算：任何把 wall（或 0）當成單調時間的實作都會得到不同的門檻。
+    let rig = build_sink_rig_with_clock(FakeClock::at(1_000_000_000_000, wall_at_build_us));
+    let route = prepare_console_route(&rig, false);
+    release_initial_reader_barrier(&rig);
+    let span = open_password_window(&rig, &route);
+    let mono_before_jump = rig.service.clock.mono_ns();
+    rig.service.clock.set_wall_us(wall_after_line_us);
+    assert_eq!(
+        rig.service.clock.mono_ns(),
+        mono_before_jump,
+        "wall 跳動不改變單調時間"
+    );
+    let marks = sink_marks(&rig, &route);
+
+    // 門檻前：一次有效讀空之後窗口仍等待邊界（由 hold_reader_after_idle 斷言）。
+    let idle = hold_reader_after_idle(&rig, WINDOW_AWAIT_BOUNDARY);
+    span.assert_before_threshold(&rig, "wall 跳動後、單調時間仍在門檻前");
+
+    // 單調時間越過門檻；reader 停住期間沒有讀空，窗口不因時間本身結束。
+    rig.service.clock.advance(Duration::from_secs(6));
+    span.assert_after_threshold(&rig, "單調時間已過門檻");
+    assert_eq!(rig.rx.r2f4_human_state_for_test(), WINDOW_AWAIT_BOUNDARY);
+    idle.release();
+    support::wait_until(
+        "單調時間過門檻後，reader 的有效讀空結算窗口",
+        || rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED,
+    );
+
+    // 結算後的 RX 是明文；讀空結算本身沒有在任何出口留下內容。
+    let plain = b"Access granted\r\n";
+    rig.device.push_rx(plain);
+    let delta = close_sample(
+        &rig,
+        &route,
+        &marks,
+        END_RX,
+        AgentLogEnd::EndsWith(b"R2F4-END\n"),
+    );
+    let expected_rx = [plain.as_slice(), END_RX].concat();
+    check_unmasked_byte_sink("wall skew WAL", &delta.wal_rx, &expected_rx);
+    check_unmasked_byte_sink("wall skew mirror", &delta.mirror, &expected_rx);
+    check_unmasked_byte_sink("wall skew console", &delta.console, &expected_rx);
+    assert_exact(
+        "wall skew EventEngine",
+        &delta.events,
+        &[END_MARK.to_string()],
+    );
+    check_unmasked_byte_sink(
+        "wall skew agent log",
+        &delta.agent_log,
+        format!("Access granted\n\n{END_MARK}\n").as_bytes(),
+    );
+}
+
+const HUNDRED_YEARS_US: i64 = 100 * 365 * 24 * 60 * 60 * 1_000_000;
+
+#[test]
+fn r2f4_bc16_wall_ahead_then_behind_does_not_move_formal_writer_threshold() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_wall_skew_case(HUNDRED_YEARS_US, -HUNDRED_YEARS_US);
+}
+
+#[test]
+fn r2f4_bc16_wall_behind_then_ahead_does_not_move_formal_writer_threshold() {
+    let _test_lock = R2F4_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    run_wall_skew_case(-HUNDRED_YEARS_US, HUNDRED_YEARS_US);
+}
+
+// ---------------------------------------------------------------------------
+// oracle 自檢：比較用的 helper 對重複、缺漏、順序對調都必須失敗
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_events() {
+    let mask = "*".repeat(SECRET.len());
+    let expected = vec![
+        mask.clone(),
+        FOLLOWING_PLAIN.to_string(),
+        END_MARK.to_string(),
+    ];
+    assert!(exact_seq("event", &expected, &expected).is_ok());
+
+    // 重複：任一筆多出現一次，包含審查指出的 [遮罩, NEXT-PLAIN, NEXT-PLAIN]（重複在尾端或中間）。
+    for index in 0..expected.len() {
+        let mut duplicated = expected.clone();
+        duplicated.insert(index, expected[index].clone());
+        let error = exact_seq("event", &duplicated, &expected).expect_err("重複事件必須讓比較失敗");
+        assert!(
+            error.contains("actual 4 筆、expected 3 筆"),
+            "錯誤訊息要報出筆數：{error}"
+        );
+    }
+    let trailing_duplicate = vec![
+        mask.clone(),
+        FOLLOWING_PLAIN.to_string(),
+        FOLLOWING_PLAIN.to_string(),
+    ];
+    assert!(
+        exact_seq(
+            "event",
+            &trailing_duplicate,
+            &[mask.clone(), FOLLOWING_PLAIN.to_string()]
+        )
+        .is_err(),
+        "截在第一筆 NEXT-PLAIN 會漏掉的重複事件，精確比較必須抓到"
+    );
+
+    // 缺漏：任一筆不見。
+    for index in 0..expected.len() {
+        let mut missing = expected.clone();
+        missing.remove(index);
+        assert!(
+            exact_seq("event", &missing, &expected).is_err(),
+            "缺少第 {index} 筆必須讓比較失敗"
+        );
+    }
+    assert!(exact_seq::<String>("event", &[], &expected).is_err());
+
+    // 順序對調：任兩筆相鄰事件交換。
+    for index in 0..expected.len() - 1 {
+        let mut swapped = expected.clone();
+        swapped.swap(index, index + 1);
+        let error =
+            exact_seq("event", &swapped, &expected).expect_err("事件順序對調必須讓比較失敗");
+        assert!(
+            error.contains(&format!("第一個差異在第 {index} 筆")),
+            "錯誤訊息要報出第一個差異的位置：{error}"
+        );
+    }
+
+    // 內容被換成明文。
+    let leaked = vec![
+        SECRET.to_string(),
+        FOLLOWING_PLAIN.to_string(),
+        END_MARK.to_string(),
+    ];
+    assert!(exact_seq("event", &leaked, &expected).is_err());
+}
+
+#[test]
+fn r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_bytes() {
+    let mask = "*".repeat(SECRET.len());
+    let lines: [Vec<u8>; 3] = [
+        format!("{mask}\r\n").into_bytes(),
+        format!("{FOLLOWING_PLAIN}\r\n").into_bytes(),
+        END_RX.to_vec(),
+    ];
+    let expected = lines.concat();
+    assert!(exact_seq("bytes", &expected, &expected).is_ok());
+
+    for index in 0..lines.len() {
+        // 重複一行。
+        let mut duplicated = lines.to_vec();
+        duplicated.insert(index, lines[index].clone());
+        assert!(
+            exact_seq("bytes", &duplicated.concat(), &expected).is_err(),
+            "第 {index} 行重複必須讓比較失敗"
+        );
+        // 缺一行。
+        let mut missing = lines.to_vec();
+        missing.remove(index);
+        assert!(
+            exact_seq("bytes", &missing.concat(), &expected).is_err(),
+            "缺少第 {index} 行必須讓比較失敗"
+        );
+    }
+    for index in 0..lines.len() - 1 {
+        let mut swapped = lines.to_vec();
+        swapped.swap(index, index + 1);
+        assert!(
+            exact_seq("bytes", &swapped.concat(), &expected).is_err(),
+            "第 {index} 行與下一行對調必須讓比較失敗"
+        );
+    }
+    // 只比前綴切片會漏掉的尾端多餘內容。
+    let trailing = [expected.as_slice(), b"*"].concat();
+    assert!(exact_seq("bytes", &trailing, &expected).is_err());
+    // 單一 byte 的遮罩換成明文。
+    let mut one_plain = expected.clone();
+    one_plain[0] = SECRET.as_bytes()[0];
+    assert!(exact_seq("bytes", &one_plain, &expected).is_err());
+
+    // 逐出口自檢用的 helper 本身：對相同內容通過，且確實做了三種變形。
+    oracle_rejects_reordered_actual("bytes", &expected, &expected);
+    check_empty_byte_sink("empty", b"");
+}
+
+#[test]
+fn r2f4_bc16_oracle_audit_rejects_plaintext_missing_mask_and_missing_following_plain() {
+    let mask = "*".repeat(SECRET.len());
+    let good = format!("{mask}\r\n{FOLLOWING_PLAIN}\r\n");
+    assert!(audit_sink(&good, SECRET, &mask, FOLLOWING_PLAIN).is_ok());
+    assert_eq!(
+        audit_sink(&format!("{good}{SECRET}"), SECRET, &mask, FOLLOWING_PLAIN),
+        Err("出現 secret 明文".to_string())
+    );
+    assert_eq!(
+        audit_sink(
+            &format!("{FOLLOWING_PLAIN}\r\n"),
+            SECRET,
+            &mask,
+            FOLLOWING_PLAIN
+        ),
+        Err("缺少等長遮罩正例".to_string()),
+        "什麼都沒遮（或什麼都沒收到）不能通過"
+    );
+    assert_eq!(
+        audit_sink(&format!("{mask}\r\n"), SECRET, &mask, FOLLOWING_PLAIN),
+        Err("缺少下一段明文正例".to_string()),
+        "窗口沒有結束、下一段仍被遮住不能通過"
+    );
+    assert_eq!(
+        audit_sink("", SECRET, &mask, FOLLOWING_PLAIN),
+        Err("缺少等長遮罩正例".to_string()),
+        "空樣本不能通過"
+    );
+    oracle_rejects_plaintext_in_actual("audit", &good, &mask);
 }
