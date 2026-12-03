@@ -119,12 +119,17 @@ class _Decision:
 # 4. ``_register_product_failure``／``_register_safety_finding``：先入冊 FAIL 事件、再登記來源列，
 #    同一來源鍵只入冊一次、來源列只追加一次（結構規則二）。
 # 5. 上述原語使用的純函式：``_safe_type_name``、``_harness_code``、``_exception_label``、
-#    ``_system_exit_code``、``_append_finding``、``_append_unverified_safety``。
+#    ``_system_exit_code``、``_append_finding``、``_append_unverified_safety``、``_finding_kind``。
 #
 # 結構規則一：每個會處理 K／S 的 except，第一個敘述就呼叫 ``_record_interrupt`` 把原物件追加到原始中斷
 # 清單；``run_ab`` 最後重拋清單中最早的一個。原物件的事件若因入冊被打斷而沒有進 journal，共同出口
 # （``_backfill_interrupts``）依清單補上 ``kind="exception_backfill"`` 事件，接點、輪、側、attempt 用
 # 捕捉當下記下的值；補記事件另帶內部排序鍵（不公開），reducer 依原始發生順序而非補記的 seq 排序。
+#
+# 補登（2026-12-03 第 11 輪追認條件）：FAIL 事件入冊前被 K／S 打斷時，事後只以「依賴回傳後已保存、
+# 已核實」的來源補登，用保存的回傳值本身、不重跑外部呼叫；同一來源鍵最多入冊一次。由補登路徑新入冊
+# 的 FAIL 事件是 ``kind="finding_backfill"``（判定地位與 ``finding`` 相同，只用既有的公開鍵）；
+# 正常路徑仍是 ``finding``。補記與補登事件的 seq 是記錄順序，先後以 decision 的 winner_seq／reason_seq 為準。
 
 
 @dataclass
@@ -525,16 +530,24 @@ def _backfill_interrupts(state: _RunState) -> None:
         )
 
 
+def _finding_kind(backfill: bool) -> str:
+    """可信基底：FAIL 來源事件的 kind；補登路徑新入冊者為 finding_backfill，判定地位與 finding 相同。"""
+    return "finding_backfill" if backfill else "finding"
+
+
 def _register_product_failure(
     state: _RunState, row: Mapping[str, Any], *, point: str, round: int | None, side: str | None,
+    backfill: bool = False,
 ) -> bool:
-    """可信基底：結構規則二，先入冊 FAIL 事件、再登記 product_failures 來源列；重試／修補不重複。"""
+    """可信基底：結構規則二，先入冊 FAIL 事件、再登記 product_failures 來源列；重試／修補不重複。
+
+    ``backfill`` 由補登呼叫端傳入：只有來源鍵尚未入冊時才會新入冊，事件 kind 為 finding_backfill。"""
     key = ("product", row.get("side"), row.get("case"), row.get("source_ref"), row.get("round"))
     assert state.journal.registered_sources is not None
     emitted = False
     if key not in state.journal.registered_sources:
         _emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none",
-                        reason_use="finding", kind="finding", source_key=key)
+                        reason_use="finding", kind=_finding_kind(backfill), source_key=key)
         emitted = True
     _append_finding(state.product_failures, row)
     return emitted
@@ -542,15 +555,18 @@ def _register_product_failure(
 
 def _register_safety_finding(
     state: _RunState, token: str, *, report_ref: str | None, point: str, round: int, side: str | None,
+    backfill: bool = False,
 ) -> bool:
-    """可信基底：結構規則二，先入冊安全 FAIL 事件、再登記 safety_violations／safety_findings。"""
+    """可信基底：結構規則二，先入冊安全 FAIL 事件、再登記 safety_violations／safety_findings。
+
+    ``backfill`` 的意義同 ``_register_product_failure``。"""
     record = {"token": token, "round": round, "report_ref": report_ref}
     key = ("safety", token, round, report_ref)
     assert state.journal.registered_sources is not None
     emitted = False
     if key not in state.journal.registered_sources:
         _emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none",
-                        reason_use="finding", kind="finding", source_key=key)
+                        reason_use="finding", kind=_finding_kind(backfill), source_key=key)
         emitted = True
     if token not in state.safety_violations:
         state.safety_violations.append(token)
@@ -938,7 +954,8 @@ def run_ab(
                             else "HARNESS_SUITE_INFRA_ERROR", tuple(round_progress.notes or ()),
                         )
                     round_progress.result = round_result
-                    # 已取得的可信 diff／T7 列在入冊時被打斷：由已保存的來源補上 FAIL（不重跑外部呼叫）。
+                    # 已取得的可信 diff／T7 列在入冊時被打斷：由已保存的來源補登 FAIL（不重跑外部呼叫；
+                    # 新入冊者 kind=finding_backfill）。
                     try:
                         with _event_scope(round_number, None, "round.projection", 1):
                             _recover_round_sources(state, round_progress)
@@ -1394,9 +1411,10 @@ def _report_ref(report_dir: Path, out_dir: Path, fallback: str) -> str:
 
 
 def _record_diff_safety(
-    state: _RunState, diff: Any, round_number: int, report_refs: Mapping[str, str],
+    state: _RunState, diff: Any, round_number: int, report_refs: Mapping[str, str], *, backfill: bool = False,
 ) -> None:
-    """把 diff 已核實的安全來源立即入冊為 FAIL（與 T7 combine 讀取 safety_violations 的規則相同）。"""
+    """把 diff 已核實的安全來源立即入冊為 FAIL（與 T7 combine 讀取 safety_violations 的規則相同）。
+    呼叫端負責確認兩側身分都已驗證；``backfill`` 由補登路徑傳入。"""
     rows = diff.get("safety_violations") if isinstance(diff, Mapping) else None
     if not isinstance(rows, list):
         return
@@ -1406,11 +1424,11 @@ def _record_diff_safety(
         label = token.partition(":")[0]
         side = label if label in {"A", "B"} else None
         _register_safety_finding(state, token, report_ref=report_refs.get(side) if side is not None else None,
-                                 point="round.diff_l15", round=round_number, side=side)
+                                 point="round.diff_l15", round=round_number, side=side, backfill=backfill)
 
 
 def _register_t7_rows(
-    state: _RunState, rows: Any, round_number: int, report_refs: Mapping[str, str],
+    state: _RunState, rows: Any, round_number: int, report_refs: Mapping[str, str], *, backfill: bool = False,
 ) -> None:
     """T7 回傳的每一列都是判定成立的產品 FAIL，包括 source_refs.b 為 None 的 A 來源跨側差異
     （side="a"）。保留來源方向與該側報告位置；A 單側 suite FAIL 屬 diff 的 baseline_failures，
@@ -1421,17 +1439,19 @@ def _register_t7_rows(
         _register_product_failure(state, {
             **(row if isinstance(row, Mapping) else {"row": row}), "round": round_number,
             "report_ref": report_refs.get(label) if label is not None else None,
-        }, point="round.collect_product_failures", round=round_number, side=label)
+        }, point="round.collect_product_failures", round=round_number, side=label, backfill=backfill)
 
 
 def _recover_round_sources(state: _RunState, progress: "_RoundProgress") -> None:
-    """輪比較結束（含被打斷）後，以已保存的可信 diff／T7 列補登尚未入冊的 FAIL；不重跑外部呼叫。"""
+    """輪比較結束（含被打斷）後，以已保存的可信 diff／T7 列補登尚未入冊的 FAIL；不重跑外部呼叫。
+
+    只補登已核實的來源：兩側身分都已驗證（I7）。已入冊的來源鍵跳過，新入冊者 kind=finding_backfill。"""
     if not progress.both_verified or progress.report_refs is None:
         return
     if progress.diff is not None:
-        _record_diff_safety(state, progress.diff, progress.round, progress.report_refs)
+        _record_diff_safety(state, progress.diff, progress.round, progress.report_refs, backfill=True)
     if progress.t7_rows is not None:
-        _register_t7_rows(state, progress.t7_rows, progress.round, progress.report_refs)
+        _register_t7_rows(state, progress.t7_rows, progress.round, progress.report_refs, backfill=True)
 
 
 def _round_error_result(progress: _RoundProgress, state: _RunState, diff: dict | None) -> RoundResult:
@@ -1732,12 +1752,13 @@ def _run_side(
                 general_reason="HARNESS_COMPARATOR_ERROR", general_stop="none",
                 reason_use="round_abort" if non_general else "run_only", side_progress=progress,
             )
-        # 已取得的可信來源在入冊時被打斷：由已保存的結果補登（同一來源不重複入冊），不重跑外部呼叫。
+        # 已取得的可信來源在入冊時被打斷：由已保存的結果補登（同一來源不重複入冊；新入冊者
+        # kind=finding_backfill），不重跑外部呼叫；身分未驗證時仍只保留為未驗證診斷。
         if progress.found is not None and not progress.findings_registered:
             try:
                 with _event_scope(round_number, label, "side.collect_findings_projection", 1):
                     _register_side_findings(state, progress, progress.found,
-                                            progress.findings_report_ref or "")
+                                            progress.findings_report_ref or "", backfill=True)
             except BaseException as exc:  # noqa: BLE001 - 補登失敗入冊後仍收尾
                 _record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)
                 _emit_exception(
@@ -1922,8 +1943,11 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
 
 def _register_side_findings(
     state: _RunState, progress: _SideProgress, found: Mapping[str, Any], report_ref: str,
+    *, backfill: bool = False,
 ) -> None:
-    """把單側收集的結果登記進 journal 與報告清單；可重入（同一來源不重複入冊），供修補重做。"""
+    """把單側收集的結果登記進 journal 與報告清單；可重入（同一來源不重複入冊），供修補重做。
+
+    ``backfill`` 由補登呼叫端傳入；補登與正常路徑同樣先檢查身分是否已驗證，未驗證的來源不補登成 FAIL。"""
     if not progress.identity_verified:
         why = "suite artifact identity was not verified"
         for row in [*found["failures"], *found["unverified_failures"]]:
@@ -1939,7 +1963,7 @@ def _register_side_findings(
         if progress.label == "B":
             # 結構規則二：先入冊 FAIL 事件，再登記來源列。
             _register_product_failure(state, row, point="side.collect_findings", round=progress.round,
-                                      side=progress.label)
+                                      side=progress.label, backfill=backfill)
         else:
             # A 單側 FAIL 是 baseline，不產生產品 FAIL 候選。
             _append_finding(state.baseline_failures, row)
@@ -1947,7 +1971,7 @@ def _register_side_findings(
         _append_finding(state.unverified_failures, row)
     for token in found["safety_violations"]:
         _register_safety_finding(state, token, report_ref=report_ref, point="side.collect_findings",
-                                 round=progress.round, side=progress.label)
+                                 round=progress.round, side=progress.label, backfill=backfill)
     progress.findings_collected = True
     progress.findings_registered = True
 

@@ -6052,11 +6052,21 @@ def _xbackfill(kind, point, *, r=None, s=None, attempt=1, order):
     return row
 
 
+_FINDING_KINDS = {"finding", "finding_backfill"}
+
+
+def _fail_source_events(report):
+    """FAIL 來源事件：正常入冊（finding）與補登路徑新入冊（finding_backfill），判定地位相同。"""
+    return [event for event in report["events"] if event["verdict"] == "FAIL" and event["kind"] in _FINDING_KINDS]
+
+
 def _assert_sources_backed_by_fail_events(report):
-    """報告自洽：product_failures／safety_findings 有來源列時，events 必須有對應的 FAIL finding。"""
-    findings = [event for event in report["events"] if event["verdict"] == "FAIL" and event["kind"] == "finding"]
+    """報告自洽：每個來源（product_failures 一列、safety_findings 一列）恰好一筆 FAIL 來源事件
+    （finding 或 finding_backfill），不缺、不重複。回傳這些事件，供呼叫端再斷言 kind。"""
+    findings = _fail_source_events(report)
     sources = len(report["product_failures"]) + len(report["safety_findings"])
-    assert len(findings) >= sources, (sources, findings)
+    assert len(findings) == sources, (sources, findings)
+    return findings
 
 
 def _r11_01_env(tmp_path, monkeypatch, scenario):
@@ -6091,6 +6101,30 @@ _R11_01_POINTS = {
     "t7-b": ("round.collect_product_failures", "B", "round.collect_product_failures"),
 }
 
+# 第 11 輪追認條件 (a)：各情境實際提供來源的外部依賴（補登用保存的回傳值，不得重跑）。
+_R11_01_DEPENDENCY = {
+    "side-product": (ab_diff, "collect_side_findings"),
+    "side-safety": (ab_diff, "collect_side_findings"),
+    "diff-safety": (ab_diff, "diff_l15"),
+    "a-cross": (ab_verdict, "collect_product_failures"),
+    "t7-b": (ab_verdict, "collect_product_failures"),
+}
+
+
+def _spy_r11_01_dependency(monkeypatch, scenario):
+    """計數情境依賴的外部呼叫（單側收集只計 B 側第 1 輪）；不改變回傳值與例外。"""
+    module, name = _R11_01_DEPENDENCY[scenario]
+    original = getattr(module, name)
+    calls = []
+
+    def spy(*args, **kwargs):
+        if name != "collect_side_findings" or (kwargs.get("side"), kwargs.get("round")) == ("b", 1):
+            calls.append(name)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, spy)
+    return calls
+
 
 def _r11_01_rows(scenario, timing, kind):
     point, side, catcher = _R11_01_POINTS[scenario]
@@ -6098,6 +6132,9 @@ def _r11_01_rows(scenario, timing, kind):
     if scenario in {"diff-safety", "t7-b"}:
         rows += [_xcollect(G, "B", attempt=1), _xcollect(G, "B", attempt=2)]
     finding = _xfind(point, side)
+    if timing == "before":
+        # 第 11 輪追認條件：入冊前被打斷的來源由補登路徑新入冊，kind=finding_backfill（c8fd9fcb 為 finding）。
+        finding["kind"] = "finding_backfill"
     catcher_side = "B" if catcher.startswith("side.") else None
     if catcher == "round.projection":
         fault = _xf(kind, catcher, "HARNESS_SUITE_INFRA_ERROR", "block_sides", "run_only", r=1)
@@ -6121,21 +6158,35 @@ def test_r11_01_trusted_source_survives_interrupt_around_fail_registration(
     （after）收到 K／S。原物件先進原始中斷清單；修補流程由已保存的來源補登，同一來源不重複入冊；
     最終依 I5b 為 FAIL，reason 是該中斷（K→ABORTED、S→SUITE_INFRA_ERROR）；重拋原物件；報告寫出且自洽。
     五個情境：單側產品 FAIL、單側 safety、diff safety、A 側跨側差異、比較區 T7 列（B）。
+
+    入冊前（timing=before）10 格，第 11 輪追認條件 (a)：補登用保存的回傳值本身，情境的外部依賴
+    （collect_side_findings／diff_l15／collect_product_failures）恰呼叫 1 次；補登的 FAIL 事件
+    kind=finding_backfill；每個來源恰好一筆 FAIL 事件；重拋的是原始 K／S。
+
+    入冊後（timing=after）10 格，第 11 輪追認條件 (b)：回歸防護（修前已綠）；敏感度證據為變異
+    helper-source-before-event（由 test_r11_01_double_interrupt_keeps_report_consistent 抓到，這 10 格
+    本身不抓）。每個來源恰好一筆 FAIL 事件且 kind=finding、沒有 finding_backfill；外部依賴恰呼叫 1 次；
+    重拋的是原始 K／S。
     """
     env = _r11_01_env(tmp_path, monkeypatch, scenario)
     point, side, _catcher = _R11_01_POINTS[scenario]
     injected, _type = _differential_exception(kind)
+    calls = _spy_r11_01_dependency(monkeypatch, scenario)
     state = _inject_t6_fault(monkeypatch, "emit" if timing == "before" else "emit_after", point, injected,
                              round_number=1, side_label=side)
     captured = _capture_run_state(monkeypatch)
     created, _released, cleaned = _install_cleanup_spies(monkeypatch)
-    _run_expecting(tmp_path, env, injected)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
     assert state["injected"]
+    assert calls == [_R11_01_DEPENDENCY[scenario][1]], calls
     report = _read_out_report(tmp_path)
     expected = _assert_public_events_match_oracle(report, _oracle_rows(_r11_01_rows(scenario, timing, kind)), _ONE)
     assert expected[:2] == ("FAIL", "HARNESS_ABORTED" if kind == K else "HARNESS_SUITE_INFRA_ERROR")
-    assert report["product_failures"] or report["safety_findings"]
-    _assert_sources_backed_by_fail_events(report)
+    findings = _assert_sources_backed_by_fail_events(report)
+    assert [event["kind"] for event in findings] == ["finding_backfill" if timing == "before" else "finding"]
+    assert [(event["point"], event["side"]) for event in findings] == [(point, side)]
     _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
 
 
@@ -6278,6 +6329,200 @@ def test_model_outside_safety_net_general_error_in_trusted_base_never_passes(
     assert (tmp_path / "out" / "ab-report.json").is_file()
     assert result.verdict != "PASS"
     assert _read_out_report(tmp_path)["verdict"] != "PASS"
+
+
+# ---- 第 11 輪追認條件（2026-12-03「T6-1 第 11 輪追認條件」）：未驗證來源、內部鍵、已知限制界線 ----
+
+
+@pytest.mark.parametrize("kind", [K, S])
+def test_r11_ratified_unverified_side_source_is_not_backfilled(tmp_path, monkeypatch, kind):
+    """第 11 輪追認條件 (c) 單側：身分未驗證的 B 在登記未驗證安全來源列時被 K／S 打斷。
+
+    補登路徑確實走到（以 backfill=True 重做登記，且當時身分未驗證），但補登與正常路徑一樣先檢查身分：
+    沒有任何 finding／finding_backfill FAIL 事件；已保存的未驗證安全來源列仍是 status="unverified"、
+    沒有升格；重拋原始 K／S。敏感度證據：變異 recovery-ignores-verified。
+    """
+    env = _env(tmp_path)
+    case_id = env.m.case_ids[0]
+    env.functest.set(case_id, side="B", invariants=(("zero_tx_on_reject", "FAIL"),))
+    _value_at(monkeypatch, suites, "verify_run_identity", (1, "B", "side.verify_identity", 1),
+              lambda *_a, **_k: ["synthetic identity mismatch"])
+    injected, _type = _differential_exception(kind)
+    original_append = ab_runner._append_unverified_safety
+    appends = []
+
+    def append_unverified(*args, **kwargs):
+        appends.append(kwargs.get("side_label"))
+        if len(appends) == 1:
+            raise injected
+        return original_append(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_append_unverified_safety", append_unverified)
+    original_register = ab_runner._register_side_findings
+    registrations = []
+
+    def register(state, progress, found, report_ref, *, backfill=False):
+        registrations.append((progress.label, backfill, progress.identity_verified))
+        return original_register(state, progress, found, report_ref, backfill=backfill)
+
+    monkeypatch.setattr(ab_runner, "_register_side_findings", register)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    assert appends[0] == "B"
+    assert ("B", True, False) in registrations, registrations
+    report = _read_out_report(tmp_path)
+    assert _fail_source_events(report) == []
+    assert not any(event["kind"] in _FINDING_KINDS for event in report["events"])
+    assert (report["product_failures"], report["safety_violations"], report["safety_findings"]) == ([], [], [])
+    token = f"B:{case_id}:zero_tx_on_reject"
+    rows = [row for row in report["unverified_failures"] if row.get("token") == token]
+    assert len(rows) == 1
+    assert (rows[0]["status"], rows[0]["kind"], rows[0]["side"], rows[0]["round"]) == (
+        "unverified", "safety_violation", "b", 1)
+    assert report["verdict"] != "FAIL"
+
+
+@pytest.mark.parametrize("kind", [K, S])
+def test_r11_ratified_unverified_comparison_source_is_not_backfilled(tmp_path, monkeypatch, kind):
+    """第 11 輪追認條件 (c) 比較區：both_verified 不成立時被 K／S 打斷。
+
+    正常流程中比較區只在兩側都通過身分驗證後才進入，_recover_round_sources 的 both_verified 檢查是
+    防禦性的；本格把傳入比較區的 B SideResult 改成 identity_verified=False 構造此狀態（模型外的不一致
+    狀態，只用來確認補登判斷）。B 的單側收集兩次都失敗（G），diff 的安全來源只在比較區出現；K／S 在
+    round.combine 的判定入冊時到達。補登判斷確實走到（看見已保存的 diff 安全來源且 both_verified 為
+    False），但不補登成 FAIL；重拋原始 K／S。敏感度證據：變異 recovery-ignores-verified。
+    """
+    env = _r11_01_env(tmp_path, monkeypatch, "diff-safety")
+    injected, _type = _differential_exception(kind)
+    original_compare = ab_runner._compare_round
+
+    def compare(manifest, progress, sides, *args, **kwargs):
+        sides = [replace(side, identity_verified=False) if side.label == "B" else side for side in sides]
+        return original_compare(manifest, progress, sides, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_compare_round", compare)
+    original_recover = ab_runner._recover_round_sources
+    recoveries = []
+
+    def recover(state, progress):
+        diff = progress.diff if isinstance(progress.diff, dict) else {}
+        recoveries.append((progress.both_verified, bool(diff.get("safety_violations"))))
+        return original_recover(state, progress)
+
+    monkeypatch.setattr(ab_runner, "_recover_round_sources", recover)
+    state = _inject_t6_fault(monkeypatch, "emit", "round.combine", injected, round_number=1)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    assert state["injected"]
+    assert recoveries == [(False, True)], recoveries
+    report = _read_out_report(tmp_path)
+    assert _fail_source_events(report) == []
+    assert not any(event["kind"] in _FINDING_KINDS for event in report["events"])
+    assert (report["product_failures"], report["safety_violations"], report["safety_findings"]) == ([], [], [])
+    assert report["verdict"] != "FAIL"
+
+
+_Q5_EVENT_KEYS = {"seq", "kind", "point", "round", "side", "attempt", "verdict", "reason_code", "stop",
+                  "cause_seq", "exception_type", "exit_code"}
+
+
+def test_r11_ratified_report_events_have_no_internal_keys(tmp_path, monkeypatch):
+    """第 11 輪追認條件 (d)：同一份報告同時有 exception_backfill 與 finding_backfill 事件時，讀回序列化後的
+    ab-report.json 原文：不含 _order、_reason_use，也沒有任何以 _ 開頭的事件鍵；每個事件的鍵都是 Q5
+    允許鍵的子集。補記與補登事件的 seq 是記錄順序，先後由 decision 的 winner_seq／reason_seq 表達。
+
+    情境：B 的 FAIL 事件入冊前收到 K0（補登為 finding_backfill）；之後 B 收尾段的釋放觀測收到 K1，
+    K1 的入冊又被 K2 打斷（共同出口補記 K1 為 exception_backfill）。重拋最早的 K0。
+    """
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    first = KeyboardInterrupt(_SECRET_MESSAGE)
+    finish = KeyboardInterrupt("finish interrupt")
+    nested = KeyboardInterrupt("nested interrupt")
+    _inject_t6_fault(monkeypatch, "emit", "side.collect_findings", first, round_number=1, side_label="B")
+    _inject_t6_fault(monkeypatch, "observation", "side.release_result", finish, round_number=1, side_label="B")
+    _inject_t6_fault(monkeypatch, "record", "side.finish_owned", nested, round_number=1, side_label="B")
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is first
+    text = (tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8")
+    _assert_report_has_no_exception_text(text)
+    assert '"_order"' not in text and '"_reason_use"' not in text
+    report = json.loads(text)
+    kinds = [event["kind"] for event in report["events"]]
+    assert kinds.count("finding_backfill") == 1 and kinds.count("exception_backfill") == 1, kinds
+    for event in report["events"]:
+        assert not any(key.startswith("_") for key in event), event
+        assert set(event) <= _Q5_EVENT_KEYS, event
+    assert set(report["decision"]) == {"verdict", "reason_code", "winner_seq", "reason_seq"}
+    assert (report["verdict"], report["reason_code"]) == ("FAIL", "HARNESS_ABORTED")
+
+
+def _r11_boundary_original(monkeypatch, env, where, original):
+    """在代表性的 except 安排「原本被捕捉的例外」；回傳 _record_interrupt 會在哪個接點收到 K′。"""
+    if where == "dependency-boundary":
+        _inject_exception_at(monkeypatch, env, "dut.verify_clean", original, round_number=1, side_label="B")
+        return "side.verify_clean"
+    if where == "finish-owned":
+        _inject_t6_fault(monkeypatch, "observation", "side.release_result", original, round_number=1,
+                         side_label="A")
+        return "side.finish_owned"
+    if where == "comparison":
+        _inject_t6_fault(monkeypatch, "emit", "round.combine", original, round_number=1)
+        return "round.projection"
+    if where == "report-catch":
+        _inject_exception_at(monkeypatch, env, "report.build", original)
+        return "run.report_build"
+    if where == "common-exit-guard":
+        _inject_t6_fault(monkeypatch, "entry", "run.round_results_projection", original)
+        return "run.common_exit"
+    raise AssertionError(where)
+
+
+@pytest.mark.parametrize("original_kind", [G, K])
+@pytest.mark.parametrize("where", ["dependency-boundary", "finish-owned", "comparison", "report-catch",
+                                   "common-exit-guard"])
+def test_r11_ratified_known_limit_boundary_never_passes(tmp_path, monkeypatch, where, original_kind):
+    """§3.9 已知限制的界線：原物件遺失，但最終不得為 PASS（第 11 輪追認條件 (e)）。
+
+    在代表性的 except（依賴邊界、收尾段、比較區、報告 catch、共同出口 guard）先安排一個被捕捉的例外，
+    再讓 K′ 在該 except 的第一個敘述到達（_record_interrupt 本身收到 K′，等同 K′ 在記錄原物件之前到達）。
+    原本被捕捉的物件因此遺失（不在原始中斷清單，也沒有事件），這是已知的。斷言：run_ab 拋出非一般例外
+    （K′）；沒有回傳值（沒有 PASS 結果回到呼叫端）；若有寫出報告，報告不是 PASS。
+    報告 catch 取寫入前的 report.build。報告已原子寫入之後才被捕捉的中斷（例如 atomic_write_text 完成
+    rename 之後）若再遇上 K′，磁碟上會留下先前寫出的報告（可能是 PASS），但 run_ab 仍拋 K′、沒有回傳值；
+    這與 K 在最後一次寫入之後、任何 except 之外到達同屬一類，已列待決事項，不在本測試內。
+    """
+    env = _env(tmp_path)
+    original, _type = _differential_exception(original_kind)
+    late = KeyboardInterrupt("late interrupt at first statement")
+    point = _r11_boundary_original(monkeypatch, env, where, original)
+    record_original = ab_runner._record_interrupt
+    hit = {"exc": None}
+
+    def record_interrupt(state, exc, event_point, *args, **kwargs):
+        if event_point == point and hit["exc"] is None:
+            hit["exc"] = exc
+            raise late
+        return record_original(state, exc, event_point, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_record_interrupt", record_interrupt)
+    captured = _capture_run_state(monkeypatch)
+    outcome = {}
+    with pytest.raises(BaseException) as excinfo:
+        outcome["result"] = _run(tmp_path, env)
+    assert hit["exc"] is original
+    assert not isinstance(excinfo.value, Exception)
+    assert excinfo.value is late
+    assert "result" not in outcome
+    journal = captured["state"].journal
+    assert not any(item[0] is original for item in journal.interrupts)
+    assert not any(exc is original for _seq, exc in journal.non_general)
+    report_path = tmp_path / "out" / "ab-report.json"
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["verdict"] != "PASS" and report["decision"]["verdict"] != "PASS"
 
 
 # ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
