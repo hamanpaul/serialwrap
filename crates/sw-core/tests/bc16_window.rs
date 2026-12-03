@@ -1600,3 +1600,62 @@ fn r2f4_bc16_unmatched_prompt_candidate_storage_is_bounded() {
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
     stop(&mut rig);
 }
+
+/// C12c：read 開始於輸入行尾確認之前；行尾確認設定門檻之後，這次 read 才回傳空結果。
+/// 舊 read 的空結果不得結算剛設定的門檻；下一次 read 的有效讀空才結算。
+#[test]
+fn r2f4_bc16_idle_read_started_before_line_finish_cannot_settle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(harness.clock.mono_ns(), None, true, 0);
+    let mut rig = reader_rig(&harness);
+    start(&rig); // 這次 read 開始時輸入仍開啟，尚未有門檻。
+
+    // 正式的行尾完成函式：設定門檻 D＝現在＋5 秒。
+    harness
+        .rx
+        .r2f4_finish_human_line_for_test(harness.clock.mono_ns());
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    harness.clock.advance(Duration::from_secs(6));
+
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("門檻已過後，行尾確認前就開始的 read 才回傳空結果");
+    wait_next_read(&rig, "舊 read 的空結果處理完，reader 進入下一次 read");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "行尾確認前就開始的 read，其空結果不結算之後才設定的門檻"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("舊空結果之後的資料仍須遮罩");
+    assert_eq!(next_rx(&rig), b"***");
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("行尾確認後才開始的 read 回傳空結果");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理新 read 的空結果");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_CLOSED,
+        "行尾確認後才開始的 read，其有效讀空結算窗口"
+    );
+    rig.steps
+        .send(ReadStep::Bytes(b"A".to_vec()))
+        .expect("結算後的資料為明文");
+    assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(rx_window(&harness, rx_start), b"***A");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec(), b"A".to_vec()]);
+    stop(&mut rig);
+}
