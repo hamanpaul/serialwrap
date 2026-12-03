@@ -23,8 +23,8 @@ use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
-    CompletionDecision, CompletionEvaluator, CompletionHumanContext,
-    Evaluation as CompletionEvaluation,
+    CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionMethod,
+    DecisionReason, Evaluation as CompletionEvaluation,
 };
 use crate::file_transfer::{
     pull_file, push_file, OpTransferPort, PullParams, PushParams, RejectReason, StdLocalFiles,
@@ -39,7 +39,7 @@ use crate::uart_bridge::{
     RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome, WaitOutcome,
 };
 use crate::tx_writer::SecretTx;
-use crate::wal::{WalAppendReq, WalWriter};
+use crate::wal::{WalAppend, WalAppendReq, WalWriter};
 
 /// 前景 op 的種類（`Effect::StartOp` 內容）。
 pub enum OpSpec {
@@ -1952,20 +1952,137 @@ fn char_prefix(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 
+/// 寫出前檢查 `CompletionDecision` 與快照座標之跨欄位與規則不變式（V051-5e51be4-4）。
+fn validate_command_prompt_decision_invariants(
+    rx_from: u64,
+    rx_through: u64,
+    wal_after_seq: u64,
+    wal_through_seq: u64,
+    decision: &CompletionDecision,
+) -> Result<(), String> {
+    if rx_from > rx_through {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：rx_from ({rx_from}) > rx_through ({rx_through})"
+        ));
+    }
+    if wal_after_seq > wal_through_seq {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：wal_after_seq ({wal_after_seq}) > wal_through_seq ({wal_through_seq})"
+        ));
+    }
+    if decision.candidate_start > decision.candidate_end {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：candidate_start ({}) > candidate_end ({})",
+            decision.candidate_start, decision.candidate_end
+        ));
+    }
+    if let Some(cut) = decision.cut_start {
+        if cut != decision.candidate_start {
+            return Err(format!(
+                "command_prompt_decision 跨欄位不變式違規：cut_start ({cut}) != candidate_start ({})",
+                decision.candidate_start
+            ));
+        }
+    }
+    let has_tx_assumed = decision
+        .reasons
+        .contains(&DecisionReason::TxBoundaryEchoAssumed);
+    let has_unknown_origin = decision.reasons.contains(&DecisionReason::UnknownOrigin);
+    if has_tx_assumed {
+        if decision.method == DecisionMethod::MutualEcho {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 mutual_echo 並存"
+                    .to_string(),
+            );
+        }
+        if has_unknown_origin {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 unknown_origin 並存"
+                    .to_string(),
+            );
+        }
+        if !decision.heuristic || decision.boundary_proven {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"
+                    .to_string(),
+            );
+        }
+    }
+    if decision.method == DecisionMethod::RegexTail
+        && (!decision.heuristic || decision.boundary_proven || decision.reasons.is_empty())
+    {
+        return Err(
+            "command_prompt_decision 規則違規：regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"
+                .to_string(),
+        );
+    }
+    if decision.method == DecisionMethod::MutualEcho && decision.heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：mutual_echo 的 heuristic 必須為 false".to_string(),
+        );
+    }
+    if decision.method == DecisionMethod::ExactLiteral && !has_tx_assumed && decision.heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：未含 tx_boundary_echo_assumed 之 exact_literal 的 heuristic 必須為 false"
+                .to_string(),
+        );
+    }
+    if decision.boundary_proven && (decision.heuristic || !decision.reasons.is_empty()) {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=true 時 heuristic 必須為 false 且 reasons 必須為空"
+                .to_string(),
+        );
+    }
+    if !decision.boundary_proven && decision.reasons.is_empty() {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=false 時 reasons 不得為空"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// BC-22 h2（設計 §3.11）：在有效完成快照線性化採用後、釋放 gate／RX 鎖且結果發布前寫一次
-/// `command_prompt_decision` WAL META；絕不存 prompt 原文、stdout、命令原文或秘密，失敗沿既有
-/// WAL 健康／loss 機制 best-effort 回報。
+/// `command_prompt_decision` WAL META；寫出前先檢查跨欄位不變式，違規時拒絕寫入並透過既有
+/// WAL 健康／loss 機制回報，絕不存 prompt 原文、stdout、命令原文或秘密。
 fn append_command_prompt_decision_meta(
     ctx: &OpCtx,
     cmd_id: &str,
     capture_start_wal_seq: u64,
     snapshot: &RxSnapshot,
     decision: &CompletionDecision,
-) {
+) -> WalAppend {
+    append_command_prompt_decision_meta_to_wal(
+        &ctx.wal,
+        &ctx.com,
+        cmd_id,
+        capture_start_wal_seq,
+        snapshot,
+        decision,
+    )
+}
+
+fn append_command_prompt_decision_meta_to_wal(
+    wal: &WalWriter,
+    com: &str,
+    cmd_id: &str,
+    capture_start_wal_seq: u64,
+    snapshot: &RxSnapshot,
+    decision: &CompletionDecision,
+) -> WalAppend {
     let rx_from = snapshot.base;
     let rx_through = rx_from.saturating_add(snapshot.text.chars().count() as u64);
     let wal_after_seq = capture_start_wal_seq;
     let wal_through_seq = snapshot.last_wal_seq.max(wal_after_seq);
+    if let Err(reason) = validate_command_prompt_decision_invariants(
+        rx_from,
+        rx_through,
+        wal_after_seq,
+        wal_through_seq,
+        decision,
+    ) {
+        return wal.record_validation_failure(&reason);
+    }
     let reasons = decision
         .reasons
         .iter()
@@ -1995,17 +2112,116 @@ fn append_command_prompt_decision_meta(
             .unwrap_or(PyValue::Null),
     );
     meta.insert("partial", PyValue::Bool(decision.partial));
-    let _ = ctx.wal.append(WalAppendReq {
-        com: &ctx.com,
+    wal.append(WalAppendReq {
+        com,
         dir: "META",
         source: "system",
         payload: b"",
         cmd_id: Some(cmd_id),
         loss_flag: false,
         meta: Some(meta),
-    });
+    })
 }
 
 fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::WalConfig;
+    use std::path::PathBuf;
+    use sw_pal::fakes::{FakeClock, FakeWalFs};
+    use sw_pal::WalFs;
+
+    /// V051-5e51be4-4：產品寫出 `command_prompt_decision` META 前須檢查跨欄位關係；
+    /// 違反（如 candidate_start=30, candidate_end=50, cut_start=31）時不得寫出錯誤記號，
+    /// 並沿既有 WAL 健康與 loss 機制回報。
+    #[test]
+    fn bc22_decision_meta_rejects_mismatched_cut_start_and_surfaces_health() {
+        let fs = FakeWalFs::new();
+        let clock: Arc<dyn Clock> = FakeClock::new();
+        let wal = WalWriter::open(
+            WalConfig {
+                dir: PathBuf::from("/wal"),
+                rotate_bytes: 1 << 20,
+            },
+            fs.clone(),
+            clock,
+        );
+        let rx_ok = wal.append(WalAppendReq {
+            com: "COM0",
+            dir: "RX",
+            source: "device",
+            payload: b"cd /new\r\nroot@t:/new# ",
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        });
+        assert!(rx_ok.ok);
+        let seq_before = wal.current_seq();
+
+        let rx = RxShared::new(4096, 0);
+        let snapshot = rx.snapshot_from(0);
+        let bad_decision = CompletionDecision {
+            method: DecisionMethod::RegexTail,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::PromptChanged],
+            candidate_start: 30,
+            candidate_end: 50,
+            cut_start: Some(31),
+            partial: false,
+        };
+        let rejected = append_command_prompt_decision_meta_to_wal(
+            &wal,
+            "COM0",
+            "cmd-bad-cut",
+            0,
+            &snapshot,
+            &bad_decision,
+        );
+        assert!(!rejected.ok && rejected.loss_flag, "{rejected:?}");
+        assert_eq!(wal.current_seq(), seq_before, "違規 META 不得推進 seq");
+        let wal_text = String::from_utf8(
+            fs.read_all(std::path::Path::new("/wal/raw.wal.ndjson"))
+                .expect("read wal")
+                .expect("wal exists"),
+        )
+        .expect("utf8");
+        assert!(
+            !wal_text.contains("command_prompt_decision"),
+            "違規 META 不得落盤：{wal_text}"
+        );
+        let health = wal.health();
+        assert!(!health.healthy);
+        assert_eq!(health.unhealthy_reason, Some("write_failed"));
+        assert_eq!(health.write_failures, 1);
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cut_start"),
+            "{:?}",
+            health.last_write_error
+        );
+
+        // 正例：cut_start == Some(candidate_start) 與 cut_start == None 皆正常寫入
+        let good_decision = CompletionDecision {
+            cut_start: Some(30),
+            ..bad_decision
+        };
+        let written = append_command_prompt_decision_meta_to_wal(
+            &wal,
+            "COM0",
+            "cmd-good-cut",
+            0,
+            &snapshot,
+            &good_decision,
+        );
+        assert!(written.ok && !written.loss_flag, "{written:?}");
+        assert_eq!(wal.current_seq(), seq_before + 1);
+    }
 }

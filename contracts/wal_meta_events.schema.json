@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 9,
+  "x-catalog-revision": 10,
   "type": "object",
   "oneOf": [
     {
@@ -458,7 +458,7 @@
         },
         "heuristic": {
           "type": "boolean",
-          "description": "是否為啟發式完成（method == regex_tail 時為 true）"
+          "description": "是否為啟發式完成（method == regex_tail 或 reasons 含 tx_boundary_echo_assumed 時為 true）"
         },
         "boundary_proven": {
           "type": "boolean",
@@ -474,11 +474,12 @@
               "prompt_changed",
               "symbol_suffix",
               "inline_match",
+              "tx_boundary_echo_assumed",
               "unknown_origin",
               "rx_trimmed"
             ]
           },
-          "description": "啟發式或邊界未證明原因列舉（不重複）；boundary_proven=true 時為空陣列"
+          "description": "啟發式或邊界未證明原因列舉（不重複）；boundary_proven=true 時為空陣列；實際採用 TX 邊界 echo 假設剝除首行時記 tx_boundary_echo_assumed，與 mutual_echo 及 unknown_origin 互斥"
         },
         "epoch": {
           "type": "integer",
@@ -534,7 +535,8 @@
             "null"
           ],
           "minimum": 0,
-          "description": "clean_text(&snapshot.text) 座標系內之裁切起點；保留尾行時為 null，裁切時等於 candidate_start"
+          "x-constraint": "cut_start == null || cut_start == candidate_start",
+          "description": "clean_text(&snapshot.text) 座標系內之裁切起點；保留尾行時為 null，裁切時等於 candidate_start（跨欄位相等由產品寫出前檢查與契約測試保證）"
         },
         "partial": {
           "type": "boolean",
@@ -570,15 +572,103 @@
         {
           "if": {
             "properties": {
+              "reasons": {
+                "contains": {
+                  "const": "tx_boundary_echo_assumed"
+                }
+              }
+            },
+            "required": [
+              "reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": true
+              },
+              "boundary_proven": {
+                "const": false
+              },
               "method": {
                 "enum": [
                   "exact_literal",
-                  "mutual_echo"
+                  "regex_tail"
                 ]
+              }
+            },
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "const": "unknown_origin"
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "mutual_echo"
               }
             },
             "required": [
               "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": false
+              }
+            },
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "const": "tx_boundary_echo_assumed"
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "method": {
+                    "const": "exact_literal"
+                  }
+                },
+                "required": [
+                  "method"
+                ]
+              },
+              {
+                "not": {
+                  "properties": {
+                    "reasons": {
+                      "contains": {
+                        "const": "tx_boundary_echo_assumed"
+                      }
+                    }
+                  },
+                  "required": [
+                    "reasons"
+                  ]
+                }
+              }
             ]
           },
           "then": {
@@ -607,6 +697,25 @@
               },
               "reasons": {
                 "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "boundary_proven": {
+                "const": false
+              }
+            },
+            "required": [
+              "boundary_proven"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "minItems": 1
               }
             }
           }

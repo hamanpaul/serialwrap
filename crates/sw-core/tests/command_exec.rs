@@ -1954,11 +1954,15 @@ fn bc22_daily_assert_actor_vector_in_mode(
     }
     let ready_prompt_str = String::from_utf8_lossy(ready_prompt);
     let mut forbidden_tokens = Vec::new();
-    if command.len() >= 5 {
+    // 排除與 schema 固定鍵名／列舉字串重名的短 token（例如 U-Boot 命令 "version" 撞 JSON 鍵 "version"）
+    if command.len() >= 5 && command != "version" {
         forbidden_tokens.push(command);
     }
     if ready_prompt_str.len() >= 4 {
         forbidden_tokens.push(ready_prompt_str.as_ref());
+    }
+    if expected.stdout.len() >= 4 && !matches!(expected.stdout, "version" | "true" | "false") {
+        forbidden_tokens.push(expected.stdout);
     }
     if let Some(fields) = bc22_assert_cmd_decision_meta(
         &h,
@@ -11837,7 +11841,7 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
         &h,
         &relearn,
         Some(Bc22ExpectedMeta::mutual_echo_proven()),
-        &["root@t:/# ", "printf after", "after"],
+        &["root@t:/# ", "printf after"],
         "i271_clear_invalidates relearn terminal",
     );
     assert_eq!(result["status"], PyValue::from("done"));
@@ -15413,7 +15417,7 @@ fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
         &h,
         &id,
         Some(Bc22ExpectedMeta::exact_literal_proven()),
-        &["x", "root@t:/# "],
+        &["printf x", "root@t:/# "],
         "i294_no_echo_without_pending_human terminal",
     );
     assert_eq!(rec["status"], PyValue::from("done"));
@@ -15448,7 +15452,7 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
         &h,
         &id,
         Some(Bc22ExpectedMeta::exact_literal_proven()),
-        &["x", "root@t:/# "],
+        &["printf x", "root@t:/# "],
         "i294_prompt_before_command_tx terminal",
     );
     assert_eq!(rec["status"], PyValue::from("done"));

@@ -47,6 +47,7 @@ pub(crate) enum DecisionReason {
     PromptChanged,
     SymbolSuffix,
     InlineMatch,
+    TxBoundaryEchoAssumed,
     UnknownOrigin,
     RxTrimmed,
 }
@@ -58,6 +59,7 @@ impl DecisionReason {
             Self::PromptChanged => "prompt_changed",
             Self::SymbolSuffix => "symbol_suffix",
             Self::InlineMatch => "inline_match",
+            Self::TxBoundaryEchoAssumed => "tx_boundary_echo_assumed",
             Self::UnknownOrigin => "unknown_origin",
             Self::RxTrimmed => "rx_trimmed",
         }
@@ -207,7 +209,8 @@ impl<'a> CompletionEvaluator<'a> {
         let assume_echo = !classified.echo_stripped
             && tx_boundary_echo_eligible
             && raw_command_starts_complete_line(raw, self.command);
-        let evaluation = strip_assumed_tx_echo(classified.evaluation, self.command, assume_echo);
+        let (evaluation, assumed_echo_stripped) =
+            strip_assumed_tx_echo(classified.evaluation, self.command, assume_echo);
         let evaluation = if classified.retained_unproven_command_like_prefix && !assume_echo {
             match evaluation {
                 Evaluation::Complete { stdout } => Evaluation::Partial { stdout },
@@ -220,13 +223,29 @@ impl<'a> CompletionEvaluator<'a> {
             Evaluation::Complete { .. } | Evaluation::Partial { .. } => {
                 let partial = matches!(evaluation, Evaluation::Partial { .. });
                 classified.decision.map(|mut decision| {
-                    if assume_echo && !decision.reasons.contains(&DecisionReason::UnknownOrigin) {
-                        let insert_at = decision
+                    if assumed_echo_stripped {
+                        debug_assert_ne!(
+                            decision.method,
+                            DecisionMethod::MutualEcho,
+                            "採用 TX 邊界 echo 假設時不得記成 mutual_echo"
+                        );
+                        decision
                             .reasons
-                            .iter()
-                            .position(|r| *r == DecisionReason::RxTrimmed)
-                            .unwrap_or(decision.reasons.len());
-                        decision.reasons.insert(insert_at, DecisionReason::UnknownOrigin);
+                            .retain(|r| *r != DecisionReason::UnknownOrigin);
+                        if !decision
+                            .reasons
+                            .contains(&DecisionReason::TxBoundaryEchoAssumed)
+                        {
+                            let insert_at = decision
+                                .reasons
+                                .iter()
+                                .position(|r| *r == DecisionReason::RxTrimmed)
+                                .unwrap_or(decision.reasons.len());
+                            decision
+                                .reasons
+                                .insert(insert_at, DecisionReason::TxBoundaryEchoAssumed);
+                        }
+                        decision.heuristic = true;
                         decision.boundary_proven = false;
                     }
                     decision.partial = partial;
@@ -790,6 +809,7 @@ impl<'a> CompletionEvaluator<'a> {
                     tx_boundary_echo_eligible
                         && raw_command_starts_complete_line(raw, self.command),
                 )
+                .0
             }
         }
     }
@@ -1137,36 +1157,39 @@ fn strip_assumed_tx_echo(
     evaluation: Evaluation,
     command: &str,
     assume_echo: bool,
-) -> Evaluation {
+) -> (Evaluation, bool) {
     match evaluation {
-        Evaluation::Complete { stdout } => Evaluation::Complete {
-            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
-        },
-        Evaluation::Partial { stdout } => Evaluation::Partial {
-            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
-        },
-        Evaluation::Uncertain { stdout } => Evaluation::Uncertain {
-            stdout: strip_assumed_tx_echo_text(stdout, command, assume_echo),
-        },
-        Evaluation::Pending => Evaluation::Pending,
+        Evaluation::Complete { stdout } => {
+            let (stdout, stripped) = strip_assumed_tx_echo_text(stdout, command, assume_echo);
+            (Evaluation::Complete { stdout }, stripped)
+        }
+        Evaluation::Partial { stdout } => {
+            let (stdout, stripped) = strip_assumed_tx_echo_text(stdout, command, assume_echo);
+            (Evaluation::Partial { stdout }, stripped)
+        }
+        Evaluation::Uncertain { stdout } => {
+            let (stdout, stripped) = strip_assumed_tx_echo_text(stdout, command, assume_echo);
+            (Evaluation::Uncertain { stdout }, stripped)
+        }
+        Evaluation::Pending => (Evaluation::Pending, false),
     }
 }
 
-fn strip_assumed_tx_echo_text(stdout: String, command: &str, assume_echo: bool) -> String {
-    if !assume_echo {
-        return stdout;
+fn strip_assumed_tx_echo_text(stdout: String, command: &str, assume_echo: bool) -> (String, bool) {
+    if !assume_echo || command.is_empty() {
+        return (stdout, false);
     }
     let Some(suffix) = stdout.strip_prefix(command) else {
-        return stdout;
+        return (stdout, false);
     };
     if let Some(suffix) = suffix.strip_prefix("\r\n") {
-        suffix.to_string()
+        (suffix.to_string(), true)
     } else if let Some(suffix) = suffix.strip_prefix('\n') {
-        suffix.to_string()
+        (suffix.to_string(), true)
     } else if suffix.is_empty() {
-        String::new()
+        (String::new(), true)
     } else {
-        stdout
+        (stdout, false)
     }
 }
 
@@ -2150,6 +2173,88 @@ mod tests {
         i294_long_rx_echo_search_deterministic_cases();
         i294_r8_ambiguous_fold_search_has_linear_work_bound();
         i294_r9_direct_echo_search_has_linear_work_bound();
+    }
+
+    /// V051-5e51be4-1：實際採用 TX 邊界 echo 假設剝除首行時，META 原因必須是
+    /// `tx_boundary_echo_assumed`、`heuristic=true`、`boundary_proven=false`，且不得為
+    /// `unknown_origin` 或 `mutual_echo`；未剝除時則維持 `unknown_origin` 與既有 heuristic 語意。
+    #[test]
+    fn bc22_daily_tx_boundary_echo_assumed_sets_reason_and_heuristic() {
+        let prompt_re = compile(r"(?m)^root@t:.*# ", PyFlags(0)).expect("prompt regex");
+        let eval = CompletionEvaluator::new("printf X", &prompt_re);
+        let raw = "printf X\r\nX\r\nroot@t:/# ";
+        let human = CompletionHumanContext::new(false, 0, false);
+
+        // (1) regex_tail + 採用 TX 邊界 echo 假設
+        let (res, learned, decision) = eval.evaluate_snapshot_with_decision(
+            raw, human, false, None, false, None, false, true,
+        );
+        assert_eq!(res, Evaluation::Complete { stdout: "X".into() });
+        assert_eq!(learned, None);
+        let d = decision.expect("應產出 decision");
+        assert_eq!(d.method, DecisionMethod::RegexTail);
+        assert!(d.heuristic);
+        assert!(!d.boundary_proven);
+        assert_eq!(
+            d.reasons,
+            vec![
+                DecisionReason::RegexOnly,
+                DecisionReason::TxBoundaryEchoAssumed
+            ]
+        );
+        assert!(!d.reasons.contains(&DecisionReason::UnknownOrigin));
+        assert_eq!(d.cut_start, Some(d.candidate_start));
+        assert!(!d.partial);
+
+        // (2) exact_literal + 採用 TX 邊界 echo 假設（有 E=P 但無行首前綴）
+        let (res, learned, decision) = eval.evaluate_snapshot_with_decision(
+            raw,
+            human,
+            false,
+            Some("root@t:/# "),
+            false,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(res, Evaluation::Complete { stdout: "X".into() });
+        assert_eq!(learned, None);
+        let d = decision.expect("應產出 decision");
+        assert_eq!(d.method, DecisionMethod::ExactLiteral);
+        assert!(
+            d.heuristic,
+            "exact_literal 採用 TX 邊界 echo 假設剝除首行時 heuristic 必須為 true"
+        );
+        assert!(!d.boundary_proven);
+        assert_eq!(d.reasons, vec![DecisionReason::TxBoundaryEchoAssumed]);
+        assert!(!d.reasons.contains(&DecisionReason::UnknownOrigin));
+        assert_eq!(d.cut_start, Some(d.candidate_start));
+        assert!(!d.partial);
+
+        // (3) 反例：tx_boundary_echo_eligible=false 未剝除首行 → 保留 unknown_origin 與 partial=true
+        let (res, _, decision) = eval.evaluate_snapshot_with_decision(
+            raw,
+            human,
+            false,
+            Some("root@t:/# "),
+            false,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(
+            res,
+            Evaluation::Partial {
+                stdout: "printf X\nX".into()
+            }
+        );
+        let d = decision.expect("應產出 decision");
+        assert_eq!(d.method, DecisionMethod::ExactLiteral);
+        assert!(!d.heuristic);
+        assert!(!d.boundary_proven);
+        assert_eq!(d.reasons, vec![DecisionReason::UnknownOrigin]);
+        assert!(!d.reasons.contains(&DecisionReason::TxBoundaryEchoAssumed));
+        assert!(d.partial);
     }
 
 }

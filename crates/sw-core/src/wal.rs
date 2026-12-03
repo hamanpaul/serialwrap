@@ -482,6 +482,16 @@ impl WalWriter {
             };
         }
 
+        if req.dir == "META" {
+            if let Some(meta) = req.meta.as_ref() {
+                if meta.get("event").and_then(PyValue::as_str) == Some("command_prompt_decision") {
+                    if let Err(reason) = validate_command_prompt_decision_meta_dict(meta) {
+                        return self.record_validation_failure_locked(&mut inner, &reason);
+                    }
+                }
+            }
+        }
+
         if inner.startup_read_failed {
             if let Err(error) = self.reload_startup_state_locked(&mut inner) {
                 inner.write_failures += 1;
@@ -1527,6 +1537,25 @@ impl WalWriter {
         }
     }
 
+    /// 拒絕寫入違反契約跨欄位不變式的紀錄，不推進序號，沿既有 WAL 健康與 loss 機制回報。
+    pub(crate) fn record_validation_failure(&self, reason: &str) -> WalAppend {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_validation_failure_locked(&mut inner, reason)
+    }
+
+    fn record_validation_failure_locked(&self, inner: &mut WalInner, reason: &str) -> WalAppend {
+        inner.write_failures += 1;
+        inner.last_write_error = Some(format!("ValueError: {reason}"));
+        inner.unhealthy_reason = Some("write_failed");
+        self.warn(&format!("WAL append 契約驗證失敗（略過不寫）：{reason}"));
+        self.refresh_health_locked(inner);
+        WalAppend {
+            seq: inner.seq,
+            ok: false,
+            loss_flag: true,
+        }
+    }
+
     fn refresh_health_locked(&self, inner: &WalInner) {
         let dir_writable = self.fs.dir_writable(&self.dir);
         let wal_file_exists = self.fs.size(&self.wal_path).ok().flatten().is_some()
@@ -1744,4 +1773,190 @@ pub fn rows_to_text_lines(rows: &[PyDict]) -> Vec<String> {
         lines.push(text.chars().skip(consumed).collect());
     }
     lines
+}
+
+fn meta_nonneg_u64(meta: &PyDict, key: &str) -> Result<u64, String> {
+    match meta.get(key) {
+        Some(PyValue::Int(PyInt::Small(n))) if *n >= 0 => {
+            u64::try_from(*n).map_err(|_| format!("command_prompt_decision {key} 超出 u64 範圍"))
+        }
+        other => Err(format!(
+            "command_prompt_decision {key} 須為非負整數，實際 {other:?}"
+        )),
+    }
+}
+
+/// 寫出前檢查 `command_prompt_decision` META 之跨欄位與規則不變式（V051-5e51be4-4）。
+fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), String> {
+    if meta.0.len() != 17 {
+        return Err(format!(
+            "command_prompt_decision 欄位數必須為 17，實際 {}",
+            meta.0.len()
+        ));
+    }
+    if meta.get("version") != Some(&PyValue::Int(PyInt::Small(1))) {
+        return Err(format!(
+            "command_prompt_decision version 必須為 1，實際 {:?}",
+            meta.get("version")
+        ));
+    }
+    let method = meta
+        .get("method")
+        .and_then(PyValue::as_str)
+        .ok_or_else(|| "command_prompt_decision 缺有效 method 字串".to_string())?;
+    if !matches!(method, "exact_literal" | "mutual_echo" | "regex_tail") {
+        return Err(format!("command_prompt_decision 非法 method={method:?}"));
+    }
+    let heuristic = match meta.get("heuristic") {
+        Some(PyValue::Bool(v)) => *v,
+        other => {
+            return Err(format!(
+                "command_prompt_decision heuristic 須為布林，實際 {other:?}"
+            ))
+        }
+    };
+    let boundary_proven = match meta.get("boundary_proven") {
+        Some(PyValue::Bool(v)) => *v,
+        other => {
+            return Err(format!(
+                "command_prompt_decision boundary_proven 須為布林，實際 {other:?}"
+            ))
+        }
+    };
+    let _partial = match meta.get("partial") {
+        Some(PyValue::Bool(v)) => *v,
+        other => {
+            return Err(format!(
+                "command_prompt_decision partial 須為布林，實際 {other:?}"
+            ))
+        }
+    };
+    let reasons_list = meta
+        .get("reasons")
+        .and_then(PyValue::as_array)
+        .ok_or_else(|| "command_prompt_decision reasons 須為陣列".to_string())?;
+    let mut seen_reasons = HashSet::with_capacity(reasons_list.len());
+    let mut has_tx_assumed = false;
+    let mut has_unknown_origin = false;
+    for item in reasons_list {
+        let reason = item
+            .as_str()
+            .ok_or_else(|| format!("command_prompt_decision reason 須為字串：{item:?}"))?;
+        if !matches!(
+            reason,
+            "regex_only"
+                | "prompt_changed"
+                | "symbol_suffix"
+                | "inline_match"
+                | "tx_boundary_echo_assumed"
+                | "unknown_origin"
+                | "rx_trimmed"
+        ) {
+            return Err(format!("command_prompt_decision 非法 reason={reason:?}"));
+        }
+        if !seen_reasons.insert(reason) {
+            return Err(format!("command_prompt_decision 重複 reason={reason:?}"));
+        }
+        if reason == "tx_boundary_echo_assumed" {
+            has_tx_assumed = true;
+        }
+        if reason == "unknown_origin" {
+            has_unknown_origin = true;
+        }
+    }
+
+    let _epoch = meta_nonneg_u64(meta, "epoch")?;
+    let _prompt_revision = meta_nonneg_u64(meta, "prompt_revision")?;
+    let _snapshot_revision = meta_nonneg_u64(meta, "snapshot_revision")?;
+    let rx_from = meta_nonneg_u64(meta, "rx_from")?;
+    let rx_through = meta_nonneg_u64(meta, "rx_through")?;
+    let wal_after_seq = meta_nonneg_u64(meta, "wal_after_seq")?;
+    let wal_through_seq = meta_nonneg_u64(meta, "wal_through_seq")?;
+    let candidate_start = meta_nonneg_u64(meta, "candidate_start")?;
+    let candidate_end = meta_nonneg_u64(meta, "candidate_end")?;
+    let cut_start = match meta.get("cut_start") {
+        Some(PyValue::Null) => None,
+        Some(PyValue::Int(PyInt::Small(n))) if *n >= 0 => {
+            Some(u64::try_from(*n).map_err(|_| "command_prompt_decision cut_start 超出 u64 範圍")?)
+        }
+        other => {
+            return Err(format!(
+                "command_prompt_decision cut_start 須為非負整數或 null，實際 {other:?}"
+            ))
+        }
+    };
+
+    if rx_from > rx_through {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：rx_from ({rx_from}) > rx_through ({rx_through})"
+        ));
+    }
+    if wal_after_seq > wal_through_seq {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：wal_after_seq ({wal_after_seq}) > wal_through_seq ({wal_through_seq})"
+        ));
+    }
+    if candidate_start > candidate_end {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：candidate_start ({candidate_start}) > candidate_end ({candidate_end})"
+        ));
+    }
+    if let Some(cut) = cut_start {
+        if cut != candidate_start {
+            return Err(format!(
+                "command_prompt_decision 跨欄位不變式違規：cut_start ({cut}) != candidate_start ({candidate_start})"
+            ));
+        }
+    }
+
+    if has_tx_assumed {
+        if method == "mutual_echo" {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 mutual_echo 並存"
+                    .to_string(),
+            );
+        }
+        if has_unknown_origin {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 unknown_origin 並存"
+                    .to_string(),
+            );
+        }
+        if !heuristic || boundary_proven {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"
+                    .to_string(),
+            );
+        }
+    }
+    if method == "regex_tail" && (!heuristic || boundary_proven || reasons_list.is_empty()) {
+        return Err(
+            "command_prompt_decision 規則違規：regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"
+                .to_string(),
+        );
+    }
+    if method == "mutual_echo" && heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：mutual_echo 的 heuristic 必須為 false".to_string(),
+        );
+    }
+    if method == "exact_literal" && !has_tx_assumed && heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：未含 tx_boundary_echo_assumed 之 exact_literal 的 heuristic 必須為 false"
+                .to_string(),
+        );
+    }
+    if boundary_proven && (heuristic || !reasons_list.is_empty()) {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=true 時 heuristic 必須為 false 且 reasons 必須為空"
+                .to_string(),
+        );
+    }
+    if !boundary_proven && reasons_list.is_empty() {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=false 時 reasons 不得為空"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
