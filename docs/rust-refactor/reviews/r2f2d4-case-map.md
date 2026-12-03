@@ -1,6 +1,6 @@
 # BC-22 日常完成判定：情況表與測試對照
 
-本表涵蓋設計 `design-r2f2d4.md` 第 3.1～3.8 節列 01～145 與所有具名子例，並套用 `design-r2f2d7.md` 第 2.3 節與兩份 `orch-decisions.md` 的更正；列 146～150（h2 raw-log META）及 151～195（console 非同步輸出）不在本項。每個主列各有一個 `bc22_daily_row_NNN` 測試；同列子例在該 nodeid 中逐一精確斷言，並在本表各自獨立成列。P/Q/N/A/S/C/e/x/n 與 regex 縮寫沿用設計 §3.4：P=`root@t:/# `、Q=`root@t:/new# `、N=`root@new:/# `、A=`root@prplOS:/# `、S=`root@Speedport Smart 4 Typ A:~# `、C=`printf X`、e=`printf X\r\n`、x=`X\r\n`、n=`\r\n`；RI=`(?m)^root@t:.*# `、RB=`(?m)^(?:[ \t]*&#124;.*[^>#\s])[>#][ \t]*$`、RS=`.*[$#] $`、RP=`root@prplOS`、RT=`(?m)[>#]\s*$`、RO=`(?m)^(?:~&#124;/[^\s#]*) # $`、RG=`(?m)^.*[>#][ \t]*`。沒有另註時，送出前 session=READY、前線上=P、該行首有真實來源、TX=`C\n`、mode=line、human 無事件、E=P、未列明的 E 更新為維持原值。列內明列值覆蓋預設。clear、截窗、trim 與 watermark 不會自行證明行首。
+本表涵蓋設計 `design-r2f2d4.md` 第 3.1～3.8 節列 01～145 與所有具名子例，並套用 `design-r2f2d7.md` 第 2.3 節與兩份 `orch-decisions.md` 的更正；列 146～150（h2 raw-log META）及 151～195（console 非同步輸出）不在本項。每個主列各有一個 `bc22_daily_row_NNN` 測試；同列子例由該 nodeid 執行，並在本表各自獨立成列。**本表的結果欄寫的是該列的完整預期；其中有些欄位節點目前還沒有斷言，或刺激與表列預設有出入，逐項列在表後「本表已寫、節點尚未斷言或刺激有出入的項目」，那些欄位不能視為已由測試鎖定。**P/Q/N/A/S/C/e/x/n 與 regex 縮寫沿用設計 §3.4：P=`root@t:/# `、Q=`root@t:/new# `、N=`root@new:/# `、A=`root@prplOS:/# `、S=`root@Speedport Smart 4 Typ A:~# `、C=`printf X`、e=`printf X\r\n`、x=`X\r\n`、n=`\r\n`；RI=`(?m)^root@t:.*# `、RB=`(?m)^(?:[ \t]*&#124;.*[^>#\s])[>#][ \t]*$`、RS=`.*[$#] $`、RP=`root@prplOS`、RT=`(?m)[>#]\s*$`、RO=`(?m)^(?:~&#124;/[^\s#]*) # $`、RG=`(?m)^.*[>#][ \t]*`。沒有另註時，送出前 session=READY、前線上=P、該行首有真實來源、TX=`C\n`、mode=line、human 無事件、E=P、未列明的 E 更新為維持原值。列內明列值覆蓋預設。clear、截窗、trim 與 watermark 不會自行證明行首。
 
 精確結果記法：`D(s)`＝`command.get {status=done, stdout=s, partial=false, error_code=null, recovery_action=null}`；`DP(s)`＝`done, stdout=s, partial=true, error_code=null, recovery_action=null`；`U(s)`＝`error, stdout=s, partial=true, error_code=PROMPT_TIMEOUT, recovery_action=NONE`；`R(s)`＝收到 Ctrl-C 後 `command.get {status=done, stdout=s, partial=true, error_code=null, recovery_action=CTRL_C}`，只在 `result_tail.error_code` 斷言 `PROMPT_TIMEOUT_RECOVERED`。除列明例外，D／DP／U 救援 TX=0；R 救援 TX=`\x03` 一次。Ctrl-D 首鍵列使用完整 tuple，不套用 R(s)。`N/A` 表示該子例沒有 agent command RPC（或該節點刻意不斷言該欄）。`等待→` 前段只表示中途仍 `running`，箭頭後為終態。human 否決分支（`U(...)`）在沒有已知字面可界定時，stdout 是未修剪的清理後文字，所以無 echo 的向量會帶開頭或結尾換行；設計表的寫法省略了這些換行。
 
@@ -419,6 +419,36 @@ RX/WAL 欄記錄該子例所列 RX bytes 的順序與 mirror 期望；META 全�
 | `bc22_daily_row_051` | PASS | FAIL（command_exec.rs:2392 assertion 'left == right' failed: 051.01 唯一一行輸出恰等於命令: … left: Str("") right: Str("printf X")） | 產品缺陷 D-2（h1d/defects.md；子例 051.01） |
 | `bc22_unproven_command_like_content_after_clear_is_partial` | FAIL（command_exec.rs:2020 assertion 'left == right' failed: 視窗起點不是真實行首：'root@fake:/# ' 不得學成 evidence："root@fake:/# printf CROPPED\r\nOUT\r\nroot@fake:/# " left: Some("root@fake…） | FAIL（command_exec.rs:2050 assertion 'left == right' failed: … left: Bool(false) right: Bool(true)） | 產品缺陷 D-1b（h1d/defects.md） |
 | `command_completion::tests::i294_r2_line_start_prefix_prompt_is_candidate_only_on_open_tail` | 位於產品檔內，未重建 | FAIL（command_completion.rs:1283 assertion 'left == right' failed: 行首來源不完整時保留 command echo 樣式行與未閉合 prompt 前綴 left: Complete { stdout: "P7_COM_OK" } right: Uncertain { stdout: "P7_COM_…） | 產品檔內單元測試預期被誤改 U-1（h1d/defects.md） |
+
+## 本表已寫、節點尚未斷言或刺激有出入的項目
+
+來源：對列 01～145 的唯讀逐列稽核（靜態閱讀）。下列項目本輪沒有補，表內對應欄位的值是設計預期，不是測試已鎖定的值。
+
+| 列 | 節點實際呼叫的測試 | 尚未斷言的欄位或與表不同之處 |
+|---|---|---|
+| 001 | `i294_r2_echo_line_start_prefix_prompt_completes_without_rescue`（指定保護，本體不改） | 沒有斷言 error_code、recovery_action、E=∅；送出前先 `rx.clear()` |
+| 002 | `i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue` | 沒有斷言 error_code、recovery_action、E=∅；送出前先 `rx.clear()` |
+| 003 | `bc22_daily_row_003_human_contexts_preserve_pending` | 「pending 不由 prefix 清除」沒有 `pending_human`／in-flight 的斷言；送出前先 `rx.clear()` |
+| 004 | `bc22_daily_row_004_closed_prefix_prompt_uses_recovery` | `等待→` 的中途只斷言分類事件 matched=false，沒有斷言 status=running |
+| 012 | `bc22_prefix_stale_snapshot_rechecks_suffix_boundary` | 只跑含 NUL 的變體；沒有斷言救援 TX、error_code、recovery_action、evidence |
+| 019.01～019.04 | 三支 `i262_*` 與 `bc22_prefix_greedy_arrow_value_split_and_co_packed` | 只斷言 status／stdout／partial；`i262_arrow_output_segments_are_preserved` 用的是 RB 不是 RG |
+| 020 | `i271_prpl_prefix_prompt_allows_arrow_in_working_directory` | 只斷言 status／stdout／partial；缺 error_code、recovery_action、E=∅、救援 TX、session |
+| 024、041、047、048 | 各列既有測試 | 沒有斷言 session=READY；047 另缺 error_code、recovery_action |
+| 030、127、140 | `bc22_prefix_unknown_tail_without_prompt_end_is_uncertain`、`bc22_daily_row_127_…`、`bc22_daily_row_140_…` | 沒有 evidence 斷言 |
+| 033、100 | `bc22_daily_row_033`、`bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent` | 送出前先 `rx.clear()`（表列預設是行首已知） |
+| 034.01～034.03 | `bc22_daily_row_034_stale_barrier_case` | fixture 用前線上=Q、E=Q（表列預設是 P）；表內已照實寫 |
+| 045 | `i271_complete_echo_prefix_updates_changed_prompt_evidence`（指定保護，本體不改） | 「學 N」沒有直接斷言 evidence；兩筆只斷言 status／stdout／partial |
+| 046.01、046.02 | 兩支 `i294_r2_*` liveness sequence | E 用 `is_none()`／`is_some()` 斷言，不是精確值；沒有 error_code、recovery_action、session |
+| 050 | `i271_short_prompt_does_not_cut_inline_stdout` | `printf ok` 那筆只斷言 status／stdout／partial；前一筆逾時後線上留有 `abc# ` |
+| 052、055 | 各兩支既有測試 | 沒有逐子例的精確 tuple（error_code、recovery_action、E、session） |
+| 060 | `bc22_daily_row_060_absolute_deadline_no_candidate_vector` | 設計欄點名的 `i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 不在本節點內（仍是獨立節點，照常執行） |
+| 077.01 | `bc22_daily_background_with_human_prompt_before_tx` | 設計欄點名的 `i294_background_uses_command_echo_boundary` 不在本節點內（仍是獨立節點，照常執行） |
+| 097、108 | `bc22_daily_new_vector` | 「互證後 E=…」分不出是互證學到還是 READY 留下（READY 當下 E 已是該值）；列 095 由 P 變 Q 可以分辨 |
+| 101、102、104、133 | `bc22_daily_new_vector` | E=∅ 是用 `clear_prompt_evidence_for_test` 取得的，不是自然狀態（見 `h1d/needs-ruling.md` NR-9） |
+| 114、123、124、127、129～131 | 各列專屬 helper | 設計 §3.8 要求的 background 變體沒有做（111、112、113、115、117～122、125、126、128 已補） |
+| 124 | `bc22_daily_row_124_terminal_snapshot_is_immutable` | 「後到內容僅進 raw log」沒有 RX WAL 斷言 |
+| 130 | `bc22_daily_row_130_single_wrapped_echo_completes` | 只跑 BusyBox（`\r\r\n`）折行，沒有 readline 形式 |
+| 056（第 3、4 子向量） | `bc22_daily_row_056_exact_vectors` | 斷言 partial=false，與列 131 的 partial=true 及不變式 21 不一致，待裁決（`h1d/needs-ruling.md` NR-8） |
 
 ## 修前 baseline（`f611abed`）
 
