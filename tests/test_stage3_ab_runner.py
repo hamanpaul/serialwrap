@@ -618,7 +618,9 @@ def test_fail_not_masked_by_infra(tmp_path, monkeypatch):
     first, second = res.rounds
     assert first.verdict == "FAIL"
     assert (second.verdict, second.reason_code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
-    assert any("synthetic comparator failure" in note for note in second.notes)
+    # 2026-12-03 第 10 輪待決事項裁決第 1 項：比較器 notes 記「接點加 HarnessError(<code>)」，不寫 detail。
+    assert "comparator failed: round.diff_l15: HarnessError(HARNESS_COMPARATOR_ERROR)" in second.notes
+    assert "synthetic comparator failure" not in Path(res.report_path).read_text(encoding="utf-8")
     _assert_failures_preserved(res, _report(res), env, side_round=1)
 
 
@@ -643,7 +645,9 @@ def test_same_round_fail_survives_comparator_and_suite_infra(tmp_path, monkeypat
         assert first.diff is not None and first.diff["integrity"]["b"] is False
         assert any(other in problem for problem in first.diff["integrity_problems"]["b"])
     else:
-        assert any("synthetic comparator failure" in note for note in first.notes)
+        # 2026-12-03 第 10 輪待決事項裁決第 1 項：接點加 HarnessError(<code>)，報告不含 detail 原文。
+        assert "comparator failed: round.diff_l15: HarnessError(HARNESS_COMPARATOR_ERROR)" in first.notes
+        assert "synthetic comparator failure" not in Path(res.report_path).read_text(encoding="utf-8")
 
 
 def test_drift_between_sides_aborts_b(tmp_path):
@@ -1215,7 +1219,10 @@ def test_out_dir_unsafe_after_chmod_non_general_reraises_original(tmp_path, monk
 
 @pytest.mark.parametrize("target", ["snapshot_from_endpoints", "verify_released"])
 def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, target):
-    """第 7 項：釋放檢查拋 HarnessError → 合成 released=False，記 detail，abort 為 RELEASE_UNCONFIRMED。"""
+    """第 7 項：釋放檢查拋 HarnessError → 合成 released=False，abort 為 RELEASE_UNCONFIRMED。
+
+    release.error 依 2026-12-03 第 10 輪待決事項裁決第 1 項記「接點加 HarnessError(<code>)」，不記 detail。
+    """
     def boom(*_args, **_kwargs):
         raise HarnessError("HARNESS_RELEASE_UNCONFIRMED", "synthetic release failure")
 
@@ -1227,9 +1234,10 @@ def test_release_harness_error_synthesizes_unreleased(tmp_path, monkeypatch, tar
     assert side_a.label == "A" and side_a.release is not None and side_a.release.released is False
     report = _report(res)
     assert report["sides"][0]["release"]["released"] is False
-    assert "synthetic release failure" in report["sides"][0]["release"]["error"]
-    assert report["sides"][0]["cleanup_violations"] == []
     point = "side.snapshot" if target == "snapshot_from_endpoints" else "side.verify_released"
+    assert report["sides"][0]["release"]["error"] == f"{point} failed: HarnessError(HARNESS_RELEASE_UNCONFIRMED)"
+    assert "synthetic release failure" not in Path(res.report_path).read_text(encoding="utf-8")
+    assert report["sides"][0]["cleanup_violations"] == []
     _assert_public_events_match_oracle(report, [
         _oracle_event(1, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
                       point=point, kind="exception", stop="block_sides", use="round_abort",
@@ -5019,6 +5027,127 @@ def test_r10_05_unverified_side_keeps_real_safety_source_as_unverified_diagnosti
     }
     assert rows[0]["unverified_reason"]
     assert report["verdict"] != "FAIL"
+
+
+# ---- 第 10 輪裁決後續（2026-12-03「T6-1 第 10 輪 Claude 修正的待決事項（5 項）」） ---------------
+
+
+class _RogueCodeHarnessError(HarnessError):
+    """子類別在建構後自行改寫 code（形狀像原因碼，但不在登錄表）。"""
+
+    def __init__(self, detail):
+        super().__init__("HARNESS_RELEASE_UNCONFIRMED", detail)
+        self.code = "HARNESS_ROGUE_NOT_REGISTERED"
+
+
+def _label_case_exception(case, registered_code):
+    if case == "runtime-error":
+        return RuntimeError(_SECRET_MESSAGE, _SECRET_PATH)
+    if case == "oserror-with-path":
+        return OSError(2, f"No such file: {_SECRET_TOKEN}", _SECRET_PATH)
+    if case == "tampered-code":
+        exc = HarnessError(registered_code, _SECRET_MESSAGE)
+        exc.code = "HARNESS_NOT_IN_REGISTRY"   # 形狀合法，但不是受控列舉
+        return exc
+    if case == "rogue-subclass-code":
+        return _RogueCodeHarnessError(_SECRET_MESSAGE)
+    if case == "registered":
+        return HarnessError(registered_code, _SECRET_MESSAGE)
+    raise AssertionError(case)
+
+
+_LABEL_LOCATIONS = {
+    # 位置：(注入別名, 輪, 側, 合法 code, 報告中的取值方式, 前綴)
+    "notes": ("report.build", None, None, "HARNESS_SUITE_INFRA_ERROR",
+              lambda report: report["notes"], "報告收尾第 1 次失敗：run.report_build: "),
+    "release-error": ("release.snapshot_from_endpoints", 1, "A", "HARNESS_RELEASE_UNCONFIRMED",
+                      lambda report: [side["release"]["error"] for side in report["sides"]
+                                      if side["label"] == "A"], "side.snapshot failed: "),
+    "comparator-notes": ("diff.diff_l15", 1, None, "HARNESS_COMPARATOR_ERROR",
+                         lambda report: report["rounds"][0]["notes"], "comparator failed: round.diff_l15: "),
+}
+_LABEL_EXPECTED = {
+    "runtime-error": lambda code: "RuntimeError",
+    "oserror-with-path": lambda code: "FileNotFoundError",
+    "tampered-code": lambda code: "HarnessError",
+    "rogue-subclass-code": lambda code: "_RogueCodeHarnessError",
+    "registered": lambda code: f"HarnessError({code})",
+}
+
+
+@pytest.mark.parametrize("location", sorted(_LABEL_LOCATIONS))
+@pytest.mark.parametrize("case", sorted(_LABEL_EXPECTED))
+def test_report_exception_label_uses_only_registered_reason_codes(tmp_path, monkeypatch, location, case):
+    """裁決第 1 項的條件：報告中的例外表示是「型別名稱」，只有 code 在原因碼登錄表（HarnessError 建構時
+    使用的同一份）內才加 ``(<code>)``；沒有 code 的一般例外、被改掉的 code、子類別自設的 code 都只記型別。
+    涵蓋 notes（報告重試）、release.error 與比較器 notes 三個位置，且整份報告不含 detail 或例外字串。
+    """
+    alias, round_number, side, registered_code, extract, prefix = _LABEL_LOCATIONS[location]
+    env = _env(tmp_path)
+    injected = _label_case_exception(case, registered_code)
+    state = _inject_exception_at(monkeypatch, env, alias, injected, round_number=round_number, side_label=side)
+    _run(tmp_path, env)
+    assert state["injected"]
+    report = _read_out_report(tmp_path)
+    expected = prefix + _LABEL_EXPECTED[case](registered_code)
+    assert expected in extract(report), (location, case, extract(report))
+    assert "HARNESS_NOT_IN_REGISTRY" not in json.dumps(report, ensure_ascii=False)
+    assert "HARNESS_ROGUE_NOT_REGISTERED" not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("stage", ["derived-release-result", "cleanup-result"])
+@pytest.mark.parametrize(("first", "second"), [("runtime-error", "runtime-error"),
+                                                ("keyboard-interrupt", "system-exit")],
+                         ids=["g-then-g", "k-then-s"])
+def test_finish_stage_candidate_emission_failing_twice_still_reports_and_finishes(
+    tmp_path, monkeypatch, stage, first, second,
+):
+    """裁決第 3 項：收尾段的候選入冊本身連續兩次失敗（emit 注入，失敗的是 ``_emit_candidate``，不是該段
+    其他 T6 程式）。該段在第 2 次失敗後放棄；最終 verdict 不是 PASS、報告有寫出、兩筆故障事件
+    （``side.finish_owned`` attempt 1 與 2）都在 events，且該 instance 的其餘收尾步驟（cleanup、tree 核對）
+    仍執行（I9）。多事件表的 ``finish-stage-fails-twice-then-abandoned`` 是同一機制的 value 版本。
+    """
+    from tools.stage3 import dut_state
+
+    env = _env(tmp_path)
+    captured = _capture_run_state(monkeypatch)
+    if stage == "derived-release-result":
+        # snapshot 一般例外 → 合成未確認 release，derived 的 side.release_result 入冊連續兩次失敗。
+        _inject_exception_at(monkeypatch, env, "release.snapshot_from_endpoints",
+                             HarnessError("HARNESS_RELEASE_UNCONFIRMED", _SECRET_MESSAGE),
+                             round_number=1, side_label="A")
+        target = "side.release_result"
+    else:
+        # cleanup 回傳違規 → side.cleanup_result 值事件入冊連續兩次失敗。
+        _value_at(monkeypatch, dut_state, "cleanup_instance", (1, "A", "side.cleanup", 1), _v_cleanup_leftover)
+        target = "side.cleanup_result"
+    first_exception, first_type = _differential_exception(first)
+    second_exception, second_type = _differential_exception(second)
+    # 後安裝者先觸發：第 1 次入冊拋 first，第 2 次（同段重做）拋 second。
+    _inject_t6_fault(monkeypatch, "emit", target, second_exception, round_number=1, side_label="A")
+    _inject_t6_fault(monkeypatch, "emit", target, first_exception, round_number=1, side_label="A")
+    created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    expected_raise = first_exception if first != "runtime-error" else None
+    result = _run_expecting(tmp_path, env, expected_raise if expected_raise is not None else RuntimeError())
+    report = _read_out_report(tmp_path)
+
+    assert report["verdict"] != "PASS"
+    assert result is None or result.verdict != "PASS"
+    faults = [event for event in report["events"] if event["point"] == "side.finish_owned"]
+    assert [(event["attempt"], event["exception_type"]) for event in faults] == [(1, first_type), (2, second_type)]
+    assert not any(event["point"] == target for event in report["events"])
+    rows = []
+    if stage == "derived-release-result":
+        rows.append(_xf("runtime-error", "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides",
+                        "round_abort", r=1, s="A"))
+        rows[-1]["exception_type"] = "HarnessError"
+    rows.append(_xf(first, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
+                    r=1, s="A", attempt=1))
+    rows.append(_xf(second, "side.finish_owned", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort",
+                    r=1, s="A", attempt=2))
+    _assert_public_events_match_oracle(report, _oracle_rows(rows), (("A", "B"),))
+    assert created == cleaned == [("A", 1)]
+    _assert_owned_instances_finished(captured["state"].journal.events, created, cleaned)
 
 
 # ---- §8.3／§8.4／§8.5：多事件整合格（完整候選序列＋decision＋原物件＋I9） ------------------------

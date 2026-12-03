@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from tools.stage3 import ab_diff, ab_manifest, ab_verdict, dut_state, jsonio, proc, release_check, suites
+from tools.stage3 import ab_diff, ab_manifest, ab_verdict, dut_state, jsonio, proc, reason_codes, release_check, suites
 from tools.stage3.ab_manifest import AbManifest, AbSide
 from tools.stage3.proc import Runner, Spawner, run_cmd
 from tools.stage3.reason_codes import HarnessError
@@ -304,7 +304,6 @@ class _RunState:
         return [self.sides[key].result() for key in self.side_order]
 
 
-_REASON_CODE_SHAPE = re.compile(r"HARNESS_[A-Z0-9_]+")
 _UNSET: Any = object()
 
 
@@ -318,15 +317,20 @@ def _safe_type_name(exc: BaseException) -> str:
 
 
 def _harness_code(exc: BaseException) -> str | None:
-    """HarnessError 的受控原因碼；形狀不合時回 None，不讀 detail。"""
+    """HarnessError 的受控原因碼；不讀 detail。
+
+    2026-12-03 第 10 輪待決事項裁決第 1 項：code 必須是受控列舉，也就是在 HarnessError 建構時
+    使用的同一份原因碼登錄表（``reason_codes``）內。屬性被改掉、子類別亂設或不在表內時回 None，
+    報告只記型別名稱。
+    """
     if not isinstance(exc, HarnessError):
         return None
     try:
         code = exc.__dict__.get("code")
+        if type(code) is str and code in reason_codes._load_registry():
+            return code
     except Exception:  # noqa: BLE001 - 診斷文字不得再拋錯
         return None
-    if type(code) is str and _REASON_CODE_SHAPE.fullmatch(code):
-        return code
     return None
 
 
