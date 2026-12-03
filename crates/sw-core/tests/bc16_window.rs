@@ -1588,7 +1588,7 @@ fn r2f4_bc16_unmatched_prompt_candidate_storage_is_bounded() {
             .send(ReadStep::Bytes(vec![b'Z'; len]))
             .expect("送入不成 prompt 的連續資料");
         assert_eq!(next_rx(&rig), vec![b'*'; len]);
-        expected.extend(std::iter::repeat(b'*').take(len));
+        expected.extend(std::iter::repeat_n(b'*', len));
         assert_eq!(
             rx_window(&harness, rx_start),
             expected,

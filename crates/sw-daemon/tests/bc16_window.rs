@@ -600,6 +600,7 @@ enum AgentLogEnd {
 /// 收尾屏障。窗口已關閉後送出一行明文標記：
 /// - reader 側出口（WAL、mirror、EventEngine、console hub）各自看到標記，代表此前的發布都已完成；
 /// - actor 側出口（agent log、capture）以 data lane 屏障確認。
+///
 /// 之後讀取的增量就是本樣本在各出口的完整內容，供呼叫端做精確序列比較。
 fn close_sample(
     rig: &SinkRig,
@@ -1160,7 +1161,7 @@ impl SampleSpec {
 
 fn sample_rx(spec: &SampleSpec, with_prompt: bool) -> Vec<u8> {
     let mut rx = SECRET.as_bytes().to_vec();
-    rx.extend(std::iter::repeat(b'Z').take(spec.continuous_len));
+    rx.extend(std::iter::repeat_n(b'Z', spec.continuous_len));
     rx.extend_from_slice(b"\r\n");
     rx.extend_from_slice(FOLLOWING_PLAIN.as_bytes());
     rx.extend_from_slice(b"\r\n");
