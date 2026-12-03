@@ -11283,7 +11283,7 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
 
     let id = h.submit_with("printf x", |r| r.timeout_s = 0.2);
     assert!(h.dev.wait_paused(Duration::from_secs(2)), "命令應停在 OS submit 前");
-    h.inject_rx(b"root@t:/# ");
+    h.inject_rx_reader_processed(b"root@t:/# ");
     h.dev.release_pause();
     wait_tx(&h, b"printf x\n");
     assert_eq!(
