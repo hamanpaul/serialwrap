@@ -1,0 +1,789 @@
+//! BC-16 r2f4：reader idle 結算與有效讀取事件的整合回歸。
+#![cfg(feature = "test-fakes")]
+
+mod support;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use support::{CoreHarness, SHELL_PROFILE};
+use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::uart_bridge::{
+    spawn_reader, spawn_reader_with_r2f4_pre_mask_hook, ReaderCtx, ReaderExit,
+};
+use sw_pal::fakes::clock::FakeClock;
+use sw_pal::traits::{
+    Clock, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome, SerialReader,
+};
+use sw_proto::pycompat::a2b_base64_lenient;
+use sw_proto::pyjson::PyValue;
+
+enum ReadStep {
+    Bytes(Vec<u8>),
+    Outcome(ReadOutcome),
+    Error(ReadError),
+}
+
+struct ScriptedReader {
+    steps: Receiver<ReadStep>,
+    entered: Sender<()>,
+}
+
+struct SignalingWaker {
+    wake: Sender<()>,
+}
+
+impl IoWaker for SignalingWaker {
+    fn wake(&self) {
+        self.wake.send(()).expect("通知 drain request 已排入");
+    }
+}
+
+impl SerialReader for ScriptedReader {
+    fn read(
+        &mut self,
+        buf: &mut [u8],
+        _timeout: Option<Duration>,
+    ) -> Result<ReadOutcome, ReadError> {
+        let _ = self.entered.try_send(());
+        match self.steps.recv().expect("測試提供下一個 reader outcome") {
+            ReadStep::Bytes(bytes) => {
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(ReadOutcome::Data(bytes.len()))
+            }
+            ReadStep::Outcome(outcome) => Ok(outcome),
+            ReadStep::Error(error) => Err(error),
+        }
+    }
+}
+
+struct ReaderRig {
+    steps: Sender<ReadStep>,
+    entered: Receiver<()>,
+    sleep_requested: Receiver<Duration>,
+    sleep_release: Sender<()>,
+    data: Receiver<DataEvent>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<ReaderExit>>,
+}
+
+struct ControlledReaderClock {
+    inner: Arc<FakeClock>,
+    sleep_requested: Sender<Duration>,
+    sleep_release: Receiver<()>,
+}
+
+impl Clock for ControlledReaderClock {
+    fn mono_ns(&self) -> u64 {
+        self.inner.mono_ns()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleep_requested
+            .send(duration)
+            .expect("測試接收 reader sleep 事件");
+        self.sleep_release
+            .recv()
+            .expect("測試釋放 reader sleep barrier");
+        self.inner.advance(duration);
+    }
+
+    fn wall_unix_us(&self) -> i64 {
+        self.inner.wall_unix_us()
+    }
+
+    fn local_utc_offset_s(&self) -> i32 {
+        self.inner.local_utc_offset_s()
+    }
+}
+
+fn reader_rig(harness: &CoreHarness) -> ReaderRig {
+    reader_rig_with_pre_mask_hook(harness, None)
+}
+
+fn reader_rig_with_pre_mask_hook(
+    harness: &CoreHarness,
+    before_mask: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> ReaderRig {
+    let (steps, step_rx) = crossbeam_channel::unbounded();
+    let (entered_tx, entered) = bounded(1);
+    let (sleep_requested_tx, sleep_requested) = bounded(1);
+    let (sleep_release, sleep_release_rx) = bounded(1);
+    let (data_tx, data) = bounded(32);
+    let (control_tx, _control_rx) = bounded::<ControlEvent>(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = Box::new(ScriptedReader {
+        steps: step_rx,
+        entered: entered_tx,
+    });
+    let context = ReaderCtx {
+        com: "COM0".into(),
+        epoch: 1,
+        wal: Arc::clone(&harness.wal),
+        rx: Arc::clone(&harness.rx),
+        sentinel: None,
+        data: data_tx,
+        control: control_tx,
+        clock: Arc::new(ControlledReaderClock {
+            inner: Arc::clone(&harness.clock),
+            sleep_requested: sleep_requested_tx,
+            sleep_release: sleep_release_rx,
+        }),
+        hub: None,
+    };
+    let worker = if let Some(before_mask) = before_mask {
+        spawn_reader_with_r2f4_pre_mask_hook(reader, context, Arc::clone(&stop), before_mask)
+    } else {
+        spawn_reader(reader, context, Arc::clone(&stop))
+    };
+    ReaderRig {
+        steps,
+        entered,
+        sleep_requested,
+        sleep_release,
+        data,
+        stop,
+        worker: Some(worker),
+    }
+}
+
+fn start(rig: &ReaderRig) {
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 已進入可控 read barrier");
+}
+
+fn next_rx(rig: &ReaderRig) -> Vec<u8> {
+    match rig
+        .data
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 發布 RX event")
+    {
+        DataEvent::UartRxChunk { bytes, .. } => bytes,
+        other => panic!("預期 UartRxChunk，實際為 {other:?}"),
+    }
+}
+
+fn stop(rig: &mut ReaderRig) {
+    rig.stop.store(true, Ordering::Release);
+    let _ = rig.steps.send(ReadStep::Outcome(ReadOutcome::Woken));
+    if let Some(worker) = rig.worker.take() {
+        worker.join().expect("reader 正常結束");
+    }
+}
+
+fn set_window(harness: &CoreHarness, deadline_ns: Option<u64>) {
+    let now = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(now, deadline_ns, false, 1);
+}
+
+fn set_resync_window(harness: &CoreHarness, deadline_ns: u64) {
+    let now = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(now, Some(deadline_ns), false, 2);
+    harness.rx.r2f4_set_human_resync_for_test();
+}
+
+fn idle_observer() -> (Arc<dyn Fn() + Send + Sync>, Receiver<()>) {
+    let (tx, rx) = bounded(1);
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = tx.try_send(());
+    });
+    (hook, rx)
+}
+
+fn rx_wal_payloads(harness: &CoreHarness) -> Vec<Vec<u8>> {
+    let bytes = harness
+        .wfs
+        .contents(Path::new("/fake/wal/raw.wal.ndjson"))
+        .unwrap_or_default();
+    String::from_utf8(bytes)
+        .expect("WAL UTF-8")
+        .lines()
+        .filter_map(|line| sw_proto::pyjson::loads(line).ok())
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("RX")
+                && row.get("source").and_then(PyValue::as_str) == Some("device")
+        })
+        .map(|row| {
+            let payload = row
+                .get("payload_b64")
+                .and_then(PyValue::as_str)
+                .expect("WAL RX payload_b64");
+            a2b_base64_lenient(payload.as_bytes()).expect("WAL RX base64")
+        })
+        .collect()
+}
+
+#[test]
+fn r2f4_bc16_closed_window_bytes_are_plain() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
+        .expect("送入 RX bytes");
+    assert_eq!(next_rx(&rig), b"A\r\nP");
+    assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_timeout_before_deadline_keeps_window() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now + 1));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("送入 timeout");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 D 前 TimedOut");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("送入 secret bytes");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_deadline_timeout_releases_following_data() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("送入 deadline timeout");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 D 的 TimedOut");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "D 時有效讀空必須先結算窗口"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+    rig.steps
+        .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
+        .expect("送入下一段 RX");
+    assert_eq!(next_rx(&rig), b"A\r\nP");
+    assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_late_echo_after_deadline_idle_is_plain() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("送入 D 後有效空讀");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("窗口在有效空讀事件結算");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc\r\n".to_vec()))
+        .expect("窗口結束後送入晚到 echo");
+    assert_eq!(next_rx(&rig), b"abc\r\n");
+    assert_eq!(rx_wal_payloads(&harness), [b"abc\r\n".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_data_zero_releases_without_rx() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    harness.clock.advance(Duration::from_nanos(1));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Data(0)))
+        .expect("送入 Data(0)");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 D+1ns 的 Data(0)");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "Data(0) 結算不發布 RX"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+    assert_eq!(
+        rig.sleep_requested
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Data(0) 觸發 reader 的既有 idle sleep"),
+        Duration::from_millis(200)
+    );
+    rig.sleep_release.send(()).expect("釋放注入時鐘 sleep");
+    rig.steps
+        .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
+        .expect("送入下一段 RX");
+    assert_eq!(next_rx(&rig), b"A\r\nP");
+    assert_eq!(harness.rx.total_bytes(), 4);
+    assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule() {
+    for (label, outcome) in [
+        ("TimedOut", ReadOutcome::TimedOut),
+        ("Data(0)", ReadOutcome::Data(0)),
+    ] {
+        let harness = CoreHarness::new(SHELL_PROFILE);
+        let now = harness.clock.mono_ns();
+        set_window(&harness, Some(now));
+        if label == "Data(0)" {
+            harness.clock.advance(Duration::from_nanos(1));
+        }
+        let (wake_tx, wake_rx) = bounded(1);
+        harness
+            .rx
+            .r2f4_install_reader_drain_for_test(
+                1,
+                Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
+            );
+        let mut rig = reader_rig(&harness);
+        start(&rig);
+
+        let (done_tx, done_rx) = bounded(1);
+        let rx_for_request = Arc::clone(&harness.rx);
+        let request = thread::spawn(move || {
+            let drained = rx_for_request.r2f4_request_reader_drain_for_test(1, false);
+            done_tx.send(drained).expect("回傳 drain 結果");
+        });
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drain request 已排入並喚醒 reader");
+        rig.steps
+            .send(ReadStep::Outcome(ReadOutcome::Woken))
+            .expect("喚醒主 reader 以接收 drain request");
+        rig.steps
+            .send(ReadStep::Outcome(outcome))
+            .expect("零期限 drain 回傳有效 idle outcome");
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader 回覆 drain request"),
+            "drain {label} 應成功完成"
+        );
+        request.join().expect("drain request thread 正常結束");
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            (false, 0, 0, false),
+            "drain {label} 與主 reader 使用相同 deadline idle 判準"
+        );
+        assert_eq!(harness.rx.total_bytes(), 0);
+        assert!(rx_wal_payloads(&harness).is_empty());
+
+        rig.steps
+            .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
+            .expect("idle settlement 後送入明文資料");
+        assert_eq!(next_rx(&rig), b"A\r\nP", "drain {label} 後窗口已關閉");
+        assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
+        stop(&mut rig);
+    }
+}
+
+#[test]
+fn r2f4_bc16_buffered_echo_after_deadline_is_masked() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    let deadline = now + 5_000_000_000;
+    set_window(&harness, Some(deadline));
+    let mut rig = reader_rig(&harness);
+    start(&rig); // 正式 reader 已進入 read，尚未收到任何 bytes。
+    harness.clock.advance(Duration::from_secs(6));
+    // 維持相同的絕對 deadline；test-fakes 相容舊 Instant 實作時將已到期狀態轉成過去。
+    set_window(&harness, Some(deadline));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc\r\nP".to_vec()))
+        .expect("釋放排隊 echo");
+    assert_eq!(next_rx(&rig), b"***\r\nP");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(rx_wal_payloads(&harness), [b"***\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    let deadline = now + 5_000_000_000;
+    set_window(&harness, Some(deadline));
+    let (entered_tx, entered_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    let before_mask: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = entered_tx.send(());
+        release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("測試釋放 read-return / mask 間 barrier");
+    });
+    let mut rig = reader_rig_with_pre_mask_hook(&harness, Some(before_mask));
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("reader 取得非空資料");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("資料已 read-return 且停在遮罩前");
+    harness.clock.advance(Duration::from_secs(6));
+    set_window(&harness, Some(deadline));
+    release_tx.send(()).expect("釋放遮罩前 barrier");
+
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_nonempty_after_deadline_stays_masked() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    harness.clock.advance(Duration::from_nanos(1));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Bytes(b"Access granted".to_vec()))
+        .expect("送入 deadline 後非空資料");
+    assert_eq!(next_rx(&rig), b"**************");
+    assert_eq!(rx_wal_payloads(&harness), [b"**************".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_woken_does_not_settle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    harness.clock.advance(Duration::from_nanos(1));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Woken))
+        .expect("送入 Woken");
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Woken 後主 reader 回到下一次 read，且未結算窗口");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc\r\nP".to_vec()))
+        .expect("Woken 後送入積壓 RX");
+    assert_eq!(next_rx(&rig), b"***\r\nP");
+    assert_eq!(rx_wal_payloads(&harness), [b"***\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_open_input_idle_does_not_release() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(now, None, true, 0);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Data(0)))
+        .expect("送入 input-open Data(0)");
+    assert_eq!(
+        rig.sleep_requested
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Data(0) 觸發既有 idle sleep"),
+        Duration::from_millis(200)
+    );
+    harness.clock.advance(Duration::from_secs(60));
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
+    rig.sleep_release.send(()).expect("釋放 reader sleep");
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("送入尚未確認行尾的資料");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_early_prompt_survives_idle_and_clock_advance() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(now, None, true, 0);
+    let rx_start = harness.rx.snapshot_len();
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Bytes(b"abc\r\nroot@t:/# ".to_vec()))
+        .expect("writer 尚未回報時送入 echo 與 prompt");
+    assert_eq!(next_rx(&rig), b"***\r\n**********");
+    assert_eq!(
+        harness.rx.text_from(rx_start).as_bytes(),
+        b"***\r\nroot@t:/# ",
+        "prompt 原文只留在內部 RxWindow"
+    );
+
+    harness.clock.advance(Duration::from_secs(60));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("writer 回報前送入 idle outcome");
+    rig.steps
+        .send(ReadStep::Bytes(b"NEXT-PLAIN".to_vec()))
+        .expect("確認 idle 不撤回已發布的 prompt 證據");
+    assert_eq!(next_rx(&rig), b"**********", "InputOpen 仍遮罩外部輸出");
+    assert_eq!(
+        harness.rx.text_from(rx_start).as_bytes(),
+        b"***\r\nroot@t:/# **********",
+        "idle 不重播 RX，也不清除內部 prompt"
+    );
+    assert_eq!(
+        rx_wal_payloads(&harness),
+        [b"***\r\n**********".to_vec(), b"**********".to_vec()]
+    );
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now + 5_000_000_000));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    let mut total = 0usize;
+    for index in 0..9 {
+        let len = if index == 8 { 6_144 } else { 8_192 };
+        let bytes = vec![b'Z'; len];
+        rig.steps
+            .send(ReadStep::Bytes(bytes.clone()))
+            .expect("送入持續 RX chunk");
+        assert_eq!(next_rx(&rig), vec![b'*'; len]);
+        total += len;
+        if index != 8 {
+            rig.entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("正式 reader 已進入下一次 read，期間沒有空結果");
+        }
+        harness.clock.advance(Duration::from_secs(4));
+    }
+    assert_eq!(total, 70 * 1024);
+    assert_eq!(rx_wal_payloads(&harness).concat(), vec![b'*'; 70 * 1024]);
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("D 後排入有效 read-empty");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("D 後有效讀空已由主 reader 處理");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"A".to_vec()))
+        .expect("read-empty 結算後送入明文");
+    assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(
+        rx_wal_payloads(&harness).concat(),
+        [vec![b'*'; 70 * 1024], b"A".to_vec()].concat()
+    );
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_stale_idle_cannot_close_new_window() {
+    for reset_deadline_only in [false, true] {
+        let harness = CoreHarness::new(SHELL_PROFILE);
+        let initial_now = harness.clock.mono_ns();
+        let initial_deadline = initial_now;
+        set_window(&harness, Some(initial_deadline));
+        let mut rig = reader_rig(&harness);
+        start(&rig); // 此 read 已取得舊窗口 token，現在由測試控制其結果。
+
+        let new_now = harness.clock.mono_ns();
+        let new_deadline = new_now + 60_000_000_000;
+        if reset_deadline_only {
+            harness
+                .rx
+                .r2f4_set_human_deadline_for_test(new_now, new_deadline);
+        } else {
+            set_window(&harness, Some(new_deadline));
+        }
+        rig.steps
+            .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+            .expect("回傳舊 read 的 idle outcome");
+        rig.steps
+            .send(ReadStep::Bytes(b"abc".to_vec()))
+            .expect("驗證新窗口仍遮罩下一段");
+
+        assert_eq!(next_rx(&rig), b"***");
+        assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+        stop(&mut rig);
+    }
+}
+
+#[test]
+fn r2f4_bc16_terminal_outcomes_do_not_settle_idle() {
+    let eof_harness = CoreHarness::new(SHELL_PROFILE);
+    let now = eof_harness.clock.mono_ns();
+    set_window(&eof_harness, Some(now));
+    let mut eof_rig = reader_rig(&eof_harness);
+    start(&eof_rig);
+    eof_rig
+        .steps
+        .send(ReadStep::Outcome(ReadOutcome::Eof))
+        .expect("送入 EOF");
+    assert_eq!(
+        eof_rig
+            .sleep_requested
+            .recv_timeout(Duration::from_secs(5))
+            .expect("EOF 路徑保留既有 IO poll sleep"),
+        Duration::from_millis(200)
+    );
+    eof_rig.stop.store(true, Ordering::Release);
+    eof_rig.sleep_release.send(()).expect("釋放注入時鐘 sleep");
+    let eof_exit = eof_rig
+        .worker
+        .take()
+        .unwrap()
+        .join()
+        .expect("EOF reader 結束");
+    assert!(eof_exit.error.is_none());
+    assert_eq!(
+        eof_harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "EOF 後沿用 reader exit cleanup 關閉窗口"
+    );
+    assert_eq!(eof_harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&eof_harness).is_empty());
+
+    let error_harness = CoreHarness::new(SHELL_PROFILE);
+    let now = error_harness.clock.mono_ns();
+    set_window(&error_harness, Some(now));
+    let mut error_rig = reader_rig(&error_harness);
+    start(&error_rig);
+    error_rig
+        .steps
+        .send(ReadStep::Error(ReadError::Read(PalError::plain(
+            PalErrorKind::Io,
+            "scripted read failure",
+        ))))
+        .expect("送入 serial read error");
+    let error_exit = error_rig
+        .worker
+        .take()
+        .unwrap()
+        .join()
+        .expect("error reader 結束");
+    assert_eq!(
+        error_exit
+            .error
+            .as_ref()
+            .map(|error| error.py_message.as_str()),
+        Some("scripted read failure")
+    );
+    assert_eq!(
+        error_harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "read error 後沿用 reader exit cleanup 關閉窗口"
+    );
+    assert_eq!(error_harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&error_harness).is_empty());
+}
+
+#[test]
+fn r2f4_bc16_stop_does_not_settle_idle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    stop(&mut rig);
+
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "stop 沿用 reader exit cleanup 關閉窗口，且不發布 RX"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+}
+
+#[test]
+fn r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let now = harness.clock.mono_ns();
+    let deadline = now;
+    set_resync_window(&harness, deadline);
+    let (wake_tx, wake_rx) = bounded(1);
+    harness
+        .rx
+        .r2f4_install_reader_drain_for_test(
+            1,
+            Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
+        );
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    let (done_tx, done_rx) = bounded(1);
+    let rx_for_request = Arc::clone(&harness.rx);
+    let request = thread::spawn(move || {
+        let drained = rx_for_request.r2f4_request_reader_drain_for_test(1, false);
+        done_tx.send(drained).expect("回傳 resync drain 結果");
+    });
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("resync drain request 已排入並喚醒 reader");
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Woken))
+        .expect("喚醒主 reader 以接收 drain request");
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("resync drain 回傳有效 idle outcome");
+    assert!(done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("drain 完成"));
+    request
+        .join()
+        .expect("resync drain request thread 正常結束");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (false, 0, 0, false),
+        "deadline idle 結算整個窗口，不消耗虛構 RX 行尾"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+
+    rig.steps
+        .send(ReadStep::Bytes(b"A\r\n".to_vec()))
+        .expect("resync idle 後送入明文行");
+    assert_eq!(next_rx(&rig), b"A\r\n");
+    assert_eq!(rx_wal_payloads(&harness), [b"A\r\n".to_vec()]);
+    stop(&mut rig);
+}
