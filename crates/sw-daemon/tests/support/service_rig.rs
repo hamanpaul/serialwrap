@@ -434,6 +434,7 @@ struct ServiceRigBuildOptions {
     serial_backend: Option<Arc<dyn SerialBackend>>,
     loaded: LoadedState,
     env: Option<Arc<FakeEnv>>,
+    clock: Option<Arc<FakeClock>>,
 }
 
 /// `targets:` 一列。
@@ -525,6 +526,35 @@ impl ServiceRig {
             LoadedState::default(),
             Some(env),
             observers,
+        )
+    }
+
+    /// 以受控時鐘、自訂 UART、環境、PTY console 與 RX observer 建構 rig。
+    pub fn build_with_env_serial_console_observers_and_clock(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Arc<FakeClock>,
+    ) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_with_code_identity_and_observers_and_clock(
+            spec,
+            Some(console),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+            observers,
+            Some(clock),
         )
     }
 
@@ -772,6 +802,7 @@ impl ServiceRig {
                 serial_backend,
                 loaded,
                 env,
+                clock: None,
             },
             Arc::new(RigFs::default()),
         )
@@ -790,6 +821,7 @@ impl ServiceRig {
                 serial_backend: None,
                 loaded,
                 env: None,
+                clock: None,
             },
             fs,
         )
@@ -827,6 +859,34 @@ impl ServiceRig {
                 serial_backend,
                 loaded,
                 env,
+                clock: None,
+            },
+            Arc::new(RigFs::default()),
+            observers,
+        )
+    }
+
+    fn build_with_code_identity_and_observers_and_clock(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Option<Arc<FakeClock>>,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            ServiceRigBuildOptions {
+                console,
+                code_fingerprint,
+                code_path,
+                serial_backend,
+                loaded,
+                env,
+                clock,
             },
             Arc::new(RigFs::default()),
             observers,
@@ -846,6 +906,7 @@ impl ServiceRig {
             serial_backend,
             loaded,
             env,
+            clock,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -866,7 +927,7 @@ impl ServiceRig {
         let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: spec.yaml })
             .expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
-        let clock = FakeClock::new();
+        let clock = clock.unwrap_or_else(FakeClock::new);
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from(WAL_DIR),

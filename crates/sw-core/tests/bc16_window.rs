@@ -627,7 +627,7 @@ fn r2f4_bc16_stale_idle_cannot_close_new_window() {
         start(&rig); // 此 read 已取得舊窗口 token，現在由測試控制其結果。
 
         let new_now = harness.clock.mono_ns();
-        let new_deadline = new_now + 60_000_000_000;
+        let new_deadline = new_now + 5_000_000_000;
         if reset_deadline_only {
             harness
                 .rx
@@ -635,15 +635,42 @@ fn r2f4_bc16_stale_idle_cannot_close_new_window() {
         } else {
             set_window(&harness, Some(new_deadline));
         }
+        harness.clock.advance(Duration::from_secs(6));
         rig.steps
             .send(ReadStep::Outcome(ReadOutcome::TimedOut))
-            .expect("回傳舊 read 的 idle outcome");
+            .expect("新期限已到後回傳舊 read 的 idle outcome");
+        rig.entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("舊 token 被 reader 拒絕後進入下一次 read");
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            (false, 0, 1, false),
+            "舊空結果不得結算已到期的新窗口／期限版本"
+        );
         rig.steps
             .send(ReadStep::Bytes(b"abc".to_vec()))
-            .expect("驗證新窗口仍遮罩下一段");
+            .expect("舊空結果後的新窗口資料仍須遮罩");
 
         assert_eq!(next_rx(&rig), b"***");
         assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+
+        let (hook, idle) = idle_observer();
+        harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+        rig.steps
+            .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+            .expect("以新 read token 提交有效空結果");
+        idle.recv_timeout(Duration::from_secs(5))
+            .expect("新 token 的有效空結果結算窗口");
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            (false, 0, 0, false),
+            "新 token 的有效空結果關閉新窗口"
+        );
+        rig.steps
+            .send(ReadStep::Bytes(b"A".to_vec()))
+            .expect("有效空結果後的資料應為明文");
+        assert_eq!(next_rx(&rig), b"A");
+        assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec(), b"A".to_vec()]);
         stop(&mut rig);
     }
 }
@@ -785,5 +812,235 @@ fn r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline() {
         .expect("resync idle 後送入明文行");
     assert_eq!(next_rx(&rig), b"A\r\n");
     assert_eq!(rx_wal_payloads(&harness), [b"A\r\n".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_wall_forward_jump_before_deadline_keeps_mask() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let mono_start = harness.clock.mono_ns();
+    set_window(&harness, Some(mono_start + 5_000_000_000));
+    harness.clock.advance(Duration::from_nanos(4_999_999_999));
+    let mono = harness.clock.mono_ns();
+    harness
+        .clock
+        .set_wall_us(harness.clock.wall_unix_us() + 100 * 365 * 24 * 60 * 60 * 1_000_000);
+    assert_eq!(harness.clock.mono_ns(), mono, "wall 前跳不得改變 mono");
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("wall 前跳、mono=D−1ns 時回傳有效空結果");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 處理 wall 前跳後的 D−1ns 空結果");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("wall 前跳後、mono 未到 D 的資料仍須遮罩");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_wall_backward_jump_before_deadline_keeps_mask() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let mono_start = harness.clock.mono_ns();
+    set_window(&harness, Some(mono_start + 5_000_000_000));
+    harness.clock.advance(Duration::from_nanos(4_999_999_999));
+    let mono = harness.clock.mono_ns();
+    harness
+        .clock
+        .set_wall_us(harness.clock.wall_unix_us() - 100 * 365 * 24 * 60 * 60 * 1_000_000);
+    assert_eq!(harness.clock.mono_ns(), mono, "wall 倒退不得改變 mono");
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("wall 倒退、mono=D−1ns 時回傳有效空結果");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 處理 wall 倒退後的 D−1ns 空結果");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("wall 倒退後、mono 未到 D 的資料仍須遮罩");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_wall_forward_jump_at_deadline_allows_idle_settlement() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let mono_start = harness.clock.mono_ns();
+    set_window(&harness, Some(mono_start + 5_000_000_000));
+    harness.clock.advance(Duration::from_secs(5));
+    let mono = harness.clock.mono_ns();
+    harness
+        .clock
+        .set_wall_us(harness.clock.wall_unix_us() + 100 * 365 * 24 * 60 * 60 * 1_000_000);
+    assert_eq!(harness.clock.mono_ns(), mono, "wall 前跳不得改變 mono");
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("wall 前跳、mono=D 時回傳有效空結果");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 在 mono=D 結算 wall 前跳後的空結果");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
+    rig.steps
+        .send(ReadStep::Bytes(b"A".to_vec()))
+        .expect("wall 前跳後、mono 已到 D 的下一段資料為明文");
+    assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(rx_wal_payloads(&harness), [b"A".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_wall_backward_jump_at_deadline_allows_idle_settlement() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let mono_start = harness.clock.mono_ns();
+    set_window(&harness, Some(mono_start + 5_000_000_000));
+    harness.clock.advance(Duration::from_secs(5));
+    let mono = harness.clock.mono_ns();
+    harness
+        .clock
+        .set_wall_us(harness.clock.wall_unix_us() - 100 * 365 * 24 * 60 * 60 * 1_000_000);
+    assert_eq!(harness.clock.mono_ns(), mono, "wall 倒退不得改變 mono");
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("wall 倒退、mono=D 時回傳有效空結果");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 在 mono=D 結算 wall 倒退後的空結果");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
+    rig.steps
+        .send(ReadStep::Bytes(b"A".to_vec()))
+        .expect("wall 倒退後、mono 已到 D 的下一段資料為明文");
+    assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(rx_wal_payloads(&harness), [b"A".to_vec()]);
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_idle_settles_unmatched_prompt_candidate_without_republication() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(harness.clock.mono_ns(), None, true, 0);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+    rig.steps
+        .send(ReadStep::Bytes(b"\rroot@t:/#".to_vec()))
+        .expect("InputOpen 期間送入早到行尾與未命中的 prompt candidate");
+    assert_eq!(
+        next_rx(&rig),
+        b"\r*********",
+        "candidate 外部 bytes 只發布一次遮罩"
+    );
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("正式 reader 已完成候選資料處理並進入下一次 read");
+    assert_eq!(harness.rx.text_from(rx_start).as_bytes(), b"\r");
+    assert_eq!(rx_wal_payloads(&harness), [b"\r*********".to_vec()]);
+
+    let finish_now = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_finish_human_line_for_test(finish_now);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    harness.clock.advance(Duration::from_secs(6));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Woken))
+        .expect("舊 read generation 收到 Woken，不得結算窗口");
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Woken 後主 reader 以新窗口 token 開始下一次 read");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("deadline 後以新 token 的有效空結果結算窗口");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("主 reader 完成 idle settlement 後送出事件");
+
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(
+        harness.rx.text_from(rx_start).as_bytes(),
+        b"\r*********",
+        "未命中 candidate 以精確遮罩補入 RxWindow"
+    );
+    assert_eq!(harness.rx.total_bytes(), 10);
+    assert_eq!(rx_wal_payloads(&harness), [b"\r*********".to_vec()]);
+    assert!(rig.data.try_recv().is_err(), "idle 不重播已發布 RX");
+    stop(&mut rig);
+}
+
+#[test]
+fn r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    let _guard = harness.rx.arm_secret_echo(b"secret");
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    rig.steps
+        .send(ReadStep::Bytes(b"sec".to_vec()))
+        .expect("auto-login matcher 收到未決 secret prefix");
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("正式 reader 已處理 secret prefix 並進入下一次 read");
+    assert_eq!(harness.rx.issue311_test_pending_secret_echo_len(), 3);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert!(harness.rx.text_from(rx_start).is_empty());
+    assert!(rx_wal_payloads(&harness).is_empty());
+
+    harness.clock.advance(Duration::from_nanos(1));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("D 後 human idle settlement");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("正式 reader 完成 human idle settlement");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(harness.rx.issue311_test_pending_secret_echo_len(), 3);
+    assert!(
+        harness.rx.text_from(rx_start).is_empty(),
+        "idle 不發布 auto-login prefix"
+    );
+    assert!(rx_wal_payloads(&harness).is_empty(), "idle 不新增 WAL RX");
+    assert!(rig.data.try_recv().is_err(), "idle 不發布外部 RX event");
+
+    rig.steps
+        .send(ReadStep::Bytes(b"ret".to_vec()))
+        .expect("auto-login secret 後綴完成原有 matcher");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.issue311_test_pending_secret_echo_len(), 0);
+    assert_eq!(harness.rx.text_from(rx_start).as_bytes(), b"******");
+    assert_eq!(
+        rx_wal_payloads(&harness),
+        [b"***".to_vec(), b"***".to_vec()]
+    );
     stop(&mut rig);
 }

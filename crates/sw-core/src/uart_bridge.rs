@@ -2946,7 +2946,10 @@ impl RxShared {
     }
 
     #[cfg(feature = "test-fakes")]
-    fn r2f4_set_before_mask_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn r2f4_set_before_mask_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         *self
             .r2f4_before_mask_hook
             .lock()
@@ -2991,6 +2994,7 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn r2f4_finish_human_line_for_test(&self, now_mono_ns: u64) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        window.human_writes_in_flight = 0;
         Self::finish_human_secret_window_line_locked(&mut window, now_mono_ns);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
