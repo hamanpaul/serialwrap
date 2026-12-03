@@ -1037,11 +1037,9 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         control_route.clone()
     };
 
-    send_password_prompt(&rig, &route);
     if line_buffer {
-        let _password_tx_start = submit_human_password_line(&rig, &control_route);
         detach_console(&rig, &rig.client_id);
-        support::wait_until("raw password owner 關閉、line-buffer input 留存", || {
+        support::wait_until("raw control owner 關閉、line-buffer input 留存", || {
             rig.console.closed()
         });
         let console_list = rig
@@ -1060,12 +1058,16 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         assert_eq!(
             input.get("interactive_owner"),
             Some(&PyValue::Bool(false)),
-            "C20b backlog input is the line-buffer console after raw owner detach"
+            "C20b password and backlog input use the line-buffer console after raw owner detach"
         );
-    } else {
-        let _password_tx_start = submit_human_password_line(&rig, &route);
     }
+    send_password_prompt(&rig, &route);
+    let _password_tx_start = submit_human_password_line(&rig, &route);
     let marks = sink_marks(&rig, &route);
+    let expected_rx = format!(
+        "{}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ",
+        "*".repeat(SECRET.len())
+    );
     let (read_entered, read_release) = arm_reader_before_mask(&rig);
     rig.device.script_write(vec![FakeWriteStep::BlockForever]);
 
@@ -1078,23 +1080,14 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         .service
         .mgr
         .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
-    let first_deadline = Instant::now() + Duration::from_secs(10);
-    while rig.device.tx_len() == tx_start && Instant::now() < first_deadline {
-        std::thread::sleep(Duration::from_millis(2));
+    if !line_buffer {
+        rig.device.wait_blocked();
+        assert_eq!(
+            rig.device.tx_since(tx_start),
+            b"first\r",
+            "第一筆 raw human TX 已進入明確的 fake writer barrier"
+        );
     }
-    assert!(
-        rig.device.tx_len() > tx_start,
-        "第一個 human TX 已進入 fake writer barrier；tx={:?} expected route line_buffer={} input_pending={} console_written={:?} consoles={:?} human={:?} sessions={:?} rx={:?}",
-        rig.device.tx_since(tx_start),
-        line_buffer,
-        route.input_console.input_pending(),
-        route.input_console.written(),
-        rig.service.call("session.console_list", r#"{"selector":"COM0"}"#),
-        rig.rx.r2f4_human_state_for_test(),
-        rig.service.call("session.list", "{}"),
-        rig.rx.text_from(0),
-    );
-    rig.device.wait_blocked();
 
     route.input_console.push_input(b"second\r");
     support::wait_until("第二筆輸入已離開 console input buffer", || {
@@ -1105,27 +1098,32 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         .mgr
         .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(5)));
 
-    let detached = rig.service.call(
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{}"}}"#, route.input_id),
-    );
-    assert_eq!(
-        detached.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "{detached:?}"
-    );
-    support::wait_until("斷線 console 已關閉", || route.input_console.closed());
+    if !line_buffer {
+        let detached = rig.service.call(
+            "session.console_detach",
+            &format!(r#"{{"selector":"COM0","client_id":"{}"}}"#, route.input_id),
+        );
+        assert_eq!(
+            detached.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "{detached:?}"
+        );
+        support::wait_until("raw input console 已關閉", || route.input_console.closed());
+    }
 
-    let first_tx = if line_buffer {
-        b"first\n".as_slice()
+    if line_buffer {
+        assert_eq!(
+            rig.device.tx_since(tx_start),
+            b"",
+            "line-buffer password command 尚待 DUT prompt；兩筆已受理輸入仍在 backlog"
+        );
     } else {
-        b"first\r".as_slice()
-    };
-    assert_eq!(
-        rig.device.tx_since(tx_start),
-        first_tx,
-        "第一筆在途輸入等待 writer，第二筆仍留在已收 backlog"
-    );
+        assert_eq!(
+            rig.device.tx_since(tx_start),
+            b"first\r",
+            "第一筆 raw 輸入在 writer 阻塞，第二筆已受理入 backlog"
+        );
+    }
 
     rig.device
         .push_rx(format!("{SECRET}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ").as_bytes());
@@ -1145,7 +1143,43 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
             .get(marks.events..)
             .is_some_and(|events| events.iter().any(|matched| matched == FOLLOWING_PLAIN))
     });
+    if line_buffer {
+        rig.device.wait_blocked();
+        assert_eq!(
+            rig.device.tx_since(tx_start),
+            b"first\n",
+            "DUT prompt 結案後第一筆 line-buffer backlog 到達 writer barrier"
+        );
+        let detached = rig.service.call(
+            "session.console_detach",
+            &format!(r#"{{"selector":"COM0","client_id":"{}"}}"#, route.input_id),
+        );
+        assert_eq!(
+            detached.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "{detached:?}"
+        );
+        support::wait_until("line-buffer backlog input 已斷線", || {
+            route.input_console.closed()
+        });
+    }
     rig.device.release_block();
+
+    if line_buffer {
+        let first_tx_mirror = format!("{expected_rx}first\n");
+        support::wait_until("C20b first TX 已完整寫入 mirror", || {
+            rig.service
+                .wfs
+                .contents(&rig.service.wal.mirror_path())
+                .and_then(|mirror| mirror.get(marks.mirror..).map(<[u8]>::to_vec))
+                .is_some_and(|delta| delta == first_tx_mirror.as_bytes())
+        });
+        rig.device.push_rx(b"root@t:/# ");
+        assert!(rig
+            .service
+            .mgr
+            .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(5)));
+    }
 
     let expected_tx = if line_buffer {
         b"first\nsecond\n".as_slice()
@@ -1157,15 +1191,20 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
     });
     assert_eq!(rig.device.tx_since(tx_start), expected_tx);
 
-    let expected_rx = format!(
-        "{}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# ",
-        "*".repeat(SECRET.len())
-    );
     let decoded_rx = wal_rx_payload(&rig);
     let c20_rx = decoded_rx
         .get(marks.wal_rx..marks.wal_rx + expected_rx.len())
         .expect("C20 WAL target 範圍");
     assert_eq!(c20_rx, expected_rx.as_bytes(), "C20 WAL target 精確切片");
+    if line_buffer {
+        let prompt_start = marks.wal_rx + expected_rx.len();
+        let prompt_end = prompt_start + b"root@t:/# ".len();
+        assert_eq!(
+            decoded_rx.get(prompt_start..prompt_end),
+            Some(b"root@t:/# ".as_slice()),
+            "C20b 第一筆 line-buffer command 的 DUT prompt 精確 WAL 切片"
+        );
+    }
 
     let mirror = rig
         .service
@@ -1173,12 +1212,11 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         .contents(&rig.service.wal.mirror_path())
         .expect("mirror 內容");
     let mirror_delta = mirror.get(marks.mirror..).expect("C20 mirror baseline");
-    let expected_mirror_delta = format!(
-        "{}\r\n{FOLLOWING_PLAIN}\r\nroot@t:/# {}{}",
-        "*".repeat(SECRET.len()),
-        if line_buffer { "first\n" } else { "first\r" },
-        if line_buffer { "second\n" } else { "second\r" },
-    );
+    let expected_mirror_delta = if line_buffer {
+        format!("{expected_rx}first\nroot@t:/# second\n")
+    } else {
+        format!("{expected_rx}first\rsecond\r")
+    };
     assert_eq!(
         mirror_delta,
         expected_mirror_delta.as_bytes(),
@@ -1210,6 +1248,13 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         expected_rx.as_bytes(),
         "C20 console target 精確切片"
     );
+    if line_buffer {
+        assert_eq!(
+            console_bytes.get(marks.console + expected_rx.len()..),
+            Some(b"root@t:/# ".as_slice()),
+            "C20b line-buffer command completion prompt 精確 console 切片"
+        );
+    }
 
     let agent_log_bytes = std::fs::read(&rig.log_path).expect("agent log");
     let agent_log_slice = String::from_utf8_lossy(
@@ -1246,6 +1291,10 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
     }
 
     if line_buffer {
+        assert_eq!(
+            agent_log_slice, "",
+            "line-buffer human RX 與 completion prompt 不進 agent log"
+        );
         assert!(
             !agent_log_slice.contains(SECRET),
             "line-buffer foreground agent capture 不含 human RX 明文"
