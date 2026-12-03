@@ -1639,8 +1639,8 @@ fn bc22_daily_assert_actor_vector_in_mode(
         }
     });
     wait_tx(&h, format!("{command}\n").as_bytes());
-    let data_before = h.actor_probe().data_items();
     h.inject_rx_reader_processed(response);
+    let rx_watermark = h.rx.watermark();
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("指定 RX 已由 completion predicate 分類");
@@ -1658,7 +1658,7 @@ fn bc22_daily_assert_actor_vector_in_mode(
         bc22_daily_assert_background_capture(
             &h,
             &id,
-            data_before,
+            rx_watermark,
             &sw_proto::pycompat::clean_text(&String::from_utf8_lossy(response)),
             command,
         );
@@ -2416,13 +2416,17 @@ fn bc22_interrupted_echo_is_not_reassembled() {
 fn bc22_daily_assert_background_capture(
     h: &ActorRig,
     cmd_id: &str,
-    data_before: u64,
+    rx_watermark: (u64, u64),
     expected_capture: &str,
     label: &str,
 ) {
     h.wait_for(
-        &format!("{label}: actor 已收錄受控 RX 到 background capture"),
-        |rig| rig.actor_probe().data_items() > data_before && rig.data_backlog() == 0,
+        &format!("{label}: actor 已分派指定 RX watermark 到 background capture"),
+        |rig| {
+            rig.actor_probe()
+                .last_rx_dispatched()
+                .is_some_and(|dispatched| dispatched >= rx_watermark)
+        },
     );
     let tail = h.request(SessionRequest::ResultTail {
         cmd_id: cmd_id.to_string(),
@@ -2446,7 +2450,7 @@ fn bc22_daily_run_command_step_in_mode(
     command: &str,
     response: &[u8],
     background: bool,
-) -> (bool, PyDict, String, u64) {
+) -> (bool, PyDict, String, (u64, u64)) {
     let marker = String::from_utf8_lossy(response).into_owned();
     let (event_tx, event_rx) = bounded(1);
     let (resume_tx, resume_rx) = bounded(1);
@@ -2465,8 +2469,8 @@ fn bc22_daily_run_command_step_in_mode(
         }
     });
     wait_tx(h, format!("{command}\n").as_bytes());
-    let data_before = h.actor_probe().data_items();
     h.inject_rx_reader_processed(response);
+    let rx_watermark = h.rx.watermark();
     let (matched, _snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("指定 RX 已由 completion predicate 分類");
@@ -2475,7 +2479,7 @@ fn bc22_daily_run_command_step_in_mode(
         h.send_control(ControlEvent::Tick);
     }
     resume_tx.send(()).expect("釋放已分類的 snapshot");
-    (matched, h.wait_done(&id), id, data_before)
+    (matched, h.wait_done(&id), id, rx_watermark)
 }
 
 /// 送出一筆 0.2 s 期限的命令並注入指定 RX；等 completion predicate 分類「以該 RX 結尾」的 snapshot。
@@ -2555,7 +2559,7 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .count();
 
-        let (matched, result, id, data_before) =
+        let (matched, result, id, rx_watermark) =
             bc22_daily_run_command_step_in_mode(&h, "sh", b"sh\r\nroot@t:/# ", background);
         bc22_daily_assert_done_tuple(&format!("row 114 sh ({mode_label})"), matched, &result, "");
         if background {
@@ -2563,7 +2567,7 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before,
+                rx_watermark,
                 "sh\nroot@t:/# ",
                 "row 114 sh background",
             );
@@ -2574,7 +2578,7 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             "模式切換當筆由 heuristic 完成，不得更新 evidence（{mode_label}）"
         );
 
-        let (matched, result, id, data_before) =
+        let (matched, result, id, rx_watermark) =
             bc22_daily_run_command_step_in_mode(&h, "true", b"true\r\nroot@t:/# ", background);
         bc22_daily_assert_done_tuple(&format!("row 114 下一筆 ({mode_label})"), matched, &result, "");
         if background {
@@ -2582,7 +2586,7 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before,
+                rx_watermark,
                 "true\nroot@t:/# ",
                 "row 114 true background",
             );
@@ -3888,8 +3892,8 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
 
         let (third_classified, third_resume) =
             bc22_daily_wait_for_snapshot_classification(&h, "root@prplOS:/# ");
-        let data_before_last = h.actor_probe().data_items();
         h.inject_rx_reader_processed(b"OS:/# ");
+        let last_rx_watermark = h.rx.watermark();
         let (matched, snapshot) = third_classified
             .recv_timeout(Duration::from_secs(5))
             .expect("prompt suffix chunk 已完成分類");
@@ -3902,7 +3906,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before_last,
+                last_rx_watermark,
                 "printf X\nX\nroot@prplOS:/# ",
                 "row 129 background",
             );
@@ -4004,8 +4008,8 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
             wait_tx(&h, format!("{command}\n").as_bytes());
             let (classified_rx, resume_tx) =
                 bc22_daily_wait_for_snapshot_classification(&h, "root@t:/new# ");
-            let data_before = h.actor_probe().data_items();
             h.inject_rx_reader_processed(wrapped.as_bytes());
+            let rx_watermark = h.rx.watermark();
             let (matched, snapshot) = classified_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("單次 BusyBox/readline 折行 echo 已分類");
@@ -4015,7 +4019,7 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
             let result = h.wait_done(&id);
             if background {
                 assert_eq!(result["execution_mode"], PyValue::from("background"), "{label}: {result:?}");
-                bc22_daily_assert_background_capture(&h, &id, data_before, expected_capture, &label);
+                bc22_daily_assert_background_capture(&h, &id, rx_watermark, expected_capture, &label);
             }
             assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
             assert_eq!(result["stdout"], PyValue::from("X"), "{label}: {result:?}");
@@ -4073,8 +4077,8 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
         wait_tx(&h, format!("{command}\n").as_bytes());
         let (classified_rx, resume_tx) =
             bc22_daily_wait_for_snapshot_classification(&h, "root@t:/new# ");
-        let data_before = h.actor_probe().data_items();
         h.inject_rx_reader_processed(response.as_bytes());
+        let rx_watermark = h.rx.watermark();
         let (matched, snapshot) = classified_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("多次 wrap 與後續 no-echo prompt 已分類");
@@ -4087,7 +4091,7 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before,
+                rx_watermark,
                 &expected_capture,
                 "row 131 background",
             );
@@ -4419,8 +4423,8 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             .recv_timeout(Duration::from_secs(5))
             .expect("第一個 P 已通過 stale 檢查並提交");
         assert!(accepted.ends_with("root@t:/# "), "{mode_label}: {accepted:?}");
-        let data_before_late = h.actor_probe().data_items();
         h.inject_rx_reader_processed(b"\r\nMORE\r\nroot@t:/# ");
+        let late_rx_watermark = h.rx.watermark();
         resume_accepted_tx
             .send(())
             .expect("釋放不可被後到 RX 改寫的 terminal snapshot");
@@ -4431,7 +4435,7 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before_late,
+                late_rx_watermark,
                 "printf X\nroot@t:/# \nMORE\nroot@t:/# ",
                 "row 124 background",
             );
@@ -4523,8 +4527,8 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
         });
         h.rx
             .set_snapshot_wait_decision_hook_for_test(Some(last_watch.hook()));
-        let data_before_last = h.actor_probe().data_items();
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        let last_rx_watermark = h.rx.watermark();
         let (last_matched, last_snapshot) = last_event_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("完整 prompt 到達後重新分類");
@@ -4540,7 +4544,7 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             bc22_daily_assert_background_capture(
                 &h,
                 &id,
-                data_before_last,
+                last_rx_watermark,
                 "printf BC22_DAILY_ARROW\nDevice.X => \nroot@t:/# ",
                 "row 127 background",
             );
