@@ -144,6 +144,10 @@ impl HumanConsoleState {
         self.deferred.len_for(client_id)
     }
 
+    pub(crate) fn deferred_summary_for(&self, client_id: &str) -> Option<(u64, u64, usize)> {
+        self.deferred.entry_summary_for(client_id)
+    }
+
     /// 該 client 是否仍存在且 lifetime 相符。
     pub fn is_live(&self, client_id: &str, lifetime: u64) -> bool {
         self.consoles

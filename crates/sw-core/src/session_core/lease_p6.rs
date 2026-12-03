@@ -523,7 +523,9 @@ impl SessionCore {
                 Some(_) => {
                     // 超過 grace：`bridge.detach_console(client_id)` 後一般 close。
                     self.detach_console_p6(&cid);
-                    self.close_lease_p6(false);
+                    if !self.is_console_removal_pending(&cid) {
+                        self.close_lease_p6(false);
+                    }
                 }
             }
             return;
@@ -548,6 +550,22 @@ impl SessionCore {
             .consoles
             .get(client_id)
             .map(|record| record.client_lifetime);
+        if let Some(lifetime) = lifetime.filter(|lifetime| {
+            self.start_pending_console_removal(
+                client_id,
+                *lifetime,
+                super::PendingConsoleRemoval::Detach,
+            )
+        }) {
+            self.human.peer_present.insert(client_id.to_string(), false);
+            self.forget_tcp_console_mirror_for_client(client_id, lifetime);
+            self.prune_tcp_mirror_revocations();
+            self.sync_tcp_console_lease(self.now_cache);
+            self.fx_buf.push(Effect::ConsoleClose {
+                client_id: client_id.to_string(),
+            });
+            return true;
+        }
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.on_detach(client_id);
         self.after_owner_change(before);
@@ -958,7 +976,9 @@ impl SessionCore {
         let human_owner = format!("human:{client_id}");
         self.refresh_lease_p6(now);
         let ok = self.detach_console_p6(client_id);
-        if self.lease.as_ref().is_some_and(|l| l.owner == human_owner) {
+        if !self.is_console_removal_pending(client_id)
+            && self.lease.as_ref().is_some_and(|l| l.owner == human_owner)
+        {
             // human lease 的 suspended_human 恆為 false → 一般 close（post 為 no-op）。
             self.close_lease_p6(false);
         }
@@ -980,6 +1000,7 @@ impl SessionCore {
             .consoles
             .values()
             .filter(|c| Some(&c.client_id) != self.human.primary_client_id.as_ref())
+            .filter(|c| !self.is_console_removal_pending(&c.client_id))
             .filter(|c| now.saturating_sub(c.attached_at) >= grace)
             .filter(|c| !self.human_peer_present(&c.client_id))
             .map(|c| c.client_id.clone())

@@ -590,11 +590,25 @@ fn console_disconnect_settles_replay_hold_after_permanent_handoff_freeze() {
 
     h.reg.admission_gate().freeze();
     h.disconnect("c1");
-    assert_eq!(h.public().get("foreground_busy"), Some(&PyValue::Bool(true)), "斷線只移除 backlog，不可取消已受理的在途 HumanTx");
+    assert_eq!(h.public().get("foreground_busy"), Some(&PyValue::Bool(true)), "斷線不得取消已受理的在途 HumanTx");
+    assert!(h.core.human_console().consoles.contains_key("c1"), "已接受的 backlog 結算前保留 console");
 
     let effects = h.complete_human_tx(TxOutcome::Completed(1), None);
-    assert!(!effects.iter().any(|effect| matches!(effect, Effect::HumanTx { .. })), "斷線已移除尚未送出的 backlog，不得再排 TX");
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::HumanTx { payload, .. } if payload == b"q")), "在途 replay 結算後依序送出斷線前已接受的 backlog");
     assert_eq!(h.public().get("foreground_busy"), Some(&PyValue::Bool(false)), "在途 HumanTx 完成後須結算 replay hold");
+    assert!(h.core.human_console().consoles.contains_key("c1"), "backlog 在途時仍保留 console");
+
+    let effects = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert!(!effects.iter().any(|effect| matches!(effect, Effect::HumanTx { .. })));
+    assert!(!h.core.human_console().consoles.contains_key("c1"), "backlog 結算後移除已斷線 console");
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"q")
+            .count(),
+        1,
+        "斷線前接受的 backlog 只送出一次"
+    );
 }
 
 #[test]

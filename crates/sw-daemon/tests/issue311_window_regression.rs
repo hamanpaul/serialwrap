@@ -93,6 +93,12 @@ struct IsolatedRxDrainBarrier {
     armed: AtomicBool,
 }
 
+struct Issue311MaskedEchoDrainBarrier {
+    entered: crossbeam_channel::Sender<()>,
+    release: crossbeam_channel::Receiver<()>,
+    armed: AtomicBool,
+}
+
 struct ReconnectPasswordPromptBarrier {
     entered: crossbeam_channel::Sender<()>,
     release: crossbeam_channel::Receiver<()>,
@@ -133,6 +139,21 @@ impl sw_core::uart_bridge::RxObserver for IsolatedRxDrainBarrier {
     }
 }
 
+impl sw_core::uart_bridge::RxObserver for Issue311MaskedEchoDrainBarrier {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        if data
+            .windows(RAW_SECRET.len())
+            .any(|window| window.iter().all(|byte| *byte == b'*'))
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            let _ = self.entered.send(());
+            self.release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("測試釋放 issue311 masked echo reader barrier");
+        }
+    }
+}
+
 impl sw_core::uart_bridge::RxObserver for ReconnectPasswordPromptBarrier {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
         if data
@@ -165,6 +186,24 @@ fn issue311_reader_drain_barrier() -> (
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     (
         Arc::new(IsolatedRxDrainBarrier {
+            entered: entered_tx,
+            release: release_rx,
+            armed: AtomicBool::new(true),
+        }),
+        entered_rx,
+        release_tx,
+    )
+}
+
+fn issue311_masked_echo_drain_barrier() -> (
+    Arc<dyn sw_core::uart_bridge::RxObserver>,
+    crossbeam_channel::Receiver<()>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    (
+        Arc::new(Issue311MaskedEchoDrainBarrier {
             entered: entered_tx,
             release: release_rx,
             armed: AtomicBool::new(true),
@@ -319,6 +358,84 @@ fn attach_console(rig: &WindowRig) -> (String, sw_pal::fakes::console::FakeConso
         )
     });
     (client_id, console)
+}
+
+fn issue311_install_post_line_drain_wait_hook(
+    rig: &WindowRig,
+) -> crossbeam_channel::Receiver<()> {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (rx, _, _, _) = rig
+        .service
+        .mgr
+        .actor_snapshot_for_test("t:COM0")
+        .expect("COM0 actor snapshot");
+    rx.set_post_line_drain_wait_hook_for_test(Some(Box::new(move || {
+        entered_tx
+            .send(())
+            .expect("測試仍等待 post-line reader drain")
+    })));
+    entered_rx
+}
+
+fn issue311_wait_for_masked_echo_during_post_line_drain(
+    rig: &WindowRig,
+    writer_waiting: &crossbeam_channel::Receiver<()>,
+    reader_entered: &crossbeam_channel::Receiver<()>,
+) -> (String, sw_pal::fakes::console::FakeConsoleRef, usize, Vec<u8>) {
+    let (client_id, console) = attach_console(rig);
+    let prompt_start = rig.device.rx_bytes_read();
+    rig.device.push_rx(b"Password: ");
+    wait_controlled_rx(
+        &rig.device,
+        prompt_start + b"Password: ".len(),
+        "reader 收到 drain 交錯測試的 password prompt",
+    );
+    wait_console_contains(&console, b"Password: ", "console 收到 password prompt");
+
+    rig.device.hold_rx_reads();
+    let held_reads = HeldRxReads(&rig.device);
+    let tx_start = rig.device.tx_len();
+    let secret_input = [RAW_SECRET.as_bytes(), b"\r"].concat();
+    console.push_input(&secret_input);
+    wait_tx(
+        rig,
+        tx_start + secret_input.len(),
+        "secret 與換行已由 UART 接受",
+    );
+    writer_waiting
+        .recv_timeout(Duration::from_secs(3))
+        .expect("writer 已送出 post-line reader drain request 並等待回覆");
+
+    rig.device.release_rx_reads();
+    reader_entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reader 在密碼 masked echo 的 observer barrier 停住");
+    drop(held_reads);
+    (client_id, console, tx_start, secret_input)
+}
+
+fn issue311_console_is_registered(rig: &WindowRig, client_id: &str) -> bool {
+    matches!(
+        rig.service
+            .call("session.console_list", r#"{"selector":"COM0"}"#)
+            .get("consoles"),
+        Some(PyValue::List(rows))
+            if rows.iter().any(|row| row.get("client_id").and_then(PyValue::as_str) == Some(client_id))
+    )
+}
+
+fn issue311_wait_for_client_closed(rig: &WindowRig, console: &sw_pal::fakes::console::FakeConsoleRef) {
+    support::wait_until_within("console hub 已關閉 fake PTY", Duration::from_secs(3), || {
+        console.closed()
+    });
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+}
+
+fn issue311_wait_for_human_lane(rig: &WindowRig) {
+    assert!(rig
+        .service
+        .mgr
+        .wait_human_tx_lane_quiescent_for_test("COM0", Duration::from_secs(5)));
 }
 
 fn install_event_probe(rig: &WindowRig, name: &str, value: &str) {
@@ -3248,30 +3365,11 @@ fn issue311_raw_same_chunk_records_secret_line_as_meta_and_command_as_tx() {
 
 #[test]
 fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
-    let (barrier, entered, release) = issue311_reader_drain_barrier();
+    let (barrier, entered, release) = issue311_masked_echo_drain_barrier();
     let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
-    let (client_id, console) = attach_console(&rig);
-    let prompt_start = rig.device.rx_bytes_read();
-    rig.device.push_rx(b"Password: ");
-    wait_controlled_rx(
-        &rig.device,
-        prompt_start + b"Password: ".len(),
-        "reader 收到 drain 交錯測試的 password prompt",
-    );
-    wait_console_contains(&console, b"Password: ", "console 收到 password prompt");
-
-    let tx_start = rig.device.tx_len();
-    let secret_input = [RAW_SECRET.as_bytes(), b"\r"].concat();
-    console.push_input(&secret_input);
-    wait_tx(
-        &rig,
-        tx_start + secret_input.len(),
-        "secret 與換行已由 UART 接受",
-    );
-    rig.device.push_rx(b"X");
-    entered
-        .recv_timeout(Duration::from_secs(3))
-        .expect("reader 在 drain 完成前停於受控 observer barrier");
+    let writer_waiting = issue311_install_post_line_drain_wait_hook(&rig);
+    let (client_id, console, tx_start, secret_input) =
+        issue311_wait_for_masked_echo_during_post_line_drain(&rig, &writer_waiting, &entered);
 
     let ordinary_input = b"status\r";
     console.push_input(ordinary_input);
@@ -3281,18 +3379,15 @@ fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
         || console.input_pending() == 0,
     );
     console.hangup();
-    support::wait_until_within(
-        "actor 依 data lane FIFO 消費普通輸入後的同步 EOF",
-        Duration::from_secs(3),
-        || {
-            !matches!(
-                rig.service
-                    .call("session.console_list", r#"{"selector":"COM0"}"#)
-                    .get("consoles"),
-                Some(PyValue::List(rows))
-                    if rows.iter().any(|row| row.get("client_id").and_then(PyValue::as_str) == Some(client_id.as_str()))
-            )
-        },
+    issue311_wait_for_client_closed(&rig, &console);
+    assert!(
+        issue311_console_is_registered(&rig, &client_id),
+        "排空中的 backlog 尚未送完，actor 應保留已斷線 client"
+    );
+    assert_eq!(
+        rig.device.tx_len(),
+        tx_start + secret_input.len(),
+        "reader barrier 釋放前 status 不得提前送出"
     );
     release.send(()).expect("釋放 reader drain barrier");
     wait_tx(
@@ -3300,7 +3395,12 @@ fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
         tx_start + secret_input.len() + ordinary_input.len(),
         "排空等待期間接收的一般輸入仍完整送入 UART",
     );
+    issue311_wait_for_human_lane(&rig);
     rig.service.settle();
+    assert!(
+        !issue311_console_is_registered(&rig, &client_id),
+        "status 結算後才移除已斷線 client"
+    );
 
     assert_eq!(
         human_tx_payload(&rig, &client_id),
@@ -3316,6 +3416,78 @@ fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
             .and_then(PyValue::as_i64),
         Some((RAW_SECRET.len() + 1) as i64)
     );
+}
+
+#[test]
+fn issue311_raw_after_secret_newline_control_without_disconnect_is_logged() {
+    let (barrier, entered, release) = issue311_masked_echo_drain_barrier();
+    let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
+    let writer_waiting = issue311_install_post_line_drain_wait_hook(&rig);
+    let (client_id, console, tx_start, secret_input) =
+        issue311_wait_for_masked_echo_during_post_line_drain(&rig, &writer_waiting, &entered);
+
+    let ordinary_input = b"status\r";
+    console.push_input(ordinary_input);
+    support::wait_until_within(
+        "console hub 已讀取 drain 等待期間的普通輸入",
+        Duration::from_secs(3),
+        || console.input_pending() == 0,
+    );
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+    assert!(issue311_console_is_registered(&rig, &client_id));
+    assert_eq!(rig.device.tx_len(), tx_start + secret_input.len());
+
+    release.send(()).expect("釋放 reader drain barrier");
+    wait_tx(
+        &rig,
+        tx_start + secret_input.len() + ordinary_input.len(),
+        "不斷線時排空期間的輸入仍送入 UART",
+    );
+    issue311_wait_for_human_lane(&rig);
+    assert_eq!(human_tx_payload(&rig, &client_id), ordinary_input);
+    assert!(issue311_console_is_registered(&rig, &client_id));
+}
+
+#[test]
+fn issue311_raw_after_secret_newline_console_detach_rpc_preserves_backlog() {
+    let (barrier, entered, release) = issue311_masked_echo_drain_barrier();
+    let rig = build_window_rig_with_additional_observers(false, vec![barrier]);
+    let writer_waiting = issue311_install_post_line_drain_wait_hook(&rig);
+    let (client_id, console, tx_start, secret_input) =
+        issue311_wait_for_masked_echo_during_post_line_drain(&rig, &writer_waiting, &entered);
+
+    let ordinary_input = b"status\r";
+    console.push_input(ordinary_input);
+    support::wait_until_within(
+        "console hub 已讀取 drain 等待期間的普通輸入",
+        Duration::from_secs(3),
+        || console.input_pending() == 0,
+    );
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+    let detached = rig.service.call(
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{client_id}"}}"#),
+    );
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    issue311_wait_for_client_closed(&rig, &console);
+    assert!(
+        issue311_console_is_registered(&rig, &client_id),
+        "detach RPC 不得在已受理 backlog 送完前移除 client"
+    );
+    assert_eq!(rig.device.tx_len(), tx_start + secret_input.len());
+
+    release.send(()).expect("釋放 reader drain barrier");
+    wait_tx(
+        &rig,
+        tx_start + secret_input.len() + ordinary_input.len(),
+        "detach RPC 後已受理輸入仍送入 UART",
+    );
+    issue311_wait_for_human_lane(&rig);
+    assert!(
+        !issue311_console_is_registered(&rig, &client_id),
+        "detach RPC 的 client 在 backlog 結算後移除"
+    );
+    assert_eq!(human_tx_payload(&rig, &client_id), ordinary_input);
 }
 
 #[test]
@@ -4695,7 +4867,21 @@ fn issue312_manual_window_expires_five_seconds_after_input_newline() {
     let log_start = std::fs::read_to_string(Path::new(&log_path))
         .unwrap_or_default()
         .len();
-    thread::sleep(Duration::from_millis(5_200));
+    // 窗口門檻用注入的 FakeClock 計時：推進假時鐘 5.2 秒，再等 reader 的一次有效讀空把窗口結算掉。
+    let (window_rx, _, _, _) = rig
+        .service
+        .mgr
+        .actor_snapshot_for_test("t:COM0")
+        .expect("COM0 actor snapshot");
+    assert_eq!(
+        window_rx.r2f4_human_state_for_test(),
+        (false, 0, 1, false),
+        "推進時鐘前窗口仍等待結束邊界"
+    );
+    rig.service.clock.advance(Duration::from_millis(5_200));
+    support::wait_until("5 秒門檻後 reader 的有效讀空已結算窗口", || {
+        window_rx.r2f4_human_state_for_test() == (false, 0, 0, false)
+    });
 
     let ordinary_output = b"Access granted\r\n";
     let rx_start = rig.device.rx_bytes_read();

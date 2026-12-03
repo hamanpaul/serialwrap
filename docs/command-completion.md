@@ -77,6 +77,12 @@ echo 前的 human 殘餘不進入一般 stdout。
 
 `--completion-regex` 的 producer 路徑不要求 echo，也不加入以上 prompt 證據規則。
 
+## BC-16 手動密碼回顯與 prompt 分流
+
+手動密碼輸入的換行確認寫出後，以注入的單調 Clock 設五秒讀空門檻。門檻到期本身不解除窗口；主 reader 或零期限 drain 對同一窗口取得 TimedOut／Data(0) 才可因期限結束。窗口仍開啟時，非空 RX 的外部出口持續遮罩。
+
+若 reader 已依 profile prompt regex 接受完成 prompt，原文只留在內部 RxWindow 供完成判定；WAL、mirror、event、human console、agent log 與 background capture 仍使用遮罩 bytes。有效讀空只結算狀態，不重播 RX 或新增外部資料。
+
 ## CLI／RPC／結果契約
 
 - CLI：`cmd submit --completion-regex <pattern>`。
