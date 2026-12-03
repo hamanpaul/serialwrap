@@ -275,6 +275,8 @@ entries:
     - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_events
     - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_bytes
     - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_audit_rejects_plaintext_missing_mask_and_missing_following_plain
+    - cargo:sw-core::bc16_window::r2f4_bc16_read_error_with_pending_candidate_does_not_settle
+    - cargo:sw-core::bc16_window::r2f4_bc16_stop_with_pending_candidate_does_not_settle
     owner_phase: P6
   bc:BC-17:
     nodeids:

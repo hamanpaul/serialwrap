@@ -1659,3 +1659,153 @@ fn r2f4_bc16_idle_read_started_before_line_finish_cannot_settle() {
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec(), b"A".to_vec()]);
     stop(&mut rig);
 }
+
+/// 照 C15 受控順序建立未決 prompt candidate 並推過門檻：
+/// 外部 RX 為 `\r*********`、內部 RxWindow 暫時只有 `\r`、九個位元組留在未決 candidate；
+/// 行尾確認並推過 5 秒門檻後，經一次 Woken 讓主 reader 以新窗口 token 進入下一次 read。
+fn setup_pending_candidate_past_deadline(harness: &CoreHarness) -> (u64, ReaderRig) {
+    let rx_start = harness.rx.snapshot_len();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(harness.clock.mono_ns(), None, true, 0);
+    let rig = reader_rig(harness);
+    start(&rig);
+
+    rig.steps
+        .send(ReadStep::Bytes(b"\rroot@t:/#".to_vec()))
+        .expect("InputOpen 期間送入早到行尾與未命中的 prompt candidate");
+    assert_eq!(
+        next_rx(&rig),
+        b"\r*********",
+        "candidate 外部 bytes 只發布一次遮罩"
+    );
+    wait_next_read(&rig, "正式 reader 已完成候選資料處理並進入下一次 read");
+    assert_eq!(
+        rx_window(harness, rx_start),
+        b"\r",
+        "九個位元組留在未決 prompt candidate，內部 RxWindow 暫時只有 CR"
+    );
+    assert_eq!(rx_wal_payloads(harness), [b"\r*********".to_vec()]);
+
+    let finish_now = harness.clock.mono_ns();
+    harness.rx.r2f4_finish_human_line_for_test(finish_now);
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    harness.clock.advance(Duration::from_secs(6));
+
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Woken))
+        .expect("舊 read generation 收到 Woken，不得結算窗口");
+    wait_next_read(&rig, "Woken 後主 reader 以新窗口 token 開始下一次 read");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(
+        rx_window(harness, rx_start),
+        b"\r",
+        "Woken 不得結算未決 candidate"
+    );
+    (rx_start, rig)
+}
+
+/// C19f：未決 prompt candidate 推過門檻後，主 reader 遇到 read error。
+/// read error 不得當成有效讀空結算：exit cleanup 清除未決 candidate，RxWindow 維持 `\r`，不得補入九個星號。
+#[test]
+fn r2f4_bc16_read_error_with_pending_candidate_does_not_settle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let (rx_start, mut rig) = setup_pending_candidate_past_deadline(&harness);
+
+    rig.steps
+        .send(ReadStep::Error(ReadError::Read(PalError::plain(
+            PalErrorKind::Io,
+            "scripted read failure",
+        ))))
+        .expect("送入門檻後的 serial read error");
+    let exit = rig
+        .worker
+        .take()
+        .unwrap()
+        .join()
+        .expect("error reader 結束");
+
+    assert_eq!(
+        exit.error
+            .as_ref()
+            .map(|error| error.py_message.as_str()),
+        Some("scripted read failure")
+    );
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_CLOSED,
+        "read error 後由既有 exit cleanup 關閉窗口"
+    );
+    assert_eq!(
+        rx_window(&harness, rx_start),
+        b"\r",
+        "read error 不得當成讀空結算：cleanup 後 RxWindow 維持 CR，不得補入九個星號"
+    );
+    assert_eq!(harness.rx.total_bytes(), 10, "read error 不得新增 RX bytes");
+    assert_eq!(
+        rx_wal_payloads(&harness),
+        [b"\r*********".to_vec()],
+        "WAL 維持原先一筆遮罩 payload"
+    );
+    assert!(
+        rig.data.try_recv().is_err(),
+        "read error cleanup 不得發布或重播外部 RX event"
+    );
+}
+
+/// C19g：未決 prompt candidate 推過門檻後，主 reader 收到 stop（涵蓋 Woken、TimedOut、Data(0) 三種返回）。
+/// stop 不得當成有效讀空結算：exit cleanup 清除未決 candidate，RxWindow 維持 `\r`，不得補入九個星號。
+#[test]
+fn r2f4_bc16_stop_with_pending_candidate_does_not_settle() {
+    for (label, outcome) in [
+        ("Woken", ReadOutcome::Woken),
+        ("TimedOut", ReadOutcome::TimedOut),
+        ("Data(0)", ReadOutcome::Data(0)),
+    ] {
+        let harness = CoreHarness::new(SHELL_PROFILE);
+        let (rx_start, mut rig) = setup_pending_candidate_past_deadline(&harness);
+
+        rig.stop.store(true, Ordering::Release);
+        rig.steps
+            .send(ReadStep::Outcome(outcome))
+            .expect("stop 已設後送出 read outcome 以喚醒主 reader");
+        let exit = rig
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .expect("stop reader 結束");
+
+        assert!(exit.error.is_none(), "stop ({label}) 正常結束不帶錯誤");
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            WINDOW_CLOSED,
+            "stop ({label}) 後由既有 exit cleanup 關閉窗口"
+        );
+        assert_eq!(
+            rx_window(&harness, rx_start),
+            b"\r",
+            "stop ({label}) 不得當成讀空結算：cleanup 後 RxWindow 維持 CR，不得補入九個星號"
+        );
+        assert_eq!(
+            harness.rx.total_bytes(),
+            10,
+            "stop ({label}) 不得新增 RX bytes"
+        );
+        assert_eq!(
+            rx_wal_payloads(&harness),
+            [b"\r*********".to_vec()],
+            "stop ({label}) 的 WAL 維持原先一筆遮罩 payload"
+        );
+        assert!(
+            rig.data.try_recv().is_err(),
+            "stop ({label}) cleanup 不得發布或重播外部 RX event"
+        );
+    }
+}
