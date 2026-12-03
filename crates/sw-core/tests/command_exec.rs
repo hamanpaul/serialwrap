@@ -3396,6 +3396,17 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
     h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\nroot@t:/# ");
+    assert!(
+        h.rx.wait_for_reader_idle_for_test(Duration::from_secs(5)),
+        "human prompt RX 已由 reader 完整發布"
+    );
+    let (barrier_tx, barrier_rx) = bounded(1);
+    h.data_sender()
+        .send(DataEvent::TestBarrier { reply: barrier_tx })
+        .expect("排入 actor data barrier");
+    barrier_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("human prompt RX 與 effects 已由 actor 處理");
 
     let command = "echo BACKGROUND";
     let id = h.submit_with(command, |request| request.mode = "background".into());
