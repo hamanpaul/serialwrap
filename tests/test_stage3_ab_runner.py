@@ -6846,6 +6846,91 @@ def test_r11_report_disk_guarantee_first_real_write_fails_second_succeeds(tmp_pa
     assert _report_temp_files(tmp_path / "out") == []
 
 
+def _fail_report_replace_and_unlink(monkeypatch, *, replace_attempts):
+    """真實 atomic_write_text：第 replace_attempts 次報告寫入的 os.replace 拋 ENOSPC，之後 jsonio 刪暫存檔的
+    os.unlink 拋 EROFS（模擬寫入錯誤後檔案系統轉唯讀）。回傳 (replace 失敗的嘗試, unlink 被呼叫的嘗試)。"""
+    from tools.stage3 import jsonio
+
+    real_replace = os.replace
+    replace_hits, unlink_calls = [], []
+
+    def replace(src, dst, *args, **kwargs):
+        attempt = _report_write_attempt()
+        if attempt in replace_attempts and Path(dst).name == "ab-report.json":
+            replace_hits.append(attempt)
+            raise OSError(errno.ENOSPC, "synthetic no space at replace")
+        return real_replace(src, dst, *args, **kwargs)
+
+    def unlink(target, *args, **kwargs):
+        attempt = _report_write_attempt()
+        if attempt is not None:
+            unlink_calls.append(attempt)
+            raise OSError(errno.EROFS, "synthetic read-only file system")
+        return os.unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(jsonio, "os", _JsonioOs(replace=replace, unlink=unlink))
+    return replace_hits, unlink_calls
+
+
+def _assert_known_limit_3_disk(out_dir, residue_count):
+    """已知限制 3 的共同斷言：報告本名只會是 INFRA 或不存在；殘留檔名不是本名。回傳殘留檔的 verdict。"""
+    report_path = out_dir / "ab-report.json"
+    if report_path.exists():
+        assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "INFRA_ERROR"
+    residues = sorted(path for path in out_dir.rglob("*") if path.is_file() and path.name.startswith("ab-report.json")
+                      and path != report_path)
+    assert len(residues) == residue_count, residues
+    for residue in residues:
+        assert residue.parent == out_dir
+        assert residue.name.startswith("ab-report.json.") and residue.name.endswith(".tmp")
+        assert residue.name != "ab-report.json"
+    return sorted(json.loads(residue.read_text(encoding="utf-8"))["verdict"] for residue in residues)
+
+
+def test_r11_report_disk_known_limit_temp_residue_after_first_write_and_unlink_fail(tmp_path, monkeypatch):
+    """分類：已知限制 3（2026-12-03 編排者裁決 OD-112）。
+
+    第 1 次報告寫入時，真實 atomic_write_text 的 os.replace 拋 ENOSPC，刪暫存檔的 os.unlink 又拋 EROFS；
+    第 2 次寫入成功。run_ab 正常返回 INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR，ab-report.json 是 INFRA 且與
+    回傳一致；out_dir 恰好殘留 1 個暫存檔，內容是第 1 次嘗試序列化的報告（verdict 為 PASS）。
+    磁碟上會殘留暫存檔，內容可能是 PASS；ab-report.json 只會是 INFRA 或不存在。PASS 證據須同時有 PASS
+    報告與 run_ab 正常返回；殘留檔一律不得當證據。斷言殘留檔名以 ab-report.json. 開頭、以 .tmp 結尾、
+    不等於 ab-report.json：「ingest 只讀本名」這條規則依賴這個命名。日後 jsonio 若改善清理方式或改了
+    命名，這格會變紅，屆時更新本格與 §3.9。
+    """
+    env = _env(tmp_path)
+    replace_hits, unlink_calls = _fail_report_replace_and_unlink(monkeypatch, replace_attempts={1})
+    result = _run(tmp_path, env)
+    assert replace_hits == [1]
+    assert unlink_calls == [1]
+    assert (result.verdict, result.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
+    report = _report(result)
+    assert (report["verdict"], report["reason_code"]) == (result.verdict, result.reason_code)
+    assert _assert_known_limit_3_disk(tmp_path / "out", 1) == ["PASS"]
+
+
+def test_r11_report_disk_known_limit_temp_residue_after_both_writes_and_unlinks_fail(tmp_path, monkeypatch):
+    """分類：已知限制 3（2026-12-03 編排者裁決 OD-112）。
+
+    兩次報告寫入的 os.replace 都拋 ENOSPC，刪暫存檔的 os.unlink 也都拋 EROFS。run_ab 拋 RuntimeError、
+    沒有回傳值；沒有 ab-report.json；留下 2 個殘留暫存檔（第 1 次的 PASS、第 2 次的 INFRA 序列化）。
+    磁碟上會殘留暫存檔，內容可能是 PASS；ab-report.json 只會是 INFRA 或不存在。PASS 證據須同時有 PASS
+    報告與 run_ab 正常返回；殘留檔一律不得當證據。斷言殘留檔名以 ab-report.json. 開頭、以 .tmp 結尾、
+    不等於 ab-report.json：「ingest 只讀本名」這條規則依賴這個命名。日後 jsonio 若改善清理方式或改了
+    命名，這格會變紅，屆時更新本格與 §3.9。
+    """
+    env = _env(tmp_path)
+    replace_hits, unlink_calls = _fail_report_replace_and_unlink(monkeypatch, replace_attempts={1, 2})
+    outcome = {}
+    with pytest.raises(RuntimeError, match="ab-report.json 收尾失敗"):
+        outcome["result"] = _run(tmp_path, env)
+    assert replace_hits == [1, 2]
+    assert unlink_calls == [1, 2]
+    assert "result" not in outcome
+    assert not (tmp_path / "out" / "ab-report.json").exists()
+    assert _assert_known_limit_3_disk(tmp_path / "out", 2) == ["INFRA_ERROR", "PASS"]
+
+
 # ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
 
 _R11_02_SENTINEL = "/r11-leak-root/operator/.config/secret --password=r11-leak-sentinel"
