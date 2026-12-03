@@ -1306,13 +1306,16 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
                 b"\x03".as_slice(),
                 true,
             ),
+            // 編排者第二批裁決 NR-12：epoch 不換 profile，期限 snapshot 上舊 prompt 仍是候選而不能提交
+            // → U、零救援；與列 49 的 takeover 第一筆同形狀，值取自 `f611abed` 的實跑結果。stdout 是
+            // Uncertain 的 stdout（echo 之後到結尾、保留尾行），不是成功裁切後的值。
             "epoch" => (
-                "done",
-                "X\nroot@t:/new# ^C",
-                None::<&str>,
-                Some("CTRL_C"),
-                b"\x03".as_slice(),
-                true,
+                "error",
+                "X\nroot@t:/new# ",
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                b"".as_slice(),
+                false,
             ),
             other => panic!("未知 BC-22 stale barrier: {other}"),
         };
@@ -1331,7 +1334,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         [b"printf X\n".as_slice(), rescue].concat(),
-        "{kind}: stale 候選不得提交；救援 TX 逐 byte 等於既有 timeout 路徑"
+        "{kind}: stale 候選不得提交；命令之後的 TX 逐 byte 等於預期（epoch：零救援）"
     );
     let mut expected_rx = b"printf X\r\nX\r\nroot@t:/new# ".to_vec();
     if recovered {
@@ -3391,26 +3394,15 @@ enum Bc22HumanPromptCase {
     Row139,
     /// 列 141：RT 的自然 evidence（∅）；RX=`n+x+P`。
     Row141NaturalEmptyEvidence,
-    /// 列 141 的延伸：RT，先以命令前綴互證建立 E=P。
-    Row141SeededEvidence,
     /// 列 141 的延伸：RS（未錨定、整行匹配），READY 後自然 E=P。
     Row141UnanchoredNaturalEvidence,
 }
 
-/// 列 141 的延伸向量（編排者裁決 NR-1）：RT，先以真實命令前綴互證建立 E=P，再重複列 141 的刺激。
-/// human 否決分支在有已知完整字面時以該字面界定 stdout（`f611abed` 的行為）→ `U("X")`。
-/// 目前產品新增的 `regex_suffix_only` 分支會整段保留，屬產品缺陷 D-4。
-/// 注意：這個節點的前提（RT 能由 echo 前綴互證學到 E=P）在 `f611abed` 上不成立——`f611abed` 的
-/// `validate_echo_prompt_prefix` 要求 regex 從頭完整匹配前綴——所以它在 `f611abed` 上停在 seed 階段。
-/// 同一分支在 `f611abed` 與新產品碼上都能自然到達的對照是下一支測試。
-#[test]
-fn bc22_daily_row_141_seeded_evidence() {
-    bc22_daily_human_prompt_timeout_case(Bc22HumanPromptCase::Row141SeededEvidence);
-}
-
-/// 列 141 的延伸向量：RS=`.*[$#] $`（未錨定但對 P 整行匹配，READY 後自然 E=P），pending human、
-/// RX=`n+x+P`。已知完整字面界定 stdout → `U("X")`。`f611abed` 綠；目前產品因 `regex_suffix_only`
-/// 分支得到 `"\nX\nroot@t:/# "`（產品缺陷 D-4）。
+/// 列 141 的延伸向量（編排者裁決 NR-1）：RS=`.*[$#] $`（未錨定但對 P 整行匹配，READY 後自然 E=P），
+/// pending human、RX=`n+x+P`。human 否決分支在有已知完整字面時以該字面界定 stdout（`f611abed` 的行為）
+/// → `U("X")`。`f611abed` 綠；目前產品因 `regex_suffix_only` 分支得到 `"\nX\nroot@t:/# "`（產品缺陷 D-4）。
+/// 原本另有一支在 RT 下以命令前綴互證 seed E=P 的節點；符號 regex 依設計不由前綴學 evidence
+/// （第二批裁決 NR-10），那個前提不成立，已刪除。
 #[test]
 fn bc22_daily_row_141_known_literal_under_unanchored_regex() {
     bc22_daily_human_prompt_timeout_case(Bc22HumanPromptCase::Row141UnanchoredNaturalEvidence);
@@ -3419,7 +3411,7 @@ fn bc22_daily_row_141_known_literal_under_unanchored_regex() {
 fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
     let profile = match case {
         Bc22HumanPromptCase::Row139 => SHELL_PROFILE.to_string(),
-        Bc22HumanPromptCase::Row141NaturalEmptyEvidence | Bc22HumanPromptCase::Row141SeededEvidence => {
+        Bc22HumanPromptCase::Row141NaturalEmptyEvidence => {
             SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$")
         }
         Bc22HumanPromptCase::Row141UnanchoredNaturalEvidence => {
@@ -3438,26 +3430,7 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
             Some("root@t:/# "),
             "RS 對 P 整行匹配，READY 後自然 E=P"
         ),
-        Bc22HumanPromptCase::Row139 | Bc22HumanPromptCase::Row141SeededEvidence => {}
-    }
-    if case == Bc22HumanPromptCase::Row141SeededEvidence {
-        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
-        let seed = h.submit_with("printf SEED_EVIDENCE", |request| {
-            request.timeout_s = 0.2;
-        });
-        wait_tx(&h, b"printf SEED_EVIDENCE\n");
-        h.inject_rx_reader_processed(
-            b"printf SEED_EVIDENCE\r\nSEED_EVIDENCE\r\nroot@t:/# ",
-        );
-        let seeded = h.wait_done(&seed);
-        assert_eq!(seeded["status"], PyValue::from("done"), "{seeded:?}");
-        assert_eq!(seeded["stdout"], PyValue::from("SEED_EVIDENCE"), "{seeded:?}");
-        assert_eq!(seeded["partial"], PyValue::Bool(false), "{seeded:?}");
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
-            Some("root@t:/# "),
-            "row 141 的 RT profile 先以完整命令前綴建立指定 E=P",
-        );
+        Bc22HumanPromptCase::Row139 => {}
     }
     h.rx.record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
     let command = "printf X";
@@ -3474,8 +3447,7 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
     let (expected_stdout, evidence) = match case {
         Bc22HumanPromptCase::Row139 => ("", Some("root@t:/# ")),
         Bc22HumanPromptCase::Row141NaturalEmptyEvidence => ("\nX\nroot@t:/# ", None),
-        Bc22HumanPromptCase::Row141SeededEvidence
-        | Bc22HumanPromptCase::Row141UnanchoredNaturalEvidence => ("X", Some("root@t:/# ")),
+        Bc22HumanPromptCase::Row141UnanchoredNaturalEvidence => ("X", Some("root@t:/# ")),
     };
     let row = format!("{case:?}");
     let tx_count = h.wal_tx_payloads().len();
