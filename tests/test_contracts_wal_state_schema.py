@@ -367,6 +367,172 @@ def test_wal_command_completion_invalid_rejected() -> None:
             validator.validate({**base, "meta": meta})
 
 
+def _sample_command_prompt_decision(**overrides: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "event": "command_prompt_decision",
+        "version": 1,
+        "method": "regex_tail",
+        "heuristic": True,
+        "boundary_proven": False,
+        "reasons": ["symbol_suffix"],
+        "epoch": 1,
+        "prompt_revision": 2,
+        "snapshot_revision": 3,
+        "rx_from": 100,
+        "rx_through": 150,
+        "wal_after_seq": 20,
+        "wal_through_seq": 23,
+        "candidate_start": 30,
+        "candidate_end": 50,
+        "cut_start": None,
+        "partial": True,
+    }
+    meta.update(overrides)
+    return meta
+
+
+def test_wal_command_prompt_decision_validates() -> None:
+    validator = _wal_validator()
+    meta_schema = _load_schema(META_SCHEMA)
+    assert meta_schema.get("x-catalog-revision", 0) >= 9
+
+    base = {
+        "cmd_id": "c_h2_01",
+        "com": "COM0",
+        "crc32": "00000000",
+        "dir": "META",
+        "len": 0,
+        "loss_flag": False,
+        "mono_ts_ns": 5798623144560,
+        "payload_b64": "",
+        "seq": 24,
+        "source": "system",
+        "wall_ts": "2026-10-15T03:06:17+00:00",
+    }
+    valid_metas = [
+        _sample_command_prompt_decision(),  # regex_tail + symbol_suffix + cut_start=null
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["prompt_changed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["regex_only", "unknown_origin", "rx_trimmed"],
+            cut_start=30,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["inline_match"],
+            cut_start=None,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=[],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=False,
+            reasons=["unknown_origin"],
+            cut_start=30,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="mutual_echo",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=[],
+            cut_start=30,
+            partial=False,
+        ),
+    ]
+    for meta in valid_metas:
+        validator.validate({**base, "meta": meta})
+
+
+def test_wal_command_prompt_decision_invalid_rejected() -> None:
+    from jsonschema import ValidationError
+
+    validator = _wal_validator()
+    base = {
+        "cmd_id": "c_h2_02",
+        "com": "COM0",
+        "crc32": "00000000",
+        "dir": "META",
+        "len": 0,
+        "loss_flag": False,
+        "mono_ts_ns": 5798623144560,
+        "payload_b64": "",
+        "seq": 25,
+        "source": "system",
+        "wall_ts": "2026-10-15T03:06:17+00:00",
+    }
+    # 確認基準正例有效，避免因分支尚未定義造成假綠。
+    validator.validate({**base, "meta": _sample_command_prompt_decision()})
+
+    invalid_metas: list[dict[str, Any]] = [
+        # 缺少必填欄位
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "version"},
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "cut_start"},
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "wal_through_seq"},
+        # 禁止夾帶 prompt／stdout／命令／秘密等額外欄位
+        _sample_command_prompt_decision(prompt="root@t:/# "),
+        _sample_command_prompt_decision(stdout="hi"),
+        _sample_command_prompt_decision(command="cd /new"),
+        _sample_command_prompt_decision(secret="S3CR3T"),
+        # 版本與 method 違規
+        _sample_command_prompt_decision(version=2),
+        _sample_command_prompt_decision(method="guess"),
+        # heuristic 與 method 矛盾
+        _sample_command_prompt_decision(method="regex_tail", heuristic=False),
+        _sample_command_prompt_decision(method="exact_literal", heuristic=True, boundary_proven=False),
+        _sample_command_prompt_decision(method="mutual_echo", heuristic=True, boundary_proven=False),
+        # boundary_proven 與 heuristic / reasons 矛盾
+        _sample_command_prompt_decision(method="regex_tail", heuristic=True, boundary_proven=True),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["unknown_origin"],
+            cut_start=30,
+        ),
+        # heuristic=true 不得無理由
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=[],
+        ),
+        # 非法或重複 reason
+        _sample_command_prompt_decision(reasons=["unknown_reason"]),
+        _sample_command_prompt_decision(reasons=["symbol_suffix", "symbol_suffix"]),
+        # 非法座標／負數／型別
+        _sample_command_prompt_decision(epoch=-1),
+        _sample_command_prompt_decision(rx_from=-1),
+        _sample_command_prompt_decision(wal_after_seq=-1),
+        _sample_command_prompt_decision(cut_start=-1),
+        _sample_command_prompt_decision(cut_start="30"),
+        _sample_command_prompt_decision(cut_start=True),
+    ]
+    for meta in invalid_metas:
+        with pytest.raises(ValidationError):
+            validator.validate({**base, "meta": meta})
+
+
 def test_wal_unknown_meta_event_rejected() -> None:
     from jsonschema import ValidationError
 

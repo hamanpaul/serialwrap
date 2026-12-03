@@ -1643,6 +1643,18 @@ impl ActorRig {
             |_| {},
             true,
             sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+        )
+    }
+
+    /// BC-22 h2：自訂 WAL 輪替門檻的 actor rig，用於測試跨輪替與多頁查證範圍重建。
+    pub fn new_with_wal_rotate(profile_yaml: &str, rotate_bytes: u64) -> ActorRig {
+        ActorRig::new_inner(
+            profile_yaml,
+            |_| {},
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            rotate_bytes,
         )
     }
 
@@ -1682,6 +1694,7 @@ impl ActorRig {
             setup,
             false,
             sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
         )
     }
 
@@ -1691,7 +1704,7 @@ impl ActorRig {
         setup: impl FnOnce(&mut SessionCore),
         bg_index: Arc<sw_core::capture::BackgroundIndex>,
     ) -> ActorRig {
-        ActorRig::new_inner(profile_yaml, setup, false, bg_index)
+        ActorRig::new_inner(profile_yaml, setup, false, bg_index, 67_108_864)
     }
 
     fn new_inner(
@@ -1699,6 +1712,7 @@ impl ActorRig {
         setup: impl FnOnce(&mut SessionCore),
         with_hub: bool,
         bg_index: Arc<sw_core::capture::BackgroundIndex>,
+        rotate_bytes: u64,
     ) -> ActorRig {
         let profile = profile_of(profile_yaml);
         let clock = FakeClock::new();
@@ -1708,7 +1722,7 @@ impl ActorRig {
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from("/fake/wal"),
-                rotate_bytes: 67_108_864,
+                rotate_bytes,
             },
             wfs.clone(),
             clock.clone(),
@@ -1927,6 +1941,12 @@ impl ActorRig {
     pub fn fail_wal_writes(&self, err: PalError) {
         self.wfs
             .fail_next_writes(&self.wal.wal_path(), WAL_FAIL_FOREVER, err);
+    }
+
+    /// 讓之後所有 mirror 寫入失敗，保留 WAL 主檔寫入能力（BC-22 列 149）。
+    pub fn fail_mirror_writes(&self, err: PalError) {
+        self.wfs
+            .fail_next_writes(&self.wal.mirror_path(), WAL_FAIL_FOREVER, err);
     }
 
     /// 只讓下一筆 WAL append 失敗，供暫時健康狀態回復的交錯測試使用。
@@ -2250,6 +2270,61 @@ impl ActorRig {
             .filter_map(|r| match r.get("meta") {
                 Some(PyValue::Dict(m)) => Some(m.clone()),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// `raw.mirror.log` 現行檔位元組內容。
+    pub fn wal_mirror_bytes(&self) -> Vec<u8> {
+        self.wfs.contents(&self.wal.mirror_path()).unwrap_or_default()
+    }
+
+    /// 現行 WAL 檔案的第一筆 `seq`（`WalWriter::available_from_seq()`）。
+    pub fn wal_available_from_seq(&self) -> Option<i128> {
+        self.wal.available_from_seq()
+    }
+
+    /// 分頁讀取現行 WAL（`WalWriter::tail_raw_with_meta()`）。
+    pub fn wal_tail_raw_with_meta(
+        &self,
+        from_seq: Option<i128>,
+        com: Option<&str>,
+        limit: i128,
+    ) -> sw_pal::PalResult<(Vec<PyDict>, bool)> {
+        self.wal.tail_raw_with_meta(from_seq, com, limit)
+    }
+
+    /// WAL 目錄下已輪替出的 `raw.wal.ndjson.<ts>` 歸檔路徑（依檔名排序）。
+    pub fn wal_archive_paths(&self) -> Vec<PathBuf> {
+        let dir = self
+            .wal
+            .wal_path()
+            .parent()
+            .expect("WAL 路徑應有父目錄")
+            .to_path_buf();
+        let mut archives: Vec<PathBuf> = self
+            .wfs
+            .list_dir(&dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("raw.wal.ndjson."))
+            })
+            .collect();
+        archives.sort();
+        archives
+    }
+
+    /// 讀取指定 WAL 檔案（現行或歸檔）的所有 JSON 紀錄。
+    pub fn wal_rows_at_path(&self, path: &Path) -> Vec<PyDict> {
+        let bytes = self.wfs.contents(path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| match loads(l).expect("WAL 行應為合法 JSON") {
+                PyValue::Dict(d) => d,
+                other => panic!("WAL 行應為 object，實際 {other:?}"),
             })
             .collect()
     }
@@ -3222,6 +3297,12 @@ impl ManagerRig {
     pub fn fail_wal_writes(&self, err: PalError) {
         self.wfs
             .fail_next_writes(&self.wal.wal_path(), WAL_FAIL_FOREVER, err);
+    }
+
+    /// 讓之後所有 mirror 寫入失敗，保留 WAL 主檔寫入能力（BC-22 列 149）。
+    pub fn fail_mirror_writes(&self, err: PalError) {
+        self.wfs
+            .fail_next_writes(&self.wal.mirror_path(), WAL_FAIL_FOREVER, err);
     }
 
     /// WAL 內所有行（JSON 物件）。
