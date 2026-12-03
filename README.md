@@ -182,7 +182,7 @@ commands may get a retryable `AUTOBOOT_QUIET` until `READY` is confirmed again.
 - `serialwrap session log-start` / `log-stop` capture plain RX text to `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`.
 
 - Set the top-level `wal_dir` in `config.yaml` to move the WAL to another directory for every launch mode. `serialwrap daemon status` and `serialwrap doctor` show the live path.
-- Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
+- Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. For manual password echo, five seconds is a monotonic threshold: the mask can close only after the same reader observes an idle result. Non-empty RX stays masked, so continuous data can extend masking beyond five seconds. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
 
 ### Remote support
 
@@ -399,7 +399,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `serialwrap session log-start`／`log-stop` 把純文字 RX 擷取到 `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`。
 
 - 在 `config.yaml` 設定頂層的 `wal_dir`，可讓所有啟動方式都把 WAL 寫到另一個目錄；`serialwrap daemon status` 與 `serialwrap doctor` 會顯示 daemon 實際使用的路徑。
-- 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。遮罩規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
+- 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。手動密碼回顯的五秒值是單調時鐘門檻；達到門檻後，還要等同一 reader 觀測到讀空才可結束遮罩。非空 RX 會繼續遮罩，因此資料持續到來時，遮罩可能超過五秒。規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
 
 ### Remote Support
 

@@ -1809,6 +1809,7 @@ impl TxWriter {
                             self.rx.with_human_tx_window_snapshot(
                                 &job.payload,
                                 self.epoch,
+                                &*self.clock,
                                 snapshot,
                                 job.permit
                                     .secret_tx

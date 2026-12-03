@@ -220,6 +220,42 @@ entries:
     - cargo:sw-daemon::issue311_secret_echo::issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx
     - cargo:sw-daemon::issue311_secret_echo::issue312_detaching_second_console_does_not_settle_raw_owner_secret
     - cargo:sw-daemon::issue311_secret_echo::issue312_natural_disconnect_settles_meta_with_human_source
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_nonempty_at_expired_deadline_stays_masked
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_input_open_and_unconfirmed_write_ignore_idle_expiry
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_newline_and_crlf_boundaries
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_continuous_data_has_no_forced_cap
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_late_echo_after_boundary_is_plain
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_write_outcomes_keep_window_boundaries
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_human_idle_does_not_disarm_login_matcher
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_idle_settles_candidate_without_republication
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_drain_uses_same_idle_settlement
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_resync_line_budget_and_idle_are_distinct
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_split_prompt_candidate_stays_internal
+    - cargo:sw-core::sw_core::uart_bridge::issue311_window_tests::r2f4_bc16_terminal_events_keep_epoch_cleanup
+    - cargo:sw-core::bc16_window::r2f4_bc16_closed_window_bytes_are_plain
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_timeout_before_deadline_keeps_window
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_deadline_timeout_releases_following_data
+    - cargo:sw-core::bc16_window::r2f4_bc16_late_echo_after_deadline_idle_is_plain
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_data_zero_releases_without_rx
+    - cargo:sw-core::bc16_window::r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule
+    - cargo:sw-core::bc16_window::r2f4_bc16_buffered_echo_after_deadline_is_masked
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_data_return_pause_keeps_mask
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_nonempty_after_deadline_stays_masked
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_woken_does_not_settle
+    - cargo:sw-core::bc16_window::r2f4_bc16_open_input_idle_does_not_release
+    - cargo:sw-core::bc16_window::r2f4_bc16_early_prompt_survives_idle_and_clock_advance
+    - cargo:sw-core::bc16_window::r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets
+    - cargo:sw-core::bc16_window::r2f4_bc16_stale_idle_cannot_close_new_window
+    - cargo:sw-core::bc16_window::r2f4_bc16_terminal_outcomes_do_not_settle_idle
+    - cargo:sw-core::bc16_window::r2f4_bc16_stop_does_not_settle_idle
+    - cargo:sw-core::bc16_window::r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_buffered_echo_after_deadline_is_masked
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_unknown_nonempty_after_deadline_is_masked
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_continuous_data_has_no_forced_cap
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_raw_prompt_candidate_stays_internal
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_line_buffer_prompt_candidate_stays_internal
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_raw_disconnect_backlog_survives_window_expiry
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_line_buffer_disconnect_backlog_survives_window_expiry
     owner_phase: P6
   bc:BC-17:
     nodeids:

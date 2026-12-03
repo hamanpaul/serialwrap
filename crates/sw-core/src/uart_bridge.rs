@@ -620,7 +620,9 @@ struct SecretEchoWindow {
     human_rx_newlines_pending: u32,
     human_rx_newline_can_end: bool,
     human_rx_resync_extra_newline: bool,
-    human_window_deadline: Option<Instant>,
+    human_window_deadline: Option<u64>,
+    /// 避免 read 開始後才建立的新窗口被舊的讀空結果結算。
+    human_window_generation: u64,
     human_last_rx_cr: bool,
     /// writer 尚未回報時已讀到的 RX 行尾數；只供 completion prompt 候選定位。
     human_rx_early_newlines: u32,
@@ -638,7 +640,7 @@ struct HumanSecretMaskState {
     human_rx_newlines_pending: u32,
     human_rx_newline_can_end: bool,
     human_rx_resync_extra_newline: bool,
-    human_window_deadline: Option<Instant>,
+    human_window_deadline: Option<u64>,
     human_last_rx_cr: bool,
     human_rx_early_newlines: u32,
     human_prompt_candidate: Vec<u8>,
@@ -2205,11 +2207,13 @@ impl RxShared {
     pub(crate) fn with_human_tx_window<T>(
         &self,
         payload: &[u8],
+        clock: &dyn Clock,
         write: impl FnOnce(usize) -> (T, usize, bool),
     ) -> (T, usize, usize) {
         self.with_human_tx_window_snapshot(
             payload,
             0,
+            clock,
             self.human_password_window_snapshot(),
             None,
             write,
@@ -2220,6 +2224,7 @@ impl RxShared {
         &self,
         payload: &[u8],
         epoch: u64,
+        clock: &dyn Clock,
         snapshot: HumanTxWindowSnapshot,
         classified_range: Option<HumanSecretRange>,
         write: impl FnOnce(usize) -> (T, usize, bool),
@@ -2259,9 +2264,10 @@ impl RxShared {
                 confirmed,
                 unknown,
                 line_finished,
+                clock,
             );
         } else if generation > 0 && line_finished {
-            self.finish_human_secret_window_line();
+            self.finish_human_secret_window_line(clock.mono_ns());
         }
         if generation > 0 && line_finished {
             let mut tracker = self.password_prompt.lock().unwrap_or_else(|e| e.into_inner());
@@ -2285,6 +2291,7 @@ impl RxShared {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
         let started_new_line = !window.human_input_open;
         if started_new_line {
+            window.human_window_generation = window.human_window_generation.saturating_add(1);
             window.human_input_written = false;
             window.human_rx_newline_can_end = true;
             window.human_rx_early_newlines = 0;
@@ -2310,14 +2317,16 @@ impl RxShared {
         confirmed: usize,
         unknown: bool,
         line_finished: bool,
+        clock: &dyn Clock,
     ) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
         window.human_writes_in_flight = window.human_writes_in_flight.saturating_sub(1);
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
         if confirmed > 0 || unknown {
             window.human_input_written = true;
         }
         if line_finished && window.human_writes_in_flight == 0 {
-            Self::finish_human_secret_window_line_locked(&mut window);
+            Self::finish_human_secret_window_line_locked(&mut window, clock.mono_ns());
         } else if started_new_line
             && confirmed == 0
             && !unknown
@@ -2339,21 +2348,22 @@ impl RxShared {
         self.wake_all();
     }
 
-    fn finish_human_secret_window_line(&self) {
+    fn finish_human_secret_window_line(&self, now_mono_ns: u64) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
         if window.human_writes_in_flight == 0 {
-            Self::finish_human_secret_window_line_locked(&mut window);
+            Self::finish_human_secret_window_line_locked(&mut window, now_mono_ns);
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
     }
 
-    fn finish_human_secret_window_line_locked(window: &mut SecretEchoWindow) {
+    fn finish_human_secret_window_line_locked(window: &mut SecretEchoWindow, now_mono_ns: u64) {
         if !window.human_input_open {
             return;
         }
         window.human_input_open = false;
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
         if window.human_prompt_seen {
             // reader 已在 writer 回報前看到完成 prompt；內部窗口已取得結案證據，不再把後續 RX 遮住。
             window.human_rx_newlines_pending = 0;
@@ -2368,13 +2378,13 @@ impl RxShared {
             let pending = 1 + u32::from(window.human_rx_resync_extra_newline);
             window.human_rx_newlines_pending =
                 window.human_rx_newlines_pending.saturating_add(pending);
-            window.human_window_deadline =
-                Some(Instant::now() + Duration::from_secs(5));
+            window.human_window_deadline = Some(now_mono_ns.saturating_add(5_000_000_000));
         }
         window.human_input_written = false;
     }
 
     fn reset_human_secret_window(window: &mut SecretEchoWindow) {
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
         window.human_input_open = false;
         window.human_input_written = false;
         window.human_writes_in_flight = 0;
@@ -2392,11 +2402,10 @@ impl RxShared {
     fn mask_human_secret_window(
         window: &mut SecretEchoWindow,
         data: &[u8],
-        now: Instant,
         prompt_regex: Option<&PyRegex>,
     ) -> MaskedRxChunk {
         let mut state = HumanSecretMaskState::from(&*window);
-        let masked = Self::mask_human_secret_state(&mut state, data, now, prompt_regex);
+        let masked = Self::mask_human_secret_state(&mut state, data, prompt_regex);
         window.human_input_open = state.human_input_open;
         window.human_input_written = state.human_input_written;
         window.human_writes_in_flight = state.human_writes_in_flight;
@@ -2415,7 +2424,6 @@ impl RxShared {
     fn mask_human_secret_state(
         state: &mut HumanSecretMaskState,
         data: &[u8],
-        now: Instant,
         prompt_regex: Option<&PyRegex>,
     ) -> MaskedRxChunk {
         const PROMPT_CANDIDATE_MAX: usize = 4096;
@@ -2432,22 +2440,6 @@ impl RxShared {
                     })
                 })
         };
-        if state
-            .human_window_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            if !state.human_prompt_seen {
-                rx_window.resize(state.human_prompt_candidate.len(), b'*');
-            }
-            state.human_prompt_candidate.clear();
-            state.human_prompt_candidate_closed = true;
-            state.human_prompt_seen = false;
-            state.human_rx_newlines_pending = 0;
-            state.human_rx_newline_can_end = false;
-            state.human_rx_resync_extra_newline = false;
-            state.human_rx_early_newlines = 0;
-            state.human_window_deadline = None;
-        }
         let mut visible = Vec::with_capacity(data.len());
         for &byte in data {
             match byte {
@@ -2608,6 +2600,77 @@ impl RxShared {
         }
     }
 
+    fn settle_human_secret_state(
+        state: &mut HumanSecretMaskState,
+        now_mono_ns: u64,
+    ) -> Option<Vec<u8>> {
+        if state.human_input_open || state.human_writes_in_flight > 0 {
+            return None;
+        }
+        if !state
+            .human_window_deadline
+            .is_some_and(|deadline| now_mono_ns >= deadline)
+        {
+            return None;
+        }
+
+        let mut rx_window = Vec::with_capacity(state.human_prompt_candidate.len());
+        if !state.human_prompt_seen {
+            rx_window.resize(state.human_prompt_candidate.len(), b'*');
+        }
+        state.human_prompt_candidate.clear();
+        state.human_prompt_candidate_closed = true;
+        state.human_prompt_seen = false;
+        state.human_rx_newlines_pending = 0;
+        state.human_rx_newline_can_end = false;
+        state.human_rx_resync_extra_newline = false;
+        state.human_rx_early_newlines = 0;
+        state.human_window_deadline = None;
+        Some(rx_window)
+    }
+
+    fn human_window_generation(&self) -> u64 {
+        self.secret_echo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .human_window_generation
+    }
+
+    fn settle_human_window_if_idle(
+        &self,
+        read_generation: u64,
+        now_mono_ns: u64,
+    ) -> Option<MaskedRxChunk> {
+        let mut window = self.secret_echo.lock().unwrap_or_else(|error| error.into_inner());
+        if window.human_window_generation != read_generation {
+            return None;
+        }
+        let mut state = HumanSecretMaskState::from(&*window);
+        let rx_window = Self::settle_human_secret_state(&mut state, now_mono_ns)?;
+        window.human_input_open = state.human_input_open;
+        window.human_input_written = state.human_input_written;
+        window.human_writes_in_flight = state.human_writes_in_flight;
+        window.human_rx_newlines_pending = state.human_rx_newlines_pending;
+        window.human_rx_newline_can_end = state.human_rx_newline_can_end;
+        window.human_rx_resync_extra_newline = state.human_rx_resync_extra_newline;
+        window.human_window_deadline = state.human_window_deadline;
+        window.human_last_rx_cr = state.human_last_rx_cr;
+        window.human_rx_early_newlines = state.human_rx_early_newlines;
+        window.human_prompt_candidate = state.human_prompt_candidate;
+        window.human_prompt_candidate_closed = state.human_prompt_candidate_closed;
+        window.human_prompt_seen = state.human_prompt_seen;
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
+        Some(MaskedRxChunk {
+            bytes: Vec::new(),
+            rx_window,
+            wal_ready: true,
+            unresolved_suffix_len: 0,
+        })
+    }
+
     pub(crate) fn human_password_window_active(&self) -> bool {
         self.human_password_window_snapshot()
             .generation()
@@ -2695,7 +2758,6 @@ impl RxShared {
             index += 1;
         }
 
-        let now = Instant::now();
         let prompt_regex = (window.human_input_open || window.human_rx_newlines_pending > 0)
             .then(|| self.actor_dispatch_gate.prompt_regex())
             .flatten();
@@ -2703,14 +2765,12 @@ impl RxShared {
         immediate = Self::mask_human_secret_state(
             &mut immediate_human_state,
             &immediate,
-            now,
             prompt_regex.as_deref(),
         )
         .bytes;
         let human_masked = Self::mask_human_secret_window(
             &mut window,
             &visible,
-            now,
             prompt_regex.as_deref(),
         );
         rx_window = human_masked.rx_window;
@@ -2834,7 +2894,7 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn r2f4_set_human_window_for_test(
         &self,
-        now_mono_ns: u64,
+        _now_mono_ns: u64,
         deadline_mono_ns: Option<u64>,
         input_open: bool,
         pending_newlines: u32,
@@ -2846,13 +2906,8 @@ impl RxShared {
         window.human_rx_newlines_pending = pending_newlines;
         window.human_rx_newline_can_end = !input_open && pending_newlines > 0;
         window.human_rx_resync_extra_newline = false;
-        window.human_window_deadline = deadline_mono_ns.map(|deadline| {
-            if deadline <= now_mono_ns {
-                Instant::now() - Duration::from_secs(1)
-            } else {
-                Instant::now() + Duration::from_secs(3600)
-            }
-        });
+        window.human_window_deadline = deadline_mono_ns;
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
         window.human_last_rx_cr = false;
         window.human_rx_early_newlines = 0;
         window.human_prompt_candidate.clear();
@@ -2865,13 +2920,13 @@ impl RxShared {
 
     /// r2f4 交錯測試：在同一窗口中重新設定 idle deadline。
     #[cfg(feature = "test-fakes")]
-    pub fn r2f4_set_human_deadline_for_test(&self, now_mono_ns: u64, deadline_mono_ns: u64) {
+    pub fn r2f4_set_human_deadline_for_test(&self, _now_mono_ns: u64, deadline_mono_ns: u64) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        window.human_window_deadline = Some(if deadline_mono_ns <= now_mono_ns {
-            Instant::now() - Duration::from_secs(1)
-        } else {
-            Instant::now() + Duration::from_secs(3600)
-        });
+        window.human_window_deadline = Some(deadline_mono_ns);
+        window.human_window_generation = window.human_window_generation.saturating_add(1);
+        drop(window);
+        self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_all();
     }
 
     #[cfg(feature = "test-fakes")]
@@ -2934,12 +2989,19 @@ impl RxShared {
 
     /// r2f4 ServiceRig：以實際 writer 完成函式結束測試中的 human line。
     #[cfg(feature = "test-fakes")]
-    pub fn r2f4_finish_human_line_for_test(&self) {
+    pub fn r2f4_finish_human_line_for_test(&self, now_mono_ns: u64) {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
-        Self::finish_human_secret_window_line_locked(&mut window);
+        Self::finish_human_secret_window_line_locked(&mut window, now_mono_ns);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
         self.wake_all();
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn r2f4_settle_human_idle_for_test(&self, now_mono_ns: u64) -> Option<Vec<u8>> {
+        let generation = self.human_window_generation();
+        self.settle_human_window_if_idle(generation, now_mono_ns)
+            .map(|chunk| chunk.rx_window)
     }
 
     #[cfg(feature = "test-fakes")]
@@ -4875,11 +4937,18 @@ fn spawn_reader_inner(
                 ) {
                     break;
                 }
+                let human_window_generation = ctx.rx.human_window_generation();
                 let read_in_flight = ctx.rx.begin_reader_read();
                 match reader.read(&mut buf, Some(IO_POLL)) {
                     Ok(ReadOutcome::Data(0)) => {
                         drop(read_in_flight);
                         if publisher.flush_secret_echo() {
+                            break;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if publisher.settle_human_window_if_idle(human_window_generation) {
                             break;
                         }
                         #[cfg(feature = "test-fakes")]
@@ -4905,6 +4974,14 @@ fn spawn_reader_inner(
                     Ok(_outcome @ (ReadOutcome::Woken | ReadOutcome::TimedOut)) => {
                         drop(read_in_flight);
                         if publisher.flush_secret_echo() {
+                            break;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if matches!(_outcome, ReadOutcome::TimedOut)
+                            && publisher.settle_human_window_if_idle(human_window_generation)
+                        {
                             break;
                         }
                         #[cfg(feature = "test-fakes")]
@@ -4996,9 +5073,19 @@ fn drain_reader_requests(
                 drained = false;
                 break;
             }
+            let human_window_generation = ctx.rx.human_window_generation();
             let read_in_flight = ctx.rx.begin_reader_read();
             match reader.read(buf, Some(Duration::ZERO)) {
-                Ok(ReadOutcome::Data(0) | ReadOutcome::TimedOut | ReadOutcome::Eof) => {
+                Ok(ReadOutcome::Data(0) | ReadOutcome::TimedOut) => {
+                    drop(read_in_flight);
+                    if stop.load(Ordering::Acquire) {
+                        drained = false;
+                        break;
+                    }
+                    let _ = publisher.settle_human_window_if_idle(human_window_generation);
+                    break;
+                }
+                Ok(ReadOutcome::Eof) => {
                     drop(read_in_flight);
                     break;
                 }
@@ -5316,6 +5403,18 @@ impl ReaderPublisher<'_> {
                 }
             }
         }
+    }
+
+    fn settle_human_window_if_idle(&mut self, read_generation: u64) -> bool {
+        let now_mono_ns = self.ctx.clock.mono_ns();
+        let Some(chunk) = self
+            .ctx
+            .rx
+            .settle_human_window_if_idle(read_generation, now_mono_ns)
+        else {
+            return false;
+        };
+        self.publish_window_only(&chunk)
     }
 
     fn publish_window_only(&mut self, chunk: &MaskedRxChunk) -> bool {
@@ -6146,8 +6245,8 @@ mod r15_tests {
 #[cfg(test)]
 mod issue311_window_tests {
     use super::RxShared;
+    use sw_pal::fakes::clock::FakeClock;
     use sw_proto::pyre::{compile, PyFlags};
-    use std::time::{Duration, Instant};
 
     #[test]
     fn issue311_daemon_secret_tx_consumes_password_prompt_for_human_window() {
@@ -6180,10 +6279,11 @@ mod issue311_window_tests {
         rx.set_password_prompt_matcher(None, Some("SW_I311_UNLOCK".into()));
         rx.observe_password_prompt_bytes(b"Password:");
         let stream = vec![b'Z'; 1024 * 2 + 37];
+        let clock = FakeClock::new();
 
         for chunk in stream.chunks(113) {
             let ((), secret_len, confirmed) =
-                rx.with_human_tx_window(chunk, |classified| {
+                rx.with_human_tx_window(chunk, &*clock, |classified| {
                     assert_eq!(classified, chunk.len());
                     ((), chunk.len(), false)
                 });
@@ -6218,7 +6318,7 @@ mod issue311_window_tests {
             window.human_rx_newlines_pending = 2;
             window.human_rx_newline_can_end = false;
             window.human_rx_resync_extra_newline = true;
-            window.human_window_deadline = Some(Instant::now() + Duration::from_secs(5));
+            window.human_window_deadline = Some(5_000_000_000);
         }
 
         rx.reader_drain_succeeded();
@@ -6239,7 +6339,7 @@ mod issue311_window_tests {
     fn r2f4_mask_state(
         input_open: bool,
         pending_newlines: u32,
-        deadline: Option<Instant>,
+        deadline: Option<u64>,
         prompt_candidate: &[u8],
     ) -> super::HumanSecretMaskState {
         let mut window = super::SecretEchoWindow::default();
@@ -6255,10 +6355,10 @@ mod issue311_window_tests {
 
     #[test]
     fn r2f4_bc16_nonempty_at_expired_deadline_stays_masked() {
-        let deadline = Instant::now();
+        let deadline = 5_000_000_000;
         let mut state = r2f4_mask_state(false, 1, Some(deadline), b"");
 
-        let chunk = RxShared::mask_human_secret_state(&mut state, b"abc", deadline, None);
+        let chunk = RxShared::mask_human_secret_state(&mut state, b"abc", None);
 
         assert_eq!(chunk.bytes, b"***", "deadline 到期的非空資料仍逐 byte 遮罩");
         assert_eq!(
@@ -6275,9 +6375,8 @@ mod issue311_window_tests {
     #[test]
     fn r2f4_bc16_input_open_and_unconfirmed_write_ignore_idle_expiry() {
         let mut state = r2f4_mask_state(true, 0, None, b"");
-        let now = Instant::now() + Duration::from_secs(60);
 
-        let chunk = RxShared::mask_human_secret_state(&mut state, b"abc", now, None);
+        let chunk = RxShared::mask_human_secret_state(&mut state, b"abc", None);
 
         assert_eq!(chunk.bytes, b"***");
         assert!(state.human_input_open);
@@ -6287,36 +6386,34 @@ mod issue311_window_tests {
 
     #[test]
     fn r2f4_bc16_newline_and_crlf_boundaries() {
-        let now = Instant::now();
-        let mut cr = r2f4_mask_state(false, 1, Some(now + Duration::from_secs(5)), b"");
-        let first = RxShared::mask_human_secret_state(&mut cr, b"abc\r", now, None);
+        let mut cr = r2f4_mask_state(false, 1, Some(5_000_000_000), b"");
+        let first = RxShared::mask_human_secret_state(&mut cr, b"abc\r", None);
         assert_eq!(first.bytes, b"***\r");
         assert_eq!(cr.human_rx_newlines_pending, 0);
         assert_eq!(cr.human_window_deadline, None);
 
-        let mut lf = r2f4_mask_state(false, 1, Some(now + Duration::from_secs(5)), b"");
-        let lf_chunk = RxShared::mask_human_secret_state(&mut lf, b"abc\n", now, None);
+        let mut lf = r2f4_mask_state(false, 1, Some(5_000_000_000), b"");
+        let lf_chunk = RxShared::mask_human_secret_state(&mut lf, b"abc\n", None);
         assert_eq!(lf_chunk.bytes, b"***\n");
         assert_eq!(lf.human_rx_newlines_pending, 0);
 
-        let mut packed = r2f4_mask_state(false, 1, Some(now + Duration::from_secs(5)), b"");
-        let packed_chunk = RxShared::mask_human_secret_state(&mut packed, b"abc\r\nP", now, None);
+        let mut packed = r2f4_mask_state(false, 1, Some(5_000_000_000), b"");
+        let packed_chunk = RxShared::mask_human_secret_state(&mut packed, b"abc\r\nP", None);
         assert_eq!(packed_chunk.bytes, b"***\r\nP");
 
-        let mut split = r2f4_mask_state(false, 1, Some(now + Duration::from_secs(5)), b"");
-        let cr_chunk = RxShared::mask_human_secret_state(&mut split, b"abc\r", now, None);
-        let lf_chunk = RxShared::mask_human_secret_state(&mut split, b"\nP", now, None);
+        let mut split = r2f4_mask_state(false, 1, Some(5_000_000_000), b"");
+        let cr_chunk = RxShared::mask_human_secret_state(&mut split, b"abc\r", None);
+        let lf_chunk = RxShared::mask_human_secret_state(&mut split, b"\nP", None);
         assert_eq!([cr_chunk.bytes, lf_chunk.bytes].concat(), b"***\r\nP");
     }
 
     #[test]
     fn r2f4_bc16_continuous_data_has_no_forced_cap() {
-        let now = Instant::now();
-        let deadline = now;
+        let deadline = 5_000_000_000;
         let mut state = r2f4_mask_state(false, 1, Some(deadline), b"");
         let input = vec![b'Z'; 70 * 1024];
 
-        let chunk = RxShared::mask_human_secret_state(&mut state, &input, now, None);
+        let chunk = RxShared::mask_human_secret_state(&mut state, &input, None);
 
         assert_eq!(chunk.bytes.len(), input.len());
         assert!(chunk.bytes.iter().all(|byte| *byte == b'*'));
@@ -6330,15 +6427,13 @@ mod issue311_window_tests {
 
     #[test]
     fn r2f4_bc16_late_echo_after_boundary_is_plain() {
-        let now = Instant::now();
         let mut after_idle = r2f4_mask_state(false, 0, None, b"");
-        let late = RxShared::mask_human_secret_state(&mut after_idle, b"abc\r\n", now, None);
+        let late = RxShared::mask_human_secret_state(&mut after_idle, b"abc\r\n", None);
         assert_eq!(late.bytes, b"abc\r\n");
 
-        let mut after_rx_line =
-            r2f4_mask_state(false, 1, Some(now + Duration::from_secs(5)), b"");
-        let async_line = RxShared::mask_human_secret_state(&mut after_rx_line, b"A\r\n", now, None);
-        let late_echo = RxShared::mask_human_secret_state(&mut after_rx_line, b"abc", now, None);
+        let mut after_rx_line = r2f4_mask_state(false, 1, Some(5_000_000_000), b"");
+        let async_line = RxShared::mask_human_secret_state(&mut after_rx_line, b"A\r\n", None);
+        let late_echo = RxShared::mask_human_secret_state(&mut after_rx_line, b"abc", None);
         assert_eq!(async_line.bytes, b"*\r\n");
         assert_eq!(late_echo.bytes, b"abc");
     }
@@ -6354,8 +6449,9 @@ mod issue311_window_tests {
             let rx = RxShared::new(1024, 0);
             rx.set_password_prompt_matcher(None, Some("R2F4_UNLOCK".into()));
             rx.observe_password_prompt_bytes(b"Password:");
+            let clock = FakeClock::new();
             let (outcome, secret_len, accepted) =
-                rx.with_human_tx_window(b"abc\r", |classified| {
+                rx.with_human_tx_window(b"abc\r", &*clock, |classified| {
                     assert_eq!(classified, 3, "{label} 應辨識三個 secret bytes");
                     (label, confirmed, unknown)
                 });
@@ -6387,14 +6483,16 @@ mod issue311_window_tests {
             let mut window = rx.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
             window.human_rx_newlines_pending = 1;
             window.human_rx_newline_can_end = true;
-            window.human_window_deadline = Some(Instant::now() - Duration::from_secs(1));
+            window.human_window_deadline = Some(0);
         }
         let _guard = rx.arm_secret_echo(b"secret");
         let prefix = rx.issue311_test_mask_secret_echo(b"sec");
 
         assert_eq!(prefix, b"***");
         assert_eq!(rx.issue311_test_pending_secret_echo_len(), 3);
-        let idle = rx.issue311_test_mask_secret_echo(b"");
+        let idle = rx
+            .r2f4_settle_human_idle_for_test(0)
+            .expect("D 時 idle 結算手動窗口");
         assert!(idle.is_empty(), "human idle 不發布自動 matcher 前綴");
         assert_eq!(
             rx.secret_echo
@@ -6411,13 +6509,12 @@ mod issue311_window_tests {
 
     #[test]
     fn r2f4_bc16_idle_settles_candidate_without_republication() {
-        let now = Instant::now();
-        let mut state = r2f4_mask_state(false, 1, Some(now), b"root@t:/# ");
+        let mut state = r2f4_mask_state(false, 1, Some(5_000_000_000), b"root@t:/# ");
 
-        let settled = RxShared::mask_human_secret_state(&mut state, b"", now, None);
+        let rx_window = RxShared::settle_human_secret_state(&mut state, 5_000_000_000)
+            .expect("D 時有效讀空結算窗口");
 
-        assert_eq!(settled.bytes, b"");
-        assert_eq!(settled.rx_window, b"**********");
+        assert_eq!(rx_window, b"**********");
         assert_eq!(state.human_window_deadline, None);
         assert!(state.human_prompt_candidate.is_empty());
         assert_eq!(state.human_rx_newlines_pending, 0);
@@ -6425,55 +6522,51 @@ mod issue311_window_tests {
 
     #[test]
     fn r2f4_bc16_drain_uses_same_idle_settlement() {
-        let now = Instant::now();
-        let mut state = r2f4_mask_state(false, 2, Some(now), b"");
+        let mut state = r2f4_mask_state(false, 2, Some(5_000_000_000), b"");
         state.human_rx_newline_can_end = false;
         state.human_rx_resync_extra_newline = true;
 
-        let settled = RxShared::mask_human_secret_state(&mut state, b"", now, None);
+        let rx_window = RxShared::settle_human_secret_state(&mut state, 5_000_000_000)
+            .expect("drain D 時有效讀空結算窗口");
 
-        assert_eq!(settled.bytes, b"");
-        assert_eq!(settled.rx_window, b"");
+        assert_eq!(rx_window, b"");
         assert_eq!(state.human_rx_newlines_pending, 0);
         assert_eq!(state.human_window_deadline, None);
     }
 
     #[test]
     fn r2f4_bc16_resync_line_budget_and_idle_are_distinct() {
-        let now = Instant::now();
-        let mut continuous = r2f4_mask_state(false, 2, Some(now), b"");
+        let mut continuous = r2f4_mask_state(false, 2, Some(5_000_000_000), b"");
         continuous.human_rx_newline_can_end = true;
         continuous.human_rx_resync_extra_newline = true;
 
         let chunk = RxShared::mask_human_secret_state(
             &mut continuous,
             b"abc\r\nfirst\r\nsecond\r\n",
-            now,
             None,
         );
 
         assert_eq!(chunk.bytes, b"***\r\n*****\r\nsecond\r\n");
         assert_eq!(continuous.human_rx_newlines_pending, 0);
 
-        let mut idle = r2f4_mask_state(false, 2, Some(now), b"");
+        let mut idle = r2f4_mask_state(false, 2, Some(5_000_000_000), b"");
         idle.human_rx_newline_can_end = false;
         idle.human_rx_resync_extra_newline = true;
-        let empty = RxShared::mask_human_secret_state(&mut idle, b"", now, None);
-        assert_eq!(empty.bytes, b"");
+        let settled = RxShared::settle_human_secret_state(&mut idle, 5_000_000_000)
+            .expect("drain D 時有效讀空結算 resync 窗口");
+        assert_eq!(settled, b"");
         assert_eq!(idle.human_rx_newlines_pending, 0);
-        let after_idle = RxShared::mask_human_secret_state(&mut idle, b"A\r\n", now, None);
+        let after_idle = RxShared::mask_human_secret_state(&mut idle, b"A\r\n", None);
         assert_eq!(after_idle.bytes, b"A\r\n");
     }
 
     #[test]
     fn r2f4_bc16_split_prompt_candidate_stays_internal() {
-        let now = Instant::now();
         let shell = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
         let mut shell_state = r2f4_mask_state(true, 0, None, b"");
         let shell_chunk = RxShared::mask_human_secret_state(
             &mut shell_state,
             b"abc\r\nWelcome\r\nroot@t:/# ",
-            now,
             Some(&shell),
         );
         assert_eq!(shell_chunk.bytes, b"***\r\n*******\r\n**********");
@@ -6487,8 +6580,8 @@ mod issue311_window_tests {
         let bcm = compile("(?m)^router> ", PyFlags(0)).expect("BCM prompt regex");
         let mut bcm_state = r2f4_mask_state(true, 0, None, b"");
         let first =
-            RxShared::mask_human_secret_state(&mut bcm_state, b"abc\r\nrouter>", now, Some(&bcm));
-        let tail = RxShared::mask_human_secret_state(&mut bcm_state, b" ", now, Some(&bcm));
+            RxShared::mask_human_secret_state(&mut bcm_state, b"abc\r\nrouter>", Some(&bcm));
+        let tail = RxShared::mask_human_secret_state(&mut bcm_state, b" ", Some(&bcm));
         assert_eq!(first.bytes, b"***\r\n*******");
         assert_eq!(tail.bytes, b"*");
         assert_eq!(
@@ -6505,7 +6598,7 @@ mod issue311_window_tests {
         window.human_input_written = true;
         window.human_writes_in_flight = 1;
         window.human_rx_newlines_pending = 2;
-        window.human_window_deadline = Some(Instant::now());
+        window.human_window_deadline = Some(0);
 
         RxShared::reset_human_secret_window(&mut window);
 
