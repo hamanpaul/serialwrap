@@ -256,6 +256,25 @@ entries:
     - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_line_buffer_prompt_candidate_stays_internal
     - cargo:sw-daemon::bc16_window::r2f4_bc16_raw_disconnect_backlog_survives_window_expiry
     - cargo:sw-daemon::bc16_window::r2f4_bc16_line_buffer_disconnect_backlog_survives_window_expiry
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_idle_settles_unmatched_prompt_candidate_without_republication
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix
+    - cargo:sw-core::bc16_window::r2f4_bc16_wall_forward_jump_before_deadline_keeps_mask
+    - cargo:sw-core::bc16_window::r2f4_bc16_wall_backward_jump_before_deadline_keeps_mask
+    - cargo:sw-core::bc16_window::r2f4_bc16_wall_forward_jump_at_deadline_allows_idle_settlement
+    - cargo:sw-core::bc16_window::r2f4_bc16_wall_backward_jump_at_deadline_allows_idle_settlement
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_six_exit_line_buffered_echo_queued_before_deadline_stays_masked
+    - cargo:sw-core::bc16_window::r2f4_bc16_open_input_with_expired_deadline_ignores_idle
+    - cargo:sw-core::bc16_window::r2f4_bc16_reader_newline_ends_window_before_deadline
+    - cargo:sw-core::bc16_window::r2f4_bc16_drain_woken_and_eof_do_not_settle_idle
+    - cargo:sw-core::bc16_window::r2f4_bc16_zero_timeout_drain_before_deadline_keeps_window
+    - cargo:sw-core::bc16_window::r2f4_bc16_finished_line_sets_five_second_idle_threshold
+    - cargo:sw-core::bc16_window::r2f4_bc16_unmatched_prompt_candidate_storage_is_bounded
+    - cargo:sw-core::bc16_window::r2f4_bc16_idle_read_started_before_line_finish_cannot_settle
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_wall_ahead_then_behind_does_not_move_formal_writer_threshold
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_wall_behind_then_ahead_does_not_move_formal_writer_threshold
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_events
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_exact_sequence_rejects_duplicate_missing_and_swapped_bytes
+    - cargo:sw-daemon::bc16_window::r2f4_bc16_oracle_audit_rejects_plaintext_missing_mask_and_missing_following_plain
     owner_phase: P6
   bc:BC-17:
     nodeids:
