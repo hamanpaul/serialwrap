@@ -608,6 +608,11 @@ entries:
     - cargo:sw-core::command_exec::bc22_daily_row_143
     - cargo:sw-core::command_exec::bc22_daily_row_144
     - cargo:sw-core::command_exec::bc22_daily_row_145
+    - cargo:sw-core::command_exec::bc22_daily_row_146
+    - cargo:sw-core::command_exec::bc22_daily_row_147
+    - cargo:sw-core::command_exec::bc22_daily_row_148
+    - cargo:sw-core::command_exec::bc22_daily_row_149
+    - cargo:sw-core::command_exec::bc22_daily_row_150
     - cargo:sw-core::command_exec::bc22_echo_trim_before_at_after_tx_boundary
     - cargo:sw-core::command_exec::bc22_human_half_line_survives_rx_clear
     - cargo:sw-core::command_exec::bc22_interrupted_echo_is_not_reassembled
@@ -616,8 +621,12 @@ entries:
     - cargo:sw-core::command_exec::bc22_tx_boundary_echo_after_clear_does_not_learn
     - cargo:sw-core::command_exec::bc22_tx_boundary_echo_rejects_human_contexts
     - cargo:sw-core::command_exec::bc22_unproven_command_like_content_after_clear_is_partial
+    - cargo:sw-core::sw_core::command_completion::tests::bc22_daily_decision_coordinates_use_snapshot_cleaned_frame
     - cargo:sw-core::sw_core::command_completion::tests::bc22_daily_empty_regex_match_is_pending_not_a_candidate
     - cargo:sw-core::sw_core::command_completion::tests::bc22_daily_row_057_long_rx_echo_search_work_bounds
+    - cargo:sw-core::wal_writer::command_prompt_decision_meta_cross_rotation_and_paged_range
+    - cargo:sw-core::wal_writer::command_prompt_decision_meta_matches_contract_schema
+    - cargo:sw-core::wal_writer::command_prompt_decision_meta_write_failure_surfaces_health_and_loss
     owner_phase: P5
   bc:BC-23:
     nodeids:

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 8,
+  "x-catalog-revision": 9,
   "type": "object",
   "oneOf": [
     {
@@ -402,6 +402,216 @@
           "description": "secret UTF-8 byte length; secret value is never included"
         }
       }
+    },
+    {
+      "title": "command_prompt_decision",
+      "description": "BC-22 h2（設計 §3.11）：一般 agent line／background 命令經 echo_evaluator 線性化採納完成快照後、發布結果前寫入一次的結構化判定記號；僅記錄方法、理由與 WAL／RX 查證座標，絕不含 prompt 原文、stdout、命令原文或秘密",
+      "x-status": "IMPLEMENTED",
+      "x-behavior-change": "BC-22",
+      "x-outer-record": {
+        "dir": "META",
+        "source": "system",
+        "com": "本 session 的 com",
+        "cmd_id": "string（非 null，本命令 ID）",
+        "payload_b64": "",
+        "len": 0,
+        "loss_flag": false
+      },
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boundary_proven",
+        "candidate_end",
+        "candidate_start",
+        "cut_start",
+        "epoch",
+        "event",
+        "heuristic",
+        "method",
+        "partial",
+        "prompt_revision",
+        "reasons",
+        "rx_from",
+        "rx_through",
+        "snapshot_revision",
+        "version",
+        "wal_after_seq",
+        "wal_through_seq"
+      ],
+      "properties": {
+        "event": {
+          "const": "command_prompt_decision"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1,
+          "description": "事件結構版本"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "exact_literal",
+            "mutual_echo",
+            "regex_tail"
+          ],
+          "description": "完成判定方法：exact_literal（已知 E 字面匹配）、mutual_echo（同 epoch 真實行首 echo 前綴互證）、regex_tail（尾行／短符號 regex 啟發式）"
+        },
+        "heuristic": {
+          "type": "boolean",
+          "description": "是否為啟發式完成（method == regex_tail 時為 true）"
+        },
+        "boundary_proven": {
+          "type": "boolean",
+          "description": "是否可證明完整裁切邊界（非啟發式且 reasons 為空時為 true）"
+        },
+        "reasons": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "regex_only",
+              "prompt_changed",
+              "symbol_suffix",
+              "inline_match",
+              "unknown_origin",
+              "rx_trimmed"
+            ]
+          },
+          "description": "啟發式或邊界未證明原因列舉（不重複）；boundary_proven=true 時為空陣列"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "線性化採納當下的 bridge epoch"
+        },
+        "prompt_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "線性化採納當下的 profile prompt revision"
+        },
+        "snapshot_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "線性化採納當下的 RX snapshot revision"
+        },
+        "rx_from": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "所採納 snapshot 保留文字的絕對 Unicode 字元起點（snapshot.base）"
+        },
+        "rx_through": {
+          "type": "integer",
+          "minimum": 0,
+          "x-constraint": "rx_from <= rx_through",
+          "description": "所採納 snapshot 保留文字的絕對 Unicode 字元半開終點（rx_from + snapshot.text.chars().count()）"
+        },
+        "wal_after_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "本命令 TX 邊界前已記錄之 WAL seq（開區間下界；查證範圍為 (wal_after_seq, wal_through_seq]）"
+        },
+        "wal_through_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "x-constraint": "wal_after_seq <= wal_through_seq",
+          "description": "線性化採納快照凍結之最新 WAL seq（閉區間上界；後到 RX 不得擴張）"
+        },
+        "candidate_start": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "clean_text(&snapshot.text) 座標系內之尾端候選起點（Unicode char index）"
+        },
+        "candidate_end": {
+          "type": "integer",
+          "minimum": 0,
+          "x-constraint": "candidate_start <= candidate_end",
+          "description": "clean_text(&snapshot.text) 座標系內之尾端候選半開終點（Unicode char index）"
+        },
+        "cut_start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "clean_text(&snapshot.text) 座標系內之裁切起點；保留尾行時為 null，裁切時等於 candidate_start"
+        },
+        "partial": {
+          "type": "boolean",
+          "description": "對應 command.get.partial 之布林值"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "regex_tail"
+              }
+            },
+            "required": [
+              "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": true
+              },
+              "boundary_proven": {
+                "const": false
+              },
+              "reasons": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "enum": [
+                  "exact_literal",
+                  "mutual_echo"
+                ]
+              }
+            },
+            "required": [
+              "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "boundary_proven": {
+                "const": true
+              }
+            },
+            "required": [
+              "boundary_proven"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": false
+              },
+              "reasons": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

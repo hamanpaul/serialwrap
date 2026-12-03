@@ -284,6 +284,7 @@ struct RxEvent {
     end_offset: u64,
     mono_ns: Mono,
     watermark: (u64, u64),
+    wal_seq: Option<u64>,
     text: String,
 }
 
@@ -2794,6 +2795,7 @@ impl RxShared {
                     end_offset,
                     mono_ns: now,
                     watermark,
+                    wal_seq,
                     text: decoded,
                 });
             }
@@ -3907,6 +3909,8 @@ pub struct RxSnapshot {
     pub text: String,
     /// 同一把鎖下讀取的 `(epoch, rx_seq)`。
     pub watermark: (u64, u64),
+    /// 同一把鎖下建立此 snapshot 時已記錄的最新 RX WAL seq（供 `command_prompt_decision` 凍結查證上界）。
+    pub last_wal_seq: u64,
     /// 同一把鎖下目前生效的 RX window epoch；逾時 snapshot 的 `watermark` 為事件時間點，
     /// 此欄反映建立 snapshot 當下是否已切換至較新 epoch。
     pub(crate) active_epoch: u64,
@@ -4085,6 +4089,7 @@ fn snapshot_from_window(
         line_prefix_before_from,
         text: window.text_from(base).to_string(),
         watermark,
+        last_wal_seq: window.last_wal_seq,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state(human, window.watermark.0),
@@ -4138,6 +4143,13 @@ fn snapshot_from_window_at(
         watermark,
         prompt_revision,
     );
+    let last_wal_seq = window
+        .rx_events
+        .iter()
+        .rev()
+        .find(|event| event.mono_ns <= deadline && event.wal_seq.is_some())
+        .and_then(|event| event.wal_seq)
+        .unwrap_or(window.last_wal_seq);
     RxSnapshot {
         base,
         line_prefix_fresh_for_evidence: line_prefix_before_from.is_some()
@@ -4149,6 +4161,7 @@ fn snapshot_from_window_at(
         line_prefix_before_from,
         text,
         watermark,
+        last_wal_seq,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state_for_epoch(human_tx_state, window.watermark.0),

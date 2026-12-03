@@ -6965,7 +6965,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .filter(|row| b64(row) == rx2)
             .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
-            .last()
+            .next_back()
             .expect("晚到 RX 仍應寫入 WAL");
         assert!(
             u64::try_from(late_rx_seq).unwrap() > after.wal_through_seq,
@@ -7192,7 +7192,9 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             request.timeout_s = 0.2;
         });
         wait_tx(&h, b"echo RB_CMD\n");
-        h.advance(Duration::from_millis(250));
+        advance_until(&h, Duration::from_millis(50), "expect_reboot 結算", |h| {
+            is_done(h, &id_rb)
+        });
         let _ = h.wait_done(&id_rb);
         assert!(
             bc22_decision_meta_records_for_cmd(&h, &id_rb).is_empty(),
@@ -7215,7 +7217,6 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
 /// 列 147：suffix DP 含 NUL 與 ANSI 時，WAL 保留原 bytes、mirror 含 `\x00`／`\x1b`、stdout 保留 NUL；
 /// 既有秘密遮罩保留，且 META 絕不包含秘密、prompt、命令或 stdout 原文。
 fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
-    use sw_core::tx_writer::SecretTx;
     use sw_proto::pycompat::clean_text;
 
     // 147.01：RT、NUL + ANSI、suffix DP
@@ -7278,23 +7279,26 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
         );
     }
 
-    // 147.02：秘密遮罩保存且 META 絕不洩漏秘密或命令原文
+    // 147.02：既有密碼遮罩保存（Password: 後人類輸入秘密），且 META 絕不洩漏秘密／命令／輸出／prompt 原文
     {
-        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let password_profile = SHELL_PROFILE.replace(
+            "timeout_s: 2.0",
+            "password_regex: 'Password: ?$'\n    timeout_s: 2.0",
+        );
+        let h = ActorRig::new_with_hub(&password_profile).ready();
+        let console = h.attach_pty_console("bc22-row147-secret");
         let secret = "S3CR3T_H2_TOKEN";
         h.inject_rx_reader_processed(b"\r\nPassword: ");
-        let id_secret = h.submit_with(secret, |request| {
-            let mut stx = SecretTx::default();
-            stx.log_skip_prefix = secret.len();
-            stx.meta_len = Some(secret.len());
-            stx.echo_start = true;
-            stx.echo_finish = true;
-            request.secret_tx = Some(stx);
+        console.push_input(format!("{secret}\n").as_bytes());
+        h.wait_for("secret_tx META 已寫入 WAL", |rig| {
+            rig.wal_meta_events()
+                .iter()
+                .any(|m| m.get("event") == Some(&PyValue::from("secret_tx")))
         });
-        wait_tx(&h, format!("{secret}\n").as_bytes());
         h.inject_rx_reader_processed(format!("{secret}\r\nroot@t:/# ").as_bytes());
-        let res_secret = h.wait_done(&id_secret);
-        assert_eq!(res_secret["status"], PyValue::from("done"), "{res_secret:?}");
+        h.wait_for("human secret prompt 結案", |rig| {
+            !rig.rx.human_tx_state().pending_human
+        });
 
         // 全 WAL 與 mirror 均不得出現明文秘密
         let all_rows = h.wal_all_rows();
@@ -7313,7 +7317,7 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
         let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
         assert!(!mirror.contains(secret), "mirror 不得含明文秘密：{mirror:?}");
 
-        // 另對一般含敏感字樣命令驗證 META 絕不複製命令／輸出／prompt
+        // 後續一般含敏感字樣命令驗證 META 絕不複製命令／輸出／prompt／秘密
         let id_plain = h.submit_ok("echo TOP_SECRET_BODY");
         wait_tx(&h, b"echo TOP_SECRET_BODY\n");
         h.inject_rx_reader_processed(b"echo TOP_SECRET_BODY\r\nTOP_SECRET_BODY\r\nroot@t:/# ");
@@ -7344,15 +7348,9 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         let initial_prompt_rev = h.rx.snapshot_from(0).prompt_revision;
         h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
 
-        let (matched_tx, matched_rx) = bounded(1);
-        let (resume_tx, resume_rx) = bounded(1);
-        h.rx
-            .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
-                if snapshot.text.contains("cd /new") && snapshot.text.ends_with("root@t:/new# ") {
-                    let _ = matched_tx.send(snapshot.clone());
-                    let _ = resume_rx.recv();
-                }
-            })));
+        let (matched_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, |snapshot| {
+            snapshot.text.contains("cd /new") && snapshot.text.ends_with("root@t:/new# ")
+        });
 
         let first_id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"cd /new\n");
@@ -7360,7 +7358,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         let proposed = matched_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|e| panic!("barrier={barrier}: 等待 heuristic 提案失敗: {e}"));
-        assert!(proposed.text.ends_with("root@t:/new# "));
+        assert!(proposed.ends_with("root@t:/new# "));
 
         match barrier {
             "clear" => h.rx.clear(),
@@ -7377,7 +7375,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         h.send_control(ControlEvent::Tick);
         resume_tx.send(()).expect("釋放已過期之提案");
         let _first_res = h.wait_done(&first_id);
-        h.rx.set_snapshot_wait_match_hook_for_test(None);
+        h.rx.set_snapshot_wait_evaluated_hook_for_test(None);
 
         assert!(
             bc22_decision_meta_records_for_cmd(&h, &first_id).is_empty(),
@@ -7441,16 +7439,10 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
         );
         let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
-        let (first_tx, first_rx) = bounded(1);
-        let (resume_tx, resume_rx) = bounded(1);
         let prompt_match = prompt.to_string();
-        h.rx
-            .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
-                if snapshot.text.ends_with(&prompt_match) && !snapshot.text.contains("diagnostic") {
-                    let _ = first_tx.send(snapshot.clone());
-                    let _ = resume_rx.recv();
-                }
-            })));
+        let (first_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
+            snapshot.text.ends_with(&prompt_match) && !snapshot.text.contains("diagnostic")
+        });
 
         let id = h.submit_ok("printf STALE_ONCE");
         wait_tx(&h, b"printf STALE_ONCE\n");
@@ -7459,12 +7451,12 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         h.inject_rx_reader_processed(chunk1.as_bytes());
         let first_snap = first_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("第一個 S 提案已進入 match hook");
-        assert!(first_snap.text.ends_with(prompt));
+            .expect("第一個 S 提案已進入 evaluated hook");
+        assert!(first_snap.ends_with(prompt));
         h.inject_rx_reader_processed(chunk2.as_bytes());
         resume_tx.send(()).expect("釋放已過期之第一個 S 提案");
         let res = h.wait_done(&id);
-        h.rx.set_snapshot_wait_match_hook_for_test(None);
+        h.rx.set_snapshot_wait_evaluated_hook_for_test(None);
 
         assert_eq!(res["status"], PyValue::from("done"), "{res:?}");
         assert_eq!(
@@ -7503,17 +7495,14 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
 
     // 148.04b：列 144（提交前新 RX 使尾行變 `looks# more` → Uncertain，0 筆 META）
     {
-        let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
+        let profile = SHELL_PROFILE.replace(
+            "(?m)^root@t:.*# ",
+            r"(?m)^(?:root@t:/# |looks# )",
+        );
         let h = ActorRig::new(&profile).ready();
-        let (matched_tx, matched_rx) = bounded(1);
-        let (resume_tx, resume_rx) = bounded(1);
-        h.rx
-            .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
-                if snapshot.text.ends_with("looks# ") {
-                    let _ = matched_tx.send(snapshot.clone());
-                    let _ = resume_rx.recv();
-                }
-            })));
+        let (matched_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, |snapshot| {
+            snapshot.text.ends_with("looks# ")
+        });
         let id = h.submit_with("printf R144", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"printf R144\n");
         h.inject_rx_reader_processed(b"printf R144\r\nlooks# ");
@@ -7523,7 +7512,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         h.send_control(ControlEvent::Tick);
         resume_tx.send(()).unwrap();
         let res = h.wait_done(&id);
-        h.rx.set_snapshot_wait_match_hook_for_test(None);
+        h.rx.set_snapshot_wait_evaluated_hook_for_test(None);
         assert_eq!(res["status"], PyValue::from("error"), "{res:?}");
         assert_eq!(res["error_code"], PyValue::from("PROMPT_TIMEOUT"));
         assert!(
@@ -7536,15 +7525,9 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
     {
         let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
         let h = ActorRig::new(&profile).ready();
-        let (matched_tx, matched_rx) = bounded(1);
-        let (resume_tx, resume_rx) = bounded(1);
-        h.rx
-            .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
-                if snapshot.text.ends_with("looks# ") {
-                    let _ = matched_tx.send(snapshot.clone());
-                    let _ = resume_rx.recv();
-                }
-            })));
+        let (matched_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, |snapshot| {
+            snapshot.text.ends_with("looks# ")
+        });
         let id = h.submit_with("printf R145", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"printf R145\n");
         h.inject_rx_reader_processed(b"\r\nlooks# ");
@@ -7554,7 +7537,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
         h.send_control(ControlEvent::Tick);
         resume_tx.send(()).unwrap();
         let res = h.wait_done(&id);
-        h.rx.set_snapshot_wait_match_hook_for_test(None);
+        h.rx.set_snapshot_wait_evaluated_hook_for_test(None);
         assert_eq!(res["status"], PyValue::from("error"), "{res:?}");
         assert_eq!(res["error_code"], PyValue::from("PROMPT_TIMEOUT"));
         assert!(

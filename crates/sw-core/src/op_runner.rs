@@ -23,7 +23,8 @@ use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
-    CompletionEvaluator, CompletionHumanContext, Evaluation as CompletionEvaluation,
+    CompletionDecision, CompletionEvaluator, CompletionHumanContext,
+    Evaluation as CompletionEvaluation,
 };
 use crate::file_transfer::{
     pull_file, push_file, OpTransferPort, PullParams, PushParams, RejectReason, StdLocalFiles,
@@ -1155,8 +1156,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         && !human_signal_at_command_start
                         && !raw_half_line
                         && human.permits_tx_boundary_echo_assumption();
-                    let (evaluation, observed_prompt) = evaluator
-                        .evaluate_snapshot_with_tx_boundary_assumption(
+                    let (evaluation, observed_prompt, decision) = evaluator
+                        .evaluate_snapshot_with_decision(
                             &snapshot.text,
                             human,
                             raw_half_line,
@@ -1181,8 +1182,12 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         );
                     }
                     match evaluation {
-                        CompletionEvaluation::Complete { stdout } => Some((stdout, false)),
-                        CompletionEvaluation::Partial { stdout } => Some((stdout, true)),
+                        CompletionEvaluation::Complete { stdout } => {
+                            Some((stdout, false, decision))
+                        }
+                        CompletionEvaluation::Partial { stdout } => {
+                            Some((stdout, true, decision))
+                        }
                         CompletionEvaluation::Pending | CompletionEvaluation::Uncertain { .. } => {
                             None
                         }
@@ -1190,9 +1195,19 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 },
             ) {
                 SnapshotWaitResult::Matched {
-                    value: (stdout, partial),
-                    ..
+                    snapshot,
+                    value: (stdout, partial, decision),
                 } => {
+                    // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。
+                    if let Some(decision) = decision {
+                        append_command_prompt_decision_meta(
+                            ctx,
+                            cmd_id,
+                            capture_start_wal_seq,
+                            &snapshot,
+                            &decision,
+                        );
+                    }
                     completion_stdout = Some(stdout);
                     completion_partial = partial;
                     matched = true;
@@ -1935,6 +1950,60 @@ fn last_match_start(re: &PyRegex, text: &str) -> Option<usize> {
 
 fn char_prefix(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
+}
+
+/// BC-22 h2（設計 §3.11）：在有效完成快照線性化採用後、釋放 gate／RX 鎖且結果發布前寫一次
+/// `command_prompt_decision` WAL META；絕不存 prompt 原文、stdout、命令原文或秘密，失敗沿既有
+/// WAL 健康／loss 機制 best-effort 回報。
+fn append_command_prompt_decision_meta(
+    ctx: &OpCtx,
+    cmd_id: &str,
+    capture_start_wal_seq: u64,
+    snapshot: &RxSnapshot,
+    decision: &CompletionDecision,
+) {
+    let rx_from = snapshot.base;
+    let rx_through = rx_from.saturating_add(snapshot.text.chars().count() as u64);
+    let wal_after_seq = capture_start_wal_seq;
+    let wal_through_seq = snapshot.last_wal_seq.max(wal_after_seq);
+    let reasons = decision
+        .reasons
+        .iter()
+        .map(|reason| PyValue::from(reason.as_str()))
+        .collect();
+    let mut meta = PyDict::new();
+    meta.insert("event", PyValue::from("command_prompt_decision"));
+    meta.insert("version", py_int(1));
+    meta.insert("method", PyValue::from(decision.method.as_str()));
+    meta.insert("heuristic", PyValue::Bool(decision.heuristic));
+    meta.insert("boundary_proven", PyValue::Bool(decision.boundary_proven));
+    meta.insert("reasons", PyValue::List(reasons));
+    meta.insert("epoch", py_int(i128::from(snapshot.watermark.0)));
+    meta.insert("prompt_revision", py_int(i128::from(snapshot.prompt_revision)));
+    meta.insert("snapshot_revision", py_int(i128::from(snapshot.revision)));
+    meta.insert("rx_from", py_int(i128::from(rx_from)));
+    meta.insert("rx_through", py_int(i128::from(rx_through)));
+    meta.insert("wal_after_seq", py_int(i128::from(wal_after_seq)));
+    meta.insert("wal_through_seq", py_int(i128::from(wal_through_seq)));
+    meta.insert("candidate_start", py_int(decision.candidate_start as i128));
+    meta.insert("candidate_end", py_int(decision.candidate_end as i128));
+    meta.insert(
+        "cut_start",
+        decision
+            .cut_start
+            .map(|start| py_int(start as i128))
+            .unwrap_or(PyValue::Null),
+    );
+    meta.insert("partial", PyValue::Bool(decision.partial));
+    let _ = ctx.wal.append(WalAppendReq {
+        com: &ctx.com,
+        dir: "META",
+        source: "system",
+        payload: b"",
+        cmd_id: Some(cmd_id),
+        loss_flag: false,
+        meta: Some(meta),
+    });
 }
 
 fn py_int(value: i128) -> PyValue {

@@ -22,6 +22,64 @@ pub(crate) enum Evaluation {
     Uncertain { stdout: String },
 }
 
+/// BC-22 h2（設計 §3.11）：`command_prompt_decision` WAL META 的判定方法列舉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionMethod {
+    ExactLiteral,
+    MutualEcho,
+    RegexTail,
+}
+
+impl DecisionMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactLiteral => "exact_literal",
+            Self::MutualEcho => "mutual_echo",
+            Self::RegexTail => "regex_tail",
+        }
+    }
+}
+
+/// BC-22 h2（設計 §3.11）：`command_prompt_decision` WAL META 的受契約原因列舉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionReason {
+    RegexOnly,
+    PromptChanged,
+    SymbolSuffix,
+    InlineMatch,
+    UnknownOrigin,
+    RxTrimmed,
+}
+
+impl DecisionReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::RegexOnly => "regex_only",
+            Self::PromptChanged => "prompt_changed",
+            Self::SymbolSuffix => "symbol_suffix",
+            Self::InlineMatch => "inline_match",
+            Self::UnknownOrigin => "unknown_origin",
+            Self::RxTrimmed => "rx_trimmed",
+        }
+    }
+}
+
+/// 單次完成判定的不可變結構化中繼資料（不含 prompt／stdout／命令／秘密原文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletionDecision {
+    pub(crate) method: DecisionMethod,
+    pub(crate) heuristic: bool,
+    pub(crate) boundary_proven: bool,
+    pub(crate) reasons: Vec<DecisionReason>,
+    /// `clean_text(&snapshot.text)` 座標系內的候選起點（Unicode char index）。
+    pub(crate) candidate_start: usize,
+    /// `clean_text(&snapshot.text)` 座標系內的候選終點（half-open Unicode char index）。
+    pub(crate) candidate_end: usize,
+    /// 裁切起點（保留尾行時為 `None`，否則等於 `Some(candidate_start)`）。
+    pub(crate) cut_start: Option<usize>,
+    pub(crate) partial: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CompletionHumanContext {
     cross_tx_prefix_blocked: bool,
@@ -61,6 +119,8 @@ pub(crate) struct CompletionEvaluator<'a> {
 struct ClassifiedSnapshot {
     evaluation: Evaluation,
     learned_prompt: Option<String>,
+    /// 完成或部分完成時的結構化判定中繼資料；Pending／Uncertain 一律為 None。
+    decision: Option<CompletionDecision>,
     /// 分類路徑是否已依可證明行首剝除命令 echo；若為 true，外層不得再套用 TX 邊界假設二次剝除。
     echo_stripped: bool,
     /// stdout 開頭是否保留了未證明來源的命令樣式內容（無法分離 echo 與輸出）。
@@ -110,6 +170,31 @@ impl<'a> CompletionEvaluator<'a> {
         line_prefix_fresh_for_evidence: bool,
         tx_boundary_echo_eligible: bool,
     ) -> (Evaluation, Option<String>) {
+        let (evaluation, learned, _) = self.evaluate_snapshot_with_decision(
+            raw,
+            human,
+            raw_half_line,
+            prompt_evidence,
+            trimmed_before_from,
+            line_prefix_before_from,
+            line_prefix_fresh_for_evidence,
+            tx_boundary_echo_eligible,
+        );
+        (evaluation, learned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_snapshot_with_decision(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        trimmed_before_from: bool,
+        line_prefix_before_from: Option<&str>,
+        line_prefix_fresh_for_evidence: bool,
+        tx_boundary_echo_eligible: bool,
+    ) -> (Evaluation, Option<String>, Option<CompletionDecision>) {
         let classified = self.evaluate_snapshot_classified(
             raw,
             human,
@@ -131,7 +216,26 @@ impl<'a> CompletionEvaluator<'a> {
         } else {
             evaluation
         };
-        (evaluation, classified.learned_prompt)
+        let decision = match &evaluation {
+            Evaluation::Complete { .. } | Evaluation::Partial { .. } => {
+                let partial = matches!(evaluation, Evaluation::Partial { .. });
+                classified.decision.map(|mut decision| {
+                    if assume_echo && !decision.reasons.contains(&DecisionReason::UnknownOrigin) {
+                        let insert_at = decision
+                            .reasons
+                            .iter()
+                            .position(|r| *r == DecisionReason::RxTrimmed)
+                            .unwrap_or(decision.reasons.len());
+                        decision.reasons.insert(insert_at, DecisionReason::UnknownOrigin);
+                        decision.boundary_proven = false;
+                    }
+                    decision.partial = partial;
+                    decision
+                })
+            }
+            Evaluation::Pending | Evaluation::Uncertain { .. } => None,
+        };
+        (evaluation, classified.learned_prompt, decision)
     }
 
     /// 逾時快照因 epoch／profile 變更而過期無法提交時，依當下生效的 profile 判斷：
@@ -321,15 +425,32 @@ impl<'a> CompletionEvaluator<'a> {
                     .filter(|prompt| prompt.start >= echo.after_line);
                 let tail_candidate = regex_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
                     .filter(|prompt| prompt.line.start >= echo.after_line);
-                let short_line_prompt = (observed_prompt.is_none()).then(|| {
-                    echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
-                        prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
+                let short_line_prompt = (observed_prompt.is_none())
+                    .then(|| {
+                        echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
+                            prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
+                        })
                     })
-                });
-                let exact_boundary = existing_range
-                    .clone()
-                    .or(observed_range.clone())
-                    .or(short_line_prompt.flatten());
+                    .flatten();
+                let exact_boundary = if let Some(boundary) = existing_range.clone() {
+                    Some((DecisionMethod::ExactLiteral, boundary))
+                } else if let Some(boundary) = observed_range.clone() {
+                    Some((DecisionMethod::MutualEcho, boundary))
+                } else {
+                    short_line_prompt.map(|boundary| (DecisionMethod::RegexTail, boundary))
+                };
+                let snapshot_cleaned_len = cleaned.chars().count();
+                let echo_cleaned_len = echo_cleaned.chars().count();
+                let echo_prefix_raw = if echo_start_proven
+                    && !human.cross_tx_prefix_blocked
+                    && !human.prefix_evidence_blocked
+                {
+                    let prefix = char_slice(&echo_cleaned, echo.line_start..echo._command.start);
+                    (!prefix.is_empty()).then_some(prefix)
+                } else {
+                    None
+                };
+                let prior_prompt = prompt_evidence.or(echo_prefix_raw.as_deref());
                 let output_start = if echo_start_proven {
                     echo.after_line
                 } else {
@@ -337,7 +458,7 @@ impl<'a> CompletionEvaluator<'a> {
                 };
                 let required_rx_was_trimmed = trimmed_before_from;
 
-                if let Some(boundary) = exact_boundary {
+                if let Some((method, boundary)) = exact_boundary {
                     let body = char_slice(&echo_cleaned, output_start..boundary.start);
                     let stdout = if echo_start_proven {
                         strip_repeated_echo_compat(&body, self.command)
@@ -355,9 +476,40 @@ impl<'a> CompletionEvaluator<'a> {
                     } else {
                         Evaluation::Complete { stdout }
                     };
+                    let primary_reason = if method == DecisionMethod::RegexTail {
+                        let tail_line_start = last_line_start_char(&echo_cleaned);
+                        if boundary.start > tail_line_start {
+                            Some(DecisionReason::SymbolSuffix)
+                        } else {
+                            let tail_line =
+                                char_slice(&echo_cleaned, tail_line_start..echo_cleaned_len);
+                            if prior_prompt.is_some_and(|prev| prev != tail_line) {
+                                Some(DecisionReason::PromptChanged)
+                            } else {
+                                Some(DecisionReason::RegexOnly)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let candidate = map_to_snapshot_cleaned_range(
+                        boundary,
+                        echo_cleaned_len,
+                        snapshot_cleaned_len,
+                    );
+                    let decision = build_decision(
+                        method,
+                        primary_reason,
+                        !echo_start_proven,
+                        required_rx_was_trimmed,
+                        candidate.clone(),
+                        Some(candidate.start),
+                        required_rx_was_trimmed,
+                    );
                     return ClassifiedSnapshot {
                         evaluation,
                         learned_prompt,
+                        decision: Some(decision),
                         echo_stripped: echo_start_proven,
                         retained_unproven_command_like_prefix: !echo_start_proven,
                     };
@@ -365,7 +517,7 @@ impl<'a> CompletionEvaluator<'a> {
 
                 if let Some(candidate) = tail_candidate {
                     let body_start = output_start;
-                    let body_end = echo_cleaned.chars().count();
+                    let body_end = echo_cleaned_len;
                     if !prefix_prompt_is_complete(&echo_cleaned, &candidate) {
                         return ClassifiedSnapshot {
                             evaluation: Evaluation::Uncertain {
@@ -374,6 +526,7 @@ impl<'a> CompletionEvaluator<'a> {
                                     .to_string(),
                             },
                             learned_prompt: None,
+                            decision: None,
                             echo_stripped: echo_start_proven,
                             retained_unproven_command_like_prefix: false,
                         };
@@ -386,6 +539,7 @@ impl<'a> CompletionEvaluator<'a> {
                                     .to_string(),
                             },
                             learned_prompt: None,
+                            decision: None,
                             echo_stripped: echo_start_proven,
                             retained_unproven_command_like_prefix: false,
                         };
@@ -413,9 +567,40 @@ impl<'a> CompletionEvaluator<'a> {
                     } else {
                         Evaluation::Complete { stdout }
                     };
+                    let primary_reason = if !match_starts_line {
+                        let matched_text = char_slice(&echo_cleaned, candidate.matched.clone());
+                        if prompt_is_symbol_only(&matched_text) {
+                            DecisionReason::SymbolSuffix
+                        } else {
+                            DecisionReason::InlineMatch
+                        }
+                    } else {
+                        let tail_line = char_slice(&echo_cleaned, candidate.line.clone());
+                        if prior_prompt.is_some_and(|prev| prev != tail_line) {
+                            DecisionReason::PromptChanged
+                        } else {
+                            DecisionReason::RegexOnly
+                        }
+                    };
+                    let mapped_candidate = map_to_snapshot_cleaned_range(
+                        candidate.line,
+                        echo_cleaned_len,
+                        snapshot_cleaned_len,
+                    );
+                    let cut_start = match_starts_line.then_some(mapped_candidate.start);
+                    let decision = build_decision(
+                        DecisionMethod::RegexTail,
+                        Some(primary_reason),
+                        !echo_start_proven,
+                        required_rx_was_trimmed,
+                        mapped_candidate,
+                        cut_start,
+                        partial,
+                    );
                     return ClassifiedSnapshot {
                         evaluation,
                         learned_prompt: None,
+                        decision: Some(decision),
                         echo_stripped: echo_start_proven,
                         retained_unproven_command_like_prefix: !echo_start_proven,
                     };
@@ -431,6 +616,7 @@ impl<'a> CompletionEvaluator<'a> {
                     return ClassifiedSnapshot {
                         evaluation: Evaluation::Pending,
                         learned_prompt: None,
+                        decision: None,
                         echo_stripped: false,
                         retained_unproven_command_like_prefix: false,
                     };
@@ -439,12 +625,13 @@ impl<'a> CompletionEvaluator<'a> {
                     evaluation: Evaluation::Uncertain {
                         stdout: char_slice(
                             &echo_cleaned,
-                            output_start..echo_cleaned.chars().count(),
+                            output_start..echo_cleaned_len,
                         )
                         .trim_matches('\n')
                         .to_string(),
                     },
                     learned_prompt: None,
+                    decision: None,
                     echo_stripped: echo_start_proven,
                     retained_unproven_command_like_prefix: false,
                 };
@@ -459,6 +646,7 @@ impl<'a> CompletionEvaluator<'a> {
             return ClassifiedSnapshot {
                 evaluation: Evaluation::Uncertain { stdout },
                 learned_prompt: None,
+                decision: None,
                 echo_stripped: false,
                 retained_unproven_command_like_prefix: false,
             };
@@ -471,26 +659,38 @@ impl<'a> CompletionEvaluator<'a> {
             let stdout = char_slice(&cleaned, 0..prompt.start)
                 .trim_matches('\n')
                 .to_string();
-            let evaluation = if trimmed_before_from || retained_unproven_command_like_prefix {
+            let partial = trimmed_before_from || retained_unproven_command_like_prefix;
+            let evaluation = if partial {
                 Evaluation::Partial { stdout }
             } else {
                 Evaluation::Complete { stdout }
             };
+            let decision = build_decision(
+                DecisionMethod::ExactLiteral,
+                None,
+                retained_unproven_command_like_prefix,
+                trimmed_before_from,
+                prompt.clone(),
+                Some(prompt.start),
+                partial,
+            );
             return ClassifiedSnapshot {
                 evaluation,
                 learned_prompt: None,
+                decision: Some(decision),
                 echo_stripped: false,
                 retained_unproven_command_like_prefix,
             };
         }
 
         let regex_prompt = regex_tail_prompt_candidate_range(&cleaned, self.prompt);
-        let evaluation = match regex_prompt {
-            Some(prompt) if !prefix_prompt_is_complete(&cleaned, &prompt) => {
+        let (evaluation, decision) = match regex_prompt {
+            Some(prompt) if !prefix_prompt_is_complete(&cleaned, &prompt) => (
                 Evaluation::Uncertain {
                     stdout: cleaned.trim_matches('\n').to_string(),
-                }
-            }
+                },
+                None,
+            ),
             Some(prompt) => {
                 let match_starts_line = prompt.matched.start == prompt.line.start;
                 let stdout = if match_starts_line {
@@ -500,27 +700,57 @@ impl<'a> CompletionEvaluator<'a> {
                 } else {
                     cleaned.trim_matches('\n').to_string()
                 };
-                if trimmed_before_from
+                let partial = trimmed_before_from
                     || !match_starts_line
-                    || retained_unproven_command_like_prefix
-                {
+                    || retained_unproven_command_like_prefix;
+                let evaluation = if partial {
                     Evaluation::Partial { stdout }
                 } else {
                     Evaluation::Complete { stdout }
-                }
+                };
+                let primary_reason = if !match_starts_line {
+                    let matched_text = char_slice(&cleaned, prompt.matched.clone());
+                    if prompt_is_symbol_only(&matched_text) {
+                        DecisionReason::SymbolSuffix
+                    } else {
+                        DecisionReason::InlineMatch
+                    }
+                } else {
+                    let tail_line = char_slice(&cleaned, prompt.line.clone());
+                    if prompt_evidence.is_some_and(|ev| ev != tail_line) {
+                        DecisionReason::PromptChanged
+                    } else {
+                        DecisionReason::RegexOnly
+                    }
+                };
+                let cut_start = match_starts_line.then_some(prompt.line.start);
+                let decision = build_decision(
+                    DecisionMethod::RegexTail,
+                    Some(primary_reason),
+                    retained_unproven_command_like_prefix,
+                    trimmed_before_from,
+                    prompt.line,
+                    cut_start,
+                    partial,
+                );
+                (evaluation, Some(decision))
             }
             None if short_prompt_suffix_range(&cleaned, self.prompt).is_some()
                 || prompt_evidence_suffix_range(&cleaned, prompt_evidence).is_some() =>
             {
-                Evaluation::Uncertain {
-                    stdout: cleaned.trim_matches('\n').to_string(),
-                }
+                (
+                    Evaluation::Uncertain {
+                        stdout: cleaned.trim_matches('\n').to_string(),
+                    },
+                    None,
+                )
             }
-            None => Evaluation::Pending,
+            None => (Evaluation::Pending, None),
         };
         ClassifiedSnapshot {
             evaluation,
             learned_prompt: None,
+            decision,
             echo_stripped: false,
             retained_unproven_command_like_prefix,
         }
@@ -1082,6 +1312,59 @@ fn char_slice(text: &str, range: Range<usize>) -> String {
         .collect()
 }
 
+fn last_line_start_char(text: &str) -> usize {
+    text.chars()
+        .enumerate()
+        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
+        .last()
+        .unwrap_or(0)
+}
+
+/// 將 `echo_cleaned`（可能前置了 `line_prefix_before_from`）中的尾端候選座標換算回
+/// `clean_text(&snapshot.text)` 座標系；命令 echo 後的換行之後兩者後綴逐字一致。
+fn map_to_snapshot_cleaned_range(
+    range: Range<usize>,
+    echo_cleaned_len: usize,
+    snapshot_cleaned_len: usize,
+) -> Range<usize> {
+    let start = snapshot_cleaned_len.saturating_sub(echo_cleaned_len.saturating_sub(range.start));
+    let end = snapshot_cleaned_len.saturating_sub(echo_cleaned_len.saturating_sub(range.end));
+    start..end.max(start)
+}
+
+fn build_decision(
+    method: DecisionMethod,
+    primary_reason: Option<DecisionReason>,
+    unknown_origin: bool,
+    rx_trimmed: bool,
+    candidate: Range<usize>,
+    cut_start: Option<usize>,
+    partial: bool,
+) -> CompletionDecision {
+    let mut reasons = Vec::new();
+    if let Some(reason) = primary_reason {
+        reasons.push(reason);
+    }
+    if unknown_origin && !reasons.contains(&DecisionReason::UnknownOrigin) {
+        reasons.push(DecisionReason::UnknownOrigin);
+    }
+    if rx_trimmed && !reasons.contains(&DecisionReason::RxTrimmed) {
+        reasons.push(DecisionReason::RxTrimmed);
+    }
+    let heuristic = method == DecisionMethod::RegexTail;
+    let boundary_proven = !heuristic && reasons.is_empty();
+    CompletionDecision {
+        method,
+        heuristic,
+        boundary_proven,
+        reasons,
+        candidate_start: candidate.start,
+        candidate_end: candidate.end,
+        cut_start,
+        partial,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1401,93 @@ mod tests {
         );
         assert_eq!(evaluation, Evaluation::Pending);
         assert_eq!(learned, None);
+    }
+
+    #[test]
+    fn bc22_daily_decision_coordinates_use_snapshot_cleaned_frame() {
+        // 1. 帶 line_prefix_before_from 與 ANSI：candidate 座標必須落在 clean_text(raw) 座標系
+        let ev_cd = evaluator("cd /new", r"(?m)^root@t:.*# ");
+        let raw_cd = "cd /new\r\n\x1b[32mOK\x1b[0m\r\nroot@t:/new# ";
+        let cleaned_cd = clean_text(raw_cd);
+        let (eval, _, dec) = ev_cd.evaluate_snapshot_with_decision(
+            raw_cd,
+            CompletionHumanContext::new(false, 0, false),
+            false,
+            Some("root@t:/# "),
+            false,
+            Some("root@t:/# "),
+            true,
+            true,
+        );
+        assert_eq!(eval, Evaluation::Complete { stdout: "OK".into() });
+        let dec = dec.expect("應回傳 CompletionDecision");
+        assert_eq!(dec.method, DecisionMethod::RegexTail);
+        assert!(dec.heuristic);
+        assert!(!dec.boundary_proven);
+        assert_eq!(dec.reasons, vec![DecisionReason::PromptChanged]);
+        assert_eq!(dec.cut_start, Some(dec.candidate_start));
+        assert!(!dec.partial);
+        assert_eq!(
+            char_slice(&cleaned_cd, dec.candidate_start..dec.candidate_end),
+            "root@t:/new# "
+        );
+
+        // 2. 符號 suffix 保留尾行：cut_start 必為 None，candidate 涵蓋整個尾行
+        let ev_rt = evaluator("echo hi", r"(?m)[>#]\s*$");
+        let raw_rt = "echo hi\r\nhi\r\nroot@t:/# ";
+        let cleaned_rt = clean_text(raw_rt);
+        let (eval, _, dec) = ev_rt.evaluate_snapshot_with_decision(
+            raw_rt,
+            CompletionHumanContext::new(false, 0, false),
+            false,
+            None,
+            false,
+            Some("root@t:/# "),
+            false,
+            true,
+        );
+        assert_eq!(
+            eval,
+            Evaluation::Partial {
+                stdout: "hi\nroot@t:/# ".into()
+            }
+        );
+        let dec = dec.expect("應回傳 CompletionDecision");
+        assert_eq!(dec.method, DecisionMethod::RegexTail);
+        assert_eq!(dec.reasons, vec![DecisionReason::SymbolSuffix]);
+        assert_eq!(dec.cut_start, None);
+        assert!(dec.partial);
+        assert_eq!(
+            char_slice(&cleaned_rt, dec.candidate_start..dec.candidate_end),
+            "root@t:/# "
+        );
+
+        // 3. mutual_echo 與 exact_literal：boundary_proven=true, reasons=[]
+        let ev_mut = evaluator("pwd", r"(?m)^root@t:.*# ");
+        let raw_mut = "pwd\r\n/new\r\nroot@t:/new# ";
+        let cleaned_mut = clean_text(raw_mut);
+        let (eval, learned, dec) = ev_mut.evaluate_snapshot_with_decision(
+            raw_mut,
+            CompletionHumanContext::new(false, 0, false),
+            false,
+            Some("root@t:/# "),
+            false,
+            Some("root@t:/new# "),
+            true,
+            true,
+        );
+        assert_eq!(eval, Evaluation::Complete { stdout: "/new".into() });
+        assert_eq!(learned.as_deref(), Some("root@t:/new# "));
+        let dec = dec.expect("應回傳 CompletionDecision");
+        assert_eq!(dec.method, DecisionMethod::MutualEcho);
+        assert!(!dec.heuristic);
+        assert!(dec.boundary_proven);
+        assert!(dec.reasons.is_empty());
+        assert_eq!(dec.cut_start, Some(dec.candidate_start));
+        assert_eq!(
+            char_slice(&cleaned_mut, dec.candidate_start..dec.candidate_end),
+            "root@t:/new# "
+        );
     }
 
     #[test]
