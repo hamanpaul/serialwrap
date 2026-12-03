@@ -1074,6 +1074,12 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         human_submit_start_before_send,
         |boundary| boundary.human_submit_start_count,
     );
+    let human_signal_at_command_start = command_boundary.as_ref().is_some_and(|boundary| {
+        boundary.human_tx_state.pending_human
+            || boundary.human_tx_state.raw_line_open
+            || boundary.human_in_flight > 0
+            || boundary.tx_submit_pending
+    });
     let watermark_before = command_boundary
         .as_ref()
         .map_or_else(|| ctx.rx.watermark(), |boundary| boundary.watermark);
@@ -1131,25 +1137,38 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         return None;
                     }
                     let human_tx_state = snapshot.human_tx_state;
-                    let human_tx_seen = pending_human_before
+                    let human_tx_seen = human_signal_at_command_start
+                        || pending_human_before
                         || snapshot.human_submit_start_count > human_submit_start_before
                         || human_tx_state.generation > human_tx_before.generation;
                     let human = CompletionHumanContext::new(
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
-                    let (evaluation, observed_prompt) = evaluator.evaluate_snapshot(
-                        &snapshot.text,
-                        human,
-                        human_tx_before.raw_line_open || human_tx_state.raw_line_open,
-                        snapshot
-                            .prompt_evidence
-                            .as_ref()
-                            .map(|evidence| evidence.literal.as_str()),
-                        snapshot.trimmed_before_from,
-                        snapshot.line_prefix_before_from.as_deref(),
-                    );
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
+                    let raw_half_line =
+                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                        && command_boundary.is_some()
+                        && !snapshot.trimmed_before_from
+                        && !human_signal_at_command_start
+                        && !raw_half_line
+                        && human.permits_tx_boundary_echo_assumption();
+                    let (evaluation, observed_prompt) = evaluator
+                        .evaluate_snapshot_with_tx_boundary_assumption(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            snapshot
+                                .prompt_evidence
+                                .as_ref()
+                                .map(|evidence| evidence.literal.as_str()),
+                            snapshot.trimmed_before_from,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                            tx_boundary_echo_eligible,
+                        );
                     if let Some(observed_prompt) = observed_prompt {
                         #[cfg(feature = "test-fakes")]
                         ctx.rx
@@ -1197,40 +1216,86 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         pending_human_before,
                         ctx.clock.mono_ns(),
                     );
-                    let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+                    let human_tx_seen = human_signal_at_command_start
+                        || pending_human_before
+                        || submit_window_has_human_tx;
+                    let human_tx_state = snapshot.human_tx_state;
                     let human = CompletionHumanContext::new(
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
-                    let human_tx_state = snapshot.human_tx_state;
-                    let raw_half_line =
-                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
                     let prompt_evidence = snapshot
                         .prompt_evidence
                         .as_ref()
                         .map(|evidence| evidence.literal.as_str());
-                    let (timeout_evaluation, _) = evaluator.evaluate_snapshot(
-                        &snapshot.text,
-                        human,
-                        raw_half_line,
-                        prompt_evidence,
-                        snapshot.trimmed_before_from,
-                        snapshot.line_prefix_before_from.as_deref(),
-                    );
+                    let raw_half_line =
+                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                        && command_boundary.is_some()
+                        && !snapshot.trimmed_before_from
+                        && !human_signal_at_command_start
+                        && !raw_half_line
+                        && human.permits_tx_boundary_echo_assumption();
+                    let (timeout_evaluation, _) = evaluator
+                        .evaluate_snapshot_with_tx_boundary_assumption(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.trimmed_before_from,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                            tx_boundary_echo_eligible,
+                        );
+                    let stale_identity = completion_identity.is_some_and(|(epoch, prompt_revision)| {
+                        snapshot.active_epoch != epoch || snapshot.prompt_revision != prompt_revision
+                    });
+                    let stale_proven_candidate_stdout =
+                        if !human_tx_seen
+                            && !matches!(
+                                timeout_evaluation,
+                                CompletionEvaluation::Uncertain { .. }
+                            )
+                            && stale_identity
+                        {
+                            let active_prompt = snapshot
+                                .active_prompt_regex
+                                .0
+                                .as_deref()
+                                .unwrap_or(evaluator.prompt());
+                            CompletionEvaluator::new(command, active_prompt)
+                                .stale_timeout_proven_candidate_stdout(
+                                    &snapshot.text,
+                                    human,
+                                    raw_half_line,
+                                    prompt_evidence,
+                                    snapshot.line_prefix_before_from.as_deref(),
+                                    snapshot.line_prefix_fresh_for_evidence,
+                                )
+                        } else {
+                            None
+                        };
                     if human_tx_seen
                         || matches!(
                             timeout_evaluation,
                             CompletionEvaluation::Uncertain { .. }
                         )
+                        || stale_proven_candidate_stdout.is_some()
                     {
-                        let stdout = evaluator.partial_stdout(
-                            &snapshot.text,
-                            human,
-                            raw_half_line,
-                            prompt_evidence,
-                            snapshot.line_prefix_before_from.as_deref(),
-                        );
+                        let stdout = stale_proven_candidate_stdout.unwrap_or_else(|| {
+                            evaluator.partial_stdout_with_tx_boundary_assumption(
+                                &snapshot.text,
+                                human,
+                                raw_half_line,
+                                prompt_evidence,
+                                snapshot.trimmed_before_from,
+                                snapshot.line_prefix_before_from.as_deref(),
+                                snapshot.line_prefix_fresh_for_evidence,
+                                tx_boundary_echo_eligible,
+                            )
+                        });
                         let (_, last_rx_wal_seq) =
                             ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                         #[cfg(feature = "test-fakes")]
@@ -1295,41 +1360,86 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 pending_human_before,
                 ctx.clock.mono_ns(),
             );
-            let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+            let human_tx_seen = human_signal_at_command_start
+                || pending_human_before
+                || submit_window_has_human_tx;
+            let human_tx_state = snapshot.human_tx_state;
             let human = CompletionHumanContext::new(
                 human_tx_seen,
                 snapshot.human_in_flight,
                 snapshot.tx_submit_pending,
-            );
-            let human_tx_state = snapshot.human_tx_state;
-            let raw_half_line =
-                human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+            )
+            .with_pending_human(pending_human_before || human_tx_state.pending_human);
             let prompt_evidence = snapshot
                 .prompt_evidence
                 .as_ref()
                 .map(|evidence| evidence.literal.as_str());
-            let (timeout_evaluation, _) = evaluator.evaluate_snapshot(
+            let raw_half_line =
+                human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+            let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                && command_boundary.is_some()
+                && !snapshot.trimmed_before_from
+                && !human_signal_at_command_start
+                && !raw_half_line
+                && human.permits_tx_boundary_echo_assumption();
+            let (timeout_evaluation, _) = evaluator
+                .evaluate_snapshot_with_tx_boundary_assumption(
+                    &snapshot.text,
+                    human,
+                    raw_half_line,
+                    prompt_evidence,
+                    snapshot.trimmed_before_from,
+                    snapshot.line_prefix_before_from.as_deref(),
+                    snapshot.line_prefix_fresh_for_evidence,
+                    tx_boundary_echo_eligible,
+                );
+            // 此呼叫只取 partial stdout；即使 snapshot 能匹配 echo/prompt，也不會改判為成功。
+            let stdout = evaluator.partial_stdout_with_tx_boundary_assumption(
                 &snapshot.text,
                 human,
                 raw_half_line,
                 prompt_evidence,
                 snapshot.trimmed_before_from,
                 snapshot.line_prefix_before_from.as_deref(),
+                snapshot.line_prefix_fresh_for_evidence,
+                tx_boundary_echo_eligible,
             );
-            // 此呼叫只取 partial stdout；即使 snapshot 能匹配 echo/prompt，也不會改判為成功。
-            let stdout = evaluator.partial_stdout(
-                &snapshot.text,
-                human,
-                raw_half_line,
-                prompt_evidence,
-                snapshot.line_prefix_before_from.as_deref(),
-            );
+            let stale_identity = completion_identity.is_some_and(|(epoch, prompt_revision)| {
+                snapshot.active_epoch != epoch || snapshot.prompt_revision != prompt_revision
+            });
+            let stale_proven_candidate_stdout =
+                if !human_tx_seen
+                    && !matches!(
+                        timeout_evaluation,
+                        CompletionEvaluation::Uncertain { .. }
+                    )
+                    && stale_identity
+                {
+                    let active_prompt = snapshot
+                        .active_prompt_regex
+                        .0
+                        .as_deref()
+                        .unwrap_or(evaluator.prompt());
+                    CompletionEvaluator::new(command, active_prompt)
+                        .stale_timeout_proven_candidate_stdout(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                        )
+                } else {
+                    None
+                };
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
                     CompletionEvaluation::Uncertain { .. }
                 )
+                || stale_proven_candidate_stdout.is_some()
             {
+                let stdout = stale_proven_candidate_stdout.unwrap_or(stdout);
                 let (_, last_rx_wal_seq) =
                     ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]
