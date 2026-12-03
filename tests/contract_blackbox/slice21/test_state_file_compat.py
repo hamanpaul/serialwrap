@@ -98,6 +98,11 @@ def test_lone_surrogate_in_persisted_row_fails_startup_like_python(slice21_daemo
 
     Python `json.loads(bytes)` 以 surrogatepass 載入成功，`__init__` 尾端 `_save_state` 以 UTF-8 文字模式寫檔時拋
     `UnicodeEncodeError` → rc 1、原檔不動、無 `.corrupt`（fail closed，不得丟掉 RELEASED 後 attach）。
+
+    錯誤位置依 BC-18 計算（2026-12-02 擁有者決定）：受測 artifact 的 alias 列多出 `source` 欄（YAML target 列
+    `source:"yaml"`、自動列 `source:"automatic"`），這些欄位依 sort_keys 落在 `released` 之前，位置因此後移。
+    預期位置＝Python 參考位置＋受測 artifact 在 aliases 區段插入的 `,"source":"<值>"` 位元組數；Python artifact
+    不寫 `source`，插入數為 0，預期即 Python 參考位置。
     """
     from harness import DaemonStartError, prepare_root
 
@@ -110,9 +115,24 @@ def test_lone_surrogate_in_persisted_row_fails_startup_like_python(slice21_daemo
     ref_root = prepare_root(tmp_path / f"ref-{form}", state_json=body)
     with pytest.raises(DaemonStartError) as ref:
         slice21_daemon_factory(ref_root, daemon=python_daemon_exe, reuse_dirs=True)
-    expected = ref.value.stderr.splitlines()[-1]
-    assert expected.startswith("UnicodeEncodeError: 'utf-8' codec can't encode character '\\ud800' in position ")
-    assert expected.endswith(": surrogates not allowed")
+    python_line = ref.value.stderr.splitlines()[-1]
+    prefix = "UnicodeEncodeError: 'utf-8' codec can't encode character '\\ud800' in position "
+    suffix = ": surrogates not allowed"
+    assert python_line.startswith(prefix)
+    assert python_line.endswith(suffix)
+    python_position = int(python_line[len(prefix):-len(suffix)])
+    # BC-18 插入的位元組數：同一輸入只把 reason 換成可寫的單一字元，讓受測 artifact 實際寫出 state.json，
+    # 逐列加總 aliases 區段的 `source` 欄（列內鍵依 sort_keys 排序、緊湊分隔，每欄恰為 `,"source":"<值>"`）。
+    probe_obj = {"released": {"t:COM9": {**_SURROGATE_ROW, "reason": "X"}}}
+    probe_root = prepare_root(tmp_path / f"probe-{form}", state_json=json.dumps(probe_obj).encode("ascii"))
+    probe = slice21_daemon_factory(probe_root, reuse_dirs=True)
+    probe.wait_state("COM0", "READY")
+    assert probe.stop() == 0
+    probe_aliases = json.loads((probe_root / "state" / "state.json").read_bytes())["aliases"]
+    sources = [row["source"] for row in probe_aliases.values() if "source" in row]
+    assert set(sources) <= {"automatic", "session", "yaml"}, sources
+    bc18_inserted = sum(len(f',"source":{json.dumps(source)}') for source in sources)
+    expected = f"{prefix}{python_position + bc18_inserted}{suffix}"
     root = prepare_root(tmp_path / f"sur-{form}", state_json=body)
     with pytest.raises(DaemonStartError) as ei:
         slice21_daemon_factory(root, reuse_dirs=True)

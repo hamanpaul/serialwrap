@@ -1382,6 +1382,77 @@ def test_n3_selector_migration_is_exact_and_owner_scoped(tmp_path: Path) -> None
         assert rejected.returncode == 1, rejected.stdout + rejected.stderr
         assert lock_path.read_bytes() == before_bad
 
+    # 2026-12-02 rc.2 裁決（比照 OD-115）：p7-a 在 OD-115 selector 之後再精確 deselect SC-30 節點，不移除 nodeid；
+    # 只放行這一個精確遷移（其他集合、其他節點、夾帶移除或跳過 OD-115 一律拒絕）。
+    sc30_node = "tests/contract_blackbox/test_p7_quiet_reconfirm.py::test_rust_quiet_mid_login_aborts_sc30"
+    p7_a = "p7_gate:contract-blackbox-p7-a"
+    od115_selector = {"argv": ["-q", "-p", "no:cacheprovider", *p7_paths, "--deselect", od115_node],
+                      "paths": p7_paths, "markexpr": ""}
+    sc30_selector = {**od115_selector, "argv": [*od115_selector["argv"], "--deselect", sc30_node]}
+    sc30_cases = (
+        ("exact", p7_a, od115_selector, sc30_selector, [stable], [], 0),
+        ("other-set", "p7_gate:contract-blackbox-p7-b", od115_selector, sc30_selector, [stable], [], 1),
+        ("other-node", p7_a, od115_selector,
+         {**od115_selector, "argv": [*od115_selector["argv"], "--deselect", stable]}, [stable], [], 1),
+        ("skips-od115", p7_a, od115_migrations[0][1], sc30_selector, [stable], [], 1),
+        ("with-removal", p7_a, od115_selector, sc30_selector, sorted([stable, sc30_node]),
+         [f"{p7_a}:linux:{sc30_node}"], 1),
+    )
+    for name, set_id, old, new, nodeids, approvals, want_rc in sc30_cases:
+        lock_path = tmp_path / f"sc30-{name}.json"
+        lock_path.write_text(json.dumps({
+            "schema_version": 1,
+            "sets": {set_id: {"linux": {"selector": old, "nodeids": nodeids}}},
+        }), encoding="utf-8")
+        before = lock_path.read_bytes()
+        collect = tmp_path / f"sc30-{name}.collect"
+        collect.write_text(stable + "\n", encoding="utf-8")
+        cmd = [
+            sys.executable, "tests/acceptance/regen_lock.py", "--lock-file", str(lock_path),
+            "--l1-add-only", "--set", set_id, "--platform", "linux", "--collect", str(collect),
+            "--argv-json", json.dumps(new["argv"]), "--paths-json", json.dumps(new["paths"]), "--markexpr", "",
+        ]
+        if approvals:
+            cmd += ["--allow-removal", *approvals]
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO_ROOT)
+        assert result.returncode == want_rc, (name, result.stdout + result.stderr)
+        if want_rc == 0:
+            assert json.loads(lock_path.read_text(encoding="utf-8"))["sets"][set_id]["linux"] == {
+                "selector": sc30_selector, "nodeids": [stable],
+            }
+        else:
+            assert lock_path.read_bytes() == before, name
+
+    # CI 的 `--check --base` 清單永久帶有 OD-115 的 p7-a 核准三元組（此時未使用）；SC-30 遷移不得因此被拒。
+    sc30_repo = tmp_path / "sc30-base-repo"
+    sc30_repo.mkdir()
+    sc30_lock = sc30_repo / "lock.json"
+    sc30_lock.write_text(json.dumps({
+        "schema_version": 1,
+        "sets": {p7_a: {"linux": {"selector": od115_selector, "nodeids": [stable]}}},
+    }), encoding="utf-8")
+    subprocess.run(["git", "-C", str(sc30_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(sc30_repo), "add", "lock.json"], check=True)
+    subprocess.run(["git", "-C", str(sc30_repo), "commit", "-qm", "od115 base"], check=True, env=git_env)
+    sc30_base = subprocess.run(
+        ["git", "-C", str(sc30_repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    sc30_lock.write_text(json.dumps({
+        "schema_version": 1,
+        "sets": {p7_a: {"linux": {"selector": sc30_selector, "nodeids": [stable]}}},
+    }), encoding="utf-8")
+    sc30_check = [sys.executable, "tests/acceptance/regen_lock.py", "--check", "--lock-file", str(sc30_lock),
+                  "--base", sc30_base, "--allow-removal", f"{p7_a}:linux:{od115_node}"]
+    accepted_sc30 = subprocess.run(sc30_check, capture_output=True, text=True, cwd=REPO_ROOT)
+    assert accepted_sc30.returncode == 0, accepted_sc30.stdout + accepted_sc30.stderr
+    sc30_lock.write_text(json.dumps({
+        "schema_version": 1,
+        "sets": {p7_a: {"linux": {"selector": {**sc30_selector, "argv": [*sc30_selector["argv"], "-x"]},
+                                  "nodeids": [stable]}}},
+    }), encoding="utf-8")
+    rejected_sc30 = subprocess.run(sc30_check, capture_output=True, text=True, cwd=REPO_ROOT)
+    assert rejected_sc30.returncode == 1, rejected_sc30.stdout + rejected_sc30.stderr
+
 
 @pytest.mark.process_rpc
 def test_l1_add_only_allow_removal_accepts_colon_set_id(tmp_path: Path) -> None:
