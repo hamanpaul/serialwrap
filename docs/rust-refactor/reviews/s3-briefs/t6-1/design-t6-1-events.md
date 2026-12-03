@@ -236,6 +236,63 @@ class RunState:
 
 報告中所有欄位對例外只記型別名稱，加上 `HarnessError` 在原因碼登錄表內的 code，不寫例外字串或 `HarnessError.detail`（2026-12-03 第 10 輪裁決，Q5 擴大到整份報告）。
 
+### 3.9 可信基底與 K／S 結構規則（2026-12-03 第 11 輪裁決）
+
+**可信基底**（實作見 `ab_runner.py` 開頭的「可信基底」註解，兩處清單相同）：
+
+1. `_EventJournal.emit`：配 seq、append 事件列、追加非一般例外與來源鍵、更新停止 latch。
+2. `_EventJournal.record_interrupt`（經 `_record_interrupt` 呼叫）：原始中斷清單的追加，只追加，一般例外不進清單；`_EventJournal.first_interrupt` 讀取清單中最早的一個。
+3. `_emit_exception`、`_emit_candidate`、`_emit_observation`：依型別與接點規則組事件，再呼叫 `emit`。`_SideProgress.abort` 只追加 abort 碼與 note；note 由呼叫端先組好。
+4. `_register_product_failure`、`_register_safety_finding`：結構規則二的 helper。
+5. 上述原語使用的純函式：`_safe_type_name`、`_harness_code`、`_exception_label`、`_system_exit_code`、`_append_finding`、`_append_unverified_safety`。`_harness_code` 讀取原因碼登錄表。登錄表經 `lru_cache` 快取，在建構 `HarnessError` 時就已載入，所以讀取只是查 dict。
+
+清單以外的程式都屬於故障模型。基底內的一般例外（G）視為 T6 的 bug，不列入故障模型。對此另有一組測試，名稱與 docstring 標明「模型外的安全網」（`test_model_outside_safety_net_general_error_in_trusted_base_never_passes`）。這組測試只斷言兩件事：最終不是 PASS，報告有寫出；不斷言 FAIL 是否保住。依賴回傳的值若讓基底內拋出例外，不屬於「在基底內注入故障」，仍在故障模型內。
+
+**結構規則一：原始中斷清單。**
+
+- 每個 `except BaseException` 的第一個敘述是 `_record_interrupt(...)`。它在同一個 append 內記下：原物件、接點、輪、側、attempt，以及捕捉當下的事件數。
+- `run_ab` 最後重拋清單中最早的原物件。預安全階段無法證明目錄安全時，也重拋同一個。
+- K／S 若在 except 的第一個敘述之前到達，被捕捉的原物件仍會遺失。這是結構規則的界線，無法以確定性注入測到，列為已知限制。
+
+**共同出口補記：**
+
+- **呼叫時機**：`_backfill_interrupts` 在共同出口修補後（`run.common_exit` 的 guard 內）呼叫，每次報告嘗試前再呼叫一次。
+- **補記對象**：原始中斷清單中，原物件沒有對應 journal 事件者，各補一筆事件。
+- **補記事件的欄位**：只用 Q5 已有的鍵，不新增鍵。
+  - `kind="exception_backfill"`，可與正常入冊的 `exception` 事件區分；
+  - point、round、side、attempt 用捕捉當下記下的值；
+  - K 為 `ABORTED/HARNESS_ABORTED`，其他非一般例外為 `INFRA_ERROR/HARNESS_SUITE_INFRA_ERROR`；
+  - stop 為 `stop_run`；
+  - reason_use 依 E1／E2：有輪為 round_abort，否則 run_only；
+  - exception_type、exit_code 的規則與 `exception` 事件相同。
+- **發生順序**：
+  - 補記事件的 seq 排在後面，但在判定中的地位與 `exception` 相同，都是候選。
+  - 每個事件另帶不公開的內部排序鍵：一般事件為 `(seq, 0)`；補記事件為 `(捕捉當下的事件數, 1 + 清單位置)`。
+  - 下列選擇都依這個排序鍵，不依 seq，所以發生順序以原始中斷清單為準：
+    - 全 run 勝出事件；
+    - FAIL 輪的 abort、比較器、combine 事件。
+  - 公開 events 無法逐筆表達補記事件的原始位置。讀者靠 kind，以及 `decision.winner_seq`／`reason_seq` 指向的補記事件，看出它被視為較早發生。若要逐筆表達原始位置，須新增事件鍵（待編排者決定，目前不新增）。
+- **測試**：`test_r11_05_backfilled_first_interrupt_wins_over_later_recorded_interrupt`。
+  - 情境：K 的入冊被 K′ 打斷。
+  - 斷言：
+    - 重拋 K；
+    - K 的事件是補記事件；
+    - `decision.reason_seq` 指向 K 的補記事件，而不是 seq 較早的 K′。
+
+**結構規則二：先入冊 FAIL 事件，再登記來源。**
+
+- **適用範圍**：下列登錄都改用 `_register_product_failure`／`_register_safety_finding`：
+  - 單側 B 產品 FAIL 與 safety（`_register_side_findings`）；
+  - 比較區的 diff safety（`_record_diff_safety`）；
+  - T7 的每一列（`_register_t7_rows`）。
+- **helper 的順序**：helper 先以來源鍵呼叫 `emit`，`emit` 在 append 事件之後才把鍵加入已登記集合；之後才追加來源列。
+- **去重鍵**：產品為 (side, case, source_ref, round)，safety 為 (token, round, report_ref)。同一來源在重試或修補時不重複入冊。
+- **補登（待編排者確認，超出裁決原文）**：
+  - 入冊在事件之前就被打斷時，由依賴回傳後已保存的可信來源補登一次，外部呼叫不重跑：
+    - 單側：`progress.found`，由 `collect_findings_once` 補登；
+    - 比較區：`_RoundProgress` 的 diff、T7 列、報告位置、雙側已驗證，由 `_recover_round_sources` 補登。
+  - 因此依賴回傳後才到的 K／S，不會讓已回傳的 FAIL 遺失；最終依 I5b 為 FAIL，reason 取該輪的 abort。
+
 ### 3.7 out_dir 的安全提交界線（R8-03）
 
 - `UNALLOCATED → ALLOCATED → SECURED`；mkdir 以 0700 建立後立刻確認路徑為非 symlink 目錄、是本次建立的同一個目錄、POSIX owner 為目前 euid、mode 恰為 0700。此時才允許 context 或報告寫入。既有威脅模型不因本稿擴大為抵抗同 uid 對抗者，不要求全面改用 dirfd；Windows 沿既有平台政策，不冒稱 0700 等於 Windows ACL。[C6:15；D]
