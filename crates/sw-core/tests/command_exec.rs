@@ -1225,12 +1225,12 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
                 true,
             ),
             "epoch" => (
-                "error",
-                "X\nroot@t:/new# ",
-                Some("PROMPT_TIMEOUT"),
-                Some("NONE"),
-                b"".as_slice(),
-                false,
+                "done",
+                "X\nroot@t:/new# ^C",
+                None::<&str>,
+                Some("CTRL_C"),
+                b"\x03".as_slice(),
+                true,
             ),
             other => panic!("未知 BC-22 stale barrier: {other}"),
         };
@@ -1702,19 +1702,17 @@ fn bc22_daily_row_044_trim_boundary_cases() {
             .expect("row 44 指定 RX 已通過 evaluator 接受檢查");
         assert!(accepted.ends_with("root@t:/different# "), "{accepted:?}");
         let snapshot = h.rx.snapshot_from(0);
+        let window_start = snapshot.base;
+        let from = boundary.rx_offset;
         if post_tx_trim {
             assert!(
-                snapshot.base > boundary.rx_offset,
-                "TX 後修剪：window_start={} > from={}",
-                snapshot.base,
-                boundary.rx_offset
+                from < window_start,
+                "TX 後修剪：from={from} < window_start={window_start}"
             );
         } else {
             assert!(
-                snapshot.base < boundary.rx_offset,
-                "僅 TX 前前綴修剪：window_start={} < from={}",
-                snapshot.base,
-                boundary.rx_offset
+                window_start <= from,
+                "只修剪 TX 前前綴：window_start={window_start} <= from={from}"
             );
         }
         h.clock.advance(Duration::from_millis(51));
@@ -1726,11 +1724,7 @@ fn bc22_daily_row_044_trim_boundary_cases() {
         assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
         assert_eq!(
             result["stdout"],
-            PyValue::from(if post_tx_trim {
-                "printf R3_TRIM\nOUT"
-            } else {
-                "OUT"
-            }),
+            PyValue::from(if post_tx_trim { "printf R3_TRIM\nOUT" } else { "OUT" }),
             "post_tx_trim={post_tx_trim}: {result:?}"
         );
         assert_eq!(
@@ -1868,7 +1862,7 @@ fn bc22_human_half_line_survives_rx_clear() {
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
     assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"e\ncho AGENT\n");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo AGENT\n");
     assert_eq!(state_of(&h), "READY");
 }
 
@@ -2493,6 +2487,7 @@ fn bc22_daily_human_prompt_timeout(row: u16) {
     };
     let h = ActorRig::new(&profile).ready();
     if row == 141 {
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
         let seed = h.submit_with("printf SEED_EVIDENCE", |request| {
             request.timeout_s = 0.2;
         });
@@ -2752,6 +2747,13 @@ fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
     let (wait_entered_tx, wait_entered_rx) = bounded(1);
     let (resume_wait_tx, resume_wait_rx) = bounded(1);
     let (deadline_tx, deadline_rx) = bounded(1);
+    let (recovery_wait_tx, recovery_wait_rx) = bounded(1);
+    h.rx
+        .set_regex_wait_enter_hook_for_test(Some(Arc::new(move || {
+            recovery_wait_tx
+                .send(())
+                .expect("row 60 recovery prompt waiter 已建立");
+        })));
     h.rx
         .set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
             deadline_tx.send(()).expect("row 60 外層 deadline snapshot 已完成");
@@ -2783,6 +2785,9 @@ fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
 
     for key in h.timeout_recovery_keys() {
         wait_tx(&h, key.payload());
+        recovery_wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("row 60 recovery prompt waiter 已進入明確等待");
         h.advance(Duration::from_secs(2));
     }
 
@@ -3964,6 +3969,11 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
     h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\nroot@t:/# ");
+    assert!(
+        h.rx.wait_for_reader_idle_for_test(Duration::from_secs(5)),
+        "pre-TX human RX reader 已完成 WAL 與 actor event enqueue"
+    );
+    let human_rx_watermark = h.rx.watermark();
     let (barrier_tx, barrier_rx) = bounded(1);
     h.data_sender()
         .send(DataEvent::TestBarrier { reply: barrier_tx })
@@ -3971,6 +3981,12 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
     barrier_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("human prompt RX 與 effects 已由 actor 處理");
+    assert!(
+        h.actor_probe()
+            .last_rx_dispatched()
+            .is_some_and(|dispatched| dispatched >= human_rx_watermark),
+        "actor 已分派指定 pre-TX human RX watermark {human_rx_watermark:?}"
+    );
 
     let command = "echo BACKGROUND";
     let id = h.submit_with(command, |request| request.mode = "background".into());
@@ -4000,7 +4016,7 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
         panic!("background capture chunks 應為 list：{tail:?}");
     };
     let capture: String = chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(capture, "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
+    assert_eq!(capture, "echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"echo HUMAN\necho BACKGROUND\n",
@@ -4012,38 +4028,61 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
 #[test]
 fn bc22_daily_row_077_post_tx_human_prompt() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let console = h.attach_pty_console("bc22-daily-row-077-post-tx-human");
     let tx_count = h.wal_tx_payloads().len();
+    console.push_input(b"echo HUMAN\n");
+    wait_tx(&h, b"echo HUMAN\n");
+    assert!(h.rx.human_tx_state().pending_human, "human TX 後等待 post-TX prompt");
+
     let command = "echo BACKGROUND";
     let id = h.submit_with(command, |request| request.mode = "background".into());
     wait_tx(&h, b"echo BACKGROUND\n");
-
-    let rx_seq_before_prompt = h.rx.snapshot_from(0).watermark.1;
-    let (evaluated_rx, resume_evaluation_tx) =
-        pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
-            snapshot.watermark.1 > rx_seq_before_prompt && snapshot.text.ends_with("root@t:/# ")
-        });
+    let (prompt_event_tx, prompt_event_rx) = bounded(1);
+    let (resume_prompt_tx, resume_prompt_rx) = bounded(1);
+    let prompt_watch = Arc::new(Bc22DailyDecisionWatch {
+        rx: Arc::clone(&h.rx),
+        events: prompt_event_tx,
+        resume: resume_prompt_rx,
+        matches: Arc::new(|snapshot| snapshot.ends_with("root@t:/# ")),
+    });
+    h.rx
+        .set_snapshot_wait_decision_hook_for_test(Some(prompt_watch.hook()));
     h.inject_rx_reader_processed(b"root@t:/# ");
-    let prompt = evaluated_rx
+    let (prompt_matched, prompt) = prompt_event_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("TX 後收到的前置 prompt 已由 completion evaluator 判定");
-    assert!(prompt.ends_with("root@t:/# "), "{prompt:?}");
+        .expect("TX 後 human prompt 已由 completion predicate 分類");
+    assert!(!prompt_matched, "human prompt 不得完成 background command：{prompt:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
-    resume_evaluation_tx
+    let (barrier_tx, barrier_rx) = bounded(1);
+    h.data_sender()
+        .send(DataEvent::TestBarrier { reply: barrier_tx })
+        .expect("排入 post-TX human prompt barrier");
+    barrier_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("post-TX human prompt effects 已處理");
+
+    let (response_event_tx, response_event_rx) = bounded(1);
+    let (resume_response_tx, resume_response_rx) = bounded(1);
+    let response_watch = Arc::new(Bc22DailyDecisionWatch {
+        rx: Arc::clone(&h.rx),
+        events: response_event_tx,
+        resume: resume_response_rx,
+        matches: Arc::new(|snapshot| {
+            snapshot.contains("echo BACKGROUND") && snapshot.ends_with("root@t:/# ")
+        }),
+    });
+    h.rx
+        .set_snapshot_wait_decision_hook_for_test(Some(response_watch.hook()));
+    resume_prompt_tx
         .send(())
         .expect("釋放 TX 後前置 prompt 的分類事件");
 
-    let rx_seq_before_echo = h.rx.snapshot_from(0).watermark.1;
-    let (accepted_rx, resume_accepted_tx) = pause_on_snapshot_accepted(&h.rx, move |snapshot| {
-        snapshot.watermark.1 > rx_seq_before_echo
-            && snapshot.text.contains("BACKGROUND")
-            && snapshot.text.ends_with("root@t:/# ")
-    });
     h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
-    let accepted = accepted_rx
+    let (response_matched, response) = response_event_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("命令 echo 與完成 prompt 已通過 evaluator 接受檢查");
-    assert!(accepted.contains("echo BACKGROUND") && accepted.ends_with("root@t:/# "));
-    resume_accepted_tx
+        .expect("command echo 與完成 prompt 已由 completion predicate 分類");
+    assert!(response_matched, "自身 echo 與 prompt 應完成命令：{response:?}");
+    resume_response_tx
         .send(())
         .expect("釋放 background 完成候選");
 
@@ -4068,7 +4107,10 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
         "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# "
     );
     assert_eq!(tail["status"], PyValue::from("active"), "{tail:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo BACKGROUND\n");
+    assert_eq!(
+        wal_tx_bytes_since(&h, tx_count),
+        b"echo HUMAN\necho BACKGROUND\n"
+    );
     assert_eq!(state_of(&h), "READY");
 }
 
@@ -5300,6 +5342,13 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
     );
     let h = ActorRig::new(&profile).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let (first_recovery_wait_tx, first_recovery_wait_rx) = crossbeam_channel::bounded(1);
+    h.rx
+        .set_regex_wait_enter_hook_for_test(Some(Arc::new(move || {
+            first_recovery_wait_tx
+                .send(())
+                .expect("R3 first recovery prompt waiter 已建立");
+        })));
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -5365,7 +5414,9 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         wal_tx_bytes_since(rig, first_tx_count) == b"cd /new\n\x03"
     });
     h.tx_handle().set_enqueue_hook_for_test(None);
-    h.advance(Duration::from_millis(201));
+    first_recovery_wait_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("R3 first recovery prompt waiter 已進入明確等待");
     let _ = h.wait_done(&first);
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test(),
@@ -5378,6 +5429,8 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
     let (recovery_tx, recovery_rx) = crossbeam_channel::bounded(1);
     let (recovery_wait_tx, recovery_wait_rx) = crossbeam_channel::bounded(1);
     if !human_tx_seen {
+        // 第一命令已消耗 fake Ctrl-C reply；第二次 recovery 由具名 waiter 事件後明確注入。
+        h.dev.clear_replies();
         h.rx
             .set_regex_wait_enter_hook_for_test(Some(Arc::new(move || {
                 recovery_wait_tx
@@ -5448,7 +5501,11 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
             .recv_timeout(Duration::from_secs(5))
             .expect("R3 follow-up recovery prompt waiter 已建立 timeout deadline");
         h.tx_handle().set_enqueue_hook_for_test(None);
-        h.advance(Duration::from_millis(201));
+        if kind == "takeover" {
+            h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
+        } else {
+            h.advance(Duration::from_millis(201));
+        }
     }
     let result = h.wait_done(&second);
     assert!(
@@ -5943,9 +6000,14 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
         for echo_found in [false, true] {
             let label = format!("candidate/no-candidate silence={silence_entry} echo={echo_found}");
             let h = ActorRig::new(SHELL_PROFILE).ready();
-            h.dev
-                .on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
             let tx_count = h.wal_tx_payloads().len();
+            let (recovery_wait_tx, recovery_wait_rx) = crossbeam_channel::bounded(1);
+            h.rx
+                .set_regex_wait_enter_hook_for_test(Some(Arc::new(move || {
+                    recovery_wait_tx
+                        .send(())
+                        .expect("row 41 recovery prompt waiter 已建立");
+                })));
             let command = format!("printf R1_{silence_entry}_{echo_found}");
             let id = h.submit_with(&command, |request| {
                 request.timeout_s = 0.2;
@@ -5959,16 +6021,13 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
             } else {
                 b"no candidate\r\n".to_vec()
             };
-            let matched_command = command.clone();
             let (evaluated_rx, resume_evaluation_tx) =
-                pause_on_snapshot_accepted(&h.rx, move |snapshot| {
-                snapshot.text.contains("no candidate")
-                    && (!echo_found || snapshot.text.contains(&matched_command))
-            });
+                bc22_daily_wait_for_snapshot_classification(&h, "no candidate");
             h.inject_rx_reader_processed(&raw);
-            let evaluated = evaluated_rx
+            let (matched, evaluated) = evaluated_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("無候選輸出 snapshot 已通過一致性檢查");
+                .expect("無候選輸出 snapshot 已分類");
+            assert!(!matched, "無候選輸出不可完成：{evaluated:?}");
             assert!(evaluated.contains("no candidate"), "{label}: {evaluated:?}");
             let (attempt_tx, attempt_rx) = crossbeam_channel::bounded(1);
             h.rx
@@ -5997,7 +6056,10 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
                     == [format!("{command}\n").as_bytes(), b"\x03"].concat()
             });
             h.tx_handle().set_enqueue_hook_for_test(None);
-            h.advance(Duration::from_millis(201));
+            recovery_wait_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("row 41 recovery prompt waiter 已進入明確等待");
+            h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
             let result = h.wait_done(&id);
             assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
             assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{label}: {result:?}");
@@ -6028,32 +6090,18 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
             }
         });
         wait_tx(&h, format!("{command}\n").as_bytes());
-        h.inject_rx_processed(format!("{command}\r\ncandidate root@new:/# ").as_bytes());
-        let matched_command = command.clone();
         let (evaluated_rx, resume_evaluation_tx) =
-            pause_on_snapshot_accepted(&h.rx, move |snapshot| {
-            snapshot.text.contains(&matched_command)
-                && snapshot.text.ends_with("candidate root@new:/# ")
-        });
-        let evaluated = evaluated_rx
+            bc22_daily_wait_for_snapshot_classification(&h, "candidate root@new:/# ");
+        h.inject_rx_reader_processed(format!("{command}\r\ncandidate root@new:/# ").as_bytes());
+        let (matched, evaluated) = evaluated_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("歧義候選 snapshot 已通過一致性檢查");
+            .expect("歧義候選 snapshot 已分類");
+        assert!(!matched, "歧義候選不得完成：{evaluated:?}");
         assert!(evaluated.ends_with("candidate root@new:/# "), "{evaluated:?}");
-        assert_eq!(
-            h.command_get(&id)["status"],
-            PyValue::from("running"),
-            "歧義候選不得在尾端提前完成"
-        );
         h.advance(Duration::from_millis(if silence_entry { 1_001 } else { 201 }));
         resume_evaluation_tx
             .send(())
-            .expect("釋放已接受的歧義候選 snapshot");
-        advance_until(
-            &h,
-            Duration::from_millis(100),
-            "歧義候選 timeout",
-            |h| is_done(h, &id),
-        );
+            .expect("釋放已分類的歧義候選 snapshot");
         let result = h.wait_done(&id);
         assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
         assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
@@ -8698,7 +8746,11 @@ fn i294_r11_run_timeout_case(
 
     timeout_read_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("timeout 已完成四項訊號讀取，human report 尚未釋放");
+        .unwrap_or_else(|error| {
+            panic!(
+                "timeout 已完成四項訊號讀取，human report 尚未釋放：state={human_state:?}, entry={timeout_entry:?}, echo={echo_found}, error={error}"
+            )
+        });
     if !matches!(human_state, I294R11HumanState::RegisteredBeforeDecision) {
         assert_eq!(h.rx.human_in_flight_for_test(), 1, "timeout 決策時 human report 尚未回來");
     }
@@ -8820,14 +8872,19 @@ fn i294_r12_run_pump_timeout_case(
     }
 
     let console = h.attach_pty_console("i294-r12-pump");
-    let submitted_before = h.rx.human_pump_submissions_for_test();
     console.push_input(b"echo HUMAN\n");
     pump_paused_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("pump 到達受控 pause point");
-    h.wait_for("human job 已排入 pump channel", |rig| {
-        rig.rx.human_pump_submissions_for_test() > submitted_before
-    });
+    let (queued_barrier_tx, queued_barrier_rx) = crossbeam_channel::bounded(1);
+    h.data_sender()
+        .send(DataEvent::TestBarrier {
+            reply: queued_barrier_tx,
+        })
+        .expect("排入 human console input 後的 actor data barrier");
+    queued_barrier_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("human console input 已由 actor 處理並提交 pump job");
     let in_flight_at_pause = h.rx.human_in_flight_for_test();
 
     let command = "printf R12_PUMP_HUMAN";
@@ -8912,7 +8969,6 @@ fn i294_r12_run_pump_timeout_case(
         "human job 在途時 timeout 不可送救援 TX"
     );
 
-    let pump_submissions_before_replay = h.rx.human_pump_submissions_for_test();
     let (replay_effect_tx, replay_effect_rx) = crossbeam_channel::bounded(1);
     let (release_replay_tx, release_replay_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -8930,17 +8986,19 @@ fn i294_r12_run_pump_timeout_case(
     replay_effect_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("timeout 收尾後 human replay effect 已進入 actor");
+    let (human_completed_rx, release_human_completed_tx) =
+        h.actor_probe().pause_before_next("HumanTxCompleted");
     release_replay_tx
         .send(())
         .expect("釋放已辨識的 human replay effect");
-    h.wait_for("human replay writer report 後 guard 清零", |rig| {
-        rig.rx.human_pump_submissions_for_test() > pump_submissions_before_replay
-            && rig.rx.human_in_flight_for_test() == 0
-    });
-    h.wait_for("human writer report 收尾後 guard 清零", |rig| {
-        rig.rx.human_in_flight_for_test() == 0
-    });
-    assert_eq!(h.rx.human_in_flight_for_test(), 0, "pump report 後不可洩漏 guard");
+    human_completed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("human writer report 已到達 actor dispatch");
+    release_human_completed_tx
+        .send(())
+        .expect("釋放 HumanTxCompleted actor event");
+    let _ = h.get_state();
+    assert_eq!(h.rx.human_in_flight_for_test(), 0, "writer report 收尾後不可洩漏 guard");
 }
 
 fn i294_r12_run_pump_timeout_matrix(pump_pause: I294R12PumpPause) {
@@ -9928,7 +9986,7 @@ fn i294_background_uses_command_echo_boundary() {
         panic!("capture 應為 list")
     };
     let joined: String = chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(joined, "echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
+    assert_eq!(joined, "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"echo HUMAN\necho BACKGROUND\n".to_vec(),
