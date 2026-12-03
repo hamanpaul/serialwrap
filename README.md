@@ -102,7 +102,7 @@ serialwrap.exe doctor            # install root: %LOCALAPPDATA%\Programs\serialw
 
 - `setup --windows-task` selects Task Scheduler supervision; it needs no administrator rights.
 - By default the daemon listens on `tcp://127.0.0.1:48700`. Each session's human console is a loopback Telnet listener (`console_endpoint` in `session list`) that you open with TeraTerm or PuTTY.
-- Install the optional driver with `serialwrap setup --with-com0com`; only the helper requests UAC elevation. It remains experimental while HVCI Spike 1 checks are incomplete. The bundle includes the GPLv2 license, the SourceForge source link, provenance details, and a written source offer.
+- Install the optional driver with `serialwrap setup --with-com0com`; only the helper requests UAC elevation. serialwrap uses it only when you configure `windows.serial_console` in `config.yaml`: the daemon then exposes a DUT's human console on one end of a virtual COM pair, so a terminal can attach in Serial mode instead of Telnet. Installing the driver alone changes nothing; the Windows guide below covers the setting. It remains experimental while HVCI Spike 1 checks are incomplete. The bundle includes the GPLv2 license, the SourceForge source link, provenance details, and a written source offer.
 - Full procedure: [Windows installation, update, and rollback](docs/rust-refactor/deploy/windows-install-update-rollback.md). `serialwrap.exe skill --platform windows` prints the Windows operating guide.
 
 - On Windows, `setup` and updates put the install root's `bin` first in the User PATH and keep the original value in `<install-root>\user-path-original.json`; `setup --rollback` leaves PATH unchanged.
@@ -322,7 +322,7 @@ serialwrap.exe doctor            # 安裝根為 %LOCALAPPDATA%\Programs\serialwr
 
 - `setup --windows-task` 改用 Task Scheduler 監管，不需要系統管理員權限。
 - daemon 預設監聽 `tcp://127.0.0.1:48700`。每個 session 的 human console 是 loopback Telnet listener（`session list` 的 `console_endpoint`），用 TeraTerm 或 PuTTY 連線。
-- 以 `serialwrap setup --with-com0com` 安裝這個選用驅動；只有 helper 會要求 UAC 提權。HVCI Spike 1 尚未完成前仍屬實驗性。bundle 附 GPLv2 授權、SourceForge 原始碼連結、來源資訊與書面原始碼提供聲明。
+- 以 `serialwrap setup --with-com0com` 安裝這個選用驅動；只有 helper 會要求 UAC 提權。只有在 `config.yaml` 設定 `windows.serial_console` 時 serialwrap 才會使用它：daemon 把某個 DUT 的 human console 開在虛擬序列埠對的一端，終端機可用 Serial 模式連入，不必走 Telnet。只安裝驅動不會改變任何行為；設定方式見下方的 Windows 指南。HVCI Spike 1 尚未完成前仍屬實驗性。bundle 附 GPLv2 授權、SourceForge 原始碼連結、來源資訊與書面原始碼提供聲明。
 - 完整程序見 [Windows 安裝、更新與回滾作業指南](docs/rust-refactor/deploy/windows-install-update-rollback.md)。`serialwrap.exe skill --platform windows` 會印出 Windows 操作指南。
 
 - Windows 的 `setup` 與更新會把安裝根的 `bin` 放到使用者 PATH 最前面，原值保存在 `<安裝根>\user-path-original.json`；`setup --rollback` 不會改 PATH。
