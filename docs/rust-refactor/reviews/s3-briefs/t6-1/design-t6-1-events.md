@@ -233,7 +233,10 @@ class RunState:
 | `runner.run_side_call` | 持有期主體（取得 instance 之後到收尾之前）的 T6 自有程式；以及 `_run_side` 回傳邊界（§3.3 末段） | `INFRA_ERROR/SUITE_INFRA_ERROR`；round_abort | block_sides；在 finally **之前**入冊，再保全來源、釋放與清理 |
 | `side.finish_owned` | 當側 finally 中收尾段（§3.4 各步）的 T6 自有程式 | `INFRA_ERROR/SUITE_INFRA_ERROR`；round_abort | block_sides；該段立即重做 1 次，外部呼叫不重複；第 2 次仍失敗就放棄該段，由後段依實際未完成的事實記 derived |
 | `run.finish_owned_side` | 共同出口修補仍持有的 instance（當側 finally 被打斷時） | 同上 | 同上；只補尚未進入的步驟 |
-| `run.common_exit` | 共同出口其餘各段（修補、未完成輪封閉、附件列冊、結束時間等）的 T6 自有程式 | `INFRA_ERROR/SUITE_INFRA_ERROR`；run_only | stop none；入冊後續行下一段，不跳過附件列冊與報告 |
+| `run.common_exit` | 共同出口其餘各段（修補、未完成輪封閉、附件列冊、結束時間等）的 T6 自有程式；以及共同出口本身逸出到驅動迴圈的例外（2026-12-03 第 12 輪） | `INFRA_ERROR/SUITE_INFRA_ERROR`；run_only | stop none；入冊後續行下一段，不跳過附件列冊與報告。逸出到驅動迴圈時，入冊後重新進入共同出口，已完成的段落跳過；最多重新進入兩次 |
+| `run.unhandled` | 主流程逸出到驅動迴圈的 T6 自有程式例外（2026-12-03 第 12 輪寫入本表；接點在此之前已存在） | `INFRA_ERROR/SUITE_INFRA_ERROR`；run_only | stop_run；入冊後轉進共同出口 |
+| `run.report_backfill` | 每次報告嘗試前的補記（`_backfill_interrupts`）（2026-12-03 第 12 輪，R12-02） | `INFRA_ERROR/SUITE_INFRA_ERROR`；run_only；attempt 為本次報告嘗試編號 | stop none；**消耗本次報告嘗試**，不得在補記未完成時寫報告。K／S：第一個敘述登記原物件，再以同一接點依 E1／E2 入冊（沒有輪，所以是 run_only）；入冊被打斷時由下一次嘗試的補記補上。兩次嘗試都失敗時沿用既有出口 |
+| `out_dir.secure` | 預安全階段逸出到驅動迴圈的例外（只登記，不入冊；此階段沒有事件） | 有意拋出的 `HarnessError` 照原樣傳出 | 原始中斷清單不空時，一律重拋最早的原物件 |
 
 報告中所有欄位對例外只記型別名稱，加上 `HarnessError` 在原因碼登錄表內的 code，不寫例外字串或 `HarnessError.detail`（2026-12-03 第 10 輪裁決，Q5 擴大到整份報告）。
 
@@ -241,7 +244,10 @@ class RunState:
 
 **可信基底**（實作見 `ab_runner.py` 開頭的「可信基底」註解，兩處清單相同）：
 
-1. `_EventJournal.emit`：配 seq、append 事件列、追加非一般例外與來源鍵、更新停止 latch。
+1. `_EventJournal.emit`：配 seq、組好整筆事件列，以單一 `events.append` 提交（2026-12-03 第 12 輪，R12-01）。
+   - 非一般例外與來源鍵存在事件列的內部鍵 `_exception`、`_source_key`，不公開；
+   - `non_general`、已登記來源、`block_sides`／`stop_run` latch 一律從 `events` 推導，沒有其他寫入點；
+   - 因此 append 之前到達的 K／S 什麼都沒提交，append 之後到達的全部已提交。基底內其他多步更新逐項稽核過，中間狀態都無害（實作者報告 16.1）。
 2. `_EventJournal.record_interrupt`（經 `_record_interrupt` 呼叫）：原始中斷清單的追加，只追加，一般例外不進清單；`_EventJournal.first_interrupt` 讀取清單中最早的一個。
 3. `_emit_exception`、`_emit_candidate`、`_emit_observation`：依型別與接點規則組事件，再呼叫 `emit`。`_SideProgress.abort` 只追加 abort 碼與 note；note 由呼叫端先組好。
 4. `_register_product_failure`、`_register_safety_finding`：結構規則二的 helper。
@@ -253,6 +259,9 @@ class RunState:
 
 - 每個 `except BaseException` 的第一個敘述是 `_record_interrupt(...)`。它在同一個 append 內記下：原物件、接點、輪、側、attempt，以及捕捉當下的事件數。
 - `run_ab` 最後重拋清單中最早的原物件。預安全階段無法證明目錄安全時，也重拋同一個。
+- 驅動迴圈（2026-12-03 第 12 輪，R12-03，見 §5 末段）：預安全階段、主流程、共同出口與報告都在同一個 try 內。
+  - 驅動迴圈的 except 本體只有一個敘述：登記原物件並暫存；其餘處理移到下一輪的 try 內。
+  - 所以任何 catch 記下中斷之後，到下一個受保護區塊之間，沒有未受保護的敘述。
 - **已知限制一**：K／S 若在 except 的第一個敘述之前到達，被捕捉的原物件仍會遺失。這是結構規則的界線。
   - 最終仍不會是 PASS。到達的 K′ 以新的非一般例外離開該 except，之後只有兩種結果：
     - 被外層 except 接住：外層的第一個敘述會把 K′ 記入清單，K′ 因此有事件或補記事件，判定至少是 ABORTED 或 INFRA_ERROR；
@@ -266,12 +275,13 @@ class RunState:
 **報告與實際結果不一致（2026-12-03 編排者裁決）：**
 
 - **已知限制二：報告寫入後才到的中斷。**
-  - 現象：報告 rename 完成後，K／S 在報告 catch 的第一個敘述到達，或在任何 except 之外到達（例如離開報告迴圈之後、`return` 之前）。磁碟上留下 PASS 報告，但 `run_ab` 拋出例外、沒有回傳值。
+  - 現象：報告 rename 完成後，K／S 在任何 except 之外到達（離開報告迴圈之後、`return` 之前），或第 1 次 rename 後被打斷、第 2 次寫入又失敗。磁碟上留下 PASS 報告，但 `run_ab` 拋出例外、沒有回傳值。
+  - 第 12 輪縮小（2026-12-03 裁決）：原本「K′ 在報告 catch 的第一個敘述到達」也留 PASS。驅動迴圈現在會接住 K′，以第 2 次嘗試覆寫為 ABORTED，所以 #1a 改為「有測試」。
   - 規則：**PASS 證據必須同時具備 PASS 報告，以及 `run_ab` 正常返回（CLI 結束碼 0）。** `run_ab` 拋出例外時，磁碟上的報告不得當作 PASS 證據。T6-2 的 CLI 與 14B 的證據留存由 s3.md「待辦」落實。
   - 理由：
     - 最後一次持久寫入之後一定有時窗，再加保護只會把時窗往後移；
     - 這條規則只會讓真的 PASS 被丟掉重跑，不會放進假的 PASS。
-  - 測試：下表 #1a、#1b、#2。
+  - 測試：下表 #1b、#2。
 - **已知限制三：報告暫存檔殘留**（不改 `jsonio.py`；jsonio 是共用的既有元件，不屬 T6-1 範圍）。
   - 現象：`jsonio.atomic_write_text` 寫入失敗後，刪除暫存檔的步驟沒做到。out_dir 留下 `ab-report.json.<隨機>.tmp`，內容是該次嘗試序列化的報告：可能是完整的報告（verdict 可能是 PASS），也可能只寫了一半。
   - 成因有兩種：
@@ -290,7 +300,7 @@ class RunState:
 
 | # | 情況 | `run_ab` 的出口 | 磁碟上的狀態 | 分類 | 測試 |
 |---|---|---|---|---|---|
-| 1a | 第 1 次寫入 rename 完成後 K 到達；報告 catch 捕捉 K 時，K′ 在第一個敘述到達 | 拋 K′，沒有回傳值 | 第 1 次的 PASS 報告 | 已知限制二 | `known_limit_interrupt_after_rename_at_report_catch_first_statement` |
+| 1a | 第 1 次寫入 rename 完成後 K 到達；報告 catch 捕捉 K 時，K′ 在第一個敘述到達 | 拋 K′，沒有回傳值 | 驅動迴圈接住 K′，第 2 次嘗試覆寫為 ABORTED（第 12 輪起；之前是第 1 次的 PASS 報告） | 有測試（第 12 輪起；原為已知限制二） | `guarantee_interrupt_after_rename_at_report_catch_first_statement_is_overwritten` |
 | 1b | 報告寫入成功、離開報告迴圈之後、`return` 之前 K 到達 | 拋 K，沒有回傳值 | PASS 報告 | 已知限制二 | `known_limit_interrupt_at_return_line` |
 | 2 | 第 1 次 rename 後 K（正常入冊）；第 2 次寫入在 `os.replace` 失敗 | 重拋 K，沒有回傳值 | 第 1 次的 PASS 報告；第 2 次的暫存檔已刪 | 已知限制二（變體） | `known_limit_rename_interrupted_then_second_write_fails` |
 | 3 | 第 1 次 rename 後 K（正常入冊）；第 2 次寫入成功 | 重拋 K | 覆寫為 ABORTED／HARNESS_ABORTED，含 K 的事件 | 有測試 | `guarantee_rename_interrupted_then_second_write_overwrites` |
@@ -311,7 +321,8 @@ class RunState:
 
 **共同出口補記：**
 
-- **呼叫時機**：`_backfill_interrupts` 在共同出口修補後（`run.common_exit` 的 guard 內）呼叫，每次報告嘗試前再呼叫一次。
+- **呼叫時機**：`_backfill_interrupts` 在共同出口修補後（`run.common_exit` 的 guard 內）呼叫，每次報告嘗試前再呼叫一次（`run.report_backfill`，失敗即消耗該次嘗試，見 §3.8）。
+- **判斷事件是否存在**：看 `events` 中是否有 `_exception` 為該原物件的事件列（第 12 輪起）。不再依賴另外維護的清單，所以不會因為清單先更新、事件未提交而漏補。
 - **補記對象**：原始中斷清單中，原物件沒有對應 journal 事件者，各補一筆事件。
 - **補記事件的欄位**：只用 Q5 已有的鍵，不新增鍵。
   - `kind="exception_backfill"`，可與正常入冊的 `exception` 事件區分；
@@ -347,7 +358,7 @@ class RunState:
   - 單側 B 產品 FAIL 與 safety（`_register_side_findings`）；
   - 比較區的 diff safety（`_record_diff_safety`）；
   - T7 的每一列（`_register_t7_rows`）。
-- **helper 的順序**：helper 先以來源鍵呼叫 `emit`，`emit` 在 append 事件之後才把鍵加入已登記集合；之後才追加來源列。
+- **helper 的順序**：helper 先以來源鍵呼叫 `emit`，來源鍵存在事件列內、隨 `events.append` 一起提交（第 12 輪起）；之後才追加來源列。
 - **去重鍵**：產品為 (side, case, source_ref, round)，safety 為 (token, round, report_ref)。同一來源在重試或修補時不重複入冊。
 - **補登**：這一項超出第 11 輪裁決原文，是增補，編排者已於 2026-12-03 追認。
   - 理由：已核實的 FAIL 在依賴回傳時就成立；之後被 K／S 打斷，不應讓它消失。
@@ -363,6 +374,69 @@ class RunState:
   - 結果：依賴回傳後才到的 K／S，不會讓已回傳的 FAIL 遺失。最終依 I5b 為 FAIL，reason 取該輪的 abort。
   - 補登本身又被 K／S 打斷而 FAIL 遺失，屬於已知限制；最終仍不得為 PASS。
   - 「入冊後」10 格是回歸防護，修前已綠，不列入紅燈證據。它們守的是兩件事：同一來源不重複入冊、來源列有補齊。「先入冊事件、再登記來源」這個順序的敏感度證據，是變異 `helper-source-before-event`；抓到它的是 `test_r11_01_double_interrupt_keeps_report_consistent` 的 3 格。
+
+**依賴回傳先保存（2026-12-03 第 12 輪，R12-04、I9）：**
+
+- 回傳值帶有 FAIL 來源或所有權的依賴，回傳與保存寫在同一個敘述，中間沒有 line 事件；保存之後才發觀測事件。
+  - 涵蓋：`diff_l15`（`progress.diff`）、`collect_side_findings`（`progress.found`）、`collect_product_failures`（`progress.t7_rows`）、`fresh_instance`（`progress.instance`）。
+  - 不採「`_call_dependency` 加 `on_value` 參數」：那樣在依賴返回與保存之間仍留一行窗口。
+  - 依賴尚未返回時注入的行，依賴沒有回傳值，FAIL 本來就不存在，不屬此保證。
+- cleanup 的「已進入」旗標與 `dut_state.cleanup_instance` 呼叫寫在同一個敘述。依賴邊界在進入 cleanup 之前就收到 K 時，依 R10-02「進入前被打斷就補做」立即重做一次，不把該段當成已完成。
+- 測試：
+  - `test_r12_04_diff_returned_safety_fail_survives_k_at_every_call_dependency_line`
+  - `test_r12_04_side_findings_returned_fail_survives_k_at_every_collect_line`
+  - `test_r12_04_t7_rows_survive_k_at_every_collect_product_failures_line`
+  - `test_r12_04_fresh_instance_ownership_survives_k_at_every_acquire_line`
+  - `test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line`
+
+**逐行注入掃描（2026-12-03 第 12 輪收斂措施）：**
+
+時窗類問題（非同步 K／S 落在兩個必須一起完成的敘述之間）不再靠人工挑點，改由掃描涵蓋。
+
+- **注入方式**：`sys.settrace` 的 line 事件。trace 函式拋出的例外，如同在該行之前拋出。
+- **範圍**：只掃 `tools/stage3/ab_runner.py` 的行。依賴內部的行不掃：K 落在依賴內部，等同依賴邊界收到 K，已由邊界格涵蓋。
+- **單注入掃描**：
+  - 情境 6 個：全 PASS、單側已核實產品 FAIL、比較區 safety FAIL、依賴拋 G、cleanup 失敗、報告第 1 次寫入失敗。
+  - 注入點的鍵是「函式 qualname、行號、事件 scope（round、side、point、attempt）」，取每個鍵的第一次出現，注入一次 K；S 以固定種子抽 1/5 的鍵。
+- **雙注入 handler 掃描**：
+  - 對象是所有會接住 K／S 的 handler（`except BaseException`），共 30 個，含驅動迴圈。
+  - 先讓 K 被該 handler 接住，再於 handler 第一個敘述之後、K 離開 handler 之前所執行的每一行注入 S。
+  - 涵蓋 28 個。另 2 個在單一 K 下無法進入（`repair_owned_sides`、單側補登的 handler），因為它們的 try 本體只在已有一次中斷後才執行；理由列在 `_HSCAN_UNREACHABLE`，全量測試斷言未涵蓋的集合正好是這兩個。
+- **不變式**：每格只檢查下列 7 條，不寫逐格預期。
+  1. 不得正常返回；
+  2. 重拋的是最早的原物件：單注入是注入的物件，雙注入是第一個 K；
+  3. 已核實的 FAIL 不得以非 FAIL 出現在報告或回傳值中；沒有報告時，`run_ab` 必須拋出例外（2026-12-03 裁決）；
+  4. 同一來源沒有重複的 FAIL 事件；
+  5. `ab-report.json` 存在時完整且有 verdict；
+  6. 以例外結束而磁碟上是 PASS 時，注入必須在報告 rename 之後（已知限制二）；
+  7. `fresh_instance` 建立的每個 instance，結束時都已呼叫過 `cleanup_instance`（I9）。
+- **不變式 3 的寫法**：情境「報告第 1 次寫入失敗」中，K 落在第 2 次、也就是最後一次報告嘗試內的 239 格，沒有報告、`run_ab` 拋出 K。這依不變式 3 合格，理由有三：
+  - 與既有裁決「報告最多兩次嘗試」一致，也與上方總表 #11 一致；
+  - 配合已知限制二的規則（PASS 證據須同時有 PASS 報告與正常返回），沒有報告就不可能被當成 PASS；
+  - 不採「被打斷就再試」：第 3 次一樣可能被打斷，窗口只是往後移。
+- **排除清單**：`_SCAN_EXCLUSIONS`。
+  - 只能排除違反不變式、且屬已知限制一～三的行，以內容定位，不用行號。
+  - 目前是空的。
+  - `test_r12_scan_exclusions_are_registered_and_current` 守住清單：每列須屬已知限制一～三、有理由、不重複，且仍對應到真實存在的行。
+- **執行分層**：
+  - 固定子集每次都跑：`test_r12_scan_whole_path_fixed_subset`、`test_r12b_handler_scan_fixed_subset`。
+  - 全量設定環境變數 `SERIALWRAP_AB_FULL_SCAN=1` 才跑：`test_r12_scan_whole_path_full`、`test_r12b_handler_scan_full`。skip 理由是「全量掃描需設定 SERIALWRAP_AB_FULL_SCAN=1」。
+  - slow marker 正式化記在 s3.md 待辦。
+  - 全量在送審前與開 PR 前的最終 HEAD 各跑一次。
+- **全量結果**：
+@@SCAN_RESULT@@
+- **審查的收斂條件**：時窗類 finding 若位於掃描範圍內，要先說明為什麼兩種掃描都沒抓到：情境缺、不變式缺，或排除清單過寬。
+
+**例外處理稽核表（2026-12-03 第 12 輪收斂措施，守 R12-02 這一類）：**
+
+- `ab_runner.py` 中會吞掉一般例外的處理段，以 AST 列出，共 43 個。包括 `except Exception`、tuple 與指名類別、`except BaseException`、finally 內的流程控制等。
+- 每段分類為下列其中一種：
+  - 入冊事件；
+  - 重拋；
+  - 轉換後拋出；
+  - 刻意忽略：附理由，並以測試證明忽略後不會讓 FAIL 變成 PASS（`test_r12_audit_ignored_handler_never_turns_fail_into_pass`）。
+- 表放在測試檔中作為資料，以「函式名、捕捉的型別、處理段第一個敘述的原文」定位。
+- `test_r12_audit_exception_handler_table_matches_source` 守住這張表：新增處理段沒進表，或表中項目找不到對應處理段，都會變紅。
 
 ### 3.7 out_dir 的安全提交界線（R8-03）
 
@@ -496,6 +570,19 @@ def run_ab(...):
     # 出口 D：報告成功。有非一般例外，重拋 min_seq 原物件；否則 return result。
     # 出口 E：報告兩次失敗。有非一般例外，仍重拋第一物件；否則 RuntimeError。
 ```
+
+**驅動迴圈（2026-12-03 第 12 輪，R12-03；取代上方偽碼的外層結構，各段內容不變）**
+
+- `run_ab` 在建立 journal 後，先初始化所有跨階段狀態，再由驅動迴圈依階段呼叫 `secure_output` → `main_flow` → `common_exit`，三者都在同一個 `try` 內。
+- except 本體只有一個敘述：登記原物件並暫存。其餘處理不在 except 本體內：
+  - 預安全階段逸出：離開迴圈後，原始中斷清單不空就重拋最早的原物件，否則照原樣傳出（有意拋出的 `HarnessError`）；
+  - 主流程逸出：在下一輪的 try 內以 `run.unhandled` 入冊，轉進共同出口；
+  - 共同出口逸出：在下一輪的 try 內以 `run.common_exit` 入冊，重新進入。
+- 共同出口各段以完成標記續做：
+  - 重新進入時跳過已完成的段落；
+  - 在段落完成與標記之間被打斷時，該段會重做，各段都是冪等的；
+  - 重新進入最多兩次，報告嘗試的計數跨重新進入續算，仍最多兩次。
+- 出口 D、E 不變。
 
 - `run_owned_side` 一進入便把進度放在 run 擁有的表。先側前驗證、fresh、clean、suite 回傳事件、identity 完成事件、單側收集，再於 finally 逐步 snapshot／verifier／cleanup／post-tree；每步保護並即時 emit。suite INFRA 雖已阻擋下一側，仍容許本側已產出資料的身分驗證與收集，以保全其中可信 FAIL。[P51～P58、CE:3、I:7/8/9；D]
 - 普通 abort 不允許下一側／比較，但仍做**當側**的必要本地證據保全。K/S 之後只允許只讀收集的剩餘重試、T4 probe、T5 cleanup、本地 tree／inventory／報告，禁止任何新的 run/spawn/git/CLI 呼叫；不重新執行 suite，不為補報告呼叫 `verify_frozen`。l1.5 收尾不需要外部命令。[CE:3、I:10/11/14；D]
