@@ -12,14 +12,21 @@ l2／l3 執行序、長跑分支與 T15 交接的第 2、3 個固定名稱測試
 
 from __future__ import annotations
 
+import ast
 import builtins
+import contextvars
 import errno
 import hashlib
 import io
 import json
+import linecache
 import os
+import random
 import re
+import shutil
 import stat
+import sys
+import time
 import itertools
 from dataclasses import replace
 from types import SimpleNamespace
@@ -3623,6 +3630,7 @@ def _inject_exception_at(
         "runner.round_results_projection": ("run.round_results_projection", None, None, 1),
         "runner.result_object_projection": ("run.result_projection", None, None, 1),
         "runner.round_projection": ("round.projection", 1, None, 1),
+        "runner.report_backfill": ("run.report_backfill", None, None, 1),
     }
     if point not in aliases:
         raise AssertionError(f"unknown fault point: {point}")
@@ -3712,6 +3720,7 @@ def _inject_exception_at(
         "runner.round_results_projection": (ab_runner, "_project_round_results", False),
         "runner.result_object_projection": (ab_runner, "AbRunResult", False),
         "runner.round_projection": (ab_runner, "_compare_round", True),
+        "runner.report_backfill": (ab_runner, "_backfill_interrupts", False),
     }
     module, name, after = point_map[point]
     if point == "release.realpath":
@@ -4080,6 +4089,9 @@ _DIFFERENTIAL_SINGLE_RULES = (
     _diff_rule("result-object-projection", "runner.result_object_projection", "run.result_projection",
                "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 AbRunResult projection G/K/S",
                phase="finish"),
+    _diff_rule("report-backfill", "runner.report_backfill", "run.report_backfill",
+               "HARNESS_SUITE_INFRA_ERROR", "none", "run_only",
+               "§3.8 報告嘗試前的補記 G/K/S（R12-02：消耗本次嘗試）", phase="finish"),
     _diff_rule("report-build", "report.build", "run.report_build",
                "HARNESS_SUITE_INFRA_ERROR", "none", "run_only", "§3.5 report build G/K/S", phase="finish"),
     _diff_rule("report-dumps", "report.dumps", "run.report_dumps",
@@ -6609,14 +6621,16 @@ def _assert_disk_pass_without_result(tmp_path, excinfo, outcome):
     return report
 
 
-def test_r11_report_disk_known_limit_interrupt_after_rename_at_report_catch_first_statement(tmp_path, monkeypatch):
-    """分類：已知限制（2026-12-03 編排者裁決 OD-112；§3.9 已知限制的界線）。
+def test_r11_report_disk_guarantee_interrupt_after_rename_at_report_catch_first_statement_is_overwritten(
+    tmp_path, monkeypatch,
+):
+    """分類：有測試的保證（第 12 輪驅動迴圈之後；原為已知限制，2026-12-03 編排者裁決 OD-112）。
 
     第 1 次報告嘗試用真實 atomic_write_text 完成 rename 後立刻拋 K（K 在 rename 之後到達）；報告 catch 捕捉 K
-    時，K′ 在第一個敘述到達（_record_interrupt 收到 K 時拋 K′，作法同 known_limit_boundary）。
-    磁碟上此時是 PASS 報告，屬已知限制；PASS 證據須同時有 run_ab 正常返回（CLI 結束碼 0）。
-    斷言：run_ab 拋 K′（非一般例外）、沒有回傳結果物件、ab-report.json 存在且 verdict 為 PASS。
-    若日後改了寫檔順序（例如先返回再寫檔），這格會變紅（變異 report-return-before-write）。
+    時，K′ 在第一個敘述到達（_record_interrupt 收到 K 時拋 K′，作法同 known_limit_boundary）。原物件 K 遺失
+    （已知限制一）；第 12 輪起 K′ 逸出 catch 後由 run_ab 的驅動迴圈接住並入冊，第 2 次報告嘗試覆寫報告。
+    斷言：run_ab 拋 K′、沒有回傳結果物件、ab-report.json 存在且為 ABORTED（不是 PASS）、沒有殘留暫存檔。
+    已知限制二的界線因此縮到「離開報告迴圈之後」（見 known_limit_interrupt_at_return_line）。
     """
     env = _env(tmp_path)
     first = KeyboardInterrupt("after rename")
@@ -6637,7 +6651,10 @@ def test_r11_report_disk_known_limit_interrupt_after_rename_at_report_catch_firs
         outcome["result"] = _run(tmp_path, env)
     assert state["injected"] and hit["exc"] is first
     assert excinfo.value is late
-    _assert_disk_pass_without_result(tmp_path, excinfo, outcome)
+    assert "result" not in outcome
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert (report["verdict"], report["reason_code"]) == ("ABORTED", "HARNESS_ABORTED")
+    assert _report_temp_files(tmp_path / "out") == []
 
 
 def test_r11_report_disk_known_limit_interrupt_at_return_line(tmp_path, monkeypatch):
@@ -6934,29 +6951,6 @@ def test_r11_report_disk_known_limit_temp_residue_after_both_writes_and_unlinks_
 # ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
 
 _R11_02_SENTINEL = "/r11-leak-root/operator/.config/secret --password=r11-leak-sentinel"
-# 已知來源（2026-12-03「T6-1 第 11 輪」裁決第 2 項）：T5B SuiteRun.notes、T3 verify_frozen 違規字串。
-_R11_02_KNOWN_PREFIXES = (
-    "run_side:",
-    "endpoints.json write failed:",
-    "required cases invalid:",
-    "trusted pair map invalid:",
-)
-_R11_02_NOTE_PATH = re.compile(r"^\$\.(notes|sides\[\d+\]\.notes|rounds\[\d+\]\.notes)\[\d+\]$")
-
-
-def _sentinel_occurrences(value, path="$"):
-    found = []
-    if isinstance(value, dict):
-        for key, item in value.items():
-            found += _sentinel_occurrences(item, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            found += _sentinel_occurrences(item, f"{path}[{index}]")
-    elif isinstance(value, str) and "r11-leak" in value:
-        found.append((path, value))
-    return found
-
-
 def _r11_02_scenarios():
     def boundary(monkeypatch, env):
         _inject_exception_at(monkeypatch, env, "diff.diff_l15", RuntimeError(_R11_02_SENTINEL), round_number=1)
@@ -7018,33 +7012,6 @@ def _r11_02_scenarios():
     return (("boundary-comparator", boundary), ("boundary-release", boundary_release),
             ("t5b-run-side", run_side_internal), ("t5b-endpoints-write", endpoints_write),
             ("t3-required-cases", required_cases_invalid), ("t3-trusted-pair", trusted_pair_invalid))
-
-
-def test_r11_02_dependency_returned_exception_text_is_pinned_to_known_sources(tmp_path, monkeypatch):
-    """R11-02 已知缺口（2026-12-03「T6-1 第 11 輪」裁決第 2 項；來源端由排在 T6-1 之後的 T5B／T3 小 PR 修）。
-
-    以帶絕對路徑與假密碼的哨兵，從兩種路徑注入：穿越 T6 邊界的例外（比較器、release snapshot），以及
-    依賴自己捕捉後放進正常回傳的文字（T5B run_side 內部例外、endpoints 寫入失敗；T3 verify_frozen 的
-    required cases 與 trusted pair map detail）。掃描整份報告 JSON，以 JSON 路徑加字串開頭記錄每一處：
-    - T6 自己產生的欄位都不得有哨兵；
-    - 哨兵只容許出現在 notes（頂層、側別、輪），且字串開頭必須是兩個已知來源的四個開頭之一；
-    - 四個開頭現在都確實帶有哨兵（釘住現狀；來源端修好後這支測試會紅，提醒更新）。
-    不整批略過任何欄位：每一處都逐一比對路徑與開頭。
-    """
-    observed_prefixes = set()
-    for name, install in _r11_02_scenarios():
-        with monkeypatch.context() as patch:
-            cell = tmp_path / name
-            cell.mkdir()
-            env = _env(cell)
-            kwargs = install(patch, env)
-            result = _run(cell, env, out_dir=cell / "out", **kwargs)
-            report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
-        for path, text in _sentinel_occurrences(report):
-            prefix = next((item for item in _R11_02_KNOWN_PREFIXES if text.startswith(item)), None)
-            assert prefix is not None and _R11_02_NOTE_PATH.match(path), (name, path, text[:60])
-            observed_prefixes.add(prefix)
-    assert observed_prefixes == set(_R11_02_KNOWN_PREFIXES), observed_prefixes
 
 
 _DIFFERENTIAL_HARNESS_RULES = (
@@ -8322,3 +8289,1304 @@ def test_r7_04_result_merge_interruption_still_writes_report_and_reraises(
         assert env.failure_sources("B", 1)
         assert any(row.get("side") == "b" and row.get("round") == 1
                    for row in report["product_failures"])
+
+
+# ==== 第 12 輪（terra R12-01～R12-06）與第 12 輪追加（整條路徑掃描、例外處理稽核表） =====================
+#
+# 依據：第 11 輪「可信基底」裁決——基底內的一般例外（G）不在故障模型內，但 K／S 在任何時點到達都在模型內；
+# 唯一例外是已知限制一（K／S 在 except 的第一個敘述之前到達）、已知限制二（K／S 在報告 rename 完成之後
+# 到達）與已知限制三（jsonio 暫存檔殘留）。逐行注入用 sys.settrace 的 line 事件：trace 函式拋出的例外
+# 如同在該行之前拋出。CPython 在 Linux 與 Windows 都支援 settrace；其他實作直接 skip（見 _SETTRACE_OK）。
+
+_SETTRACE_OK = sys.implementation.name == "cpython" and hasattr(sys, "settrace")
+_settrace_only = pytest.mark.skipif(not _SETTRACE_OK, reason="逐行注入需要 CPython 的 sys.settrace")
+_AB_RUNNER_CODE_FILE = ab_runner._EventJournal.create.__code__.co_filename
+
+
+def _code_span(code):
+    lines = [line for _start, _end, line in code.co_lines() if line is not None]
+    return code.co_firstlineno, max(lines or [code.co_firstlineno])
+
+
+class _LineScan:
+    """在 ab_runner.py 自己的 frame 內逐行追蹤（依賴的內部行不掃）。
+
+    - 記錄模式（target=None）：依執行順序記下每個鍵第一次出現；鍵為 (函式 qualname, 行號, 事件 scope)，
+      ``with_scope=False`` 時 scope 一律為 None。``accept(frame)`` 可再限定要記錄的 frame。
+    - 注入模式：目標鍵第一次出現、該行執行之前拋 exception，只拋一次；之後不再追蹤。
+    每次執行都在全新的 contextvars.Context 內，注入點若落在 _event_scope 的 reset 之前，事件 scope
+    不會殘留到下一格。
+    """
+
+    def __init__(self, target=None, exception=None, *, with_scope=True, accept=None, active=None):
+        self.target = target
+        self.exception = exception
+        self.with_scope = with_scope
+        self.accept = accept
+        self.active = active
+        self.keys = []
+        self.spans = {}
+        self._seen = set()
+        self.injected = False
+        self.on_inject = None
+
+    def _global(self, frame, event, _arg):
+        if event == "call" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
+            return self._local
+        return None
+
+    def _local(self, frame, event, _arg):
+        if event != "line" or self.injected:
+            return self._local
+        if self.active is not None and not self.active():
+            return self._local
+        if self.accept is not None and not self.accept(frame):
+            return self._local
+        scope = ab_runner._EVENT_CONTEXT.get() if self.with_scope else None
+        key = (frame.f_code.co_qualname, frame.f_lineno, scope)
+        if key in self._seen:
+            return self._local
+        self._seen.add(key)
+        if self.target is None:
+            self.keys.append(key)
+            self.spans.setdefault(frame.f_code.co_qualname, _code_span(frame.f_code))
+        elif key == self.target:
+            self.injected = True
+            if self.on_inject is not None:
+                self.on_inject()
+            raise self.exception
+        return self._local
+
+    def run(self, function):
+        previous = sys.gettrace()
+
+        def traced():
+            sys.settrace(self._global)
+            try:
+                return function()
+            finally:
+                sys.settrace(previous)
+
+        return contextvars.Context().run(traced)
+
+
+def _line_text(lineno):
+    return linecache.getline(_AB_RUNNER_CODE_FILE, lineno).strip()
+
+
+def _line_locator(qualname, lineno, span):
+    """以內容定位一行：(函式, 去掉前後空白的原文, 同一函式內第幾次出現)。"""
+    text = _line_text(lineno)
+    first, last = span
+    occurrence = sum(1 for number in range(first, lineno + 1) if _line_text(number) == text)
+    return qualname, text, occurrence
+
+
+def _capture_events_with_objects(monkeypatch):
+    """包裝 emit：在呼叫前記下 (預定 seq, 接點, kind, 例外物件, 來源鍵)。事後以事件本身核對該 seq 確實是這筆
+    （接點與 kind 相符），舊版與新版的 journal 都能用。"""
+    calls = []
+    original = ab_runner._EventJournal.emit
+
+    def emit(journal, point, *args, **kwargs):
+        calls.append((len(journal.events) + 1, point, kwargs.get("kind"), kwargs.get("exception"),
+                      kwargs.get("source_key")))
+        return original(journal, point, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner._EventJournal, "emit", emit)
+    return calls
+
+
+def _committed(calls, events):
+    by_seq = {event["seq"]: event for event in events}
+    committed = {}
+    for seq, point, kind, exception, source_key in calls:
+        event = by_seq.get(seq)
+        if event is not None and event["point"] == point and event["kind"] == kind:
+            committed[seq] = (event, exception, source_key)
+    return committed
+
+
+def _object_event_counts(calls, events, objects):
+    committed = _committed(calls, events)
+    return [sum(1 for _event, exception, _key in committed.values() if exception is item) for item in objects]
+
+
+def _source_event_counts(calls, events):
+    counts = {}
+    for event, _exception, key in _committed(calls, events).values():
+        if key is not None and event["verdict"] == "FAIL" and event["kind"] in {"finding", "finding_backfill"}:
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+# ---- 整條路徑的逐行注入掃描（2026-12-03 第 12 輪追加，OD-112） ------------------------------------------
+
+
+def _scan_flag_after_return(monkeypatch, module, name, flags, predicate):
+    """包裝產生已核實 FAIL 的依賴：一返回且回傳值帶已核實的 FAIL 來源就立旗標。"""
+    original = getattr(module, name)
+
+    def wrapped(*args, **kwargs):
+        value = original(*args, **kwargs)
+        if predicate(args, kwargs, value):
+            flags["verified_fail"] = True
+        return value
+
+    monkeypatch.setattr(module, name, wrapped)
+
+
+def _scan_install_fail_flags(monkeypatch, flags, captured):
+    def side_verified(label, round_number):
+        state = captured.get("state")
+        progress = state.sides.get((round_number, label)) if state is not None else None
+        return progress is not None and progress.identity_verified
+
+    def side_findings(_args, kwargs, value):
+        label = str(kwargs.get("side", "")).upper()
+        return (label == "B" and side_verified("B", kwargs.get("round"))
+                and bool(value.get("failures") or value.get("safety_violations")))
+
+    def diff_safety(_args, _kwargs, value):
+        return (isinstance(value, dict) and bool(value.get("safety_violations"))
+                and side_verified("A", 1) and side_verified("B", 1))
+
+    def t7_rows(_args, _kwargs, value):
+        return bool(value) and side_verified("A", 1) and side_verified("B", 1)
+
+    _scan_flag_after_return(monkeypatch, ab_diff, "collect_side_findings", flags, side_findings)
+    _scan_flag_after_return(monkeypatch, ab_diff, "diff_l15", flags, diff_safety)
+    _scan_flag_after_return(monkeypatch, ab_verdict, "collect_product_failures", flags, t7_rows)
+
+
+def _scan_scenario_pass(tmp_path, monkeypatch):
+    return _env(tmp_path)
+
+
+def _scan_scenario_side_product(tmp_path, monkeypatch):
+    return _env(tmp_path, b_product_fail_rounds=(1,))
+
+
+def _scan_scenario_comparison_safety(tmp_path, monkeypatch):
+    return _r11_01_env(tmp_path, monkeypatch, "diff-safety")
+
+
+def _scan_scenario_dependency_g(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _inject_exception_at(monkeypatch, env, "verdict.combine", RuntimeError("scan dependency G"), round_number=1)
+    return env
+
+
+def _scan_scenario_cleanup_failure(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _inject_exception_at(monkeypatch, env, "dut.cleanup_instance", OSError("scan cleanup failure"),
+                         round_number=1, side_label="B")
+    return env
+
+
+def _scan_scenario_report_write(tmp_path, monkeypatch):
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    _fail_jsonio_os(monkeypatch, "replace", OSError(errno.ENOSPC, "scan report write"), attempts={1})
+    return env
+
+
+# 情境：全 PASS、單側已核實產品 FAIL、比較區 safety FAIL、依賴拋 G（combine）、cleanup 失敗、報告第 1 次
+# 寫入失敗。後四者都帶已核實的 B 產品 FAIL，讓「注入前已核實的 FAIL 不遺失」在各段都有約束力。
+_SCAN_SCENARIOS = {
+    "all-pass": _scan_scenario_pass,
+    "side-product-fail": _scan_scenario_side_product,
+    "comparison-safety-fail": _scan_scenario_comparison_safety,
+    "dependency-g": _scan_scenario_dependency_g,
+    "cleanup-failure": _scan_scenario_cleanup_failure,
+    "report-first-write-fails": _scan_scenario_report_write,
+}
+
+
+def _scan_prepare(tmp_path, monkeypatch, scenario):
+    from tools.stage3 import dut_state, jsonio
+
+    flags = {"verified_fail": False, "renamed": False, "instances": []}
+    env = _SCAN_SCENARIOS[scenario](tmp_path, monkeypatch)
+    captured = _capture_run_state(monkeypatch)
+    original_fresh = dut_state.fresh_instance
+
+    def fresh_instance(*args, **kwargs):
+        instance = original_fresh(*args, **kwargs)
+        flags["instances"].append(instance)
+        return instance
+
+    monkeypatch.setattr(dut_state, "fresh_instance", fresh_instance)
+    _scan_install_fail_flags(monkeypatch, flags, captured)
+    original_write = jsonio.atomic_write_text
+
+    def write(target, content, *args, **kwargs):
+        result = original_write(target, content, *args, **kwargs)
+        if Path(target).name == "ab-report.json":
+            flags["renamed"] = True
+        return result
+
+    monkeypatch.setattr(jsonio, "atomic_write_text", write)
+    calls = _capture_events_with_objects(monkeypatch)
+    return env, flags, calls, captured
+
+
+def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
+    """全域不變式（不寫逐格預期）。回傳違反的條目。
+
+    1. 注入 K／S 時不得正常返回（更不會返回 PASS）。
+    2. 重拋的是最早的原物件：情境本身沒有 K／S，必須是注入的那個物件（identity）。
+    3. 注入前已核實的 FAIL 不遺失：注入當下旗標已立，報告就必須存在且為 FAIL；沒有報告也算違反。
+    4. 同一來源沒有重複的 FAIL 事件：以內部來源鍵分組，finding＋finding_backfill 恰好一筆。
+    5. 報告本名只會是完整的報告或不存在：存在時能完整 json.loads 且有 verdict。
+    6. （OD-112 PASS 證據規則）以例外結束而磁碟上的報告是 PASS 時，注入必須在報告 rename 之後
+       （已知限制二）；rename 之前到達的中斷不得留下 PASS 報告。
+    """
+    violations = []
+    if "result" in outcome:
+        violations.append("1:正常返回")
+    if outcome.get("raised") is not injected:
+        violations.append("2:重拋的不是注入物件")
+    report = None
+    path = out_dir / "ab-report.json"
+    if path.exists():
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            report["verdict"]
+        except Exception:  # noqa: BLE001 - 不完整即違反第 5 條
+            violations.append("5:報告不完整")
+            report = None
+    if flags.get("fail_at_injection") and (report is None or report["verdict"] != "FAIL"):
+        violations.append("3:已核實 FAIL 遺失")
+    events = captured["state"].journal.events if "state" in captured else []
+    if any(count > 1 for count in _source_event_counts(calls, events).values()):
+        violations.append("4:同一來源重複 FAIL 事件")
+    if report is not None and report["verdict"] == "PASS" and not flags.get("renamed_at_injection"):
+        violations.append("6:rename 前的中斷留下 PASS 報告")
+    return violations
+
+
+def _scan_record(tmp_path, monkeypatch, scenario):
+    with monkeypatch.context() as patch:
+        env, _flags, _calls, _captured = _scan_prepare(tmp_path, patch, scenario)
+        scan = _LineScan()
+        try:
+            scan.run(lambda: _run(tmp_path, env))
+        except BaseException:  # noqa: BLE001 - 情境本身的出口不影響路徑記錄
+            pass
+    return scan
+
+
+def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
+        scan = _LineScan(key, exception)
+
+        def on_inject():
+            flags["fail_at_injection"] = flags["verified_fail"]
+            flags["renamed_at_injection"] = flags["renamed"]
+
+        scan.on_inject = on_inject
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except BaseException as exc:  # noqa: BLE001 - 掃描要檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        if not scan.injected:
+            return ["0:未注入（執行路徑與記錄不同）"]
+        return _scan_violations(outcome, exception, flags, calls, captured, tmp_path / "out")
+
+
+def _scan_remove_leaked_run_dirs(instances):
+    """測試衛生：注入可能讓 instance 的 run 目錄留在 /tmp（I9 的已知窗口，見 fix10-report.md §16 待決）；
+    掃描每格結束後移除本格建立、仍存在的 /tmp/sw-ab-* run 目錄，不影響不變式的判斷。"""
+    for instance in instances:
+        run_dir = instance.env.get("SERIALWRAP_RUN_DIR") if hasattr(instance, "env") else None
+        if run_dir and Path(run_dir).name.startswith("sw-ab-") and Path(run_dir).parent == Path("/tmp"):
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+# 排除清單：只列違反不變式、且屬於已知限制一～三的行；以內容定位（函式、去掉前後空白的原文、同一函式內
+# 第幾次出現），不用行號。(檔名, 函式, 原文, 第幾次, 已知限制, 理由)
+_SCAN_EXCLUSIONS = (
+    # 目前為空：第 12 輪全量掃描（fix10-report.md §16）沒有落在已知限制一～三而違反不變式的行。
+)
+_KNOWN_LIMITS = {"已知限制一", "已知限制二", "已知限制三"}
+
+# 待裁決（不屬已知限制一～三，已回報編排者；fix10-report.md §16 待決事項 1）：情境本身已讓第 1 次報告嘗試失敗時，
+# 注入落在第 2 次（最後一次）報告嘗試內；依「報告最多兩次嘗試」的既有裁決不再寫報告，注入前已核實的 FAIL
+# 因此不在磁碟上（run_ab 仍拋出注入的 K／S，沒有 PASS 結果）。以 (情境, 事件 scope 的 attempt, 違反條目) 定位，
+# 只容許第 3 條不變式；其他任何違反照常失敗。裁決後改為排除清單的一列或修改產品。
+_SCAN_PENDING_RULING = {("report-first-write-fails", 2, ("3:已核實 FAIL 遺失",))}
+_REPORT_ATTEMPT_POINTS = {"run.report_backfill", "run.result_reduce", "run.result_reduce_fallback", "run.report_build",
+                          "run.report_dumps", "run.result_projection", "run.report_atomic_write"}
+
+
+def _scan_excluded(qualname, lineno, span):
+    locator = _line_locator(qualname, lineno, span)
+    return any(entry[1:4] == locator for entry in _SCAN_EXCLUSIONS)
+
+
+def _scan_cells(scan, *, sample=None, seed="1203"):
+    keys = list(scan.keys)
+    if sample is not None and sample < len(keys):
+        keys = random.Random(seed).sample(keys, sample)
+    return keys
+
+
+def _scan_pending(scenario, scope, found):
+    return (scope is not None and scope[2] in _REPORT_ATTEMPT_POINTS
+            and (scenario, scope[3], tuple(found)) in _SCAN_PENDING_RULING)
+
+
+def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, scan):
+    """逐鍵注入；回傳未被排除的違反與被排除（已知限制或待裁決）的違反。"""
+    violations, excluded = [], []
+    for index, key in enumerate(keys):
+        cell = tmp_path / f"c{index}"
+        cell.mkdir(parents=True)
+        found = _scan_inject(cell, monkeypatch, scenario, key, exception_factory())
+        shutil.rmtree(cell, ignore_errors=True)
+        if not found:
+            continue
+        qualname, lineno, scope = key
+        entry = (qualname, lineno, scope, _line_text(lineno), found)
+        if _scan_excluded(qualname, lineno, scan.spans[qualname]) or _scan_pending(scenario, scope, found):
+            excluded.append(entry)
+        else:
+            violations.append(entry)
+    return violations, excluded
+
+
+# 固定子集：每個情境以固定種子抽 K 14 格、S 2 格（整檔增加約 30 秒內）。全量另有一格，見下方。
+_SCAN_FIXED_K = 14
+_SCAN_FIXED_S = 2
+
+
+@_settrace_only
+@pytest.mark.parametrize("scenario", list(_SCAN_SCENARIOS))
+def test_r12_scan_whole_path_fixed_subset(tmp_path, monkeypatch, scenario):
+    """整條執行路徑的逐行注入掃描（固定子集；2026-12-03 第 12 輪追加，OD-112）。
+
+    只掃 tools/stage3/ab_runner.py 自己的行；依賴（suites、ab_diff、ab_verdict、jsonio、dut_state 等）的
+    內部行不掃：K 落在依賴內部，等同依賴邊界收到 K，已由依賴邊界格涵蓋。每個情境先跑一次記錄執行路徑，
+    以「(函式, 行號, 事件 scope)」為鍵取每個鍵的第一次出現，在該行之前注入一次 K（或 S）。每次注入只檢查
+    _scan_violations 的全域不變式，不寫逐格預期。違反者必須落在 _SCAN_EXCLUSIONS（已知限制一～三）或
+    _SCAN_PENDING_RULING（待裁決，已回報）。
+    """
+    scan = _scan_record(tmp_path / "record", monkeypatch, scenario)
+    assert scan.keys
+    k_keys = _scan_cells(scan, sample=_SCAN_FIXED_K, seed=f"{scenario}-k-1203")
+    s_keys = _scan_cells(scan, sample=_SCAN_FIXED_S, seed=f"{scenario}-s-1203")
+    violations, _excluded = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, k_keys,
+                                            lambda: KeyboardInterrupt("scan K"), scan)
+    s_violations, _s_excluded = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
+                                                lambda: SystemExit(7), scan)
+    assert violations + s_violations == []
+
+
+_SCAN_FULL_ENV = "SERIALWRAP_AB_FULL_SCAN"
+
+
+@_settrace_only
+@pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1",
+                    reason=f"全量逐行掃描需時數十分鐘；設 {_SCAN_FULL_ENV}=1 才執行（見 fix10-report.md §16）")
+@pytest.mark.parametrize("scenario", list(_SCAN_SCENARIOS))
+def test_r12_scan_whole_path_full(tmp_path, monkeypatch, scenario):
+    """整條執行路徑的逐行注入掃描（全量）：每個鍵注入 K；S 以固定種子抽 1/5 的鍵。規則同固定子集。
+
+    全量需時數十分鐘，預設不跑（環境變數開啟）；結果（各情境的格數、耗時、違反）寫在 fix10-report.md §16。
+    """
+    scan = _scan_record(tmp_path / "record", monkeypatch, scenario)
+    keys = _scan_cells(scan)
+    s_keys = _scan_cells(scan, sample=max(1, len(keys) // 5), seed=f"{scenario}-full-s-1203")
+    started = time.perf_counter()
+    violations, excluded = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, keys,
+                                           lambda: KeyboardInterrupt("scan K"), scan)
+    s_violations, s_excluded = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
+                                               lambda: SystemExit(7), scan)
+    elapsed = time.perf_counter() - started
+    summary = {"scenario": scenario, "k_cells": len(keys), "s_cells": len(s_keys), "seconds": round(elapsed, 1),
+               "excluded": len(excluded) + len(s_excluded),
+               "pending": sum(1 for item in excluded + s_excluded if _scan_pending(scenario, item[2], item[4])),
+               "violations": [(q, l, s, t, f) for q, l, s, t, f in violations + s_violations]}
+    out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(summary, ensure_ascii=False) + "\n")
+    assert violations + s_violations == []
+
+
+def test_r12_scan_exclusions_are_registered_and_current():
+    """排除清單的守門：每一列都屬已知限制一～三且有理由、不重複，並且仍對應到 ab_runner.py 中真實存在的行
+    （以函式名、去掉前後空白的原文與第幾次出現定位；過期的列會變紅）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    spans = {}
+
+    def collect(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = f"{prefix}{child.name}"
+                spans[name] = (child.lineno, child.end_lineno)
+                collect(child, f"{name}.<locals>.")
+            elif isinstance(child, ast.ClassDef):
+                collect(child, f"{prefix}{child.name}.")
+            else:
+                collect(child, prefix)
+
+    collect(tree, "")
+    lines = source.splitlines()
+    assert len({entry[1:4] for entry in _SCAN_EXCLUSIONS}) == len(_SCAN_EXCLUSIONS)
+    for filename, qualname, text, occurrence, limit, reason in _SCAN_EXCLUSIONS:
+        assert filename == "tools/stage3/ab_runner.py"
+        assert limit in _KNOWN_LIMITS and reason.strip(), (qualname, text)
+        assert qualname in spans, qualname
+        first, last = spans[qualname]
+        matches = [number for number in range(first, last + 1) if lines[number - 1].strip() == text]
+        assert len(matches) >= occurrence, (qualname, text, occurrence)
+
+
+# ---- 指定函式的逐行注入（R12-01、R12-03、R12-04 的目標窗口） -----------------------------------------------
+
+
+def _sweep_lines(tmp_path, monkeypatch, install, *, accept, active=None, exception_factory, check):
+    """記錄 install 建立的情境中、accept(ctx, frame) 成立的 frame 實際執行的行（第一次出現；鍵不含 scope），
+    再逐行注入一次例外並以 check(ctx, injected, outcome, out_dir) 檢查。回傳 [(鍵, 原文, 問題)]。"""
+    def make_scan(ctx, target=None, exception=None):
+        return _LineScan(target, exception, with_scope=False, accept=lambda frame: accept(ctx, frame),
+                         active=(lambda: active(ctx)) if active is not None else None)
+
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    with monkeypatch.context() as patch:
+        ctx = install(record_dir, patch)
+        recorder = make_scan(ctx)
+        try:
+            recorder.run(lambda: _run(record_dir, ctx["env"], **ctx.get("run_kwargs", {})))
+        except BaseException:  # noqa: BLE001 - 記錄執行路徑
+            pass
+    assert recorder.keys
+    results = []
+    for index, key in enumerate(recorder.keys):
+        cell = tmp_path / f"c{index}"
+        cell.mkdir()
+        with monkeypatch.context() as patch:
+            ctx = install(cell, patch)
+            injected = exception_factory()
+            scan = make_scan(ctx, key, injected)
+            scan.on_inject = lambda: ctx.get("on_inject", lambda: None)()
+            outcome = {}
+            try:
+                outcome["result"] = scan.run(lambda: _run(cell, ctx["env"], **ctx.get("run_kwargs", {})))
+            except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+                outcome["raised"] = exc
+            problems = ["未注入"] if not scan.injected else check(ctx, injected, outcome, cell / "out")
+        shutil.rmtree(cell, ignore_errors=True)
+        results.append((key, _line_text(key[1]), problems))
+    return results
+
+
+def _r12_01_common_checks(ctx, outcome, earliest, expected):
+    """R12-01 每格的斷言：重拋最早的原物件；原始中斷清單中每個原物件恰一筆事件；每個來源恰一筆 FAIL 事件與
+    一筆來源列；已成立的 FAIL 保持 FAIL、reason 依 I5b；最終不是 PASS。"""
+    problems = []
+    if outcome.get("raised") is not earliest:
+        problems.append("重拋的不是最早的原物件")
+    state = ctx["captured"]["state"]
+    events = state.journal.events
+    originals = [item[0] for item in state.journal.interrupts]
+    counts = _object_event_counts(ctx["calls"], events, originals)
+    if any(count != 1 for count in counts):
+        problems.append(f"原物件事件數 {counts}")
+    sources = _source_event_counts(ctx["calls"], events)
+    rows = len(state.product_failures) + len(state.safety_findings)
+    if any(count != 1 for count in sources.values()) or len(sources) != rows or rows < 1:
+        problems.append(f"來源事件 {sorted(sources.values())}／來源列 {rows}")
+    report_path = ctx["out"] / "ab-report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
+    if report is None or (report["verdict"], report["reason_code"]) != expected:
+        problems.append(f"判定 {None if report is None else (report['verdict'], report['reason_code'])}")
+    return problems
+
+
+@_settrace_only
+def test_r12_01_s_recording_interrupted_by_k_at_every_line(tmp_path, monkeypatch):
+    """R12-01（terra 情境一）：B 已有產品 FAIL、side.release_result 收到 S，S 的入冊在 _emit_exception、
+    _EventJournal.emit 與 _SideProgress.abort（入冊之後的 abort 碼與 note）的每一行之前被 K 打斷（K 只在處理 S
+    的 frame 內注入）。
+
+    每格斷言：重拋 S（最早的原物件）；原始中斷清單中每個原物件在 journal 恰一筆事件（正常或補記）；來源恰一筆
+    FAIL 事件與一筆來源列；FAIL 保持 FAIL，reason 依 I5b 為第一個 S 的 HARNESS_SUITE_INFRA_ERROR；不是 PASS。
+    這兩個函式沒有 except，沒有屬已知限制一而跳過的行。
+    """
+    def install(root, patch):
+        env = _env(root, b_product_fail_rounds=(1,))
+        s_exc = SystemExit(9)
+        _inject_t6_fault(patch, "observation", "side.release_result", s_exc, round_number=1, side_label="B")
+        calls = _capture_events_with_objects(patch)
+        return {"env": env, "s": s_exc, "calls": calls, "captured": _capture_run_state(patch), "out": root / "out"}
+
+    def accept(ctx, frame):
+        name = frame.f_code.co_qualname
+        if name == "_EventJournal.emit":
+            return frame.f_locals.get("exception") is ctx["s"]
+        if name == "_SideProgress.abort":
+            caller = frame.f_back
+            return caller is not None and caller.f_locals.get("exc") is ctx["s"]
+        return name == "_emit_exception" and frame.f_locals.get("exc") is ctx["s"]
+
+    results = _sweep_lines(
+        tmp_path, monkeypatch, install, accept=accept,
+        exception_factory=lambda: KeyboardInterrupt("K during S recording"),
+        check=lambda ctx, _k, outcome, _out: _r12_01_common_checks(
+            ctx, outcome, ctx["s"], ("FAIL", "HARNESS_SUITE_INFRA_ERROR")),
+    )
+    assert len(results) >= 10
+    assert [(key[0], text, problems) for key, text, problems in results if problems] == []
+
+
+_R12_01_SOURCE_SCENARIOS = ("side-product", "diff-safety")
+
+
+@_settrace_only
+@pytest.mark.parametrize("scenario", _R12_01_SOURCE_SCENARIOS)
+def test_r12_01_source_registration_interrupted_by_k_at_every_line(tmp_path, monkeypatch, scenario):
+    """R12-01（terra 情境二）：_r11_01_env 的來源 FAIL 入冊時，在 _EventJournal.emit（帶來源鍵的那次）與
+    _register_product_failure／_register_safety_finding 的每一行之前注入 K。
+
+    涵蓋單側路徑＋產品 helper（side-product）與比較區補登路徑＋safety helper（diff-safety）。side-safety、
+    a-cross、t7-b 與其共用同一組 helper 與補登路徑，為把這組掃描控制在 30 秒內（每格約 0.25 秒）只列在
+    R11-01 的既有格；T7 列另有 R12-04 的逐行掃描。每格斷言同情境一，重拋 K、判定 FAIL／HARNESS_ABORTED。
+    這些函式沒有 except，沒有跳過的行。
+    """
+    point, side, _catcher = _R11_01_POINTS[scenario]
+    helper = "_register_safety_finding" if scenario == "diff-safety" else "_register_product_failure"
+
+    def install(root, patch):
+        env = _r11_01_env(root, patch, scenario)
+        calls = _capture_events_with_objects(patch)
+        return {"env": env, "calls": calls, "captured": _capture_run_state(patch), "out": root / "out"}
+
+    def accept(_ctx, frame):
+        name = frame.f_code.co_qualname
+        if name == "_EventJournal.emit":
+            return frame.f_locals.get("source_key") is not None
+        return name == helper
+
+    def check(ctx, injected, outcome, _out):
+        return _r12_01_common_checks(ctx, outcome, injected, ("FAIL", "HARNESS_ABORTED"))
+
+    results = _sweep_lines(tmp_path, monkeypatch, install, accept=accept,
+                           exception_factory=lambda: KeyboardInterrupt("K during source registration"),
+                           check=check)
+    assert len(results) >= 10
+    assert [(key[0], text, problems) for key, text, problems in results if problems] == []
+
+
+@_settrace_only
+def test_r12_03_presecured_late_interrupt_never_replaces_first_original(tmp_path, monkeypatch):
+    """R12-03：預安全階段 chmod 拋 K（安全條件仍成立），之後在預安全階段的每一個可執行行（到主流程的
+    out_dir.chmod 入冊為止，含被呼叫的 ab_runner 函式）注入 S。
+
+    每格斷言：重拋第一個 K；沒有回傳值；若有報告，不是 PASS。跳過的行：S 到達時第一個 K 還沒進原始中斷清單
+    （chmod 的 except 子句、其第一個敘述 _record_interrupt 與記帳原語中 append 之前的行），屬已知限制一；
+    這些行逐一列在 skipped，並斷言跳過的行全部位於 K 登記完成之前。
+    """
+    def install(root, patch):
+        env = _env(root)
+        output = root / "out"
+        patch.setattr(ab_runner, "os", _posix_os_proxy())
+        _patch_out_dir_stat(patch, output, mode=0o700)
+        k_exc = KeyboardInterrupt("chmod K")
+        ctx = {"env": env, "k": k_exc, "out": output, "started": False, "ended": False,
+               "captured": _capture_run_state(patch)}
+
+        def fail_chmod(path, *_args, **_kwargs):
+            if Path(path) == output:
+                ctx["started"] = True
+                raise k_exc
+
+        patch.setattr(Path, "chmod", fail_chmod)
+        original_emit_exception = ab_runner._emit_exception
+
+        def emit_exception(state, point, *args, **kwargs):
+            if point == "out_dir.chmod":
+                ctx["ended"] = True
+            return original_emit_exception(state, point, *args, **kwargs)
+
+        patch.setattr(ab_runner, "_emit_exception", emit_exception)
+
+        def on_inject():
+            interrupts = ctx["captured"]["state"].journal.interrupts or []
+            ctx["k_recorded"] = any(item[0] is k_exc for item in interrupts)
+
+        ctx["on_inject"] = on_inject
+        return ctx
+
+    def check(ctx, _s, outcome, out_dir):
+        if not ctx.get("k_recorded"):
+            return ["skip:已知限制一"]
+        problems = []
+        if outcome.get("raised") is not ctx["k"]:
+            problems.append(f"重拋 {type(outcome.get('raised')).__name__}")
+        if "result" in outcome:
+            problems.append("正常返回")
+        report_path = out_dir / "ab-report.json"
+        if report_path.is_file() and json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "PASS":
+            problems.append("PASS 報告")
+        return problems
+
+    results = _sweep_lines(tmp_path, monkeypatch, install,
+                           accept=lambda _ctx, _frame: True,
+                           active=lambda ctx: ctx["started"] and not ctx["ended"],
+                           exception_factory=lambda: SystemExit(5), check=check)
+    skipped = [(key[0], text) for key, text, problems in results if problems == ["skip:已知限制一"]]
+    failures = [(key[0], text, problems) for key, text, problems in results
+                if problems and problems != ["skip:已知限制一"]]
+    assert len(results) - len(skipped) >= 5
+    assert {name for name, _text in skipped} <= {"run_ab", "run_ab.<locals>.secure_output", "_record_interrupt",
+                                                 "_EventJournal.record_interrupt"}
+    assert failures == []
+
+
+def _r12_04_dependency_sweep(tmp_path, monkeypatch, *, scenario, qualname, accept_frame, dependency, check_kept,
+                             match=lambda _args, _kwargs: True):
+    """R12-04：在 qualname 函式（accept_frame 成立的 frame）的每一行注入 K。依賴（module, name）中 match 成立的
+    那次呼叫已返回者，其 FAIL 來源或所有權必須保住；尚未返回者不屬此保證，列為 not-returned。"""
+    module, name = dependency
+
+    def install(root, patch):
+        env = _r11_01_env(root, patch, scenario) if scenario != "plain-b-fail" else _env(
+            root, b_product_fail_rounds=(1,))
+        ctx = {"env": env, "out": root / "out", "returned": 0, "calls": 0,
+               "captured": _capture_run_state(patch)}
+        original = getattr(module, name)
+
+        def wrapped(*args, **kwargs):
+            counted = match(args, kwargs)
+            ctx["calls"] += counted
+            value = original(*args, **kwargs)
+            ctx["returned"] += counted
+            return value
+
+        patch.setattr(module, name, wrapped)
+        created, _released, cleaned = _install_cleanup_spies(patch)
+        ctx["created"], ctx["cleaned"] = created, cleaned
+
+        def on_inject():
+            ctx["returned_at_injection"] = ctx["returned"]
+
+        ctx["on_inject"] = on_inject
+        return ctx
+
+    def check(ctx, injected, outcome, out_dir):
+        problems = []
+        if outcome.get("raised") is not injected:
+            problems.append("重拋的不是 K")
+        if not ctx.get("returned_at_injection"):
+            return problems + ["not-returned"]
+        problems += check_kept(ctx, out_dir)
+        return problems
+
+    results = _sweep_lines(tmp_path, monkeypatch, install,
+                           accept=lambda _ctx, frame: frame.f_code.co_qualname == qualname and accept_frame(frame),
+                           exception_factory=lambda: KeyboardInterrupt("K after dependency"), check=check)
+    returned = [item for item in results if "not-returned" not in item[2]]
+    failures = [(key[0], text, problems) for key, text, problems in returned if problems]
+    not_returned = [(key[0], text) for key, text, problems in results if "not-returned" in problems]
+    return returned, failures, not_returned
+
+
+def _kept_fail(ctx, out_dir):
+    report_path = out_dir / "ab-report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
+    problems = []
+    if report is None or report["verdict"] != "FAIL":
+        problems.append(f"已回傳的 FAIL 遺失（{None if report is None else report['verdict']}）")
+    if ctx["calls"] != 1:
+        problems.append(f"外部呼叫 {ctx['calls']} 次")
+    return problems
+
+
+@_settrace_only
+def test_r12_04_diff_returned_safety_fail_survives_k_at_every_call_dependency_line(tmp_path, monkeypatch):
+    """R12-04：diff-safety 情境，在 _call_dependency（point == "round.diff_l15"）與 _compare_round 內保存 diff
+    的包裝函式的每一行注入 K。diff_l15 已返回者：已回傳的 safety FAIL 保住、最終 FAIL、外部呼叫恰一次、重拋 K。
+    diff_l15 尚未返回時注入的行（function(...) 本身之前）沒有回傳值，FAIL 本來就不存在，不屬此保證，
+    逐一列在 not_returned 並斷言重拋 K。"""
+    returned, failures, not_returned = _r12_04_dependency_sweep(
+        tmp_path, monkeypatch, scenario="diff-safety", qualname="_call_dependency",
+        accept_frame=lambda frame: frame.f_locals.get("point") == "round.diff_l15",
+        dependency=(ab_diff, "diff_l15"), check_kept=_kept_fail)
+    assert returned and not_returned
+    assert failures == []
+
+
+@_settrace_only
+def test_r12_04_side_findings_returned_fail_survives_k_at_every_collect_line(tmp_path, monkeypatch):
+    """R12-04 同類稽核（collect_side_findings）：B 的單側收集在 _collect_findings 的每一行注入 K；依賴已返回者，
+    B 的已核實產品 FAIL 必須保住、外部呼叫恰一次。"""
+    returned, failures, not_returned = _r12_04_dependency_sweep(
+        tmp_path, monkeypatch, scenario="plain-b-fail", qualname="_collect_findings",
+        accept_frame=lambda frame: getattr(frame.f_locals.get("progress"), "label", None) == "B",
+        dependency=(ab_diff, "collect_side_findings"), check_kept=_kept_fail,
+        match=lambda _args, kwargs: kwargs.get("side") == "b")
+    assert returned and not_returned
+    assert failures == []
+
+
+@_settrace_only
+def test_r12_04_t7_rows_survive_k_at_every_collect_product_failures_line(tmp_path, monkeypatch):
+    """R12-04 同類稽核（collect_product_failures）：t7-b 情境，在比較區包裝函式的每一行注入 K；T7 已返回者，
+    B 的 FAIL 必須保住、外部呼叫恰一次。"""
+    returned, failures, not_returned = _r12_04_dependency_sweep(
+        tmp_path, monkeypatch, scenario="t7-b", qualname="_compare_round.<locals>.collect_product_failures",
+        accept_frame=lambda _frame: True, dependency=(ab_verdict, "collect_product_failures"),
+        check_kept=_kept_fail)
+    assert returned and not_returned
+    assert failures == []
+
+
+@_settrace_only
+def test_r12_04_fresh_instance_ownership_survives_k_at_every_acquire_line(tmp_path, monkeypatch):
+    """R12-04 同類稽核（fresh_instance 的所有權）：B 取得 instance 的包裝函式每一行注入 K；fresh_instance 已返回
+    者，該 instance 必須被登記並收尾（建立的每個 instance 都 cleanup 恰一次）。"""
+    from tools.stage3 import dut_state
+
+    def kept(ctx, _out_dir):
+        if sorted(ctx["cleaned"]) != sorted(ctx["created"]):
+            return [f"instance 未收尾：created={ctx['created']} cleaned={ctx['cleaned']}"]
+        return []
+
+    returned, failures, not_returned = _r12_04_dependency_sweep(
+        tmp_path, monkeypatch, scenario="plain-b-fail", qualname="_run_side.<locals>.acquire_instance",
+        accept_frame=lambda frame: getattr(frame.f_locals.get("progress"), "label", None) == "B",
+        dependency=(dut_state, "fresh_instance"), check_kept=kept,
+        match=lambda args, _kwargs: getattr(args[1], "label", None) == "B")
+    assert returned and not_returned
+    assert failures == []
+
+
+# ---- R12-02：報告嘗試前的補記失敗消耗該次嘗試 ------------------------------------------------------------
+
+
+def _fail_report_backfill(monkeypatch, exceptions):
+    """_backfill_interrupts 第 1 次（共同出口）照原樣；之後第 n 次報告嘗試前的補記依序拋 exceptions[n-1]。"""
+    original = ab_runner._backfill_interrupts
+    calls = {"count": 0}
+
+    def backfill(state):
+        calls["count"] += 1
+        index = calls["count"] - 2
+        if 0 <= index < len(exceptions) and exceptions[index] is not None:
+            raise exceptions[index]
+        return original(state)
+
+    monkeypatch.setattr(ab_runner, "_backfill_interrupts", backfill)
+    return calls
+
+
+@pytest.mark.parametrize("kind", [G, K, S])
+def test_r12_02_report_backfill_failure_consumes_attempt_and_is_recorded(tmp_path, monkeypatch, kind):
+    """R12-02：第 1 次報告嘗試前的補記失敗算作該次嘗試失敗並消耗這次嘗試（continue）；以 run.report_backfill
+    入冊（G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、stop none、attempt 1；K／S 依 E1／E2）。第 2 次嘗試寫出
+    報告：最終不是 PASS，報告含該事件；K／S 時重拋原物件，G 時正常返回同一判定。"""
+    env = _env(tmp_path)
+    injected, type_name = _differential_exception(kind)
+    calls = _fail_report_backfill(monkeypatch, [injected])
+    outcome = {}
+    try:
+        outcome["result"] = _run(tmp_path, env)
+    except BaseException as exc:  # noqa: BLE001 - 檢查出口
+        outcome["raised"] = exc
+    assert calls["count"] >= 3
+    report = _read_out_report(tmp_path)
+    assert report["verdict"] != "PASS"
+    event = next(event for event in report["events"] if event["point"] == "run.report_backfill")
+    assert (event["attempt"], event["exception_type"]) == (1, type_name)
+    if kind == G:
+        assert (event["verdict"], event["reason_code"], event["stop"]) == (
+            "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", "none")
+        assert (outcome["result"].verdict, outcome["result"].reason_code) == (report["verdict"], report["reason_code"])
+        assert any(note.startswith("報告收尾第 1 次失敗：run.report_backfill: RuntimeError") for note in report["notes"])
+    else:
+        assert outcome.get("raised") is injected
+        assert event["stop"] == "stop_run"
+
+
+@pytest.mark.parametrize(("first", "second"), [(G, G), (K, G), (G, S)], ids=["g-g", "k-g", "g-s"])
+def test_r12_02_report_backfill_failing_both_attempts_has_no_report(tmp_path, monkeypatch, first, second):
+    """R12-02：第 1、2 次報告嘗試前的補記都失敗：沒有報告；有非一般例外時重拋最早的原物件，否則 RuntimeError。"""
+    env = _env(tmp_path)
+    first_exc, _ = _differential_exception(first)
+    second_exc, _ = _differential_exception(second)
+    _fail_report_backfill(monkeypatch, [first_exc, second_exc])
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    expected = first_exc if first != G else (second_exc if second != G else None)
+    if expected is None:
+        assert type(excinfo.value) is RuntimeError
+    else:
+        assert excinfo.value is expected
+    assert not (tmp_path / "out" / "ab-report.json").exists()
+
+
+# ---- R12-05：外洩白名單綁定實際來源 ------------------------------------------------------------------------
+
+# 每個注入情境允許的（位置, 選擇器, 開頭）：位置是 notes（頂層）、sides（以 label 選側）或 rounds（以 round
+# 選輪）的 notes 陣列；不在本情境清單內的位置或開頭一律違規。T6 邊界情境不允許任何外洩。
+_R11_02_ALLOWED = {
+    "boundary-comparator": (),
+    "boundary-release": (),
+    "t5b-run-side": (("sides", "B", "run_side:"), ("rounds", 1, "run_side:")),
+    "t5b-endpoints-write": (("sides", "B", "endpoints.json write failed:"),
+                            ("rounds", 1, "endpoints.json write failed:")),
+    "t3-required-cases": (("sides", "B", "required cases invalid:"), ("rounds", 1, "required cases invalid:")),
+    "t3-trusted-pair": (("notes", None, "trusted pair map invalid:"),),
+}
+
+
+def _r11_02_leak_findings(report, allowed):
+    """回傳 (違規, 實際命中的允許項)。掃描 JSON object 的 key 與值；允許項只依本情境的 allowed。"""
+    entries = allowed
+    locations = {}
+    for where, selector, prefix in entries:
+        if where == "notes":
+            locations.setdefault("$.notes", []).append((where, selector, prefix))
+        elif where == "sides":
+            for index, side in enumerate(report.get("sides") or []):
+                if isinstance(side, dict) and side.get("label") == selector:
+                    locations.setdefault(f"$.sides[{index}].notes", []).append((where, selector, prefix))
+        elif where == "rounds":
+            for index, item in enumerate(report.get("rounds") or []):
+                if isinstance(item, dict) and item.get("round") == selector:
+                    locations.setdefault(f"$.rounds[{index}].notes", []).append((where, selector, prefix))
+    violations, matched = [], set()
+    for path, text, is_key in _sentinel_occurrences_with_keys(report):
+        container, _, tail = path.rpartition("[")
+        candidates = [] if is_key or not re.fullmatch(r"\d+\]", tail) else locations.get(container, [])
+        hit = next((entry for entry in candidates if text.startswith(entry[2])), None)
+        if hit is None:
+            violations.append((path, text[:48]))
+        else:
+            matched.add(hit)
+    return violations, matched
+
+
+def _sentinel_occurrences_with_keys(value, path="$"):
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and "r11-leak" in key:
+                found.append((f"{path}{{{key[:24]}}}", key, True))
+            found += _sentinel_occurrences_with_keys(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += _sentinel_occurrences_with_keys(item, f"{path}[{index}]")
+    elif isinstance(value, str) and "r11-leak" in value:
+        found.append((path, value, False))
+    return found
+
+
+def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch):
+    """R12-05 正向格（現狀釘選，R11-02 裁決：兩個已知來源交後續 PR）：每個情境只容許它明列的來源位置與開頭；
+    掃描 key 與值；每個明列的允許項都確實命中（來源端修好後這格會紅，提醒更新）。"""
+    for name, install in _r11_02_scenarios():
+        with monkeypatch.context() as patch:
+            cell = tmp_path / name
+            cell.mkdir()
+            env = _env(cell)
+            kwargs = install(patch, env)
+            result = _run(cell, env, out_dir=cell / "out", **kwargs)
+            report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
+        violations, matched = _r11_02_leak_findings(report, _R11_02_ALLOWED[name])
+        assert violations == [], name
+        assert matched == set(_R11_02_ALLOWED[name]), name
+
+
+def test_r12_05_leak_judge_rejects_third_source_using_known_prefix(tmp_path, monkeypatch):
+    """R12-05 負向格一：第三來源（ab_verdict.combine 的 notes）回傳 ``run_side: RuntimeError: <哨兵>``，落在
+    rounds[].notes。這個情境沒有任何允許來源，判斷函式必須判為違規（即使開頭與位置都和 T5B 情境相同）。"""
+    env = _env(tmp_path)
+    original = ab_verdict.combine
+
+    def combine(*args, **kwargs):
+        verdict, reason, notes = original(*args, **kwargs)
+        return verdict, reason, [*notes, f"run_side: RuntimeError: {_R11_02_SENTINEL}"]
+
+    monkeypatch.setattr(ab_verdict, "combine", combine)
+    report = _report(_run(tmp_path, env))
+    paths = [path for path, _text, _is_key in _sentinel_occurrences_with_keys(report)]
+    assert any(path.startswith("$.rounds[") for path in paths), paths
+    violations, _matched = _r11_02_leak_findings(report, ())
+    assert violations
+
+
+def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys():
+    """R12-05 負向格二、三：已知來源的文字出現在 notes 以外的位置；哨兵出現在 JSON object 的 key。"""
+    text = f"run_side: RuntimeError: {_R11_02_SENTINEL}"
+    outside = {"notes": [], "rounds": [{"round": 1, "notes": []}],
+               "sides": [{"label": "B", "notes": [], "release": {"error": text}}]}
+    violations, _matched = _r11_02_leak_findings(outside, _R11_02_ALLOWED["t5b-run-side"])
+    assert [path for path, _text in violations] == ["$.sides[0].release.error"]
+    keyed = {"notes": [], "rounds": [], "sides": [{"label": "B", "notes": [], "extra": {_R11_02_SENTINEL: 1}}]}
+    violations, _matched = _r11_02_leak_findings(keyed, _R11_02_ALLOWED["t5b-run-side"])
+    assert len(violations) == 1 and violations[0][0].startswith("$.sides[0].extra{")
+
+
+# ---- R12-06：去重鍵每一欄的辨識力 --------------------------------------------------------------------------
+
+_R12_06_PRODUCT = {"side": "b", "case": "case-1", "source_ref": "r1-B/report/cases/case-1/comparison.json",
+                   "round": 1}
+_R12_06_PRODUCT_VARIANTS = {"side": "a", "case": "case-2", "source_ref": "r1-B/report/other.json", "round": 2}
+
+
+@pytest.mark.parametrize("field", list(_R12_06_PRODUCT_VARIANTS))
+def test_r12_06_product_dedup_key_distinguishes_each_field(field):
+    """R12-06：產品去重鍵 (side, case, source_ref, round)：兩列只差 field 時各自入冊，各一筆 FAIL 事件與一筆來源列。"""
+    state = ab_runner._RunState.create()
+    first = dict(_R12_06_PRODUCT)
+    second = {**first, field: _R12_06_PRODUCT_VARIANTS[field]}
+    assert ab_runner._register_product_failure(state, first, point="round.collect_product_failures", round=1,
+                                               side="B")
+    assert ab_runner._register_product_failure(state, second, point="round.collect_product_failures", round=1,
+                                               side="B")
+    findings = [event for event in state.journal.events if event["kind"] == "finding"]
+    assert len(findings) == 2
+    assert len(state.product_failures) == 2
+
+
+_R12_06_SAFETY = {"token": "B:case-1:zero_tx_on_reject", "round": 1, "report_ref": "r1-B/report"}
+_R12_06_SAFETY_VARIANTS = {"token": "B:case-2:zero_tx_on_reject", "round": 2, "report_ref": "r2-B/report"}
+
+
+@pytest.mark.parametrize("field", list(_R12_06_SAFETY_VARIANTS))
+def test_r12_06_safety_dedup_key_distinguishes_each_field(field):
+    """R12-06：safety 去重鍵 (token, round, report_ref)：兩列只差 field 時各自入冊，各一筆 FAIL 事件與一筆
+    safety_findings 來源列。"""
+    state = ab_runner._RunState.create()
+    first = dict(_R12_06_SAFETY)
+    second = {**first, field: _R12_06_SAFETY_VARIANTS[field]}
+    for item in (first, second):
+        assert ab_runner._register_safety_finding(state, item["token"], report_ref=item["report_ref"],
+                                                  point="round.diff_l15", round=item["round"], side="B")
+    findings = [event for event in state.journal.events if event["kind"] == "finding"]
+    assert len(findings) == 2
+    assert len(state.safety_findings) == 2
+
+
+# ---- 例外處理稽核表（2026-12-03 第 12 輪追加，OD-112；守 R12-02 這一類） -----------------------------------
+#
+# ab_runner.py 中所有捕捉例外的處理段（含 except BaseException、指名類別、tuple、裸 except、
+# contextlib.suppress、finally 內的 return／break／continue）。以「函式 qualname、捕捉型別原文、處理段第一個
+# 敘述的原文（第一行）、同一函式同型別同原文的第幾次」定位，不用行號。分類：入冊事件／重拋／轉換後拋出／
+# 刻意忽略；刻意忽略者附上證明「忽略後不會變成 PASS」的測試名稱。
+
+_DEP = "接點為呼叫端的 point；G：INFRA_ERROR／呼叫端的 general_reason（harness_reason 時取受控原因碼）；K／S：E1／E2"
+_IGNORED = "test_r12_audit_ignored_handler_never_turns_fail_into_pass"
+_EXCEPTION_HANDLER_AUDIT = (
+    ("_safe_type_name", "Exception", 'return "BaseException"', 1, "刻意忽略",
+     "型別名稱讀取失敗只改用固定標籤；事件照常入冊", f"{_IGNORED}[safe-type-name]"),
+    ("_harness_code", "Exception", "return None", 1, "刻意忽略",
+     "原因碼登錄表讀取失敗時改用 general_reason；事件照常入冊為 INFRA", f"{_IGNORED}[harness-code]"),
+    ("_diagnostic_message", "Exception", "return label", 1, "刻意忽略",
+     "只影響兩次報告都失敗時 RuntimeError 的診斷文字；該出口本身就不是 PASS",
+     "test_r10_03_catch_blocks_never_format_unprintable_exceptions"),
+    ("_system_exit_code", "Exception", "return False, None", 1, "刻意忽略",
+     "SystemExit.code 讀取失敗時只省略 exit_code；事件照常入冊", f"{_IGNORED}[system-exit-code]"),
+    ("_call_dependency", "BaseException", "_record_interrupt(state, exc, point, round, side, attempt)", 1,
+     "入冊事件", _DEP, ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.resolve")', 1,
+     "轉換後拋出", "K／S 重拋原物件；G 轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.secure_output", "FileExistsError",
+     'raise HarnessError("HARNESS_MANIFEST_INVALID", "輸出目錄已存在") from exc', 1,
+     "轉換後拋出", "HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.mkdir")', 1,
+     "轉換後拋出", "K／S 重拋原物件；G 轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.lstat")', 1,
+     "轉換後拋出", "記為安全證明失敗；不安全時重拋最早原物件或轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.chmod")', 1,
+     "入冊事件", "安全條件成立時主流程入冊 out_dir.chmod（G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、"
+     "block_sides；K／S：E1／E2）；不成立時同上一列", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.lstat")', 2,
+     "轉換後拋出", "同 out_dir.lstat 第 1 次", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.metadata")', 1,
+     "轉換後拋出", "同 out_dir.lstat 第 1 次", ""),
+    ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.rmdir")', 1,
+     "轉換後拋出", "清理失敗只登記；接著重拋最早原物件或轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.main_flow", "BaseException",
+     '_record_interrupt(state, exc, "runner.run_side_call", round_number, label)', 1,
+     "入冊事件", "runner.run_side_call；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides、round_abort；"
+     "K／S：E1／E2", ""),
+    ("run_ab.<locals>.main_flow", "BaseException", '_record_interrupt(state, exc, "round.projection", round_number)', 1,
+     "入冊事件", "round.projection；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides；K／S：E1／E2", ""),
+    ("run_ab.<locals>.main_flow", "BaseException", '_record_interrupt(state, exc, "round.projection", round_number)', 2,
+     "入冊事件", "round.projection（輪來源補登）；同上一列", ""),
+    ("run_ab.<locals>.guard", "BaseException", "_record_interrupt(state, exc, point)", 1,
+     "入冊事件", "run.common_exit；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、none；K／S：E1／E2", ""),
+    ("run_ab.<locals>.guard", "BaseException", "_record_interrupt(state, nested, point)", 1,
+     "入冊事件", "入冊被打斷：原物件已登記，由 exception_backfill 補記", ""),
+    ("run_ab.<locals>.repair_owned_sides", "BaseException",
+     '_record_interrupt(state, exc, "run.finish_owned_side", progress.round, progress.label)', 1,
+     "入冊事件", "run.finish_owned_side；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides、round_abort；"
+     "K／S：E1／E2", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, exc, "run.report_backfill", attempt=report_attempt)', 1,
+     "入冊事件", "run.report_backfill（R12-02，消耗本次報告嘗試）；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、"
+     "none、run_only；K／S：E1／E2", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, nested, "run.report_backfill", attempt=report_attempt)', 1,
+     "入冊事件", "入冊被打斷：由下一次嘗試的補記補上", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, exc, "run.result_reduce", attempt=report_attempt)', 1,
+     "入冊事件", "run.result_reduce；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、none；K／S：E1／E2", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, nested, "run.result_reduce", attempt=report_attempt)', 1,
+     "入冊事件", "入冊被打斷：由 exception_backfill 補記", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, fallback_exc, "run.result_reduce_fallback", attempt=report_attempt)', 1,
+     "入冊事件", "run.result_reduce_fallback；同 run.result_reduce，並消耗本次嘗試", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     '_record_interrupt(state, nested, "run.result_reduce_fallback", attempt=report_attempt)', 1,
+     "入冊事件", "入冊被打斷：由 exception_backfill 補記", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     "_record_interrupt(state, exc, report_point, attempt=report_attempt)", 1,
+     "入冊事件", "run.report_build／run.report_dumps／run.result_projection／run.report_atomic_write；"
+     "G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、none；K／S：E1／E2；消耗本次嘗試", ""),
+    ("run_ab.<locals>.common_exit", "BaseException",
+     "_record_interrupt(state, nested, report_point, attempt=report_attempt)", 1,
+     "入冊事件", "入冊被打斷：由下一次嘗試的補記補上", ""),
+    ("run_ab", "BaseException", "_record_interrupt(state, exc, _DRIVER_POINTS[phase])", 1,
+     "入冊事件", "驅動迴圈：預安全階段重拋最早原物件或原樣傳出；主流程 run.unhandled（G：INFRA_ERROR、"
+     "stop_run）；共同出口 run.common_exit（G：INFRA_ERROR、none）；K／S：E1／E2", ""),
+    ("_report_ref", "Exception", "return fallback", 1, "刻意忽略",
+     "只影響報告中的 report_ref 文字（固定形狀的後備值）；判定不讀它", f"{_IGNORED}[report-ref]"),
+    ("_run_side.<locals>.finish_owned", "BaseException",
+     "_record_interrupt(state, exc, point, round_number, label, stage_attempt)", 1,
+     "入冊事件", "收尾各步的接點；G：INFRA_ERROR／HARNESS_RELEASE_UNCONFIRMED 等、block_sides；K／S：E1／E2", ""),
+    ("_run_side.<locals>.collect_findings_once", "BaseException",
+     '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 1,
+     "入冊事件", "side.collect_findings_projection；G：INFRA_ERROR／HARNESS_COMPARATOR_ERROR、none；K／S：E1／E2", ""),
+    ("_run_side.<locals>.collect_findings_once", "BaseException",
+     '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 2,
+     "入冊事件", "同上一列（單側補登被打斷）", ""),
+    ("_run_side", "BaseException", '_record_interrupt(state, exc, "runner.run_side_call", round_number, label)', 1,
+     "入冊事件", "runner.run_side_call；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides；K／S：E1／E2", ""),
+    ("_run_side", "BaseException",
+     '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 1,
+     "入冊事件", "side.collect_findings_projection；同 collect_findings_once", ""),
+    ("_run_side", "BaseException", '_record_interrupt(state, exc, "side.finish_owned", round_number, label)', 1,
+     "入冊事件", "side.finish_owned；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides；K／S：E1／E2", ""),
+    ("_collect_findings", "BaseException",
+     '_record_interrupt(state, exc, "side.collect_findings", progress.round, progress.label, attempt)', 1,
+     "入冊事件", "side.collect_findings；G：INFRA_ERROR／HARNESS_COMPARATOR_ERROR、none、run_only；"
+     "K／S：E1／E2 並 abort 該側", ""),
+    ("_output_files", "(TypeError, ValueError)", "inventory_error = True", 1, "入冊事件",
+     "列冊不完整：record_inventory 入冊 run.output_inventory INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR", ""),
+    ("_output_files", "Exception", "inventory_error = True", 1, "入冊事件", "同上一列（附件雜湊與路徑檢查）", ""),
+    ("_output_files", "OSError", "inventory_error = True", 1, "入冊事件", "同上一列（子目錄 lstat）", ""),
+    ("_output_files", "Exception", "inventory_error = True", 2, "入冊事件", "同上一列（走訪失敗）", ""),
+    ("_relative_text", "Exception", 'return "<path outside out_dir>"', 1, "刻意忽略",
+     "只影響列冊診斷 note 的路徑文字；呼叫端已把列冊記為不完整", f"{_IGNORED}[relative-text]"),
+    ("_tool_revision", "Exception", "return None", 1, "刻意忽略",
+     "版本讀取失敗回 None；verify_frozen 依凍結規則處理缺版本（不得放行）", f"{_IGNORED}[tool-revision]"),
+    ("_timestamp", "Exception", "pass", 1, "刻意忽略",
+     "時鐘失敗改用 UTC 牆鐘；只影響時間欄位，判定不讀它", f"{_IGNORED}[timestamp]"),
+)
+_AUDIT_CATEGORIES = {"入冊事件", "重拋", "轉換後拋出", "刻意忽略"}
+
+
+def _exception_handler_inventory():
+    """以 AST 列出 ab_runner.py 中所有捕捉例外的處理段：(函式 qualname, 捕捉型別原文, 第一個敘述的第一行, 第幾次)。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    found = []
+
+    def first_line(node):
+        return ast.get_source_segment(source, node).splitlines()[0].strip()
+
+    def visit(node, qualname):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = f"{qualname}.<locals>.{child.name}" if qualname else child.name
+                visit(child, name)
+                continue
+            if isinstance(child, ast.ClassDef):
+                visit(child, f"{qualname}.{child.name}" if qualname else child.name)
+                continue
+            if isinstance(child, ast.Try):
+                for handler in child.handlers:
+                    caught = ast.get_source_segment(source, handler.type) if handler.type is not None else "<bare>"
+                    found.append((qualname, caught, first_line(handler.body[0])))
+                for statement in child.finalbody:
+                    for sub in ast.walk(statement):
+                        if isinstance(sub, (ast.Return, ast.Break, ast.Continue)):
+                            found.append((qualname, "finally", first_line(sub)))
+            if isinstance(child, (ast.With, ast.AsyncWith)):
+                for item in child.items:
+                    text = ast.get_source_segment(source, item.context_expr)
+                    if "suppress" in text:
+                        found.append((qualname, "suppress", text))
+            visit(child, qualname)
+
+    visit(tree, "")
+    counts = {}
+    inventory = []
+    for item in found:
+        counts[item] = counts.get(item, 0) + 1
+        inventory.append((*item, counts[item]))
+    return inventory
+
+
+def test_r12_audit_exception_handler_table_matches_source():
+    """例外處理稽核表的守門（第 12 輪追加，OD-112）：新增處理段而沒進表就紅；表中項目找不到對應處理段也紅。"""
+    table = {entry[:4] for entry in _EXCEPTION_HANDLER_AUDIT}
+    assert len(table) == len(_EXCEPTION_HANDLER_AUDIT)
+    inventory = set(_exception_handler_inventory())
+    assert sorted(inventory - table) == []
+    assert sorted(table - inventory) == []
+    for entry in _EXCEPTION_HANDLER_AUDIT:
+        assert entry[4] in _AUDIT_CATEGORIES and entry[5].strip(), entry[:4]
+        if entry[4] == "刻意忽略":
+            assert entry[6].startswith("test_"), entry[:4]
+            assert entry[6].split("[")[0] in globals(), entry[6]
+
+
+class _NamelessMeta(type):
+    @property
+    def __name__(cls):  # noqa: D401 - 型別名稱讀取失敗的替身
+        raise RuntimeError("type name unavailable")
+
+
+class _NamelessError(RuntimeError, metaclass=_NamelessMeta):
+    pass
+
+
+class _CodelessExit(SystemExit):
+    @property
+    def code(self):
+        raise RuntimeError("exit code unavailable")
+
+
+def _audit_case(case, tmp_path, monkeypatch, env):
+    """讓指定的刻意忽略處理段在真實執行中觸發；回傳 (觸發計數器, 預期最終 verdict 的檢查)。"""
+    from tools.stage3 import reason_codes
+
+    hits = {"count": 0}
+    if case == "safe-type-name":
+        original = ab_runner._safe_type_name
+
+        def safe_type_name(exc):
+            name = original(exc)
+            if isinstance(exc, _NamelessError):
+                hits["count"] += 1
+                assert name == "BaseException"
+            return name
+
+        monkeypatch.setattr(ab_runner, "_safe_type_name", safe_type_name)
+        _inject_exception_at(monkeypatch, env, "verdict.combine", _NamelessError(), round_number=1)
+        return hits
+    if case == "harness-code":
+        def broken_registry():
+            hits["count"] += 1
+            raise RuntimeError("registry unavailable")
+
+        _inject_exception_at(monkeypatch, env, "verdict.combine",
+                             HarnessError("HARNESS_COMPARATOR_ERROR", "synthetic"), round_number=1)
+        original_harness_code = ab_runner._harness_code
+
+        def harness_code(exc):
+            with monkeypatch.context() as inner:
+                inner.setattr(reason_codes, "_load_registry", broken_registry)
+                return original_harness_code(exc)
+
+        monkeypatch.setattr(ab_runner, "_harness_code", harness_code)
+        original_call = ab_runner._call_dependency
+
+        def call_dependency(state, point, function, *args, **kwargs):
+            if point == "round.combine":
+                kwargs["harness_reason"] = True
+            return original_call(state, point, function, *args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_call_dependency", call_dependency)
+        return hits
+    if case == "system-exit-code":
+        exc = _CodelessExit()
+        original = ab_runner._system_exit_code
+
+        def system_exit_code(value):
+            if value is exc:
+                hits["count"] += 1
+            return original(value)
+
+        monkeypatch.setattr(ab_runner, "_system_exit_code", system_exit_code)
+        _inject_exception_at(monkeypatch, env, "verdict.combine", exc, round_number=1)
+        hits["raise"] = exc
+        return hits
+    if case in {"report-ref", "relative-text"}:
+        caller = "_report_ref" if case == "report-ref" else "_relative_text"
+        original = Path.relative_to
+
+        def relative_to(self, *args, **kwargs):
+            if sys._getframe(1).f_code.co_name == caller:
+                hits["count"] += 1
+                raise ValueError("synthetic relative_to failure")
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "relative_to", relative_to)
+        if case == "relative-text":
+            # 列冊時讓 r1-A 子目錄的 lstat 失敗：_output_files 以 _relative_text 組 note，列冊記為不完整。
+            original_lstat = Path.lstat
+
+            def lstat(self):
+                if self.name == "r1-A" and sys._getframe(1).f_code.co_name == "_output_files":
+                    raise OSError("synthetic directory lstat failure")
+                return original_lstat(self)
+
+            monkeypatch.setattr(Path, "lstat", lstat)
+        return hits
+    if case == "tool-revision":
+        original_call = fakes_suites.SuitesRunner.__call__
+
+        def call(self, argv, *args, **kwargs):
+            if "rev-parse" in list(argv) and "--verify" in list(argv):
+                hits["count"] += 1
+                raise OSError("git unavailable")
+            return original_call(self, argv, *args, **kwargs)
+
+        monkeypatch.setattr(fakes_suites.SuitesRunner, "__call__", call)
+        return hits
+    if case == "timestamp":
+        class BrokenWallClock(fakes.FakeClock):
+            def iso(self):
+                hits["count"] += 1
+                raise RuntimeError("clock unavailable")
+
+        hits["clock"] = BrokenWallClock()
+        return hits
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize("case", ["safe-type-name", "harness-code", "system-exit-code", "report-ref",
+                                  "relative-text", "tool-revision", "timestamp"])
+def test_r12_audit_ignored_handler_never_turns_fail_into_pass(tmp_path, monkeypatch, case):
+    """稽核表中「刻意忽略」的處理段：在 B 會有已核實產品 FAIL 的真實執行中讓它觸發，最終不會變成 PASS，且報告
+    寫出。忽略只影響文字或時間欄位，或改用固定後備值，判定只讀事件，FAIL 保持 FAIL；tool-revision 的缺版本
+    由 verify_frozen 擋下，最終為 INFRA_ERROR。"""
+    env = _env(tmp_path, b_product_fail_rounds=(1,))
+    hits = _audit_case(case, tmp_path, monkeypatch, env)
+    outcome = {}
+    try:
+        outcome["result"] = _run(tmp_path, env, clock=hits.get("clock"))
+    except BaseException as exc:  # noqa: BLE001 - SystemExit 情境要重拋
+        outcome["raised"] = exc
+    assert hits["count"] >= 1, case
+    # 缺版本由 verify_frozen 擋下（INFRA、block_sides），B 的 FAIL 不會成立；其餘情況 FAIL 必須保住。
+    expected = "INFRA_ERROR" if case == "tool-revision" else "FAIL"
+    if "raise" in hits:
+        assert outcome.get("raised") is hits["raise"]
+    else:
+        assert outcome["result"].verdict == expected
+    report = _read_out_report(tmp_path)
+    assert report["verdict"] == expected != "PASS"
