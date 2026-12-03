@@ -130,6 +130,37 @@ def _run(tmp_path, env, probe=None, clock=None, *, out_dir=None, **kwargs):
         )
 
 
+def _nested_code(root_code, suffix):
+    pending = [root_code]
+    while pending:
+        code = pending.pop()
+        if code.co_qualname.endswith(suffix):
+            return code
+        pending.extend(value for value in code.co_consts if isinstance(value, type(root_code)))
+    raise AssertionError(f"找不到位元組碼函式：{suffix}")
+
+
+def _monitor_instructions(function, callback, code_objects):
+    """以 sys.monitoring 的 INSTRUCTION 事件執行一次函式，結束時釋放工具 ID。"""
+    monitoring = sys.monitoring
+    tool_id = next((candidate for candidate in range(6) if monitoring.get_tool(candidate) is None), None)
+    if tool_id is None:
+        pytest.skip("需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID")
+    monitoring.use_tool_id(tool_id, "stage3-ab-r13")
+    event = monitoring.events.INSTRUCTION
+    monitoring.register_callback(tool_id, event, callback)
+    monitoring.set_events(tool_id, 0)
+    for code in code_objects:
+        monitoring.set_local_events(tool_id, code, event)
+    try:
+        return function()
+    finally:
+        for code in code_objects:
+            monitoring.set_local_events(tool_id, code, 0)
+        monitoring.register_callback(tool_id, event, None)
+        monitoring.free_tool_id(tool_id)
+
+
 def _report(res) -> dict:
     return json.loads(Path(res.report_path).read_text(encoding="utf-8"))
 
@@ -8329,6 +8360,7 @@ class _LineScan:
         self._seen = set()
         self.injected = False
         self.on_inject = None
+        self.injection_frame = None
 
     def _global(self, frame, event, _arg):
         if event == "call" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
@@ -8352,6 +8384,7 @@ class _LineScan:
             self.spans.setdefault(frame.f_code.co_qualname, _code_span(frame.f_code))
         elif key == self.target:
             self.injected = True
+            self.injection_frame = frame
             if self.on_inject is not None:
                 self.on_inject()
             raise self.exception
@@ -8502,12 +8535,110 @@ _SCAN_SCENARIOS = {
 }
 
 
+# 外部呼叫上限依設計稿 §3.3、§3.4、§3.8、§5 與 2026-12-04 裁決推導。
+# 每列格式為 (每輪／側／接點上限, 依據)。固定重試只列在明確允許的收尾、cleanup、單側收集與報告段。
+_DEPENDENCY_CALL_LIMITS = {
+    "run.boot_ticks": (1, "設計 §5：啟動觀測每次 run 一次"),
+    "run.bundle_tree": (1, "設計 §5：凍結輸入樹每次 run 一次"),
+    "run.context_copy": (1, "設計 §5：候選 context 複製每次 run 一次"),
+    "run.default_probe": (1, "設計 §5：probe 解析每次 run 一次"),
+    "run.finished_at": (1, "裁決第 13 輪 I9：已保存結束時間後不得重做"),
+    "run.finished_at_fallback": (1, "設計 §5：結束時間 fallback 各一次"),
+    "run.harness_identity": (1, "設計 §5：harness 身分每次 run 一次"),
+    "run.identity_projection": (1, "設計 §5：身分投影每次 run 一次"),
+    "run.output_inventory": (1, "設計 §3.8／§5：附件列冊一次"),
+    "run.round_results_projection": (1, "裁決第 13 輪 I9：已保存輪結果投影後不得重做"),
+    "run.runtime_tree": (1, "設計 §5：runtime 輸入樹每次 run 一次"),
+    "run.started_at": (1, "設計 §5：開始時間來源各一次"),
+    "run.started_at_fallback": (1, "設計 §5：開始時間 fallback 各一次"),
+    "run.tool_revision": (1, "設計 §5：tool revision 每次 run 一次"),
+    "run.verify_frozen": (1, "設計 §5：全域凍結檢查每次 run 一次"),
+    "round.required_cases": (1, "設計 §3.5：每輪 required cases 一次"),
+    "round.load_registered": (1, "設計 §3.5：每輪變更列冊一次"),
+    "round.case_changes": (1, "設計 §3.5：每輪 case 變更投影一次"),
+    "round.diff_l15": (1, "設計 §3.5：每輪 diff 一次"),
+    "round.collect_product_failures": (1, "設計 §3.5：每輪 T7 收集一次"),
+    "round.combine": (1, "設計 §3.5：每輪 combine 一次"),
+    "side.started_at": (1, "設計 §3.3：每側開始時間來源一次"),
+    "side.finished_at": (1, "設計 §3.3：每側結束時間來源一次"),
+    "side.release_match_paths": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
+    "side.snapshot": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
+    "side.verify_released": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
+    "side.cleanup": (2, "設計 §3.4／裁決第 12 輪：cleanup 進入前中斷可重做一次"),
+    "side.post_bundle_tree": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
+    "side.post_runtime_tree": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
+    "side.verify_frozen": (1, "設計 §3.3：每側凍結檢查一次"),
+    "side.pre_bundle_tree": (1, "設計 §3.3：每側前置 bundle tree 一次"),
+    "side.pre_runtime_tree": (1, "設計 §3.3：每側前置 runtime tree 一次"),
+    "side.fresh_instance": (1, "設計 §3.3：每側 instance 建立一次"),
+    "side.verify_clean": (1, "設計 §3.3：每側 clean 驗證一次"),
+    "side.suite": (1, "設計 §3.3：每側 suite 執行一次"),
+    "side.verify_identity": (1, "設計 §3.3：每側身分驗證一次"),
+    "side.collect_findings": (2, "設計 §3.3：單側只讀收集最多兩次"),
+    "run.report_attempt": (2, "設計 §3.8／§5：報告最多兩次嘗試"),
+    "run.result_reduce": (2, "設計 §5：每次報告嘗試各一次主 reducer"),
+    "run.result_reduce_fallback": (2, "設計 §5：主 reducer 失敗時每次嘗試至多一次 fallback"),
+    "run.report_atomic_write": (2, "設計 §3.8／§5：報告最多兩次原子寫入"),
+}
+_DEPENDENCY_ATTEMPT_SCOPED = {"run.bundle_tree", "run.runtime_tree"}
+
+
 def _scan_prepare(tmp_path, monkeypatch, scenario):
     from tools.stage3 import dut_state, jsonio
 
-    flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": []}
+    flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
+             "dependency_calls": [], "report_attempts": set()}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
     captured = _capture_run_state(monkeypatch)
+    original_dependency = ab_runner._call_dependency
+
+    def count_dependency(state, point, function, *args, **kwargs):
+        def counted(*inner_args, **inner_kwargs):
+            flags["dependency_calls"].append(
+                (point, kwargs.get("round"), kwargs.get("side"), kwargs.get("attempt", 1))
+            )
+            return function(*inner_args, **inner_kwargs)
+
+        return original_dependency(state, point, counted, *args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_call_dependency", count_dependency)
+    original_findings = ab_diff.collect_side_findings
+
+    def count_findings(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        round_number, side_label, _point, attempt = context or (kwargs.get("round"), kwargs.get("side"), "", 1)
+        flags["dependency_calls"].append(("side.collect_findings", round_number, side_label, attempt))
+        return original_findings(*args, **kwargs)
+
+    monkeypatch.setattr(ab_diff, "collect_side_findings", count_findings)
+    original_backfill = ab_runner._backfill_interrupts
+
+    def count_report_attempt(state):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.report_backfill":
+            flags["report_attempts"].add(context[3])
+            flags["dependency_calls"].append(("run.report_attempt", None, None, context[3]))
+        return original_backfill(state)
+
+    monkeypatch.setattr(ab_runner, "_backfill_interrupts", count_report_attempt)
+    original_final_result = ab_runner._final_result
+
+    def count_result_reduce(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.result_reduce":
+            flags["dependency_calls"].append(("run.result_reduce", None, None, context[3]))
+        return original_final_result(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_final_result", count_result_reduce)
+    original_reduce = ab_runner._reduce_events
+
+    def count_fallback_reduce(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.result_reduce_fallback":
+            flags["dependency_calls"].append(("run.result_reduce_fallback", None, None, context[3]))
+        return original_reduce(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_reduce_events", count_fallback_reduce)
     original_fresh = dut_state.fresh_instance
 
     def fresh_instance(*args, **kwargs):
@@ -8527,6 +8658,9 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
     original_write = jsonio.atomic_write_text
 
     def write(target, content, *args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.report_atomic_write":
+            flags["dependency_calls"].append(("run.report_atomic_write", None, None, context[3]))
         result = original_write(target, content, *args, **kwargs)
         if Path(target).name == "ab-report.json":
             flags["renamed"] = True
@@ -8548,6 +8682,8 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     6. （OD-112 PASS 證據規則）以例外結束而磁碟上的報告是 PASS 時，注入必須在報告 rename 之後
        （已知限制二）；rename 之前到達的中斷不得留下 PASS 報告。
     7. （I9，第 12 輪補丁）fresh_instance 建立的每一個 instance，在 run_ab 結束時都已呼叫過 cleanup_instance。
+    8. （I3）SECURED 後有報告，除非兩次報告嘗試都失敗。
+    9. 外部依賴呼叫不超過上限表；僅裁決列明的重試可放寬。
     """
     violations = []
     if "result" in outcome:
@@ -8578,7 +8714,32 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
         violations.append("4:同一來源重複 FAIL 事件")
     if report is not None and report["verdict"] == "PASS" and not flags.get("renamed_at_injection"):
         violations.append("6:rename 前的中斷留下 PASS 報告")
+    if (flags.get("secured_at_injection") and report is None
+            and len(flags.get("report_attempts", ())) < 2):
+        violations.append("8:SECURED 後未嘗試報告")
+    over_limits = _dependency_limit_violations(flags)
+    if over_limits:
+        violations.extend(f"9:{point} 呼叫 {count} 次，上限 {limit} 次"
+                          for point, count, limit, _basis in over_limits)
     return violations
+
+
+def _dependency_limit_violations(flags):
+    counts = {}
+    for point, round_number, side_label, _attempt in flags.get("dependency_calls", []):
+        if point not in _DEPENDENCY_CALL_LIMITS:
+            counts[(point, round_number, side_label)] = counts.get((point, round_number, side_label), 0) + 1
+        else:
+            attempt_scope = _attempt if point in _DEPENDENCY_ATTEMPT_SCOPED else None
+            key = (point, round_number, side_label, attempt_scope)
+            counts[key] = counts.get(key, 0) + 1
+    over = []
+    for key, count in counts.items():
+        point = key[0]
+        limit, basis = _DEPENDENCY_CALL_LIMITS.get(point, (0, "未列入上限表"))
+        if count > limit:
+            over.append((point, count, limit, basis))
+    return over
 
 
 def _scan_record(tmp_path, monkeypatch, scenario):
@@ -8600,6 +8761,10 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
         def on_inject():
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
+            frame = scan.injection_frame
+            flags["secured_at_injection"] = bool(
+                frame is not None and frame.f_locals.get("output_secured", False)
+            )
 
         scan.on_inject = on_inject
         outcome = {}
@@ -9134,35 +9299,55 @@ def test_r12_02_report_backfill_failing_both_attempts_has_no_report(tmp_path, mo
 
 # ---- R12-05：外洩白名單綁定實際來源 ------------------------------------------------------------------------
 
-# 每個注入情境允許的（位置, 選擇器, 開頭）：位置是 notes（頂層）、sides（以 label 選側）或 rounds（以 round
-# 選輪）的 notes 陣列；不在本情境清單內的位置或開頭一律違規。T6 邊界情境不允許任何外洩。
+# 每個注入情境允許的（位置, 選擇器, 開頭, 來源識別, 次數）；位置是 notes（頂層）、sides（以 label 選側）或
+# rounds（以 round 選輪）的 notes 陣列。解析成 JSON 陣列索引後逐筆核對，第三筆同前綴文字也會違規。
+# T6 邊界情境不允許任何外洩。
 _R11_02_ALLOWED = {
     "boundary-comparator": (),
     "boundary-release": (),
-    "t5b-run-side": (("sides", "B", "run_side:"), ("rounds", 1, "run_side:")),
-    "t5b-endpoints-write": (("sides", "B", "endpoints.json write failed:"),
-                            ("rounds", 1, "endpoints.json write failed:")),
-    "t3-required-cases": (("sides", "B", "required cases invalid:"), ("rounds", 1, "required cases invalid:")),
-    "t3-trusted-pair": (("notes", None, "trusted pair map invalid:"),),
+    "t5b-run-side": (("sides", "B", "run_side:", "T5B SuiteRun.notes／B 側", 1),
+                     ("rounds", 1, "run_side:", "T5B SuiteRun.notes／第 1 輪", 1)),
+    "t5b-endpoints-write": (("sides", "B", "endpoints.json write failed:", "T5B endpoints 寫入錯誤／B 側", 1),
+                            ("rounds", 1, "endpoints.json write failed:",
+                             "T5B endpoints 寫入錯誤／第 1 輪", 1)),
+    "t3-required-cases": (("sides", "B", "required cases invalid:", "T3 verify_frozen 違規字串／B 側", 1),
+                          ("rounds", 1, "required cases invalid:",
+                           "T3 verify_frozen 違規字串／第 1 輪", 1)),
+    "t3-trusted-pair": (("notes", None, "trusted pair map invalid:", "T3 trusted pair map 驗證字串", 1),),
 }
 
 
 def _r11_02_leak_findings(report, allowed):
-    """回傳 (違規, 實際命中的允許項)。掃描 JSON object 的 key 與值；允許項只依本情境的 allowed。"""
-    entries = allowed
+    """回傳逐筆違規與來源命中次數；允許項綁定位置、來源識別及預期出現次數。"""
+    expected = {}
     locations = {}
-    for where, selector, prefix in entries:
+    for where, selector, prefix, source_id, count in allowed:
         if where == "notes":
-            locations.setdefault("$.notes", []).append((where, selector, prefix))
+            container = "$.notes"
         elif where == "sides":
-            for index, side in enumerate(report.get("sides") or []):
-                if isinstance(side, dict) and side.get("label") == selector:
-                    locations.setdefault(f"$.sides[{index}].notes", []).append((where, selector, prefix))
+            matches = [index for index, side in enumerate(report.get("sides") or [])
+                       if isinstance(side, dict) and side.get("label") == selector]
+            for index in matches:
+                container = f"$.sides[{index}].notes"
+                key = (container, source_id, prefix)
+                expected[key] = expected.get(key, 0) + count
+                locations.setdefault(container, []).append((key, source_id, prefix))
         elif where == "rounds":
-            for index, item in enumerate(report.get("rounds") or []):
-                if isinstance(item, dict) and item.get("round") == selector:
-                    locations.setdefault(f"$.rounds[{index}].notes", []).append((where, selector, prefix))
-    violations, matched = [], set()
+            matches = [index for index, item in enumerate(report.get("rounds") or [])
+                       if isinstance(item, dict) and item.get("round") == selector]
+            for index in matches:
+                container = f"$.rounds[{index}].notes"
+                key = (container, source_id, prefix)
+                expected[key] = expected.get(key, 0) + count
+                locations.setdefault(container, []).append((key, source_id, prefix))
+        else:
+            container = "$.notes"
+        if where == "notes":
+            key = (container, source_id, prefix)
+            expected[key] = expected.get(key, 0) + count
+            locations.setdefault(container, []).append((key, source_id, prefix))
+    violations, matched = [], {}
+    seen = {}
     for path, text, is_key in _sentinel_occurrences_with_keys(report):
         container, _, tail = path.rpartition("[")
         candidates = [] if is_key or not re.fullmatch(r"\d+\]", tail) else locations.get(container, [])
@@ -9170,7 +9355,15 @@ def _r11_02_leak_findings(report, allowed):
         if hit is None:
             violations.append((path, text[:48]))
         else:
-            matched.add(hit)
+            key, source_id, _prefix = hit
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > expected[key]:
+                violations.append((path, text[:48]))
+            else:
+                matched[source_id] = matched.get(source_id, 0) + 1
+    for key, count in expected.items():
+        if seen.get(key, 0) != count:
+            violations.append((key[0], f"允許來源 {key[1]} 預期 {count} 筆、實際 {seen.get(key, 0)} 筆"))
     return violations, matched
 
 
@@ -9190,8 +9383,7 @@ def _sentinel_occurrences_with_keys(value, path="$"):
 
 
 def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch):
-    """R12-05 正向格（現狀釘選，R11-02 裁決：兩個已知來源交後續 PR）：每個情境只容許它明列的來源位置與開頭；
-    掃描 key 與值；每個明列的允許項都確實命中（來源端修好後這格會紅，提醒更新）。"""
+    """R12-05／R13-06 正向格：逐筆核對已知來源的位置、來源識別與次數；兩個已知來源交後續 PR。"""
     for name, install in _r11_02_scenarios():
         with monkeypatch.context() as patch:
             cell = tmp_path / name
@@ -9202,7 +9394,10 @@ def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch)
             report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
         violations, matched = _r11_02_leak_findings(report, _R11_02_ALLOWED[name])
         assert violations == [], name
-        assert matched == set(_R11_02_ALLOWED[name]), name
+        expected_sources = {}
+        for _where, _selector, _prefix, source_id, count in _R11_02_ALLOWED[name]:
+            expected_sources[source_id] = expected_sources.get(source_id, 0) + count
+        assert matched == expected_sources, name
 
 
 def test_r12_05_leak_judge_rejects_third_source_using_known_prefix(tmp_path, monkeypatch):
@@ -9221,6 +9416,26 @@ def test_r12_05_leak_judge_rejects_third_source_using_known_prefix(tmp_path, mon
     assert any(path.startswith("$.rounds[") for path in paths), paths
     violations, _matched = _r11_02_leak_findings(report, ())
     assert violations
+
+
+def test_r13_06_leak_judge_rejects_third_source_with_known_sources_present(tmp_path, monkeypatch):
+    """R13-06：T5B 已知 SuiteRun.notes 仍在允許位置時，同位置多出的同前綴第三筆必須違規。"""
+    env = _env(tmp_path)
+    original_build = ab_runner._build_report
+
+    def build(*args, **kwargs):
+        report = original_build(*args, **kwargs)
+        if report["rounds"]:
+            report["rounds"][0]["notes"].append(f"run_side: RuntimeError: {_R11_02_SENTINEL}")
+        return report
+
+    monkeypatch.setattr(ab_runner, "_build_report", build)
+    _install, install = next((item for item in _r11_02_scenarios() if item[0] == "t5b-run-side"))
+    install(monkeypatch, env)
+    report = _report(_run(tmp_path, env))
+    violations, matched = _r11_02_leak_findings(report, _R11_02_ALLOWED["t5b-run-side"])
+    assert matched == {"T5B SuiteRun.notes／B 側": 1, "T5B SuiteRun.notes／第 1 輪": 1}
+    assert any(path.startswith("$.rounds[") for path, _text in violations), violations
 
 
 def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys():
@@ -9677,6 +9892,36 @@ def _hscan_reduce_and_fallback_g(tmp_path, monkeypatch):
     return env
 
 
+def _hscan_finish_owned_g(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    original_setattr = ab_runner._SideProgress.__setattr__
+    injected = {"done": False}
+
+    def fail_finalized_once(progress, name, value):
+        if name == "finalized" and value is True and not injected["done"]:
+            injected["done"] = True
+            raise RuntimeError("finish_owned G before finalization")
+        return original_setattr(progress, name, value)
+
+    monkeypatch.setattr(ab_runner._SideProgress, "__setattr__", fail_finalized_once)
+    return env
+
+
+def _hscan_side_registration_g(tmp_path, monkeypatch):
+    env = _env(tmp_path)
+    original = ab_runner._register_side_findings
+    injected = {"done": False}
+
+    def fail_first_registration(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            raise RuntimeError("first side registration G")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_register_side_findings", fail_first_registration)
+    return env
+
+
 # 只為了讓某些 handler 的 try 本體執行而加的情境（都在故障模型內：依賴或 T6 自有運算拋 G，或安全條件不成立）。
 _HSCAN_SCENARIOS = {
     "unsafe-out-dir": _hscan_unsafe_out_dir,
@@ -9684,21 +9929,21 @@ _HSCAN_SCENARIOS = {
     "report-backfill-g": _hscan_report_backfill_g,
     "result-reduce-g": _hscan_result_reduce_g,
     "reduce-and-fallback-g": _hscan_reduce_and_fallback_g,
+    "finish-owned-g": _hscan_finish_owned_g,
+    "side-registration-g": _hscan_side_registration_g,
 }
 _HSCAN_ORDER = ("side-product-fail", "report-first-write-fails", "dependency-g", "cleanup-failure", "guard-g",
-                "report-backfill-g", "result-reduce-g", "reduce-and-fallback-g", "unsafe-out-dir", "all-pass",
-                "comparison-safety-fail")
+                "report-backfill-g", "result-reduce-g", "reduce-and-fallback-g", "finish-owned-g",
+                "side-registration-g", "unsafe-out-dir", "all-pass", "comparison-safety-fail")
 
-# 任何情境都無法讓單一 K 進入的 handler（以「函式, 第一個敘述原文, 第幾次」定位）與理由。
-_HSCAN_UNREACHABLE = {
+_HSCAN_G_FIRST = {
     ("run_ab.<locals>.repair_owned_sides",
-     '_record_interrupt(state, exc, "run.finish_owned_side", progress.round, progress.label)', 1):
-        "try 本體只在共同出口仍有未收尾的側別時執行；這需要先有一個中斷讓 _run_side 的 finish_owned 沒做完，"
-        "K 進入此 handler 已是第二次中斷，再加 S 就是第三次",
+     '_record_interrupt(state, exc, "run.finish_owned_side", progress.round, progress.label)', 1): "finish-owned-g",
     ("_run_side.<locals>.collect_findings_once",
      '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 2):
-        "try 本體（單側補登）只在前一次入冊被中斷時執行；K 進入此 handler 已是第二次中斷",
+        "side-registration-g",
 }
+_HSCAN_UNREACHABLE = {}
 
 
 def _baseexception_handlers():
@@ -9818,7 +10063,10 @@ def _hscan_find_entry(tmp_path, monkeypatch, handler, recordings):
     """找一個讓 K 被 handler 接住的單注入鍵：依 _HSCAN_ORDER 的情境，取 H 的 try 本體內的行；回傳
     (情境, 鍵, 視窗行) 或 None。"""
     first, last = handler["try"]
+    g_scenario = _HSCAN_G_FIRST.get(handler["locator"])
     for scenario in _HSCAN_ORDER:
+        if scenario in _HSCAN_G_FIRST.values() and scenario != g_scenario:
+            continue
         if scenario not in recordings:
             recordings[scenario] = _scan_record(tmp_path / f"rec-{scenario}", monkeypatch, scenario)
         candidates = [key for key in recordings[scenario].keys
@@ -9848,7 +10096,9 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None):
         for number, key_s in enumerate(targets):
             cell = tmp_path / f"h{index}" / f"s{number}"
             cell.mkdir(parents=True)
-            _scan, found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s)
+            _scan, found = _hscan_run(
+                cell, monkeypatch, scenario, handler, key_k, key_s=key_s,
+            )
             shutil.rmtree(cell, ignore_errors=True)
             cells += 1
             if found:
@@ -9861,15 +10111,16 @@ _HSCAN_FIXED = 6
 
 @_settrace_only
 def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
-    """雙注入 handler 掃描（固定子集）：會接住 K／S 的 handler（except BaseException，含驅動迴圈）以固定種子
-    抽 6 個（驅動迴圈必選），每個 S 抽 2 行。K 先被 H 的第一個敘述登記，S 再落在 H 本體（含 H 呼叫的
-    ab_runner 函式）的行；檢查同一套不變式，第 2 條改為重拋第一個 K。H 的第一個敘述本身與記帳原語中
-    append 之前的行屬已知限制一，不在視窗內。全量見 test_r12b_handler_scan_full。"""
+    """雙注入 handler 固定子集：驅動迴圈與兩個 G 先行可達 handler 必選，其餘以固定種子抽樣。"""
     handlers = _baseexception_handlers()
     driver = [item for item in handlers if item["qualname"] == "run_ab"]
+    g_first = [item for item in handlers if item["locator"] in _HSCAN_G_FIRST]
     others = [item for item in handlers if item["qualname"] != "run_ab"
+              and item["locator"] not in _HSCAN_G_FIRST
               and item["locator"] not in _HSCAN_UNREACHABLE]
-    chosen = driver + random.Random("handler-scan-1203").sample(others, _HSCAN_FIXED - len(driver))
+    chosen = driver + g_first + random.Random("handler-scan-1203").sample(
+        others, _HSCAN_FIXED - len(driver) - len(g_first),
+    )
     coverage, violations, cells = _hscan(tmp_path, monkeypatch, chosen, s_per_handler=2)
     assert all(scenario is not None for _locator, scenario, _size in coverage), coverage
     assert cells >= 6
@@ -9879,8 +10130,7 @@ def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
 @_settrace_only
 @pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1", reason=f"全量掃描需設定 {_SCAN_FULL_ENV}=1")
 def test_r12b_handler_scan_full(tmp_path, monkeypatch):
-    """雙注入 handler 掃描（全量）：所有 except BaseException handler，每個 S 注入點都跑。無法讓 K 進入的
-    handler 必須正好是 _HSCAN_UNREACHABLE 列出的那些（附理由）。結果寫入 SERIALWRAP_AB_FULL_SCAN_OUT。"""
+    """雙注入 handler 全量掃描所有 BaseException handler；目前 30 個都必須可涵蓋。"""
     handlers = _baseexception_handlers()
     started = time.perf_counter()
     coverage, violations, cells = _hscan(tmp_path, monkeypatch, handlers)
@@ -9893,4 +10143,282 @@ def test_r12b_handler_scan_full(tmp_path, monkeypatch):
                                     ensure_ascii=False, default=str) + "\n")
     uncovered = {locator for locator, scenario, _size in coverage if scenario is None}
     assert uncovered == set(_HSCAN_UNREACHABLE)
+    if not _HSCAN_UNREACHABLE:
+        assert len(coverage) == len(handlers)
     assert violations == []
+
+
+# ---- 第 13 輪：位元組碼安全網、SECURED 出口、依賴上限與掃描器反向敏感度 -------------------------------
+
+
+_MONITORING_ONLY = pytest.mark.skipif(
+    sys.version_info < (3, 12) or not hasattr(sys, "monitoring"),
+    reason="需要 sys.monitoring（Python 3.12+）",
+)
+
+
+def _instruction_report_check(outcome, out_dir, injected_types):
+    assert "result" not in outcome
+    assert isinstance(outcome.get("raised"), BaseException)
+    report_path = out_dir / "ab-report.json"
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["verdict"] != "PASS"
+        assert any(event["kind"] in {"exception", "exception_backfill"}
+                   and event["exception_type"] in injected_types for event in report["events"]), report["events"]
+
+
+@_MONITORING_ONLY
+def test_r13_01a_known_limit_four_diff_return_before_progress_save(tmp_path, monkeypatch):
+    """已知限制四（2026-12-04 裁決）：同一敘述內的位元組碼時窗；只驗安全網。"""
+    from tools.stage3 import ab_diff
+
+    with monkeypatch.context() as patch:
+        env, flags, _calls, captured = _scan_prepare(tmp_path, patch, "comparison-safety-fail")
+        original = ab_diff.diff_l15
+
+        def observe_return(*args, **kwargs):
+            value = original(*args, **kwargs)
+            flags["diff_returned_safety_fail"] = bool(value.get("safety_violations"))
+            return value
+
+        patch.setattr(ab_diff, "diff_l15", observe_return)
+        injected = KeyboardInterrupt("R13-01-a K")
+        probe = {"hit": False}
+        outcome = {}
+
+        def instruction(code, _offset, *_args):
+            rounds = captured["state"].rounds if "state" in captured else []
+            if (code.co_filename == _AB_RUNNER_CODE_FILE and code.co_qualname.endswith(".compare_l15")
+                    and flags.get("diff_returned_safety_fail") and rounds and rounds[0].diff is None):
+                probe["hit"] = True
+                raise injected
+
+        try:
+            code = _nested_code(ab_runner._compare_round.__code__, ".compare_l15")
+            outcome["result"] = _monitor_instructions(lambda: _run(tmp_path, env), instruction, [code])
+        except BaseException as exc:  # noqa: BLE001 - 驗證非一般例外出口
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        assert probe["hit"], "探針未落在 diff 已返回、progress.diff 未保存的時窗"
+        _instruction_report_check(outcome, tmp_path / "out", {"KeyboardInterrupt"})
+
+
+@_MONITORING_ONLY
+def test_r13_01b_known_limit_four_cleanup_flag_before_dependency_entry(tmp_path, monkeypatch):
+    """已知限制四（2026-12-04 裁決）：同一敘述內的位元組碼時窗；只驗安全網。"""
+    from tools.stage3 import dut_state
+
+    with monkeypatch.context() as patch:
+        env, flags, _calls, captured = _scan_prepare(tmp_path, patch, "all-pass")
+        dependency_cleanup = dut_state.cleanup_instance
+        flags["cleanup_dependency_entered"] = set()
+
+        def mark_cleanup(instance, *args, **kwargs):
+            flags["cleanup_dependency_entered"].add(id(instance))
+            return dependency_cleanup(instance, *args, **kwargs)
+
+        patch.setattr(dut_state, "cleanup_instance", mark_cleanup)
+        injected = KeyboardInterrupt("R13-01-b K")
+        probe = {"hit": False}
+        outcome = {}
+
+        def instruction(code, _offset, *_args):
+            if code.co_filename != _AB_RUNNER_CODE_FILE or not code.co_qualname.endswith(".cleanup_instance"):
+                return
+            states = captured.get("state")
+            if states is None:
+                return
+            pending = any(progress.cleanup_entered and progress.instance is not None
+                          and id(progress.instance) not in flags["cleanup_dependency_entered"]
+                          for progress in states.sides.values())
+            if pending:
+                probe["hit"] = True
+                raise injected
+
+        try:
+            code = _nested_code(ab_runner._run_side.__code__, ".cleanup_instance")
+            outcome["result"] = _monitor_instructions(lambda: _run(tmp_path, env), instruction, [code])
+        except BaseException as exc:  # noqa: BLE001 - 驗證非一般例外出口
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        assert probe["hit"], "探針未落在 cleanup 旗標已存、依賴尚未進入的時窗"
+        _instruction_report_check(outcome, tmp_path / "out", {"KeyboardInterrupt"})
+
+
+@_MONITORING_ONLY
+def test_r13_02_known_limit_four_interrupt_record_append_before_return(tmp_path, monkeypatch):
+    """已知限制四（2026-12-04 裁決）：同一敘述內的位元組碼時窗；只驗安全網。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    key = next(key for key in record.keys
+               if key[0] == "run_ab" and _line_text(key[1]) == 'phase = "main"')
+    with monkeypatch.context() as patch:
+        env, flags, _calls, captured = _scan_prepare(tmp_path / "case", patch, "all-pass")
+        first = KeyboardInterrupt("R13-02 K")
+        second = SystemExit(13)
+        scan = _LineScan(key, first)
+        outcome = {}
+
+        def instruction(code, _offset, *_args):
+            if code.co_filename != _AB_RUNNER_CODE_FILE or code.co_qualname != "_EventJournal.record_interrupt":
+                return
+            journal = captured["state"].journal if "state" in captured else None
+            if journal is not None and any(item[0] is first for item in journal.interrupts or ()):
+                flags["interrupt_appended_before_return"] = True
+                raise second
+
+        try:
+            outcome["result"] = _monitor_instructions(
+                lambda: scan.run(lambda: _run(tmp_path / "case", env)), instruction,
+                [ab_runner._EventJournal.record_interrupt.__code__],
+            )
+        except BaseException as exc:  # noqa: BLE001 - 此時可能由第二個例外離開
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        assert scan.injected, "第一個 K 未送入驅動迴圈"
+        assert flags.get("interrupt_appended_before_return"), "未觀察到 K 已 append、record_interrupt 尚未返回"
+        _instruction_report_check(outcome, tmp_path / "case" / "out", {"KeyboardInterrupt", "SystemExit"})
+
+
+@_settrace_only
+def test_r13_03_every_secure_to_main_line_injection_has_report_attempt(tmp_path, monkeypatch):
+    """R13-03：secure_output 返回後、phase 切換前各可執行行注入 K，SECURED 後必須進共同出口。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    targets = [key for key in record.keys if key[0] == "run_ab" and _line_text(key[1]) == 'phase = "main"']
+    assert len(targets) == 1, targets
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path / "case", patch, "all-pass")
+        injected = KeyboardInterrupt("R13-03 transition K")
+        scan = _LineScan(targets[0], injected)
+
+        def on_inject():
+            frame = scan.injection_frame
+            flags["secured_at_injection"] = bool(
+                frame is not None and frame.f_locals.get("output_secured", False)
+            )
+
+        scan.on_inject = on_inject
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path / "case", env))
+        except BaseException as exc:  # noqa: BLE001 - 驗證重拋原物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        assert scan.injected
+        assert outcome.get("raised") is injected
+        report_path = tmp_path / "case" / "out" / "ab-report.json"
+        assert report_path.is_file()
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["verdict"] != "PASS"
+        assert flags["report_attempts"]
+        assert any(event["kind"] in {"exception", "exception_backfill"}
+                   and event["exception_type"] == "KeyboardInterrupt" for event in report["events"])
+        assert _scan_violations(outcome, injected, flags, calls, captured, tmp_path / "case" / "out") == []
+
+
+@_settrace_only
+def test_r13_04_inventory_result_prevents_second_external_call(tmp_path, monkeypatch):
+    """R13-04：列冊完成、舊完成標記尚未寫入時注入 K，重入不得再次呼叫列冊。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    targets = [key for key in record.keys if key[0].endswith(".common_exit")
+               and _line_text(key[1]) == 'exit_done.add("inventory_call")']
+    assert len(targets) == 1, targets
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path / "case", patch, "all-pass")
+        original_inventory = ab_runner._output_files
+        inventory_calls = {"count": 0, "first_result": None}
+
+        def inventory_once(*args, **kwargs):
+            inventory_calls["count"] += 1
+            if inventory_calls["count"] > 1:
+                raise OSError("second inventory call must not happen")
+            value = original_inventory(*args, **kwargs)
+            inventory_calls["first_result"] = value
+            return value
+
+        patch.setattr(ab_runner, "_output_files", inventory_once)
+        injected = KeyboardInterrupt("R13-04 inventory K")
+        scan = _LineScan(targets[0], injected)
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path / "case", env))
+        except BaseException as exc:  # noqa: BLE001 - 驗證重拋原物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        assert scan.injected
+        assert outcome.get("raised") is injected
+        assert inventory_calls["count"] == 1
+        report = json.loads((tmp_path / "case" / "out" / "ab-report.json").read_text(encoding="utf-8"))
+        assert report["verdict"] == "ABORTED"
+        assert report["files"] == inventory_calls["first_result"][0]
+
+
+def test_r13_09_dependency_limit_table_covers_code_and_scanner_calls(tmp_path, monkeypatch):
+    """I9 上限表的每列都對應現存呼叫接點，掃描實際呼叫也不得有未列項或超限。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    source_points = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id == "_call_dependency" and len(node.args) >= 2:
+            point_arg = node.args[1]
+        elif node.func.id in {"call", "dependency"} and node.args:
+            point_arg = node.args[0]
+        else:
+            continue
+        if isinstance(point_arg, ast.Constant) and isinstance(point_arg.value, str):
+            source_points.add(point_arg.value)
+    source_points.add("side.collect_findings")
+    assert source_points <= set(_DEPENDENCY_CALL_LIMITS)
+    assert all(point in source for point in _DEPENDENCY_CALL_LIMITS if point != "run.report_attempt")
+    assert "while report_attempt < 2" in source
+    with monkeypatch.context() as patch:
+        env, flags, _calls, _captured = _scan_prepare(tmp_path, patch, "side-product-fail")
+        _run(tmp_path, env)
+        invoked = {point for point, _round, _side, _attempt in flags["dependency_calls"]}
+        assert invoked <= set(_DEPENDENCY_CALL_LIMITS)
+        assert _dependency_limit_violations(flags) == []
+
+
+@pytest.mark.parametrize("invariant", range(1, 10))
+def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invariant):
+    """每條全域掃描不變式都有獨立違反樣本，確保掃描器刪除任一檢查都會被差分選集抓到。"""
+    injected = KeyboardInterrupt("reverse sensitivity")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": []}
+    calls = []
+    captured = {}
+    outcome = {"raised": injected}
+    out_dir = tmp_path / f"out-{invariant}"
+    out_dir.mkdir()
+    if invariant == 1:
+        outcome["result"] = SimpleNamespace(verdict="ABORTED")
+    elif invariant == 2:
+        outcome["raised"] = SystemExit(7)
+    elif invariant == 3:
+        flags["fail_at_injection"] = True
+        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "INFRA_ERROR"}), encoding="utf-8")
+    elif invariant == 4:
+        key = ("safety", "token", 1, "r1-B/report")
+        events = [
+            {"seq": 1, "point": "p", "kind": "finding", "verdict": "FAIL", "_source_key": key},
+            {"seq": 2, "point": "p", "kind": "finding_backfill", "verdict": "FAIL", "_source_key": key},
+        ]
+        calls = [(1, "p", "finding", None, key), (2, "p", "finding_backfill", None, key)]
+        captured["state"] = SimpleNamespace(journal=SimpleNamespace(events=events))
+    elif invariant == 5:
+        (out_dir / "ab-report.json").write_text("{incomplete", encoding="utf-8")
+    elif invariant == 6:
+        flags["renamed_at_injection"] = False
+        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+    elif invariant == 7:
+        flags["instances"] = [object()]
+    elif invariant == 8:
+        flags["secured_at_injection"] = True
+        flags["report_attempts"] = {1}
+    elif invariant == 9:
+        flags["dependency_calls"] = [("run.output_inventory", None, None, 1),
+                                     ("run.output_inventory", None, None, 1)]
+    violations = _scan_violations(outcome, injected, flags, calls, captured, out_dir)
+    assert any(item.startswith(f"{invariant}:") for item in violations), violations
