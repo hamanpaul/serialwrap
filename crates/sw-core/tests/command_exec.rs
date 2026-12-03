@@ -3389,6 +3389,51 @@ fn bc22_daily_background_row(row: u16) {
     assert_eq!(state_of(&h), "READY");
 }
 
+fn bc22_daily_background_with_human_prompt_before_tx() {
+    let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let console = h.attach_pty_console("bc22-daily-background-human");
+    let tx_count = h.wal_tx_payloads().len();
+    console.push_input(b"echo HUMAN\n");
+    wait_tx(&h, b"echo HUMAN\n");
+    h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\nroot@t:/# ");
+
+    let command = "echo BACKGROUND";
+    let id = h.submit_with(command, |request| request.mode = "background".into());
+    wait_tx(&h, b"echo BACKGROUND\n");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "送出前已收的舊 prompt 不得完成 background command"
+    );
+    h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
+
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from("BACKGROUND"), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
+    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
+
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id.clone(),
+        from_chunk: 0,
+        limit: 20,
+    });
+    assert_eq!(tail["status"], PyValue::from("active"), "{tail:?}");
+    let PyValue::List(chunks) = &tail["chunks"] else {
+        panic!("background capture chunks 應為 list：{tail:?}");
+    };
+    let capture: String = chunks.iter().filter_map(PyValue::as_str).collect();
+    assert_eq!(capture, "echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
+    assert_eq!(
+        wal_tx_bytes_since(&h, tx_count),
+        b"echo HUMAN\necho BACKGROUND\n",
+        "背景完成判定不增加 TX"
+    );
+    assert_eq!(state_of(&h), "READY");
+}
+
 fn bc22_daily_stale_rx_row_144() {
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
@@ -3769,7 +3814,7 @@ fn bc22_daily_dispatch(row: u16) {
             i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue();
         }
         76 => i294_deferred_human_prompt_between_queued_commands_does_not_complete_next(),
-        77 => i294_background_uses_command_echo_boundary(),
+        77 => bc22_daily_background_with_human_prompt_before_tx(),
         78 => {
             i294_no_echo_without_pending_human_tx_uses_tail_prompt();
             i294_prompt_before_command_tx_is_outside_no_echo_window();
