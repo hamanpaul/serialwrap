@@ -31,6 +31,9 @@ enum ReadStep {
 struct ScriptedReader {
     steps: Receiver<ReadStep>,
     entered: Sender<()>,
+    /// 設為 true 時，下一次 `read` 進入後先停在 gate，放行後才取下一個腳本結果。
+    gate_armed: Arc<AtomicBool>,
+    gate: Receiver<()>,
 }
 
 struct SignalingWaker {
@@ -50,6 +53,11 @@ impl SerialReader for ScriptedReader {
         _timeout: Option<Duration>,
     ) -> Result<ReadOutcome, ReadError> {
         let _ = self.entered.try_send(());
+        if self.gate_armed.swap(false, Ordering::SeqCst) {
+            self.gate
+                .recv_timeout(Duration::from_secs(10))
+                .expect("測試放行停在 read 入口的 reader");
+        }
         match self.steps.recv().expect("測試提供下一個 reader outcome") {
             ReadStep::Bytes(bytes) => {
                 buf[..bytes.len()].copy_from_slice(&bytes);
@@ -64,6 +72,8 @@ impl SerialReader for ScriptedReader {
 struct ReaderRig {
     steps: Sender<ReadStep>,
     entered: Receiver<()>,
+    gate_armed: Arc<AtomicBool>,
+    gate_release: Sender<()>,
     sleep_requested: Receiver<Duration>,
     sleep_release: Sender<()>,
     data: Receiver<DataEvent>,
@@ -102,15 +112,30 @@ impl Clock for ControlledReaderClock {
 }
 
 fn reader_rig(harness: &CoreHarness) -> ReaderRig {
-    reader_rig_with_pre_mask_hook(harness, None)
+    reader_rig_with_options(harness, None, false)
 }
 
 fn reader_rig_with_pre_mask_hook(
     harness: &CoreHarness,
     before_mask: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> ReaderRig {
+    reader_rig_with_options(harness, before_mask, false)
+}
+
+/// 第一次 `read` 進入後就停在 gate 的 reader：測試可以在 reader 停住期間排入資料、推進時鐘。
+fn reader_rig_gated(harness: &CoreHarness) -> ReaderRig {
+    reader_rig_with_options(harness, None, true)
+}
+
+fn reader_rig_with_options(
+    harness: &CoreHarness,
+    before_mask: Option<Arc<dyn Fn() + Send + Sync>>,
+    gate_first_read: bool,
+) -> ReaderRig {
     let (steps, step_rx) = crossbeam_channel::unbounded();
     let (entered_tx, entered) = bounded(1);
+    let gate_armed = Arc::new(AtomicBool::new(gate_first_read));
+    let (gate_release, gate) = bounded(1);
     let (sleep_requested_tx, sleep_requested) = bounded(1);
     let (sleep_release, sleep_release_rx) = bounded(1);
     let (data_tx, data) = bounded(32);
@@ -119,6 +144,8 @@ fn reader_rig_with_pre_mask_hook(
     let reader = Box::new(ScriptedReader {
         steps: step_rx,
         entered: entered_tx,
+        gate_armed: Arc::clone(&gate_armed),
+        gate,
     });
     let context = ReaderCtx {
         com: "COM0".into(),
@@ -143,12 +170,35 @@ fn reader_rig_with_pre_mask_hook(
     ReaderRig {
         steps,
         entered,
+        gate_armed,
+        gate_release,
         sleep_requested,
         sleep_release,
         data,
         stop,
         worker: Some(worker),
     }
+}
+
+/// `r2f4_human_state_for_test()` 的回傳：`(input_open, writes_in_flight, rx_newlines_pending, prompt_seen)`。
+const WINDOW_CLOSED: (bool, usize, u32, bool) = (false, 0, 0, false);
+/// 輸入行尾已確認、等待結束邊界。
+const WINDOW_AWAIT_BOUNDARY: (bool, usize, u32, bool) = (false, 0, 1, false);
+const FIVE_SECONDS_NS: u64 = 5_000_000_000;
+
+/// 等 reader 進入下一次 read：此前交給它的結果已全部處理完。
+///
+/// `entered` 容量為 1、每次進入 read 送一筆；只在「上一筆已被取走」的位置使用，才不會拿到舊的通知。
+/// 非空資料不需要它：`next_rx` 收到的 DataEvent 是發布的最後一步，此時狀態、WAL、RxWindow 都已更新。
+fn wait_next_read(rig: &ReaderRig, what: &str) {
+    rig.entered
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// 內部 RxWindow 從 `from` 起的內容。
+fn rx_window(harness: &CoreHarness, from: u64) -> Vec<u8> {
+    harness.rx.text_from(from).into_bytes()
 }
 
 fn start(rig: &ReaderRig) {
@@ -225,19 +275,24 @@ fn rx_wal_payloads(harness: &CoreHarness) -> Vec<Vec<u8>> {
 #[test]
 fn r2f4_bc16_closed_window_bytes_are_plain() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     let mut rig = reader_rig(&harness);
     start(&rig);
     rig.steps
         .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
         .expect("送入 RX bytes");
     assert_eq!(next_rx(&rig), b"A\r\nP");
+    assert_eq!(rx_window(&harness, rx_start), b"A\r\nP");
     assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     stop(&mut rig);
 }
 
 #[test]
 fn r2f4_bc16_reader_timeout_before_deadline_keeps_window() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now + 1));
     let (hook, idle) = idle_observer();
@@ -249,18 +304,28 @@ fn r2f4_bc16_reader_timeout_before_deadline_keeps_window() {
         .expect("送入 timeout");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("reader 已處理 D 前 TimedOut");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(harness.rx.total_bytes(), 0, "讀空不產生 RX");
     rig.steps
         .send(ReadStep::Bytes(b"abc".to_vec()))
         .expect("送入 secret bytes");
     assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(rx_window(&harness, rx_start), b"***");
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
     stop(&mut rig);
 }
 
 #[test]
 fn r2f4_bc16_reader_deadline_timeout_releases_following_data() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now));
     let (hook, idle) = idle_observer();
@@ -274,15 +339,21 @@ fn r2f4_bc16_reader_deadline_timeout_releases_following_data() {
         .expect("reader 已處理 D 的 TimedOut");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
-        (false, 0, 0, false),
+        WINDOW_CLOSED,
         "D 時有效讀空必須先結算窗口"
     );
     assert_eq!(harness.rx.total_bytes(), 0);
     assert!(rx_wal_payloads(&harness).is_empty());
+    assert!(
+        rx_window(&harness, rx_start).is_empty(),
+        "讀空結算不寫入 RxWindow"
+    );
+    assert!(rig.data.try_recv().is_err(), "讀空結算不發布 RX event");
     rig.steps
         .send(ReadStep::Bytes(b"A\r\nP".to_vec()))
         .expect("送入下一段 RX");
     assert_eq!(next_rx(&rig), b"A\r\nP");
+    assert_eq!(rx_window(&harness, rx_start), b"A\r\nP");
     assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
     stop(&mut rig);
 }
@@ -290,6 +361,7 @@ fn r2f4_bc16_reader_deadline_timeout_releases_following_data() {
 #[test]
 fn r2f4_bc16_late_echo_after_deadline_idle_is_plain() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now));
     let (hook, idle) = idle_observer();
@@ -301,11 +373,12 @@ fn r2f4_bc16_late_echo_after_deadline_idle_is_plain() {
         .expect("送入 D 後有效空讀");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("窗口在有效空讀事件結算");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     rig.steps
         .send(ReadStep::Bytes(b"abc\r\n".to_vec()))
         .expect("窗口結束後送入晚到 echo");
     assert_eq!(next_rx(&rig), b"abc\r\n");
+    assert_eq!(rx_window(&harness, rx_start), b"abc\r\n");
     assert_eq!(rx_wal_payloads(&harness), [b"abc\r\n".to_vec()]);
     stop(&mut rig);
 }
@@ -313,6 +386,7 @@ fn r2f4_bc16_late_echo_after_deadline_idle_is_plain() {
 #[test]
 fn r2f4_bc16_reader_data_zero_releases_without_rx() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now));
     harness.clock.advance(Duration::from_nanos(1));
@@ -344,6 +418,7 @@ fn r2f4_bc16_reader_data_zero_releases_without_rx() {
         .expect("送入下一段 RX");
     assert_eq!(next_rx(&rig), b"A\r\nP");
     assert_eq!(harness.rx.total_bytes(), 4);
+    assert_eq!(rx_window(&harness, rx_start), b"A\r\nP");
     assert_eq!(rx_wal_payloads(&harness), [b"A\r\nP".to_vec()]);
     stop(&mut rig);
 }
@@ -361,12 +436,10 @@ fn r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule() {
             harness.clock.advance(Duration::from_nanos(1));
         }
         let (wake_tx, wake_rx) = bounded(1);
-        harness
-            .rx
-            .r2f4_install_reader_drain_for_test(
-                1,
-                Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
-            );
+        harness.rx.r2f4_install_reader_drain_for_test(
+            1,
+            Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
+        );
         let mut rig = reader_rig(&harness);
         start(&rig);
 
@@ -412,19 +485,40 @@ fn r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule() {
 #[test]
 fn r2f4_bc16_buffered_echo_after_deadline_is_masked() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
-    let deadline = now + 5_000_000_000;
+    let deadline = now + FIVE_SECONDS_NS;
     set_window(&harness, Some(deadline));
-    let mut rig = reader_rig(&harness);
-    start(&rig); // 正式 reader 已進入 read，尚未收到任何 bytes。
-    harness.clock.advance(Duration::from_secs(6));
-    // 維持相同的絕對 deadline；test-fakes 相容舊 Instant 實作時將已到期狀態轉成過去。
-    set_window(&harness, Some(deadline));
+    let mut rig = reader_rig_gated(&harness);
+    start(&rig); // 正式 reader 已進入 read 並停在 gate，尚未取得任何結果。
+
+    // D 之前把 echo 排入輸入；reader 停在 gate，取不到它，也不會取得任何讀空結果。
+    assert!(harness.clock.mono_ns() < deadline, "排入時尚未到 D");
     rig.steps
         .send(ReadStep::Bytes(b"abc\r\nP".to_vec()))
-        .expect("釋放排隊 echo");
+        .expect("D 前排入 echo");
+    assert_eq!(rig.steps.len(), 1, "echo 排在輸入佇列，reader 尚未讀取");
+    assert_eq!(harness.rx.total_bytes(), 0);
+
+    // 時鐘推到 D+6s，窗口狀態不因時間本身改變；之後才放行 reader。
+    harness
+        .clock
+        .advance(Duration::from_nanos(FIVE_SECONDS_NS) + Duration::from_secs(6));
+    assert_eq!(harness.clock.mono_ns(), deadline + 6_000_000_000);
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(rig.steps.len(), 1, "放行前 echo 仍在佇列");
+    rig.gate_release.send(()).expect("放行 reader");
+
     assert_eq!(next_rx(&rig), b"***\r\nP");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert!(
+        !rig.gate_armed.load(Ordering::SeqCst),
+        "reader 確實經過 gate 才讀到資料"
+    );
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
+    assert_eq!(rx_window(&harness, rx_start), b"***\r\nP");
     assert_eq!(rx_wal_payloads(&harness), [b"***\r\nP".to_vec()]);
     stop(&mut rig);
 }
@@ -432,8 +526,9 @@ fn r2f4_bc16_buffered_echo_after_deadline_is_masked() {
 #[test]
 fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
-    let deadline = now + 5_000_000_000;
+    let deadline = now + FIVE_SECONDS_NS;
     set_window(&harness, Some(deadline));
     let (entered_tx, entered_rx) = bounded(1);
     let (release_tx, release_rx) = bounded(1);
@@ -451,12 +546,17 @@ fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
     entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("資料已 read-return 且停在遮罩前");
+    assert!(harness.clock.mono_ns() < deadline, "read 返回時尚未到 D");
     harness.clock.advance(Duration::from_secs(6));
-    set_window(&harness, Some(deadline));
+    assert!(harness.clock.mono_ns() > deadline, "遮罩前已越過 D");
     release_tx.send(()).expect("釋放遮罩前 barrier");
 
     assert_eq!(next_rx(&rig), b"***");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(rx_window(&harness, rx_start), b"***");
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
     stop(&mut rig);
 }
@@ -464,6 +564,7 @@ fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
 #[test]
 fn r2f4_bc16_reader_nonempty_after_deadline_stays_masked() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now));
     harness.clock.advance(Duration::from_nanos(1));
@@ -473,6 +574,12 @@ fn r2f4_bc16_reader_nonempty_after_deadline_stays_masked() {
         .send(ReadStep::Bytes(b"Access granted".to_vec()))
         .expect("送入 deadline 後非空資料");
     assert_eq!(next_rx(&rig), b"**************");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "非空資料本身不結束窗口"
+    );
+    assert_eq!(rx_window(&harness, rx_start), b"**************");
     assert_eq!(rx_wal_payloads(&harness), [b"**************".to_vec()]);
     stop(&mut rig);
 }
@@ -480,6 +587,7 @@ fn r2f4_bc16_reader_nonempty_after_deadline_stays_masked() {
 #[test]
 fn r2f4_bc16_reader_woken_does_not_settle() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     set_window(&harness, Some(now));
     harness.clock.advance(Duration::from_nanos(1));
@@ -491,11 +599,17 @@ fn r2f4_bc16_reader_woken_does_not_settle() {
     rig.entered
         .recv_timeout(Duration::from_secs(5))
         .expect("Woken 後主 reader 回到下一次 read，且未結算窗口");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
     rig.steps
         .send(ReadStep::Bytes(b"abc\r\nP".to_vec()))
         .expect("Woken 後送入積壓 RX");
     assert_eq!(next_rx(&rig), b"***\r\nP");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
+    assert_eq!(rx_window(&harness, rx_start), b"***\r\nP");
     assert_eq!(rx_wal_payloads(&harness), [b"***\r\nP".to_vec()]);
     stop(&mut rig);
 }
@@ -503,28 +617,40 @@ fn r2f4_bc16_reader_woken_does_not_settle() {
 #[test]
 fn r2f4_bc16_open_input_idle_does_not_release() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
     harness
         .rx
         .r2f4_set_human_window_for_test(now, None, true, 0);
     let mut rig = reader_rig(&harness);
     start(&rig);
+
+    // 先推進 60 秒，再讓 reader 取得空讀：時間與讀空都不結束尚未確認行尾的輸入。
+    harness.clock.advance(Duration::from_secs(60));
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::Data(0)))
         .expect("送入 input-open Data(0)");
     assert_eq!(
         rig.sleep_requested
             .recv_timeout(Duration::from_secs(5))
-            .expect("Data(0) 觸發既有 idle sleep"),
+            .expect("Data(0) 已處理並進入既有 idle sleep"),
         Duration::from_millis(200)
     );
-    harness.clock.advance(Duration::from_secs(60));
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
+    assert_eq!(harness.rx.total_bytes(), 0);
     rig.sleep_release.send(()).expect("釋放 reader sleep");
+    wait_next_read(&rig, "Data(0) 之後 reader 進入下一次 read");
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("送入 input-open TimedOut");
+    wait_next_read(&rig, "TimedOut 之後 reader 進入下一次 read");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
     rig.steps
         .send(ReadStep::Bytes(b"abc".to_vec()))
         .expect("送入尚未確認行尾的資料");
     assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
+    assert_eq!(rx_window(&harness, rx_start), b"***");
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
     stop(&mut rig);
 }
@@ -549,10 +675,29 @@ fn r2f4_bc16_early_prompt_survives_idle_and_clock_advance() {
         "prompt 原文只留在內部 RxWindow"
     );
 
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (true, 1, 0, true),
+        "writer 未回報：InputOpen、prompt 已辨識"
+    );
     harness.clock.advance(Duration::from_secs(60));
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("writer 回報前送入 idle outcome");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 writer 回報前的讀空");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (true, 1, 0, true),
+        "時鐘前進與讀空都不結束輸入保護，也不撤回 prompt 證據"
+    );
+    assert_eq!(
+        harness.rx.text_from(rx_start).as_bytes(),
+        b"***\r\nroot@t:/# ",
+        "讀空不重播、不改寫內部 RxWindow"
+    );
     rig.steps
         .send(ReadStep::Bytes(b"NEXT-PLAIN".to_vec()))
         .expect("確認 idle 不撤回已發布的 prompt 證據");
@@ -572,8 +717,9 @@ fn r2f4_bc16_early_prompt_survives_idle_and_clock_advance() {
 #[test]
 fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
     let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
     let now = harness.clock.mono_ns();
-    set_window(&harness, Some(now + 5_000_000_000));
+    set_window(&harness, Some(now + FIVE_SECONDS_NS));
     let mut rig = reader_rig(&harness);
     start(&rig);
 
@@ -586,6 +732,11 @@ fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
             .expect("送入持續 RX chunk");
         assert_eq!(next_rx(&rig), vec![b'*'; len]);
         total += len;
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            WINDOW_AWAIT_BOUNDARY,
+            "第 {index} 段之後窗口仍等待邊界"
+        );
         if index != 8 {
             rig.entered
                 .recv_timeout(Duration::from_secs(5))
@@ -594,7 +745,13 @@ fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
         harness.clock.advance(Duration::from_secs(4));
     }
     assert_eq!(total, 70 * 1024);
+    assert_eq!(
+        harness.clock.mono_ns(),
+        now + 36_000_000_000,
+        "連續資料期間時鐘累進 36 秒（越過 D 與 30 秒）"
+    );
     assert_eq!(rx_wal_payloads(&harness).concat(), vec![b'*'; 70 * 1024]);
+    assert_eq!(rx_window(&harness, rx_start), vec![b'*'; 70 * 1024]);
 
     let (hook, idle) = idle_observer();
     harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
@@ -612,7 +769,11 @@ fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
         rx_wal_payloads(&harness).concat(),
         [vec![b'*'; 70 * 1024], b"A".to_vec()].concat()
     );
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(
+        rx_window(&harness, rx_start),
+        [vec![b'*'; 70 * 1024], b"A".to_vec()].concat()
+    );
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     stop(&mut rig);
 }
 
@@ -693,6 +854,11 @@ fn r2f4_bc16_terminal_outcomes_do_not_settle_idle() {
             .expect("EOF 路徑保留既有 IO poll sleep"),
         Duration::from_millis(200)
     );
+    assert_eq!(
+        eof_harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "EOF 已處理、reader 尚未結束：EOF 不當成讀空結算，窗口仍待結算"
+    );
     eof_rig.stop.store(true, Ordering::Release);
     eof_rig.sleep_release.send(()).expect("釋放注入時鐘 sleep");
     let eof_exit = eof_rig
@@ -769,12 +935,10 @@ fn r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline() {
     let deadline = now;
     set_resync_window(&harness, deadline);
     let (wake_tx, wake_rx) = bounded(1);
-    harness
-        .rx
-        .r2f4_install_reader_drain_for_test(
-            1,
-            Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
-        );
+    harness.rx.r2f4_install_reader_drain_for_test(
+        1,
+        Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
+    );
     let mut rig = reader_rig(&harness);
     start(&rig);
 
@@ -836,11 +1000,16 @@ fn r2f4_bc16_wall_forward_jump_before_deadline_keeps_mask() {
         .expect("wall 前跳、mono=D−1ns 時回傳有效空結果");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("reader 處理 wall 前跳後的 D−1ns 空結果");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(harness.rx.total_bytes(), 0, "讀空不產生 RX");
     rig.steps
         .send(ReadStep::Bytes(b"abc".to_vec()))
         .expect("wall 前跳後、mono 未到 D 的資料仍須遮罩");
     assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.text_from(0).as_bytes(), b"***");
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
     stop(&mut rig);
 }
@@ -866,11 +1035,16 @@ fn r2f4_bc16_wall_backward_jump_before_deadline_keeps_mask() {
         .expect("wall 倒退、mono=D−1ns 時回傳有效空結果");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("reader 處理 wall 倒退後的 D−1ns 空結果");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+    assert_eq!(harness.rx.total_bytes(), 0, "讀空不產生 RX");
     rig.steps
         .send(ReadStep::Bytes(b"abc".to_vec()))
         .expect("wall 倒退後、mono 未到 D 的資料仍須遮罩");
     assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.text_from(0).as_bytes(), b"***");
     assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
     stop(&mut rig);
 }
@@ -896,12 +1070,14 @@ fn r2f4_bc16_wall_forward_jump_at_deadline_allows_idle_settlement() {
         .expect("wall 前跳、mono=D 時回傳有效空結果");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("reader 在 mono=D 結算 wall 前跳後的空結果");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
+    assert_eq!(harness.rx.total_bytes(), 0, "讀空不產生 RX");
     rig.steps
         .send(ReadStep::Bytes(b"A".to_vec()))
         .expect("wall 前跳後、mono 已到 D 的下一段資料為明文");
     assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(harness.rx.text_from(0).as_bytes(), b"A");
     assert_eq!(rx_wal_payloads(&harness), [b"A".to_vec()]);
     stop(&mut rig);
 }
@@ -927,12 +1103,14 @@ fn r2f4_bc16_wall_backward_jump_at_deadline_allows_idle_settlement() {
         .expect("wall 倒退、mono=D 時回傳有效空結果");
     idle.recv_timeout(Duration::from_secs(5))
         .expect("reader 在 mono=D 結算 wall 倒退後的空結果");
-    assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
+    assert_eq!(harness.rx.total_bytes(), 0, "讀空不產生 RX");
     rig.steps
         .send(ReadStep::Bytes(b"A".to_vec()))
         .expect("wall 倒退後、mono 已到 D 的下一段資料為明文");
     assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(harness.rx.text_from(0).as_bytes(), b"A");
     assert_eq!(rx_wal_payloads(&harness), [b"A".to_vec()]);
     stop(&mut rig);
 }
@@ -961,9 +1139,7 @@ fn r2f4_bc16_reader_idle_settles_unmatched_prompt_candidate_without_republicatio
     assert_eq!(rx_wal_payloads(&harness), [b"\r*********".to_vec()]);
 
     let finish_now = harness.clock.mono_ns();
-    harness
-        .rx
-        .r2f4_finish_human_line_for_test(finish_now);
+    harness.rx.r2f4_finish_human_line_for_test(finish_now);
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
     harness.clock.advance(Duration::from_secs(6));
     let (hook, idle) = idle_observer();
@@ -1042,5 +1218,385 @@ fn r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix() {
         rx_wal_payloads(&harness),
         [b"***".to_vec(), b"***".to_vec()]
     );
+    stop(&mut rig);
+}
+
+/// 以零期限 drain request 驅動 reader：先喚醒主 reader，再依序餵給 drain 迴圈 `outcomes`。
+/// 回傳 drain 是否成功完成。
+fn run_drain(
+    harness: &CoreHarness,
+    rig: &ReaderRig,
+    wake_rx: &Receiver<()>,
+    outcomes: Vec<ReadStep>,
+) -> bool {
+    let (done_tx, done_rx) = bounded(1);
+    let rx_for_request = Arc::clone(&harness.rx);
+    let request = thread::spawn(move || {
+        let drained = rx_for_request.r2f4_request_reader_drain_for_test(1, false);
+        done_tx.send(drained).expect("回傳 drain 結果");
+    });
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("drain request 已排入並喚醒 reader");
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::Woken))
+        .expect("喚醒主 reader 以接收 drain request");
+    for outcome in outcomes {
+        rig.steps.send(outcome).expect("送入 drain 迴圈的讀取結果");
+    }
+    let drained = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader 回覆 drain request");
+    request.join().expect("drain request thread 正常結束");
+    drained
+}
+
+fn install_drain(harness: &CoreHarness) -> Receiver<()> {
+    let (wake_tx, wake_rx) = bounded(1);
+    harness.rx.r2f4_install_reader_drain_for_test(
+        1,
+        Arc::new(SignalingWaker { wake: wake_tx }) as Arc<dyn IoWaker>,
+    );
+    wake_rx
+}
+
+/// C02b：前一行的門檻已過、下一筆 secret 寫出仍在途（InputOpen）。時間與讀空都不得結算前一行留下的保護。
+#[test]
+fn r2f4_bc16_open_input_with_expired_deadline_ignores_idle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    let now = harness.clock.mono_ns();
+    // 前一行已確認行尾（待遮一行、門檻 D=now），下一筆輸入的寫出尚未回報。
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(now, Some(now), true, 1);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 1, false));
+    harness.clock.advance(Duration::from_secs(60));
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let wake_rx = install_drain(&harness);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    // 主 reader 的 TimedOut。
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("送入 InputOpen 期間、門檻已過的 TimedOut");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 TimedOut");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (true, 1, 1, false),
+        "寫出在途時，門檻已過的讀空不結算窗口"
+    );
+
+    // 零期限 drain 的 Data(0)：同一判準。
+    assert!(run_drain(
+        &harness,
+        &rig,
+        &wake_rx,
+        vec![ReadStep::Outcome(ReadOutcome::Data(0))]
+    ));
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        (true, 1, 1, false),
+        "寫出在途時，drain 的讀空也不結算窗口"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+
+    rig.steps
+        .send(ReadStep::Bytes(b"abc".to_vec()))
+        .expect("送入仍受保護的資料");
+    assert_eq!(next_rx(&rig), b"***");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 1, false));
+    assert_eq!(rx_window(&harness, rx_start), b"***");
+    assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec()]);
+    stop(&mut rig);
+}
+
+/// C03a～C03e：門檻前，正式 reader 讀到的 RX 行尾結束窗口；CR／LF 原樣保留，CRLF 只算一個行尾。
+#[test]
+fn r2f4_bc16_reader_newline_ends_window_before_deadline() {
+    type Step = (&'static [u8], &'static [u8], (bool, usize, u32, bool));
+    let cases: Vec<(&str, u32, Vec<Step>)> = vec![
+        ("C03a CR", 1, vec![(b"abc\r", b"***\r", WINDOW_CLOSED)]),
+        ("C03b LF", 1, vec![(b"abc\n", b"***\n", WINDOW_CLOSED)]),
+        (
+            "C03c 同一 read 的 CRLF",
+            1,
+            vec![(b"abc\r\nP", b"***\r\nP", WINDOW_CLOSED)],
+        ),
+        (
+            "C03d 跨 read 的 CRLF",
+            1,
+            vec![
+                (b"abc\r", b"***\r", WINDOW_CLOSED),
+                (b"\nP", b"\nP", WINDOW_CLOSED),
+            ],
+        ),
+        (
+            // 待遮兩行時才看得出 LF 有沒有被多算一行：若 `\r` 之後跨 read 的 `\n` 又消耗一行，first 會變明文。
+            "C03e 待遮兩行、CRLF 都跨 read",
+            2,
+            vec![
+                (b"abc\r", b"***\r", WINDOW_AWAIT_BOUNDARY),
+                (b"\nfirst\r", b"\n*****\r", WINDOW_CLOSED),
+                (b"\nsecond\r\n", b"\nsecond\r\n", WINDOW_CLOSED),
+            ],
+        ),
+    ];
+    for (label, pending, steps) in cases {
+        let harness = CoreHarness::new(SHELL_PROFILE);
+        let rx_start = harness.rx.snapshot_len();
+        let now = harness.clock.mono_ns();
+        harness
+            .rx
+            .r2f4_set_human_window_for_test(now, Some(now + FIVE_SECONDS_NS), false, pending);
+        let mut rig = reader_rig(&harness);
+        start(&rig);
+        let mut expected_all: Vec<Vec<u8>> = Vec::new();
+        for (index, (raw, expected, state)) in steps.iter().enumerate() {
+            rig.steps
+                .send(ReadStep::Bytes(raw.to_vec()))
+                .expect("送入 RX");
+            assert_eq!(
+                next_rx(&rig),
+                *expected,
+                "{label} 第 {index} 段的外部 bytes"
+            );
+            assert_eq!(
+                harness.rx.r2f4_human_state_for_test(),
+                *state,
+                "{label} 第 {index} 段之後的窗口狀態"
+            );
+            expected_all.push(expected.to_vec());
+        }
+        assert_eq!(harness.clock.mono_ns(), now, "{label} 全程在門檻之前");
+        assert_eq!(
+            rx_window(&harness, rx_start),
+            expected_all.concat(),
+            "{label} 的內部 RxWindow"
+        );
+        assert_eq!(
+            rx_wal_payloads(&harness),
+            expected_all,
+            "{label} 的 WAL RX 逐筆"
+        );
+        stop(&mut rig);
+    }
+}
+
+/// C10b／C19e：零期限 drain 迴圈遇到 Woken 與 EOF 都不算讀空，不結算已過門檻的窗口。
+#[test]
+fn r2f4_bc16_drain_woken_and_eof_do_not_settle_idle() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    let now = harness.clock.mono_ns();
+    set_window(&harness, Some(now));
+    harness.clock.advance(Duration::from_nanos(1));
+    let wake_rx = install_drain(&harness);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    // drain 迴圈：Woken（繼續讀）→ EOF（結束 drain）。
+    assert!(
+        run_drain(
+            &harness,
+            &rig,
+            &wake_rx,
+            vec![
+                ReadStep::Outcome(ReadOutcome::Woken),
+                ReadStep::Outcome(ReadOutcome::Eof),
+            ]
+        ),
+        "EOF 結束 drain 並回報完成"
+    );
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "drain 的 Woken 與 EOF 都不是讀空證據"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+
+    // drain 迴圈：Woken → 積壓資料 → TimedOut。資料先遮罩並由行尾結束窗口。
+    assert!(run_drain(
+        &harness,
+        &rig,
+        &wake_rx,
+        vec![
+            ReadStep::Outcome(ReadOutcome::Woken),
+            ReadStep::Bytes(b"abc\r\nP".to_vec()),
+            ReadStep::Outcome(ReadOutcome::TimedOut),
+        ]
+    ));
+    assert_eq!(next_rx(&rig), b"***\r\nP");
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
+    assert_eq!(rx_window(&harness, rx_start), b"***\r\nP");
+    assert_eq!(rx_wal_payloads(&harness), [b"***\r\nP".to_vec()]);
+    stop(&mut rig);
+}
+
+/// C11c：零期限 drain 在門檻前讀空，與主 reader 相同，不結算窗口；到門檻後的 drain 讀空才結算。
+#[test]
+fn r2f4_bc16_zero_timeout_drain_before_deadline_keeps_window() {
+    for label in ["TimedOut", "Data(0)"] {
+        let outcome = || {
+            if label == "TimedOut" {
+                ReadOutcome::TimedOut
+            } else {
+                ReadOutcome::Data(0)
+            }
+        };
+        let harness = CoreHarness::new(SHELL_PROFILE);
+        let rx_start = harness.rx.snapshot_len();
+        let now = harness.clock.mono_ns();
+        set_window(&harness, Some(now + 1)); // 現在是 D−1ns
+        let wake_rx = install_drain(&harness);
+        let mut rig = reader_rig(&harness);
+        start(&rig);
+
+        assert!(run_drain(
+            &harness,
+            &rig,
+            &wake_rx,
+            vec![ReadStep::Outcome(outcome())]
+        ));
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            WINDOW_AWAIT_BOUNDARY,
+            "drain {label} 在 D−1ns 不結算窗口"
+        );
+        assert_eq!(harness.rx.total_bytes(), 0);
+
+        rig.steps
+            .send(ReadStep::Bytes(b"abc".to_vec()))
+            .expect("門檻前的資料仍須遮罩");
+        assert_eq!(next_rx(&rig), b"***", "drain {label} 之後窗口仍有效");
+
+        // 同一個窗口到 D 之後，drain 的讀空才結算。
+        harness.clock.advance(Duration::from_nanos(1));
+        assert!(run_drain(
+            &harness,
+            &rig,
+            &wake_rx,
+            vec![ReadStep::Outcome(outcome())]
+        ));
+        assert_eq!(
+            harness.rx.r2f4_human_state_for_test(),
+            WINDOW_CLOSED,
+            "drain {label} 在 D 結算窗口"
+        );
+        rig.steps
+            .send(ReadStep::Bytes(b"A".to_vec()))
+            .expect("結算後的資料為明文");
+        assert_eq!(next_rx(&rig), b"A");
+        assert_eq!(rx_window(&harness, rx_start), b"***A");
+        assert_eq!(rx_wal_payloads(&harness), [b"***".to_vec(), b"A".to_vec()]);
+        stop(&mut rig);
+    }
+}
+
+/// C05e：門檻由「確認輸入行尾」的時刻起算，數值是 5 秒。正式的行尾完成函式設定門檻後，
+/// D−1ns 的讀空不結算、D 的讀空結算；窗口開啟到行尾確認之間經過的時間不算在內。
+#[test]
+fn r2f4_bc16_finished_line_sets_five_second_idle_threshold() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    let opened = harness.clock.mono_ns();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(opened, None, true, 0);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
+
+    // 寫出花了 3 秒才確認行尾；門檻從確認當下起算。
+    harness.clock.advance(Duration::from_secs(3));
+    let finished = harness.clock.mono_ns();
+    harness.rx.r2f4_finish_human_line_for_test(finished);
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY
+    );
+
+    let (hook, idle) = idle_observer();
+    harness.rx.r2f4_set_idle_read_hook_for_test(Some(hook));
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    harness
+        .clock
+        .advance(Duration::from_nanos(FIVE_SECONDS_NS - 1));
+    assert_eq!(harness.clock.mono_ns(), finished + FIVE_SECONDS_NS - 1);
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("行尾確認後 5s−1ns 的讀空");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 5s−1ns 的讀空");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_AWAIT_BOUNDARY,
+        "行尾確認後 5s−1ns 的讀空不結算"
+    );
+
+    harness.clock.advance(Duration::from_nanos(1));
+    rig.steps
+        .send(ReadStep::Outcome(ReadOutcome::TimedOut))
+        .expect("行尾確認後剛好 5s 的讀空");
+    idle.recv_timeout(Duration::from_secs(5))
+        .expect("reader 已處理 5s 的讀空");
+    assert_eq!(
+        harness.rx.r2f4_human_state_for_test(),
+        WINDOW_CLOSED,
+        "行尾確認後剛好 5s 的讀空結算窗口"
+    );
+    assert_eq!(harness.rx.total_bytes(), 0);
+    assert!(rx_wal_payloads(&harness).is_empty());
+
+    rig.steps
+        .send(ReadStep::Bytes(b"A".to_vec()))
+        .expect("結算後的資料為明文");
+    assert_eq!(next_rx(&rig), b"A");
+    assert_eq!(rx_window(&harness, rx_start), b"A");
+    stop(&mut rig);
+}
+
+/// 不變式 14：窗口延長時，reader 保留的未決 prompt 候選不隨 RX 長度累積。
+/// InputOpen 期間早到行尾之後接 70 KiB 不成 prompt 的資料：外部逐 byte 遮罩，內部 RxWindow 也以遮罩追上，
+/// 不會把整段 RX 留在候選緩衝裡。
+#[test]
+fn r2f4_bc16_unmatched_prompt_candidate_storage_is_bounded() {
+    let harness = CoreHarness::new(SHELL_PROFILE);
+    let rx_start = harness.rx.snapshot_len();
+    harness
+        .rx
+        .r2f4_set_human_window_for_test(harness.clock.mono_ns(), None, true, 0);
+    let mut rig = reader_rig(&harness);
+    start(&rig);
+
+    rig.steps
+        .send(ReadStep::Bytes(b"\r".to_vec()))
+        .expect("InputOpen 期間的早到行尾");
+    assert_eq!(next_rx(&rig), b"\r");
+    assert_eq!(rx_window(&harness, rx_start), b"\r");
+
+    let mut expected = b"\r".to_vec();
+    for index in 0..9 {
+        let len = if index == 8 { 6_144 } else { 8_192 };
+        rig.steps
+            .send(ReadStep::Bytes(vec![b'Z'; len]))
+            .expect("送入不成 prompt 的連續資料");
+        assert_eq!(next_rx(&rig), vec![b'*'; len]);
+        expected.extend(std::iter::repeat(b'*').take(len));
+        assert_eq!(
+            rx_window(&harness, rx_start),
+            expected,
+            "第 {index} 段之後，內部 RxWindow 已以遮罩追上，候選緩衝沒有留住整段 RX"
+        );
+    }
+    assert_eq!(expected.len(), 1 + 70 * 1024);
+    assert_eq!(rx_wal_payloads(&harness).concat(), expected);
+    assert_eq!(harness.rx.r2f4_human_state_for_test(), (true, 1, 0, false));
     stop(&mut rig);
 }
