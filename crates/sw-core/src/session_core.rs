@@ -706,6 +706,8 @@ pub struct SessionCore {
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
     queue: SessionQueue,
+    /// Recover 屏障遮蔽 file transfer 終止時，暫存當時佇列命令的 SESSION_BUSY 結算資格。
+    deferred_file_transfer_rejections: HashSet<String>,
     foreground: Option<OpGrant>,
     /// 與前景並行的 READY recover（審查 F25）：不是 Python 的前景 operation，不佔前景槽；
     /// epoch 結束時清空，遲到的完成事件以 stale 回覆。
@@ -1113,6 +1115,7 @@ impl SessionCore {
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
+            deferred_file_transfer_rejections: HashSet::new(),
             foreground: None,
             side_ops: HashMap::new(),
             queue_registered: false,
@@ -8294,6 +8297,10 @@ impl SessionCore {
             self.flush_shutdown_queue();
             return effects;
         }
+        // DF-21／OD-37：有效的 READY Recover 在途時先保留佇列，避免其他前景操作提前結算它。
+        if self.ready_recover_queue_barrier_active() {
+            return effects;
+        }
         // P8 Task 6（審查 P8X-7af8adc-1）：file transfer 占用前景槽時照常出列並以 SESSION_BUSY 結束，不延後。
         if self.state == SessionState::Ready && self.file_transfer_in_foreground() {
             self.reject_queued_during_file_transfer(now);
@@ -8474,6 +8481,14 @@ impl SessionCore {
             });
             return effects;
         }
+    }
+
+    /// 有效 READY Recover 會延後 start_next，避免佇列命令搶在 Recover 結算前送出。
+    fn ready_recover_queue_barrier_active(&self) -> bool {
+        self.state == SessionState::Ready
+            && self.pending_ops.iter().any(|(op_id, op)| {
+                matches!(op, PendingOp::Recover { .. }) && self.recover_side_op_may_submit(*op_id)
+            })
     }
 
     /// 停在 `replay_parked` 的命令已被其他路徑終結（cancel 等）時不再送出。
@@ -9036,6 +9051,9 @@ impl SessionCore {
             Some(PendingOp::FileTransfer { reply, admission }) => {
                 // Python `finally`：resume human → `_finish_foreground_operation`（admission 開、回放）後才回應。
                 let result = self.file_transfer_result(outcome, now);
+                if self.ready_recover_queue_barrier_active() {
+                    self.preserve_queued_file_transfer_rejections();
+                }
                 self.command_fg_finish(&mut effects);
                 if self
                     .human
@@ -9345,6 +9363,7 @@ impl SessionCore {
     /// `_on_command_flush`／`_on_detached` 的佇列終結（FLUSHED_BY_RECOVERY）。
     fn flush_queue(&mut self) {
         let _ = self.queue.drain_all();
+        self.deferred_file_transfer_rejections.clear();
         self.abort_parked_command();
         self.deps
             .registry
@@ -9534,7 +9553,12 @@ impl SessionCore {
                 self.start_force_recover(reply, ForceKind::AfterPromptTimeout, now)
             }
             OpOutcome::CommandResult(result) => vec![Effect::Reply(reply, Ok(result))],
-            OpOutcome::Error(error) => vec![Effect::Reply(reply, Err(error))],
+            OpOutcome::Error(error) => {
+                if !self.ready_recover_queue_barrier_active() {
+                    self.reject_deferred_file_transfer_commands(now);
+                }
+                vec![Effect::Reply(reply, Err(error))]
+            }
             _ => vec![Effect::Reply(reply, Ok(prompt_timeout_none()))],
         }
     }

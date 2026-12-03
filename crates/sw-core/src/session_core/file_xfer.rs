@@ -81,7 +81,37 @@ impl SessionCore {
     /// `execute_command` 結束命令——execute-time gate 與 recovering 照舊先判；interactive 模式在 lease refresh 前、
     /// 其餘在 lease 判定後（`_begin_foreground_operation_locked`）回 `SESSION_BUSY`＋selector。命令零 TX、不延後執行。
     pub(super) fn reject_queued_during_file_transfer(&mut self, now: Mono) {
-        while let Some(command) = self.queue.pop() {
+        self.reject_queued_during_file_transfer_matching(now, None);
+    }
+
+    /// Recover 屏障曾延後 file transfer 的佇列拒絕時，只結算傳輸完成前已排隊的命令。
+    pub(super) fn reject_deferred_file_transfer_commands(&mut self, now: Mono) {
+        let cmd_ids = std::mem::take(&mut self.deferred_file_transfer_rejections);
+        if !cmd_ids.is_empty() {
+            self.reject_queued_during_file_transfer_matching(now, Some(&cmd_ids));
+        }
+    }
+
+    /// Recover 屏障優先於 file-transfer 忙碌檢查，因此保留傳輸完成當下的佇列資格。
+    pub(super) fn preserve_queued_file_transfer_rejections(&mut self) {
+        for command in self.queue.drain_all() {
+            self.deferred_file_transfer_rejections
+                .insert(command.cmd_id.clone());
+            self.queue.push(command, &self.deps.registry);
+        }
+    }
+
+    fn reject_queued_during_file_transfer_matching(
+        &mut self,
+        now: Mono,
+        only: Option<&std::collections::HashSet<String>>,
+    ) {
+        let queued = self.queue.drain_all();
+        for command in queued {
+            if only.is_some_and(|cmd_ids| !cmd_ids.contains(&command.cmd_id)) {
+                self.queue.push(command, &self.deps.registry);
+                continue;
+            }
             if matches!(
                 self.deps.registry.mark_running(&command.cmd_id, &self.wall_iso()),
                 RunDecision::Skip
