@@ -157,7 +157,7 @@ class RunState:
 | 側別開始時間／發布 `record_side` 觀測 | G 穿越 helper | `INFRA_ERROR/SUITE_INFRA_ERROR`；round_abort | block_sides；已拿到的 instance／findings 不遺失 | D（保留舊出口）；I:8/9/10 |
 | 側別 `verify_frozen` | V 非空，或 G/H | `INFRA_ERROR/MANIFEST_DRIFT`；不套全域前綴分類 | block_sides；尚未建 instance 無需 release | P51、C6:8、I:10 |
 | 側前 bundle/runtime tree | V 漂移，或 G/H | `INFRA_ERROR/MANIFEST_DRIFT` | 同上 | P51、I:10 |
-| `fresh_instance` | H | `INFRA_ERROR/<H.code>`，保留 H.detail | block_sides；未回傳 instance 不引用不存在 handle | P52、T5 交接（plan 第 5.2 步） |
+| `fresh_instance` | H | `INFRA_ERROR/<H.code>`，保留 H.detail（2026-12-03 第 10 輪裁決修訂：報告只記 `HarnessError(<code>)`，不寫 detail） | block_sides；未回傳 instance 不引用不存在 handle | P52、T5 交接（plan 第 5.2 步） |
 | 同上 | G | `INFRA_ERROR/DUT_NOT_CLEAN` | 同上；部分建立失敗的回收由 T5 既有契約負責 | D（現況）；P52 |
 | 同上 | 正常 Instance | observation：立即取得 ownership、保存 report_dir | 本側後續均在 try/finally；即使發布 SideResult 失敗也須 cleanup | P56、I:9；D |
 | `verify_clean` | V 非空；G；H | V/G：`INFRA_ERROR/DUT_NOT_CLEAN`；H：`INFRA_ERROR/<H.code>` | block_sides；仍 snapshot→release（有 snapshot 才呼叫）→cleanup→post-tree | P54、I:9/10；G/H 細分為 D（現況） |
@@ -222,6 +222,19 @@ class RunState:
 | 必要 context／已建立側別 endpoints 確實缺漏或不可 hash | inventory 不完整事件，不論先前是什麼例外 | 不用先前中斷互斥掉它；不回填到中斷前 | CE:4、I:4；D |
 
 必要 endpoints 依已取得的 instance／已進入的 suite 及既有 report_dir 事實列出，保留 `_required_output_paths` 原有涵蓋，不能只靠 `suite is not None`。沒有取得 instance、沒有 suite、也沒有 report_dir 的未開始側別不要求假 endpoints。[CE:4、I:9；D（顯式執行狀態）]
+
+### 3.8 T6 自有故障的接點（2026-12-03 第 10 輪追認）
+
+依賴本身的例外，由各依賴接點（§3.2～3.5）入冊。下表是依賴回傳之後、T6 自己的觀測、投影或收尾程式拋出時使用的接點；K/S 一律照 E1／E2。
+
+| 接點 | 範圍 | G 的事件／候選 | 停止／後續 |
+|---|---|---|---|
+| `runner.run_side_call` | 持有期主體（取得 instance 之後到收尾之前）的 T6 自有程式；以及 `_run_side` 回傳邊界（§3.3 末段） | `INFRA_ERROR/SUITE_INFRA_ERROR`；round_abort | block_sides；在 finally **之前**入冊，再保全來源、釋放與清理 |
+| `side.finish_owned` | 當側 finally 中收尾段（§3.4 各步）的 T6 自有程式 | `INFRA_ERROR/SUITE_INFRA_ERROR`；round_abort | block_sides；該段立即重做 1 次，外部呼叫不重複；第 2 次仍失敗就放棄該段，由後段依實際未完成的事實記 derived |
+| `run.finish_owned_side` | 共同出口修補仍持有的 instance（當側 finally 被打斷時） | 同上 | 同上；只補尚未進入的步驟 |
+| `run.common_exit` | 共同出口其餘各段（修補、未完成輪封閉、附件列冊、結束時間等）的 T6 自有程式 | `INFRA_ERROR/SUITE_INFRA_ERROR`；run_only | stop none；入冊後續行下一段，不跳過附件列冊與報告 |
+
+報告中所有欄位對例外只記型別名稱，加上 `HarnessError` 在原因碼登錄表內的 code，不寫例外字串或 `HarnessError.detail`（2026-12-03 第 10 輪裁決，Q5 擴大到整份報告）。
 
 ### 3.7 out_dir 的安全提交界線（R8-03）
 
