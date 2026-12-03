@@ -771,6 +771,11 @@ fn bc22_identity_fragment_case(echo: bool) {
         b"printf BC22_IDENTITY\n",
         "補齊尾端特徵後只結算一次原命令；{label}"
     );
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test(),
+        None,
+        "prefix 完成後仍不得建立 prompt evidence；{label}"
+    );
     assert_eq!(state_of(&h), "READY", "{label}: prefix 完成不得降級 READY");
 }
 
@@ -1502,7 +1507,40 @@ fn bc22_daily_assert_actor_vector(
     response_marker: &str,
     expected: Bc22DailyExpected<'_>,
 ) {
-    let h = ActorRig::new(profile).ready_with_prompt(ready_prompt);
+    bc22_daily_assert_actor_vector_in_mode(
+        profile,
+        ready_prompt,
+        clear_evidence,
+        clear_rx,
+        line_prefix,
+        command,
+        response,
+        response_marker,
+        expected,
+        false,
+    );
+}
+
+/// `background=true` 時以 background 模式送出同一向量，並額外斷言 execution_mode、capture 原文
+/// （capture 在送出前建立，收錄之後全部的 RX；只做 CRLF→LF 清理）與 capture 仍為 active。
+#[allow(clippy::too_many_arguments)]
+fn bc22_daily_assert_actor_vector_in_mode(
+    profile: &str,
+    ready_prompt: &[u8],
+    clear_evidence: bool,
+    clear_rx: bool,
+    line_prefix: Option<&[u8]>,
+    command: &str,
+    response: &[u8],
+    response_marker: &str,
+    expected: Bc22DailyExpected<'_>,
+    background: bool,
+) {
+    let h = if background {
+        ActorRig::new_with_hub(profile).ready_with_prompt(ready_prompt)
+    } else {
+        ActorRig::new(profile).ready_with_prompt(ready_prompt)
+    };
     let rx_count = h
         .wal_all_rows()
         .iter()
@@ -1533,7 +1571,12 @@ fn bc22_daily_assert_actor_vector(
     h.rx
         .set_snapshot_wait_decision_hook_for_test(Some(watch.hook()));
 
-    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    let id = h.submit_with(command, |request| {
+        request.timeout_s = 0.2;
+        if background {
+            request.mode = "background".into();
+        }
+    });
     wait_tx(&h, format!("{command}\n").as_bytes());
     h.inject_rx_reader_processed(response);
     let (matched, snapshot) = event_rx
@@ -1548,6 +1591,24 @@ fn bc22_daily_assert_actor_vector(
     resume_tx.send(()).expect("釋放分類完成的 snapshot");
 
     let result = h.wait_done(&id);
+    if background {
+        assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
+        let tail = h.request(SessionRequest::ResultTail {
+            cmd_id: id.clone(),
+            from_chunk: 0,
+            limit: 20,
+        });
+        assert_eq!(tail["status"], PyValue::from("active"), "background capture 仍為 active：{tail:?}");
+        let PyValue::List(chunks) = &tail["chunks"] else {
+            panic!("background capture chunks 應為 list：{tail:?}");
+        };
+        let capture: String = chunks.iter().filter_map(PyValue::as_str).collect();
+        assert_eq!(
+            capture,
+            String::from_utf8_lossy(response).replace("\r\n", "\n"),
+            "background capture 必須保留送出後收到的整段 RX"
+        );
+    }
     assert_eq!(matched, expected.matched, "predicate 分類：{result:?}");
     assert_eq!(result["status"], PyValue::from(expected.status), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from(expected.stdout), "{result:?}");
@@ -1574,6 +1635,10 @@ fn bc22_daily_assert_actor_vector(
         expected_rx.push(prefix.to_vec());
     }
     expected_rx.push(response.to_vec());
+    if !expected.rescue.is_empty() {
+        // 走救援的向量：peer 對救援鍵的回覆也在 RX WAL 內。
+        expected_rx.push(recovery_reply.clone());
+    }
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
@@ -2455,7 +2520,250 @@ fn bc22_daily_row_051_command_like_output_after_echo() {
     }
 }
 
+fn bc22_daily_expected_recovered(
+    stdout: &'static str,
+    evidence: Option<&'static str>,
+) -> Bc22DailyExpected<'static> {
+    Bc22DailyExpected {
+        rescue: b"\x03",
+        ..bc22_daily_expected(
+            "done",
+            stdout,
+            true,
+            None,
+            Some("CTRL_C"),
+            Some("PROMPT_TIMEOUT_RECOVERED"),
+            evidence,
+            false,
+        )
+    }
+}
+
+/// 列 06：RP、無 human。TX 之後先到的是舊 prompt `A` 與換行，然後才是自身 echo 與輸出，沒有尾 prompt；
+/// 前面的 `A` 不得完成命令，逾時後以 Ctrl-C 救回。
+fn bc22_daily_row_006_prompt_before_echo_without_tail_prompt() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    bc22_daily_assert_actor_vector(
+        &profile,
+        b"root@prplOS:/# ",
+        false,
+        false,
+        None,
+        "printf X",
+        b"root@prplOS:/# \r\nprintf X\r\nX\r\n",
+        "\r\nX\r\n",
+        bc22_daily_expected_recovered("root@prplOS:/# \nprintf X\nX\n^C", None),
+    );
+}
+
+/// 列 11 的基本向量（不含 NUL）：Speedport、E=S；`e+S+"diagnostic"+S` → `D(S+"diagnostic")`。
+fn bc22_daily_row_011_known_suffix_basic_vector() {
+    let prompt = "root@Speedport Smart 4 Typ A:~# ";
+    let profile = SHELL_PROFILE.replace(
+        "(?m)^root@t:.*# ",
+        r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+    );
+    bc22_daily_assert_actor_vector(
+        &profile,
+        prompt.as_bytes(),
+        false,
+        false,
+        None,
+        "printf X",
+        b"printf X\r\nroot@Speedport Smart 4 Typ A:~# diagnosticroot@Speedport Smart 4 Typ A:~# ",
+        "diagnosticroot@Speedport Smart 4 Typ A:~# ",
+        bc22_daily_expected(
+            "done",
+            "root@Speedport Smart 4 Typ A:~# diagnostic",
+            false,
+            None,
+            None,
+            None,
+            Some(prompt),
+            true,
+        ),
+    );
+}
+
+/// 列 15、17：RG、E=P；文字箭頭尾行（一次到齊）不得完成，候選持續到期限 → U、零救援。
+fn bc22_daily_row_015_017_arrow_tail_times_out(row: u16) {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
+    let (response, stdout): (&[u8], &'static str) = match row {
+        15 => (b"printf X\r\nDevice.DNS.X => ", "Device.DNS.X => "),
+        17 => (b"printf X\r\nDevice.DNS.X => 8", "Device.DNS.X => 8"),
+        _ => panic!("未支援的箭頭逾時列：{row}"),
+    };
+    bc22_daily_assert_actor_vector(
+        &profile,
+        b"root@t:/# ",
+        false,
+        false,
+        None,
+        "printf X",
+        response,
+        stdout,
+        bc22_daily_expected(
+            "error",
+            stdout,
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+        ),
+    );
+}
+
+/// 列 16：同列 15，之後才補 `8`，仍不補 prompt → `U("Device.DNS.X => 8")`、零救援。
+fn bc22_daily_row_016_split_arrow_value_times_out() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
+    let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let tx_count = h.wal_tx_payloads().len();
+    let rx_count = h
+        .wal_all_rows()
+        .iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+        .count();
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+
+    let (first_rx, first_resume) = bc22_daily_wait_for_snapshot_suffix(&h, "Device.DNS.X => ");
+    h.inject_rx_reader_processed(b"printf X\r\nDevice.DNS.X => ");
+    let (first_matched, first_snapshot) = first_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("箭頭尾行已由 completion predicate 分類");
+    first_resume.send(()).expect("釋放箭頭尾行的分類");
+    assert!(!first_matched, "文字箭頭尾行不得完成：{first_snapshot:?}");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+
+    let (second_rx, second_resume) = bc22_daily_wait_for_snapshot_suffix(&h, "Device.DNS.X => 8");
+    h.inject_rx_reader_processed(b"8");
+    let (second_matched, second_snapshot) = second_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("補入箭頭值後已重新分類");
+    h.clock.advance(Duration::from_millis(201));
+    h.send_control(ControlEvent::Tick);
+    second_resume.send(()).expect("釋放補入箭頭值後的分類");
+
+    let result = h.wait_done(&id);
+    assert!(!second_matched, "補入箭頭值後仍不得完成：{second_snapshot:?}");
+    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
+    assert_eq!(result["stdout"], PyValue::from("Device.DNS.X => 8"), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
+    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
+    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+    let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(actual_rx, b"printf X\r\nDevice.DNS.X => 8");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test().as_deref(),
+        Some("root@t:/# ")
+    );
+    assert_eq!(state_of(&h), "READY");
+}
+
+/// 列 23：完整 router regex，E=該 prompt；`e+x+prompt` 與無 echo 的 `n+x+prompt` 都是 `D("X")`、E 不變。
+fn bc22_daily_row_023_router_arrow_exact_vectors() {
+    for (regex, prompt) in [
+        (r"(?m)^router =>[ \t]*$", "router => "),
+        (r"(?m)^router=>[ \t]*$", "router=> "),
+    ] {
+        let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex);
+        for echo in [true, false] {
+            let response = if echo {
+                format!("printf X\r\nX\r\n{prompt}")
+            } else {
+                format!("\r\nX\r\n{prompt}")
+            };
+            let marker = format!("X\r\n{prompt}");
+            let h_expected = Bc22DailyExpected {
+                status: "done",
+                stdout: "X",
+                partial: false,
+                error_code: None,
+                recovery_action: None,
+                result_tail_error: None,
+                evidence: Some(prompt),
+                matched: true,
+                rescue: b"",
+            };
+            bc22_daily_assert_actor_vector(
+                &profile,
+                prompt.as_bytes(),
+                false,
+                false,
+                None,
+                "printf X",
+                response.as_bytes(),
+                &marker,
+                h_expected,
+            );
+        }
+    }
+}
+
+/// 列 32 的精確向量：RI、明設 `[CTRL_C]`；`e+"no candidate\r\n"`，Ctrl-C 回 `^C\r\nP` → `R("no candidate\n^C")`。
+fn bc22_daily_row_032_no_candidate_exact_vector() {
+    let profile = SHELL_PROFILE.replace(
+        "timeout_s: 2.0",
+        "timeout_s: 2.0\n    timeout_recovery_keys: [CTRL_C]",
+    );
+    bc22_daily_assert_actor_vector(
+        &profile,
+        b"root@t:/# ",
+        false,
+        false,
+        None,
+        "printf X",
+        b"printf X\r\nno candidate\r\n",
+        "no candidate\r\n",
+        bc22_daily_expected_recovered("no candidate\n^C", Some("root@t:/# ")),
+    );
+}
+
+/// 列 39 的後半：clear 後第一筆 `D("")`、E=∅；之後收到真實換行與完整新前綴，下一筆可信互證仍可學 E。
+fn bc22_daily_row_039_clear_then_next_echo_relearns() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
+    let h = ActorRig::new(&profile).ready();
+    h.rx.clear();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+    let tx_count = h.wal_tx_payloads().len();
+
+    let (matched, result) =
+        bc22_daily_run_command_step(&h, "printf before", b"printf before\r\nbefore root@t:/# ");
+    bc22_daily_assert_done_tuple("row 39 首筆", matched, &result, "");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test(),
+        None,
+        "clear 後失去行首來源的那一段不得學習"
+    );
+
+    h.inject_rx_reader_processed(b"\r\n");
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "printf after",
+        b"root@t:/# printf after\r\nafter\r\nroot@t:/# ",
+    );
+    bc22_daily_assert_done_tuple("row 39 下一筆", matched, &result, "after");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test().as_deref(),
+        Some("root@t:/# "),
+        "收到真實換行與完整新前綴後可以重新互證學習"
+    );
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf before\nprintf after\n");
+    assert_eq!(state_of(&h), "READY");
+}
+
 fn bc22_daily_new_vector(row: u16) {
+    // 設計 §3.8 表後：列 111～145 中非生命週期專屬的完成向量要再跑一次 background。
+    let also_background = matches!(
+        row,
+        111 | 112 | 113 | 115 | 117 | 118 | 119 | 120 | 121 | 122 | 125 | 126 | 128
+    );
     macro_rules! run {
         ($regex:expr, $prompt:expr, $clear:expr, $prefix:expr, $command:expr, $response:expr, $marker:expr, $expected:expr) => {{
             let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", $regex);
@@ -2470,6 +2778,20 @@ fn bc22_daily_new_vector(row: u16) {
                 $marker,
                 $expected,
             );
+            if also_background {
+                bc22_daily_assert_actor_vector_in_mode(
+                    &profile,
+                    $prompt,
+                    $clear,
+                    false,
+                    $prefix,
+                    $command,
+                    $response,
+                    $marker,
+                    $expected,
+                    true,
+                );
+            }
         }};
     }
 
@@ -2862,8 +3184,9 @@ fn bc22_daily_console_idle_does_not_create_human_signal() {
     wait_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("command.submit 已進入 completion wait");
+    // 列 138：console 只掛著、沒有任何 human 訊號；RX=`e+x+Q`（尾 prompt 與送出前不同）。
     h.inject_rx_reader_processed(
-        b"echo IDLE_CONSOLE\r\nIDLE_CONSOLE\r\nroot@t:/# ",
+        b"echo IDLE_CONSOLE\r\nIDLE_CONSOLE\r\nroot@t:/new# ",
     );
     h.clock.advance(Duration::from_millis(51));
     h.send_control(ControlEvent::Tick);
@@ -2875,6 +3198,11 @@ fn bc22_daily_console_idle_does_not_create_human_signal() {
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
     assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
     assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test().as_deref(),
+        Some("root@t:/# "),
+        "heuristic 完成不更新 evidence"
+    );
     assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo IDLE_CONSOLE\n");
     assert_eq!(state_of(&h), "READY");
 }
@@ -4391,6 +4719,11 @@ fn bc22_daily_background_row(row: u16) {
         limit: 20,
     });
     assert_eq!(final_tail["status"], PyValue::from("active"), "{final_tail:?}");
+    assert_eq!(
+        h.rx.prompt_evidence_literal_for_test().as_deref(),
+        if row == 142 { Some("root@t:/# ") } else { None },
+        "列 {row}：heuristic／suffix 完成不更新 evidence"
+    );
     assert_eq!(state_of(&h), "READY");
 }
 
@@ -4782,19 +5115,34 @@ fn bc22_daily_dispatch(row: u16) {
         3 => bc22_daily_row_003_human_contexts_preserve_pending(),
         4 => bc22_daily_row_004_closed_prefix_prompt_uses_recovery(),
         5 => bc22_daily_new_vector(row),
-        6 => i294_human_prompt_before_agent_echo_does_not_complete(),
+        6 => {
+            bc22_daily_row_006_prompt_before_echo_without_tail_prompt();
+            i294_human_prompt_before_agent_echo_does_not_complete();
+        }
         7 | 8 => bc22_daily_new_vector(row),
         9 => bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout(),
         10 => bc22_daily_row_010_unanchored_suffix_after_multiline_output(),
-        11 => bc22_prefix_known_suffix_precedes_line_start(),
+        11 => {
+            bc22_daily_row_011_known_suffix_basic_vector();
+            bc22_prefix_known_suffix_precedes_line_start();
+        }
         12 => bc22_prefix_stale_snapshot_rechecks_suffix_boundary(),
         13 => {
             i294_completion_snapshot_ignores_later_rx();
             bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout();
         }
-        15 => i262_arrow_output_segments_are_preserved(),
-        16 => i262_unanchored_arrow_output_split_value_waits_for_prompt(),
-        17 => i262_unanchored_arrow_output_co_packed_waits_for_prompt(),
+        15 => {
+            bc22_daily_row_015_017_arrow_tail_times_out(15);
+            i262_arrow_output_segments_are_preserved();
+        }
+        16 => {
+            bc22_daily_row_016_split_arrow_value_times_out();
+            i262_unanchored_arrow_output_split_value_waits_for_prompt();
+        }
+        17 => {
+            bc22_daily_row_015_017_arrow_tail_times_out(17);
+            i262_unanchored_arrow_output_co_packed_waits_for_prompt();
+        }
         18 => bc22_daily_row_018_greedy_arrow_prompt_shaped_value(),
         19 => {
             i262_arrow_output_segments_are_preserved();
@@ -4805,7 +5153,10 @@ fn bc22_daily_dispatch(row: u16) {
         20 => i271_prpl_prefix_prompt_allows_arrow_in_working_directory(),
         21 => bc22_daily_new_vector(row),
         22 => bc22_daily_row_022_greedy_cwd_arrow_known_evidence(),
-        23 => i294_r2_exact_spaced_and_compact_router_arrow_matrix(),
+        23 => {
+            bc22_daily_row_023_router_arrow_exact_vectors();
+            i294_r2_exact_spaced_and_compact_router_arrow_matrix();
+        }
         24 => i294_r1_path_arrow_output_cannot_become_echo_prefix_evidence(),
         25 => bc22_daily_row_025_inline_stdout(),
         26 => bc22_daily_row_026_nul_inline_stdout(),
@@ -4814,12 +5165,19 @@ fn bc22_daily_dispatch(row: u16) {
         29 => bc22_identity_fragment_case(false),
         30 => bc22_prefix_unknown_tail_without_prompt_end_is_uncertain(),
         31 => bc22_daily_row_031_exact_trimmed_output(),
-        32 => bc22_prefix_no_candidate_preserves_recovery(),
+        32 => {
+            bc22_daily_row_032_no_candidate_exact_vector();
+            bc22_prefix_no_candidate_preserves_recovery();
+        }
         34 => bc22_daily_row_034_stale_barriers_exact_result(),
         35 => bc22_daily_row_035_prompt_shaped_output_commits_first(),
         36 => bc22_daily_new_vector(row),
         37 => bc22_daily_row_037_new_command_after_ready_rejection(),
-        38 | 39 => bc22_daily_new_vector(row),
+        38 => bc22_daily_new_vector(row),
+        39 => {
+            bc22_daily_new_vector(row);
+            bc22_daily_row_039_clear_then_next_echo_relearns();
+        }
         40 => {
             bc22_daily_row_040_new_command_after_revoked_proposal();
             bc22_daily_row_040_after_barrier_new_echo_completes();
@@ -4828,7 +5186,10 @@ fn bc22_daily_dispatch(row: u16) {
         42 | 43 => bc22_daily_new_vector(row),
         44 => bc22_daily_row_044_trim_boundary_cases(),
         45 => i271_complete_echo_prefix_updates_changed_prompt_evidence(),
-        46 => i294_r2_rejected_ready_evidence_recovers_no_echo_then_echo_sequence(),
+        46 => {
+            i294_r2_clear_without_evidence_completes_then_reestablishes_from_echo();
+            i294_r2_rejected_ready_evidence_recovers_no_echo_then_echo_sequence();
+        }
         47 => i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier(),
         48 => {
             i294_r3_cross_boundary_prefix_yields_to_human_path();
