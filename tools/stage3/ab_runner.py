@@ -678,6 +678,7 @@ def run_ab(
     # 之後的每一個敘述都在驅動迴圈的 try 之內。
     output = Path(out_dir)
     report_path = output / "ab-report.json"
+    output_secured = False
     chmod_error: BaseException | None = None
     base_env: dict[str, str] = {}
     started_at = ""
@@ -689,14 +690,14 @@ def run_ab(
     stage3_context: dict[str, Any] | None = None
     selected_probe = probe
     planned_orders: tuple[tuple[str, str], ...] = ()
-    round_results: list[RoundResult] = []
+    round_results: list[RoundResult] | None = None
     files: list[dict[str, str]] = []
     inventory_error = True
     inventory_recorded = False
     inventory_outcome: dict[str, Any] = {}
     inventory_call_interrupt: dict[str, Any] | None = None
     inventory_interrupt: dict[str, Any] | None = None
-    finished: dict[str, str] = {}
+    finished: dict[str, Any] = {}
     report_written = False
     report_failure: BaseException | None = None
     result: AbRunResult | None = None
@@ -706,7 +707,7 @@ def run_ab(
 
     def secure_output() -> None:
         """預安全階段：建立並證明輸出目錄。由驅動迴圈呼叫；其中逸出的例外由驅動迴圈的外層保護處理。"""
-        nonlocal output, report_path, chmod_error
+        nonlocal output, report_path, chmod_error, output_secured
         try:
             requested = Path(out_dir)
             output = requested.resolve()
@@ -763,14 +764,15 @@ def run_ab(
         safe = False
         if allocated is not None and secured is not None:
             try:
-                safe = (
+                output_secured = safe = (
                     stat.S_ISDIR(secured.st_mode)
                     and not stat.S_ISLNK(secured.st_mode)
                     and allocated.st_dev == secured.st_dev
                     and allocated.st_ino == secured.st_ino
+                    and (os.name != "posix" or (
+                        secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
+                    ))
                 )
-                if os.name == "posix":
-                    safe = safe and secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
             except BaseException as exc:
                 _record_interrupt(state, exc, "out_dir.metadata")
                 safe = False
@@ -1060,26 +1062,33 @@ def run_ab(
     # 也包在 guard 內，回傳值在受保護的呼叫內先保存，觀測失敗不會遺失結果或跳過報告。
 
     def project_round_results() -> list[RoundResult]:
-        projected = _project_round_results(state.rounds)
-        round_results[:] = projected
-        return projected
+        nonlocal round_results
+        round_results = _project_round_results(state.rounds)
+        return round_results
 
 
 
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
-        files_found, error = _output_files(output, state.notes, required_paths=required)
+        inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)
         inventory_outcome["ok"] = True
-        inventory_outcome["value"] = (list(files_found), bool(error))
         return inventory_outcome["value"]
 
     def call_inventory() -> None:
+        if inventory_outcome.get("attempted"):
+            return
+        inventory_outcome["attempted"] = True
         ok, value, event = _call_dependency(
             state, "run.output_inventory", inventory,
             general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
         )
         if not ok:
-            inventory_outcome.update(ok=False, value=value, event=event)
+            if "value" not in inventory_outcome:
+                inventory_outcome.update(ok=False, value=value, event=event)
+            else:
+                # 列冊值已在依賴返回時保存；觀測中斷不覆蓋第一次完整結果。
+                inventory_outcome["ok"] = True
+                inventory_outcome["event"] = event
 
 
     def record_inventory() -> None:
@@ -1087,6 +1096,8 @@ def run_ab(
         inventory_ok = inventory_outcome.get("ok")
         inventory_result = inventory_outcome.get("value")
         inventory_event = inventory_outcome.get("event")
+        if inventory_ok is None and isinstance(inventory_result, tuple) and len(inventory_result) == 2:
+            inventory_ok = inventory_outcome["ok"] = True
         if inventory_ok is None:
             # 列冊依賴根本沒有完成（呼叫前被 T6 自己打斷）：列冊未確認完整。
             files, inventory_error = [], True
@@ -1116,25 +1127,25 @@ def run_ab(
 
 
     def finish_timestamp() -> str:
-        value = _timestamp(now)
-        finished["value"] = value
-        return value
+        finished["value"] = _timestamp(now)
+        return finished["value"]
 
     def fallback_timestamp() -> str:
-        value = jsonio.utc_now_iso()
-        finished["value"] = value
-        return value
+        finished["value"] = jsonio.utc_now_iso()
+        return finished["value"]
 
     def record_finished_at() -> None:
-        finished_ok, _value, _event = _call_dependency(
-            state, "run.finished_at", finish_timestamp,
-            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-        )
-        if not finished_ok:
-            _call_dependency(
+        if not finished.get("primary_attempted"):
+            finished["primary_attempted"] = True; _call_dependency(  # noqa: E702 - 嘗試旗標與依賴呼叫同一 Python 行
+                state, "run.finished_at", finish_timestamp,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+            )
+        if "value" not in finished and not finished.get("fallback_attempted"):
+            finished["fallback_attempted"] = True; _call_dependency(  # noqa: E702 - 嘗試旗標與依賴呼叫同一 Python 行
                 state, "run.finished_at_fallback", fallback_timestamp,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
+        finished["sequence_complete"] = True
 
 
 
@@ -1153,16 +1164,23 @@ def run_ab(
             guard("run.common_exit", seal_incomplete_rounds)
             exit_done.add("seal")
         if "round_results" not in exit_done:
-            guard("run.common_exit", lambda: _call_dependency(
-                state, "run.round_results_projection", project_round_results,
-                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-            ))
+            projected_event = any(event["point"] == "run.round_results_projection"
+                                  for event in state.journal.events)
+            if round_results is None and not projected_event:
+                guard("run.common_exit", lambda: _call_dependency(
+                    state, "run.round_results_projection", project_round_results,
+                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                ))
             exit_done.add("round_results")
-        if "inventory_call" not in exit_done:
+        if "inventory_call" not in exit_done and not inventory_outcome.get("attempted"):
             inventory_call_interrupt = guard("run.common_exit", call_inventory)
             exit_done.add("inventory_call")
-        if "inventory_record" not in exit_done:
+        if "inventory_call" not in exit_done:
+            exit_done.add("inventory_call")
+        if "inventory_record" not in exit_done and not inventory_recorded:
             inventory_interrupt = guard("run.common_exit", record_inventory)
+            exit_done.add("inventory_record")
+        if "inventory_record" not in exit_done and inventory_recorded:
             exit_done.add("inventory_record")
         if "inventory_incomplete" not in exit_done:
             if inventory_interrupt is not None and not inventory_recorded:
@@ -1179,7 +1197,8 @@ def run_ab(
                 guard("run.common_exit", record_inventory_incomplete)
             exit_done.add("inventory_incomplete")
         if "finished" not in exit_done:
-            guard("run.common_exit", record_finished_at)
+            if not finished.get("sequence_complete"):
+                guard("run.common_exit", record_finished_at)
             finished_value = finished.get("value")
             finished_at = (finished_value if isinstance(finished_value, str) and finished_value else started_at)
             exit_done.add("finished")
@@ -1255,7 +1274,7 @@ def run_ab(
                 )
                 with _event_scope(None, None, "run.report_build", report_attempt):
                     report = _build_report(
-                        manifest, trees, stage3_context, state.side_results(), round_results,
+                        manifest, trees, stage3_context, state.side_results(), round_results or [],
                         events=state.journal.public_events(), decision=_decision_report(decision), **report_kwargs,
                     )
                 _emit_observation(state, "run.report_build", attempt=report_attempt)
@@ -1268,7 +1287,7 @@ def run_ab(
                 with _event_scope(None, None, report_point, report_attempt):
                     result = AbRunResult(
                         decision.verdict, decision.reason_code, manifest.source_sha256,
-                        tuple(state.side_results()), tuple(round_results), report_path,
+                        tuple(state.side_results()), tuple(round_results or ()), report_path,
                     )
                 _emit_observation(state, report_point, attempt=report_attempt)
                 report_point = "run.report_atomic_write"
@@ -1304,9 +1323,12 @@ def run_ab(
                 # 上一輪逸出到驅動迴圈的例外：except 本體只做登記（第一個敘述），其餘處理都在 try 內，
                 # 處理期間再到達的中斷也由同一個 except 接住（第 12 輪補丁，雙注入 handler 掃描）。
                 escaped = caught.pop()
-                if phase == "secure":
+                if not output_secured:
                     final_raise = state.journal.first_interrupt or escaped
                     break
+                if phase == "secure":
+                    # 安全證明狀態比階段標籤權威；安全目錄已成立就跳過主流程並走共同報告出口。
+                    phase = "main"
                 if phase == "main":
                     phase = "exit"
                     _emit_exception(state, "run.unhandled", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR",

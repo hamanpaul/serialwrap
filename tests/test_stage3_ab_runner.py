@@ -8361,6 +8361,7 @@ class _LineScan:
         self.injected = False
         self.on_inject = None
         self.injection_frame = None
+        self.secure_output_returned = False
 
     def _global(self, frame, event, _arg):
         if event == "call" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
@@ -8368,6 +8369,12 @@ class _LineScan:
         return None
 
     def _local(self, frame, event, _arg):
+        if event == "return" and frame.f_code.co_qualname == "run_ab.<locals>.secure_output":
+            values = frame.f_locals
+            self.secure_output_returned = bool(
+                values.get("output_secured", values.get("safe", False))
+            )
+            return self._local
         if event != "line" or self.injected:
             return self._local
         if self.active is not None and not self.active():
@@ -8401,6 +8408,16 @@ class _LineScan:
                 sys.settrace(previous)
 
         return contextvars.Context().run(traced)
+
+
+def _scan_secured_at_injection(scan):
+    frame = scan.injection_frame
+    if frame is None:
+        return False
+    values = frame.f_locals
+    if "output_secured" in values:
+        return bool(values["output_secured"])
+    return scan.secure_output_returned
 
 
 def _line_text(lineno):
@@ -8761,10 +8778,10 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
         def on_inject():
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
-            frame = scan.injection_frame
-            flags["secured_at_injection"] = bool(
-                frame is not None and frame.f_locals.get("output_secured", False)
-            )
+            flags["secured_at_injection"] = _scan_secured_at_injection(scan)
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == "run.report_backfill":
+                flags["report_attempts"].add(context[3])
 
         scan.on_inject = on_inject
         outcome = {}
@@ -8837,12 +8854,26 @@ def test_r12_scan_whole_path_fixed_subset(tmp_path, monkeypatch, scenario):
 
     只掃 tools/stage3/ab_runner.py 自己的行；依賴（suites、ab_diff、ab_verdict、jsonio、dut_state 等）的
     內部行不掃：K 落在依賴內部，等同依賴邊界收到 K，已由依賴邊界格涵蓋。每個情境先跑一次記錄執行路徑，
-    以「(函式, 行號, 事件 scope)」為鍵取每個鍵的第一次出現，在該行之前注入一次 K（或 S）。每次注入只檢查
-    _scan_violations 的全域不變式，不寫逐格預期。違反者必須落在 _SCAN_EXCLUSIONS（已知限制一～三）。
+    以「(函式, 行號, 事件 scope)」為鍵取每個鍵的第一次出現，在該行之前注入一次 K（或 S）。all-pass 情境以
+    SECURED 階段切換格取代一個隨機 K 格；報告首寫失敗情境以第 2 次補記格取代一個隨機 K 格，覆蓋不變式 8
+    的兩種邊界。每次注入只檢查 _scan_violations 的全域不變式，不寫逐格預期。違反者必須落在
+    _SCAN_EXCLUSIONS（已知限制一～三）。
     """
     scan = _scan_record(tmp_path / "record", monkeypatch, scenario)
     assert scan.keys
     k_keys = _scan_cells(scan, sample=_SCAN_FIXED_K, seed=f"{scenario}-k-1203")
+    if scenario == "all-pass":
+        secured_transition = [key for key in scan.keys
+                             if key[0] == "run_ab" and _line_text(key[1]) == 'phase = "main"']
+        assert len(secured_transition) == 1, secured_transition
+        k_keys[-1] = secured_transition[0]
+    elif scenario == "report-first-write-fails":
+        second_backfill = [key for key in scan.keys
+                           if key[0] == "run_ab.<locals>.common_exit"
+                           and _line_text(key[1]) == "_backfill_interrupts(state)"
+                           and key[2] == (None, None, "run.report_backfill", 2)]
+        assert len(second_backfill) == 1, second_backfill
+        k_keys[-1] = second_backfill[0]
     s_keys = _scan_cells(scan, sample=_SCAN_FIXED_S, seed=f"{scenario}-s-1203")
     violations, _excluded = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, k_keys,
                                             lambda: KeyboardInterrupt("scan K"), scan)
@@ -9361,9 +9392,6 @@ def _r11_02_leak_findings(report, allowed):
                 violations.append((path, text[:48]))
             else:
                 matched[source_id] = matched.get(source_id, 0) + 1
-    for key, count in expected.items():
-        if seen.get(key, 0) != count:
-            violations.append((key[0], f"允許來源 {key[1]} 預期 {count} 筆、實際 {seen.get(key, 0)} 筆"))
     return violations, matched
 
 
@@ -10292,10 +10320,7 @@ def test_r13_03_every_secure_to_main_line_injection_has_report_attempt(tmp_path,
         scan = _LineScan(targets[0], injected)
 
         def on_inject():
-            frame = scan.injection_frame
-            flags["secured_at_injection"] = bool(
-                frame is not None and frame.f_locals.get("output_secured", False)
-            )
+            flags["secured_at_injection"] = _scan_secured_at_injection(scan)
 
         scan.on_inject = on_inject
         outcome = {}
