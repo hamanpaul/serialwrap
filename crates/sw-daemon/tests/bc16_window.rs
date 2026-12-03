@@ -496,6 +496,25 @@ fn finalize_background_capture(rig: &SinkRig, cmd_id: &str) {
     });
 }
 
+/// session 目前是否有前景命令。agent log 在 reader 發布 RX 時同步寫入，但前景命令執行期間的 RX 不寫入；
+/// actor 每處理完一個事件就同步這個旗標，再更新對外的 session 狀態，所以這裡看到的值不會比 agent log 用的旗標新。
+fn foreground_busy(rig: &SinkRig) -> bool {
+    match rig
+        .service
+        .session("COM0")
+        .expect("COM0 session")
+        .get("foreground_busy")
+    {
+        Some(PyValue::Bool(busy)) => *busy,
+        other => panic!("session.foreground_busy：{other:?}"),
+    }
+}
+
+/// 等前景狀態到達 `expected`：之後送出的 RX 是否寫入 agent log 才是確定的。
+fn wait_foreground(rig: &SinkRig, expected: bool, what: &str) {
+    support::wait_until(what, || foreground_busy(rig) == expected);
+}
+
 fn set_event_probes(rig: &ServiceRig) {
     for (name, value) in [
         ("baseline", "R2F4-BASELINE-READY".to_string()),
@@ -1195,6 +1214,7 @@ fn run_command_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) ->
     });
     let stepped = release_reader(rig, idle, reply.len(), spec.continuous_len > 0);
     wait_background_done(rig, &cmd_id, "background command 完成");
+    wait_foreground(rig, false, "背景命令已離開前景，之後的 RX 會寫入 agent log");
     if spec.continuous_len > 0 {
         assert!(
             rig.service.clock.mono_ns() >= span.after_ns + 40_000_000_000,
@@ -1254,6 +1274,10 @@ fn run_command_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) ->
 /// 精確比較 WAL、mirror、EventEngine、console、agent log；已結束命令的 result_tail 不得因此改變。
 fn run_async_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec, finished_cmd_id: &str) {
     let capture_before = result_tail_text(rig, finished_cmd_id);
+    assert!(
+        !foreground_busy(rig),
+        "非同步樣本期間沒有前景命令，RX 會寫入 agent log"
+    );
     let span = open_password_window(rig, route);
     let marks = sink_marks(rig, route);
     let idle = hold_reader_after_idle(rig, WINDOW_AWAIT_BOUNDARY);
@@ -1393,6 +1417,10 @@ fn run_line_buffer_c06_case() {
     support::wait_until("line-buffer C06 的 RX 行尾結束窗口", || {
         rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
     });
+    assert!(
+        foreground_busy(&rig),
+        "line-buffer 密碼行這個前景 human 命令還沒等到 DUT prompt"
+    );
     let delta = close_sample(&rig, &route, &marks, END_RX, AgentLogEnd::DataLaneOnly);
 
     let secret_mask = "*".repeat(SECRET.len());
@@ -1529,12 +1557,15 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     support::wait_until("writer report 依 prompt-seen 結束窗口", || {
         rig.rx.r2f4_human_state_for_test() == WINDOW_CLOSED
     });
+    // line-buffer 的密碼行是前景 human 命令：writer 回報後它依已看到的 prompt 完成。等它離開前景再送收尾標記，
+    // 標記是否寫入 agent log 才是確定的（raw 輸入不是前景命令，本來就不在前景）。
+    wait_foreground(&rig, false, "密碼行已依 prompt-seen 完成並離開前景");
     let human_delta = close_sample(
         &rig,
         &route,
         &marks,
         END_RX_WITH_PROMPT,
-        AgentLogEnd::DataLaneOnly,
+        AgentLogEnd::EndsWith(b"R2F4-END\nroot@t:/# "),
     );
 
     // human RX 的外部出口：secret 與 prompt 都是等長遮罩；收尾標記之後才是明文 prompt。
@@ -1570,8 +1601,10 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     ];
     assert_exact("C13 EventEngine", &human_delta.events, &expected_events);
     oracle_rejects_reordered_actual("C13 EventEngine", &human_delta.events, &expected_events);
+    // agent log：raw 的 human RX 不在前景命令期間，遮罩後的內容寫入；line-buffer 的 human RX 發生在
+    // 前景 human 命令期間，不寫入，只有命令完成後的收尾標記寫入。
     let expected_agent_log = if line_buffer {
-        String::new()
+        format!("\n{END_MARK}\n{PROMPT}")
     } else {
         format!("{secret_mask}\n{prompt_mask}\n{END_MARK}\n{PROMPT}")
     };
@@ -1602,10 +1635,14 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
             audit_sink(&format!("{sample}{SECRET}"), SECRET, &secret_mask, END_MARK).is_err(),
             "{sink} oracle 必須拒絕插入的 secret 明文"
         );
+        // 收尾標記之前是 human RX 段：外部只有遮罩後的 prompt，沒有 prompt 原文。
+        let human_part = sample
+            .split(END_MARK)
+            .next()
+            .expect("收尾標記之前的 human RX 段");
         assert!(
-            sample.contains(&prompt_mask)
-                && !sample.replace(END_MARK, "").contains("root@t:/# \r\n"),
-            "{sink} 外部 prompt 必須等長遮罩"
+            human_part.contains(&prompt_mask) && !human_part.contains(PROMPT.trim_end()),
+            "{sink} 的 human RX 段：外部 prompt 必須等長遮罩，不得出現原文；sample={sample:?}"
         );
     }
     assert_eq!(
@@ -1614,7 +1651,7 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
             "{secret_mask}\r\n{PROMPT}{}",
             String::from_utf8_lossy(END_RX_WITH_PROMPT)
         ),
-        "內部 RxWindow 全程只有一份 prompt 原文，之後接收尾標記"
+        "內部 RxWindow：human RX 段的 prompt 原文只有一份（沒有重播），之後是收尾標記與它補回的 prompt"
     );
 
     // prompt-seen 結案後，後續命令正常完成；其回覆是下一段明文。
@@ -1639,6 +1676,7 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
         .to_string();
     wait_background_tx(&rig, &cmd_id, command_tx_start, b"r2f4-after\n");
     wait_background_done(&rig, &cmd_id, "prompt-seen 後的後續命令完成");
+    wait_foreground(&rig, false, "後續命令已離開前景");
     assert_eq!(
         rig.device.tx_since(tx_start),
         [expected_human_tx, b"r2f4-after\n"].concat(),
@@ -1876,8 +1914,14 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         )
     };
     let agent_log_end = if line_buffer {
+        wait_foreground(
+            &rig,
+            true,
+            "第二筆 backlog 這個前景 human 命令還在等 DUT prompt",
+        );
         AgentLogEnd::DataLaneOnly
     } else {
+        wait_foreground(&rig, false, "raw 輸入送完後沒有前景命令");
         AgentLogEnd::EndsWith(b"R2F4-END\n")
     };
     let delta = close_sample(&rig, &route, &marks, END_RX, agent_log_end);
@@ -1966,6 +2010,7 @@ fn run_wall_skew_case(wall_at_build_us: i64, wall_after_line_us: i64) {
     );
 
     // 結算後的 RX 是明文；讀空結算本身沒有在任何出口留下內容。
+    assert!(!foreground_busy(&rig), "raw 密碼行不是前景命令");
     let plain = b"Access granted\r\n";
     rig.device.push_rx(plain);
     let delta = close_sample(
