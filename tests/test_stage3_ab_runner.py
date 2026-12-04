@@ -9317,10 +9317,10 @@ def _dependency_limit_violations(flags):
     return over
 
 
-def _scan_record(tmp_path, monkeypatch, scenario):
+def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
     with monkeypatch.context() as patch:
         env, _flags, _calls, _captured = _scan_prepare(tmp_path, patch, scenario)
-        scan = _LineScan()
+        scan = _LineScan(accept=accept)
         try:
             scan.run(lambda: _run(tmp_path, env))
         except BaseException:  # noqa: BLE001 - 情境本身的出口不影響路徑記錄
@@ -9328,10 +9328,10 @@ def _scan_record(tmp_path, monkeypatch, scenario):
     return scan
 
 
-def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None):
+def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None, accept=None):
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
-        scan = _LineScan(key, exception)
+        scan = _LineScan(key, exception, accept=accept)
 
         def on_inject():
             flags["fail_at_injection"] = flags["verified_fail"]
@@ -11151,13 +11151,24 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
     elif invariant == 9:
         flags["dependency_calls"] = [("run.output_inventory", None, None, 1),
                                      ("run.output_inventory", None, None, 1)]
-        flags["return_attempts"] = [("side.cleanup", 1, "A", 1, True, False)]
     elif invariant == 10:
         flags["saved_return_violations"] = [("run.output_inventory", None, None)]
         (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "ABORTED", "events": []}),
                                                 encoding="utf-8")
     violations = _scan_violations(outcome, injected, flags, calls, captured, out_dir)
     assert any(item.startswith(f"{invariant}:") for item in violations), violations
+
+
+def test_r16_i9_scan_lower_bound_has_independent_negative_sample(tmp_path):
+    """I9 的補做下限只用未補做樣本驗證，不與呼叫上限違規共用。"""
+    injected = KeyboardInterrupt("missing retry")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": [],
+             "return_attempts": [("side.cleanup", 1, "A", 1, True, False)]}
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
+    assert "9:未補做 side.cleanup attempt=2" in violations, violations
 
 
 _ALLOWED_SIDE_EFFECT_CHAINING = {
@@ -12159,6 +12170,95 @@ def test_r16_01_saved_violation_is_not_overwritten_by_retry(tmp_path, monkeypatc
         assert "run dir cleanup failed" in side["cleanup_violations"], side
         assert any(event["point"] == "side.cleanup_result" and event["verdict"] == "INFRA_ERROR"
                    for event in report["events"]), report["events"]
+
+
+def _inside_record_inventory(frame):
+    while frame is not None:
+        if frame.f_code.co_qualname == "run_ab.<locals>.record_inventory":
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _record_inventory_source_window():
+    """由 AST 取得列冊入冊範圍與候選事件提交點前後的行號。"""
+    tree = ast.parse(Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8"))
+    matches = [node for node in ast.walk(tree)
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and node.name == "record_inventory"]
+    assert len(matches) == 1, matches
+    function = matches[0]
+    finish = [node.lineno for node in ast.walk(function)
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "inventory_recorded"
+                      for target in node.targets)
+              and isinstance(node.value, ast.Constant) and node.value.value is True]
+    assert len(finish) == 1, finish
+    candidate = next(node for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef) and node.name == "_emit_candidate")
+    journal_class = next(node for node in ast.walk(tree)
+                         if isinstance(node, ast.ClassDef) and node.name == "_EventJournal")
+    journal = next(node for node in journal_class.body
+                   if isinstance(node, ast.FunctionDef) and node.name == "emit")
+    commit = next(node for node in ast.walk(journal)
+                  if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                  and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "append"
+                  and isinstance(node.value.func.value, ast.Attribute)
+                  and node.value.func.value.attr == "events")
+    statements = journal.body
+    commit_index = statements.index(commit)
+    assert commit_index + 1 < len(statements) and isinstance(statements[commit_index + 1], ast.Return)
+    after_commit = statements[commit_index + 1]
+    return (function, function.body[0].lineno, finish[0],
+            candidate.body[0].lineno, candidate.body[-1].end_lineno,
+            commit.lineno, after_commit.lineno)
+
+
+@_settrace_only
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r16_04_saved_inventory_violation_survives_every_recording_line(
+    tmp_path, monkeypatch, exception_type,
+):
+    """每個列冊入冊敘述及事件提交前後收到 K/S，都保留已保存的違規與同一中斷物件。"""
+    (function, first_line, last_line, candidate_first, candidate_last,
+     journal_commit, journal_after_commit) = _record_inventory_source_window()
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation",
+                          accept=_inside_record_inventory)
+    targets = [key for key in record.keys
+               if ((key[0] == "run_ab.<locals>.record_inventory"
+                    and first_line <= key[1] <= last_line)
+                   or (key[0] == "_emit_candidate" and candidate_first <= key[1] <= candidate_last)
+                   or (key[0] == "_EventJournal.emit"
+                       and key[1] in {journal_commit, journal_after_commit}))]
+    assert targets, (function.name, first_line, last_line, record.keys)
+
+    failures = []
+    for index, target in enumerate(targets):
+        cell = tmp_path / f"{exception_type.__name__}-{index}"
+        cell.mkdir(parents=True)
+        injected = exception_type(f"saved inventory violation at {target[0]}:{target[1]}")
+        violations = _scan_inject(
+            cell, monkeypatch, "saved-return-violation", target, injected,
+            accept=_inside_record_inventory,
+        )
+        report_path = cell / "out" / "ab-report.json"
+        if not report_path.is_file():
+            failures.append((target, "報告不存在", violations))
+            continue
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        observations = [event for event in report.get("events", ())
+                        if event.get("point") == "run.output_inventory"
+                        and event.get("verdict") == "INFRA_ERROR"]
+        if report.get("verdict") == "PASS":
+            failures.append((target, "最終為 PASS", violations))
+        if len(observations) != 1 or observations[0].get("attempt") != 1:
+            failures.append((target, "列冊觀察事件非恰一筆 attempt=1", observations, violations))
+        if not any(event.get("point") == "run.output_inventory_incomplete"
+                   and event.get("kind") == "derived" for event in report.get("events", ())):
+            failures.append((target, "derived incomplete 未保留", report.get("events", ())))
+        if violations:
+            failures.append((target, "全域不變式違反", violations))
+    assert not failures, f"record_inventory 逐行注入失敗（{len(targets)} 個位置，K/S）：{failures}"
 
 
 @_settrace_only
