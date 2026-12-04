@@ -30853,6 +30853,15 @@ fn bc22_quiet_row_217() {
     assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
     assert_eq!(meta.get("heuristic"), Some(&PyValue::Bool(true)));
     assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("method"), Some(&PyValue::from("exact_literal")));
+    assert_eq!(meta.get("boundary_proven"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("candidate_start"), Some(&PyValue::from(11)));
+    assert_eq!(meta.get("candidate_end"), Some(&PyValue::from(21)));
+    assert_eq!(meta.get("cut_start"), Some(&PyValue::from(11)));
+    let reasons = meta.get("reasons").and_then(PyValue::as_array).expect("原因清單");
+    for reason in ["quiet_settled", "middle_prompt", "post_prompt_lines"] {
+        assert!(reasons.contains(&PyValue::from(reason)), "缺少原因 {reason}：{reasons:?}");
+    }
     let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
         Some("root@t:/# "), true, None);
     let observed_tx = wal_tx_bytes_since(&h, tx_count);

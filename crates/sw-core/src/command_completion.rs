@@ -82,6 +82,15 @@ pub(crate) struct CompletionDecision {
     pub(crate) partial: bool,
 }
 
+/// 中間候選在清理後文字中的座標與實際裁切範圍。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntermediateCandidate {
+    pub(crate) stdout: String,
+    pub(crate) candidate: Range<usize>,
+    pub(crate) cut: Option<Range<usize>>,
+    pub(crate) exact_literal: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CompletionHumanContext {
     cross_tx_prefix_blocked: bool,
@@ -268,6 +277,21 @@ impl<'a> CompletionEvaluator<'a> {
         line_prefix_before_from: Option<&str>,
         tx_boundary_echo_eligible: bool,
     ) -> Option<String> {
+        self.intermediate_candidate(raw, human, raw_half_line, prompt_evidence,
+            line_prefix_before_from, tx_boundary_echo_eligible).map(|candidate| candidate.stdout)
+    }
+
+    /// 保留選中候選的原始座標，供終態判定紀錄使用。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn intermediate_candidate(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        line_prefix_before_from: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> Option<IntermediateCandidate> {
         if raw_half_line || !human.permits_tx_boundary_echo_assumption() {
             return None;
         }
@@ -289,7 +313,7 @@ impl<'a> CompletionEvaluator<'a> {
                 });
         let output_start = if echo_proven { echo.as_ref().map_or(0, |e| e.after_line) } else { 0 };
         let chars: Vec<char> = cleaned.chars().collect();
-        let mut latest: Option<(usize, Option<Range<usize>>)> = None;
+        let mut latest: Option<(Range<usize>, bool)> = None;
         let mut start = 0;
         for end in 0..chars.len() {
             if chars[end] != '\n' { continue; }
@@ -300,8 +324,8 @@ impl<'a> CompletionEvaluator<'a> {
                     let pos = start + line[..byte].chars().count();
                     if pos >= output_start {
                         let range = pos..pos + literal.chars().count();
-                        if latest.as_ref().is_none_or(|(previous, _)| pos >= *previous) {
-                            latest = Some((pos, Some(range)));
+                        if latest.as_ref().is_none_or(|(previous, _)| pos >= previous.start) {
+                            latest = Some((range, true));
                         }
                     }
                 }
@@ -327,15 +351,16 @@ impl<'a> CompletionEvaluator<'a> {
                     let pos = candidate.line.start;
                     if matched.end > matched.start && candidate.line.start >= output_start
                         && prefix_prompt_is_complete(&cleaned, &candidate)
-                        && latest.as_ref().is_none_or(|(previous, _)| pos > *previous)
+                        && latest.as_ref().is_none_or(|(previous, _)| pos > previous.start)
                     {
-                        latest = Some((pos, None));
+                        latest = Some((candidate.line, false));
                     }
                 }
             }
             start = end + 1;
         }
-        let (_, mut literal_range) = latest?;
+        let (candidate, exact_literal) = latest?;
+        let mut literal_range = exact_literal.then(|| candidate.clone());
         let assumed_echo = !echo_proven && tx_boundary_echo_eligible
             && raw_command_starts_complete_line(raw, self.command)
             && strip_assumed_tx_echo_text(cleaned.clone(), self.command, true).1;
@@ -353,7 +378,7 @@ impl<'a> CompletionEvaluator<'a> {
         else if assumed_echo {
             body = strip_assumed_tx_echo_text(body, self.command, true).0;
         }
-        Some(body)
+        Some(IntermediateCandidate { stdout: body, candidate, cut: literal_range, exact_literal })
     }
 
     /// 已結束的文字箭頭雖符合 regex，仍不得完成；期限時須保留輸出並禁止救援。
@@ -1723,6 +1748,21 @@ mod tests {
             Some("first\nroot@prplOS:~# \nmore".into()),
             "後續資料成為完整行時，line 靜置後可保留中間候選及續印"
         );
+        let raw = "echo x\r\nfirst\r\nroot@prplOS:~# \r\nmore\r\n";
+        let human = CompletionHumanContext::new(false, 0, false);
+        let exact = prpl.intermediate_candidate(
+            raw, human, false, Some("root@prplOS:~# "), Some(""), true,
+        ).expect("完整字面為中間候選");
+        assert_eq!(exact.stdout, "first\n\nmore");
+        assert_eq!(exact.candidate, 13..28);
+        assert_eq!(exact.cut, Some(13..28));
+        assert!(exact.exact_literal);
+        let regex = prpl.intermediate_candidate(raw, human, false, None, Some(""), true)
+            .expect("regex 為中間候選");
+        assert_eq!(regex.stdout, "first\nroot@prplOS:~# \nmore");
+        assert_eq!(regex.candidate, 13..28);
+        assert_eq!(regex.cut, None);
+        assert!(!regex.exact_literal);
         assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
             Evaluation::Uncertain {
