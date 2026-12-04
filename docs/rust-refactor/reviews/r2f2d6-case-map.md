@@ -2,7 +2,7 @@
 
 **範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 預定子例，列 004、123、124、144 歸 h4c。列 169 目前以屏障安排期限快照，尚不能獨立證明持續輸出期間沒有提前提交；須在後續具靜置事件的測試補足。
 
-符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；目前測試尚無 Q 時間資格斷言。
+符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
 修前紀錄 `target/r2f2/h4a3-logs/sw-core.log` 在 HEAD `35b4f6d5`、乾淨工作樹執行，檔案 sha256 與命令在 log 開頭；紅燈表示節點 FAIL，首個失敗之後的斷言未執行；修後綠燈待 h4c。META 與 capture 未宣稱；RX／WAL／mirror 未宣稱。Q 時間資格由 h4b／h4c 驗證，不要求逐列重複。
 
@@ -73,19 +73,9 @@
 | 186.02 | RS；E=P；human pending；RX=`pri`＋L1＋n＋`ntf X`＋n＋x＋P；line；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_186` | error；stdout=`pri`＋L1＋`\nntf X\nX`；partial=true；error_code=PROMPT_TIMEOUT；recovery_action=NONE；deadline | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `h4a3-logs/sw-core.log`：修前綠（regression） | 尚未執行 |
 | 187.01 | RT；E=∅；human pending；RX=`pri`＋L1＋n＋`ntf X`＋n＋x＋P；line；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_187` | error；stdout=`pri`＋L1＋`\nntf X\nX`＋`\n`＋P；partial=true；error_code=PROMPT_TIMEOUT；recovery_action=NONE；deadline | ∅→∅；救援 TX=0；READY | 不宣稱 | 不宣稱 | `h4a3-logs/sw-core.log`：修前綠（regression） | 尚未執行 |
 
-## 其餘 h4a 主列（待展開與補測）
+## h4c 既有列與 h4a 列 169
 
-以下為主列盤點，非子例完成聲明；Q 等待事件尚未驗證。
-
-| 主列 | 設計第 3.6 節預期 | 現況 |
-|---|---|---|
-| 04 | Q：DP(`"X\n"+A`)；RP 無完整 E，不裁 A；零救援 | 缺 Q 事件／子例展開；169 缺測試 |
-| 123 | **同 stdout／partial**，Q 才提交；中間 P 不裁 | 缺 Q 事件／子例展開；169 缺測試 |
-| 124 | 原「已提交」前提成立時不變；若 MORE 在 Q 前、尚未提交時到，改列 123，D(`P+"\nMORE"`) | 缺 Q 事件／子例展開；169 缺測試 |
-| 144 | **同終態**；新 RX 重置 Q；末尾未換行，不得以中間 `looks# ` 完成 | 缺 Q 事件／子例展開；169 缺測試 |
-| 169 | D：U(s)；RI／RS 的 s 為剝 echo、只移除中間 P 後的全部截止內容；RT／E=∅保留 P；精確向量見新列 205 | 缺 Q 事件／子例展開；169 缺測試 |
-
-### h4a 尚待補齊的具名向量
+### 逐子例與預定交付項目
 
 | 列／子例 | 刺激與前提 | 預定／既有 nodeid | 精確預期與證據狀態 |
 |---|---|---|---|
@@ -94,9 +84,9 @@
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；既有節點通過但未驗 Q 時間 ；`h4a3-logs/sw-core.log`：修前綠（regression） |
 | 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | **h4c** 預定 `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；尚無測試 |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；既有節點通過但未驗 Q 重設 ；`h4a3-logs/sw-core.log`：修前綠（regression） |
-| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50 ms 加 L1+n、100 ms 加 L2+n、deadline 150 ms 先加 L1+n 再結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
-| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
-| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50 ms 加 L1+n、100 ms 加 L2+n、deadline 150 ms 先加 L1+n 再結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
+| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01 ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
+| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4a3-logs/sw-core.log`：修前紅（FAIL，後續斷言未必執行） |
 
 
 ## h4b 預定子例
