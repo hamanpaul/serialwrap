@@ -1,6 +1,6 @@
 # r2f2d6 h4a3 情況表對照（h4b／h4c 待交付）
 
-**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 在各批分類後釋放 evaluator，後續分類事件可證明當時命令仍在途；新 RX 可能在前批處理完成前使 snapshot 失效，故尚缺逐批處理完畢且未提前提交的明確事件證據，待 h4c quiet-deferred 等事件補足；Q override 為 55,555,555 ns。
+**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 的現有 hook 位於靜置未滿分支，發出時尚未呼叫分類器；因此只能證明已觀察該批 snapshot，不能證明已分類。逐批分類完成且尚未提交的事件證據仍缺；Q override 為 55,555,555 ns。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
@@ -190,3 +190,41 @@
 | 尾端 | D < Q | TX 前修剪；echo、輸出已發布 | error／`X`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，尾端、deadline |
 | 中間 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，中間、reset |
 | 尾端 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，尾端、reset |
+
+
+### h4c6 第 2 輪：未交付證據的具體位置
+
+| 項目 | 目前證據與具體缺口 | 尚未完成原因 |
+|---|---|---|
+| generation／revision／epoch／profile／human／發布狀態／期限 | `crates/sw-core/src/uart_bridge.rs` 的 `wait_for_snapshot_until_from_inner` 採用前已比較部分欄位；`op_runner.rs` 的 evaluator 另檢查 epoch 與 prompt revision。逐欄變更與舊判定失效的紅燈測試尚未建立，發布在途狀態也沒有完整驗證。 | reader 在 `publish_raw_rx_inner` 先記錄 raw 活動，WAL 後才發布 RX 視窗；只比較當下 snapshot 與活動世代，尚不能證明 raw 活動後、發布前跨過 Q 的交錯安全。未釐清完整發布生命週期前不可宣稱修復。 |
+| 列 169 三個子例 | `line_quiet_batch_hook` 位於 `now < due` 分支，`matches(&snapshot)` 在該分支之後；既有 `bc22_daily_row_169_ri`、`_rs`、`_rt` 等到的是觀察事件而非分類完成。 | evaluator 在 `op_runner.rs` 還可能呼叫 `remember_prompt_evidence`，不能單為產生 hook 而提前執行並假定無副作用；需要先建立可測的分類與提交界線。 |
+| 控制事件與 §5.3 Service／RPC 五點 | `command_exec.rs::bc22_quiet_row_216` 使用 ActorRig；該測試不證明真 Service／RPC 的 submit、list、cancel、stop、發布、META／WAL 或排除路徑。 | 尚未建立控制事件與逐點接線的 Service／RPC 測試；既有中間候選 META 在列 217 仍為零筆，不能據此聲稱 META 範圍一致。 |
+| 產品預設與排除路徑 | 既有排除測試保留；第 1 輪 `h4c6-logs/precommit-sw-core.log` 的 `bc22_h4_excluded_self_test_does_not_wait_for_q` 失敗，起點對照通過。 | 單次結果不足以確定原因；本輪尚未取得逐路徑 Service／RPC 證據或該失敗的根因。 |
+
+本輪以已明確重新編譯的 binary 執行 `h4c6-logs/r2-rebuilt-4x3-{1..3}-{1..4}.log`：列 216 為 12／12 通過；全部 binary 仍失敗，不能作為整體 4×3 通過或發布在途重驗的證據。前輪測試檔雜湊雖與提交一致，但其 log 未記錄 binary 重編譯，故不單靠前輪結果判斷。
+
+#### 採用前重驗：逐欄證據邊界
+
+下列均為靜態定位，沒有宣稱逐欄紅綠測試或完整正確性：
+
+| 欄位 | 目前可定位的檢查 | 未交付原因 |
+|---|---|---|
+| generation | `stale_snapshot` 比較 `line_activity_generation`。 | 未以決策後單獨變更 generation 的測試證明舊結果失效。 |
+| revision | `stale_snapshot` 比較擷取前後的 window／snapshot revision。 | 未有只改 revision 的獨立紅燈測試。 |
+| epoch | evaluator 比較 `snapshot.watermark.0` 與命令完成身分的 epoch；另檢查 active RX。 | 尚未證明採用臨界點的 epoch 接管與在途發布交錯。 |
+| profile | evaluator 與採用前分別比較 prompt revision。 | 尚未以 profile 切換及舊判定同時在途的紅燈證明。 |
+| human | `stale_snapshot` 比較 human TX、提交計數及 in-flight 狀態。 | 個別 human 狀態在 Q 邊界的變動未逐欄建立紅燈。 |
+| 發布狀態 | reader 先記錄 raw 活動，再經 WAL 與視窗發布。 | 已記錄的 raw 在尚未發布時持續超過 Q，尚無可審核的在途狀態重驗及測試。 |
+| 期限 | 採用鎖內再次讀取 clock 並與 deadline 比較。 | 既有邊界測試不等於決策後、採用前期限單獨到達的完整回歸。 |
+
+#### §5.3 接線：逐項證據邊界
+
+| 要求 | 目前缺口與未完成原因 |
+|---|---|
+| submit → 真發布 → Q → get | 列 216 是 ActorRig，缺真 Service／RPC 完整鏈與對應 Clock／發布事件。 |
+| 等待中 list、取消、停機 | 尚無真 Service／RPC 在靜置等待中的各項完成事件；不能用 ActorRig 控制訊號代替。 |
+| 產品預設不受 rig 污染 | 既有隔離測試存在，但缺從真 Service／RPC 入口驗證產品預設 Q 的接線證據。 |
+| 中間候選 META 與 RX／WAL 範圍 | 列 217 的中間候選目前缺 META，無法比較 decision 範圍與實際 RX／WAL。 |
+| 排除路徑 | 已有 ActorRig 排除測試，但缺真 Service／RPC 分類入口及完整排除清單的接線證據；self-test 曾失敗尚未歸因。 |
+
+human 輸入、detach、release、stop 四種控制事件均尚未取得靜置等待期間經真 Service／RPC 路徑完成的獨立證據；現階段不得宣稱非阻塞。
