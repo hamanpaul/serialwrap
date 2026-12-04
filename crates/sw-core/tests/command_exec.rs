@@ -30749,11 +30749,27 @@ fn bc22_quiet_row_216() {
             resume_rx.recv_timeout(Duration::from_secs(5)).expect("等待發布放行");
         }
     })));
+    let (wait_started_tx, wait_started_rx) = bounded(1);
+    h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        wait_started_tx.send(()).expect("通知完成等待已開始");
+    })));
     let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
     wait_tx(&h, b"printf X\n");
+    wait_started_rx.recv_timeout(Duration::from_secs(5)).expect("TX 結算後完成等待已開始");
     h.dev.push_rx(b"printf X\r\nX\r\nroot@t:/# ");
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("reader 已讀、尚未發布");
     h.clock.advance(Duration::from_millis(150));
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    // 先結算發布前的空快照，避免其事件與發布後重新武裝交錯。
+    h.send_control(ControlEvent::Tick);
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).expect("等待發布前快照分類") {
+            LineQuietEvent::NoCandidate { at_ns: 150_000_000 } => break,
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns < 150_000_000 && due_ns == at_ns + 55_555_555 => {},
+            event => panic!("發布前快照分類收到非預期事件：{event:?}"),
+        }
+    }
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     let published_at = h.clock.mono_ns();
     resume_tx.send(()).expect("放行發布");
