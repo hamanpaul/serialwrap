@@ -9,22 +9,22 @@
 | 列／子例 | 刺激、regex、E、行首來源、human、模式與 fixture | 完整 nodeid | command.get status／stdout／partial／error_code／recovery_action | E 前→後／救援 TX／session | META | RX／WAL／mirror | 修前紅燈 log | 修後綠燈 log |
 |---|---|---|---|---|---|---|---|---|
 | 151.01 | RI；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_151` | done；stdout=`X\n`＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 151.02 原始刺激 | RI；E=P；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_151_original_echo_hi_kernel_log` | done；stdout=`hi\nL1`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 151.02 原始刺激 | RI；E=P；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_151_original_echo_hi_kernel_log` | done；stdout=`hi\n`＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 152.01 | RI；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_152` | done；stdout=`X\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 152.02 原始刺激 | RI；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_152_original_echo_hi_kernel_log` | done；stdout=`hi\nP＋L1`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 152.02 原始刺激 | RI；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_152_original_echo_hi_kernel_log` | done；stdout=`hi\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 153.01 | RS；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_153` | done；stdout=`X\n`＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 153.02 原始刺激 | RS；E=P；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_153_original_echo_hi_kernel_log` | done；stdout=`hi\nL1`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 153.02 原始刺激 | RS；E=P；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_153_original_echo_hi_kernel_log` | done；stdout=`hi\n`＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 154.01 | RS；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_154` | done；stdout=`X\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 154.02 原始刺激 | RS；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_154_original_echo_hi_kernel_log` | done；stdout=`hi\nP＋L1`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 154.02 原始刺激 | RS；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_154_original_echo_hi_kernel_log` | done；stdout=`hi\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 155.01 | RT；E=P（人工注入）；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_155` | done；stdout=`X\n`＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P（人工注入）→P（人工注入）；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 156.01 | RT；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_156` | done；stdout=`X\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 156.02 原始刺激 | RT；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_156_original_echo_hi_kernel_log` | done；stdout=`hi\nP＋L1`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 157.01 | RI；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_157` | done；stdout=`X\nL1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 158.01 | RI；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_158` | done；stdout=`X\nP＋L1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 159.01 | RS；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_159` | done；stdout=`X\nL1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 160.01 | RS；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_160` | done；stdout=`X\nP＋L1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 161.01 | RT；E=P（人工注入）；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_161` | done；stdout=`X\nL1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P（人工注入）→P（人工注入）；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
-| 162.01 | RT；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_162` | done；stdout=`X\nP＋L1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 156.02 原始刺激 | RT；E=∅；`echo hi\r\nhi\r\n`＋P＋L1＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_156_original_echo_hi_kernel_log` | done；stdout=`hi\n`＋P＋L1；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 157.01 | RI；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_157` | done；stdout=`X\n`＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 158.01 | RI；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_158` | done；stdout=`X\n`＋P＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 159.01 | RS；E=P；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_159` | done；stdout=`X\n`＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 160.01 | RS；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_160` | done；stdout=`X\n`＋P＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 161.01 | RT；E=P（人工注入）；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_161` | done；stdout=`X\n`＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P（人工注入）→P（人工注入）；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+| 162.01 | RT；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_162` | done；stdout=`X\n`＋P＋L1＋`\n`＋L2；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 
 | 163.01 | RI；E=P；首批 `e+x+P` 已採用後，注入 `L1+n`；後到資料不回填；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_163` | done；stdout=`X`；partial=false；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；Q 資格未測 | 尚未執行 |
 | 164.01 | RS；E=P；首批 `e+x+P` 已採用後，注入 `L1+n`；後到資料不回填；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_164` | done；stdout=`X`；partial=false；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；Q 資格未測 | 尚未執行 |
@@ -98,9 +98,10 @@
 | 169.02 | 同 169.01，RS、E=P | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | 同 169.01；尚無測試 |
 | 169.03 | 同 169.01，RT、E=∅ | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY；尚無測試 |
 
+
 ## h4b 主列預定節點（未展開子例）
 
-依設計第 3.6、3.7 節，以下為預定名稱及原表向量；尚無 h4b 測試或結果。205-RT 是同節點內預定子例。
+依設計第 3.6、3.7 節，以下為預定名稱及原表向量；尚無 h4b 測試或結果。設計稿中固定時間記法已按擁有者裁決改讀為 Q；50 ms 等獨立刺激間隔維持原值。205-RT 是同節點內預定子例。
 
 | 主列 | 設計刺激／事件 | 設計精確預期與時間 | 預定完整 nodeid | 紅綠 |
 |---|---|---|---|---|
@@ -112,33 +113,33 @@
 | 193 | RI／RS；E=P；RX同151；`[CTRL_C]`，回`^C+n+P` | Q：DP(`"X\n"+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_193` | h4b |
 | 194 | RT／∅；同193 | Q：DP(`"X\n"+P+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_194` | h4b |
 | 195 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應 | Q：RI／RS 自然 E=P 為 DP(`"X\n"+L1`)；RT／E=∅為 DP(`"X\n"+P+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | h4b |
-| 196 | RI；`e+x+P`；推到 99 ms | `status=running, stdout=""`；partial／error_code／recovery_action 皆 null；救援 0，E=P；無終態 | `cargo:sw-core::command_exec::bc22_quiet_row_196` | h4b |
-| 197 | 同 196，再推 1 ms | D(`"X"`)，E=P；最後 RX＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_197` | h4b |
-| 198 | `e+x+P`；99 ms 到 `L1+n` | 原 due 不完成；最後 RX＋99 ms 仍 running，＋100 ms 為 DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_198` | h4b |
-| 199 | `e+P`；50 ms 後到 `n+"MORE"+n+P` | D(`P+"\nMORE"`)，E=P；第二批後＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_199` | h4b |
-| 200 | `e+P`；先通過 100 ms 提交，101 ms 才到 `n+"MORE"+n+P` | D(`""`)，partial=false，E=P；首批＋100 ms；晚到內容不回填 | `cargo:sw-core::command_exec::bc22_quiet_row_200` | h4b |
-| 201 | RI；`e+x+P+L1+n` 一批 | DP(`"X\n"+L1`)，E=P；＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_201` | h4b |
-| 202 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n` | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_202` | h4b |
-| 203 | 命令 `cat dump`，echo=`"cat dump\r\n"`；首批 echo＋P＋n；50 ms 後 `MORE+n+P` | D(`P+"\nMORE"`)，E=P；第二批＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_203` | h4b |
-| 204 | 同 203，首批後停 101 ms 才續印 | DP(`""`)，E=P；首批＋100 ms 已提交；MORE 與真 P 只進後續記錄 | `cargo:sw-core::command_exec::bc22_quiet_row_204` | h4b |
-| 205 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算 | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
+| 196 | RI；`e+x+P`；推到 Q−1 ns | `status=running, stdout=""`；partial／error_code／recovery_action 皆 null；救援 0，E=P；無終態 | `cargo:sw-core::command_exec::bc22_quiet_row_196` | h4b |
+| 197 | 同 196，再推 1 ms | D(`"X"`)，E=P；最後 RX＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_197` | h4b |
+| 198 | `e+x+P`；Q−1 ns 到 `L1+n` | 原 due 不完成；最後 RX＋Q−1 ns 仍 running，＋Q 為 DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_198` | h4b |
+| 199 | `e+P`；50 ms 後到 `n+"MORE"+n+P` | D(`P+"\nMORE"`)，E=P；第二批後＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_199` | h4b |
+| 200 | `e+P`；先通過 Q 提交，Q＋1 ms 才到 `n+"MORE"+n+P` | D(`""`)，partial=false，E=P；首批＋Q；晚到內容不回填 | `cargo:sw-core::command_exec::bc22_quiet_row_200` | h4b |
+| 201 | RI；`e+x+P+L1+n` 一批 | DP(`"X\n"+L1`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_201` | h4b |
+| 202 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n` | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202` | h4b |
+| 203 | 命令 `cat dump`，echo=`"cat dump\r\n"`；首批 echo＋P＋n；50 ms 後 `MORE+n+P` | D(`P+"\nMORE"`)，E=P；第二批＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_203` | h4b |
+| 204 | 同 203，首批後停 Q＋1 ms 才續印 | DP(`""`)，E=P；首批＋Q 已提交；MORE 與真 P 只進後續記錄 | `cargo:sw-core::command_exec::bc22_quiet_row_204` | h4b |
+| 205 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、Q `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算 | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
 | 205-RT | 與 205 相同，RT／E=∅ | U(`"X\n"+L1+"\n"+P+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=∅；D；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
 | 206 | RI；`e+L1+n`，後續每 50 ms 只加 L2＋n，直到 D；救援鍵空 | T0，E=P；D，無 quiet；capture 保留截止內容，command stdout 仍空 | `cargo:sw-core::command_exec::bc22_quiet_row_206` | h4b |
 | 207 | human job 持續在途，無自身 echo；`n+x+P+L1+n` | U(`"X\n"+P+L1`)，E=P；D；零救援、READY | `cargo:sw-core::command_exec::bc22_quiet_row_207` | h4b |
-| 208 | human 訊號存在但符合 h1 的可證明自身 echo＋相等尾 P；`e+x+P` | D(`"X"`)，E=P；＋100 ms；不清 human pending | `cargo:sw-core::command_exec::bc22_quiet_row_208` | h4b |
-| 209 | 無 echo、無 human；`n+x+P` | D(`"X"`)，E=P；＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_209` | h4b |
-| 210 | 同 209，RT／E=∅ | DP(`"X\n"+P`)，E=∅；＋100 ms | `cargo:sw-core::command_exec::bc22_quiet_row_210` | h4b |
-| 211 | background；RI、E=P；`e+x+P` | D(`"X"`)，不要求＋100 ms；E=P；capture 仍 active，內容為 `C+"\nX\n"+P` | `cargo:sw-core::command_exec::bc22_quiet_row_211` | h4b |
-| 212 | line，TX=`echo MARK\n`，completion=`(?m)^MARK\r?$`；RX=`echo MARK\r\nMARK\r\n` | D(`"MARK"`)，不要求＋100 ms；E 不變；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_212` | h4b |
-| 213 | RI；`e+x+P` 於 t=0；D=99 ms | U(`"X"`)，E=P；D，距最後 RX 99 ms；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_213` | h4b |
-| 214 | 同 213，D=100 ms | U(`"X"`)，E=P；deadline 與 Q 同時時仍不補成功 | `cargo:sw-core::command_exec::bc22_quiet_row_214` | h4b |
-| 215 | TX 後零 RX；D=50 ms，救援鍵空 | T0，E=P；D；沒有為等 100 ms 延長期限 | `cargo:sw-core::command_exec::bc22_quiet_row_215` | h4b |
-| 216 | raw RX 已讀到 `e+x+P`，發布被 barrier 擋住；Clock 到 150 ms 才發布 | 發布前 running；發布＋99 ms running；發布＋100 ms D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_216` | h4b |
-| 217 | 第一個 P 靜置滿 100 ms，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 不提交、不寫成功 META；新 RX＋100 ms DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_217` | h4b |
-| 218 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 99、再到 100 ms | 99 ms running；100 ms D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218` | h4b |
-| 219 | 合格 P 後 99 ms 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋100 ms 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | h4b |
+| 208 | human 訊號存在但符合 h1 的可證明自身 echo＋相等尾 P；`e+x+P` | D(`"X"`)，E=P；＋Q；不清 human pending | `cargo:sw-core::command_exec::bc22_quiet_row_208` | h4b |
+| 209 | 無 echo、無 human；`n+x+P` | D(`"X"`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_209` | h4b |
+| 210 | 同 209，RT／E=∅ | DP(`"X\n"+P`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_210` | h4b |
+| 211 | background；RI、E=P；`e+x+P` | D(`"X"`)，不要求＋Q；E=P；capture 仍 active，內容為 `C+"\nX\n"+P` | `cargo:sw-core::command_exec::bc22_quiet_row_211` | h4b |
+| 212 | line，TX=`echo MARK\n`，completion=`(?m)^MARK\r?$`；RX=`echo MARK\r\nMARK\r\n` | D(`"MARK"`)，不要求＋Q；E 不變；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_212` | h4b |
+| 213 | RI；`e+x+P` 於 t=0；D=Q−1 ns | U(`"X"`)，E=P；D，距最後 RX Q−1 ns；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_213` | h4b |
+| 214 | 同 213，D=Q | U(`"X"`)，E=P；deadline 與 Q 同時時仍不補成功 | `cargo:sw-core::command_exec::bc22_quiet_row_214` | h4b |
+| 215 | TX 後零 RX；D=50 ms，救援鍵空 | T0，E=P；D；沒有為等 Q 延長期限 | `cargo:sw-core::command_exec::bc22_quiet_row_215` | h4b |
+| 216 | raw RX 已讀到 `e+x+P`，發布被 barrier 擋住；Clock 到 150 ms 才發布 | 發布前 running；發布＋Q−1 ns running；發布＋Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_216` | h4b |
+| 217 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 不提交、不寫成功 META；新 RX＋Q DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_217` | h4b |
+| 218 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 99、再到 Q | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218` | h4b |
+| 219 | 合格 P 後 Q−1 ns 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋Q 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | h4b |
 | 220 | RG；`e+"Device.X => "+n`，無其他 RX | U(`"Device.X => "`)，E=P；D；quiet 不把文字箭頭放行 | `cargo:sw-core::command_exec::bc22_quiet_row_220` | h4b |
-| 221 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋100 ms；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221` | h4b |
-| 222 | RI；`e+x+P`；`timeout_s=0.05`、`expected_duration_s=1` | 50 ms silence cutoff 不救援；100 ms D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_222` | h4b |
+| 221 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋Q；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221` | h4b |
+| 222 | RI；`e+x+P`；`timeout_s=0.05`、`expected_duration_s=1` | 50 ms silence cutoff 不救援；Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_222` | h4b |
 | 223 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例 | RI：U(`"X\n"+P+L1`)；RS／RT：T0；E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | h4b |
 | 224 | E=∅；`e+x+"Device.X => "+L1+n`；RG | U(`"X\nDevice.X => "+L1`)，E=∅；D；不得跳過第一個文字箭頭，猜後面其他切點 | `cargo:sw-core::command_exec::bc22_quiet_row_224` | h4b |
