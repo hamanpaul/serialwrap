@@ -53,7 +53,7 @@
   "fix/300-attach-failed-retry": "8545e76",
   "feature/v051-batch-3": "a95f4bf",
   "feature/c0c-com0com-release-bundle": "ac75516",
-  "fix/v051-rc2-bc22-same-line": "5284a64",
+  "fix/v051-rc2-bc22-same-line": "676fac9",
   "fix/v051-rc2-recover-flush": "8dfac37",
   "fix/v051-rc2-yaml-alias-source": "a41c45d",
   "fix/v051-rc2-attach-timeout": "348e5be",
