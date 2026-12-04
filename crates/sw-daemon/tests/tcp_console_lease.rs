@@ -303,6 +303,11 @@ fn p279_tcp_rpc_source_policy() {
     assert_eq!(fs.lock().unwrap_or_else(|e| e.into_inner()).get("/tmp/p279.bin"), Some(&data));
     wait_for("file.push 結束後 human replay 到 UART/WAL", || human_wal_rows(&r, "eA==") == 1);
     assert_eq!(human_wal_rows(&r, "eA=="), 1, "file.push resume 恰回放一次");
+    // WAL 寫入早於 actor 結算 replay hold；等待前景槽真的釋放後再啟動下一筆傳輸。
+    wait_for("human replay 完成並釋放前景槽", || {
+        r.session("COM0")
+            .is_some_and(|session| session.get("foreground_busy") == Some(&PyValue::Bool(false)))
+    });
 
     let downloaded = temp.path("download.bin");
     let pulled = r.call(
