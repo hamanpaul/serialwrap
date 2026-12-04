@@ -12569,9 +12569,23 @@ fn bc22_h4_quiet_split(row: u16) {
 /// 列 004 的新預期：已換行的 prpl prefix 在靜置後完成，不送救援鍵。
 #[test]
 fn bc22_daily_row_004_h4_closed_prefix_no_rescue() {
+    bc22_daily_row_004_h4_closed_prefix_vector(false);
+    bc22_daily_row_004_h4_closed_prefix_vector(true);
+}
+
+fn bc22_daily_row_004_h4_closed_prefix_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
     let prompt = "root@prplOS:/# ";
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
-    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(&profile)
+    } else {
+        ActorRig::new(&profile)
+    }.ready_with_prompt(prompt.as_bytes());
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
@@ -12581,12 +12595,29 @@ fn bc22_daily_row_004_h4_closed_prefix_no_rescue() {
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@prplOS:/# \r\n");
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q - 1));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 靜置未到"),
+            LineQuietEvent::Deferred { at_ns: start + q - 1 });
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        h.clock.advance(Duration::from_nanos(1));
+        h.send_control(ControlEvent::Tick);
+    }
     let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("封閉 prompt 已分類");
     if !matched {
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
     }
     resume_tx.send(()).expect("釋放分類屏障");
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 採用"),
+            LineQuietEvent::Committed { at_ns: h.clock.mono_ns() });
+    }
     let result = h.wait_done(&id);
     let expected = bc22_daily_expected("done", "X\nroot@prplOS:/# ", true, None, None, None,
         None, true, None);
@@ -20166,18 +20197,49 @@ fn i294_r7_long_prompt_prefix_echo_completes_with_human_tx() {
 
 #[test]
 fn i294_completion_before_deadline_still_completes() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_completion_before_deadline_vector(false);
+    i294_completion_before_deadline_vector(true);
+}
+
+fn i294_completion_before_deadline_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(SHELL_PROFILE)
+    } else {
+        ActorRig::new(SHELL_PROFILE)
+    }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (checks, _) = h.rx.snapshot_wait_progress_for_test();
     let id = h.submit_with("echo ON_TIME", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo ON_TIME\n");
-    assert!(h.rx.wait_for_snapshot_wait_progress_for_test(
-        checks,
-        h.rx.snapshot_len(),
-        Duration::from_secs(5),
-    ));
-    h.inject_rx_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    if !production_quiet {
+        assert!(h.rx.wait_for_snapshot_wait_progress_for_test(
+            checks,
+            h.rx.snapshot_len(),
+            Duration::from_secs(5),
+        ));
+    }
+    if production_quiet {
+        h.inject_rx_reader_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    } else {
+        h.inject_rx_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    }
+
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    }
 
     let result = h.wait_done(&id);
     let expected_058_01 = bc22_daily_expected(
@@ -21398,13 +21460,24 @@ fn quiet_rechecked_before_each_recover_key() {
 
 #[test]
 fn completion_regex_meta_and_extraction() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    completion_regex_meta_and_extraction_vector(false);
+    completion_regex_meta_and_extraction_vector(true);
+}
+
+fn completion_regex_meta_and_extraction_vector(production_quiet: bool) {
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(SHELL_PROFILE)
+    } else {
+        ActorRig::new(SHELL_PROFILE)
+    }.ready();
+    let before = h.clock.mono_ns();
     h.dev
         .on_tx_reply(b"runit\n", b"runit\r\nout\r\nRC=0\r\nroot@t:/# ");
     let id = h.submit_with("runit", |r| {
         r.completion_regex = Some("(?m)^RC=0\\r?$".into())
     });
     let rec = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), before, "明示 completion regex 不應等待 Q");
     assert_eq!(rec["status"], PyValue::from("done"));
     // 保留完成標記、裁掉其後 prompt。
     assert_eq!(rec["stdout"], PyValue::from("out\nRC=0"));
@@ -30753,6 +30826,15 @@ fn bc22_quiet_row_217() {
     let result = h.wait_done(&id);
     let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
     assert_eq!(metas.len(), 1, "最終只允許新決策寫入一筆 META：{metas:?}");
+    let meta = metas[0].get("meta").expect("META 內層欄位");
+    assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+    assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
+    assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from((start + q) as i64)));
+    assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from((start + 2 * q) as i64)));
+    assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("middle")));
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
+    assert_eq!(meta.get("heuristic"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
     let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
         Some("root@t:/# "), true, None);
     let observed_tx = wal_tx_bytes_since(&h, tx_count);
