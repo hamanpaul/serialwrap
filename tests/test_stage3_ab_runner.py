@@ -12245,11 +12245,49 @@ def test_r16_05_monitoring_observes_proof_after_last_injection(tmp_path):
 
 @_settrace_only
 @_monitoring_only
-def test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt(tmp_path):
-    """Windows 也會執行 lstat 探針；第一次 lstat 後注入 K，第二次 lstat 後才成立安全證明。
+def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_path, monkeypatch):
+    """真實路徑：K 在 chmod 前被 secure_output 接住；monitoring 仍觀察到其後才成立的安全證明。
 
-    secure_output 中只有 POSIX chmod 的例外路徑能在中斷後繼續證明安全；此受控探針保留兩次 lstat
-    的跨平台順序，並由 PY_RETURN 確認監測器在 K 被接住後仍看得到安全真值。
+    這格證明真實 `secure_output` 上的單注入觀察。secure_output 只在 POSIX 執行 chmod，
+    「中斷被接住後仍繼續證明安全」的真實路徑只存在於 POSIX。非 POSIX 上這格不略過
+    （core_portable 不得有平台 skip），改為斷言該注入點確實不存在。掃描器在各平台的觀察能力，
+    由 test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt 的受控探針證明。
+    """
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    record = _scan_record(record_dir, monkeypatch, "all-pass")
+    chmod_keys = [key for key in record.keys if key[0].endswith(".secure_output")
+                  and _line_text(key[1]) == "output.chmod(0o700)"]
+    if os.name != "posix":
+        assert chmod_keys == []
+        return
+    assert chmod_keys
+    chmod_key = chmod_keys[0]
+    injected = KeyboardInterrupt("R15 before chmod")
+    observed = {}
+
+    def no_report_substitute(flags, _outcome, out_dir):
+        observed["secured"] = flags["secured_observed"]
+        flags["report_attempts"].clear()
+        (out_dir / "ab-report.json").unlink(missing_ok=True)
+
+    (tmp_path / "single").mkdir()
+    violations = _scan_inject(
+        tmp_path / "single", monkeypatch, "all-pass", chmod_key, injected,
+        before_judge=no_report_substitute,
+    )
+    assert observed.get("secured") is True
+    assert any(item.startswith("8:") for item in violations), violations
+
+
+@_settrace_only
+@_monitoring_only
+def test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt(tmp_path):
+    """受控探針：證明掃描器在各平台（含原生 Windows）都能觀察注入後才成立的安全證明。
+
+    第一次 lstat 後注入 K，第二次 lstat 後才成立安全證明，由 PY_RETURN 確認監測器在 K 被接住後
+    仍看得到安全真值。真實 secure_output 上的單注入觀察，由
+    test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt 證明（只在 POSIX 有該路徑）。
     """
     target = tmp_path / "lstat-target"
     target.mkdir()
