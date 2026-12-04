@@ -1856,6 +1856,54 @@ struct Bc22DailyExpected<'a> {
     meta: Option<Bc22ExpectedMeta<'a>>,
 }
 
+/// 每個出口都必須明確填入預期，或說明為何不在本向量宣稱。
+enum Bc22Claim<T> {
+    Exact(T),
+    NotClaimed(&'static str),
+}
+
+struct Bc22Expect<'a> {
+    result: &'a Bc22DailyExpected<'a>,
+    evidence_before: Bc22Claim<Option<&'a str>>,
+    evidence_after: Option<&'a str>,
+    command_tx: &'a [u8],
+    rescue_tx: &'a [u8],
+    session: &'a str,
+    meta: Option<Bc22ExpectedMeta<'a>>,
+    capture: Bc22Claim<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bc22_assert_exits(
+    h: &ActorRig,
+    cmd_id: &str,
+    result: &PyDict,
+    evidence_before: Option<&str>,
+    tx_count: usize,
+    rx_watermark: (u64, u64),
+    forbidden: &[&str],
+    expected: Bc22Expect<'_>,
+) {
+    let tuple = expected.result;
+    assert_eq!(result["status"], PyValue::from(tuple.status));
+    assert_eq!(result["stdout"], PyValue::from(tuple.stdout));
+    assert_eq!(result["partial"], PyValue::Bool(tuple.partial));
+    assert_eq!(result["error_code"], tuple.error_code.map_or(PyValue::Null, PyValue::from));
+    assert_eq!(result["recovery_action"], tuple.recovery_action.map_or(PyValue::Null, PyValue::from));
+    match expected.evidence_before {
+        Bc22Claim::Exact(value) => assert_eq!(evidence_before, value, "命令前 E"),
+        Bc22Claim::NotClaimed(reason) => assert!(!reason.trim().is_empty(), "不宣稱須附理由"),
+    }
+    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), expected.evidence_after, "命令後 E");
+    assert_eq!(wal_tx_bytes_since(h, tx_count), [expected.command_tx, expected.rescue_tx].concat(), "完整 TX 與救援 TX");
+    assert_eq!(state_of(h), expected.session, "session 狀態");
+    bc22_assert_cmd_decision_meta(h, cmd_id, expected.meta, forbidden, "BC-22 出口");
+    match expected.capture {
+        Bc22Claim::Exact(value) => bc22_daily_assert_background_capture(h, cmd_id, rx_watermark, value, cmd_id),
+        Bc22Claim::NotClaimed(reason) => assert!(!reason.trim().is_empty(), "不宣稱須附理由"),
+    }
+}
+
 fn bc22_daily_assert_actor_vector(
     profile: &str,
     ready_prompt: &[u8],
@@ -1923,6 +1971,7 @@ fn bc22_daily_assert_actor_vector_in_mode(
     if audit_empty_evidence_and_mirror {
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "命令前 E=∅");
     }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let mirror_before = h.wal_mirror_bytes();
 
     let tx_count = h.wal_tx_payloads().len();
@@ -2050,6 +2099,35 @@ fn bc22_daily_assert_actor_vector_in_mode(
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         expected.evidence,
         "prompt evidence 前後的日常向量"
+    );
+    let command_tx = format!("{command}\n");
+    let expected_capture = sw_proto::pycompat::clean_text(&String::from_utf8_lossy(response));
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        rx_watermark,
+        &forbidden_tokens,
+        Bc22Expect {
+            result: &expected,
+            evidence_before: if audit_empty_evidence_and_mirror {
+                Bc22Claim::Exact(None)
+            } else {
+                Bc22Claim::NotClaimed("此既有向量尚未指定命令前的 E")
+            },
+            evidence_after: expected.evidence,
+            command_tx: command_tx.as_bytes(),
+            rescue_tx: expected.rescue,
+            session: "READY",
+            meta: expected.meta,
+            capture: if background {
+                Bc22Claim::Exact(&expected_capture)
+            } else {
+                Bc22Claim::NotClaimed("line 模式不建立 background capture")
+            },
+        },
     );
     if let Some(error_code) = expected.result_tail_error {
         let tail = h.request(SessionRequest::ResultTail {
