@@ -908,6 +908,8 @@ impl ServiceRig {
         for observer in observers {
             mgr.add_rx_observer(observer);
         }
+        // 既有測試台使用可控時鐘；只消除靜置時間資格，保留候選判定語意。
+        mgr.set_line_quiet_override_for_test(Some(0));
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         let svc = Arc::new(Service::new(ServiceDeps {
@@ -1423,6 +1425,8 @@ impl ServiceRig {
             EndpointShutdown::new(Arc::new(NoWake)),
         );
         let procs = FakeProcScan::new(Vec::new());
+        // 此 flash 測試台同樣使用可控時鐘，必須在建立 bridge 前設定。
+        mgr.set_line_quiet_override_for_test(Some(0));
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         for (com, state) in &setup.wait_states {
