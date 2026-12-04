@@ -6,6 +6,16 @@
 
 RX/WAL 欄記錄該子例所列 RX bytes 的順序與 mirror 期望。
 
+## 通用性質
+
+下列既有專門測試已登記於 `tests/acceptance/l1_required.lock.json`；其保障範圍限於各自的 fixture，不能取代情境專屬出口斷言：
+
+- `cargo:sw-core::wal_writer::wal_contract_golden_matches_p1`：逐位元組比較 Python golden 的 WAL 與 mirror 輸出。
+- `cargo:sw-core::wal_writer::wal_writer_replays_python_line_fixtures`：對可用的 Python 行格式 fixture 比較 WAL 記錄。
+- `cargo:sw-core::wal_writer::command_prompt_decision_meta_matches_contract_schema`：驗證多種 decision META 的契約欄位，並檢查空 payload META 不出現在 mirror。
+
+逐列欄位與共用 helper 的完整對照尚未完成；這些測試不表示本表 435 個子例的個別宣稱均已驗證。
+
 **h2 `command_prompt_decision` META 規則與記法（設計 §1.4、§3.11）**：
 - **寫入時機**：只在一般 agent `line`／`background` 命令（經 `echo_evaluator`，非 passthrough、無 `completion_regex`、非 `expect_reboot`、非 trusted human）的有效完成快照於 `wait_for_snapshot_until_from` 線性化採用後、釋放 gate 與 RX 鎖、發布 `command.get` 結果前寫入 **1 次**；每筆命令最多 1 筆。`running`／提交前階段必須為 **0 筆**，`Uncertain`（`U`）、`Recovery`（`R`）、stale 提案、送出失敗／中止、純單元測試、無 agent 命令 RPC 與非 `echo_evaluator` 路徑一律**不得寫** `command_prompt_decision` META（終態 0 筆）。列 001～145（及 13 支 r2f2d7 測試）凡有 agent RPC 之子例皆於測試以共用 helper 逐欄斷言 running／pre-commit=0 筆與終態精確筆數與欄位（三支指定保護測試本體未動，改於同列伴隨向量驗證其 META）。
 - **外層紀錄**：`dir="META"`、`source="system"`、`com=<session com>`、`cmd_id=<本命令 ID>`、`payload_b64=""`、`len=0`、`crc32="00000000"`、`loss_flag=false`（空 payload 依既有規則不寫入 `raw.mirror.log`）。

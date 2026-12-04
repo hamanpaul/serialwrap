@@ -2112,7 +2112,9 @@ fn bc22_daily_assert_actor_vector_in_mode(
         &forbidden_tokens,
         Bc22Expect {
             result: &expected,
-            evidence_before: if audit_empty_evidence_and_mirror {
+            evidence_before: if audit_empty_evidence_and_mirror
+                || ((clear_rx || clear_evidence) && line_prefix.is_none())
+            {
                 Bc22Claim::Exact(None)
             } else {
                 Bc22Claim::NotClaimed("此既有向量尚未指定命令前的 E")
@@ -6762,6 +6764,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
 
     for context in ["pending", "in_flight", "submit_pending"] {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         assert_eq!(
             h.rx.prompt_evidence_literal_for_test(),
             None,
@@ -6895,6 +6898,23 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
         );
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{context}");
         assert_eq!(state_of(&h), "READY", "{context}");
+        let expected = bc22_daily_expected(
+            "error", "\nX\nroot@prplOS:/# ", true, Some("PROMPT_TIMEOUT"),
+            Some("NONE"), None, None, false, None,
+        );
+        bc22_assert_exits(
+            &h, &id, &result, evidence_before.as_deref(), tx_count, h.rx.watermark(), &[],
+            Bc22Expect {
+                result: &expected,
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: None,
+                command_tx: b"printf X\n",
+                rescue_tx: b"",
+                session: "READY",
+                meta: None,
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if context == "in_flight" {
             assert_eq!(
                 h.rx.human_in_flight_for_test(),
