@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import linecache
+import math
 import os
 import random
 import re
@@ -8362,6 +8363,7 @@ class _LineScan:
         self.on_inject = None
         self.injection_frame = None
         self.secure_output_returned = False
+        self.secure_proven = False
 
     def _global(self, frame, event, _arg):
         if event == "call" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
@@ -8370,11 +8372,12 @@ class _LineScan:
 
     def _local(self, frame, event, _arg):
         if event == "return" and frame.f_code.co_qualname == "run_ab.<locals>.secure_output":
-            values = frame.f_locals
-            self.secure_output_returned = bool(
-                values.get("output_secured", values.get("safe", False))
-            )
+            self.secure_proven = self.secure_proven or frame.f_locals.get("safe") is True
+            self.secure_output_returned = self.secure_proven
             return self._local
+        if (event == "line" and frame.f_code.co_qualname == "run_ab.<locals>.secure_output"
+                and frame.f_locals.get("safe") is True):
+            self.secure_proven = True
         if event != "line" or self.injected:
             return self._local
         if self.active is not None and not self.active():
@@ -8411,13 +8414,8 @@ class _LineScan:
 
 
 def _scan_secured_at_injection(scan):
-    frame = scan.injection_frame
-    if frame is None:
-        return False
-    values = frame.f_locals
-    if "output_secured" in values:
-        return bool(values["output_secured"])
-    return scan.secure_output_returned
+    """以 trace 觀察安全條件成立，不讀取產品的 output_secured 旗標。"""
+    return scan.secure_proven
 
 
 def _line_text(lineno):
@@ -8552,69 +8550,346 @@ _SCAN_SCENARIOS = {
 }
 
 
-# 外部呼叫上限依設計稿 §3.3、§3.4、§3.8、§5 與 2026-12-04 裁決推導。
-# 每列格式為 (每輪／側／接點上限, 依據)。固定重試只列在明確允許的收尾、cleanup、單側收集與報告段。
+# 外部依賴上限依設計稿 §3.3、§3.4、§3.8、§5 與 2026-12-04 裁決推導。
+# 每列含次數、輪／側範圍、attempt 範圍、是否逐 attempt 計數、依據及一個固定超限樣本。
+def _dependency_limit(limit, negative, basis, *, rounds=(None,), sides=(None,), attempts=(1,),
+                      per_attempt=False, per_argument=False):
+    return {"limit": limit, "negative": negative, "basis": basis, "rounds": rounds,
+            "sides": sides, "attempts": attempts, "per_attempt": per_attempt,
+            "per_argument": per_argument}
+
+
 _DEPENDENCY_CALL_LIMITS = {
-    "run.boot_ticks": (1, "設計 §5：啟動觀測每次 run 一次"),
-    "run.bundle_tree": (1, "設計 §5：凍結輸入樹每次 run 一次"),
-    "run.context_copy": (1, "設計 §5：候選 context 複製每次 run 一次"),
-    "run.default_probe": (1, "設計 §5：probe 解析每次 run 一次"),
-    "run.finished_at": (1, "裁決第 13 輪 I9：已保存結束時間後不得重做"),
-    "run.finished_at_fallback": (1, "設計 §5：結束時間 fallback 各一次"),
-    "run.harness_identity": (1, "設計 §5：harness 身分每次 run 一次"),
-    "run.identity_projection": (1, "設計 §5：身分投影每次 run 一次"),
-    "run.output_inventory": (1, "設計 §3.8／§5：附件列冊一次"),
-    "run.round_results_projection": (1, "裁決第 13 輪 I9：已保存輪結果投影後不得重做"),
-    "run.runtime_tree": (1, "設計 §5：runtime 輸入樹每次 run 一次"),
-    "run.started_at": (1, "設計 §5：開始時間來源各一次"),
-    "run.started_at_fallback": (1, "設計 §5：開始時間 fallback 各一次"),
-    "run.tool_revision": (1, "設計 §5：tool revision 每次 run 一次"),
-    "run.verify_frozen": (1, "設計 §5：全域凍結檢查每次 run 一次"),
-    "round.required_cases": (1, "設計 §3.5：每輪 required cases 一次"),
-    "round.load_registered": (1, "設計 §3.5：每輪變更列冊一次"),
-    "round.case_changes": (1, "設計 §3.5：每輪 case 變更投影一次"),
-    "round.diff_l15": (1, "設計 §3.5：每輪 diff 一次"),
-    "round.collect_product_failures": (1, "設計 §3.5：每輪 T7 收集一次"),
-    "round.combine": (1, "設計 §3.5：每輪 combine 一次"),
-    "side.started_at": (1, "設計 §3.3：每側開始時間來源一次"),
-    "side.finished_at": (1, "設計 §3.3：每側結束時間來源一次"),
-    "side.release_match_paths": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
-    "side.snapshot": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
-    "side.verify_released": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
-    "side.cleanup": (2, "設計 §3.4／裁決第 12 輪：cleanup 進入前中斷可重做一次"),
-    "side.post_bundle_tree": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
-    "side.post_runtime_tree": (2, "設計 §3.4：finish_owned 該段立即重做至多一次"),
-    "side.verify_frozen": (1, "設計 §3.3：每側凍結檢查一次"),
-    "side.pre_bundle_tree": (1, "設計 §3.3：每側前置 bundle tree 一次"),
-    "side.pre_runtime_tree": (1, "設計 §3.3：每側前置 runtime tree 一次"),
-    "side.fresh_instance": (1, "設計 §3.3：每側 instance 建立一次"),
-    "side.verify_clean": (1, "設計 §3.3：每側 clean 驗證一次"),
-    "side.suite": (1, "設計 §3.3：每側 suite 執行一次"),
-    "side.verify_identity": (1, "設計 §3.3：每側身分驗證一次"),
-    "side.collect_findings": (2, "設計 §3.3：單側只讀收集最多兩次"),
-    "run.report_attempt": (2, "設計 §3.8／§5：報告最多兩次嘗試"),
-    "run.result_reduce": (2, "設計 §5：每次報告嘗試各一次主 reducer"),
-    "run.result_reduce_fallback": (2, "設計 §5：主 reducer 失敗時每次嘗試至多一次 fallback"),
-    "run.report_atomic_write": (2, "設計 §3.8／§5：報告最多兩次原子寫入"),
+    "run.manifest_load": _dependency_limit(1, (None, None, 1, 2), "§5：manifest 在 run 前載入"),
+    "run.boot_ticks": _dependency_limit(1, (None, None, 1, 2), "設計 §5：啟動觀測每次 run 一次"),
+    "run.bundle_tree": _dependency_limit(1, (None, "A", 1, 2), "設計 §5：每側凍結輸入樹一次",
+                                         sides=("A", "B")),
+    "run.context_copy": _dependency_limit(1, (None, None, 1, 2), "設計 §5：候選 context 複製每次 run 一次"),
+    "run.default_probe": _dependency_limit(1, (None, None, 1, 2), "設計 §5：probe 解析每次 run 一次"),
+    "run.finished_at": _dependency_limit(1, (None, None, 1, 2), "OD-112 I9：結束時間主來源至多一次",
+                                          attempts=(1, 2)),
+    "run.finished_at_fallback": _dependency_limit(1, (None, None, 1, 2), "設計 §5：結束時間 fallback 至多一次",
+                                                   attempts=(1, 2)),
+    "run.harness_identity": _dependency_limit(1, (None, None, 1, 2), "設計 §5：harness 身分每次 run 一次"),
+    "run.identity_projection": _dependency_limit(1, (None, None, 1, 2), "設計 §5：身分投影每次 run 一次"),
+    "run.output_inventory": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8／§5：附件列冊至多一次",
+                                               attempts=(1, 2)),
+    "run.round_results_projection": _dependency_limit(1, (None, None, 1, 2), "OD-112 I9：輪結果投影至多一次"),
+    "run.runtime_tree": _dependency_limit(1, (None, "A", 1, 2), "設計 §5：每側 runtime 樹一次",
+                                           sides=("A", "B")),
+    "run.started_at": _dependency_limit(1, (None, None, 1, 2), "設計 §5：開始時間主來源至多一次"),
+    "run.started_at_fallback": _dependency_limit(1, (None, None, 1, 2), "設計 §5：開始時間 fallback 至多一次"),
+    "run.tool_revision": _dependency_limit(1, (None, None, 1, 2), "設計 §5：tool revision 每次 run 一次"),
+    "run.verify_frozen": _dependency_limit(1, (None, None, 1, 2), "設計 §5：全域凍結檢查一次"),
+    "run.report_attempt": _dependency_limit(2, (None, None, 1, 3), "設計 §3.8／§5：報告最多兩次嘗試",
+                                              attempts=(1, 2)),
+    "run.report_build": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8：每次報告嘗試建構一次",
+                                           attempts=(1, 2), per_attempt=True),
+    "run.report_dumps": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8：每次報告嘗試序列化一次",
+                                           attempts=(1, 2), per_attempt=True),
+    "run.result_projection": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8：每次報告嘗試投影一次",
+                                                attempts=(1, 2), per_attempt=True),
+    "run.result_reduce": _dependency_limit(1, (None, None, 1, 2), "設計 §5：每次報告嘗試主 reducer 一次",
+                                            attempts=(1, 2), per_attempt=True),
+    "run.result_reduce_fallback": _dependency_limit(1, (None, None, 1, 2), "設計 §5：每次報告嘗試 fallback 一次",
+                                                     attempts=(1, 2), per_attempt=True),
+    "run.report_atomic_write": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8／§5：每次報告嘗試寫入一次",
+                                                  attempts=(1, 2), per_attempt=True),
+    "round.required_cases": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪 required cases 一次",
+                                               rounds=(1, 2)),
+    "round.load_registered": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪變更列冊一次",
+                                                rounds=(1, 2)),
+    "round.case_changes": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪 case 變更投影一次",
+                                              rounds=(1, 2)),
+    "round.diff_l15": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪 diff 一次", rounds=(1, 2)),
+    "round.collect_product_failures": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪 T7 收集一次",
+                                                         rounds=(1, 2)),
+    "round.combine": _dependency_limit(1, (1, None, 1, 2), "設計 §3.5：每輪 combine 一次", rounds=(1, 2)),
+    "side.started_at": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側開始時間一次",
+                                          rounds=(1, 2), sides=("A", "B")),
+    "side.finished_at": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側結束時間一次",
+                                           rounds=(1, 2), sides=("A", "B")),
+    "side.release_match_paths": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
+                                                    rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.snapshot": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
+                                        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.verify_released": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
+                                               rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.cleanup": _dependency_limit(1, (1, "A", 2, 2), "§3.4／R10-02：未進入補做一次，已進入不重做",
+                                       rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.post_bundle_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
+                                                rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.post_runtime_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
+                                                 rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.verify_frozen": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側凍結檢查一次",
+                                             rounds=(1, 2), sides=("A", "B")),
+    "side.pre_bundle_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側前置 bundle tree 一次",
+                                               rounds=(1, 2), sides=("A", "B")),
+    "side.pre_runtime_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側前置 runtime tree 一次",
+                                                rounds=(1, 2), sides=("A", "B")),
+    "side.fresh_instance": _dependency_limit(1, (1, "A", 1, 2), "§3.3／R10-02：instance 建立所有權一次",
+                                              rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.verify_clean": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側 clean 驗證一次",
+                                            rounds=(1, 2), sides=("A", "B")),
+    "side.suite": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側 suite 執行一次",
+                                     rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.verify_identity": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側身分驗證一次",
+                                               rounds=(1, 2), sides=("A", "B")),
+    "side.collect_findings": _dependency_limit(2, (1, "A", 1, 3), "設計 §3.3：單側只讀收集最多兩次",
+                                                rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "run.runtime_digest": _dependency_limit(1, (None, "A", 1, 2), "設計 §3.8：每份報告每側 runtime digest 一次",
+                                             sides=("A", "B"), attempts=(1, 2), per_attempt=True),
+    "run.reason_code_lookup": _dependency_limit(
+        1, (None, None, 1, 2, ("point", "CODE")), "設計 §3.8：每個受控例外接點與原因碼查 registry 一次",
+        rounds=(None, 1, 2), sides=(None, "A", "B"), attempts=(1, 2), per_argument=True,
+    ),
+    "side.probe": _dependency_limit(
+        "release_poll_bound", (1, "A", 1, 2, ("pid_alive", "pid:1")),
+        "設計 §3.4：依 timeout_s／poll_s 計算每側釋放輪詢的 probe 上限",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2),
+        per_argument=True,
+    ),
+    "run.output_file_hash": _dependency_limit(
+        1, (None, "A", 1, 2, "same-file"), "設計 §3.8：每個列冊檔案雜湊一次",
+        rounds=(None, 1, 2), sides=(None, "A", "B"), attempts=(1, 2), per_argument=True,
+    ),
+    "run.report_file_hash": _dependency_limit(
+        1, (1, "A", 1, 2, "same-file"), "設計 §3.8：每個報告檔案雜湊一次",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2), per_attempt=True, per_argument=True,
+    ),
+    "run.timestamp_fallback": _dependency_limit(
+        1, (None, None, 1, 2, "run.started_at"), "設計 §5：主時間來源內部 UTC fallback 至多一次",
+        per_argument=True,
+    ),
+    "side.timestamp_fallback": _dependency_limit(
+        1, (1, "A", 1, 2, "side.started_at"), "設計 §3.3：單側時間來源內部 UTC fallback 至多一次",
+        rounds=(1, 2), sides=("A", "B"), per_argument=True,
+    ),
+    "side.release_outcome": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：每側 release outcome 一次",
+                                               rounds=(1, 2), sides=("A", "B")),
 }
-_DEPENDENCY_ATTEMPT_SCOPED = {"run.bundle_tree", "run.runtime_tree"}
+
+_EXTERNAL_CALL_SITE_POINTS = {
+    "ab_manifest.load_manifest": ("run.manifest_load",),
+    "ab_manifest.verify_frozen": ("run.verify_frozen", "side.verify_frozen"),
+    "ab_manifest.bundle_tree_sha256": ("run.bundle_tree", "side.pre_bundle_tree", "side.post_bundle_tree"),
+    "ab_manifest.runtime_tree_sha256": ("run.runtime_tree", "side.pre_runtime_tree", "side.post_runtime_tree"),
+    "ab_manifest.required_cases": ("round.required_cases",),
+    "ab_manifest.runtime_digest": ("run.runtime_digest",),
+    "ab_verdict.load_registered_changes": ("round.load_registered",),
+    "ab_verdict.case_changes": ("round.case_changes",),
+    "ab_verdict.collect_product_failures": ("round.collect_product_failures",),
+    "ab_verdict.combine": ("round.combine",),
+    "release_check.CheckOutcome": ("side.release_outcome",),
+    "release_check.boot_ticks_now": ("run.boot_ticks",),
+    "release_check.default_probe": ("run.default_probe",),
+    "release_check.snapshot_from_endpoints": ("side.snapshot",),
+    "release_check.verify_released": ("side.verify_released",),
+    "reason_codes._load_registry": ("run.reason_code_lookup",),
+    "jsonio.sha256_file": ("run.output_file_hash", "run.report_file_hash"),
+    "jsonio.utc_now_iso": ("run.started_at_fallback", "run.finished_at_fallback",
+                           "run.timestamp_fallback", "side.timestamp_fallback"),
+    "jsonio.dumps_report": ("run.report_dumps",),
+    "jsonio.atomic_write_text": ("run.report_atomic_write",),
+    "suites.release_match_paths": ("side.release_match_paths",),
+    "suites.run_side": ("side.suite",),
+    "suites.verify_run_identity": ("side.verify_identity",),
+    "dut_state.cleanup_instance": ("side.cleanup",),
+    "dut_state.fresh_instance": ("side.fresh_instance",),
+    "dut_state.verify_clean": ("side.verify_clean",),
+    "ab_diff.diff_l15": ("round.diff_l15",),
+    "ab_diff.collect_side_findings": ("side.collect_findings",),
+}
+_PASSED_CALLABLE_ARGUMENT_POINTS = {
+    ("ab_manifest.verify_frozen", "run"): ("run.verify_frozen", "side.verify_frozen"),
+    ("dut_state.verify_clean", "run"): ("side.verify_clean",),
+    ("dut_state.verify_clean", "clock"): ("side.verify_clean",),
+    ("dut_state.verify_clean", "sleep"): ("side.verify_clean",),
+    ("release_check.snapshot_from_endpoints", "clock"): ("side.snapshot",),
+    ("release_check.verify_released", "probe"): ("side.verify_released", "side.probe"),
+    ("release_check.verify_released", "clock"): ("side.verify_released",),
+    ("release_check.verify_released", "sleep"): ("side.verify_released",),
+    ("suites.run_side", "run"): ("side.suite",),
+    ("suites.run_side", "spawn"): ("side.suite",),
+    ("suites.run_side", "now"): ("side.suite",),
+    ("suites.run_side", "probe"): ("side.suite",),
+    ("suites.run_side", "clock"): ("side.suite",),
+}
+_SCANNER_GENERATED_DEPENDENCY_POINTS = {
+    "run.report_attempt", "run.result_reduce", "run.result_reduce_fallback", "run.report_build",
+    "run.report_dumps", "run.result_projection", "run.report_atomic_write", "side.collect_findings",
+}
 
 
 def _scan_prepare(tmp_path, monkeypatch, scenario):
-    from tools.stage3 import dut_state, jsonio
+    from tools.stage3 import dut_state, jsonio, reason_codes
 
     flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
              "dependency_calls": [], "report_attempts": set()}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
+    flags["release_poll_limit"] = math.ceil(env.m.release.timeout_s / env.m.release.poll_s) + 1
     captured = _capture_run_state(monkeypatch)
+    modules = {
+        "ab_diff": ab_diff, "ab_manifest": ab_manifest, "ab_verdict": ab_verdict,
+        "dut_state": dut_state, "jsonio": jsonio, "reason_codes": reason_codes,
+        "release_check": release_check, "suites": suites,
+    }
+    directly_counted = {
+        "ab_diff.collect_side_findings", "jsonio.dumps_report", "jsonio.atomic_write_text",
+    }
+    wrapped_points = {point for points in _EXTERNAL_CALL_SITE_POINTS.values() for point in points}
+    wrapped_ids = set()
+
+    def direct_point(name, context, caller):
+        context_point = context[2] if context is not None else None
+        if name == "jsonio.sha256_file":
+            return "run.output_file_hash" if context_point == "run.output_inventory" else "run.report_file_hash"
+        if name == "jsonio.utc_now_iso":
+            if context_point in {"run.started_at_fallback", "run.finished_at_fallback"}:
+                return context_point
+            if context_point in {"run.started_at", "run.finished_at"}:
+                return "run.timestamp_fallback"
+            if context_point in {"side.started_at", "side.finished_at"}:
+                return "side.timestamp_fallback"
+            return "run.finished_at_fallback"
+        if name == "ab_manifest.runtime_digest":
+            return "run.runtime_digest"
+        if name == "reason_codes._load_registry":
+            return "run.reason_code_lookup"
+        if name == "release_check.CheckOutcome":
+            return "side.release_outcome"
+        if name == "ab_diff.collect_side_findings":
+            return "side.collect_findings"
+        if context_point in _DEPENDENCY_CALL_LIMITS:
+            return context_point
+        return _EXTERNAL_CALL_SITE_POINTS[name][0]
+
+    def entered_marker(point, function):
+        closure = {}
+        if getattr(function, "__closure__", None):
+            for name, cell in zip(function.__code__.co_freevars, function.__closure__):
+                try:
+                    closure[name] = cell.cell_contents
+                except ValueError:
+                    continue
+        if point == "run.output_inventory":
+            value = closure.get("inventory_outcome")
+            return value.get("entered", False) if isinstance(value, dict) else None
+        if point == "run.finished_at":
+            value = closure.get("finished")
+            return value.get("primary_entered", False) if isinstance(value, dict) else None
+        if point == "run.finished_at_fallback":
+            value = closure.get("finished")
+            return value.get("fallback_entered", False) if isinstance(value, dict) else None
+        progress = closure.get("progress")
+        marker_name = {
+            "side.cleanup": "cleanup_entered",
+            "side.fresh_instance": "fresh_instance_entered",
+            "side.suite": "suite_entered",
+            "side.collect_findings": "findings_entered",
+            "side.release_match_paths": "match_paths_entered",
+            "side.snapshot": "snapshot_entered",
+            "side.verify_released": "verify_entered",
+        }.get(point)
+        if marker_name is not None and progress is not None:
+            return getattr(progress, marker_name, False)
+        return None
+
+    for external_name in _EXTERNAL_CALL_SITE_POINTS:
+        if external_name in directly_counted:
+            continue
+        module_name, attr_name = external_name.split(".", 1)
+        module = modules[module_name]
+        original_external = getattr(module, attr_name)
+
+        def make_external_wrapper(name, original):
+            def wrapped(*args, **kwargs):
+                context = ab_runner._EVENT_CONTEXT.get()
+                caller = sys._getframe(1)
+                point = direct_point(name, context, caller)
+                rule = _DEPENDENCY_CALL_LIMITS[point]
+                round_number, side_label, attempt = (context[0], context[1], context[3]) \
+                    if context else (None, None, 1)
+                if name == "ab_manifest.runtime_digest":
+                    side_result = caller.f_locals.get("result")
+                    side_label = getattr(side_result, "label", None)
+                    round_number = getattr(side_result, "round", None)
+                elif name == "jsonio.sha256_file" and point == "run.report_file_hash":
+                    side_frame = caller.f_back
+                    side_result = side_frame.f_locals.get("result") if side_frame is not None else None
+                    side_label = getattr(side_result, "label", None)
+                    round_number = getattr(side_result, "round", None)
+                if rule["rounds"] == (None,):
+                    round_number = None
+                if rule["sides"] == (None,):
+                    side_label = None
+                if rule["attempts"] == (1,):
+                    attempt = 1
+                extra = None
+                if name == "jsonio.sha256_file":
+                    extra = str(args[0]) if args else "missing-path"
+                    if point == "run.output_file_hash" and args:
+                        parts = Path(args[0]).parts
+                        for part in parts:
+                            match = re.fullmatch(r"r(\d+)-([AB])", part)
+                            if match:
+                                round_number, side_label = int(match.group(1)), match.group(2)
+                                break
+                elif name == "jsonio.utc_now_iso":
+                    extra = context[2] if context is not None else None
+                elif name == "reason_codes._load_registry":
+                    extra = (context[2] if context else None, caller.f_locals.get("code"))
+                elif name == "ab_manifest.runtime_digest":
+                    extra = side_label
+                direct_t6_entry = (caller.f_code.co_filename == _AB_RUNNER_CODE_FILE
+                                   or caller.f_code.co_qualname.endswith(".counted"))
+                if point in wrapped_points and direct_t6_entry:
+                    flags["dependency_calls"].append((point, round_number, side_label, attempt, extra))
+                return original(*args, **kwargs)
+            return wrapped
+
+        wrapper = make_external_wrapper(external_name, original_external)
+        wrapped_ids.add(id(wrapper))
+        monkeypatch.setattr(module, attr_name, wrapper)
+
+    original_safe_probe = release_check._safe_probe
+
+    class CountedProbe:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, method):
+            callback = getattr(self._wrapped, method)
+
+            def invoke(*args, **kwargs):
+                context = ab_runner._EVENT_CONTEXT.get()
+                if context is not None and context[2] in {"side.verify_released", "side.suite"}:
+                    target = repr(args if args else kwargs)
+                    flags["dependency_calls"].append(
+                        ("side.probe", context[0], context[1], context[3], (method, target)),
+                    )
+                return callback(*args, **kwargs)
+            return invoke
+
+    def count_probe(probe, method, *args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        wrapped_probe = (CountedProbe(probe) if context is not None
+                         and context[2] in {"side.verify_released", "side.suite"} else probe)
+        return original_safe_probe(wrapped_probe, method, *args, **kwargs)
+
+    monkeypatch.setattr(release_check, "_safe_probe", count_probe)
+
     original_dependency = ab_runner._call_dependency
 
     def count_dependency(state, point, function, *args, **kwargs):
         def counted(*inner_args, **inner_kwargs):
-            flags["dependency_calls"].append(
-                (point, kwargs.get("round"), kwargs.get("side"), kwargs.get("attempt", 1))
-            )
-            return function(*inner_args, **inner_kwargs)
+            try:
+                return function(*inner_args, **inner_kwargs)
+            finally:
+                marker_after = entered_marker(point, function)
+                if point not in wrapped_points and marker_after is not False:
+                    flags["dependency_calls"].append((point, kwargs.get("round"), kwargs.get("side"),
+                                                       kwargs.get("attempt", 1)))
 
         return original_dependency(state, point, counted, *args, **kwargs)
 
@@ -8677,13 +8952,43 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
     def write(target, content, *args, **kwargs):
         context = ab_runner._EVENT_CONTEXT.get()
         if context is not None and context[2] == "run.report_atomic_write":
-            flags["dependency_calls"].append(("run.report_atomic_write", None, None, context[3]))
+            flags["dependency_calls"].append(("run.report_atomic_write", context[0], context[1], context[3]))
         result = original_write(target, content, *args, **kwargs)
         if Path(target).name == "ab-report.json":
             flags["renamed"] = True
         return result
 
     monkeypatch.setattr(jsonio, "atomic_write_text", write)
+
+    original_dumps = jsonio.dumps_report
+
+    def dumps(report, *args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.report_dumps":
+            flags["dependency_calls"].append(("run.report_dumps", context[0], context[1], context[3]))
+        return original_dumps(report, *args, **kwargs)
+
+    monkeypatch.setattr(jsonio, "dumps_report", dumps)
+
+    original_report_build = ab_runner._build_report
+
+    def report_build(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.report_build":
+            flags["dependency_calls"].append(("run.report_build", context[0], context[1], context[3]))
+        return original_report_build(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_build_report", report_build)
+
+    original_result_type = ab_runner.AbRunResult
+
+    def result_projection(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.result_projection":
+            flags["dependency_calls"].append(("run.result_projection", context[0], context[1], context[3]))
+        return original_result_type(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "AbRunResult", result_projection)
     calls = _capture_events_with_objects(monkeypatch)
     return env, flags, calls, captured
 
@@ -8731,7 +9036,7 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
         violations.append("4:同一來源重複 FAIL 事件")
     if report is not None and report["verdict"] == "PASS" and not flags.get("renamed_at_injection"):
         violations.append("6:rename 前的中斷留下 PASS 報告")
-    if (flags.get("secured_at_injection") and report is None
+    if ((flags.get("secured_at_injection") or flags.get("secured_observed")) and report is None
             and len(flags.get("report_attempts", ())) < 2):
         violations.append("8:SECURED 後未嘗試報告")
     over_limits = _dependency_limit_violations(flags)
@@ -8743,19 +9048,34 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
 
 def _dependency_limit_violations(flags):
     counts = {}
-    for point, round_number, side_label, _attempt in flags.get("dependency_calls", []):
-        if point not in _DEPENDENCY_CALL_LIMITS:
-            counts[(point, round_number, side_label)] = counts.get((point, round_number, side_label), 0) + 1
-        else:
-            attempt_scope = _attempt if point in _DEPENDENCY_ATTEMPT_SCOPED else None
-            key = (point, round_number, side_label, attempt_scope)
-            counts[key] = counts.get(key, 0) + 1
     over = []
+    for call in flags.get("dependency_calls", []):
+        point, round_number, side_label, attempt = call[:4]
+        rule = _DEPENDENCY_CALL_LIMITS.get(point)
+        if rule is None:
+            over.append((point, 1, 0, "未列入上限表"))
+            continue
+        invalid = []
+        if round_number not in rule["rounds"]:
+            invalid.append(f"round={round_number!r}")
+        if side_label not in rule["sides"]:
+            invalid.append(f"side={side_label!r}")
+        if attempt not in rule["attempts"]:
+            invalid.append(f"attempt={attempt!r}")
+        if invalid:
+            over.append((point, 1, rule["limit"], f"{rule['basis']}；範圍錯誤：{', '.join(invalid)}"))
+            continue
+        attempt_scope = attempt if rule["per_attempt"] else None
+        argument_scope = call[4] if rule["per_argument"] and len(call) > 4 else None
+        key = (point, round_number, side_label, attempt_scope, argument_scope)
+        counts[key] = counts.get(key, 0) + 1
     for key, count in counts.items():
         point = key[0]
-        limit, basis = _DEPENDENCY_CALL_LIMITS.get(point, (0, "未列入上限表"))
+        rule = _DEPENDENCY_CALL_LIMITS[point]
+        limit = (flags.get("release_poll_limit", 1) if rule["limit"] == "release_poll_bound"
+                 else rule["limit"])
         if count > limit:
-            over.append((point, count, limit, basis))
+            over.append((point, count, limit, rule["basis"]))
     return over
 
 
@@ -8770,7 +9090,7 @@ def _scan_record(tmp_path, monkeypatch, scenario):
     return scan
 
 
-def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
+def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None):
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         scan = _LineScan(key, exception)
@@ -8790,8 +9110,11 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception):
         except BaseException as exc:  # noqa: BLE001 - 掃描要檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["secured_observed"] = scan.secure_proven
         if not scan.injected:
             return ["0:未注入（執行路徑與記錄不同）"]
+        if before_judge is not None:
+            before_judge(flags, outcome, tmp_path / "out")
         return _scan_violations(outcome, exception, flags, calls, captured, tmp_path / "out")
 
 
@@ -9336,20 +9659,33 @@ def test_r12_02_report_backfill_failing_both_attempts_has_no_report(tmp_path, mo
 _R11_02_ALLOWED = {
     "boundary-comparator": (),
     "boundary-release": (),
-    "t5b-run-side": (("sides", "B", "run_side:", "T5B SuiteRun.notes／B 側", 1),
-                     ("rounds", 1, "run_side:", "T5B SuiteRun.notes／第 1 輪", 1)),
-    "t5b-endpoints-write": (("sides", "B", "endpoints.json write failed:", "T5B endpoints 寫入錯誤／B 側", 1),
-                            ("rounds", 1, "endpoints.json write failed:",
+    "t5b-run-side": (("sides", "B", f"run_side: RuntimeError: {_R11_02_SENTINEL} ({{case_label}})",
+                       "T5B SuiteRun.notes／B 側", 1),
+                     ("rounds", 1, f"run_side: RuntimeError: {_R11_02_SENTINEL} ({{case_label}})",
+                      "T5B SuiteRun.notes／第 1 輪", 1)),
+    "t5b-endpoints-write": (("sides", "B", f"endpoints.json write failed: OSError: {_R11_02_SENTINEL} "
+                                                "(cases: {case_label})", "T5B endpoints 寫入錯誤／B 側", 1),
+                            ("rounds", 1, f"endpoints.json write failed: OSError: {_R11_02_SENTINEL} "
+                                           "(cases: {case_label})",
                              "T5B endpoints 寫入錯誤／第 1 輪", 1)),
-    "t3-required-cases": (("sides", "B", "required cases invalid:", "T3 verify_frozen 違規字串／B 側", 1),
-                          ("rounds", 1, "required cases invalid:",
+    "t3-required-cases": (("sides", "B", f"required cases invalid: {_R11_02_SENTINEL}",
+                            "T3 verify_frozen 違規字串／B 側", 1),
+                          ("rounds", 1, f"required cases invalid: {_R11_02_SENTINEL}",
                            "T3 verify_frozen 違規字串／第 1 輪", 1)),
-    "t3-trusted-pair": (("notes", None, "trusted pair map invalid:", "T3 trusted pair map 驗證字串", 1),),
+    "t3-trusted-pair": (("notes", None, f"trusted pair map invalid: {_R11_02_SENTINEL}",
+                         "T3 trusted pair map 驗證字串", 1),),
 }
 
 
+def _r11_02_allowed(name, env):
+    manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
+    case_label = ",".join(str(value) for value in manifest.case_ids) or "suite"
+    return tuple((where, selector, exact_text.format(case_label=case_label), source_id, count)
+                 for where, selector, exact_text, source_id, count in _R11_02_ALLOWED[name])
+
+
 def _r11_02_leak_findings(report, allowed):
-    """回傳逐筆違規與來源命中次數；允許項綁定位置、來源識別及預期出現次數。"""
+    """逐個哨兵核對實際來源回傳的完整文字、位置、來源識別與預期次數。"""
     expected = {}
     locations = {}
     for where, selector, prefix, source_id, count in allowed:
@@ -9382,16 +9718,23 @@ def _r11_02_leak_findings(report, allowed):
     for path, text, is_key in _sentinel_occurrences_with_keys(report):
         container, _, tail = path.rpartition("[")
         candidates = [] if is_key or not re.fullmatch(r"\d+\]", tail) else locations.get(container, [])
-        hit = next((entry for entry in candidates if text.startswith(entry[2])), None)
+        hit = next((entry for entry in candidates if text == entry[2]), None)
         if hit is None:
             violations.append((path, text[:48]))
         else:
             key, source_id, _prefix = hit
             seen[key] = seen.get(key, 0) + 1
-            if seen[key] > expected[key]:
+            sentinel_count = len(re.findall("r11-leak", text))
+            if seen[key] > expected[key] * sentinel_count:
                 violations.append((path, text[:48]))
             else:
-                matched[source_id] = matched.get(source_id, 0) + 1
+                matched_key = (path, key)
+                matched_instances = matched.setdefault("_instances", set())
+                if matched_key not in matched_instances:
+                    matched_instances.add(matched_key)
+                    matched[source_id] = matched.get(source_id, 0) + 1
+    if "_instances" in matched:
+        del matched["_instances"]
     return violations, matched
 
 
@@ -9399,14 +9742,16 @@ def _sentinel_occurrences_with_keys(value, path="$"):
     found = []
     if isinstance(value, dict):
         for key, item in value.items():
-            if isinstance(key, str) and "r11-leak" in key:
-                found.append((f"{path}{{{key[:24]}}}", key, True))
+            if isinstance(key, str):
+                for _match in re.finditer("r11-leak", key):
+                    found.append((f"{path}{{{key[:24]}}}", key, True))
             found += _sentinel_occurrences_with_keys(item, f"{path}.{key}")
     elif isinstance(value, list):
         for index, item in enumerate(value):
             found += _sentinel_occurrences_with_keys(item, f"{path}[{index}]")
-    elif isinstance(value, str) and "r11-leak" in value:
-        found.append((path, value, False))
+    elif isinstance(value, str):
+        for _match in re.finditer("r11-leak", value):
+            found.append((path, value, False))
     return found
 
 
@@ -9420,10 +9765,10 @@ def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch)
             kwargs = install(patch, env)
             result = _run(cell, env, out_dir=cell / "out", **kwargs)
             report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
-        violations, matched = _r11_02_leak_findings(report, _R11_02_ALLOWED[name])
+        violations, matched = _r11_02_leak_findings(report, _r11_02_allowed(name, env))
         assert violations == [], name
         expected_sources = {}
-        for _where, _selector, _prefix, source_id, count in _R11_02_ALLOWED[name]:
+        for _where, _selector, _source_text, source_id, count in _r11_02_allowed(name, env):
             expected_sources[source_id] = expected_sources.get(source_id, 0) + count
         assert matched == expected_sources, name
 
@@ -9461,21 +9806,41 @@ def test_r13_06_leak_judge_rejects_third_source_with_known_sources_present(tmp_p
     _install, install = next((item for item in _r11_02_scenarios() if item[0] == "t5b-run-side"))
     install(monkeypatch, env)
     report = _report(_run(tmp_path, env))
-    violations, matched = _r11_02_leak_findings(report, _R11_02_ALLOWED["t5b-run-side"])
+    violations, matched = _r11_02_leak_findings(report, _r11_02_allowed("t5b-run-side", env))
     assert matched == {"T5B SuiteRun.notes／B 側": 1, "T5B SuiteRun.notes／第 1 輪": 1}
     assert any(path.startswith("$.rounds[") for path, _text in violations), violations
 
 
-def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys():
+def test_r14_03_leak_judge_rejects_third_sentinel_in_same_known_note(tmp_path):
+    """已知來源文字仍存在時，同一 note 串接第三來源也必須逐個哨兵判為違規。"""
+    env = _env(tmp_path)
+    manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
+    known = f"run_side: RuntimeError: {_R11_02_SENTINEL} ({','.join(manifest.case_ids)})"
+    report = {
+        "notes": [],
+        "sides": [{"label": "B", "notes": [known]}],
+        "rounds": [{"round": 1, "notes": [f"{known}; third-source r11-leak"]}],
+    }
+    violations, matched = _r11_02_leak_findings(
+        report, _r11_02_allowed("t5b-run-side", env),
+    )
+    assert matched == {"T5B SuiteRun.notes／B 側": 1}
+    assert violations and all(path.startswith("$.rounds[") for path, _text in violations)
+
+
+def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys(tmp_path):
     """R12-05 負向格二、三：已知來源的文字出現在 notes 以外的位置；哨兵出現在 JSON object 的 key。"""
     text = f"run_side: RuntimeError: {_R11_02_SENTINEL}"
     outside = {"notes": [], "rounds": [{"round": 1, "notes": []}],
                "sides": [{"label": "B", "notes": [], "release": {"error": text}}]}
-    violations, _matched = _r11_02_leak_findings(outside, _R11_02_ALLOWED["t5b-run-side"])
-    assert [path for path, _text in violations] == ["$.sides[0].release.error"]
+    env = _env(tmp_path)
+    violations, _matched = _r11_02_leak_findings(outside, _r11_02_allowed("t5b-run-side", env))
+    assert [path for path, _text in violations] == [
+        "$.sides[0].release.error", "$.sides[0].release.error",
+    ]
     keyed = {"notes": [], "rounds": [], "sides": [{"label": "B", "notes": [], "extra": {_R11_02_SENTINEL: 1}}]}
-    violations, _matched = _r11_02_leak_findings(keyed, _R11_02_ALLOWED["t5b-run-side"])
-    assert len(violations) == 1 and violations[0][0].startswith("$.sides[0].extra{")
+    violations, _matched = _r11_02_leak_findings(keyed, _r11_02_allowed("t5b-run-side", env))
+    assert len(violations) == 2 and all(path.startswith("$.sides[0].extra{") for path, _text in violations)
 
 
 # ---- R12-06：去重鍵每一欄的辨識力 --------------------------------------------------------------------------
@@ -10040,6 +10405,12 @@ class _DoubleScan(_LineScan):
         return record
 
     def _local(self, frame, event, arg):
+        if frame.f_code.co_qualname == "run_ab.<locals>.secure_output":
+            if event == "line" and frame.f_locals.get("safe") is True:
+                self.secure_proven = True
+            elif event == "return" and frame.f_locals.get("safe") is True:
+                self.secure_proven = True
+                self.secure_output_returned = True
         if self.phase != "window":
             return super()._local(frame, event, arg)
         if frame is self.hframe and event == "return":
@@ -10063,7 +10434,7 @@ class _DoubleScan(_LineScan):
         return self._local
 
 
-def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None):
+def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None):
     """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。"""
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
@@ -10082,8 +10453,11 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None):
         except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["secured_observed"] = scan.secure_proven
         if key_s is not None and not scan.injected_s:
             return scan, ["0:S 未注入"]
+        if before_judge is not None:
+            before_judge(flags, outcome, tmp_path / "out")
         return scan, _scan_violations(outcome, k_exc, flags, calls, captured, tmp_path / "out")
 
 
@@ -10379,31 +10753,91 @@ def test_r13_04_inventory_result_prevents_second_external_call(tmp_path, monkeyp
 
 
 def test_r13_09_dependency_limit_table_covers_code_and_scanner_calls(tmp_path, monkeypatch):
-    """I9 上限表的每列都對應現存呼叫接點，掃描實際呼叫也不得有未列項或超限。"""
+    """I9 表涵蓋包裝呼叫、模組直接呼叫及傳入的 callable／probe，並以入口包裝實際計數。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     tree = ast.parse(source)
     source_points = set()
+    external_references = set()
+    passed_callbacks = set()
+    callback_argument_names = {"run", "spawn", "probe", "clock", "sleep", "now"}
+
+    def dotted(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            prefix = dotted(node.value)
+            return f"{prefix}.{node.attr}" if prefix else ""
+        return ""
+
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+        if not isinstance(node, ast.Call):
             continue
-        if node.func.id == "_call_dependency" and len(node.args) >= 2:
+        function_name = dotted(node.func)
+        if function_name.split(".", 1)[0] in {
+            "suites", "dut_state", "ab_diff", "ab_verdict", "release_check", "ab_manifest", "reason_codes", "jsonio",
+        }:
+            external_references.add(function_name)
+            for keyword in node.keywords:
+                if keyword.arg in callback_argument_names and isinstance(keyword.value, ast.Name):
+                    passed_callbacks.add((function_name, keyword.arg))
+                if keyword.arg == "kwargs" and isinstance(keyword.value, ast.Dict):
+                    for key, value in zip(keyword.value.keys, keyword.value.values):
+                        if (isinstance(key, ast.Constant) and key.value in callback_argument_names
+                                and isinstance(value, ast.Name)):
+                            passed_callbacks.add((function_name, key.value))
+        if isinstance(node.func, ast.Name) and node.func.id in {"_call_dependency", "call", "dependency"}:
+            function_arg = node.args[2] if node.func.id == "_call_dependency" and len(node.args) > 2 else (
+                node.args[2] if node.func.id in {"call", "dependency"} and len(node.args) > 2 else None
+            )
+            if function_arg is not None and dotted(function_arg).split(".", 1)[0] in {
+                "suites", "dut_state", "ab_diff", "ab_verdict", "release_check", "ab_manifest", "reason_codes", "jsonio",
+            }:
+                external_references.add(dotted(function_arg))
+                function_name = dotted(function_arg)
+                for keyword in node.keywords:
+                    if keyword.arg == "kwargs" and isinstance(keyword.value, ast.Dict):
+                        for key, value in zip(keyword.value.keys, keyword.value.values):
+                            if (isinstance(key, ast.Constant) and key.value in callback_argument_names
+                                    and isinstance(value, ast.Name)):
+                                passed_callbacks.add((function_name, key.value))
+        if isinstance(node.func, ast.Name) and node.func.id == "_call_dependency" and len(node.args) >= 2:
             point_arg = node.args[1]
-        elif node.func.id in {"call", "dependency"} and node.args:
+        elif isinstance(node.func, ast.Name) and node.func.id in {"call", "dependency"} and node.args:
             point_arg = node.args[0]
         else:
             continue
         if isinstance(point_arg, ast.Constant) and isinstance(point_arg.value, str):
             source_points.add(point_arg.value)
-    source_points.add("side.collect_findings")
+    source_points.update(_SCANNER_GENERATED_DEPENDENCY_POINTS)
     assert source_points <= set(_DEPENDENCY_CALL_LIMITS)
-    assert all(point in source for point in _DEPENDENCY_CALL_LIMITS if point != "run.report_attempt")
-    assert "while report_attempt < 2" in source
+    assert external_references <= set(_EXTERNAL_CALL_SITE_POINTS), external_references - set(_EXTERNAL_CALL_SITE_POINTS)
+    assert passed_callbacks <= set(_PASSED_CALLABLE_ARGUMENT_POINTS), \
+        passed_callbacks - set(_PASSED_CALLABLE_ARGUMENT_POINTS)
+    assert set(_PASSED_CALLABLE_ARGUMENT_POINTS) <= passed_callbacks, \
+        set(_PASSED_CALLABLE_ARGUMENT_POINTS) - passed_callbacks
+    mapped_points = ({point for points in _EXTERNAL_CALL_SITE_POINTS.values() for point in points}
+                     | {point for points in _PASSED_CALLABLE_ARGUMENT_POINTS.values() for point in points})
+    assert mapped_points <= set(_DEPENDENCY_CALL_LIMITS)
+    assert set(_DEPENDENCY_CALL_LIMITS) <= source_points | mapped_points
     with monkeypatch.context() as patch:
         env, flags, _calls, _captured = _scan_prepare(tmp_path, patch, "side-product-fail")
         _run(tmp_path, env)
-        invoked = {point for point, _round, _side, _attempt in flags["dependency_calls"]}
+        invoked = {call[0] for call in flags["dependency_calls"]}
         assert invoked <= set(_DEPENDENCY_CALL_LIMITS)
-        assert _dependency_limit_violations(flags) == []
+        assert "side.probe" in invoked, "未觀察到傳入 verify_released／suite 的 probe 方法呼叫"
+        assert _dependency_limit_violations(flags) == [], _dependency_limit_violations(flags)
+
+
+def test_r14_02_dependency_limit_rows_have_over_limit_negative_samples():
+    """上限表每列都以固定、超限一筆的樣本直接守住判斷器；改寬任一列會使本格失敗。"""
+    assert _DEPENDENCY_CALL_LIMITS
+    for point, rule in _DEPENDENCY_CALL_LIMITS.items():
+        round_number, side_label, attempt, count, *argument = rule["negative"]
+        flags = {"dependency_calls": [
+            (point, round_number, side_label, attempt, *argument) for _ in range(count)
+        ], "release_poll_limit": count - 1}
+        violations = _dependency_limit_violations(flags)
+        assert any(item[0] == point for item in violations), (point, rule, violations)
 
 
 @pytest.mark.parametrize("invariant", range(1, 10))
@@ -10447,3 +10881,169 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
                                      ("run.output_inventory", None, None, 1)]
     violations = _scan_violations(outcome, injected, flags, calls, captured, out_dir)
     assert any(item.startswith(f"{invariant}:") for item in violations), violations
+
+
+def test_r14_ab_runner_has_one_statement_per_line():
+    """OD-112：runner 每行只允許一個 AST 敘述，避免用分號繞過逐行注入。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    statements = [node for node in ast.walk(tree) if isinstance(node, ast.stmt)]
+    starts = [node.lineno for node in statements]
+    duplicates = sorted({line for line in starts if starts.count(line) > 1})
+    assert not duplicates, [(line, _line_text(line)) for line in duplicates]
+
+
+@_settrace_only
+@pytest.mark.parametrize("mode", ["single", "double"], ids=["single-scan", "double-scan"])
+def test_r14_01_scan_entries_judge_independent_secured_observer(tmp_path, monkeypatch, mode):
+    """從兩個實際掃描入口驗 I8；假產品旗標延後時，trace 的安全證明仍會送入判斷器。"""
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    record = _scan_record(record_dir, monkeypatch, "all-pass")
+    injected = KeyboardInterrupt("R14 late secured flag")
+
+    def late_product_flag(flags, _outcome, out_dir):
+        flags["product_output_secured"] = False
+        flags["secured_at_injection"] = False
+        flags["report_attempts"] = {1}
+        (out_dir / "ab-report.json").unlink(missing_ok=True)
+
+    if mode == "single":
+        target = next(key for key in record.keys if key[0] == "run_ab"
+                      and _line_text(key[1]) == 'phase = "main"')
+        (tmp_path / "single").mkdir()
+        violations = _scan_inject(
+            tmp_path / "single", monkeypatch, "all-pass", target, injected,
+            before_judge=late_product_flag,
+        )
+        assert any(item.startswith("8:") for item in violations), violations
+        return
+
+    handlers = [handler for handler in _baseexception_handlers()
+                if handler["qualname"] == "_call_dependency"]
+    assert handlers
+    (tmp_path / "double-entry").mkdir()
+    entry = _hscan_find_entry(tmp_path / "double-entry", monkeypatch, handlers[0], {})
+    assert entry is not None, handlers[0]["locator"]
+    scenario, key_k, window = entry
+    assert window
+    (tmp_path / "double").mkdir()
+    scan, violations = _hscan_run(
+        tmp_path / "double", monkeypatch, scenario, handlers[0], key_k,
+        key_s=window[0], before_judge=late_product_flag,
+    )
+    assert scan.secure_proven, "雙注入未觀察到獨立的安全證明"
+    assert any(item.startswith("8:") for item in violations), violations
+
+
+_R14_FLAGGED_DEPENDENCIES = (
+    "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.fresh_instance",
+    "side.suite", "side.collect_findings", "side.release_match_paths", "side.snapshot",
+    "side.verify_released", "side.cleanup", "side.post_bundle_tree", "side.post_runtime_tree",
+)
+
+
+@pytest.mark.parametrize("point", _R14_FLAGGED_DEPENDENCIES)
+@pytest.mark.parametrize("position", ("before-entry", "entered-before-return"))
+def test_r14_02_flagged_dependency_k_boundary_retries_only_before_entry(tmp_path, monkeypatch, point, position):
+    """每個旗標依賴的入口前 K 補做一次；進入後 K 不重做；實際外部呼叫恰一次。"""
+    from tools.stage3 import dut_state, jsonio
+
+    env = _env(tmp_path)
+    injected = KeyboardInterrupt(f"{point} {position}")
+    calls = []
+    call_attempts = []
+    clock = fakes.FakeClock()
+    probe = fakes_suites.RecordingProbe()
+
+    def belongs_to_a(context):
+        return context is not None and context[0] == 1 and context[1] == "A"
+
+    def count_external(original):
+        def wrapped(*args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if point.startswith("run.") and (context is None or context[2] != point):
+                return original(*args, **kwargs)
+            if point.startswith("side.") and (not belongs_to_a(context) or context[2] != point):
+                return original(*args, **kwargs)
+            calls.append(point)
+            call_attempts.append(context[3] if context is not None else None)
+            if position == "entered-before-return":
+                raise injected
+            return original(*args, **kwargs)
+        return wrapped
+
+    def now_source():
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == point:
+            calls.append(point)
+            call_attempts.append(context[3])
+            if position == "entered-before-return":
+                raise injected
+        return clock.iso()
+
+    if point == "run.output_inventory":
+        monkeypatch.setattr(ab_runner, "_output_files", count_external(ab_runner._output_files))
+    elif point == "run.finished_at":
+        pass
+    elif point == "run.finished_at_fallback":
+        original_timestamp = ab_runner._timestamp
+
+        def fail_primary_timestamp(source):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == "run.finished_at":
+                raise RuntimeError("force fallback timestamp")
+            return original_timestamp(source)
+
+        monkeypatch.setattr(ab_runner, "_timestamp", fail_primary_timestamp)
+        monkeypatch.setattr(jsonio, "utc_now_iso", count_external(jsonio.utc_now_iso))
+    else:
+        module, attribute = {
+            "side.fresh_instance": (dut_state, "fresh_instance"),
+            "side.suite": (suites, "run_side"),
+            "side.collect_findings": (ab_diff, "collect_side_findings"),
+            "side.release_match_paths": (suites, "release_match_paths"),
+            "side.snapshot": (release_check, "snapshot_from_endpoints"),
+            "side.verify_released": (release_check, "verify_released"),
+            "side.cleanup": (dut_state, "cleanup_instance"),
+            "side.post_bundle_tree": (ab_manifest, "bundle_tree_sha256"),
+            "side.post_runtime_tree": (ab_manifest, "runtime_tree_sha256"),
+        }[point]
+        monkeypatch.setattr(module, attribute, count_external(getattr(module, attribute)))
+
+    def call_run():
+        with env.frozen_checks():
+            return ab_runner.run_ab(
+                env.manifest, out_dir=tmp_path / "out", repo_root=env.repo,
+                run=env.runner, spawn=env.runner.spawn, probe=probe, clock=clock.now,
+                sleep=clock.sleep, now=now_source,
+            )
+
+    if position == "before-entry":
+        source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8").splitlines()
+        if point == "side.collect_findings":
+            text, qualname = "progress.found = found = collect_dependency()", "_collect_findings"
+            scope = (1, "A", "side.collect_findings", 1)
+        else:
+            text, qualname = "value = function(*args, **dict(kwargs or {}))", "_call_dependency"
+            round_number, side_label = ((None, None) if point.startswith("run.") else (1, "A"))
+            scope = (round_number, side_label, point, 1)
+        lines = [number for number, line in enumerate(source, 1) if line.strip() == text]
+        assert len(lines) == 1, (text, lines)
+        scan = _LineScan((qualname, lines[0], scope), injected)
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(call_run)
+        except BaseException as exc:  # noqa: BLE001 - 保留原始中斷物件
+            outcome["raised"] = exc
+        assert scan.injected, f"{point}: 未命中外部依賴進入前的位置"
+    else:
+        outcome = {}
+        try:
+            outcome["result"] = call_run()
+        except BaseException as exc:  # noqa: BLE001 - 驗證依賴中斷出口
+            outcome["raised"] = exc
+    assert outcome.get("raised") is injected, (point, position, outcome)
+    assert calls == [point], (point, position, calls, call_attempts)
+    assert call_attempts == ([2] if position == "before-entry" else [1]), \
+        (point, position, call_attempts)
