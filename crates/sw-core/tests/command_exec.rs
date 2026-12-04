@@ -12141,7 +12141,7 @@ fn bc22_h4_excluded_reboot_does_not_wait_for_q() {
 fn bc22_h4_excluded_file_transfer_does_not_wait_for_q() {
     use support::fake_shell::ShellCaps;
     use support::file_transfer_session::{push_req, XferRig};
-    let x = XferRig::ready(SHELL_PROFILE, ShellCaps::busybox_base64());
+    let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, ShellCaps::busybox_base64());
     x.rig.rx.set_line_quiet_override_for_test(None);
     let data = b"serialwrap Q";
     let local = x.tmp.write("input.bin", data);

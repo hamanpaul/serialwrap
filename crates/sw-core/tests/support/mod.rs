@@ -1636,6 +1636,18 @@ impl ActorRig {
         ActorRig::new_with(profile_yaml, |_| {})
     }
 
+    /// 使用只由測試明確推進的時鐘，避免非同步等待自行改變時間。
+    pub fn new_with_controlled_clock(profile_yaml: &str) -> ActorRig {
+        Self::new_inner_with_clock(
+            profile_yaml,
+            |_| {},
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+            FakeClock::at(0, 0),
+        )
+    }
+
     /// 保留產品靜置時間的測試台；靜置等待由 h4c 接線。
     pub fn production_line_quiet(profile_yaml: &str) -> ActorRig {
         let rig = Self::new(profile_yaml);
@@ -1721,8 +1733,18 @@ impl ActorRig {
         bg_index: Arc<sw_core::capture::BackgroundIndex>,
         rotate_bytes: u64,
     ) -> ActorRig {
+        Self::new_inner_with_clock(profile_yaml, setup, with_hub, bg_index, rotate_bytes, FakeClock::new())
+    }
+
+    fn new_inner_with_clock(
+        profile_yaml: &str,
+        setup: impl FnOnce(&mut SessionCore),
+        with_hub: bool,
+        bg_index: Arc<sw_core::capture::BackgroundIndex>,
+        rotate_bytes: u64,
+        clock: Arc<FakeClock>,
+    ) -> ActorRig {
         let profile = profile_of(profile_yaml);
-        let clock = FakeClock::new();
         let fence = Fence::new();
         let reg = CommandRegistry::new();
         let wfs = FakeWalFs::new();
