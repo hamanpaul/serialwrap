@@ -120,7 +120,7 @@
 | 195.01 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RI | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點修前紅：`h4b-logs/daily-190-195.log` |
 | 195.02 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RS | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點首個子例已紅；此子例未執行 |
 | 195.03 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RT | Q：DP(`"X\n"+P+L1`)，E=∅，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點首個子例已紅；此子例未執行 |
-| 196.01 | RI；`e+x+P`；推到 Q−1 ns | `status=running, stdout=""`；partial／error_code／recovery_action 皆 null；救援 0，E=P；無終態 | `cargo:sw-core::command_exec::bc22_quiet_row_196` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
+| 196.01 | RI；`e+x+P`；推到 Q−1 ns | `status=running, stdout=""`；partial=false（裁決第 10 點）；error_code／recovery_action 為 null；救援 0，E=P；無終態 | `cargo:sw-core::command_exec::bc22_quiet_row_196` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 197.01 | 同 196，從 Q−1 ns 再推 1 ns | D(`"X"`)，E=P；最後 RX＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_197` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 198.01 | `e+x+P`；Q−1 ns 到 `L1+n` | 原 due 不完成；最後 RX＋Q−1 ns 仍 running，＋Q 為 DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_198` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 199.01 | `e+P`；50 ms 後到 `n+"MORE"+n+P` | D(`P+"\nMORE"`)，E=P；第二批後＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_199` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |

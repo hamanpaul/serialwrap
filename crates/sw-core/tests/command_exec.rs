@@ -12040,11 +12040,24 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q−1 Deferred"),
         LineQuietEvent::Deferred { at_ns: start + q - 1 });
     let running = h.command_get(&id);
-    assert_eq!(running["status"], PyValue::from("running"));
-    assert_eq!(running["stdout"], PyValue::from(""));
-    for key in ["partial", "error_code", "recovery_action", "done_at"] {
-        assert_eq!(running[key], PyValue::Null, "{key}: {running:?}");
-    }
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None,
+        Some("root@t:/# "), false, None);
+    let running_tx = wal_tx_bytes_since(&h, tx_count);
+    let running_evidence = h.rx.prompt_evidence_literal_for_test();
+    let running_state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&running_tx), Some(before.as_deref()),
+        Some(running_evidence.as_deref()), Some(&running_state), &id, Some(&running), &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null, "尚未產生終態：{running:?}");
     if kind == "running" { return; }
     let mut expected_at = start + q;
     if kind == "reset" {
