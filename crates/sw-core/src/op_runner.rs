@@ -159,7 +159,7 @@ impl OpSpec {
     }
 }
 
-fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
+fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, OpSpec)> {
     let (jobs, rx): (Sender<(OpGrant, OpSpec)>, Receiver<(OpGrant, OpSpec)>) =
         crossbeam_channel::unbounded();
     let name = format!("serialwrap-op{lane}-{}", ctx.com);
@@ -167,7 +167,7 @@ fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
         .name(name)
         .spawn(move || {
             for (grant, spec) in rx.iter() {
-                let outcome = execute(&ctx, &grant, spec);
+                let outcome = execute(&ctx, &grant, spec, line_quiet_ns);
                 #[cfg(feature = "test-fakes")]
                 ctx.rx.pause_before_op_finished_watermark_for_test();
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
@@ -187,8 +187,10 @@ impl OpRunner {
     /// 前景 lane（命令、interactive、self-test）與並行 lane（[`OpSpec::runs_beside_foreground`]）各一條 thread；
     /// 兩者的 TX 一律經同一 epoch 的 TxWriter（單一寫入者不變）。
     pub fn spawn(ctx: OpCtx) -> OpRunner {
-        let side = spawn_lane(ctx.clone(), "-side");
-        let jobs = spawn_lane(ctx, "");
+        // 每次連線世代建立 runner 時依該 session 的 UART profile 計算一次。
+        let line_quiet_ns = crate::line_quiet::quiet_ns_for_uart(&ctx.profile.template.uart);
+        let side = spawn_lane(ctx.clone(), "-side", line_quiet_ns);
+        let jobs = spawn_lane(ctx, "", line_quiet_ns);
         OpRunner { jobs, side }
     }
 
@@ -559,9 +561,9 @@ fn confirmed_of(report: &TxReport) -> usize {
     }
 }
 
-fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
+fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec, line_quiet_ns: u64) -> OpOutcome {
     match spec {
-        OpSpec::Command(command) => run_command(ctx, grant, &command),
+        OpSpec::Command(command) => run_command(ctx, grant, &command, line_quiet_ns),
         OpSpec::Recover { timeout_s, .. } => {
             let t = &ctx.profile.template;
             let (pre_offset, capture_start_wal_seq) = ctx.rx.capture_cursor();
@@ -966,7 +968,7 @@ impl Drop for CompletionObservationGuard {
     }
 }
 
-fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
+fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: u64) -> OpOutcome {
     let t = &ctx.profile.template;
     let mode = q.req.execution_mode().to_string();
     let command = q.req.command.as_str();
