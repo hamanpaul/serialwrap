@@ -8401,7 +8401,9 @@ def test_r7_04_result_merge_interruption_still_writes_report_and_reraises(
 _SETTRACE_OK = sys.implementation.name == "cpython" and hasattr(sys, "settrace")
 _settrace_only = pytest.mark.skipif(not _SETTRACE_OK, reason="逐行注入需要 CPython 的 sys.settrace")
 _MONITORING_OK = sys.implementation.name == "cpython" and hasattr(sys, "monitoring")
-_monitoring_only = pytest.mark.skipif(not _MONITORING_OK, reason="需要 sys.monitoring（Python 3.12+）")
+_monitoring_only = pytest.mark.skipif(
+    not _MONITORING_OK, reason="證據不足：需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID",
+)
 _AB_RUNNER_CODE_FILE = ab_runner._EventJournal.create.__code__.co_filename
 
 
@@ -8420,12 +8422,14 @@ class _LineScan:
     不會殘留到下一格。
     """
 
-    def __init__(self, target=None, exception=None, *, with_scope=True, accept=None, active=None):
+    def __init__(self, target=None, exception=None, *, with_scope=True, accept=None, active=None,
+                 monitor_code=None):
         self.target = target
         self.exception = exception
         self.with_scope = with_scope
         self.accept = accept
         self.active = active
+        self.monitor_code = monitor_code
         self.keys = []
         self.spans = {}
         self._seen = set()
@@ -8434,9 +8438,11 @@ class _LineScan:
         self.injection_frame = None
         self.secure_output_returned = False
         self.secure_proven = False
+        self.injected_s = False
 
     def _global(self, frame, event, _arg):
-        if event == "call" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
+        if (event == "call" and (frame.f_code.co_filename == _AB_RUNNER_CODE_FILE
+                                  or frame.f_code is self.monitor_code)):
             return self._local
         return None
 
@@ -8478,17 +8484,18 @@ class _LineScan:
         if monitoring is not None:
             tool_id = next((candidate for candidate in range(6)
                             if monitoring.get_tool(candidate) is None), None)
-            if tool_id is not None:
-                secure_code = _nested_code(ab_runner.run_ab.__code__, ".secure_output")
-                monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
+            if tool_id is None:
+                pytest.skip("證據不足：需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID")
+            secure_code = self.monitor_code or _nested_code(ab_runner.run_ab.__code__, ".secure_output")
+            monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
 
-                def observe_secure_return(code, _offset, value):
-                    if code is secure_code and value is True:
-                        self.secure_proven = True
-                        self.secure_output_returned = True
+            def observe_secure_return(code, _offset, value):
+                if code is secure_code and value is True:
+                    self.secure_proven = True
+                    self.secure_output_returned = True
 
-                monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
-                monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
+            monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
+            monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
 
         def traced():
             sys.settrace(self._global)
@@ -8509,12 +8516,58 @@ def _scan_secured_at_injection(scan):
     return scan.secure_proven
 
 
+def _scan_saved_return_from_frame(point, frame):
+    """由呼叫堆疊中的保存值判斷依賴結果是否已可觀察。"""
+    while frame is not None:
+        local = frame.f_locals
+        if point == "run.output_inventory":
+            outcome = local.get("inventory_outcome")
+            if isinstance(outcome, dict) and "value" in outcome:
+                return True
+        elif point in {"run.finished_at", "run.finished_at_fallback"}:
+            finished = local.get("finished")
+            key = "primary_value" if point == "run.finished_at" else "fallback_value"
+            if isinstance(finished, dict) and key in finished:
+                return True
+        elif point == "side.cleanup":
+            progress = local.get("progress")
+            if progress is not None and getattr(progress, "cleanup_returned", None) is not None:
+                return True
+        frame = frame.f_back
+    return False
+
+
+def _scan_saved_return(scan, point):
+    """由保存的返回值判斷依賴結果是否已可觀察，不讀取獨立 returned 旗標。"""
+    return _scan_saved_return_from_frame(point, scan.injection_frame)
+
+
+def _scan_saved_return_violation(scan):
+    """回傳注入時已保存的 cleanup／列冊違規；其他依賴返回值不屬 I10。"""
+    frame = scan.injection_frame
+    while frame is not None:
+        local = frame.f_locals
+        outcome = local.get("inventory_outcome")
+        if isinstance(outcome, dict) and "value" in outcome:
+            value = outcome["value"]
+            if isinstance(value, tuple) and len(value) == 2 and bool(value[1]):
+                return ("run.output_inventory", None, None)
+        progress = local.get("progress")
+        if progress is not None:
+            returned = getattr(progress, "cleanup_returned", None)
+            if returned:
+                return ("side.cleanup_result", getattr(progress, "round", None),
+                        getattr(progress, "label", None))
+        frame = frame.f_back
+    return None
+
+
 def _line_text(lineno):
     return linecache.getline(_AB_RUNNER_CODE_FILE, lineno).strip()
 
 
 def _scan_return_redo_requirement(scan):
-    """辨認三組外層依賴呼叫前的中斷，供不變式 9 要求 attempt=2。"""
+    """辨認未保存返回值的依賴中斷，供不變式 9 要求恰好一次補做。"""
     frame = scan.injection_frame
     if frame is None:
         return None
@@ -8522,7 +8575,7 @@ def _scan_return_redo_requirement(scan):
     text = _line_text(frame.f_lineno)
     if name.endswith(".call_inventory") and text.startswith("ok, value, event = _call_dependency("):
         outcome = frame.f_locals.get("inventory_outcome", {})
-        if outcome.get("attempts", 0) and not outcome.get("returned"):
+        if outcome.get("attempts", 0) and not _scan_saved_return(scan, "run.output_inventory"):
             return "run.output_inventory", None, None, 2
     if name.endswith(".record_finished_at") and text.startswith("ok, value, _event = _call_dependency("):
         finished = frame.f_locals.get("finished", {})
@@ -8530,15 +8583,21 @@ def _scan_return_redo_requirement(scan):
         occurrence = sum(1 for number in range(first, frame.f_lineno + 1)
                          if number <= last and _line_text(number) == text)
         if occurrence == 1 and finished.get("primary_attempts", 0) \
-                and not finished.get("primary_returned"):
+                and not _scan_saved_return(scan, "run.finished_at"):
             return "run.finished_at", None, None, 2
         if occurrence == 2 and finished.get("fallback_attempts", 0) \
-                and not finished.get("fallback_returned"):
+                and not _scan_saved_return(scan, "run.finished_at_fallback"):
             return "run.finished_at_fallback", None, None, 2
     if name.endswith(".stage_cleanup") and text.startswith("cleanup_ok, cleanup_value = dependency("):
         progress = frame.f_locals.get("progress")
-        if progress is not None and progress.cleanup_attempts and not progress.cleanup_return_observed:
+        if progress is not None and progress.cleanup_attempts \
+                and not _scan_saved_return(scan, "side.cleanup"):
             return "side.cleanup", progress.round, progress.label, 2
+    context = ab_runner._EVENT_CONTEXT.get()
+    if context is not None and context[2] in {
+        "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup",
+    } and context[3] < 2 and not _scan_saved_return(scan, context[2]):
+        return context[2], context[0], context[1], context[3] + 1
     return None
 
 
@@ -8652,6 +8711,44 @@ def _scan_scenario_cleanup_failure(tmp_path, monkeypatch):
     return env
 
 
+def _scan_scenario_saved_return_violation(tmp_path, monkeypatch):
+    """列冊與 cleanup 首次正常返回違規，若重做則後續返回成功值。"""
+    from tools.stage3 import dut_state
+
+    env = _env(tmp_path)
+    original_inventory = ab_runner._output_files
+    inventory_calls = {"count": 0}
+    saved_return_calls = {"run.output_inventory": [], "side.cleanup": []}
+
+    def inventory_then_recover(*args, **kwargs):
+        inventory_calls["count"] += 1
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.output_inventory":
+            saved_return_calls["run.output_inventory"].append(context[3])
+        files, _error = original_inventory(*args, **kwargs)
+        if inventory_calls["count"] == 1:
+            return files, True
+        return files, False
+
+    monkeypatch.setattr(ab_runner, "_output_files", inventory_then_recover)
+    original_cleanup = dut_state.cleanup_instance
+    cleanup_calls = {"count": 0}
+
+    def cleanup_then_recover(instance, *args, **kwargs):
+        cleanup_calls["count"] += 1
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "side.cleanup":
+            saved_return_calls["side.cleanup"].append(context[3])
+        violations = original_cleanup(instance, *args, **kwargs)
+        if cleanup_calls["count"] == 1:
+            return [*violations, "run dir cleanup failed"]
+        return []
+
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_then_recover)
+    env._r16_saved_return_calls = saved_return_calls
+    return env
+
+
 def _scan_scenario_report_write(tmp_path, monkeypatch):
     env = _env(tmp_path, b_product_fail_rounds=(1,))
     _fail_jsonio_os(monkeypatch, "replace", OSError(errno.ENOSPC, "scan report write"), attempts={1})
@@ -8666,6 +8763,7 @@ _SCAN_SCENARIOS = {
     "comparison-safety-fail": _scan_scenario_comparison_safety,
     "dependency-g": _scan_scenario_dependency_g,
     "cleanup-failure": _scan_scenario_cleanup_failure,
+    "saved-return-violation": _scan_scenario_saved_return_violation,
     "report-first-write-fails": _scan_scenario_report_write,
 }
 
@@ -8848,8 +8946,10 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
 
     flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
              "dependency_calls": [], "dependency_interrupts": [], "report_attempts": set(),
-             "return_redos": []}
+             "return_redos": [], "return_attempts": [], "saved_return_violations": []}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
+    if hasattr(env, "_r16_saved_return_calls"):
+        flags["saved_return_calls"] = env._r16_saved_return_calls
     flags["release_poll_limit"] = math.ceil(env.m.release.timeout_s / env.m.release.poll_s) + 1
     captured = _capture_run_state(monkeypatch)
     modules = {
@@ -8987,6 +9087,12 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
                                                        kwargs.get("attempt", 1)))
 
         outcome = original_dependency(state, point, counted, *args, **kwargs)
+        if point in {"run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup"}:
+            interrupted = (not outcome[0] and isinstance(outcome[1], BaseException)
+                           and not isinstance(outcome[1], Exception))
+            saved = _scan_saved_return_from_frame(point, sys._getframe(1))
+            flags["return_attempts"].append((point, kwargs.get("round"), kwargs.get("side"),
+                                             kwargs.get("attempt", 1), interrupted, saved))
         if (point in {"run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup"}
                 and not outcome[0] and isinstance(outcome[1], BaseException)
                 and not isinstance(outcome[1], Exception)):
@@ -9107,6 +9213,7 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     7. （I9，第 12 輪補丁）fresh_instance 建立的每一個 instance，在 run_ab 結束時都已呼叫過 cleanup_instance。
     8. （I3）SECURED 後有報告，除非兩次報告嘗試都失敗。
     9. 外部依賴呼叫不超過上限表；僅裁決列明的重試可放寬。
+    10. 已保存的 cleanup／列冊違規不得因後續補做而從報告消失。
     """
     violations = []
     if "result" in outcome:
@@ -9146,6 +9253,22 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
                    and event.get("kind") in {"observation", "exception", "exception_backfill"}
                    for event in events):
             violations.append(f"9:未補做 {point} attempt={attempt}")
+    return_attempts = flags.get("return_attempts", ())
+    for point, round_number, side_label, attempt, interrupted, saved in return_attempts:
+        if not interrupted or saved or attempt >= 2:
+            continue
+        attempts = [row[3] for row in return_attempts
+                    if row[:3] == (point, round_number, side_label)]
+        if attempts.count(attempt + 1) != 1:
+            violations.append(f"9:未補做 {point} attempt={attempt + 1}")
+    for point, round_number, side_label in flags.get("saved_return_violations", ()):
+        candidates = [] if report is None else [
+            event for event in report.get("events", ())
+            if event.get("point") == point and event.get("round") == round_number
+            and event.get("side") == side_label and event.get("verdict") == "INFRA_ERROR"
+        ]
+        if not candidates:
+            violations.append(f"10:已保存的 {point} 違規未保留")
     over_limits = _dependency_limit_violations(flags)
     if over_limits:
         violations.extend(f"9:{point} 呼叫 {count} 次，上限 {limit} 次"
@@ -9214,6 +9337,9 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judg
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
             flags["secured_at_injection"] = _scan_secured_at_injection(scan)
+            saved_violation = _scan_saved_return_violation(scan)
+            if saved_violation is not None:
+                flags["saved_return_violations"].append(saved_violation)
             redo = _scan_return_redo_requirement(scan)
             if redo is not None:
                 flags["return_redos"].append(redo)
@@ -10344,7 +10470,7 @@ def test_r12_audit_ignored_handler_never_turns_fail_into_pass(tmp_path, monkeypa
 def test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line(tmp_path, monkeypatch, label):
     """I9（第 12 輪補丁）：在該側 cleanup 段（stage_cleanup、cleanup 包裝、point 為 side.cleanup 的
     _call_dependency）的每一行注入 K；fresh_instance 建立的每一個 instance 在 run_ab 結束時都已呼叫過
-    cleanup_instance，且重拋 K。若 K 落在 cleanup 返回後、returned 旗標前，依 OD-112 可重入地補做一次；其他格不重複。
+    cleanup_instance，且重拋 K。返回值保存後即視為已觀察返回，不再重做 cleanup。
     敏感度：變異 cleanup-flag-separate-statement。"""
     from tools.stage3 import dut_state
 
@@ -10379,21 +10505,14 @@ def test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line(tmp_path, monkeypa
         counts = [ctx["cleaned"].count(instance_id) for instance_id in ctx["created"]]
         if not counts or any(count == 0 for count in counts):
             problems.append(f"I9：至少一個 instance 未 cleanup，counts={counts}")
-        if any(count > 2 for count in counts):
-            problems.append(f"I9：cleanup 超過返回語意上限，counts={counts}")
-        if any(count == 2 for count in counts):
-            problems.append("I9：cleanup 返回後旗標前中斷，依可重入語意補做一次")
+        if any(count != 1 for count in counts):
+            problems.append(f"I9：cleanup 呼叫不恰好一次，counts={counts}")
         return problems
 
     results = _sweep_lines(tmp_path, monkeypatch, install, accept=accept,
                            exception_factory=lambda: KeyboardInterrupt("K in cleanup"), check=check)
     assert len(results) >= 8
-    retry_rows = [(key[0], text, problems) for key, text, problems in results if problems == [
-        "I9：cleanup 返回後旗標前中斷，依可重入語意補做一次"
-    ]]
-    unexpected = [(key[0], text, problems) for key, text, problems in results
-                  if problems and problems != ["I9：cleanup 返回後旗標前中斷，依可重入語意補做一次"]]
-    assert len(retry_rows) == 1 and retry_rows[0][1] == "progress.cleanup_return_observed = True", retry_rows
+    unexpected = [(key[0], text, problems) for key, text, problems in results if problems]
     assert not unexpected, unexpected
 
 
@@ -10592,6 +10711,9 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         def on_inject():
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
+            saved_violation = _scan_saved_return_violation(scan)
+            if saved_violation is not None:
+                flags["saved_return_violations"].append(saved_violation)
             redo = _scan_return_redo_requirement(scan)
             if redo is not None:
                 flags["return_redos"].append(redo)
@@ -10990,7 +11112,7 @@ def test_r14_02_dependency_limit_rows_have_over_limit_negative_samples():
         assert any(item[0] == point for item in violations), (point, rule, violations)
 
 
-@pytest.mark.parametrize("invariant", range(1, 10))
+@pytest.mark.parametrize("invariant", range(1, 11))
 def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invariant):
     """每條全域掃描不變式都有獨立違反樣本，確保掃描器刪除任一檢查都會被差分選集抓到。"""
     injected = KeyboardInterrupt("reverse sensitivity")
@@ -11029,6 +11151,11 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
     elif invariant == 9:
         flags["dependency_calls"] = [("run.output_inventory", None, None, 1),
                                      ("run.output_inventory", None, None, 1)]
+        flags["return_attempts"] = [("side.cleanup", 1, "A", 1, True, False)]
+    elif invariant == 10:
+        flags["saved_return_violations"] = [("run.output_inventory", None, None)]
+        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "ABORTED", "events": []}),
+                                                encoding="utf-8")
     violations = _scan_violations(outcome, injected, flags, calls, captured, out_dir)
     assert any(item.startswith(f"{invariant}:") for item in violations), violations
 
@@ -11068,60 +11195,65 @@ _PURE_CALL_REASONS = {
     "type": "builtin 讀取物件型別，不改變輸入。",
     "zip": "builtin 建立區域配對 iterator，不改變來源。",
     "getattr": "只讀取 T6 Runner／結果物件的協定欄位。",
-    "re.fullmatch": "正規表示式全字串比對，不改變輸入或全域狀態。",
     "stat.S_ISDIR": "stat 模式位元判斷，不改變檔案系統。",
     "stat.S_ISLNK": "stat 模式位元判斷，不改變檔案系統。",
     "stat.S_IMODE": "stat 權限位元投影，不改變檔案系統。",
-    "os.geteuid": "讀取目前 effective uid，不改變行程狀態。",
-    "str.strip": "對不可變字串建立去空白後的新值。",
-    "bytes.decode": "對不可變 bytes 建立解碼後的新字串。",
     "Path": "pathlib.Path 建立詞法路徑值，不讀寫檔案系統。",
     "SideResult": "T6 dataclass 值建構，只建立回傳物件。",
     "RoundResult": "T6 dataclass 值建構，只建立回傳物件。",
     "AbRunResult": "T6 dataclass 值建構，只建立回傳物件。",
     "hashlib.sha256": "建立區域雜湊器，不讀寫外部狀態。",
-    "platform.platform": "讀取平台識別並回傳字串，不修改行程狀態。",
-    "platform.machine": "讀取機器架構並回傳字串，不修改行程狀態。",
-    "_EventJournal.create": "建立新的區域事件 journal，不修改共享狀態。",
-    "_required_output_paths": "依已保存的 manifest 與結果投影所需附件路徑。",
-    "_suite_status": "只投影 SuiteRun 狀態字串。",
-    "_finding_kind": "依 backfill 布林值投影固定事件種類。",
-    "_relative_text": "只把路徑轉成輸出目錄相對文字。",
-    "_unique": "建立保序去重的新清單，不改寫輸入。",
-    "_decision_report": "只投影已保存判定為新字典。",
-    "_authorization_report": "只投影已保存授權資料為新字典。",
-    "_round_report": "只投影已保存 RoundResult 為新字典。",
-    "_build_report": "只組裝回傳報告字典，不寫入檔案或共享狀態。",
-    "_pre_stop_report": "只投影已保存的 stop 前快照。",
-    "state.side_results": "只建立 SideProgress 結果清單，不修改 state。",
-    "state.journal.public_events": "只建立不含私有欄位的事件投影。",
-    "hashlib._Hash.hexdigest": "只把已計算的區域雜湊器轉成文字。",
-    "_text": "T6 純文字投影，不寫入共享狀態。",
-    "_safe_type_name": "只讀取例外型別名稱並回傳受控字串。",
-    "_exception_label": "只投影例外型別與受控原因碼，不寫入共享狀態。",
-    "_identity_report": "只把已保存的 HarnessIdentity 投影為新字典。",
-    "_harness_is_allowed": "只檢查已保存的 HarnessIdentity 欄位並回傳布林值。",
-    "_classify_frozen_violation": "依違規文字前綴投影固定錯誤碼，不修改任何狀態。",
-    "_side_report": "只把已保存的 SideResult 投影為新字典。",
-    "_jsonable": "遞迴建立 JSON 相容的新值，不改寫輸入物件。",
-    "tree_stages": "只建立本地收尾函式與 tuple，不執行收尾或外部依賴。",
 }
-_PURE_METHOD_REASONS = {
-    "get": "T6 在此以 dict／Mapping 讀取已保存欄位，不改寫 mapping。",
-    "items": "T6 在此以 dict／Mapping 讀取已保存鍵值，不改寫 mapping。",
-    "strip": "不可變字串的純文字投影。",
-    "partition": "不可變字串的純文字切分投影。",
-    "lower": "不可變字串的小寫投影。",
-    "upper": "不可變字串的大寫投影。",
-    "encode": "不可變字串的位元組投影。",
-    "hexdigest": "區域雜湊值的文字投影。",
-    "relative_to": "Path 的詞法相對路徑投影，不碰檔案系統。",
-    "as_posix": "Path 的詞法分隔符投影，不碰檔案系統。",
-    "splitlines": "不可變字串的行切分投影。",
-    "join": "建立字串，不修改輸入 iterable。",
-    "side_results": "只建立 SideProgress 結果清單，不修改 state。",
-    "public_events": "只建立不含私有欄位的事件投影。",
+_PURE_METHOD_RECEIVER_REASONS = {
+    ("get", receiver): reason for receiver, reason in {
+        "_EVENT_CONTEXT": "ContextVar.get 只讀取目前事件 scope。",
+        "chosen": "chosen 是本地判定 dict。",
+        "diff": "diff 是已保存的比較結果 Mapping。",
+        "event": "event 是 journal 事件 dict。",
+        "exc.__dict__": "例外的 __dict__ 僅讀取受控 code 欄位。",
+        "finished": "finished 是收尾時間狀態 dict。",
+        "inventory_outcome": "inventory_outcome 是本地列冊狀態 dict。",
+        "item": "item 是已保存的產品 finding dict。",
+        "progress.post_tree_entered": "post_tree_entered 是本地狀態 dict。",
+        "progress.post_tree_failure": "post_tree_failure 是本地狀態 dict。",
+        "progress.post_tree_recorded": "post_tree_recorded 是本地狀態 dict。",
+        "progress.post_tree_value": "post_tree_value 是本地狀態 dict。",
+        "report_refs": "report_refs 是本地 report reference dict。",
+        "row": "row 是已保存的 finding dict。",
+        "side.manifest_doc": "manifest_doc 是已載入的文件 Mapping。",
+        "state.sides": "sides 是本地 SessionProgress dict。",
+        "trees": "trees 是本地 tree digest dict。",
+        "trees.get(label, {})": "get 回傳本地 tree digest dict。",
+        "winner": "winner 是已保存的 reducer 決定 dict。",
+    }.items()
 }
+_PURE_METHOD_RECEIVER_REASONS.update({
+    ("items", "value"): "value 已由 Mapping 型別守衛限定，items 只讀欄位。",
+    ("strip", "_text(getattr(result, 'stdout', ''))"): "接收者是 _text 投影產生的不可變字串。",
+    ("strip", "line.partition(':')[2]"): "接收者是 partition 產生的不可變字串。",
+    ("decode", "value"): "value 已由 bytes 型別守衛限定；decode 不修改來源。",
+    ("partition", "line"): "line 是不可變字串。",
+    ("partition", "token"): "token 是不可變字串。",
+    ("lower", "progress.label"): "label 是不可變側別字串。",
+    ("lower", "side_label"): "side_label 是不可變側別字串。",
+    ("upper", "side"): "side 是不可變側別字串。",
+    ("upper", "side_value"): "side_value 是不可變側別字串。",
+    ("encode", "host_name"): "host_name 是不可變字串。",
+    ("hexdigest", "hashlib.sha256(data)"): "接收者是區域雜湊器。",
+    ("hexdigest", "hashlib.sha256(host_name.encode('utf-8'))"): "接收者是區域雜湊器。",
+    ("relative_to", "Path(path)"): "Path.relative_to 僅做詞法路徑運算。",
+    ("relative_to", "Path(report_dir)"): "Path.relative_to 僅做詞法路徑運算。",
+    ("relative_to", "path"): "path 是 Path，relative_to 僅做詞法路徑運算。",
+    ("relative_to", "resolved"): "resolved 是 Path，relative_to 僅做詞法路徑運算。",
+    ("as_posix", "Path(path).relative_to(out_dir)"): "Path 的詞法分隔符投影。",
+    ("as_posix", "Path(report_dir).relative_to(out_dir)"): "Path 的詞法分隔符投影。",
+    ("as_posix", "path.relative_to(out_dir)"): "Path 的詞法分隔符投影。",
+    ("splitlines", "Path('/proc/self/status').read_text(encoding='ascii')"):
+        "read_text 的不可變字串結果；檔案 I/O 仍由 read_text 計為副作用。",
+    ("join", "'; '"): "字串 join 建立新字串；輸入項只讀。",
+    ("side_results", "state"): "state 是 _RunState，side_results 只投影已保存狀態。",
+    ("public_events", "state.journal"): "journal 是 _EventJournal，public_events 只投影已保存事件。",
+})
 _MUTATING_METHOD_NAMES = {
     "add", "append", "clear", "extend", "insert", "pop", "remove", "setdefault", "update", "write",
 }
@@ -11131,13 +11263,16 @@ _EXTERNAL_CALL_ROOTS = {
 
 
 def _side_effect_chaining_violations(tree, source):
-    """逐敘述計算完整運算式樹內的副作用操作數，不進入區塊子敘述或 lambda 本體。"""
+    """逐敘述計算副作用；模組函式依本體呼叫圖判純，方法白名單要求精確接收者。"""
     owners = {}
+    functions = {}
+    classes = {}
 
     def map_owners(node, enclosing=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             owners[node] = enclosing
             nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
+            functions[nested] = node
             for field, value in ast.iter_fields(node):
                 child_owner = nested if field == "body" else enclosing
                 if isinstance(value, list):
@@ -11150,6 +11285,7 @@ def _side_effect_chaining_violations(tree, source):
         if isinstance(node, ast.ClassDef):
             owners[node] = enclosing
             nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
+            classes[nested] = node
             for field, value in ast.iter_fields(node):
                 child_owner = nested if field == "body" else enclosing
                 if isinstance(value, list):
@@ -11159,12 +11295,92 @@ def _side_effect_chaining_violations(tree, source):
                 elif isinstance(value, ast.AST):
                     map_owners(value, child_owner)
             return
-        if isinstance(node, ast.stmt):
-            owners[node] = enclosing
+        owners[node] = enclosing
         for child in ast.iter_child_nodes(node):
             map_owners(child, enclosing)
 
     map_owners(tree)
+
+    def safe_class_constructor(name, owner):
+        class_name = name
+        if name == "cls" and owner is not None and ".<locals>." in owner:
+            class_name = owner.rsplit(".<locals>.", 1)[0]
+        class_node = classes.get(class_name)
+        if class_node is None:
+            return False
+        return not any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                       and item.name in {"__init__", "__new__"} for item in class_node.body)
+
+    def resolve_local(name, owner):
+        if "." in name:
+            candidate = name.replace(".", ".<locals>.", 1)
+            return candidate if candidate in functions else None
+        scope = owner
+        while scope is not None:
+            candidate = f"{scope}.<locals>.{name}"
+            if candidate in functions:
+                return candidate
+            if ".<locals>." in scope:
+                scope = scope.rsplit(".<locals>.", 1)[0]
+            elif "." in scope:
+                scope = scope.rsplit(".", 1)[0]
+            else:
+                scope = None
+        return name if name in functions else None
+
+    def function_calls(function):
+        found = []
+
+        def visit(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(node, ast.Lambda):
+                for value in [*node.args.defaults, *(item for item in node.args.kw_defaults if item is not None)]:
+                    visit(value)
+                return
+            if isinstance(node, ast.Call):
+                found.append(node)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        for statement in function.body:
+            visit(statement)
+        return found
+
+    local_calls = {}
+    direct_impure = set()
+    for qualname, function in functions.items():
+        local_calls[qualname] = set()
+        for call in function_calls(function):
+            name = ast.unparse(call.func)
+            leaf = name.rsplit(".", 1)[-1]
+            root = name.split(".", 1)[0]
+            receiver = ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else None
+            if leaf in _MUTATING_METHOD_NAMES or leaf.startswith("_emit_"):
+                direct_impure.add(qualname)
+            elif leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
+                direct_impure.add(qualname)
+            elif receiver is not None and (leaf, receiver) in _PURE_METHOD_RECEIVER_REASONS:
+                continue
+            elif name in _PURE_CALL_REASONS:
+                continue
+            elif safe_class_constructor(name, qualname):
+                continue
+            else:
+                target = resolve_local(name, qualname)
+                if target is None:
+                    direct_impure.add(qualname)
+                else:
+                    local_calls[qualname].add(target)
+
+    pure_functions = set(functions) - direct_impure
+    changed = True
+    while changed:
+        changed = False
+        for qualname in tuple(pure_functions):
+            if any(target not in pure_functions for target in local_calls[qualname]):
+                pure_functions.remove(qualname)
+                changed = True
 
     def dotted(node):
         if isinstance(node, ast.Name):
@@ -11182,10 +11398,18 @@ def _side_effect_chaining_violations(tree, source):
             return True
         if leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
             return True
+        if isinstance(call.func, ast.Attribute):
+            receiver = ast.unparse(call.func.value)
+            if (leaf, receiver) in _PURE_METHOD_RECEIVER_REASONS:
+                return False
         if name in _PURE_CALL_REASONS:
             return False
-        if "." in name and leaf in _PURE_METHOD_REASONS:
+        owner = owners.get(call)
+        if safe_class_constructor(name, owner):
             return False
+        target = resolve_local(name, owner)
+        if target is not None:
+            return target not in pure_functions
         return True
 
     def statement_nodes(statement):
@@ -11244,6 +11468,18 @@ def test_r14_no_side_effect_chaining_in_one_statement():
     tree = ast.parse(source)
     violations, allowed = _side_effect_chaining_violations(tree, source)
     assert not violations, violations
+    method_calls = {
+        (node.func.attr, ast.unparse(node.func.value))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {method for method, _receiver in _PURE_METHOD_RECEIVER_REASONS}
+    }
+    assert method_calls == set(_PURE_METHOD_RECEIVER_REASONS), (method_calls, _PURE_METHOD_RECEIVER_REASONS)
+    module_functions = {node.name for node in tree.body
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert not (module_functions & set(_PURE_CALL_REASONS)), module_functions & set(_PURE_CALL_REASONS)
+    assert "platform.platform" not in _PURE_CALL_REASONS and "platform.machine" not in _PURE_CALL_REASONS
+    assert "os.geteuid" not in _PURE_CALL_REASONS
     assert len(allowed) == 1 and allowed[0][0] == (
         "run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)"
     ), allowed
@@ -11258,6 +11494,15 @@ def test_r14_no_side_effect_chaining_in_one_statement():
     pure_source = "def sample(x, values):\n    result = x + 1 < max(values, min(values))\n"
     pure_violations, pure_allowed = _side_effect_chaining_violations(ast.parse(pure_source), pure_source)
     assert not pure_violations and not pure_allowed, pure_violations
+
+    runner_source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    terra_source = (runner_source + "\n\ndef terra_negative(side_results):\n"
+                    "    return [( _side_report(side, Path('.'), {}), _side_report(side, Path('.'), {}) )[0] "
+                    "for side in side_results]\n")
+    terra_violations, terra_allowed = _side_effect_chaining_violations(ast.parse(terra_source), terra_source)
+    assert any(owner == "terra_negative" and operations.count("_side_report") == 2
+               for owner, _line, _text, operations in terra_violations), terra_violations
+    assert not terra_allowed, terra_allowed
 
 
 @pytest.mark.parametrize(
@@ -11286,6 +11531,7 @@ def test_r14_01_scan_entries_judge_independent_secured_observer(tmp_path, monkey
     """從兩個實際掃描入口驗 I8；假產品旗標延後時，trace 的安全證明仍會送入判斷器。"""
     record_dir = tmp_path / "record"
     record_dir.mkdir()
+    _patch_out_dir_stat(monkeypatch, record_dir / "out", mode=0o700)
     record = _scan_record(record_dir, monkeypatch, "all-pass")
     injected = KeyboardInterrupt("R14 late secured flag")
 
@@ -11359,13 +11605,13 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
 
     if point == "run.output_inventory":
         monkeypatch.setattr(ab_runner, "_output_files", count_external(ab_runner._output_files))
-        marker_text = 'inventory_outcome["returned"] = True'
+        marker_text = ('inventory_outcome["returned"] = True', 'return inventory_outcome["value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".inventory")
         call_text = 'inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)'
         call_code = marker_code
     elif point == "run.finished_at":
         monkeypatch.setattr(ab_runner, "_timestamp", count_external(ab_runner._timestamp))
-        marker_text = 'finished["primary_returned"] = True'
+        marker_text = ('finished["primary_returned"] = True', 'return finished["value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".finish_timestamp")
         call_text = 'finished["value"] = _timestamp(now)'
         call_code = marker_code
@@ -11380,13 +11626,13 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
 
         monkeypatch.setattr(ab_runner, "_timestamp", fail_primary_timestamp)
         monkeypatch.setattr(jsonio, "utc_now_iso", count_external(jsonio.utc_now_iso))
-        marker_text = 'finished["fallback_returned"] = True'
+        marker_text = ('finished["fallback_returned"] = True', 'return finished["value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".fallback_timestamp")
         call_text = 'finished["value"] = jsonio.utc_now_iso()'
         call_code = marker_code
     else:
         monkeypatch.setattr(dut_state, "cleanup_instance", count_external(dut_state.cleanup_instance))
-        marker_text = "progress.cleanup_return_observed = True"
+        marker_text = ("progress.cleanup_return_observed = True", "return progress.cleanup_returned")
         marker_code = _nested_code(ab_runner._run_side.__code__, ".cleanup_instance")
         call_text = "value = function(*args, **dict(kwargs or {}))"
         call_code = _nested_code(ab_runner._call_dependency.__code__, "_call_dependency")
@@ -11419,6 +11665,12 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
     outcome = {}
     if target_code is not None:
         start, end = _code_span(target_code)
+        if position == "return-before-flag":
+            marker_texts = marker_text if isinstance(marker_text, tuple) else (marker_text,)
+            target_text = next((text for text in marker_texts
+                                if any(start <= number <= end and line.strip() == text
+                                       for number, line in enumerate(source, 1))), None)
+            assert target_text is not None, marker_texts
         lines = [number for number, line in enumerate(source, 1)
                  if start <= number <= end and line.strip() == target_text]
         assert len(lines) == 1, (target_text, lines)
@@ -11436,13 +11688,21 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
 
     assert outcome.get("raised") is injected, (point, position, outcome)
     assert 1 <= len(calls) <= 2, (point, position, calls)
-    assert calls == ([2] if position == "call-before" else [1, 2]), (point, position, calls)
+    expected_calls = ([2] if position == "call-before" else
+                      [1, 2] if position == "dependency-internal" else [1])
+    assert calls == expected_calls, (point, position, calls)
     report_path = tmp_path / "out" / "ab-report.json"
     assert report_path.is_file(), (point, position)
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["verdict"] != "PASS", (point, position, report["verdict"])
     retries = [event for event in report["events"] if event["point"] == point and event["attempt"] == 2]
-    assert retries and any(event["kind"] == "observation" for event in retries), (point, position, retries)
+    if position == "return-before-flag":
+        assert not retries, (point, position, retries)
+        saved = [event for event in report["events"] if event["point"] == point and event["attempt"] == 1]
+        assert any(event["kind"] in {"observation", "exception", "exception_backfill"}
+                   for event in saved), (point, position, saved)
+    else:
+        assert retries and any(event["kind"] == "observation" for event in retries), (point, position, retries)
 
 
 def _r14_force_posix_cleanup(monkeypatch, tmp_path, dut_state):
@@ -11852,8 +12112,142 @@ def test_r15_redo_interrupted_fallback_time_degrades_to_started_at(tmp_path, mon
     assert report["finished_at"] == report["started_at"]
 
 
+@_settrace_only
+@pytest.mark.parametrize("point", ["run.output_inventory", "side.cleanup"])
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r16_01_saved_violation_is_not_overwritten_by_retry(tmp_path, monkeypatch, point, exception_type):
+    """返回值中的列冊／cleanup 違規一保存就成立；下一敘述收到 K/S 不得補做覆寫。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation")
+    if point == "run.output_inventory":
+        scope = (None, None, point, 1)
+        qualname = "run_ab.<locals>.inventory"
+        boundary = ('inventory_outcome["returned"] = True', 'return inventory_outcome["value"]')
+    else:
+        scope = (1, "A", point, 1)
+        qualname = None
+        boundary = ("progress.cleanup_return_observed = True", "return progress.cleanup_returned")
+    boundary_text = next((text for text in boundary
+                          if any((key[0] == qualname if qualname else
+                                  key[0].endswith(".stage_cleanup.<locals>.cleanup_instance"))
+                                 and key[2] == scope and _line_text(key[1]) == text
+                                 for key in record.keys)), None)
+    assert boundary_text is not None, (point, record.keys)
+    targets = [key for key in record.keys if (key[0] == qualname if qualname else
+                                                key[0].endswith(".stage_cleanup.<locals>.cleanup_instance"))
+               and key[2] == scope and _line_text(key[1]) == boundary_text]
+    assert len(targets) == 1, (point, targets)
+    injected = exception_type(f"saved {point} violation")
+    observed = {}
+
+    def capture(flags, _outcome, _out_dir):
+        observed["attempts"] = list(flags["saved_return_calls"][point])
+
+    (tmp_path / "case").mkdir()
+    violations = _scan_inject(
+        tmp_path / "case", monkeypatch, "saved-return-violation", targets[0], injected,
+        before_judge=capture,
+    )
+    assert observed["attempts"] == [1], (point, observed)
+    assert not violations, violations
+    report = json.loads((tmp_path / "case" / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] != "PASS"
+    if point == "run.output_inventory":
+        assert any(event["point"] == point and event["verdict"] == "INFRA_ERROR"
+                   for event in report["events"]), report["events"]
+    else:
+        side = next(row for row in report["sides"] if row["round"] == 1 and row["label"] == "A")
+        assert "run dir cleanup failed" in side["cleanup_violations"], side
+        assert any(event["point"] == "side.cleanup_result" and event["verdict"] == "INFRA_ERROR"
+                   for event in report["events"]), report["events"]
+
+
+@_settrace_only
+def test_r16_03_scan_flags_missing_cleanup_retry_from_dependency_interior(tmp_path, monkeypatch):
+    """真實 cleanup 依賴內收到 K 且未保存返回值時，I9 應由掃描輸入要求 attempt=2。"""
+    from tools.stage3 import dut_state
+
+    injected = KeyboardInterrupt("cleanup dependency interior")
+    case_dir = tmp_path / "case"
+    case_dir.mkdir()
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(case_dir, patch, "all-pass")
+        original_cleanup = dut_state.cleanup_instance
+
+        def interrupt_cleanup(instance, *args, **kwargs):
+            original_cleanup(instance, *args, **kwargs)
+            raise injected
+
+        patch.setattr(dut_state, "cleanup_instance", interrupt_cleanup)
+        counted_dependency = ab_runner._call_dependency
+
+        def disable_cleanup_redo(state, point, function, *args, **kwargs):
+            outcome = counted_dependency(state, point, function, *args, **kwargs)
+            if point == "side.cleanup" and kwargs.get("attempt") == 1 and outcome[1] is injected:
+                frame = sys._getframe(1)
+                while frame is not None and frame.f_locals.get("progress") is None:
+                    frame = frame.f_back
+                assert frame is not None
+                frame.f_locals["progress"].cleanup_return_observed = True
+            return outcome
+
+        patch.setattr(ab_runner, "_call_dependency", disable_cleanup_redo)
+        scan = _LineScan()
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(case_dir, env))
+        except BaseException as exc:  # noqa: BLE001 - 掃描核對最早 K
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["secured_observed"] = scan.secure_proven
+        violations = _scan_violations(outcome, injected, flags, calls, captured, case_dir / "out")
+    assert any(item.startswith("9:未補做 side.cleanup attempt=2") for item in violations), violations
+
+
+@_monitoring_only
+@_settrace_only
+def test_r16_05_monitoring_observes_proof_after_last_injection(tmp_path):
+    """可達性：安全輸出前的真實 handler 不會留下再次送入 S 的路徑；以受控探針驗監測生命週期。
+
+    trace 注入 K 後，探針再接住 S；安全真值只在兩次注入後才返回，PY_RETURN callback 必須仍生效。
+    """
+    first = KeyboardInterrupt("probe K")
+    second = SystemExit(13)
+    observations = []
+
+    def secure_probe():
+        try:
+            trace_injection_point = True
+        except KeyboardInterrupt as exc:
+            assert exc is first
+            observations.append(("K", scan.secure_proven))
+        try:
+            raise second
+        except SystemExit as exc:
+            assert exc is second
+            scan.injected_s = True
+            observations.append(("S", scan.secure_proven))
+        safe = True
+        return safe
+
+    source_lines = linecache.getlines(secure_probe.__code__.co_filename)
+    marker = "trace_injection_point = True"
+    target_lineno = next(number for number in range(secure_probe.__code__.co_firstlineno,
+                                                     secure_probe.__code__.co_firstlineno + len(source_lines))
+                         if linecache.getline(secure_probe.__code__.co_filename, number).strip() == marker)
+    scan = _LineScan((secure_probe.__code__.co_qualname, target_lineno, None), first,
+                     with_scope=False, monitor_code=secure_probe.__code__)
+    assert scan.secure_proven is False
+    assert scan.run(secure_probe) is True
+    assert scan.injected and scan.injected_s
+    assert observations == [("K", False), ("S", False)], observations
+    assert scan.secure_proven is True
+
+
+@_settrace_only
+@_monitoring_only
 def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_path, monkeypatch):
-    """K 在 chmod 前被 secure_output 接住；monitoring 仍觀察其後成立的安全證明。"""
+    """跨平台逐行執行 POSIX 安全確認分支：chmod 接住 K 後仍觀察到安全證明。"""
+    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
     record_dir = tmp_path / "record"
     record_dir.mkdir()
     record = _scan_record(record_dir, monkeypatch, "all-pass")
@@ -11868,6 +12262,7 @@ def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_pat
         (out_dir / "ab-report.json").unlink(missing_ok=True)
 
     (tmp_path / "single").mkdir()
+    _patch_out_dir_stat(monkeypatch, tmp_path / "single" / "out", mode=0o700)
     violations = _scan_inject(
         tmp_path / "single", monkeypatch, "all-pass", chmod_key, injected,
         before_judge=no_report_substitute,
