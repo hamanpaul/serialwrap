@@ -1716,6 +1716,14 @@ mod tests {
             "已換行 prompt 後續還有資料時不得完成"
         );
         assert_eq!(
+            prpl.intermediate_stdout(
+                "echo x\r\nfirst\r\nroot@prplOS:~# \r\nmore\r\n",
+                CompletionHumanContext::new(false, 0, false), false, None, Some(""), true,
+            ),
+            Some("first\nroot@prplOS:~# \nmore".into()),
+            "後續資料成為完整行時，line 靜置後可保留中間候選及續印"
+        );
+        assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
             Evaluation::Uncertain {
                 stdout: "first\nroot@prplOS:~# extra".into()
@@ -1958,6 +1966,14 @@ mod tests {
             prefix_evaluator.evaluate("\r\nP7_COM_OK\r\nroot@prplOS:/# \r\n", false, false),
             Evaluation::Pending,
             "已換行結束的 prompt 字面不得成為最後一行候選"
+        );
+        assert_eq!(
+            prefix_evaluator.intermediate_stdout(
+                "\r\nP7_COM_OK\r\nroot@prplOS:/# \r\n",
+                CompletionHumanContext::new(false, 0, false), false, None, Some(""), false,
+            ),
+            Some("P7_COM_OK\nroot@prplOS:/# ".into()),
+            "一般 line 靜置後保留已換行的 regex-only 中間候選"
         );
         assert_eq!(
             prefix_evaluator.evaluate("\r\nP7_COM_OK\r\noutput root@prplOS:/# ", false, false),

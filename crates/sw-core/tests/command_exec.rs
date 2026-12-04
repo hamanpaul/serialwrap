@@ -6352,6 +6352,42 @@ fn bc22_daily_row_123_prompt_shaped_output_is_preserved() {
             false,
         );
     }
+    // 產品 Q 配對：同一批含 prompt 樣式輸出的資料，必須先靜置才採用。
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# \r\nMORE\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置後提交"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "root@t:/# \nMORE", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("既有零 Q 配對已檢查 META，靜置欄位尚待本項完成"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
 }
 
 fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
@@ -6360,8 +6396,12 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
         let h = if background {
             ActorRig::new_with_hub(SHELL_PROFILE).ready()
         } else {
-            ActorRig::new(SHELL_PROFILE).ready()
+            ActorRig::production_line_quiet(SHELL_PROFILE).ready()
         };
+        let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
+        if !background {
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+        }
         assert_eq!(
             h.rx.prompt_evidence_literal_for_test().as_deref(),
             Some("root@t:/# "),
@@ -6384,6 +6424,15 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
         let (accepted_rx, resume_accepted_tx) =
             pause_on_snapshot_accepted(&h.rx, |snapshot| snapshot.text.ends_with("root@t:/# "));
         h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# ");
+        if !background {
+            use sw_core::uart_bridge::LineQuietEvent;
+            let start = h.clock.mono_ns();
+            let q = 55_555_555;
+            assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+            h.clock.advance(Duration::from_nanos(q));
+            h.send_control(ControlEvent::Tick);
+        }
         let accepted = accepted_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("第一個 P 已通過 stale 檢查並提交");
@@ -6440,6 +6489,54 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             "row 124 ({mode_label}): 後到內容必須完整保留在 RX WAL"
         );
     }
+}
+
+/// 列 124 配對：首個 prompt 尚未靜置即續印，完成判定須使用第二批快照。
+#[test]
+fn bc22_daily_row_124_before_quiet() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批未靜置"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "列 124 首批尚未靜置");
+    h.inject_rx_reader_processed(b"\r\nMORE\r\nroot@t:/# ");
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待續印後靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start + q - 1, due_ns: start + 2 * q - 1 });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待續印後提交"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q - 1 });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "root@t:/# \nMORE", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位尚待本項完成"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
 }
 
 fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
@@ -7644,11 +7741,14 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
 }
 
 fn bc22_daily_stale_rx_row_144() {
+    use sw_core::uart_bridge::LineQuietEvent;
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
         r"(?m)^(?:root@t:/# |looks# )",
     );
-    let h = ActorRig::new(&profile).ready();
+    let h = ActorRig::production_line_quiet(&profile).ready();
+    let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
     let evidence_before = h.rx.prompt_evidence_literal_for_test();
     assert_eq!(
         evidence_before.as_deref(),
@@ -7664,6 +7764,12 @@ fn bc22_daily_stale_rx_row_144() {
         snapshot.text.ends_with("looks# ")
     });
     h.inject_rx_reader_processed(b"\r\nlooks# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
     evaluated_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個 heuristic snapshot 已評估、尚未通過 stale 檢查");
@@ -7684,6 +7790,10 @@ fn bc22_daily_stale_rx_row_144() {
     resume_evaluated_tx
         .send(())
         .expect("釋放尾行改變前的 heuristic snapshot");
+    assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("修改後的尾行已重新分類");
