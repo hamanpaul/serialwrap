@@ -141,7 +141,9 @@ serialwrap-minicom COM0          # human console through the broker
 - `--source agent:<name>` names the caller and decides what happens on a command timeout; `system` is reserved.
 - `--completion-regex` waits for a command-specific marker on consoles without a reliable prompt; see [command completion](docs/command-completion.md).
 
-- Without `--completion-regex`, commands normally complete on a prompt found after their full echo; terminals that do not echo commands retain the no-echo path. A prompt prefix on the open final line is a heuristic: without a complete prompt literal, the line must end in `#`, `$`, `>`, or `%` (optionally followed by spaces or tabs), and the regex's actual match must not contain `=>`. It does not establish prompt evidence or clear pending human input. Other candidates keep their output and time out as partial without rescue keys or a READY downgrade.
+- For Rust non-passthrough `line`/`background` commands without `--completion-regex`, prompt completion may be heuristic. A regex matching only the final symbol can return `done` with `partial=true`, retaining the whole final line. Human input in flight remains protected. See [completion rules and examples](docs/command-completion.md).
+- The TX-boundary echo rule is an assumption, not proof: a non-echoing device whose first output line equals the command, or asynchronous data arriving after TX with that exact text, can lose that line from stdout. Prompt evidence requires a complete same-line prefix with a provable real line start. A prompt-like output tail can complete early; asynchronous output immediately after the prompt can cause a timeout, as can a new prompt that does not match the profile regex.
+- To investigate, find the `command_prompt_decision` META by `cmd_id` in paged WAL records; inspect RX records in `(wal_after_seq, wal_through_seq]` for that COM. RX records do not carry the command ID. The reason `tx_boundary_echo_assumed` marks use of the echo assumption. WAL writes can fail, rotation requires archived records, and secrets may be masked; raw output is not guaranteed complete. See [WAL lookup](docs/command-completion.md#wal-查證).
 - A `background` capture stays open while its command runs and closes `quiet_window_s` after the later of completion and the last RX; reading it with `cmd result-tail` does not change that timing.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
@@ -361,7 +363,9 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `--source agent:<name>` 標示呼叫者，也決定命令逾時時的處理方式；`system` 為保留值。
 - `--completion-regex` 在沒有可靠 prompt 的 console 上等待命令專屬的完成標記，見[每命令完成條件](docs/command-completion.md)。
 
-- 沒有 `--completion-regex` 時，命令通常在完整 echo 之後找到 prompt 才完成；不回顯命令的終端仍走既有 no-echo 路徑。開放尾行的 prompt prefix 是啟發式：沒有完整 prompt 字面時，該行須以 `#`、`$`、`>` 或 `%` 結尾（後面可有空格或 tab），且 regex 實際匹配範圍不得含 `=>`。它不建立 prompt evidence，也不清除 pending human 輸入。其他候選保留輸出，逾時回 partial，不送救援鍵，也不降級 READY。
+- Rust 非 passthrough 的 `line`／`background` 命令未指定 `--completion-regex` 時，prompt 完成判定可能是啟發式。regex 只匹配結尾符號時可回 `done`、`partial=true`，並保留完整尾行；human 輸入在途仍受保護。詳見[完成規則與例子](docs/command-completion.md)。
+- TX 邊界 echo 規則是假設，不是證明：裝置不回顯且第一行輸出恰等於命令，或 TX 後到達的非同步資料恰等於命令時，該行可能被從 stdout 剝除。prompt evidence 需要真實行首可證明的完整同行前綴。像 prompt 的輸出尾行可能提早完成；prompt 後緊接非同步輸出，或新 prompt 不符合 profile regex，可能逾時。
+- 查證時用 `cmd_id` 在分頁 WAL 紀錄中找 `command_prompt_decision` META，再查同一 COM 的 `(wal_after_seq, wal_through_seq]` 範圍內 RX；RX 紀錄本身沒有命令 ID。原因值 `tx_boundary_echo_assumed` 表示採用了 echo 假設。WAL 寫入可能失敗、輪替須查歸檔、秘密可能被遮罩，不能保證原始輸出完整。詳見 [WAL 查證](docs/command-completion.md#wal-查證)。
 - `background` 的 capture 在命令執行期間持續開著，於命令完成與最後一筆 RX 兩者較晚者之後再過 `quiet_window_s` 才關閉；用 `cmd result-tail` 讀取不影響這個時間。
 
 會串接重開機或自行重開機的命令（例如 `firstboot -y && reboot`、`sysupgrade`）請用 `cmd submit --expect-reboot`，見[明示 reboot](docs/expect-reboot.md)。

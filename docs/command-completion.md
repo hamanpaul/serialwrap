@@ -16,77 +16,38 @@ END 行，避免 shell 回顯含有字面標記的命令被誤當成執行結果
 ONLCR 產生的多個 CR。呼叫端仍須驗證唯一 payload、BEGIN／END 與實際 RC 值，
 broker 的非 partial 完成不代表 target 命令成功或測試通過。
 
-## Rust 一般 agent 命令的 prompt 身分
+## Rust 一般 agent 命令的 prompt 完成規則（BC-22）
 
-未指定 `completion_regex` 的非 passthrough `line`／`background` agent 命令，
-仍先尋找本命令完整 echo。只有清理後行尾錨定、符合既有單一 BusyBox／readline
-折行規則的 echo 可成為輸出下界；完成判定與 stdout 使用同一份 RX snapshot，
-echo 前的 human 殘餘不進入一般 stdout。
+適用於未指定 `completion_regex`、非 passthrough 的 `line`／`background` agent 命令。只使用本命令 TX 邊界後的有效 RX；完成、stdout 與 evidence 取自同一 snapshot，提交前重驗 epoch、profile、RX revision、human 狀態及期限。舊 prompt 不可完成新命令。
 
-- 既有 epoch 字面 evidence 只來自可辨識 READY 結果：probe 輸出另有獨立
-  nonce 行、其後緊接與探針前 prompt 相同的完整行首 prompt、且兩者都終止於
-  snapshot 尾端；probe 命令自身的 echo、舊 prompt 與只符合寬鬆 regex
-  的非同步輸出不算證據。`clear`、換 bridge epoch 與 profile rebind 後舊證據
-  立即失效；證據寫回與完成線性化都會重驗 window
-  revision、profile revision、RX watermark／epoch。profile 切換只推進 completion
-  snapshot revision；不改第 1 項的 human submit 計數、pending tuple、writer
-  guard 或 timeout 消耗規則。
-- 已找到本命令 echo 且 evidence 遺失、被拒或 PS1 與既有 evidence 不同時，
-  echo 前綴固定為「echo 起點所在行的真實行首到 echo 起點」的完整清理字面；
-  不剝除既有 evidence，也不只取後段 suffix。此範圍可跨 command TX 邊界往前，
-  但必須與 TX 同 epoch、仍在 RX window 且沒有被修剪、真實行首可證明。
-  前綴須完整匹配目前 profile regex、至少含一個字母或數字，且 echo 後真實
-  最後一行行首到 snapshot 尾端重現完全相同字面，才可完成並建立 evidence。
-  互證失敗時，已有 evidence 若完整等於 snapshot 尾端仍可完成；否則維持
-  Uncertain。跨 TX 前綴遇 human 訊號時不做互證，沿既有 human 路徑；同一
-  snapshot 的 `human_in_flight > 0` 或 `tx_submit_pending` 亦屬可信在途訊號。
-  在途訊號消失後，revision 改變會再次評估，不新增 TX 閘門。
-  `A => `、只作命令輸出的 `Path => ` 不得只因寬鬆 regex 命中而完成或成為
-  evidence；可信來源證實的 `router => `、`router=> ` 均可辨識。
-- stdout 不以換行結尾時，只有已找到本命令 echo 的情況，才可用已知且至少含
-  一個字母或數字的完整 prompt 字面作同行 suffix。只移除該 suffix，所以
-  `printf abc` 回 `abc`，檔案尾端的 U+0000 仍保留。`> `、`# `、`$ `、`=> `
-  等短 prompt 只能在最後一行行首接受，不能裁切同行 stdout，也不能成為
-  evidence。沒有 echo 時，同行 `abcroot@t:/# ` 仍不得完成。
-- 已知短 prompt 與 stdout 黏在同一行，或尾端 regex 已命中、但 prompt 字面
-  未知／變更而無可靠邊界時，等待原期限後回 `PROMPT_TIMEOUT`、
-  `partial=true`、`recovery_action=NONE`；可用 stdout 保留，不重送命令、
-  不額外送 Ctrl-C／Ctrl-D。可檢驗的「候選」限定為：(1) 清理後最後一行有
-  非空、從行首開始的 profile prompt regex match（完整匹配或 prefix）；或
-  (2) snapshot 尾端完整等於
-  epoch 內已知 prompt 字面，包含不能安全裁切的同行 suffix；純符號短 suffix
-  只要完整匹配 profile 也仍屬候選。三者皆不成立時才是無候選，無 human
-  訊號的 timeout 沿用基線 rescue 結果與 TX。
-- 未知的行首 prefix 採固定方案 B：只有在最後一行符合 `[#$>%][ \t]*$`，且
-  regex 的**整個實際 match 範圍**不含 `=>` 時，才以該行行首完成並裁切。
-  有完整 prompt literal evidence 時先採用 evidence，不套用這兩項啟發式條件。
-  尾端集合不設 profile 欄位；它降低誤判機率，但不能證明 prompt 身分。沒有
-  完整 evidence 的情況都使用此條件，包括 no-echo 與 regex 剛好匹配整段片段；
-  不得用 `match.end == tail.len` 繞過。缺少尾端特徵或匹配範圍含箭頭時，候選
-  是 `Uncertain` 而非 `Pending`，保留整段可用 stdout，等待原期限後回
-  `PROMPT_TIMEOUT`／`partial=true`／`NONE`，零救援、不降級 READY，也不建立
-  prompt evidence。human 訊號、human submit 在途或 raw 半行仍沿既有 human 規則，
-  不由 prefix 啟發式完成或清除 pending。
-- 沒有 human TX 交錯的無 echo 終端不要求 prompt evidence，也不製造 echo：
-  目前 profile regex 從真實最後一行行首匹配至 snapshot 尾端，或符合上述
-  行首 prefix 啟發式，才可完成。若判斷視窗已修剪掉命令 TX 後的必要早期 RX，回
-  `ok:true`、`partial:true`、不帶 error_code，stdout 只含仍保留的部分；
-  echo 仍在視窗內時維持 `partial=false`。
-- 已知限制：若 echo 前綴所在行首已被 RX window 修剪而無法證明，或 prompt
-  與 echo 不在同一行，該前綴不參與互證，不能恢復 evidence；有候選但身分
-  不足時保留 stdout 回 partial。同一清理行內連續 prompt（例如舊 prompt 後
-  直接接 PS1 新 prompt）仍是 SPEC-GAP，不從後段 suffix 學習。
-- 有 human TX／pending 人類行而找不到可辨識 echo 時，才依既有 human 交錯
-  規則在原等待上限回 partial；一般無 echo 且無 human 訊號不沿用這項判準。
-- silence chunk 與絕對 deadline 兩入口採同一矩陣：無 human 且無候選時維持
-  9af187ca 的 timeout／recover_after_failure 結算與救援 TX 在相同
-  `timeout_recovery_keys` 設定下逐位元組相同；預設鍵集合依 BC-09 為 `[CTRL_C]`。
-  有候選但證據不足時
-  回 `CompletionUncertain`、`PROMPT_TIMEOUT`、`partial=true`、
-  `recovery_action=NONE`、保留輸出且不送救援鍵。human 路徑仍沿用第 1 項
-  已定的線性化與 pending 規則。
+完成、裁切與學習是獨立判斷，優先序如下：
 
-`--completion-regex` 的 producer 路徑不要求 echo，也不加入以上 prompt 證據規則。
+1. 同 epoch 的已知完整 prompt 字面等於尾端時，優先以其精確裁切；無 human 時無 echo 也可使用同行 suffix，保留前面的 stdout 與 NUL。
+2. 完整 echo 前綴與尾 prompt 相等時可互證；只有來源完整、真實行首可證明的整段同行前綴可作 evidence。clear／修剪窗頭與截取的 suffix 不可充當行首證據；後續真實換行與完整前綴可重新學習。舊前綴與新 prompt 不同只阻止互證，不阻止下列 heuristic。
+3. 保留既有安全的有 echo 純符號同行邊界。其餘依最後尚未換行的尾行，要求非空 regex match，且尾行以 `#`、`$`、`>` 或 `%` 加可選水平空白結尾。match 從行首開始可裁整個尾行；只匹配尾端符號等非行首 match，回 `done`、`partial=true` 並保留整個尾行。heuristic 本身不建立 evidence。
+4. 以文字箭頭 `=>` 結尾的輸出不接受為 heuristic；尾行恰為 `=>` 加水平空白且非空 match 涵蓋整個箭頭時可完成。`=>` 在 cwd 或尾行內部、末尾為其他 prompt 符號時不因箭頭否決。
+
+完整命令緊接換行、原始起點等於 TX 邊界、TX 後 RX 未遺失、起點及命令窗口無 human 訊號時，stdout 可採 **TX 邊界 echo 假設**剝除首行；這是假設而非行首證明，不參與互證、學習、候選分類或 recovery。只遺失 TX 前前綴不因此設 partial；TX 後必要 RX 遺失則保留內容並設 partial。未證明的命令樣式內容若被保留，也設 partial。裝置不回顯而首行輸出恰等於命令，或 TX 後到達的非同步資料恰等於命令時，該行可能被誤剝；rc.1 與 Python 0.4.x 也有此限制。
+
+human pending、submit 在途、in-flight 或 raw 半行不能被 heuristic 當成乾淨 echo；無自身 echo 且 human 在途時不以 heuristic 完成。已有可證明自身 echo 的精確路徑仍依既有資格處理。有效候選受 human 或結尾條件否決時，等待期限並回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不把它當無候選送救援；完全無候選時沿既有 recovery，結果依設定與狀態而異。過期或截止後的 snapshot 不得補成正常成功。
+
+例子（`P` 是已知完整 prompt，假設無額外 human 訊號，實際 stdout 仍受 echo 來源及 RX 修剪影響）：
+
+| 情況 | RX／條件 | 結果 |
+|---|---|---|
+| `cd` 改 cwd | 舊 prompt `root@t:/# ` 後送 `cd /tmp`，echo 後尾端 `root@t:/tmp# `；新尾行符合 profile regex | 可依尾行 heuristic 完成；舊前綴不同不建立互證 evidence |
+| 無 echo | `abcroot@t:/# ` 尾端恰為已知完整 `P` | 精確裁掉 `P`，保留 `abc` |
+| 符號 suffix | 無已知完整字面，尾行 `root@t:/# `，regex 只匹配 `# ` | `done`、`partial=true`，保留整個尾行 |
+| human 在途 | 無自身 echo，收到 `P`；human 訊號持續到期限 | 不因 prompt 解除保護；逾時 uncertain，不送救援鍵 |
+| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 可能立即 `done`；後來 RX 不回填已提交結果 |
+
+prompt 後緊接非同步輸出，使 prompt 不再位於可用的開放尾端時，可能逾時；先收到並已提交 prompt 後的 RX 不會回填。新 prompt 不符合 profile regex、又無可用字面或明示完成條件時仍可能逾時。若要取得更可靠的命令專屬條件，考慮下方 `--completion-regex` 與唯一 nonce；仍須由呼叫端驗證結果。
+
+## WAL 查證
+
+以 `serialwrap log tail-raw --selector COM0 --from-seq 0 --limit 200` 從適當游標分頁，依外層 `cmd_id` 找 `dir=META`、`meta.event=command_prompt_decision`；此記號只在一般 agent evaluator 採納成功 snapshot 時寫入，不是所有 timeout 或 producer 命令都有。以記號的 `meta.wal_after_seq` 與 `meta.wal_through_seq` 查同 COM 的 `(wal_after_seq, wal_through_seq]`，將該範圍 RX 的 `payload_b64` 解碼；RX 本身沒有 `cmd_id`，不可單憑 cmd_id 搜 RX。若 `truncated=true`，依最後 `seq` 翻頁；輪替後也要涵蓋歸檔。META 另有 `method`、`heuristic`、`boundary_proven`、`reasons`、`partial`；`tx_boundary_echo_assumed` 表示實際用了該假設，並帶 `heuristic=true`、`boundary_proven=false`。META 本身不記命令、prompt 或 stdout 原文，mirror 格式不變。
+
+WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、遺失與查詢分頁都可能使證據不足。秘密依既有規則遮罩，不能保證 raw log 含完整未遮罩輸出。
 
 ## CLI／RPC／結果契約
 

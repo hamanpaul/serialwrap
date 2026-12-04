@@ -1041,6 +1041,12 @@ entries:
     blocked_reason: 需要擁有者實機、Windows 原生或長時間執行證據
     nodeids: []
     owner_phase: P5
+  case:f1-prompt-cwd-change-completes:
+    blocked_caps:
+    - physical_uart
+    blocked_reason: 需要擁有者安排實體 UART 驗證
+    nodeids: []
+    owner_phase: P5
   case:f1-too-long-rejected:
     blocked_caps:
     - physical_uart
