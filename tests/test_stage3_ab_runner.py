@@ -72,7 +72,6 @@ def _yaml_parse_cache():
 class _RunDirRecorder:
     """R10-07：只記錄本測試經由 ``dut_state`` 建立的 ``sw-ab-*`` RUN_DIR，測試結束後收拾。
 
-    產品在 cleanup 被注入故障時依 §3.4 保留目錄（不重試 cleanup）；這是產品語意，不改。
     測試自己建立的目錄由受控清單回收：只刪清單內、仍是同一個（dev, inode）且非 symlink 的目錄。
     """
 
@@ -8553,30 +8552,30 @@ _SCAN_SCENARIOS = {
 # 外部依賴上限依設計稿 §3.3、§3.4、§3.8、§5 與 2026-12-04 裁決推導。
 # 每列含次數、輪／側範圍、attempt 範圍、是否逐 attempt 計數、依據及一個固定超限樣本。
 def _dependency_limit(limit, negative, basis, *, rounds=(None,), sides=(None,), attempts=(1,),
-                      per_attempt=False, per_argument=False):
+                      per_attempt=False, per_argument=False, retry_on_interrupt=False):
     return {"limit": limit, "negative": negative, "basis": basis, "rounds": rounds,
             "sides": sides, "attempts": attempts, "per_attempt": per_attempt,
-            "per_argument": per_argument}
+            "per_argument": per_argument, "retry_on_interrupt": retry_on_interrupt}
 
 
 _DEPENDENCY_CALL_LIMITS = {
     "run.manifest_load": _dependency_limit(1, (None, None, 1, 2), "§5：manifest 在 run 前載入"),
     "run.boot_ticks": _dependency_limit(1, (None, None, 1, 2), "設計 §5：啟動觀測每次 run 一次"),
     "run.bundle_tree": _dependency_limit(1, (None, "A", 1, 2), "設計 §5：每側凍結輸入樹一次",
-                                         sides=("A", "B")),
+                                         sides=("A", "B"), attempts=(1, 2)),
     "run.context_copy": _dependency_limit(1, (None, None, 1, 2), "設計 §5：候選 context 複製每次 run 一次"),
     "run.default_probe": _dependency_limit(1, (None, None, 1, 2), "設計 §5：probe 解析每次 run 一次"),
-    "run.finished_at": _dependency_limit(1, (None, None, 1, 2), "OD-112 I9：結束時間主來源至多一次",
-                                          attempts=(1, 2)),
-    "run.finished_at_fallback": _dependency_limit(1, (None, None, 1, 2), "設計 §5：結束時間 fallback 至多一次",
-                                                   attempts=(1, 2)),
+    "run.finished_at": _dependency_limit(2, (None, None, 1, 2), "OD-112 2026-12-04：未觀察到主來源返回時補做一次",
+                                          attempts=(1, 2), retry_on_interrupt=True),
+    "run.finished_at_fallback": _dependency_limit(2, (None, None, 1, 2), "OD-112 2026-12-04：未觀察到 fallback 返回時補做一次",
+                                                   attempts=(1, 2), retry_on_interrupt=True),
     "run.harness_identity": _dependency_limit(1, (None, None, 1, 2), "設計 §5：harness 身分每次 run 一次"),
     "run.identity_projection": _dependency_limit(1, (None, None, 1, 2), "設計 §5：身分投影每次 run 一次"),
-    "run.output_inventory": _dependency_limit(1, (None, None, 1, 2), "設計 §3.8／§5：附件列冊至多一次",
-                                               attempts=(1, 2)),
+    "run.output_inventory": _dependency_limit(2, (None, None, 1, 2), "OD-112 2026-12-04：未觀察到列冊返回時補做一次",
+                                               attempts=(1, 2), retry_on_interrupt=True),
     "run.round_results_projection": _dependency_limit(1, (None, None, 1, 2), "OD-112 I9：輪結果投影至多一次"),
     "run.runtime_tree": _dependency_limit(1, (None, "A", 1, 2), "設計 §5：每側 runtime 樹一次",
-                                           sides=("A", "B")),
+                                           sides=("A", "B"), attempts=(1, 2)),
     "run.started_at": _dependency_limit(1, (None, None, 1, 2), "設計 §5：開始時間主來源至多一次"),
     "run.started_at_fallback": _dependency_limit(1, (None, None, 1, 2), "設計 §5：開始時間 fallback 至多一次"),
     "run.tool_revision": _dependency_limit(1, (None, None, 1, 2), "設計 §5：tool revision 每次 run 一次"),
@@ -8615,8 +8614,9 @@ _DEPENDENCY_CALL_LIMITS = {
                                         rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
     "side.verify_released": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
                                                rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
-    "side.cleanup": _dependency_limit(1, (1, "A", 2, 2), "§3.4／R10-02：未進入補做一次，已進入不重做",
-                                       rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.cleanup": _dependency_limit(2, (1, "A", 1, 2), "OD-112 2026-12-04：未觀察到 cleanup 返回時補做一次；依賴可重入",
+                                       rounds=(1, 2), sides=("A", "B"), attempts=(1, 2),
+                                       retry_on_interrupt=True),
     "side.post_bundle_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
                                                 rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
     "side.post_runtime_tree": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
@@ -8725,7 +8725,7 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
     from tools.stage3 import dut_state, jsonio, reason_codes
 
     flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
-             "dependency_calls": [], "report_attempts": set()}
+             "dependency_calls": [], "dependency_interrupts": [], "report_attempts": set()}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
     flags["release_poll_limit"] = math.ceil(env.m.release.timeout_s / env.m.release.poll_s) + 1
     captured = _capture_run_state(monkeypatch)
@@ -8764,37 +8764,6 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
             return context_point
         return _EXTERNAL_CALL_SITE_POINTS[name][0]
 
-    def entered_marker(point, function):
-        closure = {}
-        if getattr(function, "__closure__", None):
-            for name, cell in zip(function.__code__.co_freevars, function.__closure__):
-                try:
-                    closure[name] = cell.cell_contents
-                except ValueError:
-                    continue
-        if point == "run.output_inventory":
-            value = closure.get("inventory_outcome")
-            return value.get("entered", False) if isinstance(value, dict) else None
-        if point == "run.finished_at":
-            value = closure.get("finished")
-            return value.get("primary_entered", False) if isinstance(value, dict) else None
-        if point == "run.finished_at_fallback":
-            value = closure.get("finished")
-            return value.get("fallback_entered", False) if isinstance(value, dict) else None
-        progress = closure.get("progress")
-        marker_name = {
-            "side.cleanup": "cleanup_entered",
-            "side.fresh_instance": "fresh_instance_entered",
-            "side.suite": "suite_entered",
-            "side.collect_findings": "findings_entered",
-            "side.release_match_paths": "match_paths_entered",
-            "side.snapshot": "snapshot_entered",
-            "side.verify_released": "verify_entered",
-        }.get(point)
-        if marker_name is not None and progress is not None:
-            return getattr(progress, marker_name, False)
-        return None
-
     for external_name in _EXTERNAL_CALL_SITE_POINTS:
         if external_name in directly_counted:
             continue
@@ -8814,6 +8783,10 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
                     side_result = caller.f_locals.get("result")
                     side_label = getattr(side_result, "label", None)
                     round_number = getattr(side_result, "round", None)
+                elif name in {"ab_manifest.bundle_tree_sha256", "ab_manifest.runtime_tree_sha256"} \
+                        and point in {"run.bundle_tree", "run.runtime_tree"}:
+                    side_obj = caller.f_locals.get("side")
+                    side_label = getattr(side_obj, "label", None)
                 elif name == "jsonio.sha256_file" and point == "run.report_file_hash":
                     side_frame = caller.f_back
                     side_result = side_frame.f_locals.get("result") if side_frame is not None else None
@@ -8886,12 +8859,17 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
             try:
                 return function(*inner_args, **inner_kwargs)
             finally:
-                marker_after = entered_marker(point, function)
-                if point not in wrapped_points and marker_after is not False:
+                if point not in wrapped_points:
                     flags["dependency_calls"].append((point, kwargs.get("round"), kwargs.get("side"),
                                                        kwargs.get("attempt", 1)))
 
-        return original_dependency(state, point, counted, *args, **kwargs)
+        outcome = original_dependency(state, point, counted, *args, **kwargs)
+        if (point in {"run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup"}
+                and not outcome[0] and isinstance(outcome[1], BaseException)
+                and not isinstance(outcome[1], Exception)):
+            flags["dependency_interrupts"].append((point, kwargs.get("round"), kwargs.get("side"),
+                                                   kwargs.get("attempt", 1)))
+        return outcome
 
     monkeypatch.setattr(ab_runner, "_call_dependency", count_dependency)
     original_findings = ab_diff.collect_side_findings
@@ -9048,6 +9026,7 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
 
 def _dependency_limit_violations(flags):
     counts = {}
+    attempts_by_key = {}
     over = []
     for call in flags.get("dependency_calls", []):
         point, round_number, side_label, attempt = call[:4]
@@ -9069,11 +9048,18 @@ def _dependency_limit_violations(flags):
         argument_scope = call[4] if rule["per_argument"] and len(call) > 4 else None
         key = (point, round_number, side_label, attempt_scope, argument_scope)
         counts[key] = counts.get(key, 0) + 1
+        attempts_by_key.setdefault(key, []).append(attempt)
     for key, count in counts.items():
         point = key[0]
         rule = _DEPENDENCY_CALL_LIMITS[point]
         limit = (flags.get("release_poll_limit", 1) if rule["limit"] == "release_poll_bound"
                  else rule["limit"])
+        if rule["retry_on_interrupt"] and count > 1:
+            retry_key = (point, key[1], key[2], 1)
+            interrupted = retry_key in flags.get("dependency_interrupts", ())
+            attempts = attempts_by_key[key]
+            if not interrupted or sorted(attempts) != [1, 2]:
+                limit = 1
         if count > limit:
             over.append((point, count, limit, rule["basis"]))
     return over
@@ -10883,6 +10869,85 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
     assert any(item.startswith(f"{invariant}:") for item in violations), violations
 
 
+_ALLOWED_SIDE_EFFECT_CHAINING = {
+    ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)"):
+        "R13-02；已知限制四；2026-12-04 編排者裁決維持不拆，與分號同行屬同一種規避手法，允許清單只有此處。",
+}
+_PURE_CALL_NAMES = {
+    "abs", "all", "any", "bool", "bytes", "dict", "enumerate", "float", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "max", "min", "next", "range", "repr", "round", "set",
+    "sorted", "str", "sum", "tuple", "type", "zip", "get", "items", "S_ISDIR", "S_ISLNK", "S_IMODE",
+    "geteuid", "getattr", "fullmatch", "_identity_report", "_harness_is_allowed", "_side_report", "_jsonable",
+    "tree_stages", "_text",
+}
+_MUTATING_METHOD_NAMES = {
+    "add", "append", "clear", "extend", "insert", "pop", "remove", "setdefault", "update", "write",
+}
+_EXTERNAL_CALL_ROOTS = {
+    "ab_diff", "ab_manifest", "ab_verdict", "dut_state", "jsonio", "reason_codes", "release_check", "suites",
+}
+
+
+def _side_effect_chaining_violations(tree, source):
+    """保守判定同一 BoolOp／容器／推導式是否含兩個具狀態呼叫。
+
+    具狀態呼叫包含已知 mutator、T6 登記／發送／依賴包裝函式、外部依賴，以及未列入純函式白名單的
+    其他呼叫；只有明確列出的純 builtin 視為純呼叫。只檢查 BoolOp、tuple/list/set 與各種推導式，
+    因此一般算術、比較與單一呼叫不會誤報。唯一允許項以函式名和敘述原文精確定位。
+    """
+    parents = {}
+    function_names = {}
+
+    def map_parents(node, parent=None, enclosing=None):
+        if parent is not None:
+            parents[node] = parent
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            enclosing = node.name
+        if isinstance(node, (ast.BoolOp, ast.Tuple, ast.List, ast.Set, ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            function_names[node] = enclosing
+        for child in ast.iter_child_nodes(node):
+            map_parents(child, node, enclosing)
+
+    map_parents(tree)
+
+    def dotted(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            prefix = dotted(node.value)
+            return f"{prefix}.{node.attr}" if prefix else ""
+        return ""
+
+    def has_side_effect(call):
+        name = dotted(call.func)
+        leaf = name.rsplit(".", 1)[-1]
+        root = name.split(".", 1)[0]
+        if leaf in _MUTATING_METHOD_NAMES or leaf.startswith("_emit_"):
+            return True
+        if leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
+            return True
+        return leaf not in _PURE_CALL_NAMES
+
+    violations = []
+    allowed = []
+    compound_types = (ast.BoolOp, ast.Tuple, ast.List, ast.Set, ast.ListComp, ast.SetComp,
+                      ast.DictComp, ast.GeneratorExp)
+    for expression in (node for node in ast.walk(tree) if isinstance(node, compound_types)):
+        calls = [node for node in ast.walk(expression) if isinstance(node, ast.Call) and has_side_effect(node)]
+        if len(calls) < 2:
+            continue
+        text = " ".join((ast.get_source_segment(source, expression) or "").split())
+        owner = function_names.get(expression)
+        key = (owner, text)
+        if key in _ALLOWED_SIDE_EFFECT_CHAINING:
+            allowed.append((key, _ALLOWED_SIDE_EFFECT_CHAINING[key]))
+        else:
+            line = expression.lineno
+            violations.append((owner, line, text, [dotted(call.func) for call in calls]))
+    return violations, allowed
+
+
 def test_r14_ab_runner_has_one_statement_per_line():
     """OD-112：runner 每行只允許一個 AST 敘述，避免用分號繞過逐行注入。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
@@ -10891,6 +10956,32 @@ def test_r14_ab_runner_has_one_statement_per_line():
     starts = [node.lineno for node in statements]
     duplicates = sorted({line for line in starts if starts.count(line) > 1})
     assert not duplicates, [(line, _line_text(line)) for line in duplicates]
+
+
+def test_r14_no_side_effect_chaining_in_one_statement():
+    """拒絕 BoolOp、tuple/list/set 或推導式中的兩個具狀態呼叫；純 builtin 與純運算式不報違規。
+
+    唯一例外為 run_ab 的原始 `_record_interrupt(...) or caught.append(exc)` 敘述；理由依
+    R13-02、已知限制四及 2026-12-04 編排者裁決維持原寫法，允許清單只包含該函式名與原文。
+    """
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    violations, allowed = _side_effect_chaining_violations(tree, source)
+    assert not violations, violations
+    assert len(allowed) == 1 and allowed[0][0] == (
+        "run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)"
+    ), allowed
+    rationale = allowed[0][1]
+    assert all(fragment in rationale for fragment in ("R13-02", "已知限制四", "2026-12-04")), rationale
+
+    negative_source = "def sample():\n    a() or b.append(x)\n"
+    negative_tree = ast.parse(negative_source)
+    negative_violations, negative_allowed = _side_effect_chaining_violations(negative_tree, negative_source)
+    assert negative_violations and not negative_allowed, negative_violations
+
+    pure_source = "def sample(x, values):\n    result = x + 1 < max(values, min(values))\n"
+    pure_violations, pure_allowed = _side_effect_chaining_violations(ast.parse(pure_source), pure_source)
+    assert not pure_violations and not pure_allowed, pure_violations
 
 
 @_settrace_only
@@ -10936,56 +11027,52 @@ def test_r14_01_scan_entries_judge_independent_secured_observer(tmp_path, monkey
     assert any(item.startswith("8:") for item in violations), violations
 
 
-_R14_FLAGGED_DEPENDENCIES = (
-    "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.fresh_instance",
-    "side.suite", "side.collect_findings", "side.release_match_paths", "side.snapshot",
-    "side.verify_released", "side.cleanup", "side.post_bundle_tree", "side.post_runtime_tree",
+_R14_RETURN_OBSERVED_DEPENDENCIES = (
+    "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup",
 )
+_R14_RETURN_OBSERVED_POSITIONS = ("call-before", "dependency-internal", "return-before-flag")
 
 
-@pytest.mark.parametrize("point", _R14_FLAGGED_DEPENDENCIES)
-@pytest.mark.parametrize("position", ("before-entry", "entered-before-return"))
-def test_r14_02_flagged_dependency_k_boundary_retries_only_before_entry(tmp_path, monkeypatch, point, position):
-    """每個旗標依賴的入口前 K 補做一次；進入後 K 不重做；實際外部呼叫恰一次。"""
+@pytest.mark.parametrize("point", _R14_RETURN_OBSERVED_DEPENDENCIES)
+@pytest.mark.parametrize("position", _R14_RETURN_OBSERVED_POSITIONS)
+def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch, point, position):
+    """三組只依包裝是否觀察到外部返回補做；三個中斷點最多呼叫兩次並標出 attempt=2。"""
     from tools.stage3 import dut_state, jsonio
 
     env = _env(tmp_path)
     injected = KeyboardInterrupt(f"{point} {position}")
     calls = []
-    call_attempts = []
     clock = fakes.FakeClock()
     probe = fakes_suites.RecordingProbe()
 
-    def belongs_to_a(context):
-        return context is not None and context[0] == 1 and context[1] == "A"
+    def context_matches(context):
+        if context is None or context[2] != point:
+            return False
+        return point.startswith("run.") or (context[0] == 1 and context[1] == "A")
 
     def count_external(original):
         def wrapped(*args, **kwargs):
             context = ab_runner._EVENT_CONTEXT.get()
-            if point.startswith("run.") and (context is None or context[2] != point):
+            if not context_matches(context):
                 return original(*args, **kwargs)
-            if point.startswith("side.") and (not belongs_to_a(context) or context[2] != point):
-                return original(*args, **kwargs)
-            calls.append(point)
-            call_attempts.append(context[3] if context is not None else None)
-            if position == "entered-before-return":
+            calls.append(context[3])
+            if position == "dependency-internal" and len(calls) == 1:
                 raise injected
             return original(*args, **kwargs)
         return wrapped
 
-    def now_source():
-        context = ab_runner._EVENT_CONTEXT.get()
-        if context is not None and context[2] == point:
-            calls.append(point)
-            call_attempts.append(context[3])
-            if position == "entered-before-return":
-                raise injected
-        return clock.iso()
-
     if point == "run.output_inventory":
         monkeypatch.setattr(ab_runner, "_output_files", count_external(ab_runner._output_files))
+        marker_text = 'inventory_outcome["returned"] = True'
+        marker_code = _nested_code(ab_runner.run_ab.__code__, ".inventory")
+        call_text = 'inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)'
+        call_code = marker_code
     elif point == "run.finished_at":
-        pass
+        monkeypatch.setattr(ab_runner, "_timestamp", count_external(ab_runner._timestamp))
+        marker_text = 'finished["primary_returned"] = True'
+        marker_code = _nested_code(ab_runner.run_ab.__code__, ".finish_timestamp")
+        call_text = 'finished["value"] = _timestamp(now)'
+        call_code = marker_code
     elif point == "run.finished_at_fallback":
         original_timestamp = ab_runner._timestamp
 
@@ -10997,19 +11084,19 @@ def test_r14_02_flagged_dependency_k_boundary_retries_only_before_entry(tmp_path
 
         monkeypatch.setattr(ab_runner, "_timestamp", fail_primary_timestamp)
         monkeypatch.setattr(jsonio, "utc_now_iso", count_external(jsonio.utc_now_iso))
+        marker_text = 'finished["fallback_returned"] = True'
+        marker_code = _nested_code(ab_runner.run_ab.__code__, ".fallback_timestamp")
+        call_text = 'finished["value"] = jsonio.utc_now_iso()'
+        call_code = marker_code
     else:
-        module, attribute = {
-            "side.fresh_instance": (dut_state, "fresh_instance"),
-            "side.suite": (suites, "run_side"),
-            "side.collect_findings": (ab_diff, "collect_side_findings"),
-            "side.release_match_paths": (suites, "release_match_paths"),
-            "side.snapshot": (release_check, "snapshot_from_endpoints"),
-            "side.verify_released": (release_check, "verify_released"),
-            "side.cleanup": (dut_state, "cleanup_instance"),
-            "side.post_bundle_tree": (ab_manifest, "bundle_tree_sha256"),
-            "side.post_runtime_tree": (ab_manifest, "runtime_tree_sha256"),
-        }[point]
-        monkeypatch.setattr(module, attribute, count_external(getattr(module, attribute)))
+        monkeypatch.setattr(dut_state, "cleanup_instance", count_external(dut_state.cleanup_instance))
+        marker_text = "progress.cleanup_return_observed = True"
+        marker_code = _nested_code(ab_runner._run_side.__code__, ".cleanup_instance")
+        call_text = "value = function(*args, **dict(kwargs or {}))"
+        call_code = _nested_code(ab_runner._call_dependency.__code__, "_call_dependency")
+
+    def now_source():
+        return clock.iso()
 
     def call_run():
         with env.frozen_checks():
@@ -11019,31 +11106,139 @@ def test_r14_02_flagged_dependency_k_boundary_retries_only_before_entry(tmp_path
                 sleep=clock.sleep, now=now_source,
             )
 
-    if position == "before-entry":
-        source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8").splitlines()
-        if point == "side.collect_findings":
-            text, qualname = "progress.found = found = collect_dependency()", "_collect_findings"
-            scope = (1, "A", "side.collect_findings", 1)
-        else:
-            text, qualname = "value = function(*args, **dict(kwargs or {}))", "_call_dependency"
-            round_number, side_label = ((None, None) if point.startswith("run.") else (1, "A"))
-            scope = (round_number, side_label, point, 1)
-        lines = [number for number, line in enumerate(source, 1) if line.strip() == text]
-        assert len(lines) == 1, (text, lines)
-        scan = _LineScan((qualname, lines[0], scope), injected)
-        outcome = {}
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8").splitlines()
+    if position == "call-before":
+        target_code = call_code
+        target_text = call_text
+        target_scope = ((None, None, point, 1) if point.startswith("run.") else (1, "A", point, 1))
+    elif position == "return-before-flag":
+        target_code = marker_code
+        target_text = marker_text
+        target_scope = ((None, None, point, 1) if point.startswith("run.") else (1, "A", point, 1))
+    else:
+        target_code = None
+        target_text = ""
+        target_scope = None
+
+    outcome = {}
+    if target_code is not None:
+        start, end = _code_span(target_code)
+        lines = [number for number, line in enumerate(source, 1)
+                 if start <= number <= end and line.strip() == target_text]
+        assert len(lines) == 1, (target_text, lines)
+        scan = _LineScan((target_code.co_qualname, lines[0], target_scope), injected)
         try:
             outcome["result"] = scan.run(call_run)
-        except BaseException as exc:  # noqa: BLE001 - 保留原始中斷物件
+        except BaseException as exc:  # noqa: BLE001 - 驗證最早的中斷物件
             outcome["raised"] = exc
-        assert scan.injected, f"{point}: 未命中外部依賴進入前的位置"
+        assert scan.injected, (point, position, target_text)
     else:
-        outcome = {}
         try:
             outcome["result"] = call_run()
-        except BaseException as exc:  # noqa: BLE001 - 驗證依賴中斷出口
+        except BaseException as exc:  # noqa: BLE001 - 驗證依賴內部中斷出口
             outcome["raised"] = exc
+
     assert outcome.get("raised") is injected, (point, position, outcome)
-    assert calls == [point], (point, position, calls, call_attempts)
-    assert call_attempts == ([2] if position == "before-entry" else [1]), \
-        (point, position, call_attempts)
+    assert 1 <= len(calls) <= 2, (point, position, calls)
+    assert calls == ([2] if position == "call-before" else [1, 2]), (point, position, calls)
+    report_path = tmp_path / "out" / "ab-report.json"
+    assert report_path.is_file(), (point, position)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] != "PASS", (point, position, report["verdict"])
+    retries = [event for event in report["events"] if event["point"] == point and event["attempt"] == 2]
+    assert retries and any(event["kind"] == "observation" for event in retries), (point, position, retries)
+
+
+def _r14_force_posix_cleanup(monkeypatch, tmp_path, dut_state):
+    """讓 T5 暫存目錄清理測試在 POSIX 與 Windows 上都使用安全的 tmp_path。"""
+    real_os = os
+
+    class PosixOsProxy:
+        name = "posix"
+
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+    monkeypatch.setattr(dut_state, "os", PosixOsProxy())
+    monkeypatch.setattr(dut_state, "_SHORT_TMP", tmp_path)
+    original_mkdtemp = dut_state.tempfile.mkdtemp
+
+    def local_mkdtemp(*args, **kwargs):
+        kwargs["dir"] = tmp_path
+        return original_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(dut_state.tempfile, "mkdtemp", local_mkdtemp)
+
+
+def _r14_cleanup_instance(dut_state, root, run_dir):
+    root.mkdir(parents=True)
+    run_dir.mkdir()
+    report_dir = root / "report"
+    report_dir.mkdir()
+    (root / "run-dir.txt").write_text(str(run_dir), encoding="utf-8")
+    metadata = os.lstat(run_dir)
+    instance = dut_state.Instance(
+        side="A", round=1, root=root,
+        env={"SERIALWRAP_RUN_DIR": str(run_dir), "SERIALWRAP_PROFILE_DIR": str(root / "profiles")},
+        report_dir=report_dir, run_dir_identity=(metadata.st_dev, metadata.st_ino),
+    )
+    return instance
+
+
+def test_r14_cleanup_instance_remains_reentrant_for_complete_and_partial_cleanup(tmp_path, monkeypatch):
+    """若 `dut_state.cleanup_instance` 的行為改了，這格要變紅；cleanup 返回語意的補做依賴此可重入性（2026-12-04 裁決）。"""
+    from tools.stage3 import dut_state
+
+    _r14_force_posix_cleanup(monkeypatch, tmp_path, dut_state)
+    complete = _r14_cleanup_instance(dut_state, tmp_path / "complete-root", tmp_path / "sw-ab-complete")
+    assert dut_state.cleanup_instance(complete) == []
+    assert dut_state.cleanup_instance(complete) == []
+
+    partial = _r14_cleanup_instance(dut_state, tmp_path / "partial-root", tmp_path / "sw-ab-partial")
+    run_dir = Path(partial.env["SERIALWRAP_RUN_DIR"])
+    (run_dir / "partially-removed").write_text("x", encoding="utf-8")
+    (run_dir / "partially-removed").unlink()
+    (partial.root / "run-dir.txt").write_text("changed after partial cleanup", encoding="utf-8")
+    assert dut_state.cleanup_instance(partial) == ["run dir cleanup failed"]
+
+
+def test_r14_cleanup_partial_k_retries_and_records_violation(tmp_path, monkeypatch):
+    """cleanup 第一次部分清理後被 K 打斷，補做要記錄真實違規並重拋原 K。"""
+    from tools.stage3 import dut_state
+
+    _r14_force_posix_cleanup(monkeypatch, tmp_path, dut_state)
+    env = _env(tmp_path)
+    injected = KeyboardInterrupt("cleanup interrupted after partial work")
+    original_cleanup = dut_state.cleanup_instance
+    calls = []
+    active_instance = {}
+
+    def partial_delete(run_dir):
+        path = Path(run_dir)
+        marker = path / "partially-removed"
+        marker.write_text("x", encoding="utf-8")
+        marker.unlink()
+        instance = active_instance["value"]
+        (instance.root / "run-dir.txt").write_text("changed after partial cleanup", encoding="utf-8")
+        raise injected
+
+    def cleanup(instance, *args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        calls.append(context[3] if context and context[2] == "side.cleanup" else None)
+        active_instance["value"] = instance
+        return original_cleanup(instance, *args, **kwargs)
+
+    monkeypatch.setattr(dut_state, "cleanup_instance", cleanup)
+    monkeypatch.setattr(dut_state, "_delete_run_dir", partial_delete)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        _run(tmp_path, env)
+    assert excinfo.value is injected
+    assert calls == [1, 2], calls
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    side_a = next(side for side in report["sides"] if side["label"] == "A" and side["round"] == 1)
+    assert "run dir cleanup failed" in side_a["cleanup_violations"], side_a
+    assert report["verdict"] != "PASS"
+    events = [event for event in report["events"] if event["point"] == "side.cleanup"]
+    assert any(event["kind"] == "exception" and event["exception_type"] == "KeyboardInterrupt"
+               and event["attempt"] == 1 for event in events), events
+    assert any(event["kind"] == "observation" and event["attempt"] == 2 for event in events), events
