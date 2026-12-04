@@ -12307,25 +12307,31 @@ fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
         .replace("(?m)^root@t:.*# ", regex)
         .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
     let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    // 115200 8N1 的 Q；每筆 50 ms 內的 RX 都必須重置觀察期。
+    h.rx.set_line_quiet_override_for_test(Some(55_555_555));
     let before = h.rx.prompt_evidence_literal_for_test();
     let evidence = if known { Some(prompt) } else { None };
     assert_eq!(before.as_deref(), evidence, "必須使用自然取得的 evidence");
     let tx_count = h.wal_tx_payloads().len();
-    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log2));
+    let (event_rx, mut resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log2));
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(format!("printf X\r\nX\r\n{log1}\r\n{prompt}{log2}\r\n").as_bytes());
     event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
-    h.clock.advance(Duration::from_millis(50));
-    h.inject_rx_reader_processed(format!("{log1}\r\n").as_bytes());
-    h.clock.advance(Duration::from_millis(50));
-    h.inject_rx_reader_processed(format!("{log2}\r\n").as_bytes());
-    h.clock.advance(Duration::from_millis(50));
-    h.inject_rx_reader_processed(format!("{log1}\r\n").as_bytes());
+    // 下一批的分類事件證明前一批放行後命令仍在執行；屏障不跨整段洪流。
+    for (elapsed, line) in [(50, "[flood 50]"), (50, "[flood 100]"), (49, "[flood 149]")] {
+        let (next_rx, next_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(line));
+        resume_tx.send(()).expect("釋放前一批分類");
+        h.clock.advance(Duration::from_millis(elapsed));
+        h.inject_rx_reader_processed(format!("{line}\r\n").as_bytes());
+        next_rx.recv_timeout(Duration::from_secs(5)).expect("後續完整輸出已分類，命令尚未提前終結");
+        resume_tx = next_resume;
+    }
+    resume_tx.send(()).expect("釋放最後一批分類");
+    h.clock.advance(Duration::from_millis(1));
     h.send_control(ControlEvent::Tick);
-    resume_tx.send(()).expect("釋放首批判定屏障");
     let result = h.wait_done(&id);
-    let stdout = format!("X\n{log1}\n{}{log2}\n{log1}\n{log2}\n{log1}",
+    let stdout = format!("X\n{log1}\n{}{log2}\n[flood 50]\n[flood 100]\n[flood 149]",
         if known { "" } else { prompt });
     let expected = bc22_daily_expected("error", &stdout, true, Some("PROMPT_TIMEOUT"),
         Some("NONE"), None, evidence, false, None);
