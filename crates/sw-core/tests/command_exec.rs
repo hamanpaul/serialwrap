@@ -6882,24 +6882,22 @@ fn bc22_daily_row_001_protected_companion(profile: &str) {
         "001.01 第一段分包後必須維持 running"
     );
     bc22_assert_zero_decision_meta(&h, &id, "row 001.01 protected companion chunk1 running");
-    let (checks_before_poll, end_before_poll) = h.rx.snapshot_wait_progress_for_test();
-    resume1_tx.send(()).expect("釋放 001.01 第一段分包分類事件");
-    // 對應原保護測試推進 51 ms poll 間隔並重驗仍 running 且 0 META
+    // 第一個分類尚在屏障內時安裝下一次分類的屏障，確保事件不可能來自第一次。
+    let (poll_rx, poll_resume_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.contains("printf P7_COM_OK") && snap.ends_with("root@prplOS")
+    });
     h.clock.advance(Duration::from_millis(51));
-    assert!(
-        h.rx.wait_for_snapshot_wait_progress_for_test(
-            checks_before_poll,
-            end_before_poll,
-            Duration::from_secs(5),
-        ),
-        "001.01 推進 51 ms 後 evaluator 應再檢查裸 identity snapshot"
-    );
+    resume1_tx.send(()).expect("釋放 001.01 第一段分包分類事件");
+    let (poll_matched, poll_snap) = poll_rx.recv_timeout(Duration::from_secs(5))
+        .expect("001.01 推進時鐘後應再次分類第一段");
+    assert!(!poll_matched, "001.01 跨 poll 分類不得匹配：{poll_snap:?}");
     assert_eq!(
         h.command_get(&id)["status"],
         PyValue::from("running"),
         "001.01 跨過 poll 間隔後仍不得提前完成"
     );
     bc22_assert_zero_decision_meta(&h, &id, "row 001.01 protected companion chunk1 after-poll running");
+    poll_resume_tx.send(()).expect("釋放 001.01 跨 poll 分類事件");
 
     // 第二段：補齊尾端 `:/# `（與原保護測試完全相同的第二包 bytes）
     let chunk2 = b":/# ";
@@ -8755,6 +8753,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
 
         // 146.04.11 (h1) 不寫入路徑：completion_regex（僅寫既有 command_completion META）
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
         let tx_count_cr = h.wal_tx_payloads().len();
         let rx_count_cr = h
             .wal_all_rows()
@@ -8768,6 +8767,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
         let raw_cr = b"echo DONE_CMD\r\nDONE_MARK\r\nroot@t:/# ";
         h.inject_rx_reader_processed(raw_cr);
         let res_cr = h.wait_done(&id_cr);
+        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
         assert_eq!(res_cr["status"], PyValue::from("done"), "{res_cr:?}");
         assert_eq!(res_cr["stdout"], PyValue::from("DONE_MARK"), "{res_cr:?}");
         assert_eq!(res_cr["partial"], PyValue::Bool(false), "{res_cr:?}");
@@ -8831,6 +8831,8 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             }),
             "expect_reboot 應保留該 cmd_id 既有的 command_expect_reboot META"
         );
+        let mirror_rb = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_rb.contains("command_prompt_decision"));
 
         // 146.04.13 (h3) 不寫入路徑：passthrough
         let hp = passthrough_ready(UBOOT_PASSTHROUGH_PROFILE);
@@ -8971,6 +8973,7 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
 
         // 後續一般含敏感字樣命令驗證 META 絕不複製命令／輸出／prompt／秘密，並逐欄斷言終態與 WAL RX 重建
         let raw_plain = b"echo TOP_SECRET_BODY\r\nTOP_SECRET_BODY\r\nroot@t:/# ";
+        let tx_count_plain = h.wal_tx_payloads().len();
         let id_plain = h.submit_ok("echo TOP_SECRET_BODY");
         wait_tx(&h, b"echo TOP_SECRET_BODY\n");
         h.inject_rx_reader_processed(raw_plain);
@@ -8985,6 +8988,9 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
         assert_eq!(res_plain["error_code"], PyValue::Null, "{res_plain:?}");
         assert_eq!(res_plain["recovery_action"], PyValue::Null, "{res_plain:?}");
         assert_eq!(state_of(&h), "READY");
+        assert_eq!(wal_tx_bytes_since(&h, tx_count_plain), b"echo TOP_SECRET_BODY\n");
+        let mirror_plain = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_plain.contains("command_prompt_decision"));
         let metas = bc22_decision_meta_records_for_cmd(&h, &id_plain);
         assert_eq!(metas.len(), 1);
         let f_plain = bc22_assert_decision_meta(
@@ -12174,6 +12180,8 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
     );
     let h = ActorRig::new(&profile).ready();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+    let tx_count = h.wal_tx_payloads().len();
 
     let raw_plain = b"printf abc\r\nabcroot@t:/# ";
     let (ev1_rx, resume1_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
@@ -12188,6 +12196,12 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     bc22_assert_zero_decision_meta(&h, &plain, "i271_no_newline plain pre-commit");
     resume1_tx.send(()).expect("release plain");
     let plain_result = h.wait_done(&plain);
+    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf abc\n");
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(plain_result["status"], PyValue::from("done"));
+    assert_eq!(plain_result["error_code"], PyValue::Null);
+    assert_eq!(plain_result["recovery_action"], PyValue::Null);
     assert_eq!(plain_result["stdout"], PyValue::from("abc"));
     assert_eq!(plain_result["partial"], PyValue::Bool(false));
     let f1 = bc22_assert_cmd_decision_meta(
@@ -12216,6 +12230,12 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     bc22_assert_zero_decision_meta(&h, &nul, "i271_no_newline nul pre-commit");
     resume2_tx.send(()).expect("release nul");
     let nul_result = h.wait_done(&nul);
+    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf abc\ncat /proc/device-tree/model\n");
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(nul_result["status"], PyValue::from("done"));
+    assert_eq!(nul_result["error_code"], PyValue::Null);
+    assert_eq!(nul_result["recovery_action"], PyValue::Null);
     assert_eq!(nul_result["stdout"], PyValue::from("model\0"));
     assert_eq!(nul_result["partial"], PyValue::Bool(false));
     let f2 = bc22_assert_cmd_decision_meta(
