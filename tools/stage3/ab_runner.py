@@ -1271,6 +1271,22 @@ def run_ab(
                 def record_inventory_incomplete() -> None:
                     nonlocal files
                     files = files if isinstance(files, list) else []
+                    saved_inventory = inventory_outcome.get("value")
+                    if (isinstance(saved_inventory, tuple) and len(saved_inventory) == 2
+                            and bool(saved_inventory[1])):
+                        saved_attempt = inventory_outcome.get("attempts", 1)
+                        inventory_event_committed = any(
+                            event.get("point") == "run.output_inventory"
+                            and event.get("attempt") == saved_attempt
+                            and event.get("verdict") == "INFRA_ERROR"
+                            and event.get("kind") == "value"
+                            for event in state.journal.events
+                        )
+                        if not inventory_event_committed:
+                            _emit_candidate(
+                                state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                                stop="none", reason_use="run_only", attempt=saved_attempt,
+                            )
                     _emit_candidate(
                         state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                         stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
