@@ -257,6 +257,124 @@ impl<'a> CompletionEvaluator<'a> {
         (evaluation, classified.learned_prompt, decision)
     }
 
+    /// 已結束的中間候選只適用一般 line，且不得跨越任何 human 訊號。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn intermediate_stdout(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        line_prefix_before_from: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> Option<String> {
+        if raw_half_line || !human.permits_tx_boundary_echo_assumption() {
+            return None;
+        }
+        let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
+        if !cleaned.ends_with('\n') {
+            return None;
+        }
+        let wraps = WrapEvidence::from_raw(raw, &cleaned, &source_ranges);
+        let echo = find_command_echo(&cleaned, self.command, self.prompt, &wraps,
+            &mut EchoSearchMetrics::default());
+        let echo_proven = echo.as_ref().is_some_and(|e| e.line_start > 0)
+            || echo.as_ref().is_some_and(|e| e.line_start == 0)
+                && line_prefix_before_from.is_some_and(|prefix| {
+                    let combined = format!("{prefix}{raw}");
+                    let (text, ranges) = clean_text_with_source_ranges(&combined);
+                    let wraps = WrapEvidence::from_raw(&combined, &text, &ranges);
+                    find_command_echo(&text, self.command, self.prompt, &wraps,
+                        &mut EchoSearchMetrics::default()).is_some_and(|e| e.line_start == 0)
+                });
+        let output_start = if echo_proven { echo.as_ref().map_or(0, |e| e.after_line) } else { 0 };
+        let chars: Vec<char> = cleaned.chars().collect();
+        let mut latest: Option<(usize, Option<Range<usize>>)> = None;
+        let mut start = 0;
+        for end in 0..chars.len() {
+            if chars[end] != '\n' { continue; }
+            if end < output_start { start = end + 1; continue; }
+            let line: String = chars[start..end].iter().collect();
+            if let Some(literal) = prompt_evidence.filter(|s| !s.is_empty()) {
+                for (byte, _) in line.match_indices(literal) {
+                    let pos = start + line[..byte].chars().count();
+                    if pos >= output_start {
+                        let range = pos..pos + literal.chars().count();
+                        if latest.as_ref().is_none_or(|(previous, _)| pos >= *previous) {
+                            latest = Some((pos, Some(range)));
+                        }
+                    }
+                }
+            }
+            let mut segments = vec![line.chars().count()];
+            let line_chars: Vec<char> = line.chars().collect();
+            for i in 0..line_chars.len() {
+                if matches!(line_chars[i], '#' | '$' | '>' | '%')
+                    && i + 1 < line_chars.len() && matches!(line_chars[i + 1], ' ' | '\t')
+                {
+                    let mut after = i + 1;
+                    while after < line_chars.len() && matches!(line_chars[after], ' ' | '\t') { after += 1; }
+                    if after < line_chars.len() { segments.push(after); break; }
+                }
+            }
+            for segment_end in segments {
+                let fragment: String = line_chars[..segment_end].iter().collect();
+                if let Some(matched) = self.prompt.search(&fragment) {
+                    let candidate = RegexTailPromptPrefix {
+                        line: start..start + segment_end,
+                        matched: start + matched.start..start + matched.end,
+                    };
+                    let pos = candidate.line.start;
+                    if matched.end > matched.start && candidate.line.start >= output_start
+                        && prefix_prompt_is_complete(&cleaned, &candidate)
+                        && latest.as_ref().is_none_or(|(previous, _)| pos > *previous)
+                    {
+                        latest = Some((pos, None));
+                    }
+                }
+            }
+            start = end + 1;
+        }
+        let (_, literal_range) = latest?;
+        let mut body: String = chars.iter().enumerate().filter_map(|(i, ch)| {
+            (i >= output_start && !literal_range.as_ref().is_some_and(|r| r.contains(&i))).then_some(*ch)
+        }).collect();
+        body = body.trim_matches('\n').to_string();
+        if echo_proven { body = strip_repeated_echo_compat(&body, self.command); }
+        else if tx_boundary_echo_eligible && raw_command_starts_complete_line(raw, self.command) {
+            body = strip_assumed_tx_echo_text(body, self.command, true).0;
+        }
+        Some(body)
+    }
+
+    /// 已結束的文字箭頭雖符合 regex，仍不得完成；期限時須保留輸出並禁止救援。
+    pub(crate) fn blocked_intermediate_arrow(&self, raw: &str) -> bool {
+        let cleaned = clean_text(raw);
+        if !cleaned.ends_with('\n') { return false; }
+        let (_, ranges) = clean_text_with_source_ranges(raw);
+        let wraps = WrapEvidence::from_raw(raw, &cleaned, &ranges);
+        let after_echo = find_command_echo(&cleaned, self.command, self.prompt, &wraps,
+            &mut EchoSearchMetrics::default()).map_or(0, |echo| echo.after_line);
+        let suffix = char_slice(&cleaned, after_echo..cleaned.chars().count());
+        suffix.split_terminator('\n').any(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            let mut end = chars.len();
+            for i in 0..chars.len() {
+                if matches!(chars[i], '#' | '$' | '>' | '%') && i + 1 < chars.len()
+                    && matches!(chars[i + 1], ' ' | '\t')
+                {
+                    let mut after = i + 1;
+                    while after < chars.len() && matches!(chars[after], ' ' | '\t') { after += 1; }
+                    if after < chars.len() { end = after; break; }
+                }
+            }
+            let fragment: String = chars[..end].iter().collect();
+            let text = fragment.trim_end_matches([' ', '\t']);
+            text.ends_with("=>") && text != "=>"
+                && self.prompt.search(&fragment).is_some_and(|m| m.end > m.start)
+        })
+    }
+
     /// 逾時快照因 epoch／profile 變更而過期無法提交時，依當下生效的 profile 判斷：
     /// 若仍有「已證明行首來源的完整命令 echo（不含 TX 邊界假設）」與其後的 prompt 候選，
     /// 回傳保留尾行的 Uncertain stdout 並抑制救援鍵；否則回傳 None，交由既有 recovery 處理。

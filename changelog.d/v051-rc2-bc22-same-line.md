@@ -6,6 +6,7 @@ scope: command
 Rust BC-22 完成判定、stdout 裁切與 prompt evidence 學習全面分離，涵蓋日常使用情境與行首來源防線（issue 294）：
 
 - 一般 agent line 命令採用依 UART 設定計算的靜置時間，在判定完成前觀察接收與資料發布活動。
+- 絕對期限到達時，已有合格尾端候選但未完成靜置的 line 命令保留部分輸出且不送救援鍵；較短的 silence cutoff 不得提前結束觀察。
 
 - **完成與尾行裁切**：無 human、無 raw 半行時，優先以既有完整字面 evidence（echo 與無 echo 路徑皆支援同行 suffix 精確裁切，保留 NUL 與 prpl／Speedport prefix）或同 epoch 真實行首之完整 echo 前綴互證完成，其次為純符號短 prompt，最後採尾行非空 regex 啟發式（只觀測尚未換行的最後一行，zero-width 空匹配不為候選，須以 `[#$>%][ \t]*` 結尾且不以文字箭頭 `=>` 結尾，純 `=>` 加水平空白且完整覆蓋者除外）。行首匹配裁去尾行；非行首匹配（含只匹配結尾符號的 regex）仍可完成，保留整個尾行並設 `partial=true`。
 - **echo 剝除與 TX 邊界 echo 假設**：分開「已證明真實行首來源的 echo 剝除」與「TX 邊界 echo 假設」（須同時滿足完整命令緊接換行、原始起點等於本命令 TX `from` 且不以清理後 index 0 代替、post-TX RX 未遺失、起點與命令窗口均無 human 訊號含跨 `clear()` 保留之 raw 半行）；兩者同時成立時只剝除一次，不重複剝除唯一一行恰等於命令的輸出。假設於成功與逾時 stdout 出口一致套用，但僅作 stdout 剝除，不建立行首證據、不學 evidence、不影響候選分類與 recovery 分流。**已知限制**：不回顯裝置輸出第一行恰等於命令，或 TX 後非同步資料恰等於命令時會被誤剝（與 Python 0.4.x 及先前 Rust 行為相同，須以 raw WAL 查證）。

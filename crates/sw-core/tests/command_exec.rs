@@ -12248,15 +12248,41 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     assert_eq!(running["done_at"], PyValue::Null, "尚未產生終態：{running:?}");
     if kind == "running" { return; }
     let mut expected_at = start + q;
-    if kind == "reset" || kind == "invisible" {
-        if kind == "invisible" {
-            // Armed 事件證明不可見 raw RX 已發布；不得以可見字元數等待 NUL。
-            h.dev.push_rx(b"\0");
+    if kind == "reset" || kind.starts_with("invisible_") {
+        if kind.starts_with("invisible_") {
+            // 僅以新的 Armed 事件確認 raw RX 已處理，不以可見字元數當代理。
+            let raw: &[u8] = match kind {
+                "invisible_ansi" => b"\x1b[0m",
+                "invisible_bel" => b"\x07",
+                "invisible_nul" => b"\0",
+                _ => unreachable!(),
+            };
+            let (published_tx, published_rx) = crossbeam_channel::bounded(1);
+            h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+                let _ = published_tx.send(());
+            })));
+            h.dev.push_rx(raw);
+            published_rx.recv_timeout(Duration::from_secs(5)).expect("等待 RX 視窗發布完成");
         } else {
             h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
         }
         assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 的 QuietArmed"),
             LineQuietEvent::Armed { at_ns: start + q - 1, due_ns: start + 2 * q - 1 });
+        if kind == "invisible_nul" {
+            // NUL 會保留在清理後文字；本子例只宣稱活動使靜置期限更新。
+            bc22_assert_rows_exits(None, None, Some(before.as_deref()), None, None,
+                &id, None, &[], Bc22Expect {
+                    result: Bc22Claim::NotClaimed("NUL 保留於文字，本子例只檢查靜置事件"),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::NotClaimed("命令尚未結算"),
+                    command_tx: Bc22Claim::NotClaimed("本子例只檢查靜置事件"),
+                    rescue_tx: Bc22Claim::NotClaimed("命令尚未結算"),
+                    session: Bc22Claim::NotClaimed("本子例只檢查靜置事件"),
+                    meta: Bc22Claim::NotClaimed("命令尚未結算"),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                });
+            return;
+        }
         h.clock.advance(Duration::from_nanos(q - 1));
         h.send_control(ControlEvent::Tick);
         assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 Q−1 Deferred"),
@@ -12308,7 +12334,6 @@ bc22_h4_quiet_boundaries![
     (bc22_quiet_row_214, 115200, 55_555_555, "deadline"),
     (bc22_quiet_row_213, 115200, 55_555_555, "deadline_before"),
     (bc22_quiet_row_208, 115200, 55_555_555, "human"),
-    (bc22_quiet_row_219, 115200, 55_555_555, "invisible"),
     (bc22_quiet_row_222, 115200, 55_555_555, "cutoff"),
     (bc22_quiet_row_218_forward, 115200, 55_555_555, "wall_forward"),
     (bc22_quiet_row_218_backward, 115200, 55_555_555, "wall_backward"),
@@ -12321,6 +12346,14 @@ bc22_h4_quiet_boundaries![
     (bc22_quiet_9600_rx_resets_q, 9600, 116_666_666, "reset"),
     (bc22_quiet_9600_deadline_equals_q, 9600, 116_666_666, "deadline"),
 ];
+
+/// 列 219：ANSI 與 BEL 不改變可見文字；NUL 僅驗證靜置事件。
+#[test]
+fn bc22_quiet_row_219() {
+    for kind in ["invisible_ansi", "invisible_bel", "invisible_nul"] {
+        bc22_h4_product_quiet_boundary(115200, 55_555_555, kind);
+    }
+}
 
 /// 首批 prompt 與續印分批到達；事件記錄各批 Q 與採用次序。
 fn bc22_h4_quiet_split(row: u16) {

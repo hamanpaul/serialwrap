@@ -1114,11 +1114,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let mut completion_timeout_snapshot: Option<RxSnapshot> = None;
     let mut completion_silence_expired = false;
     let mut timeout_rescue_guard = None;
+    #[cfg(feature = "test-fakes")]
+    let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
+    let line_quiet = (mode == "line" && line_quiet_ns != 0)
+        .then_some((line_quiet_ns, tx_settled_at, line_activity_before_send));
     if let Some(evaluator) = echo_evaluator.as_ref() {
-        #[cfg(feature = "test-fakes")]
-        let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
-        let line_quiet = (mode == "line" && line_quiet_ns != 0)
-            .then_some((line_quiet_ns, tx_settled_at, line_activity_before_send));
         // 一般命令改用 snapshot evaluator 後，仍讓既有 prompt-wait 屏障看見等待起點。
         #[cfg(feature = "test-fakes")]
         ctx.rx.prompt_completion_wait_started_for_test();
@@ -1130,6 +1130,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let chunk_ns = secs(silence_limit)
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
+            // 靜默 cutoff 不得在觀察期尚未結束時觸發救援；絕對期限仍優先。
+            let chunk_ns = line_quiet.map_or(chunk_ns, |quiet| chunk_ns.max(quiet.0.saturating_add(1)));
             let wait_deadline = deadline.min(now.saturating_add(chunk_ns));
             let pre_rx = ctx.rx.snapshot_len();
             let evaluate = |snapshot: &RxSnapshot| {
@@ -1191,7 +1193,14 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                             Some((stdout, true, decision))
                         }
                         CompletionEvaluation::Pending | CompletionEvaluation::Uncertain { .. } => {
-                            None
+                            if mode == "line" {
+                                evaluator.intermediate_stdout(
+                                    &snapshot.text, human, raw_half_line,
+                                    snapshot.prompt_evidence.as_ref().map(|e| e.literal.as_str()),
+                                    snapshot.line_prefix_before_from.as_deref(),
+                                    tx_boundary_echo_eligible,
+                                ).map(|stdout| (stdout, true, None))
+                            } else { None }
                         }
                     }
                 };
@@ -1421,6 +1430,14 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     snapshot.line_prefix_fresh_for_evidence,
                     tx_boundary_echo_eligible,
                 );
+            #[cfg(feature = "test-fakes")]
+            if mode == "line" {
+                ctx.rx.emit_line_quiet_event_for_test(
+                    crate::uart_bridge::LineQuietEvent::DeadlineClassified {
+                        at_ns: ctx.clock.mono_ns(),
+                    },
+                );
+            }
             // 此呼叫只取 partial stdout；即使 snapshot 能匹配 echo/prompt，也不會改判為成功。
             let stdout = evaluator.partial_stdout_with_tx_boundary_assumption(
                 &snapshot.text,
@@ -1465,6 +1482,15 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     timeout_evaluation,
                     CompletionEvaluation::Uncertain { .. }
                 )
+                || (mode == "line" && !stale_identity && (
+                    (line_quiet.is_some() && matches!(timeout_evaluation,
+                        CompletionEvaluation::Complete { .. } | CompletionEvaluation::Partial { .. }))
+                    || evaluator.blocked_intermediate_arrow(&snapshot.text)
+                    || evaluator.intermediate_stdout(
+                        &snapshot.text, human, raw_half_line, prompt_evidence,
+                        snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
+                    ).is_some()
+                ))
                 || stale_proven_candidate_stdout.is_some()
             {
                 let stdout = stale_proven_candidate_stdout.unwrap_or(stdout);

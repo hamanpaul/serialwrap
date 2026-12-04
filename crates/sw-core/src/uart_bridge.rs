@@ -540,6 +540,9 @@ pub struct RxShared {
     before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "test-fakes")]
     after_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 測試同步：RX 已寫入共享視窗，與 raw 接收活動區分。
+    #[cfg(feature = "test-fakes")]
+    after_line_publication_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 登入 FSM 提前武裝的內容遮罩器；reader 在任何出口前套用同一遮罩。
     secret_echo: Mutex<SecretEchoWindow>,
     /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
@@ -834,6 +837,12 @@ impl RxShared {
         *self.line_quiet_override_ns.lock().unwrap()
     }
 
+    /// 設定一次性 RX 視窗發布完成事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_after_line_publication_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.after_line_publication_hook.lock().unwrap() = hook;
+    }
+
     /// 設定單一 session 的靜置測試事件觀察者。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_hook_for_test(&self, hook: Option<LineQuietHook>) {
@@ -891,6 +900,8 @@ impl RxShared {
             before_terminal_snapshot_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             after_terminal_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            after_line_publication_hook: Mutex::new(None),
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
@@ -2879,6 +2890,10 @@ impl RxShared {
         }
         drop(window);
         drop(human);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = self.after_line_publication_hook.lock().unwrap().take() {
+            hook();
+        }
         if !data.is_empty() {
             let capture = self
                 .capture
