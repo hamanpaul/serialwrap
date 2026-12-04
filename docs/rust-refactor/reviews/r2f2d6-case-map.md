@@ -1,6 +1,6 @@
 # r2f2d6 h4a 情況表對照（施工中）
 
-**未完成：本表目前只逐項整理列 151～162 及原始刺激，並列出 h4b 預定主節點。不得作為 78 主列、全部子例、Q 資格或最終驗收已完成的證據。** 列 004、123、124、144、163～195 與 196～224 的子例仍待展開；修前紀錄須在最終測試版本重跑。
+**未完成：本表目前只逐項整理列 151～168、170～173 及原始刺激，並列出 h4b 預定主節點。不得作為 78 主列、全部子例、Q 資格或最終驗收已完成的證據。** 列 004、123、124、144、169、174～195 與 196～224 的子例仍待展開；修前紀錄須在最終測試版本重跑。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；目前測試尚無 Q 時間資格斷言。
 
@@ -25,6 +25,19 @@
 | 160.01 | RS；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_160` | done；stdout=`X\nP＋L1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 161.01 | RT；E=P（人工注入）；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_161` | done；stdout=`X\nL1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | P（人工注入）→P（人工注入）；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
 | 162.01 | RT；E=∅；echo＋`X\r\n`＋P＋L1＋`\r\n`＋L2＋`\r\n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_162` | done；stdout=`X\nP＋L1＋\n＋L2`；partial=true；error_code=null；recovery_action=null；完成時刻：最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱（h4c 定義） | 不宣稱 | `r3-sw-core.log`：FAIL；首個失敗為 status，後續斷言未取得結果 | 尚未執行 |
+
+| 163.01 | RI；E=P；首批 `e+x+P` 已採用後，注入 `L1+n`；後到資料不回填；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_163` | done；stdout=`X`；partial=false；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；Q 資格未測 | 尚未執行 |
+| 164.01 | RS；E=P；首批 `e+x+P` 已採用後，注入 `L1+n`；後到資料不回填；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_164` | done；stdout=`X`；partial=false；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；Q 資格未測 | 尚未執行 |
+| 165.01 | RT；E=∅；首批 `e+x+P` 已採用後，注入 `L1+n`；後到資料不回填；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_165` | done；stdout=`X`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；Q 資格未測 | 尚未執行 |
+| 166.01 | RI；E=P；首批 `e+x+P` 判定後、採用前注入 `L1+n`；舊判定 stale；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_166` | done；stdout=`X\nL1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 167.01 | RS；E=P；首批 `e+x+P` 判定後、採用前注入 `L1+n`；舊判定 stale；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_167` | done；stdout=`X\nL1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 168.01 | RT；E=∅；首批 `e+x+P` 判定後、採用前注入 `L1+n`；舊判定 stale；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_168` | done；stdout=`X\nP＋L1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 170.01 | RS；E=P；單批 `e+x+P+n+L1+n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_170` | done；stdout=`X\n\n＋L1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 171.01 | RT；E=∅；單批 `e+x+P+n+L1+n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_171` | done；stdout=`X\nP＋\n＋L1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | ∅→∅；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 172.01 | RI；E=P；單批 `e+x+P+n+L1+n`；TX 邊界；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_172` | done；stdout=`X\n\n＋L1`；partial=true；error_code=null；recovery_action=null；最後活動後 Q（尚未驗證） | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前紅；首個失敗為 status | 尚未執行 |
+| 173.01 | RI；E=P；單批 `e+x+P+L1`、末尾無 LF；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_173` | error；stdout=`X\n＋P＋L1`；partial=true；error_code=PROMPT_TIMEOUT；recovery_action=NONE；deadline | P→P；救援 TX=0；READY | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；三子例均已執行 | 尚未執行 |
+| 173.02 | RS；E=P；單批 `e+x+P+L1`、末尾無 LF；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_173` | error；stdout=`空字串`；partial=true；error_code=PROMPT_TIMEOUT；recovery_action=NONE；deadline | P→P；救援 TX=0；ATTACHED | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；三子例均已執行 | 尚未執行 |
+| 173.03 | RT；E=∅；單批 `e+x+P+L1`、末尾無 LF；line；無 human；ActorRig | `cargo:sw-core::command_exec::bc22_daily_row_173` | error；stdout=`空字串`；partial=true；error_code=PROMPT_TIMEOUT；recovery_action=NONE；deadline | ∅→∅；救援 TX=0；ATTACHED | 不宣稱 | 不宣稱 | `r4-sw-core.log`：修前綠（regression）；三子例均已執行 | 尚未執行 |
 
 ## h4b 主列預定節點（未展開子例）
 
