@@ -1636,6 +1636,13 @@ impl ActorRig {
         ActorRig::new_with(profile_yaml, |_| {})
     }
 
+    /// 保留產品靜置時間的測試台；靜置等待由 h4c 接線。
+    pub fn production_line_quiet(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(None);
+        rig
+    }
+
     /// P6 Task 9：附 ConsoleHub（PTY 替身工廠）的 actor rig。
     pub fn new_with_hub(profile_yaml: &str) -> ActorRig {
         ActorRig::new_inner(
@@ -1731,6 +1738,7 @@ impl ActorRig {
         fanout.register(fence.clone());
         wal.set_health_sink(fanout);
         let rx = RxShared::new(131_072, clock.mono_ns());
+        rx.set_line_quiet_override_for_test(Some(0));
         rx.set_human_prompt_regex_for_test(&profile.template.prompt_regex);
         let epochs = EpochAllocator::new();
         let serial = FakeSerialBackend::new();

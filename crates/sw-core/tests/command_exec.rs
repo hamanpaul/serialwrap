@@ -11958,6 +11958,21 @@ bc22_daily_rows![
     (bc22_daily_row_149, 149), (bc22_daily_row_150, 150),
 ];
 
+/// 測試台的靜置選擇彼此隔離，未使用測試台的 RX 保留產品預設。
+#[test]
+fn bc22_h4_actor_rig_quiet_override_is_per_instance() {
+    let zero = ActorRig::new(SHELL_PROFILE);
+    let production = ActorRig::production_line_quiet(SHELL_PROFILE);
+    let standalone = sw_core::uart_bridge::RxShared::new(1024, 0);
+    assert_eq!(zero.rx.line_quiet_override_for_test(), Some(0));
+    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(standalone.line_quiet_override_for_test(), None);
+    zero.rx.set_line_quiet_override_for_test(Some(42));
+    assert_eq!(zero.rx.line_quiet_override_for_test(), Some(42));
+    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(standalone.line_quiet_override_for_test(), None);
+}
+
 /// 列 004 的新預期：已換行的 prpl prefix 在靜置後完成，不送救援鍵。
 #[test]
 fn bc22_daily_row_004_h4_closed_prefix_no_rescue() {

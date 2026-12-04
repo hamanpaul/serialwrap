@@ -488,6 +488,9 @@ pub(crate) struct PassiveTxStart {
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
     inner: Mutex<RxWindow>,
+    /// 測試台每個 RX 實例的 line 靜置覆寫；None 保留產品值，尚待 h4c 接線。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_override_ns: Mutex<Option<u64>>,
     actor_dispatch_gate: Arc<ActorDispatchGate>,
     changed: Condvar,
     /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
@@ -797,6 +800,18 @@ impl RxShared {
         Self::new_with_actor_dispatch_gate(max_chars, created_mono, ActorDispatchGate::new())
     }
 
+    /// 僅保存測試台選擇；不改變目前產品的完成判定。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_override_for_test(&self, value: Option<u64>) {
+        *self.line_quiet_override_ns.lock().unwrap() = value;
+    }
+
+    /// 供測試台與後續 line 等待策略讀取每實例的覆寫值。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_quiet_override_for_test(&self) -> Option<u64> {
+        *self.line_quiet_override_ns.lock().unwrap()
+    }
+
     /// 建立同一 session 的新 epoch RX；actor dispatch 與 timeout 決策沿用 session gate。
     pub fn new_with_actor_dispatch_gate(
         max_chars: usize,
@@ -809,6 +824,8 @@ impl RxShared {
                 last_rx_mono: created_mono,
                 ..RxWindow::default()
             }),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_override_ns: Mutex::new(None),
             actor_dispatch_gate: actor_dispatch_gate.clone(),
             changed: Condvar::new(),
             reader_gate: Mutex::new(RxReaderGate::default()),
