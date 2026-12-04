@@ -50,6 +50,10 @@ pub(crate) enum DecisionReason {
     TxBoundaryEchoAssumed,
     UnknownOrigin,
     RxTrimmed,
+    QuietSettled,
+    MiddlePrompt,
+    PostPromptLines,
+    QuietNotReached,
 }
 
 impl DecisionReason {
@@ -62,6 +66,10 @@ impl DecisionReason {
             Self::TxBoundaryEchoAssumed => "tx_boundary_echo_assumed",
             Self::UnknownOrigin => "unknown_origin",
             Self::RxTrimmed => "rx_trimmed",
+            Self::QuietSettled => "quiet_settled",
+            Self::MiddlePrompt => "middle_prompt",
+            Self::PostPromptLines => "post_prompt_lines",
+            Self::QuietNotReached => "quiet_not_reached",
         }
     }
 }
@@ -89,6 +97,34 @@ pub(crate) struct IntermediateCandidate {
     pub(crate) candidate: Range<usize>,
     pub(crate) cut: Option<Range<usize>>,
     pub(crate) exact_literal: bool,
+}
+
+impl IntermediateCandidate {
+    /// 將中間候選保存為不含原文的判定資料；呼叫者仍須在線性化後寫入 WAL。
+    #[allow(dead_code)]
+    pub(crate) fn decision(&self, quiet_settled: bool) -> CompletionDecision {
+        let mut reasons = Vec::new();
+        if !self.exact_literal {
+            reasons.push(DecisionReason::RegexOnly);
+        }
+        reasons.push(if quiet_settled {
+            DecisionReason::QuietSettled
+        } else {
+            DecisionReason::QuietNotReached
+        });
+        reasons.push(DecisionReason::MiddlePrompt);
+        reasons.push(DecisionReason::PostPromptLines);
+        CompletionDecision {
+            method: if self.exact_literal { DecisionMethod::ExactLiteral } else { DecisionMethod::RegexTail },
+            heuristic: true,
+            boundary_proven: self.exact_literal,
+            reasons,
+            candidate_start: self.candidate.start,
+            candidate_end: self.candidate.end,
+            cut_start: self.cut.as_ref().map(|range| range.start),
+            partial: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1763,6 +1799,17 @@ mod tests {
         assert_eq!(regex.candidate, 13..28);
         assert_eq!(regex.cut, None);
         assert!(!regex.exact_literal);
+        assert_eq!(exact.decision(true), CompletionDecision {
+            method: DecisionMethod::ExactLiteral, heuristic: true, boundary_proven: true,
+            reasons: vec![DecisionReason::QuietSettled, DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
+            candidate_start: 13, candidate_end: 28, cut_start: Some(13), partial: true,
+        });
+        assert_eq!(regex.decision(false), CompletionDecision {
+            method: DecisionMethod::RegexTail, heuristic: true, boundary_proven: false,
+            reasons: vec![DecisionReason::RegexOnly, DecisionReason::QuietNotReached,
+                DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
+            candidate_start: 13, candidate_end: 28, cut_start: None, partial: true,
+        });
         assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),
             Evaluation::Uncertain {
