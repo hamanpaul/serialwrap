@@ -28,6 +28,19 @@ use crate::Mono;
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitHook = Arc<dyn Fn(&RxSnapshot) + Send + Sync>;
 
+/// line 靜置等待的測試事件；產品等待策略由 h4c 接線發出。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineQuietEvent {
+    Armed { at_ns: u64, due_ns: u64 },
+    Deferred { at_ns: u64 },
+    Committed { at_ns: u64 },
+    DeadlineClassified { at_ns: u64 },
+}
+
+#[cfg(feature = "test-fakes")]
+type LineQuietHook = Arc<dyn Fn(LineQuietEvent) + Send + Sync>;
+
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitDecisionHook = Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>;
 #[cfg(feature = "test-fakes")]
@@ -491,6 +504,8 @@ pub struct RxShared {
     /// 測試台每個 RX 實例的 line 靜置覆寫；None 保留產品值，尚待 h4c 接線。
     #[cfg(feature = "test-fakes")]
     line_quiet_override_ns: Mutex<Option<u64>>,
+    #[cfg(feature = "test-fakes")]
+    line_quiet_hook: Mutex<Option<LineQuietHook>>,
     actor_dispatch_gate: Arc<ActorDispatchGate>,
     changed: Condvar,
     /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
@@ -812,6 +827,19 @@ impl RxShared {
         *self.line_quiet_override_ns.lock().unwrap()
     }
 
+    /// 設定單一 session 的靜置測試事件觀察者。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_hook_for_test(&self, hook: Option<LineQuietHook>) {
+        *self.line_quiet_hook.lock().unwrap() = hook;
+    }
+
+    /// 供後續產品靜置等待策略在各決策點發送測試事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn emit_line_quiet_event_for_test(&self, event: LineQuietEvent) {
+        let hook = self.line_quiet_hook.lock().unwrap().clone();
+        if let Some(hook) = hook { hook(event); }
+    }
+
     /// 建立同一 session 的新 epoch RX；actor dispatch 與 timeout 決策沿用 session gate。
     pub fn new_with_actor_dispatch_gate(
         max_chars: usize,
@@ -826,6 +854,8 @@ impl RxShared {
             }),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_hook: Mutex::new(None),
             actor_dispatch_gate: actor_dispatch_gate.clone(),
             changed: Condvar::new(),
             reader_gate: Mutex::new(RxReaderGate::default()),
