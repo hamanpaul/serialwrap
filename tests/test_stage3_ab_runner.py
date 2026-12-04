@@ -5629,6 +5629,8 @@ _FINISH_PATH_SCENARIOS = (
     _scenario("finish-inventory-candidate-emission-k", [
         "B_FINDINGS", _xcomb("FAIL"),
         _xf(K, "run.common_exit", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
+        # 第 16 輪不變式 10：注入前已保存的列冊違規不得消失，入冊被中斷時由已保存值補發觀察事件。
+        _xinventory(),
         _xinventory(cause="FAULT"),
     ], [("value", "inventory", None, None), ("t6", "emit", "run.output_inventory", K, None, None)],
         prestate="F", rethrow=1),
@@ -6341,6 +6343,8 @@ _INTERRUPT_ORDER_SCENARIOS = (
         rethrow=0),
     _scenario("common-exit-k-recording-interrupted-by-s", [
         _xcomb("PASS"),
+        # 第 16 輪不變式 10：注入前已保存的列冊違規不得消失，入冊被中斷時由已保存值補發觀察事件。
+        _xinventory(),
         _xv("run.output_inventory_incomplete", "HARNESS_SUITE_INFRA_ERROR", stop="none", use="run_only",
             kind="derived"),
         _xbackfill(K, "run.common_exit", order=(1, 1)),
@@ -12216,7 +12220,7 @@ def _record_inventory_source_window():
 
 @_settrace_only
 @pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
-def test_r16_04_saved_inventory_violation_survives_every_recording_line(
+def test_r16_01_saved_inventory_violation_survives_every_recording_line(
     tmp_path, monkeypatch, exception_type,
 ):
     """每個列冊入冊敘述及事件提交前後收到 K/S，都保留已保存的違規與同一中斷物件。"""
