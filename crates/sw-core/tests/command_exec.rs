@@ -12298,6 +12298,60 @@ fn bc22_daily_row_167() { bc22_h4_stale_log(r".*[$#] $", true); }
 #[test]
 fn bc22_daily_row_168() { bc22_h4_stale_log(r"(?m)[>#]\s*$", false); }
 
+/// 持續收到完整 log 直到絕對期限，期限出口保留全部資料且不救援。
+fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
+    let prompt = "root@t:/# ";
+    let log1 = "[   12.3] eth0: link up";
+    let log2 = "[   12.4] eth1: link down";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let evidence = if known { Some(prompt) } else { None };
+    assert_eq!(before.as_deref(), evidence, "必須使用自然取得的 evidence");
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log2));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(format!("printf X\r\nX\r\n{log1}\r\n{prompt}{log2}\r\n").as_bytes());
+    event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(format!("{log1}\r\n").as_bytes());
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(format!("{log2}\r\n").as_bytes());
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(format!("{log1}\r\n").as_bytes());
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放首批判定屏障");
+    let result = h.wait_done(&id);
+    let stdout = format!("X\n{log1}\n{}{log2}\n{log1}\n{log2}\n{log1}",
+        if known { "" } else { prompt });
+    let expected = bc22_daily_expected("error", &stdout, true, Some("PROMPT_TIMEOUT"),
+        Some("NONE"), None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test]
+fn bc22_daily_row_169_ri() { bc22_h4_deadline_log_flood(BC22_DAILY_RI, true); }
+#[test]
+fn bc22_daily_row_169_rs() { bc22_h4_deadline_log_flood(r".*[$#] $", true); }
+#[test]
+fn bc22_daily_row_169_rt() { bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false); }
+
 /// 未換行的 log 不符合中間候選的完整 suffix；三種 regex 的到期分流不可混同。
 fn bc22_h4_unterminated_log(regex: &str, known: bool, uncertain: bool) {
     let prompt = "root@t:/# ";

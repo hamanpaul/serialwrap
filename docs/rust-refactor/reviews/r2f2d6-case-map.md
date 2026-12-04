@@ -94,9 +94,9 @@
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；既有節點通過但未驗 Q 時間 |
 | 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | **h4c** 預定 `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；尚無測試 |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；既有節點通過但未驗 Q 重設 |
-| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50 ms 加 L1+n、100 ms 加 L2+n、deadline 150 ms 先加 L1+n 再結算 | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；尚無測試 |
-| 169.02 | 同 169.01，RS、E=P | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | 同 169.01；尚無測試 |
-| 169.03 | 同 169.01，RT、E=∅ | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY；尚無測試 |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50 ms 加 L1+n、100 ms 加 L2+n、deadline 150 ms 先加 L1+n 再結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 |
+| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 |
+| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY；初測修前紅：`h4a3-logs/row169-initial.log`；最終版仍須重跑 |
 
 
 ## h4b 主列預定節點（未展開子例）
