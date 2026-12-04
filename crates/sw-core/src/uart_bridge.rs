@@ -3000,6 +3000,23 @@ impl RxShared {
             .map(|evidence| evidence.literal.clone())
     }
 
+    /// 測試專用：建立明示人工 evidence，不宣稱其來自 READY probe。
+    #[cfg(feature = "test-fakes")]
+    pub fn inject_prompt_evidence_for_test(&self, literal: &str) {
+        assert!(prompt_evidence_literal_is_identifiable(literal));
+        let state = self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.prompt_evidence = Some(PromptEvidence {
+            literal: literal.to_string(),
+            watermark: window.watermark,
+            prompt_revision: state.prompt_revision,
+        });
+        window.revision = window.revision.saturating_add(1);
+        drop(window);
+        drop(state);
+        self.wake_all();
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn clear_prompt_evidence_for_test(&self) {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
