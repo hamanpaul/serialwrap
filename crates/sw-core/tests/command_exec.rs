@@ -12060,8 +12060,12 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     assert_eq!(running["done_at"], PyValue::Null, "尚未產生終態：{running:?}");
     if kind == "running" { return; }
     let mut expected_at = start + q;
-    if kind == "reset" {
-        h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    if kind == "reset" || kind == "invisible" {
+        if kind == "invisible" {
+            h.inject_rx_reader_processed(b"\0");
+        } else {
+            h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+        }
         assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 的 QuietArmed"),
             LineQuietEvent::Armed { at_ns: start + q - 1, due_ns: start + 2 * q - 1 });
         h.clock.advance(Duration::from_nanos(q - 1));
@@ -12115,6 +12119,7 @@ bc22_h4_quiet_boundaries![
     (bc22_quiet_row_214, 115200, 55_555_555, "deadline"),
     (bc22_quiet_row_213, 115200, 55_555_555, "deadline_before"),
     (bc22_quiet_row_208, 115200, 55_555_555, "human"),
+    (bc22_quiet_row_219, 115200, 55_555_555, "invisible"),
     (bc22_quiet_row_222, 115200, 55_555_555, "cutoff"),
     (bc22_quiet_row_218_forward, 115200, 55_555_555, "wall_forward"),
     (bc22_quiet_row_218_backward, 115200, 55_555_555, "wall_backward"),

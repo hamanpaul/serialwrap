@@ -147,7 +147,7 @@
 | 217.01 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 不提交、不寫成功 META；新 RX＋Q DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_217` | h4b |
 | 218.01 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向前 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_forward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 218.02 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向後 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_backward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
-| 219.01 | 合格 P 後 Q−1 ns 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋Q 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | h4b |
+| 219.01 | 合格 P 後 Q−1 ns 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋Q 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | 修前紅：QuietArmed 安全網；NUL 刺激與後續斷言未到達；`h4b-logs/h4b2-row-219.log` |
 | 220.01 | RG；`e+"Device.X => "+n`，無其他 RX | U(`"Device.X => "`)，E=P；D；quiet 不把文字箭頭放行 | `cargo:sw-core::command_exec::bc22_quiet_row_220` | 修前紅：stdout 實際空字串，與表列衝突；待裁決；`h4b-logs/r2-quiet-rows-final.log` |
 | 221.01 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋Q；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221`；`cargo:sw-core::command_exec::bc22_h4b2_timed_221` | 內容語意修前紅；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
 | 222.01 | RI；`e+x+P`；`timeout_s=0.05`、`expected_duration_s=1` | 50 ms silence cutoff 不救援；Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_222` | 修前紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-sw-core.log` |
