@@ -1968,6 +1968,8 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | T6-1 | `feature/stage3-t6-ab-runner` | l1.5 全流程；l2／l3 manifest 在第 1 步之後、harness 身分檢查之前 fail closed（INFRA_ERROR、`HARNESS_SUITE_INFRA_ERROR`，notes 記 runner not delivered (5B-3)），寫出報告，不執行任何命令；`tests/fakes_suites.py` 的 Git 快照、seed 與執行工具身分 patch、小分母 fixture；ab_diff 新增 `collect_side_findings`；T15 交接第 1 個測試的 l1.5 版本 |
 | T6-2 | 5B-3 合併後另開 | 移除上述 l2／l3 防線；補 l2／l3 執行序（`render_argv`、activate／deactivate、`capture_pre_stop`）；測試表標「T6-2」的各項；長跑分支與 T15 交接第 2、3 個測試 |
 
+**OD-112（2026-12-04，T6-1）：** 只讀列冊、結束時間主來源／fallback、以及可重入 cleanup，若包裝層尚未觀察到外部呼叫返回且遭 K／S 中斷，各補做一次，第二次依賴事件標記 `attempt=2`；其他依賴不因中斷重做。cleanup 的返回語意以 `dut_state.cleanup_instance` 完整清理後重呼叫回 `[]`、部分清理後重呼叫回 `run dir cleanup failed` 的測試鎖定。
+
 本段其餘標「2026-12-02 裁決第 N 項」的條文，都指同一份裁決（編排者裁決「T6（ab_runner）設計對照」，15 項全部採用建議方案）的第 N 項；依 OD-112，擁有者可推翻。
 
 **OD-113 移植驗收（M2／整合契約 2、3、5）**：T6／T7B 先對齊 `diff_l15` 的實際參數與欄位，再驗完整映射；以最後候選 CLI 製 A 包並核對 SHA／相容。一般 Stage 3 P0P1 remote 只執行非長跑路徑，不登記候選長跑、不產生長跑出口；歷史／另核准長跑的 registration 才走外部受控帳本，原歷史不變、工具樹重驗不漂移。所有 FAIL 及擾動輪照實保存，不能用後輪 PASS 抵銷。

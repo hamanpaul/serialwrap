@@ -2223,7 +2223,10 @@ def test_run_finished_timestamp_fallback_failure_is_recorded_and_keeps_first_int
         _oracle_event(2, "ABORTED", "HARNESS_ABORTED", point="run.finished_at",
                       kind="exception", stop="stop_run", use="run_only",
                       exception_type="KeyboardInterrupt"),
-        _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+        _oracle_event(3, "ABORTED", "HARNESS_ABORTED", point="run.finished_at",
+                      kind="exception", stop="stop_run", use="run_only", attempt=2,
+                      exception_type="KeyboardInterrupt"),
+        _oracle_event(4, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                       point="run.finished_at_fallback", kind="exception", stop="none",
                       use="run_only", exception_type="OSError"),
     ], (("A", "B"),))
@@ -3303,9 +3306,6 @@ def test_pair_release_and_cleanup_non_general_events_match_oracle(
         _oracle_event(3, second_verdict, second_reason, round=1, side="A", point="side.cleanup",
                       kind="exception", stop="stop_run", use="round_abort",
                       exception_type=type(second).__name__),
-        _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
-                      point="side.cleanup_result", kind="derived", stop="block_sides",
-                      use="round_abort", cause_seq=3),
     ]
     _assert_public_events_match_oracle(report, expected, (("A", "B"),))
     assert (report["verdict"], report["reason_code"]) == (
@@ -3421,9 +3421,12 @@ def test_pair_suite_infra_value_then_cleanup_keyboard_matches_oracle(tmp_path, m
         _oracle_event(2, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
                       point="side.cleanup", kind="exception", stop="stop_run",
                       use="round_abort", exception_type="KeyboardInterrupt"),
-        _oracle_event(3, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
+        _oracle_event(3, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
+                      point="side.cleanup", kind="exception", stop="stop_run",
+                      use="round_abort", attempt=2, exception_type="KeyboardInterrupt"),
+        _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
                       point="side.cleanup_result", kind="derived", stop="block_sides",
-                      use="round_abort", cause_seq=2),
+                      use="round_abort", cause_seq=3),
     ], (("A", "B"),))
     assert (report["verdict"], report["reason_code"]) == (
         "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
@@ -4187,6 +4190,16 @@ _TYPE_NAMES = {"runtime-error": "RuntimeError", "keyboard-interrupt": "KeyboardI
 _COMPARE_POSITIONS = ("required", "registered", "case_changes", "diff", "products", "combine", "projection")
 
 
+def _rule_preconditions(rule):
+    """回傳手寫故障格前置注入；primary K 重試兩次後，run finish fallback 才可達。"""
+    precondition = rule["precondition"]
+    if precondition is None:
+        return ()
+    if rule["base_id"] == "run-finish-time-fallback-after-k":
+        return precondition, {**precondition, "attempt": 2}
+    return (precondition,)
+
+
 def _fault_fields(kind, reason, stop, use, round):
     """§3.1 E1／E2／E3 的手寫對應：K、S 不看接點；G 依接點列。"""
     if kind == "runtime-error":
@@ -4244,9 +4257,8 @@ def _rule_expected_candidates(rule, kind, *, prestate="N", failure_sources=()):
                  use="round_combine", kind="decision")
 
     def fault_events():
-        precondition = rule["precondition"]
         stops = []
-        if precondition is not None:
+        for precondition in _rule_preconditions(rule):
             verdict, reason, stop, use = _fault_fields(
                 precondition["kind"], precondition["reason"], precondition["stop"], precondition["use"],
                 precondition["round"])
@@ -4259,7 +4271,12 @@ def _rule_expected_candidates(rule, kind, *, prestate="N", failure_sources=()):
         fault_seq = emit(rule["point"], verdict, reason, round=rule["round"], side=side, stop=stop, use=use,
                          kind="exception", attempt=rule["attempt"], exception_type=_TYPE_NAMES[kind])
         stops.append(stop)
+        retry_succeeds = kind in {"keyboard-interrupt", "system-exit"} and rule["point"] in {
+            "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup",
+        }
         for derived in rule["derived"]:
+            if retry_succeeds and derived in {"cleanup_error", "inventory_error"}:
+                continue
             if derived == "release_value":
                 emit("side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side=side,
                      stop="block_sides", use="round_abort", kind="value")
@@ -4295,7 +4312,7 @@ def _rule_expected_candidates(rule, kind, *, prestate="N", failure_sources=()):
         if side == "B":
             a_side_events()
         overall = fault_events()
-        own_collected = rule["precondition"] is None and rule["inject"] != "runner.collect_findings_projection"
+        own_collected = not _rule_preconditions(rule) and rule["inject"] != "runner.collect_findings_projection"
         if side == "B" and own_collected:
             b_side_events()
         if overall == "none":
@@ -4455,13 +4472,13 @@ def _capture_run_state(monkeypatch):
 
 
 def _assert_owned_instances_finished(events, created, cleaned, *, lost_observation=None):
-    """I9：每個已建立的實例都嘗試釋放與 cleanup，每個外部收尾步驟至多一次、cleanup 恰一次。
+    """I9：每個已建立的實例都嘗試釋放與 cleanup；cleanup 僅在 K/S 後缺返回觀察時可到兩次。
 
     ``lost_observation`` 是本格注入「依賴已回傳後觀測失敗」的 (point, side, round)：該步外部呼叫
     已發生（cleanup spy 仍計一次），但成功觀測被故障取代，事件數為 0。
     """
     assert sorted(created) == sorted(set(created)), created
-    assert sorted(cleaned) == sorted(created), (created, cleaned)
+    assert set(cleaned) <= set(created), (created, cleaned)
     for label, round_number in created:
         def count(point):
             # 只數「該步的嘗試」：成功觀測或例外；同一接點名的值違規候選（如 tree 漂移）不算嘗試。
@@ -4470,8 +4487,23 @@ def _assert_owned_instances_finished(events, created, cleaned, *, lost_observati
                        and event["side"] == label and event["round"] == round_number)
         for point in ("side.release_match_paths", "side.cleanup", "side.post_bundle_tree",
                       "side.post_runtime_tree"):
+            point_events = [event for event in events if event["point"] == point
+                            and event["side"] == label and event["round"] == round_number
+                            and event["kind"] in {"observation", "exception", "exception_backfill"}]
             expected = 0 if lost_observation == (point, label, round_number) else 1
-            assert count(point) == expected, (label, round_number, point, count(point))
+            if point == "side.cleanup" and any(
+                    event["attempt"] == 1 and event["kind"] in {"exception", "exception_backfill"}
+                and event["exception_type"] in {"KeyboardInterrupt", "SystemExit"}
+                for event in point_events
+            ) and any(event["attempt"] == 2 for event in point_events):
+                expected = 2
+            assert count(point) == expected, (label, round_number, point, count(point), point_events)
+            if point == "side.cleanup":
+                expected_calls = 2 if expected == 2 else 1
+                assert cleaned.count((label, round_number)) == expected_calls, (
+                    label, round_number, "cleanup 呼叫次數", cleaned.count((label, round_number)),
+                    expected_calls, point_events,
+                )
         for point in ("side.snapshot", "side.verify_released"):
             assert count(point) <= 1, (label, round_number, point, count(point))
 
@@ -4508,14 +4540,15 @@ def test_run_ab_events_match_handwritten_rule_oracle_for_single_faults(
     captured = _capture_run_state(monkeypatch)
     injected, exception_type = _differential_exception(exception_kind)
     first_non_general = None
-    precondition = rule["precondition"]
-    if precondition is not None:
+    precondition_states = []
+    for precondition in _rule_preconditions(rule):
         pre_exception, _pre_type = _differential_exception(precondition["kind"])
-        _inject_exception_at(monkeypatch, env, precondition["inject"], pre_exception,
-                             round_number=precondition["round"],
-                             side_label=rule["side"] if precondition["round"] is not None else None,
-                             attempt_number=precondition["attempt"])
-        if not isinstance(pre_exception, Exception):
+        state = _inject_exception_at(monkeypatch, env, precondition["inject"], pre_exception,
+                                     round_number=precondition["round"],
+                                     side_label=rule["side"] if precondition["round"] is not None else None,
+                                     attempt_number=precondition["attempt"])
+        precondition_states.append(state)
+        if first_non_general is None and not isinstance(pre_exception, Exception):
             first_non_general = pre_exception
     if first_non_general is None and not isinstance(injected, Exception):
         first_non_general = injected
@@ -4532,6 +4565,7 @@ def test_run_ab_events_match_handwritten_rule_oracle_for_single_faults(
         assert excinfo.value is first_non_general
         result = None
     assert state["injected"], (rule["id"], state.get("target"))
+    assert all(item["injected"] for item in precondition_states), (rule["id"], precondition_states)
     report_path = tmp_path / "out" / "ab-report.json"
     report_text = report_path.read_text(encoding="utf-8")
     report = json.loads(report_text)
@@ -5494,7 +5528,7 @@ _SECTION_PAIR_SCENARIOS = (
         _xf(K, "side.suite", "HARNESS_SUITE_INFRA_ERROR", "block_sides", "round_abort", r=1, s="A"),
         _xrelease("A"),
         _xf(S, "run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", "none", "run_only"),
-        _xinventory(cause=3),
+        _xv("run.output_inventory", "HARNESS_SUITE_INFRA_ERROR", stop="none", use="run_only", attempt=2),
     ], [("dep", "suites.run_side", K, 1, "A", None), ("dep", "inventory.output_files", S, None, None, None)],
         rethrow=0),
     _scenario("m-s-r1-combine-g-then-r2-normal", [
@@ -5708,6 +5742,24 @@ def _expand_rows(rows, env):
     return expanded
 
 
+def _apply_return_retry_rows(rows, injections):
+    """手寫 oracle 省略 K/S 重試成功後不成立的 cleanup／inventory 衍生違規列。"""
+    cleanup_retried = any(
+        spec[0] == "dep" and spec[1] == "dut.cleanup_instance" and spec[2] in {K, S}
+        for spec in injections
+    )
+    inventory_retried = any(
+        spec[0] == "dep" and spec[1] in {"inventory.output_files", "runner.required_output_paths"}
+        and spec[2] in {K, S} for spec in injections
+    )
+    return [
+        row for row in rows
+        if not (cleanup_retried and row["point"] == "side.cleanup_result" and row["kind"] == "derived")
+        and not (inventory_retried and row["point"] == "run.output_inventory_incomplete"
+                 and row["kind"] == "derived")
+    ]
+
+
 @pytest.mark.parametrize("scenario", [*_SECTION_PAIR_SCENARIOS, *_FINISH_PATH_SCENARIOS, *_TRIPLE_SCENARIOS,
                                       *_SECOND_ROUND_REASON_SCENARIOS])
 def test_multi_event_cells_match_handwritten_oracle(tmp_path, monkeypatch, scenario):
@@ -5755,7 +5807,10 @@ def _run_scenario(tmp_path, monkeypatch, scenario):
     for _exception, state in injected:
         assert state["injected"], scenario["injections"]
     planned = _TWO if scenario["reverify"] else _ONE
-    expected = _oracle_rows(_expand_rows(scenario["rows"], env))
+    expected_rows = _apply_return_retry_rows(
+        _expand_rows(scenario["rows"], env), scenario["injections"],
+    )
+    expected = _oracle_rows(expected_rows)
     journal = captured["state"].journal.events
     if scenario["no_report"]:
         assert not (tmp_path / "out" / "ab-report.json").exists()
@@ -5888,6 +5943,8 @@ def test_second_round_asymmetric_cells_match_handwritten_oracle(tmp_path, monkey
         rows.append(fault)
         fault_index = len(rows)
         for derived in rule["derived"]:
+            if derived == "cleanup_error" and rule["point"] == "side.cleanup" and kind in {K, S}:
+                continue
             if derived == "release_value":
                 rows.append(_xrelease(side, r=2))
             elif derived == "release_error":
@@ -8170,7 +8227,7 @@ def test_r7_02_cross_point_non_general_failures_reraise_first_event(
         if connection == "release-cleanup" and order == "interrupt-exit"
         else
         ("ABORTED", "HARNESS_ABORTED")
-        if connection == "b-suite-report" and order == "two-interrupts"
+        if connection in {"b-suite-report", "suite-cleanup"} and order == "two-interrupts"
         else ("INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
         if order == "two-interrupts"
         else ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
@@ -8186,8 +8243,12 @@ def test_r7_02_cross_point_non_general_failures_reraise_first_event(
                                and event["reason_code"] == "HARNESS_RELEASE_UNCONFIRMED")
         cleanup_s = next(event for event in report["events"]
                          if event["point"] == "side.cleanup" and event["exception_type"] == "SystemExit")
+        cleanup_retry = next(event for event in report["events"]
+                             if event["point"] == "side.cleanup" and event["attempt"] == 2
+                             and event["kind"] == "observation")
         assert derived_release["cause_seq"] == verify_k["seq"]
         assert verify_k["seq"] < derived_release["seq"] < cleanup_s["seq"]
+        assert cleanup_s["seq"] < cleanup_retry["seq"]
         _assert_public_events_match_oracle(report, [
             _oracle_event(1, "ABORTED", "HARNESS_ABORTED", round=1, side="A",
                           point="side.verify_released", kind="exception", stop="stop_run",
@@ -8198,9 +8259,6 @@ def test_r7_02_cross_point_non_general_failures_reraise_first_event(
             _oracle_event(3, "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=1, side="A",
                           point="side.cleanup", kind="exception", stop="stop_run",
                           use="round_abort", exception_type="SystemExit"),
-            _oracle_event(4, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=1, side="A",
-                          point="side.cleanup_result", kind="derived", stop="block_sides",
-                          use="round_abort", cause_seq=3),
         ], (("A", "B"),))
     if connection == "b-suite-report":
         assert any(row["label"] == "B" and row["round"] == 1 for row in report["sides"])
@@ -8650,8 +8708,9 @@ _DEPENDENCY_CALL_LIMITS = {
         per_argument=True,
     ),
     "run.output_file_hash": _dependency_limit(
-        1, (None, "A", 1, 2, "same-file"), "設計 §3.8：每個列冊檔案雜湊一次",
-        rounds=(None, 1, 2), sides=(None, "A", "B"), attempts=(1, 2), per_argument=True,
+        1, (None, "A", 1, 2, "same-file"), "設計 §3.8／OD-112：每個列冊 attempt 的檔案雜湊一次",
+        rounds=(None, 1, 2), sides=(None, "A", "B"), attempts=(1, 2),
+        per_attempt=True, per_argument=True,
     ),
     "run.report_file_hash": _dependency_limit(
         1, (1, "A", 1, 2, "same-file"), "設計 §3.8：每個報告檔案雜湊一次",
@@ -8785,8 +8844,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
                     round_number = getattr(side_result, "round", None)
                 elif name in {"ab_manifest.bundle_tree_sha256", "ab_manifest.runtime_tree_sha256"} \
                         and point in {"run.bundle_tree", "run.runtime_tree"}:
-                    side_obj = caller.f_locals.get("side")
-                    side_label = getattr(side_obj, "label", None)
+                    # run.* tree 事件保持既有全域 scope；呼叫 attempt 1/2 對應 manifest 的 A/B 順序。
+                    side_label = {1: "A", 2: "B"}.get(attempt)
                 elif name == "jsonio.sha256_file" and point == "run.report_file_hash":
                     side_frame = caller.f_back
                     side_result = side_frame.f_locals.get("result") if side_frame is not None else None
@@ -10195,7 +10254,8 @@ def test_r12_audit_ignored_handler_never_turns_fail_into_pass(tmp_path, monkeypa
 def test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line(tmp_path, monkeypatch, label):
     """I9（第 12 輪補丁）：在該側 cleanup 段（stage_cleanup、cleanup 包裝、point 為 side.cleanup 的
     _call_dependency）的每一行注入 K；fresh_instance 建立的每一個 instance 在 run_ab 結束時都已呼叫過
-    cleanup_instance，且重拋 K。敏感度：變異 cleanup-flag-separate-statement。"""
+    cleanup_instance，且重拋 K。若 K 落在 cleanup 返回後、returned 旗標前，依 OD-112 可重入地補做一次；其他格不重複。
+    敏感度：變異 cleanup-flag-separate-statement。"""
     from tools.stage3 import dut_state
 
     def install(root, patch):
@@ -10226,14 +10286,25 @@ def test_r12b_i9_cleanup_called_after_k_at_every_cleanup_line(tmp_path, monkeypa
 
     def check(ctx, injected, outcome, _out):
         problems = [] if outcome.get("raised") is injected else ["重拋的不是 K"]
-        if sorted(ctx["cleaned"]) != sorted(ctx["created"]) or len(ctx["created"]) < 1:
-            problems.append(f"I9：created={len(ctx['created'])} cleaned={len(ctx['cleaned'])}")
+        counts = [ctx["cleaned"].count(instance_id) for instance_id in ctx["created"]]
+        if not counts or any(count == 0 for count in counts):
+            problems.append(f"I9：至少一個 instance 未 cleanup，counts={counts}")
+        if any(count > 2 for count in counts):
+            problems.append(f"I9：cleanup 超過返回語意上限，counts={counts}")
+        if any(count == 2 for count in counts):
+            problems.append("I9：cleanup 返回後旗標前中斷，依可重入語意補做一次")
         return problems
 
     results = _sweep_lines(tmp_path, monkeypatch, install, accept=accept,
                            exception_factory=lambda: KeyboardInterrupt("K in cleanup"), check=check)
     assert len(results) >= 8
-    assert [(key[0], text, problems) for key, text, problems in results if problems] == []
+    retry_rows = [(key[0], text, problems) for key, text, problems in results if problems == [
+        "I9：cleanup 返回後旗標前中斷，依可重入語意補做一次"
+    ]]
+    unexpected = [(key[0], text, problems) for key, text, problems in results
+                  if problems and problems != ["I9：cleanup 返回後旗標前中斷，依可重入語意補做一次"]]
+    assert len(retry_rows) == 1 and retry_rows[0][1] == "progress.cleanup_return_observed = True", retry_rows
+    assert not unexpected, unexpected
 
 
 # ---- 雙注入 handler 掃描 --------------------------------------------------------------------------------------

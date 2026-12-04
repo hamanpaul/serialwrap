@@ -261,7 +261,9 @@ class _SideProgress:
     verify_entered: bool = False
     release_result_recorded: bool = False
     cleanup_entered: bool = False
+    cleanup_attempts: int = 0
     cleanup_returned: list[str] | None = None
+    cleanup_return_observed: bool = False
     cleanup_failure: str | None = None
     cleanup_recorded: bool = False
     post_tree_entered: dict[str, bool] | None = None
@@ -1071,17 +1073,27 @@ def run_ab(
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
         inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)
+        inventory_outcome["returned"] = True
         inventory_outcome["ok"] = True
         return inventory_outcome["value"]
 
     def call_inventory() -> None:
-        if inventory_outcome.get("attempted"):
-            return
-        inventory_outcome["attempted"] = True
-        ok, value, event = _call_dependency(
-            state, "run.output_inventory", inventory,
-            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-        )
+        ok = False
+        value: Any = None
+        event = None
+        for attempt in (1, 2):
+            if inventory_outcome.get("returned"):
+                break
+            inventory_outcome["attempted"] = True
+            inventory_outcome["attempts"] = attempt
+            ok, value, event = _call_dependency(
+                state, "run.output_inventory", inventory,
+                attempt=attempt,
+                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+            )
+            if ok or inventory_outcome.get("returned") or not isinstance(value, BaseException) \
+                    or isinstance(value, Exception):
+                break
         if not ok:
             if "value" not in inventory_outcome:
                 inventory_outcome.update(ok=False, value=value, event=event)
@@ -1104,12 +1116,14 @@ def run_ab(
             state.notes.append("附件列冊未完成：not attempted")
             _emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                             stop="none", reason_use="run_only", kind="derived",
+                            attempt=inventory_outcome.get("attempts", 1),
                             cause_seq=inventory_call_interrupt["seq"] if inventory_call_interrupt else None)
         elif inventory_ok:
             files, inventory_error = inventory_result
             if inventory_error:
                 _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                                stop="none", reason_use="run_only")
+                                stop="none", reason_use="run_only",
+                                attempt=inventory_outcome.get("attempts", 1))
         else:
             exc = inventory_result
             files, inventory_error = [], True
@@ -1118,6 +1132,8 @@ def run_ab(
                 _emit_candidate(
                     state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                     stop="none", reason_use="run_only", kind="derived",
+                    attempt=(inventory_event["attempt"] if inventory_event is not None
+                             else inventory_outcome.get("attempts", 1)),
                     cause_seq=inventory_event["seq"] if inventory_event is not None else None,
                 )
         inventory_recorded = True
@@ -1128,23 +1144,50 @@ def run_ab(
 
     def finish_timestamp() -> str:
         finished["value"] = _timestamp(now)
+        finished["primary_returned"] = True
         return finished["value"]
 
     def fallback_timestamp() -> str:
         finished["value"] = jsonio.utc_now_iso()
+        finished["fallback_returned"] = True
         return finished["value"]
 
     def record_finished_at() -> None:
-        if not finished.get("primary_attempted"):
-            finished["primary_attempted"] = True; _call_dependency(  # noqa: E702 - 嘗試旗標與依賴呼叫同一 Python 行
+        if not finished.get("primary_returned") and finished.get("primary_attempts", 0) < 2:
+            finished["primary_attempts"] = finished.get("primary_attempts", 0) + 1
+            primary_attempt = finished["primary_attempts"]
+            ok, value, _event = _call_dependency(
                 state, "run.finished_at", finish_timestamp,
+                attempt=primary_attempt,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
-        if "value" not in finished and not finished.get("fallback_attempted"):
-            finished["fallback_attempted"] = True; _call_dependency(  # noqa: E702 - 嘗試旗標與依賴呼叫同一 Python 行
+            if (not ok and not finished.get("primary_returned") and isinstance(value, BaseException)
+                    and not isinstance(value, Exception) and finished["primary_attempts"] < 2):
+                finished["primary_attempts"] += 1
+                primary_attempt = finished["primary_attempts"]
+                _call_dependency(
+                    state, "run.finished_at", finish_timestamp,
+                    attempt=primary_attempt,
+                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                )
+        if "value" not in finished and not finished.get("fallback_returned") \
+                and finished.get("fallback_attempts", 0) < 2:
+            finished["fallback_attempts"] = finished.get("fallback_attempts", 0) + 1
+            fallback_attempt = finished["fallback_attempts"]
+            ok, value, _event = _call_dependency(
                 state, "run.finished_at_fallback", fallback_timestamp,
+                attempt=fallback_attempt,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
+            if (not ok and not finished.get("fallback_returned") and isinstance(value, BaseException)
+                    and not isinstance(value, Exception) and finished["fallback_attempts"] < 2):
+                finished["fallback_attempts"] += 1
+                fallback_attempt = finished["fallback_attempts"]
+                _call_dependency(
+                    state, "run.finished_at_fallback", fallback_timestamp,
+                    attempt=fallback_attempt,
+                    general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
+                )
         finished["sequence_complete"] = True
 
 
@@ -1751,23 +1794,26 @@ def _run_side(
                 progress.release = _failed_release()
 
         def stage_cleanup() -> None:
-            if progress.cleanup_entered:
+            if progress.cleanup_return_observed or progress.cleanup_attempts >= 2:
                 return
 
             def cleanup_instance() -> list[str]:
-                # I9（第 12 輪補丁）：「已進入」旗標與外部 cleanup 呼叫在同一行，兩者之間沒有 line 事件可讓 K／S 插入。
-                progress.cleanup_entered = True; returned = dut_state.cleanup_instance(instance)  # noqa: E702
-                progress.cleanup_returned = [_text(item) for item in returned]
+                progress.cleanup_entered = True
+                progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]
+                progress.cleanup_return_observed = True
                 return progress.cleanup_returned
 
+            progress.cleanup_attempts += 1
             cleanup_ok, cleanup_value = dependency(
                 "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
+                attempt=progress.cleanup_attempts,
             )
-            if not cleanup_ok and not progress.cleanup_entered:
-                # 依賴邊界在進入外部 cleanup 之前就收到中斷（尚未進入）：依 R10-02「進入前被打斷就補做」，
-                # 以 attempt 2 重做一次，不把這一段當成已完成。
+            if (not progress.cleanup_return_observed and not cleanup_ok and isinstance(cleanup_value, BaseException)
+                    and not isinstance(cleanup_value, Exception) and progress.cleanup_attempts < 2):
+                progress.cleanup_attempts += 1
                 cleanup_ok, cleanup_value = dependency(
-                    "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED", attempt=2,
+                    "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
+                    attempt=progress.cleanup_attempts,
                 )
             if not cleanup_ok:
                 progress.cleanup_failure = _exception_label(cleanup_value)
