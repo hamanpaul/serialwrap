@@ -143,8 +143,8 @@
 | 213.01 | RI；`e+x+P` 於 t=0；D=Q−1 ns | U(`"X"`)，E=P；D，距最後 RX Q−1 ns；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_213` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 214.01 | 同 213，D=Q | U(`"X"`)，E=P；deadline 與 Q 同時時仍不補成功 | `cargo:sw-core::command_exec::bc22_quiet_row_214` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 215.01 | TX 後零 RX；D=50 ms，救援鍵空 | T0，E=P；D；沒有為等 Q 延長期限 | `cargo:sw-core::command_exec::bc22_quiet_row_215` | 修前綠：50 ms Clock 期限事件 |
-| 216.01 | raw RX 已讀到 `e+x+P`，發布被 barrier 擋住；Clock 到 150 ms 才發布 | 發布前 running；發布＋Q−1 ns running；發布＋Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_216` | h4b |
-| 217.01 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 不提交、不寫成功 META；新 RX＋Q DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_217` | h4b |
+| 216.01 | raw RX 已讀到 `e+x+P`，發布被 barrier 擋住；Clock 到 150 ms 才發布 | 發布前 running；發布＋Q−1 ns running；發布＋Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_216` | 修前紅：發布後 QuietArmed 安全網；後續未到達；`h4b-logs/h4b2-row-216-217.log` |
+| 217.01 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 不提交、不寫成功 META；新 RX＋Q DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_217` | 修前紅：首批 QuietArmed 安全網；後續未到達；`h4b-logs/h4b2-row-216-217.log` |
 | 218.01 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向前 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_forward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 218.02 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向後 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_backward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 219.01 | 合格 P 後 Q−1 ns 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋Q 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | 修前紅：QuietArmed 安全網；NUL 刺激與後續斷言未到達；`h4b-logs/h4b2-row-219-final.log` |

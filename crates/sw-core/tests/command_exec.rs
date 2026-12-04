@@ -30286,3 +30286,102 @@ fn bc22_quiet_row_206() {
             capture: Bc22Claim::NotClaimed("line 模式以 RX snapshot 上方獨立驗證截止內容"),
         });
 }
+
+/// 列 216：reader 已收資料但發布受阻時，靜置應從發布完成才起算。
+#[test]
+fn bc22_quiet_row_216() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx.set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+        if data == b"printf X\r\nX\r\nroot@t:/# " {
+            entered_tx.send(()).expect("通知 RX 已讀");
+            resume_rx.recv_timeout(Duration::from_secs(5)).expect("等待發布放行");
+        }
+    })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.dev.push_rx(b"printf X\r\nX\r\nroot@t:/# ");
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("reader 已讀、尚未發布");
+    h.clock.advance(Duration::from_millis(150));
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    let published_at = h.clock.mono_ns();
+    resume_tx.send(()).expect("放行發布");
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: published_at, due_ns: published_at + q });
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 Q−1"),
+        LineQuietEvent::Deferred { at_ns: published_at + q - 1 });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 Q 採用"),
+        LineQuietEvent::Committed { at_ns: published_at + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X", false, None, None, None, Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// 列 217：採用前新 RX 使舊 snapshot 失效，不得寫入舊決策 META。
+#[test]
+fn bc22_quiet_row_217() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let (decision, resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@t:/# "));
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    let (matched, _) = decision.recv_timeout(Duration::from_secs(5)).expect("等待舊決策採用前屏障");
+    assert!(matched);
+    h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    bc22_assert_zero_decision_meta(&h, &id, "新 RX 到達時不得提交舊決策");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    resume.send(()).expect("釋放舊決策");
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 後採用"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("最終靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
