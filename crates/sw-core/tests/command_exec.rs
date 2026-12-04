@@ -30274,6 +30274,12 @@ fn bc22_quiet_row_206() {
     assert_eq!(captured, concat!("printf X\r\n[   12.3] eth0: link up\r\n",
         "[   12.4] eth1: link down\r\n[   12.4] eth1: link down\r\n",
         "[   12.4] eth1: link down\r\n"));
+    let tail = h.request(SessionRequest::ResultTail { cmd_id: id.clone(), from_chunk: 0, limit: 10 });
+    assert_eq!(tail["status"], PyValue::from("error"));
+    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT"));
+    assert_eq!(i309_tail_text(&tail), concat!("printf X\n[   12.3] eth0: link up\n",
+        "[   12.4] eth1: link down\n[   12.4] eth1: link down\n",
+        "[   12.4] eth1: link down\n"), "命令的 result_tail 保留期限前 capture");
     let observed_tx = wal_tx_bytes_since(&h, tx_count);
     let after = h.rx.prompt_evidence_literal_for_test();
     let state = state_of(&h);
@@ -30283,7 +30289,7 @@ fn bc22_quiet_row_206() {
             evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("ATTACHED"),
             meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
-            capture: Bc22Claim::NotClaimed("line 模式以 RX snapshot 上方獨立驗證截止內容"),
+            capture: Bc22Claim::NotClaimed("line 終態 capture 由上方 result_tail 直接驗證"),
         });
 }
 
@@ -30366,11 +30372,14 @@ fn bc22_quiet_row_217() {
     resume.send(()).expect("釋放舊決策");
     assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX QuietArmed"),
         LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+    bc22_assert_zero_decision_meta(&h, &id, "舊決策釋放並重新等待後不得寫入 META");
     h.clock.advance(Duration::from_nanos(q));
     h.send_control(ControlEvent::Tick);
     assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 後採用"),
         LineQuietEvent::Committed { at_ns: start + 2 * q });
     let result = h.wait_done(&id);
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    assert_eq!(metas.len(), 1, "最終只允許新決策寫入一筆 META：{metas:?}");
     let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
         Some("root@t:/# "), true, None);
     let observed_tx = wal_tx_bytes_since(&h, tx_count);
@@ -30381,7 +30390,7 @@ fn bc22_quiet_row_217() {
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("最終靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("META 數量於上方驗證；靜置欄位待 h4c 定義"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
