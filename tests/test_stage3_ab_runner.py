@@ -4293,9 +4293,11 @@ def _rule_expected_candidates(rule, kind, *, prestate="N", failure_sources=()):
                 emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                      kind="derived", cause_seq=fault_seq)
             elif derived == "inventory_not_attempted":
-                # 列冊依賴沒有被呼叫：不論故障型別，列冊都未確認完整（§3.5 列冊列、§3.6 最後一列）。
-                emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                     kind="derived", cause_seq=fault_seq)
+                # 外層 guard 的 K/S 會依返回語意補做；僅此四格不再有 incomplete 衍生事件。
+                if not (rule["id"] in {"common-exit-inventory-entry-run-N", "common-exit-inventory-entry-run-F"}
+                        and kind in {"keyboard-interrupt", "system-exit"}):
+                    emit("run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                         kind="derived", cause_seq=fault_seq)
             elif derived == "missing_context":
                 emit("run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
         if rule["missing_endpoints"]:
@@ -4580,6 +4582,15 @@ def test_run_ab_events_match_handwritten_rule_oracle_for_single_faults(
         rule, exception_kind, prestate=rule["prestate"], failure_sources=sources,
     )
     _assert_public_events_match_oracle(report, expected_events, (("A", "B"),))
+    if (rule["id"] in {"common-exit-inventory-entry-run-N", "common-exit-inventory-entry-run-F"}
+            and exception_kind in {"keyboard-interrupt", "system-exit"}):
+        inventory_observations = [event for event in report["events"]
+                                  if event["point"] == "run.output_inventory"
+                                  and event["kind"] == "observation"]
+        assert len(inventory_observations) == 1, inventory_observations
+        assert inventory_observations[0]["attempt"] == 2, inventory_observations
+        assert not any(event["point"] == "run.output_inventory_incomplete"
+                       for event in report["events"])
     assert any(event["point"] == rule["point"]
                and event["exception_type"] == exception_type for event in report["events"])
     lost = ((rule["inject"], rule["side"], rule["round"]) if rule["mode"] == "observation" else None)
@@ -11084,13 +11095,13 @@ _PURE_CALL_REASONS = {
     "_pre_stop_report": "只投影已保存的 stop 前快照。",
     "state.side_results": "只建立 SideProgress 結果清單，不修改 state。",
     "state.journal.public_events": "只建立不含私有欄位的事件投影。",
-    "hashlib.sha256": "建立區域雜湊器，不讀寫外部狀態。",
     "hashlib._Hash.hexdigest": "只把已計算的區域雜湊器轉成文字。",
     "_text": "T6 純文字投影，不寫入共享狀態。",
     "_safe_type_name": "只讀取例外型別名稱並回傳受控字串。",
     "_exception_label": "只投影例外型別與受控原因碼，不寫入共享狀態。",
     "_identity_report": "只把已保存的 HarnessIdentity 投影為新字典。",
     "_harness_is_allowed": "只檢查已保存的 HarnessIdentity 欄位並回傳布林值。",
+    "_classify_frozen_violation": "依違規文字前綴投影固定錯誤碼，不修改任何狀態。",
     "_side_report": "只把已保存的 SideResult 投影為新字典。",
     "_jsonable": "遞迴建立 JSON 相容的新值，不改寫輸入物件。",
     "tree_stages": "只建立本地收尾函式與 tuple，不執行收尾或外部依賴。",
@@ -11543,6 +11554,45 @@ def test_r15_i9_return_observation_requires_one_redo():
         {"raised": injected}, injected, flags, [], {}, out_dir,
     )
     assert any(item.startswith("9:未補做") for item in violations), violations
+
+
+@_settrace_only
+def test_r15_i9_double_injection_keeps_outer_guard_redo_requirement(tmp_path, monkeypatch):
+    """雙注入由外層 guard 依 K／S 後的持久返回狀態恰好補做列冊一次。"""
+    target = _r15_record_outer_target(tmp_path, monkeypatch, "run.output_inventory")
+    handlers = [item for item in _baseexception_handlers()
+                if item["qualname"].endswith(".guard")
+                and item["text"].startswith("_record_interrupt(state, exc,")]
+    assert len(handlers) == 1, handlers
+    handler = handlers[0]
+    source_lines = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8").splitlines()
+    s_line = next(
+        number for number in range(handler["body"][0], handler["body"][1] + 1)
+        if "_emit_exception(state, point, exc" in source_lines[number - 1]
+    )
+    key_s = (handler["qualname"], s_line)
+    attempts = []
+    original = ab_runner._output_files
+
+    def counted(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.output_inventory":
+            attempts.append(context[3])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_output_files", counted)
+    (tmp_path / "double").mkdir()
+    scan, violations = _hscan_run(
+        tmp_path / "double", monkeypatch, "all-pass", handler, target, key_s=key_s,
+    )
+    assert scan.injected_s
+    assert attempts == [2], attempts
+    assert not any(item.startswith("9:") for item in violations), violations
+    report = json.loads((tmp_path / "double" / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] != "PASS"
+    assert {event["exception_type"] for event in report["events"] if event.get("exception_type")} >= {
+        "KeyboardInterrupt", "SystemExit",
+    }
 
 
 def _r15_record_outer_target(tmp_path, monkeypatch, point):

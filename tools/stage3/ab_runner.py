@@ -707,7 +707,7 @@ def run_ab(
     exit_done: set[str] = set()
     exit_reentries = 0
 
-    def secure_output() -> None:
+    def secure_output() -> bool:
         """預安全階段：建立並證明輸出目錄。由驅動迴圈呼叫；其中逸出的例外由驅動迴圈的外層保護處理。"""
         nonlocal output, report_path, chmod_error, output_secured
         try:
@@ -801,6 +801,7 @@ def run_ab(
                 raise first_interrupt
             cause = security_error or OSError("security metadata mismatch")
             raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(cause)}") from cause
+        return safe
 
     def main_flow() -> None:
         """主流程。逸出的例外由驅動迴圈以 run.unhandled 入冊後轉進共同出口。"""
@@ -1016,19 +1017,30 @@ def run_ab(
 
     # 共同出口（I3、§5 出口 C）。以下每一段 T6 自有運算都包在 guard 內：任何例外先入冊，
     # 再繼續下一段，不得跳過實例修補、附件列冊或報告。
-    def guard(point: str, function: Callable[[], None]) -> dict[str, Any] | None:
+    def guard(
+        point: str,
+        function: Callable[[], None],
+        *,
+        retry_if: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
         """共同出口沒有外層總捕捉：catch 內的入冊若再被 K／S 打斷，也先登記原物件再續行。"""
-        try:
-            function()
-        except BaseException as exc:  # noqa: BLE001 - 收尾段的 T6 自有運算在此入冊後續行
-            _record_interrupt(state, exc, point)
+        while True:
             try:
-                return _emit_exception(state, point, exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
-                                       general_stop="none", reason_use="run_only")
-            except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
-                _record_interrupt(state, nested, point)
-                return {"seq": None}
-        return None
+                function()
+            except BaseException as exc:  # noqa: BLE001 - 收尾段的 T6 自有運算在此入冊後續行
+                _record_interrupt(state, exc, point)
+                retry_interrupted = not isinstance(exc, Exception)
+                try:
+                    event = _emit_exception(state, point, exc, general_reason="HARNESS_SUITE_INFRA_ERROR",
+                                            general_stop="none", reason_use="run_only")
+                except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
+                    _record_interrupt(state, nested, point)
+                    event = {"seq": None}
+                    retry_interrupted = retry_interrupted or not isinstance(nested, Exception)
+                if retry_if is not None and retry_interrupted and retry_if():
+                    continue
+                return event
+            return None
 
     # _run_side 擁有 finally；run 持有的登記表是 T6 指令打斷該 finally 後的最後修補路徑。
     def repair_owned_sides() -> None:
@@ -1081,7 +1093,8 @@ def run_ab(
         ok = False
         value: Any = None
         event = None
-        for attempt in (1, 2):
+        first_attempt = inventory_outcome.get("attempts", 0) + 1
+        for attempt in range(first_attempt, 3):
             if inventory_outcome.get("returned"):
                 break
             inventory_outcome["attempted"] = True
@@ -1091,8 +1104,11 @@ def run_ab(
                 attempt=attempt,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
-            if ok or inventory_outcome.get("returned") or not isinstance(value, BaseException) \
-                    or isinstance(value, Exception):
+            if ok or inventory_outcome.get("returned"):
+                break
+            if not isinstance(value, BaseException) or isinstance(value, Exception):
+                # _call_dependency 已返回一般錯誤結果；這是已觀察到的終結結果，不因後續重入重做。
+                inventory_outcome["returned"] = True
                 break
         if not ok:
             if "value" not in inventory_outcome:
@@ -1144,51 +1160,71 @@ def run_ab(
 
     def finish_timestamp() -> str:
         finished["value"] = _timestamp(now)
+        finished["primary_value"] = finished["value"]
         finished["primary_returned"] = True
         return finished["value"]
 
     def fallback_timestamp() -> str:
         finished["value"] = jsonio.utc_now_iso()
+        finished["fallback_value"] = finished["value"]
         finished["fallback_returned"] = True
         return finished["value"]
 
     def record_finished_at() -> None:
-        if not finished.get("primary_returned") and finished.get("primary_attempts", 0) < 2:
-            finished["primary_attempts"] = finished.get("primary_attempts", 0) + 1
-            primary_attempt = finished["primary_attempts"]
-            ok, value, _event = _call_dependency(
-                state, "run.finished_at", finish_timestamp,
-                attempt=primary_attempt,
-                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-            )
-            if (not ok and not finished.get("primary_returned") and isinstance(value, BaseException)
-                    and not isinstance(value, Exception) and finished["primary_attempts"] < 2):
-                finished["primary_attempts"] += 1
-                primary_attempt = finished["primary_attempts"]
-                _call_dependency(
+        if (not finished.get("primary_returned") and not finished.get("primary_failed")
+                and finished.get("primary_attempts", 0) < 2):
+            first_attempt = finished.get("primary_attempts", 0) + 1
+            for primary_attempt in range(first_attempt, 3):
+                finished["primary_attempts"] = primary_attempt
+                ok = False
+                value: Any = None
+                _event = None
+                ok, value, _event = _call_dependency(
                     state, "run.finished_at", finish_timestamp,
                     attempt=primary_attempt,
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 )
-        if "value" not in finished and not finished.get("fallback_returned") \
-                and finished.get("fallback_attempts", 0) < 2:
-            finished["fallback_attempts"] = finished.get("fallback_attempts", 0) + 1
-            fallback_attempt = finished["fallback_attempts"]
-            ok, value, _event = _call_dependency(
-                state, "run.finished_at_fallback", fallback_timestamp,
-                attempt=fallback_attempt,
-                general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
-            )
-            if (not ok and not finished.get("fallback_returned") and isinstance(value, BaseException)
-                    and not isinstance(value, Exception) and finished["fallback_attempts"] < 2):
-                finished["fallback_attempts"] += 1
-                fallback_attempt = finished["fallback_attempts"]
-                _call_dependency(
+                if ok:
+                    break
+                if isinstance(value, Exception):
+                    finished["primary_failed"] = True
+                    break
+        if (not finished.get("primary_returned")
+                and (finished.get("primary_failed") or finished.get("primary_attempts", 0) >= 2)
+                and "primary_value" not in finished
+                and not finished.get("fallback_returned")
+                and not finished.get("fallback_failed")
+                and finished.get("fallback_attempts", 0) < 2):
+            first_attempt = finished.get("fallback_attempts", 0) + 1
+            for fallback_attempt in range(first_attempt, 3):
+                finished["fallback_attempts"] = fallback_attempt
+                ok = False
+                value = None
+                _event = None
+                ok, value, _event = _call_dependency(
                     state, "run.finished_at_fallback", fallback_timestamp,
                     attempt=fallback_attempt,
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 )
+                if ok:
+                    break
+                if isinstance(value, Exception):
+                    finished["fallback_failed"] = True
+                    break
         finished["sequence_complete"] = True
+
+    def finished_retry_pending() -> bool:
+        primary_pending = (not finished.get("primary_returned") and not finished.get("primary_failed")
+                           and finished.get("primary_attempts", 0) < 2)
+        fallback_pending = (
+            not finished.get("primary_returned")
+            and (finished.get("primary_failed") or finished.get("primary_attempts", 0) >= 2)
+            and "primary_value" not in finished
+            and not finished.get("fallback_returned")
+            and not finished.get("fallback_failed")
+            and finished.get("fallback_attempts", 0) < 2
+        )
+        return primary_pending or fallback_pending
 
 
 
@@ -1215,9 +1251,11 @@ def run_ab(
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 ))
             exit_done.add("round_results")
-        if "inventory_call" not in exit_done and not inventory_outcome.get("attempted"):
-            inventory_call_interrupt = guard("run.common_exit", call_inventory)
-            exit_done.add("inventory_call")
+        if not inventory_outcome.get("returned") and inventory_outcome.get("attempts", 0) < 2:
+            inventory_call_interrupt = guard(
+                "run.common_exit", call_inventory,
+                retry_if=lambda: not inventory_outcome.get("returned") and inventory_outcome.get("attempts", 0) < 2,
+            )
         if "inventory_call" not in exit_done:
             exit_done.add("inventory_call")
         if "inventory_record" not in exit_done and not inventory_recorded:
@@ -1241,7 +1279,7 @@ def run_ab(
             exit_done.add("inventory_incomplete")
         if "finished" not in exit_done:
             if not finished.get("sequence_complete"):
-                guard("run.common_exit", record_finished_at)
+                guard("run.common_exit", record_finished_at, retry_if=finished_retry_pending)
             finished_value = finished.get("value")
             finished_at = (finished_value if isinstance(finished_value, str) and finished_value else started_at)
             exit_done.add("finished")
@@ -2346,6 +2384,11 @@ def _build_report(
 
 def _side_report(manifest: AbManifest, result: SideResult, trees: Mapping[str, str]) -> dict[str, Any]:
     side = _side(manifest, result.label)
+    runtime_digest = ab_manifest.runtime_digest(side.manifest_doc)
+    cli_exe = os.path.realpath(str(side.cli_exe))
+    cli_sha256 = _file_digest(side.cli_exe)
+    daemon_exe = os.path.realpath(str(side.daemon_exe))
+    daemon_sha256 = _file_digest(side.daemon_exe)
     suite_doc = None
     daemon_status_version = None
     if result.suite is not None:
@@ -2364,13 +2407,13 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: Mapping[str, s
         "status": (result.suite.status if result.suite is not None
                    else "aborted" if result.abort_code is not None else "not_run"),
         "release_manifest_sha256": side.release_manifest.sha256,
-        "runtime_digest": ab_manifest.runtime_digest(side.manifest_doc),
+        "runtime_digest": runtime_digest,
         "bundle_tree_sha256": trees.get("bundle_tree_sha256"),
         "runtime_tree_sha256": trees.get("runtime_tree_sha256"),
-        "cli_exe": os.path.realpath(str(side.cli_exe)),
-        "cli_sha256": _file_digest(side.cli_exe),
-        "daemon_exe": os.path.realpath(str(side.daemon_exe)),
-        "daemon_sha256": _file_digest(side.daemon_exe),
+        "cli_exe": cli_exe,
+        "cli_sha256": cli_sha256,
+        "daemon_exe": daemon_exe,
+        "daemon_sha256": daemon_sha256,
         "bundle_version": side.manifest_doc.get("bundle_version"),
         "daemon_status_version": daemon_status_version,
         "suite": suite_doc,
