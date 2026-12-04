@@ -28,6 +28,7 @@ pub mod mcu_patterns;
 pub mod mono;
 pub mod op_runner;
 pub mod quiet_gate;
+mod line_quiet;
 pub mod recover;
 pub mod reprobe;
 pub mod rescue;
