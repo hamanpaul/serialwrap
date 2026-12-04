@@ -1878,6 +1878,7 @@ fn bc22_daily_assert_actor_vector(
         response_marker,
         expected,
         false,
+        false,
     );
 }
 
@@ -1895,6 +1896,7 @@ fn bc22_daily_assert_actor_vector_in_mode(
     response_marker: &str,
     expected: Bc22DailyExpected<'_>,
     background: bool,
+    audit_empty_evidence_and_mirror: bool,
 ) {
     let h = if background {
         ActorRig::new_with_hub(profile).ready_with_prompt(ready_prompt)
@@ -1917,6 +1919,11 @@ fn bc22_daily_assert_actor_vector_in_mode(
     if let Some(prefix) = line_prefix {
         h.inject_rx_reader_processed(prefix);
     }
+
+    if audit_empty_evidence_and_mirror {
+        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "命令前 E=∅");
+    }
+    let mirror_before = h.wal_mirror_bytes();
 
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, event_rx) = bounded(1);
@@ -1953,6 +1960,12 @@ fn bc22_daily_assert_actor_vector_in_mode(
     resume_tx.send(()).expect("釋放分類完成的 snapshot");
 
     let result = h.wait_done(&id);
+    if audit_empty_evidence_and_mirror {
+        let mut expected_mirror = mirror_before;
+        expected_mirror.extend_from_slice(format!("{command}\n").as_bytes());
+        expected_mirror.extend_from_slice(response);
+        assert_eq!(h.wal_mirror_bytes(), expected_mirror, "mirror 須精確保留 TX、RX，且不得加入 META");
+    }
     if background {
         assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
         bc22_daily_assert_background_capture(
@@ -3807,6 +3820,7 @@ fn bc22_daily_new_vector(row: u16) {
                     $marker,
                     $expected,
                     true,
+                    false,
                 );
             }
         }};
@@ -5371,6 +5385,7 @@ fn bc22_daily_row_123_prompt_shaped_output_is_preserved() {
                 Some(Bc22ExpectedMeta::exact_literal_proven()),
             ),
             background,
+            false,
         );
     }
 }
@@ -6823,7 +6838,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
 ///    第二段 `:/# ` 斷言提交前 0 META 與終態 `reasons=[regex_only, tx_boundary_echo_assumed]`）。
 fn bc22_daily_row_001_exact_vector() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
-    bc22_daily_assert_actor_vector(
+    bc22_daily_assert_actor_vector_in_mode(
         &profile,
         b"root@prplOS:/# ",
         false,
@@ -6843,6 +6858,8 @@ fn bc22_daily_row_001_exact_vector() {
             true,
             Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
         ),
+        false,
+        true,
     );
     bc22_daily_row_001_protected_companion(&profile);
 }
@@ -6978,11 +6995,11 @@ fn bc22_daily_row_001_protected_companion(profile: &str) {
     );
 }
 
-/// 列 002 的獨立精確向量（保留既有回歸測試本體不動）：
+/// 列 002 的獨立精確向量（既有回歸測試保留原刺激並補充出口斷言）：
 /// RP、前=A（不呼叫 `rx.clear()`，真實行首已知）、E=∅、無 echo `n+x+A` → `D("X")`、完整 tuple、E=∅、TX／RX WAL、READY。
 fn bc22_daily_row_002_exact_vector() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
-    bc22_daily_assert_actor_vector(
+    bc22_daily_assert_actor_vector_in_mode(
         &profile,
         b"root@prplOS:/# ",
         false,
@@ -7002,6 +7019,8 @@ fn bc22_daily_row_002_exact_vector() {
             true,
             Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
         ),
+        false,
+        true,
     );
 }
 
@@ -11576,6 +11595,11 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
     h.dev
         .on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
     h.rx.clear();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "002.01 命令前 E=∅");
+    let mirror_before = h.wal_mirror_bytes();
+    let rx_count = h.wal_all_rows().iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+        .count();
 
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
@@ -11618,6 +11642,12 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("P7_COM_OK"));
     assert_eq!(result["partial"], PyValue::Bool(false));
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "002.01 命令後 E=∅");
+    let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
+    assert_eq!(actual_rx, b"\r\nP7_COM_OK\r\nroot@prplOS:/# ", "002.01 WAL 原始 RX");
+    let mut expected_mirror = mirror_before;
+    expected_mirror.extend_from_slice(b"printf P7_COM_OK\n\r\nP7_COM_OK\r\nroot@prplOS:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "002.01 mirror 的 TX、RX 與格式");
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"printf P7_COM_OK\n",
@@ -12182,6 +12212,7 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     let h = ActorRig::new(&profile).ready();
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     let tx_count = h.wal_tx_payloads().len();
+    let mut expected_mirror = h.wal_mirror_bytes();
 
     let raw_plain = b"printf abc\r\nabcroot@t:/# ";
     let (ev1_rx, resume1_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
@@ -12196,6 +12227,8 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     bc22_assert_zero_decision_meta(&h, &plain, "i271_no_newline plain pre-commit");
     resume1_tx.send(()).expect("release plain");
     let plain_result = h.wait_done(&plain);
+    expected_mirror.extend_from_slice(b"printf abc\nprintf abc\r\nabcroot@t:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "026.06 第一筆命令後 mirror");
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf abc\n");
     assert_eq!(state_of(&h), "READY");
@@ -12230,6 +12263,8 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     bc22_assert_zero_decision_meta(&h, &nul, "i271_no_newline nul pre-commit");
     resume2_tx.send(()).expect("release nul");
     let nul_result = h.wait_done(&nul);
+    expected_mirror.extend_from_slice(b"cat /proc/device-tree/model\ncat /proc/device-tree/model\r\nmodel\\x00root@t:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "026.06 第二筆命令後 mirror");
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf abc\ncat /proc/device-tree/model\n");
     assert_eq!(state_of(&h), "READY");
