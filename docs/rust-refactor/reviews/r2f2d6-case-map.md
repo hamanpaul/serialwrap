@@ -179,3 +179,14 @@
 | reboot，prompt 回覆 | `done, partial=false, recovery_action=null`，READY，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_reboot_does_not_wait_for_q` |
 
 登入的原有初始 probe 會推進 FakeClock；上表比較的是最後 nonce 回覆送出至 READY，並非整個登入期間的時鐘不變。interactive 本來以 TX／lease 結算，不以收到回覆作為完成條件；測試在觀察終態前明確注入並確認 reader 處理回覆。
+
+### 審查 V051-9f88923-1：TX 邊界 echo 與期限中間候選
+
+不變式：TX 邊界可剝除的完整 echo 不得先被 prompt 字面裁切；候選分類與救援決策維持原規則。
+
+| echo 內 evidence 位置 | 時機 | 前置狀態／順序 | 精確預期 | 測試 |
+|---|---|---|---|---|
+| 中間 | D < Q | TX 前修剪；echo、輸出已發布 | error／`X`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | `bc22_review_echo_literal_deadline_matrix` 中間、deadline |
+| 尾端 | D < Q | TX 前修剪；echo、輸出已發布 | error／`X`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，尾端、deadline |
+| 中間 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，中間、reset |
+| 尾端 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，尾端、reset |

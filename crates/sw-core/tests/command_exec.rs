@@ -30716,3 +30716,52 @@ fn bc22_h4b2_timed_223(regex: &str, uncertain: bool) {
 #[test] fn bc22_h4b2_timed_223_ri() { bc22_h4b2_timed_223(BC22_DAILY_RI, true); }
 #[test] fn bc22_h4b2_timed_223_rs() { bc22_h4b2_timed_223(r".*[$#] $", false); }
 #[test] fn bc22_h4b2_timed_223_rt() { bc22_h4b2_timed_223(r"(?m)[>#]\s*$", false); }
+
+/// TX 前修剪時，期限中間候選不可先裁壞可由 TX 邊界剝除的 echo。
+#[test]
+fn bc22_review_echo_literal_deadline_matrix() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    for command in ["echo X # root@t:/# tail", "echo X # root@t:/# "] {
+        for reset in [false, true] {
+            let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+            h.inject_rx_reader_processed(&vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS]);
+            let before = h.rx.prompt_evidence_literal_for_test();
+            let tx_count = h.wal_tx_payloads().len();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+            let id = h.submit_with(command, |request| request.timeout_s = 0.05);
+            wait_tx(&h, format!("{command}\n").as_bytes());
+            h.inject_rx_reader_processed(format!("{command}\r\nX\r\n").as_bytes());
+            let start = h.clock.mono_ns();
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("首批靜置事件"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + 55_555_555 });
+            if reset {
+                h.clock.advance(Duration::from_millis(25));
+                h.inject_rx_reader_processed(b"Y\r\n");
+                assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("續印靜置事件"),
+                    LineQuietEvent::Armed { at_ns: start + 25_000_000, due_ns: start + 80_555_555 });
+                h.clock.advance(Duration::from_millis(25));
+            } else {
+                h.clock.advance(Duration::from_millis(50));
+            }
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類事件"),
+                LineQuietEvent::DeadlineClassified { at_ns: start + 50_000_000 });
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected("error", if reset { "X\nY" } else { "X" }, true,
+                Some("PROMPT_TIMEOUT"), Some("NONE"), None, Some("root@t:/# "), false, None);
+            let tx = wal_tx_bytes_since(&h, tx_count);
+            let after = h.rx.prompt_evidence_literal_for_test();
+            let state = state_of(&h);
+            bc22_assert_rows_exits(None, Some(&tx), Some(before.as_deref()), Some(after.as_deref()),
+                Some(&state), &id, Some(&result), &[], Bc22Expect {
+                    result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::NotClaimed("本案例驗證期限輸出與 echo 邊界"),
+                    capture: Bc22Claim::NotClaimed("line 不建立背景 capture"),
+                });
+        }
+    }
+}
