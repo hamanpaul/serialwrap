@@ -30221,7 +30221,7 @@ fn bc22_quiet_row_207() {
     h.send_control(ControlEvent::Tick);
     resume_tx.send(()).expect("釋放分類屏障");
     let result = h.wait_done(&id);
-    let expected = bc22_daily_expected("error", "X\nroot@t:/# [   12.3] eth0: link up", true,
+    let expected = bc22_daily_expected("error", "\nX\nroot@t:/# [   12.3] eth0: link up\n", true,
         Some("PROMPT_TIMEOUT"), Some("NONE"), None, Some(prompt), false, None);
     let observed_tx = wal_tx_bytes_since(&h, tx_count);
     let after = h.rx.prompt_evidence_literal_for_test();
