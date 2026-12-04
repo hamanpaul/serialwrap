@@ -30194,3 +30194,40 @@ fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &
 #[test] fn bc22_h4b2_timed_221() {
     bc22_h4b2_timed_row("221", BC22_DAILY_RI, true, b"printf X\r\nabcroot@t:/# [   12.3] eth0: link up\r\n", "abc[   12.3] eth0: link up", true);
 }
+
+/// 列 207：human job 全程在途，沒有自身 echo，期限分類不得採用中間候選。
+#[test]
+fn bc22_quiet_row_207() {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let guard = h.rx.begin_human_submit();
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n");
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途輸出已分類");
+    assert!(!matched, "human 在途時不得提早採用");
+    h.clock.advance(Duration::from_millis(200));
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("error", "X\nroot@t:/# [   12.3] eth0: link up", true,
+        Some("PROMPT_TIMEOUT"), Some("NONE"), None, Some(prompt), false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    drop(guard);
+}
