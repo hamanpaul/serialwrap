@@ -8389,6 +8389,8 @@ def test_r7_04_result_merge_interruption_still_writes_report_and_reraises(
 
 _SETTRACE_OK = sys.implementation.name == "cpython" and hasattr(sys, "settrace")
 _settrace_only = pytest.mark.skipif(not _SETTRACE_OK, reason="逐行注入需要 CPython 的 sys.settrace")
+_MONITORING_OK = sys.implementation.name == "cpython" and hasattr(sys, "monitoring")
+_monitoring_only = pytest.mark.skipif(not _MONITORING_OK, reason="需要 sys.monitoring（Python 3.12+）")
 _AB_RUNNER_CODE_FILE = ab_runner._EventJournal.create.__code__.co_filename
 
 
@@ -8459,6 +8461,23 @@ class _LineScan:
 
     def run(self, function):
         previous = sys.gettrace()
+        monitoring = getattr(sys, "monitoring", None)
+        tool_id = None
+        secure_code = None
+        if monitoring is not None:
+            tool_id = next((candidate for candidate in range(6)
+                            if monitoring.get_tool(candidate) is None), None)
+            if tool_id is not None:
+                secure_code = _nested_code(ab_runner.run_ab.__code__, ".secure_output")
+                monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
+
+                def observe_secure_return(code, _offset, value):
+                    if code is secure_code and value is True:
+                        self.secure_proven = True
+                        self.secure_output_returned = True
+
+                monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
+                monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
 
         def traced():
             sys.settrace(self._global)
@@ -8466,6 +8485,10 @@ class _LineScan:
                 return function()
             finally:
                 sys.settrace(previous)
+                if tool_id is not None:
+                    monitoring.set_local_events(tool_id, secure_code, 0)
+                    monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, None)
+                    monitoring.free_tool_id(tool_id)
 
         return contextvars.Context().run(traced)
 
@@ -8477,6 +8500,35 @@ def _scan_secured_at_injection(scan):
 
 def _line_text(lineno):
     return linecache.getline(_AB_RUNNER_CODE_FILE, lineno).strip()
+
+
+def _scan_return_redo_requirement(scan):
+    """辨認三組外層依賴呼叫前的中斷，供不變式 9 要求 attempt=2。"""
+    frame = scan.injection_frame
+    if frame is None:
+        return None
+    name = frame.f_code.co_qualname
+    text = _line_text(frame.f_lineno)
+    if name.endswith(".call_inventory") and text.startswith("ok, value, event = _call_dependency("):
+        outcome = frame.f_locals.get("inventory_outcome", {})
+        if outcome.get("attempts", 0) and not outcome.get("returned"):
+            return "run.output_inventory", None, None, 2
+    if name.endswith(".record_finished_at") and text.startswith("ok, value, _event = _call_dependency("):
+        finished = frame.f_locals.get("finished", {})
+        first, last = _code_span(frame.f_code)
+        occurrence = sum(1 for number in range(first, frame.f_lineno + 1)
+                         if number <= last and _line_text(number) == text)
+        if occurrence == 1 and finished.get("primary_attempts", 0) \
+                and not finished.get("primary_returned"):
+            return "run.finished_at", None, None, 2
+        if occurrence == 2 and finished.get("fallback_attempts", 0) \
+                and not finished.get("fallback_returned"):
+            return "run.finished_at_fallback", None, None, 2
+    if name.endswith(".stage_cleanup") and text.startswith("cleanup_ok, cleanup_value = dependency("):
+        progress = frame.f_locals.get("progress")
+        if progress is not None and progress.cleanup_attempts and not progress.cleanup_return_observed:
+            return "side.cleanup", progress.round, progress.label, 2
+    return None
 
 
 def _line_locator(qualname, lineno, span):
@@ -8784,7 +8836,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
     from tools.stage3 import dut_state, jsonio, reason_codes
 
     flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
-             "dependency_calls": [], "dependency_interrupts": [], "report_attempts": set()}
+             "dependency_calls": [], "dependency_interrupts": [], "report_attempts": set(),
+             "return_redos": []}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
     flags["release_poll_limit"] = math.ceil(env.m.release.timeout_s / env.m.release.poll_s) + 1
     captured = _capture_run_state(monkeypatch)
@@ -9076,6 +9129,12 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     if ((flags.get("secured_at_injection") or flags.get("secured_observed")) and report is None
             and len(flags.get("report_attempts", ())) < 2):
         violations.append("8:SECURED 後未嘗試報告")
+    for point, round_number, side_label, attempt in flags.get("return_redos", ()):
+        if not any(event.get("point") == point and event.get("round") == round_number
+                   and event.get("side") == side_label and event.get("attempt") == attempt
+                   and event.get("kind") in {"observation", "exception", "exception_backfill"}
+                   for event in events):
+            violations.append(f"9:未補做 {point} attempt={attempt}")
     over_limits = _dependency_limit_violations(flags)
     if over_limits:
         violations.extend(f"9:{point} 呼叫 {count} 次，上限 {limit} 次"
@@ -9144,6 +9203,9 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judg
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
             flags["secured_at_injection"] = _scan_secured_at_injection(scan)
+            redo = _scan_return_redo_requirement(scan)
+            if redo is not None:
+                flags["return_redos"].append(redo)
             context = ab_runner._EVENT_CONTEXT.get()
             if context is not None and context[2] == "run.report_backfill":
                 flags["report_attempts"].add(context[3])
@@ -10519,6 +10581,9 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         def on_inject():
             flags["fail_at_injection"] = flags["verified_fail"]
             flags["renamed_at_injection"] = flags["renamed"]
+            redo = _scan_return_redo_requirement(scan)
+            if redo is not None:
+                flags["return_redos"].append(redo)
 
         scan.on_inject = on_inject
         outcome = {}
@@ -10961,12 +11026,90 @@ _ALLOWED_SIDE_EFFECT_CHAINING = {
     ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)"):
         "R13-02；已知限制四；2026-12-04 編排者裁決維持不拆，與分號同行屬同一種規避手法，允許清單只有此處。",
 }
-_PURE_CALL_NAMES = {
-    "abs", "all", "any", "bool", "bytes", "dict", "enumerate", "float", "int", "isinstance",
-    "issubclass", "iter", "len", "list", "max", "min", "next", "range", "repr", "round", "set",
-    "sorted", "str", "sum", "tuple", "type", "zip", "get", "items", "S_ISDIR", "S_ISLNK", "S_IMODE",
-    "geteuid", "getattr", "fullmatch", "_identity_report", "_harness_is_allowed", "_side_report", "_jsonable",
-    "tree_stages", "_text",
+_PURE_CALL_REASONS = {
+    "abs": "builtin 數值絕對值，不改變輸入。",
+    "all": "builtin 只讀迭代值並回傳布林結果。",
+    "any": "builtin 只讀迭代值並回傳布林結果。",
+    "bool": "builtin 型別轉換，不改變輸入。",
+    "bytes": "builtin 建立不可變位元組值，不改變來源。",
+    "dict": "builtin 建立區域字典投影，不改變來源。",
+    "dict.fromkeys": "builtin 建立新字典，不改變來源 iterable。",
+    "enumerate": "builtin 建立區域列舉 iterator，不改變來源。",
+    "float": "builtin 數值轉換，不改變輸入。",
+    "int": "builtin 數值轉換，不改變輸入。",
+    "isinstance": "builtin 型別判斷，不改變輸入。",
+    "issubclass": "builtin 型別判斷，不改變輸入。",
+    "iter": "builtin 對 T6 內部清單／字典建立 iterator，不改變容器。",
+    "len": "builtin 讀取長度，不改變容器。",
+    "list": "builtin 建立區域清單投影，不改變來源 iterable。",
+    "map": "builtin 建立惰性轉換 iterator；T6 使用處只傳入純轉換函式。",
+    "max": "builtin 讀取 iterable 並選出最大值，不改變輸入。",
+    "min": "builtin 讀取 iterable 並選出最小值，不改變輸入。",
+    "next": "builtin 讀取 T6 區域 iterator 的下一項，不改變外部狀態。",
+    "range": "builtin 建立不可變數值序列 iterator。",
+    "repr": "builtin 對 T6 內部值產生表示字串，不改變輸入。",
+    "round": "builtin 數值轉換，不改變輸入。",
+    "set": "builtin 建立區域集合投影，不改變來源 iterable。",
+    "sorted": "builtin 建立排序後的新清單，不改變輸入；T6 key 函式均為純投影。",
+    "str": "builtin 對 T6 已受控值產生字串投影，不改變容器。",
+    "sum": "builtin 讀取數值 iterable 並回傳總和，不改變輸入。",
+    "tuple": "builtin 建立不可變 tuple 投影，不改變來源 iterable。",
+    "type": "builtin 讀取物件型別，不改變輸入。",
+    "zip": "builtin 建立區域配對 iterator，不改變來源。",
+    "getattr": "只讀取 T6 Runner／結果物件的協定欄位。",
+    "re.fullmatch": "正規表示式全字串比對，不改變輸入或全域狀態。",
+    "stat.S_ISDIR": "stat 模式位元判斷，不改變檔案系統。",
+    "stat.S_ISLNK": "stat 模式位元判斷，不改變檔案系統。",
+    "stat.S_IMODE": "stat 權限位元投影，不改變檔案系統。",
+    "os.geteuid": "讀取目前 effective uid，不改變行程狀態。",
+    "str.strip": "對不可變字串建立去空白後的新值。",
+    "bytes.decode": "對不可變 bytes 建立解碼後的新字串。",
+    "Path": "pathlib.Path 建立詞法路徑值，不讀寫檔案系統。",
+    "SideResult": "T6 dataclass 值建構，只建立回傳物件。",
+    "RoundResult": "T6 dataclass 值建構，只建立回傳物件。",
+    "AbRunResult": "T6 dataclass 值建構，只建立回傳物件。",
+    "hashlib.sha256": "建立區域雜湊器，不讀寫外部狀態。",
+    "platform.platform": "讀取平台識別並回傳字串，不修改行程狀態。",
+    "platform.machine": "讀取機器架構並回傳字串，不修改行程狀態。",
+    "_EventJournal.create": "建立新的區域事件 journal，不修改共享狀態。",
+    "_required_output_paths": "依已保存的 manifest 與結果投影所需附件路徑。",
+    "_suite_status": "只投影 SuiteRun 狀態字串。",
+    "_finding_kind": "依 backfill 布林值投影固定事件種類。",
+    "_relative_text": "只把路徑轉成輸出目錄相對文字。",
+    "_unique": "建立保序去重的新清單，不改寫輸入。",
+    "_decision_report": "只投影已保存判定為新字典。",
+    "_authorization_report": "只投影已保存授權資料為新字典。",
+    "_round_report": "只投影已保存 RoundResult 為新字典。",
+    "_build_report": "只組裝回傳報告字典，不寫入檔案或共享狀態。",
+    "_pre_stop_report": "只投影已保存的 stop 前快照。",
+    "state.side_results": "只建立 SideProgress 結果清單，不修改 state。",
+    "state.journal.public_events": "只建立不含私有欄位的事件投影。",
+    "hashlib.sha256": "建立區域雜湊器，不讀寫外部狀態。",
+    "hashlib._Hash.hexdigest": "只把已計算的區域雜湊器轉成文字。",
+    "_text": "T6 純文字投影，不寫入共享狀態。",
+    "_safe_type_name": "只讀取例外型別名稱並回傳受控字串。",
+    "_exception_label": "只投影例外型別與受控原因碼，不寫入共享狀態。",
+    "_identity_report": "只把已保存的 HarnessIdentity 投影為新字典。",
+    "_harness_is_allowed": "只檢查已保存的 HarnessIdentity 欄位並回傳布林值。",
+    "_side_report": "只把已保存的 SideResult 投影為新字典。",
+    "_jsonable": "遞迴建立 JSON 相容的新值，不改寫輸入物件。",
+    "tree_stages": "只建立本地收尾函式與 tuple，不執行收尾或外部依賴。",
+}
+_PURE_METHOD_REASONS = {
+    "get": "T6 在此以 dict／Mapping 讀取已保存欄位，不改寫 mapping。",
+    "items": "T6 在此以 dict／Mapping 讀取已保存鍵值，不改寫 mapping。",
+    "strip": "不可變字串的純文字投影。",
+    "partition": "不可變字串的純文字切分投影。",
+    "lower": "不可變字串的小寫投影。",
+    "upper": "不可變字串的大寫投影。",
+    "encode": "不可變字串的位元組投影。",
+    "hexdigest": "區域雜湊值的文字投影。",
+    "relative_to": "Path 的詞法相對路徑投影，不碰檔案系統。",
+    "as_posix": "Path 的詞法分隔符投影，不碰檔案系統。",
+    "splitlines": "不可變字串的行切分投影。",
+    "join": "建立字串，不修改輸入 iterable。",
+    "side_results": "只建立 SideProgress 結果清單，不修改 state。",
+    "public_events": "只建立不含私有欄位的事件投影。",
 }
 _MUTATING_METHOD_NAMES = {
     "add", "append", "clear", "extend", "insert", "pop", "remove", "setdefault", "update", "write",
@@ -10977,34 +11120,47 @@ _EXTERNAL_CALL_ROOTS = {
 
 
 def _side_effect_chaining_violations(tree, source):
-    """保守判定同一 BoolOp／容器／推導式是否含兩個具狀態呼叫。
+    """逐敘述計算完整運算式樹內的副作用操作數，不進入區塊子敘述或 lambda 本體。"""
+    owners = {}
 
-    具狀態呼叫包含已知 mutator、T6 登記／發送／依賴包裝函式、外部依賴，以及未列入純函式白名單的
-    其他呼叫；只有明確列出的純 builtin 視為純呼叫。只檢查 BoolOp、tuple/list/set 與各種推導式，
-    因此一般算術、比較與單一呼叫不會誤報。唯一允許項以函式名和敘述原文精確定位。
-    """
-    parents = {}
-    function_names = {}
-
-    def map_parents(node, parent=None, enclosing=None):
-        if parent is not None:
-            parents[node] = parent
+    def map_owners(node, enclosing=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            enclosing = node.name
-        if isinstance(node, (ast.BoolOp, ast.Tuple, ast.List, ast.Set, ast.ListComp, ast.SetComp,
-                             ast.DictComp, ast.GeneratorExp)):
-            function_names[node] = enclosing
+            owners[node] = enclosing
+            nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
+            for field, value in ast.iter_fields(node):
+                child_owner = nested if field == "body" else enclosing
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            map_owners(item, child_owner)
+                elif isinstance(value, ast.AST):
+                    map_owners(value, child_owner)
+            return
+        if isinstance(node, ast.ClassDef):
+            owners[node] = enclosing
+            nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
+            for field, value in ast.iter_fields(node):
+                child_owner = nested if field == "body" else enclosing
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            map_owners(item, child_owner)
+                elif isinstance(value, ast.AST):
+                    map_owners(value, child_owner)
+            return
+        if isinstance(node, ast.stmt):
+            owners[node] = enclosing
         for child in ast.iter_child_nodes(node):
-            map_parents(child, node, enclosing)
+            map_owners(child, enclosing)
 
-    map_parents(tree)
+    map_owners(tree)
 
     def dotted(node):
         if isinstance(node, ast.Name):
             return node.id
         if isinstance(node, ast.Attribute):
             prefix = dotted(node.value)
-            return f"{prefix}.{node.attr}" if prefix else ""
+            return f"{prefix}.{node.attr}" if prefix else ast.unparse(node)
         return ""
 
     def has_side_effect(call):
@@ -11015,24 +11171,45 @@ def _side_effect_chaining_violations(tree, source):
             return True
         if leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
             return True
-        return leaf not in _PURE_CALL_NAMES
+        if name in _PURE_CALL_REASONS:
+            return False
+        if "." in name and leaf in _PURE_METHOD_REASONS:
+            return False
+        return True
+
+    def statement_nodes(statement):
+        def visit(node, *, root=False):
+            if isinstance(node, ast.stmt) and not root:
+                return
+            yield node
+            if isinstance(node, ast.Lambda):
+                for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)]:
+                    yield from visit(default)
+                return
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child)
+
+        yield from visit(statement, root=True)
 
     violations = []
     allowed = []
-    compound_types = (ast.BoolOp, ast.Tuple, ast.List, ast.Set, ast.ListComp, ast.SetComp,
-                      ast.DictComp, ast.GeneratorExp)
-    for expression in (node for node in ast.walk(tree) if isinstance(node, compound_types)):
-        calls = [node for node in ast.walk(expression) if isinstance(node, ast.Call) and has_side_effect(node)]
-        if len(calls) < 2:
+    statements = (node for node in ast.walk(tree) if isinstance(node, ast.stmt))
+    for statement in statements:
+        operations = []
+        for node in statement_nodes(statement):
+            if isinstance(node, ast.Call) and has_side_effect(node):
+                operations.append(dotted(node.func))
+            elif isinstance(node, ast.NamedExpr):
+                operations.append("NamedExpr")
+        if len(operations) < 2:
             continue
-        text = " ".join((ast.get_source_segment(source, expression) or "").split())
-        owner = function_names.get(expression)
+        text = " ".join((ast.get_source_segment(source, statement) or "").split())
+        owner = owners.get(statement)
         key = (owner, text)
         if key in _ALLOWED_SIDE_EFFECT_CHAINING:
             allowed.append((key, _ALLOWED_SIDE_EFFECT_CHAINING[key]))
         else:
-            line = expression.lineno
-            violations.append((owner, line, text, [dotted(call.func) for call in calls]))
+            violations.append((owner, statement.lineno, text, operations))
     return violations, allowed
 
 
@@ -11047,7 +11224,7 @@ def test_r14_ab_runner_has_one_statement_per_line():
 
 
 def test_r14_no_side_effect_chaining_in_one_statement():
-    """拒絕 BoolOp、tuple/list/set 或推導式中的兩個具狀態呼叫；純 builtin 與純運算式不報違規。
+    """逐敘述檢查完整運算式樹；純函式白名單的每項理由記於 `_PURE_CALL_REASONS`。
 
     唯一例外為 run_ab 的原始 `_record_interrupt(...) or caught.append(exc)` 敘述；理由依
     R13-02、已知限制四及 2026-12-04 編排者裁決維持原寫法，允許清單只包含該函式名與原文。
@@ -11070,6 +11247,26 @@ def test_r14_no_side_effect_chaining_in_one_statement():
     pure_source = "def sample(x, values):\n    result = x + 1 < max(values, min(values))\n"
     pure_violations, pure_allowed = _side_effect_chaining_violations(ast.parse(pure_source), pure_source)
     assert not pure_violations and not pure_allowed, pure_violations
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "def sample(progress, dut_state, instance):\n"
+        "    progress.cleanup_returned = list(map(_text, dut_state.cleanup_instance("
+        "instance if setattr(progress, 'cleanup_entered', True) is None else instance)))\n",
+        "def sample():\n    f(g())\n",
+        "def sample(x):\n    result = x if a() else b()\n",
+        "def sample():\n    (y := h()) and k()\n",
+        "def sample():\n    with a(), b():\n        pass\n",
+    ],
+    ids=["terra-cleanup-argument-mutation", "nested-call-arguments", "if-expression",
+         "named-expression-and-boolop", "multiple-with-contexts"],
+)
+def test_r15_03_complete_statement_tree_rejects_required_negative_samples(sample):
+    """呼叫參數、IfExp、NamedExpr 與多個 with context 都屬同一敘述完整樹。"""
+    violations, allowed = _side_effect_chaining_violations(ast.parse(sample), sample)
+    assert violations and not allowed, (sample, violations, allowed)
 
 
 @_settrace_only
@@ -11330,3 +11527,254 @@ def test_r14_cleanup_partial_k_retries_and_records_violation(tmp_path, monkeypat
     assert any(event["kind"] == "exception" and event["exception_type"] == "KeyboardInterrupt"
                and event["attempt"] == 1 for event in events), events
     assert any(event["kind"] == "observation" and event["attempt"] == 2 for event in events), events
+
+
+def test_r15_i9_return_observation_requires_one_redo():
+    """I9 下限的反向敏感度：未觀察返回的已中斷呼叫必須有 attempt=2。"""
+    injected = KeyboardInterrupt("missing redo reverse sensitivity")
+    flags = {
+        "cleaned": [], "instances": [], "renamed_at_injection": True,
+        "secured_at_injection": False, "secured_observed": False,
+        "report_attempts": {1}, "dependency_calls": [],
+        "return_redos": [("run.output_inventory", None, None, 2)],
+    }
+    out_dir = Path("unused-r15-output")
+    violations = _scan_violations(
+        {"raised": injected}, injected, flags, [], {}, out_dir,
+    )
+    assert any(item.startswith("9:未補做") for item in violations), violations
+
+
+def _r15_record_outer_target(tmp_path, monkeypatch, point):
+    from tools.stage3 import ab_runner as runner_module
+
+    with monkeypatch.context() as patch:
+        env, _flags, _calls, _captured = _scan_prepare(tmp_path / "record", patch, "all-pass")
+        if point == "run.finished_at_fallback":
+            original = runner_module._timestamp
+
+            def force_fallback(now):
+                context = runner_module._EVENT_CONTEXT.get()
+                if context is not None and context[2] == "run.finished_at":
+                    raise RuntimeError("force finish timestamp fallback")
+                return original(now)
+
+            patch.setattr(runner_module, "_timestamp", force_fallback)
+        recording = _LineScan()
+        try:
+            recording.run(lambda: _run(tmp_path / "record", env))
+        except BaseException:
+            pass
+
+    wanted = {
+        "run.output_inventory": (".call_inventory", "ok, value, event = _call_dependency(", 1),
+        "run.finished_at": (".record_finished_at", "ok, value, _event = _call_dependency(", 1),
+        "run.finished_at_fallback": (".record_finished_at", "ok, value, _event = _call_dependency(", 2),
+        "side.cleanup": (".stage_cleanup", "cleanup_ok, cleanup_value = dependency(", 1),
+    }[point]
+    suffix, text, occurrence_wanted = wanted
+    matches = []
+    for key in recording.keys:
+        qualname, lineno, _scope = key
+        if not qualname.endswith(suffix) or _line_text(lineno) != text:
+            continue
+        root_code = (runner_module._run_side.__code__ if point == "side.cleanup"
+                     else runner_module.run_ab.__code__)
+        start, _end = _code_span(next(code for code in _all_codes(root_code)
+                                      if code.co_qualname == qualname))
+        occurrence = sum(1 for line in range(start, lineno + 1) if _line_text(line) == text)
+        if occurrence == occurrence_wanted:
+            matches.append(key)
+    assert matches, (point, recording.keys)
+    return matches[0]
+
+
+def _all_codes(root_code):
+    pending = [root_code]
+    while pending:
+        code = pending.pop()
+        yield code
+        pending.extend(value for value in code.co_consts if isinstance(value, type(root_code)))
+
+
+@_settrace_only
+@pytest.mark.parametrize("point", [
+    "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup",
+])
+@pytest.mark.parametrize("exception_kind", ["K", "S"], ids=["keyboard-interrupt", "system-exit"])
+def test_r15_01_outer_guard_interruption_retries_by_return_state(
+    tmp_path, monkeypatch, point, exception_kind,
+):
+    """三組外層呼叫敘述前的 K/S 都補做一次，attempt=2，且保留最早物件。"""
+    from tools.stage3 import dut_state, jsonio
+
+    target = _r15_record_outer_target(tmp_path, monkeypatch, point)
+    env, flags, calls, captured = _scan_prepare(tmp_path / "execute", monkeypatch, "all-pass")
+    if point == "run.finished_at_fallback":
+        original_timestamp = ab_runner._timestamp
+
+        def force_fallback(now):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == "run.finished_at":
+                raise RuntimeError("force finish timestamp fallback")
+            return original_timestamp(now)
+
+        monkeypatch.setattr(ab_runner, "_timestamp", force_fallback)
+
+    attempts = {"primary": [], "target": []}
+    if point == "run.output_inventory":
+        original = ab_runner._output_files
+
+        def counted(*args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == point:
+                attempts["target"].append(context[3])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(ab_runner, "_output_files", counted)
+    elif point == "run.finished_at":
+        original = ab_runner._timestamp
+
+        def counted(now):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == point:
+                attempts["target"].append(context[3])
+            return original(now)
+
+        monkeypatch.setattr(ab_runner, "_timestamp", counted)
+    elif point == "run.finished_at_fallback":
+        original_primary = ab_runner._timestamp
+
+        def counted_primary(now):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == "run.finished_at":
+                attempts["primary"].append(context[3])
+            return original_primary(now)
+
+        monkeypatch.setattr(ab_runner, "_timestamp", counted_primary)
+        original_fallback = jsonio.utc_now_iso
+
+        def counted_fallback(*args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == point:
+                attempts["target"].append(context[3])
+            return original_fallback(*args, **kwargs)
+
+        monkeypatch.setattr(jsonio, "utc_now_iso", counted_fallback)
+    else:
+        original = dut_state.cleanup_instance
+
+        def counted(instance, *args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] == point and context[1] == "A":
+                attempts["target"].append(context[3])
+            return original(instance, *args, **kwargs)
+
+        monkeypatch.setattr(dut_state, "cleanup_instance", counted)
+
+    injected = KeyboardInterrupt(f"R15 outer {point}") if exception_kind == "K" else SystemExit(23)
+    scan = _LineScan(target, injected)
+
+    def on_inject():
+        flags["fail_at_injection"] = flags["verified_fail"]
+        flags["renamed_at_injection"] = flags["renamed"]
+        flags["secured_at_injection"] = _scan_secured_at_injection(scan)
+        redo = _scan_return_redo_requirement(scan)
+        if redo is not None:
+            flags["return_redos"].append(redo)
+
+    scan.on_inject = on_inject
+    outcome = {}
+    try:
+        outcome["result"] = scan.run(lambda: _run(tmp_path / "execute", env))
+    except BaseException as exc:  # noqa: BLE001 - 必須重拋首個注入物件
+        outcome["raised"] = exc
+    _scan_remove_leaked_run_dirs(flags["instances"])
+    flags["secured_observed"] = scan.secure_proven
+
+    report_path = tmp_path / "execute" / "out" / "ab-report.json"
+    assert scan.injected, (point, target)
+    assert outcome.get("raised") is injected
+    expected_redo = (point, None, None, 2) if point.startswith("run.") else (point, 1, "A", 2)
+    assert flags["return_redos"] == [expected_redo]
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["verdict"] != "PASS"
+    assert any(event["exception_type"] == type(injected).__name__
+               and event["kind"] in {"exception", "exception_backfill"} for event in report["events"])
+    assert attempts["target"] == [2], (point, attempts)
+    assert len(attempts["target"]) <= 2
+    if point == "run.finished_at_fallback":
+        assert attempts["primary"] == [1], attempts
+    assert any(event["point"] == point and event["attempt"] == 2
+               and event["kind"] in {"observation", "exception"} for event in report["events"])
+    violations = _scan_violations(outcome, injected, flags, calls, captured, report_path.parent)
+    assert not any(item.startswith("9:") for item in violations), violations
+
+
+@_settrace_only
+@_monitoring_only
+def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_path, monkeypatch):
+    """K 在 chmod 前被 secure_output 接住；monitoring 仍觀察其後成立的安全證明。"""
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    record = _scan_record(record_dir, monkeypatch, "all-pass")
+    chmod_key = next(key for key in record.keys if key[0].endswith(".secure_output")
+                     and _line_text(key[1]) == "output.chmod(0o700)")
+    injected = KeyboardInterrupt("R15 before chmod")
+    observed = {}
+
+    def no_report_substitute(flags, _outcome, out_dir):
+        observed["secured"] = flags["secured_observed"]
+        flags["report_attempts"].clear()
+        (out_dir / "ab-report.json").unlink(missing_ok=True)
+
+    (tmp_path / "single").mkdir()
+    violations = _scan_inject(
+        tmp_path / "single", monkeypatch, "all-pass", chmod_key, injected,
+        before_judge=no_report_substitute,
+    )
+    assert observed.get("secured") is True
+    assert any(item.startswith("8:") for item in violations), violations
+
+
+@_settrace_only
+@_monitoring_only
+def test_r15_02_double_scan_keeps_independent_security_observer_after_last_injection(tmp_path, monkeypatch):
+    """雙注入入口即使第二次 S 停用 trace，仍保有獨立 SECURED 證據供 I8 判斷。"""
+    record_dir = tmp_path / "record"
+    record_dir.mkdir()
+    key_k = _r15_record_outer_target(record_dir, monkeypatch, "run.output_inventory")
+    handlers = [item for item in _baseexception_handlers()
+                if item["qualname"].endswith(".guard")]
+    assert handlers
+    handler = handlers[0]
+    (tmp_path / "entry").mkdir()
+    entry, _ = _hscan_run(tmp_path / "entry", monkeypatch, "all-pass", handler, key_k)
+    key_s = next(key for key in entry.window_keys
+                 if key[0] == handler["qualname"] and "_emit_exception(state, point, exc" in _line_text(key[1]))
+    observed = {}
+
+    def no_report_substitute(flags, _outcome, out_dir):
+        observed["secured"] = flags["secured_observed"]
+        flags["report_attempts"].clear()
+        (out_dir / "ab-report.json").unlink(missing_ok=True)
+
+    (tmp_path / "double").mkdir()
+    scan, violations = _hscan_run(
+        tmp_path / "double", monkeypatch, "all-pass", handler, key_k,
+        key_s=key_s, before_judge=no_report_substitute,
+    )
+    assert scan.injected_s
+    assert observed.get("secured") is True
+    assert any(item.startswith("8:") for item in violations), violations
+    assert not any(item.startswith("9:未補做") for item in violations), violations
+
+
+@_monitoring_only
+def test_r15_02_monitoring_observer_captures_secure_output_return(tmp_path):
+    """PY_RETURN 是與 settrace 獨立的安全證明觀察事件。"""
+    env = _env(tmp_path)
+    scan = _LineScan()
+    scan.run(lambda: _run(tmp_path, env))
+    assert scan.secure_proven
