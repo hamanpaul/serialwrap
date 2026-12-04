@@ -408,13 +408,13 @@ fn run_i294_shipped_prefix_case(
         h.rx.watermark(),
         &["echo PREFIX", "PREFIX", prompt],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some(prompt)),
-            evidence_after: Some(prompt),
-            command_tx: b"echo HUMAN\necho PREFIX\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho PREFIX\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -542,13 +542,13 @@ Device.DNS.Diagnostics.HostName => 1";
         h.rx.watermark(),
         &[command, "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"obuspa -c get Device.DNS.Diagnostics.\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"obuspa -c get Device.DNS.Diagnostics.\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -623,13 +623,13 @@ fn run_i262_unanchored_arrow_output(co_packed: bool) {
         h.rx.watermark(),
         &[command, output, "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"obuspa -c get Device.DNS.Diagnostics.DNSServer\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"obuspa -c get Device.DNS.Diagnostics.DNSServer\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -908,13 +908,13 @@ fn bc22_identity_fragment_case(echo: bool) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &running_expected,
+            result: Bc22Claim::Exact(&running_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf BC22_IDENTITY\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_IDENTITY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -963,13 +963,13 @@ fn bc22_identity_fragment_case(echo: bool) {
         h.rx.watermark(),
         &[command, "BC22_IDENTITY", "root@prplOS:/# "],
         Bc22Expect {
-            result: &done_expected,
+            result: Bc22Claim::Exact(&done_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf BC22_IDENTITY\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: done_expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_IDENTITY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(done_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -1133,13 +1133,13 @@ fn bc22_prefix_known_suffix_precedes_line_start() {
         h.rx.watermark(),
         &[command, prompt, "diagnostic"],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some(prompt)),
-            evidence_after: Some(prompt),
-            command_tx: b"printf BC22_SUFFIX_NUL\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf BC22_SUFFIX_NUL\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -1632,13 +1632,13 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/new# ")),
-            evidence_after: None,
-            command_tx: b"printf X\n",
-            rescue_tx: rescue,
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(rescue),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -1724,13 +1724,13 @@ fn bc22_prefix_no_candidate_preserves_recovery() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"\x03",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b"\x03"),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -2042,24 +2042,6 @@ struct Bc22DailyExpected<'a> {
     meta: Option<Bc22ExpectedMeta<'a>>,
 }
 
-const BC22_RESULT_NOT_CLAIMED: &str = "__BC22_RESULT_NOT_CLAIMED__";
-
-#[allow(dead_code)]
-const fn bc22_result_not_claimed(reason: &'static str) -> Bc22DailyExpected<'static> {
-    Bc22DailyExpected {
-        status: BC22_RESULT_NOT_CLAIMED,
-        stdout: reason,
-        partial: false,
-        error_code: None,
-        recovery_action: None,
-        result_tail_error: None,
-        evidence: None,
-        matched: false,
-        rescue: b"",
-        meta: None,
-    }
-}
-
 /// 每個出口都必須明確填入預期，或說明為何不在本向量宣稱。
 #[derive(Clone, Copy)]
 enum Bc22Claim<T> {
@@ -2068,70 +2050,136 @@ enum Bc22Claim<T> {
 }
 
 struct Bc22Expect<'a> {
-    result: &'a Bc22DailyExpected<'a>,
+    result: Bc22Claim<&'a Bc22DailyExpected<'a>>,
     evidence_before: Bc22Claim<Option<&'a str>>,
-    evidence_after: Option<&'a str>,
-    command_tx: &'a [u8],
-    rescue_tx: &'a [u8],
-    session: &'a str,
-    meta: Option<Bc22ExpectedMeta<'a>>,
+    evidence_after: Bc22Claim<Option<&'a str>>,
+    command_tx: Bc22Claim<&'a [u8]>,
+    rescue_tx: Bc22Claim<&'a [u8]>,
+    session: Bc22Claim<&'a str>,
+    meta: Bc22Claim<Option<Bc22ExpectedMeta<'a>>>,
     capture: Bc22Claim<&'a str>,
 }
 
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 fn bc22_assert_rows_exits(
-    wal_rows: &[PyDict],
-    tx_bytes_since: &[u8],
-    evidence_before: Option<&str>,
-    evidence_after: Option<&str>,
-    session_state: &str,
+    wal_rows: Option<&[PyDict]>,
+    tx_bytes_since: Option<&[u8]>,
+    evidence_before: Option<Option<&str>>,
+    evidence_after: Option<Option<&str>>,
+    session_state: Option<&str>,
     cmd_id: &str,
     result: Option<&PyDict>,
     forbidden: &[&str],
     expected: Bc22Expect<'_>,
 ) {
-    let tuple = expected.result;
-    if tuple.status == BC22_RESULT_NOT_CLAIMED {
-        assert!(!tuple.stdout.trim().is_empty(), "不宣稱 result 須附理由");
-    } else {
-        let result = result.expect("宣稱 result 時必須傳入 command.get 紀錄");
-        assert_eq!(result["status"], PyValue::from(tuple.status));
-        assert_eq!(result["stdout"], PyValue::from(tuple.stdout));
-        assert_eq!(result["partial"], PyValue::Bool(tuple.partial));
-        assert_eq!(
-            result["error_code"],
-            tuple.error_code.map_or(PyValue::Null, PyValue::from)
-        );
-        assert_eq!(
-            result["recovery_action"],
-            tuple.recovery_action.map_or(PyValue::Null, PyValue::from)
-        );
+    match expected.result {
+        Bc22Claim::Exact(tuple) => {
+            let result = result.expect("宣稱 result 時必須傳入 command.get 紀錄");
+            assert_eq!(result["status"], PyValue::from(tuple.status));
+            assert_eq!(result["stdout"], PyValue::from(tuple.stdout));
+            assert_eq!(result["partial"], PyValue::Bool(tuple.partial));
+            assert_eq!(
+                result["error_code"],
+                tuple.error_code.map_or(PyValue::Null, PyValue::from)
+            );
+            assert_eq!(
+                result["recovery_action"],
+                tuple.recovery_action.map_or(PyValue::Null, PyValue::from)
+            );
+        }
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱 result 須附理由");
+        }
     }
     match expected.evidence_before {
-        Bc22Claim::Exact(value) => assert_eq!(evidence_before, value, "命令前 E"),
-        Bc22Claim::NotClaimed(reason) => assert!(!reason.trim().is_empty(), "不宣稱須附理由"),
+        Bc22Claim::Exact(value) => assert_eq!(
+            evidence_before.expect("宣稱命令前 E 時必須傳入實際觀測"),
+            value,
+            "命令前 E"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(
+                evidence_before.is_none(),
+                "不宣稱命令前 E 時不得傳入實際觀測"
+            );
+        }
     }
-    assert_eq!(evidence_after, expected.evidence_after, "命令後 E");
-    assert_eq!(
-        tx_bytes_since,
-        [expected.command_tx, expected.rescue_tx].concat().as_slice(),
-        "完整 TX 與救援 TX"
-    );
-    assert_eq!(session_state, expected.session, "session 狀態");
-    if !cmd_id.is_empty() {
-        bc22_assert_cmd_decision_meta_in_rows(wal_rows, cmd_id, expected.meta, forbidden, "BC-22 出口");
-    } else {
-        assert!(expected.meta.is_none(), "無 cmd_id 時預期 META 必為 None");
-        let count = wal_rows
-            .iter()
-            .filter(|row| {
-                row.get("dir").and_then(PyValue::as_str) == Some("META")
-                    && row.get("meta").and_then(|v| v.get("event")).and_then(PyValue::as_str)
-                        == Some("command_prompt_decision")
-            })
-            .count();
-        assert_eq!(count, 0, "無 agent 命令時不得寫入 command_prompt_decision META");
+    match expected.evidence_after {
+        Bc22Claim::Exact(value) => assert_eq!(
+            evidence_after.expect("宣稱命令後 E 時必須傳入實際觀測"),
+            value,
+            "命令後 E"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(
+                evidence_after.is_none(),
+                "不宣稱命令後 E 時不得傳入實際觀測"
+            );
+        }
+    }
+    match (expected.command_tx, expected.rescue_tx) {
+        (Bc22Claim::Exact(cmd_tx), Bc22Claim::Exact(rescue_tx)) => assert_eq!(
+            tx_bytes_since.expect("宣稱 TX 時必須傳入實際 TX 觀測"),
+            [cmd_tx, rescue_tx].concat().as_slice(),
+            "完整 TX 與救援 TX"
+        ),
+        (Bc22Claim::NotClaimed(cmd_reason), Bc22Claim::NotClaimed(rescue_reason)) => {
+            assert!(
+                !cmd_reason.trim().is_empty() && !rescue_reason.trim().is_empty(),
+                "不宣稱 TX 須附理由"
+            );
+            assert!(tx_bytes_since.is_none(), "不宣稱 TX 時不得傳入實際觀測");
+        }
+        _ => panic!("command_tx 與 rescue_tx 必須同時宣稱或同時不宣稱"),
+    }
+    match expected.session {
+        Bc22Claim::Exact(value) => assert_eq!(
+            session_state.expect("宣稱 session 狀態時必須傳入實際觀測"),
+            value,
+            "session 狀態"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(session_state.is_none(), "不宣稱 session 時不得傳入實際觀測");
+        }
+    }
+    match expected.meta {
+        Bc22Claim::Exact(expected_meta) => {
+            let wal_rows = wal_rows.expect("宣稱 META 時必須傳入實際 WAL rows");
+            if !cmd_id.is_empty() {
+                bc22_assert_cmd_decision_meta_in_rows(
+                    wal_rows,
+                    cmd_id,
+                    expected_meta,
+                    forbidden,
+                    "BC-22 出口",
+                );
+            } else {
+                assert!(expected_meta.is_none(), "無 cmd_id 時預期 META 必為 None");
+                let count = wal_rows
+                    .iter()
+                    .filter(|row| {
+                        row.get("dir").and_then(PyValue::as_str) == Some("META")
+                            && row
+                                .get("meta")
+                                .and_then(|v| v.get("event"))
+                                .and_then(PyValue::as_str)
+                                == Some("command_prompt_decision")
+                    })
+                    .count();
+                assert_eq!(
+                    count, 0,
+                    "無 agent 命令時不得寫入 command_prompt_decision META"
+                );
+            }
+        }
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(wal_rows.is_none(), "不宣稱 META 時不得傳入實際 WAL rows");
+        }
     }
     if let Bc22Claim::NotClaimed(reason) = expected.capture {
         assert!(!reason.trim().is_empty(), "不宣稱須附理由");
@@ -2151,15 +2199,16 @@ fn bc22_assert_exits(
     expected: Bc22Expect<'_>,
 ) {
     let capture = expected.capture;
-    let tail_err = (expected.result.status != BC22_RESULT_NOT_CLAIMED)
-        .then_some(expected.result.result_tail_error)
-        .flatten();
+    let tail_err = match expected.result {
+        Bc22Claim::Exact(tuple) => tuple.result_tail_error,
+        Bc22Claim::NotClaimed(_) => None,
+    };
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(h, tx_count),
-        evidence_before,
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(h, tx_count)),
+        Some(evidence_before),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(h)),
         cmd_id,
         Some(result),
         forbidden,
@@ -2398,13 +2447,13 @@ fn bc22_daily_assert_actor_vector_in_mode(
         rx_watermark,
         &forbidden_tokens,
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(expected_evidence_before),
-            evidence_after: expected.evidence,
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: expected.rescue,
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(expected.evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(expected.rescue),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: if background {
                 Bc22Claim::Exact(&expected_capture)
             } else {
@@ -2648,13 +2697,13 @@ fn bc22_daily_shipped_prefix_protected_companion() {
             h.rx.watermark(),
             &["printf abc", prompt],
             Bc22Expect {
-                result: &plain_expected,
+                result: Bc22Claim::Exact(&plain_expected),
                 evidence_before: Bc22Claim::Exact(Some(prompt)),
-                evidence_after: Some(prompt),
-                command_tx: b"printf abc\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: plain_expected.meta,
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf abc\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(plain_expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -2744,13 +2793,13 @@ fn bc22_daily_shipped_prefix_protected_companion() {
             h.rx.watermark(),
             &["cat model", "model", prompt, "\\u0000"],
             Bc22Expect {
-                result: &nul_expected,
+                result: Bc22Claim::Exact(&nul_expected),
                 evidence_before: Bc22Claim::Exact(Some(prompt)),
-                evidence_after: Some(prompt),
-                command_tx: b"printf abc\ncat model\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: nul_expected.meta,
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf abc\ncat model\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(nul_expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -2885,13 +2934,13 @@ fn bc22_daily_row_031_exact_trimmed_output() {
         h.rx.watermark(),
         &[command, "TAIL", "root@prplOS:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf TRIMMED_TAIL\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf TRIMMED_TAIL\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -3016,13 +3065,13 @@ fn bc22_daily_row_044_trim_boundary_cases() {
             h.rx.watermark(),
             &[command, "OUT", "root@t:/different# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf R3_TRIM\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R3_TRIM\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -3713,13 +3762,13 @@ fn bc22_daily_row_035_prompt_shaped_output_commits_first() {
         h.rx.watermark(),
         &["printf X", "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf X\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -3782,13 +3831,13 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             rx_watermark,
             &["root@t:/# "],
             Bc22Expect {
-                result: &sh_expected,
+                result: Bc22Claim::Exact(&sh_expected),
                 evidence_before: Bc22Claim::Exact(Some("BCM>")),
-                evidence_after: Some("BCM>"),
-                command_tx: b"sh\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: sh_expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("BCM>")),
+                command_tx: Bc22Claim::Exact(b"sh\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(sh_expected.meta),
                 capture: if background {
                     Bc22Claim::Exact("sh\nroot@t:/# ")
                 } else {
@@ -3826,13 +3875,13 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             rx_watermark,
             &["root@t:/# "],
             Bc22Expect {
-                result: &true_expected,
+                result: Bc22Claim::Exact(&true_expected),
                 evidence_before: Bc22Claim::Exact(Some("BCM>")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"sh\ntrue\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: true_expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"sh\ntrue\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(true_expected.meta),
                 capture: if background {
                     Bc22Claim::Exact("true\nroot@t:/# ")
                 } else {
@@ -3910,13 +3959,13 @@ fn bc22_daily_row_051_command_like_output_after_echo() {
             h.rx.watermark(),
             &["printf X", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -4080,13 +4129,13 @@ fn bc22_daily_row_016_split_arrow_value_times_out() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf X\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4201,13 +4250,13 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
         h.rx.watermark(),
         &["printf before", "before root@t:/# "],
         Bc22Expect {
-            result: &before_expected,
+            result: Bc22Claim::Exact(&before_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf before\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: before_expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf before\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(before_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4246,13 +4295,13 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
         h.rx.watermark(),
         &["printf after", "after", "root@t:/# "],
         Bc22Expect {
-            result: &after_expected,
+            result: Bc22Claim::Exact(&after_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf before\nprintf after\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: after_expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf before\nprintf after\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(after_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4298,13 +4347,13 @@ fn bc22_daily_row_098_099_natural_sequence() {
         h.rx.watermark(),
         &["cd /new", "root@t:/new# "],
         Bc22Expect {
-            result: &cd_expected,
+            result: Bc22Claim::Exact(&cd_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"cd /new\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: cd_expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(cd_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4337,13 +4386,13 @@ fn bc22_daily_row_098_099_natural_sequence() {
         h.rx.watermark(),
         &["root@t:/new# "],
         Bc22Expect {
-            result: &pwd_expected,
+            result: Bc22Claim::Exact(&pwd_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"cd /new\npwd\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: pwd_expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"cd /new\npwd\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(pwd_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4911,13 +4960,13 @@ fn bc22_daily_row_033() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf BC22_DAILY_EMPTY_MATCH\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_EMPTY_MATCH\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -4929,27 +4978,26 @@ fn bc22_daily_row_033() {
         actual_rx,
         b"printf BC22_DAILY_EMPTY_MATCH\r\nOUT\r\n^C\r\nroot@t:/# "
     );
-    let not_claimed_033_02 = bc22_result_not_claimed(
-        "033.02 純分類器單元測試於 command_completion.rs 驗證，無 agent command RPC",
-    );
     bc22_assert_rows_exits(
-        &[],
-        b"",
         None,
         None,
-        "N/A",
+        None,
+        None,
+        None,
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_033_02,
-            evidence_before: Bc22Claim::NotClaimed("純分類器單元測試無 RxShared"),
-            evidence_after: None,
-            command_tx: b"",
-            rescue_tx: b"",
-            session: "N/A",
-            meta: None,
-            capture: Bc22Claim::NotClaimed("純分類器單元測試無 background capture"),
+            result: Bc22Claim::NotClaimed(
+                "033.02 純分類器單元測試於 command_completion.rs 驗證，無 agent command RPC",
+            ),
+            evidence_before: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／RxShared 出口"),
+            evidence_after: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／RxShared 出口"),
+            command_tx: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／TX 出口"),
+            rescue_tx: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／TX 出口"),
+            session: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／session 出口"),
+            meta: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／WAL META 出口"),
+            capture: Bc22Claim::NotClaimed("純分類器單元測試，無 background capture 出口"),
         },
     );
 }
@@ -5009,13 +5057,13 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
         h.rx.watermark(),
         &["echo P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"echo P7_COM_OK\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"echo P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -5073,13 +5121,13 @@ fn bc22_daily_console_idle_does_not_create_human_signal() {
         h.rx.watermark(),
         &["echo IDLE_CONSOLE", "IDLE_CONSOLE", "root@t:/new# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo IDLE_CONSOLE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo IDLE_CONSOLE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -5209,13 +5257,13 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(evidence),
-            evidence_after: evidence,
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -5397,13 +5445,13 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
         h.rx.watermark(),
         &[command, "AFTER", new_prompt],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf AFTER_BARRIER\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf AFTER_BARRIER\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -5503,13 +5551,13 @@ fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo OUTER_DEADLINE\n",
-            rescue_tx: &rescue_bytes,
-            session: "ATTACHED",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo OUTER_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(&rescue_bytes),
+            session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -5565,13 +5613,13 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &running_expected,
+                result: Bc22Claim::Exact(&running_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("中途 running 階段子例尚無終態 capture"),
             },
         );
@@ -5595,13 +5643,13 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &running_expected,
+                result: Bc22Claim::Exact(&running_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("中途 running 階段子例尚無終態 capture"),
             },
         );
@@ -5637,13 +5685,13 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             last_rx_watermark,
             &["printf X", "X", "root@prplOS:/# "],
             Bc22Expect {
-                result: &done_expected,
+                result: Bc22Claim::Exact(&done_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: done_expected.meta,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(done_expected.meta),
                 capture: if background {
                     Bc22Claim::Exact("printf X\nX\nroot@prplOS:/# ")
                 } else {
@@ -5771,13 +5819,13 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
                 rx_watermark,
                 &["X", "root@t:/new# "],
                 Bc22Expect {
-                    result: &expected,
+                    result: Bc22Claim::Exact(&expected),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: command_tx.as_bytes(),
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: expected.meta,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected.meta),
                     capture: if background {
                         Bc22Claim::Exact(expected_capture)
                     } else {
@@ -5861,13 +5909,13 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
             rx_watermark,
             &[first, second, third, "X", "root@t:/new# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: if background {
                     Bc22Claim::Exact(&expected_capture)
                 } else {
@@ -5933,13 +5981,13 @@ fn bc22_daily_row_134_recover_ready_evidence_is_usable() {
         h.rx.watermark(),
         &["printf X", "X", "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf X\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6024,13 +6072,13 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
         h.rx.watermark(),
         &["printf X", "X", "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf X\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6085,22 +6133,22 @@ fn bc22_daily_row_136_profile_change_rejects_old_evidence() {
         .flatten()
         .collect();
     bc22_assert_rows_exits(
-        &manager.wal_rows(),
-        &tx_bytes,
-        evidence_before.as_deref(),
-        rx.prompt_evidence_literal_for_test().as_deref(),
-        manager.state_of("COM0").as_deref().unwrap_or(""),
+        Some(&manager.wal_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
         &id,
         Some(&result),
         &["show", "OK", "BCM>"],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("BCM>")),
-            evidence_after: Some("BCM>"),
-            command_tx: b"show\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("BCM>")),
+            command_tx: Bc22Claim::Exact(b"show\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6140,22 +6188,22 @@ fn bc22_daily_row_137_old_profile_prompt_uses_recovery() {
         .flatten()
         .collect();
     bc22_assert_rows_exits(
-        &manager.wal_rows(),
-        &tx_bytes,
-        evidence_before.as_deref(),
-        rx.prompt_evidence_literal_for_test().as_deref(),
-        manager.state_of("COM0").as_deref().unwrap_or(""),
+        Some(&manager.wal_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
         &id,
         Some(&result),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("BCM>")),
-            evidence_after: Some("BCM>"),
-            command_tx: b"enter-cli\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("BCM>")),
+            command_tx: Bc22Claim::Exact(b"enter-cli\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6213,13 +6261,13 @@ fn bc22_daily_row_116_recovery_without_regex_candidate() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"enter-cli\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"enter-cli\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6314,13 +6362,13 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             late_rx_watermark,
             &["printf X", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: if background {
                     Bc22Claim::Exact("printf X\nroot@t:/# \nMORE\nroot@t:/# ")
                 } else {
@@ -6437,13 +6485,13 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             last_rx_watermark,
             &["printf BC22_DAILY_ARROW", "Device.X => ", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf BC22_DAILY_ARROW\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_ARROW\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: if background {
                     Bc22Claim::Exact("printf BC22_DAILY_ARROW\nDevice.X => \nroot@t:/# ")
                 } else {
@@ -6524,13 +6572,13 @@ fn bc22_daily_row_018_greedy_arrow_prompt_shaped_value() {
         h.rx.watermark(),
         &[command, prompt_shaped],
         Bc22Expect {
-            result: &expected_18a,
+            result: Bc22Claim::Exact(&expected_18a),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_18a.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_18a.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6628,13 +6676,13 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf X\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6685,13 +6733,13 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &running_expected,
+            result: Bc22Claim::Exact(&running_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf BC22_DAILY_PATH\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_PATH\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6741,13 +6789,13 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
         h.rx.watermark(),
         &["printf BC22_DAILY_PATH", "/ # "],
         Bc22Expect {
-            result: &done_expected,
+            result: Bc22Claim::Exact(&done_expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf BC22_DAILY_PATH\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: done_expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_PATH\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(done_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -6829,13 +6877,13 @@ fn bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout() {
         h.rx.watermark(),
         &[command, prompt],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some(prompt)),
-            evidence_after: Some(prompt),
-            command_tx: b"printf X\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -7124,13 +7172,13 @@ fn bc22_daily_row_056_exact_vectors() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: expected_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(expected_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -7143,27 +7191,26 @@ fn bc22_daily_row_056_exact_vectors() {
 
 fn bc22_daily_row_057_long_rx_snapshot() {
     for _sub in 1..=15 {
-        let not_claimed_057 = bc22_result_not_claimed(
-            "057.01..15 純 evaluator/search 單元測試於 command_completion.rs 驗證，無 agent command RPC",
-        );
         bc22_assert_rows_exits(
-            &[],
-            b"",
             None,
             None,
-            "N/A",
+            None,
+            None,
+            None,
             "",
             None,
             &[],
             Bc22Expect {
-                result: &not_claimed_057,
-                evidence_before: Bc22Claim::NotClaimed("純 evaluator/search 單元測試無 RxShared"),
-                evidence_after: None,
-                command_tx: b"",
-                rescue_tx: b"",
-                session: "N/A",
-                meta: None,
-                capture: Bc22Claim::NotClaimed("純 evaluator/search 單元測試無 background capture"),
+                result: Bc22Claim::NotClaimed(
+                    "057.01..15 純 evaluator/search 單元測試於 command_completion.rs 驗證，無 agent command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／WAL META 出口"),
+                capture: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 background capture 出口"),
             },
         );
     }
@@ -7258,13 +7305,13 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         h.rx.watermark(),
         &["root@t:/# ", "printf BC22_DAILY_HUMAN_THEN_ECHO", "X"],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf BC22_DAILY_HUMAN_THEN_ECHO\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_HUMAN_THEN_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -7350,13 +7397,13 @@ fn bc22_daily_background_row(row: u16) {
         rx_watermark,
         &[command, response_marker],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(expected_evidence),
-            evidence_after: expected_evidence,
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(expected_evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::Exact(expected_capture),
         },
     );
@@ -7425,13 +7472,13 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
         rx_watermark,
         &["echo BACKGROUND", "BACKGROUND", "root@t:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo HUMAN\necho BACKGROUND\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho BACKGROUND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::Exact("echo BACKGROUND\nBACKGROUND\nroot@t:/# "),
         },
     );
@@ -7525,13 +7572,13 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
         rx_watermark,
         &["root@t:/# ", "echo BACKGROUND", "BACKGROUND"],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo HUMAN\necho BACKGROUND\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho BACKGROUND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::Exact("root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# "),
         },
     );
@@ -7615,13 +7662,13 @@ fn bc22_daily_stale_rx_row_144() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf BC22_DAILY_STALE_RX\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_STALE_RX\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -7695,13 +7742,13 @@ fn bc22_daily_stale_human_row_145() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf BC22_DAILY_HUMAN_STALE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_HUMAN_STALE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -7854,13 +7901,13 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
         bc22_assert_exits(
             &h, &id, &result, evidence_before.as_deref(), tx_count, h.rx.watermark(), &[],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8007,13 +8054,13 @@ fn bc22_daily_row_001_protected_companion(profile: &str) {
         h.rx.watermark(),
         &["printf P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf P7_COM_OK\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -8155,13 +8202,13 @@ fn bc22_daily_row_012_exact_vectors() {
             h.rx.watermark(),
             &[command, prompt, suffix_payload],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some(prompt)),
-                evidence_after: Some(prompt),
-                command_tx: b"printf BC22_STALE_SUFFIX\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf BC22_STALE_SUFFIX\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8237,13 +8284,13 @@ Device.DNS.Diagnostics.HostName => 1";
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.HostName => 1", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8313,13 +8360,13 @@ Device.DNS.Diagnostics.HostName => 1";
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.DNSServer => 8", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8390,13 +8437,13 @@ Device.DNS.Diagnostics.HostName => 1";
             h.rx.watermark(),
             &[command, output, "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8451,13 +8498,13 @@ Device.DNS.Diagnostics.HostName => 1";
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.HostName => a# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8612,13 +8659,13 @@ fn bc22_daily_row_041_exact_vectors() {
             h.rx.watermark(),
             &[command, "candidate root@new:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -8670,13 +8717,13 @@ fn bc22_daily_row_045_exact_vector() {
         h.rx.watermark(),
         &["cd /new", "root@new:/# ", "root@t:/# "],
         Bc22Expect {
-            result: &cd_expected,
+            result: Bc22Claim::Exact(&cd_expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@new:/# "),
-            command_tx: b"cd /new\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: cd_expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@new:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(cd_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -8709,13 +8756,13 @@ fn bc22_daily_row_045_exact_vector() {
         h.rx.watermark(),
         &["printf abc", "root@new:/# ", "root@t:/# "],
         Bc22Expect {
-            result: &inline_expected,
+            result: Bc22Claim::Exact(&inline_expected),
             evidence_before: Bc22Claim::Exact(Some("root@new:/# ")),
-            evidence_after: Some("root@new:/# "),
-            command_tx: b"cd /new\nprintf abc\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: inline_expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@new:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\nprintf abc\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(inline_expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -8824,13 +8871,13 @@ fn bc22_daily_row_046_exact_sequences() {
                 h.rx.watermark(),
                 &[command, stdout, "root@t:/# "],
                 Bc22Expect {
-                    result: &step_expected,
+                    result: Bc22Claim::Exact(&step_expected),
                     evidence_before: Bc22Claim::Exact(expected_before),
-                    evidence_after: expected_evidence,
-                    command_tx: command_tx.as_bytes(),
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: step_expected.meta,
+                    evidence_after: Bc22Claim::Exact(expected_evidence),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(step_expected.meta),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -8899,13 +8946,13 @@ fn bc22_daily_row_047_exact_vectors() {
                 h.rx.watermark(),
                 &[command.as_str(), stdout.as_str(), "root@t:/# "],
                 Bc22Expect {
-                    result: &step_expected,
+                    result: Bc22Claim::Exact(&step_expected),
                     evidence_before: Bc22Claim::Exact(if index == 0 { None } else { Some("root@t:/# ") }),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: command_tx.as_bytes(),
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: step_expected.meta,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(step_expected.meta),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -8964,13 +9011,13 @@ fn bc22_daily_row_048_exact_vectors() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf R3_HUMAN_PREFIX\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R3_HUMAN_PREFIX\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9045,13 +9092,13 @@ fn bc22_daily_row_048_exact_vectors() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &first_expected,
+                result: Bc22Claim::Exact(&first_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf R4_GUARDED\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R4_GUARDED\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9095,13 +9142,13 @@ fn bc22_daily_row_048_exact_vectors() {
             h.rx.watermark(),
             &["printf R4_AFTER", "AFTER", "root@t:/# "],
             Bc22Expect {
-                result: &second_expected,
+                result: Bc22Claim::Exact(&second_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf R4_GUARDED\necho R4_HUMAN\nprintf R4_AFTER\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: second_expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R4_GUARDED\necho R4_HUMAN\nprintf R4_AFTER\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(second_expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9222,13 +9269,13 @@ fn bc22_daily_row_052_exact_vectors() {
             h.rx.watermark(),
             &["printf NO_ECHO", "NO_ECHO", "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf NO_ECHO\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf NO_ECHO\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9284,13 +9331,13 @@ fn bc22_daily_row_052_exact_vectors() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"echo HUMAN\nprintf AGENT\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo HUMAN\nprintf AGENT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9370,13 +9417,13 @@ fn bc22_daily_row_055_exact_vectors() {
             h.rx.watermark(),
             &[&command, "root@t:/# "],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: expected_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(expected_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -9439,13 +9486,13 @@ fn bc22_daily_row_097_relearn_evidence() {
         h.rx.watermark(),
         &["/tmp # "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: Some("/tmp # "),
-            command_tx: b"true\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("/tmp # ")),
+            command_tx: Bc22Claim::Exact(b"true\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -9503,13 +9550,13 @@ fn bc22_daily_row_108_relearn_evidence() {
         h.rx.watermark(),
         &["root@t:/new# "],
         Bc22Expect {
-            result: &expected,
+            result: Bc22Claim::Exact(&expected),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/new# "),
-            command_tx: b"pwd\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/new# ")),
+            command_tx: Bc22Claim::Exact(b"pwd\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -9758,13 +9805,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             rx_watermark,
             &["root@t:/new# ", "root@t:/# ", "cd /new"],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"cd /new\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: if is_bg {
                     Bc22Claim::Exact("cd /new\nroot@t:/new# ")
                 } else {
@@ -9857,13 +9904,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             h.rx.watermark(),
             &["root@t:/new# ", "cd /new"],
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"cd /new\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10010,13 +10057,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             h.rx.watermark(),
             forbidden_substrings,
             Bc22Expect {
-                result: &expected,
+                result: Bc22Claim::Exact(&expected),
                 evidence_before: Bc22Claim::Exact(evidence_before.as_deref()),
-                evidence_after: expected_evidence_after,
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected.meta,
+                evidence_after: Bc22Claim::Exact(expected_evidence_after),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10295,13 +10342,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             h.rx.watermark(),
             &["echo DONE_CMD", "DONE_MARK", "root@t:/# "],
             Bc22Expect {
-                result: &expected_cr,
+                result: Bc22Claim::Exact(&expected_cr),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"echo DONE_CMD\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo DONE_CMD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10359,13 +10406,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             h.rx.watermark(),
             &["echo RB_CMD", "root@t:/# "],
             Bc22Expect {
-                result: &expected_rb,
+                result: Bc22Claim::Exact(&expected_rb),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"echo RB_CMD\n",
-                rescue_tx: b"",
-                session: &rb_session,
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo RB_CMD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact(&rb_session),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10420,13 +10467,13 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             hp.rx.watermark(),
             &["U-Boot", "=> "],
             Bc22Expect {
-                result: &expected_pt,
+                result: Bc22Claim::Exact(&expected_pt),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"version\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"version\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10479,13 +10526,13 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
             h.rx.watermark(),
             &["model", "OK", "root@t:/# ", "printf X", "\\u0000", "\\u001b"],
             Bc22Expect {
-                result: &expected_147_01,
+                result: Bc22Claim::Exact(&expected_147_01),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf X\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_147_01.meta,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_147_01.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10593,13 +10640,13 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
             h.rx.watermark(),
             &["TOP_SECRET_BODY", "echo ", "root@t:/# ", secret],
             Bc22Expect {
-                result: &expected_147_02,
+                result: Bc22Claim::Exact(&expected_147_02),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"echo TOP_SECRET_BODY\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_147_02.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo TOP_SECRET_BODY\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_147_02.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10752,13 +10799,13 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &first_expected,
+                result: Bc22Claim::Exact(&first_expected),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: None,
-                command_tx: b"cd /new\n",
-                rescue_tx: first_rescue,
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(first_rescue),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10791,13 +10838,13 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             h.rx.watermark(),
             &["printf AFTER", "AFTER", "root@t:/new# "],
             Bc22Expect {
-                result: &second_expected,
+                result: Bc22Claim::Exact(&second_expected),
                 evidence_before: Bc22Claim::Exact(None),
-                evidence_after: None,
-                command_tx: b"printf AFTER\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: second_expected.meta,
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf AFTER\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(second_expected.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10891,13 +10938,13 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             h.rx.watermark(),
             &[prompt, "diagnostic", "printf STALE_ONCE"],
             Bc22Expect {
-                result: &expected_148a,
+                result: Bc22Claim::Exact(&expected_148a),
                 evidence_before: Bc22Claim::Exact(Some(prompt)),
-                evidence_after: Some(prompt),
-                command_tx: b"printf STALE_ONCE\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_148a.meta,
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf STALE_ONCE\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_148a.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -10991,13 +11038,13 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_148b,
+                result: Bc22Claim::Exact(&expected_148b),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf R144\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R144\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -11062,13 +11109,13 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_148c,
+                result: Bc22Claim::Exact(&expected_148c),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf R145\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R145\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -11110,13 +11157,13 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             h.rx.watermark(),
             &["cd /new", "root@t:/new# "],
             Bc22Expect {
-                result: &expected_149_01,
+                result: Bc22Claim::Exact(&expected_149_01),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"cd /new\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_149_01.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_149_01.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -11192,13 +11239,13 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_149_02,
+                result: Bc22Claim::Exact(&expected_149_02),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"cd /new\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -11264,13 +11311,13 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_149_03,
+                result: Bc22Claim::Exact(&expected_149_03),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"cd /new\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -11383,22 +11430,22 @@ fn bc22_daily_row_150_cross_rotation_and_paged_reconstruction() {
         Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
     );
     bc22_assert_rows_exits(
-        &combined_rows,
-        &tx_bytes,
-        Some("root@t:/# "),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&combined_rows),
+        Some(&tx_bytes),
+        Some(Some("root@t:/# ")),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         &id,
         Some(&res),
         &["cd /new", "PART2", "root@t:/new# "],
         Bc22Expect {
-            result: &expected_150,
+            result: Bc22Claim::Exact(&expected_150),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"cd /new\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_150.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_150.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -11443,27 +11490,28 @@ fn bc22_daily_row_150_cross_rotation_and_paged_reconstruction() {
         "150.01: mirror 不得含 command_prompt_decision"
     );
     for _sub in 2..=6 {
-        let not_claimed_150 = bc22_result_not_claimed(
-            "150.02..06 WalWriter/op_runner/command_completion/Python 契約白箱測試無 ActorRig command RPC",
-        );
         bc22_assert_rows_exits(
-            &[],
-            b"",
             None,
             None,
-            "N/A",
+            None,
+            None,
+            None,
             "",
             None,
             &[],
             Bc22Expect {
-                result: &not_claimed_150,
-                evidence_before: Bc22Claim::NotClaimed("白箱與契約測試無 ActorRig RxShared"),
-                evidence_after: None,
-                command_tx: b"",
-                rescue_tx: b"",
-                session: "N/A",
-                meta: None,
-                capture: Bc22Claim::NotClaimed("白箱與契約測試無 background capture"),
+                result: Bc22Claim::NotClaimed(
+                    "150.02..06 WalWriter/op_runner/command_completion/Python 契約白箱測試無 ActorRig command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed(
+                    "白箱與契約單元測試於原測試檔逐欄驗證 META／schema／座標，無 ActorRig WAL 出口",
+                ),
+                capture: Bc22Claim::NotClaimed("白箱與契約單元測試，無 background capture 出口"),
             },
         );
     }
@@ -12062,7 +12110,6 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         true,
         expected_meta_037,
     );
-    let protection_037 = bc22_result_not_claimed("037.04 舊保護節點不斷言後續命令完成 tuple");
     if asserts != I294R1Asserts::ProtectionOnly {
         // 設計 r2f2d4 §3.9 A 表（列 37）：READY 曾拒絕某字面不構成後續新命令的黑名單；
         // 後續命令當筆完成，改前為 running→error／PROMPT_TIMEOUT／partial／NONE。
@@ -12089,16 +12136,16 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         &["printf EVIDENCE", rejected_literal],
         Bc22Expect {
             result: if asserts == I294R1Asserts::ProtectionOnly {
-                &protection_037
+                Bc22Claim::NotClaimed("037.04 舊保護節點不斷言後續命令完成 tuple")
             } else {
-                &exact_037
+                Bc22Claim::Exact(&exact_037)
             },
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf EVIDENCE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_meta_037,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf EVIDENCE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_meta_037),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -12368,13 +12415,13 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
         h.rx.watermark(),
         &["NO ECHO", prompt],
         Bc22Expect {
-            result: &expected_023_05,
+            result: Bc22Claim::Exact(&expected_023_05),
             evidence_before: Bc22Claim::Exact(Some(prompt)),
-            evidence_after: Some(prompt),
-            command_tx: b"printf R2_READY\nprintf R2_ECHO\nprintf R2_NO_ECHO\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_023_05.meta,
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf R2_READY\nprintf R2_ECHO\nprintf R2_NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_023_05.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -13074,22 +13121,22 @@ fn bc22_daily_row_049_exact_outcomes() {
                 meta: None,
             };
             bc22_assert_rows_exits(
-                &wal_rows,
-                &tx,
-                None,
-                evidence_after.as_deref(),
-                &state,
+                Some(&wal_rows),
+                Some(&tx),
+                Some(None),
+                Some(evidence_after.as_deref()),
+                Some(&state),
                 &second_id,
                 Some(&result),
                 &[],
                 Bc22Expect {
-                    result: &expected_049,
+                    result: Bc22Claim::Exact(&expected_049),
                     evidence_before: Bc22Claim::Exact(None),
-                    evidence_after: None,
-                    command_tx: b"printf R3_STALE\n",
-                    rescue_tx: rescue,
-                    session: expected_state,
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(None),
+                    command_tx: Bc22Claim::Exact(b"printf R3_STALE\n"),
+                    rescue_tx: Bc22Claim::Exact(rescue),
+                    session: Bc22Claim::Exact(expected_state),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -13534,13 +13581,13 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
         h.rx.watermark(),
         &["P7_COM_OK", "root@prplOS:/# "],
         Bc22Expect {
-            result: &expected_002_01,
+            result: Bc22Claim::Exact(&expected_002_01),
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf P7_COM_OK\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_002_01.meta,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_002_01.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -13907,7 +13954,6 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
         true,
         expected_meta_040,
     );
-    let protection_040 = bc22_result_not_claimed("040.04 舊保護節點不斷言第二筆完成 tuple");
     if asserts != I294R1Asserts::ProtectionOnly {
         // 設計 r2f2d4 §3.9 A 表（列 40）：proposal 被 barrier 撤銷不構成後續新命令的黑名單；
         // 第二筆當筆完成，改前為 running→error／PROMPT_TIMEOUT。
@@ -13926,16 +13972,16 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
         &["printf AFTER_BARRIER", "AFTER", "root@new:/# "],
         Bc22Expect {
             result: if asserts == I294R1Asserts::ProtectionOnly {
-                &protection_040
+                Bc22Claim::NotClaimed("040.04 舊保護節點不斷言第二筆完成 tuple")
             } else {
-                &exact_040
+                Bc22Claim::Exact(&exact_040)
             },
             evidence_before: Bc22Claim::Exact(None),
-            evidence_after: None,
-            command_tx: b"printf AFTER_BARRIER\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_meta_040,
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf AFTER_BARRIER\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_meta_040),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -14166,13 +14212,13 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         h.rx.watermark(),
         &["printf abc", "root@t:/# "],
         Bc22Expect {
-            result: &plain_expected_026,
+            result: Bc22Claim::Exact(&plain_expected_026),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf abc\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: plain_expected_026.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf abc\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(plain_expected_026.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -14224,13 +14270,13 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         h.rx.watermark(),
         &["cat /proc/device-tree/model", "root@t:/# ", "\\u0000"],
         Bc22Expect {
-            result: &nul_expected_026,
+            result: Bc22Claim::Exact(&nul_expected_026),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf abc\ncat /proc/device-tree/model\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: nul_expected_026.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf abc\ncat /proc/device-tree/model\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(nul_expected_026.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -14574,13 +14620,13 @@ fn i294_human_prompt_before_agent_echo_does_not_complete() {
         h.rx.watermark(),
         &["root@t:/# ", "echo AGENT", "AGENT"],
         Bc22Expect {
-            result: &expected_006_02,
+            result: Bc22Claim::Exact(&expected_006_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo HUMAN\necho AGENT\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_006_02.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho AGENT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_006_02.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -14987,13 +15033,13 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
         h.rx.watermark(),
         &["echo PRE_DEADLINE", "PRE_DEADLINE", "root@t:/# "],
         Bc22Expect {
-            result: &expected_058_02,
+            result: Bc22Claim::Exact(&expected_058_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo PRE_DEADLINE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_058_02.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo PRE_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_058_02.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15052,13 +15098,13 @@ fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_059,
+            result: Bc22Claim::Exact(&expected_059),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo LATE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo LATE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15161,13 +15207,13 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_061_01,
+            result: Bc22Claim::Exact(&expected_061_01),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf NO_ECHO\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15225,13 +15271,13 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_061_02,
+            result: Bc22Claim::Exact(&expected_061_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo DEADLINE_RX\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo DEADLINE_RX\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15308,13 +15354,13 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
                 h.rx.watermark(),
                 &[],
                 Bc22Expect {
-                    result: &expected_062_none,
+                    result: Bc22Claim::Exact(&expected_062_none),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"echo FIRST_WAIT\n",
-                    rescue_tx: b"\x03",
-                    session: "READY",
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo FIRST_WAIT\n"),
+                    rescue_tx: Bc22Claim::Exact(b"\x03"),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -15344,13 +15390,13 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
                 h.rx.watermark(),
                 &[],
                 Bc22Expect {
-                    result: &expected_062_human,
+                    result: Bc22Claim::Exact(&expected_062_human),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"echo FIRST_WAIT\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo FIRST_WAIT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -15417,13 +15463,13 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_062_07,
+            result: Bc22Claim::Exact(&expected_062_07),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf NO_OUTPUT\n",
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf NO_OUTPUT\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15499,13 +15545,13 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_062_08,
+                result: Bc22Claim::Exact(&expected_062_08),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"printf HUMAN_PENDING\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf HUMAN_PENDING\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -15682,13 +15728,13 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_063,
+            result: Bc22Claim::Exact(&expected_063),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf R9_SILENCE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_SILENCE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -15966,13 +16012,13 @@ fn i294_r10_run_silence_submit_race(
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_067,
+            result: Bc22Claim::Exact(&expected_067),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: &expected_tx,
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(&expected_tx),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -16217,13 +16263,13 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_068,
+            result: Bc22Claim::Exact(&expected_068),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"\x03echo HUMAN\n",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03echo HUMAN\n"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -16294,22 +16340,22 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
         None,
     );
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &command_and_recovery_tx,
-        Some("root@t:/# "),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&command_and_recovery_tx),
+        Some(Some("root@t:/# ")),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         &id,
         Some(&result),
         &[],
         Bc22Expect {
-            result: &expected_075_01,
+            result: Bc22Claim::Exact(&expected_075_01),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"cat\n",
-            rescue_tx: b"",
-            session: "ATTACHED",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -16476,13 +16522,13 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_075_02,
+            result: Bc22Claim::Exact(&expected_075_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"cat\n",
-            rescue_tx: b"\x04echo AFTER_FIRST_KEY\n",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x04echo AFTER_FIRST_KEY\n"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -16639,25 +16685,23 @@ fn i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full() {
         .recv_timeout(Duration::from_secs(5))
         .expect("writer blocker 已收斂");
     h.wait_for("pump job 在容量恢復後送出", |rig| wal_tx_has(rig, b"P"));
-    let not_claimed_074_01 =
-        bc22_result_not_claimed("074.01 無 agent command RPC，直接斷言 timeout human tuple");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        Some("root@t:/# "),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(Some("root@t:/# ")),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_074_01,
+            result: Bc22Claim::NotClaimed("074.01 無 agent command RPC，直接斷言 timeout human tuple"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"P",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"P"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -16763,13 +16807,13 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_074,
+            result: Bc22Claim::Exact(&expected_074),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -17116,26 +17160,26 @@ fn i294_r11_run_timeout_case(
         None,
     );
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &tx_bytes,
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         &id,
         Some(&result),
         &[],
         Bc22Expect {
-            result: &expected_069,
+            result: Bc22Claim::Exact(&expected_069),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: match human_state {
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(match human_state {
                 I294R11HumanState::FenceRejectedBeforeReport => b"\nprintf R11_HUMAN\n",
                 I294R11HumanState::QueuedAtDecision => b"\nprintf R11_HUMAN\n\necho HUMAN\n",
                 I294R11HumanState::RegisteredBeforeDecision => b"\nprintf R11_HUMAN\necho HUMAN\n",
-            },
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            }),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -17308,13 +17352,13 @@ fn i294_r12_run_pump_timeout_case(
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_070,
+            result: Bc22Claim::Exact(&expected_070),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -17434,25 +17478,23 @@ fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
         starts_before + 1,
         "writer enqueue 成功後才記錄 submit 起點"
     );
-    let not_claimed_071_01 =
-        bc22_result_not_claimed("071.01 無 agent command RPC，僅驗證 HumanTx guard 建立");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_071_01,
+            result: Bc22Claim::NotClaimed("071.01 無 agent command RPC，僅驗證 HumanTx guard 建立"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo HUMAN\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -17560,13 +17602,13 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_071_02,
+            result: Bc22Claim::Exact(&expected_071_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -17832,22 +17874,22 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                         None,
                     );
                     bc22_assert_rows_exits(
-                        &op_rows,
-                        &wal_tx_bytes_since(&h, tx_count),
-                        Some("root@t:/# "),
-                        h.rx.prompt_evidence_literal_for_test().as_deref(),
-                        "READY",
+                        Some(&op_rows),
+                        Some(&wal_tx_bytes_since(&h, tx_count)),
+                        Some(Some("root@t:/# ")),
+                        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                        Some("READY"),
                         &cmd_id_check,
                         Some(&synthetic_result),
                         &[],
                         Bc22Expect {
-                            result: &expected_071_effect,
+                            result: Bc22Claim::Exact(&expected_071_effect),
                             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                            evidence_after: Some("root@t:/# "),
-                            command_tx: command_tx.as_bytes(),
-                            rescue_tx: b"",
-                            session: "READY",
-                            meta: None,
+                            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                            rescue_tx: Bc22Claim::Exact(b""),
+                            session: Bc22Claim::Exact("READY"),
+                            meta: Bc22Claim::Exact(None),
                             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                         },
                     );
@@ -17985,13 +18027,13 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_072,
+            result: Bc22Claim::Exact(&expected_072),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: command_tx.as_bytes(),
-            rescue_tx: b"\x03",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18072,25 +18114,23 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
     h.wait_for("human 回放的 writer report 已收斂", |rig| {
         rig.rx.human_in_flight_for_test() == 0
     });
-    let not_claimed_073_01 =
-        bc22_result_not_claimed("073.01 無 agent command RPC，OpFinished 回放 human TX=Q");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_073_01,
+            result: Bc22Claim::NotClaimed("073.01 無 agent command RPC，OpFinished 回放 human TX=Q"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"Q",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Q"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -18144,25 +18184,23 @@ fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
     h.wait_for("human 回放的 writer report 已收斂", |rig| {
         rig.rx.human_in_flight_for_test() == 0
     });
-    let not_claimed_073_02 =
-        bc22_result_not_claimed("073.02 無 agent command RPC，InteractiveOpen lazy refresh 回放 human TX=Q");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_073_02,
+            result: Bc22Claim::NotClaimed("073.02 無 agent command RPC，InteractiveOpen lazy refresh 回放 human TX=Q"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"Q",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Q"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -18213,25 +18251,23 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
             bc22_assert_zero_decision_meta(&h, cmd_id, "i294_r14_actor_guards_submit_execute_time_lease_replay");
         }
     }
-    let not_claimed_073_03 =
-        bc22_result_not_claimed("073.03 Submit execute-time lease refresh 回放 human TX=Q");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_073_03,
+            result: Bc22Claim::NotClaimed("073.03 Submit execute-time lease refresh 回放 human TX=Q"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"Qecho R14_SUBMIT\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Qecho R14_SUBMIT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -18315,13 +18351,13 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_064,
+            result: Bc22Claim::Exact(&expected_064),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf R9_DEADLINE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18418,13 +18454,13 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_065,
+            result: Bc22Claim::Exact(&expected_065),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf R9_STALE\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_STALE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18511,13 +18547,13 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
         h.rx.watermark(),
         &["echo x", changed_prompt.as_str()],
         Bc22Expect {
-            result: &expected_066,
+            result: Bc22Claim::Exact(&expected_066),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some(&changed_prompt),
-            command_tx: b"echo x\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_066.meta,
+            evidence_after: Bc22Claim::Exact(Some(&changed_prompt)),
+            command_tx: Bc22Claim::Exact(b"echo x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_066.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18568,13 +18604,13 @@ fn i294_completion_before_deadline_still_completes() {
         h.rx.watermark(),
         &["echo ON_TIME", "ON_TIME", "root@t:/# "],
         Bc22Expect {
-            result: &expected_058_01,
+            result: Bc22Claim::Exact(&expected_058_01),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo ON_TIME\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_058_01.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo ON_TIME\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_058_01.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18639,13 +18675,13 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
         h.rx.watermark(),
         &["echo SECOND", "SECOND", "root@t:/# "],
         Bc22Expect {
-            result: &expected_076,
+            result: Bc22Claim::Exact(&expected_076),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo FIRST\necho HUMAN\necho SECOND\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_076.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo FIRST\necho HUMAN\necho SECOND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_076.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18743,13 +18779,13 @@ fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
         h.rx.watermark(),
         &["printf x", "root@t:/# "],
         Bc22Expect {
-            result: &expected_078_01,
+            result: Bc22Claim::Exact(&expected_078_01),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf x\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_078_01.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_078_01.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18795,13 +18831,13 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
         h.rx.watermark(),
         &["printf x", "root@t:/# "],
         Bc22Expect {
-            result: &expected_078_02,
+            result: Bc22Claim::Exact(&expected_078_02),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"printf x\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_078_02.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_078_02.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -18857,13 +18893,13 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_079,
+            result: Bc22Claim::Exact(&expected_079),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo HUMAN\nprintf x\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\nprintf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -19013,13 +19049,13 @@ fn bc22_daily_row_053_exact_outcomes() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &first_expected_053,
+                result: Bc22Claim::Exact(&first_expected_053),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"echo AGENT\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo AGENT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -19049,13 +19085,13 @@ fn bc22_daily_row_053_exact_outcomes() {
                 h.rx.watermark(),
                 &["echo NEXT", "NEXT", "root@t:/# "],
                 Bc22Expect {
-                    result: &second_expected_053,
+                    result: Bc22Claim::Exact(&second_expected_053),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"echo AGENT\necho NEXT\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: second_expected_053.meta,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo AGENT\necho NEXT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(second_expected_053.meta),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -19215,13 +19251,13 @@ fn i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line()
         h.rx.watermark(),
         &["cat /tmp/job", "next", "root@t:/# "],
         Bc22Expect {
-            result: &expected_080_01,
+            result: Bc22Claim::Exact(&expected_080_01),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"cat /tmp/job\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: expected_080_01.meta,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat /tmp/job\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_080_01.meta),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -19991,26 +20027,26 @@ fn i294_producer_stdout_matches_base_9af187ca_oracle() {
             producer_oracle_9af187ca(&raw, &command, &prompt, completion),
             "producer output differs from 9af187ca for command={command:?}, raw={raw:?}"
         );
-        let not_claimed_080_02 =
-            bc22_result_not_claimed("080.02.01..40 純 producer 單元向量無 agent command RPC");
         bc22_assert_rows_exits(
-            &[],
-            b"",
             None,
             None,
-            "N/A",
+            None,
+            None,
+            None,
             "",
             None,
             &[],
             Bc22Expect {
-                result: &not_claimed_080_02,
-                evidence_before: Bc22Claim::NotClaimed("純 producer 單元向量無 RxShared"),
-                evidence_after: None,
-                command_tx: b"",
-                rescue_tx: b"",
-                session: "N/A",
-                meta: None,
-                capture: Bc22Claim::NotClaimed("純 producer 單元向量無 background capture"),
+                result: Bc22Claim::NotClaimed(
+                    "080.02.01..40 純 producer 單元向量無 agent command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／WAL META 出口"),
+                capture: Bc22Claim::NotClaimed("純 producer 單元向量，無 background capture 出口"),
             },
         );
     }
@@ -20044,13 +20080,13 @@ fn i294_producer_stdout_matches_base_9af187ca_oracle() {
         h.rx.watermark(),
         &["a b \nDONE", "root@t:/# "],
         Bc22Expect {
-            result: &expected_080_41,
+            result: Bc22Claim::Exact(&expected_080_41),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"ls\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"ls\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -26279,22 +26315,22 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
             Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &tx_flat,
-            Some("root@t:/# "),
-            rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(Some("root@t:/# ")),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &["SETTLED_RESULT", "root@t:/# "],
             Bc22Expect {
-                result: &expected_081_settled,
+                result: Bc22Claim::Exact(&expected_081_settled),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_081_settled.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_081_settled.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -26389,22 +26425,22 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
             None,
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &tx_flat,
-            Some("root@t:/# "),
-            rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(Some("root@t:/# ")),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &[],
             Bc22Expect {
-                result: &expected_081_interleaved,
+                result: Bc22Claim::Exact(&expected_081_interleaved),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -26508,22 +26544,22 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
             Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &tx_flat,
-            Some("root@t:/# "),
-            rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(Some("root@t:/# ")),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &["PENDING_RESULT", "root@t:/# "],
             Bc22Expect {
-                result: &expected_081_pending,
+                result: Bc22Claim::Exact(&expected_081_pending),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_081_pending.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_081_pending.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -26658,13 +26694,13 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 h.rx.watermark(),
                 &[],
                 Bc22Expect {
-                    result: &expected_082,
+                    result: Bc22Claim::Exact(&expected_082),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"echo R17_HUMAN\nprintf R17_AGENT\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo R17_HUMAN\nprintf R17_AGENT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -26709,25 +26745,23 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
         h.rx.human_tx_state().pending_human,
         "write 返回前已追加的 prompt 必須位於 post-write watermark 之前，不能結案"
     );
-    let not_claimed_083 =
-        bc22_result_not_claimed("083.01 無 agent command RPC，驗證 OS write 返回前 prompt 不結案");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_083,
+            result: Bc22Claim::NotClaimed("083.01 無 agent command RPC，驗證 OS write 返回前 prompt 不結案"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_WRITE_BOUNDARY\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_WRITE_BOUNDARY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -26755,25 +26789,23 @@ fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
         !h.rx.human_tx_state().pending_human,
         "清理後完整 prompt 位於邊界之後時應結案"
     );
-    let not_claimed_083 =
-        bc22_result_not_claimed("083.02 無 agent command RPC，驗證分包 prompt 補齊後結案");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_083,
+            result: Bc22Claim::NotClaimed("083.02 無 agent command RPC，驗證分包 prompt 補齊後結案"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_SPLIT\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_SPLIT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -26797,25 +26829,23 @@ fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
         h.rx.human_tx_state().pending_human,
         "完整清理視窗的最後一行起點在 TX 邊界之前，不得用切片開頭當行首"
     );
-    let not_claimed_083 =
-        bc22_result_not_claimed("083.03 無 agent command RPC，驗證行首在 TX 邊界前不結案");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_083,
+            result: Bc22Claim::NotClaimed("083.03 無 agent command RPC，驗證行首在 TX 邊界前不結案"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_CROSS_BOUNDARY\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_CROSS_BOUNDARY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -26843,25 +26873,23 @@ fn i294_r18_trimmed_line_start_does_not_settle() {
         h.rx.human_tx_state().pending_human,
         "行首被修剪且無法證明位於邊界之後時保持 pending"
     );
-    let not_claimed_083 =
-        bc22_result_not_claimed("083.04 無 agent command RPC，驗證修剪行首不結案");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_083,
+            result: Bc22Claim::NotClaimed("083.04 無 agent command RPC，驗證修剪行首不結案"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_TRIMMED\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_TRIMMED\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -26918,13 +26946,13 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_084,
+            result: Bc22Claim::Exact(&expected_084),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_TIMEOUT_HUMAN\nprintf R18_NO_ECHO\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_TIMEOUT_HUMAN\nprintf R18_NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -27013,25 +27041,23 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
         !new_rx.human_tx_state().pending_human,
         "old writer 的成功 submit 登錄到 active epoch offset 0 後，已有新 epoch prompt 應可結案"
     );
-    let not_claimed_085 =
-        bc22_result_not_claimed("085 無 agent command RPC，驗證跨 epoch old writer report 結案");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &wal_tx_bytes_since(&h, tx_count),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_085,
+            result: Bc22Claim::NotClaimed("085 無 agent command RPC，驗證跨 epoch old writer report 結案"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"echo R18_LATE_OLD\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_LATE_OLD\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -27242,25 +27268,23 @@ fn i294_r18_run_writer_handoff_case(
             h.dev.tx_since(tx_start)
         ));
     }
-    let not_claimed_086 =
-        bc22_result_not_claimed("086.01..16 無 agent command RPC，驗證真實 human writer 接管矩陣");
     bc22_assert_rows_exits(
-        &h.wal_all_rows(),
-        &h.dev.tx_since(tx_start),
-        evidence_before.as_deref(),
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        &state_of(&h),
+        Some(&h.wal_all_rows()),
+        Some(&h.dev.tx_since(tx_start)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_086,
+            result: Bc22Claim::NotClaimed("086.01..16 無 agent command RPC，驗證真實 human writer 接管矩陣"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: expected_tx,
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(expected_tx),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -27364,22 +27388,22 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
             Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat(),
-            Some("root@prpl:/# "),
-            new_rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
+            Some(Some("root@prpl:/# ")),
+            Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &[&expected_stdout, "root@prpl:/# "],
             Bc22Expect {
-                result: &expected_086_cmd,
+                result: Bc22Claim::Exact(&expected_086_cmd),
                 evidence_before: Bc22Claim::Exact(Some("root@prpl:/# ")),
-                evidence_after: Some("root@prpl:/# "),
-                command_tx: command_tx_one.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_086_cmd.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx_one.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_086_cmd.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -27522,25 +27546,23 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
             .any(|payload| payload.iter().any(|byte| matches!(*byte, 3 | 4))),
         "profile 接管不得送出救援按鍵"
     );
-    let not_claimed_087_01 =
-        bc22_result_not_claimed("087.01 無 agent command RPC，驗證 profile 切換後新 READY prompt 結清舊 human");
     bc22_assert_rows_exits(
-        &manager.wal_rows(),
-        &human_tx[human_tx_count..].concat(),
-        Some("root@t:/# "),
-        new_rx.prompt_evidence_literal_for_test().as_deref(),
-        manager.state_of("COM0").as_deref().unwrap_or(""),
+        Some(&manager.wal_rows()),
+        Some(&human_tx[human_tx_count..].concat()),
+        Some(Some("root@t:/# ")),
+        Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
         "",
         None,
         &[],
         Bc22Expect {
-            result: &not_claimed_087_01,
+            result: Bc22Claim::NotClaimed("087.01 無 agent command RPC，驗證 profile 切換後新 READY prompt 結清舊 human"),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@prpl:/# "),
-            command_tx: b"echo R17_OLD_PROFILE_HUMAN\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R17_OLD_PROFILE_HUMAN\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
@@ -27622,22 +27644,22 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
             None,
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &tx_flat,
-            Some("root@prpl:/# "),
-            rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(Some("root@prpl:/# ")),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &[],
             Bc22Expect {
-                result: &expected_087_old,
+                result: Bc22Claim::Exact(&expected_087_old),
                 evidence_before: Bc22Claim::Exact(Some("root@prpl:/# ")),
-                evidence_after: Some("root@prpl:/# "),
-                command_tx: b"echo R17_NEW_PROFILE_HUMAN\nprintf R17_OLD_PROMPT\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo R17_NEW_PROFILE_HUMAN\nprintf R17_OLD_PROMPT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -27791,22 +27813,22 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
             Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
         bc22_assert_rows_exits(
-            &manager.wal_rows(),
-            &i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat(),
-            Some("root@t:/# "),
-            new_rx.prompt_evidence_literal_for_test().as_deref(),
-            manager.state_of("COM0").as_deref().unwrap_or(""),
+            Some(&manager.wal_rows()),
+            Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
+            Some(Some("root@t:/# ")),
+            Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
             Some(&record),
             &[&expected_stdout, "root@t:/# "],
             Bc22Expect {
-                result: &expected_087_rec,
+                result: Bc22Claim::Exact(&expected_087_rec),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: command_tx_one.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_087_rec.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx_one.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_087_rec.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -27981,13 +28003,13 @@ fn i294_r19_run_three_no_echo_commands(
         h.rx.watermark(),
         &[],
         Bc22Expect {
-            result: &expected_089_first,
+            result: Bc22Claim::Exact(&expected_089_first),
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-            evidence_after: Some("root@t:/# "),
-            command_tx: b"true\n",
-            rescue_tx: b"",
-            session: "READY",
-            meta: None,
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"true\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         },
     );
@@ -28026,13 +28048,13 @@ fn i294_r19_run_three_no_echo_commands(
             h.rx.watermark(),
             &["root@t:/# "],
             Bc22Expect {
-                result: &expected_089_next,
+                result: Bc22Claim::Exact(&expected_089_next),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: step_command_tx.as_bytes(),
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_089_next.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(step_command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_089_next.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28113,25 +28135,23 @@ fn i294_r19_trimmed_window_head_never_counts_as_a_real_line_start() {
                 snapshot.base, boundary
             ));
         }
-        let not_claimed_088 =
-            bc22_result_not_claimed("088.01..03 無 agent command RPC，驗證修剪窗頭不當作真實行首");
         bc22_assert_rows_exits(
-            &h.wal_all_rows(),
-            &wal_tx_bytes_since(&h, tx_count),
-            evidence_before.as_deref(),
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
-            &state_of(&h),
+            Some(&h.wal_all_rows()),
+            Some(&wal_tx_bytes_since(&h, tx_count)),
+            Some(evidence_before.as_deref()),
+            Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(&state_of(&h)),
             "",
             None,
             &[],
             Bc22Expect {
-                result: &not_claimed_088,
+                result: Bc22Claim::NotClaimed("088.01..03 無 agent command RPC，驗證修剪窗頭不當作真實行首"),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("無 agent command RPC"),
             },
         );
@@ -28223,13 +28243,13 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_090_timeout,
+                result: Bc22Claim::Exact(&expected_090_timeout),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true\necho R19_NEW_HUMAN\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\necho R19_NEW_HUMAN\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28253,13 +28273,13 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_090_timeout,
+                result: Bc22Claim::Exact(&expected_090_timeout),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true # R19_SECOND\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28295,13 +28315,13 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             h.rx.watermark(),
             &["root@t:/# "],
             Bc22Expect {
-                result: &expected_090_third,
+                result: Bc22Claim::Exact(&expected_090_third),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true # R19_THIRD\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_090_third.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_090_third.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28395,13 +28415,13 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_090_inflight_timeout,
+                result: Bc22Claim::Exact(&expected_090_inflight_timeout),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28441,13 +28461,13 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             h.rx.watermark(),
             &[],
             Bc22Expect {
-                result: &expected_090_inflight_timeout,
+                result: Bc22Claim::Exact(&expected_090_inflight_timeout),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true # R19_SECOND\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: None,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28479,13 +28499,13 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             h.rx.watermark(),
             &["root@t:/# "],
             Bc22Expect {
-                result: &expected_090_inflight_third,
+                result: Bc22Claim::Exact(&expected_090_inflight_third),
                 evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                evidence_after: Some("root@t:/# "),
-                command_tx: b"true # R19_THIRD\n",
-                rescue_tx: b"",
-                session: "READY",
-                meta: expected_090_inflight_third.meta,
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_090_inflight_third.meta),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             },
         );
@@ -28630,13 +28650,13 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 h.rx.watermark(),
                 &[],
                 Bc22Expect {
-                    result: &expected_091_timeout,
+                    result: Bc22Claim::Exact(&expected_091_timeout),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"true\necho R19_RACE\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true\necho R19_RACE\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -28660,13 +28680,13 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 h.rx.watermark(),
                 &[],
                 Bc22Expect {
-                    result: &expected_091_timeout,
+                    result: Bc22Claim::Exact(&expected_091_timeout),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"true # R19_SECOND\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: None,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
@@ -28698,13 +28718,13 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 h.rx.watermark(),
                 &["root@t:/# "],
                 Bc22Expect {
-                    result: &expected_091_third,
+                    result: Bc22Claim::Exact(&expected_091_third),
                     evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
-                    evidence_after: Some("root@t:/# "),
-                    command_tx: b"true # R19_THIRD\n",
-                    rescue_tx: b"",
-                    session: "READY",
-                    meta: expected_091_third.meta,
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected_091_third.meta),
                     capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
                 },
             );
