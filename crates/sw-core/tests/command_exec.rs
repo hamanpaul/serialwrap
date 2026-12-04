@@ -16872,6 +16872,7 @@ fn i294_r11_run_timeout_case(
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let command = "printf R11_HUMAN";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let writes_before = h.dev.write_calls();
     let mut steps = vec![FakeWriteStep::BlockForever, FakeWriteStep::Accept(usize::MAX)];
@@ -17117,7 +17118,7 @@ fn i294_r11_run_timeout_case(
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
         &tx_bytes,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         &id,
@@ -17127,7 +17128,11 @@ fn i294_r11_run_timeout_case(
             result: &expected_069,
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Some("root@t:/# "),
-            command_tx: &tx_bytes,
+            command_tx: match human_state {
+                I294R11HumanState::FenceRejectedBeforeReport => b"\nprintf R11_HUMAN\n",
+                I294R11HumanState::QueuedAtDecision => b"\nprintf R11_HUMAN\n\necho HUMAN\n",
+                I294R11HumanState::RegisteredBeforeDecision => b"\nprintf R11_HUMAN\necho HUMAN\n",
+            },
             rescue_tx: b"",
             session: "READY",
             meta: None,
@@ -17374,6 +17379,8 @@ fn i294_r12_human_job_guarded_after_pump_take_suppresses_rescue() {
 #[test]
 fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r14-actor-barrier");
     let starts_before = h.rx.human_submit_start_count_for_test();
     let (dispatch_entered_tx, dispatch_entered_rx) = crossbeam_channel::bounded(1);
@@ -17431,8 +17438,8 @@ fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
         bc22_result_not_claimed("071.01 無 agent command RPC，僅驗證 HumanTx guard 建立");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo HUMAN\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -18040,16 +18047,19 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-r14-self-test");
     h.dev.clear_replies();
+    let probe_tx_count = h.wal_tx_payloads().len();
     let self_test = h.request_async(SessionRequest::SelfTest {
         timeout_s: 0.5,
         strict_human_lock: false,
     });
     h.wait_for("self-test probe TX", |rig| {
-        rig.wal_tx_payloads().iter().any(|payload| {
+        rig.wal_tx_payloads().iter().skip(probe_tx_count).any(|payload| {
             String::from_utf8_lossy(payload).contains("__READY__")
         })
     });
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let previous = h.actor_probe().data_items();
     console.push_input(b"Q");
     i294_r14_wait_for_actor_data(&h, previous, "self-test suspend 期間的 human 輸入");
@@ -18059,12 +18069,15 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
         .expect("self-test probe 應經 OpFinished 收尾");
     h.wait_for("OpFinished 回放的 human byte", |rig| wal_tx_has(rig, b"Q"));
     assert!(wal_tx_has(&h, b"Q"), "self-test 收尾應恰好送出緩衝的 human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
     let not_claimed_073_01 =
         bc22_result_not_claimed("073.01 無 agent command RPC，OpFinished 回放 human TX=Q");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"Q",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -18076,7 +18089,7 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
             evidence_after: Some("root@t:/# "),
             command_tx: b"Q",
             rescue_tx: b"",
-            session: &state_of(&h),
+            session: "READY",
             meta: None,
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
@@ -18107,6 +18120,8 @@ fn i294_r14_buffer_human_until_actor_accepts(h: &ActorRig, console: &sw_pal::fak
 #[test]
 fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = i294_r14_open_agent_lease_with_deferred_human(&h, "i294-r14-open");
     i294_r14_buffer_human_until_actor_accepts(&h, &console);
     h.clock.advance(Duration::from_millis(900));
@@ -18126,12 +18141,15 @@ fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
     let _reply = refresh.recv_timeout(Duration::from_secs(5));
     h.wait_for("InteractiveOpen 惰性刷新回放的 human byte", |rig| wal_tx_has(rig, b"Q"));
     assert!(wal_tx_has(&h, b"Q"), "InteractiveOpen refresh 應送出 deferred human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
     let not_claimed_073_02 =
         bc22_result_not_claimed("073.02 無 agent command RPC，InteractiveOpen lazy refresh 回放 human TX=Q");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"Q",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -18143,7 +18161,7 @@ fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
             evidence_after: Some("root@t:/# "),
             command_tx: b"Q",
             rescue_tx: b"",
-            session: &state_of(&h),
+            session: "READY",
             meta: None,
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
@@ -18153,6 +18171,8 @@ fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
 #[test]
 fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r14-submit");
     let opened = h.request(SessionRequest::InteractiveOpen {
         owner: "agent:i294-r14-submit".into(),
@@ -18165,6 +18185,9 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
     h.clock.advance(Duration::from_millis(900));
 
     h.dev.on_tx_reply(b"echo R14_SUBMIT\n", b"echo R14_SUBMIT\r\nR14_SUBMIT\r\nroot@t:/# ");
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("R14_SUBMIT") && snapshot.text.ends_with("root@t:/# ")
+    });
     let pause = h.pause_before_event("Request");
     let response = h.request_async(SessionRequest::Submit(agent_submit("echo R14_SUBMIT")));
     pause
@@ -18178,6 +18201,13 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
         wal_tx_has(rig, b"Q")
     });
     assert!(wal_tx_has(&h, b"Q"), "一般 Submit refresh 應送出 deferred human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
+    wait_tx(&h, b"echo R14_SUBMIT\n");
+    evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("agent 命令回應已通過 evaluator，尚未提交決策");
     if let Ok(dict) = &reply {
         if let Some(cmd_id) = dict.get("cmd_id").and_then(PyValue::as_str) {
             bc22_assert_zero_decision_meta(&h, cmd_id, "i294_r14_actor_guards_submit_execute_time_lease_replay");
@@ -18187,8 +18217,8 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
         bc22_result_not_claimed("073.03 Submit execute-time lease refresh 回放 human TX=Q");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"Q",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -18198,13 +18228,14 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
             result: &not_claimed_073_03,
             evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Some("root@t:/# "),
-            command_tx: b"Q",
+            command_tx: b"Qecho R14_SUBMIT\n",
             rescue_tx: b"",
-            session: &state_of(&h),
+            session: "READY",
             meta: None,
             capture: Bc22Claim::NotClaimed("無 agent command RPC"),
         },
     );
+    resume_evaluation_tx.send(()).expect("釋放 agent 命令 evaluator");
 }
 
 fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
@@ -26646,6 +26677,8 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-write-boundary");
     let rx = Arc::clone(&h.rx);
     let dev = h.dev.clone();
@@ -26680,8 +26713,8 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
         bc22_result_not_claimed("083.01 無 agent command RPC，驗證 OS write 返回前 prompt 不結案");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo R18_WRITE_BOUNDARY\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -26703,6 +26736,8 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
 #[test]
 fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-split-prompt");
     console.push_input(b"echo R18_SPLIT\n");
     wait_tx(&h, b"echo R18_SPLIT\n");
@@ -26724,8 +26759,8 @@ fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
         bc22_result_not_claimed("083.02 無 agent command RPC，驗證分包 prompt 補齊後結案");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo R18_SPLIT\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -26747,6 +26782,8 @@ fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
 #[test]
 fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-cross-boundary-line");
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_CROSS_BOUNDARY\n");
@@ -26764,8 +26801,8 @@ fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
         bc22_result_not_claimed("083.03 無 agent command RPC，驗證行首在 TX 邊界前不結案");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo R18_CROSS_BOUNDARY\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -26787,6 +26824,8 @@ fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
 #[test]
 fn i294_r18_trimmed_line_start_does_not_settle() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-trimmed-line-start");
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_TRIMMED\n");
@@ -26808,8 +26847,8 @@ fn i294_r18_trimmed_line_start_does_not_settle() {
         bc22_result_not_claimed("083.04 無 agent command RPC，驗證修剪行首不結案");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo R18_TRIMMED\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -26906,6 +26945,8 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let old_rx = Arc::clone(&h.rx);
     let old_epoch = old_rx.watermark().0;
     let new_epoch = old_epoch.saturating_add(1);
@@ -26976,8 +27017,8 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
         bc22_result_not_claimed("085 無 agent command RPC，驗證跨 epoch old writer report 結案");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        b"echo R18_LATE_OLD\n",
-        Some("root@t:/# "),
+        &wal_tx_bytes_since(&h, tx_count),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -27012,6 +27053,7 @@ fn i294_r18_run_writer_handoff_case(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let old_rx = Arc::clone(&h.rx);
     let old_epoch = old_rx.watermark().0;
     let new_epoch = old_epoch.saturating_add(1);
@@ -27204,8 +27246,8 @@ fn i294_r18_run_writer_handoff_case(
         bc22_result_not_claimed("086.01..16 無 agent command RPC，驗證真實 human writer 接管矩陣");
     bc22_assert_rows_exits(
         &h.wal_all_rows(),
-        expected_tx,
-        Some("root@t:/# "),
+        &h.dev.tx_since(tx_start),
+        evidence_before.as_deref(),
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         &state_of(&h),
         "",
@@ -27284,6 +27326,7 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
 
     let tx_before_commands = i1_r16_manager_tx_payloads(&manager).len();
     for index in 0..3 {
+        let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R18_NO_ECHO_{index}");
         let cmd_id = i1_r16_submit_manager_command(
             &manager,
@@ -27322,7 +27365,7 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
         );
         bc22_assert_rows_exits(
             &manager.wal_rows(),
-            command_tx_one.as_bytes(),
+            &i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat(),
             Some("root@prpl:/# "),
             new_rx.prompt_evidence_literal_for_test().as_deref(),
             manager.state_of("COM0").as_deref().unwrap_or(""),
@@ -27483,7 +27526,7 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
         bc22_result_not_claimed("087.01 無 agent command RPC，驗證 profile 切換後新 READY prompt 結清舊 human");
     bc22_assert_rows_exits(
         &manager.wal_rows(),
-        b"echo R17_OLD_PROFILE_HUMAN\n",
+        &human_tx[human_tx_count..].concat(),
         Some("root@t:/# "),
         new_rx.prompt_evidence_literal_for_test().as_deref(),
         manager.state_of("COM0").as_deref().unwrap_or(""),
@@ -27699,6 +27742,7 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
     let tx_count = i1_r16_manager_tx_payloads(&manager).len();
     let mut expected_tx = Vec::new();
     for index in 0..3 {
+        let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R17_RECONNECTED_{index}");
         let cmd_id = i1_r16_submit_manager_command(
             &manager,
@@ -27748,7 +27792,7 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
         );
         bc22_assert_rows_exits(
             &manager.wal_rows(),
-            command_tx_one.as_bytes(),
+            &i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat(),
             Some("root@t:/# "),
             new_rx.prompt_evidence_literal_for_test().as_deref(),
             manager.state_of("COM0").as_deref().unwrap_or(""),
@@ -28026,6 +28070,8 @@ fn i294_r19_trimmed_window_head_never_counts_as_a_real_line_start() {
         ("greater", 1usize, 2usize),
     ] {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
         let console = h.attach_pty_console(&format!("i294-r19-trim-{case}"));
         if case == "less" {
             h.inject_rx_reader_processed(b"\r\n");
@@ -28071,8 +28117,8 @@ fn i294_r19_trimmed_window_head_never_counts_as_a_real_line_start() {
             bc22_result_not_claimed("088.01..03 無 agent command RPC，驗證修剪窗頭不當作真實行首");
         bc22_assert_rows_exits(
             &h.wal_all_rows(),
-            b"true\n",
-            Some("root@t:/# "),
+            &wal_tx_bytes_since(&h, tx_count),
+            evidence_before.as_deref(),
             h.rx.prompt_evidence_literal_for_test().as_deref(),
             &state_of(&h),
             "",
