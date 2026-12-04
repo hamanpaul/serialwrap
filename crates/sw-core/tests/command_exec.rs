@@ -12062,7 +12062,8 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     let mut expected_at = start + q;
     if kind == "reset" || kind == "invisible" {
         if kind == "invisible" {
-            h.inject_rx_reader_processed(b"\0");
+            // Armed 事件證明不可見 raw RX 已發布；不得以可見字元數等待 NUL。
+            h.dev.push_rx(b"\0");
         } else {
             h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
         }
