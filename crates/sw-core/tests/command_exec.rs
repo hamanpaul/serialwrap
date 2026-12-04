@@ -876,6 +876,7 @@ fn bc22_identity_fragment_case(echo: bool) {
     h.rx.clear();
     assert!(h.rx.prompt_evidence_literal_for_test().is_none());
     let command = "printf BC22_IDENTITY";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf BC22_IDENTITY\n");
@@ -903,7 +904,7 @@ fn bc22_identity_fragment_case(echo: bool) {
         &h,
         &id,
         &running_record,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -958,7 +959,7 @@ fn bc22_identity_fragment_case(echo: bool) {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[command, "BC22_IDENTITY", "root@prplOS:/# "],
@@ -1509,6 +1510,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
         "row 34 起點是 READY 流程自然取得的 Q evidence"
     );
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/new# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -1627,7 +1629,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
         &h,
         &id,
         &result,
-        Some("root@t:/new# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -2643,6 +2645,7 @@ fn bc22_daily_shipped_prefix_protected_companion() {
             Some(prompt),
             "{label}: 初始 READY evidence 必須為 {prompt:?}"
         );
+        let ev_before_plain = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -2692,7 +2695,7 @@ fn bc22_daily_shipped_prefix_protected_companion() {
             &h,
             &plain_id,
             &plain_res,
-            Some(prompt),
+            ev_before_plain.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["printf abc", prompt],
@@ -2737,6 +2740,7 @@ fn bc22_daily_shipped_prefix_protected_companion() {
         let rx2_marker = rx2_str.clone();
         let (ev2_rx, resume2_tx) =
             bc22_daily_pause_on_decision(&h.rx, move |snap| snap.ends_with(&rx2_marker));
+        let ev_before_nul = h.rx.prompt_evidence_literal_for_test();
         let nul_id = h.submit_with("cat model", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"cat model\n");
         assert_eq!(
@@ -2788,7 +2792,7 @@ fn bc22_daily_shipped_prefix_protected_companion() {
             &h,
             &nul_id,
             &nul_res,
-            Some(prompt),
+            ev_before_nul.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["cat model", "model", prompt, "\\u0000"],
@@ -2889,6 +2893,7 @@ fn bc22_daily_row_031_exact_trimmed_output() {
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
     h.rx.clear();
     assert!(h.rx.prompt_evidence_literal_for_test().is_none());
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -2929,7 +2934,7 @@ fn bc22_daily_row_031_exact_trimmed_output() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[command, "TAIL", "root@prplOS:/# "],
@@ -2975,6 +2980,7 @@ fn bc22_daily_row_044_trim_boundary_cases() {
                 }
             })));
         let command = "printf R3_TRIM";
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with(command, |request| request.timeout_s = 0.2);
         let op_id = op_id_rx
@@ -3060,7 +3066,7 @@ fn bc22_daily_row_044_trim_boundary_cases() {
             &h,
             &id,
             &result,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, "OUT", "root@t:/different# "],
@@ -4079,6 +4085,7 @@ fn bc22_daily_row_015_017_arrow_tail_times_out(row: u16) {
 fn bc22_daily_row_016_split_arrow_value_times_out() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4124,7 +4131,7 @@ fn bc22_daily_row_016_split_arrow_value_times_out() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -4211,7 +4218,8 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
     let h = ActorRig::new(&profile).ready();
     h.rx.clear();
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+    let ev_before_first = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_first, None);
     let tx_count = h.wal_tx_payloads().len();
 
     let (matched, result) = bc22_daily_run_command_step(
@@ -4245,7 +4253,7 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
         &h,
         before_id,
         &result,
-        None,
+        ev_before_first.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf before", "before root@t:/# "],
@@ -4267,6 +4275,7 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
     );
 
     h.inject_rx_reader_processed(b"\r\n");
+    let ev_before_second = h.rx.prompt_evidence_literal_for_test();
     let (matched, result) = bc22_daily_run_command_step(
         &h,
         "printf after",
@@ -4290,7 +4299,7 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
         &h,
         after_id,
         &result,
-        None,
+        ev_before_second.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf after", "after", "root@t:/# "],
@@ -4316,7 +4325,8 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
 fn bc22_daily_row_098_099_natural_sequence() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
     let h = ActorRig::new(&profile).ready();
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+    let ev_before_cd = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_cd, None);
     let tx_count = h.wal_tx_payloads().len();
 
     let (matched, result) = bc22_daily_run_command_step(
@@ -4342,7 +4352,7 @@ fn bc22_daily_row_098_099_natural_sequence() {
         &h,
         cd_id,
         &result,
-        None,
+        ev_before_cd.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["cd /new", "root@t:/new# "],
@@ -4358,6 +4368,7 @@ fn bc22_daily_row_098_099_natural_sequence() {
         },
     );
 
+    let ev_before_pwd = h.rx.prompt_evidence_literal_for_test();
     let (matched, result) = bc22_daily_run_command_step(
         &h,
         "pwd",
@@ -4381,7 +4392,7 @@ fn bc22_daily_row_098_099_natural_sequence() {
         &h,
         pwd_id,
         &result,
-        None,
+        ev_before_pwd.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["root@t:/new# "],
@@ -4890,6 +4901,7 @@ fn bc22_daily_row_033() {
     );
 
     let command = "printf BC22_DAILY_EMPTY_MATCH";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4955,7 +4967,7 @@ fn bc22_daily_row_033() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -5020,6 +5032,7 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
             resume_wait_rx.recv().expect("釋放無 echo 命令等待");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -5052,7 +5065,7 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["echo P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
@@ -5172,6 +5185,7 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
         }
     };
     let h = ActorRig::new(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     match case {
         Bc22HumanPromptCase::Row141NaturalEmptyEvidence => assert_eq!(
             h.rx.prompt_evidence_literal_for_test(),
@@ -5252,7 +5266,7 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
         &h,
         &id,
         &result,
-        evidence,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -5400,6 +5414,7 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
     // 這列精確驗證 barrier 後的新命令；既有 stale-proposal fixture 另在 command_exec 全量回歸。
     h.inject_rx_reader_processed(b"\r\n");
     let command = "printf AFTER_BARRIER";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -5440,7 +5455,7 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[command, "AFTER", new_prompt],
@@ -5579,6 +5594,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             ActorRig::new(&profile).ready_with_prompt(prompt)
         };
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{mode_label}");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -5608,7 +5624,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             &h,
             &id,
             &running1,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -5638,7 +5654,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             &h,
             &id,
             &running2,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -5680,7 +5696,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             &h,
             &id,
             &result,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             last_rx_watermark,
             &["printf X", "X", "root@prplOS:/# "],
@@ -5773,6 +5789,7 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
                 Some("root@t:/# "),
                 "{label}"
             );
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             let rx_count = h
                 .wal_all_rows()
@@ -5814,7 +5831,7 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
                 &h,
                 &id,
                 &result,
-                Some("root@t:/# "),
+                evidence_before.as_deref(),
                 tx_count,
                 rx_watermark,
                 &["X", "root@t:/new# "],
@@ -5858,6 +5875,7 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
         } else {
             ActorRig::new(&profile).ready()
         };
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -5904,7 +5922,7 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            evidence_before.as_deref(),
             tx_count,
             rx_watermark,
             &[first, second, third, "X", "root@t:/new# "],
@@ -6033,6 +6051,7 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
     h.inject_rx_reader_processed(b"\r\n");
 
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -6067,7 +6086,7 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf X", "X", "root@t:/# "],
@@ -6314,6 +6333,7 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             Some("root@t:/# "),
             "row 124 ({mode_label})"
         );
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -6357,7 +6377,7 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            evidence_before.as_deref(),
             tx_count,
             late_rx_watermark,
             &["printf X", "root@t:/# "],
@@ -6402,6 +6422,7 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             None,
             "row 127 ({mode_label}): RT 在 READY 後自然 E=∅"
         );
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -6480,7 +6501,7 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             &h,
             &id,
             &result,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             last_rx_watermark,
             &["printf BC22_DAILY_ARROW", "Device.X => ", "root@t:/# "],
@@ -6630,6 +6651,7 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "RP 在 READY 後自然 E=∅");
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -6671,7 +6693,7 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -6698,6 +6720,7 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
     let h = ActorRig::new(&profile).ready();
     h.rx.clear();
     let command = "printf BC22_DAILY_PATH";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -6728,7 +6751,7 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
         &h,
         &id,
         &running_res,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -6784,7 +6807,7 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf BC22_DAILY_PATH", "/ # "],
@@ -6846,6 +6869,7 @@ fn bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout() {
         "READY 前完整 Speedport prompt 是可信 evidence"
     );
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -6872,7 +6896,7 @@ fn bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout() {
         &h,
         &id,
         &terminal,
-        Some(prompt),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[command, prompt],
@@ -7108,6 +7132,7 @@ fn bc22_daily_row_056_exact_vectors() {
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .count();
     let console = h.attach_pty_console("bc22-daily-no-wrap-source");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let command = format!("echo {} {}", "x".repeat(50), "y".repeat(40));
     let first = &command[..65];
@@ -7167,7 +7192,7 @@ fn bc22_daily_row_056_exact_vectors() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -7251,6 +7276,7 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         .record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
     assert!(h.rx.human_tx_state().pending_human);
     let command = "printf BC22_DAILY_HUMAN_THEN_ECHO";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -7300,7 +7326,7 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["root@t:/# ", "printf BC22_DAILY_HUMAN_THEN_ECHO", "X"],
@@ -7968,6 +7994,7 @@ fn bc22_daily_row_001_protected_companion(profile: &str) {
     h.rx.clear();
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "001.01 clear 後 E=∅");
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -8049,7 +8076,7 @@ fn bc22_daily_row_001_protected_companion(profile: &str) {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
@@ -8157,6 +8184,7 @@ fn bc22_daily_row_012_exact_vectors() {
             "row 012 ({label}) 起點 E=S"
         );
         let command = "printf BC22_STALE_SUFFIX";
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -8197,7 +8225,7 @@ fn bc22_daily_row_012_exact_vectors() {
             &h,
             &id,
             &result,
-            Some(prompt),
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, prompt, suffix_payload],
@@ -8229,7 +8257,8 @@ fn bc22_daily_row_019_exact_vectors() {
     // 019.01: row 15 後補 `\r\nDevice.DNS.Diagnostics.HostName => 1\r\nP`
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -8279,7 +8308,7 @@ Device.DNS.Diagnostics.HostName => 1";
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.HostName => 1", "root@t:/# "],
@@ -8301,7 +8330,8 @@ Device.DNS.Diagnostics.HostName => 1";
     // 019.02: row 16 分段 `=> ` + `8` + `\r\nP`
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.DNSServer";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -8355,7 +8385,7 @@ Device.DNS.Diagnostics.HostName => 1";
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.DNSServer => 8", "root@t:/# "],
@@ -8388,7 +8418,8 @@ Device.DNS.Diagnostics.HostName => 1";
         ),
     ] {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -8432,7 +8463,7 @@ Device.DNS.Diagnostics.HostName => 1";
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, output, "root@t:/# "],
@@ -8454,7 +8485,8 @@ Device.DNS.Diagnostics.HostName => 1";
     // 019.05: split `=> a# ` 先到提早完成，補齊 E=P→P 與三段 RX WAL 斷言
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.HostName";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -8493,7 +8525,7 @@ Device.DNS.Diagnostics.HostName => 1";
             &h,
             &id,
             &terminal,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, "Device.DNS.Diagnostics.HostName => a# "],
@@ -8611,6 +8643,7 @@ fn bc22_daily_row_041_exact_vectors() {
     for (label, silence_entry) in [("041.01 silence", true), ("041.02 absolute", false)] {
         let h = ActorRig::new(&profile).ready();
         assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -8654,7 +8687,7 @@ fn bc22_daily_row_041_exact_vectors() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[command, "candidate root@new:/# "],
@@ -8682,6 +8715,7 @@ fn bc22_daily_row_045_exact_vector() {
     let h = ActorRig::new(&profile).ready();
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     h.inject_rx_reader_processed(b"\r\n");
+    let ev_before_cd = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -8712,7 +8746,7 @@ fn bc22_daily_row_045_exact_vector() {
         &h,
         &cd_id,
         &cd_result,
-        Some("root@t:/# "),
+        ev_before_cd.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["cd /new", "root@new:/# ", "root@t:/# "],
@@ -8728,6 +8762,7 @@ fn bc22_daily_row_045_exact_vector() {
         },
     );
 
+    let ev_before_inline = h.rx.prompt_evidence_literal_for_test();
     let (matched, inline_result, inline_id, _) = bc22_daily_run_command_step_in_mode(
         &h,
         "printf abc",
@@ -8751,7 +8786,7 @@ fn bc22_daily_row_045_exact_vector() {
         &h,
         &inline_id,
         &inline_result,
-        Some("root@new:/# "),
+        ev_before_inline.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf abc", "root@new:/# ", "root@t:/# "],
@@ -8969,6 +9004,7 @@ fn bc22_daily_row_048_exact_vectors() {
         let h = i294_r3_no_evidence_rig(kind);
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "row 048 ({kind})");
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -9006,7 +9042,7 @@ fn bc22_daily_row_048_exact_vectors() {
             &h,
             &id,
             &result,
-            None,
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -9035,7 +9071,8 @@ fn bc22_daily_row_048_exact_vectors() {
         let console = h.attach_pty_console("bc22-row-048-05-r4");
         h.rx.clear();
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_first, None);
         let human_generation = h.rx.human_tx_state().generation;
         let (pump_paused_tx, pump_paused_rx) = bounded(1);
         let (release_pump_tx, release_pump_rx) = bounded(1);
@@ -9087,7 +9124,7 @@ fn bc22_daily_row_048_exact_vectors() {
             &h,
             &id,
             &first,
-            None,
+            ev_before_first.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -9114,6 +9151,7 @@ fn bc22_daily_row_048_exact_vectors() {
             !rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
         let (matched, second) = bc22_daily_run_command_step(
             &h,
             "printf R4_AFTER",
@@ -9137,7 +9175,7 @@ fn bc22_daily_row_048_exact_vectors() {
             &h,
             second_id,
             &second,
-            None,
+            ev_before_second.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["printf R4_AFTER", "AFTER", "root@t:/# "],
@@ -9235,6 +9273,7 @@ fn bc22_daily_row_052_exact_vectors() {
             !rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_052_01 = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -9264,7 +9303,7 @@ fn bc22_daily_row_052_exact_vectors() {
             &h,
             id,
             &result,
-            Some("root@t:/# "),
+            ev_before_052_01.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["printf NO_ECHO", "NO_ECHO", "root@t:/# "],
@@ -9286,7 +9325,8 @@ fn bc22_daily_row_052_exact_vectors() {
     // 052.02: human 回覆不完整（無 prompt）→ 下一筆無 echo `U("AGENT")`
     {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before_052_02 = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_052_02.as_deref(), Some("root@t:/# "));
         let console = h.attach_pty_console("bc22-row-052-02");
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -9326,7 +9366,7 @@ fn bc22_daily_row_052_exact_vectors() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before_052_02.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -9367,6 +9407,7 @@ fn bc22_daily_row_055_exact_vectors() {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
         assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
         let console = h.attach_pty_console(&format!("bc22-row-{label}"));
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -9412,7 +9453,7 @@ fn bc22_daily_row_055_exact_vectors() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[&command, "root@t:/# "],
@@ -9457,6 +9498,7 @@ fn bc22_daily_row_097_relearn_evidence() {
         None,
         "row 097: 命令送出前 E 仍為 ∅（未由 READY 預填 `/tmp # `）"
     );
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (matched, result) = bc22_daily_run_command_step(
         &h,
@@ -9481,7 +9523,7 @@ fn bc22_daily_row_097_relearn_evidence() {
         &h,
         id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["/tmp # "],
@@ -9521,6 +9563,7 @@ fn bc22_daily_row_108_relearn_evidence() {
         Some("root@t:/# "),
         "row 108: 命令送出前 E 仍為 P（未由 READY 預填 Q）"
     );
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (matched, result) = bc22_daily_run_command_step(
         &h,
@@ -9545,7 +9588,7 @@ fn bc22_daily_row_108_relearn_evidence() {
         &h,
         id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["root@t:/new# "],
@@ -9773,6 +9816,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
         } else {
             ActorRig::new(SHELL_PROFILE).ready()
         };
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("cd /new", |request| {
             request.timeout_s = 0.2;
@@ -9800,7 +9844,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             rx_watermark,
             &["root@t:/new# ", "root@t:/# ", "cd /new"],
@@ -9873,6 +9917,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
     // 146.03：晚到 RX 不擴張已提交 META 的 rx_through／wal_through_seq
     {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -9899,7 +9944,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["root@t:/new# ", "cd /new"],
@@ -9998,6 +10043,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
         expected_snapshot_text: &str,
         expected_stdout: &str,
         expected_partial: bool,
+        expected_evidence_before: Option<&str>,
         expected_evidence_after: Option<&str>,
         expected_meta: Bc22ExpectedMeta<'_>,
         expected_candidate_slice: &str,
@@ -10058,7 +10104,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             forbidden_substrings,
             Bc22Expect {
                 result: Bc22Claim::Exact(&expected),
-                evidence_before: Bc22Claim::Exact(evidence_before.as_deref()),
+                evidence_before: Bc22Claim::Exact(expected_evidence_before),
                 evidence_after: Bc22Claim::Exact(expected_evidence_after),
                 command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
                 rescue_tx: Bc22Claim::Exact(b""),
@@ -10126,6 +10172,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "EX",
             false,
             Some("root@t:/# "),
+            Some("root@t:/# "),
             Bc22ExpectedMeta::exact_literal_proven(),
             "root@t:/# ",
             &["echo EX", "EX", "root@t:/# "],
@@ -10144,6 +10191,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "echo MUT\r\nMUT\r\nroot@t:/new# ",
             "MUT",
             false,
+            None,
             Some("root@t:/new# "),
             Bc22ExpectedMeta::mutual_echo_proven(),
             "root@t:/new# ",
@@ -10163,6 +10211,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "X",
             false,
             None,
+            None,
             Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false),
             "root@prplOS:/# ",
             &["printf X", "root@prplOS:/# "],
@@ -10178,6 +10227,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "printf INLINE\r\noutput root@prplOS:/# ",
             "output root@prplOS:/# ",
             true,
+            None,
             None,
             Bc22ExpectedMeta::regex_tail(&["inline_match"], false, true),
             "output root@prplOS:/# ",
@@ -10197,6 +10247,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "hi\nroot@t:/# ",
             true,
             None,
+            None,
             Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true),
             "root@t:/# ",
             &["echo hi", "root@t:/# "],
@@ -10212,6 +10263,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "printf SLASH\r\nRESULT\r\n/ # ",
             "RESULT\n/ ",
             false,
+            None,
             None,
             Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], true, false),
             "# ",
@@ -10230,6 +10282,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "printf UNK\r\nUNK\r\nroot@t:/# ",
             "UNK",
             false,
+            None,
             None,
             Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false),
             "root@t:/# ",
@@ -10259,6 +10312,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "EXACT_TX",
             false,
             Some("root@t:/# "),
+            Some("root@t:/# "),
             Bc22ExpectedMeta::exact_literal_assumed_echo(&["tx_boundary_echo_assumed"], false),
             "root@t:/# ",
             &["printf EXACT_TX", "EXACT_TX", "root@t:/# "],
@@ -10277,6 +10331,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "root@fake:/# printf UNK_RETAIN\r\nOUT\r\nroot@fake:/# ",
             "root@fake:/# printf UNK_RETAIN\nOUT",
             true,
+            None,
             None,
             Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin"], true, true),
             "root@fake:/# ",
@@ -10301,6 +10356,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             "printf TRIM\nOUT",
             true,
             None,
+            None,
             Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin", "rx_trimmed"], true, true),
             "root@t:/different# ",
             &["printf TRIM", "OUT", "root@t:/different# "],
@@ -10308,7 +10364,8 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
 
         // 146.04.11 (h1) 不寫入路徑：completion_regex（僅寫既有 command_completion META）
         let h = ActorRig::new(SHELL_PROFILE).ready();
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before_cr = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_cr.as_deref(), Some("root@t:/# "));
         let tx_count_cr = h.wal_tx_payloads().len();
         let rx_count_cr = h
             .wal_all_rows()
@@ -10337,7 +10394,7 @@ fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
             &h,
             &id_cr,
             &res_cr,
-            Some("root@t:/# "),
+            ev_before_cr.as_deref(),
             tx_count_cr,
             h.rx.watermark(),
             &["echo DONE_CMD", "DONE_MARK", "root@t:/# "],
@@ -10500,6 +10557,7 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
     {
         let rt = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
         let h = ActorRig::new(&rt).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_ok("printf X");
         wait_tx(&h, b"printf X\n");
@@ -10521,7 +10579,7 @@ fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
             &h,
             &id,
             &res,
-            None,
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["model", "OK", "root@t:/# ", "printf X", "\\u0000", "\\u001b"],
@@ -10692,6 +10750,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             snapshot.contains("cd /new") && snapshot.ends_with("root@t:/new# ")
         });
 
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let first_tx_count = h.wal_tx_payloads().len();
         let first_id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"cd /new\n");
@@ -10794,7 +10853,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             &h,
             &first_id,
             &first_res,
-            Some("root@t:/# "),
+            ev_before_first.as_deref(),
             first_tx_count,
             h.rx.watermark(),
             &[],
@@ -10812,6 +10871,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
 
         // 後續有效命令應可另寫 1 筆 META
         h.inject_rx_reader_processed(b"\r\n");
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
         let second_tx_count = h.wal_tx_payloads().len();
         let second_id = h.submit_with("printf AFTER", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"printf AFTER\n");
@@ -10833,7 +10893,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             &h,
             &second_id,
             &second_res,
-            None,
+            ev_before_second.as_deref(),
             second_tx_count,
             h.rx.watermark(),
             &["printf AFTER", "AFTER", "root@t:/new# "],
@@ -10892,6 +10952,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
         );
         let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let prompt_match = prompt.to_string();
         let (first_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |snapshot| {
@@ -10933,7 +10994,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             &h,
             &id,
             &res,
-            Some(prompt),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[prompt, "diagnostic", "printf STALE_ONCE"],
@@ -10984,6 +11045,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             r"(?m)^(?:root@t:/# |looks# )",
         );
         let h = ActorRig::new(&profile).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -11033,7 +11095,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             &h,
             &id,
             &res,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -11055,6 +11117,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
     // 148.04c：列 145（先觀察到 Q 成功提案 matched=true，提交前出現 human guard → stale 重評為 false → U("X\nroot@t:/new# ")，0 筆 META）
     {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -11104,7 +11167,7 @@ fn bc22_daily_row_148_stale_barriers_and_single_meta() {
             &h,
             &id,
             &res,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -11130,6 +11193,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
     // 149.01：RX WAL 成功但 mirror 寫失敗
     {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"cd /new\n");
@@ -11152,7 +11216,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             &h,
             &id,
             &res,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &["cd /new", "root@t:/new# "],
@@ -11213,6 +11277,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
     // 149.02：WAL 於 RX 前即失敗（RX 與 META 皆寫失敗）
     {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"cd /new\n");
@@ -11234,7 +11299,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             &h,
             &id,
             &res,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -11269,6 +11334,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
     // 149.03：RX WAL 成功後，僅 command_prompt_decision META 寫入失敗
     {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let (matched_tx, matched_rx) = bounded(1);
         let (resume_tx, resume_rx) = bounded(1);
@@ -11306,7 +11372,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             &h,
             &id,
             &res,
-            Some("root@t:/# "),
+            ev_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -11345,6 +11411,7 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
 /// 列 150：146 跨 WAL 輪替且現行檔需多頁讀取——META 範圍可跨歸檔與多頁重建，不把 `truncated=true` 當遺失。
 fn bc22_daily_row_150_cross_rotation_and_paged_reconstruction() {
     let h = ActorRig::new_with_wal_rotate(SHELL_PROFILE, 1200).ready();
+    let ev_before = h.rx.prompt_evidence_literal_for_test();
     let seq_before_cmd = h
         .wal_all_rows()
         .last()
@@ -11432,7 +11499,7 @@ fn bc22_daily_row_150_cross_rotation_and_paged_reconstruction() {
     bc22_assert_rows_exits(
         Some(&combined_rows),
         Some(&tx_bytes),
-        Some(Some("root@t:/# ")),
+        Some(ev_before.as_deref()),
         Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
         Some(&state_of(&h)),
         &id,
@@ -12045,6 +12112,7 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
     );
     h.inject_rx_reader_processed(b"\r\n");
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -12130,7 +12198,7 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf EVIDENCE", rejected_literal],
@@ -12378,6 +12446,7 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("ECHO"), "{result:?}");
 
+    let ev_before_no_echo = h.rx.prompt_evidence_literal_for_test();
     let no_echo_prompt = matched_prompt.clone();
     let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
         snapshot.text.contains("NO ECHO") && snapshot.text.ends_with(&no_echo_prompt)
@@ -12410,7 +12479,7 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
         &h,
         &no_echo,
         &result,
-        Some(prompt),
+        ev_before_no_echo.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["NO ECHO", prompt],
@@ -12800,6 +12869,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
     Vec<PyDict>,
     String,
     Option<String>,
+    Option<String>,
 ) {
     use sw_core::tx_writer::TxClass;
 
@@ -12967,6 +13037,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
                     .expect("R3 no-human timeout decision observed");
             })));
     }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let second = h.submit_with("printf R3_STALE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R3_STALE\n");
     if human_tx_seen {
@@ -13062,7 +13133,16 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         limit: 10,
     });
     let tail_error = tail.get("error_code").cloned().unwrap_or(PyValue::Null);
-    (result, tx, state, tail_error, wal_rows, second, evidence_after)
+    (
+        result,
+        tx,
+        state,
+        tail_error,
+        wal_rows,
+        second,
+        evidence_before,
+        evidence_after,
+    )
 }
 
 #[test]
@@ -13077,8 +13157,16 @@ fn i294_r3_barriers_never_revive_stale_evidence_with_human_or_without_human() {
 fn bc22_daily_row_049_exact_outcomes() {
     for kind in ["clear", "profile", "takeover"] {
         for human_tx_seen in [false, true] {
-            let (result, tx, state, tail_error, wal_rows, second_id, evidence_after) =
-                i294_r3_assert_barrier_does_not_revive_evidence(kind, human_tx_seen);
+            let (
+                result,
+                tx,
+                state,
+                tail_error,
+                wal_rows,
+                second_id,
+                evidence_before,
+                evidence_after,
+            ) = i294_r3_assert_barrier_does_not_revive_evidence(kind, human_tx_seen);
             let (status, stdout, error_code, recovery, rescue, expected_state) =
                 match (kind, human_tx_seen) {
                     ("clear", false) | ("profile", false) => (
@@ -13123,7 +13211,7 @@ fn bc22_daily_row_049_exact_outcomes() {
             bc22_assert_rows_exits(
                 Some(&wal_rows),
                 Some(&tx),
-                Some(None),
+                Some(evidence_before.as_deref()),
                 Some(evidence_after.as_deref()),
                 Some(&state),
                 &second_id,
@@ -13530,6 +13618,7 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .count();
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf P7_COM_OK\n");
@@ -13576,7 +13665,7 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
         &h,
         &id,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["P7_COM_OK", "root@prplOS:/# "],
@@ -13886,6 +13975,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
     );
 
     h.inject_rx_reader_processed(b"\r\n");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -13966,7 +14056,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
         &h,
         &second,
         &result,
-        None,
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf AFTER_BARRIER", "AFTER", "root@new:/# "],
@@ -14173,7 +14263,8 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
     );
     let h = ActorRig::new(&profile).ready();
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+    let ev_before_plain = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_plain.as_deref(), Some("root@t:/# "));
     let tx_count = h.wal_tx_payloads().len();
     let mut expected_mirror = h.wal_mirror_bytes();
 
@@ -14207,7 +14298,7 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         &h,
         &plain,
         &plain_result,
-        Some("root@t:/# "),
+        ev_before_plain.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf abc", "root@t:/# "],
@@ -14239,6 +14330,7 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
     let (ev2_rx, resume2_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
         snap.ends_with("model\0root@t:/# ")
     });
+    let ev_before_nul = h.rx.prompt_evidence_literal_for_test();
     let nul = h.submit_ok("cat /proc/device-tree/model");
     wait_tx(&h, b"cat /proc/device-tree/model\n");
     bc22_assert_zero_decision_meta(&h, &nul, "i271_no_newline nul before-rx running");
@@ -14265,7 +14357,7 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         &h,
         &nul,
         &nul_result,
-        Some("root@t:/# "),
+        ev_before_nul.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["cat /proc/device-tree/model", "root@t:/# ", "\\u0000"],
@@ -14583,6 +14675,7 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
 fn i294_human_prompt_before_agent_echo_does_not_complete() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-human");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
@@ -14615,7 +14708,7 @@ fn i294_human_prompt_before_agent_echo_does_not_complete() {
         &h,
         &id,
         &rec,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["root@t:/# ", "echo AGENT", "AGENT"],
@@ -14999,6 +15092,7 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
             .expect("test releases pre-deadline completion decision");
     })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("echo PRE_DEADLINE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo PRE_DEADLINE\n");
@@ -15028,7 +15122,7 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["echo PRE_DEADLINE", "PRE_DEADLINE", "root@t:/# "],
@@ -15049,6 +15143,7 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
 fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (deadline_tx, deadline_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -15093,7 +15188,7 @@ fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -15173,6 +15268,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf NO_ECHO", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"printf NO_ECHO\n");
@@ -15202,7 +15298,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -15231,6 +15327,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("echo DEADLINE_RX", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"echo DEADLINE_RX\n");
@@ -15266,7 +15363,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -15302,6 +15399,7 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
             resume_rx.recv().expect("test releases first snapshot wait");
         })));
 
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("echo FIRST_WAIT", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"echo FIRST_WAIT\n");
@@ -15349,7 +15447,7 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
                 &h,
                 &id,
                 &result,
-                Some("root@t:/# "),
+                evidence_before.as_deref(),
                 tx_count,
                 h.rx.watermark(),
                 &[],
@@ -15385,7 +15483,7 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
                 &h,
                 &id,
                 &result,
-                Some("root@t:/# "),
+                evidence_before.as_deref(),
                 tx_count,
                 h.rx.watermark(),
                 &[],
@@ -15416,6 +15514,7 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
             resume_rx.recv().expect("test releases deadline settlement");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf NO_OUTPUT", |request| request.timeout_s = 0.2);
     let (checks, _) = h.rx.snapshot_wait_progress_for_test();
@@ -15458,7 +15557,7 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -15488,6 +15587,7 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
                 resume_rx.recv().expect("test releases deadline settlement");
             })));
 
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("printf HUMAN_PENDING", |request| request.timeout_s = 0.2);
         let (checks, _) = h.rx.snapshot_wait_progress_for_test();
@@ -15540,7 +15640,7 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
             &h,
             &id,
             &result,
-            Some("root@t:/# "),
+            evidence_before.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -15595,6 +15695,7 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         })));
 
     let command = "printf R9_SILENCE";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -15723,7 +15824,7 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -15925,6 +16026,7 @@ fn i294_r10_run_silence_submit_race(
                 && (!echo_found || snapshot.text.contains(&matched_command))
         });
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -16007,7 +16109,7 @@ fn i294_r10_run_silence_submit_race(
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -16110,6 +16212,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
                 .expect("釋放 timeout rescue decision barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -16258,7 +16361,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -16279,6 +16382,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
 fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_submit() {
     let profile = shell_profile_with_two_recovery_keys().replace("[CTRL_C, CTRL_D]", "[]");
     let h = ActorRig::new_with_hub(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"cat\n");
@@ -16342,7 +16446,7 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
     bc22_assert_rows_exits(
         Some(&h.wal_all_rows()),
         Some(&command_and_recovery_tx),
-        Some(Some("root@t:/# ")),
+        Some(evidence_before.as_deref()),
         Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
         Some(&state_of(&h)),
         &id,
@@ -16422,6 +16526,7 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
     let h = ActorRig::new(&profile).ready();
     h.dev.on_tx_reply(b"\x04", b"\r\nroot@t:/# ");
     let tx_start = h.dev.tx_len();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"cat\n");
@@ -16517,7 +16622,7 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -16636,6 +16741,7 @@ impl Drop for I294R15ReleaseWriterOnDrop {
 #[test]
 fn i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let console = h.attach_pty_console("i294-r15-pump-full");
     let tx_count = h.wal_tx_payloads().len();
     h.dev.script_write(vec![FakeWriteStep::BlockForever]);
@@ -16688,7 +16794,7 @@ fn i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full() {
     bc22_assert_rows_exits(
         Some(&h.wal_all_rows()),
         Some(&wal_tx_bytes_since(&h, tx_count)),
-        Some(Some("root@t:/# ")),
+        Some(evidence_before.as_deref()),
         Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
         Some(&state_of(&h)),
         "",
@@ -16725,6 +16831,7 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
             .send(())
             .expect("timeout 已完成四項訊號讀取");
     })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| match timeout_entry {
         I294R11TimeoutEntry::Silence => {
@@ -16802,7 +16909,7 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -17229,6 +17336,7 @@ fn i294_r12_run_pump_timeout_case(
     echo_found: bool,
 ) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     settle_auto_replies_before_tx_report(&h);
     let (pump_paused_tx, pump_paused_rx) = crossbeam_channel::bounded(1);
@@ -17347,7 +17455,7 @@ fn i294_r12_run_pump_timeout_case(
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -17507,6 +17615,7 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
     let command = "printf R14_NO_HUMAN";
     h.dev
         .on_tx_reply(format!("{command}\n").as_bytes(), b"partial output\r\n");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let starts_before = h.rx.human_submit_start_count_for_test();
     let (wait_started_tx, wait_started_rx) = crossbeam_channel::bounded(1);
@@ -17597,7 +17706,7 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -17647,6 +17756,7 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
     {
         for echo_found in [true, false] {
             let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let command = "printf R14_EFFECT";
             let response = if echo_found {
                 format!("{command}\r\npartial output\r\n")
@@ -17876,9 +17986,9 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                     bc22_assert_rows_exits(
                         Some(&op_rows),
                         Some(&wal_tx_bytes_since(&h, tx_count)),
-                        Some(Some("root@t:/# ")),
+                        Some(evidence_before.as_deref()),
                         Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
-                        Some("READY"),
+                        Some(&state_of(&h)),
                         &cmd_id_check,
                         Some(&synthetic_result),
                         &[],
@@ -17935,6 +18045,7 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_started_tx.send(()).expect("completion waiter 已開始");
         })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
     wait_tx(&h, format!("{command}\n").as_bytes());
@@ -18022,7 +18133,7 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -18284,6 +18395,7 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
                 .send(())
                 .expect("completion waiter 已建立 operation deadline");
         })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf R9_DEADLINE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R9_DEADLINE\n");
@@ -18346,7 +18458,7 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -18394,6 +18506,7 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
                 .expect("釋放成功判定線性化 barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let initial_rx = h.rx.total_bytes();
     let id = h.submit_with("printf R9_STALE", |request| request.timeout_s = 0.2);
@@ -18449,7 +18562,7 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -18478,6 +18591,7 @@ fn i294_r9_stale_no_echo_completion_rechecked_after_pending_submit() {
 
 fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -18542,7 +18656,7 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["echo x", changed_prompt.as_str()],
@@ -18572,6 +18686,7 @@ fn i294_r7_long_prompt_prefix_echo_completes_with_human_tx() {
 #[test]
 fn i294_completion_before_deadline_still_completes() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (checks, _) = h.rx.snapshot_wait_progress_for_test();
     let id = h.submit_with("echo ON_TIME", |request| request.timeout_s = 0.2);
@@ -18599,7 +18714,7 @@ fn i294_completion_before_deadline_still_completes() {
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["echo ON_TIME", "ON_TIME", "root@t:/# "],
@@ -18620,6 +18735,7 @@ fn i294_completion_before_deadline_still_completes() {
 fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-deferred-order");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
 
     // A 以 producer marker 收尾，不在 B 的命令邊界前留下 shell prompt；
@@ -18670,7 +18786,7 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
         &h,
         &second,
         &second_result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["echo SECOND", "SECOND", "root@t:/# "],
@@ -18753,6 +18869,7 @@ fn i294_background_uses_command_echo_boundary() {
 #[test]
 fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf x", |r| r.timeout_s = 0.2);
     wait_tx(&h, b"printf x\n");
@@ -18774,7 +18891,7 @@ fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
         &h,
         &id,
         &rec,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf x", "root@t:/# "],
@@ -18794,6 +18911,7 @@ fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
 #[test]
 fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
 
@@ -18826,7 +18944,7 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
         &h,
         &id,
         &rec,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["printf x", "root@t:/# "],
@@ -18847,6 +18965,7 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
 fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-no-echo-human");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
@@ -18888,7 +19007,7 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
         &h,
         &id,
         &rec,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -19002,6 +19121,7 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
 fn bc22_daily_row_053_exact_outcomes() {
     for include_next_echo in [false, true] {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let console = h.attach_pty_console("bc22-daily-raw-half-line");
         let tx_count = h.wal_tx_payloads().len();
         console.push_input(b"e");
@@ -19044,7 +19164,7 @@ fn bc22_daily_row_053_exact_outcomes() {
             &h,
             &first,
             &first_result,
-            Some("root@t:/# "),
+            ev_before_first.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -19061,6 +19181,7 @@ fn bc22_daily_row_053_exact_outcomes() {
         );
 
         if include_next_echo {
+            let ev_before_second = h.rx.prompt_evidence_literal_for_test();
             let second = h.submit_ok("echo NEXT");
             wait_tx(&h, b"echo NEXT\n");
             h.inject_rx_reader_processed(b"echo NEXT\r\nNEXT\r\nroot@t:/# ");
@@ -19080,7 +19201,7 @@ fn bc22_daily_row_053_exact_outcomes() {
                 &h,
                 &second,
                 &second_result,
-                Some("root@t:/# "),
+                ev_before_second.as_deref(),
                 tx_count,
                 h.rx.watermark(),
                 &["echo NEXT", "NEXT", "root@t:/# "],
@@ -19221,6 +19342,7 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
 #[test]
 fn i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let command = "cat /tmp/job";
     let id = h.submit_ok(command);
@@ -19246,7 +19368,7 @@ fn i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line()
         &h,
         &id,
         &result,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["cat /tmp/job", "next", "root@t:/# "],
@@ -20055,6 +20177,7 @@ fn i294_producer_stdout_matches_base_9af187ca_oracle() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev
         .on_tx_reply(b"ls\n", b"ls\r\nls\r\na b \r\nDONE\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("ls", |request| {
         request.completion_regex = Some("(?m)^DONE\\r?$".into())
@@ -20075,7 +20198,7 @@ fn i294_producer_stdout_matches_base_9af187ca_oracle() {
         &h,
         &id,
         &rec,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &["a b \nDONE", "root@t:/# "],
@@ -26258,6 +26381,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
     ] {
         // 舊 epoch human 已收到 prompt；新 epoch 無 human TX。無 echo 的新命令仍須正常完成。
         let (manager, rx, device) = i1_r16_reconnect_after_old_human(true);
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_SETTLED_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -26317,7 +26441,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&tx_flat),
-            Some(Some("root@t:/# ")),
+            Some(evidence_before.as_deref()),
             Some(rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -26358,6 +26482,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         device.push_rx(baseline_prompt);
         assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
 
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_INTERLEAVED_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -26427,7 +26552,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&tx_flat),
-            Some(Some("root@t:/# ")),
+            Some(evidence_before.as_deref()),
             Some(rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -26477,6 +26602,7 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         device.push_rx(new_epoch_prompt);
         assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
 
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_PENDING_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -26546,7 +26672,7 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&tx_flat),
-            Some(Some("root@t:/# ")),
+            Some(evidence_before.as_deref()),
             Some(rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -26603,6 +26729,7 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                         .expect("釋放 completion timeout barrier");
                 }
             })));
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             h.inject_rx_reader_processed(b"root@t:/# ");
 
@@ -26689,7 +26816,7 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 &h,
                 &id,
                 &record,
-                Some("root@t:/# "),
+                evidence_before.as_deref(),
                 tx_count,
                 h.rx.watermark(),
                 &[],
@@ -26899,6 +27026,7 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console(&format!("i294-r18-cross-timeout-{timeout_entry:?}"));
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_TIMEOUT_HUMAN\n");
@@ -26941,7 +27069,7 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
         &h,
         &id,
         &record,
-        Some("root@t:/# "),
+        evidence_before.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -27350,6 +27478,7 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
 
     let tx_before_commands = i1_r16_manager_tx_payloads(&manager).len();
     for index in 0..3 {
+        let evidence_before = new_rx.prompt_evidence_literal_for_test();
         let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R18_NO_ECHO_{index}");
         let cmd_id = i1_r16_submit_manager_command(
@@ -27390,7 +27519,7 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
-            Some(Some("root@prpl:/# ")),
+            Some(evidence_before.as_deref()),
             Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -27515,6 +27644,7 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
         .mgr
         .actor_snapshot_for_test(&sid)
         .expect("舊 profile RX snapshot");
+    let evidence_before = old_rx.prompt_evidence_literal_for_test();
     let console = i294_r17_manager_console(&manager, &factory);
     let human_tx_count = i294_r17_manager_human_tx_payloads(&manager).len();
     console.push_input(b"echo R17_OLD_PROFILE_HUMAN\n");
@@ -27549,7 +27679,7 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
     bc22_assert_rows_exits(
         Some(&manager.wal_rows()),
         Some(&human_tx[human_tx_count..].concat()),
-        Some(Some("root@t:/# ")),
+        Some(evidence_before.as_deref()),
         Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
         Some(manager.state_of("COM0").as_deref().unwrap_or("")),
         "",
@@ -27579,6 +27709,7 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
             &manager,
             &format!("/dev/ttyNEW-R17-PROFILE-OLD-{timeout_entry:?}"),
         );
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let console = i294_r17_manager_console(&manager, &factory);
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         console.push_input(b"echo R17_NEW_PROFILE_HUMAN\n");
@@ -27646,7 +27777,7 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&tx_flat),
-            Some(Some("root@prpl:/# ")),
+            Some(evidence_before.as_deref()),
             Some(rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -27764,6 +27895,7 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
     let tx_count = i1_r16_manager_tx_payloads(&manager).len();
     let mut expected_tx = Vec::new();
     for index in 0..3 {
+        let evidence_before = new_rx.prompt_evidence_literal_for_test();
         let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R17_RECONNECTED_{index}");
         let cmd_id = i1_r16_submit_manager_command(
@@ -27815,7 +27947,7 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
         bc22_assert_rows_exits(
             Some(&manager.wal_rows()),
             Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
-            Some(Some("root@t:/# ")),
+            Some(evidence_before.as_deref()),
             Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
             Some(manager.state_of("COM0").as_deref().unwrap_or("")),
             &cmd_id,
@@ -27978,6 +28110,7 @@ fn i294_r19_run_three_no_echo_commands(
     label: &str,
 ) -> Vec<String> {
     let mut mismatches = Vec::new();
+    let ev_before_first = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let first_id = i294_r17_submit_no_echo_actor(h, "true", timeout_entry);
     i294_wait_command_snapshot_accepted(h, &first_id);
@@ -27998,7 +28131,7 @@ fn i294_r19_run_three_no_echo_commands(
         h,
         &first_id,
         &first,
-        Some("root@t:/# "),
+        ev_before_first.as_deref(),
         tx_count,
         h.rx.watermark(),
         &[],
@@ -28020,6 +28153,7 @@ fn i294_r19_run_three_no_echo_commands(
     }
 
     for index in 1..=2 {
+        let ev_before_step = h.rx.prompt_evidence_literal_for_test();
         let step_tx_count = h.wal_tx_payloads().len();
         let command = format!("true # R19_{index}");
         let id = i294_r17_submit_no_echo_actor(h, &command, timeout_entry);
@@ -28043,7 +28177,7 @@ fn i294_r19_run_three_no_echo_commands(
             h,
             &id,
             &record,
-            Some("root@t:/# "),
+            ev_before_step.as_deref(),
             step_tx_count,
             h.rx.watermark(),
             &["root@t:/# "],
@@ -28206,6 +28340,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
 
         let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
@@ -28238,7 +28373,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             &h,
             &first_id,
             &first,
-            Some("root@t:/# "),
+            ev_before_first.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -28259,6 +28394,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             ));
         }
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
         let second_tx_count = h.wal_tx_payloads().len();
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
         i294_wait_command_snapshot_accepted(&h, &second_id);
@@ -28268,7 +28404,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             &h,
             &second_id,
             &second,
-            Some("root@t:/# "),
+            ev_before_second.as_deref(),
             second_tx_count,
             h.rx.watermark(),
             &[],
@@ -28288,6 +28424,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
                 "{timeout_entry:?}: 第二筆仍走 human partial，並在無新 human 動作後 timeout 消耗 pending，record={second:?}"
             ));
         }
+        let ev_before_third = h.rx.prompt_evidence_literal_for_test();
         let third_tx_count = h.wal_tx_payloads().len();
         let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
         i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
@@ -28310,7 +28447,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
             &h,
             &third_id,
             &third,
-            Some("root@t:/# "),
+            ev_before_third.as_deref(),
             third_tx_count,
             h.rx.watermark(),
             &["root@t:/# "],
@@ -28352,6 +28489,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
 
@@ -28410,7 +28548,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             &h,
             &first_id,
             &first,
-            Some("root@t:/# "),
+            ev_before_first.as_deref(),
             tx_count,
             h.rx.watermark(),
             &[],
@@ -28447,6 +28585,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
         let second_tx_count = h.wal_tx_payloads().len();
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
         i294_wait_command_snapshot_accepted(&h, &second_id);
@@ -28456,7 +28595,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             &h,
             &second_id,
             &second,
-            Some("root@t:/# "),
+            ev_before_second.as_deref(),
             second_tx_count,
             h.rx.watermark(),
             &[],
@@ -28474,6 +28613,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
             failures.push(format!("{timeout_entry:?}: writer 收斂後下一個 timeout 應消耗 pending，record={second:?}"));
         }
+        let ev_before_third = h.rx.prompt_evidence_literal_for_test();
         let third_tx_count = h.wal_tx_payloads().len();
         let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
         i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
@@ -28494,7 +28634,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             &h,
             &third_id,
             &third,
-            Some("root@t:/# "),
+            ev_before_third.as_deref(),
             third_tx_count,
             h.rx.watermark(),
             &["root@t:/# "],
@@ -28538,6 +28678,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             h.wait_for("初始 human guard 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
             });
+            let ev_before_first = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
             let (decision_seen_tx, decision_seen_rx) = crossbeam_channel::bounded(1);
@@ -28645,7 +28786,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 &h,
                 &first_id,
                 &first,
-                Some("root@t:/# "),
+                ev_before_first.as_deref(),
                 tx_count,
                 h.rx.watermark(),
                 &[],
@@ -28666,6 +28807,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 ));
             }
 
+            let ev_before_second = h.rx.prompt_evidence_literal_for_test();
             let second_tx_count = h.wal_tx_payloads().len();
             let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
             i294_wait_command_snapshot_accepted(&h, &second_id);
@@ -28675,7 +28817,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 &h,
                 &second_id,
                 &second,
-                Some("root@t:/# "),
+                ev_before_second.as_deref(),
                 second_tx_count,
                 h.rx.watermark(),
                 &[],
@@ -28693,6 +28835,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
                 failures.push(format!("{timeout_entry:?}/{label}: 第二筆應消耗穩定 pending，record={second:?}"));
             }
+            let ev_before_third = h.rx.prompt_evidence_literal_for_test();
             let third_tx_count = h.wal_tx_payloads().len();
             let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
             i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
@@ -28713,7 +28856,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                 &h,
                 &third_id,
                 &third,
-                Some("root@t:/# "),
+                ev_before_third.as_deref(),
                 third_tx_count,
                 h.rx.watermark(),
                 &["root@t:/# "],
