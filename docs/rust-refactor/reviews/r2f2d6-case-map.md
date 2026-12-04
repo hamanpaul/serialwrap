@@ -1,6 +1,6 @@
 # r2f2d6 h4a3 情況表對照（h4b／h4c 待交付）
 
-**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 預定子例，列 004、123、124、144 歸 h4c。列 169 在各批分類後釋放 evaluator，並以後續批次分類事件驗證命令未提早結束；Q override 為 55,555,555 ns。
+**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 預定子例，列 004、123、124、144 歸 h4c。列 169 在各批分類後釋放 evaluator，後續分類事件可證明當時命令仍在途；新 RX 可能在前批處理完成前使 snapshot 失效，故尚缺逐批處理完畢且未提前提交的明確事件證據，待 h4c quiet-deferred 等事件補足；Q override 為 55,555,555 ns。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
@@ -84,7 +84,7 @@
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；既有節點通過但未驗 Q 時間 ；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
 | 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | **h4c** 預定 `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；尚無測試 |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；既有節點通過但未驗 Q 重設 ；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
-| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、149 ms 分別加入 `[flood 50]`、`[flood 100]`、`[flood 149]` 完整行；各批分類後釋放 evaluator，下一批分類事件證明尚未終結；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n[flood 50]\n[flood 100]\n[flood 149]`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、149 ms 分別加入 `[flood 50]`、`[flood 100]`、`[flood 149]` 完整行；各批分類後釋放 evaluator，下一批分類事件時尚未終結，但前批處理完畢仍未證明；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n[flood 50]\n[flood 100]\n[flood 149]`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
 | 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01 ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
 | 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n[flood 50]\n[flood 100]\n[flood 149]`、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
 
