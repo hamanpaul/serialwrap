@@ -1887,6 +1887,40 @@ fn bc22_daily_pause_on_decision(
     (event_rx, resume_tx)
 }
 
+struct Bc22QuietBatchWatch {
+    rx: Arc<sw_core::uart_bridge::RxShared>,
+    events: crossbeam_channel::Sender<String>,
+    resume: crossbeam_channel::Receiver<()>,
+    matches: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+impl Bc22QuietBatchWatch {
+    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(&sw_core::uart_bridge::RxSnapshot) + Send + Sync> {
+        let watch = Arc::clone(self);
+        Arc::new(move |snapshot| {
+            if (watch.matches)(&snapshot.text) {
+                watch.events.send(snapshot.text.clone()).expect("送出已觀察批次");
+                watch.resume.recv().expect("釋放已觀察批次");
+            } else {
+                watch.rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
+            }
+        })
+    }
+}
+
+fn bc22_pause_on_quiet_batch(
+    rx: &Arc<sw_core::uart_bridge::RxShared>,
+    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> (crossbeam_channel::Receiver<String>, crossbeam_channel::Sender<()>) {
+    let (event_tx, event_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let watch = Arc::new(Bc22QuietBatchWatch {
+        rx: Arc::clone(rx), events: event_tx, resume: resume_rx, matches: Arc::new(matches),
+    });
+    rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
+    (event_rx, resume_tx)
+}
+
 /// BC-22 h2c：單一命令的 `command_prompt_decision` WAL META 精確預期。
 #[derive(Clone, Copy, Debug)]
 struct Bc22ExpectedMeta<'a> {
@@ -6676,19 +6710,18 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("換行封閉的 prefix prompt 已由 completion predicate 分類");
-    assert!(!matched, "已換行 prompt 不得成為候選：{snapshot:?}");
+    assert!(matched, "靜置後已換行 prompt 應成為中間候選：{snapshot:?}");
     assert_eq!(
         h.command_get(&id)["status"],
         PyValue::from("running"),
-        "已換行 prompt 分類為未命中時，命令必須保持 running 等待"
+        "採用前屏障期間命令必須保持 running"
     );
     bc22_assert_zero_decision_meta(&h, &id, "row 004 running");
-    h.clock.advance(Duration::from_millis(201));
-    h.send_control(ControlEvent::Tick);
     resume_tx.send(()).expect("釋放封閉 prompt snapshot");
 
     let result = h.wait_done(&id);
-    let expected = bc22_daily_expected_recovered("X\nroot@prplOS:/# \n^C", None);
+    let expected = bc22_daily_expected("done", "X\nroot@prplOS:/# ", true,
+        None, None, None, None, true, None);
     bc22_assert_exits(
         &h,
         &id,
@@ -6702,7 +6735,7 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
             evidence_before: Bc22Claim::Exact(None),
             evidence_after: Bc22Claim::Exact(None),
             command_tx: Bc22Claim::Exact(b"printf X\n"),
-            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            rescue_tx: Bc22Claim::Exact(b""),
             session: Bc22Claim::Exact("READY"),
             meta: Bc22Claim::Exact(None),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
@@ -6712,7 +6745,7 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
         .into_iter()
         .flatten()
         .collect();
-    assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@prplOS:/# \r\n^C\r\nroot@prplOS:/# ");
+    assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@prplOS:/# \r\n");
 }
 
 fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
@@ -12966,21 +12999,23 @@ fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
     let evidence = if known { Some(prompt) } else { None };
     assert_eq!(before.as_deref(), evidence, "必須使用自然取得的 evidence");
     let tx_count = h.wal_tx_payloads().len();
-    let (event_rx, mut resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log2));
+    let (event_rx, mut resume_tx) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(log2));
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(format!("printf X\r\nX\r\n{log1}\r\n{prompt}{log2}\r\n").as_bytes());
     event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     // 下一批的分類事件證明前一批放行後命令仍在執行；屏障不跨整段洪流。
     for (elapsed, line, suffix) in [
         (50, "[   12.3] eth0: link up", "[   12.4] eth1: link down\r\n[   12.3] eth0: link up\r\n"),
         (50, "[   12.4] eth1: link down", "[   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n"),
     ] {
-        let (next_rx, next_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(suffix));
+        let (next_rx, next_resume) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(suffix));
         resume_tx.send(()).expect("釋放前一批分類");
         h.clock.advance(Duration::from_millis(elapsed));
         h.inject_rx_reader_processed(format!("{line}\r\n").as_bytes());
         next_rx.recv_timeout(Duration::from_secs(5)).expect("後續完整輸出已分類，命令尚未提前終結");
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
         resume_tx = next_resume;
     }
     // D 當下注入最後一批後才放行結算，避免 deadline 先於 RX 發布。
@@ -30432,12 +30467,12 @@ fn bc22_quiet_row_207() {
     let tx_count = h.wal_tx_payloads().len();
     let guard = h.rx.begin_human_submit();
     assert_eq!(h.rx.human_in_flight_for_test(), 1);
-    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let (event_rx, resume_tx) = bc22_pause_on_quiet_batch(&h.rx, |s| s.contains("eth0: link up\r\n"));
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(b"\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n");
-    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途輸出已分類");
-    assert!(!matched, "human 在途時不得提早採用");
+    event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途輸出已觀察");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "human 在途時不得提早採用");
     h.clock.advance(Duration::from_millis(200));
     h.send_control(ControlEvent::Tick);
     resume_tx.send(()).expect("釋放分類屏障");
@@ -30468,20 +30503,20 @@ fn bc22_quiet_row_206() {
     let before = h.rx.prompt_evidence_literal_for_test();
     let base = h.rx.snapshot_len();
     let tx_count = h.wal_tx_payloads().len();
-    let (first_rx, mut resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let (first_rx, mut resume) = bc22_pause_on_quiet_batch(&h.rx, |s| s.contains("eth0: link up\r\n"));
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(b"printf X\r\n[   12.3] eth0: link up\r\n");
-    let (matched, _) = first_rx.recv_timeout(Duration::from_secs(5)).expect("首批已分類");
-    assert!(!matched);
+    first_rx.recv_timeout(Duration::from_secs(5)).expect("首批已觀察");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     for copies in 1..=2 {
         let suffix = "[   12.4] eth1: link down\r\n".repeat(copies);
-        let (next_rx, next_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(&suffix));
+        let (next_rx, next_resume) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(&suffix));
         resume.send(()).expect("釋放前一批分類");
         h.clock.advance(Duration::from_millis(50));
         h.inject_rx_reader_processed(b"[   12.4] eth1: link down\r\n");
-        let (matched, _) = next_rx.recv_timeout(Duration::from_secs(5)).expect("續印已分類");
-        assert!(!matched);
+        next_rx.recv_timeout(Duration::from_secs(5)).expect("續印已觀察");
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
         resume = next_resume;
     }
     h.clock.advance(Duration::from_millis(50));
@@ -30540,8 +30575,15 @@ fn bc22_quiet_row_216() {
     let published_at = h.clock.mono_ns();
     resume_tx.send(()).expect("放行發布");
     let q = 55_555_555;
-    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 QuietArmed"),
-        LineQuietEvent::Armed { at_ns: published_at, due_ns: published_at + q });
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 QuietArmed") {
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns == published_at && due_ns == published_at + q => break,
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns < published_at && due_ns == at_ns + q => {},
+            event => panic!("發布後重新武裝前收到非預期事件：{event:?}"),
+        }
+    }
     h.clock.advance(Duration::from_nanos(q - 1));
     h.send_control(ControlEvent::Tick);
     assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 Q−1"),

@@ -1477,6 +1477,16 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 } else {
                     None
                 };
+            let intermediate_stdout = if mode == "line" && !stale_identity && !human_tx_seen
+                && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
+            {
+                evaluator.intermediate_stdout(
+                    &snapshot.text, human, raw_half_line, prompt_evidence,
+                    snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
+                )
+            } else {
+                None
+            };
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
@@ -1486,14 +1496,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     (line_quiet.is_some() && matches!(timeout_evaluation,
                         CompletionEvaluation::Complete { .. } | CompletionEvaluation::Partial { .. }))
                     || evaluator.blocked_intermediate_arrow(&snapshot.text)
-                    || evaluator.intermediate_stdout(
-                        &snapshot.text, human, raw_half_line, prompt_evidence,
-                        snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
-                    ).is_some()
+                    || intermediate_stdout.is_some()
                 ))
                 || stale_proven_candidate_stdout.is_some()
             {
-                let stdout = stale_proven_candidate_stdout.unwrap_or(stdout);
+                let stdout = stale_proven_candidate_stdout
+                    .or(intermediate_stdout)
+                    .unwrap_or(stdout);
                 let (_, last_rx_wal_seq) =
                     ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]

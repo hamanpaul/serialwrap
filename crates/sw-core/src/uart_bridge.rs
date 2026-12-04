@@ -585,6 +585,9 @@ pub struct RxShared {
     /// 測試同步：在明確暴露 predicate 命中／未命中後，允許測試推進注入時鐘。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_decision_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
+    /// 測試同步：靜置期間已觀察到一批發布資料，尚未進行完成判定。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_batch_hook: Mutex<Option<SnapshotWaitHook>>,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -927,6 +930,8 @@ impl RxShared {
             snapshot_wait_evaluated_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_decision_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_batch_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -2043,6 +2048,11 @@ impl RxShared {
             .snapshot_wait_decision_hook
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_batch_hook_for_test(&self, hook: Option<SnapshotWaitHook>) {
+        *self.line_quiet_batch_hook.lock().unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
     #[cfg(feature = "test-fakes")]
@@ -3696,6 +3706,10 @@ impl RxShared {
         let mut armed_due = None;
         #[cfg(feature = "test-fakes")]
         let mut deferred_at = None;
+        #[cfg(feature = "test-fakes")]
+        let mut no_candidate_revision = None;
+        #[cfg(feature = "test-fakes")]
+        let mut observed_batch = None;
         loop {
             let human = self
                 .actor_dispatch_gate
@@ -3724,6 +3738,19 @@ impl RxShared {
                 #[cfg(not(feature = "test-fakes"))]
                 let _ = initial_generation;
                 if now < due {
+                    #[cfg(feature = "test-fakes")]
+                    if observed_batch != Some((window.revision, window.line_activity_generation)) {
+                        let hook = self.line_quiet_batch_hook.lock()
+                            .unwrap_or_else(|error| error.into_inner()).take();
+                        if let Some(hook) = hook {
+                            observed_batch = Some((window.revision, window.line_activity_generation));
+                            let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex.clone());
+                            drop(window);
+                            drop(human);
+                            hook(&snapshot);
+                            continue;
+                        }
+                    }
                     #[cfg(feature = "test-fakes")]
                     if armed_due.is_some() && now > activity && deferred_at != Some(now) {
                         deferred_at = Some(now);
@@ -3852,6 +3879,18 @@ impl RxShared {
                     hook(&snapshot);
                 }
                 return SnapshotWaitResult::Matched { snapshot, value };
+            }
+            #[cfg(feature = "test-fakes")]
+            if quiet.is_some() && no_candidate_revision != Some((revision, line_activity_generation)) {
+                no_candidate_revision = Some((revision, line_activity_generation));
+                let at_ns = clock.mono_ns();
+                drop(window);
+                drop(human);
+                if let Some(hook) = accepted_hook {
+                    hook(&snapshot);
+                }
+                self.emit_line_quiet_event_for_test(LineQuietEvent::NoCandidate { at_ns });
+                continue;
             }
             let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
