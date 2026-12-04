@@ -11973,6 +11973,40 @@ fn bc22_h4_actor_rig_quiet_override_is_per_instance() {
     assert_eq!(standalone.line_quiet_override_for_test(), None);
 }
 
+/// 兩個 session 同時執行，測試台零等待不得改變另一個 session 的產品值。
+#[test]
+fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
+    use sw_core::uart_bridge::LineQuietEvent;
+
+    let zero = ActorRig::new(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let product = ActorRig::production_line_quiet(SHELL_PROFILE)
+        .ready_with_prompt(b"root@t:/# ");
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    product.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    let zero_id = zero.submit_with("printf X", |_| {});
+    let product_id = product.submit_with("printf X", |_| {});
+    wait_tx(&zero, b"printf X\n");
+    wait_tx(&product, b"printf X\n");
+    zero.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    product.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    assert_eq!(zero.wait_done(&zero_id)["status"], PyValue::from("done"));
+    let start = product.clock.mono_ns();
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值靜置事件"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + 55_555_555 });
+    product.clock.advance(Duration::from_nanos(55_555_554));
+    product.send_control(ControlEvent::Tick);
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值延後事件"),
+        LineQuietEvent::Deferred { at_ns: start + 55_555_554 });
+    assert_eq!(product.command_get(&product_id)["status"], PyValue::from("running"));
+    product.clock.advance(Duration::from_nanos(1));
+    product.send_control(ControlEvent::Tick);
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值採用事件"),
+        LineQuietEvent::Committed { at_ns: start + 55_555_555 });
+    assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
+}
+
 /// 兩個產品鮑率共用的 Clock 邊界向量；靜置事件目前等待 h4c 接線。
 fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     use sw_core::uart_bridge::LineQuietEvent;
