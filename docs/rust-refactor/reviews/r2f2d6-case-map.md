@@ -85,6 +85,19 @@
 | 144 | **同終態**；新 RX 重置 Q；末尾未換行，不得以中間 `looks# ` 完成 | 缺 Q 事件／子例展開；169 缺測試 |
 | 169 | D：U(s)；RI／RS 的 s 為剝 echo、只移除中間 P 後的全部截止內容；RT／E=∅保留 P；精確向量見新列 205 | 缺 Q 事件／子例展開；169 缺測試 |
 
+### h4a 尚待補齊的具名向量
+
+| 列／子例 | 刺激與前提 | 預定／既有 nodeid | 精確預期與證據狀態 |
+|---|---|---|---|
+| 004.01 | RP=`root@prplOS`、E=∅、line、無 human；TX=`printf X\n`，RX=`printf X\r\nX\r\nroot@prplOS:/# \r\n` | `cargo:sw-core::command_exec::bc22_daily_row_004_h4_closed_prefix_no_rescue` | Q 後 done、stdout=`X\nroot@prplOS:/# `、partial=true、error_code=null、recovery_action=null、E=∅→∅、零救援、READY；`r4-sw-core.log` 修前紅（stdout 多出 `\n^C`），Q 事件未驗證 |
+| 123.01 | RI、E=P、line；TX=`printf X\n`；一次 RX=`e+P+n+MORE+n+P` | `cargo:sw-core::command_exec::bc22_daily_row_123` | Q 後 done、stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；既有節點通過但未驗 Q 時間 |
+| 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；既有節點通過但未驗 Q 時間 |
+| 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | 預定 `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；尚無測試 |
+| 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；既有節點通過但未驗 Q 重設 |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50 ms 加 L1+n、100 ms 加 L2+n、deadline 150 ms 先加 L1+n 再結算 | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；尚無測試 |
+| 169.02 | 同 169.01，RS、E=P | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | 同 169.01；尚無測試 |
+| 169.03 | 同 169.01，RT、E=∅ | 預定 `cargo:sw-core::command_exec::bc22_daily_row_169` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY；尚無測試 |
+
 ## h4b 主列預定節點（未展開子例）
 
 依設計第 3.6、3.7 節，以下為預定名稱及原表向量；尚無 h4b 測試或結果。205-RT 是同節點內預定子例。
