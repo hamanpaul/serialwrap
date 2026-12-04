@@ -95,16 +95,16 @@
 
 | 列／子例 | 設計刺激／事件 | 設計精確預期與時間 | 預定完整 nodeid | 紅綠 |
 |---|---|---|---|---|
-| 188.01 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；本子例=RI／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.02 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；本子例=RI／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.03 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；本子例=RS／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.04 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；本子例=RS／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 189.01 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RI／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.02 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RI／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.03 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RS／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.04 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RS／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.05 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RT／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.06 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；本子例=RT／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 188.01 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
+| 188.02 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
+| 188.03 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
+| 188.04 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
+| 189.01 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 189.02 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 189.03 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 189.04 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 189.05 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
+| 189.06 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
 | 190.01 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RI | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
 | 190.02 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RS | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
 | 190.03 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RT | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
