@@ -63,13 +63,23 @@ def _run(ctx, com, label, command, evidence):
     return result, bool(cmd_id), wal_ok
 
 
+def _pwd_stdout(result):
+    """只去掉 pwd 的單一行結尾，保留路徑內的空白與 tab。"""
+    stdout = result.get("stdout") or ""
+    if stdout.endswith("\r\n"):
+        return stdout[:-2]
+    if stdout.endswith("\n"):
+        return stdout[:-1]
+    return stdout
+
+
 def f1_prompt_cwd_change_completes(ctx):
     """切到另一個已存在目錄，再檢查 pwd 並盡力還原。"""
     com = ctx.cfg["boards"][0]["com"]
     evidence = {}
     result, has_id, wal_ok = _run(ctx, com, "01-original-pwd", "pwd", evidence)
-    original = (result.get("stdout") or "").strip()
-    if not has_id or result.get("status") != "done" or result.get("partial") is not False or not original.startswith("/") or "\n" in original:
+    original = _pwd_stdout(result)
+    if not has_id or result.get("status") != "done" or result.get("partial") is not False or not original.startswith("/") or "\n" in original or "\r" in original:
         return CaseResult("FAIL", reason="無法取得可信的原 cwd", category="test",
                           reason_code="original_pwd_failed", evidence=evidence)
     # / 一定存在；原本在 / 時先確認 /tmp 存在且可進入。
@@ -89,7 +99,7 @@ def f1_prompt_cwd_change_completes(ctx):
         if failure is None:
             pwd, has_id, available = _run(ctx, com, "04-new-pwd", "pwd", evidence)
             wal_ok = wal_ok and available
-            if not has_id or pwd.get("status") != "done" or pwd.get("partial") is not False or (pwd.get("stdout") or "").strip() != target:
+            if not has_id or pwd.get("status") != "done" or pwd.get("partial") is not False or _pwd_stdout(pwd) != target:
                 failure = "切換後 pwd 未回傳預期目錄"
     finally:
         restore, restored_id, available = _run(ctx, com, "05-restore-cwd", "cd " + shlex.quote(original), evidence)
@@ -99,7 +109,7 @@ def f1_prompt_cwd_change_completes(ctx):
         else:
             verify, verify_id, available = _run(ctx, com, "06-verify-restored", "pwd", evidence)
             wal_ok = wal_ok and available
-            if not verify_id or verify.get("status") != "done" or verify.get("partial") is not False or (verify.get("stdout") or "").strip() != original:
+            if not verify_id or verify.get("status") != "done" or verify.get("partial") is not False or _pwd_stdout(verify) != original:
                 failure = (failure + "；" if failure else "") + "恢復後 pwd 不符"
     if failure:
         return CaseResult("FAIL", reason=failure, category="test", reason_code="cwd_completion_failed", evidence=evidence)
