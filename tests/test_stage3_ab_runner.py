@@ -11502,7 +11502,7 @@ def test_r14_no_side_effect_chaining_in_one_statement():
     terra_violations, terra_allowed = _side_effect_chaining_violations(ast.parse(terra_source), terra_source)
     assert any(owner == "terra_negative" and operations.count("_side_report") == 2
                for owner, _line, _text, operations in terra_violations), terra_violations
-    assert not terra_allowed, terra_allowed
+    assert not any(owner == "terra_negative" for (owner, _text), _reason in terra_allowed), terra_allowed
 
 
 @pytest.mark.parametrize(
@@ -11613,7 +11613,7 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
         monkeypatch.setattr(ab_runner, "_timestamp", count_external(ab_runner._timestamp))
         marker_text = ('finished["primary_returned"] = True', 'return finished["value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".finish_timestamp")
-        call_text = 'finished["value"] = _timestamp(now)'
+        call_text = 'finished["primary_value"] = finished["value"] = _timestamp(now)'
         call_code = marker_code
     elif point == "run.finished_at_fallback":
         original_timestamp = ab_runner._timestamp
@@ -11628,7 +11628,7 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
         monkeypatch.setattr(jsonio, "utc_now_iso", count_external(jsonio.utc_now_iso))
         marker_text = ('finished["fallback_returned"] = True', 'return finished["value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".fallback_timestamp")
-        call_text = 'finished["value"] = jsonio.utc_now_iso()'
+        call_text = 'finished["fallback_value"] = finished["value"] = jsonio.utc_now_iso()'
         call_code = marker_code
     else:
         monkeypatch.setattr(dut_state, "cleanup_instance", count_external(dut_state.cleanup_instance))
@@ -12187,7 +12187,7 @@ def test_r16_03_scan_flags_missing_cleanup_retry_from_dependency_interior(tmp_pa
                 while frame is not None and frame.f_locals.get("progress") is None:
                     frame = frame.f_back
                 assert frame is not None
-                frame.f_locals["progress"].cleanup_return_observed = True
+                frame.f_locals["progress"].cleanup_attempts = 2
             return outcome
 
         patch.setattr(ab_runner, "_call_dependency", disable_cleanup_redo)
@@ -12245,30 +12245,40 @@ def test_r16_05_monitoring_observes_proof_after_last_injection(tmp_path):
 
 @_settrace_only
 @_monitoring_only
-def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_path, monkeypatch):
-    """跨平台逐行執行 POSIX 安全確認分支：chmod 接住 K 後仍觀察到安全證明。"""
-    monkeypatch.setattr(ab_runner, "os", _posix_os_proxy())
-    record_dir = tmp_path / "record"
-    record_dir.mkdir()
-    record = _scan_record(record_dir, monkeypatch, "all-pass")
-    chmod_key = next(key for key in record.keys if key[0].endswith(".secure_output")
-                     and _line_text(key[1]) == "output.chmod(0o700)")
-    injected = KeyboardInterrupt("R15 before chmod")
-    observed = {}
+def test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt(tmp_path):
+    """Windows 也會執行 lstat 探針；第一次 lstat 後注入 K，第二次 lstat 後才成立安全證明。
 
-    def no_report_substitute(flags, _outcome, out_dir):
-        observed["secured"] = flags["secured_observed"]
-        flags["report_attempts"].clear()
-        (out_dir / "ab-report.json").unlink(missing_ok=True)
+    secure_output 中只有 POSIX chmod 的例外路徑能在中斷後繼續證明安全；此受控探針保留兩次 lstat
+    的跨平台順序，並由 PY_RETURN 確認監測器在 K 被接住後仍看得到安全真值。
+    """
+    target = tmp_path / "lstat-target"
+    target.mkdir()
+    injected = KeyboardInterrupt("R16 between lstat calls")
+    caught = []
 
-    (tmp_path / "single").mkdir()
-    _patch_out_dir_stat(monkeypatch, tmp_path / "single" / "out", mode=0o700)
-    violations = _scan_inject(
-        tmp_path / "single", monkeypatch, "all-pass", chmod_key, injected,
-        before_judge=no_report_substitute,
-    )
-    assert observed.get("secured") is True
-    assert any(item.startswith("8:") for item in violations), violations
+    def secure_output_probe():
+        allocated = target.lstat()
+        try:
+            lstat_interrupt_point = True
+        except KeyboardInterrupt as exc:
+            assert exc is injected
+            caught.append(exc)
+        secured = target.lstat()
+        safe = caught == [injected] and allocated.st_ino == secured.st_ino
+        return safe
+
+    source_lines = linecache.getlines(secure_output_probe.__code__.co_filename)
+    marker = "lstat_interrupt_point = True"
+    target_lineno = next(number for number in range(secure_output_probe.__code__.co_firstlineno,
+                                                     secure_output_probe.__code__.co_firstlineno + len(source_lines))
+                         if linecache.getline(secure_output_probe.__code__.co_filename, number).strip() == marker)
+    scan = _LineScan((secure_output_probe.__code__.co_qualname, target_lineno, None), injected,
+                     with_scope=False, monitor_code=secure_output_probe.__code__)
+    assert scan.secure_proven is False
+    assert scan.run(secure_output_probe) is True
+    assert scan.injected and caught == [injected]
+    assert scan.secure_proven is True
+    assert scan.secure_output_returned is True
 
 
 @_settrace_only

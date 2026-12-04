@@ -263,7 +263,6 @@ class _SideProgress:
     cleanup_entered: bool = False
     cleanup_attempts: int = 0
     cleanup_returned: list[str] | None = None
-    cleanup_return_observed: bool = False
     cleanup_failure: str | None = None
     cleanup_recorded: bool = False
     post_tree_entered: dict[str, bool] | None = None
@@ -479,7 +478,9 @@ def _emit_exception(
         exception=exc,
     )
     if side_progress is not None and stop in {"block_sides", "stop_run"}:
-        side_progress.abort(reason, f"{point} raised {_exception_label(exc)}")
+        label = _exception_label(exc)
+        side_note = f"{point} raised {label}"
+        side_progress.abort(reason, side_note)
     return event
 
 
@@ -899,7 +900,8 @@ def run_ab(
                     )
                     if ok and violations:
                         detail = _text(violations[0])
-                        _emit_candidate(state, "run.verify_frozen", "INFRA_ERROR", _classify_frozen_violation(detail),
+                        reason_code = _classify_frozen_violation(detail)
+                        _emit_candidate(state, "run.verify_frozen", "INFRA_ERROR", reason_code,
                                         stop="block_sides")
                         state.notes.extend(_text(item) for item in violations)
                     elif ok:
@@ -1085,7 +1087,6 @@ def run_ab(
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
         inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)
-        inventory_outcome["returned"] = True
         inventory_outcome["ok"] = True
         return inventory_outcome["value"]
 
@@ -1095,7 +1096,7 @@ def run_ab(
         event = None
         first_attempt = inventory_outcome.get("attempts", 0) + 1
         for attempt in range(first_attempt, 3):
-            if inventory_outcome.get("returned"):
+            if "value" in inventory_outcome or inventory_outcome.get("terminal"):
                 break
             inventory_outcome["attempted"] = True
             inventory_outcome["attempts"] = attempt
@@ -1104,15 +1105,18 @@ def run_ab(
                 attempt=attempt,
                 general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
             )
-            if ok or inventory_outcome.get("returned"):
+            if "value" in inventory_outcome:
+                inventory_outcome["ok"] = True
+                break
+            if ok:
                 break
             if not isinstance(value, BaseException) or isinstance(value, Exception):
                 # _call_dependency 已返回一般錯誤結果；這是已觀察到的終結結果，不因後續重入重做。
-                inventory_outcome["returned"] = True
+                inventory_outcome["terminal"] = True
                 break
         if not ok:
             if "value" not in inventory_outcome:
-                inventory_outcome.update(ok=False, value=value, event=event)
+                inventory_outcome.update(ok=False, error=value, event=event)
             else:
                 # 列冊值已在依賴返回時保存；觀測中斷不覆蓋第一次完整結果。
                 inventory_outcome["ok"] = True
@@ -1123,6 +1127,7 @@ def run_ab(
         nonlocal files, inventory_error, inventory_recorded
         inventory_ok = inventory_outcome.get("ok")
         inventory_result = inventory_outcome.get("value")
+        inventory_error_result = inventory_outcome.get("error")
         inventory_event = inventory_outcome.get("event")
         if inventory_ok is None and isinstance(inventory_result, tuple) and len(inventory_result) == 2:
             inventory_ok = inventory_outcome["ok"] = True
@@ -1141,9 +1146,10 @@ def run_ab(
                                 stop="none", reason_use="run_only",
                                 attempt=inventory_outcome.get("attempts", 1))
         else:
-            exc = inventory_result
+            exc = inventory_error_result
             files, inventory_error = [], True
-            state.notes.append(f"附件列冊未完成：{_exception_label(exc)}")
+            label = _exception_label(exc)
+            state.notes.append(f"附件列冊未完成：{label}")
             if not isinstance(exc, Exception):
                 _emit_candidate(
                     state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
@@ -1159,19 +1165,15 @@ def run_ab(
 
 
     def finish_timestamp() -> str:
-        finished["value"] = _timestamp(now)
-        finished["primary_value"] = finished["value"]
-        finished["primary_returned"] = True
+        finished["primary_value"] = finished["value"] = _timestamp(now)
         return finished["value"]
 
     def fallback_timestamp() -> str:
-        finished["value"] = jsonio.utc_now_iso()
-        finished["fallback_value"] = finished["value"]
-        finished["fallback_returned"] = True
+        finished["fallback_value"] = finished["value"] = jsonio.utc_now_iso()
         return finished["value"]
 
     def record_finished_at() -> None:
-        if (not finished.get("primary_returned") and not finished.get("primary_failed")
+        if ("primary_value" not in finished and not finished.get("primary_failed")
                 and finished.get("primary_attempts", 0) < 2):
             first_attempt = finished.get("primary_attempts", 0) + 1
             for primary_attempt in range(first_attempt, 3):
@@ -1184,15 +1186,14 @@ def run_ab(
                     attempt=primary_attempt,
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 )
-                if ok:
+                if "primary_value" in finished or ok:
                     break
                 if isinstance(value, Exception):
                     finished["primary_failed"] = True
                     break
-        if (not finished.get("primary_returned")
+        if ("primary_value" not in finished
                 and (finished.get("primary_failed") or finished.get("primary_attempts", 0) >= 2)
-                and "primary_value" not in finished
-                and not finished.get("fallback_returned")
+                and "fallback_value" not in finished
                 and not finished.get("fallback_failed")
                 and finished.get("fallback_attempts", 0) < 2):
             first_attempt = finished.get("fallback_attempts", 0) + 1
@@ -1206,7 +1207,7 @@ def run_ab(
                     attempt=fallback_attempt,
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 )
-                if ok:
+                if "fallback_value" in finished or ok:
                     break
                 if isinstance(value, Exception):
                     finished["fallback_failed"] = True
@@ -1214,13 +1215,12 @@ def run_ab(
         finished["sequence_complete"] = True
 
     def finished_retry_pending() -> bool:
-        primary_pending = (not finished.get("primary_returned") and not finished.get("primary_failed")
+        primary_pending = ("primary_value" not in finished and not finished.get("primary_failed")
                            and finished.get("primary_attempts", 0) < 2)
         fallback_pending = (
-            not finished.get("primary_returned")
+            "primary_value" not in finished
             and (finished.get("primary_failed") or finished.get("primary_attempts", 0) >= 2)
-            and "primary_value" not in finished
-            and not finished.get("fallback_returned")
+            and "fallback_value" not in finished
             and not finished.get("fallback_failed")
             and finished.get("fallback_attempts", 0) < 2
         )
@@ -1251,10 +1251,12 @@ def run_ab(
                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                 ))
             exit_done.add("round_results")
-        if not inventory_outcome.get("returned") and inventory_outcome.get("attempts", 0) < 2:
+        if "value" not in inventory_outcome and not inventory_outcome.get("terminal") \
+                and inventory_outcome.get("attempts", 0) < 2:
             inventory_call_interrupt = guard(
                 "run.common_exit", call_inventory,
-                retry_if=lambda: not inventory_outcome.get("returned") and inventory_outcome.get("attempts", 0) < 2,
+                retry_if=lambda: "value" not in inventory_outcome
+                and not inventory_outcome.get("terminal") and inventory_outcome.get("attempts", 0) < 2,
             )
         if "inventory_call" not in exit_done:
             exit_done.add("inventory_call")
@@ -1298,9 +1300,8 @@ def run_ab(
                     _emit_exception(state, "run.report_backfill", exc, attempt=report_attempt,
                                     general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none",
                                     reason_use="run_only")
-                    state.notes.append(
-                        f"報告收尾第 {report_attempt} 次失敗：run.report_backfill: {_exception_label(exc)}"
-                    )
+                    label = _exception_label(exc)
+                    state.notes.append(f"報告收尾第 {report_attempt} 次失敗：run.report_backfill: {label}")
                 except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由下一次嘗試的補記補上
                     _record_interrupt(state, nested, "run.report_backfill", attempt=report_attempt)
                 continue
@@ -1327,10 +1328,8 @@ def run_ab(
                         _emit_exception(state, "run.result_reduce_fallback", fallback_exc,
                                         attempt=report_attempt, general_reason="HARNESS_SUITE_INFRA_ERROR",
                                         general_stop="none", reason_use="run_only")
-                        state.notes.append(
-                            f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: "
-                            f"{_exception_label(fallback_exc)}"
-                        )
+                        label = _exception_label(fallback_exc)
+                        state.notes.append(f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: {label}")
                     except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
                         _record_interrupt(state, nested, "run.result_reduce_fallback", attempt=report_attempt)
                     continue
@@ -1385,7 +1384,8 @@ def run_ab(
                         general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none", reason_use="run_only",
                     )
                     # 只記接點與例外型別（R10-03／R10-04）：不呼叫例外的 __str__，也不把例外文字寫進報告。
-                    state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {_exception_label(exc)}")
+                    label = _exception_label(exc)
+                    state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {label}")
                 except BaseException as nested:  # noqa: BLE001 - 入冊被打斷：由 _backfill_interrupts 補記
                     _record_interrupt(state, nested, report_point, attempt=report_attempt)
                 continue
@@ -1414,7 +1414,8 @@ def run_ab(
                     phase = "exit"
                     _emit_exception(state, "run.unhandled", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR",
                                     general_stop="stop_run", reason_use="run_only")
-                    state.notes.append(f"A/B 執行器例外：{_exception_label(escaped)}")
+                    label = _exception_label(escaped)
+                    state.notes.append(f"A/B 執行器例外：{label}")
                 else:
                     exit_reentries += 1
                     if exit_reentries > 2:
@@ -1544,7 +1545,8 @@ def _compare_round(
         )
         if not outcome[0]:
             # 只記接點與例外型別／受控原因碼；不把例外文字寫進報告（2026-12-03 裁決）。
-            progress.notes.append(f"comparator failed: {point}: {_exception_label(outcome[1])}")
+            label = _exception_label(outcome[1])
+            progress.notes.append(f"comparator failed: {point}: {label}")
         return outcome
 
     report_refs = {
@@ -1832,13 +1834,12 @@ def _run_side(
                 progress.release = _failed_release()
 
         def stage_cleanup() -> None:
-            if progress.cleanup_return_observed or progress.cleanup_attempts >= 2:
+            if progress.cleanup_returned is not None or progress.cleanup_attempts >= 2:
                 return
 
             def cleanup_instance() -> list[str]:
                 progress.cleanup_entered = True
                 progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]
-                progress.cleanup_return_observed = True
                 return progress.cleanup_returned
 
             progress.cleanup_attempts += 1
@@ -1846,7 +1847,8 @@ def _run_side(
                 "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
                 attempt=progress.cleanup_attempts,
             )
-            if (not progress.cleanup_return_observed and not cleanup_ok and isinstance(cleanup_value, BaseException)
+            if (progress.cleanup_returned is None and not cleanup_ok
+                    and isinstance(cleanup_value, BaseException)
                     and not isinstance(cleanup_value, Exception) and progress.cleanup_attempts < 2):
                 progress.cleanup_attempts += 1
                 cleanup_ok, cleanup_value = dependency(
@@ -2330,6 +2332,18 @@ def _build_report(
     )
     host_name = socket.gethostname()
     report_notes = list(notes)
+    dut_com_pair = _jsonable(manifest.dut.com_pair)
+    host_platform = platform.platform()
+    host_machine = platform.machine()
+    side_rows = []
+    for side in side_results:
+        side_tree = trees.get(side.label, {})
+        side_row = _side_report(manifest, side, side_tree)
+        side_rows.append(side_row)
+    round_rows = []
+    for item in rounds:
+        round_row = _round_report(item)
+        round_rows.append(round_row)
     return {
         "schema_version": 2,
         "events": events,
@@ -2353,7 +2367,7 @@ def _build_report(
         "dut": {
             "kind": manifest.dut.kind,
             "transport": manifest.dut.transport,
-            "com_pair": _jsonable(manifest.dut.com_pair),
+            "com_pair": dut_com_pair,
             "image": manifest.dut.image,
             "image_digest": manifest.dut.image_digest,
             "boards": list(manifest.dut.boards),
@@ -2361,14 +2375,14 @@ def _build_report(
         "authorization": _authorization_report(manifest),
         "endpoint": manifest.endpoint,
         "host": {
-            "platform": platform.platform(),
-            "machine": platform.machine(),
+            "platform": host_platform,
+            "machine": host_machine,
             "hostname_sha256_16": hashlib.sha256(host_name.encode("utf-8")).hexdigest()[:16],
         },
         "harness_identity": dict(harness_identity),
         "not_before": not_before,
-        "sides": [_side_report(manifest, side, trees.get(side.label, {})) for side in side_results],
-        "rounds": [_round_report(item) for item in rounds],
+        "sides": side_rows,
+        "rounds": round_rows,
         "product_failures": product_failures,
         "baseline_failures": baseline_failures,
         "unverified_failures": unverified_failures,
@@ -2700,7 +2714,8 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return [_jsonable(item) for item in value]
     if hasattr(value, "__dataclass_fields__"):
-        return _jsonable(asdict(value))
+        data = asdict(value)
+        return _jsonable(data)
     return value
 
 
