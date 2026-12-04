@@ -9873,6 +9873,23 @@ def test_r14_03_leak_judge_rejects_third_sentinel_in_same_known_note(tmp_path):
     assert violations and all(path.startswith("$.rounds[") for path, _text in violations)
 
 
+def test_r14_03_leak_judge_rejects_known_text_repeated_beyond_expected_count(tmp_path):
+    """第三來源送出與已知來源一字不差的文字時，只能靠逐筆計數擋下：同一位置出現次數超過預期即違規。
+
+    R14-03 改為比對完整文字後，文字不同的第三來源不靠計數也會被抓到；計數只剩這一種情況要守。
+    變異 leak-count-unchecked（拿掉計數判斷）原本因此存活，本格補上其敏感度。
+    """
+    env = _env(tmp_path)
+    manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
+    known = f"run_side: RuntimeError: {_R11_02_SENTINEL} ({','.join(manifest.case_ids)})"
+    report = {"notes": [], "sides": [{"label": "B", "notes": [known, known]}], "rounds": []}
+    violations, matched = _r11_02_leak_findings(report, _r11_02_allowed("t5b-run-side", env))
+    assert matched == {"T5B SuiteRun.notes／B 側": 1}
+    # 已知文字內每個哨兵各算一次違規；違規必須全部落在超出次數的第二筆，第一筆不得被判違規。
+    paths = [path for path, _text in violations]
+    assert paths and set(paths) == {"$.sides[0].notes[1]"}
+
+
 def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys(tmp_path):
     """R12-05 負向格二、三：已知來源的文字出現在 notes 以外的位置；哨兵出現在 JSON object 的 key。"""
     text = f"run_side: RuntimeError: {_R11_02_SENTINEL}"
