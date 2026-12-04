@@ -20,6 +20,21 @@ broker 的非 partial 完成不代表 target 命令成功或測試通過。
 
 適用於未指定 `completion_regex`、非 passthrough 的 `line`／`background` agent 命令。只使用本命令 TX 邊界後的有效 RX；完成、stdout 與 evidence 取自同一 snapshot，提交前重驗 epoch、profile、RX revision、human 狀態及期限。舊 prompt 不可完成新命令。
 
+**rc.2 驗證狀態：**下述靜置規則是本修正包的目標；中間候選 decision META 與發布交錯尚未完成驗證，raw log 可能缺少決策記號。
+
+一般 agent `line` 命令以 profile prompt 完成時，最後一次非空 raw RX 或資料發布後至少靜置 Q 才能正常完成；新的 RX（含 ANSI、NUL 與被遮罩資料）或發布會重新起算。Q 在 session UART 設定確定時計算，重 attach 或更換 profile 時重算：
+
+```text
+每字元位元數 = 1（起始）+ 資料位元數 + 同位位元數（無為 0，有為 1）+ 整數停止位元數
+Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
+```
+
+全程飽和運算，鮑率為 0 或無法取得時第二項為 0。8N1 在 115200、38400、9600 分別為 55,555,555、66,666,666、116,666,666 ns。現有 profile 只表示整數停止位元，無法表示 1.5 stop bits。50 ms 涵蓋觀測到的主機晚讀，64 是 USB 最大封包位元組數；兩者為擁有者同意試行的產品常數，不提供設定。依據僅為一台 Windows 主機高負載下約 17.6 分鐘連續輸出：CP210x 在 115200、CH340 在 38400；CH340 在 115200、FTDI 及 Linux／WSL usbip 未量測。
+
+指定 `completion_regex`、background、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加這項等待。期限與 Q 同時到達時期限優先，未滿 Q 但已有合格候選時回 `PROMPT_TIMEOUT`／`partial=true`／`recovery_action=NONE`，不送救援鍵；沒有候選仍走原 recovery。短於 Q 的 silence cutoff 不得提前完成。
+
+無 human 訊號時，靜置後也可接受後面只有完整行的中間候選：有相等的已知完整字面時只移除該字面並保留後續行，只有 regex 時保留候選行及後續內容；結果為 `done`、`partial=true`，不學 evidence。
+
 完成、裁切與學習是獨立判斷，優先序如下：
 
 1. 同 epoch 的已知完整 prompt 字面等於尾端時，優先以其精確裁切；無 human 時無 echo 也可使用同行 suffix，保留前面的 stdout 與 NUL。
@@ -39,9 +54,9 @@ human pending、submit 在途、in-flight 或 raw 半行不能被 heuristic 當�
 | 無 echo | `abcroot@t:/# ` 尾端恰為已知完整 `P` | 精確裁掉 `P`，保留 `abc` |
 | 符號 suffix | 無已知完整字面，尾行 `root@t:/# `，regex 只匹配 `# ` | `done`、`partial=true`，保留整個尾行 |
 | human 在途 | 無自身 echo，收到 `P`；human 訊號持續到期限 | 不因 prompt 解除保護；逾時 uncertain，不送救援鍵 |
-| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 可能立即 `done`；後來 RX 不回填已提交結果 |
+| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 停頓超過 Q 後可能 `done`、`partial=true`；後來 RX 不回填已提交結果 |
 
-prompt 後緊接非同步輸出，使 prompt 不再位於可用的開放尾端時，可能逾時；先收到並已提交 prompt 後的 RX 不會回填。新 prompt 不符合 profile regex、又無可用字面或明示完成條件時仍可能逾時。若要取得更可靠的命令專屬條件，考慮下方 `--completion-regex` 與唯一 nonce；仍須由呼叫端驗證結果。
+prompt 後的完整非同步行可由上述中間候選保留；未完成的尾行仍可能使結果逾時。先收到並已提交 prompt 後的 RX 不會回填。新 prompt 不符合 profile regex、又無可用字面或明示完成條件時仍可能逾時。若要取得更可靠的命令專屬條件，考慮下方 `--completion-regex` 與唯一 nonce；仍須由呼叫端驗證結果。
 
 ## WAL 查證
 
