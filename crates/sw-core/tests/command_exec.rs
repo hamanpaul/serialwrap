@@ -11958,6 +11958,46 @@ bc22_daily_rows![
     (bc22_daily_row_149, 149), (bc22_daily_row_150, 150),
 ];
 
+/// 列 004 的新預期：已換行的 prpl prefix 在靜置後完成，不送救援鍵。
+#[test]
+fn bc22_daily_row_004_h4_closed_prefix_no_rescue() {
+    let prompt = "root@prplOS:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |s| {
+        s.ends_with("root@prplOS:/# \r\n")
+    });
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@prplOS:/# \r\n");
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("封閉 prompt 已分類");
+    if !matched {
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X\nroot@prplOS:/# ", true, None, None, None,
+        None, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("中間候選 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
 /// h4 同一批 RX：prompt 後接完整 log，驗證命令實際出口。
 fn bc22_h4_complete_log_vector(regex: &str, known: bool, two_logs: bool, echo_hi: bool) {
     let prompt = "root@t:/# ";
