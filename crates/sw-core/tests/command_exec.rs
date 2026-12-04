@@ -30085,3 +30085,35 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
     assert_eq!(tail["status"], PyValue::from("error"));
 }
 
+
+// 各子例獨立執行，避免第一個修前紅燈遮蔽後續 regex。
+#[test]
+fn bc22_h4b2_row_192_rs() {
+    bc22_h4_order_vector(r".*[$#] $", true, "printf X",
+        "printf X\r\nX\r\nroot@t:/# \r\n", "X", true);
+}
+#[test]
+fn bc22_h4b2_row_192_rt() {
+    bc22_h4_order_vector(r"(?m)[>#]\s*$", false, "printf X",
+        "printf X\r\nX\r\nroot@t:/# \r\n", "X\nroot@t:/# ", true);
+}
+#[test]
+fn bc22_h4b2_row_193_rs() {
+    bc22_h4_complete_log_recovery_vector(r".*[$#] $", true, false, false, true, true);
+}
+#[test]
+fn bc22_h4b2_row_195_rs() {
+    bc22_h4_complete_log_recovery_vector(r".*[$#] $", true, false, false, true, false);
+}
+#[test]
+fn bc22_h4b2_row_195_rt() {
+    bc22_h4_complete_log_recovery_vector(r"(?m)[>#]\s*$", false, false, false, true, false);
+}
+#[test]
+fn bc22_h4b2_row_205_rs() {
+    bc22_h4_deadline_log_flood(r".*[$#] $", true);
+}
+#[test]
+fn bc22_h4b2_row_205_rt() {
+    bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false);
+}
