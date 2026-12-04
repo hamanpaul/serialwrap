@@ -30385,3 +30385,62 @@ fn bc22_quiet_row_217() {
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
+
+/// 列 223：未換行 suffix 在產品 Q 後仍不可完成，只能在 D 分類出口。
+fn bc22_h4b2_timed_223(regex: &str, uncertain: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    h.rx.clear_prompt_evidence_for_test();
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q 無可提交候選"),
+        LineQuietEvent::NoCandidate { at_ns: start + q });
+    let running = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, None, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&running), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null);
+    h.clock.advance(Duration::from_nanos(200_000_000 - q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 D 分類"),
+        LineQuietEvent::DeadlineClassified { at_ns: start + 200_000_000 });
+    let result = h.wait_done(&id);
+    let stdout = if uncertain { "X\nroot@t:/# [   12.3] eth0: link up" } else { "" };
+    let expected = bc22_daily_expected("error", stdout, true, Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact(if uncertain { "READY" } else { "ATTACHED" }),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+#[test] fn bc22_h4b2_timed_223_ri() { bc22_h4b2_timed_223(BC22_DAILY_RI, true); }
+#[test] fn bc22_h4b2_timed_223_rs() { bc22_h4b2_timed_223(r".*[$#] $", false); }
+#[test] fn bc22_h4b2_timed_223_rt() { bc22_h4b2_timed_223(r"(?m)[>#]\s*$", false); }

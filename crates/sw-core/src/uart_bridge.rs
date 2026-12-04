@@ -36,6 +36,7 @@ pub enum LineQuietEvent {
     Deferred { at_ns: u64 },
     Committed { at_ns: u64 },
     DeadlineClassified { at_ns: u64 },
+    NoCandidate { at_ns: u64 },
 }
 
 #[cfg(feature = "test-fakes")]
