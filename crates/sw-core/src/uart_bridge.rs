@@ -3813,13 +3813,15 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(value) = value {
+                #[cfg(feature = "test-fakes")]
+                let committed_at = clock.mono_ns();
                 drop(window);
                 drop(human);
                 #[cfg(feature = "test-fakes")]
                 if quiet.is_some() {
                     let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
                     if let Some(hook) = hook { hook(); }
-                    self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: clock.mono_ns() });
+                    self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: committed_at });
                 }
                 #[cfg(feature = "test-fakes")]
                 if let Some(hook) = accepted_hook {
