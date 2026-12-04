@@ -2817,6 +2817,12 @@ impl RxShared {
         self.inner.lock().unwrap_or_else(|error| error.into_inner()).line_activity_generation
     }
 
+    /// 測試使用同一個 RX 活動世代，驗證決策記錄未引用過期快照。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_activity_generation_for_test(&self) -> u64 {
+        self.line_activity_generation()
+    }
+
     fn append_with_time(
         &self,
         data: &[u8],

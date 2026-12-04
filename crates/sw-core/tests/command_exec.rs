@@ -30829,6 +30829,7 @@ fn bc22_quiet_row_217() {
     let (matched, _) = decision.recv_timeout(Duration::from_secs(5)).expect("等待舊決策採用前屏障");
     assert!(matched);
     h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    let final_generation = h.rx.line_activity_generation_for_test();
     bc22_assert_zero_decision_meta(&h, &id, "新 RX 到達時不得提交舊決策");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     resume.send(()).expect("釋放舊決策");
@@ -30847,6 +30848,7 @@ fn bc22_quiet_row_217() {
     assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
     assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from((start + q) as i64)));
     assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from((start + 2 * q) as i64)));
+    assert_eq!(meta.get("rx_activity_generation"), Some(&PyValue::from(final_generation as i64)));
     assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("middle")));
     assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
     assert_eq!(meta.get("heuristic"), Some(&PyValue::Bool(true)));
