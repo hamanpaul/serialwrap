@@ -1,6 +1,6 @@
 # r2f2d6 h4a3 情況表對照（h4b／h4c 待交付）
 
-**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 預定子例，列 004、123、124、144 歸 h4c。列 169 在各批分類後釋放 evaluator，後續分類事件可證明當時命令仍在途；新 RX 可能在前批處理完成前使 snapshot 失效，故尚缺逐批處理完畢且未提前提交的明確事件證據，待 h4c quiet-deferred 等事件補足；Q override 為 55,555,555 ns。
+**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 在各批分類後釋放 evaluator，後續分類事件可證明當時命令仍在途；新 RX 可能在前批處理完成前使 snapshot 失效，故尚缺逐批處理完畢且未提前提交的明確事件證據，待 h4c quiet-deferred 等事件補足；Q override 為 55,555,555 ns。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
@@ -84,42 +84,42 @@
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；既有節點通過但未驗 Q 時間 ；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
 | 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | **h4c** 預定 `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；尚無測試 |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；既有節點通過但未驗 Q 重設 ；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
-| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、149 ms 分別加入 `[flood 50]`、`[flood 100]`、`[flood 149]` 完整行；各批分類後釋放 evaluator，下一批分類事件時尚未終結，但前批處理完畢仍未證明；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n[flood 50]\n[flood 100]\n[flood 149]`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
-| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01 ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
-| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n[flood 50]\n[flood 100]\n[flood 149]`、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、150 ms 分別加入 L1、L2、L1 完整行；150 ms 在 deadline 當下注入後才結算；各批分類後釋放 evaluator，下一批分類事件時尚未終結，但前批處理完畢仍未證明；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
+| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01 ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
+| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
 
 
 ## h4b 預定子例
 
-依設計第 3.6、3.7 節，以下為預定名稱及原表向量；尚無 h4b 測試或結果。設計稿中固定時間記法已按擁有者裁決改讀為 Q；50 ms 等獨立刺激間隔維持原值。205-RT 是同節點內預定子例。
+依設計第 3.6、3.7 節，以下為預定名稱及原表向量；各列以實測結果註記，未完成者仍標 h4b。設計稿中固定時間記法已按擁有者裁決改讀為 Q；50 ms 等獨立刺激間隔維持原值。205-RT 是同節點內預定子例。
 
 | 列／子例 | 設計刺激／事件 | 設計精確預期與時間 | 預定完整 nodeid | 紅綠 |
 |---|---|---|---|---|
-| 188.01 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.02 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.03 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 188.04 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | h4b |
-| 189.01 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.02 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.03 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.04 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.05 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 189.06 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | h4b |
-| 190.01 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RI | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
-| 190.02 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RS | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
-| 190.03 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RT | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | h4b |
-| 191.01 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RI | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | h4b |
-| 191.02 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RS | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | h4b |
-| 191.03 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RT | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | h4b |
-| 192.01 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RI | Q：DP(`"X"`)，E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | h4b |
-| 192.02 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RS | Q：DP(`"X"`)，E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | h4b |
-| 192.03 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RT | Q：DP(`"X\n"+P`)，E=∅，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | h4b |
-| 193.01 | RI／RS；E=P；RX同151；`[CTRL_C]`，回`^C+n+P`；本子例=RI | Q：DP(`"X\n"+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_193` | h4b |
-| 193.02 | RI／RS；E=P；RX同151；`[CTRL_C]`，回`^C+n+P`；本子例=RS | Q：DP(`"X\n"+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_193` | h4b |
-| 194.01 | RT／∅；同193 | Q：DP(`"X\n"+P+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_194` | h4b |
-| 195.01 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RI | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | h4b |
-| 195.02 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RS | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | h4b |
-| 195.03 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RT | Q：DP(`"X\n"+P+L1`)，E=∅，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | h4b |
+| 188.01 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 188.02 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 188.03 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 188.04 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.01 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.02 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.03 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.04 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RS／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.05 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 177 | U(`"X\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 189.06 | RI／RS／RT；E=∅；有自身完整 echo，RX同177或180；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RT／RX 同 180 | U(`"X\n"+L1+"\n"+P`)，E=∅；D，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_189` | 修前綠：`h4b-logs/daily-188-189.log` |
+| 190.01 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RI | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 190.02 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RS | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | 節點首個子例已紅；此子例未執行 |
+| 190.03 | 無 echo、原無 human；`n+x+P` 判定後，提交前加入 human guard 並收 `L1+n`；RI／RS／RT各子例；本子例=RT | U(`"X\n"+P+L1`)，E 不變；D，零救援；不得先發布舊成功 | `cargo:sw-core::command_exec::bc22_daily_row_190` | 節點首個子例已紅；此子例未執行 |
+| 191.01 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RI | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 191.02 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RS | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | 節點首個子例已紅；此子例未執行 |
+| 191.03 | human 已在途；agent TX 後先單獨收 P，再收 `L1+n`，始終無自身 echo；三 regex各子例；本子例=RT | U(`P+L1`)，E 不變；D，零救援；第一筆不得完成 | `cargo:sw-core::command_exec::bc22_daily_row_191` | 節點首個子例已紅；此子例未執行 |
+| 192.01 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RI | Q：DP(`"X"`)，E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 192.02 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RS | Q：DP(`"X"`)，E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | 節點首個子例已紅；此子例未執行 |
+| 192.03 | RI／RS／RT各子例；自然 E；`e+x+P+n`，之後無 RX，救援鍵空；本子例=RT | Q：DP(`"X\n"+P`)，E=∅，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_192` | 節點首個子例已紅；此子例未執行 |
+| 193.01 | RI／RS；E=P；RX同151；`[CTRL_C]`，回`^C+n+P`；本子例=RI | Q：DP(`"X\n"+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_193` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 193.02 | RI／RS；E=P；RX同151；`[CTRL_C]`，回`^C+n+P`；本子例=RS | Q：DP(`"X\n"+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_193` | 節點首個子例已紅；此子例未執行 |
+| 194.01 | RT／∅；同193 | Q：DP(`"X\n"+P+L1`)，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_194` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 195.01 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RI | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點修前紅：`h4b-logs/daily-190-195.log` |
+| 195.02 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RS | Q：DP(`"X\n"+L1`)，自然 E=P，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點首個子例已紅；此子例未執行 |
+| 195.03 | RI／RS／RT各子例；RX同151；`[CTRL_C]`，救援無回應；本子例=RT | Q：DP(`"X\n"+P+L1`)，E=∅，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_195` | 節點首個子例已紅；此子例未執行 |
 | 196.01 | RI；`e+x+P`；推到 Q−1 ns | `status=running, stdout=""`；partial／error_code／recovery_action 皆 null；救援 0，E=P；無終態 | `cargo:sw-core::command_exec::bc22_quiet_row_196` | h4b |
 | 197.01 | 同 196，從 Q−1 ns 再推 1 ns | D(`"X"`)，E=P；最後 RX＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_197` | h4b |
 | 198.01 | `e+x+P`；Q−1 ns 到 `L1+n` | 原 due 不完成；最後 RX＋Q−1 ns 仍 running，＋Q 為 DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_198` | h4b |
@@ -130,9 +130,9 @@
 | 202.02 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n`；本子例=RT | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202` | h4b |
 | 203.01 | 命令 `cat dump`，echo=`"cat dump\r\n"`；首批 echo＋P＋n；50 ms 後 `MORE+n+P` | D(`P+"\nMORE"`)，E=P；第二批＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_203` | h4b |
 | 204.01 | 同 203，首批後停 Q＋1 ms 才續印 | DP(`""`)，E=P；首批＋Q 已提交；MORE 與真 P 只進後續記錄 | `cargo:sw-core::command_exec::bc22_quiet_row_204` | h4b |
-| 205.01 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算；本子例=RI | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
-| 205.02 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算；本子例=RS | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
-| 205-RT.01 | RT／E=∅；與 205 相同的 50／100／150 ms 刺激排程 | U(`"X\n"+L1+"\n"+P+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=∅；D；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | h4b |
+| 205.01 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算；本子例=RI | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | 修前紅：`h4b-logs/quiet-205-223.log` |
+| 205.02 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算；本子例=RS | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | 同向量另由列 169 對應 regex 實測紅：`h4b-logs/row-169.log`；205 節點首個子例失敗後未執行 |
+| 205-RT.01 | RT／E=∅；與 205 相同的 50／100／150 ms 刺激排程 | U(`"X\n"+L1+"\n"+P+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=∅；D；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | 同向量另由列 169 對應 regex 實測紅：`h4b-logs/row-169.log`；205 節點首個子例失敗後未執行 |
 | 206.01 | RI；`e+L1+n`，後續每 50 ms 只加 L2＋n，直到 D；救援鍵空 | T0，E=P；D，無 quiet；capture 保留截止內容，command stdout 仍空 | `cargo:sw-core::command_exec::bc22_quiet_row_206` | h4b |
 | 207.01 | human job 持續在途，無自身 echo；`n+x+P+L1+n` | U(`"X\n"+P+L1`)，E=P；D；零救援、READY | `cargo:sw-core::command_exec::bc22_quiet_row_207` | h4b |
 | 208.01 | human 訊號存在但符合 h1 的可證明自身 echo＋相等尾 P；`e+x+P` | D(`"X"`)，E=P；＋Q；不清 human pending | `cargo:sw-core::command_exec::bc22_quiet_row_208` | h4b |
@@ -151,7 +151,7 @@
 | 220.01 | RG；`e+"Device.X => "+n`，無其他 RX | U(`"Device.X => "`)，E=P；D；quiet 不把文字箭頭放行 | `cargo:sw-core::command_exec::bc22_quiet_row_220` | h4b |
 | 221.01 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋Q；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221` | h4b |
 | 222.01 | RI；`e+x+P`；`timeout_s=0.05`、`expected_duration_s=1` | 50 ms silence cutoff 不救援；Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_222` | h4b |
-| 223.01 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RI | U(`"X\n"+P+L1`)，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | h4b |
-| 223.02 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RS | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | h4b |
-| 223.03 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RT | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | h4b |
+| 223.01 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RI | U(`"X\n"+P+L1`)，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | 出口修前綠：`h4b-logs/quiet-205-223.log`；尚缺產品 Q 時間事件 |
+| 223.02 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RS | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | 出口修前綠：`h4b-logs/quiet-205-223.log`；尚缺產品 Q 時間事件 |
+| 223.03 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RT | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | 出口修前綠：`h4b-logs/quiet-205-223.log`；尚缺產品 Q 時間事件 |
 | 224.01 | E=∅；`e+x+"Device.X => "+L1+n`；RG | U(`"X\nDevice.X => "+L1`)，E=∅；D；不得跳過第一個文字箭頭，猜後面其他切點 | `cargo:sw-core::command_exec::bc22_quiet_row_224` | h4b |
