@@ -11764,6 +11764,94 @@ def test_r15_01_outer_guard_interruption_retries_by_return_state(
 
 @_settrace_only
 @_monitoring_only
+def _r15_redo_report(tmp_path):
+    report = json.loads((tmp_path / "out" / "ab-report.json").read_text(encoding="utf-8"))
+    return report, [(event["point"], event["kind"], event["attempt"]) for event in report["events"]]
+
+
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r15_redo_interrupted_inventory_still_records_incomplete(tmp_path, monkeypatch, exception_type):
+    """回歸防護（修前已綠）：列冊的補做（attempt=2）也被中斷時，`run.output_inventory_incomplete` 仍須成立。
+
+    2026-12-04 編排者條件：返回語意的補做不得讓「列冊不完整」變成永遠不會出現的死路。
+    """
+    env = _env(tmp_path)
+    raised = []
+
+    def interrupted(*args, **kwargs):
+        raised.append(exception_type("inventory interrupted"))
+        raise raised[-1]
+
+    monkeypatch.setattr(ab_runner, "_output_files", interrupted)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert len(raised) == 2 and excinfo.value is raised[0]
+    report, events = _r15_redo_report(tmp_path)
+    assert report["verdict"] != "PASS"
+    assert [(point, attempt) for point, kind, attempt in events if point == "run.output_inventory"] == [
+        ("run.output_inventory", 1), ("run.output_inventory", 2),
+    ]
+    assert any(point == "run.output_inventory_incomplete" and kind == "derived" for point, kind, _ in events)
+
+
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r15_redo_interrupted_primary_time_falls_back(tmp_path, monkeypatch, exception_type):
+    """回歸防護（修前已綠）：結束時間主來源的補做也被中斷時，照舊降級到 fallback。"""
+    env = _env(tmp_path)
+    original = ab_runner._timestamp
+    raised = []
+
+    def interrupted(now):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.finished_at":
+            raised.append(exception_type("primary time interrupted"))
+            raise raised[-1]
+        return original(now)
+
+    monkeypatch.setattr(ab_runner, "_timestamp", interrupted)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert len(raised) == 2 and excinfo.value is raised[0]
+    report, events = _r15_redo_report(tmp_path)
+    assert report["verdict"] != "PASS"
+    assert [attempt for point, _kind, attempt in events if point == "run.finished_at"] == [1, 2]
+    assert ("run.finished_at_fallback", "observation", 1) in events
+
+
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r15_redo_interrupted_fallback_time_degrades_to_started_at(tmp_path, monkeypatch, exception_type):
+    """回歸防護（修前已綠）：fallback 的補做也被中斷時，結束時間照舊退回開始時間。"""
+    from tools.stage3 import jsonio
+
+    env = _env(tmp_path)
+    original_timestamp = ab_runner._timestamp
+    original_utc = jsonio.utc_now_iso
+    raised = []
+
+    def primary_down(now):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.finished_at":
+            raise RuntimeError("primary time down")
+        return original_timestamp(now)
+
+    def fallback_interrupted(*args, **kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.finished_at_fallback":
+            raised.append(exception_type("fallback time interrupted"))
+            raise raised[-1]
+        return original_utc(*args, **kwargs)
+
+    monkeypatch.setattr(ab_runner, "_timestamp", primary_down)
+    monkeypatch.setattr(jsonio, "utc_now_iso", fallback_interrupted)
+    with pytest.raises(BaseException) as excinfo:
+        _run(tmp_path, env)
+    assert len(raised) == 2 and excinfo.value is raised[0]
+    report, events = _r15_redo_report(tmp_path)
+    assert report["verdict"] != "PASS"
+    assert [attempt for point, _kind, attempt in events if point == "run.finished_at_fallback"] == [1, 2]
+    assert report["finished_at"] == report["started_at"]
+
+
 def test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt(tmp_path, monkeypatch):
     """K 在 chmod 前被 secure_output 接住；monitoring 仍觀察其後成立的安全證明。"""
     record_dir = tmp_path / "record"
