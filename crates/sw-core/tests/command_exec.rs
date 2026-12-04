@@ -30738,8 +30738,14 @@ fn bc22_review_echo_literal_deadline_matrix() {
             if reset {
                 h.clock.advance(Duration::from_millis(25));
                 h.inject_rx_reader_processed(b"Y\r\n");
-                assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("續印靜置事件"),
-                    LineQuietEvent::Armed { at_ns: start + 25_000_000, due_ns: start + 80_555_555 });
+                loop {
+                    match events.recv_timeout(Duration::from_secs(5)).expect("續印靜置事件") {
+                        LineQuietEvent::Deferred { at_ns } if at_ns == start + 25_000_000 => {},
+                        LineQuietEvent::Armed { at_ns, due_ns }
+                            if at_ns == start + 25_000_000 && due_ns == start + 80_555_555 => break,
+                        event => panic!("續印重新武裝前的非預期事件：{event:?}"),
+                    }
+                }
                 h.clock.advance(Duration::from_millis(25));
             } else {
                 h.clock.advance(Duration::from_millis(50));

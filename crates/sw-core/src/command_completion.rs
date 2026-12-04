@@ -335,13 +335,22 @@ impl<'a> CompletionEvaluator<'a> {
             }
             start = end + 1;
         }
-        let (_, literal_range) = latest?;
+        let (_, mut literal_range) = latest?;
+        let assumed_echo = !echo_proven && tx_boundary_echo_eligible
+            && raw_command_starts_complete_line(raw, self.command)
+            && strip_assumed_tx_echo_text(cleaned.clone(), self.command, true).1;
+        // 候選仍用來分類，但若字面落在可剝除的 echo 內，不可先裁壞該 echo。
+        if assumed_echo && literal_range.as_ref().is_some_and(|range| {
+            range.start < self.command.chars().count()
+        }) {
+            literal_range = None;
+        }
         let mut body: String = chars.iter().enumerate().filter_map(|(i, ch)| {
             (i >= output_start && !literal_range.as_ref().is_some_and(|r| r.contains(&i))).then_some(*ch)
         }).collect();
         body = body.trim_matches('\n').to_string();
         if echo_proven { body = strip_repeated_echo_compat(&body, self.command); }
-        else if tx_boundary_echo_eligible && raw_command_starts_complete_line(raw, self.command) {
+        else if assumed_echo {
             body = strip_assumed_tx_echo_text(body, self.command, true).0;
         }
         Some(body)
