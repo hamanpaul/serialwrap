@@ -12007,7 +12007,161 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
     assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
 }
 
+/// 完整登入及 ready nonce 回覆均到達時，產品 Q 不影響登入。
+#[test]
+fn bc22_h4_excluded_login_does_not_wait_for_q() {
+    const PROFILE: &str = "profiles:\n  e:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: 'login: ?$'\n    password_regex: 'Password: ?$'\n    user_env: SW_T_U\n    pass_env: SW_T_P\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: e, act_no: 1, alias: e+1, device_by_id: /s/by-id/usb-A}\n";
+    let h = ActorRig::production_line_quiet(PROFILE);
+    h.set_env("SW_T_U", "root");
+    h.set_env("SW_T_P", "s3cret");
+    h.dev.on_tx_reply(b"\n", b"\r\nlogin: ");
+    h.dev.on_tx_reply(b"root\n", b"root\r\nPassword: ");
+    h.dev.on_tx_reply(b"s3cret\n", b"\r\nroot@t:/# ");
+    let (reply_tx, reply_rx) = bounded(1);
+    let reply_clock = h.clock.clone();
+    h.dev.on_tx_match(r"__READY__[0-9a-f]+", Box::new(move |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        let nonce = text.split("__READY__").nth(1).unwrap_or("").trim();
+        let _ = reply_tx.try_send(reply_clock.mono_ns());
+        format!("__READY__{nonce}\r\nroot@t:/# ").into_bytes()
+    }));
+    let h = h.attach();
+    h.wait_state("READY");
+    let replied_at = reply_rx.recv_timeout(Duration::from_secs(5)).expect("收到 nonce probe");
+    let transmitted = h.dev.tx_since(0);
+    assert_eq!(transmitted.windows(b"root\n".len()).filter(|s| *s == b"root\n").count(), 1);
+    assert_eq!(transmitted.windows(b"s3cret\n".len()).filter(|s| *s == b"s3cret\n").count(), 1);
+    assert_eq!(h.clock.mono_ns(), replied_at);
+    assert_eq!(state_of(&h), "READY");
+}
+
+#[test]
+fn bc22_h4_excluded_self_test_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let start = h.clock.mono_ns();
+    let r = h.request(SessionRequest::SelfTest { timeout_s: 2.0, strict_human_lock: false });
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["classification"], PyValue::from("OK"));
+    assert_eq!(r["probe_ok"], PyValue::Bool(true));
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_recover_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let r = h.request(SessionRequest::Recover { timeout_s: 2.0, force: false });
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"));
+    assert_eq!(r["stdout"], PyValue::from("^C"));
+    assert_eq!(r["partial"], PyValue::Bool(true));
+    assert_eq!(r["recovery_action"], PyValue::from("CTRL_C"));
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_passthrough_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(UBOOT_PASSTHROUGH_PROFILE).attach();
+    h.wait_state("ATTACHED");
+    h.advance(Duration::from_secs(30));
+    h.wait_state("READY");
+    h.dev.on_tx_reply(b"printenv\n", b"printenv\r\nbootcmd=x\r\n=> ");
+    let start = h.clock.mono_ns();
+    let id = h.submit_ok("printenv");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("done"));
+    assert_eq!(r["stdout"], PyValue::from("bootcmd=x"));
+    assert_eq!(r["partial"], PyValue::Bool(false));
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_interactive_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let start = h.clock.mono_ns();
+    let id = h.submit_with("echo x", |r| r.mode = "interactive".into());
+    wait_tx(&h, b"echo x\n");
+    h.inject_rx_reader_processed(b"echo x\r\nx\r\nroot@t:/# ");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("interactive"));
+    assert_eq!(r["error_code"], PyValue::Null);
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_reboot_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    h.dev.on_tx_reply(b"reboot\n", b"reboot\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let id = h.submit_ok("reboot");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("done"));
+    assert_eq!(r["partial"], PyValue::Bool(false));
+    assert_eq!(r["recovery_action"], PyValue::Null);
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_file_transfer_does_not_wait_for_q() {
+    use support::fake_shell::ShellCaps;
+    use support::file_transfer_session::{push_req, XferRig};
+    let x = XferRig::ready(SHELL_PROFILE, ShellCaps::busybox_base64());
+    x.rig.rx.set_line_quiet_override_for_test(None);
+    let data = b"serialwrap Q";
+    let local = x.tmp.write("input.bin", data);
+    let start = x.rig.clock.mono_ns();
+    let r = x.transfer_ok(push_req(&local, "/tmp/q-test.bin"));
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["bytes"], PyValue::from(data.len() as i64));
+    assert_eq!(r["chunks"], PyValue::from(1_i64));
+    assert_eq!(r["md5"], PyValue::from(sw_core::file_transfer::templates::md5_hex(data)));
+    assert_eq!(r["remote_path"], PyValue::from("/tmp/q-test.bin"));
+    assert_eq!(x.peer.file("/tmp/q-test.bin").as_deref(), Some(&data[..]));
+    assert_eq!(x.rig.clock.mono_ns(), start);
+}
+
 /// 兩個產品鮑率共用的 Clock 邊界向量；靜置事件目前等待 h4c 接線。
+#[test]
+fn bc22_h4_commit_event_keeps_acceptance_time_after_unlock() {
+    use sw_core::uart_bridge::LineQuietEvent;
+
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let clock = h.clock.clone();
+    h.rx.set_line_quiet_before_commit_event_for_test(Some(Arc::new(move || {
+        clock.advance(Duration::from_nanos(1));
+    })));
+    let (tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = tx.send(event); })));
+    let id = h.submit_with("printf X", |_| {});
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置事件"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待採用事件"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    assert_eq!(h.clock.mono_ns(), start + q + 1);
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    bc22_assert_rows_exits(None, None, None, None, None, &id, Some(&result), &[], Bc22Expect {
+        result: Bc22Claim::Exact(&expected),
+        evidence_before: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        evidence_after: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        command_tx: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        rescue_tx: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        session: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        meta: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+    });
+}
+
 fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     use sw_core::uart_bridge::LineQuietEvent;
     let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n",

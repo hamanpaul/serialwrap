@@ -510,6 +510,9 @@ pub struct RxShared {
     line_quiet_override_ns: Mutex<Option<u64>>,
     #[cfg(feature = "test-fakes")]
     line_quiet_hook: Mutex<Option<LineQuietHook>>,
+    /// 測試交錯：採用檢查完成且解鎖後，發布事件之前執行。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_before_commit_event: Mutex<Option<SnapshotWaitEnterHook>>,
     actor_dispatch_gate: Arc<ActorDispatchGate>,
     changed: Condvar,
     /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
@@ -837,6 +840,11 @@ impl RxShared {
         *self.line_quiet_hook.lock().unwrap() = hook;
     }
 
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_before_commit_event_for_test(&self, hook: Option<SnapshotWaitEnterHook>) {
+        *self.line_quiet_before_commit_event.lock().unwrap() = hook;
+    }
+
     /// 供後續產品靜置等待策略在各決策點發送測試事件。
     #[cfg(feature = "test-fakes")]
     pub fn emit_line_quiet_event_for_test(&self, event: LineQuietEvent) {
@@ -860,6 +868,8 @@ impl RxShared {
             line_quiet_override_ns: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             line_quiet_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_before_commit_event: Mutex::new(None),
             actor_dispatch_gate: actor_dispatch_gate.clone(),
             changed: Condvar::new(),
             reader_gate: Mutex::new(RxReaderGate::default()),
@@ -3807,6 +3817,8 @@ impl RxShared {
                 drop(human);
                 #[cfg(feature = "test-fakes")]
                 if quiet.is_some() {
+                    let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
+                    if let Some(hook) = hook { hook(); }
                     self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: clock.mono_ns() });
                 }
                 #[cfg(feature = "test-fakes")]

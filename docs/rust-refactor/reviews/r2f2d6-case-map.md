@@ -155,3 +155,27 @@
 | 223.02 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RS | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223`；`cargo:sw-core::command_exec::bc22_h4b2_timed_223_rs` | 出口修前綠：`h4b-logs/quiet-205-223.log`；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達：`h4b-logs/h4b2-timed-223.log` |
 | 223.03 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RT | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223`；`cargo:sw-core::command_exec::bc22_h4b2_timed_223_rt` | 出口修前綠：`h4b-logs/quiet-205-223.log`；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達：`h4b-logs/h4b2-timed-223.log` |
 | 224.01 | E=∅；`e+x+"Device.X => "+L1+n`；RG | U(`"X\nDevice.X => "+L1`)，E=∅；D；不得跳過第一個文字箭頭，猜後面其他切點 | `cargo:sw-core::command_exec::bc22_quiet_row_224` | 修前紅：stdout 實際空字串；裁決第 11 點保留表列 U，待 h4c 實作；`h4b-logs/r2-quiet-rows-final.log` |
+
+### h4c1 審查補充：採用時間與發布交錯
+
+不變式：`Committed` 的時間是持鎖完成期限與 stale 檢查時的注入時鐘值，解鎖後即使時鐘變動也不得改寫。
+
+| 輸入／時機／狀態／順序 | 精確預期 | 測試 | 修前證據 |
+|---|---|---|---|
+| 115200、一般 line、回覆已發布；Q 採用，解鎖後發布前推進 1 ns | 事件時間為 55,555,555 ns，Clock 為 55,555,556 ns；狀態 done、stdout `X` | `cargo:sw-core::command_exec::bc22_h4_commit_event_keeps_acceptance_time_after_unlock` | `target/r2f2/h4c1-logs/r2-commit-event-archive-red.log`：實際事件 55,555,556 ns |
+
+### h4c1 審查補充：D1 排除類別
+
+不變式：以下協定的完成回覆到達後，即使產品 Q 為非零、注入時鐘不前進，也按既有協定出口完成。
+
+| 類別與刺激 | 精確預期 | 測試 |
+|---|---|---|
+| 完整 login／password、ready nonce 回覆 | 各帳密 TX 一次、nonce 回覆時間至 READY 不變、READY | `cargo:sw-core::command_exec::bc22_h4_excluded_login_does_not_wait_for_q` |
+| self-test，nonce 與 prompt 回覆 | `ok=true, classification=OK, probe_ok=true`，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_self_test_does_not_wait_for_q` |
+| recover，Ctrl-C 回覆 prompt | `ok=true, error_code=PROMPT_TIMEOUT_RECOVERED, stdout=^C, partial=true, recovery_action=CTRL_C`，READY，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_recover_does_not_wait_for_q` |
+| 檔案傳輸，push 假 shell 收妥 | `ok=true`、12 bytes、1 chunk、MD5 與遠端內容精確相符，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_file_transfer_does_not_wait_for_q` |
+| passthrough，`printenv` 回覆 | `done, stdout=bootcmd=x, partial=false`，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_passthrough_does_not_wait_for_q` |
+| interactive，命令 TX 後注入回覆 | `status=interactive, error_code=null`，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_interactive_does_not_wait_for_q` |
+| reboot，prompt 回覆 | `done, partial=false, recovery_action=null`，READY，時鐘不變 | `cargo:sw-core::command_exec::bc22_h4_excluded_reboot_does_not_wait_for_q` |
+
+登入的原有初始 probe 會推進 FakeClock；上表比較的是最後 nonce 回覆送出至 READY，並非整個登入期間的時鐘不變。interactive 本來以 TX／lease 結算，不以收到回覆作為完成條件；測試在觀察終態前明確注入並確認 reader 處理回覆。
