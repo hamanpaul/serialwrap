@@ -14,6 +14,30 @@ RX/WAL 欄記錄該子例所列 RX bytes 的順序與 mirror 期望。
 
 ## 證據與版本身分
 
+- **h2c 第 2 輪收尾證據（`h2c-r2-logs/`，處理審查 V051-989c887-1／V051-5e51be4-2 與 V051-989c887-2）**：指本 worktree cargo cache 下的最終證據目錄（`$CARGO_TARGET_DIR/h2c-r2-logs/`），全部綁定已提交、工作樹乾淨的 Commit 1 `81f05a157c9c4ee12bccc0b453c17e26fc33f6fd`（tree `6f19f4526da5b1ee96b90bd8639c50b4dbdf0044`，保留三支指定保護測試本體未動，補齊 001.01 兩段分包伴隨向量、026.04～026.05 prplOS／Speedport 同 session 連續 plain→NUL 伴隨向量、026.06／031 設計回歸 META 斷言、045 連續順序與 running／forbidden 加嚴、146.04.01～146.04.13 拆列與 146.03／147～150 完整 5 欄與 WAL RX 斷言；未新增 nodeid、未改動產品碼／契約／鎖檔）。
+  - `contract_revision` 未變更：維持 `5a36c6c503808ea8dabb2cfc27d9dae0e0e79f25`（無新 nodeid、`l1_required.lock.json` 與 `coverage_map.yaml` 未動）。
+  - 產品／契約／測試檔 SHA-256（`81f05a15`，乾淨工作樹）：
+    - `crates/sw-core/src/command_completion.rs`：`1193ede568d12ef5531c67cafe440285a1a6959a214873925a5b348e8ed73a43`（未動）
+    - `crates/sw-core/src/op_runner.rs`：`d48f13962bfa5ca4d246f0211b289052e197f855297a6a9c9a64215a63d59497`（未動）
+    - `crates/sw-core/src/wal.rs`：`7a31be0ed653a987e7ca4745dae9c70fa8545f3651a075c7c55186f8a28f6a36`（未動）
+    - `crates/sw-core/src/uart_bridge.rs`：`e83ba62e3f8aaa0b91d55212645825bbe9206d69fb69dbe27199f4d87660a509`（未動）
+    - `contracts/wal_meta_events.schema.json`：`acf6710817a2f2f013c114d808ab04c68af0095b612a0128b0321786f482cb78`（未動）
+    - `tests/acceptance/l1_required.lock.json`：`c43ae8afb0b5af83f755e30e149a1a9d98b004d9855a14b514f82a0280cfd9b8`（未動）
+    - `crates/sw-core/tests/command_exec.rs`：`0bf27d9779fba1f34570f800b7e831324588306030c23417e7636303d2bbeb6e`
+  - **修前紅燈重建（乾淨 `git archive` 疊合 `81f05a15` 最終測試檔，12 支新增／收緊節點）**：
+    - `h2c-r2-logs/h2c-r2-red-repro-5e51be41.log`（`5e51be41` 修前產品碼，rc=101）：**9 passed / 3 failed**——`bc22_daily_row_001`（001.01 兩段分包伴隨向量 `reasons` 實為 `[regex_only, unknown_origin]`）、`bc22_daily_row_026`（026.04 prplOS 同 session 第二筆 `cat model` `heuristic=false` 未記 `tx_boundary_echo_assumed`）、`bc22_daily_row_146`（146.04.07 `reasons` 實為 `[regex_only, unknown_origin]`）。
+    - `h2c-r2-logs/h2c-r2-red-repro-e40957b4.log`（`e40957b4` 修前產品碼，rc=101）：**1 passed / 11 failed**——全部寫入 META 節點（`001`/`025`/`026`/`045`/`146`～`150`/`i271_no_newline_stdout_and_nul_are_exact`/`i294_trimmed_no_echo_completion_is_partial`）均失敗於缺 `command_prompt_decision` META（`left: 0, right: 1`；僅 `003` 預期 0 筆通過）。
+  - **修後最終驗收（乾淨工作樹 `81f05a15`）**：
+    - `h2c-r2-logs/h2c-r2-final-bc22-daily.log`：**156 passed / 0 failed**（rc=0）
+    - `h2c-r2-logs/h2c-r2-final-command-exec.log`：**424 passed / 0 failed**（rc=0）
+    - `h2c-r2-logs/h2c-r2-final-sw-core-r3.log`：**2325 passed / 0 failed / 1 ignored**（rc=0；另保留首兩跑 `h2c-r2-final-sw-core.log` 與 `h2c-r2-final-sw-core-r2.log`，各含 1 支未動既有測試競態：`i309_background_capture_waits_for_rx_inflight_before_finalizing` 與 `sticky_retarget_cancelled_before_and_after_take_never_reopens`）
+    - `h2c-r2-logs/h2c-r2-final-command-exec-4x3.log`（binary SHA-256 `bc44cbfd48b38ba9d5ef074c751fec2124cb12263fa9760e76e6cbce938284fd`）：**本項新增與改動節點（全 156 支 `bc22_daily_*`、三支保護測試、`i271_no_newline_stdout_and_nul_are_exact`、`i294_trimmed_no_echo_completion_is_partial`）12/12 份全 PASS（0 failed）**；全二進位 11/12 份 424/424 PASS，僅 Round 2 Copy 1 出現 2 支未動既有 `i309_*` 5 秒等待競態（`i309_terminal_snapshot_last_seq_excludes_post_snapshot_rx`、`i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snapshot`）
+    - `h2c-r2-logs/h2c-r2-final-workspace.log`（`cargo test --workspace --features test-fakes --no-fail-fast`）：**4448 passed / 2 failed / 54 ignored**（`sw-core` 全箱 0 失敗；僅 `sw-daemon::handoff_stop` 2 支缺獨立 no-fakes CLI／bundle 環境變數前置，於 `h2c-r2-logs/h2c-r2-final-handoff-stop-configured.log` 帶既定 `prereqs` 路徑驗證 **24 passed / 0 failed**，合計全 workspace 4450/4450 無回歸）
+    - `h2c-r2-logs/h2c-r2-final-win-check.log`：`cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu` **exit 0**
+    - `h2c-r2-logs/h2c-r2-final-clippy.log`：`cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn` **exit 0**（本項改動處 0 新增告警）
+    - `h2c-r2-logs/h2c-r2-final-cfg-boundary.log`（exit 0）、`h2c-r2-logs/h2c-r2-final-contracts-check.log`（`ok: true, findings: []`）、`h2c-r2-logs/h2c-r2-final-regen-lock.log`（`OK`）、`h2c-r2-logs/h2c-r2-final-policy-check.log`（`--pr-labels release:0.5.1`，**0 fail**；無 label `h2c-r2-final-policy-plain.log` 僅起點既有 R-07）
+    - `h2c-r2-logs/h2c-r2-final-contract-pytests.log`（9 支契約＋凍結 pytest）：**412 passed / 0 failed**（rc=0）
+
 - **h2c 最終收尾證據（`h2c-logs/`，處理審查 V051-5e51be4-1～4）**：指本 worktree cargo cache 下的最終證據目錄（`$CARGO_TARGET_DIR/h2c-logs/`），全部綁定已提交、工作樹乾淨的 Commit 1 `89cffb6c6441776f8d7398b4da77927a7f1644ff`（對照表與紅燈測試）與 Commit 2 `60dfe932646f0a4153724ca036bb9209080b0e6d`（產品實作、schema v10、Linux L1 只增登記與 changelog）。
   - `contract_revision` 變更：`04b4ac70c9cf07ce958ed0d79c132858260b7f43`（`5e51be41`）→ `5a36c6c503808ea8dabb2cfc27d9dae0e0e79f25`（`60dfe932`，`contracts/wal_meta_events.schema.json` `x-catalog-revision: 9 → 10`＋`contracts/coverage_map.yaml` 只增 3 筆 Cargo 節點）。
   - 產品／契約／鎖檔 SHA-256（`60dfe932`，乾淨工作樹）：
