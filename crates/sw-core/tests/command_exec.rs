@@ -30237,3 +30237,52 @@ fn bc22_quiet_row_207() {
     assert_eq!(h.rx.human_in_flight_for_test(), 1);
     drop(guard);
 }
+
+/// 列 206：沒有 prompt 候選的持續輸出維持一般 timeout 與空 stdout。
+#[test]
+fn bc22_quiet_row_206() {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let base = h.rx.snapshot_len();
+    let tx_count = h.wal_tx_payloads().len();
+    let (first_rx, mut resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\n[   12.3] eth0: link up\r\n");
+    let (matched, _) = first_rx.recv_timeout(Duration::from_secs(5)).expect("首批已分類");
+    assert!(!matched);
+    for copies in 1..=2 {
+        let suffix = "[   12.4] eth1: link down\r\n".repeat(copies);
+        let (next_rx, next_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(&suffix));
+        resume.send(()).expect("釋放前一批分類");
+        h.clock.advance(Duration::from_millis(50));
+        h.inject_rx_reader_processed(b"[   12.4] eth1: link down\r\n");
+        let (matched, _) = next_rx.recv_timeout(Duration::from_secs(5)).expect("續印已分類");
+        assert!(!matched);
+        resume = next_resume;
+    }
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(b"[   12.4] eth1: link down\r\n");
+    resume.send(()).expect("釋放期限分類");
+    h.send_control(ControlEvent::Tick);
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+        None, Some(prompt), false, None);
+    let captured = h.rx.snapshot_from(base).text;
+    assert_eq!(captured, concat!("printf X\r\n[   12.3] eth0: link up\r\n",
+        "[   12.4] eth1: link down\r\n[   12.4] eth1: link down\r\n",
+        "[   12.4] eth1: link down\r\n"));
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式以 RX snapshot 上方獨立驗證截止內容"),
+        });
+}
