@@ -2954,7 +2954,9 @@ fn assemble_manager(
                 .push(msg)
         }),
     };
-    (SessionManager::new(deps), wal, registry)
+    let manager = SessionManager::new(deps);
+    manager.set_line_quiet_override_for_test(Some(0));
+    (manager, wal, registry)
 }
 
 /// `SessionManager` 測試驅動（plan 06 Task 16 Step 0）：真 `SessionManager`＋RigSerial＋RigFs＋FakeWalFs＋FakeClock。

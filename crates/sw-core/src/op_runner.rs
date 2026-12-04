@@ -968,7 +968,7 @@ impl Drop for CompletionObservationGuard {
     }
 }
 
-fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: u64) -> OpOutcome {
+fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u64) -> OpOutcome {
     let t = &ctx.profile.template;
     let mode = q.req.execution_mode().to_string();
     let command = q.req.command.as_str();
@@ -1016,6 +1016,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: 
         Some(completion_regex.unwrap_or(&t.prompt_regex).to_string())
     };
     let (pre_tx_offset, pre_tx_wal_seq) = ctx.rx.capture_cursor();
+    let line_activity_before_send = ctx.rx.line_activity_generation();
     let human_tx_before_send = ctx.rx.human_tx_state();
     let human_submit_start_before_send = ctx.rx.human_submit_start_count();
     let echo_prompt_re = (!passthrough
@@ -1061,6 +1062,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: 
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), cmd_id));
     }
+    let tx_settled_at = ctx.clock.mono_ns();
     let command_boundary = echo_evaluator
         .as_ref()
         .and_then(|_| ctx.rx.command_tx_boundary(grant.op_id.0));
@@ -1113,6 +1115,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: 
     let mut completion_silence_expired = false;
     let mut timeout_rescue_guard = None;
     if let Some(evaluator) = echo_evaluator.as_ref() {
+        #[cfg(feature = "test-fakes")]
+        let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
+        let line_quiet = (mode == "line" && line_quiet_ns != 0)
+            .then_some((line_quiet_ns, tx_settled_at, line_activity_before_send));
         // 一般命令改用 snapshot evaluator 後，仍讓既有 prompt-wait 屏障看見等待起點。
         #[cfg(feature = "test-fakes")]
         ctx.rx.prompt_completion_wait_started_for_test();
@@ -1126,13 +1132,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: 
                 .min(u64::MAX as u128) as u64;
             let wait_deadline = deadline.min(now.saturating_add(chunk_ns));
             let pre_rx = ctx.rx.snapshot_len();
-            match ctx.rx.wait_for_snapshot_until_from(
-                pre_offset,
-                wait_deadline,
-                human_tx_before,
-                watermark_before,
-                &*ctx.clock,
-                |snapshot| {
+            let evaluate = |snapshot: &RxSnapshot| {
                     if completion_identity.is_some_and(|(epoch, prompt_revision)| {
                         snapshot.watermark.0 != epoch
                             || snapshot.prompt_revision != prompt_revision
@@ -1194,8 +1194,19 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, _line_quiet_ns: 
                             None
                         }
                     }
-                },
-            ) {
+                };
+            let outcome = if let Some(quiet) = line_quiet {
+                ctx.rx.wait_for_line_snapshot_until_from(
+                    pre_offset, wait_deadline, human_tx_before, watermark_before,
+                    &*ctx.clock, quiet, evaluate,
+                )
+            } else {
+                ctx.rx.wait_for_snapshot_until_from(
+                    pre_offset, wait_deadline, human_tx_before, watermark_before,
+                    &*ctx.clock, evaluate,
+                )
+            };
+            match outcome {
                 SnapshotWaitResult::Matched {
                     snapshot,
                     value: (stdout, partial, decision),

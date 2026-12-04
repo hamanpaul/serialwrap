@@ -716,6 +716,9 @@ impl Inner {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    /// 測試台專用的每個 manager 覆寫；產品與 daemon 建構預設為 None。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_override_ns: Mutex<Option<u64>>,
     serial: Arc<dyn SerialBackend>,
     uart_excl: Arc<dyn UartExclusive>,
     /// console 後端：哨兵 PTY 工廠（審查 F43）與 P6 Task 9／10 的 PTY 建立、ConsoleHub 的 mux。
@@ -2365,6 +2368,8 @@ impl Shared {
             self.clock.mono_ns(),
             actor_dispatch_gate.clone(),
         );
+        #[cfg(feature = "test-fakes")]
+        rx.set_line_quiet_override_for_test(*lock(&self.line_quiet_override_ns));
         let clock = self.clock.clone();
         let fs = self.fs.clone();
         let input_epoch_pub = Arc::new(AtomicU64::new(0));
@@ -5528,6 +5533,8 @@ impl OpenCtx {
             self.shared.clock.mono_ns(),
             self.io.actor_dispatch_gate.clone(),
         );
+        #[cfg(feature = "test-fakes")]
+        rx.set_line_quiet_override_for_test(*lock(&self.shared.line_quiet_override_ns));
         // reader 啟動前先裝上此 bridge 的 profile matcher：UART 緩衝區可能已含密碼提示，reader
         // 必須在第一個 RX byte 發布前就能辨識並遞增 prompt generation。
         rx.set_password_prompt_matcher(password_regex, unlock_env);
@@ -7095,6 +7102,8 @@ impl SessionManager {
         // 交接延後共用同一物件），正式交接凍結即暫停送達、凍結區間不計入 30 s 總時限（設計 §3.1.7、C4）。
         let admission = registry.admission_gate();
         let shared = Arc::new(Shared {
+            #[cfg(feature = "test-fakes")]
+            line_quiet_override_ns: Mutex::new(None),
             serial,
             uart_excl,
             console: console.clone(),
@@ -9207,6 +9216,12 @@ impl SessionManager {
         let rx = lock(&io.current_rx).clone();
         let epoch = fence.with(|state| state.active_epoch);
         Some((rx, actor.data.clone(), Arc::clone(&actor.probe), epoch))
+    }
+
+    /// 設定此 manager 之後建立的 bridge 所使用的測試靜置覆寫。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_override_for_test(&self, value: Option<u64>) {
+        *lock(&self.shared.line_quiet_override_ns) = value;
     }
 
     /// 只供測試：取得 release 真正使用的 safety lane，以確定性重現「請求未入列」。
