@@ -30117,3 +30117,80 @@ fn bc22_h4b2_row_205_rs() {
 fn bc22_h4b2_row_205_rt() {
     bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false);
 }
+
+/// 表列單批 RX 在產品 Q 到達前不得完成；各刺激保留獨立的出口預期。
+fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &str, partial: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known { h.rx.clear_prompt_evidence_for_test(); }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let evidence = if known { Some(prompt) } else { None };
+    assert_eq!(before.as_deref(), evidence, "{row} 初始 evidence");
+    let tx_count = h.wal_tx_payloads().len();
+    let (tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(rx);
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q−1 Deferred"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 });
+    let running = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&running), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null);
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q 採用"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", stdout, partial, None, None, None, evidence, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test] fn bc22_h4b2_timed_201() {
+    bc22_h4b2_timed_row("201", BC22_DAILY_RI, true, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n", "X\n[   12.3] eth0: link up", true);
+}
+#[test] fn bc22_h4b2_timed_202_rs() {
+    bc22_h4b2_timed_row("202 RS", r".*[$#] $", false, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n", "X\nroot@t:/# [   12.3] eth0: link up\n[   12.4] eth1: link down", true);
+}
+#[test] fn bc22_h4b2_timed_202_rt() {
+    bc22_h4b2_timed_row("202 RT", r"(?m)[>#]\s*$", false, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n", "X\nroot@t:/# [   12.3] eth0: link up\n[   12.4] eth1: link down", true);
+}
+#[test] fn bc22_h4b2_timed_209() {
+    bc22_h4b2_timed_row("209", BC22_DAILY_RI, true, b"\r\nX\r\nroot@t:/# ", "X", false);
+}
+#[test] fn bc22_h4b2_timed_210() {
+    bc22_h4b2_timed_row("210", r"(?m)[>#]\s*$", false, b"\r\nX\r\nroot@t:/# ", "X\nroot@t:/# ", true);
+}
+#[test] fn bc22_h4b2_timed_221() {
+    bc22_h4b2_timed_row("221", BC22_DAILY_RI, true, b"printf X\r\nabcroot@t:/# [   12.3] eth0: link up\r\n", "abc[   12.3] eth0: link up", true);
+}

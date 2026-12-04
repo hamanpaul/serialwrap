@@ -125,9 +125,9 @@
 | 198.01 | `e+x+P`；Q−1 ns 到 `L1+n` | 原 due 不完成；最後 RX＋Q−1 ns 仍 running，＋Q 為 DP(`"X\n"+L1`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_198` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 199.01 | `e+P`；50 ms 後到 `n+"MORE"+n+P` | D(`P+"\nMORE"`)，E=P；第二批後＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_199` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 200.01 | `e+P`；先通過 Q 提交，Q＋1 ms 才到 `n+"MORE"+n+P` | D(`""`)，partial=false，E=P；首批＋Q；晚到內容不回填 | `cargo:sw-core::command_exec::bc22_quiet_row_200` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
-| 201.01 | RI；`e+x+P+L1+n` 一批 | DP(`"X\n"+L1`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_201` | 內容語意修前紅；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
-| 202.01 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n`；本子例=RS | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202_rs` | 內容語意修前紅；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
-| 202.02 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n`；本子例=RT | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202_rt` | 內容語意修前紅；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
+| 201.01 | RI；`e+x+P+L1+n` 一批 | DP(`"X\n"+L1`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_201`；`cargo:sw-core::command_exec::bc22_h4b2_timed_201` | 內容語意修前紅；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
+| 202.01 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n`；本子例=RS | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202_rs`；`cargo:sw-core::command_exec::bc22_h4b2_timed_202_rs` | 內容語意修前紅；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
+| 202.02 | RS／RT 各子例，E=∅；`e+x+P+L1+n+L2+n`；本子例=RT | DP(`"X\n"+P+L1+"\n"+L2`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_202_rt`；`cargo:sw-core::command_exec::bc22_h4b2_timed_202_rt` | 內容語意修前紅；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
 | 203.01 | 命令 `cat dump`，echo=`"cat dump\r\n"`；首批 echo＋P＋n；50 ms 後 `MORE+n+P` | D(`P+"\nMORE"`)，E=P；第二批＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_203` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 204.01 | 同 203，首批後停 Q＋1 ms 才續印 | DP(`""`)，E=P；首批＋Q 已提交；MORE 與真 P 只進後續記錄 | `cargo:sw-core::command_exec::bc22_quiet_row_204` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 205.01 | RI／RS，E=P；首批 `e+x+L1+n+P+L2+n`；50 ms `L1+n`、100 ms `L2+n`；D=150 ms，先在 D 注入 `L1+n` 再結算；本子例=RI | U(`"X\n"+L1+"\n"+L2+"\n"+L1+"\n"+L2+"\n"+L1`)，E=P；D，距最後 RX＝0；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_205` | 修前紅：`h4b-logs/quiet-205-223.log` |
@@ -136,8 +136,8 @@
 | 206.01 | RI；`e+L1+n`，後續每 50 ms 只加 L2＋n，直到 D；救援鍵空 | T0，E=P；D，無 quiet；capture 保留截止內容，command stdout 仍空 | `cargo:sw-core::command_exec::bc22_quiet_row_206` | h4b |
 | 207.01 | human job 持續在途，無自身 echo；`n+x+P+L1+n` | U(`"X\n"+P+L1`)，E=P；D；零救援、READY | `cargo:sw-core::command_exec::bc22_quiet_row_207` | h4b |
 | 208.01 | human 訊號存在但符合 h1 的可證明自身 echo＋相等尾 P；`e+x+P` | D(`"X"`)，E=P；＋Q；不清 human pending | `cargo:sw-core::command_exec::bc22_quiet_row_208` | 修前紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-sw-core.log` |
-| 209.01 | 無 echo、無 human；`n+x+P` | D(`"X"`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_209` | 內容語意修前綠；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
-| 210.01 | 同 209，RT／E=∅ | DP(`"X\n"+P`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_210` | 內容語意修前綠；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
+| 209.01 | 無 echo、無 human；`n+x+P` | D(`"X"`)，E=P；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_209`；`cargo:sw-core::command_exec::bc22_h4b2_timed_209` | 內容語意修前綠；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
+| 210.01 | 同 209，RT／E=∅ | DP(`"X\n"+P`)，E=∅；＋Q | `cargo:sw-core::command_exec::bc22_quiet_row_210`；`cargo:sw-core::command_exec::bc22_h4b2_timed_210` | 內容語意修前綠；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
 | 211.01 | background；RI、E=P；`e+x+P` | D(`"X"`)，不要求＋Q；E=P；capture 仍 active，內容為 `C+"\nX\n"+P` | `cargo:sw-core::command_exec::bc22_quiet_row_211` | 修前綠：background、Clock 不推進及 capture |
 | 212.01 | line，TX=`echo MARK\n`，completion=`(?m)^MARK\r?$`；RX=`echo MARK\r\nMARK\r\n` | D(`"MARK"`)，不要求＋Q；E 不變；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_212` | 修前綠：明示 regex、Clock 不推進；`h4b-logs/r2-quiet-rows-final.log` |
 | 213.01 | RI；`e+x+P` 於 t=0；D=Q−1 ns | U(`"X"`)，E=P；D，距最後 RX Q−1 ns；零救援 | `cargo:sw-core::command_exec::bc22_quiet_row_213` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
@@ -149,7 +149,7 @@
 | 218.02 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向後 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_backward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 219.01 | 合格 P 後 Q−1 ns 注入僅被遮罩或不增加可見文字的非空 raw RX | 舊 Q 失效；該 raw RX 與發布完成後＋Q 才 D(`"X"`)，E=P；遮罩內容不另存 | `cargo:sw-core::command_exec::bc22_quiet_row_219` | h4b |
 | 220.01 | RG；`e+"Device.X => "+n`，無其他 RX | U(`"Device.X => "`)，E=P；D；quiet 不把文字箭頭放行 | `cargo:sw-core::command_exec::bc22_quiet_row_220` | 修前紅：stdout 實際空字串，與表列衝突；待裁決；`h4b-logs/r2-quiet-rows-final.log` |
-| 221.01 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋Q；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221` | 內容語意修前紅；產品 Q 事件尚未覆蓋；`h4b-logs/r2-quiet-rows-final.log` |
+| 221.01 | RI；`e+"abc"+P+L1+n` | DP(`"abc"+L1`)，E=P；＋Q；只移除精確 P | `cargo:sw-core::command_exec::bc22_quiet_row_221`；`cargo:sw-core::command_exec::bc22_h4b2_timed_221` | 內容語意修前紅；產品 Q 節點修前紅於 QuietArmed 安全網，後續未到達；`h4b-logs/r2-quiet-rows-final.log；時間節點 `h4b-logs/h4b2-timed-rows.log`` |
 | 222.01 | RI；`e+x+P`；`timeout_s=0.05`、`expected_duration_s=1` | 50 ms silence cutoff 不救援；Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_222` | 修前紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-sw-core.log` |
 | 223.01 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RI | U(`"X\n"+P+L1`)，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | 出口修前綠：`h4b-logs/quiet-205-223.log`；尚缺產品 Q 時間事件 |
 | 223.02 | E=∅；`e+x+P+L1`，無末尾 LF；RI／RS／RT 子例；本子例=RS | T0，E=∅；D | `cargo:sw-core::command_exec::bc22_quiet_row_223` | 出口修前綠：`h4b-logs/quiet-205-223.log`；尚缺產品 Q 時間事件 |
