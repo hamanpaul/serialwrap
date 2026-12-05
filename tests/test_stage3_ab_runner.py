@@ -11451,9 +11451,12 @@ class _DoubleScan(_LineScan):
     """第一個中斷 K 在 key_k（含 scope 的單注入鍵）注入；K 被 handler H 的第一個敘述登記之後，記錄（或在 key_s
     注入 S）H 本體內、以及 H 呼叫的 ab_runner 函式內執行的行，直到 K 離開 H（H 的 frame 跑出本體範圍或返回）。"""
 
-    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None, output_dir=None):
+    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None, output_dir=None, stop_lines=None):
         super().__init__(key_k, k_exc, output_dir=output_dir)
         self.handler = handler
+        # R18-03：延後處理的 handler（驅動迴圈）。視窗不在 handler 本體內結束，而是持續到 handler frame 執行到
+        # 停止行（呼叫下一個階段或 break）為止；stop_lines 是那些行號。
+        self.stop_lines = frozenset(stop_lines) if stop_lines is not None else None
         self.key_s, self.s_exc = key_s, s_exc
         self.window_keys = []
         self._window_seen = set()
@@ -11485,7 +11488,8 @@ class _DoubleScan(_LineScan):
         if event != "line":
             return self._local
         body_first, body_last = self.handler["body"]
-        if frame is self.hframe and not body_first <= frame.f_lineno <= body_last:
+        if (self.stop_lines is None and frame is self.hframe
+                and not body_first <= frame.f_lineno <= body_last):
             self.phase = "after"
             return None
         # A-30：視窗鍵與單注入一致，帶事件 scope（round、side、point、attempt）；同一行在不同 scope 各自取樣。
@@ -11504,6 +11508,9 @@ class _DoubleScan(_LineScan):
                 self.on_inject()
             self.phase = "after"
             raise self.s_exc
+        if self.stop_lines is not None and frame is self.hframe and frame.f_lineno in self.stop_lines:
+            self.phase = "after"  # 停止行本身已記入視窗與可注入；其後是下一個階段，不再屬於延後處理
+            return None
         return self._local
 
 
@@ -11525,7 +11532,7 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         k_exc, default_second = _hscan_first_exception(first)
         scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=default_second if s_exc is None else s_exc,
-                           output_dir=tmp_path / "out")
+                           output_dir=tmp_path / "out", stop_lines=_hscan_deferred_stop_lines(handler))
         scan.expected_proof = getattr(record, "proof_at_key", None)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
 
@@ -11579,9 +11586,21 @@ def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entri
             recordings[scenario] = record(tmp_path / f"rec-{scenario}", monkeypatch, scenario)
         candidates = [key for key in recordings[scenario].keys
                       if key[0] == handler["qualname"] and first <= key[1] <= last]
+        deferred = _HSCAN_DEFERRED.get(handler["locator"])
+        if deferred is not None:
+            # R18-03：延後處理 handler 的入口是「第一個 K 打在不受 guard 保護、會逸出到該 handler 的行」，
+            # 這些行多半在階段函式（secure_output、main_flow、common_exit）內，所以候選含所有巢狀函式的鍵；
+            # 能否逸出由實際執行（K 是否被該 handler 登記）決定。固定子集只試登錄的代表行。
+            nested = [key for key in recordings[scenario].keys
+                      if key[0].startswith(handler["qualname"] + ".<locals>.")]
+            if all_entries:
+                candidates = candidates + nested
+            else:
+                candidates = [key for suffix, text in deferred["fixed_entries"] for key in nested
+                              if key[0].endswith(suffix) and _line_text(key[1]) == text][:len(deferred["fixed_entries"])]
         if all_entries and by_line:
             candidates = list({key[1]: key for key in reversed(candidates)}.values())[::-1]
-        for attempt, key in enumerate(candidates if all_entries else candidates[:3]):
+        for attempt, key in enumerate(candidates if all_entries or deferred is not None else candidates[:3]):
             cell = tmp_path / f"find-{scenario}-{attempt}-{handler['first'][0]}"
             cell.mkdir(parents=True)
             scan, _found = run(cell, monkeypatch, scenario, handler, key, record=recordings[scenario], **run_kwargs)
@@ -11589,8 +11608,10 @@ def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entri
             tried += 1
             if scan.phase != "before":
                 entries.append((scenario, key, list(scan.window_keys)))
-                if not all_entries:
+                if not all_entries and deferred is None:
                     return entries, tried
+        if entries and not all_entries:
+            return entries, tried
     return entries, tried
 
 
@@ -11738,9 +11759,97 @@ _HSCAN_NO_WINDOW = {
         "本體只有登記敘述，登記後沒有行邊界",
     ("run_ab.<locals>.common_exit", '_record_interrupt(state, nested, report_point, attempt=report_attempt)', 1):
         "本體只有登記敘述，登記後沒有行邊界",
-    ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)", 1):
-        "本體只有登記敘述（同一行暫存），登記後沒有行邊界；位元組碼時窗屬已知限制四（R13-02 探針）",
 }
+
+# R18-03：驅動迴圈的 handler 本體只有登記敘述（同一行暫存；位元組碼時窗屬已知限制四，R13-02 探針），處理被延到
+# 下一輪 `if caught:` 區塊。那段延後處理有多個行邊界（取出逸出例外、判斷是否已 SECURED、切換階段、入冊
+# run.unhandled／run.common_exit、計算重新進入次數），所以它的視窗是：第一個中斷被登記之後，到下一輪
+# `if caught:` 區塊處理完、呼叫下一個階段（或 break）為止所執行的每一行。fixed_entries 是固定子集用的代表入口
+# （qualname 結尾、行原文）：共同出口不受 guard 保護的行（重新進入共同出口的路徑），與 SECURED 之後的
+# `return output_secured`（審查者 M1 的情境）。
+_HSCAN_DEFERRED = {
+    ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)", 1): {
+        "reason": "本體只有登記敘述，處理延到下一輪 if caught: 區塊；視窗到下一個階段呼叫或 break 為止",
+        "start_text": "if caught:",
+        "end_texts": ("secure_output()", "main_flow()", "common_exit()"),
+        "fixed_entries": ((".common_exit", 'exit_done.add("repair")'),
+                          (".secure_output", "return output_secured")),
+    },
+}
+
+
+def _hscan_deferred_loop(handler, source=None):
+    """AST：延後處理 handler 所在的驅動迴圈（`while` 敘述）；回傳 (原始碼, 迴圈節點或 None)。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8") if source is None else source
+    tree = ast.parse(source)
+    for function in ast.walk(tree):
+        if isinstance(function, ast.FunctionDef) and function.name == handler["qualname"].split(".")[-1]:
+            for node in ast.walk(function):
+                if (isinstance(node, ast.While) and node.lineno <= handler["try"][0]
+                        and handler["try"][1] <= node.end_lineno):
+                    return source, node
+    return source, None
+
+
+def _hscan_deferred_breaks(loop):
+    """屬於這個迴圈本身（不含巢狀迴圈與函式）的 break 敘述。"""
+    found, stack = [], list(loop.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Break):
+            found.append(node)
+        elif not isinstance(node, (ast.While, ast.For, ast.FunctionDef, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+@functools.lru_cache(maxsize=8)
+def _hscan_deferred_stop_lines_for(locator, try_range, qualname):
+    spec = _HSCAN_DEFERRED[locator]
+    source, loop = _hscan_deferred_loop({"try": try_range, "qualname": qualname})
+    lines = {item.lineno for item in _hscan_deferred_breaks(loop)}
+    for node in ast.walk(loop):
+        if isinstance(node, ast.Expr) and ast.get_source_segment(source, node) in spec["end_texts"]:
+            lines.add(node.lineno)
+    return frozenset(lines)
+
+
+def _hscan_deferred_stop_lines(handler):
+    """延後處理視窗的停止行：登錄的階段呼叫敘述與迴圈自己的 break；非延後處理的 handler 回 None。"""
+    if handler["locator"] not in _HSCAN_DEFERRED:
+        return None
+    return _hscan_deferred_stop_lines_for(handler["locator"], handler["try"], handler["qualname"])
+
+
+def _hscan_deferred_problems(registry, handlers, source=None):
+    """R18-03：延後處理登錄表的 AST 核對：handler 本體是單一登記敘述；起點（`if caught:`）是迴圈 try 本體的第一個
+    敘述且唯一；每個終點敘述在迴圈內恰好一個；迴圈至少有一個 break；附非空理由。"""
+    shape = _hscan_single_statement_handlers(handlers)
+    by_locator = {handler["locator"]: handler for handler in handlers}
+    problems = []
+    for locator, spec in registry.items():
+        handler = by_locator.get(locator)
+        if handler is None or locator not in shape:
+            problems.append(f"{locator} 的本體不是單一登記敘述")
+            continue
+        if not isinstance(spec.get("reason"), str) or not spec["reason"].strip():
+            problems.append(f"{locator} 缺少理由")
+        text, loop = _hscan_deferred_loop(handler, source)
+        if loop is None:
+            problems.append(f"{locator} 不在 while 迴圈內")
+            continue
+        starts = [node for node in ast.walk(loop) if isinstance(node, ast.If)
+                  and ast.get_source_segment(text, node.test) == "caught"]
+        if len(starts) != 1 or starts[0].lineno != handler["try"][0]:
+            problems.append(f"{locator} 的起點 {spec['start_text']} 不是 try 本體的第一個敘述或不唯一")
+        for end_text in spec["end_texts"]:
+            hits = [node for node in ast.walk(loop) if isinstance(node, ast.Expr)
+                    and ast.get_source_segment(text, node) == end_text]
+            if len(hits) != 1:
+                problems.append(f"{locator} 的終點 {end_text} 命中 {len(hits)} 次")
+        if not _hscan_deferred_breaks(loop):
+            problems.append(f"{locator} 的迴圈沒有 break")
+    return problems
 
 
 def _hscan_single_statement_handlers(handlers):
@@ -11749,13 +11858,17 @@ def _hscan_single_statement_handlers(handlers):
             if handler["first"] == handler["body"] and handler["text"].startswith("_record_interrupt(")}
 
 
-def _hscan_no_window_problems(registry, handlers):
-    """A-31：無視窗登錄表與 AST 形狀必須一致：登錄的 handler 都符合形狀且附理由；符合形狀的都已登錄。"""
+def _hscan_no_window_problems(registry, handlers, deferred=None):
+    """A-31：無視窗登錄表與 AST 形狀必須一致：登錄的 handler 都符合形狀且附理由；符合形狀的都已登錄
+    （R18-03：延後處理的 handler 改列 _HSCAN_DEFERRED，不得同時登錄為無視窗）。"""
+    deferred = _HSCAN_DEFERRED if deferred is None else deferred
     shape = _hscan_single_statement_handlers(handlers)
     problems = [f"{locator} 的本體不是單一登記敘述" for locator in registry if locator not in shape]
+    problems.extend(f"{locator} 同時登錄為無視窗與延後處理" for locator in registry if locator in deferred)
     problems.extend(f"{locator} 缺少理由" for locator, reason in registry.items()
                     if not isinstance(reason, str) or not reason.strip())
-    problems.extend(f"{locator} 符合單一登記敘述的形狀卻未登錄" for locator in sorted(shape - set(registry)))
+    problems.extend(f"{locator} 符合單一登記敘述的形狀卻未登錄"
+                    for locator in sorted(shape - set(registry) - set(deferred)))
     return problems
 
 
@@ -16646,6 +16759,153 @@ def test_r18_01_value_function_registry_matches_the_product_ast():
     # 值函式若出現狀態寫入，就不再被登錄豁免。
     impure = ast.parse("def f(exc):\n    state.x = 1\n    return 1\n").body[0]
     assert _ks_value_function_problems(impure, {"f": ""})
+
+
+class _SeqScan(_LineScan):
+    """R18-03：依序注入多個中斷。每個步驟是 (qualname 結尾, 行原文, 例外)；該行在前一個注入之後第一次到達時、
+    在該行執行之前拋出。例外由 trace 函式拋出後 CPython 會解除 settrace，所以驅動迴圈的 handler 呼叫
+    `_record_interrupt` 登記之後，比照 `_DoubleScan.record_hook` 重新安裝追蹤。"""
+
+    def __init__(self, steps, *, output_dir=None):
+        super().__init__(output_dir=output_dir)
+        self.steps = list(steps)
+        self.next_step = 0
+        self.fired = []
+
+    def _local(self, frame, event, _arg):
+        if event != "line" or self.next_step >= len(self.steps):
+            return self._local
+        suffix, text, exception = self.steps[self.next_step]
+        if frame.f_code.co_qualname.endswith(suffix) and _line_text(frame.f_lineno) == text:
+            self.next_step += 1
+            self.fired.append((frame.f_code.co_qualname, frame.f_lineno))
+            if self.next_step == len(self.steps):
+                self.injected = True
+            raise exception
+        return self._local
+
+    def record_hook(self, original):
+        def record(state, exc, point, *args, **kwargs):
+            caller = sys._getframe(1)
+            result = original(state, exc, point, *args, **kwargs)
+            if caller.f_code.co_qualname == "run_ab" and self.next_step < len(self.steps):
+                sys.settrace(self._global)
+                caller.f_trace = self._local
+            return result
+
+        return record
+
+
+def _r18_03_run_sequence(tmp_path, monkeypatch, steps, scenario="all-pass"):
+    """依序注入 steps；回傳 (被重拋的例外, 報告或 None, journal 事件, 已觸發的行)。"""
+    with monkeypatch.context() as patch:
+        env, flags, _calls, captured = _scan_prepare(tmp_path, patch, scenario)
+        scan = _SeqScan(steps, output_dir=tmp_path / "out")
+        patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        report_path = tmp_path / "out" / "ab-report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
+        events = list(captured["state"].journal.events) if "state" in captured else []
+        assert scan.next_step == len(steps), (scan.fired, steps)
+        return outcome.get("raised"), report, events, scan.fired
+
+
+_R18_03_EXIT_REPAIR = (".common_exit", 'exit_done.add("repair")')
+_R18_03_EXIT_BACKFILL = (".common_exit", 'exit_done.add("backfill")')
+_R18_03_EXIT_SEAL = (".common_exit", 'exit_done.add("seal")')
+
+
+@_settrace_only
+@pytest.mark.parametrize("second", ["K", "S"])
+def test_r18_03_common_exit_escaping_once_or_twice_still_leaves_a_report(tmp_path, monkeypatch, second):
+    """R18-03（審查者 M7）：共同出口不受 guard 保護的行被打斷而逸出到驅動迴圈一次、兩次後，仍要有報告。
+    設計 §5：共同出口重新進入最多兩次，所以第二次逸出（exit_reentries == 2）後仍會再進入共同出口並寫出報告；
+    重拋的是第一個中斷。"""
+    first = KeyboardInterrupt("r18-03 first")
+    second_exc = SystemExit(13) if second == "S" else KeyboardInterrupt("r18-03 second")
+    for count, steps in ((1, [(*_R18_03_EXIT_REPAIR, first)]),
+                         (2, [(*_R18_03_EXIT_REPAIR, first), (*_R18_03_EXIT_BACKFILL, second_exc)])):
+        case = tmp_path / f"escapes-{count}"
+        case.mkdir()
+        raised, report, events, fired = _r18_03_run_sequence(case, monkeypatch, steps)
+        assert raised is first, (count, raised)
+        assert report is not None, (count, fired)
+        assert report["verdict"] != "PASS", count
+        assert sum(1 for event in events if event["point"] == "run.common_exit") == count, (count, fired)
+        assert any(event["exception_type"] == "KeyboardInterrupt" and event["kind"] in {"exception", "exception_backfill"}
+                   for event in report["events"]), count
+
+
+@_settrace_only
+def test_r18_03_common_exit_third_escape_stops_reentering_and_reraises_the_first_interrupt(tmp_path, monkeypatch):
+    """R18-03：共同出口逸出第三次的結果。設計 §5「重新進入最多兩次」：第三次逸出時 exit_reentries == 3 > 2，
+    驅動迴圈把階段設為 done，不再進入共同出口，改由出口規則結束：重拋原始中斷清單中最早的原物件（第一個 K），
+    不會無限重入。三次中斷屬收斂條件 8 之外，所以不要求有報告；只驗證重新進入被截斷在三次共同出口呼叫以內、
+    且重拋第一個中斷。"""
+    first = KeyboardInterrupt("r18-03 first")
+    steps = [(*_R18_03_EXIT_REPAIR, first), (*_R18_03_EXIT_BACKFILL, SystemExit(14)),
+             (*_R18_03_EXIT_SEAL, KeyboardInterrupt("r18-03 third"))]
+    raised, _report, events, fired = _r18_03_run_sequence(tmp_path, monkeypatch, steps)
+    assert raised is first, raised
+    assert sum(1 for event in events if event["point"] == "run.common_exit") == 3, fired
+
+
+@_settrace_only
+@pytest.mark.parametrize("deferred_line", ["if not output_secured:", 'if phase == "secure":'])
+def test_r18_03_interrupt_after_secured_in_the_deferred_processing_still_leaves_a_report(
+    tmp_path, monkeypatch, deferred_line,
+):
+    """R18-03（審查者 M1 的情境）：第一個 K 打在 `secure_output` 的 `return output_secured`（輸出目錄已 SECURED），
+    第二個中斷 S 落在驅動迴圈延後處理的判斷行：因為已 SECURED，必須進共同出口並寫出報告。"""
+    first = KeyboardInterrupt("r18-03 secured")
+    steps = [(".secure_output", "return output_secured", first), ("run_ab", deferred_line, SystemExit(15))]
+    raised, report, _events, fired = _r18_03_run_sequence(tmp_path, monkeypatch, steps)
+    assert raised is first, (raised, fired)
+    assert report is not None, fired
+    assert report["verdict"] != "PASS"
+
+
+def test_r18_03_deferred_registry_matches_the_product_ast():
+    """R18-03：延後處理登錄表以 AST 核對：handler 本體單一登記敘述、起點與終點錨點在產品中存在且唯一；
+    驅動迴圈不再列為無視窗；停止行涵蓋三個階段呼叫與迴圈的 break。"""
+    handlers = _baseexception_handlers()
+    assert _hscan_deferred_problems(_HSCAN_DEFERRED, handlers) == []
+    assert _hscan_no_window_problems(_HSCAN_NO_WINDOW, handlers) == []
+    driver = ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)", 1)
+    assert driver in _HSCAN_DEFERRED and driver not in _HSCAN_NO_WINDOW
+    handler = next(item for item in handlers if item["locator"] == driver)
+    stop_lines = _hscan_deferred_stop_lines(handler)
+    texts = {_line_text(line) for line in stop_lines}
+    assert {"secure_output()", "main_flow()", "common_exit()", "break"} <= texts, texts
+    # 反向樣本：無視窗與延後處理同時登錄、缺理由、終點錨點消失，都必須被抓到。
+    assert _hscan_no_window_problems({driver: "x"}, handlers)
+    assert _hscan_deferred_problems({driver: {**_HSCAN_DEFERRED[driver], "reason": " "}}, handlers)
+    assert _hscan_deferred_problems(
+        {driver: {**_HSCAN_DEFERRED[driver], "end_texts": ("no_such_stage()",)}}, handlers)
+    assert _hscan_deferred_problems({("run_ab", "x", 1): _HSCAN_DEFERRED[driver]}, handlers)
+
+
+@_settrace_only
+def test_r18_03_driver_deferred_window_is_nonempty_and_covers_the_deferred_lines(tmp_path, monkeypatch):
+    """R18-03：驅動迴圈有延後處理視窗：入口是共同出口不受 guard 保護的行；視窗含 `if caught:` 區塊的每一行
+    （取出逸出例外、判斷 SECURED、入冊 run.common_exit、計算重新進入次數）直到下一個階段呼叫。"""
+    handlers = _baseexception_handlers()
+    handler = next(item for item in handlers if item["locator"] in _HSCAN_DEFERRED)
+    entries, _tried = _hscan_find_entries(tmp_path / "entries", monkeypatch, handler, {})
+    assert entries, "驅動迴圈沒有可達入口"
+    texts = set()
+    for _scenario, _key, window in entries:
+        assert window, "延後處理視窗為空"
+        texts |= {_line_text(key[1]) for key in window if key[0] == "run_ab"}
+    assert {"escaped = caught.pop()", "if not output_secured:", "exit_reentries += 1", "if exit_reentries > 2:",
+            "common_exit()"} <= texts, sorted(texts)
 
 
 def test_r17_a31_no_window_registry_matches_the_handler_shape():
