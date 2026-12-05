@@ -1277,15 +1277,18 @@ def run_ab(
             exit_done.add("round_results")
         if "value" not in inventory_outcome and not inventory_outcome.get("terminal") \
                 and inventory_outcome.get("attempts", 0) < 2:
-            inventory_call_interrupt = guard(
+            # guard 內已入冊／重試；返回值先以區域名稱接收，下一行再保存（第 14 輪：不把兩步塞進同一個敘述）。
+            call_guard_result = guard(
                 "run.common_exit", call_inventory,
                 retry_if=lambda: "value" not in inventory_outcome
                 and not inventory_outcome.get("terminal") and inventory_outcome.get("attempts", 0) < 2,
             )
+            inventory_call_interrupt = call_guard_result
         if "inventory_call" not in exit_done:
             exit_done.add("inventory_call")
         if "inventory_record" not in exit_done and not inventory_recorded:
-            inventory_interrupt = guard("run.common_exit", record_inventory)
+            record_guard_result = guard("run.common_exit", record_inventory)
+            inventory_interrupt = record_guard_result
             exit_done.add("inventory_record")
         if "inventory_record" not in exit_done and inventory_recorded:
             exit_done.add("inventory_record")

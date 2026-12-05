@@ -12512,6 +12512,85 @@ _ALLOWED_SIDE_EFFECT_CHAINING = {
     ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)"):
         "R13-02；已知限制四；2026-12-04 編排者裁決維持不拆，與分號同行屬同一種規避手法，允許清單只有此處。",
 }
+_C_SINGLE_PURE = "唯讀或純值呼叫，敘述只有一個狀態變更"
+_C_R12_04 = "依賴返回值在同一敘述投影後保存（R12-04）"
+_STATE_PRIMITIVE_CALLS = frozenset({
+    "_emit_exception", "_emit_candidate", "_emit_observation", "_record_interrupt",
+    "_register_product_failure", "_register_safety_finding", "guard",
+})
+# R18-04（協調者裁定）：不符合「唯一的不純呼叫是依賴呼叫、值節點就是該呼叫」的既有單一狀態變更敘述。
+# 逐列登錄（owner qualname＋正規化後原文 → (類別, 理由)），只有原文完全相符才豁免；AST 核對見
+# `_single_state_registry_problems`。列數固定斷言，新增列必須改 test_r18_04 的數字。
+_SINGLE_STATE_CHANGE_REGISTRY = {
+    ("run_ab.<locals>.main_flow", "base_env = dict(os.environ)"):
+        (_C_SINGLE_PURE, "複製環境變數字典，只讀；純度無法自動證明（os.environ 迭代）"),
+    ("run_ab.<locals>.inventory", 'inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)'):
+        (_C_SINGLE_PURE, "列冊走訪只回傳清單；入冊由 record_inventory 負責，本敘述只有一個狀態變更"),
+    ("run_ab.<locals>.finish_timestamp", 'finished["primary_value"] = _timestamp(now)'):
+        (_C_SINGLE_PURE, "時間字串格式化，時鐘失敗已在 _timestamp 內處理；只保存一個值"),
+    ("run_ab.<locals>.secure_output", "output = requested.resolve()"):
+        (_C_SINGLE_PURE, "路徑解析只讀檔案系統，不入冊"),
+    ("_run_side.<locals>.dependency", 'progress.release_error = f"{point} failed: {_exception_label(value)}"'):
+        (_C_SINGLE_PURE, "格式化型別名稱與受控碼字串（_exception_label 為純值函式）後保存一個欄位"),
+    ("_jsonable", "projected[str(key)] = _jsonable(item)"):
+        (_C_SINGLE_PURE, "遞迴投影純值到區域字典，不碰 run state"),
+    ("run_ab.<locals>.secure_output",
+     'output_secured = ( stat.S_ISDIR(secured.st_mode) and not stat.S_ISLNK(secured.st_mode) and '
+     'allocated.st_dev == secured.st_dev and allocated.st_ino == secured.st_ino and (os.name != "posix" or ( '
+     'secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700 )) )'):
+        (_C_SINGLE_PURE, "A-09 的證明敘述：觀察點是它的 STORE 指令，拆開會改變證明觀察；呼叫只讀 stat 結果與 euid"),
+    ("_run_side.<locals>.finish_owned.<locals>.stage_release_result", "progress.release = _failed_release()"):
+        (_C_SINGLE_PURE, "建立固定的失敗釋放結果值，不入冊"),
+    ("_run_side.<locals>.finish_owned.<locals>.abandon_release_result", "progress.release = _failed_release()"):
+        (_C_SINGLE_PURE, "建立固定的失敗釋放結果值，不入冊"),
+    ("_run_side.<locals>.finish_owned.<locals>.stage_cleanup.<locals>.cleanup_instance",
+     "progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]"):
+        (_C_R12_04, "依賴 cleanup_instance 返回後同一敘述投影成字串清單並保存（R12-04）；依賴只呼叫一次"),
+    ("_run_side.<locals>.finish_owned.<locals>.stage_cleanup", "progress.cleanup_failure = _exception_label(cleanup_value)"):
+        (_C_SINGLE_PURE, "格式化型別名稱與受控碼後保存一個欄位"),
+}
+
+
+def _single_state_registry_problems(registry, tree, source):
+    """登錄表的 AST 核對：每列在產品中恰好出現一次；敘述是單一 Assign、恰一個狀態位置、其餘目標為區域名稱、
+    沒有海象；值內不得直接呼叫入冊或狀態原語，也不得對 state／progress 做方法呼叫或使用 journal。"""
+    model = _PurityModel(tree, source, module_loader=_purity_module_loader)
+    found = {}
+    for statement in (node for node in ast.walk(tree) if isinstance(node, ast.stmt)):
+        key = (model.qualname_of(statement), " ".join((ast.get_source_segment(source, statement) or "").split()))
+        if key in registry:
+            found.setdefault(key, []).append(statement)
+    problems = []
+    for key, (category, reason) in registry.items():
+        hits = found.get(key, [])
+        if len(hits) != 1:
+            problems.append(f"{key[0]}: {key[1][:40]} 命中 {len(hits)} 次")
+            continue
+        if category not in {_C_SINGLE_PURE, _C_R12_04} or not str(reason).strip():
+            problems.append(f"{key[0]}: 類別或理由無效")
+        statement = hits[0]
+        nodes = list(_statement_nodes(statement))
+        stores = [node for node in nodes if isinstance(node, (ast.Attribute, ast.Subscript, ast.Name))
+                  and isinstance(node.ctx, (ast.Store, ast.Del))
+                  and (not isinstance(node, ast.Name) or isinstance(statement, ast.Assign) and any(
+                      node is target for target in statement.targets) and node.id in {
+                      name for sub in model.own_nodes(model.enclosing_function(statement).body)
+                      if isinstance(sub, (ast.Global, ast.Nonlocal)) for name in sub.names})]
+        if not (isinstance(statement, ast.Assign) and len(stores) == 1
+                and any(stores[0] is target for target in statement.targets)
+                and all(isinstance(target, ast.Name) or target is stores[0] for target in statement.targets)
+                and not any(isinstance(node, ast.NamedExpr) for node in nodes)):
+            problems.append(f"{key[0]}: {key[1][:40]} 不是單一 Assign／恰一個狀態位置")
+        for node in ast.walk(statement.value):
+            if isinstance(node, ast.Call):
+                name = _dotted(node.func)
+                parts = name.split(".")
+                if (parts[-1] in _STATE_PRIMITIVE_CALLS or "journal" in parts
+                        or (len(parts) > 1 and parts[0] in {"state", "progress"})):
+                    problems.append(f"{key[0]}: 值內含入冊或狀態原語 {name}")
+    return problems
+
+
 _PURE_CALL_REASONS = {
     "abs": "builtin 數值絕對值，不改變輸入。",
     "all": "builtin 只讀迭代值並回傳布林結果。",
@@ -13649,7 +13728,19 @@ class _PurityModel:
                         failures.append((entry, node.lineno, effect[1]))
         return failures
 
-    def chaining_violations(self, whitelist, receivers, mutating, external_roots, allowed_table):
+    def is_dependency_call(self, call):
+        """R18-04：呼叫的是 `_EXTERNAL_CALL_SITE_POINTS` 登錄的模組屬性，且模組名稱以詞法綁定解析到模組層 import。"""
+        func = call.func
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+            return False
+        root = func.value.id
+        if f"{root}.{func.attr}" not in _EXTERNAL_CALL_SITE_POINTS or not self.unshadowed(root, call):
+            return False
+        _scope, records = self.lookup(root, call.func)
+        return len(records) == 1 and records[0]["kind"] == "import"
+
+    def chaining_violations(self, whitelist, receivers, mutating, external_roots, allowed_table, registry=None):
+        registry = _SINGLE_STATE_CHANGE_REGISTRY if registry is None else registry
         config = (whitelist, receivers, mutating, external_roots)
         pure = self.compute_pure(*config)
         declared = {}
@@ -13677,17 +13768,31 @@ class _PurityModel:
             impure_calls = [node for node in nodes if isinstance(node, ast.Call) and call_impure(node)]
             stores = [node for node in nodes if is_state_store(node, statement)]
             # 原子結果擷取：恰好一個狀態位置直接接收那一個依賴呼叫的返回值；其餘目標只能是區域名稱。
-            atomic = (
-                isinstance(statement, ast.Assign) and len(impure_calls) == 1 and len(stores) == 1
+            # R18-04：唯一的不純呼叫必須是依賴呼叫（以名稱綁定解析的模組屬性），而且賦值的值節點就是該呼叫本身。
+            single_store_shape = (
+                isinstance(statement, ast.Assign) and len(stores) == 1
                 and any(stores[0] is target for target in statement.targets)
                 and all(isinstance(target, ast.Name) or target is stores[0] for target in statement.targets)
                 and not any(isinstance(node, ast.NamedExpr) for node in nodes)
             )
+            registered = (
+                single_store_shape
+                and (self.qualname_of(statement), " ".join((ast.get_source_segment(self.source, statement) or "").split()))
+                in registry
+            )
+            atomic = single_store_shape and (registered or (
+                len(impure_calls) == 1 and statement.value is impure_calls[0]
+                and self.is_dependency_call(impure_calls[0])
+            ))
             operations = []
             if atomic:
                 operations.append("atomic result capture")
             for node in nodes:
-                if atomic and (node in impure_calls or node in stores):
+                if atomic and (registered or node in impure_calls or node in stores):
+                    # 豁免成立時仍做推導式倍數檢查（A-07）。
+                    if (node in impure_calls or node in stores) and _comprehension_multiplicity(self, node, statement) > 1:
+                        operations.append(f"{_dotted(node.func) if isinstance(node, ast.Call) else 'state store'} "
+                                          "(repeated by comprehension)")
                     continue
                 label = None
                 if isinstance(node, ast.Call) and call_impure(node):
@@ -15790,14 +15895,14 @@ def _purity_violations(source):
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        ("def run(progress, dependency):\n"
-         "    progress.instance = progress.ownership_copy = created = dependency.fresh_instance()\n", True),
-        ("def run(progress, dependency):\n"
-         "    progress.instance, progress.ownership_copy = dependency.fresh_instance()\n", True),
-        ("def run(progress, dependency):\n"
-         "    progress.instance = created = dependency.fresh_instance()\n", False),
-        ("def run(progress, dependency):\n"
-         "    progress.instance = dependency.fresh_instance()\n", False),
+        ("from tools.stage3 import dut_state\n\n\ndef run(progress):\n"
+         "    progress.instance = progress.ownership_copy = created = dut_state.fresh_instance()\n", True),
+        ("from tools.stage3 import dut_state\n\n\ndef run(progress):\n"
+         "    progress.instance, progress.ownership_copy = dut_state.fresh_instance()\n", True),
+        ("from tools.stage3 import dut_state\n\n\ndef run(progress):\n"
+         "    progress.instance = created = dut_state.fresh_instance()\n", False),
+        ("from tools.stage3 import dut_state\n\n\ndef run(progress):\n"
+         "    progress.instance = dut_state.fresh_instance()\n", False),
     ],
     ids=["chained-two-state-fields", "unpacked-two-state-fields", "single-state-with-local-alias",
          "single-state-field"],
@@ -17082,6 +17187,60 @@ def test_r17_a27_invariant_sample_reports_only_its_own_invariant(tmp_path, invar
     """每條不變式的違反樣本只回報它自己的代碼，停用某條時只有它的專屬格會紅。"""
     violations = _scan_invariant_sample_violations(tmp_path, invariant)
     assert violations and all(item.startswith(f"{invariant}:") for item in violations), violations
+
+
+_R18_04_IMPORT = "from tools.stage3 import dut_state\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (_R18_04_IMPORT + "def run(progress):\n    progress.seq = dut_state.fresh_instance()\n", False),
+        (_R18_04_IMPORT + "def run(progress):\n    progress.x = mark(1)\n", True),
+        (_R18_04_IMPORT + "def run(progress):\n    progress.seq = dut_state.fresh_instance()['seq']\n", True),
+        (_R18_04_IMPORT + "def run(progress, xs):\n    progress.found = [dut_state.fresh_instance() for x in xs]\n", True),
+        # 登錄列：原文完全相符才豁免；改寫（加下標、M6 形狀）就不再豁免。
+        ("def _jsonable(value):\n    projected = {}\n    for key, item in value:\n"
+         "        projected[str(key)] = _jsonable(item)\n", False),
+        ("def _jsonable(value):\n    projected = {}\n    for key, item in value:\n"
+         "        projected[str(key)] = _jsonable(item)['x']\n", True),
+        ("def other(value):\n    projected = {}\n    for key, item in value:\n"
+         "        projected[str(key)] = _jsonable(item)\n", True),
+    ],
+    ids=["dependency-direct", "non-dependency-call", "subscript-of-call", "comprehension",
+         "registered-exact", "registered-rewritten-subscript", "registered-other-owner"],
+)
+def test_r18_04_atomic_exemption_requires_a_dependency_call_or_a_registered_statement(source, expected):
+    """R18-04：豁免只給「值節點就是依賴呼叫」或登錄表原文相符的單一狀態變更；其餘單點違反各自被抓到。"""
+    assert bool(_purity_violations(source)) is expected, _purity_violations(source)
+
+
+def test_r18_04_single_state_registry_matches_the_product_ast():
+    """R18-04：登錄表固定 11 列（新增列必須改這個數字）；每列在產品中恰好出現一次，單一 Assign、恰一個狀態位置，
+    值內沒有入冊或狀態原語；反向樣本：值內含入冊原語、命中 0 次、多於一個狀態位置都必須被抓到。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert len(_SINGLE_STATE_CHANGE_REGISTRY) == 11
+    assert _single_state_registry_problems(_SINGLE_STATE_CHANGE_REGISTRY, tree, source) == []
+    row = (_C_SINGLE_PURE, "x")
+    bad = 'def f(state, x):\n    x["a"] = _emit_exception(state)\n'
+    assert _single_state_registry_problems({("f", 'x["a"] = _emit_exception(state)'): row}, ast.parse(bad), bad)
+    method = 'def f(progress, x):\n    x["a"] = progress.thing()\n'
+    assert _single_state_registry_problems({("f", 'x["a"] = progress.thing()'): row}, ast.parse(method), method)
+    assert _single_state_registry_problems({("f", "y = 1"): row}, ast.parse(bad), bad)
+    two = 'def f(x):\n    x["a"] = x["b"] = 1\n'
+    assert _single_state_registry_problems({("f", 'x["a"] = x["b"] = 1'): row}, ast.parse(two), two)
+
+
+def test_r18_04_guard_results_are_saved_in_a_separate_statement():
+    """R18-04：`guard(...)` 的返回值先以區域名稱接收、下一行再存入 nonlocal（第 14 輪：不把兩步塞進同一個敘述）；
+    合回一個敘述時守門必須報違反。"""
+    merged = ("def common_exit():\n    nonlocal inventory_interrupt\n"
+              "    inventory_interrupt = guard('run.common_exit', record_inventory)\n")
+    violations = _purity_violations(merged)
+    assert violations, "合併的 guard 接收必須違反"
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    assert "inventory_interrupt = guard(" not in source and "inventory_call_interrupt = guard(" not in source
 
 
 @pytest.mark.parametrize(
