@@ -2946,6 +2946,16 @@ impl RxShared {
         self.wake_all();
     }
 
+    /// h4c6b 採用前重驗：只登記一筆 human 在途（gate 狀態）；視窗 revision、活動世代、epoch 與發布狀態皆不變。
+    /// 產品登記 human 在途必同時推進視窗 revision，此單欄狀態只用於證明 human 狀態本身也被重驗。
+    /// 回傳的 guard 釋放時走產品的 human 在途結束路徑。
+    #[cfg(feature = "test-fakes")]
+    pub fn begin_human_in_flight_only_for_test(self: &Arc<Self>) -> HumanInFlightGuard {
+        self.actor_dispatch_gate.note_human_in_flight(1);
+        self.wake_all();
+        self.new_human_in_flight_guard(false)
+    }
+
     /// h4c6b 採用前重驗：建立一筆「raw 已讀到、尚未發布」的在途狀態；不改活動世代、時間與視窗。
     /// 回傳的 guard 釋放時視同該筆發布結束（無可見內容）。
     #[cfg(feature = "test-fakes")]

@@ -31358,6 +31358,65 @@ enum Bc22RevalidateField {
     Deadline,
 }
 
+impl Bc22RevalidateField {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Generation => "generation",
+            Self::Revision => "revision",
+            Self::Epoch => "epoch",
+            Self::Profile => "profile",
+            Self::Human => "human",
+            Self::Publication => "publication",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
+/// h4c6b：採用前重驗七欄的目前值；每個子例在改欄前後各取一次，證明恰只改了那一欄。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bc22RevalidateFields {
+    generation: u64,
+    revision: u64,
+    epoch: u64,
+    profile: u64,
+    /// human TX 狀態、human submit 起點計數、human 在途數、OS submit 在途。
+    human: (sw_core::uart_bridge::HumanTxState, u64, usize, bool),
+    publication: usize,
+    now: u64,
+}
+
+impl Bc22RevalidateFields {
+    fn read(h: &ActorRig) -> Self {
+        let snapshot = h.rx.snapshot_from(0);
+        Self {
+            generation: h.rx.line_activity_generation_for_test(),
+            revision: snapshot.revision,
+            epoch: snapshot.watermark.0,
+            profile: snapshot.prompt_revision,
+            human: (
+                snapshot.human_tx_state,
+                snapshot.human_submit_start_count,
+                snapshot.human_in_flight,
+                snapshot.tx_submit_pending,
+            ),
+            publication: h.rx.raw_publication_pending_for_test(),
+            now: h.clock.mono_ns(),
+        }
+    }
+
+    fn changed(&self, after: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.generation != after.generation { changed.push("generation"); }
+        if self.revision != after.revision { changed.push("revision"); }
+        if self.epoch != after.epoch { changed.push("epoch"); }
+        if self.profile != after.profile { changed.push("profile"); }
+        if self.human != after.human { changed.push("human"); }
+        if self.publication != after.publication { changed.push("publication"); }
+        if self.now != after.now { changed.push("deadline"); }
+        changed
+    }
+}
+
 /// h4c6b：產品 Q 下，決策之後、採用之前只改一欄，舊判定不得提交、不得學 evidence、不得寫 META，
 /// 之後照新狀態重新判定。向量沿用列 045（RB、E=P、`cd /new` 回 `P'+cd /new\r\n+P'`）：
 /// 正常採用為 D("")、E 由 P 學成 P'、META 為 mutual_echo；E 會改變，「不學 evidence」才有鑑別力。
@@ -31393,6 +31452,7 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
 
     // 只改這一欄。
+    let fields_before = Bc22RevalidateFields::read(&h);
     let generation_before = h.rx.line_activity_generation_for_test();
     let mut human_guard = None;
     let mut publication_guard = None;
@@ -31404,12 +31464,16 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
             h.rx.set_watermark_epoch_only_for_test(epoch + 1);
         }
         Bc22RevalidateField::Profile => h.rx.bump_prompt_revision_only_for_test(),
-        Bc22RevalidateField::Human => human_guard = Some(h.rx.begin_human_submit()),
+        // 產品 `begin_human_submit` 會同時推進視窗 revision，故改用只動 human 在途的單欄狀態。
+        Bc22RevalidateField::Human => human_guard = Some(h.rx.begin_human_in_flight_only_for_test()),
         Bc22RevalidateField::Publication => {
             publication_guard = Some(h.rx.begin_raw_publication_only_for_test());
         }
         Bc22RevalidateField::Deadline => h.clock.advance(Duration::from_nanos(deadline - start - q)),
     }
+    let fields_after = Bc22RevalidateFields::read(&h);
+    assert_eq!(fields_before.changed(&fields_after), vec![field.name()],
+        "{field:?}：決策後、採用前必須恰只改這一欄：前 {fields_before:?}、後 {fields_after:?}");
     let generation_after_change = h.rx.line_activity_generation_for_test();
     if field == Bc22RevalidateField::Generation {
         assert_eq!(generation_after_change, generation_before + 1);
@@ -31620,6 +31684,103 @@ fn bc22_h4c6_publication_inflight_rearms_after_publish() {
             meta: Bc22Claim::NotClaimed("META 數量與靜置欄位均於上方精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
+}
+
+/// h4c6b 發布在途撐到期限：已發布快照已有可提交候選，第二批 raw 已讀到、已寫 WAL、
+/// 尚未發布並一路持續到 D。發布在途不得以舊快照採用，也不得讓等待卡住；D 到時期限優先
+/// （D3、D13、D14），已有合格候選但未獲採用 → U("X")、零救援。命令結束後才放行的發布
+/// 必須結清在途狀態，且不改變已結算的結果與 META。
+#[test]
+fn bc22_h4c6_publication_inflight_until_deadline() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let p = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q: u64 = 55_555_555;
+    let deadline = start + 2_000_000_000;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let second = format!("{log}\r\n");
+    let held = second.clone().into_bytes();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (publish_tx, publish_rx) = bounded::<()>(1);
+    h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
+        if data == held.as_slice() {
+            entered_tx.send(()).expect("通知第二批已寫 WAL、尚未發布");
+            let _ = publish_rx.recv_timeout(Duration::from_secs(5));
+        }
+    })));
+    h.dev.push_rx(second.as_bytes());
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("第二批已讀到、尚未發布");
+    assert!(!h.rx.snapshot_from(0).text.contains(log), "第二批尚未進入完成視窗");
+    // raw 讀到時已推進活動世代；期限快照沿用此世代（第二批尚未發布）。
+    let generation_at_deadline = h.rx.line_activity_generation_for_test();
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("Q 到時第二批仍在發布途中"),
+        LineQuietEvent::PublicationPending { at_ns: start + q });
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 1, "在途狀態只含已讀到、尚未發布的一筆");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "發布在途時不得以舊快照提交");
+    // 在途一路持續到 D：期限優先，不採用舊快照、不卡在在途等待。
+    h.clock.advance(Duration::from_nanos(deadline - start - q));
+    h.send_control(ControlEvent::Tick);
+    // 等待器若正好在期限檢查與在途檢查之間，會先誠實回報 D 當下仍在途；兩種順序都必須以 D 分類結束。
+    let mut event = events.recv_timeout(Duration::from_secs(5)).expect("D 到時的事件");
+    if event == (LineQuietEvent::PublicationPending { at_ns: deadline }) {
+        event = events.recv_timeout(Duration::from_secs(5)).expect("D 在途回報後的期限分類");
+    }
+    assert_eq!(event, LineQuietEvent::DeadlineClassified { at_ns: deadline });
+    let result = h.wait_done(&id);
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 1, "命令結算時第二批仍未發布");
+    let expected = bc22_daily_expected("error", "X", true, Some("PROMPT_TIMEOUT"), Some("NONE"), None,
+        Some(p), false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(p)),
+            evidence_after: Bc22Claim::Exact(Some(p)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限 META 於下方逐欄精確斷言"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    assert_eq!(metas.len(), 1, "期限候選恰寫一筆決策 META：{metas:?}");
+    let meta = metas[0].get("meta").expect("META 內層欄位");
+    assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+    assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
+    assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from(start as i64)));
+    assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from(deadline as i64)));
+    assert_eq!(meta.get("rx_activity_generation"), Some(&PyValue::from(generation_at_deadline as i64)));
+    assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("tail")));
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("deadline")));
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("reasons").and_then(PyValue::as_array).expect("原因清單"),
+        &[PyValue::from("quiet_not_reached")], "期限 META 依契約記 quiet_not_reached：{meta:?}");
+    // 命令結算後才放行第二批：在途結清，已結算結果與 META 不變。
+    let (published_tx, published_rx) = bounded(1);
+    h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+        let _ = published_tx.send(());
+    })));
+    publish_tx.send(()).expect("放行第二批發布");
+    published_rx.recv_timeout(Duration::from_secs(5)).expect("第二批發布完成");
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 0, "發布完成即結清在途狀態");
+    assert!(h.rx.snapshot_from(0).text.contains(log), "第二批已進入 RX 視窗");
+    let settled = h.command_get(&id);
+    assert_eq!(settled["status"], PyValue::from("error"));
+    assert_eq!(settled["stdout"], PyValue::from("X"));
+    assert_eq!(bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id).len(), 1,
+        "結算後的發布不得追加決策 META");
 }
 
 /// 列 223：未換行 suffix 在產品 Q 後仍不可完成，只能在 D 分類出口。
