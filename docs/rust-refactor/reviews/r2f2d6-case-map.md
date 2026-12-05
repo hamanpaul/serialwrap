@@ -228,3 +228,16 @@
 | 排除路徑 | 已有 ActorRig 排除測試，但缺真 Service／RPC 分類入口及完整排除清單的接線證據；self-test 曾失敗尚未歸因。 |
 
 human 輸入、detach、release、stop 四種控制事件均尚未取得靜置等待期間經真 Service／RPC 路徑完成的獨立證據；現階段不得宣稱非阻塞。
+
+### §5.2 既有節點產品 Q 配對進度
+
+以下均保留原 Q＝0 向量及原斷言，並於既有 nodeid 增加產品 Q 向量；不新增鎖檔節點。Q＝55,555,555 ns 的完成採用以事件與 FakeClock 驗證。
+
+| 既有節點 | 本輪產品 Q 配對 | 定向紀錄 |
+|---|---|---|
+| `bc22_prefix_stale_snapshot_rechecks_suffix_boundary` | 首批 Q 後進 evaluator 屏障，新 RX 使舊快照失效，再滿 Q 採用；原 stdout 不變 | `h4c5-logs/h4c5c-r2-stale.log` |
+| `i294_completion_snapshot_ignores_later_rx` | Q 後採用快照，後到 RX 不回填 | `h4c5-logs/h4c5c-r2-snapshot.log` |
+| `i294_r8_completion_decided_before_deadline_remains_done` | Q 後、期限前採用，跨期限後維持 done | `h4c5-logs/h4c5c-r2-snapshot.log` |
+| `i294_background_uses_command_echo_boundary` | 保留產品 Q 設定，時鐘不推進即可完成 background 命令 | `h4c5-logs/h4c5c-r2-background.log` |
+
+`bc22_prefix_greedy_arrow_value_split_and_co_packed` 的產品 Q 前後配對仍未完成；`i271_speedport_prompt_text_and_diagnostic_precede_true_prompt` 是否需要產品 Q 配對仍待評估。列 217 的 META／schema 缺口與上表結果無關，仍為紅燈。

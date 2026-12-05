@@ -1148,12 +1148,23 @@ fn bc22_prefix_known_suffix_precedes_line_start() {
 
 #[test]
 fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
+    bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(false);
+    bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(true);
+}
+
+fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
     let prompt = "root@Speedport Smart 4 Typ A:~# ";
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
         r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
     );
-    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = if production_quiet { ActorRig::production_line_quiet(&profile) }
+        else { ActorRig::new(&profile) }.ready_with_prompt(prompt.as_bytes());
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     let command = "printf BC22_STALE_SUFFIX";
     let prompt_at_start = prompt.to_string();
     let id = h.submit_ok(command);
@@ -1162,6 +1173,14 @@ fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
         snapshot.text.contains(command) && snapshot.text.ends_with(&prompt_at_start)
     });
     h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+    }
     let first_snapshot = evaluated_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個 suffix snapshot 已由命令路徑判定");
@@ -1169,6 +1188,14 @@ fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
     bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_stale_snapshot pre-commit");
     h.inject_rx_reader_processed(format!("diagnostic\0{prompt}").as_bytes());
     resume_tx.send(()).expect("釋放第一個 snapshot，觸發 stale 重查");
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待新快照採用"),
+            LineQuietEvent::Committed { at_ns: start + 2 * q });
+    }
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(
@@ -16543,7 +16570,18 @@ fn bc22_daily_row_054_exact_outcomes() {
 
 #[test]
 fn i294_completion_snapshot_ignores_later_rx() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_completion_snapshot_ignores_later_rx_vector(false);
+    i294_completion_snapshot_ignores_later_rx_vector(true);
+}
+
+fn i294_completion_snapshot_ignores_later_rx_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+        else { ActorRig::new(SHELL_PROFILE) }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     let tx_count = h.wal_tx_payloads().len();
     let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -16558,8 +16596,19 @@ fn i294_completion_snapshot_ignores_later_rx() {
 
     let id = h.submit_ok("echo SNAPSHOT");
     wait_tx(&h, b"echo SNAPSHOT\n");
-    h.dev
-        .push_rx(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+    if production_quiet {
+        h.inject_rx_reader_processed(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待靜置採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    } else {
+        h.dev.push_rx(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+    }
     let accepted = matched_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("evaluator 應接受原始 completion snapshot");
@@ -16591,7 +16640,18 @@ fn i294_completion_snapshot_ignores_later_rx() {
 
 #[test]
 fn i294_r8_completion_decided_before_deadline_remains_done() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_r8_completion_decided_before_deadline_vector(false);
+    i294_r8_completion_decided_before_deadline_vector(true);
+}
+
+fn i294_r8_completion_decided_before_deadline_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+        else { ActorRig::new(SHELL_PROFILE) }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -16609,6 +16669,16 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
     let id = h.submit_with("echo PRE_DEADLINE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo PRE_DEADLINE\n");
     h.inject_rx_reader_processed(b"echo PRE_DEADLINE\r\nPRE_DEADLINE\r\nroot@t:/# ");
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    }
     let accepted = matched_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("evaluator 已在 deadline 前判定完成");
@@ -20348,7 +20418,15 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
 
 #[test]
 fn i294_background_uses_command_echo_boundary() {
+    i294_background_uses_command_echo_boundary_vector(false);
+    i294_background_uses_command_echo_boundary_vector(true);
+}
+
+fn i294_background_uses_command_echo_boundary_vector(production_quiet: bool) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    if production_quiet {
+        h.rx.set_line_quiet_override_for_test(None);
+    }
     let console = h.attach_pty_console("i294-background-human");
     let tx_count = h.wal_tx_payloads().len();
     let human_generation = h.rx.human_tx_state().generation;
@@ -20368,6 +20446,7 @@ fn i294_background_uses_command_echo_boundary() {
             .is_some_and(|dispatched| dispatched >= pre_bg_watermark)
     });
 
+    let before = h.clock.mono_ns();
     let id = h.submit_with("echo BACKGROUND", |r| r.mode = "background".into());
     wait_tx(&h, b"echo BACKGROUND\n");
     h.inject_rx_processed(b"root@t:/# ");
@@ -20382,6 +20461,7 @@ fn i294_background_uses_command_echo_boundary() {
     h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
     let rx_watermark = h.rx.watermark();
     let rec = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), before, "背景命令不得等待產品 Q");
     bc22_assert_cmd_decision_meta(
         &h,
         &id,
