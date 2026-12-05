@@ -2966,6 +2966,7 @@ impl RxShared {
             .raw_publication_pending
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_with_time(
         &self,
         data: &[u8],

@@ -2068,6 +2068,9 @@ fn bc22_daily_pause_on_decision(
     (event_rx, resume_tx)
 }
 
+/// 未滿 Q 單批屏障的 hook 型別：（是否有候選, 快照）。
+type Bc22QuietBatchHook = Arc<dyn Fn(bool, &sw_core::uart_bridge::RxSnapshot) + Send + Sync>;
+
 /// 未滿 Q 的單批屏障：hook 在該批純分類完成、尚未提交時觸發，事件帶「是否有候選」與快照文字。
 struct Bc22QuietBatchWatch {
     rx: Arc<sw_core::uart_bridge::RxShared>,
@@ -2077,7 +2080,7 @@ struct Bc22QuietBatchWatch {
 }
 
 impl Bc22QuietBatchWatch {
-    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(bool, &sw_core::uart_bridge::RxSnapshot) + Send + Sync> {
+    fn hook(self: &Arc<Self>) -> Bc22QuietBatchHook {
         let watch = Arc::clone(self);
         Arc::new(move |classified, snapshot| {
             if (watch.matches)(&snapshot.text) {
