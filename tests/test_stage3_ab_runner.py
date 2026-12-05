@@ -17215,6 +17215,23 @@ def test_r18_04_atomic_exemption_requires_a_dependency_call_or_a_registered_stat
     assert bool(_purity_violations(source)) is expected, _purity_violations(source)
 
 
+def test_r18_04_registered_statement_still_gets_the_comprehension_multiplicity_check():
+    """R18-04：豁免成立（登錄列）時仍做推導式倍數檢查：依賴呼叫在推導式元素內會執行多次，必須違反；
+    放在第一層 iterable（只求值一次）則不違反。"""
+    head = "from tools.stage3 import dut_state\n\n\ndef f(x, ys):\n"
+    many = head + '    x["a"] = [dut_state.fresh_instance() for y in ys]\n'
+    once = head + '    x["a"] = [y for y in dut_state.cleanup_instance(ys)]\n'
+    for source, expected in ((many, True), (once, False)):
+        text = " ".join(source.splitlines()[-1].split())
+        registry = {("f", text): (_C_SINGLE_PURE, "x")}
+        model = _PurityModel(ast.parse(source), source, module_loader=_purity_module_loader)
+        violations, _allowed = model.chaining_violations(
+            _PURE_CALL_REASONS, _PURE_METHOD_RECEIVER_REASONS, _MUTATING_METHOD_NAMES, _EXTERNAL_CALL_ROOTS,
+            _ALLOWED_SIDE_EFFECT_CHAINING, registry=registry,
+        )
+        assert bool(violations) is expected, (source, violations)
+
+
 def test_r18_04_single_state_registry_matches_the_product_ast():
     """R18-04：登錄表固定 11 列（新增列必須改這個數字）；每列在產品中恰好出現一次，單一 Assign、恰一個狀態位置，
     值內沒有入冊或狀態原語；反向樣本：值內含入冊原語、命中 0 次、多於一個狀態位置都必須被抓到。"""
