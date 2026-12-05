@@ -509,6 +509,24 @@ def _emit_candidate(
     return event
 
 
+_POST_TREE_POINTS = ("side.post_bundle_tree", "side.post_runtime_tree")
+
+
+def _journal_count(
+    state: _RunState, points: tuple[str, ...], round: int | None, side: str | None, kinds: tuple[str, ...],
+) -> int:
+    """可信基底：以 journal 的唯一提交點判斷某段的事件是否已發出（旗標不是判斷是否重發的依據）。"""
+    return sum(1 for row in state.journal.events
+               if row["point"] in points and row["round"] == round and row["side"] == side
+               and row["kind"] in kinds)
+
+
+def _abort_owed_note(progress: "_SideProgress", code: str, note: str, owed: int) -> None:
+    """收尾段重入時的 abort：code 冪等；note 只補到「已提交事件數」那麼多則，不重複加入同一則。"""
+    present = progress.notes.count(note) if progress.notes else 0
+    progress.abort(code, note if present < owed else None)
+
+
 def _record_interrupt(
     state: _RunState, exc: BaseException, point: str, round: int | None = None, side: str | None = None,
     attempt: int = 1,
@@ -1829,7 +1847,9 @@ def _run_side(
         def stage_release_result() -> None:
             if progress.release is not None and progress.release.released:
                 if not progress.release_result_recorded:
-                    _emit_observation(state, "side.release_result", round=round_number, side=label)
+                    observed = _journal_count(state, ("side.release_result",), round_number, label, ("observation",))
+                    if observed == 0:
+                        _emit_observation(state, "side.release_result", round=round_number, side=label)
                     progress.release_result_recorded = True
                 return
             if progress.release_error is None and progress.release is None:
@@ -1837,16 +1857,20 @@ def _run_side(
             if not progress.release_result_recorded:
                 normal_false = progress.pre_stop is not None and progress.verify_entered \
                     and progress.release is not None and progress.release_error is None
-                _emit_candidate(
-                    state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                    side_progress=progress, kind="value" if normal_false else "derived",
-                    cause_seq=None if normal_false else progress.release_cause_seq,
-                )
+                committed = _journal_count(state, ("side.release_result",), round_number, label,
+                                           ("value", "derived"))
+                if committed == 0:
+                    _emit_candidate(
+                        state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                        side_progress=progress, kind="value" if normal_false else "derived",
+                        cause_seq=None if normal_false else progress.release_cause_seq,
+                    )
                 progress.release_result_recorded = True
             if progress.release is None:
                 progress.release = _failed_release()
-            progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
+            owed = _journal_count(state, ("side.release_result",), round_number, label, ("value", "derived"))
+            _abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed", owed)
 
         def abandon_release_result() -> None:
             progress.release_result_recorded = True
@@ -1889,21 +1913,28 @@ def _run_side(
                 cleanup = progress.cleanup_returned
                 progress.cleanup_violations = list(cleanup)
                 if cleanup:
-                    _emit_candidate(
-                        state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                        side_progress=progress,
-                    )
-                    progress.abort("HARNESS_RELEASE_UNCONFIRMED", "; ".join(cleanup))
+                    committed = _journal_count(state, ("side.cleanup_result",), round_number, label, ("value",))
+                    if committed == 0:
+                        _emit_candidate(
+                            state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                            side_progress=progress,
+                        )
+                    cleanup_note = "; ".join(cleanup)
+                    owed = _journal_count(state, ("side.cleanup_result",), round_number, label, ("value",))
+                    _abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", cleanup_note, owed)
             else:
                 # 已進入（或已放棄）外部 cleanup 卻沒有結果：不重複呼叫，記 cleanup 未完成的事實。
                 failure = progress.cleanup_failure or "result unavailable"
                 progress.cleanup_violations = [f"instance cleanup interrupted: {failure}"]
-                _emit_candidate(
-                    state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
-                    round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                    cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
-                )
+                committed = _journal_count(state, ("side.cleanup_result",), round_number, label, ("derived",))
+                if committed == 0:
+                    _emit_candidate(
+                        state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                        cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
+                    )
+                progress.abort("HARNESS_RELEASE_UNCONFIRMED")
             progress.cleanup_recorded = True
 
         def abandon_cleanup_result() -> None:
@@ -1934,19 +1965,26 @@ def _run_side(
                 current = progress.post_tree_value.get(tree_point, _UNSET)
                 if current is not _UNSET:
                     if current != trees.get(label, {}).get(key):
-                        _emit_candidate(
-                            state, tree_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                            side_progress=progress,
-                        )
-                        progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed during side")
+                        committed = _journal_count(state, (tree_point,), round_number, label, ("value",))
+                        if committed == 0:
+                            _emit_candidate(
+                                state, tree_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                                round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                                side_progress=progress,
+                            )
+                        owed = _journal_count(state, _POST_TREE_POINTS, round_number, label, ("value",))
+                        _abort_owed_note(progress, "HARNESS_MANIFEST_DRIFT", "bundle tree changed during side", owed)
                 elif not isinstance(progress.post_tree_failure.get(tree_point), Exception):
                     # K/S 打斷、或已進入卻沒有結果：本次 tree 未核對（一般例外本身已是 DRIFT 候選）。
-                    _emit_candidate(
-                        state, f"{tree_point}_unverified", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
-                        round=round_number, side=label, stop="block_sides", reason_use="round_abort",
-                        cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
-                    )
+                    unverified_point = f"{tree_point}_unverified"
+                    committed = _journal_count(state, (unverified_point,), round_number, label, ("derived",))
+                    if committed == 0:
+                        _emit_candidate(
+                            state, unverified_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT",
+                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                            cause_seq=progress.release_cause_seq, kind="derived", side_progress=progress,
+                        )
+                    progress.abort("HARNESS_MANIFEST_DRIFT")
                 progress.post_tree_recorded[tree_point] = True
 
             def abandon_record() -> None:
