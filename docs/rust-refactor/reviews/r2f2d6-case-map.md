@@ -211,8 +211,8 @@
 |---|---|---|
 | generation／revision／epoch／profile／human／發布狀態／期限 | **h4c6b 已交付**，見下方「h4c6b：採用前重驗逐欄與發布在途」。 | — |
 | 列 169 三個子例 | **h4c6b 已交付**，見下方「h4c6b：列 169 批次 hook」。 | — |
-| 控制事件與 §5.3 Service／RPC 五點 | `command_exec.rs::bc22_quiet_row_216` 使用 ActorRig；該測試不證明真 Service／RPC 的 submit、list、cancel、stop、發布、META／WAL 或排除路徑。 | 尚未建立控制事件與逐點接線的 Service／RPC 測試；列 217 已證明中間候選 META 與 RX snapshot 範圍，但不取代後續 Service／RPC 接線。 |
-| 產品預設與排除路徑 | 既有排除測試保留；第 1 輪 `h4c6-logs/precommit-sw-core.log` 的 `bc22_h4_excluded_self_test_does_not_wait_for_q` 失敗，起點對照通過。 | 單次結果不足以確定原因；本輪尚未取得逐路徑 Service／RPC 證據或該失敗的根因。 |
+| 控制事件與 §5.3 Service／RPC 五點 | **h4c6c 已交付**，見下方「h4c6c：控制事件不被阻塞與 §5.3 Service／RPC 接線」；`bc22_quiet_row_216`（ActorRig）仍只證明 actor 層，不取代之。 | — |
+| 產品預設與排除路徑 | **h4c6c 已交付**：逐路徑 Service／RPC 證據，以及 `bc22_h4_excluded_self_test_does_not_wait_for_q` 的歸因（測試同步問題，非產品）與修正，見下方 h4c6c 一節。 | — |
 
 本輪以已明確重新編譯的 binary 執行 `h4c6-logs/r2-rebuilt-4x3-{1..3}-{1..4}.log`：列 216 為 12／12 通過；全部 binary 仍失敗，不能作為整體 4×3 通過或發布在途重驗的證據。前輪測試檔雜湊雖與提交一致，但其 log 未記錄 binary 重編譯，故不單靠前輪結果判斷。
 
@@ -240,7 +240,7 @@
 | 中間候選 META 與 RX／WAL 範圍 | `f030d526` 的列 217 已寫入唯一 META，並精確驗證 snapshot 座標、活動世代與靜置觀測；h4c5d 再驗證 assumed-echo 的已知字面／regex-only × completed／deadline 四路旗標與原因。 |
 | 排除路徑 | 已有 ActorRig 排除測試，但缺真 Service／RPC 分類入口及完整排除清單的接線證據；self-test 曾失敗尚未歸因。 |
 
-human 輸入、detach、release、stop 四種控制事件均尚未取得靜置等待期間經真 Service／RPC 路徑完成的獨立證據；現階段不得宣稱非阻塞。
+（h4c6c 前的狀態，保留作歷史對照）human 輸入、detach、release、stop 四種控制事件當時尚無靜置等待期間經真 Service／RPC 路徑完成的獨立證據；h4c6c 已逐項補齊，見下方。
 
 ### h4c6b：採用前重驗逐欄與發布在途
 
@@ -309,6 +309,47 @@ human 輸入、detach、release、stop 四種控制事件均尚未取得靜置�
   - `cargo test -p sw-core --features test-fakes --no-fail-fast`：2464 passed、0 failed、1 ignored（`r2-a-sw-core.log`）。
   - `command_exec` 同時 4 份 × 3 輪（`r2-4x3-*.log`，binary sha256 `0c8bf0a1…`、mtime 晚於來源）：本項 12 個節點（7 欄、兩支發布在途、169×3）144／144 通過，列 216、217 各 12／12；唯一表外失敗 `bc22_h4_excluded_login_does_not_wait_for_q` 2／12（同第 1 輪訊息：`wait_state("READY")` 實時 5 s 逾時、停在 ATTACHING；起點 `3a1d81ac` 同條件 4／12，屬既有）。load 開始 5.4、結束 88.4／24 cores。
   - gate（`r2-final-gate-*.log`，全部 exit 0）：sw-daemon 安全範圍 604 passed、0 failed、8 ignored（排除 `handoff_then_successor_never_double_held`、`default_cli_update_scope_cannot_bypass_foreign_daemon`）；Windows GNU check；clippy（本輪新增程式碼無警告）；`tools.contracts check`；`regen_lock.py --check`；cfg 邊界；policy 24 pass、R-07 skip、R-19／R-22 warn（既有）。sw-core 不帶 features 的 check 警告集合與第 1 輪相同（`r2-final-check-no-features.log`）。
+
+### h4c6c：控制事件不被阻塞與 §5.3 Service／RPC 接線
+
+**測試檔與測試台**：`crates/sw-daemon/tests/bc22_line_quiet_rpc.rs`（12 個節點，nodeid 前綴 `cargo:sw-daemon::bc22_line_quiet_rpc::`）。全部經真 `Service::rpc`、真 `SessionManager` actor、真 reader 發布與 WAL（`wal.range` RPC），不使用 ActorRig。測試台 `ServiceRig::build_product_line_quiet`（`tests/support/service_rig.rs`）：manager **不設** Q 測試覆寫（Q 取自 session 的 `UartProfile` 公式值，115200→55,555,555 ns、9600→116,666,666 ns）；時鐘為只由測試推進的 threaded `FakeClock::at(0, 0)`（非 threaded 的 `FakeClock::new()` 會在等待時自行推進，見下方 self-test 歸因）。既有 `ServiceRig` 建構路徑不變（`ServiceRigBuildOptions::legacy` 保留原覆寫 Some(0) 與非 threaded 時鐘）。
+
+同步方式：只等明確事件（`LineQuietEvent::{Armed,Deferred,Committed}`、`command.get` 狀態、RPC 回覆、`foreground_busy`）；10 s 實時上限只是安全網。「控制事件在 Q 之前被處理」的證據＝時鐘凍結在 due 之前、RPC 已回覆且效果已可觀測、且沒有任何 Deferred／Committed 事件。
+
+| nodeid（`bc22_rpc_…`） | 範圍 | 精確預期 |
+|---|---|---|
+| `quiet_submit_publish_get_115200`、`quiet_submit_publish_get_9600` | §5.3 第 1 點 | submit → reader 發布 → `Armed{at, at+Q}`（Q 為各 profile 的公式值）；Q−1 ns `Deferred`、`command.get` 仍 running（partial=false）；Q `Committed`、done、stdout=`X`、partial=false、error_code/recovery_action=null；WAL：TX 一筆、唯一 `command_prompt_decision`（line_quiet、quiet_required_ns=Q、anchor=at、decision=at+Q、completed、tail） |
+| `control_human_input_during_quiet` | 控制事件：human 輸入 | 第一個 console 為 raw owner；等待中輸入 `y`：hub 取走（`input_pending==0`）、actor／human lane 結算、`session.console_list` 有回覆、UART 只有命令 TX（按鍵暫存 deferred buffer）、無靜置事件；Q 採用後命令 done/`X`；按鍵在命令結束後才回放（UART 恰為 `printf X\ny`） |
+| `control_detach_during_quiet` | 控制事件：detach（裝置移除，DeviceWatcher→`update_devices`） | DETACHED 在 Q 前達成、時鐘不動、無靜置事件；紀錄 error/`""`/partial=false/`COMMAND_ABORTED_IN_FLIGHT`/recovery_action=null，且恰一筆 `command_aborted_in_flight` META；時鐘推過 Q 與期限後紀錄不變；重插後新命令走完整 Q 週期（done/`Y`） |
+| `control_release_during_quiet` | 控制事件：release（`device.release` RPC） | RPC 在 Q 前回覆 ok、`aborted_cmd=true`、session=RELEASED；同上紀錄終態與 META；`device.attach` 後新命令走完整 Q 週期 |
+| `control_stop_during_quiet` | 控制事件：stop（`shutdown_freeze`→`mgr.shutdown`，daemon 停止序的 manager 部分） | 排空在 Q 前收斂（`[("t:COM0", true)]`）；執行中命令＝`COMMAND_ABORTED_IN_FLIGHT`、排隊命令＝`FLUSHED_BY_SHUTDOWN` 且未送出（UART 只含 `printf X`）；越過 Q 與期限後兩筆紀錄不變 |
+| `quiet_wait_session_list_and_cancel` | §5.3 第 2 點（list／cancel；stop 見上列） | 等待中 `session.list` 有回覆（READY、`foreground_busy=true`）；`command.cancel` 排隊中命令與執行中命令皆在 Q 前回覆、紀錄立即 canceled（partial=false）；Q 後兩筆紀錄不變、被取消的排隊命令不送出 |
+| `product_quiet_not_polluted_by_zero_rig` | §5.3 第 3 點 | 同一行程內並存既有測試台（覆寫 Some(0)）與兩個產品值 session（115200／9600）：三者覆寫各自獨立（Some(0)／None／None）；既有測試台立即完成且不發靜置事件；兩個產品值 session 各自等自己的 Q 且互不影響 |
+| `middle_candidate_meta_matches_rx_wal_range` | §5.3 第 4 點 | 回覆＝命令回顯＋輸出＋prompt＋完整 log 行；中間成功 partial=true、stdout=`X\n[   12.3] eth0: link up`；唯一 META：middle、completed、partial=true；candidate_start／end、cut_start 與獨立算出的 snapshot 座標相同；`wal_after_seq`～`wal_through_seq` 之間的 RX 位元組逐位元組等於本次回覆，`rx_from`／`rx_through` 等於 WAL 累積字元數；`wal_through_seq`＝最後一筆 RX 列 |
+| `excluded_paths_do_not_wait_for_q` | §5.3 第 5 點 | 產品值＋凍結時鐘：background、明示 `completion_regex`、self-test、recover、interactive 皆立即完成（`wait_status` 在時鐘不動下通過＝沒有 Q 等待）、無任何靜置事件、時鐘全程為 0（bootstrap 的登入與 ready probe 亦為 0） |
+| `excluded_reboot_does_not_wait_for_q` | 同上（reboot） | 同上；partial=false、error_code/recovery_action=null |
+| `excluded_passthrough_does_not_wait_for_q` | 同上（passthrough） | attach 零 TX 停 ATTACHED，推 30 s 後 READY；之後命令以可用 prompt 完成、時鐘不動、無靜置事件 |
+
+**鑑別力（突變實驗）**：把 `build_product_line_quiet` 的 Q 覆寫臨時改為 `Some(0)`（rig 層，之後以備份還原，sha256 與突變前相同），12 個節點中 9 個轉紅（第一個靜置事件 `Armed` 等不到）；其餘 3 個為 `excluded_*`，其判定依賴「時鐘只由測試推進、命令仍能 done」——若排除路徑真的進入 Q 等待，threaded 時鐘不會自行前進，`wait_status(done)` 會在安全網逾時，故不受該突變影響屬預期。
+
+**self-test 失敗歸因（`bc22_h4_excluded_self_test_does_not_wait_for_q`）：測試同步問題，非產品**（證據 `h4c6c-logs/selftest-root-cause.md`、`selftest-repro-head.log`、`selftest-repro-fixed.log`）：
+- 失敗斷言 `assert_eq!(h.clock.mono_ns(), start)`：原 log left=20000000、right=0。起點 HEAD `0d3d1059` 24 並行 × 150 次單跑 14／3600 失敗，left 只出現 10000000（11 次）與 20000000（3 次），**從未出現 Q（55,555,555 ns）**。
+- 機制：`ActorRig::production_line_quiet` 以非 threaded `FakeClock::new()` 建構；其 `wait_until_or_cancel` 在 RX 於 5 ms 實時內未到時每片自行推進 10 ms。self-test 的 probe 回覆由 reader thread 非同步交付，高負載時晚於 5 ms 就讓時鐘多走 1～2 片。
+- 產品不涉入：self-test 走 `run_self_test_probe`→`wait_for_regex_end_*`，不經 line 靜置等待，也不讀 `line_quiet_ns`。
+- 修正（針對性，未放寬任何期限、未改時間推進語意、斷言原樣）：新增 `ActorRig::production_line_quiet_controlled`（threaded `FakeClock::at(0, 0)`＋產品 Q，時鐘只由測試推進），該節點改用之。修正後同條件 0／3600。
+- 同型風險：其餘以 `production_line_quiet` 建構、且斷言「時鐘不動」的 sw-core 排除測試（login／recover／interactive／reboot 等）有相同的非 threaded 時鐘暴露面；本項未改（h4c7b 範圍），列為 SPEC-GAP 供編排者決定。
+
+**證據與 gate**：
+- 新節點：`h4c6c-logs/stress-bc22_line_quiet_rpc.log`（及 `stress-r{1..3}-p{1..4}.log`）：同一 binary 4 並行 × 3 輪，12／12 次執行全數 12 passed、0 failed（測試檔 sha256 與 binary 路徑記於 log 開頭；clippy 修正前版本另存 `stress-bc22_line_quiet_rpc.v1-pre-clippyfix.log`，同為 12／12）。
+- `cargo test -p sw-core --features test-fakes --no-fail-fast`：2464 passed、0 failed、1 ignored（`h4c6c-logs/sw-core-full-pre-commit.log`）；失敗節點：無。
+- sw-daemon 安全範圍（排除 `handoff_then_successor_never_double_held`、`default_cli_update_scope_cannot_bypass_foreign_daemon`，兩者會查正式 `serialwrap.service`）：616 passed、0 failed、8 ignored（`sw-daemon-safe-pre-commit.log`；較 h4c6b 的 604 多出 12 個新節點）。
+- Windows GNU target check、`clippy -p sw-core --tests`／`-p sw-daemon --tests`（本項新增程式碼無警告；`service_rig.rs` 的 `too_many_arguments`、`type_complexity` 在起點即存在）：見 `windows-gnu-check.log`、`clippy.log`、`clippy-sw-daemon.log`。
+
+**未涵蓋與 SPEC-GAP（如實）**：
+1. **舊等待者在中止後仍寫決策 META**：release／detach／stop／cancel 使命令中止後，op-runner 上的舊靜置等待者在時鐘越過 Q 或期限時仍會發 `Committed`／期限事件，並多寫一筆 `command_prompt_decision` META（completed／deadline），即使該命令紀錄已是終態（使用者可見的 `command.get` 紀錄不受影響，本項測試已斷言紀錄在越過 Q 與期限後不變）。稽核軌跡因此對同一命令同時有「已中止」與「completed／deadline」兩種說法，是 h4 的 Q 等待引入的行為。本項不修產品，測試只斷言「紀錄不變＋恰一筆中止 META」，不斷言該多餘 META 的有無；需要編排者裁決規則（候選：紀錄已終態時略過決策 META）。
+2. **檔案傳輸**未經 Service／RPC 驗證（`file.push` 路徑）；僅有 sw-core `XferRig` 測試涵蓋「檔案傳輸不等 Q」。
+3. **detach**解讀為裝置移除（DeviceWatcher 入口 `update_devices`）；console 端 detach 不另設測試（console 斷線不經過 Q 等待路徑）。
+4. **stop** 為 manager 停止序（`shutdown_freeze`＋`shutdown`），不是行程級 daemon 停止（in-process daemon 使用實時時鐘，無法在 Q 前凍結時間）。
 
 ### §5.2 既有節點產品 Q 配對進度
 
