@@ -434,6 +434,33 @@ struct ServiceRigBuildOptions {
     serial_backend: Option<Arc<dyn SerialBackend>>,
     loaded: LoadedState,
     env: Option<Arc<FakeEnv>>,
+    /// manager 的 line 靜置測試覆寫：既有測試台一律 `Some(0)`（只消除時間資格）；`None` 保留產品公式值。
+    line_quiet_override: Option<u64>,
+    /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
+    controlled_clock: bool,
+}
+
+impl ServiceRigBuildOptions {
+    /// 既有測試台的預設：靜置覆寫 0、既有時鐘。
+    fn legacy(
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+    ) -> ServiceRigBuildOptions {
+        ServiceRigBuildOptions {
+            console,
+            code_fingerprint,
+            code_path,
+            serial_backend,
+            loaded,
+            env,
+            line_quiet_override: Some(0),
+            controlled_clock: false,
+        }
+    }
 }
 
 /// `targets:` 一列。
@@ -701,6 +728,43 @@ impl ServiceRig {
         )
     }
 
+    /// 產品靜置值測試台（BC-22 h4c6c）：manager 不設測試覆寫（`line_quiet_override=None`，Q 取自 session 的
+    /// `UartProfile` 公式值），時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
+    /// §5.3 Service／RPC 接線測試使用；既有測試台不受影響。
+    pub fn build_product_line_quiet(spec: RigSpec) -> ServiceRig {
+        Self::build_product_line_quiet_with_console(spec, None)
+    }
+
+    /// 同 [`ServiceRig::build_product_line_quiet`]，另掛 PTY console 替身（human 輸入入口）。
+    pub fn build_product_line_quiet_with_pty_console(spec: RigSpec) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_product_line_quiet_with_console(spec, Some(console))
+    }
+
+    fn build_product_line_quiet_with_console(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+    ) -> ServiceRig {
+        let mut options = ServiceRigBuildOptions::legacy(
+            console,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+        );
+        options.line_quiet_override = None;
+        options.controlled_clock = true;
+        Self::build_with_code_identity_and_state_fs(spec, options, Arc::new(RigFs::default()))
+    }
+
     fn build_with_console(spec: RigSpec, console: Option<Arc<RigPtyFactory>>) -> ServiceRig {
         ServiceRig::build_with_code_identity(
             spec,
@@ -765,14 +829,14 @@ impl ServiceRig {
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs(
             spec,
-            ServiceRigBuildOptions {
+            ServiceRigBuildOptions::legacy(
                 console,
                 code_fingerprint,
                 code_path,
                 serial_backend,
                 loaded,
                 env,
-            },
+            ),
             Arc::new(RigFs::default()),
         )
     }
@@ -783,14 +847,14 @@ impl ServiceRig {
             .expect("同一 state filesystem 內的 state.json 應可重載");
         Self::build_with_code_identity_and_state_fs(
             spec,
-            ServiceRigBuildOptions {
-                console: None,
-                code_fingerprint: None,
-                code_path: Some("/fake/bundle".to_string()),
-                serial_backend: None,
+            ServiceRigBuildOptions::legacy(
+                None,
+                None,
+                Some("/fake/bundle".to_string()),
+                None,
                 loaded,
-                env: None,
-            },
+                None,
+            ),
             fs,
         )
     }
@@ -820,14 +884,14 @@ impl ServiceRig {
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs_and_observers(
             spec,
-            ServiceRigBuildOptions {
+            ServiceRigBuildOptions::legacy(
                 console,
                 code_fingerprint,
                 code_path,
                 serial_backend,
                 loaded,
                 env,
-            },
+            ),
             Arc::new(RigFs::default()),
             observers,
         )
@@ -846,6 +910,8 @@ impl ServiceRig {
             serial_backend,
             loaded,
             env,
+            line_quiet_override,
+            controlled_clock,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -866,7 +932,11 @@ impl ServiceRig {
         let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: spec.yaml })
             .expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
-        let clock = FakeClock::new();
+        let clock = if controlled_clock {
+            FakeClock::at(0, 0)
+        } else {
+            FakeClock::new()
+        };
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from(WAL_DIR),
@@ -909,7 +979,8 @@ impl ServiceRig {
             mgr.add_rx_observer(observer);
         }
         // 既有測試台使用可控時鐘；只消除靜置時間資格，保留候選判定語意。
-        mgr.set_line_quiet_override_for_test(Some(0));
+        // `line_quiet_override=None`（產品值測試台）保留公式 Q，須在建立 bridge 前設定。
+        mgr.set_line_quiet_override_for_test(line_quiet_override);
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         let svc = Arc::new(Service::new(ServiceDeps {

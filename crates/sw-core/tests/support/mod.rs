@@ -1655,6 +1655,18 @@ impl ActorRig {
         rig
     }
 
+    /// 保留產品靜置時間，且時鐘只由測試明確推進（threaded FakeClock）。
+    ///
+    /// `production_line_quiet` 以非 threaded 的 `FakeClock::new()` 建構：該時鐘的 `wait_until_or_cancel` 在
+    /// RX 於 5 ms 實時內未到時，會每片自行推進 10 ms，使「時鐘等於起點」這類精確斷言在高負載下偶發落空
+    /// （h4c6c 歸因：`bc22_h4_excluded_self_test_does_not_wait_for_q` 的差值只出現 10／20 ms，從無 Q）。
+    /// 需要精確證明「排除路徑沒有時間消耗」的測試改用本 helper。
+    pub fn production_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new_with_controlled_clock(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(None);
+        rig
+    }
+
     /// P6 Task 9：附 ConsoleHub（PTY 替身工廠）的 actor rig。
     pub fn new_with_hub(profile_yaml: &str) -> ActorRig {
         ActorRig::new_inner(

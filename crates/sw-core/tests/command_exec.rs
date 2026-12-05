@@ -12438,9 +12438,11 @@ fn bc22_h4_excluded_login_does_not_wait_for_q() {
     assert_eq!(state_of(&h), "READY");
 }
 
+/// self-test 不等 Q。時鐘只由測試推進：非 threaded 時鐘的等待器會在 reader 交付稍晚時自行推進 10 ms 切片，
+/// 使「時鐘等於起點」在高負載下偶發落空（h4c6c 歸因，見 `ActorRig::production_line_quiet_controlled`）。
 #[test]
 fn bc22_h4_excluded_self_test_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let h = ActorRig::production_line_quiet_controlled(SHELL_PROFILE).ready();
     let start = h.clock.mono_ns();
     let r = h.request(SessionRequest::SelfTest { timeout_s: 2.0, strict_human_lock: false });
     assert_eq!(r["ok"], PyValue::Bool(true));
