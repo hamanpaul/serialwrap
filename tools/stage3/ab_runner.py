@@ -366,6 +366,8 @@ class _RunState:
 
 
 _UNSET: Any = object()
+# T7 列的 side（小寫）到報告側別標籤；只供查表，不修改。
+_ROW_SIDE_LABELS: dict[str, str] = {"a": "A", "b": "B"}
 
 
 def _safe_type_name(exc: BaseException) -> str:
@@ -562,7 +564,7 @@ def _finding_kind(backfill: bool) -> str:
 
 
 def _register_product_failure(
-    state: _RunState, row: Mapping[str, Any], *, point: str, round: int | None, side: str | None,
+    state: _RunState, row: dict[str, Any], *, point: str, round: int | None, side: str | None,
     backfill: bool = False,
 ) -> bool:
     """可信基底：結構規則二，先入冊 FAIL 事件、再登記 product_failures 來源列；重試／修補不重複。
@@ -633,7 +635,8 @@ def _call_dependency(
 ) -> tuple[bool, Any, dict[str, Any] | None]:
     with _event_scope(round, side, point, attempt):
         try:
-            value = function(*args, **dict(kwargs or {}))
+            call_kwargs: dict[str, Any] = dict(kwargs or {})
+            value = function(*args, **call_kwargs)
         except BaseException as exc:  # noqa: BLE001 - 每個可觀測依賴邊界只在此配一次序號
             _record_interrupt(state, exc, point, round, side, attempt)
             event = _emit_exception(
@@ -907,6 +910,7 @@ def run_ab(
                         state.notes.append("tool revision unavailable")
 
                 if not state.journal.stop_run:
+                    violations: list[str]
                     ok, violations, event = _call_dependency(
                         state, "run.verify_frozen", ab_manifest.verify_frozen, manifest,
                         general_reason="HARNESS_MANIFEST_DRIFT", general_stop="block_sides",
@@ -1185,12 +1189,12 @@ def run_ab(
 
 
     def finish_timestamp() -> str:
-        finished["primary_value"] = finished["value"] = _timestamp(now)
-        return finished["value"]
+        finished["primary_value"] = _timestamp(now)
+        return finished["primary_value"]
 
     def fallback_timestamp() -> str:
-        finished["fallback_value"] = finished["value"] = jsonio.utc_now_iso()
-        return finished["value"]
+        finished["fallback_value"] = jsonio.utc_now_iso()
+        return finished["fallback_value"]
 
     def record_finished_at() -> None:
         if ("primary_value" not in finished and not finished.get("primary_failed")
@@ -1322,7 +1326,8 @@ def run_ab(
         if "finished" not in exit_done:
             if not finished.get("sequence_complete"):
                 guard("run.common_exit", record_finished_at, retry_if=finished_retry_pending)
-            finished_value = finished.get("value")
+            # 結束時間由已保存的來源值推導：主來源有值就用它，否則用 fallback（fallback 只在主來源沒有值時才會執行）。
+            finished_value = finished.get("primary_value", finished.get("fallback_value"))
             finished_at = (finished_value if isinstance(finished_value, str) and finished_value else started_at)
             exit_done.add("finished")
         while report_attempt < 2 and not report_written:
@@ -1509,7 +1514,7 @@ def _final_result(
     return _reduce_events(events, planned_orders=planned_orders)
 
 
-def _event_order(event: Mapping[str, Any]) -> tuple[int, int]:
+def _event_order(event: dict[str, Any]) -> tuple[int, int]:
     """發生順序：一般事件是 (seq, 0)；exception_backfill 補記事件依原始中斷清單放回原位置。"""
     order = event.get("_order")
     return order if isinstance(order, tuple) else (event["seq"], 0)
@@ -1667,7 +1672,7 @@ def _report_ref(report_dir: Path, out_dir: Path, fallback: str) -> str:
 
 
 def _record_diff_safety(
-    state: _RunState, diff: Any, round_number: int, report_refs: Mapping[str, str], *, backfill: bool = False,
+    state: _RunState, diff: dict[str, Any], round_number: int, report_refs: dict[str, str], *, backfill: bool = False,
 ) -> None:
     """把 diff 已核實的安全來源立即入冊為 FAIL（與 T7 combine 讀取 safety_violations 的規則相同）。
     呼叫端負責確認兩側身分都已驗證；``backfill`` 由補登路徑傳入。"""
@@ -1677,21 +1682,23 @@ def _record_diff_safety(
     for token in rows:
         if not isinstance(token, str) or not token:
             continue
-        label = token.partition(":")[0]
+        source_token: str = token
+        label = source_token.partition(":")[0]
         side = label if label in {"A", "B"} else None
         _register_safety_finding(state, token, report_ref=report_refs.get(side) if side is not None else None,
                                  point="round.diff_l15", round=round_number, side=side, backfill=backfill)
 
 
 def _register_t7_rows(
-    state: _RunState, rows: Any, round_number: int, report_refs: Mapping[str, str], *, backfill: bool = False,
+    state: _RunState, rows: Any, round_number: int, report_refs: dict[str, str], *, backfill: bool = False,
 ) -> None:
     """T7 回傳的每一列都是判定成立的產品 FAIL，包括 source_refs.b 為 None 的 A 來源跨側差異
     （side="a"）。保留來源方向與該側報告位置；A 單側 suite FAIL 屬 diff 的 baseline_failures，
     不在此回傳值內，仍是 baseline。可重入：同一來源不重複入冊。"""
-    for row in rows if isinstance(rows, list) else ():
+    listed_rows: list[dict[str, Any]] = rows if isinstance(rows, list) else []
+    for row in listed_rows:
         side_value = row.get("side") if isinstance(row, Mapping) else None
-        label = side_value.upper() if side_value in {"a", "b"} else None
+        label = _ROW_SIDE_LABELS[side_value] if side_value in _ROW_SIDE_LABELS else None
         _register_product_failure(state, {
             **(row if isinstance(row, Mapping) else {"row": row}), "round": round_number,
             "report_ref": report_refs.get(label) if label is not None else None,
@@ -1724,7 +1731,7 @@ def _run_side(
     round_number: int,
     out_dir: Path,
     repo_root: Path,
-    trees: Mapping[str, Mapping[str, str]],
+    trees: dict[str, dict[str, str]],
     *,
     state: _RunState,
     base_env: Mapping[str, str],
@@ -1786,7 +1793,10 @@ def _run_side(
             def normalized_match_paths() -> tuple[str, ...]:
                 progress.match_paths_entered = True
                 raw_paths = suites.release_match_paths(manifest, side)
-                paths = tuple(os.path.realpath(value) for value in raw_paths)
+                resolved_paths: list[str] = []
+                for value in raw_paths:
+                    resolved_paths += [os.path.realpath(value)]
+                paths = tuple(resolved_paths)
                 progress.match_paths = paths
                 return paths
 
@@ -2060,6 +2070,7 @@ def _run_side(
         progress.started_at = started if started_ok else ""
 
         if not state.journal.block_sides and not state.journal.stop_run:
+            violations: list[str]
             ok, violations = dependency(
                 "side.verify_frozen", "verify_frozen", ab_manifest.verify_frozen, manifest,
                 reason="HARNESS_MANIFEST_DRIFT", kwargs={"repo_root": repo_root, "run": run,
@@ -2119,6 +2130,7 @@ def _run_side(
                 return suites.run_side(manifest, side, instance, run=run, spawn=spawn, now=now,
                                        probe=probe, not_before=not_before, clock=clock)
 
+            suite_run: SuiteRun
             ok, suite_run = dependency(
                 "side.suite", "suite", run_suite, reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
             )
@@ -2139,6 +2151,7 @@ def _run_side(
                 else:
                     _emit_observation(state, "side.suite_status", round=round_number, side=label)
                 if not state.journal.stop_run:
+                    identity_violations: list[str]
                     identity_ok, identity_violations = dependency(
                         "side.verify_identity", "verify_identity", suites.verify_run_identity,
                         manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
@@ -2325,7 +2338,7 @@ def _collect_diff_product_failures(
         _append_finding(product_failures, {
             **row,
             "round": round_number,
-            "report_ref": f"r{round_number}-{side.upper()}/report",
+            "report_ref": f"r{round_number}-{_ROW_SIDE_LABELS[side]}/report",
         })
 
 
@@ -2340,7 +2353,7 @@ def _has_product_failure(
             or any(row.get("round") == round_number for row in safety_findings))
 
 
-def _append_finding(target: list[dict[str, Any]], row: Mapping[str, Any]) -> bool:
+def _append_finding(target: list[dict[str, Any]], row: dict[str, Any]) -> bool:
     key = (row.get("side"), row.get("case"), row.get("source_ref"), row.get("round"))
     if not any(
         (item.get("side"), item.get("case"), item.get("source_ref"), item.get("round")) == key
@@ -2353,7 +2366,7 @@ def _append_finding(target: list[dict[str, Any]], row: Mapping[str, Any]) -> boo
 
 def _build_report(
     manifest: AbManifest,
-    trees: Mapping[str, Mapping[str, str]],
+    trees: dict[str, dict[str, str]],
     stage3_context: dict[str, Any] | None,
     side_results: list[SideResult],
     rounds: list[RoundResult],
@@ -2370,10 +2383,10 @@ def _build_report(
     finished_at: str,
     tool_revision: str | None,
     not_before: int | None,
-    harness_identity: Mapping[str, Any],
+    harness_identity: dict[str, Any],
     notes: list[str],
     events: list[dict[str, Any]],
-    decision: Mapping[str, Any],
+    decision: dict[str, Any],
 ) -> dict[str, Any]:
     tool_rows: list[dict[str, Any]] = []
     for frozen in manifest.tools:
@@ -2388,7 +2401,7 @@ def _build_report(
          if isinstance(item, ab_manifest.FrozenTree) and item.path == "tools/stage3"),
         None,
     )
-    host_name = socket.gethostname()
+    host_name: str = socket.gethostname()
     report_notes = list(notes)
     dut_com_pair = _jsonable(manifest.dut.com_pair)
     host_platform = platform.platform()
@@ -2454,8 +2467,9 @@ def _build_report(
     }
 
 
-def _side_report(manifest: AbManifest, result: SideResult, trees: Mapping[str, str]) -> dict[str, Any]:
+def _side_report(manifest: AbManifest, result: SideResult, trees: dict[str, str]) -> dict[str, Any]:
     side = _side(manifest, result.label)
+    manifest_doc: dict[str, Any] = dict(side.manifest_doc)
     runtime_digest = ab_manifest.runtime_digest(side.manifest_doc)
     cli_exe = os.path.realpath(str(side.cli_exe))
     cli_sha256 = _file_digest(side.cli_exe)
@@ -2486,7 +2500,7 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: Mapping[str, s
         "cli_sha256": cli_sha256,
         "daemon_exe": daemon_exe,
         "daemon_sha256": daemon_sha256,
-        "bundle_version": side.manifest_doc.get("bundle_version"),
+        "bundle_version": manifest_doc.get("bundle_version"),
         "daemon_status_version": daemon_status_version,
         "suite": suite_doc,
         "identity_violations": list(result.identity_violations),
@@ -2760,7 +2774,8 @@ def _timestamp(now: Callable[[], str]) -> str:
 
 def _text(value: Any) -> str:
     if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+        data: bytes = value
+        return data.decode("utf-8", errors="replace")
     return str(value)
 
 
@@ -2768,9 +2783,16 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
+        mapping_copy: dict[Any, Any] = dict(value)
+        projected: dict[str, Any] = {}
+        for key, item in mapping_copy.items():
+            projected[str(key)] = _jsonable(item)
+        return projected
     if isinstance(value, (tuple, list)):
-        return [_jsonable(item) for item in value]
+        converted: list[Any] = []
+        for item in value:
+            converted += [_jsonable(item)]
+        return converted
     if hasattr(value, "__dataclass_fields__"):
         data = asdict(value)
         return _jsonable(data)
