@@ -11500,8 +11500,25 @@ def _side_effect_chaining_violations(tree, source):
     allowed = []
     statements = (node for node in ast.walk(tree) if isinstance(node, ast.stmt))
     for statement in statements:
+        nodes = list(statement_nodes(statement))
+        impure_calls = [node for node in nodes if isinstance(node, ast.Call) and has_side_effect(node)]
+        state_stores = [node for node in nodes if is_impure_store(node, owners.get(statement))]
+        # 依賴的返回值直接存入狀態欄位屬一個不可拆的結果擷取敘述。函式仍會在呼叫圖中標為副作用，
+        # 但不把同一行內的返回與立即保存誤判成兩次可分離的狀態變更；拆行會新增 K／S 窗口。
+        atomic_capture = (
+            isinstance(statement, ast.Assign)
+            and len(impure_calls) == 1
+            and bool(state_stores)
+            and all(any(store is target or store in ast.walk(target)
+                        for target in statement.targets) for store in state_stores)
+            and not any(isinstance(node, ast.NamedExpr) for node in nodes)
+        )
         operations = []
-        for node in statement_nodes(statement):
+        if atomic_capture:
+            operations.append("atomic result capture")
+        for node in nodes:
+            if atomic_capture and (node in impure_calls or node in state_stores):
+                continue
             if isinstance(node, ast.Call) and has_side_effect(node):
                 operations.append(dotted(node.func))
             elif isinstance(node, ast.NamedExpr):
