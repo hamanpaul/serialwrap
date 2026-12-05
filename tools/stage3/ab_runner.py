@@ -713,7 +713,8 @@ def run_ab(
         nonlocal output, report_path, chmod_error, output_secured
         try:
             requested = Path(out_dir)
-            output = requested.resolve()
+            resolved_output = requested.resolve()
+            output = resolved_output
             already_exists = os.path.lexists(str(requested))
         except BaseException as exc:
             _record_interrupt(state, exc, "out_dir.resolve")
@@ -767,7 +768,7 @@ def run_ab(
         safe = False
         if allocated is not None and secured is not None:
             try:
-                output_secured = safe = (
+                safe = (
                     stat.S_ISDIR(secured.st_mode)
                     and not stat.S_ISLNK(secured.st_mode)
                     and allocated.st_dev == secured.st_dev
@@ -776,6 +777,7 @@ def run_ab(
                         secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700
                     ))
                 )
+                output_secured = safe
             except BaseException as exc:
                 _record_interrupt(state, exc, "out_dir.metadata")
                 safe = False
@@ -1086,7 +1088,8 @@ def run_ab(
 
     def inventory() -> tuple[list[dict[str, str]], bool]:
         required = _required_output_paths(manifest, state.side_results(), output)
-        inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)
+        inventory_value = _output_files(output, state.notes, required_paths=required)
+        inventory_outcome["value"] = inventory_value
         inventory_outcome["ok"] = True
         return inventory_outcome["value"]
 
@@ -1133,21 +1136,24 @@ def run_ab(
             inventory_ok = inventory_outcome["ok"] = True
         if inventory_ok is None:
             # 列冊依賴根本沒有完成（呼叫前被 T6 自己打斷）：列冊未確認完整。
-            files, inventory_error = [], True
+            files = []
+            inventory_error = True
             state.notes.append("附件列冊未完成：not attempted")
             _emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                             stop="none", reason_use="run_only", kind="derived",
                             attempt=inventory_outcome.get("attempts", 1),
                             cause_seq=inventory_call_interrupt["seq"] if inventory_call_interrupt else None)
         elif inventory_ok:
-            files, inventory_error = inventory_result
+            files = inventory_result[0]
+            inventory_error = inventory_result[1]
             if inventory_error:
                 _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                                 stop="none", reason_use="run_only",
                                 attempt=inventory_outcome.get("attempts", 1))
         else:
             exc = inventory_error_result
-            files, inventory_error = [], True
+            files = []
+            inventory_error = True
             label = _exception_label(exc)
             state.notes.append(f"附件列冊未完成：{label}")
             if not isinstance(exc, Exception):
@@ -1165,12 +1171,16 @@ def run_ab(
 
 
     def finish_timestamp() -> str:
-        finished["primary_value"] = finished["value"] = _timestamp(now)
-        return finished["value"]
+        value = _timestamp(now)
+        finished["primary_value"] = value
+        finished["value"] = value
+        return value
 
     def fallback_timestamp() -> str:
-        finished["fallback_value"] = finished["value"] = jsonio.utc_now_iso()
-        return finished["value"]
+        value = jsonio.utc_now_iso()
+        finished["fallback_value"] = value
+        finished["value"] = value
+        return value
 
     def record_finished_at() -> None:
         if ("primary_value" not in finished and not finished.get("primary_failed")
@@ -1253,15 +1263,17 @@ def run_ab(
             exit_done.add("round_results")
         if "value" not in inventory_outcome and not inventory_outcome.get("terminal") \
                 and inventory_outcome.get("attempts", 0) < 2:
-            inventory_call_interrupt = guard(
+            call_interrupt = guard(
                 "run.common_exit", call_inventory,
                 retry_if=lambda: "value" not in inventory_outcome
                 and not inventory_outcome.get("terminal") and inventory_outcome.get("attempts", 0) < 2,
             )
+            inventory_call_interrupt = call_interrupt
         if "inventory_call" not in exit_done:
             exit_done.add("inventory_call")
         if "inventory_record" not in exit_done and not inventory_recorded:
-            inventory_interrupt = guard("run.common_exit", record_inventory)
+            record_interrupt = guard("run.common_exit", record_inventory)
+            inventory_interrupt = record_interrupt
             exit_done.add("inventory_record")
         if "inventory_record" not in exit_done and inventory_recorded:
             exit_done.add("inventory_record")
@@ -1270,8 +1282,12 @@ def run_ab(
                 # 列冊結果的入冊本身被打斷：列冊未能確認完整，依實際未完成事實補 derived 事件。
                 def record_inventory_incomplete() -> None:
                     nonlocal files
-                    files = files if isinstance(files, list) else []
                     saved_inventory = inventory_outcome.get("value")
+                    if (isinstance(saved_inventory, tuple) and len(saved_inventory) == 2
+                            and isinstance(saved_inventory[0], list)):
+                        files = saved_inventory[0]
+                    else:
+                        files = files if isinstance(files, list) else []
                     if (isinstance(saved_inventory, tuple) and len(saved_inventory) == 2
                             and bool(saved_inventory[1])):
                         saved_attempt = inventory_outcome.get("attempts", 1)
@@ -1590,9 +1606,9 @@ def _compare_round(
     a_side = next(side for side in sides if side.label == "A")
     b_side = next(side for side in sides if side.label == "B")
     def compare_l15(*args: Any, **kwargs: Any) -> Any:
-        # R12-04：diff 一返回就在同一個敘述內保存，之後才由 _call_dependency 發成功觀測；觀測前後到達的
-        # K／S 不會讓已回傳的安全 FAIL 遺失（輪結束後由 _recover_round_sources 以保存值補登）。
-        progress.diff = value = ab_diff.diff_l15(*args, **kwargs)
+        # 先接住 diff，再以獨立敘述保存；後續觀測前到達的 K／S 仍由 _recover_round_sources 依保存值補登。
+        value = ab_diff.diff_l15(*args, **kwargs)
+        progress.diff = value
         return value
 
     ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
@@ -1611,10 +1627,10 @@ def _compare_round(
         _record_diff_safety(state, diff, round_number, report_refs)
 
     def collect_product_failures() -> list[dict[str, Any]]:
-        # 可信 T7 列先保存，入冊若被打斷，輪結束後由 _recover_round_sources 補上（不重跑 T7）。
-        # 依賴返回與保存在同一個敘述內完成（R12-04）。
+        # 先取得可信 T7 列，再保存；入冊若被打斷，輪結束後由 _recover_round_sources 補上（不重跑 T7）。
         layer = manifest.layer
-        progress.t7_rows = rows = ab_verdict.collect_product_failures(layer, diff=diff, registered=registered)
+        rows = ab_verdict.collect_product_failures(layer, diff=diff, registered=registered)
+        progress.t7_rows = rows
         if both_verified:
             _register_t7_rows(state, rows, round_number, report_refs)
         return rows
@@ -1740,7 +1756,8 @@ def _run_side(
             progress.release_cause_seq = event["seq"]
         if not ok and point in release_points:
             # 只記接點與例外型別／受控原因碼；HarnessError.detail 也不寫入報告（2026-12-03 裁決）。
-            progress.release_error = f"{point} failed: {_exception_label(value)}"
+            error_label = _exception_label(value)
+            progress.release_error = f"{point} failed: {error_label}"
         return ok, value
 
     def finish_owned(point: str = "side.finish_owned") -> None:
@@ -1841,13 +1858,15 @@ def _run_side(
                 )
                 progress.release_result_recorded = True
             if progress.release is None:
-                progress.release = _failed_release()
+                failed_release = _failed_release()
+                progress.release = failed_release
             progress.abort("HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed")
 
         def abandon_release_result() -> None:
             progress.release_result_recorded = True
             if progress.release is None:
-                progress.release = _failed_release()
+                failed_release = _failed_release()
+                progress.release = failed_release
 
         def stage_cleanup() -> None:
             if progress.cleanup_returned is not None or progress.cleanup_attempts >= 2:
@@ -1855,7 +1874,8 @@ def _run_side(
 
             def cleanup_instance() -> list[str]:
                 progress.cleanup_entered = True
-                progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]
+                cleanup_values = dut_state.cleanup_instance(instance)
+                progress.cleanup_returned = [_text(item) for item in cleanup_values]
                 return progress.cleanup_returned
 
             progress.cleanup_attempts += 1
@@ -1872,7 +1892,8 @@ def _run_side(
                     attempt=progress.cleanup_attempts,
                 )
             if not cleanup_ok:
-                progress.cleanup_failure = _exception_label(cleanup_value)
+                failure_label = _exception_label(cleanup_value)
+                progress.cleanup_failure = failure_label
 
         def abandon_cleanup() -> None:
             progress.cleanup_entered = True
@@ -2046,10 +2067,11 @@ def _run_side(
             def acquire_instance() -> dut_state.Instance:
                 # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
                 # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。依賴返回與登記在同一個敘述內
-                # 完成（R12-04）：中間沒有可讓 K／S 插入的行。
-                progress.instance = created = dut_state.fresh_instance(
+                # 分成兩個敘述（R17-02）；後續清理仍依保存的 progress.instance 判斷。
+                created = dut_state.fresh_instance(
                     manifest, side, round=round_number, base_dir=out_dir, base_env=base_env,
                 )
+                progress.instance = created
                 progress.report_dir = created.report_dir
                 return created
 
@@ -2157,12 +2179,13 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
         with _event_scope(progress.round, progress.label, "side.collect_findings", attempt):
             try:
                 # 可信來源先保存，入冊若被打斷，持有期修補可由此補上 FAIL，不重跑外部呼叫（R11-01）。
-                # 依賴返回與保存在同一個敘述內完成（R12-04），報告位置在呼叫前先記下。
+                # 報告位置在呼叫前先記下；依賴結果與 progress.found 分行保存（R17-02）。
                 progress.findings_report_ref = report_ref
-                progress.found = found = ab_diff.collect_side_findings(
+                found = ab_diff.collect_side_findings(
                     progress.report_dir, side=progress.label.lower(), required_case_ids=required_case_ids,
                     round=progress.round, report_ref=report_ref,
                 )
+                progress.found = found
             except BaseException as exc:
                 _record_interrupt(state, exc, "side.collect_findings", progress.round, progress.label, attempt)
                 non_general = not isinstance(exc, Exception)
