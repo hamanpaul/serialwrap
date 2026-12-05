@@ -37,6 +37,8 @@ pub enum LineQuietEvent {
     Committed { at_ns: u64 },
     DeadlineClassified { at_ns: u64 },
     NoCandidate { at_ns: u64 },
+    /// 已有可採用候選，但仍有 raw RX 已讀到、尚未發布，故不採用舊快照。
+    PublicationPending { at_ns: u64 },
 }
 
 #[cfg(feature = "test-fakes")]
@@ -367,6 +369,25 @@ struct RxWindow {
     tx_submit_pending: bool,
     tx_submit_pending_started_at: Option<Mono>,
     completion_tx_submit_crossed_deadline: bool,
+    /// 已讀到非空 raw RX、尚未完成視窗發布的筆數（不含一般阻塞中的 read）。
+    #[cfg(feature = "test-fakes")]
+    raw_publication_pending: usize,
+}
+
+/// h4c6b 測試：模擬一筆 raw 已讀到、尚未發布的工作；drop 時視同發布結束。
+#[cfg(feature = "test-fakes")]
+pub struct RawPublicationTestGuard {
+    rx: Arc<RxShared>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl Drop for RawPublicationTestGuard {
+    fn drop(&mut self) {
+        let mut window = self.rx.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
+        drop(window);
+        self.rx.wake_all();
+    }
 }
 
 #[derive(Default)]
@@ -2846,6 +2867,69 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn line_activity_generation_for_test(&self) -> u64 {
         self.line_activity_generation()
+    }
+
+    /// h4c6b 採用前重驗：只推進 raw 活動世代；視窗 revision、活動時間、epoch、發布狀態皆不變。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_line_activity_generation_only_for_test(&self) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.line_activity_generation = window.line_activity_generation.saturating_add(1);
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只推進視窗 revision；文字、活動世代、epoch 與 evidence 皆不變。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_rx_revision_only_for_test(&self) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.revision = window.revision.saturating_add(1);
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只改視窗 watermark 的 epoch；revision、序號、evidence 與 active RX 皆不變。
+    /// 產品的 epoch 接管必同時推進 revision，此單欄狀態只用於證明 epoch 本身也被重驗。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_watermark_epoch_only_for_test(&self, epoch: u64) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.watermark.0 = epoch;
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只推進 profile（prompt）revision；regex、視窗 revision 與 evidence 皆不變。
+    /// 產品切換 profile 必同時推進視窗 revision，此單欄狀態只用於證明 profile revision 本身也被重驗。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_prompt_revision_only_for_test(&self) {
+        let mut state = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.prompt_revision = state.prompt_revision.saturating_add(1);
+        drop(state);
+        self.actor_dispatch_gate.changed.notify_all();
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：建立一筆「raw 已讀到、尚未發布」的在途狀態；不改活動世代、時間與視窗。
+    /// 回傳的 guard 釋放時視同該筆發布結束（無可見內容）。
+    #[cfg(feature = "test-fakes")]
+    pub fn begin_raw_publication_only_for_test(self: &Arc<Self>) -> RawPublicationTestGuard {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.raw_publication_pending = window.raw_publication_pending.saturating_add(1);
+        drop(window);
+        self.wake_all();
+        RawPublicationTestGuard { rx: Arc::clone(self) }
+    }
+
+    /// 測試讀取目前「raw 已讀到、尚未發布」的筆數。
+    #[cfg(feature = "test-fakes")]
+    pub fn raw_publication_pending_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .raw_publication_pending
     }
 
     fn append_with_time(
