@@ -12118,7 +12118,7 @@ _PURE_METHOD_RECEIVER_REASONS = {
         "progress.post_tree_value": "post_tree_value 是本地狀態 dict。",
         "report_refs": "report_refs 是本地 report reference dict。",
         "row": "row 是已保存的 finding dict。",
-        "side.manifest_doc": "manifest_doc 是已載入的文件 Mapping。",
+        "manifest_doc": "manifest_doc 是由 side.manifest_doc 複製出的本地 dict。",
         "state.sides": "sides 是本地 SessionProgress dict。",
         "trees": "trees 是本地 tree digest dict。",
         "trees.get(label, {})": "get 回傳本地 tree digest dict。",
@@ -12126,16 +12126,14 @@ _PURE_METHOD_RECEIVER_REASONS = {
     }.items()
 }
 _PURE_METHOD_RECEIVER_REASONS.update({
-    ("items", "value"): "value 已由 Mapping 型別守衛限定，items 只讀欄位。",
+    ("items", "mapping_copy"): "mapping_copy 是 dict(value) 複製出的本地 dict，items 只讀欄位。",
     ("strip", "_text(getattr(result, 'stdout', ''))"): "接收者是 _text 投影產生的不可變字串。",
     ("strip", "line.partition(':')[2]"): "接收者是 partition 產生的不可變字串。",
-    ("decode", "value"): "value 已由 bytes 型別守衛限定；decode 不修改來源。",
+    ("decode", "data"): "data 是已由 bytes 型別守衛限定的本地 bytes；decode 不修改來源。",
     ("partition", "line"): "line 是不可變字串。",
-    ("partition", "token"): "token 是不可變字串。",
+    ("partition", "source_token"): "source_token 是已由 str 型別守衛限定的本地字串。",
     ("lower", "progress.label"): "label 是不可變側別字串。",
     ("lower", "side_label"): "side_label 是不可變側別字串。",
-    ("upper", "side"): "side 是不可變側別字串。",
-    ("upper", "side_value"): "side_value 是不可變側別字串。",
     ("encode", "host_name"): "host_name 是不可變字串。",
     ("hexdigest", "hashlib.sha256(data)"): "接收者是區域雜湊器。",
     ("hexdigest", "hashlib.sha256(host_name.encode('utf-8'))"): "接收者是區域雜湊器。",
@@ -12228,9 +12226,16 @@ class _PurityModel:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
                                  ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 self.scopes.append(node)
-        self.rebound = {name for node in ast.walk(tree) if isinstance(node, (ast.Global, ast.Nonlocal))
-                        for name in node.names}
         self.bindings = {scope: self._collect(scope) for scope in self.scopes}
+        # (綁定所在作用域, 名稱)：被 global／nonlocal 在其他作用域重新綁定的名稱，不得當成單一綁定。
+        self.rebound = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    scope = self.parent_scope(self.scope_of(node)) if isinstance(node, ast.Nonlocal) else self.tree
+                    while scope is not None and name not in self.bindings[scope]:
+                        scope = self.parent_scope(scope)
+                    self.rebound.add((scope, name))
         self.functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
         self.foreign = {}
         self._foreign_cache = {} if _foreign_cache is None else _foreign_cache
@@ -12242,9 +12247,13 @@ class _PurityModel:
     # ---------- 綁定 ----------
     def _collect(self, scope):
         records = {}
+        statements = scope.body if isinstance(getattr(scope, "body", None), list) else []
+        declared = {name for node in self.own_nodes(statements)
+                    if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
 
         def add(name, kind, node, **extra):
-            records.setdefault(name, []).append({"kind": kind, "node": node, **extra})
+            if name not in declared:
+                records.setdefault(name, []).append({"kind": kind, "node": node, **extra})
 
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = scope.args
@@ -12385,7 +12394,7 @@ class _PurityModel:
     def unshadowed(self, root, node):
         """白名單名稱只在確實解析到 builtins，或唯一的模組層 import／class 時成立。"""
         scope, records = self.lookup(root, node)
-        if root in self.rebound:
+        if (scope, root) in self.rebound:
             return False
         if scope is None:
             return root in _BUILTIN_NAMES
@@ -12512,14 +12521,21 @@ class _PurityModel:
             return None
         if isinstance(expr, ast.JoinedStr):
             return ("str",)
-        if isinstance(expr, (ast.List, ast.ListComp)):
+        if isinstance(expr, ast.ListComp):
+            return ("list", self.type_of(expr.elt, depth))
+        if isinstance(expr, ast.SetComp):
+            return ("set", self.type_of(expr.elt, depth))
+        if isinstance(expr, ast.List):
             return ("list", None)
         if isinstance(expr, ast.Tuple):
             return ("tuple", None)
-        if isinstance(expr, (ast.Set, ast.SetComp)):
+        if isinstance(expr, ast.Set):
             return ("set", None)
         if isinstance(expr, (ast.Dict, ast.DictComp)):
             return ("dict", None, None)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            left = self.type_of(expr.left, depth)
+            return ("path",) if left is not None and left[0] == "path" else None
         if isinstance(expr, ast.IfExp):
             left, right = self.type_of(expr.body, depth), self.type_of(expr.orelse, depth)
             return left if left == right else None
@@ -12551,9 +12567,35 @@ class _PurityModel:
 
     def _name_type(self, expr, depth):
         scope, records = self.lookup(expr.id, expr)
-        if scope is None or expr.id in self.rebound or len(records) != 1:
+        if scope is None or not records:
             return None
-        record = records[0]
+        declarations = [item for item in records if item["kind"] == "annassign"]
+        if declarations:
+            # 明確的型別宣告（參數以外的區域註記）決定名稱的型別；其餘綁定只准賦值或 for 目標，
+            # 且已能證明型別者必須與宣告同一個種類（宣告不得與已證明的值相衝突）。
+            declared = {self._record_type(item, depth) for item in declarations}
+            if len(declared) != 1 or None in declared:
+                return None
+            kind = next(iter(declared))[0]
+            for item in records:
+                if item["kind"] not in {"annassign", "assign", "for"}:
+                    return None
+                if item["kind"] == "assign" and item["simple"]:
+                    value_type = self.type_of(item["value"], depth)
+                    if value_type is not None and value_type[0] != kind:
+                        return None
+            return next(iter(declared))
+        if (scope, expr.id) in self.rebound:
+            return None
+        if len(records) != 1:
+            # 多次綁定只有在每一次都證明為同一個型別時才算未被重綁成其他型別。
+            if not all(item["kind"] in {"assign", "for", "param", "walrus"} for item in records):
+                return None
+            kinds = {self._record_type(item, depth) for item in records}
+            return kinds.pop() if len(kinds) == 1 else None
+        return self._record_type(records[0], depth)
+
+    def _record_type(self, record, depth):
         kind = record["kind"]
         if kind == "param":
             function = record["function"]
@@ -12564,7 +12606,12 @@ class _PurityModel:
                     return ("class", self, owner)
             return self.annotation_type(record["annotation"])
         if kind == "annassign":
-            return self.annotation_type(record["annotation"])
+            declared = self.annotation_type(record["annotation"])
+            if declared is not None and record["value"] is not None:
+                actual = self.type_of(record["value"], depth)
+                if actual is not None and actual[0] != declared[0]:
+                    return None
+            return declared
         if kind in {"assign", "walrus"}:
             if kind == "assign" and not record["simple"]:
                 return None
@@ -12574,7 +12621,7 @@ class _PurityModel:
             container = self.type_of(iterable, depth)
             if record["simple"]:
                 return self._element(container)
-            target = record["iter"] if False else (record["target"] if kind == "for" else record["generator"].target)
+            target = record["target"] if kind == "for" else record["generator"].target
             if container is not None and container[0] == "items" and isinstance(target, ast.Tuple) and len(target.elts) == 2:
                 position = [item is record["node"] for item in target.elts]
                 if any(position):
@@ -12606,7 +12653,7 @@ class _PurityModel:
         func = expr.func
         if isinstance(func, ast.Name):
             scope, records = self.lookup(func.id, func)
-            if scope is None and func.id not in self.rebound:
+            if scope is None:
                 if func.id in {"str", "repr"}:
                     return ("str",)
                 if func.id in {"int", "len"}:
@@ -12617,14 +12664,16 @@ class _PurityModel:
                     return ("bytes",)
                 if func.id in {"dict"}:
                     return ("dict", None, None)
+                if func.id in {"min", "max"} and len(expr.args) == 1:
+                    return self._element(self.type_of(expr.args[0], depth))
                 if func.id in {"list", "sorted"}:
-                    return ("list", None)
+                    return ("list", self._element(self.type_of(expr.args[0], depth)) if expr.args else None)
                 if func.id in {"tuple"}:
-                    return ("tuple", None)
+                    return ("tuple", self._element(self.type_of(expr.args[0], depth)) if expr.args else None)
                 if func.id in {"set", "frozenset"}:
-                    return ("set", None)
+                    return ("set", self._element(self.type_of(expr.args[0], depth)) if expr.args else None)
                 return None
-            if len(records) == 1 and func.id not in self.rebound:
+            if len(records) == 1 and (scope, func.id) not in self.rebound:
                 record = records[0]
                 if record["kind"] == "class" and scope is self.tree:
                     return ("class", self, record["node"])
@@ -12645,6 +12694,8 @@ class _PurityModel:
             root = func.value
             if isinstance(root, ast.Name):
                 scope, records = self.lookup(root.id, root)
+                if scope is None and root.id == "dict" and func.attr == "fromkeys":
+                    return ("dict", None, None)
                 if (scope is self.tree and len(records) == 1 and records[0]["kind"] == "import"
                         and records[0]["module"] == "hashlib" and func.attr == "sha256"):
                     return ("hasher",)
@@ -12652,6 +12703,14 @@ class _PurityModel:
                     method = self.class_method(("class", self, records[0]["node"]), func.attr)
                     if method is not None:
                         return method[0].annotation_type(method[1].returns)
+            if isinstance(root, ast.Name):
+                foreign = self.foreign.get(root.id)
+                scope, records = self.lookup(root.id, root)
+                if (foreign is not None and foreign[1] is None and scope is self.tree
+                        and len(records) == 1 and records[0]["kind"] == "import"):
+                    function = next((item for item in foreign[0].tree.body
+                                     if isinstance(item, ast.FunctionDef) and item.name == func.attr), None)
+                    return foreign[0].annotation_type(function.returns) if function is not None else None
             base = self.type_of(root, depth)
             if base is None:
                 return None
@@ -12783,7 +12842,7 @@ class _PurityModel:
         func = call.func
         if isinstance(func, ast.Name):
             scope, records = self.lookup(func.id, func)
-            if func.id in self.rebound or len(records) != 1:
+            if (scope, func.id) in self.rebound or len(records) != 1:
                 return None
             record = records[0]
             if record["kind"] == "def":
@@ -12800,7 +12859,7 @@ class _PurityModel:
             base = func.value
             if isinstance(base, ast.Name):
                 scope, records = self.lookup(base.id, base)
-                if len(records) == 1 and base.id not in self.rebound:
+                if len(records) == 1 and (scope, base.id) not in self.rebound:
                     record = records[0]
                     owner = None
                     if record["kind"] == "class":
@@ -12885,6 +12944,10 @@ class _PurityModel:
             return True
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             return all(self.iterable_proven(generator.iter) for generator in expr.generators)
+        if isinstance(expr, ast.BoolOp):
+            return all(self.iterable_proven(value) for value in expr.values)
+        if isinstance(expr, ast.IfExp):
+            return self.iterable_proven(expr.body) and self.iterable_proven(expr.orelse)
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range" \
                 and self.lookup("range", expr.func)[0] is None:
             return True
@@ -12952,7 +13015,7 @@ class _PurityModel:
         scope, records = self.lookup("asdict", call.func)
         return (scope is self.tree and len(records) == 1 and records[0]["kind"] == "import"
                 and records[0]["module"] == "dataclasses" and records[0].get("member") == "asdict"
-                and "asdict" not in self.rebound)
+                and (scope, "asdict") not in self.rebound)
 
     def _plain_value_type(self, found, depth=0):
         if found is None or depth > 4:
@@ -13185,7 +13248,9 @@ class _PurityModel:
                 elif self.effect_impure(self.implicit_effect(node), pure):
                     label = f"implicit {type(node).__name__}"
                 if label is not None:
-                    operations.extend([label] * _comprehension_multiplicity(self, node, statement))
+                    operations.append(label)
+                    if _comprehension_multiplicity(self, node, statement) > 1:
+                        operations.append(f"{label} (repeated by comprehension)")
             if len(operations) < 2:
                 continue
             text = " ".join((ast.get_source_segment(self.source, statement) or "").split())
@@ -13418,9 +13483,9 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
         call_code = marker_code
     elif point == "run.finished_at":
         monkeypatch.setattr(ab_runner, "_timestamp", count_external(ab_runner._timestamp))
-        marker_text = ('finished["primary_returned"] = True', 'return finished["value"]')
+        marker_text = ('finished["primary_returned"] = True', 'return finished["primary_value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".finish_timestamp")
-        call_text = 'finished["primary_value"] = finished["value"] = _timestamp(now)'
+        call_text = 'finished["primary_value"] = _timestamp(now)'
         call_code = marker_code
     elif point == "run.finished_at_fallback":
         original_timestamp = ab_runner._timestamp
@@ -13433,15 +13498,15 @@ def test_r14_02_return_observed_dependency_retries_after_k(tmp_path, monkeypatch
 
         monkeypatch.setattr(ab_runner, "_timestamp", fail_primary_timestamp)
         monkeypatch.setattr(jsonio, "utc_now_iso", count_external(jsonio.utc_now_iso))
-        marker_text = ('finished["fallback_returned"] = True', 'return finished["value"]')
+        marker_text = ('finished["fallback_returned"] = True', 'return finished["fallback_value"]')
         marker_code = _nested_code(ab_runner.run_ab.__code__, ".fallback_timestamp")
-        call_text = 'finished["fallback_value"] = finished["value"] = jsonio.utc_now_iso()'
+        call_text = 'finished["fallback_value"] = jsonio.utc_now_iso()'
         call_code = marker_code
     else:
         monkeypatch.setattr(dut_state, "cleanup_instance", count_external(dut_state.cleanup_instance))
         marker_text = ("progress.cleanup_return_observed = True", "return progress.cleanup_returned")
         marker_code = _nested_code(ab_runner._run_side.__code__, ".cleanup_instance")
-        call_text = "value = function(*args, **dict(kwargs or {}))"
+        call_text = "value = function(*args, **call_kwargs)"
         call_code = _nested_code(ab_runner._call_dependency.__code__, "_call_dependency")
 
     def now_source():
@@ -15285,10 +15350,10 @@ _A04_COUNTER = (
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        ("def run(value):\n    return (value.items(), value.items())\n", True),
-        (_A04_COUNTER + "def run():\n    value = Counter()\n    return (value.items(), value.items())\n", True),
-        ("def run(value: dict):\n    return (value.items(), value.items())\n", False),
-        ("def run():\n    value = {'a': 1}\n    return (value.items(), value.items())\n", False),
+        ("def run(mapping_copy):\n    return (mapping_copy.items(), mapping_copy.items())\n", True),
+        (_A04_COUNTER + "def run():\n    mapping_copy = Counter()\n    return (mapping_copy.items(), mapping_copy.items())\n", True),
+        ("def run(mapping_copy: dict):\n    return (mapping_copy.items(), mapping_copy.items())\n", False),
+        ("def run():\n    mapping_copy = {'a': 1}\n    return (mapping_copy.items(), mapping_copy.items())\n", False),
     ],
     ids=["unproven-parameter", "custom-object-with-same-method-name", "annotated-dict-parameter",
          "dict-literal-binding"],
