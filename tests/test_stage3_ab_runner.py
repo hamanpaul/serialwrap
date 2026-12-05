@@ -15,7 +15,9 @@ from __future__ import annotations
 import ast
 import builtins
 import contextvars
+import dis
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -8410,6 +8412,138 @@ _monitoring_only = pytest.mark.skipif(
 )
 _AB_RUNNER_CODE_FILE = ab_runner._EventJournal.create.__code__.co_filename
 
+# 掃描器從產品讀取的名稱與呼叫錨點集中登錄；固定測試會逐項對照產品 AST。
+_SCAN_SEAM_REGISTRY = {
+    "qualname.run_ab": ("qualname", "run_ab", ""),
+    "qualname.secure_output": ("qualname", "run_ab.<locals>.secure_output", ""),
+    "qualname.call_inventory": ("qualname", "run_ab.<locals>.call_inventory", ""),
+    "qualname.record_finished_at": ("qualname", "run_ab.<locals>.record_finished_at", ""),
+    "qualname.stage_cleanup": ("qualname", "_run_side.<locals>.finish_owned.<locals>.stage_cleanup", ""),
+    "qualname.record_interrupt": ("qualname", "_EventJournal.record_interrupt", ""),
+    "local.output_secured": ("local", "output_secured", "run_ab.<locals>.secure_output"),
+    "local.inventory_outcome": ("local", "inventory_outcome", "run_ab"),
+    "local.finished": ("local", "finished", "run_ab"),
+    "local.progress": ("local", "progress", "_run_side.<locals>.finish_owned.<locals>.stage_cleanup"),
+    "local.state": ("local", "state", "run_ab"),
+    "mapping.value": ("mapping_key", "value", "run_ab"),
+    "mapping.attempts": ("mapping_key", "attempts", "run_ab"),
+    "mapping.terminal": ("mapping_key", "terminal", "run_ab"),
+    "mapping.primary_value": ("mapping_key", "primary_value", "run_ab"),
+    "mapping.fallback_value": ("mapping_key", "fallback_value", "run_ab"),
+    "mapping.primary_attempts": ("mapping_key", "primary_attempts", "run_ab"),
+    "mapping.fallback_attempts": ("mapping_key", "fallback_attempts", "run_ab"),
+    "mapping.primary_failed": ("mapping_key", "primary_failed", "run_ab"),
+    "mapping.fallback_failed": ("mapping_key", "fallback_failed", "run_ab"),
+    "attribute.cleanup_returned": ("attribute", "cleanup_returned", "_SideProgress"),
+    "attribute.cleanup_attempts": ("attribute", "cleanup_attempts", "_SideProgress"),
+    "attribute.cleanup_entered": ("attribute", "cleanup_entered", "_SideProgress"),
+    "attribute.identity_verified": ("attribute", "identity_verified", "_SideProgress"),
+    "attribute.sides": ("attribute", "sides", "_RunState"),
+    "attribute.journal": ("attribute", "journal", "_RunState"),
+    "attribute.round": ("attribute", "round", "_SideProgress"),
+    "attribute.label": ("attribute", "label", "_SideProgress"),
+    "anchor.inventory_call": (
+        "text_anchor", 'state, "run.output_inventory", inventory,', "run_ab.<locals>.call_inventory",
+    ),
+    "anchor.finished_primary": (
+        "text_anchor", 'state, "run.finished_at", finish_timestamp,', "run_ab.<locals>.record_finished_at",
+    ),
+    "anchor.finished_fallback": (
+        "text_anchor", 'state, "run.finished_at_fallback", fallback_timestamp,',
+        "run_ab.<locals>.record_finished_at",
+    ),
+}
+
+
+def _scan_product_functions(tree):
+    """建立產品 AST 函式 qualname 對照，格式與 code object 的 qualname 一致。"""
+    functions = {}
+
+    def visit(node, parent="", local_parent=False):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = (f"{parent}.<locals>.{child.name}" if local_parent else
+                            f"{parent}.{child.name}" if parent else child.name)
+                functions[qualname] = child
+                visit(child, qualname, True)
+            elif isinstance(child, ast.ClassDef):
+                qualname = f"{parent}.{child.name}" if parent else child.name
+                visit(child, qualname, False)
+
+    visit(tree)
+    return functions
+
+
+def _scan_product_classes(tree):
+    return {node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+
+
+def _scan_seam_registry_problems(source):
+    tree = ast.parse(source)
+    functions = _scan_product_functions(tree)
+    classes = _scan_product_classes(tree)
+    problems = []
+    lines = source.splitlines()
+    for label, (kind, value, owner) in _SCAN_SEAM_REGISTRY.items():
+        function = functions.get(owner) if owner else None
+        class_node = classes.get(owner) if owner else None
+        if kind == "qualname":
+            if value not in functions:
+                problems.append(f"{label}: 產品函式不存在 {value}")
+            continue
+        if kind == "attribute" and class_node is not None:
+            class_fields = {
+                target.id
+                for node in ast.walk(class_node)
+                if isinstance(node, (ast.AnnAssign, ast.Assign))
+                for target in ([node.target] if isinstance(node, ast.AnnAssign) else node.targets)
+                if isinstance(target, ast.Name)
+            }
+            if value not in class_fields:
+                problems.append(f"{label}: 類別欄位名稱不存在 {owner}.{value}")
+            continue
+        if function is None:
+            problems.append(f"{label}: 指定產品函式不存在 {owner}")
+            continue
+        segment = "\n".join(lines[function.lineno - 1:function.end_lineno])
+        if kind == "local":
+            names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+            args = {arg.arg for node in ast.walk(function) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+            if value not in names | args:
+                problems.append(f"{label}: 區域名稱不存在 {owner}.{value}")
+        elif kind == "attribute":
+            if not any(isinstance(node, ast.Attribute) and node.attr == value for node in ast.walk(function)):
+                problems.append(f"{label}: 屬性名稱不存在 {owner}.{value}")
+        elif kind == "mapping_key":
+            if not any(isinstance(node, ast.Constant) and node.value == value for node in ast.walk(function)):
+                problems.append(f"{label}: 區域狀態鍵不存在 {owner}[{value!r}]")
+        elif kind == "text_anchor":
+            count = segment.count(value)
+            if count != 1:
+                problems.append(f"{label}: 文字錨點 {value!r} 命中 {count} 次，預期恰好一次")
+    return problems
+
+
+def _scan_seam_value(key):
+    return _SCAN_SEAM_REGISTRY[key][1]
+
+
+def _scan_product_local(frame, key):
+    return frame.f_locals.get(_scan_seam_value(key))
+
+
+def _scan_product_mapping(mapping, key, default=None):
+    return mapping.get(_scan_seam_value(key), default) if isinstance(mapping, dict) else default
+
+
+def _scan_freeze(value):
+    if isinstance(value, dict):
+        return tuple(sorted((key, _scan_freeze(item)) for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_scan_freeze(item) for item in value)
+    return value
+
 
 def _code_span(code):
     lines = [line for _start, _end, line in code.co_lines() if line is not None]
@@ -8427,13 +8561,14 @@ class _LineScan:
     """
 
     def __init__(self, target=None, exception=None, *, with_scope=True, accept=None, active=None,
-                 monitor_code=None):
+                 monitor_code=None, output_dir=None):
         self.target = target
         self.exception = exception
         self.with_scope = with_scope
         self.accept = accept
         self.active = active
         self.monitor_code = monitor_code
+        self.output_dir = Path(output_dir) if output_dir is not None else None
         self.keys = []
         self.spans = {}
         self._seen = set()
@@ -8442,6 +8577,14 @@ class _LineScan:
         self.injection_frame = None
         self.secure_output_returned = False
         self.secure_proven = False
+        self.proof_statement_observed = False
+        self.proof_observation_count = 0
+        self.proof_expected_at_injection = False
+        self.monitor_heartbeat_ok = False
+        self.monitor_heartbeat_events = 0
+        self.after_monitor_install = None
+        self.created_output_identity = None
+        self.physical_output_verified = False
         self.injected_s = False
 
     def _global(self, frame, event, _arg):
@@ -8451,13 +8594,6 @@ class _LineScan:
         return None
 
     def _local(self, frame, event, _arg):
-        if event == "return" and frame.f_code.co_qualname == "run_ab.<locals>.secure_output":
-            self.secure_proven = self.secure_proven or frame.f_locals.get("safe") is True
-            self.secure_output_returned = self.secure_proven
-            return self._local
-        if (event == "line" and frame.f_code.co_qualname == "run_ab.<locals>.secure_output"
-                and frame.f_locals.get("safe") is True):
-            self.secure_proven = True
         if event != "line" or self.injected:
             return self._local
         if self.active is not None and not self.active():
@@ -8475,6 +8611,7 @@ class _LineScan:
         elif key == self.target:
             self.injected = True
             self.injection_frame = frame
+            self.proof_expected_at_injection = _scan_secure_proof_expected(frame)
             if self.on_inject is not None:
                 self.on_inject()
             raise self.exception
@@ -8483,41 +8620,206 @@ class _LineScan:
     def run(self, function):
         previous = sys.gettrace()
         monitoring = getattr(sys, "monitoring", None)
-        tool_id = None
-        secure_code = None
         if monitoring is None:
             pytest.skip("證據不足：注入後觀察需要 sys.monitoring（Python 3.12+）")
-        tool_id = next((candidate for candidate in range(6)
-                        if monitoring.get_tool(candidate) is None), None)
+        tool_id = next((candidate for candidate in range(6) if monitoring.get_tool(candidate) is None), None)
         if tool_id is None:
             pytest.skip("證據不足：需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID")
-        secure_code = self.monitor_code or _nested_code(ab_runner.run_ab.__code__, ".secure_output")
-        monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
+        secure_code = self.monitor_code or _nested_code(
+            ab_runner.run_ab.__code__, _SCAN_SEAM_REGISTRY["qualname.secure_output"][1],
+        )
+        proof_offset = (_scan_secure_proof_successor_offset(secure_code)
+                        if self.monitor_code is None else None)
+        heartbeat_code = _scan_monitor_heartbeat_probe.__code__
+        instruction_event = monitoring.events.INSTRUCTION
+        return_event = monitoring.events.PY_RETURN
+        reserved = False
+        tracing = False
+        self.monitoring_tool_id = tool_id
 
-        def observe_secure_return(code, _offset, value):
-            if code is secure_code and value is True:
-                self.secure_proven = True
+        def observe_instruction(code, offset):
+            if code is secure_code and offset == proof_offset:
+                self.proof_statement_observed = True
+                self.proof_observation_count += 1
+
+        def observe_return(code, _offset, _value):
+            if code is secure_code:
+                self.proof_statement_observed = True
                 self.secure_output_returned = True
+                self.proof_observation_count += 1
+            elif code is heartbeat_code:
+                self.monitor_heartbeat_events += 1
 
-        monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
-        monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
+        primary_error = None
+        try:
+            monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
+            reserved = True
+            monitoring.register_callback(tool_id, instruction_event, observe_instruction)
+            monitoring.register_callback(tool_id, return_event, observe_return)
+            monitoring.set_local_events(tool_id, secure_code, instruction_event | return_event)
+            monitoring.set_local_events(tool_id, heartbeat_code, return_event)
+            if self.after_monitor_install is not None:
+                self.after_monitor_install(monitoring, tool_id, instruction_event, return_event)
 
-        def traced():
-            sys.settrace(self._global)
-            try:
-                return function()
-            finally:
+            def traced():
+                nonlocal tracing
+                sys.settrace(self._global)
+                tracing = True
+                try:
+                    return function()
+                finally:
+                    sys.settrace(previous)
+                    tracing = False
+                    self._monitor_heartbeat_probe()
+                    self.monitor_heartbeat_ok = self.monitor_heartbeat_events == 1
+
+            return contextvars.Context().run(traced)
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            if tracing:
                 sys.settrace(previous)
-                monitoring.set_local_events(tool_id, secure_code, 0)
-                monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, None)
-                monitoring.free_tool_id(tool_id)
+            cleanup_error = None
+            if reserved:
+                for code in (secure_code, heartbeat_code):
+                    try:
+                        monitoring.set_local_events(tool_id, code, 0)
+                    except BaseException as exc:
+                        cleanup_error = cleanup_error or exc
+                for event in (instruction_event, return_event):
+                    try:
+                        monitoring.register_callback(tool_id, event, None)
+                    except BaseException as exc:
+                        cleanup_error = cleanup_error or exc
+                try:
+                    monitoring.free_tool_id(tool_id)
+                except BaseException as exc:
+                    cleanup_error = cleanup_error or exc
+            if cleanup_error is not None and primary_error is None:
+                raise cleanup_error
 
-        return contextvars.Context().run(traced)
+    def _monitor_heartbeat_probe(self):
+        _scan_monitor_heartbeat_probe()
+
+
+def _scan_monitor_heartbeat_probe():
+    """每一格結束時執行，確認 monitoring callback 仍有實際交付事件。"""
+    return None
+
+
+def _scan_heartbeat_violations(scan):
+    """心跳沒有收到事件時，不允許以不完整觀察結果判定該格通過。"""
+    return [] if scan.monitor_heartbeat_ok else ["A10:證據不足：監測失效"]
+
+
+@functools.lru_cache(maxsize=8)
+def _scan_secure_proof_successor_offset(code):
+    """以 AST 定位安全條件敘述，再以該敘述對應的儲存指令後一條指令作完成證據。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    secure_name = _SCAN_SEAM_REGISTRY["qualname.secure_output"][1]
+    output_name = _SCAN_SEAM_REGISTRY["local.output_secured"][1]
+    functions = _scan_product_functions(tree)
+    function = functions.get(secure_name)
+    if function is None:
+        raise AssertionError(f"觀察點名稱不存在：{secure_name}")
+    statements = [node for node in ast.walk(function)
+                  if isinstance(node, (ast.Assign, ast.AnnAssign))
+                  and any(isinstance(target, ast.Name) and target.id == output_name
+                          for target in ([node.target] if isinstance(node, ast.AnnAssign) else node.targets))]
+    conditions = [node for node in statements
+                  if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                         and call.func.attr in {"S_ISDIR", "S_ISLNK"} for call in ast.walk(node))]
+    if len(conditions) != 1:
+        raise AssertionError(f"安全條件敘述定位失敗：{output_name}，命中 {len(conditions)} 筆")
+    statement = conditions[0]
+    stores = [index for index, instruction in enumerate(dis.get_instructions(code))
+              if instruction.opname in {"STORE_FAST", "STORE_DEREF"} and instruction.argval == output_name
+              and instruction.positions is not None and instruction.positions.lineno == statement.lineno]
+    if len(stores) != 1:
+        raise AssertionError(f"安全條件 STORE_FAST 定位失敗：{output_name}，命中 {len(stores)} 筆")
+    instructions = list(dis.get_instructions(code))
+    successor = stores[0] + 1
+    if successor >= len(instructions):
+        raise AssertionError(f"安全條件後沒有可觀察指令：{output_name}")
+    return instructions[successor].offset
+
+
+def _scan_secure_proof_expected(frame):
+    """依 AST 敘述位置判斷注入點是否已越過安全條件敘述。"""
+    if frame is None or frame.f_code.co_qualname != _scan_seam_value("qualname.secure_output"):
+        return False
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = _scan_product_functions(tree).get(_scan_seam_value("qualname.secure_output"))
+    if function is None:
+        raise AssertionError(f"觀察點名稱不存在：{_scan_seam_value('qualname.secure_output')}")
+    name = _scan_seam_value("local.output_secured")
+    statements = [node for node in ast.walk(function)
+                  if isinstance(node, (ast.Assign, ast.AnnAssign))
+                  and any(isinstance(target, ast.Name) and target.id == name
+                          for target in ([node.target] if isinstance(node, ast.AnnAssign) else node.targets))
+                  and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                          and call.func.attr in {"S_ISDIR", "S_ISLNK"} for call in ast.walk(node))]
+    if len(statements) != 1:
+        raise AssertionError(f"安全條件敘述定位失敗：{name}，命中 {len(statements)} 筆")
+    return frame.f_lineno > statements[0].end_lineno
 
 
 def _scan_secured_at_injection(scan):
-    """以 trace 觀察安全條件成立，不讀取產品的 output_secured 旗標。"""
+    """只在 AST 指令證據與測試側實體目錄檢查都成立時回報 SECURED。"""
+    proof = scan.proof_statement_observed or scan.secure_output_returned
+    physical = _scan_physical_output_check(scan.output_dir, scan.created_output_identity)
+    scan.physical_output_verified = bool(physical)
+    scan.secure_proven = bool(proof and physical)
     return scan.secure_proven
+
+
+def _scan_finalize_security_samples(flags, scan):
+    """把每個注入時的 lstat 身分，與該注入之後監測到的安全敘述事件配對。"""
+    samples = flags.get("security_samples", [])
+    for sample in samples:
+        proof_seen = sample["proof_at_injection"] or (
+            scan.proof_observation_count > sample["proof_event_count"]
+        )
+        sample["proof_observed"] = proof_seen
+        sample["secured"] = bool(proof_seen and sample["physical_verified"])
+    flags["secured_observed"] = any(sample["secured"] for sample in samples)
+    return flags["secured_observed"]
+
+
+def _scan_physical_output_check(output_dir, created_identity):
+    """注入當下由測試 lstat，核對目錄型別、建立時 inode 與 POSIX 權限。"""
+    if output_dir is None or created_identity is None:
+        return False
+    try:
+        metadata = os.lstat(output_dir)
+    except OSError:
+        return False
+    if (not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)
+            or (metadata.st_dev, metadata.st_ino) != created_identity):
+        return False
+    if os.name == "posix":
+        return metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o700
+    return True
+
+
+def _scan_capture_created_output(monkeypatch, tmp_path, flags):
+    """在 Path.mkdir 建立輸出目錄的依賴邊界後，獨立保存其 inode 身分。"""
+    original = Path.mkdir
+    expected = Path(tmp_path) / "out"
+
+    def mkdir(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if Path(path) == expected and flags.get("created_output_identity") is None:
+            metadata = os.lstat(path)
+            flags["created_output_identity"] = (metadata.st_dev, metadata.st_ino)
+        return result
+
+    flags["expected_output_path"] = expected
+    flags["capture_installed"] = True
+    monkeypatch.setattr(Path, "mkdir", mkdir)
 
 
 def _scan_saved_return_from_frame(point, frame):
@@ -8525,17 +8827,18 @@ def _scan_saved_return_from_frame(point, frame):
     while frame is not None:
         local = frame.f_locals
         if point == "run.output_inventory":
-            outcome = local.get("inventory_outcome")
-            if isinstance(outcome, dict) and "value" in outcome:
+            outcome = local.get(_scan_seam_value("local.inventory_outcome"))
+            if isinstance(outcome, dict) and _scan_seam_value("mapping.value") in outcome:
                 return True
         elif point in {"run.finished_at", "run.finished_at_fallback"}:
-            finished = local.get("finished")
-            key = "primary_value" if point == "run.finished_at" else "fallback_value"
+            finished = local.get(_scan_seam_value("local.finished"))
+            key = (_scan_seam_value("mapping.primary_value") if point == "run.finished_at"
+                   else _scan_seam_value("mapping.fallback_value"))
             if isinstance(finished, dict) and key in finished:
                 return True
         elif point == "side.cleanup":
-            progress = local.get("progress")
-            if progress is not None and getattr(progress, "cleanup_returned", None) is not None:
+            progress = local.get(_scan_seam_value("local.progress"))
+            if progress is not None and getattr(progress, _scan_seam_value("attribute.cleanup_returned"), None) is not None:
                 return True
         frame = frame.f_back
     return False
@@ -8547,23 +8850,42 @@ def _scan_saved_return(scan, point):
 
 
 def _scan_saved_return_violations(scan, captured):
-    """從注入堆疊與 run state 收集全部已保存的 cleanup／列冊違規。"""
+    """從注入堆疊與 run state 收集違規內容、attempt 與預期報告事件。"""
     violations = []
     frame = scan.injection_frame
     while frame is not None:
-        local = frame.f_locals
-        outcome = local.get("inventory_outcome")
-        if isinstance(outcome, dict) and "value" in outcome:
-            value = outcome["value"]
+        outcome = _scan_product_local(frame, "local.inventory_outcome")
+        if isinstance(outcome, dict) and _scan_seam_value("mapping.value") in outcome:
+            value = outcome[_scan_seam_value("mapping.value")]
             if isinstance(value, tuple) and len(value) == 2 and bool(value[1]):
-                violations.append(("run.output_inventory", None, None))
+                violations.append({
+                    "point": "run.output_inventory", "round": None, "side": None,
+                    "attempt": _scan_product_mapping(outcome, "mapping.attempts", 1),
+                    "kind": "value", "verdict": "INFRA_ERROR",
+                    "reason_code": "HARNESS_SUITE_INFRA_ERROR", "content_kind": "inventory",
+                    "content": {"error": bool(value[1]), "files": _scan_freeze(value[0])},
+                })
         frame = frame.f_back
-    state = captured.get("state")
+    state = captured.get(_scan_seam_value("local.state"))
     if state is not None:
-        for (round_number, side_label), progress in state.sides.items():
-            if getattr(progress, "cleanup_returned", None):
-                violations.append(("side.cleanup_result", round_number, side_label))
-    return list(dict.fromkeys(violations))
+        for (round_number, side_label), progress in getattr(state, _scan_seam_value("attribute.sides")).items():
+            returned = getattr(progress, _scan_seam_value("attribute.cleanup_returned"), None)
+            if returned:
+                violations.append({
+                    "point": "side.cleanup_result", "round": round_number, "side": side_label,
+                    "attempt": getattr(progress, _scan_seam_value("attribute.cleanup_attempts"), 1),
+                    "kind": "value", "verdict": "INFRA_ERROR",
+                    "reason_code": "HARNESS_RELEASE_UNCONFIRMED", "content_kind": "cleanup",
+                    "content": _scan_freeze(returned),
+                })
+    unique = []
+    seen = set()
+    for item in violations:
+        marker = _scan_freeze(item)
+        if marker not in seen:
+            seen.add(marker)
+            unique.append(item)
+    return unique
 
 
 def _line_text(lineno):
@@ -8577,32 +8899,44 @@ def _scan_return_redo_requirement(scan):
         return None
     name = frame.f_code.co_qualname
     text = _line_text(frame.f_lineno)
-    if name.endswith(".call_inventory") and text.startswith("ok, value, event = _call_dependency("):
-        outcome = frame.f_locals.get("inventory_outcome", {})
-        if outcome.get("attempts", 0) and not _scan_saved_return(scan, "run.output_inventory"):
+    if name == _scan_seam_value("qualname.call_inventory") and _scan_anchor_near_frame(
+            frame, "anchor.inventory_call"):
+        outcome = _scan_product_local(frame, "local.inventory_outcome") or {}
+        if _scan_product_mapping(outcome, "mapping.attempts", 0) \
+                and not _scan_saved_return(scan, "run.output_inventory"):
             return "run.output_inventory", None, None, 2
-    if name.endswith(".record_finished_at") and text.startswith("ok, value, _event = _call_dependency("):
-        finished = frame.f_locals.get("finished", {})
-        first, last = _code_span(frame.f_code)
-        occurrence = sum(1 for number in range(first, frame.f_lineno + 1)
-                         if number <= last and _line_text(number) == text)
-        if occurrence == 1 and finished.get("primary_attempts", 0) \
+    if name == _scan_seam_value("qualname.record_finished_at"):
+        finished = _scan_product_local(frame, "local.finished") or {}
+        if _scan_anchor_near_frame(frame, "anchor.finished_primary") \
+                and _scan_product_mapping(finished, "mapping.primary_attempts", 0) \
                 and not _scan_saved_return(scan, "run.finished_at"):
             return "run.finished_at", None, None, 2
-        if occurrence == 2 and finished.get("fallback_attempts", 0) \
+        if _scan_anchor_near_frame(frame, "anchor.finished_fallback") \
+                and _scan_product_mapping(finished, "mapping.fallback_attempts", 0) \
                 and not _scan_saved_return(scan, "run.finished_at_fallback"):
             return "run.finished_at_fallback", None, None, 2
-    if name.endswith(".stage_cleanup") and text.startswith("cleanup_ok, cleanup_value = dependency("):
-        progress = frame.f_locals.get("progress")
-        if progress is not None and progress.cleanup_attempts \
+    if name == _scan_seam_value("qualname.stage_cleanup"):
+        progress = _scan_product_local(frame, "local.progress")
+        if progress is not None and getattr(progress, _scan_seam_value("attribute.cleanup_attempts")) \
                 and not _scan_saved_return(scan, "side.cleanup"):
-            return "side.cleanup", progress.round, progress.label, 2
+            return ("side.cleanup", getattr(progress, _scan_seam_value("attribute.round")),
+                    getattr(progress, _scan_seam_value("attribute.label")), 2)
     context = ab_runner._EVENT_CONTEXT.get()
     if context is not None and context[2] in {
         "run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup",
     } and context[3] < 2 and not _scan_saved_return(scan, context[2]):
         return context[2], context[0], context[1], context[3] + 1
     return None
+
+
+def _scan_anchor_near_frame(frame, registry_key):
+    """只用登錄的唯一文字錨點辨認目前外層依賴呼叫。"""
+    kind, anchor, owner = _SCAN_SEAM_REGISTRY[registry_key]
+    if kind != "text_anchor" or frame.f_code.co_qualname != owner:
+        return False
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8").splitlines()
+    start = frame.f_lineno - 1
+    return anchor in "\n".join(source[start:min(start + 10, len(source))])
 
 
 def _line_locator(qualname, lineno, span):
@@ -8614,14 +8948,19 @@ def _line_locator(qualname, lineno, span):
 
 
 def _capture_events_with_objects(monkeypatch):
-    """包裝 emit：在呼叫前記下 (預定 seq, 接點, kind, 例外物件, 來源鍵)。事後以事件本身核對該 seq 確實是這筆
-    （接點與 kind 相符），舊版與新版的 journal 都能用。"""
+    """在 journal 的 append 提交點保存事件 identity 與完整來源鍵。"""
     calls = []
     original = ab_runner._EventJournal.emit
 
+    class CapturedEvents(list):
+        def append(self, event):
+            super().append(event)
+            calls.append((event, event.get("point"), event.get("kind"),
+                          event.get("_exception"), event.get("_source_key")))
+
     def emit(journal, point, *args, **kwargs):
-        calls.append((len(journal.events) + 1, point, kwargs.get("kind"), kwargs.get("exception"),
-                      kwargs.get("source_key")))
+        if not isinstance(journal.events, CapturedEvents):
+            journal.events = CapturedEvents(journal.events)
         return original(journal, point, *args, **kwargs)
 
     monkeypatch.setattr(ab_runner._EventJournal, "emit", emit)
@@ -8629,12 +8968,13 @@ def _capture_events_with_objects(monkeypatch):
 
 
 def _committed(calls, events):
-    by_seq = {event["seq"]: event for event in events}
     committed = {}
-    for seq, point, kind, exception, source_key in calls:
-        event = by_seq.get(seq)
-        if event is not None and event["point"] == point and event["kind"] == kind:
-            committed[seq] = (event, exception, source_key)
+    for event, point, kind, exception, source_key in calls:
+        if not any(stored is event for stored in events):
+            continue
+        if (event.get("point") == point and event.get("kind") == kind
+                and event.get("_source_key") == source_key):
+            committed[id(event)] = (event, exception, source_key)
     return committed
 
 
@@ -8649,6 +8989,132 @@ def _source_event_counts(calls, events):
         if key is not None and event["verdict"] == "FAIL" and event["kind"] in {"finding", "finding_backfill"}:
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+_REPORT_REQUIRED_TYPES = {
+    "schema_version": int, "events": list, "decision": dict, "ab_manifest_sha256": str,
+    "run_id": str, "layer": str, "platform": str, "stage": str, "contract_revision": str,
+    "case_list_sha256": str, "case_lock_sha256": str, "required_cases_sha256": str,
+    "required_case_set": str, "case_ids": list, "stage3_context": (dict, type(None)),
+    "files": list, "tools": list, "tool_revision": (str, type(None)),
+    "tools_stage3_tree_sha256": (str, type(None)), "dut": dict, "authorization": dict,
+    "endpoint": (str, type(None)), "host": dict, "harness_identity": dict,
+    "not_before": (int, type(None)), "sides": list, "rounds": list,
+    "product_failures": list, "baseline_failures": list, "unverified_failures": list,
+    "safety_violations": list, "safety_findings": list, "verdict": str,
+    "reason_code": (str, type(None)), "started_at": str, "finished_at": str, "notes": list,
+}
+_REPORT_EVENT_REQUIRED_TYPES = {
+    "seq": int, "kind": str, "point": str, "round": (int, type(None)), "side": (str, type(None)),
+    "attempt": int, "verdict": (str, type(None)), "reason_code": (str, type(None)), "stop": str,
+    "cause_seq": (int, type(None)), "exception_type": (str, type(None)),
+}
+
+
+def _scan_report_sample(**overrides):
+    """建立符合現有產品報告欄位型別的最小樣本，再由個別測試注入單一缺陷。"""
+    report = {}
+    for name, expected in _REPORT_REQUIRED_TYPES.items():
+        options = expected if isinstance(expected, tuple) else (expected,)
+        if type(None) in options:
+            report[name] = None
+        elif list in options:
+            report[name] = []
+        elif dict in options:
+            report[name] = {}
+        elif str in options:
+            report[name] = ""
+        elif int in options:
+            report[name] = 2 if name == "schema_version" else 1
+        else:
+            raise AssertionError(f"報告樣本沒有型別工廠：{name} {expected!r}")
+    report.update({"schema_version": 2, "verdict": "ABORTED", **overrides})
+    return report
+
+
+def _scan_report_event(point, *, kind="value", attempt=1, verdict="INFRA_ERROR", **overrides):
+    event = {
+        "seq": 1, "kind": kind, "point": point, "round": None, "side": None,
+        "attempt": attempt, "verdict": verdict, "reason_code": "HARNESS_SUITE_INFRA_ERROR",
+        "stop": "none", "cause_seq": None, "exception_type": None,
+    }
+    event.update(overrides)
+    return event
+
+
+def _scan_report_completeness(report):
+    """依產品 _build_report 與現有 v2 報告測試核對必要欄位、值域及型別。"""
+    if not isinstance(report, dict):
+        return False
+    for name, expected in _REPORT_REQUIRED_TYPES.items():
+        if name not in report or not isinstance(report[name], expected):
+            return False
+    if isinstance(report["schema_version"], bool) or report["schema_version"] != 2:
+        return False
+    if report["verdict"] not in ab_runner.VERDICT_PRECEDENCE:
+        return False
+    for key in ("events", "files", "tools", "sides", "rounds", "product_failures", "baseline_failures",
+                "unverified_failures", "safety_violations", "safety_findings", "notes", "case_ids"):
+        if not isinstance(report[key], list):
+            return False
+    for event in report["events"]:
+        if not isinstance(event, dict):
+            return False
+        for name, expected in _REPORT_EVENT_REQUIRED_TYPES.items():
+            if name not in event or not isinstance(event[name], expected):
+                return False
+        if isinstance(event["seq"], bool) or event["seq"] < 1:
+            return False
+        if isinstance(event["attempt"], bool) or event["attempt"] < 1:
+            return False
+        if event["verdict"] is not None and event["verdict"] not in ab_runner.VERDICT_PRECEDENCE:
+            return False
+        allowed_event_keys = set(_REPORT_EVENT_REQUIRED_TYPES) | {"exit_code"}
+        if set(event) - allowed_event_keys:
+            return False
+        if "exit_code" in event and (event["exception_type"] != "SystemExit"
+                                     or event["exit_code"] is not None and type(event["exit_code"]) is not int):
+            return False
+    return True
+
+
+def _scan_report_projection_matches(event, report_events):
+    rows = [row for row in report_events if row.get("seq") == event.get("seq")]
+    if len(rows) != 1:
+        return False
+    public_fields = set(_REPORT_EVENT_REQUIRED_TYPES) | {"exit_code"}
+    return all(rows[0].get(key) == value for key, value in event.items() if key in public_fields)
+
+
+def _scan_saved_violation_matches(saved, report):
+    """保存違規須對上正確 attempt、value 事件及報告中的實際內容。"""
+    events = report.get("events") if isinstance(report, dict) else None
+    if not isinstance(events, list):
+        return False
+    candidates = [
+        event for event in events
+        if isinstance(event, dict)
+        and event.get("point") == saved["point"]
+        and event.get("round") == saved["round"]
+        and event.get("side") == saved["side"]
+        and event.get("attempt") == saved["attempt"]
+        and event.get("kind") == saved["kind"]
+        and event.get("verdict") == saved["verdict"]
+        and event.get("reason_code") == saved["reason_code"]
+    ]
+    if len(candidates) != 1:
+        return False
+    if saved["content_kind"] == "inventory":
+        return _scan_freeze(report.get("files")) == saved["content"]["files"]
+    if saved["content_kind"] == "cleanup":
+        sides = report.get("sides")
+        if not isinstance(sides, list):
+            return False
+        rows = [row for row in sides if isinstance(row, dict)
+                and row.get("round") == saved["round"] and row.get("label") == saved["side"]]
+        return (len(rows) == 1
+                and _scan_freeze(rows[0].get("cleanup_violations")) == saved["content"])
+    return False
 
 
 # ---- 整條路徑的逐行注入掃描（2026-12-03 第 12 輪追加，OD-112） ------------------------------------------
@@ -8669,21 +9135,34 @@ def _scan_flag_after_return(monkeypatch, module, name, flags, predicate):
 
 def _scan_install_fail_flags(monkeypatch, flags, captured):
     def side_verified(label, round_number):
-        state = captured.get("state")
-        progress = state.sides.get((round_number, label)) if state is not None else None
-        return progress is not None and progress.identity_verified
+        state = captured.get(_scan_seam_value("local.state"))
+        sides = getattr(state, _scan_seam_value("attribute.sides"), {}) if state is not None else {}
+        progress = sides.get((round_number, label))
+        return (progress is not None
+                and getattr(progress, _scan_seam_value("attribute.identity_verified"), False))
+
+    def active_round(kwargs):
+        context = ab_runner._EVENT_CONTEXT.get()
+        return kwargs.get("round") if kwargs.get("round") is not None else (context[0] if context else None)
 
     def side_findings(_args, kwargs, value):
         label = str(kwargs.get("side", "")).upper()
-        return (label == "B" and side_verified("B", kwargs.get("round"))
-                and bool(value.get("failures") or value.get("safety_violations")))
+        round_number = active_round(kwargs)
+        verified = side_verified(label, round_number)
+        return (verified and bool(value.get("safety_violations"))
+                or label == "B" and verified and bool(value.get("failures")))
 
-    def diff_safety(_args, _kwargs, value):
-        return (isinstance(value, dict) and bool(value.get("safety_violations"))
-                and side_verified("A", 1) and side_verified("B", 1))
+    def diff_safety(_args, kwargs, value):
+        round_number = active_round(kwargs)
+        return (isinstance(value, dict) and bool(value.get("safety_violations")) and round_number is not None
+                and side_verified("A", round_number) and side_verified("B", round_number))
 
-    def t7_rows(_args, _kwargs, value):
-        return bool(value) and side_verified("A", 1) and side_verified("B", 1)
+    def t7_rows(_args, kwargs, value):
+        round_number = active_round(kwargs)
+        if not value or round_number is None:
+            return False
+        return any(isinstance(row, dict) and row.get("side") in {"a", "b"}
+                   and side_verified(row["side"].upper(), round_number) for row in value)
 
     _scan_flag_after_return(monkeypatch, ab_diff, "collect_side_findings", flags, side_findings)
     _scan_flag_after_return(monkeypatch, ab_diff, "diff_l15", flags, diff_safety)
@@ -8955,12 +9434,17 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
 
     flags = {"verified_fail": False, "renamed": False, "instances": [], "cleaned": [],
              "dependency_calls": [], "dependency_interrupts": [], "report_attempts": set(),
-             "return_redos": [], "return_attempts": [], "saved_return_violations": []}
+             "report_attempt_results": {}, "successful_replacements": [],
+             "return_redos": [], "return_attempts": [], "saved_return_violations": [],
+             "capture_installed": False, "state_capture_installed": False,
+             "dependency_capture_installed": False, "created_output_identity": None}
     env = (_SCAN_SCENARIOS.get(scenario) or _HSCAN_SCENARIOS[scenario])(tmp_path, monkeypatch)
     if hasattr(env, "_r16_saved_return_calls"):
         flags["saved_return_calls"] = env._r16_saved_return_calls
     flags["release_poll_limit"] = math.ceil(env.m.release.timeout_s / env.m.release.poll_s) + 1
     captured = _capture_run_state(monkeypatch)
+    flags["state_capture_installed"] = True
+    _scan_capture_created_output(monkeypatch, tmp_path, flags)
     modules = {
         "ab_diff": ab_diff, "ab_manifest": ab_manifest, "ab_verdict": ab_verdict,
         "dut_state": dut_state, "jsonio": jsonio, "reason_codes": reason_codes,
@@ -9164,12 +9648,37 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_instance)
     _scan_install_fail_flags(monkeypatch, flags, captured)
     original_write = jsonio.atomic_write_text
+    original_replace = jsonio.os.replace
+    flags["original_replace"] = original_replace
+
+    def replace(source, target):
+        result = original_replace(source, target)
+        if Path(target) == flags["expected_output_path"] / "ab-report.json":
+            context = ab_runner._EVENT_CONTEXT.get()
+            attempt = context[3] if context is not None else None
+            flags["successful_replacements"].append(attempt)
+            flags["replace_succeeded"] = True
+            hook = flags.get("replace_hook")
+            if hook is not None:
+                hook(source, target)
+        return result
+
+    monkeypatch.setattr(jsonio.os, "replace", replace)
 
     def write(target, content, *args, **kwargs):
         context = ab_runner._EVENT_CONTEXT.get()
-        if context is not None and context[2] == "run.report_atomic_write":
+        report_attempt = (context[3] if context is not None
+                          and context[2] == "run.report_atomic_write" else None)
+        if report_attempt is not None:
             flags["dependency_calls"].append(("run.report_atomic_write", context[0], context[1], context[3]))
-        result = original_write(target, content, *args, **kwargs)
+        try:
+            result = original_write(target, content, *args, **kwargs)
+        except BaseException:
+            if report_attempt is not None:
+                flags["report_attempt_results"][report_attempt] = False
+            raise
+        if report_attempt is not None:
+            flags["report_attempt_results"][report_attempt] = True
         if Path(target).name == "ab-report.json":
             flags["renamed"] = True
         return result
@@ -9206,6 +9715,7 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
 
     monkeypatch.setattr(ab_runner, "AbRunResult", result_projection)
     calls = _capture_events_with_objects(monkeypatch)
+    flags["dependency_capture_installed"] = True
     return env, flags, calls, captured
 
 
@@ -9234,10 +9744,13 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     if path.exists():
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
-            report["verdict"]
         except Exception:  # noqa: BLE001 - 不完整即違反第 5 條
             violations.append("5:報告不完整")
             report = None
+        else:
+            if not _scan_report_completeness(report):
+                violations.append("5:報告欄位、值域或型別不完整")
+                report = None
     if flags.get("fail_at_injection"):
         if report is not None and report["verdict"] != "FAIL":
             violations.append("3:已核實 FAIL 在報告中不是 FAIL")
@@ -9245,16 +9758,43 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
             violations.append("3:已核實 FAIL 在回傳值中不是 FAIL")
     if report is None and "raised" not in outcome:
         violations.append("3:沒有報告卻沒有拋出例外")
+    if flags.get("secure_proof_expected_at_injection") and not flags.get("proof_observed_at_injection"):
+        violations.append("A09:證據不足：安全條件敘述未觀察")
+    if flags.get("secure_proof_expected_at_injection") and flags.get("proof_observed_at_injection") \
+            and not flags.get("physical_output_verified_at_injection"):
+        violations.append("A09:證據不足：實體輸出檢查未通過")
     cleaned = flags.get("cleaned", [])
     if any(id(instance) not in cleaned for instance in flags.get("instances", [])):
         violations.append("7:instance 沒有呼叫 cleanup")
-    events = captured["state"].journal.events if "state" in captured else []
+    state_key = _scan_seam_value("local.state")
+    state_expected = bool(flags.get("state_expected_at_injection"))
+    captured_state = captured.get(state_key)
+    journal = getattr(captured_state, _scan_seam_value("attribute.journal"), None) \
+        if captured_state is not None else None
+    event_rows = getattr(journal, "events", None) if journal is not None else None
+    dependency_rows = flags.get("dependency_calls")
+    if state_expected and (not flags.get("state_capture_installed") or captured_state is None
+                           or journal is None or not isinstance(event_rows, list)
+                           or not flags.get("dependency_capture_installed")
+                           or not isinstance(dependency_rows, list)):
+        violations.append("A18:證據不足：state、journal 或依賴呼叫紀錄缺失")
+    events = event_rows if isinstance(event_rows, list) else []
+    committed = _committed(calls, events)
     if any(count > 1 for count in _source_event_counts(calls, events).values()):
         violations.append("4:同一來源重複 FAIL 事件")
+    if report is not None:
+        for event, _exception, source_key in committed.values():
+            if (source_key is not None and event.get("verdict") == "FAIL"
+                    and event.get("kind") in {"finding", "finding_backfill"}
+                    and not _scan_report_projection_matches(event, report["events"])):
+                violations.append("4:已提交來源事件與報告事件不一致")
+                break
     if report is not None and report["verdict"] == "PASS" and not flags.get("renamed_at_injection"):
         violations.append("6:rename 前的中斷留下 PASS 報告")
-    if ((flags.get("secured_at_injection") or flags.get("secured_observed")) and report is None
-            and len(flags.get("report_attempts", ())) < 2):
+    attempts = flags.get("report_attempt_results")
+    both_writes_failed = (isinstance(attempts, dict) and attempts.get(1) is False and attempts.get(2) is False)
+    if ((flags.get("secured_at_injection") or flags.get("secured_observed"))
+            and report is None and not both_writes_failed):
         violations.append("8:SECURED 後未嘗試報告")
     for point, round_number, side_label, attempt in flags.get("return_redos", ()):
         if not any(event.get("point") == point and event.get("round") == round_number
@@ -9270,14 +9810,9 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
                     if row[:3] == (point, round_number, side_label)]
         if attempts.count(attempt + 1) != 1:
             violations.append(f"9:未補做 {point} attempt={attempt + 1}")
-    for point, round_number, side_label in flags.get("saved_return_violations", ()):
-        candidates = [] if report is None else [
-            event for event in report.get("events", ())
-            if event.get("point") == point and event.get("round") == round_number
-            and event.get("side") == side_label and event.get("verdict") == "INFRA_ERROR"
-        ]
-        if not candidates:
-            violations.append(f"10:已保存的 {point} 違規未保留")
+    for saved in flags.get("saved_return_violations", ()):
+        if report is None or not _scan_saved_violation_matches(saved, report):
+            violations.append(f"10:已保存的 {saved['point']} 違規未保留")
     over_limits = _dependency_limit_violations(flags)
     if over_limits:
         violations.extend(f"9:{point} 呼叫 {count} 次，上限 {limit} 次"
@@ -9329,36 +9864,98 @@ def _dependency_limit_violations(flags):
 def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
     with monkeypatch.context() as patch:
         env, _flags, _calls, _captured = _scan_prepare(tmp_path, patch, scenario)
-        scan = _LineScan(accept=accept)
+        scan = _LineScan(accept=accept, output_dir=tmp_path / "out")
+        expected_exit = {
+            **dict.fromkeys(_SCAN_SCENARIOS, "return"),
+            **dict.fromkeys(_HSCAN_SCENARIOS, "return"),
+            "unsafe-out-dir": HarnessError,
+        }.get(scenario)
+        if expected_exit is None:
+            raise AssertionError(f"記錄情境未宣告預期出口：{scenario}")
+        scan.record_complete = False
         try:
             scan.run(lambda: _run(tmp_path, env))
         except pytest.skip.Exception:
             raise
-        except BaseException:  # noqa: BLE001 - 情境本身的出口不影響路徑記錄
-            pass
+        except BaseException as exc:  # noqa: BLE001 - 非預期出口（含測試自身錯誤）直接使記錄失敗
+            if expected_exit == "return" or not isinstance(expected_exit, type) or not isinstance(exc, expected_exit):
+                raise
+            scan.record_exit = "raise"
+        else:
+            if expected_exit != "return":
+                raise AssertionError(f"記錄情境 {scenario} 預期拋出 {expected_exit.__name__}，卻正常返回")
+            scan.record_exit = "return"
+        heartbeat = _scan_heartbeat_violations(scan)
+        if heartbeat:
+            raise AssertionError("證據不足：監測失效（記錄階段心跳未收到）")
+        scan.record_complete = True
+        if not scan.record_complete:
+            raise AssertionError(f"記錄情境 {scenario} 未完成")
     return scan
 
 
-def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None, accept=None):
+def _scan_capture_injection_facts(flags, scan, captured):
+    """每次注入都更新已核實事實；只累積，不保存第一次的舊旗標。"""
+    scan.created_output_identity = flags.get("created_output_identity")
+    flags["fail_at_injection"] = flags.get("fail_at_injection", False) or bool(flags["verified_fail"])
+    flags["renamed_at_injection"] = flags.get("renamed_at_injection", False) or bool(
+        flags.get("replace_succeeded"),
+    )
+    secured_at_injection = _scan_secured_at_injection(scan)
+    flags["secured_at_injection"] = flags.get("secured_at_injection", False) or secured_at_injection
+    flags.setdefault("security_samples", []).append({
+        "proof_at_injection": scan.proof_statement_observed or scan.secure_output_returned,
+        "proof_event_count": getattr(scan, "proof_observation_count", 0),
+        "physical_verified": scan.physical_output_verified,
+    })
+    flags["secure_proof_expected_at_injection"] = flags.get("secure_proof_expected_at_injection", False) \
+        or scan.proof_expected_at_injection
+    flags["proof_observed_at_injection"] = flags.get("proof_observed_at_injection", False) \
+        or scan.proof_statement_observed or scan.secure_output_returned
+    flags["physical_output_verified_at_injection"] = flags.get("physical_output_verified_at_injection", False) \
+        or scan.physical_output_verified
+    flags["state_expected_at_injection"] = flags.get("state_expected_at_injection", False) or (
+        _scan_state_exists_at_injection(scan)
+    )
+    for saved_violation in _scan_saved_return_violations(scan, captured):
+        if saved_violation not in flags["saved_return_violations"]:
+            flags["saved_return_violations"].append(saved_violation)
+    redo = _scan_return_redo_requirement(scan)
+    if redo is not None and redo not in flags["return_redos"]:
+        flags["return_redos"].append(redo)
+    context = ab_runner._EVENT_CONTEXT.get()
+    if context is not None and context[2] == "run.report_backfill":
+        flags["report_attempts"].add(context[3])
+        flags["report_attempt_results"].setdefault(context[3], False)
+    if context is not None and context[2] in {
+        "run.report_backfill", "run.report_build", "run.report_dumps",
+        "run.result_projection", "run.report_atomic_write", "run.result_reduce_fallback",
+    }:
+        flags["report_attempts"].add(context[3])
+        flags["report_attempt_results"].setdefault(context[3], False)
+
+
+def _scan_state_exists_at_injection(scan):
+    frame = scan.injection_frame
+    while frame is not None:
+        if frame.f_code.co_qualname == _scan_seam_value("qualname.run_ab"):
+            state_name = _scan_seam_value("local.state")
+            return state_name in frame.f_locals and frame.f_locals[state_name] is not None
+        frame = frame.f_back
+    return False
+
+
+def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None, before_run=None, accept=None):
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
-        scan = _LineScan(key, exception, accept=accept)
+        scan = _LineScan(key, exception, accept=accept, output_dir=tmp_path / "out")
 
         def on_inject():
-            flags.setdefault("fail_at_injection", flags["verified_fail"])
-            flags.setdefault("renamed_at_injection", flags["renamed"])
-            flags.setdefault("secured_at_injection", _scan_secured_at_injection(scan))
-            for saved_violation in _scan_saved_return_violations(scan, captured):
-                if saved_violation not in flags["saved_return_violations"]:
-                    flags["saved_return_violations"].append(saved_violation)
-            redo = _scan_return_redo_requirement(scan)
-            if redo is not None and redo not in flags["return_redos"]:
-                flags["return_redos"].append(redo)
-            context = ab_runner._EVENT_CONTEXT.get()
-            if context is not None and context[2] == "run.report_backfill":
-                flags["report_attempts"].add(context[3])
+            _scan_capture_injection_facts(flags, scan, captured)
 
         scan.on_inject = on_inject
+        if before_run is not None:
+            before_run(flags, scan, captured)
         outcome = {}
         try:
             outcome["result"] = scan.run(lambda: _run(tmp_path, env))
@@ -9367,7 +9964,14 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judg
         except BaseException as exc:  # noqa: BLE001 - 掃描要檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
-        flags["secured_observed"] = scan.secure_proven
+        flags["monitor_heartbeat_ok"] = scan.monitor_heartbeat_ok
+        flags["created_output_identity"] = scan.created_output_identity = flags.get("created_output_identity")
+        flags["output_dir"] = scan.output_dir
+        _scan_finalize_security_samples(flags, scan)
+        flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        heartbeat = _scan_heartbeat_violations(scan)
+        if heartbeat:
+            return heartbeat
         if not scan.injected:
             return ["0:未注入（執行路徑與記錄不同）"]
         if before_judge is not None:
@@ -9406,11 +10010,14 @@ def _scan_cells(scan, *, sample=None, seed="1203"):
 def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, scan):
     """逐鍵注入；回傳未被排除的違反與被排除（已知限制或待裁決）的違反。"""
     violations, excluded = [], []
+    injected_count = 0
     for index, key in enumerate(keys):
         cell = tmp_path / f"c{index}"
         cell.mkdir(parents=True)
         found = _scan_inject(cell, monkeypatch, scenario, key, exception_factory())
         shutil.rmtree(cell, ignore_errors=True)
+        if not any(item.startswith("0:") for item in found):
+            injected_count += 1
         if not found:
             continue
         qualname, lineno, scope = key
@@ -9419,7 +10026,16 @@ def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, sc
             excluded.append(entry)
         else:
             violations.append(entry)
-    return violations, excluded
+    return violations, excluded, injected_count
+
+
+def _scan_full_scan_evidence(k_keys, s_keys, k_injected, s_injected):
+    """全量分母必須有 K、S 鍵，且實際注入數與兩個分母相符。"""
+    if not k_keys or not s_keys:
+        return ["A29:證據不足：全量 K／S 鍵集必須非空"]
+    if k_injected != len(k_keys) or s_injected != len(s_keys):
+        return [f"A29:證據不足：全量注入格數不符 K={k_injected}/{len(k_keys)} S={s_injected}/{len(s_keys)}"]
+    return []
 
 
 # 固定子集：每個情境以固定種子抽 K 14 格、S 2 格（整檔增加約 30 秒內）。全量另有一格，見下方。
@@ -9455,10 +10071,10 @@ def test_r12_scan_whole_path_fixed_subset(tmp_path, monkeypatch, scenario):
         assert len(second_backfill) == 1, second_backfill
         k_keys[-1] = second_backfill[0]
     s_keys = _scan_cells(scan, sample=_SCAN_FIXED_S, seed=f"{scenario}-s-1203")
-    violations, _excluded = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, k_keys,
-                                            lambda: KeyboardInterrupt("scan K"), scan)
-    s_violations, _s_excluded = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
-                                                lambda: SystemExit(7), scan)
+    violations, _excluded, _k_injected = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, k_keys,
+                                                          lambda: KeyboardInterrupt("scan K"), scan)
+    s_violations, _s_excluded, _s_injected = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
+                                                              lambda: SystemExit(7), scan)
     assert violations + s_violations == []
 
 
@@ -9478,10 +10094,10 @@ def test_r12_scan_whole_path_full(tmp_path, monkeypatch, scenario):
     keys = _scan_cells(scan)
     s_keys = _scan_cells(scan, sample=max(1, len(keys) // 5), seed=f"{scenario}-full-s-1203")
     started = time.perf_counter()
-    violations, excluded = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, keys,
-                                           lambda: KeyboardInterrupt("scan K"), scan)
-    s_violations, s_excluded = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
-                                               lambda: SystemExit(7), scan)
+    violations, excluded, k_injected = _scan_run_cells(tmp_path / "k", monkeypatch, scenario, keys,
+                                                       lambda: KeyboardInterrupt("scan K"), scan)
+    s_violations, s_excluded, s_injected = _scan_run_cells(tmp_path / "s", monkeypatch, scenario, s_keys,
+                                                            lambda: SystemExit(7), scan)
     elapsed = time.perf_counter() - started
     summary = {"scenario": scenario, "k_cells": len(keys), "s_cells": len(s_keys), "seconds": round(elapsed, 1),
                "excluded": len(excluded) + len(s_excluded),
@@ -9490,6 +10106,8 @@ def test_r12_scan_whole_path_full(tmp_path, monkeypatch, scenario):
     if out:
         with open(out, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(summary, ensure_ascii=False) + "\n")
+    assert _scan_full_scan_evidence(keys, s_keys, k_injected, s_injected) == []
+    assert violations + s_violations == [], summary
     assert violations + s_violations == []
 
 
@@ -10658,8 +11276,8 @@ class _DoubleScan(_LineScan):
     """第一個中斷 K 在 key_k（含 scope 的單注入鍵）注入；K 被 handler H 的第一個敘述登記之後，記錄（或在 key_s
     注入 S）H 本體內、以及 H 呼叫的 ab_runner 函式內執行的行，直到 K 離開 H（H 的 frame 跑出本體範圍或返回）。"""
 
-    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None):
-        super().__init__(key_k, k_exc)
+    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None, output_dir=None):
+        super().__init__(key_k, k_exc, output_dir=output_dir)
         self.handler = handler
         self.key_s, self.s_exc = key_s, s_exc
         self.window_keys = []
@@ -10684,12 +11302,6 @@ class _DoubleScan(_LineScan):
         return record
 
     def _local(self, frame, event, arg):
-        if frame.f_code.co_qualname == "run_ab.<locals>.secure_output":
-            if event == "line" and frame.f_locals.get("safe") is True:
-                self.secure_proven = True
-            elif event == "return" and frame.f_locals.get("safe") is True:
-                self.secure_proven = True
-                self.secure_output_returned = True
         if self.phase != "window":
             return super()._local(frame, event, arg)
         if frame is self.hframe and event == "return":
@@ -10721,18 +11333,12 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         k_exc = KeyboardInterrupt("handler scan K")
-        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11))
+        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11),
+                           output_dir=tmp_path / "out")
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
 
         def on_inject():
-            flags.setdefault("fail_at_injection", flags["verified_fail"])
-            flags.setdefault("renamed_at_injection", flags["renamed"])
-            for saved_violation in _scan_saved_return_violations(scan, captured):
-                if saved_violation not in flags["saved_return_violations"]:
-                    flags["saved_return_violations"].append(saved_violation)
-            redo = _scan_return_redo_requirement(scan)
-            if redo is not None and redo not in flags["return_redos"]:
-                flags["return_redos"].append(redo)
+            _scan_capture_injection_facts(flags, scan, captured)
 
         scan.on_inject = on_inject
         outcome = {}
@@ -10743,7 +11349,14 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
-        flags["secured_observed"] = scan.secure_proven
+        flags["monitor_heartbeat_ok"] = scan.monitor_heartbeat_ok
+        flags["created_output_identity"] = scan.created_output_identity = flags.get("created_output_identity")
+        flags["output_dir"] = scan.output_dir
+        _scan_finalize_security_samples(flags, scan)
+        flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        heartbeat = _scan_heartbeat_violations(scan)
+        if heartbeat:
+            return scan, heartbeat
         if key_s is not None and not scan.injected_s:
             return scan, ["0:S 未注入"]
         if before_judge is not None:
@@ -11147,20 +11760,25 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
         outcome["raised"] = SystemExit(7)
     elif invariant == 3:
         flags["fail_at_injection"] = True
-        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "INFRA_ERROR"}), encoding="utf-8")
+        (out_dir / "ab-report.json").write_text(
+            json.dumps(_scan_report_sample(verdict="INFRA_ERROR")), encoding="utf-8",
+        )
     elif invariant == 4:
         key = ("safety", "token", 1, "r1-B/report")
         events = [
             {"seq": 1, "point": "p", "kind": "finding", "verdict": "FAIL", "_source_key": key},
             {"seq": 2, "point": "p", "kind": "finding_backfill", "verdict": "FAIL", "_source_key": key},
         ]
-        calls = [(1, "p", "finding", None, key), (2, "p", "finding_backfill", None, key)]
+        calls = [(events[0], "p", "finding", None, key),
+                 (events[1], "p", "finding_backfill", None, key)]
         captured["state"] = SimpleNamespace(journal=SimpleNamespace(events=events))
     elif invariant == 5:
         (out_dir / "ab-report.json").write_text("{incomplete", encoding="utf-8")
     elif invariant == 6:
         flags["renamed_at_injection"] = False
-        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+        (out_dir / "ab-report.json").write_text(
+            json.dumps(_scan_report_sample(verdict="PASS")), encoding="utf-8",
+        )
     elif invariant == 7:
         flags["instances"] = [object()]
     elif invariant == 8:
@@ -11170,9 +11788,14 @@ def test_r13_07_scan_violations_is_sensitive_to_each_invariant(tmp_path, invaria
         flags["dependency_calls"] = [("run.output_inventory", None, None, 1),
                                      ("run.output_inventory", None, None, 1)]
     elif invariant == 10:
-        flags["saved_return_violations"] = [("run.output_inventory", None, None)]
-        (out_dir / "ab-report.json").write_text(json.dumps({"verdict": "ABORTED", "events": []}),
-                                                encoding="utf-8")
+        flags["saved_return_violations"] = [{
+            "point": "run.output_inventory", "round": None, "side": None, "attempt": 1,
+            "kind": "value", "verdict": "INFRA_ERROR", "reason_code": "HARNESS_SUITE_INFRA_ERROR",
+            "content_kind": "inventory", "content": {"files": ()},
+        }]
+        (out_dir / "ab-report.json").write_text(
+            json.dumps(_scan_report_sample(events=[])), encoding="utf-8",
+        )
     violations = _scan_violations(outcome, injected, flags, calls, captured, out_dir)
     assert any(item.startswith(f"{invariant}:") for item in violations), violations
 
@@ -12412,13 +13035,17 @@ def test_r16_05_monitoring_observes_proof_after_last_injection(tmp_path):
     target_lineno = next(number for number in range(secure_probe.__code__.co_firstlineno,
                                                      secure_probe.__code__.co_firstlineno + len(source_lines))
                          if linecache.getline(secure_probe.__code__.co_filename, number).strip() == marker)
+    evidence_dir = tmp_path / "proof-dir"
+    evidence_dir.mkdir(mode=0o700)
+    metadata = os.lstat(evidence_dir)
     scan = _LineScan((secure_probe.__code__.co_qualname, target_lineno, None), first,
-                     with_scope=False, monitor_code=secure_probe.__code__)
+                     with_scope=False, monitor_code=secure_probe.__code__, output_dir=evidence_dir)
+    scan.created_output_identity = (metadata.st_dev, metadata.st_ino)
     assert scan.secure_proven is False
     assert scan.run(secure_probe) is True
     assert scan.injected and scan.injected_s
     assert observations == [("K", False), ("S", False)], observations
-    assert scan.secure_proven is True
+    assert _scan_secured_at_injection(scan) is True
 
 
 @_settrace_only
@@ -12468,7 +13095,8 @@ def test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt(tmp_pat
     test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt 證明（只在 POSIX 有該路徑）。
     """
     target = tmp_path / "lstat-target"
-    target.mkdir()
+    target.mkdir(mode=0o700)
+    metadata = os.lstat(target)
     injected = KeyboardInterrupt("R16 between lstat calls")
     caught = []
 
@@ -12489,11 +13117,12 @@ def test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt(tmp_pat
                                                      secure_output_probe.__code__.co_firstlineno + len(source_lines))
                          if linecache.getline(secure_output_probe.__code__.co_filename, number).strip() == marker)
     scan = _LineScan((secure_output_probe.__code__.co_qualname, target_lineno, None), injected,
-                     with_scope=False, monitor_code=secure_output_probe.__code__)
+                     with_scope=False, monitor_code=secure_output_probe.__code__, output_dir=target)
+    scan.created_output_identity = (metadata.st_dev, metadata.st_ino)
     assert scan.secure_proven is False
     assert scan.run(secure_output_probe) is True
     assert scan.injected and caught == [injected]
-    assert scan.secure_proven is True
+    assert _scan_secured_at_injection(scan) is True
     assert scan.secure_output_returned is True
 
 
@@ -12531,31 +13160,40 @@ def test_r15_02_double_scan_keeps_independent_security_observer_after_last_injec
 
 
 @_monitoring_only
-def test_r15_02_monitoring_observer_captures_secure_output_return(tmp_path):
+def test_r15_02_monitoring_observer_captures_secure_output_return(tmp_path, monkeypatch):
     """PY_RETURN 是與 settrace 獨立的安全證明觀察事件。"""
     env = _env(tmp_path)
-    scan = _LineScan()
+    flags = {}
+    _scan_capture_created_output(monkeypatch, tmp_path, flags)
+    scan = _LineScan(output_dir=tmp_path / "out")
     scan.run(lambda: _run(tmp_path, env))
+    scan.created_output_identity = flags["created_output_identity"]
+    assert _scan_secured_at_injection(scan) is True
     assert scan.secure_proven
 
 
 def test_r17_01_i10_reports_each_missing_saved_violation(tmp_path):
     """I10 必須逐筆核對報告；只漏掉 cleanup 事件仍要回報。"""
     injected = KeyboardInterrupt("I10 missing one event")
-    saved = [("run.output_inventory", None, None), ("side.cleanup_result", 1, "A")]
+    inventory = {
+        "point": "run.output_inventory", "round": None, "side": None, "attempt": 1,
+        "kind": "value", "verdict": "INFRA_ERROR", "reason_code": "HARNESS_SUITE_INFRA_ERROR",
+        "content_kind": "inventory", "content": {"files": ()},
+    }
+    cleanup = {
+        "point": "side.cleanup_result", "round": 1, "side": "A", "attempt": 1,
+        "kind": "value", "verdict": "INFRA_ERROR", "reason_code": "HARNESS_RELEASE_UNCONFIRMED",
+        "content_kind": "cleanup", "content": ("run dir cleanup failed",),
+    }
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    (out_dir / "ab-report.json").write_text(json.dumps({
-        "verdict": "ABORTED",
-        "events": [{"point": "run.output_inventory", "round": None, "side": None,
-                    "verdict": "INFRA_ERROR"}],
-    }), encoding="utf-8")
+    report = _scan_report_sample(events=[_scan_report_event("run.output_inventory")], files=[])
+    (out_dir / "ab-report.json").write_text(json.dumps(report), encoding="utf-8")
     flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
              "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": [],
-             "saved_return_violations": saved}
+             "saved_return_violations": [inventory, cleanup]}
     violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
-    assert violations.count("10:已保存的 side.cleanup_result 違規未保留") == 1, violations
-    assert not any(item.startswith("10:已保存的 run.output_inventory") for item in violations), violations
+    assert violations == ["10:已保存的 side.cleanup_result 違規未保留"], violations
 
 
 def test_r17_01_i10_requires_report_for_each_saved_violation(tmp_path):
@@ -12565,11 +13203,18 @@ def test_r17_01_i10_requires_report_for_each_saved_violation(tmp_path):
     out_dir.mkdir()
     flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
              "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": [],
-             "saved_return_violations": [
+             "saved_return_violations": [{
+                 "point": point, "round": round_number, "side": side, "attempt": 1,
+                 "kind": "value", "verdict": "INFRA_ERROR", "reason_code": "HARNESS_SUITE_INFRA_ERROR",
+                 "content_kind": "inventory", "content": {"files": ()},
+             } for point, round_number, side in (
                  ("run.output_inventory", None, None), ("side.cleanup_result", 1, "A"),
-             ]}
+             )]}
     violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
-    assert sum(item.startswith("10:") for item in violations) == 2, violations
+    assert violations == [
+        "10:已保存的 run.output_inventory 違規未保留",
+        "10:已保存的 side.cleanup_result 違規未保留",
+    ], violations
 
 
 @_settrace_only
@@ -12595,7 +13240,7 @@ def test_r17_01_scan_collects_inventory_and_completed_side_cleanup_at_record_fin
         case_dir, monkeypatch, "saved-return-violation", targets[0], injected,
         before_judge=capture,
     )
-    assert set(observed["saved"]) == {
+    assert {(row["point"], row["round"], row["side"]) for row in observed["saved"]} == {
         ("run.output_inventory", None, None), ("side.cleanup_result", 1, "A"),
     }, observed
     assert not violations, violations
@@ -12714,3 +13359,396 @@ def test_r17_04_interrupted_inventory_preserves_saved_files_at_every_recording_l
         if violations:
             failures.append((target, "全域不變式違反", violations))
     assert not failures, f"record_inventory 附件保存逐行注入失敗（{len(targets)} 個位置）：{failures}"
+
+
+def _scan_registered_observation_names(source):
+    return _scan_seam_registry_problems(source)
+
+
+def test_r17_a09_secure_output_return_uses_monitoring_and_physical_evidence(tmp_path, monkeypatch):
+    """在真實安全條件後、return 前注入 K，兩種獨立證據都成立才要求報告。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    target = _scan_seam_value("qualname.secure_output")
+    keys = [key for key in record.keys if key[0] == target and _line_text(key[1]) == "return output_secured"]
+    assert len(keys) == 1, keys
+    cell = tmp_path / "return-cell"
+    cell.mkdir()
+    injected = KeyboardInterrupt("A09 after secure condition")
+    sampled = {}
+
+    def capture(flags, _outcome, _out_dir):
+        sampled.update({key: flags.get(key) for key in (
+            "secure_proof_expected_at_injection", "proof_observed_at_injection",
+            "physical_output_verified_at_injection", "secured_at_injection",
+        )})
+
+    violations = _scan_inject(cell, monkeypatch, "all-pass", keys[0], injected, before_judge=capture)
+    assert sampled == {
+        "secure_proof_expected_at_injection": True,
+        "proof_observed_at_injection": True,
+        "physical_output_verified_at_injection": True,
+        "secured_at_injection": True,
+    }, sampled
+    assert violations == [], violations
+
+
+def test_r17_a09_physical_output_check_is_required_for_i8(tmp_path):
+    """實體目錄身分不符時只能回報 A09；不可憑產品安全敘述放行 I8。"""
+    output = tmp_path / "out"
+    output.mkdir(mode=0o700)
+    metadata = os.lstat(output)
+    flags = {
+        "verified_fail": False, "replace_succeeded": False,
+        "created_output_identity": (metadata.st_dev, metadata.st_ino + 1),
+        "return_redos": [], "return_attempts": [], "saved_return_violations": [],
+    }
+    scan = SimpleNamespace(
+        created_output_identity=None, output_dir=output, proof_statement_observed=True,
+        secure_output_returned=False, physical_output_verified=False,
+        proof_expected_at_injection=True, injection_frame=None,
+    )
+    _scan_capture_injection_facts(flags, scan, {})
+    injected = KeyboardInterrupt("A09 physical identity mismatch")
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, output)
+    assert violations == ["A09:證據不足：實體輸出檢查未通過"], violations
+
+
+def _scan_monitor_lifecycle_probe():
+    first_point = 1
+    last_point = 2
+    return first_point + last_point
+
+
+def _scan_function_line(code, marker):
+    lines = linecache.getlines(code.co_filename)
+    _first, last = _code_span(code)
+    matches = [number for number, line in enumerate(lines, 1)
+               if code.co_firstlineno <= number <= last and marker in line]
+    assert len(matches) == 1, (marker, matches)
+    return matches[0]
+
+
+@_monitoring_only
+@_settrace_only
+@pytest.mark.parametrize("stage", ["installed", "first-injection", "last-injection"])
+def test_r17_a10_each_injection_requires_a_live_monitoring_heartbeat(stage):
+    """安裝後、第一次注入後及最後注入後停用 local events 都必須回報證據不足。"""
+    code = _scan_monitor_lifecycle_probe.__code__
+    marker = "last_point = 2" if stage == "last-injection" else "first_point = 1"
+    key = (code.co_qualname, _scan_function_line(code, marker), None)
+    injected = KeyboardInterrupt(f"A10 {stage}")
+    scan = _LineScan(key, injected, with_scope=False, monitor_code=code)
+
+    def disable_heartbeat(monitoring, tool_id):
+        monitoring.set_local_events(tool_id, _scan_monitor_heartbeat_probe.__code__, 0)
+
+    if stage == "installed":
+        scan.after_monitor_install = lambda monitoring, tool_id, *_events: disable_heartbeat(monitoring, tool_id)
+    else:
+        scan.on_inject = lambda: disable_heartbeat(sys.monitoring, scan.monitoring_tool_id)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        scan.run(_scan_monitor_lifecycle_probe)
+    assert excinfo.value is injected
+    assert _scan_heartbeat_violations(scan) == ["A10:證據不足：監測失效"]
+
+
+@_monitoring_only
+def test_r17_a10_heartbeat_remains_live_after_second_injection():
+    """第二次注入後仍須收到與產品狀態無關的 monitoring 心跳。"""
+    scan = _LineScan()
+    scan.injected_s = True
+    scan.run(lambda: None)
+    assert scan.monitor_heartbeat_events == 1
+    assert _scan_heartbeat_violations(scan) == []
+
+
+@pytest.mark.parametrize("failure", ["register_callback", "set_local_events"])
+def test_r17_a32_monitor_setup_failure_rolls_back_tool_id_and_fails(failure, monkeypatch):
+    """監測設定中途失敗時傳出錯誤，已取得的工具 ID 必須可再次取得。"""
+    class FakeMonitoring:
+        class events:
+            INSTRUCTION = 1
+            PY_RETURN = 2
+
+        def __init__(self):
+            self.owner = None
+            self.failed = False
+
+        def get_tool(self, _tool_id):
+            return self.owner
+
+        def use_tool_id(self, _tool_id, owner):
+            self.owner = owner
+
+        def register_callback(self, _tool_id, _event, callback):
+            if failure == "register_callback" and callback is not None and not self.failed:
+                self.failed = True
+                raise RuntimeError("register callback setup failed")
+
+        def set_local_events(self, _tool_id, _code, events):
+            if failure == "set_local_events" and events and not self.failed:
+                self.failed = True
+                raise RuntimeError("local events setup failed")
+
+        def free_tool_id(self, _tool_id):
+            self.owner = None
+
+    fake = FakeMonitoring()
+    monkeypatch.setattr(sys, "monitoring", fake, raising=False)
+    scan = _LineScan()
+    with pytest.raises(RuntimeError, match="setup failed"):
+        scan.run(lambda: None)
+    assert fake.get_tool(scan.monitoring_tool_id) is None
+
+
+def test_r17_a18_missing_capture_after_state_exists_fails_only_a18():
+    """注入堆疊已進入 run_ab 且有 state 時，缺 journal／依賴觀察不得視為空集合。"""
+    state_frame = SimpleNamespace(
+        f_code=SimpleNamespace(co_qualname=_scan_seam_value("qualname.run_ab")),
+        f_locals={_scan_seam_value("local.state"): object()}, f_back=None,
+    )
+    scan = SimpleNamespace(injection_frame=state_frame)
+    flags = {
+        "state_expected_at_injection": _scan_state_exists_at_injection(scan),
+        "state_capture_installed": False, "dependency_capture_installed": False,
+        "dependency_calls": [], "cleaned": [], "instances": [],
+        "renamed_at_injection": False, "secured_at_injection": False,
+    }
+    injected = KeyboardInterrupt("A18 missing observer capture")
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, Path("missing"))
+    assert violations == ["A18:證據不足：state、journal 或依賴呼叫紀錄缺失"], violations
+
+
+@_settrace_only
+def test_r17_a19_record_observer_assertion_propagates(tmp_path, monkeypatch):
+    """記錄中途 observer 的 AssertionError 必須直接使記錄失敗，不能用部分鍵集續跑。"""
+    def broken_observer(_self, _frame, _event, _arg):
+        raise AssertionError("observer record failure")
+
+    monkeypatch.setattr(_LineScan, "_local", broken_observer)
+    with pytest.raises(AssertionError, match="observer record failure"):
+        _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+
+
+def test_r17_a29_full_scan_empty_keys_fail():
+    """縮小鍵集呼叫同一全量證據判斷器時，空 K／S 鍵集必須只有 A29。"""
+    assert _scan_full_scan_evidence([], [("probe", 1, None)], 0, 1) == [
+        "A29:證據不足：全量 K／S 鍵集必須非空",
+    ]
+
+
+def test_r17_a11_double_injection_accumulates_each_verified_sample(tmp_path):
+    """K 前未核實、S 前核實時以 OR 保存兩次事實，降級報告只觸發 I3。"""
+    output = tmp_path / "out"
+    output.mkdir(mode=0o700)
+    metadata = os.lstat(output)
+    injected = KeyboardInterrupt("A11 double injection")
+    flags = {
+        "verified_fail": False, "replace_succeeded": False,
+        "created_output_identity": (metadata.st_dev, metadata.st_ino),
+        "return_redos": [], "return_attempts": [], "saved_return_violations": [],
+    }
+    captured = {}
+    first = SimpleNamespace(
+        injection_frame=None, created_output_identity=None, output_dir=output,
+        proof_statement_observed=False, secure_output_returned=False,
+        physical_output_verified=False, proof_expected_at_injection=False,
+    )
+    _scan_capture_injection_facts(flags, first, captured)
+    flags["verified_fail"] = True
+    flags["replace_succeeded"] = True
+    second = SimpleNamespace(
+        injection_frame=None, created_output_identity=None, output_dir=output,
+        proof_statement_observed=True, secure_output_returned=False,
+        physical_output_verified=False, proof_expected_at_injection=False,
+    )
+    _scan_capture_injection_facts(flags, second, captured)
+    report = _scan_report_sample(verdict="ABORTED")
+    (output / "ab-report.json").write_text(json.dumps(report), encoding="utf-8")
+    assert flags["fail_at_injection"] is True
+    assert flags["renamed_at_injection"] is True
+    assert flags["secured_at_injection"] is True
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, output)
+    assert violations == ["3:已核實 FAIL 在報告中不是 FAIL"], violations
+
+
+@pytest.mark.parametrize(
+    ("side", "round_number", "finding"),
+    [("a", 1, {"safety_violations": ["verified safety"], "failures": []}),
+     ("b", 2, {"safety_violations": [], "failures": [{"case": "verified"}]})],
+    ids=["A-side", "second-round"],
+)
+def test_r17_a12_verified_fail_observer_covers_actual_side_and_round(
+    tmp_path, monkeypatch, side, round_number, finding,
+):
+    """FAIL 觀察依實際輪側身分，不限於 B 側或第一輪。"""
+    flags = {"verified_fail": False}
+    captured = {"state": SimpleNamespace(sides={
+        (round_number, side.upper()): SimpleNamespace(identity_verified=True),
+    })}
+    monkeypatch.setattr(ab_diff, "collect_side_findings", lambda *_args, **_kwargs: finding)
+    _scan_install_fail_flags(monkeypatch, flags, captured)
+    ab_diff.collect_side_findings(Path("unused"), side=side, round=round_number, required_case_ids={"x"})
+    assert flags["verified_fail"] is True
+    injected = KeyboardInterrupt("A12 verified source")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "ab-report.json").write_text(json.dumps(_scan_report_sample()), encoding="utf-8")
+    flags.update({"fail_at_injection": flags["verified_fail"], "cleaned": [], "instances": [],
+                  "renamed_at_injection": True, "secured_at_injection": False})
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
+    assert violations == ["3:已核實 FAIL 在報告中不是 FAIL"], violations
+
+
+def test_r17_a13_commit_pairing_uses_event_identity_and_full_source_key(tmp_path):
+    """未提交預呼叫與不同來源的同 seq／point／kind 真提交不可互相配對。"""
+    source_a = ("safety", "token-A", 1, "r1-A/report")
+    source_b = ("safety", "token-B", 1, "r1-B/report")
+    uncommitted = {"seq": 7, "point": "side.collect_findings", "kind": "finding",
+                   "verdict": "FAIL", "_source_key": source_a}
+    committed = {"seq": 7, "point": "side.collect_findings", "kind": "finding",
+                 "verdict": "FAIL", "_source_key": source_b}
+    duplicate = {"seq": 8, "point": "side.collect_findings", "kind": "finding_backfill",
+                 "verdict": "FAIL", "_source_key": source_b}
+    calls = [(uncommitted, "side.collect_findings", "finding", None, source_a),
+             (committed, "side.collect_findings", "finding", None, source_b),
+             (duplicate, "side.collect_findings", "finding_backfill", None, source_b)]
+    matches = _committed(calls, [committed, duplicate])
+    assert list(matches.values()) == [
+        (committed, None, source_b), (duplicate, None, source_b),
+    ], matches
+    injected = KeyboardInterrupt("A13 collision")
+    captured = {"state": SimpleNamespace(journal=SimpleNamespace(events=[committed, duplicate]))}
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "dependency_calls": []}
+    violations = _scan_violations({"raised": injected}, injected, flags, calls, captured, tmp_path)
+    assert violations == ["4:同一來源重複 FAIL 事件"], violations
+
+
+@pytest.mark.parametrize("broken", ["null-verdict", "missing-required-field"])
+def test_r17_a14_parseable_incomplete_report_fails_only_i5(tmp_path, broken):
+    """合法 JSON 中 null verdict 或缺產品必要欄位都只違反 I5。"""
+    report = _scan_report_sample()
+    if broken == "null-verdict":
+        report["verdict"] = None
+    else:
+        report.pop("dut")
+    (tmp_path / "ab-report.json").write_text(json.dumps(report), encoding="utf-8")
+    injected = KeyboardInterrupt("A14 malformed report schema")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "dependency_calls": []}
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, tmp_path)
+    assert violations == ["5:報告欄位、值域或型別不完整"], violations
+
+
+def test_r17_a15_replace_success_is_observed_before_atomic_wrapper_returns(tmp_path, monkeypatch):
+    """真實 replace 成功後、包裝返回前注入，以及 replace 前注入，各自依 I6 正確判斷。"""
+    from tools.stage3 import jsonio
+
+    injected_after = KeyboardInterrupt("A15 after replace")
+    after_root = tmp_path / "after"
+    with monkeypatch.context() as patch:
+        _env, after_flags, after_calls, after_captured = _scan_prepare(after_root, patch, "all-pass")
+        after_out = after_root / "out"
+        after_out.mkdir(mode=0o700)
+        target = after_out / "ab-report.json"
+        scan = SimpleNamespace(
+            injection_frame=None, created_output_identity=None, output_dir=after_out,
+            proof_statement_observed=False, secure_output_returned=False,
+            physical_output_verified=False, proof_expected_at_injection=False,
+        )
+
+        def interrupt_inside_replace(_source, _target):
+            scan.injected = True
+            _scan_capture_injection_facts(after_flags, scan, after_captured)
+            raise injected_after
+
+        after_flags["replace_hook"] = interrupt_inside_replace
+        with pytest.raises(KeyboardInterrupt) as after_error:
+            jsonio.atomic_write_text(target, json.dumps(_scan_report_sample(verdict="PASS")))
+        assert after_error.value is injected_after
+        assert target.is_file()
+        assert after_flags["successful_replacements"] == [None]
+        assert after_flags["renamed_at_injection"] is True
+        assert after_flags["renamed"] is False
+        after_violations = _scan_violations(
+            {"raised": injected_after}, injected_after, after_flags, after_calls, after_captured, after_out,
+        )
+        assert after_violations == [], after_violations
+
+    injected_before = KeyboardInterrupt("A15 before replace")
+    before_root = tmp_path / "before"
+    with monkeypatch.context() as patch:
+        _env, before_flags, before_calls, before_captured = _scan_prepare(before_root, patch, "all-pass")
+        before_out = before_root / "out"
+        before_out.mkdir(mode=0o700)
+        target = before_out / "ab-report.json"
+        target.write_text(json.dumps(_scan_report_sample(verdict="PASS")), encoding="utf-8")
+
+        def interrupt_before_replace(*_args):
+            raise injected_before
+
+        patch.setattr(jsonio.os, "replace", interrupt_before_replace)
+        with pytest.raises(KeyboardInterrupt) as before_error:
+            jsonio.atomic_write_text(target, "replacement")
+        assert before_error.value is injected_before
+        before_scan = SimpleNamespace(
+            injection_frame=None, created_output_identity=None, output_dir=before_out,
+            proof_statement_observed=False, secure_output_returned=False,
+            physical_output_verified=False, proof_expected_at_injection=False,
+        )
+        _scan_capture_injection_facts(before_flags, before_scan, before_captured)
+        assert before_flags["renamed_at_injection"] is False
+        before_violations = _scan_violations(
+            {"raised": injected_before}, injected_before, before_flags, before_calls, before_captured, before_out,
+        )
+        assert before_violations == ["6:rename 前的中斷留下 PASS 報告"], before_violations
+
+
+def test_r17_a16_two_report_attempts_need_two_recorded_failures(tmp_path):
+    """兩次嘗試都進入但第二次成功時，無報告必須只違反 I8。"""
+    injected = KeyboardInterrupt("A16 second write did not fail")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": True, "report_attempts": {1, 2},
+             "report_attempt_results": {1: False, 2: True}, "dependency_calls": []}
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, tmp_path)
+    assert violations == ["8:SECURED 後未嘗試報告"], violations
+
+
+def test_r17_a17_saved_cleanup_requires_matching_value_event_and_attempt(tmp_path):
+    """同鍵 derived 事件不能取代保存的 cleanup value 事件，attempt 亦須相同。"""
+    saved = {
+        "point": "side.cleanup_result", "round": 1, "side": "A", "attempt": 1,
+        "kind": "value", "verdict": "INFRA_ERROR", "reason_code": "HARNESS_RELEASE_UNCONFIRMED",
+        "content_kind": "cleanup", "content": ("run dir cleanup failed",),
+    }
+    report = _scan_report_sample(
+        events=[_scan_report_event("side.cleanup_result", kind="derived", attempt=2,
+                                   round=1, side="A", reason_code="HARNESS_RELEASE_UNCONFIRMED")],
+        sides=[{"round": 1, "label": "A", "cleanup_violations": ["run dir cleanup failed"]}],
+    )
+    (tmp_path / "ab-report.json").write_text(json.dumps(report), encoding="utf-8")
+    injected = KeyboardInterrupt("A17 wrong cleanup event")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "saved_return_violations": [saved], "dependency_calls": []}
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, tmp_path)
+    assert violations == ["10:已保存的 side.cleanup_result 違規未保留"], violations
+
+
+def test_r17_a34_observation_name_registry_covers_product_ast_and_rejects_rename():
+    """登錄內名稱在產品 AST 存在；產品局部改名與外層呼叫錨點改寫都要指出缺項。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    assert _scan_registered_observation_names(source) == []
+    renamed = source.replace("inventory_outcome", "inventory_renamed")
+    problems = _scan_registered_observation_names(renamed)
+    assert any("local.inventory_outcome" in problem for problem in problems), problems
+
+
+def test_r17_a33_outer_inventory_anchor_is_registered_and_unique():
+    """第 9 條外層呼叫文字錨點必須在指定產品函式內恰好一次。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    anchor = _scan_seam_value("anchor.inventory_call")
+    assert source.count(anchor) == 1
+    rewritten = source.replace(anchor, anchor.replace("inventory,", "inventory_result,"), 1)
+    assert any("anchor.inventory_call" in problem
+               for problem in _scan_registered_observation_names(rewritten))
