@@ -14000,3 +14000,157 @@ def test_r17_a09_expected_proof_is_not_inferred_from_line_numbers(tmp_path, monk
     violations = _scan_inject(cell, monkeypatch, "r17-secured-lstat-fails", keys[0],
                               KeyboardInterrupt("r17 no proof statement"), record=record)
     assert violations == [], violations
+
+
+
+def _r17a17_scenario_release_unconfirmed(tmp_path, monkeypatch):
+    """A 側 round 1 的釋放核對正常返回「未釋放」：收尾段發 kind=value 的 side.release_result。"""
+    env = _env(tmp_path)
+    original = release_check.verify_released
+
+    def unreleased(*args, **kwargs):
+        result = original(*args, **kwargs)
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[:3] == (1, "A", "side.verify_released"):
+            return replace(result, released=False)
+        return result
+
+    monkeypatch.setattr(release_check, "verify_released", unreleased)
+    return env
+
+
+def _r17a17_scenario_tree_drift(tmp_path, monkeypatch):
+    """A 側 round 1 收尾時 bundle 與 runtime 兩個 tree 摘要都與入場時不同：兩個 drift 事件、兩則同文 note。"""
+    env = _env(tmp_path)
+    for name, point in (("bundle_tree_sha256", "side.post_bundle_tree"),
+                        ("runtime_tree_sha256", "side.post_runtime_tree")):
+        original = getattr(ab_manifest, name)
+
+        def drifted(*args, _original=original, _point=point, **kwargs):
+            digest = _original(*args, **kwargs)
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[:3] == (1, "A", _point):
+                return "0" * 64
+            return digest
+
+        monkeypatch.setattr(ab_manifest, name, drifted)
+    return env
+
+
+def _r17a17_window(record, start, end):
+    """事件提交之後、旗標設定之前的鍵：從提交後第一行（start）到設旗標那一行（end，含）的記錄順序。
+
+    start、end 為 (函式 qualname 結尾, 去掉空白的原文)；只取 round 1、A 側的鍵，且 end 在 start 之後。"""
+    keys = [key for key in record.keys if key[2] is not None and key[2][:2] == (1, "A")]
+
+    def find(spec, after=-1):
+        suffix, text = spec
+        matches = [index for index, key in enumerate(keys)
+                   if index > after and key[0].endswith(suffix) and _line_text(key[1]) == text]
+        assert matches, (spec, after)
+        return matches[0]
+
+    first = find(end) if start is None else find(start)
+    last = find(end, after=first - 1)
+    return keys[first:last + 1]
+
+
+def _r17a17_plan_cleanup(key):
+    """整檔時間：每個鍵都有 K；S 取段落自身與 _emit_candidate 提交後第一行（共用的 abort 行同一份程式）。"""
+    own = "stage_cleanup_result" in key[0] and key[1] != 1924 or key[0] == "_emit_candidate" and key[1] == 507
+    return ("K", "S") if own else ("K",)
+
+
+def _r17a17_check_cells(tmp_path, monkeypatch, scenario, window, point, kind, note, expected_notes,
+                        *, minimum_cells, plan=lambda key: ("K", "S")):
+    """每一格（K、S 各一）：該段事件恰好一筆（point、round 1、side A、attempt 1、kind）、側別 note
+    恰好 expected_notes 則、無任何不變式違反。"""
+    assert len(window) >= minimum_cells, window
+    for index, key in enumerate(window):
+        for name, exception in (("K", KeyboardInterrupt("r17a17")), ("S", SystemExit(7))):
+            if name not in plan(key):
+                continue
+            case = tmp_path / f"{scenario}-{index}-{name}"
+            case.mkdir()
+            seen = {}
+
+            def capture(_flags, _outcome, out_dir, seen=seen):
+                report = json.loads((out_dir / "ab-report.json").read_text(encoding="utf-8"))
+                seen["events"] = [event for event in report["events"]
+                                  if event["point"] == point and event["round"] == 1 and event["side"] == "A"
+                                  and event["kind"] == kind]
+                # 報告的 notes 會去重（SideResult 以 _unique 輸出），重複只看得到執行期的側別 notes。
+                progress = next(item for item in seen["captured"]["state"].sides.values()
+                                if item.round == 1 and item.label == "A")
+                seen["notes"] = [item for item in progress.notes if item == note]
+
+            def stash(_flags, _scan, captured, seen=seen):
+                seen["captured"] = captured
+
+            violations = _scan_inject(case, monkeypatch, scenario, key, exception, before_judge=capture,
+                                      before_run=stash)
+            shutil.rmtree(case, ignore_errors=True)
+            label = (key, name)
+            assert violations == [], (label, violations)
+            assert [event["kind"] for event in seen["events"]] == [kind], (label, seen["events"])
+            assert len(seen["notes"]) == expected_notes, (label, seen["notes"])
+
+
+@_settrace_only
+def test_r17_a17_cleanup_result_reentry_emits_once(tmp_path, monkeypatch):
+    """起點產品缺口：stage_cleanup_result 在事件提交後、cleanup_recorded 之前被打斷，共同出口重入時
+    以 journal 判斷已發出，不重發事件、不重複加入 note。"""
+    monkeypatch.setitem(_SCAN_SCENARIOS, "saved-return-violation", _scan_scenario_saved_return_violation)
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation")
+    window = _r17a17_window(
+        record, ("_emit_candidate", "if side_progress is not None and stop in {\"block_sides\", \"stop_run\"}:"),
+        ("stage_cleanup_result", "progress.cleanup_recorded = True"),
+    )
+    _r17a17_check_cells(tmp_path, monkeypatch, "saved-return-violation", window, "side.cleanup_result", "value",
+                        "run dir cleanup failed", 1, minimum_cells=8, plan=_r17a17_plan_cleanup)
+
+
+@_settrace_only
+def test_r17_a17_release_result_reentry_emits_once(tmp_path, monkeypatch):
+    """stage_release_result 的 value 事件（未釋放）在設旗標前被打斷，重入不重發事件、不重複 note。"""
+    monkeypatch.setitem(_SCAN_SCENARIOS, "r17a17-release", _r17a17_scenario_release_unconfirmed)
+    record = _scan_record(tmp_path / "record", monkeypatch, "r17a17-release")
+    window = _r17a17_window(
+        record, ("_emit_candidate", "if side_progress is not None and stop in {\"block_sides\", \"stop_run\"}:"),
+        ("stage_release_result", "progress.release_result_recorded = True"),
+    )
+    # 整檔時間：共用函式（abort、_abort_owed_note）的行已由 cleanup 的專屬格逐行涵蓋，這裡只取
+    # _emit_candidate 與段落自身的行，各以 K 注入一次。
+    window = [key for key in window if key[0] == "_emit_candidate" or "stage_release_result" in key[0]]
+    _r17a17_check_cells(tmp_path, monkeypatch, "r17a17-release", window, "side.release_result", "value",
+                        "release unconfirmed", 1, minimum_cells=4, plan=lambda key: ("K",))
+
+
+@_settrace_only
+def test_r17_a17_release_observation_reentry_emits_once(tmp_path, monkeypatch):
+    """回歸防護：已釋放的 side.release_result observation 在設旗標前被打斷，重入不重發。"""
+    record = _r17_all_pass_record(tmp_path / "all-pass", monkeypatch)
+    window = _r17a17_window(
+        record, None, ("stage_release_result", "progress.release_result_recorded = True"),
+    )
+    assert len(window) == 1, window
+    _r17a17_check_cells(tmp_path, monkeypatch, "all-pass", window, "side.release_result", "observation",
+                        "release unconfirmed", 0, minimum_cells=1)
+
+
+@_settrace_only
+def test_r17_a17_post_tree_reentry_emits_once(tmp_path, monkeypatch):
+    """回歸防護：tree 段的 drift 事件與 note 重入不重發；兩個 tree 都 drift 時 note 仍是兩則（各一）。"""
+    monkeypatch.setitem(_SCAN_SCENARIOS, "r17a17-tree", _r17a17_scenario_tree_drift)
+    record = _scan_record(tmp_path / "record", monkeypatch, "r17a17-tree")
+    window = _r17a17_window(
+        record, ("_emit_candidate", "if side_progress is not None and stop in {\"block_sides\", \"stop_run\"}:"),
+        ("stage_record", "progress.post_tree_recorded[tree_point] = True"),
+    )
+    window = [key for key in window if (key[0] == "_emit_candidate" and key[1] == 507) or "stage_record" in key[0]]
+    _r17a17_check_cells(tmp_path, monkeypatch, "r17a17-tree", window, "side.post_bundle_tree", "value",
+                        "bundle tree changed during side", 2, minimum_cells=3, plan=lambda key: ("S",))
+
+
+
+
