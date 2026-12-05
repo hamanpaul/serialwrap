@@ -11283,10 +11283,46 @@ _HSCAN_G_FIRST = {
 _HSCAN_UNREACHABLE = {}
 
 
-def _baseexception_handlers():
-    """AST：ab_runner.py 中 except BaseException 的處理段。"""
-    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+_INTERRUPT_EXCEPTION_NAMES = frozenset({"BaseException", "KeyboardInterrupt", "SystemExit"})
+
+
+def _handler_aliases(tree):
+    """A-23：同一份原始碼中「名稱 = 運算式」的簡單別名（任何作用域；同名多次賦值全部保留）。"""
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            aliases.setdefault(node.targets[0].id, []).append(node.value)
+    return aliases
+
+
+def _handler_catches_interrupts(type_node, aliases, depth=0):
+    """A-23：以型別解析判斷 except 型別是否可能捕捉 K 或 S：裸 except、tuple、別名、直接指名都算。"""
+    if type_node is None:
+        return True
+    if depth > 8:
+        return True
+    if isinstance(type_node, ast.Tuple):
+        return any(_handler_catches_interrupts(item, aliases, depth + 1) for item in type_node.elts)
+    if isinstance(type_node, ast.Name):
+        if type_node.id in aliases:
+            return any(_handler_catches_interrupts(value, aliases, depth + 1) for value in aliases[type_node.id])
+        if type_node.id in _INTERRUPT_EXCEPTION_NAMES:
+            return True
+        builtin = getattr(builtins, type_node.id, None)
+        return not (isinstance(builtin, type) and issubclass(builtin, Exception))
+    if isinstance(type_node, ast.Attribute):
+        if isinstance(type_node.value, ast.Name) and type_node.value.id == "builtins":
+            return type_node.attr in _INTERRUPT_EXCEPTION_NAMES
+        return True
+    return True
+
+
+def _baseexception_handlers(source=None):
+    """AST：ab_runner.py（或指定原始碼）中所有可能捕捉 K／S 的 except 處理段（A-23 型別解析）。"""
+    if source is None:
+        source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     tree = ast.parse(source)
+    aliases = _handler_aliases(tree)
     found = []
 
     def visit(node, qualname):
@@ -11299,10 +11335,11 @@ def _baseexception_handlers():
                 continue
             if isinstance(child, ast.Try):
                 for handler in child.handlers:
-                    if isinstance(handler.type, ast.Name) and handler.type.id == "BaseException":
+                    if _handler_catches_interrupts(handler.type, aliases):
                         first = handler.body[0]
                         found.append({
                             "qualname": qualname,
+                            "caught": ast.get_source_segment(source, handler.type) if handler.type else "<bare>",
                             "text": ast.get_source_segment(source, first).splitlines()[0].strip(),
                             "try": (child.body[0].lineno, child.body[-1].end_lineno),
                             "body": (handler.body[0].lineno, handler.body[-1].end_lineno),
@@ -11707,6 +11744,162 @@ def test_r13_04_inventory_result_prevents_second_external_call(tmp_path, monkeyp
         assert report["files"] == inventory_calls["first_result"][0]
 
 
+# A-24：外部模組的 callable 只能以「被呼叫」或登錄的位置出現。
+# 非依賴登錄：型別、例外與資料類別；全部位置（註記、isinstance、except、建構）都不是外部副作用依賴。
+_EXTERNAL_NON_DEPENDENCY_NAMES = {
+    "proc.Runner": "型別別名（Callable 註記），只出現在註記位置，不是被呼叫的依賴。",
+    "proc.Spawner": "型別別名（Callable 註記），只出現在註記位置，不是被呼叫的依賴。",
+    "ab_manifest.AbManifest": "已載入 manifest 的資料型別，只用於註記與型別判斷。",
+    "ab_manifest.AbSide": "manifest 的側別資料型別，只用於註記。",
+    "reason_codes.HarnessError": "例外類別，只在 raise／except 位置；建構只組裝 code 與 detail，不讀寫外部狀態。",
+    "release_check.PreStopSnapshot": "快照資料型別，只用於註記。",
+    "release_check.ReleaseProbe": "Protocol 型別，只用於註記；實際探針呼叫經 verify_released 計為 side.probe。",
+    "release_check.ReleaseResult": "釋放結果資料型別；建構只組裝欄位值。",
+    "suites.SuiteRun": "suite 結果資料型別，只用於註記與型別判斷。",
+    "suites.REPORT_ENDPOINTS": "常數（報告端點檔名），不是 callable；只組成路徑。",
+    "ab_manifest.FrozenTree": "凍結樹資料型別，只出現在 isinstance 型別判斷。",
+}
+# 傳給本地函式的外部 callable：(本地函式, 位置引數索引) -> 理由；被傳的 callable 仍須在依賴上限表中有項目。
+_EXTERNAL_PASS_SITES = {
+    ("tree_stages", 1): "tree_stages 把 callable 交給 _call_dependency，計入 side.post_bundle_tree／side.post_runtime_tree。",
+}
+# 傳給本地函式的 callback 參數：(本地函式, 位置引數索引) -> 理由。
+_CALLBACK_PASS_TARGETS = {
+    ("_timestamp", 0): "_timestamp 只在 run.started_at／run.finished_at／side.started_at／side.finished_at 的依賴範圍內呼叫該來源。",
+}
+# 預設參數登錄：(函式 qualname, 參數名, 外部 callable) -> 實際使用它的依賴上限表接點。
+_EXTERNAL_DEFAULT_CALLABLES = {
+    ("run_ab", "run", "proc.run_cmd"): (
+        "run.tool_revision", "run.verify_frozen", "side.verify_frozen", "side.verify_clean", "side.suite",
+    ),
+    ("run_ab", "spawn", "proc.spawn"): ("side.suite",),
+    ("run_ab", "clock", "time.monotonic"): ("side.verify_clean", "side.snapshot", "side.verify_released", "side.suite"),
+    ("run_ab", "sleep", "time.sleep"): ("side.verify_clean", "side.verify_released"),
+    ("run_ab", "now", "jsonio.utc_now_iso"): (
+        "run.started_at", "run.finished_at", "side.started_at", "side.finished_at", "side.suite",
+    ),
+}
+_DEPENDENCY_CALLER_NAMES = frozenset({"_call_dependency", "dependency", "call"})
+_EXTERNAL_STDLIB_MODULES = frozenset({"time"})
+
+
+def _external_callable_violations(tree, source):
+    """回傳 [(行號, 外部名稱, 原因)]：外部模組 callable 出現在未登錄的位置，或 callback 以未登錄方式傳遞。"""
+    model = _PurityModel(tree, source)
+    modules, members = {}, {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "tools.stage3":
+                for alias in node.names:
+                    modules[alias.asname or alias.name] = alias.name
+            elif node.module.startswith("tools.stage3."):
+                for alias in node.names:
+                    members[alias.asname or alias.name] = f"{node.module.rsplit('.', 1)[-1]}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _EXTERNAL_STDLIB_MODULES:
+                    modules[alias.asname or alias.name] = alias.name
+
+    def canonical(node):
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return None
+        scope, records = model.lookup(node.id, node)
+        if scope is not model.tree or len(records) != 1 or records[0]["kind"] != "import":
+            return None
+        parts.reverse()
+        if node.id in modules and parts:
+            return ".".join([modules[node.id], *parts])
+        if node.id in members:
+            return ".".join([members[node.id], *parts])
+        return None
+
+    def in_annotation(node):
+        child, parent = node, model.parents.get(node)
+        while parent is not None:
+            if isinstance(parent, ast.arg) and parent.annotation is child:
+                return True
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child:
+                return True
+            if isinstance(parent, ast.AnnAssign) and parent.annotation is child:
+                return True
+            child, parent = parent, model.parents.get(parent)
+        return False
+
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+            continue
+        parent = model.parents.get(node)
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            continue
+        name = canonical(node)
+        if name is None or isinstance(model.parents.get(node), (ast.Import, ast.ImportFrom)):
+            continue
+        if in_annotation(node) or name in _EXTERNAL_NON_DEPENDENCY_NAMES:
+            continue
+        is_call_position = isinstance(parent, ast.Call) and parent.func is node
+        is_member_alias = name in set(members.values())
+        if is_call_position:
+            if is_member_alias or name not in _EXTERNAL_CALL_SITE_POINTS:
+                violations.append((node.lineno, name, "from-import 的函式或未登錄的呼叫不會被依賴包裝計數"))
+            continue
+        if (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+                and parent.func.id in _DEPENDENCY_CALLER_NAMES and len(parent.args) > 2 and parent.args[2] is node):
+            if is_member_alias or name not in _EXTERNAL_CALL_SITE_POINTS:
+                violations.append((node.lineno, name, "傳給依賴呼叫的 callable 沒有依賴表項目"))
+            continue
+        if (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and node in parent.args
+                and (parent.func.id, parent.args.index(node)) in _EXTERNAL_PASS_SITES
+                and name in _EXTERNAL_CALL_SITE_POINTS and not is_member_alias):
+            continue
+        if isinstance(parent, ast.arguments):
+            function = model.parents.get(parent)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arguments = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+                defaults = [*[None] * (len(function.args.posonlyargs) + len(function.args.args)
+                                        - len(function.args.defaults)), *function.args.defaults,
+                            *function.args.kw_defaults]
+                parameter = next((arg.arg for arg, default in zip(arguments, defaults) if default is node), None)
+                if (function.name, parameter, name) in _EXTERNAL_DEFAULT_CALLABLES:
+                    continue
+        violations.append((node.lineno, name, "外部 callable 出現在未登錄的非呼叫位置"))
+
+    # 以預設參數綁定外部 callable 的參數：只能以同名關鍵字或依賴呼叫的位置引數傳遞。
+    callbacks = {}
+    for function in model.functions:
+        arguments = [*function.args.posonlyargs, *function.args.args]
+        defaults = [*[None] * (len(arguments) - len(function.args.defaults)), *function.args.defaults]
+        pairs = [*zip(arguments, defaults), *zip(function.args.kwonlyargs, function.args.kw_defaults)]
+        for arg, default in pairs:
+            if default is not None and canonical(default) is not None:
+                callbacks[(function, arg.arg)] = canonical(default)
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+            continue
+        scope, records = model.lookup(node.id, node)
+        if len(records) != 1 or records[0]["kind"] != "param" or (records[0]["function"], node.id) not in callbacks:
+            continue
+        parent = model.parents.get(node)
+        if isinstance(parent, ast.keyword) and parent.arg == node.id:
+            continue
+        if (isinstance(parent, ast.Dict) and node in parent.values
+                and isinstance(parent.keys[parent.values.index(node)], ast.Constant)
+                and parent.keys[parent.values.index(node)].value == node.id):
+            continue
+        if (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+                and parent.func.id in _DEPENDENCY_CALLER_NAMES and node in parent.args and parent.args.index(node) >= 3):
+            continue
+        if (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and node in parent.args
+                and (parent.func.id, parent.args.index(node)) in _CALLBACK_PASS_TARGETS):
+            continue
+        violations.append((node.lineno, node.id, "外部 callable 參數以未登錄的方式傳遞或直接呼叫"))
+    return violations
+
+
 def test_r13_09_dependency_limit_table_covers_code_and_scanner_calls(tmp_path, monkeypatch):
     """I9 表涵蓋包裝呼叫、模組直接呼叫及傳入的 callable／probe，並以入口包裝實際計數。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
@@ -11967,249 +12160,1099 @@ _EXTERNAL_CALL_ROOTS = {
 }
 
 
-def _side_effect_chaining_violations(tree, source):
-    """逐敘述計算副作用；模組函式依本體呼叫圖判純，方法白名單要求精確接收者。"""
-    owners = {}
-    functions = {}
-    classes = {}
+_BUILTIN_NAMES = frozenset(dir(builtins))
+_SCALAR_KINDS = frozenset({"str", "bytes", "int", "float", "bool", "path"})
+_PLAIN_KINDS = frozenset({"dict", "list", "tuple", "set", "items", "str", "bytes", "int", "float", "bool", "path"})
+_CONSUMING_BUILTINS = {
+    "all": "first", "any": "first", "bytes": "first", "dict": "first", "dict.fromkeys": "first",
+    "enumerate": "first", "filter": "rest", "frozenset": "first", "iter": "first", "list": "first",
+    "map": "rest", "max": "minmax", "min": "minmax", "reversed": "first", "set": "first",
+    "sorted": "first", "sum": "first", "tuple": "first", "zip": "all",
+}
+_CONSUMING_METHODS = {"join": "first"}
+_RECEIVER_TYPE_KINDS = {
+    "get": {"dict"}, "items": {"dict"}, "strip": {"str"}, "lower": {"str"}, "upper": {"str"},
+    "partition": {"str"}, "splitlines": {"str"}, "encode": {"str"}, "join": {"str"},
+    "decode": {"bytes"}, "hexdigest": {"hasher"}, "relative_to": {"path"}, "as_posix": {"path"},
+}
+_STR_RESULT_METHODS = {"strip", "lstrip", "rstrip", "lower", "upper", "replace", "format", "join",
+                       "removeprefix", "removesuffix", "as_posix", "read_text", "hexdigest", "decode"}
+_OPERATOR_DUNDERS = {
+    ast.Add: ("__add__", "__radd__", "__iadd__"), ast.Sub: ("__sub__", "__rsub__", "__isub__"),
+    ast.Mult: ("__mul__", "__rmul__", "__imul__"), ast.Div: ("__truediv__", "__rtruediv__", "__itruediv__"),
+    ast.FloorDiv: ("__floordiv__", "__rfloordiv__", "__ifloordiv__"), ast.Mod: ("__mod__", "__rmod__", "__imod__"),
+    ast.Pow: ("__pow__", "__rpow__", "__ipow__"), ast.MatMult: ("__matmul__", "__rmatmul__", "__imatmul__"),
+    ast.BitOr: ("__or__", "__ror__", "__ior__"), ast.BitAnd: ("__and__", "__rand__", "__iand__"),
+    ast.BitXor: ("__xor__", "__rxor__", "__ixor__"), ast.LShift: ("__lshift__", "__rlshift__", "__ilshift__"),
+    ast.RShift: ("__rshift__", "__rrshift__", "__irshift__"),
+    ast.USub: ("__neg__",), ast.UAdd: ("__pos__",), ast.Invert: ("__invert__",),
+    ast.Eq: ("__eq__",), ast.NotEq: ("__ne__", "__eq__"), ast.Lt: ("__lt__", "__gt__"),
+    ast.LtE: ("__le__", "__ge__"), ast.Gt: ("__gt__", "__lt__"), ast.GtE: ("__ge__", "__le__"),
+    ast.In: ("__contains__", "__iter__", "__getitem__"), ast.NotIn: ("__contains__", "__iter__", "__getitem__"),
+}
+_TRUTH_DUNDERS = ("__bool__", "__len__")
+_ATTRIBUTE_DUNDERS = ("__getattr__", "__getattribute__", "__get__")
+_ALL_PROTOCOL_DUNDERS = frozenset(
+    {name for names in _OPERATOR_DUNDERS.values() for name in names}
+    | set(_TRUTH_DUNDERS) | set(_ATTRIBUTE_DUNDERS) | {"__getitem__", "__iter__", "__next__", "__call__", "__index__"}
+)
+_PROPERTY_DECORATORS = {"property", "cached_property", "functools.cached_property", "abc.abstractproperty"}
+_CONSTRUCTION_HOOKS = {"__init__", "__new__", "__post_init__", "__init_subclass__", "__set_name__"}
 
-    def map_owners(node, enclosing=None):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            owners[node] = enclosing
-            nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
-            functions[nested] = node
-            for field, value in ast.iter_fields(node):
-                child_owner = nested if field == "body" else enclosing
-                if isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, ast.AST):
-                            map_owners(item, child_owner)
-                elif isinstance(value, ast.AST):
-                    map_owners(value, child_owner)
-            return
-        if isinstance(node, ast.ClassDef):
-            owners[node] = enclosing
-            nested = node.name if enclosing is None else f"{enclosing}.<locals>.{node.name}"
-            classes[nested] = node
-            for field, value in ast.iter_fields(node):
-                child_owner = nested if field == "body" else enclosing
-                if isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, ast.AST):
-                            map_owners(item, child_owner)
-                elif isinstance(value, ast.AST):
-                    map_owners(value, child_owner)
-            return
-        owners[node] = enclosing
-        for child in ast.iter_child_nodes(node):
-            map_owners(child, enclosing)
 
-    map_owners(tree)
+def _definition_time_expressions(node):
+    """巢狀 def 在定義時求值的運算式（A-05）：decorators、defaults、kw_defaults；annotations 因 PEP 563 不求值。"""
+    return [*node.decorator_list, *node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
 
-    def safe_class_constructor(name, owner):
-        class_name = name
-        if name == "cls" and owner is not None and ".<locals>." in owner:
-            class_name = owner.rsplit(".<locals>.", 1)[0]
-        class_node = classes.get(class_name)
-        if class_node is None:
-            return False
-        return not any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                       and item.name in {"__init__", "__new__"} for item in class_node.body)
 
-    def resolve_local(name, owner):
-        if "." in name:
-            candidate = name.replace(".", ".<locals>.", 1)
-            return candidate if candidate in functions else None
-        scope = owner
-        while scope is not None:
-            candidate = f"{scope}.<locals>.{name}"
-            if candidate in functions:
-                return candidate
-            if ".<locals>." in scope:
-                scope = scope.rsplit(".<locals>.", 1)[0]
-            elif "." in scope:
-                scope = scope.rsplit(".", 1)[0]
-            else:
-                scope = None
-        return name if name in functions else None
+def _dotted(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted(node.value)
+        return f"{prefix}.{node.attr}" if prefix else ast.unparse(node)
+    return ""
 
-    def function_calls(function):
-        found = []
+
+class _PurityModel:
+    """單一模組的詞法綁定、型別證明與呼叫圖；純度只能由證明成立，無法證明一律視為有副作用。"""
+
+    def __init__(self, tree, source, *, module_loader=None, label="<module>", _foreign_cache=None):
+        self.tree, self.source, self.label = tree, source, label
+        self.parents = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                self.parents[child] = parent
+        self.scopes = [tree]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                                 ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                self.scopes.append(node)
+        self.rebound = {name for node in ast.walk(tree) if isinstance(node, (ast.Global, ast.Nonlocal))
+                        for name in node.names}
+        self.bindings = {scope: self._collect(scope) for scope in self.scopes}
+        self.functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        self.foreign = {}
+        self._foreign_cache = {} if _foreign_cache is None else _foreign_cache
+        self._load_foreign(module_loader)
+        self._pure = None
+        self._type_cache = {}
+        self._ctor_cache = {}
+
+    # ---------- 綁定 ----------
+    def _collect(self, scope):
+        records = {}
+
+        def add(name, kind, node, **extra):
+            records.setdefault(name, []).append({"kind": kind, "node": node, **extra})
+
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = scope.args
+            positional = [*args.posonlyargs, *args.args]
+            defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+            for index, (arg, default) in enumerate(zip(positional, defaults)):
+                add(arg.arg, "param", arg, annotation=arg.annotation, default=default, index=index, function=scope)
+            if args.vararg:
+                add(args.vararg.arg, "param", args.vararg, annotation=None, default=None, index=None, function=scope)
+            for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+                add(arg.arg, "param", arg, annotation=arg.annotation, default=default, index=None, function=scope)
+            if args.kwarg:
+                add(args.kwarg.arg, "param", args.kwarg, annotation=None, default=None, index=None, function=scope)
+            body = [scope.body] if isinstance(scope, ast.Lambda) else scope.body
+        elif isinstance(scope, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for generator in scope.generators:
+                for sub in ast.walk(generator.target):
+                    if isinstance(sub, ast.Name):
+                        add(sub.id, "comp", sub, generator=generator, simple=sub is generator.target)
+            body = []
+        else:
+            body = scope.body
 
         def visit(node):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                add(node.name, "def", node)
+                for decorator in node.decorator_list:
+                    visit(decorator)
+                for default in [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]:
+                    visit(default)
                 return
-            if isinstance(node, ast.Lambda):
-                for value in [*node.args.defaults, *(item for item in node.args.kw_defaults if item is not None)]:
-                    visit(value)
+            if isinstance(node, ast.ClassDef):
+                add(node.name, "class", node)
+                for item in [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)]:
+                    visit(item)
                 return
-            if isinstance(node, ast.Call):
-                found.append(node)
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if isinstance(node, ast.Lambda):
+                    for default in [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]:
+                        visit(default)
+                else:
+                    visit(node.generators[0].iter)
+                return
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    add((alias.asname or alias.name).split(".")[0], "import", node, module=alias.name, member=None)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    add(alias.asname or alias.name, "import", node, module=node.module or "", member=alias.name,
+                        level=node.level)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            add(sub.id, "assign", node, value=node.value, simple=sub is target)
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name):
+                    add(node.target.id, "annassign", node, annotation=node.annotation, value=node.value)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    add(node.target.id, "augassign", node)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                for sub in ast.walk(node.target):
+                    if isinstance(sub, ast.Name):
+                        add(sub.id, "for", sub, iter=node.iter, target=node.target, simple=sub is node.target)
+            elif isinstance(node, ast.With) or isinstance(node, ast.AsyncWith):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        for sub in ast.walk(item.optional_vars):
+                            if isinstance(sub, ast.Name):
+                                add(sub.id, "with", sub)
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name:
+                    add(node.name, "except", node)
+            elif isinstance(node, ast.NamedExpr):
+                add(node.target.id, "walrus", node, value=node.value)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name):
+                            add(sub.id, "del", sub)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+                if node.name:
+                    add(node.name, "match", node)
             for child in ast.iter_child_nodes(node):
                 visit(child)
 
-        for statement in function.body:
+        for statement in body:
             visit(statement)
-        return found
+        return records
 
-    def own_function_nodes(function):
+    def scope_of(self, node):
+        child, parent = node, self.parents.get(node)
+        skipped = set()
+        while parent is not None:
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if any(child is item for item in parent.body):
+                    return parent
+            elif isinstance(parent, ast.Lambda):
+                if child is parent.body:
+                    return parent
+            elif isinstance(parent, ast.comprehension):
+                grand = self.parents.get(parent)
+                if parent.iter is child and grand.generators[0] is parent:
+                    skipped.add(grand)
+            elif isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if parent not in skipped:
+                    return parent
+            child, parent = parent, self.parents.get(parent)
+        return self.tree
+
+    def parent_scope(self, scope):
+        if scope is self.tree:
+            return None
+        return self.scope_of(scope)
+
+    def lookup(self, name, node):
+        scope, first = self.scope_of(node), True
+        while scope is not None:
+            if not (isinstance(scope, ast.ClassDef) and not first):
+                records = self.bindings[scope].get(name)
+                if records:
+                    return scope, records
+            first = False
+            scope = self.parent_scope(scope)
+        return None, []
+
+    def enclosing_function(self, node):
+        scope = self.scope_of(node)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = self.parent_scope(scope)
+        return scope
+
+    def enclosing_class(self, function):
+        parent = self.scope_of(function)
+        return parent if isinstance(parent, ast.ClassDef) else None
+
+    def unshadowed(self, root, node):
+        """白名單名稱只在確實解析到 builtins，或唯一的模組層 import／class 時成立。"""
+        scope, records = self.lookup(root, node)
+        if root in self.rebound:
+            return False
+        if scope is None:
+            return root in _BUILTIN_NAMES
+        if root in _BUILTIN_NAMES:
+            return False
+        return scope is self.tree and len(records) == 1 and records[0]["kind"] in {"import", "class"}
+
+    # ---------- 型別 ----------
+    def annotation_type(self, annotation, at=None):
+        if annotation is None:
+            return None
+        at = annotation if at is None else at
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                inner = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+            return self.annotation_type(inner, at)
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            left, right = annotation.left, annotation.right
+            if isinstance(right, ast.Constant) and right.value is None:
+                return self.annotation_type(left, at)
+            if isinstance(left, ast.Constant) and left.value is None:
+                return self.annotation_type(right, at)
+            return None
+        base, arguments = annotation, []
+        if isinstance(annotation, ast.Subscript):
+            base = annotation.value
+            index = annotation.slice
+            arguments = list(index.elts) if isinstance(index, ast.Tuple) else [index]
+        if isinstance(base, ast.Name):
+            name = base.id
+            scope, records = self.lookup(name, at)
+            if scope is None:
+                simple = {"str": "str", "bytes": "bytes", "int": "int", "float": "float", "bool": "bool"}
+                if name in simple and not arguments:
+                    return (simple[name],)
+                if name == "dict":
+                    return ("dict", self.annotation_type(arguments[0], at) if len(arguments) > 0 else None,
+                            self.annotation_type(arguments[1], at) if len(arguments) > 1 else None)
+                if name in {"list", "set", "frozenset"}:
+                    return ("list" if name == "list" else "set",
+                            self.annotation_type(arguments[0], at) if arguments else None)
+                if name == "tuple":
+                    elements = {self.annotation_type(item, at) for item in arguments
+                                if not (isinstance(item, ast.Constant) and item.value is Ellipsis)}
+                    return ("tuple", elements.pop() if len(elements) == 1 else None)
+                return None
+            if len(records) != 1:
+                return None
+            record = records[0]
+            if record["kind"] == "class" and scope is self.tree:
+                return ("class", self, record["node"])
+            if record["kind"] == "import":
+                member = record.get("member")
+                if record["module"] == "pathlib" and member == "Path":
+                    return ("path",)
+                if record["module"] == "contextvars" and member == "ContextVar":
+                    return ("contextvar",)
+                if record["module"] == "typing" and member == "Optional" and arguments:
+                    return self.annotation_type(arguments[0], at)
+                foreign = self.foreign.get(name)
+                if foreign is not None and foreign[1] is not None:
+                    return ("class", foreign[0], foreign[1])
+            return None
+        return None
+
+    def class_field_type(self, cls_type, attribute):
+        _kind, model, node = cls_type
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == attribute:
+                return model.annotation_type(item.annotation)
+        for base in node.bases:
+            base_type = model.annotation_type(base)
+            if base_type is not None and base_type[0] == "class":
+                found = self.class_field_type(base_type, attribute)
+                if found is not None:
+                    return found
+        return None
+
+    def class_method(self, cls_type, attribute):
+        _kind, model, node = cls_type
+        for item in node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attribute:
+                return model, item
+        for base in node.bases:
+            base_type = model.annotation_type(base)
+            if base_type is not None and base_type[0] == "class":
+                found = self.class_method(base_type, attribute)
+                if found is not None:
+                    return found
+        return None
+
+    def type_of(self, expr, depth=0):
+        key = id(expr)
+        if key in self._type_cache:
+            return self._type_cache[key]
+        if depth > 8:
+            return None
+        self._type_cache[key] = None
+        result = self._type_of(expr, depth + 1)
+        self._type_cache[key] = result
+        return result
+
+    def _element(self, container):
+        if container is None:
+            return None
+        if container[0] in {"list", "set", "tuple"}:
+            return container[1]
+        if container[0] == "dict":
+            return container[1]
+        if container[0] == "items":
+            return ("tuple", None)
+        if container[0] == "str":
+            return ("str",)
+        return None
+
+    def _type_of(self, expr, depth):
+        if isinstance(expr, ast.Constant):
+            value = expr.value
+            for kind, python in (("bool", bool), ("int", int), ("float", float), ("str", str), ("bytes", bytes)):
+                if isinstance(value, python):
+                    return (kind,)
+            return None
+        if isinstance(expr, ast.JoinedStr):
+            return ("str",)
+        if isinstance(expr, (ast.List, ast.ListComp)):
+            return ("list", None)
+        if isinstance(expr, ast.Tuple):
+            return ("tuple", None)
+        if isinstance(expr, (ast.Set, ast.SetComp)):
+            return ("set", None)
+        if isinstance(expr, (ast.Dict, ast.DictComp)):
+            return ("dict", None, None)
+        if isinstance(expr, ast.IfExp):
+            left, right = self.type_of(expr.body, depth), self.type_of(expr.orelse, depth)
+            return left if left == right else None
+        if isinstance(expr, ast.BoolOp):
+            kinds = {self.type_of(value, depth) for value in expr.values}
+            return kinds.pop() if len(kinds) == 1 else None
+        if isinstance(expr, ast.NamedExpr):
+            return self.type_of(expr.value, depth)
+        if isinstance(expr, ast.Name):
+            return self._name_type(expr, depth)
+        if isinstance(expr, ast.Attribute):
+            return self._attribute_type(expr, depth)
+        if isinstance(expr, ast.Subscript):
+            base = self.type_of(expr.value, depth)
+            if base is None:
+                return None
+            if base[0] in {"list", "str", "bytes", "tuple"} and isinstance(expr.slice, ast.Slice):
+                return base
+            if base[0] in {"list", "tuple"}:
+                return base[1]
+            if base[0] == "dict":
+                return base[2]
+            if base[0] == "str":
+                return ("str",)
+            return None
+        if isinstance(expr, ast.Call):
+            return self._call_type(expr, depth)
+        return None
+
+    def _name_type(self, expr, depth):
+        scope, records = self.lookup(expr.id, expr)
+        if scope is None or expr.id in self.rebound or len(records) != 1:
+            return None
+        record = records[0]
+        kind = record["kind"]
+        if kind == "param":
+            function = record["function"]
+            if record["index"] == 0 and isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = self.enclosing_class(function)
+                decorators = {_dotted(item) for item in function.decorator_list}
+                if owner is not None and not (decorators & {"staticmethod", "classmethod"}) and record["annotation"] is None:
+                    return ("class", self, owner)
+            return self.annotation_type(record["annotation"])
+        if kind == "annassign":
+            return self.annotation_type(record["annotation"])
+        if kind in {"assign", "walrus"}:
+            if kind == "assign" and not record["simple"]:
+                return None
+            return self.type_of(record["value"], depth)
+        if kind in {"for", "comp"}:
+            iterable = record["iter"] if kind == "for" else record["generator"].iter
+            container = self.type_of(iterable, depth)
+            if record["simple"]:
+                return self._element(container)
+            target = record["iter"] if False else (record["target"] if kind == "for" else record["generator"].target)
+            if container is not None and container[0] == "items" and isinstance(target, ast.Tuple) and len(target.elts) == 2:
+                position = [item is record["node"] for item in target.elts]
+                if any(position):
+                    return container[1] if position[0] else container[2]
+            return None
+        return None
+
+    def _attribute_type(self, expr, depth):
+        if expr.attr == "__dict__":
+            return ("dict", None, None)
+        base = self.type_of(expr.value, depth)
+        if base is None:
+            return None
+        if base[0] == "class":
+            found = self.class_field_type(base, expr.attr)
+            if found is not None:
+                return found
+            method = self.class_method(base, expr.attr)
+            if method is not None and any(_dotted(item) in _PROPERTY_DECORATORS for item in method[1].decorator_list):
+                return method[0].annotation_type(method[1].returns)
+            return None
+        if base[0] == "path" and expr.attr in {"parent"}:
+            return ("path",)
+        if base[0] == "path" and expr.attr in {"name", "suffix", "stem"}:
+            return ("str",)
+        return None
+
+    def _call_type(self, expr, depth):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            scope, records = self.lookup(func.id, func)
+            if scope is None and func.id not in self.rebound:
+                if func.id in {"str", "repr"}:
+                    return ("str",)
+                if func.id in {"int", "len"}:
+                    return ("int",)
+                if func.id == "bool":
+                    return ("bool",)
+                if func.id == "bytes":
+                    return ("bytes",)
+                if func.id in {"dict"}:
+                    return ("dict", None, None)
+                if func.id in {"list", "sorted"}:
+                    return ("list", None)
+                if func.id in {"tuple"}:
+                    return ("tuple", None)
+                if func.id in {"set", "frozenset"}:
+                    return ("set", None)
+                return None
+            if len(records) == 1 and func.id not in self.rebound:
+                record = records[0]
+                if record["kind"] == "class" and scope is self.tree:
+                    return ("class", self, record["node"])
+                if record["kind"] == "import" and record["module"] == "pathlib" and record.get("member") == "Path":
+                    return ("path",)
+                if record["kind"] == "import" and record["module"] == "contextvars":
+                    return ("contextvar",)
+                if record["kind"] == "import":
+                    foreign = self.foreign.get(func.id)
+                    if foreign is not None and foreign[1] is not None:
+                        return ("class", foreign[0], foreign[1])
+                if record["kind"] == "def":
+                    return self.annotation_type(record["node"].returns, record["node"])
+                if record["kind"] == "param" and func.id == "cls":
+                    return None
+            return None
+        if isinstance(func, ast.Attribute):
+            root = func.value
+            if isinstance(root, ast.Name):
+                scope, records = self.lookup(root.id, root)
+                if (scope is self.tree and len(records) == 1 and records[0]["kind"] == "import"
+                        and records[0]["module"] == "hashlib" and func.attr == "sha256"):
+                    return ("hasher",)
+                if scope is self.tree and len(records) == 1 and records[0]["kind"] == "class":
+                    method = self.class_method(("class", self, records[0]["node"]), func.attr)
+                    if method is not None:
+                        return method[0].annotation_type(method[1].returns)
+            base = self.type_of(root, depth)
+            if base is None:
+                return None
+            leaf = func.attr
+            if base[0] == "dict":
+                if leaf == "get":
+                    return base[2]
+                if leaf == "items":
+                    return ("items", base[1], base[2])
+                if leaf == "keys":
+                    return ("list", base[1])
+                if leaf == "values":
+                    return ("list", base[2])
+                if leaf == "copy":
+                    return base
+                return None
+            if base[0] == "str":
+                if leaf in _STR_RESULT_METHODS:
+                    return ("str",)
+                if leaf == "partition":
+                    return ("tuple", ("str",))
+                if leaf in {"split", "splitlines"}:
+                    return ("list", ("str",))
+                if leaf == "encode":
+                    return ("bytes",)
+                return None
+            if base[0] == "bytes" and leaf == "decode":
+                return ("str",)
+            if base[0] == "hasher" and leaf == "hexdigest":
+                return ("str",)
+            if base[0] == "path":
+                if leaf in {"relative_to", "resolve", "with_suffix", "joinpath"}:
+                    return ("path",)
+                if leaf in _STR_RESULT_METHODS:
+                    return ("str",)
+                return None
+            if base[0] == "class":
+                method = self.class_method(base, leaf)
+                if method is not None:
+                    return method[0].annotation_type(method[1].returns)
+        return None
+
+    def kind_of(self, expr):
+        found = self.type_of(expr)
+        return found[0] if found else None
+
+    # ---------- 外部模組 ----------
+    def _load_foreign(self, module_loader):
+        if module_loader is None:
+            return
+        for node in self.tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("tools.stage3"):
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    module_name = node.module if node.module != "tools.stage3" else f"tools.stage3.{alias.name}"
+                    foreign_model = self._foreign_model(module_loader, module_name)
+                    if foreign_model is None:
+                        continue
+                    if node.module == "tools.stage3":
+                        self.foreign[local] = (foreign_model, None)
+                    else:
+                        cls = next((item for item in foreign_model.tree.body
+                                    if isinstance(item, ast.ClassDef) and item.name == alias.name), None)
+                        self.foreign[local] = (foreign_model, cls)
+
+    def _foreign_model(self, module_loader, module_name):
+        if module_name in self._foreign_cache:
+            return self._foreign_cache[module_name]
+        self._foreign_cache[module_name] = None
+        loaded = module_loader(module_name)
+        if loaded is None:
+            return None
+        foreign_tree, foreign_source = loaded
+        model = _PurityModel(foreign_tree, foreign_source, label=module_name, _foreign_cache=self._foreign_cache)
+        self._foreign_cache[module_name] = model
+        return model
+
+    def all_models(self):
+        models = [self]
+        for model in self._foreign_cache.values():
+            if model is not None and model is not self and model not in models:
+                models.append(model)
+        return models
+
+    def protocol_candidates(self):
+        """產品與 import 進來的模組中，所有 property 與協定 dunder 的實作。"""
+        properties, dunders = {}, {}
+        for model in self.all_models():
+            for cls in (node for node in ast.walk(model.tree) if isinstance(node, ast.ClassDef)):
+                for item in cls.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    if any(_dotted(decorator) in _PROPERTY_DECORATORS for decorator in item.decorator_list):
+                        properties.setdefault(item.name, []).append((model, item))
+                    elif item.name in _ALL_PROTOCOL_DUNDERS:
+                        dunders.setdefault(item.name, []).append((model, item))
+        return properties, dunders
+
+    # ---------- 呼叫效果 ----------
+    def own_nodes(self, body):
+        """函式被呼叫時會執行的節點：本體，加上巢狀 def／class 在定義時求值的部分（defaults、decorators、類別本體）。"""
+
         def visit(node):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield node
+                for item in _definition_time_expressions(node):
+                    yield from visit(item)
+                return
+            if isinstance(node, ast.ClassDef):
+                yield node
+                for item in [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)]:
+                    yield from visit(item)
+                for item in node.body:
+                    yield from visit(item)
+                return
+            if isinstance(node, ast.Lambda):
+                yield node
+                for item in [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]:
+                    yield from visit(item)
                 return
             yield node
             for child in ast.iter_child_nodes(node):
                 yield from visit(child)
 
-        for statement in function.body:
+        for statement in body:
             yield from visit(statement)
 
-    def declared_nonlocal_names(function):
-        return {name for node in own_function_nodes(function)
-                if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
+    def resolve_callee(self, call):
+        func = call.func
+        if isinstance(func, ast.Name):
+            scope, records = self.lookup(func.id, func)
+            if func.id in self.rebound or len(records) != 1:
+                return None
+            record = records[0]
+            if record["kind"] == "def":
+                return ("def", self, record["node"])
+            if record["kind"] == "class":
+                return ("class", self, record["node"])
+            if (record["kind"] == "param" and record["index"] == 0
+                    and isinstance(record["function"], (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and any(_dotted(item) == "classmethod" for item in record["function"].decorator_list)):
+                owner = self.enclosing_class(record["function"])
+                return ("class", self, owner) if owner is not None else None
+            return None
+        if isinstance(func, ast.Attribute):
+            base = func.value
+            if isinstance(base, ast.Name):
+                scope, records = self.lookup(base.id, base)
+                if len(records) == 1 and base.id not in self.rebound:
+                    record = records[0]
+                    owner = None
+                    if record["kind"] == "class":
+                        owner = ("class", self, record["node"])
+                    elif (record["kind"] == "param" and record["index"] == 0
+                          and isinstance(record["function"], (ast.FunctionDef, ast.AsyncFunctionDef))
+                          and any(_dotted(item) == "classmethod" for item in record["function"].decorator_list)):
+                        enclosing = self.enclosing_class(record["function"])
+                        owner = ("class", self, enclosing) if enclosing is not None else None
+                    if owner is not None:
+                        method = self.class_method(owner, func.attr)
+                        return ("def", method[0], method[1]) if method else None
+            found = self.type_of(base)
+            if found is not None and found[0] == "class":
+                method = self.class_method(found, func.attr)
+                if method is not None:
+                    return ("def", method[0], method[1])
+        return None
 
-    nonlocal_names_by_function = {
-        qualname: declared_nonlocal_names(function) for qualname, function in functions.items()
-    }
+    def constructor_pure(self, cls_type):
+        """A-08：建構時執行的程式（hook、decorator、metaclass、基底類別）無法證明純就視為有副作用。"""
+        _kind, model, node = cls_type
+        key = id(node)
+        if key in self._ctor_cache:
+            return self._ctor_cache[key]
+        self._ctor_cache[key] = False
+        result = model._constructor_pure(node)
+        self._ctor_cache[key] = result
+        return result
 
-    def function_has_impure_store(function):
-        nonlocal_names = declared_nonlocal_names(function)
-        for node in own_function_nodes(function):
-            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                return True
-            if (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
-                    and node.id in nonlocal_names):
-                return True
-        return False
-
-    def is_impure_store(node, owner):
-        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            return True
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if owner is None:
-                return True
-            return node.id in nonlocal_names_by_function.get(owner, ())
-        return False
-
-    local_calls = {}
-    direct_impure = set()
-    for qualname, function in functions.items():
-        local_calls[qualname] = set()
-        if function_has_impure_store(function):
-            direct_impure.add(qualname)
-        for call in function_calls(function):
-            name = ast.unparse(call.func)
-            leaf = name.rsplit(".", 1)[-1]
-            root = name.split(".", 1)[0]
-            receiver = ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else None
-            if leaf in _MUTATING_METHOD_NAMES or leaf.startswith("_emit_"):
-                direct_impure.add(qualname)
-            elif leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
-                direct_impure.add(qualname)
-            elif receiver is not None and (leaf, receiver) in _PURE_METHOD_RECEIVER_REASONS:
-                continue
-            elif name in _PURE_CALL_REASONS:
-                continue
-            elif safe_class_constructor(name, qualname):
-                continue
+    def _constructor_pure(self, node):
+        if node.keywords:
+            return False
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(target, ast.Name):
+                scope, records = self.lookup(target.id, target)
+                if not (scope is self.tree and len(records) == 1 and records[0]["kind"] == "import"
+                        and records[0]["module"] == "dataclasses" and records[0].get("member") == "dataclass"):
+                    return False
             else:
-                target = resolve_local(name, qualname)
-                if target is None:
-                    direct_impure.add(qualname)
-                else:
-                    local_calls[qualname].add(target)
-
-    pure_functions = set(functions) - direct_impure
-    changed = True
-    while changed:
-        changed = False
-        for qualname in tuple(pure_functions):
-            if any(target not in pure_functions for target in local_calls[qualname]):
-                pure_functions.remove(qualname)
-                changed = True
-
-    def dotted(node):
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute):
-            prefix = dotted(node.value)
-            return f"{prefix}.{node.attr}" if prefix else ast.unparse(node)
-        return ""
-
-    def has_side_effect(call):
-        name = dotted(call.func)
-        leaf = name.rsplit(".", 1)[-1]
-        root = name.split(".", 1)[0]
-        if leaf in _MUTATING_METHOD_NAMES or leaf.startswith("_emit_"):
-            return True
-        if leaf in {"_record_interrupt", "_call_dependency"} or root in _EXTERNAL_CALL_ROOTS:
-            return True
-        if isinstance(call.func, ast.Attribute):
-            receiver = ast.unparse(call.func.value)
-            if (leaf, receiver) in _PURE_METHOD_RECEIVER_REASONS:
                 return False
-        if name in _PURE_CALL_REASONS:
-            return False
-        owner = owners.get(call)
-        if safe_class_constructor(name, owner):
-            return False
-        target = resolve_local(name, owner)
-        if target is not None:
-            return target not in pure_functions
+        for item in node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in _CONSTRUCTION_HOOKS:
+                return False
+            if isinstance(item, (ast.AnnAssign, ast.Assign)):
+                value = item.value
+                for sub in ast.walk(value) if value is not None else ():
+                    if isinstance(sub, ast.Call):
+                        if not (isinstance(sub.func, ast.Name) and sub.func.id == "field"
+                                and all(k.arg != "default_factory" or (isinstance(k.value, ast.Name)
+                                                                       and k.value.id in {"list", "dict", "set"})
+                                        for k in sub.keywords)):
+                            return False
+        for base in node.bases:
+            if isinstance(base, ast.Name) and base.id == "object" and self.lookup("object", base)[0] is None:
+                continue
+            base_type = self.annotation_type(base)
+            if base_type is None or base_type[0] != "class" or not self.constructor_pure(base_type):
+                return False
         return True
 
-    def statement_nodes(statement):
-        def visit(node, *, root=False):
-            if isinstance(node, ast.stmt) and not root:
-                return
-            yield node
-            if isinstance(node, ast.Lambda):
-                for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)]:
-                    yield from visit(default)
-                return
-            for child in ast.iter_child_nodes(node):
-                yield from visit(child)
+    def receiver_effect(self, call):
+        func = call.func
+        found = self.type_of(func.value)
+        if found is None:
+            return ("impure", f"receiver of {func.attr} has no proven type")
+        kind = found[0]
+        if kind == "class":
+            method = self.class_method(found, func.attr)
+            if method is None:
+                return ("impure", f"{func.attr} is not a method of the proven class")
+            return ("edges", [method])
+        if kind in _RECEIVER_TYPE_KINDS.get(func.attr, ()):
+            return ("edges", [])
+        if kind == "contextvar" and func.attr == "get":
+            return ("edges", [])
+        return ("impure", f"{func.attr} is not proven on receiver type {kind}")
 
-        yield from visit(statement, root=True)
+    def iterable_proven(self, expr):
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Constant, ast.JoinedStr)):
+            return True
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return all(self.iterable_proven(generator.iter) for generator in expr.generators)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range" \
+                and self.lookup("range", expr.func)[0] is None:
+            return True
+        found = self.type_of(expr)
+        return found is not None and found[0] in _PLAIN_KINDS
 
-    violations = []
-    allowed = []
-    statements = (node for node in ast.walk(tree) if isinstance(node, ast.stmt))
-    for statement in statements:
-        nodes = list(statement_nodes(statement))
-        impure_calls = [node for node in nodes if isinstance(node, ast.Call) and has_side_effect(node)]
-        state_stores = [node for node in nodes if is_impure_store(node, owners.get(statement))]
-        # 依賴的返回值直接存入狀態欄位屬一個不可拆的結果擷取敘述。函式仍會在呼叫圖中標為副作用，
-        # 但不把同一行內的返回與立即保存誤判成兩次可分離的狀態變更；拆行會新增 K／S 窗口。
-        atomic_capture = (
-            isinstance(statement, ast.Assign)
-            and len(impure_calls) == 1
-            and bool(state_stores)
-            and all(any(store is target or store in ast.walk(target)
-                        for target in statement.targets) for store in state_stores)
-            and not any(isinstance(node, ast.NamedExpr) for node in nodes)
-        )
-        operations = []
-        if atomic_capture:
-            operations.append("atomic result capture")
-        for node in nodes:
-            if atomic_capture and (node in impure_calls or node in state_stores):
+    def consumed_arguments(self, call, mode):
+        positional = list(call.args)
+        if mode == "first":
+            if len(positional) > 1 and isinstance(call.func, ast.Name) and call.func.id == "iter":
+                return None
+            return positional[:1]
+        if mode == "rest":
+            return positional[1:]
+        if mode == "all":
+            return positional
+        if mode == "minmax":
+            return positional[:1] if len(positional) == 1 else []
+        return positional
+
+    def call_effect(self, call, whitelist, receivers, mutating, external_roots):
+        func = call.func
+        name = _dotted(func)
+        leaf = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else name)
+        root = name.split(".", 1)[0]
+        if leaf in mutating or leaf.startswith("_emit_"):
+            return ("impure", f"mutating call {leaf}")
+        if leaf in {"_record_interrupt", "_call_dependency"} or root in external_roots:
+            return ("impure", f"dependency call {name}")
+        if isinstance(func, ast.Attribute):
+            receiver = ast.unparse(func.value)
+            if (leaf, receiver) in receivers:
+                effect = self.receiver_effect(call)
+                if effect[0] == "impure":
+                    return effect
+                mode = _CONSUMING_METHODS.get(leaf)
+                if mode is not None:
+                    arguments = self.consumed_arguments(call, mode)
+                    if arguments is None or not all(self.iterable_proven(item) for item in arguments):
+                        return ("impure", f"{leaf} consumes an unproven iterable")
+                return effect
+        if name == "asdict" and self._is_dataclasses_asdict(call):
+            return self._asdict_effect(call)
+        if name in whitelist and self.unshadowed(root, call):
+            mode = _CONSUMING_BUILTINS.get(name)
+            if mode is not None:
+                arguments = self.consumed_arguments(call, mode)
+                if arguments is None or not all(self.iterable_proven(item) for item in arguments):
+                    return ("impure", f"{name} consumes an unproven iterable")
+            resolved = self.resolve_callee(call)
+            if resolved is not None and resolved[0] == "class" and not self.constructor_pure(resolved):
+                return ("impure", f"constructor of {name} runs unproven code")
+            return ("edges", [])
+        resolved = self.resolve_callee(call)
+        if resolved is None:
+            return ("impure", f"unresolved call {name}")
+        kind, model, node = resolved
+        if kind == "class":
+            if self.constructor_pure(resolved):
+                return ("edges", [])
+            return ("impure", f"constructor of {name} runs unproven code")
+        return ("edges", [(model, node)])
+
+    def _is_dataclasses_asdict(self, call):
+        scope, records = self.lookup("asdict", call.func)
+        return (scope is self.tree and len(records) == 1 and records[0]["kind"] == "import"
+                and records[0]["module"] == "dataclasses" and records[0].get("member") == "asdict"
+                and "asdict" not in self.rebound)
+
+    def _plain_value_type(self, found, depth=0):
+        if found is None or depth > 4:
+            return False
+        if found[0] in {"str", "int", "float", "bool", "bytes"}:
+            return True
+        if found[0] in {"list", "set", "tuple"}:
+            return self._plain_value_type(found[1], depth + 1)
+        if found[0] == "dict":
+            return self._plain_value_type(found[1], depth + 1) and self._plain_value_type(found[2], depth + 1)
+        return False
+
+    def _asdict_effect(self, call):
+        """asdict 只在引數已證明是欄位全為純值（字串、數值、純值容器）的 dataclass 實例時才視為純。"""
+        if len(call.args) != 1 or call.keywords:
+            return ("impure", "asdict arguments unproven")
+        found = self.type_of(call.args[0])
+        if found is None or found[0] != "class":
+            return ("impure", "asdict argument has no proven dataclass type")
+        _kind, model, node = found
+        if not any(_dotted(item.func if isinstance(item, ast.Call) else item) in {"dataclass", "dataclasses.dataclass"}
+                   for item in node.decorator_list):
+            return ("impure", "asdict argument is not a dataclass")
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign) and not self._plain_value_type(model.annotation_type(item.annotation)):
+                return ("impure", "asdict dataclass has a non-plain field")
+        return ("edges", [])
+
+    # ---------- 隱式協定 ----------
+    def protocols(self):
+        if not hasattr(self, "_protocols"):
+            self._protocols = self.protocol_candidates()
+        return self._protocols
+
+    def protocol_effect(self, names, operands):
+        _properties, dunders = self.protocols()
+        impls = [(model, fn) for name in names for model, fn in dunders.get(name, ())]
+        if not impls:
+            return ("edges", [])
+        selected = []
+        for operand in operands:
+            found = self.type_of(operand)
+            if found is not None and found[0] in _PLAIN_KINDS | {"contextvar", "hasher"}:
                 continue
-            if isinstance(node, ast.Call) and has_side_effect(node):
-                operations.append(dotted(node.func))
-            elif isinstance(node, ast.NamedExpr):
-                operations.append("NamedExpr")
-            elif is_impure_store(node, owners.get(statement)):
-                operations.append("state store")
-        if len(operations) < 2:
-            continue
-        text = " ".join((ast.get_source_segment(source, statement) or "").split())
-        owner = owners.get(statement)
-        key = (owner, text)
-        if key in _ALLOWED_SIDE_EFFECT_CHAINING:
-            allowed.append((key, _ALLOWED_SIDE_EFFECT_CHAINING[key]))
-        else:
-            violations.append((owner, statement.lineno, text, operations))
-    return violations, allowed
+            if found is not None and found[0] == "class":
+                for name in names:
+                    method = self.class_method(found, name)
+                    if method is not None:
+                        selected.append(method)
+                continue
+            selected.extend(impls)
+        return ("edges", selected)
+
+    def implicit_effect(self, node):
+        properties, dunders = self.protocols()
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            found = self.type_of(node.value)
+            edges = []
+            candidates = properties.get(node.attr, ())
+            if candidates:
+                if found is not None and found[0] == "class":
+                    method = self.class_method(found, node.attr)
+                    if method is not None and any(_dotted(item) in _PROPERTY_DECORATORS
+                                                  for item in method[1].decorator_list):
+                        edges.append(method)
+                elif found is None or found[0] not in _PLAIN_KINDS | {"contextvar", "hasher"}:
+                    edges.extend(candidates)
+            if any(dunders.get(name) for name in _ATTRIBUTE_DUNDERS):
+                edges.extend(self.protocol_effect(_ATTRIBUTE_DUNDERS, [node.value])[1])
+            return ("edges", edges) if edges else None
+        names, operands = None, None
+        if isinstance(node, ast.BinOp):
+            names, operands = _OPERATOR_DUNDERS.get(type(node.op), ()), [node.left, node.right]
+        elif isinstance(node, ast.AugAssign):
+            names, operands = _OPERATOR_DUNDERS.get(type(node.op), ()), [node.target, node.value]
+        elif isinstance(node, ast.UnaryOp):
+            names = _TRUTH_DUNDERS if isinstance(node.op, ast.Not) else _OPERATOR_DUNDERS.get(type(node.op), ())
+            operands = [node.operand]
+        elif isinstance(node, ast.Compare):
+            names = tuple(dict.fromkeys(name for op in node.ops for name in _OPERATOR_DUNDERS.get(type(op), ())))
+            operands = [node.left, *node.comparators]
+        elif isinstance(node, ast.BoolOp):
+            names, operands = _TRUTH_DUNDERS, node.values
+        elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+            names, operands = _TRUTH_DUNDERS, [node.test]
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            names, operands = ("__getitem__",), [node.value]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            names, operands = ("__iter__", "__next__"), [node.iter]
+        elif isinstance(node, ast.comprehension):
+            names, operands = ("__iter__", "__next__"), [node.iter]
+        if not names:
+            return None
+        effect = self.protocol_effect(names, operands)
+        return effect if effect[1] else None
+
+    # ---------- 呼叫圖 ----------
+    def effect_impure(self, effect, pure):
+        if effect is None:
+            return False
+        if effect[0] == "impure":
+            return True
+        for model, function in effect[1]:
+            if model is self:
+                if function not in pure:
+                    return True
+            elif not model.function_is_pure(function):
+                return True
+        return False
+
+    def function_is_pure(self, function, whitelist=None, receivers=None, mutating=None, external_roots=None):
+        if self._pure is None:
+            self.compute_pure(whitelist or {}, receivers or {}, mutating or set(), external_roots or set())
+        return function in self._pure
+
+    def compute_pure(self, whitelist, receivers, mutating, external_roots):
+        self._config = (whitelist, receivers, mutating, external_roots)
+        direct_impure, graph = set(), {}
+        for function in self.functions:
+            edges = set()
+            nonlocal_names = {name for node in self.own_nodes(function.body)
+                              if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
+            impure = False
+            for node in self.own_nodes(function.body):
+                if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    impure = True
+                elif (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                      and node.id in nonlocal_names):
+                    impure = True
+                elif isinstance(node, ast.Call):
+                    effect = self.call_effect(node, *self._config)
+                    if effect[0] == "impure":
+                        impure = True
+                    else:
+                        edges.update(item[1] for item in effect[1] if item[0] is self)
+                        if any(item[0] is not self and not item[0].function_is_pure(
+                                item[1], *self._config) for item in effect[1]):
+                            impure = True
+                else:
+                    effect = self.implicit_effect(node)
+                    if effect is not None:
+                        edges.update(item[1] for item in effect[1] if item[0] is self)
+                        if any(item[0] is not self and not item[0].function_is_pure(
+                                item[1], *self._config) for item in effect[1]):
+                            impure = True
+            if impure:
+                direct_impure.add(function)
+            graph[function] = edges
+        pure = set(self.functions) - direct_impure
+        changed = True
+        while changed:
+            changed = False
+            for function in tuple(pure):
+                if any(target not in pure for target in graph[function]):
+                    pure.remove(function)
+                    changed = True
+        self._pure = pure
+        return pure
+
+
+    # ---------- 守門 ----------
+    def qualname_of(self, node):
+        names = []
+        scope = self.scope_of(node)
+        while scope is not None and scope is not self.tree:
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(scope.name)
+            scope = self.parent_scope(scope)
+        return ".<locals>.".join(reversed(names)) if names else None
+
+    def receiver_failures(self, receivers):
+        """A-04：表中每個 (方法, 接收者) 在產品的每個呼叫處都要有型別證明；回傳 [(項目, 行號, 原因)]。"""
+        failures = []
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                entry = (node.func.attr, ast.unparse(node.func.value))
+                if entry in receivers:
+                    effect = self.receiver_effect(node)
+                    if effect[0] == "impure":
+                        failures.append((entry, node.lineno, effect[1]))
+        return failures
+
+    def chaining_violations(self, whitelist, receivers, mutating, external_roots, allowed_table):
+        config = (whitelist, receivers, mutating, external_roots)
+        pure = self.compute_pure(*config)
+        declared = {}
+
+        def declared_names(function):
+            if function not in declared:
+                declared[function] = {name for sub in self.own_nodes(function.body)
+                                      if isinstance(sub, (ast.Global, ast.Nonlocal)) for name in sub.names}
+            return declared[function]
+
+        def call_impure(call):
+            return self.effect_impure(self.call_effect(call, *config), pure)
+
+        def is_state_store(node, statement):
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                return True
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                function = self.enclosing_function(statement)
+                return True if function is None else node.id in declared_names(function)
+            return False
+
+        violations, allowed = [], []
+        for statement in (node for node in ast.walk(self.tree) if isinstance(node, ast.stmt)):
+            nodes = list(_statement_nodes(statement))
+            impure_calls = [node for node in nodes if isinstance(node, ast.Call) and call_impure(node)]
+            stores = [node for node in nodes if is_state_store(node, statement)]
+            # 原子結果擷取：恰好一個狀態位置直接接收那一個依賴呼叫的返回值；其餘目標只能是區域名稱。
+            atomic = (
+                isinstance(statement, ast.Assign) and len(impure_calls) == 1 and len(stores) == 1
+                and any(stores[0] is target for target in statement.targets)
+                and all(isinstance(target, ast.Name) or target is stores[0] for target in statement.targets)
+                and not any(isinstance(node, ast.NamedExpr) for node in nodes)
+            )
+            operations = []
+            if atomic:
+                operations.append("atomic result capture")
+            for node in nodes:
+                if atomic and (node in impure_calls or node in stores):
+                    continue
+                label = None
+                if isinstance(node, ast.Call) and call_impure(node):
+                    label = _dotted(node.func)
+                elif isinstance(node, ast.NamedExpr):
+                    label = "NamedExpr"
+                elif is_state_store(node, statement):
+                    label = "state store"
+                elif self.effect_impure(self.implicit_effect(node), pure):
+                    label = f"implicit {type(node).__name__}"
+                if label is not None:
+                    operations.extend([label] * _comprehension_multiplicity(self, node, statement))
+            if len(operations) < 2:
+                continue
+            text = " ".join((ast.get_source_segment(self.source, statement) or "").split())
+            owner = self.qualname_of(statement)
+            key = (owner, text)
+            if key in allowed_table:
+                allowed.append((key, allowed_table[key]))
+            else:
+                violations.append((owner, statement.lineno, text, operations))
+        return violations, allowed
+
+
+def _statement_nodes(statement):
+    def visit(node, *, root=False):
+        if isinstance(node, ast.stmt) and not root:
+            return
+        yield node
+        if isinstance(node, ast.Lambda):
+            for default in [*node.args.defaults, *(value for value in node.args.kw_defaults if value is not None)]:
+                yield from visit(default)
+            return
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child)
+
+    yield from visit(statement, root=True)
+
+
+def _within(model, node, ancestor):
+    while node is not None:
+        if node is ancestor:
+            return True
+        node = model.parents.get(node)
+    return False
+
+
+def _comprehension_multiplicity(model, node, statement):
+    """A-07：推導式的元素、條件與第二層以後的 iterable 可能執行多次；第一層 iterable 只求值一次。"""
+    child, parent = node, model.parents.get(node)
+    while parent is not None and parent is not statement:
+        if isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            if isinstance(child, ast.comprehension):
+                if not (child is parent.generators[0] and _within(model, node, child.iter)):
+                    return 2
+            else:
+                return 2
+        child, parent = parent, model.parents.get(parent)
+    return 1
+
+
+def _purity_module_loader(module_name):
+    """A-06：以 AST 讀取（不匯入、不修改）產品 import 進來的 tools/stage3 模組，供屬性與運算子協定分析。"""
+    relative = module_name.rsplit(".", 1)[-1]
+    base = Path(_AB_RUNNER_CODE_FILE).parent
+    for candidate in (base / f"{relative}.py", base / relative / "__init__.py"):
+        if candidate.is_file():
+            module_source = candidate.read_text(encoding="utf-8")
+            return ast.parse(module_source), module_source
+    return None
+
+
+def _side_effect_chaining_violations(tree, source):
+    """逐敘述計算副作用；純度只能由證明成立（詞法綁定、型別證明、呼叫圖），無法證明就視為有副作用。"""
+    model = _PurityModel(tree, source, module_loader=_purity_module_loader)
+    return model.chaining_violations(
+        _PURE_CALL_REASONS, _PURE_METHOD_RECEIVER_REASONS, _MUTATING_METHOD_NAMES, _EXTERNAL_CALL_ROOTS,
+        _ALLOWED_SIDE_EFFECT_CHAINING,
+    )
 
 
 def test_r14_ab_runner_has_one_statement_per_line():
@@ -14152,5 +15195,343 @@ def test_r17_a17_post_tree_reentry_emits_once(tmp_path, monkeypatch):
                         "bundle tree changed during side", 2, minimum_cells=3, plan=lambda key: ("S",))
 
 
+# ---------------------------------------------------------------------------------------------------
+# 第 17 輪稽核 B 批：結構守門與純度判定（A-01～A-08、A-23、A-24）。
+# 每條規則各有只違反它自己的反向樣本（及去掉該違反後必須綠的對照樣本），單點停用變異見 mutations.py 的 a17-NN-*。
+# ---------------------------------------------------------------------------------------------------
 
 
+def _purity_violations(source):
+    violations, _allowed = _side_effect_chaining_violations(ast.parse(source), source)
+    return violations
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def run(progress, dependency):\n"
+         "    progress.instance = progress.ownership_copy = created = dependency.fresh_instance()\n", True),
+        ("def run(progress, dependency):\n"
+         "    progress.instance, progress.ownership_copy = dependency.fresh_instance()\n", True),
+        ("def run(progress, dependency):\n"
+         "    progress.instance = created = dependency.fresh_instance()\n", False),
+        ("def run(progress, dependency):\n"
+         "    progress.instance = dependency.fresh_instance()\n", False),
+    ],
+    ids=["chained-two-state-fields", "unpacked-two-state-fields", "single-state-with-local-alias",
+         "single-state-field"],
+)
+def test_r17_a01_atomic_capture_allows_exactly_one_state_location(source, expected):
+    """A-01：原子結果擷取只准恰好一個狀態位置直接接收那一個依賴呼叫的返回值（可另加區域名稱目標）。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+    if expected:
+        assert all(operations.count("state store") == 2 for _owner, _line, _text, operations in violations)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def run(it):\n    return (list(it), list(it))\n", True),
+        ("def run(it):\n    return (sum(it), sum(it))\n", True),
+        ("def run(it):\n    return (sorted(it), sorted(it))\n", True),
+        ("def run(it):\n    return ('; '.join(it), '; '.join(it))\n", True),
+        ("def run(it):\n    return (list(x for x in it), list(x for x in it))\n", True),
+        ("def run(it):\n    items = [1, 2]\n    return (list(items), list(items))\n", False),
+        ("def run():\n    return (list(x for x in [1, 2]), tuple([3, 4]), sorted({1, 2}))\n", False),
+        ("def run():\n    items = dict(a=1)\n    return (sum(items), set(items))\n", False),
+    ],
+    ids=["list-iterator", "sum-iterator", "sorted-iterator", "join-iterator", "generator-over-iterator",
+         "list-literal-binding", "literals-and-comprehension", "dict-constructor-binding"],
+)
+def test_r17_a02_consuming_builtins_need_a_proven_non_iterator_argument(source, expected):
+    """A-02：會消耗 iterable 的 builtin 只有在每個 iterable 引數都證明不是外部 iterator 時才算純。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+def test_r17_a02_rebinding_removes_the_proof():
+    """A-02：已證明為容器的名稱一旦被重綁，證明就失效。"""
+    source = "def run(make):\n    items = [1]\n    items = make()\n    return (list(items), list(items))\n"
+    assert _purity_violations(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def outer(state):\n    def len(x):\n        state.append(x)\n    return (len(1), len(2))\n", True),
+        ("def outer(state, make):\n    len = make(state)\n    return (len(1), len(2))\n", True),
+        ("def outer(state):\n    return [len(x) for x in [1]] + [(len(2), len(3))]\n", False),
+        ("def outer(state, x):\n    return (len(x), len(x))\n", False),
+    ],
+    ids=["nested-def-shadow", "assignment-shadow", "builtin-len-in-comprehension", "unshadowed-builtin"],
+)
+def test_r17_a03_whitelist_applies_only_to_names_that_resolve_to_builtins(source, expected):
+    """A-03：先解析詞法綁定；名稱被 def／賦值遮蔽時，白名單不適用。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+def test_r17_a03_import_binding_shadows_builtin_whitelist():
+    source = "from somewhere import sum\n\n\ndef run(items):\n    return (sum([1]), sum([2]))\n"
+    assert _purity_violations(source)
+
+
+_A04_COUNTER = (
+    "class Counter:\n    def items(self):\n        STATE.append(1)\n        return []\n\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def run(value):\n    return (value.items(), value.items())\n", True),
+        (_A04_COUNTER + "def run():\n    value = Counter()\n    return (value.items(), value.items())\n", True),
+        ("def run(value: dict):\n    return (value.items(), value.items())\n", False),
+        ("def run():\n    value = {'a': 1}\n    return (value.items(), value.items())\n", False),
+    ],
+    ids=["unproven-parameter", "custom-object-with-same-method-name", "annotated-dict-parameter",
+         "dict-literal-binding"],
+)
+def test_r17_a04_method_whitelist_requires_a_proven_receiver_type(source, expected):
+    """A-04：方法白名單的接收者必須以 AST 解析到型別已證明的綁定。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+def test_r17_a04_every_whitelisted_method_receiver_is_proven_in_product():
+    """A-04：表中每個項目在產品的每個呼叫處都有型別證明；失敗時訊息寫明是哪個項目。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    model = _PurityModel(ast.parse(source), source, module_loader=_purity_module_loader)
+    failures = model.receiver_failures(_PURE_METHOD_RECEIVER_REASONS)
+    assert not failures, [(entry, line, why) for entry, line, why in failures]
+
+
+def test_r17_a04_receiver_failure_names_the_table_entry():
+    source = "def run(value):\n    return value.items()\n"
+    model = _PurityModel(ast.parse(source), source)
+    failures = model.receiver_failures({("items", "value"): "sample"})
+    assert [entry for entry, _line, _why in failures] == [("items", "value")], failures
+
+
+_A05_PREAMBLE = "def mutate():\n    STATE.append(1)\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (_A05_PREAMBLE + "def outer():\n    def inner(x=mutate()):\n        return x\n    return inner\n\n\n"
+         "def run():\n    return (outer(), outer())\n", True),
+        (_A05_PREAMBLE + "def outer():\n    def inner(*, x=mutate()):\n        return x\n    return inner\n\n\n"
+         "def run():\n    return (outer(), outer())\n", True),
+        (_A05_PREAMBLE + "def outer():\n    @mutate()\n    def inner():\n        return 1\n    return inner\n\n\n"
+         "def run():\n    return (outer(), outer())\n", True),
+        (_A05_PREAMBLE + "def outer():\n    def inner(x=1):\n        return x\n    return inner\n\n\n"
+         "def run():\n    return (outer(), outer())\n", False),
+    ],
+    ids=["positional-default", "keyword-default", "decorator", "constant-default"],
+)
+def test_r17_a05_nested_definition_time_expressions_join_the_outer_call_graph(source, expected):
+    """A-05：巢狀 def 的 defaults、kw_defaults、decorators 在定義時執行，必須計入外層函式的呼叫圖。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+_A06_BOX = (
+    "class Box:\n    @property\n    def value(self):\n        STATE.append(1)\n        return 1\n\n"
+    "    def __add__(self, other):\n        STATE.append(2)\n        return self\n\n"
+    "    def __bool__(self):\n        STATE.append(3)\n        return True\n\n\n"
+)
+_A06_PURE_BOX = (
+    "class Box:\n    @property\n    def value(self):\n        return 1\n\n"
+    "    def __add__(self, other):\n        return self\n\n"
+    "    def __bool__(self):\n        return True\n\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (_A06_BOX + "def run(box: Box):\n    return (box.value, box.value)\n", True),
+        (_A06_BOX + "def run(box):\n    return (box.value, box.value)\n", True),
+        (_A06_BOX + "def run(left: Box, right: Box):\n    return (left + right, left + right)\n", True),
+        (_A06_BOX + "def run(box: Box):\n    return (not box, not box)\n", True),
+        (_A06_PURE_BOX + "def run(box: Box):\n    return (box.value, box.value)\n", False),
+        (_A06_PURE_BOX + "def run(left: Box, right: Box):\n    return (left + right, left + right)\n", False),
+        (_A06_BOX + "def run():\n    total = 1\n    return (total + 1, total + 2)\n", False),
+    ],
+    ids=["stateful-property", "stateful-property-unknown-type", "stateful-add", "stateful-bool",
+         "pure-property", "pure-add", "builtin-int-add"],
+)
+def test_r17_a06_properties_and_operator_protocols_are_analyzed(source, expected):
+    """A-06：讀 property 與運算子、真值協定視同呼叫其本體，本體走同一套純度分析。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+def test_r17_a06_product_property_reads_resolve_to_analyzed_bodies():
+    """A-06：產品 _EventJournal 的 property 與 import 進來的類別都納入候選，且產品讀取的每個 property 本體可證明為純。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    model = _PurityModel(ast.parse(source), source, module_loader=_purity_module_loader)
+    properties, dunders = model.protocols()
+    assert {"non_general", "registered_sources", "stop_run", "block_sides", "first_interrupt",
+            "first_non_general"} <= set(properties)
+    owners = {model_.label for model_, _function in (item for items in properties.values() for item in items)}
+    assert len(owners) > 1, owners
+    for name in ("non_general", "registered_sources", "stop_run", "block_sides", "first_interrupt"):
+        for model_, function in properties[name]:
+            if model_ is model:
+                assert function in model.compute_pure(
+                    _PURE_CALL_REASONS, _PURE_METHOD_RECEIVER_REASONS, _MUTATING_METHOD_NAMES, _EXTERNAL_CALL_ROOTS,
+                ), (name, function.lineno)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def mutate(x):\n    STATE.append(x)\n\n\ndef run(xs):\n    return [mutate(x) for x in xs]\n", True),
+        ("def mutate(x):\n    STATE.append(x)\n\n\ndef run(xs):\n    return {mutate(x) for x in xs}\n", True),
+        ("def mutate(x):\n    STATE.append(x)\n\n\ndef run(xs):\n    return [x for x in xs if mutate(x)]\n", True),
+        ("def mutate(x):\n    STATE.append(x)\n\n\ndef run(xs, ys):\n    return [1 for x in xs for y in mutate(x)]\n",
+         True),
+        ("def mutate(x):\n    STATE.append(x)\n\n\ndef run(xs):\n    return [x for x in mutate(xs)]\n", False),
+        ("def text(x):\n    return str(x)\n\n\ndef run(xs):\n    return [text(x) for x in xs]\n", False),
+    ],
+    ids=["element", "set-element", "condition", "second-level-iterable", "first-iterable-once", "pure-element"],
+)
+def test_r17_a07_impure_calls_inside_a_comprehension_count_as_repeatable(source, expected):
+    """A-07：推導式的元素、條件與第二層以後的 iterable 若含不純呼叫，至少計兩次；第一層 iterable 計一次。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+_A08_STATE = "from dataclasses import dataclass\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (_A08_STATE + "@dataclass\nclass Box:\n    value: int = 0\n\n    def __post_init__(self):\n"
+         "        STATE.append(1)\n\n\ndef run():\n    return (Box(), Box())\n", True),
+        ("class Box:\n    def __init__(self):\n        STATE.append(1)\n\n\ndef run():\n    return (Box(), Box())\n",
+         True),
+        ("class Box:\n    def __new__(cls):\n        STATE.append(1)\n        return object.__new__(cls)\n\n\n"
+         "def run():\n    return (Box(), Box())\n", True),
+        (_A08_STATE + "@dataclass\nclass Base:\n    def __post_init__(self):\n        STATE.append(1)\n\n\n"
+         "@dataclass\nclass Box(Base):\n    value: int = 0\n\n\ndef run():\n    return (Box(), Box())\n", True),
+        ("def register(cls):\n    STATE.append(cls)\n    return cls\n\n\n@register\nclass Box:\n    value = 0\n\n\n"
+         "def run():\n    return (Box(), Box())\n", True),
+        ("class Meta(type):\n    def __call__(cls):\n        STATE.append(1)\n\n\nclass Box(metaclass=Meta):\n"
+         "    value = 0\n\n\ndef run():\n    return (Box(), Box())\n", True),
+        (_A08_STATE + "@dataclass\nclass Box:\n    value: int = 0\n\n\ndef run():\n    return (Box(), Box())\n", False),
+        (_A08_STATE + "@dataclass(frozen=True)\nclass Box:\n    value: int = 0\n\n\ndef run():\n    return (Box(), Box())\n",
+         False),
+    ],
+    ids=["post-init", "init", "new", "base-class-post-init", "class-decorator", "metaclass",
+         "plain-dataclass", "frozen-dataclass"],
+)
+def test_r17_a08_class_construction_runs_are_analyzed(source, expected):
+    """A-08：建構時會執行的程式（__init__、__new__、__post_init__、decorator、metaclass、基底類別）都要分析。"""
+    violations = _purity_violations(source)
+    assert bool(violations) is expected, violations
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_names"),
+    [
+        ("def f():\n    try:\n        work()\n    except BaseException as exc:\n        record(exc)\n", {"BaseException"}),
+        ("def f():\n    try:\n        work()\n    except:\n        record()\n", {"<bare>"}),
+        ("def f():\n    try:\n        work()\n    except (OSError, KeyboardInterrupt) as exc:\n        record(exc)\n",
+         {"(OSError, KeyboardInterrupt)"}),
+        ("CATCH = BaseException\n\n\ndef f():\n    try:\n        work()\n    except CATCH as exc:\n        record(exc)\n",
+         {"CATCH"}),
+        ("def f():\n    try:\n        work()\n    except KeyboardInterrupt as exc:\n        record(exc)\n", {"KeyboardInterrupt"}),
+        ("def f():\n    try:\n        work()\n    except SystemExit as exc:\n        record(exc)\n", {"SystemExit"}),
+        ("GROUP = (ValueError, SystemExit)\n\n\ndef f():\n    try:\n        work()\n    except GROUP as exc:\n"
+         "        record(exc)\n", {"GROUP"}),
+        ("def f():\n    try:\n        work()\n    except Exception as exc:\n        record(exc)\n", set()),
+        ("def f():\n    try:\n        work()\n    except (OSError, ValueError) as exc:\n        record(exc)\n", set()),
+    ],
+    ids=["literal-base-exception", "bare", "tuple", "alias", "keyboard-interrupt", "system-exit",
+         "alias-to-tuple", "exception-control", "tuple-without-interrupts-control"],
+)
+def test_r17_a23_handlers_that_can_catch_k_or_s_are_resolved_by_type(source, expected_names):
+    """A-23：以型別解析列出所有可能捕捉 K 或 S 的 handler：裸 except、tuple、別名與直接指名都要被列入。"""
+    found = _baseexception_handlers(source)
+    assert {item["caught"] for item in found} == expected_names, found
+
+
+def test_r17_a23_product_interrupt_handlers_match_audit_table_and_use_the_literal_form():
+    """A-23：產品中可捕捉 K／S 的 handler 與一般例外稽核表交叉核對；其他形式以 AST 守門禁止。
+
+    採取的作法：掃描涵蓋由型別解析自動延伸（`_baseexception_handlers`），產品目前只有字面
+    `except BaseException as <名稱>`；裸 except、tuple、別名與直接指名 K／S 都加 AST 守門禁止出現，
+    日後若需要，必須先擴充涵蓋表並更新本守門。
+    """
+    handlers = _baseexception_handlers()
+    assert handlers
+    assert {item["caught"] for item in handlers} == {"BaseException"}, [
+        (item["qualname"], item["caught"]) for item in handlers if item["caught"] != "BaseException"
+    ]
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    aliases = _handler_aliases(ast.parse(source))
+    inventory = [entry for entry in _exception_handler_inventory()
+                 if entry[1] not in {"finally", "suppress"}
+                 and _handler_catches_interrupts(
+                     None if entry[1] == "<bare>" else ast.parse(entry[1], mode="eval").body, aliases)]
+    assert len(inventory) == len(handlers), (inventory, [item["locator"] for item in handlers])
+    table = {entry[:4] for entry in _EXCEPTION_HANDLER_AUDIT}
+    assert {entry for entry in inventory} <= table
+    assert {(item["qualname"], item["caught"], item["text"]) for item in handlers} == {
+        entry[:3] for entry in inventory
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_count"),
+    [
+        ("from tools.stage3.ab_diff import diff_l15 as diff\n\n\ndef run(manifest):\n    return diff(manifest)\n", 1),
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run(runner=run_cmd):\n    return other(runner)\n", 2),
+        ("from tools.stage3 import ab_diff\n\n\ndef run(fn=ab_diff.diff_l15):\n    return other(fn)\n", 2),
+        ("from tools.stage3 import ab_diff\n\n\ndef run():\n    alias = ab_diff.diff_l15\n    return alias()\n", 1),
+        ("from tools.stage3 import ab_diff\n\n\ndef run(manifest):\n    return ab_diff.diff_l15(manifest)\n", 0),
+        ("from tools.stage3.reason_codes import HarnessError\n\n\ndef run(code):\n    raise HarnessError(code)\n", 0),
+        ("from tools.stage3.suites import SuiteRun\n\n\ndef run(item: SuiteRun) -> SuiteRun:\n    return item\n", 0),
+    ],
+    ids=["from-import-alias-call", "default-callable-unregistered", "module-attribute-default",
+         "assignment-alias", "registered-module-call-control", "registered-non-dependency-control",
+         "annotation-only-control"],
+)
+def test_r17_a24_external_callables_must_be_registered_or_called_through_the_table(source, expected_count):
+    """A-24：from-import 的函式、預設參數與賦值綁定的外部 callable，出現在未登錄位置就 FAIL。"""
+    violations = _external_callable_violations(ast.parse(source), source)
+    assert len(violations) == expected_count, violations
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_count"),
+    [
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run(runner=run_cmd):\n    return other(runner, 1)\n", 2),
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run_ab(run=run_cmd):\n    return other(run)\n", 1),
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run_ab(run=run_cmd):\n    return other(run=run)\n", 0),
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run_ab(run=run_cmd):\n    return run([1])\n", 1),
+        ("from tools.stage3.proc import run_cmd\n\n\ndef run_ab(run=run_cmd):\n    "
+         "return _call_dependency(state, 'p', helper, run)\n", 0),
+    ],
+    ids=["unregistered-default-and-positional", "positional-pass", "same-name-keyword-pass", "direct-call",
+         "dependency-call-argument"],
+)
+def test_r17_a24_callback_parameters_are_passed_only_through_registered_positions(source, expected_count):
+    """A-24：以位置參數傳遞 callback 等未登錄的路徑必須被擋下；同名關鍵字與依賴呼叫的引數位置合法。"""
+    violations = _external_callable_violations(ast.parse(source), source)
+    assert len(violations) == expected_count, violations
+
+
+def test_r17_a24_product_external_callables_are_all_registered():
+    """A-24：產品中所有外部 callable 的位置都已登錄，且登錄的接點都存在於依賴上限表。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    violations = _external_callable_violations(ast.parse(source), source)
+    assert not violations, violations
+    for key, points in _EXTERNAL_DEFAULT_CALLABLES.items():
+        assert set(points) <= set(_DEPENDENCY_CALL_LIMITS), (key, set(points) - set(_DEPENDENCY_CALL_LIMITS))
+    assert all(reason.strip() for reason in _EXTERNAL_NON_DEPENDENCY_NAMES.values())
