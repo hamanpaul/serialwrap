@@ -31,6 +31,7 @@ import shutil
 import stat
 import sys
 import time
+import tokenize
 import itertools
 from dataclasses import replace
 from types import SimpleNamespace
@@ -13590,11 +13591,47 @@ def _multi_statement_lines(source):
     return duplicates
 
 
+def _statement_boundary_problems(source):
+    """R18-02：敘述邊界以 token 與 AST 判斷，不只比起始行。
+
+    - tokenize：不得有 `;` 運算子 token（續行上的分號不會讓兩個敘述起始於同一行）；
+    - AST：每個敘述序列中相鄰兩個敘述必須 `next.lineno > prev.end_lineno`，
+      複合敘述本體的第一個敘述必須在標頭最後一行之後。
+    """
+    problems = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.OP and token.string == ";":
+            problems.append(("semicolon", token.start[0]))
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        sequences = []
+        header_end = getattr(node, "lineno", 0)
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, list) and value and all(isinstance(item, ast.stmt) for item in value):
+                sequences.append(value)
+            elif field == "handlers" or field == "cases":
+                continue
+            else:
+                for child in (value if isinstance(value, list) else [value]):
+                    if isinstance(child, ast.AST) and not isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
+                        for inner in ast.walk(child):
+                            header_end = max(header_end, getattr(inner, "end_lineno", 0) or 0)
+        for sequence in sequences:
+            if not isinstance(node, ast.Module) and sequence[0].lineno <= header_end:
+                problems.append(("body-on-header-line", sequence[0].lineno))
+            for prev, nxt in zip(sequence, sequence[1:]):
+                if nxt.lineno <= prev.end_lineno:
+                    problems.append(("adjacent", nxt.lineno))
+    return sorted(set(problems))
+
+
 def test_r14_ab_runner_has_one_statement_per_line():
     """OD-112：runner 每行只允許一個 AST 敘述，避免用分號繞過逐行注入。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     duplicates = _multi_statement_lines(source)
     assert not duplicates, [(line, _line_text(line)) for line in duplicates]
+    boundary = _statement_boundary_problems(source)
+    assert not boundary, [(kind, line, _line_text(line)) for kind, line in boundary]
 
 
 def test_r14_no_side_effect_chaining_in_one_statement():
@@ -16386,6 +16423,24 @@ def test_r17_a27_invariant_sample_reports_only_its_own_invariant(tmp_path, invar
 def test_r17_a27_one_statement_per_line_guard_rejects_synthetic_samples(source, expected):
     """一行一敘述守門的合成樣本：分號與單行複合敘述必須被抓到。"""
     assert bool(_multi_statement_lines(source)) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_kind"),
+    [("def f():\n    x = g(\n        a); y = 1\n", "semicolon"),
+     ("def f():\n    x = g(\n        a)\n    if (\n        c): y = 1\n", "body-on-header-line"),
+     ("def f():\n    x = g(\n        a)\n    y = 1\n", None)],
+    ids=["continuation-semicolon", "continuation-compound", "clean-continuation"],
+)
+def test_r18_02_statement_boundary_guard_rejects_continuation_samples(source, expected_kind):
+    """R18-02：續行上的分號、續行上接複合敘述的本體，起始行不重複，仍要被守門抓到；乾淨的續行不誤報。"""
+    assert not _multi_statement_lines(source)
+    problems = _statement_boundary_problems(source)
+    kinds = {kind for kind, _line in problems}
+    if expected_kind is None:
+        assert not problems, problems
+    else:
+        assert expected_kind in kinds, problems
 
 
 def test_r17_a27_driver_or_exception_is_bound_to_owner_and_text():
