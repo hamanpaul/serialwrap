@@ -8485,21 +8485,22 @@ class _LineScan:
         monitoring = getattr(sys, "monitoring", None)
         tool_id = None
         secure_code = None
-        if monitoring is not None:
-            tool_id = next((candidate for candidate in range(6)
-                            if monitoring.get_tool(candidate) is None), None)
-            if tool_id is None:
-                pytest.skip("證據不足：需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID")
-            secure_code = self.monitor_code or _nested_code(ab_runner.run_ab.__code__, ".secure_output")
-            monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
+        if monitoring is None:
+            pytest.skip("證據不足：注入後觀察需要 sys.monitoring（Python 3.12+）")
+        tool_id = next((candidate for candidate in range(6)
+                        if monitoring.get_tool(candidate) is None), None)
+        if tool_id is None:
+            pytest.skip("證據不足：需要 sys.monitoring（Python 3.12+）且有可用的監測工具 ID")
+        secure_code = self.monitor_code or _nested_code(ab_runner.run_ab.__code__, ".secure_output")
+        monitoring.use_tool_id(tool_id, "stage3-ab-secure-observer")
 
-            def observe_secure_return(code, _offset, value):
-                if code is secure_code and value is True:
-                    self.secure_proven = True
-                    self.secure_output_returned = True
+        def observe_secure_return(code, _offset, value):
+            if code is secure_code and value is True:
+                self.secure_proven = True
+                self.secure_output_returned = True
 
-            monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
-            monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
+        monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, observe_secure_return)
+        monitoring.set_local_events(tool_id, secure_code, monitoring.events.PY_RETURN)
 
         def traced():
             sys.settrace(self._global)
@@ -8507,10 +8508,9 @@ class _LineScan:
                 return function()
             finally:
                 sys.settrace(previous)
-                if tool_id is not None:
-                    monitoring.set_local_events(tool_id, secure_code, 0)
-                    monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, None)
-                    monitoring.free_tool_id(tool_id)
+                monitoring.set_local_events(tool_id, secure_code, 0)
+                monitoring.register_callback(tool_id, monitoring.events.PY_RETURN, None)
+                monitoring.free_tool_id(tool_id)
 
         return contextvars.Context().run(traced)
 
@@ -8546,8 +8546,9 @@ def _scan_saved_return(scan, point):
     return _scan_saved_return_from_frame(point, scan.injection_frame)
 
 
-def _scan_saved_return_violation(scan):
-    """回傳注入時已保存的 cleanup／列冊違規；其他依賴返回值不屬 I10。"""
+def _scan_saved_return_violations(scan, captured):
+    """從注入堆疊與 run state 收集全部已保存的 cleanup／列冊違規。"""
+    violations = []
     frame = scan.injection_frame
     while frame is not None:
         local = frame.f_locals
@@ -8555,15 +8556,14 @@ def _scan_saved_return_violation(scan):
         if isinstance(outcome, dict) and "value" in outcome:
             value = outcome["value"]
             if isinstance(value, tuple) and len(value) == 2 and bool(value[1]):
-                return ("run.output_inventory", None, None)
-        progress = local.get("progress")
-        if progress is not None:
-            returned = getattr(progress, "cleanup_returned", None)
-            if returned:
-                return ("side.cleanup_result", getattr(progress, "round", None),
-                        getattr(progress, "label", None))
+                violations.append(("run.output_inventory", None, None))
         frame = frame.f_back
-    return None
+    state = captured.get("state")
+    if state is not None:
+        for (round_number, side_label), progress in state.sides.items():
+            if getattr(progress, "cleanup_returned", None):
+                violations.append(("side.cleanup_result", round_number, side_label))
+    return list(dict.fromkeys(violations))
 
 
 def _line_text(lineno):
@@ -8715,7 +8715,9 @@ def _scan_scenario_cleanup_failure(tmp_path, monkeypatch):
     return env
 
 
-def _scan_scenario_saved_return_violation(tmp_path, monkeypatch):
+def _scan_scenario_saved_return_violation(
+    tmp_path, monkeypatch, *, inventory_error=True, on_inventory=None, inventory_files=None,
+):
     """列冊與 cleanup 首次正常返回違規，若重做則後續返回成功值。"""
     from tools.stage3 import dut_state
 
@@ -8729,9 +8731,12 @@ def _scan_scenario_saved_return_violation(tmp_path, monkeypatch):
         context = ab_runner._EVENT_CONTEXT.get()
         if context is not None and context[2] == "run.output_inventory":
             saved_return_calls["run.output_inventory"].append(context[3])
-        files, _error = original_inventory(*args, **kwargs)
+        files, _error = (original_inventory(*args, **kwargs) if inventory_files is None
+                         else (list(inventory_files), inventory_error))
         if inventory_calls["count"] == 1:
-            return files, True
+            if on_inventory is not None:
+                on_inventory(files)
+            return files, inventory_error
         return files, False
 
     monkeypatch.setattr(ab_runner, "_output_files", inventory_then_recover)
@@ -9327,6 +9332,8 @@ def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
         scan = _LineScan(accept=accept)
         try:
             scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
         except BaseException:  # noqa: BLE001 - 情境本身的出口不影響路徑記錄
             pass
     return scan
@@ -9338,14 +9345,14 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judg
         scan = _LineScan(key, exception, accept=accept)
 
         def on_inject():
-            flags["fail_at_injection"] = flags["verified_fail"]
-            flags["renamed_at_injection"] = flags["renamed"]
-            flags["secured_at_injection"] = _scan_secured_at_injection(scan)
-            saved_violation = _scan_saved_return_violation(scan)
-            if saved_violation is not None:
-                flags["saved_return_violations"].append(saved_violation)
+            flags.setdefault("fail_at_injection", flags["verified_fail"])
+            flags.setdefault("renamed_at_injection", flags["renamed"])
+            flags.setdefault("secured_at_injection", _scan_secured_at_injection(scan))
+            for saved_violation in _scan_saved_return_violations(scan, captured):
+                if saved_violation not in flags["saved_return_violations"]:
+                    flags["saved_return_violations"].append(saved_violation)
             redo = _scan_return_redo_requirement(scan)
-            if redo is not None:
+            if redo is not None and redo not in flags["return_redos"]:
                 flags["return_redos"].append(redo)
             context = ab_runner._EVENT_CONTEXT.get()
             if context is not None and context[2] == "run.report_backfill":
@@ -9355,6 +9362,8 @@ def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judg
         outcome = {}
         try:
             outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
         except BaseException as exc:  # noqa: BLE001 - 掃描要檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
@@ -10699,6 +10708,9 @@ class _DoubleScan(_LineScan):
         self.window_keys.append(key)
         if key == self.key_s and not self.injected_s:
             self.injected_s = True
+            self.injection_frame = frame
+            if self.on_inject is not None:
+                self.on_inject()
             self.phase = "after"
             raise self.s_exc
         return self._local
@@ -10713,19 +10725,21 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
 
         def on_inject():
-            flags["fail_at_injection"] = flags["verified_fail"]
-            flags["renamed_at_injection"] = flags["renamed"]
-            saved_violation = _scan_saved_return_violation(scan)
-            if saved_violation is not None:
-                flags["saved_return_violations"].append(saved_violation)
+            flags.setdefault("fail_at_injection", flags["verified_fail"])
+            flags.setdefault("renamed_at_injection", flags["renamed"])
+            for saved_violation in _scan_saved_return_violations(scan, captured):
+                if saved_violation not in flags["saved_return_violations"]:
+                    flags["saved_return_violations"].append(saved_violation)
             redo = _scan_return_redo_requirement(scan)
-            if redo is not None:
+            if redo is not None and redo not in flags["return_redos"]:
                 flags["return_redos"].append(redo)
 
         scan.on_inject = on_inject
         outcome = {}
         try:
             outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
         except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
             outcome["raised"] = exc
         _scan_remove_leaked_run_dirs(flags["instances"])
@@ -11185,6 +11199,7 @@ _PURE_CALL_REASONS = {
     "any": "builtin 只讀迭代值並回傳布林結果。",
     "bool": "builtin 型別轉換，不改變輸入。",
     "bytes": "builtin 建立不可變位元組值，不改變來源。",
+    "ContextVar": "建立模組內事件 scope 的 ContextVar，不讀寫目前 scope。",
     "dict": "builtin 建立區域字典投影，不改變來源。",
     "dict.fromkeys": "builtin 建立新字典，不改變來源 iterable。",
     "enumerate": "builtin 建立區域列舉 iterator，不改變來源。",
@@ -11198,7 +11213,6 @@ _PURE_CALL_REASONS = {
     "map": "builtin 建立惰性轉換 iterator；T6 使用處只傳入純轉換函式。",
     "max": "builtin 讀取 iterable 並選出最大值，不改變輸入。",
     "min": "builtin 讀取 iterable 並選出最小值，不改變輸入。",
-    "next": "builtin 讀取 T6 區域 iterator 的下一項，不改變外部狀態。",
     "range": "builtin 建立不可變數值序列 iterator。",
     "repr": "builtin 對 T6 內部值產生表示字串，不改變輸入。",
     "round": "builtin 數值轉換，不改變輸入。",
@@ -11208,6 +11222,7 @@ _PURE_CALL_REASONS = {
     "sum": "builtin 讀取數值 iterable 並回傳總和，不改變輸入。",
     "tuple": "builtin 建立不可變 tuple 投影，不改變來源 iterable。",
     "type": "builtin 讀取物件型別，不改變輸入。",
+    "object": "builtin 建立新的空值物件，不讀寫既有狀態。",
     "zip": "builtin 建立區域配對 iterator，不改變來源。",
     "getattr": "只讀取 T6 Runner／結果物件的協定欄位。",
     "stat.S_ISDIR": "stat 模式位元判斷，不改變檔案系統。",
@@ -11362,10 +11377,50 @@ def _side_effect_chaining_violations(tree, source):
             visit(statement)
         return found
 
+    def own_function_nodes(function):
+        def visit(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                return
+            yield node
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child)
+
+        for statement in function.body:
+            yield from visit(statement)
+
+    def declared_nonlocal_names(function):
+        return {name for node in own_function_nodes(function)
+                if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
+
+    nonlocal_names_by_function = {
+        qualname: declared_nonlocal_names(function) for qualname, function in functions.items()
+    }
+
+    def function_has_impure_store(function):
+        nonlocal_names = declared_nonlocal_names(function)
+        for node in own_function_nodes(function):
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                return True
+            if (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                    and node.id in nonlocal_names):
+                return True
+        return False
+
+    def is_impure_store(node, owner):
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return True
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if owner is None:
+                return True
+            return node.id in nonlocal_names_by_function.get(owner, ())
+        return False
+
     local_calls = {}
     direct_impure = set()
     for qualname, function in functions.items():
         local_calls[qualname] = set()
+        if function_has_impure_store(function):
+            direct_impure.add(qualname)
         for call in function_calls(function):
             name = ast.unparse(call.func)
             leaf = name.rsplit(".", 1)[-1]
@@ -11451,6 +11506,8 @@ def _side_effect_chaining_violations(tree, source):
                 operations.append(dotted(node.func))
             elif isinstance(node, ast.NamedExpr):
                 operations.append("NamedExpr")
+            elif is_impure_store(node, owners.get(statement)):
+                operations.append("state store")
         if len(operations) < 2:
             continue
         text = " ".join((ast.get_source_segment(source, statement) or "").split())
@@ -12463,3 +12520,180 @@ def test_r15_02_monitoring_observer_captures_secure_output_return(tmp_path):
     scan = _LineScan()
     scan.run(lambda: _run(tmp_path, env))
     assert scan.secure_proven
+
+
+def test_r17_01_i10_reports_each_missing_saved_violation(tmp_path):
+    """I10 必須逐筆核對報告；只漏掉 cleanup 事件仍要回報。"""
+    injected = KeyboardInterrupt("I10 missing one event")
+    saved = [("run.output_inventory", None, None), ("side.cleanup_result", 1, "A")]
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "ab-report.json").write_text(json.dumps({
+        "verdict": "ABORTED",
+        "events": [{"point": "run.output_inventory", "round": None, "side": None,
+                    "verdict": "INFRA_ERROR"}],
+    }), encoding="utf-8")
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": [],
+             "saved_return_violations": saved}
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
+    assert violations.count("10:已保存的 side.cleanup_result 違規未保留") == 1, violations
+    assert not any(item.startswith("10:已保存的 run.output_inventory") for item in violations), violations
+
+
+def test_r17_01_i10_requires_report_for_each_saved_violation(tmp_path):
+    """沒有報告時，I10 對每一筆注入前已保存的違規都要回報。"""
+    injected = KeyboardInterrupt("I10 missing report")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    flags = {"cleaned": [], "instances": [], "renamed_at_injection": True,
+             "secured_at_injection": False, "report_attempts": {1}, "dependency_calls": [],
+             "saved_return_violations": [
+                 ("run.output_inventory", None, None), ("side.cleanup_result", 1, "A"),
+             ]}
+    violations = _scan_violations({"raised": injected}, injected, flags, [], {}, out_dir)
+    assert sum(item.startswith("10:") for item in violations) == 2, violations
+
+
+@_settrace_only
+def test_r17_01_scan_collects_inventory_and_completed_side_cleanup_at_record_finished_at(
+    tmp_path, monkeypatch,
+):
+    """在 record_finished_at 入口注入 K 時，I10 同時取得列冊與已離堆疊的 A 側 cleanup。"""
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation")
+    targets = [key for key in record.keys
+               if key[0].endswith(".record_finished_at")
+               and _line_text(key[1]).startswith('if ("primary_value" not in finished')]
+    assert len(targets) == 2, (targets, record.keys)
+    targets = [min(targets, key=lambda key: key[1])]
+    observed = {}
+
+    def capture(flags, _outcome, _out_dir):
+        observed["saved"] = list(flags["saved_return_violations"])
+
+    case_dir = tmp_path / "case"
+    case_dir.mkdir()
+    injected = KeyboardInterrupt("record_finished_at I10 sample")
+    violations = _scan_inject(
+        case_dir, monkeypatch, "saved-return-violation", targets[0], injected,
+        before_judge=capture,
+    )
+    assert set(observed["saved"]) == {
+        ("run.output_inventory", None, None), ("side.cleanup_result", 1, "A"),
+    }, observed
+    assert not violations, violations
+
+
+def test_r17_03_scan_skips_without_monitoring_api(tmp_path, monkeypatch):
+    """沒有 sys.monitoring 時，掃描必須明確以證據不足 skip。"""
+    monkeypatch.delattr(sys, "monitoring")
+    with pytest.raises(pytest.skip.Exception, match="證據不足"):
+        _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+
+
+def test_r17_03_scan_skips_when_monitoring_tool_ids_are_exhausted(tmp_path, monkeypatch):
+    """sys.monitoring 工具 ID 用盡時，_scan_record 必須讓 skip 穿透。"""
+    occupied = SimpleNamespace(get_tool=lambda _tool_id: "occupied")
+    monkeypatch.setattr(sys, "monitoring", occupied, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="證據不足"):
+        _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+
+
+@pytest.mark.parametrize(
+    ("source", "sample"),
+    [
+        ("""def outer():\n    value = 0\n    def mark():\n        nonlocal value\n        value = 1\n    (mark(), mark())\n""", "nonlocal"),
+        ("""def run(progress):\n    def mark():\n        progress.value = progress.value\n    (mark(), mark())\n""", "attribute"),
+        ("""def run(progress):\n    def mark():\n        progress['value'] = progress['value']\n    (mark(), mark())\n""", "subscript"),
+        ("""def run(progress):\n    def mark():\n        progress.value += 1\n    (mark(), mark())\n""", "augmented assignment"),
+        ("""def run(iterator):\n    pair = (next(iterator), next(iterator))\n""", "iterator advancement"),
+        ("""def stage_cleanup(progress):\n    def mark():\n        progress.cleanup_entered = progress.cleanup_entered\n    (mark(), mark())\n""", "terra nested attribute assignment"),
+    ],
+    ids=["nonlocal", "attribute", "subscript", "augmented-assignment", "next", "terra-repro"],
+)
+def test_r17_02_purity_rejects_unproven_state_changes(source, sample):
+    """純度分析對每種不可證明為區域純操作的重複狀態改變都回報違規。"""
+    violations, _allowed = _side_effect_chaining_violations(ast.parse(source), source)
+    assert violations, (sample, violations)
+
+
+@_settrace_only
+@pytest.mark.parametrize("inventory_error", [False, True], ids=["complete", "incomplete"])
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+def test_r17_04_interrupted_inventory_preserves_saved_files_at_every_recording_line(
+    tmp_path, monkeypatch, inventory_error, exception_type,
+):
+    """record_inventory 每個敘述收到 K/S 後，都保留已保存附件路徑與 hash。"""
+    saved = {}
+
+    def configured_scenario(path, patch):
+        return _scan_scenario_saved_return_violation(
+            path, patch, inventory_error=inventory_error,
+            inventory_files=[{"path": "r1-A/report/saved-probe.json",
+                              "sha256": "a" * 64}],
+            on_inventory=lambda files: saved.update(files=list(files)),
+        )
+
+    monkeypatch.setitem(_SCAN_SCENARIOS, "saved-return-violation", configured_scenario)
+    (function, first_line, last_line, _candidate_first, _candidate_last,
+     journal_commit, journal_after_commit) = _record_inventory_source_window()
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation",
+                          accept=_inside_record_inventory)
+    targets = [key for key in record.keys
+               if key[0] == "run_ab.<locals>.record_inventory"
+               and first_line <= key[1] <= last_line]
+    targets.extend(key for key in record.keys
+                   if key[0] == "_EventJournal.emit"
+                   and key[1] in {journal_commit, journal_after_commit})
+    assert targets, (function.name, first_line, last_line, record.keys)
+    expected_files = saved["files"]
+    assert all({"path", "sha256"} <= set(item) for item in expected_files), expected_files
+
+    failures = []
+    for index, target in enumerate(targets):
+        cell = tmp_path / f"{exception_type.__name__}-{index}"
+        cell.mkdir(parents=True)
+        injected = exception_type(f"saved inventory files at {target[0]}:{target[1]}")
+        violations = _scan_inject(
+            cell, monkeypatch, "saved-return-violation", target, injected,
+            accept=_inside_record_inventory,
+        )
+        expected_files = saved["files"]
+        report_path = cell / "out" / "ab-report.json"
+        if not report_path.is_file():
+            failures.append((target, "報告不存在", violations))
+            continue
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report.get("files") != expected_files:
+            failures.append((target, "報告 files 與已保存附件不同",
+                             len(report.get("files", ())), len(expected_files)))
+        observations = [event for event in report.get("events", ())
+                        if event.get("point") == "run.output_inventory"
+                        and event.get("verdict") == "INFRA_ERROR"]
+        if inventory_error and len(observations) != 1:
+            failures.append((target, "列冊觀察事件非恰一筆", observations))
+        if not inventory_error and observations:
+            failures.append((target, "完整列冊多出觀察違規事件", observations))
+        incomplete = [event for event in report.get("events", ())
+                      if event.get("point") == "run.output_inventory_incomplete"
+                      and event.get("kind") == "derived"]
+        if len(incomplete) != 1:
+            failures.append((target, "derived incomplete 非恰一筆", incomplete))
+        inventory_sequence = [event.get("point") for event in report.get("events", ())
+                              if event.get("point") in {
+                                  "run.output_inventory", "run.output_inventory_incomplete",
+                              } and event.get("kind") in {"value", "derived"}]
+        expected_sequence = (["run.output_inventory", "run.output_inventory_incomplete"]
+                             if inventory_error else ["run.output_inventory_incomplete"])
+        if inventory_sequence != expected_sequence:
+            failures.append((target, "列冊相關事件序列改變", inventory_sequence, expected_sequence))
+        if incomplete:
+            cause = next((event for event in report.get("events", ())
+                          if event.get("seq") == incomplete[0].get("cause_seq")), None)
+            if cause is None or cause.get("exception_type") != exception_type.__name__:
+                failures.append((target, "derived incomplete cause 改變", incomplete[0], cause))
+        if report.get("verdict") == "PASS":
+            failures.append((target, "最終為 PASS"))
+        if violations:
+            failures.append((target, "全域不變式違反", violations))
+    assert not failures, f"record_inventory 附件保存逐行注入失敗（{len(targets)} 個位置）：{failures}"
