@@ -315,7 +315,10 @@ class RunState:
     - 分號同行：`test_r14_ab_runner_has_one_statement_per_line` 守住每行一個敘述，因此掃描的行事件即敘述邊界；
     - 在同一個敘述中放兩個以上有副作用的操作：`test_r14_no_side_effect_chaining_in_one_statement` 守住。
       - 第 15 輪起改以完整敘述計數，走訪呼叫參數、`IfExp`、`NamedExpr`、`with` 各項，以及控制結構的標頭。
-      - 計數對象：不在純函式白名單（測試檔 `_PURE_CALL_REASONS`／`_PURE_METHOD_REASONS`，逐項附理由）的呼叫，以及海象運算子。
+      - 計數對象：無法證明為純函式的呼叫，以及海象運算子。純度判定（第 16 輪，R16-04）：
+        - 模組內函式以 AST 呼叫圖遞迴自動判定，本體每一層都只呼叫純函式才算純；不得手動列入白名單；
+        - 外部函式白名單 `_PURE_CALL_REASONS` 只放不讀寫外部狀態的項目（builtins、值建構、`stat` 模式位元判斷），逐項附理由；
+        - 方法白名單 `_PURE_METHOD_RECEIVER_REASONS` 綁定「方法名、接收者運算式」，逐項附理由，新增未核可的接收者就紅。
       - 敘述本身的賦值目標不計。
       - 允許清單只有驅動迴圈 except 的 `_record_interrupt(...) or caught.append(exc)`（R13-02）。
 - **同一類情況一次列完。** 下表的新測試省略共同前綴 `test_r11_report_disk_`；其餘是既有測試。「修前已綠」的格是釘住現有行為，不是紅燈證據。
@@ -415,10 +418,14 @@ class RunState:
 
 - **適用範圍**：只限附件列冊、結束時間（主來源與 fallback）、cleanup 三組。其他依賴沒有補做語意；suite 與 fresh_instance 一律不補做（§5：K／S 之後禁止新的 run／spawn）。
 - **規則**：包裝沒有觀察到外部呼叫返回就被 K／S 打斷時，補做一次，不論是否已進入。
-  - 「已觀察到返回」的旗標在外部呼叫返回之後的敘述設定，返回與保存同一個敘述；
+  - 「已觀察到返回」由返回值是否已保存推導，不另設旗標（2026-12-05 第 16 輪，R16-01；比照 R12-01「狀態從唯一提交點推導」）：
+    - 列冊看 `"value" in inventory_outcome`；一般錯誤另以 `terminal` 標記，錯誤物件存在 `error`；
+    - 主時間與 fallback 看 `primary_value`、`fallback_value` 是否已保存；
+    - cleanup 看 `progress.cleanup_returned is not None`。
+  - 返回與保存同一個敘述，兩者之間的時窗屬已知限制四。值一保存就不補做，已保存的違規或不完整結果不會被補做覆寫；
   - 補做的那一次，事件以 `attempt=2` 標明；
   - 每組最多呼叫 2 次（不變式 9：第一次被中斷時上限 2，否則 1）；
-  - 是否補做只看「已觀察到返回」旗標與嘗試次數。「已嘗試」旗標、共同出口的完成標記與外層 guard 的返回，都不得封住補做（2026-12-04 第 15 輪，R15-01）；
+  - 是否補做只看返回值是否已保存與嘗試次數。「已嘗試」旗標、共同出口的完成標記與外層 guard 的返回，都不得封住補做（2026-12-04 第 15 輪，R15-01）；
   - 補做也被 K／S 中斷時，原本的衍生結果照舊成立：
     - 列冊記下 `run.output_inventory_incomplete`；
     - 結束時間主來源降級到 fallback；
@@ -434,7 +441,13 @@ class RunState:
   - 列冊與結束時間是 §5 允許的只讀收集剩餘重試；
   - cleanup 可重入：`dut_state.cleanup_instance` 吞掉一般例外；完整清過後再呼叫回 `[]`；部分清理後再呼叫回 `["run dir cleanup failed"]`，記為違規，最終不是 PASS。
 - **測試**：
-  - 三組各在呼叫前、依賴內部、返回後旗標前注入 K：`test_r14_02_flagged_dependency_k_boundary_retries_only_before_entry`；
+  - 三組各在呼叫前、依賴內部、返回值保存後注入 K：`test_r14_02_return_observed_dependency_retries_after_k`。前兩者補做一次；保存後不補做、外部呼叫 1 次（第 16 輪起；第 14、15 輪原為補做一次）；
+  - 已保存的違規不被補做覆寫：`test_r16_01_saved_violation_is_not_overwritten_by_retry`（列冊、cleanup 各 K、S）；
+  - 入冊步驟被中斷時保留已保存的列冊違規（第 16 輪補強，不變式 10）：
+    - 列冊值已保存為違規，而 `record_inventory` 在發出觀察事件前被 K／S 中斷時，共同出口依已保存值補發觀察到的 `run.output_inventory`，再發原有的 derived `run.output_inventory_incomplete`；
+    - 觀察事件恰好一筆，以 journal 的唯一提交點判斷是否已發出；
+    - 測試：`test_r16_01_saved_inventory_violation_survives_every_recording_line`，在每一個入冊敘述與事件提交前後各注入 K、S；
+    - 兩格既有預期因此多一筆觀察事件：`finish-inventory-candidate-emission-k`、`common-exit-k-recording-interrupted-by-s`；
   - cleanup 可重入的釘住測試：`test_r14_cleanup_instance_remains_reentrant_for_complete_and_partial_cleanup`、`test_r14_cleanup_partial_k_retries_and_records_violation`。`dut_state.cleanup_instance` 的行為一改，這兩格就會變紅。
 
 **逐行注入掃描（2026-12-03 第 12 輪收斂措施）：**
@@ -444,13 +457,13 @@ class RunState:
 - **注入方式**：`sys.settrace` 的 line 事件。trace 函式拋出的例外，如同在該行之前拋出。每行只有一個敘述（第 14 輪 AST 測試守住），所以行事件即敘述邊界。
 - **範圍**：只掃 `tools/stage3/ab_runner.py` 的行。依賴內部的行不掃：K 落在依賴內部，等同依賴邊界收到 K，已由邊界格涵蓋。
 - **單注入掃描**：
-  - 情境 6 個：全 PASS、單側已核實產品 FAIL、比較區 safety FAIL、依賴拋 G、cleanup 失敗、報告第 1 次寫入失敗。
+  - 情境 7 個：全 PASS、單側已核實產品 FAIL、比較區 safety FAIL、依賴拋 G、cleanup 失敗、報告第 1 次寫入失敗，以及列冊與 cleanup 第一次正常返回違規、之後恢復（第 16 輪，R16-01）。
   - 注入點的鍵是「函式 qualname、行號、事件 scope（round、side、point、attempt）」，取每個鍵的第一次出現，注入一次 K；S 以固定種子抽 1/5 的鍵。
 - **雙注入 handler 掃描**：
   - 對象是所有會接住 K／S 的 handler（`except BaseException`），共 30 個，含驅動迴圈。
   - 先讓 K 被該 handler 接住，再於 handler 第一個敘述之後、K 離開 handler 之前所執行的每一行注入 S。
   - 30 個全部涵蓋（2026-12-04 第 13 輪，R13-05）。`repair_owned_sides` 與單側補登的 handler，以「先在可信基底外發生 G、再讓第一個 K 進入」的情境到達，仍屬雙注入。`_HSCAN_UNREACHABLE` 為空，全量測試斷言 30 個 handler 全部涵蓋。
-- **不變式**：每格只檢查下列 9 條，不寫逐格預期。
+- **不變式**：每格只檢查下列 10 條，不寫逐格預期。
   1. 不得正常返回；
   2. 重拋的是最早的原物件：單注入是注入的物件，雙注入是第一個 K；
   3. 已核實的 FAIL 不得以非 FAIL 出現在報告或回傳值中；沒有報告時，`run_ab` 必須拋出例外（2026-12-03 裁決）；
@@ -461,14 +474,22 @@ class RunState:
   8. 輸出目錄 SECURED 之後，除非兩次報告嘗試都失敗，否則一定要有報告嘗試（I3；2026-12-04 第 13 輪）。
      - 何時 SECURED 由掃描器獨立觀察，不讀產品旗標（第 14 輪，R14-01）；
      - 觀察改用 `sys.monitoring` 的 `PY_RETURN` 事件，注入之後 trace 被停用時仍能觀察（第 15 輪，R15-02）；
+     - 監測生命週期（第 16 輪，R16-02、R16-05）：
+       - 單注入（兩格並存）：
+         - 真實路徑：`test_r15_02_single_scan_observes_safety_proved_after_chmod_interrupt`，在真實 `secure_output` 的 chmod 前注入 K。這條路徑只存在於 POSIX；非 POSIX 上不略過，改為斷言該注入點不存在；
+         - 觀察能力：`test_r15_02_single_scan_observes_safety_proved_after_lstat_interrupt`，以跨平台的 `lstat` 受控探針，證明掃描器在各平台都觀察得到注入後才成立的安全證明；
+       - 雙注入：`test_r16_05_monitoring_observes_proof_after_last_injection`，事前沒有可沿用的真值，安全證明在最後一次注入之後才成立；真實 handler 路徑無法產生這個順序，因此採受控探針；
+       - 監測工具不可用或 ID 用盡時明確 skip，標示「證據不足」；
   9. 每個外部依賴的呼叫次數不超過規定上限，只有裁決允許的重試可以例外（2026-12-04 第 13 輪）。
      - 上限表以資料形式放在測試檔中，每列註明依據；
      - 涵蓋直接呼叫的模組函式；
      - 上限鍵含側、輪、attempt；
      - 每列有超限的負向樣本；
      - 守門測試確保每個被呼叫的依賴都在表中（第 14 輪，R14-02）；
-     - 下限（第 15 輪，R15-01）：三組返回語意的依賴被中斷、且沒有觀察到返回時，必須恰好補做一次，否則回報 `9:未補做`。
-- **不變式的反向敏感度**：`test_r13_07_scan_violations_is_sensitive_to_each_invariant` 對 9 條不變式各構造一個違反樣本，斷言掃描器回報對應的違反；變異把第 7、8、9 條的判斷改成 `if False:` 時會變紅。
+     - 下限（第 15 輪，R15-01）：三組返回語意的依賴被中斷、且沒有觀察到返回時，必須恰好補做一次，否則回報 `9:未補做`；
+     - 第 16 輪（R16-03）起，掃描器對每一次 attempt 獨立記錄是否被中斷、值是否已保存，下限對外層與依賴內的入口一體適用。負向格 `test_r16_03_scan_flags_missing_cleanup_retry_from_dependency_interior` 從真實掃描入口停用 cleanup 補做；
+  10. 注入時已保存的 cleanup／列冊違規，不得在報告中消失（第 16 輪，R16-01）。
+- **不變式的反向敏感度**：`test_r13_07_scan_violations_is_sensitive_to_each_invariant` 對 10 條不變式各構造一個違反樣本，斷言掃描器回報對應的違反。不變式 9 的上限與補做下限各有獨立樣本，互不掩護：下限樣本為 `test_r16_i9_scan_lower_bound_has_independent_negative_sample`（第 16 輪補強）；變異把第 7、8、9 條的判斷改成 `if False:` 時會變紅。
 - **不變式 3 的寫法**：情境「報告第 1 次寫入失敗」中，K 落在第 2 次、也就是最後一次報告嘗試內的 239 格，沒有報告、`run_ab` 拋出 K。這依不變式 3 合格，理由有三：
   - 與既有裁決「報告最多兩次嘗試」一致，也與上方總表 #11 一致；
   - 配合已知限制二的規則（PASS 證據須同時有 PASS 報告與正常返回），沒有報告就不可能被當成 PASS；
@@ -483,20 +504,23 @@ class RunState:
   - slow marker 正式化記在 s3.md 待辦。
   - 全量在送審前與開 PR 前的最終 HEAD 各跑一次。
 - **全量結果**：
-  - 依據：協調者在 `8453a23c` 上的驗證（2026-12-04），三個行程並行，牆鐘約 25 分鐘。
-  - 單注入：13927 格（K 11608、S 2319），違反 0，排除 0。各情境 K／S 格數：
-    - 全 PASS：1826／365；
-    - 單側產品 FAIL：1904／380；
-    - 比較區 safety FAIL：1919／383；
-    - 依賴拋 G：1965／393；
-    - cleanup 失敗：1812／362；
-    - 報告第 1 次寫入失敗：2182／436。
-  - 雙注入 handler：636 格，30 個 handler 全部涵蓋，違反 0。
+  - 依據：協調者在 `0874a39b` 上的驗證（2026-12-05），三個行程並行，牆鐘約 27 分鐘。
+  - 單注入：15588 格（K 12992、S 2596），違反 0，排除 0。各情境 K／S 格數：
+    - 全 PASS：1836／367；
+    - 單側產品 FAIL：1914／382；
+    - 比較區 safety FAIL：1929／385；
+    - 依賴拋 G：1976／395；
+    - cleanup 失敗：1826／365；
+    - 報告第 1 次寫入失敗：2205／441；
+    - 列冊與 cleanup 第一次返回違規後恢復：1306／261。
+  - 雙注入 handler：648 格，30 個 handler 全部涵蓋，違反 0。
   - 歷次紅燈：
     - 掃描在 `29c4ef9e` 上找到 421 格違反（實作者報告 16.7）；
     - 雙注入在 `53c7b171` 上找到驅動迴圈 except 本體的違反（17.2）；
     - 在 `ac8433a4` 上，固定子集以不變式 8 抓到 SECURED 後未嘗試報告（18.8）；
-    - 在 `41cd904f` 上，三組外層 guard 補做格與注入後的不變式 8 觀察格，共 8 格紅（20）。
+    - 在 `41cd904f` 上，三組外層 guard 補做格與注入後的不變式 8 觀察格，共 8 格紅（20）；
+    - 在 `8453a23c` 上，第 16 輪紅燈測試 11 格紅：保存值被補做覆寫、純度判定、cleanup 逐行 I9 等（21）；
+    - 在 `5874074f` 上，全量掃描 `saved-return-violation` 情境找到 21 格不變式 10 違反（入冊被中斷時已保存的列冊違規消失）；補強測試的 K、S 兩格紅（22）。
 - **審查的收斂條件**：
   - 時窗類 finding 若位於掃描範圍內，要先說明為什麼兩種掃描都沒抓到：情境缺、不變式缺，或排除清單過寬。
   - 位元組碼粒度的時窗歸已知限制四，不計入結論。只有在該時窗內出現下列情況才照常分級：
