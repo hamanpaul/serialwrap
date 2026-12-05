@@ -2068,19 +2068,20 @@ fn bc22_daily_pause_on_decision(
     (event_rx, resume_tx)
 }
 
+/// 未滿 Q 的單批屏障：hook 在該批純分類完成、尚未提交時觸發，事件帶「是否有候選」與快照文字。
 struct Bc22QuietBatchWatch {
     rx: Arc<sw_core::uart_bridge::RxShared>,
-    events: crossbeam_channel::Sender<String>,
+    events: crossbeam_channel::Sender<(bool, String)>,
     resume: crossbeam_channel::Receiver<()>,
     matches: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl Bc22QuietBatchWatch {
-    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(&sw_core::uart_bridge::RxSnapshot) + Send + Sync> {
+    fn hook(self: &Arc<Self>) -> Arc<dyn Fn(bool, &sw_core::uart_bridge::RxSnapshot) + Send + Sync> {
         let watch = Arc::clone(self);
-        Arc::new(move |snapshot| {
+        Arc::new(move |classified, snapshot| {
             if (watch.matches)(&snapshot.text) {
-                watch.events.send(snapshot.text.clone()).expect("送出已觀察批次");
+                watch.events.send((classified, snapshot.text.clone())).expect("送出已分類批次");
                 watch.resume.recv().expect("釋放已觀察批次");
             } else {
                 watch.rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
@@ -2092,7 +2093,7 @@ impl Bc22QuietBatchWatch {
 fn bc22_pause_on_quiet_batch(
     rx: &Arc<sw_core::uart_bridge::RxShared>,
     matches: impl Fn(&str) -> bool + Send + Sync + 'static,
-) -> (crossbeam_channel::Receiver<String>, crossbeam_channel::Sender<()>) {
+) -> (crossbeam_channel::Receiver<(bool, String)>, crossbeam_channel::Sender<()>) {
     let (event_tx, event_rx) = bounded(1);
     let (resume_tx, resume_rx) = bounded(1);
     let watch = Arc::new(Bc22QuietBatchWatch {
@@ -13498,7 +13499,9 @@ fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
     let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(format!("printf X\r\nX\r\n{log1}\r\n{prompt}{log2}\r\n").as_bytes());
-    event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
+    let (classified, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
+    // 該批已分類出中間候選，但未滿 Q 不得提交。
+    assert!(classified, "首批應已分類出候選");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     // 下一批的分類事件證明前一批放行後命令仍在執行；屏障不跨整段洪流。
     for (elapsed, line, suffix) in [
@@ -13509,7 +13512,10 @@ fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
         resume_tx.send(()).expect("釋放前一批分類");
         h.clock.advance(Duration::from_millis(elapsed));
         h.inject_rx_reader_processed(format!("{line}\r\n").as_bytes());
-        next_rx.recv_timeout(Duration::from_secs(5)).expect("後續完整輸出已分類，命令尚未提前終結");
+        let (classified, _) = next_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("後續完整輸出已分類，命令尚未提前終結");
+        assert!(classified, "續印批次仍有候選，但未滿 Q 不得提交");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
         resume_tx = next_resume;
     }

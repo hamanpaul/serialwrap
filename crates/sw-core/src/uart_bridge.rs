@@ -655,9 +655,9 @@ pub struct RxShared {
     /// 測試同步：在明確暴露 predicate 命中／未命中後，允許測試推進注入時鐘。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_decision_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
-    /// 測試同步：靜置期間已觀察到一批發布資料，尚未進行完成判定。
+    /// 測試同步：未滿 Q 時一批發布資料已完成純分類、尚未提交。
     #[cfg(feature = "test-fakes")]
-    line_quiet_batch_hook: Mutex<Option<SnapshotWaitHook>>,
+    line_quiet_batch_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -2122,8 +2122,10 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
+    /// 未滿 Q 的每一批：該批已完成純分類（hook 第一個參數為是否有候選）、尚未提交時呼叫。
+    /// 分類只在 hook 安裝時執行，不觸發 decision／evaluated hook、不寫 evidence；產品未滿 Q 不分類。
     #[cfg(feature = "test-fakes")]
-    pub fn set_line_quiet_batch_hook_for_test(&self, hook: Option<SnapshotWaitHook>) {
+    pub fn set_line_quiet_batch_hook_for_test(&self, hook: Option<SnapshotWaitDecisionHook>) {
         *self.line_quiet_batch_hook.lock().unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
@@ -3894,7 +3896,10 @@ impl RxShared {
                             let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex.clone());
                             drop(window);
                             drop(human);
-                            hook(&snapshot);
+                            // 該批分類完成、尚未提交：matches 為純分類（evidence 只在採用時寫入），
+                            // 未滿 Q 不得提交，故分類結果只交給測試觀察。
+                            let classified = matches(&snapshot).is_some();
+                            hook(classified, &snapshot);
                             continue;
                         }
                     }
