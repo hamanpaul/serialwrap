@@ -5938,8 +5938,9 @@ def test_second_round_asymmetric_cells_match_handwritten_oracle(tmp_path, monkey
         state = _inject_exception_at(monkeypatch, env, rule["inject"], injected, round_number=2,
                                      side_label=rule["side"], attempt_number=rule["attempt"])
     created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    result = None
     if isinstance(injected, Exception):
-        _run(tmp_path, env)
+        result = _run(tmp_path, env)
     else:
         with pytest.raises(BaseException) as excinfo:
             _run(tmp_path, env)
@@ -5979,6 +5980,11 @@ def test_second_round_asymmetric_cells_match_handwritten_oracle(tmp_path, monkey
     r2_a_ran = any(item["label"] == "A" and item["round"] == 2 for item in report["sides"])
     assert r2_a_ran == (side == "A" or (rule["phase"] in {"side_collect"} and kind == G)
                         or rule["phase"].startswith("compare:"))
+    # R18-08：側別順序是執行順序（第二輪 B 先於 A），報告 sides 與 AbRunResult.sides 都一樣。
+    expected_order = [(1, "A"), (1, "B"), (2, "B")] + ([(2, "A")] if r2_a_ran else [])
+    assert [(item["round"], item["label"]) for item in report["sides"]] == expected_order, report["sides"]
+    if result is not None:
+        assert [(item.round, item.label) for item in result.sides] == expected_order, result.sides
 
 
 # ---- 第 11 輪測試缺口（R11-04）：第二輪 B 已成立 FAIL 後的 A 側前、reason_use 可觀察性 ----------
@@ -9933,9 +9939,10 @@ def _scan_capture_injection_facts(flags, scan, captured):
     """每次注入都更新已核實事實；只累積，不保存第一次的舊旗標。"""
     scan.created_output_identity = flags.get("created_output_identity")
     flags["fail_at_injection"] = flags.get("fail_at_injection", False) or bool(flags["verified_fail"])
-    flags["renamed_at_injection"] = flags.get("renamed_at_injection", False) or bool(
-        flags.get("replace_succeeded"),
-    )
+    # I6 的豁免事實以第一次注入（被重拋的中斷）的取樣為準，後續注入不得以 OR 累積（R18-06）。
+    if not flags.get("renamed_first_sampled"):
+        flags["renamed_at_injection"] = bool(flags.get("replace_succeeded"))
+        flags["renamed_first_sampled"] = True
     secured_at_injection = _scan_secured_at_injection(scan)
     flags["secured_at_injection"] = flags.get("secured_at_injection", False) or secured_at_injection
     flags.setdefault("security_samples", []).append({
@@ -11008,9 +11015,9 @@ _EXCEPTION_HANDLER_AUDIT = (
      "K／S：E1／E2 並 abort 該側", ""),
     ("_output_files", "(TypeError, ValueError)", "inventory_error = True", 1, "入冊事件",
      "列冊不完整：record_inventory 入冊 run.output_inventory INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR", ""),
-    ("_output_files", "Exception", "inventory_error = True", 1, "入冊事件", "同上一列（附件雜湊與路徑檢查）", ""),
+    ("_output_files", "Exception", "inventory_error = True", 1, "入冊事件", "同上一列（走訪失敗）", ""),
     ("_output_files", "OSError", "inventory_error = True", 1, "入冊事件", "同上一列（子目錄 lstat）", ""),
-    ("_output_files", "Exception", "inventory_error = True", 2, "入冊事件", "同上一列（走訪失敗）", ""),
+    ("_output_files", "Exception", "inventory_error = True", 2, "入冊事件", "同上一列（附件雜湊與路徑檢查）", ""),
     ("_relative_text", "Exception", 'return "<path outside out_dir>"', 1, "刻意忽略",
      "只影響列冊診斷 note 的路徑文字；呼叫端已把列冊記為不完整", f"{_IGNORED}[relative-text]"),
     ("_tool_revision", "Exception", "return None", 1, "刻意忽略",
@@ -11940,7 +11947,7 @@ def test_r13_03_every_secure_to_main_line_injection_has_report_attempt(tmp_path,
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path / "case", patch, "all-pass")
         injected = KeyboardInterrupt("R13-03 transition K")
-        scan = _LineScan(targets[0], injected)
+        scan = _LineScan(targets[0], injected, output_dir=tmp_path / "case" / "out")
 
         def on_inject():
             flags["secured_at_injection"] = _scan_secured_at_injection(scan)
@@ -14834,7 +14841,6 @@ def test_r17_a09_secure_output_return_uses_monitoring_and_physical_evidence(tmp_
     record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
     target = _scan_seam_value("qualname.secure_output")
     keys = [key for key in record.keys if key[0] == target and _line_text(key[1]) == "return output_secured"]
-    print("DBG", {k: v for k, v in record.proof_at_key.items() if k[0] == target})
     assert len(keys) == 1, keys
     cell = tmp_path / "return-cell"
     cell.mkdir()
@@ -15032,10 +15038,14 @@ def test_r17_a11_double_injection_accumulates_each_verified_sample(tmp_path):
     report = _scan_report_sample(verdict="ABORTED")
     (output / "ab-report.json").write_text(json.dumps(report), encoding="utf-8")
     assert flags["fail_at_injection"] is True
-    assert flags["renamed_at_injection"] is True
+    # 第一次注入在 rename 前、第二次在 rename 後：以第一次為準，不豁免 I6（R18-06）。
+    assert flags["renamed_at_injection"] is False
     assert flags["secured_at_injection"] is True
     violations = _scan_violations({"raised": injected}, injected, flags, [], {}, output)
     assert violations == ["3:已核實 FAIL 在報告中不是 FAIL"], violations
+    (output / "ab-report.json").write_text(json.dumps(_scan_report_sample(verdict="PASS")), encoding="utf-8")
+    pass_violations = _scan_violations({"raised": injected}, injected, flags, [], {}, output)
+    assert any(item.startswith("6:") for item in pass_violations), pass_violations
 
 
 @pytest.mark.parametrize(
@@ -15467,10 +15477,27 @@ def _r17a17_window(record, start, end):
     return keys[first:last + 1]
 
 
+_R17A17_COMMITTED_LINE = 'if side_progress is not None and stop in {"block_sides", "stop_run"}:'
+_R17A17_OWED_PREFIX = "owed = _journal_count("
+
+
 def _r17a17_plan_cleanup(key):
-    """整檔時間：每個鍵都有 K；S 取段落自身與 _emit_candidate 提交後第一行（共用的 abort 行同一份程式）。"""
-    own = "stage_cleanup_result" in key[0] and key[1] != 1924 or key[0] == "_emit_candidate" and key[1] == 507
+    """整檔時間：每個鍵都有 K；S 取段落自身（不含 `owed` 行）與 _emit_candidate 提交後第一行（共用的 abort 行同一份程式）。
+
+    選格一律以原文判斷（R18-06），不依產品行號。"""
+    text = _line_text(key[1])
+    own = ("stage_cleanup_result" in key[0] and not text.startswith(_R17A17_OWED_PREFIX)
+           or key[0] == "_emit_candidate" and text == _R17A17_COMMITTED_LINE)
     return ("K", "S") if own else ("K",)
+
+
+def _r17a17_assert_plan_intent(window):
+    """R18-06：選到的格就是原意——_emit_candidate 的「事件已提交、abort 未執行」那一行；cleanup 的 owed 行只打 K。"""
+    committed = [key for key in window if key[0] == "_emit_candidate" and _line_text(key[1]) == _R17A17_COMMITTED_LINE]
+    assert len(committed) >= 1, window
+    assert all(_r17a17_plan_cleanup(key) == ("K", "S") for key in committed)
+    owed = [key for key in window if "stage_cleanup_result" in key[0] and _line_text(key[1]).startswith(_R17A17_OWED_PREFIX)]
+    assert owed and all(_r17a17_plan_cleanup(key) == ("K",) for key in owed), window
 
 
 def _r17a17_check_cells(tmp_path, monkeypatch, scenario, window, point, kind, note, expected_notes,
@@ -15518,6 +15545,7 @@ def test_r17_a17_cleanup_result_reentry_emits_once(tmp_path, monkeypatch):
         record, ("_emit_candidate", "if side_progress is not None and stop in {\"block_sides\", \"stop_run\"}:"),
         ("stage_cleanup_result", "progress.cleanup_recorded = True"),
     )
+    _r17a17_assert_plan_intent(window)
     _r17a17_check_cells(tmp_path, monkeypatch, "saved-return-violation", window, "side.cleanup_result", "value",
                         "run dir cleanup failed", 1, minimum_cells=8, plan=_r17a17_plan_cleanup)
 
@@ -15559,7 +15587,9 @@ def test_r17_a17_post_tree_reentry_emits_once(tmp_path, monkeypatch):
         record, ("_emit_candidate", "if side_progress is not None and stop in {\"block_sides\", \"stop_run\"}:"),
         ("stage_record", "progress.post_tree_recorded[tree_point] = True"),
     )
-    window = [key for key in window if (key[0] == "_emit_candidate" and key[1] == 507) or "stage_record" in key[0]]
+    window = [key for key in window if (key[0] == "_emit_candidate" and _line_text(key[1]) == _R17A17_COMMITTED_LINE)
+              or "stage_record" in key[0]]
+    assert any(key[0] == "_emit_candidate" for key in window), window
     _r17a17_check_cells(tmp_path, monkeypatch, "r17a17-tree", window, "side.post_bundle_tree", "value",
                         "bundle tree changed during side", 2, minimum_cells=3, plan=lambda key: ("S",))
 

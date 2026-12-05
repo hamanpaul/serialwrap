@@ -517,7 +517,7 @@ _POST_TREE_POINTS = ("side.post_bundle_tree", "side.post_runtime_tree")
 def _journal_count(
     state: _RunState, points: tuple[str, ...], round: int | None, side: str | None, kinds: tuple[str, ...],
 ) -> int:
-    """可信基底：以 journal 的唯一提交點判斷某段的事件是否已發出（旗標不是判斷是否重發的依據）。"""
+    """以 journal 的唯一提交點判斷某段的事件是否已發出（旗標不是判斷是否重發的依據）。只讀；照一般程式被掃描。"""
     return sum(1 for row in state.journal.events
                if row["point"] in points and row["round"] == round and row["side"] == side
                and row["kind"] in kinds)
@@ -2101,8 +2101,8 @@ def _run_side(
         if not state.journal.block_sides and not state.journal.stop_run:
             def acquire_instance() -> dut_state.Instance:
                 # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
-                # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。依賴返回與登記在同一個敘述內
-                # 依賴返回與所有權登記在同一敘述保存（R12-04）；後續清理依 progress.instance 判斷。
+                # 失敗都由本側 finally 或共同出口看見並收尾（R10-02）。依賴返回與所有權登記在同一敘述
+                # 保存（R12-04）；後續清理依 progress.instance 判斷。
                 progress.instance = created = dut_state.fresh_instance(
                     manifest, side, round=round_number, base_dir=out_dir, base_env=base_env,
                 )
