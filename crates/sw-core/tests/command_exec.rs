@@ -772,6 +772,160 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
             "完成後 session 維持 READY；co_packed={co_packed}"
         );
     }
+
+    use sw_core::uart_bridge::LineQuietEvent;
+    let q = 55_555_555;
+    for late_value in [true, false] {
+        let label = if late_value { "Q 後補 b" } else { "Q 前補 b" };
+        let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+        let before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+            let _ = event_tx.send(event);
+        })));
+        let id = h.submit_with(command, |request| {
+            request.timeout_s = if late_value { 2.0 } else { 0.1 };
+        });
+        wait_tx(&h, format!("{command}\n").as_bytes());
+        h.inject_rx_reader_processed(
+            format!("{command}\r\nDevice.DNS.Diagnostics.HostName => a# ").as_bytes(),
+        );
+        let start = h.clock.mono_ns();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 QuietArmed"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q },
+            "{label}"
+        );
+        h.clock.advance(Duration::from_nanos(q - 1));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 Q−1"),
+            LineQuietEvent::Deferred { at_ns: start + q - 1 },
+            "{label}"
+        );
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "{label}：Q−1 ns 不得提交"
+        );
+        bc22_assert_zero_decision_meta(&h, &id, &format!("{label} Q−1"));
+
+        if late_value {
+            h.clock.advance(Duration::from_nanos(1));
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 Q 採用"),
+                LineQuietEvent::Committed { at_ns: start + q },
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected(
+                "done",
+                "",
+                false,
+                None,
+                None,
+                None,
+                Some("root@t:/# "),
+                true,
+                Some(Bc22ExpectedMeta::regex_tail(
+                    &["prompt_changed"],
+                    true,
+                    false,
+                )),
+            );
+            let wal_rows = h.wal_all_rows();
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                Some(before.as_deref()),
+                Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
+            let meta_before = bc22_decision_meta_records_for_cmd(&h, &id);
+            h.inject_rx_reader_processed(b"b");
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+            assert_eq!(
+                h.command_get(&id),
+                result,
+                "{label}：Q 後續印不得回填終態"
+            );
+            assert_eq!(
+                bc22_decision_meta_records_for_cmd(&h, &id),
+                meta_before,
+                "{label}：Q 後續印不得改寫 META"
+            );
+        } else {
+            h.inject_rx_reader_processed(b"b");
+            bc22_assert_zero_decision_meta(&h, &id, &format!("{label} 續印後"));
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 greedy Q 前續印重新武裝"),
+                LineQuietEvent::Armed {
+                    at_ns: start + q - 1,
+                    due_ns: start + 2 * q - 1,
+                },
+                "{label}"
+            );
+            h.clock.advance(Duration::from_nanos(100_000_000 - (q - 1)));
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 greedy Q 前續印期限分類"),
+                LineQuietEvent::DeadlineClassified { at_ns: start + 100_000_000 },
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected(
+                "error",
+                output,
+                true,
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                None,
+                Some("root@t:/# "),
+                false,
+                None,
+            );
+            let wal_rows = h.wal_all_rows();
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                Some(before.as_deref()),
+                Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
+        }
+    }
 }
 
 #[test]
@@ -13706,6 +13860,59 @@ fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
         "完整 prompt suffix 必須先裁切，保留前面的 prompt 字面與診斷輸出：{result:?}"
     );
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+
+    use sw_core::uart_bridge::LineQuietEvent;
+    let q = 55_555_555;
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let id = h.submit_ok(command);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let start = h.clock.mono_ns();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q }
+    );
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport Q−1"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 }
+    );
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "Speedport Q−1");
+    h.inject_rx_reader_processed(format!("diagnostic{prompt}").as_bytes());
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 新 RX QuietArmed"),
+        LineQuietEvent::Armed {
+            at_ns: start + q - 1,
+            due_ns: start + 2 * q - 1,
+        }
+    );
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 新 Q 採用"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q - 1 }
+    );
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(
+        result["stdout"],
+        PyValue::from(format!("{prompt}diagnostic")),
+        "產品 Q 下續印必須使舊決策失效並保留首個 prompt 與診斷：{result:?}"
+    );
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command, prompt, "diagnostic"],
+        "i271_speedport 產品 Q",
+    );
 }
 
 #[test]
@@ -31237,9 +31444,165 @@ fn bc22_review_echo_literal_deadline_matrix() {
                     evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
                     command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
                     rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-                    meta: Bc22Claim::NotClaimed("本案例驗證期限輸出與 echo 邊界"),
+                    meta: Bc22Claim::NotClaimed(
+                        "本案例只驗證 echo 內 prompt 字面的輸出；分離 P 的 assumed-echo META 由下方四路矩陣精確驗證"
+                    ),
                     capture: Bc22Claim::NotClaimed("line 不建立背景 capture"),
                 });
+        }
+    }
+
+    let q = 55_555_555;
+    let command = "printf X";
+    for known_literal in [true, false] {
+        for deadline in [false, true] {
+            let label = format!(
+                "known_literal={known_literal}, exit={}",
+                if deadline { "deadline" } else { "completed" }
+            );
+            let h = ActorRig::production_line_quiet(SHELL_PROFILE)
+                .ready_with_prompt(b"root@t:/# ");
+            h.inject_rx_reader_processed(
+                &vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS],
+            );
+            if !known_literal {
+                h.rx.clear_prompt_evidence_for_test();
+            }
+            let tx_count = h.wal_tx_payloads().len();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+                let _ = event_tx.send(event);
+            })));
+            h.rx.set_command_tx_line_origin_unproven_for_test();
+            let id = h.submit_with(command, |request| {
+                request.timeout_s = if deadline { 0.05 } else { 2.0 };
+            });
+            wait_tx(&h, format!("{command}\n").as_bytes());
+            h.inject_rx_reader_processed(
+                b"printf X\r\nX\r\nroot@t:/# \r\nLOG\r\n",
+            );
+            let start = h.clock.mono_ns();
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(5)).expect("等待 echo 假設候選武裝"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + q },
+                "{label}"
+            );
+            h.clock.advance(Duration::from_nanos(if deadline { 50_000_000 } else { q }));
+            h.send_control(ControlEvent::Tick);
+            let terminal_event = if deadline {
+                LineQuietEvent::DeadlineClassified { at_ns: start + 50_000_000 }
+            } else {
+                LineQuietEvent::Committed { at_ns: start + q }
+            };
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 echo 假設候選結算"),
+                terminal_event,
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let (status, error, recovery) = if deadline {
+                ("error", Some("PROMPT_TIMEOUT"), Some("NONE"))
+            } else {
+                ("done", None, None)
+            };
+            let expected = bc22_daily_expected(
+                status,
+                if known_literal {
+                    "X\n\nLOG"
+                } else {
+                    "X\nroot@t:/# \nLOG"
+                },
+                true,
+                error,
+                recovery,
+                None,
+                if known_literal { Some("root@t:/# ") } else { None },
+                !deadline,
+                None,
+            );
+            let quiet_reason = if deadline {
+                "quiet_not_reached"
+            } else {
+                "quiet_settled"
+            };
+            let exact_reasons = [
+                "tx_boundary_echo_assumed",
+                quiet_reason,
+                "middle_prompt",
+                "post_prompt_lines",
+            ];
+            let regex_reasons = [
+                "regex_only",
+                "tx_boundary_echo_assumed",
+                quiet_reason,
+                "middle_prompt",
+                "post_prompt_lines",
+            ];
+            let expected_meta = if known_literal {
+                Bc22ExpectedMeta::exact_literal_assumed_echo(
+                    &exact_reasons,
+                    true,
+                )
+            } else {
+                Bc22ExpectedMeta::regex_tail(&regex_reasons, false, true)
+            };
+            let wal_rows = h.wal_all_rows();
+            let metas = bc22_decision_meta_records_in_rows(&wal_rows, &id);
+            assert_eq!(metas.len(), 1, "{label}: {metas:?}");
+            let meta = metas[0].get("meta").expect("{label}: command_prompt_decision META");
+            assert_eq!(
+                meta.get("quiet_required_ns"),
+                Some(&PyValue::from(q as i64)),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("quiet_anchor_mono_ns"),
+                Some(&PyValue::from(start as i64)),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("decision_mono_ns"),
+                Some(&PyValue::from(
+                    (start + if deadline { 50_000_000 } else { q }) as i64
+                )),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("decision_kind"),
+                Some(&PyValue::from(if deadline { "deadline" } else { "completed" })),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("candidate_position"),
+                Some(&PyValue::from("middle")),
+                "{label}: {meta:?}"
+            );
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                None,
+                None,
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::NotClaimed(
+                        "本矩陣以已知字面或 regex-only 方法分類 echo 假設"
+                    ),
+                    evidence_after: Bc22Claim::NotClaimed(
+                        "本矩陣只宣稱 echo 假設在 META 的 completed/deadline 配對"
+                    ),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(Some(expected_meta)),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
         }
     }
 }

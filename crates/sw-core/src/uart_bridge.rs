@@ -595,6 +595,8 @@ pub struct RxShared {
     snapshot_wait_checks: AtomicU64,
     #[cfg(feature = "test-fakes")]
     snapshot_wait_end: AtomicU64,
+    #[cfg(feature = "test-fakes")]
+    command_tx_line_origin_unproven_for_test: AtomicBool,
     /// 測試交錯：命中 completion snapshot 後、waiter 收到結果前暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_match_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -944,6 +946,8 @@ impl RxShared {
             snapshot_wait_checks: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_end: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            command_tx_line_origin_unproven_for_test: AtomicBool::new(false),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_match_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -3239,9 +3243,19 @@ impl RxShared {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
+            let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
             });
+            #[cfg(feature = "test-fakes")]
+            if self
+                .command_tx_line_origin_unproven_for_test
+                .load(Ordering::Acquire)
+            {
+                if let Some(boundary) = boundary.as_mut() {
+                    boundary.line_prefix_before_from = None;
+                    boundary.line_prefix_fresh_for_evidence = false;
+                }
+            }
             window.tx_submit_pending = true;
             window.tx_submit_pending_started_at = Some(clock.mono_ns());
             drop(window);
@@ -3274,6 +3288,9 @@ impl RxShared {
                     if !command_boundary_recorded {
                         window.command_tx_boundary = Some((op_id, boundary));
                         boundary_recorded = true;
+                        #[cfg(feature = "test-fakes")]
+                        self.command_tx_line_origin_unproven_for_test
+                            .store(false, Ordering::Release);
                     }
                 }
                 match (human_payload, &step) {
@@ -3379,6 +3396,12 @@ impl RxShared {
             .as_ref()
             .filter(|(recorded_op, _)| *recorded_op == op_id)
             .map(|(_, boundary)| boundary.clone())
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_command_tx_line_origin_unproven_for_test(&self) {
+        self.command_tx_line_origin_unproven_for_test
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn begin_command_completion_observation(&self, op_id: u64) {

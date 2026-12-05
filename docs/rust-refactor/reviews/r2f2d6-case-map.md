@@ -144,7 +144,7 @@
 | 214.01 | 同 213，D=Q | U(`"X"`)，E=P；deadline 與 Q 同時時仍不補成功 | `cargo:sw-core::command_exec::bc22_quiet_row_214` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 215.01 | TX 後零 RX；D=50 ms，救援鍵空 | T0，E=P；D；沒有為等 Q 延長期限 | `cargo:sw-core::command_exec::bc22_quiet_row_215` | 修前綠：50 ms Clock 期限事件 |
 | 216.01 | raw RX 已讀到 `e+x+P`，發布被 barrier 擋住；Clock 到 150 ms 才發布 | 發布前 running；發布＋Q−1 ns running；發布＋Q D(`"X"`)，E=P | `cargo:sw-core::command_exec::bc22_quiet_row_216` | 修前紅：發布後 QuietArmed 安全網；後續未到達；`h4b-logs/h4b2-row-216-217.log` |
-| 217.01 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 釋放並重新等待後零 META；新 RX＋Q DP(`"X\n"+L1`)，E=P；終態恰一筆決策 META，需記錄實際 Q、anchor、decision 時刻、活動世代、middle／completed、字面候選與裁切座標 11..21 及原因 | `cargo:sw-core::command_exec::bc22_quiet_row_217` | 本輪起點產品仍紅：終態 META 0 筆，欄位斷言尚未到達，`h4c5-logs/r2-row217-red.log` |
+| 217.01 | 第一個 P 靜置滿 Q，Decision 採用前 barrier 注入 `L1+n` | 舊 Decision 釋放並重新等待後零 META；新 RX＋Q DP(`"X\n"+L1`)，E=P；終態恰一筆決策 META，需記錄實際 Q、anchor、decision 時刻、活動世代、middle／completed、字面候選與裁切座標 11..21 及原因 | `cargo:sw-core::command_exec::bc22_quiet_row_217` | `f030d526` 轉綠：實際 Q、anchor、decision 時刻、活動世代與 middle／completed 欄位精確斷言通過；起點紅燈保留於 `h4c5-logs/r2-row217-red.log` |
 | 218.01 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向前 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_forward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 218.02 | RI；`e+x+P`；wall clock 向前／後跳，各子例；mono 先到 Q−1 ns、記錄事件，再到 Q、記錄事件；本子例=wall 向後 | Q−1 ns running；Q D(`"X"`)，E=P；wall 不影響 | `cargo:sw-core::command_exec::bc22_quiet_row_218_backward` | 紅：等待 QuietArmed 安全網；後續斷言未到達；`h4b-logs/r2-quiet-rows-final.log` |
 | 219.01 | 合格 P 後 Q−1 ns 注入 ANSI CSI、BEL；另以 NUL 驗證活動事件 | ANSI／BEL：舊 Q 失效，發布後＋Q 才 D(`"X"`)，E=P；NUL：新的 QuietArmed 到期時間晚於舊值，終態不宣稱（裁決第 15 點） | `cargo:sw-core::command_exec::bc22_quiet_row_219` | 裁決修正刺激後基準通過：`h4c2-logs/r3-row219-baseline-published.log`；工作稿通過：`h4c2-logs/r3-sw-core.log`；舊 NUL 刺激修前紅見 `h4b-logs/h4b2-row-219-final.log` |
@@ -191,6 +191,19 @@
 | 中間 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，中間、reset |
 | 尾端 | 新 RX 重置 Q | TX 前修剪；echo、輸出後續印；D 先於新 Q | error／`X\nY`／partial true／PROMPT_TIMEOUT／NONE；救援 0、READY | 同上，尾端、reset |
 
+#### h4c5d：assumed-echo META 四路矩陣
+
+測試台在 command TX boundary 建立當下以 test-fakes 標記 RX 行首來源未證明，讓 OpRunner 與 snapshot 持有同一份不可變 boundary；注入為 `C+X+P+LOG`，故已知字面與 regex-only 都明確使用 TX 邊界 echo 假設。
+
+| 判定方法 | 結算點 | 精確 META 斷言 | 測試 |
+|---|---|---|---|
+| 已知字面 | completed | `exact_literal`、`heuristic=true`、`boundary_proven=false`、`partial=true`、middle；理由 `tx_boundary_echo_assumed, quiet_settled, middle_prompt, post_prompt_lines` | `bc22_review_echo_literal_deadline_matrix` |
+| 已知字面 | deadline | 同上，理由改為 `quiet_not_reached`、`decision_kind=deadline`、stdout=`X\n\nLOG`、U／零救援 | 同上 |
+| regex-only | completed | `regex_tail`、`heuristic=true`、`boundary_proven=false`、`partial=true`、middle；理由 `regex_only, tx_boundary_echo_assumed, quiet_settled, middle_prompt, post_prompt_lines` | 同上 |
+| regex-only | deadline | 同上，理由改為 `quiet_not_reached`、stdout=`X\nP\nLOG`、U／零救援 | 同上 |
+
+起點紅燈為 `boundary_proven=true`，見 `h4c5d-logs/r2-assumed-echo-final-test-red-f030-r3.log`；現 HEAD 四路矩陣 6/6、整個 `command_exec` 並行 binary 553/553，見 `h4c5d-logs/r2-assumed-echo-boundary-persistent.log`、`h4c5d-logs/r2-command-exec-final-r2.log`。
+
 
 ### h4c6 第 2 輪：未交付證據的具體位置
 
@@ -198,7 +211,7 @@
 |---|---|---|
 | generation／revision／epoch／profile／human／發布狀態／期限 | `crates/sw-core/src/uart_bridge.rs` 的 `wait_for_snapshot_until_from_inner` 採用前已比較部分欄位；`op_runner.rs` 的 evaluator 另檢查 epoch 與 prompt revision。逐欄變更與舊判定失效的紅燈測試尚未建立，發布在途狀態也沒有完整驗證。 | reader 在 `publish_raw_rx_inner` 先記錄 raw 活動，WAL 後才發布 RX 視窗；只比較當下 snapshot 與活動世代，尚不能證明 raw 活動後、發布前跨過 Q 的交錯安全。未釐清完整發布生命週期前不可宣稱修復。 |
 | 列 169 三個子例 | `line_quiet_batch_hook` 位於 `now < due` 分支，`matches(&snapshot)` 在該分支之後；既有 `bc22_daily_row_169_ri`、`_rs`、`_rt` 等到的是觀察事件而非分類完成。 | evaluator 在 `op_runner.rs` 還可能呼叫 `remember_prompt_evidence`，不能單為產生 hook 而提前執行並假定無副作用；需要先建立可測的分類與提交界線。 |
-| 控制事件與 §5.3 Service／RPC 五點 | `command_exec.rs::bc22_quiet_row_216` 使用 ActorRig；該測試不證明真 Service／RPC 的 submit、list、cancel、stop、發布、META／WAL 或排除路徑。 | 尚未建立控制事件與逐點接線的 Service／RPC 測試；既有中間候選 META 在列 217 仍為零筆，不能據此聲稱 META 範圍一致。 |
+| 控制事件與 §5.3 Service／RPC 五點 | `command_exec.rs::bc22_quiet_row_216` 使用 ActorRig；該測試不證明真 Service／RPC 的 submit、list、cancel、stop、發布、META／WAL 或排除路徑。 | 尚未建立控制事件與逐點接線的 Service／RPC 測試；列 217 已證明中間候選 META 與 RX snapshot 範圍，但不取代後續 Service／RPC 接線。 |
 | 產品預設與排除路徑 | 既有排除測試保留；第 1 輪 `h4c6-logs/precommit-sw-core.log` 的 `bc22_h4_excluded_self_test_does_not_wait_for_q` 失敗，起點對照通過。 | 單次結果不足以確定原因；本輪尚未取得逐路徑 Service／RPC 證據或該失敗的根因。 |
 
 本輪以已明確重新編譯的 binary 執行 `h4c6-logs/r2-rebuilt-4x3-{1..3}-{1..4}.log`：列 216 為 12／12 通過；全部 binary 仍失敗，不能作為整體 4×3 通過或發布在途重驗的證據。前輪測試檔雜湊雖與提交一致，但其 log 未記錄 binary 重編譯，故不單靠前輪結果判斷。
@@ -224,7 +237,7 @@
 | submit → 真發布 → Q → get | 列 216 是 ActorRig，缺真 Service／RPC 完整鏈與對應 Clock／發布事件。 |
 | 等待中 list、取消、停機 | 尚無真 Service／RPC 在靜置等待中的各項完成事件；不能用 ActorRig 控制訊號代替。 |
 | 產品預設不受 rig 污染 | 既有隔離測試存在，但缺從真 Service／RPC 入口驗證產品預設 Q 的接線證據。 |
-| 中間候選 META 與 RX／WAL 範圍 | 列 217 的中間候選目前缺 META，無法比較 decision 範圍與實際 RX／WAL。 |
+| 中間候選 META 與 RX／WAL 範圍 | `f030d526` 的列 217 已寫入唯一 META，並精確驗證 snapshot 座標、活動世代與靜置觀測；h4c5d 再驗證 assumed-echo 的已知字面／regex-only × completed／deadline 四路旗標與原因。 |
 | 排除路徑 | 已有 ActorRig 排除測試，但缺真 Service／RPC 分類入口及完整排除清單的接線證據；self-test 曾失敗尚未歸因。 |
 
 human 輸入、detach、release、stop 四種控制事件均尚未取得靜置等待期間經真 Service／RPC 路徑完成的獨立證據；現階段不得宣稱非阻塞。
@@ -239,5 +252,7 @@ human 輸入、detach、release、stop 四種控制事件均尚未取得靜置�
 | `i294_completion_snapshot_ignores_later_rx` | Q 後採用快照，後到 RX 不回填 | `h4c5-logs/h4c5c-r2-snapshot.log` |
 | `i294_r8_completion_decided_before_deadline_remains_done` | Q 後、期限前採用，跨期限後維持 done | `h4c5-logs/h4c5c-r2-snapshot.log` |
 | `i294_background_uses_command_echo_boundary` | 保留產品 Q 設定，時鐘不推進即可完成 background 命令 | `h4c5-logs/h4c5c-r2-background.log` |
+| `bc22_prefix_greedy_arrow_value_split_and_co_packed` | 保留原 Q＝0 split／co-packed；產品 Q 下 Q−1 仍 running，Q 後補 `b` 不回填；Q 前補 `b` 重設 Q，期限前為 U（完整 stdout、partial=true、零救援、READY） | `h4c5d-logs/r2-greedy-product-q-valid.log` |
+| `i271_speedport_prompt_text_and_diagnostic_precede_true_prompt` | 保留原 Q＝0；產品 Q 下首個 prompt 在 Q−1 仍 running，診斷與真 prompt 先使舊候選失效，再滿 Q 後採用完整期望 stdout 與已證字面 META | `h4c5d-logs/r2-i271-product-q.log` |
 
-`bc22_prefix_greedy_arrow_value_split_and_co_packed` 的產品 Q 前後配對仍未完成；`i271_speedport_prompt_text_and_diagnostic_precede_true_prompt` 是否需要產品 Q 配對仍待評估。列 217 的 META／schema 缺口與上表結果無關，仍為紅燈。
+上表 §5.2 既有 nodeid 的產品 Q 配對均已逐名完成；原 Q＝0 斷言未刪除或放寬。列 217 已由 `f030d526` 轉綠，assumed-echo 的四條 META 路徑另以 `h4c5d-logs/r2-command-exec-final-r2.log` 驗證。

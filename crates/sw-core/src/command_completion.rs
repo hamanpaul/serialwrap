@@ -130,6 +130,7 @@ pub(crate) struct IntermediateCandidate {
     pub(crate) candidate: Range<usize>,
     pub(crate) cut: Option<Range<usize>>,
     pub(crate) exact_literal: bool,
+    pub(crate) tx_boundary_echo_assumed: bool,
 }
 
 impl IntermediateCandidate {
@@ -138,6 +139,9 @@ impl IntermediateCandidate {
         let mut reasons = Vec::new();
         if !self.exact_literal {
             reasons.push(DecisionReason::RegexOnly);
+        }
+        if self.tx_boundary_echo_assumed {
+            reasons.push(DecisionReason::TxBoundaryEchoAssumed);
         }
         reasons.push(if quiet_settled {
             DecisionReason::QuietSettled
@@ -149,7 +153,7 @@ impl IntermediateCandidate {
         CompletionDecision {
             method: if self.exact_literal { DecisionMethod::ExactLiteral } else { DecisionMethod::RegexTail },
             heuristic: true,
-            boundary_proven: self.exact_literal,
+            boundary_proven: self.exact_literal && !self.tx_boundary_echo_assumed,
             reasons,
             candidate_start: self.candidate.start,
             candidate_end: self.candidate.end,
@@ -448,7 +452,13 @@ impl<'a> CompletionEvaluator<'a> {
         else if assumed_echo {
             body = strip_assumed_tx_echo_text(body, self.command, true).0;
         }
-        Some(IntermediateCandidate { stdout: body, candidate, cut: literal_range, exact_literal })
+        Some(IntermediateCandidate {
+            stdout: body,
+            candidate,
+            cut: literal_range,
+            exact_literal,
+            tx_boundary_echo_assumed: assumed_echo,
+        })
     }
 
     /// 已結束的文字箭頭雖符合 regex，仍不得完成；期限時須保留輸出並禁止救援。
@@ -1844,6 +1854,29 @@ mod tests {
             method: DecisionMethod::RegexTail, heuristic: true, boundary_proven: false,
             reasons: vec![DecisionReason::RegexOnly, DecisionReason::QuietNotReached,
                 DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
+            candidate_start: 13, candidate_end: 28, cut_start: None, partial: true,
+            candidate_position: CandidatePosition::Middle,
+        });
+        let exact_assumed = prpl.intermediate_candidate(
+            raw, human, false, Some("root@prplOS:~# "), None, true,
+        ).expect("未證行首的完整字面為 assumed-echo 中間候選");
+        assert!(exact_assumed.tx_boundary_echo_assumed);
+        assert_eq!(exact_assumed.decision(true), CompletionDecision {
+            method: DecisionMethod::ExactLiteral, heuristic: true, boundary_proven: false,
+            reasons: vec![DecisionReason::TxBoundaryEchoAssumed, DecisionReason::QuietSettled,
+                DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
+            candidate_start: 13, candidate_end: 28, cut_start: Some(13), partial: true,
+            candidate_position: CandidatePosition::Middle,
+        });
+        let regex_assumed = prpl.intermediate_candidate(
+            raw, human, false, None, None, true,
+        ).expect("未證行首的 regex 為 assumed-echo 中間候選");
+        assert!(regex_assumed.tx_boundary_echo_assumed);
+        assert_eq!(regex_assumed.decision(false), CompletionDecision {
+            method: DecisionMethod::RegexTail, heuristic: true, boundary_proven: false,
+            reasons: vec![DecisionReason::RegexOnly, DecisionReason::TxBoundaryEchoAssumed,
+                DecisionReason::QuietNotReached, DecisionReason::MiddlePrompt,
+                DecisionReason::PostPromptLines],
             candidate_start: 13, candidate_end: 28, cut_start: None, partial: true,
             candidate_position: CandidatePosition::Middle,
         });
