@@ -157,6 +157,7 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
     - wal_after_seq <= wal_through_seq
     - candidate_start <= candidate_end
     - cut_start is None or cut_start == candidate_start
+    - completed 的 decision_mono_ns 不早於 quiet_anchor_mono_ns + quiet_required_ns
     """
     violations: list[str] = []
 
@@ -185,6 +186,18 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
     if cut_start is not None and not isinstance(cut_start, bool) and isinstance(cut_start, int):
         if cand_start is not None and cut_start != cand_start:
             violations.append(f"cut_start({cut_start}) != candidate_start({cand_start})")
+
+    if meta.get("decision_kind") == "completed":
+        quiet_anchor = _non_bool_int("quiet_anchor_mono_ns")
+        quiet_required = _non_bool_int("quiet_required_ns")
+        decision_mono = _non_bool_int("decision_mono_ns")
+        if all(value is not None for value in (quiet_anchor, quiet_required, decision_mono)):
+            due = quiet_anchor + quiet_required
+            if decision_mono < due:
+                violations.append(
+                    f"decision_mono_ns({decision_mono}) < quiet_anchor_mono_ns + "
+                    f"quiet_required_ns({due})"
+                )
 
     return violations
 
@@ -434,7 +447,7 @@ def _sample_command_prompt_decision(**overrides: Any) -> dict[str, Any]:
 def test_wal_command_prompt_decision_validates() -> None:
     validator = _wal_validator()
     meta_schema = _load_schema(META_SCHEMA)
-    assert meta_schema.get("x-catalog-revision", 0) >= 10
+    assert meta_schema.get("x-catalog-revision", 0) >= 11
 
     base = {
         "cmd_id": "c_h2_01",
@@ -523,6 +536,34 @@ def test_wal_command_prompt_decision_validates() -> None:
             cut_start=30,
             partial=False,
         ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["quiet_settled", "middle_prompt", "post_prompt_lines"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55_555_555,
+            quiet_anchor_mono_ns=100_000_000,
+            decision_mono_ns=155_555_555,
+            rx_activity_generation=4,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_not_reached"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55_555_555,
+            quiet_anchor_mono_ns=100_000_000,
+            decision_mono_ns=150_000_000,
+            rx_activity_generation=3,
+            candidate_position="tail",
+            decision_kind="deadline",
+        ),
     ]
     for meta in valid_metas:
         validator.validate({**base, "meta": meta})
@@ -607,6 +648,57 @@ def test_wal_command_prompt_decision_invalid_rejected() -> None:
             cut_start=30,
             partial=False,
         ),
+        # line 觀測欄位必須完整成套出現。
+        _sample_command_prompt_decision(observation_mode="line_quiet"),
+        _sample_command_prompt_decision(
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        # middle 與 completed／deadline 必須與原因一致。
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_settled", "middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=99,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="deadline",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_not_reached"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=99,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="deadline",
+        ),
         # boundary_proven 與 heuristic / reasons 矛盾
         _sample_command_prompt_decision(method="regex_tail", heuristic=True, boundary_proven=True),
         _sample_command_prompt_decision(
@@ -659,6 +751,10 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
     assert props["wal_through_seq"].get("x-constraint") == "wal_after_seq <= wal_through_seq"
     assert props["candidate_end"].get("x-constraint") == "candidate_start <= candidate_end"
     assert props["cut_start"].get("x-constraint") == "cut_start == null || cut_start == candidate_start"
+    assert (
+        props["decision_mono_ns"].get("x-constraint")
+        == "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns"
+    )
 
     base = {
         "cmd_id": "c_h2_cross",
@@ -687,6 +783,15 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
             candidate_end=0,
             cut_start=0,
             partial=False,
+        ),
+        _sample_command_prompt_decision(
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=4,
+            candidate_position="tail",
+            decision_kind="completed",
         ),
     ]
     for meta in positive_samples:
@@ -719,6 +824,19 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
             "wal_after_seq > wal_through_seq",
             _sample_command_prompt_decision(wal_after_seq=24, wal_through_seq=23, cut_start=30),
             "wal_after_seq(24) > wal_through_seq(23)",
+        ),
+        (
+            "completed 未滿 Q",
+            _sample_command_prompt_decision(
+                observation_mode="line_quiet",
+                quiet_required_ns=55,
+                quiet_anchor_mono_ns=100,
+                decision_mono_ns=154,
+                rx_activity_generation=4,
+                candidate_position="tail",
+                decision_kind="completed",
+            ),
+            "decision_mono_ns(154) < quiet_anchor_mono_ns + quiet_required_ns(155)",
         ),
     ]
     for label, meta, expected_err in negative_cases:

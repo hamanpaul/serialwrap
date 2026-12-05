@@ -2118,8 +2118,8 @@ fn assert_command_prompt_decision_matches_contract_schema(rec: &PyDict) {
         .and_then(PyValue::as_i64)
         .expect("x-catalog-revision 應為整數");
     assert!(
-        catalog_rev >= 10,
-        "新增 tx_boundary_echo_assumed 與 cut_start 約束後 x-catalog-revision 應前進至 >= 10，實際 {catalog_rev}"
+        catalog_rev >= 11,
+        "新增 line 靜置／中間候選觀測後 x-catalog-revision 應前進至 >= 11，實際 {catalog_rev}"
     );
     let entries = pv_dict(&schema)
         .get("oneOf")
@@ -2156,7 +2156,25 @@ fn assert_command_prompt_decision_matches_contract_schema(rec: &PyDict) {
         .get("required")
         .and_then(PyValue::as_array)
         .expect("required");
-    assert_eq!(required.len(), 17, "command_prompt_decision 應要求 17 個欄位");
+    assert_eq!(
+        required.len(),
+        17,
+        "舊 background 事件仍由 17 個 base required 維持相容"
+    );
+    for key in [
+        "observation_mode",
+        "quiet_required_ns",
+        "quiet_anchor_mono_ns",
+        "decision_mono_ns",
+        "rx_activity_generation",
+        "candidate_position",
+        "decision_kind",
+    ] {
+        assert!(
+            props.get(key).is_some(),
+            "line 靜置 META 應定義 {key}"
+        );
+    }
     for k in required.iter().filter_map(PyValue::as_str) {
         assert!(meta.get(k).is_some(), "缺 required 鍵 {k}");
     }

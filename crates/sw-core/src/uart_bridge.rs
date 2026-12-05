@@ -51,6 +51,15 @@ type SnapshotWaitDeadlineHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(feature = "test-fakes")]
 type ActorDispatchGateHook = Arc<dyn Fn(ActorDispatchGateEvent) + Send + Sync>;
 
+/// 一般 line 命令在 snapshot 線性化點實際採用的靜置觀測。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineDecisionObservation {
+    pub quiet_required_ns: u64,
+    pub quiet_anchor_mono_ns: u64,
+    pub decision_mono_ns: u64,
+    pub rx_activity_generation: u64,
+}
+
 /// actor dispatch 與 timeout 救援判讀之間的線性化事件（測試觀察）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorDispatchGateEvent {
@@ -353,6 +362,7 @@ struct RxWindow {
     rx_event_chars: usize,
     completion_capture_op_id: Option<u64>,
     completion_deadline: Option<Mono>,
+    completion_deadline_line_activity: Option<(Mono, u64)>,
     command_tx_boundary: Option<(u64, CommandTxBoundary)>,
     tx_submit_pending: bool,
     tx_submit_pending_started_at: Option<Mono>,
@@ -393,6 +403,18 @@ pub(crate) struct TerminalReceiveSnapshot {
 pub type BeforeWatermarkHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 impl RxWindow {
+    fn advance_line_activity(&mut self, at: Mono) {
+        self.line_activity_mono = self.line_activity_mono.max(at);
+        self.line_activity_generation = self.line_activity_generation.saturating_add(1);
+        if self
+            .completion_deadline
+            .is_some_and(|deadline| at <= deadline)
+        {
+            self.completion_deadline_line_activity =
+                Some((self.line_activity_mono, self.line_activity_generation));
+        }
+    }
+
     fn reset_passive_evidence(&mut self) {
         self.passive_rx_seq = 0;
         self.passive_last_rx_mono = None;
@@ -2804,8 +2826,7 @@ impl RxShared {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.total_bytes = window.total_bytes.saturating_add(count as u64);
         window.last_rx_mono = now;
-        window.line_activity_mono = window.line_activity_mono.max(now);
-        window.line_activity_generation = window.line_activity_generation.saturating_add(1);
+        window.advance_line_activity(now);
         window.prune_rate(now);
         window.rate.push_back((now, count as u64));
         window.cap_rate();
@@ -2855,8 +2876,8 @@ impl RxShared {
         }
         let now = event_time();
         if !data.is_empty() || !window_data.is_empty() {
-            window.line_activity_mono = window.line_activity_mono.max(publication_time());
-            window.line_activity_generation = window.line_activity_generation.saturating_add(1);
+            let published_at = publication_time();
+            window.advance_line_activity(published_at);
         }
         if raw_activity_count > 0 {
             window.total_bytes = window.total_bytes.saturating_add(raw_activity_count as u64);
@@ -3372,6 +3393,7 @@ impl RxShared {
         window.clear_rx_events();
         window.completion_capture_op_id = Some(op_id);
         window.completion_deadline = None;
+        window.completion_deadline_line_activity = None;
         window.completion_tx_submit_crossed_deadline = false;
     }
 
@@ -3381,6 +3403,8 @@ impl RxShared {
             return;
         }
         window.completion_deadline = Some(deadline);
+        window.completion_deadline_line_activity =
+            Some((window.line_activity_mono, window.line_activity_generation));
         window.completion_tx_submit_crossed_deadline = false;
         window.rx_events.retain(|event| event.mono_ns <= deadline);
         window.rx_event_chars = window
@@ -3404,6 +3428,7 @@ impl RxShared {
         if window.completion_capture_op_id == Some(op_id) {
             window.completion_capture_op_id = None;
             window.completion_deadline = None;
+            window.completion_deadline_line_activity = None;
             window.completion_tx_submit_crossed_deadline = false;
             window.clear_rx_events();
         }
@@ -3734,7 +3759,10 @@ impl RxShared {
                 let activity = tx_at.max(window.line_activity_mono);
                 let due = activity.saturating_add(quiet_ns);
                 #[cfg(feature = "test-fakes")]
-                if window.line_activity_generation != initial_generation && armed_due != Some(due) {
+                if quiet_ns != 0
+                    && window.line_activity_generation != initial_generation
+                    && armed_due != Some(due)
+                {
                     armed_due = Some(due);
                     drop(window);
                     drop(human);
@@ -3743,7 +3771,7 @@ impl RxShared {
                 }
                 #[cfg(not(feature = "test-fakes"))]
                 let _ = initial_generation;
-                if now < due {
+                if quiet_ns != 0 && now < due {
                     #[cfg(feature = "test-fakes")]
                     if observed_batch != Some((window.revision, window.line_activity_generation)) {
                         let hook = self.line_quiet_batch_hook.lock()
@@ -3861,12 +3889,17 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(value) = value {
-                #[cfg(feature = "test-fakes")]
                 let committed_at = clock.mono_ns();
+                let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
+                    quiet_required_ns: quiet_ns,
+                    quiet_anchor_mono_ns: tx_at.max(snapshot.line_activity_mono),
+                    decision_mono_ns: committed_at,
+                    rx_activity_generation: snapshot.line_activity_generation,
+                });
                 drop(window);
                 drop(human);
                 #[cfg(feature = "test-fakes")]
-                if quiet.is_some() {
+                if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0) {
                     let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
                     if let Some(hook) = hook { hook(); }
                     self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: committed_at });
@@ -3884,10 +3917,16 @@ impl RxShared {
                 {
                     hook(&snapshot);
                 }
-                return SnapshotWaitResult::Matched { snapshot, value };
+                return SnapshotWaitResult::Matched {
+                    snapshot,
+                    value,
+                    observation,
+                };
             }
             #[cfg(feature = "test-fakes")]
-            if quiet.is_some() && no_candidate_revision != Some((revision, line_activity_generation)) {
+            if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0)
+                && no_candidate_revision != Some((revision, line_activity_generation))
+            {
                 no_candidate_revision = Some((revision, line_activity_generation));
                 let at_ns = clock.mono_ns();
                 drop(window);
@@ -3943,6 +3982,12 @@ impl RxShared {
                 active_prompt_regex,
             )
         };
+        let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
+            quiet_required_ns: quiet_ns,
+            quiet_anchor_mono_ns: tx_at.max(deadline_snapshot.line_activity_mono),
+            decision_mono_ns: deadline,
+            rx_activity_generation: deadline_snapshot.line_activity_generation,
+        });
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
             .snapshot_wait_deadline_hook
@@ -3954,6 +3999,7 @@ impl RxShared {
         }
         SnapshotWaitResult::TimedOut {
             last_snapshot: Some(deadline_snapshot),
+            observation,
         }
     }
 
@@ -4139,6 +4185,9 @@ pub struct RxSnapshot {
     pub watermark: (u64, u64),
     /// 同一把鎖下建立此 snapshot 時已記錄的最新 RX WAL seq（供 `command_prompt_decision` 凍結查證上界）。
     pub last_wal_seq: u64,
+    /// 此 snapshot 線性化點已觀察到的最近 line 活動時間與世代。
+    pub(crate) line_activity_mono: Mono,
+    pub(crate) line_activity_generation: u64,
     /// 同一把鎖下目前生效的 RX window epoch；逾時 snapshot 的 `watermark` 為事件時間點，
     /// 此欄反映建立 snapshot 當下是否已切換至較新 epoch。
     pub(crate) active_epoch: u64,
@@ -4169,8 +4218,15 @@ pub struct PromptEvidence {
 
 /// 一次 completion snapshot 等待的結果。逾時時附上只含事件時間不晚於 deadline 的 snapshot。
 pub enum SnapshotWaitResult<T> {
-    Matched { snapshot: RxSnapshot, value: T },
-    TimedOut { last_snapshot: Option<RxSnapshot> },
+    Matched {
+        snapshot: RxSnapshot,
+        value: T,
+        observation: Option<LineDecisionObservation>,
+    },
+    TimedOut {
+        last_snapshot: Option<RxSnapshot>,
+        observation: Option<LineDecisionObservation>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4318,6 +4374,8 @@ fn snapshot_from_window(
         text: window.text_from(base).to_string(),
         watermark,
         last_wal_seq: window.last_wal_seq,
+        line_activity_mono: window.line_activity_mono,
+        line_activity_generation: window.line_activity_generation,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state(human, window.watermark.0),
@@ -4378,6 +4436,9 @@ fn snapshot_from_window_at(
         .find(|event| event.mono_ns <= deadline && event.wal_seq.is_some())
         .and_then(|event| event.wal_seq)
         .unwrap_or(window.last_wal_seq);
+    let (line_activity_mono, line_activity_generation) = window
+        .completion_deadline_line_activity
+        .unwrap_or((window.line_activity_mono, window.line_activity_generation));
     RxSnapshot {
         base,
         line_prefix_fresh_for_evidence: line_prefix_before_from.is_some()
@@ -4390,6 +4451,8 @@ fn snapshot_from_window_at(
         text,
         watermark,
         last_wal_seq,
+        line_activity_mono,
+        line_activity_generation,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state_for_epoch(human_tx_state, window.watermark.0),

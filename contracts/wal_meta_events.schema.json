@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 10,
+  "x-catalog-revision": 11,
   "type": "object",
   "oneOf": [
     {
@@ -476,10 +476,14 @@
               "inline_match",
               "tx_boundary_echo_assumed",
               "unknown_origin",
-              "rx_trimmed"
+              "rx_trimmed",
+              "quiet_settled",
+              "middle_prompt",
+              "post_prompt_lines",
+              "quiet_not_reached"
             ]
           },
-          "description": "啟發式或邊界未證明原因列舉（不重複）；boundary_proven=true 時為空陣列；實際採用 TX 邊界 echo 假設剝除首行時記 tx_boundary_echo_assumed，與 mutual_echo 及 unknown_origin 互斥"
+          "description": "啟發式、邊界未證明、靜置或中間候選原因列舉（不重複）；無靜置觀測時沿用舊規則，實際採用 TX 邊界 echo 假設剝除首行時記 tx_boundary_echo_assumed，與 mutual_echo 及 unknown_origin 互斥"
         },
         "epoch": {
           "type": "integer",
@@ -541,9 +545,126 @@
         "partial": {
           "type": "boolean",
           "description": "對應 command.get.partial 之布林值"
+        },
+        "observation_mode": {
+          "const": "line_quiet",
+          "description": "一般 line 命令使用的快照／靜置觀測模式"
+        },
+        "quiet_required_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "該筆命令實際使用的 Q；測試台覆寫 0 時仍照實記錄"
+        },
+        "quiet_anchor_mono_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "該次採用或期限 snapshot 實際使用的靜置 anchor monotonic ns"
+        },
+        "decision_mono_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "x-constraint": "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns",
+          "description": "完成採用線性化點或命令期限的 monotonic ns"
+        },
+        "rx_activity_generation": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "相同 snapshot 線性化點採用的 raw RX／發布活動世代"
+        },
+        "candidate_position": {
+          "type": "string",
+          "enum": [
+            "tail",
+            "middle"
+          ],
+          "description": "候選位於已清理文字尾端或中間完整行"
+        },
+        "decision_kind": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "deadline"
+          ],
+          "description": "正常靜置後完成採用或期限優先分類"
         }
       },
       "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "observation_mode"
+                ]
+              },
+              {
+                "required": [
+                  "quiet_required_ns"
+                ]
+              },
+              {
+                "required": [
+                  "quiet_anchor_mono_ns"
+                ]
+              },
+              {
+                "required": [
+                  "decision_mono_ns"
+                ]
+              },
+              {
+                "required": [
+                  "rx_activity_generation"
+                ]
+              },
+              {
+                "required": [
+                  "candidate_position"
+                ]
+              },
+              {
+                "required": [
+                  "decision_kind"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "observation_mode",
+              "quiet_required_ns",
+              "quiet_anchor_mono_ns",
+              "decision_mono_ns",
+              "rx_activity_generation",
+              "candidate_position",
+              "decision_kind"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reasons": {
+                "contains": {
+                  "enum": [
+                    "quiet_settled",
+                    "middle_prompt",
+                    "post_prompt_lines",
+                    "quiet_not_reached"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "reasons"
+            ]
+          },
+          "then": {
+            "required": [
+              "observation_mode"
+            ]
+          }
+        },
         {
           "if": {
             "properties": {
@@ -668,6 +789,20 @@
                     "reasons"
                   ]
                 }
+              },
+              {
+                "not": {
+                  "properties": {
+                    "reasons": {
+                      "contains": {
+                        "const": "middle_prompt"
+                      }
+                    }
+                  },
+                  "required": [
+                    "reasons"
+                  ]
+                }
               }
             ]
           },
@@ -681,13 +816,36 @@
         },
         {
           "if": {
-            "properties": {
-              "boundary_proven": {
-                "const": true
+            "allOf": [
+              {
+                "properties": {
+                  "boundary_proven": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "boundary_proven"
+                ]
+              },
+              {
+                "not": {
+                  "properties": {
+                    "reasons": {
+                      "contains": {
+                        "enum": [
+                          "quiet_settled",
+                          "middle_prompt",
+                          "post_prompt_lines",
+                          "quiet_not_reached"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "reasons"
+                  ]
+                }
               }
-            },
-            "required": [
-              "boundary_proven"
             ]
           },
           "then": {
@@ -718,6 +876,252 @@
                 "minItems": 1
               }
             }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "boundary_proven": {
+                "const": true
+              }
+            },
+            "required": [
+              "boundary_proven"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "enum": [
+                      "regex_only",
+                      "prompt_changed",
+                      "symbol_suffix",
+                      "inline_match",
+                      "tx_boundary_echo_assumed",
+                      "unknown_origin",
+                      "rx_trimmed"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "candidate_position": {
+                "const": "middle"
+              }
+            },
+            "required": [
+              "candidate_position"
+            ]
+          },
+          "then": {
+            "properties": {
+              "heuristic": {
+                "const": true
+              },
+              "reasons": {
+                "allOf": [
+                  {
+                    "contains": {
+                      "const": "middle_prompt"
+                    }
+                  },
+                  {
+                    "contains": {
+                      "const": "post_prompt_lines"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reasons": {
+                "contains": {
+                  "const": "middle_prompt"
+                }
+              }
+            },
+            "required": [
+              "reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "candidate_position": {
+                "const": "middle"
+              },
+              "reasons": {
+                "contains": {
+                  "const": "post_prompt_lines"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "candidate_position": {
+                "const": "tail"
+              }
+            },
+            "required": [
+              "candidate_position"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "enum": [
+                      "middle_prompt",
+                      "post_prompt_lines"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision_kind": {
+                "const": "deadline"
+              }
+            },
+            "required": [
+              "decision_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "contains": {
+                  "const": "quiet_not_reached"
+                }
+              }
+            },
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "const": "quiet_settled"
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision_kind": {
+                "const": "completed"
+              }
+            },
+            "required": [
+              "decision_kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "reasons": {
+                  "contains": {
+                    "const": "quiet_not_reached"
+                  }
+                }
+              },
+              "required": [
+                "reasons"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "decision_kind": {
+                    "const": "completed"
+                  }
+                },
+                "required": [
+                  "decision_kind"
+                ]
+              },
+              {
+                "properties": {
+                  "candidate_position": {
+                    "const": "middle"
+                  }
+                },
+                "required": [
+                  "candidate_position"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "contains": {
+                  "const": "quiet_settled"
+                }
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "allOf": [
+              {
+                "properties": {
+                  "reasons": {
+                    "contains": {
+                      "const": "quiet_settled"
+                    }
+                  }
+                },
+                "required": [
+                  "reasons"
+                ]
+              },
+              {
+                "properties": {
+                  "reasons": {
+                    "contains": {
+                      "const": "quiet_not_reached"
+                    }
+                  }
+                },
+                "required": [
+                  "reasons"
+                ]
+              }
+            ]
           }
         }
       ]

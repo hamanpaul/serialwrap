@@ -74,6 +74,38 @@ impl DecisionReason {
     }
 }
 
+/// 候選在完成 snapshot 中的位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandidatePosition {
+    Tail,
+    Middle,
+}
+
+impl CandidatePosition {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tail => "tail",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+/// 完成候選採用的結算點。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionKind {
+    Completed,
+    Deadline,
+}
+
+impl DecisionKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
 /// 單次完成判定的不可變結構化中繼資料（不含 prompt／stdout／命令／秘密原文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionDecision {
@@ -88,6 +120,7 @@ pub(crate) struct CompletionDecision {
     /// 裁切起點（保留尾行時為 `None`，否則等於 `Some(candidate_start)`）。
     pub(crate) cut_start: Option<usize>,
     pub(crate) partial: bool,
+    pub(crate) candidate_position: CandidatePosition,
 }
 
 /// 中間候選在清理後文字中的座標與實際裁切範圍。
@@ -101,7 +134,6 @@ pub(crate) struct IntermediateCandidate {
 
 impl IntermediateCandidate {
     /// 將中間候選保存為不含原文的判定資料；呼叫者仍須在線性化後寫入 WAL。
-    #[allow(dead_code)]
     pub(crate) fn decision(&self, quiet_settled: bool) -> CompletionDecision {
         let mut reasons = Vec::new();
         if !self.exact_literal {
@@ -123,6 +155,7 @@ impl IntermediateCandidate {
             candidate_end: self.candidate.end,
             cut_start: self.cut.as_ref().map(|range| range.start),
             partial: true,
+            candidate_position: CandidatePosition::Middle,
         }
     }
 }
@@ -303,6 +336,7 @@ impl<'a> CompletionEvaluator<'a> {
     }
 
     /// 已結束的中間候選只適用一般 line，且不得跨越任何 human 訊號。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn intermediate_stdout(
         &self,
@@ -1573,6 +1607,7 @@ fn build_decision(
         candidate_end: candidate.end,
         cut_start,
         partial,
+        candidate_position: CandidatePosition::Tail,
     }
 }
 
@@ -1803,12 +1838,14 @@ mod tests {
             method: DecisionMethod::ExactLiteral, heuristic: true, boundary_proven: true,
             reasons: vec![DecisionReason::QuietSettled, DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
             candidate_start: 13, candidate_end: 28, cut_start: Some(13), partial: true,
+            candidate_position: CandidatePosition::Middle,
         });
         assert_eq!(regex.decision(false), CompletionDecision {
             method: DecisionMethod::RegexTail, heuristic: true, boundary_proven: false,
             reasons: vec![DecisionReason::RegexOnly, DecisionReason::QuietNotReached,
                 DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines],
             candidate_start: 13, candidate_end: 28, cut_start: None, partial: true,
+            candidate_position: CandidatePosition::Middle,
         });
         assert_eq!(
             prpl.evaluate("echo x\r\nfirst\r\nroot@prplOS:~# extra", false, false),

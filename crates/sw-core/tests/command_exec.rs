@@ -9833,7 +9833,7 @@ struct Bc22DecisionMetaFields {
     cut_start: Option<usize>,
 }
 
-/// BC-22 h2：斷言 `command_prompt_decision` 的外層欄位、17 個內層鍵、不變式與零敏感原文。
+/// BC-22 h2／h4：斷言 `command_prompt_decision` 的外層欄位、舊 17 欄或 line 24 欄、不變式與零敏感原文。
 #[allow(clippy::too_many_arguments)]
 fn bc22_assert_decision_meta(
     rec: &PyDict,
@@ -9859,7 +9859,7 @@ fn bc22_assert_decision_meta(
         Some(PyValue::Dict(d)) => d,
         other => panic!("外層 meta 應為 object：{other:?}"),
     };
-    let expected_keys = [
+    let base_keys = [
         "boundary_proven",
         "candidate_end",
         "candidate_start",
@@ -9878,10 +9878,36 @@ fn bc22_assert_decision_meta(
         "wal_after_seq",
         "wal_through_seq",
     ];
+    let line_keys = [
+        "boundary_proven",
+        "candidate_end",
+        "candidate_position",
+        "candidate_start",
+        "cut_start",
+        "decision_kind",
+        "decision_mono_ns",
+        "epoch",
+        "event",
+        "heuristic",
+        "method",
+        "observation_mode",
+        "partial",
+        "prompt_revision",
+        "quiet_anchor_mono_ns",
+        "quiet_required_ns",
+        "reasons",
+        "rx_activity_generation",
+        "rx_from",
+        "rx_through",
+        "snapshot_revision",
+        "version",
+        "wal_after_seq",
+        "wal_through_seq",
+    ];
     let actual_keys: Vec<&str> = meta.0.keys().map(String::as_str).collect();
-    assert_eq!(
-        actual_keys, expected_keys,
-        "command_prompt_decision 必須恰含 17 個排序鍵，不得夾帶額外欄位：{meta:?}"
+    assert!(
+        actual_keys == base_keys || actual_keys == line_keys,
+        "command_prompt_decision 必須恰含舊 17 欄或完整 line 24 欄，不得夾帶額外欄位：{meta:?}"
     );
     assert_eq!(
         meta.get("event"),
@@ -9903,6 +9929,55 @@ fn bc22_assert_decision_meta(
         .map(|v| v.as_str().expect("reason 應為字串"))
         .collect();
     assert_eq!(reasons, expected_reasons, "reasons 精確比對：{meta:?}");
+
+    if actual_keys == line_keys {
+        assert_eq!(
+            meta.get("observation_mode"),
+            Some(&PyValue::from("line_quiet")),
+            "line META 必須記錄觀測模式：{meta:?}"
+        );
+        let quiet_required_ns = bc22_meta_u64(meta, "quiet_required_ns");
+        let quiet_anchor_mono_ns = bc22_meta_u64(meta, "quiet_anchor_mono_ns");
+        let decision_mono_ns = bc22_meta_u64(meta, "decision_mono_ns");
+        let _rx_activity_generation = bc22_meta_u64(meta, "rx_activity_generation");
+        let candidate_position = meta
+            .get("candidate_position")
+            .and_then(PyValue::as_str)
+            .expect("candidate_position 應為字串");
+        assert!(
+            matches!(candidate_position, "tail" | "middle"),
+            "candidate_position 非法：{candidate_position}"
+        );
+        let decision_kind = meta
+            .get("decision_kind")
+            .and_then(PyValue::as_str)
+            .expect("decision_kind 應為字串");
+        assert!(
+            matches!(decision_kind, "completed" | "deadline"),
+            "decision_kind 非法：{decision_kind}"
+        );
+        assert_eq!(
+            candidate_position == "middle",
+            reasons.contains(&"middle_prompt"),
+            "middle 位置與原因須一致：{meta:?}"
+        );
+        if decision_kind == "completed" {
+            assert!(
+                decision_mono_ns
+                    >= quiet_anchor_mono_ns.saturating_add(quiet_required_ns),
+                "completed 不得早於 Q：{meta:?}"
+            );
+            assert!(
+                !reasons.contains(&"quiet_not_reached"),
+                "completed 不得記 quiet_not_reached：{meta:?}"
+            );
+        } else {
+            assert!(
+                reasons.contains(&"quiet_not_reached"),
+                "deadline 必須記 quiet_not_reached：{meta:?}"
+            );
+        }
+    }
 
     let epoch = bc22_meta_u64(meta, "epoch");
     let prompt_revision = bc22_meta_u64(meta, "prompt_revision");
@@ -12360,6 +12435,18 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
     let start = h.clock.mono_ns();
+    let final_generation = h.rx.line_activity_generation_for_test();
+    let deadline_barrier = if matches!(kind, "deadline" | "deadline_before") {
+        let (entered_tx, entered_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
+            entered_tx.send(()).expect("通知期限 snapshot 已凍結");
+            resume_rx.recv().expect("等待晚到 RX 完成後釋放期限分類");
+        })));
+        Some((entered_rx, resume_tx))
+    } else {
+        None
+    };
     let event = event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed 事件（h4c 接線）");
     assert_eq!(event, LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
     if kind == "wall_forward" { h.clock.set_wall_us(i64::MAX / 2); }
@@ -12377,6 +12464,19 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     }
     h.send_control(ControlEvent::Tick);
     if kind == "deadline_before" {
+        let (entered_rx, resume_tx) = deadline_barrier.as_ref().expect("期限前分支 barrier");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("等待期限 snapshot 已凍結");
+        h.clock.advance(Duration::from_nanos(1));
+        h.inject_rx_reader_processed(b"[   99.9] deadline late\r\n");
+        assert!(
+            h.rx.line_activity_generation_for_test() > final_generation,
+            "晚到 RX 必須推進當前活動世代"
+        );
+        resume_tx.send(()).expect("釋放已凍結的期限分類");
+    }
+    if kind == "deadline_before" {
         assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q 前期限分類"),
             LineQuietEvent::DeadlineClassified { at_ns: start + q - 1 });
         let result = h.wait_done(&id);
@@ -12390,9 +12490,17 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
                 result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
                 evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
                 rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-                meta: Bc22Claim::NotClaimed("期限分類 META 待 h4c 定義"),
+                meta: Bc22Claim::NotClaimed("期限 META 於下方精確斷言"),
                 capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
             });
+        bc22_assert_deadline_observation_meta(
+            &h,
+            &id,
+            q,
+            start,
+            start + q - 1,
+            final_generation,
+        );
         return;
     }
     assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q−1 Deferred"),
@@ -12412,7 +12520,7 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
             command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""),
             session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("running 尚未產生終態 META"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
     assert_eq!(running["done_at"], PyValue::Null, "尚未產生終態：{running:?}");
@@ -12462,6 +12570,19 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     }
     h.clock.advance(Duration::from_nanos(1));
     h.send_control(ControlEvent::Tick);
+    if kind == "deadline" {
+        let (entered_rx, resume_tx) = deadline_barrier.as_ref().expect("期限同點分支 barrier");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("等待期限 snapshot 已凍結");
+        h.clock.advance(Duration::from_nanos(1));
+        h.inject_rx_reader_processed(b"[   99.9] deadline late\r\n");
+        assert!(
+            h.rx.line_activity_generation_for_test() > final_generation,
+            "晚到 RX 必須推進當前活動世代"
+        );
+        resume_tx.send(()).expect("釋放已凍結的期限分類");
+    }
     let last_event = if kind == "deadline" {
         LineQuietEvent::DeadlineClassified { at_ns: expected_at }
     } else { LineQuietEvent::Committed { at_ns: expected_at } };
@@ -12482,12 +12603,64 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("本出口向量不重複斷言 META；欄位由 213／214／217 精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
+    if kind == "deadline" {
+        bc22_assert_deadline_observation_meta(
+            &h,
+            &id,
+            q,
+            start,
+            start + q,
+            final_generation,
+        );
+    }
     if human_guard.is_some() {
         assert_eq!(h.rx.human_in_flight_for_test(), 1);
         assert!(h.rx.human_tx_state().pending_human);
+    }
+
+    fn bc22_assert_deadline_observation_meta(
+        h: &ActorRig,
+        cmd_id: &str,
+        q: u64,
+        quiet_anchor_mono_ns: u64,
+        decision_mono_ns: u64,
+        rx_activity_generation: u64,
+    ) {
+        let metas = bc22_decision_meta_records_for_cmd(h, cmd_id);
+        assert_eq!(metas.len(), 1, "期限候選必須恰寫一筆決策 META：{metas:?}");
+        let meta = metas[0].get("meta").expect("期限 META");
+        assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+        assert_eq!(
+            meta.get("quiet_required_ns"),
+            Some(&PyValue::from(q as i64)),
+        );
+        assert_eq!(
+            meta.get("quiet_anchor_mono_ns"),
+            Some(&PyValue::from(quiet_anchor_mono_ns as i64)),
+        );
+        assert_eq!(
+            meta.get("decision_mono_ns"),
+            Some(&PyValue::from(decision_mono_ns as i64)),
+        );
+        assert_eq!(
+            meta.get("rx_activity_generation"),
+            Some(&PyValue::from(rx_activity_generation as i64)),
+        );
+        assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("tail")));
+        assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("deadline")));
+        assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+        let reasons = meta
+            .get("reasons")
+            .and_then(PyValue::as_array)
+            .expect("期限原因應為陣列");
+        assert_eq!(
+            reasons,
+            &[PyValue::from("quiet_not_reached")],
+            "期限 tail 候選必須精確記錄未滿 Q：{meta:?}"
+        );
     }
     drop(human_guard);
 }
@@ -12583,7 +12756,7 @@ fn bc22_h4_quiet_split(row: u16) {
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
             evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(tx.as_bytes()),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言分批 Q；META 欄位由 213／214／217 精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -12659,7 +12832,7 @@ fn bc22_daily_row_004_h4_closed_prefix_vector(production_quiet: bool) {
             command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""),
             session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("中間候選 META 由 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言完成出口；中間候選 META 由列 217 精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -12724,7 +12897,7 @@ fn bc22_h4_complete_log_recovery_vector(regex: &str, known: bool, two_logs: bool
             command_tx: Bc22Claim::Exact(tx.as_bytes()),
             rescue_tx: Bc22Claim::Exact(b""),
             session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("h4 中間候選的 META 格式尚待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("Q=0 測試台保留既有出口向量；產品 Q META 由列 217 精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -30678,7 +30851,7 @@ fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &
             result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(evidence),
             evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("無合格候選的 timeout 出口不宣稱決策 META"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
     assert_eq!(running["done_at"], PyValue::Null);
@@ -30696,7 +30869,7 @@ fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(evidence),
             evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言發布後 Q；META 欄位由列 213／214／217 精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -30882,7 +31055,7 @@ fn bc22_quiet_row_216() {
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("未換行 suffix 向量只斷言期限出口"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -30952,7 +31125,7 @@ fn bc22_quiet_row_217() {
             result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
             evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("META 數量於上方驗證；靜置欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("META 數量與靜置欄位均於上方精確驗證"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
 }
@@ -30989,7 +31162,7 @@ fn bc22_h4b2_timed_223(regex: &str, uncertain: bool) {
             result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(None),
             evidence_after: Bc22Claim::Exact(None), command_tx: Bc22Claim::Exact(b"printf X\n"),
             rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
-            meta: Bc22Claim::NotClaimed("靜置 META 欄位待 h4c 定義"),
+            meta: Bc22Claim::NotClaimed("未換行 suffix 向量只斷言期限出口"),
             capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
         });
     assert_eq!(running["done_at"], PyValue::Null);

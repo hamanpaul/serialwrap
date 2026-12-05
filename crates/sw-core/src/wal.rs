@@ -1788,9 +1788,28 @@ fn meta_nonneg_u64(meta: &PyDict, key: &str) -> Result<u64, String> {
 
 /// 寫出前檢查 `command_prompt_decision` META 之跨欄位與規則不變式（V051-5e51be4-4）。
 fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), String> {
-    if meta.0.len() != 17 {
+    let observation_keys = [
+        "observation_mode",
+        "quiet_required_ns",
+        "quiet_anchor_mono_ns",
+        "decision_mono_ns",
+        "rx_activity_generation",
+        "candidate_position",
+        "decision_kind",
+    ];
+    let observation_fields = observation_keys
+        .iter()
+        .filter(|key| meta.get(key).is_some())
+        .count();
+    if !matches!(observation_fields, 0 | 7) {
         return Err(format!(
-            "command_prompt_decision 欄位數必須為 17，實際 {}",
+            "command_prompt_decision 靜置觀測欄位必須全缺或成套出現，實際 {observation_fields}/7"
+        ));
+    }
+    let expected_fields = if observation_fields == 0 { 17 } else { 24 };
+    if meta.0.len() != expected_fields {
+        return Err(format!(
+            "command_prompt_decision 欄位數必須為 {expected_fields}，實際 {}",
             meta.0.len()
         ));
     }
@@ -1838,6 +1857,10 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
     let mut seen_reasons = HashSet::with_capacity(reasons_list.len());
     let mut has_tx_assumed = false;
     let mut has_unknown_origin = false;
+    let mut has_quiet_settled = false;
+    let mut has_middle_prompt = false;
+    let mut has_post_prompt_lines = false;
+    let mut has_quiet_not_reached = false;
     for item in reasons_list {
         let reason = item
             .as_str()
@@ -1851,6 +1874,10 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
                 | "tx_boundary_echo_assumed"
                 | "unknown_origin"
                 | "rx_trimmed"
+                | "quiet_settled"
+                | "middle_prompt"
+                | "post_prompt_lines"
+                | "quiet_not_reached"
         ) {
             return Err(format!("command_prompt_decision 非法 reason={reason:?}"));
         }
@@ -1863,6 +1890,10 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
         if reason == "unknown_origin" {
             has_unknown_origin = true;
         }
+        has_quiet_settled |= reason == "quiet_settled";
+        has_middle_prompt |= reason == "middle_prompt";
+        has_post_prompt_lines |= reason == "post_prompt_lines";
+        has_quiet_not_reached |= reason == "quiet_not_reached";
     }
 
     let _epoch = meta_nonneg_u64(meta, "epoch")?;
@@ -1940,15 +1971,23 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
             "command_prompt_decision 規則違規：mutual_echo 的 heuristic 必須為 false".to_string(),
         );
     }
-    if method == "exact_literal" && !has_tx_assumed && heuristic {
+    if method == "exact_literal" && !has_tx_assumed && !has_middle_prompt && heuristic {
         return Err(
             "command_prompt_decision 規則違規：未含 tx_boundary_echo_assumed 之 exact_literal 的 heuristic 必須為 false"
                 .to_string(),
         );
     }
-    if boundary_proven && (heuristic || !reasons_list.is_empty()) {
+    let has_boundary_uncertainty = reasons_list.iter().any(|item| {
+        item.as_str().is_some_and(|reason| !matches!(
+            reason,
+            "quiet_settled" | "middle_prompt" | "post_prompt_lines" | "quiet_not_reached"
+        ))
+    });
+    if boundary_proven
+        && ((!has_middle_prompt && heuristic) || has_boundary_uncertainty)
+    {
         return Err(
-            "command_prompt_decision 規則違規：boundary_proven=true 時 heuristic 必須為 false 且 reasons 必須為空"
+            "command_prompt_decision 規則違規：boundary_proven=true 只允許靜置原因，且僅 middle 候選可為 heuristic"
                 .to_string(),
         );
     }
@@ -1956,6 +1995,91 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
         return Err(
             "command_prompt_decision 規則違規：boundary_proven=false 時 reasons 不得為空"
                 .to_string(),
+        );
+    }
+    if has_middle_prompt != has_post_prompt_lines {
+        return Err(
+            "command_prompt_decision 規則違規：middle_prompt 與 post_prompt_lines 必須同時出現"
+                .to_string(),
+        );
+    }
+    if has_quiet_settled && has_quiet_not_reached {
+        return Err(
+                "command_prompt_decision 規則違規：quiet_settled 與 quiet_not_reached 不得並存"
+                    .to_string(),
+        );
+    }
+    let has_observation_reason =
+        has_quiet_settled || has_middle_prompt || has_post_prompt_lines || has_quiet_not_reached;
+    if observation_fields == 0 {
+        if has_observation_reason {
+            return Err(
+                "command_prompt_decision 規則違規：靜置／中間候選原因缺少 line 決策觀測"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+
+    if meta.get("observation_mode").and_then(PyValue::as_str) != Some("line_quiet") {
+        return Err("command_prompt_decision observation_mode 必須為 line_quiet".to_string());
+    }
+    let quiet_required_ns = meta_nonneg_u64(meta, "quiet_required_ns")?;
+    let quiet_anchor_mono_ns = meta_nonneg_u64(meta, "quiet_anchor_mono_ns")?;
+    let decision_mono_ns = meta_nonneg_u64(meta, "decision_mono_ns")?;
+    let _rx_activity_generation = meta_nonneg_u64(meta, "rx_activity_generation")?;
+    let candidate_position = meta
+        .get("candidate_position")
+        .and_then(PyValue::as_str)
+        .ok_or_else(|| "command_prompt_decision candidate_position 須為字串".to_string())?;
+    if !matches!(candidate_position, "tail" | "middle") {
+        return Err(format!(
+                "command_prompt_decision 非法 candidate_position={candidate_position:?}"
+        ));
+    }
+    let decision_kind = meta
+        .get("decision_kind")
+        .and_then(PyValue::as_str)
+        .ok_or_else(|| "command_prompt_decision decision_kind 須為字串".to_string())?;
+    if !matches!(decision_kind, "completed" | "deadline") {
+        return Err(format!(
+                "command_prompt_decision 非法 decision_kind={decision_kind:?}"
+        ));
+    }
+    if (candidate_position == "middle") != has_middle_prompt {
+        return Err(
+                "command_prompt_decision 規則違規：candidate_position=middle 必須與 middle_prompt 一致"
+                    .to_string(),
+        );
+    }
+    if has_middle_prompt && !heuristic {
+        return Err(
+                "command_prompt_decision 規則違規：middle_prompt 必須為 heuristic=true".to_string(),
+        );
+    }
+    if decision_kind == "deadline" && !has_quiet_not_reached {
+        return Err(
+            "command_prompt_decision 規則違規：deadline 必須含 quiet_not_reached".to_string(),
+        );
+    }
+    if decision_kind == "completed" && has_quiet_not_reached {
+        return Err(
+            "command_prompt_decision 規則違規：completed 不得含 quiet_not_reached".to_string(),
+        );
+    }
+    if candidate_position == "middle"
+        && ((decision_kind == "completed" && !has_quiet_settled)
+                || (decision_kind == "deadline" && !has_quiet_not_reached))
+    {
+        return Err(
+            "command_prompt_decision 規則違規：middle 候選必須符合結算點的靜置原因".to_string(),
+        );
+    }
+    if decision_kind == "completed"
+        && decision_mono_ns < quiet_anchor_mono_ns.saturating_add(quiet_required_ns)
+    {
+        return Err(
+            "command_prompt_decision 跨欄位不變式違規：completed 不得早於靜置期限".to_string(),
         );
     }
     Ok(())

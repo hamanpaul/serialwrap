@@ -23,7 +23,7 @@ use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
-    CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionMethod,
+    CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionKind, DecisionMethod,
     DecisionReason, Evaluation as CompletionEvaluation,
 };
 use crate::file_transfer::{
@@ -36,7 +36,8 @@ use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
 use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
-    RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome, WaitOutcome,
+    LineDecisionObservation, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome,
+    WaitOutcome,
 };
 use crate::tx_writer::SecretTx;
 use crate::wal::{WalAppend, WalAppendReq, WalWriter};
@@ -1112,6 +1113,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let mut completion_stdout = None;
     let mut completion_partial = false;
     let mut completion_timeout_snapshot: Option<RxSnapshot> = None;
+    let mut completion_timeout_observation: Option<LineDecisionObservation> = None;
     let mut completion_silence_expired = false;
     let mut timeout_rescue_guard = None;
     #[cfg(feature = "test-fakes")]
@@ -1194,12 +1196,15 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         }
                         CompletionEvaluation::Pending | CompletionEvaluation::Uncertain { .. } => {
                             if mode == "line" {
-                                evaluator.intermediate_stdout(
+                                evaluator.intermediate_candidate(
                                     &snapshot.text, human, raw_half_line,
                                     snapshot.prompt_evidence.as_ref().map(|e| e.literal.as_str()),
                                     snapshot.line_prefix_before_from.as_deref(),
                                     tx_boundary_echo_eligible,
-                                ).map(|stdout| (stdout, true, None))
+                                ).map(|candidate| {
+                                    let decision = line_quiet.map(|_| candidate.decision(true));
+                                    (candidate.stdout, true, decision)
+                                })
                             } else { None }
                         }
                     }
@@ -1219,6 +1224,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 SnapshotWaitResult::Matched {
                     snapshot,
                     value: (stdout, partial, decision),
+                    observation,
                 } => {
                     // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。
                     if let Some(decision) = decision {
@@ -1228,6 +1234,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                             capture_start_wal_seq,
                             &snapshot,
                             &decision,
+                            CommandPromptDecisionCommit {
+                                observation,
+                                kind: DecisionKind::Completed,
+                            },
                         );
                     }
                     completion_stdout = Some(stdout);
@@ -1235,9 +1245,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     matched = true;
                     break;
                 }
-                SnapshotWaitResult::TimedOut { last_snapshot } => {
+                SnapshotWaitResult::TimedOut {
+                    last_snapshot,
+                    observation,
+                } => {
                     if ctx.clock.mono_ns() >= deadline {
                         completion_timeout_snapshot = last_snapshot;
+                        completion_timeout_observation = observation;
                         break;
                     }
                     let Some(snapshot) = last_snapshot else {
@@ -1419,8 +1433,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 && !human_signal_at_command_start
                 && !raw_half_line
                 && human.permits_tx_boundary_echo_assumption();
-            let (timeout_evaluation, _) = evaluator
-                .evaluate_snapshot_with_tx_boundary_assumption(
+            let (timeout_evaluation, _, timeout_decision) = evaluator
+                .evaluate_snapshot_with_decision(
                     &snapshot.text,
                     human,
                     raw_half_line,
@@ -1432,9 +1446,12 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 );
             #[cfg(feature = "test-fakes")]
             if mode == "line" {
+                let classified_at = completion_timeout_observation
+                    .map(|observation| observation.decision_mono_ns)
+                    .unwrap_or_else(|| ctx.clock.mono_ns());
                 ctx.rx.emit_line_quiet_event_for_test(
                     crate::uart_bridge::LineQuietEvent::DeadlineClassified {
-                        at_ns: ctx.clock.mono_ns(),
+                        at_ns: classified_at,
                     },
                 );
             }
@@ -1477,16 +1494,19 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 } else {
                     None
                 };
-            let intermediate_stdout = if mode == "line" && !stale_identity && !human_tx_seen
+            let intermediate_candidate = if mode == "line" && !stale_identity && !human_tx_seen
                 && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
             {
-                evaluator.intermediate_stdout(
+                evaluator.intermediate_candidate(
                     &snapshot.text, human, raw_half_line, prompt_evidence,
                     snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
                 )
             } else {
                 None
             };
+            let intermediate_stdout = intermediate_candidate
+                .as_ref()
+                .map(|candidate| candidate.stdout.clone());
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
@@ -1500,9 +1520,38 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 ))
                 || stale_proven_candidate_stdout.is_some()
             {
+                let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();
                 let stdout = stale_proven_candidate_stdout
                     .or(intermediate_stdout)
                     .unwrap_or(stdout);
+                if !stale_identity
+                    && !human_tx_seen
+                    && !has_stale_proven_candidate
+                {
+                    let mut decision = intermediate_candidate
+                        .as_ref()
+                        .map(|candidate| candidate.decision(false))
+                        .or(timeout_decision);
+                    if let (Some(observation), Some(decision)) =
+                        (completion_timeout_observation, decision.as_mut())
+                    {
+                        decision.partial = true;
+                        if !decision.reasons.contains(&DecisionReason::QuietNotReached) {
+                            decision.reasons.insert(0, DecisionReason::QuietNotReached);
+                        }
+                        append_command_prompt_decision_meta(
+                            ctx,
+                            cmd_id,
+                            capture_start_wal_seq,
+                            &snapshot,
+                            decision,
+                            CommandPromptDecisionCommit {
+                                observation: Some(observation),
+                                kind: DecisionKind::Deadline,
+                            },
+                        );
+                    }
+                }
                 let (_, last_rx_wal_seq) =
                     ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]
@@ -2007,6 +2056,8 @@ fn validate_command_prompt_decision_invariants(
     wal_after_seq: u64,
     wal_through_seq: u64,
     decision: &CompletionDecision,
+    observation: Option<LineDecisionObservation>,
+    decision_kind: DecisionKind,
 ) -> Result<(), String> {
     if rx_from > rx_through {
         return Err(format!(
@@ -2069,15 +2120,31 @@ fn validate_command_prompt_decision_invariants(
             "command_prompt_decision 規則違規：mutual_echo 的 heuristic 必須為 false".to_string(),
         );
     }
-    if decision.method == DecisionMethod::ExactLiteral && !has_tx_assumed && decision.heuristic {
+    let has_middle_prompt = decision
+        .reasons
+        .contains(&DecisionReason::MiddlePrompt);
+    if decision.method == DecisionMethod::ExactLiteral
+        && !has_tx_assumed
+        && !has_middle_prompt
+        && decision.heuristic
+    {
         return Err(
             "command_prompt_decision 規則違規：未含 tx_boundary_echo_assumed 之 exact_literal 的 heuristic 必須為 false"
                 .to_string(),
         );
     }
-    if decision.boundary_proven && (decision.heuristic || !decision.reasons.is_empty()) {
+    let has_boundary_uncertainty = decision.reasons.iter().any(|reason| !matches!(
+        reason,
+        DecisionReason::QuietSettled
+            | DecisionReason::MiddlePrompt
+            | DecisionReason::PostPromptLines
+            | DecisionReason::QuietNotReached
+    ));
+    if decision.boundary_proven
+        && ((!has_middle_prompt && decision.heuristic) || has_boundary_uncertainty)
+    {
         return Err(
-            "command_prompt_decision 規則違規：boundary_proven=true 時 heuristic 必須為 false 且 reasons 必須為空"
+            "command_prompt_decision 規則違規：boundary_proven=true 只允許靜置原因，且僅 middle 候選可為 heuristic"
                 .to_string(),
         );
     }
@@ -2087,7 +2154,86 @@ fn validate_command_prompt_decision_invariants(
                 .to_string(),
         );
     }
+    let has_post_prompt_lines = decision
+        .reasons
+        .contains(&DecisionReason::PostPromptLines);
+    let has_quiet_settled = decision.reasons.contains(&DecisionReason::QuietSettled);
+    let has_quiet_not_reached = decision
+        .reasons
+        .contains(&DecisionReason::QuietNotReached);
+    if has_middle_prompt != has_post_prompt_lines {
+        return Err(
+            "command_prompt_decision 規則違規：middle_prompt 與 post_prompt_lines 必須同時出現"
+                .to_string(),
+        );
+    }
+    if (decision.candidate_position
+        == crate::command_completion::CandidatePosition::Middle)
+        != has_middle_prompt
+    {
+        return Err(
+            "command_prompt_decision 規則違規：candidate_position 與 middle_prompt 不一致"
+                .to_string(),
+        );
+    }
+    if has_middle_prompt && !decision.heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：middle_prompt 必須為 heuristic=true".to_string(),
+        );
+    }
+    if has_quiet_settled && has_quiet_not_reached {
+        return Err(
+            "command_prompt_decision 規則違規：quiet_settled 與 quiet_not_reached 不得並存"
+                .to_string(),
+        );
+    }
+    if let Some(observation) = observation {
+        if decision_kind == DecisionKind::Completed
+            && observation.decision_mono_ns
+                < observation
+                    .quiet_anchor_mono_ns
+                    .saturating_add(observation.quiet_required_ns)
+        {
+            return Err(
+                "command_prompt_decision 跨欄位不變式違規：completed 不得早於靜置期限".to_string(),
+            );
+        }
+        if decision_kind == DecisionKind::Deadline && !has_quiet_not_reached {
+            return Err(
+                "command_prompt_decision 規則違規：deadline 必須含 quiet_not_reached".to_string(),
+            );
+        }
+        if decision_kind == DecisionKind::Completed && has_quiet_not_reached {
+            return Err(
+                "command_prompt_decision 規則違規：completed 不得含 quiet_not_reached".to_string(),
+            );
+        }
+        if has_middle_prompt
+            && ((decision_kind == DecisionKind::Completed && !has_quiet_settled)
+                || (decision_kind == DecisionKind::Deadline && !has_quiet_not_reached))
+        {
+            return Err(
+                "command_prompt_decision 規則違規：middle 候選必須符合結算點的靜置原因"
+                    .to_string(),
+            );
+        }
+    } else if decision_kind == DecisionKind::Deadline
+        || has_middle_prompt
+        || has_post_prompt_lines
+        || has_quiet_settled
+        || has_quiet_not_reached
+    {
+        return Err(
+            "command_prompt_decision 規則違規：靜置觀測欄位缺少 line 決策觀測".to_string(),
+        );
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct CommandPromptDecisionCommit {
+    observation: Option<LineDecisionObservation>,
+    kind: DecisionKind,
 }
 
 /// BC-22 h2（設計 §3.11）：在有效完成快照線性化採用後、釋放 gate／RX 鎖且結果發布前寫一次
@@ -2099,6 +2245,7 @@ fn append_command_prompt_decision_meta(
     capture_start_wal_seq: u64,
     snapshot: &RxSnapshot,
     decision: &CompletionDecision,
+    commit: CommandPromptDecisionCommit,
 ) -> WalAppend {
     append_command_prompt_decision_meta_to_wal(
         &ctx.wal,
@@ -2107,6 +2254,7 @@ fn append_command_prompt_decision_meta(
         capture_start_wal_seq,
         snapshot,
         decision,
+        commit,
     )
 }
 
@@ -2117,6 +2265,7 @@ fn append_command_prompt_decision_meta_to_wal(
     capture_start_wal_seq: u64,
     snapshot: &RxSnapshot,
     decision: &CompletionDecision,
+    commit: CommandPromptDecisionCommit,
 ) -> WalAppend {
     let rx_from = snapshot.base;
     let rx_through = rx_from.saturating_add(snapshot.text.chars().count() as u64);
@@ -2128,6 +2277,8 @@ fn append_command_prompt_decision_meta_to_wal(
         wal_after_seq,
         wal_through_seq,
         decision,
+        commit.observation,
+        commit.kind,
     ) {
         return wal.record_validation_failure(&reason);
     }
@@ -2160,6 +2311,33 @@ fn append_command_prompt_decision_meta_to_wal(
             .unwrap_or(PyValue::Null),
     );
     meta.insert("partial", PyValue::Bool(decision.partial));
+    if let Some(observation) = commit.observation {
+        meta.insert("observation_mode", PyValue::from("line_quiet"));
+        meta.insert(
+            "quiet_required_ns",
+            py_int(i128::from(observation.quiet_required_ns)),
+        );
+        meta.insert(
+            "quiet_anchor_mono_ns",
+            py_int(i128::from(observation.quiet_anchor_mono_ns)),
+        );
+        meta.insert(
+            "decision_mono_ns",
+            py_int(i128::from(observation.decision_mono_ns)),
+        );
+        meta.insert(
+            "rx_activity_generation",
+            py_int(i128::from(observation.rx_activity_generation)),
+        );
+        meta.insert(
+            "candidate_position",
+            PyValue::from(decision.candidate_position.as_str()),
+        );
+        meta.insert(
+            "decision_kind",
+            PyValue::from(commit.kind.as_str()),
+        );
+    }
     wal.append(WalAppendReq {
         com,
         dir: "META",
@@ -2221,6 +2399,7 @@ mod tests {
             candidate_end: 50,
             cut_start: Some(31),
             partial: false,
+            candidate_position: crate::command_completion::CandidatePosition::Tail,
         };
         let rejected = append_command_prompt_decision_meta_to_wal(
             &wal,
@@ -2229,6 +2408,10 @@ mod tests {
             0,
             &snapshot,
             &bad_decision,
+            CommandPromptDecisionCommit {
+                observation: None,
+                kind: DecisionKind::Completed,
+            },
         );
         assert!(!rejected.ok && rejected.loss_flag, "{rejected:?}");
         assert_eq!(wal.current_seq(), seq_before, "違規 META 不得推進 seq");
@@ -2268,6 +2451,10 @@ mod tests {
             0,
             &snapshot,
             &good_decision,
+            CommandPromptDecisionCommit {
+                observation: None,
+                kind: DecisionKind::Completed,
+            },
         );
         assert!(written.ok && !written.loss_flag, "{written:?}");
         assert_eq!(wal.current_seq(), seq_before + 1);
