@@ -339,7 +339,6 @@ class _RoundProgress:
 class _RunState:
     journal: _EventJournal
     sides: dict[tuple[int, str], _SideProgress]
-    side_order: list[tuple[int, str]]
     rounds: list[_RoundProgress]
     notes: list[str]
     product_failures: list[dict[str, Any]]
@@ -351,19 +350,19 @@ class _RunState:
     @classmethod
     def create(cls) -> "_RunState":
         return cls(
-            journal=_EventJournal.create(), sides={}, side_order=[], rounds=[], notes=[],
+            journal=_EventJournal.create(), sides={}, rounds=[], notes=[],
             product_failures=[], baseline_failures=[], unverified_failures=[],
             safety_violations=[], safety_findings=[],
         )
 
     def add_side(self, progress: _SideProgress) -> None:
+        # 側別登錄只有一個狀態變更：順序由 dict 的插入順序決定（重新指派既有 key 時保留原位置），
+        # 任何一行之前被打斷，side_results() 都不會因為「順序有、內容沒有」而失敗。
         key = (progress.round, progress.label)
-        if key not in self.sides:
-            self.side_order.append(key)
         self.sides[key] = progress
 
     def side_results(self) -> list[SideResult]:
-        return [self.sides[key].result() for key in self.side_order]
+        return [self.sides[key].result() for key in self.sides]
 
 
 _UNSET: Any = object()
