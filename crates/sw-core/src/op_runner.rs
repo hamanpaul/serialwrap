@@ -1176,23 +1176,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                             snapshot.line_prefix_fresh_for_evidence,
                             tx_boundary_echo_eligible,
                         );
-                    if let Some(observed_prompt) = observed_prompt {
-                        #[cfg(feature = "test-fakes")]
-                        ctx.rx
-                            .prompt_evidence_before_write_hook_for_test(snapshot);
-                        ctx.rx.remember_prompt_evidence(
-                            observed_prompt,
-                            snapshot.revision,
-                            snapshot.watermark,
-                            snapshot.prompt_revision,
-                        );
-                    }
+                    // 純分類：觀察到的 prompt 只作為提議，由等待器在採用重驗通過後才寫入 evidence。
                     match evaluation {
                         CompletionEvaluation::Complete { stdout } => {
-                            Some((stdout, false, decision))
+                            Some((stdout, false, decision, observed_prompt))
                         }
                         CompletionEvaluation::Partial { stdout } => {
-                            Some((stdout, true, decision))
+                            Some((stdout, true, decision, observed_prompt))
                         }
                         CompletionEvaluation::Pending | CompletionEvaluation::Uncertain { .. } => {
                             if mode == "line" {
@@ -1203,27 +1193,22 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                                     tx_boundary_echo_eligible,
                                 ).map(|candidate| {
                                     let decision = line_quiet.map(|_| candidate.decision(true));
-                                    (candidate.stdout, true, decision)
+                                    // 中間候選不學 evidence（設計 r2f2d6 不變式 15）。
+                                    (candidate.stdout, true, decision, None)
                                 })
                             } else { None }
                         }
                     }
                 };
-            let outcome = if let Some(quiet) = line_quiet {
-                ctx.rx.wait_for_line_snapshot_until_from(
-                    pre_offset, wait_deadline, human_tx_before, watermark_before,
-                    &*ctx.clock, quiet, evaluate,
-                )
-            } else {
-                ctx.rx.wait_for_snapshot_until_from(
-                    pre_offset, wait_deadline, human_tx_before, watermark_before,
-                    &*ctx.clock, evaluate,
-                )
-            };
+            let outcome = ctx.rx.wait_for_command_snapshot_until_from(
+                pre_offset, wait_deadline, human_tx_before, watermark_before,
+                &*ctx.clock, line_quiet, evaluate,
+                |value: &(String, bool, Option<CompletionDecision>, Option<String>)| value.3.as_deref(),
+            );
             match outcome {
                 SnapshotWaitResult::Matched {
                     snapshot,
-                    value: (stdout, partial, decision),
+                    value: (stdout, partial, decision, _),
                     observation,
                 } => {
                     // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。

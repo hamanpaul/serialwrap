@@ -31432,8 +31432,9 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
         None => None,
     };
     let expected_rejudge = match field {
-        Bc22RevalidateField::Generation | Bc22RevalidateField::Revision | Bc22RevalidateField::Human => Some(true),
-        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile => Some(false),
+        Bc22RevalidateField::Generation | Bc22RevalidateField::Revision => Some(true),
+        // 身分失效：舊命令的完成身分不再成立；human 在途：尾端 P' 與 E=P 不相等，不得沿原尾端完成。
+        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile | Bc22RevalidateField::Human => Some(false),
         Bc22RevalidateField::Publication | Bc22RevalidateField::Deadline => None,
     };
     assert_eq!(rejudged, expected_rejudge, "{field:?}：重新分類結果");
@@ -31448,17 +31449,14 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
         cut_is_some: true,
         partial: true,
     };
-    let stale_identity = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+    // 新狀態下沒有可採用候選，期限出口為 U：stdout 保留 echo 後未獲採用的尾端 P'（同列 207 的 U 形式），
+    // 零救援；身分失效與 human 在途都不寫 deadline META。
+    let rejected_u = bc22_daily_expected("error", p_new, true, Some("PROMPT_TIMEOUT"), Some("NONE"),
         None, Some(p), false, None);
     let deadline_u = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
         None, Some(p), false, Some(deadline_meta));
     let expected = match field {
         Bc22RevalidateField::Generation | Bc22RevalidateField::Revision => {
-            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("依新狀態採用"),
-                LineQuietEvent::Committed { at_ns: start + q });
-            &normal
-        }
-        Bc22RevalidateField::Human => {
             assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("依新狀態採用"),
                 LineQuietEvent::Committed { at_ns: start + q });
             &normal
@@ -31472,15 +31470,15 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
                 LineQuietEvent::Committed { at_ns: start + q });
             &normal
         }
-        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile => {
-            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("新身分下無可採用候選"),
+        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile | Bc22RevalidateField::Human => {
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("新狀態下無可採用候選"),
                 LineQuietEvent::NoCandidate { at_ns: start + q });
-            assert_old_decision_void("新身分下");
+            assert_old_decision_void("新狀態下");
             h.clock.advance(Duration::from_nanos(deadline - start - q));
             h.send_control(ControlEvent::Tick);
             assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類"),
                 LineQuietEvent::DeadlineClassified { at_ns: deadline });
-            &stale_identity
+            &rejected_u
         }
         Bc22RevalidateField::Deadline => {
             assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類"),
