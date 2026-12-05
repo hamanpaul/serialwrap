@@ -1365,6 +1365,9 @@ def run_ab(
                     _record_interrupt(state, nested, "run.result_reduce", attempt=report_attempt)
                 try:
                     with _event_scope(None, None, "run.result_reduce_fallback", report_attempt):
+                        # R17-V1：上面的入冊可能被打斷而未完成，fallback 重放前先補記原始中斷，
+                        # 判定才看得到它們；補記失敗落在下方 except，消耗本次嘗試（同 run.report_backfill）。
+                        _backfill_interrupts(state)
                         decision = _reduce_events(state.journal.events, planned_orders=planned_orders)
                 except BaseException as fallback_exc:  # noqa: BLE001 - fallback 失敗即算本次報告失敗
                     _record_interrupt(state, fallback_exc, "run.result_reduce_fallback", attempt=report_attempt)

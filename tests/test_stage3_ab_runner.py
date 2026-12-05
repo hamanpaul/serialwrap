@@ -11499,7 +11499,8 @@ class _DoubleScan(_LineScan):
         return self._local
 
 
-def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None, record=None):
+def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None, record=None,
+               s_exc=None):
     """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。
 
     「注入時應已看到證明」以第一個注入點 key_k 在記錄階段的值為準（record.proof_at_key），不比較行號。
@@ -11507,7 +11508,7 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         k_exc = KeyboardInterrupt("handler scan K")
-        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11),
+        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11) if s_exc is None else s_exc,
                            output_dir=tmp_path / "out")
         scan.expected_proof = getattr(record, "proof_at_key", None)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
@@ -16367,3 +16368,67 @@ def test_r17_a27_handler_audit_table_check_rejects_synthetic_drift():
     assert _exception_handler_table_problems([ignored], []), "表中孤兒"
     assert _exception_handler_table_problems([(*row, "不存在的分類", "理由")], [row]), "無效分類"
     assert _exception_handler_table_problems([(*row, "刻意忽略", "理由", "no_such_test")], [row]), "缺證明測試"
+
+
+def _r17_v1_emit_exception_pre_emit_lines():
+    """AST：`_emit_exception` 內、`state.journal.emit(` 呼叫完成之前的所有行（含分支行與呼叫的續行）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    func = next(node for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.FunctionDef) and node.name == "_emit_exception")
+    emit = next(node for node in ast.walk(func) if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call) and ast.get_source_segment(source, node.value.func)
+                == "state.journal.emit")
+    lines = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.stmt) and node.lineno < emit.lineno:
+            lines.add(node.lineno)
+    lines.update(range(emit.lineno, emit.end_lineno + 1))
+    return func.name, lines, emit
+
+
+@_settrace_only
+@pytest.mark.parametrize("second", ["K", "S"])
+def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path, monkeypatch, second):
+    """R17-V1：全 PASS 情境，第一個 K 讓 result_reduce handler 接住，第二個中斷打在 `_emit_exception` 的 emit
+    完成之前（含 `event = state.journal.emit(` 與其續行）時，fallback 重放前必須補記 K：重拋第一個 K，
+    且若有報告，verdict 不是 PASS，events 含 K 的 exception 或 exception_backfill 事件。"""
+    handlers = [item for item in _baseexception_handlers()
+                if item["qualname"] == "run_ab.<locals>.common_exit"
+                and item["text"] == '_record_interrupt(state, exc, "run.result_reduce", attempt=report_attempt)']
+    assert len(handlers) == 1, handlers
+    handler = handlers[0]
+    name, wanted, emit = _r17_v1_emit_exception_pre_emit_lines()
+    record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    first, last = handler["try"]
+    key_k = next(key for key in record.keys if key[0] == handler["qualname"] and first <= key[1] <= last)
+    (tmp_path / "window").mkdir()
+    scan, _found = _hscan_run(tmp_path / "window", monkeypatch, "all-pass", handler, key_k, record=record)
+    assert scan.phase != "before", "第一個 K 未被 result_reduce handler 接住"
+    targets = []
+    for key in scan.window_keys:
+        if key[0] == name and key[1] in wanted and key[:2] not in [item[:2] for item in targets]:
+            targets.append(key)
+    covered = {key[1] for key in targets}
+    assert emit.lineno in covered and len(covered) >= 2, (covered, sorted(wanted))
+    s_exc = SystemExit(11) if second == "S" else KeyboardInterrupt("second K")
+    for number, key_s in enumerate(targets):
+        seen = {}
+
+        def judge(flags, outcome, out_dir, seen=seen):
+            seen["raised"] = outcome.get("raised")
+            path = out_dir / "ab-report.json"
+            seen["report"] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+        cell = tmp_path / f"cell{number}"
+        cell.mkdir()
+        scan, found = _hscan_run(cell, monkeypatch, "all-pass", handler, key_k, key_s=(key_s[0], key_s[1]),
+                                 record=record, before_judge=judge, s_exc=s_exc)
+        assert scan.injected_s, key_s
+        assert found == [], (key_s, found)
+        assert isinstance(seen["raised"], KeyboardInterrupt) and str(seen["raised"]) == "handler scan K", (key_s, seen)
+        report = seen["report"]
+        if report is not None:
+            assert report["verdict"] != "PASS", key_s
+            assert any(event.get("exception_type") == "KeyboardInterrupt"
+                       and event.get("kind") in {"exception", "exception_backfill"}
+                       for event in report["events"]), key_s
