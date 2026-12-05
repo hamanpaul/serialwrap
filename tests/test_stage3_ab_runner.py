@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
 import contextvars
 import dis
 import errno
@@ -8420,11 +8421,13 @@ _SCAN_SEAM_REGISTRY = {
     "qualname.record_finished_at": ("qualname", "run_ab.<locals>.record_finished_at", ""),
     "qualname.stage_cleanup": ("qualname", "_run_side.<locals>.finish_owned.<locals>.stage_cleanup", ""),
     "qualname.record_interrupt": ("qualname", "_EventJournal.record_interrupt", ""),
+    "qualname.common_exit": ("qualname", "run_ab.<locals>.common_exit", ""),
     "local.output_secured": ("local", "output_secured", "run_ab.<locals>.secure_output"),
     "local.inventory_outcome": ("local", "inventory_outcome", "run_ab"),
     "local.finished": ("local", "finished", "run_ab"),
     "local.progress": ("local", "progress", "_run_side.<locals>.finish_owned.<locals>.stage_cleanup"),
     "local.state": ("local", "state", "run_ab"),
+    "local.report_attempt": ("local", "report_attempt", "run_ab.<locals>.common_exit"),
     "mapping.value": ("mapping_key", "value", "run_ab"),
     "mapping.attempts": ("mapping_key", "attempts", "run_ab"),
     "mapping.terminal": ("mapping_key", "terminal", "run_ab"),
@@ -8561,7 +8564,7 @@ class _LineScan:
     """
 
     def __init__(self, target=None, exception=None, *, with_scope=True, accept=None, active=None,
-                 monitor_code=None, output_dir=None):
+                 monitor_code=None, output_dir=None, expected_proof=None):
         self.target = target
         self.exception = exception
         self.with_scope = with_scope
@@ -8580,6 +8583,10 @@ class _LineScan:
         self.proof_statement_observed = False
         self.proof_observation_count = 0
         self.proof_expected_at_injection = False
+        # 記錄階段：每個鍵第一次出現時，證明敘述的儲存指令是否已被觀察到（不依賴行號）。
+        self.proof_at_key = {}
+        # 注入階段：記錄階段的 proof_at_key；注入格的「預期已觀察到證明」由它推導。
+        self.expected_proof = expected_proof
         self.monitor_heartbeat_ok = False
         self.monitor_heartbeat_events = 0
         self.after_monitor_install = None
@@ -8607,11 +8614,12 @@ class _LineScan:
         self._seen.add(key)
         if self.target is None:
             self.keys.append(key)
+            self.proof_at_key[key] = bool(self.proof_statement_observed or self.secure_output_returned)
             self.spans.setdefault(frame.f_code.co_qualname, _code_span(frame.f_code))
         elif key == self.target:
             self.injected = True
             self.injection_frame = frame
-            self.proof_expected_at_injection = _scan_secure_proof_expected(frame)
+            self.proof_expected_at_injection = bool((self.expected_proof or {}).get(key, False))
             if self.on_inject is not None:
                 self.on_inject()
             raise self.exception
@@ -8628,8 +8636,9 @@ class _LineScan:
         secure_code = self.monitor_code or _nested_code(
             ab_runner.run_ab.__code__, _SCAN_SEAM_REGISTRY["qualname.secure_output"][1],
         )
-        proof_offset = (_scan_secure_proof_successor_offset(secure_code)
+        proof_offset = (_scan_secure_proof_store_offset(secure_code)
                         if self.monitor_code is None else None)
+        return_offsets = _scan_return_offsets(secure_code)
         heartbeat_code = _scan_monitor_heartbeat_probe.__code__
         instruction_event = monitoring.events.INSTRUCTION
         return_event = monitoring.events.PY_RETURN
@@ -8641,13 +8650,14 @@ class _LineScan:
             if code is secure_code and offset == proof_offset:
                 self.proof_statement_observed = True
                 self.proof_observation_count += 1
-
-        def observe_return(code, _offset, _value):
-            if code is secure_code:
+            if code is secure_code and offset in return_offsets:
+                # secure_output 即將返回；INSTRUCTION 在指令執行之前觸發，之後沒有 Python 層的中斷點。
                 self.proof_statement_observed = True
                 self.secure_output_returned = True
                 self.proof_observation_count += 1
-            elif code is heartbeat_code:
+
+        def observe_return(code, _offset, _value):
+            if code is heartbeat_code:
                 self.monitor_heartbeat_events += 1
 
         primary_error = None
@@ -8656,7 +8666,10 @@ class _LineScan:
             reserved = True
             monitoring.register_callback(tool_id, instruction_event, observe_instruction)
             monitoring.register_callback(tool_id, return_event, observe_return)
-            monitoring.set_local_events(tool_id, secure_code, instruction_event | return_event)
+            # CPython 3.12 實測：同一個 code object 同時開 INSTRUCTION 與 PY_RETURN 時，進程內第一次執行
+            # 收不到任何 INSTRUCTION 事件；所以 secure_output 只開 INSTRUCTION，返回改看 RETURN 指令，
+            # PY_RETURN 只留給心跳探針。
+            monitoring.set_local_events(tool_id, secure_code, instruction_event)
             monitoring.set_local_events(tool_id, heartbeat_code, return_event)
             if self.after_monitor_install is not None:
                 self.after_monitor_install(monitoring, tool_id, instruction_event, return_event)
@@ -8714,8 +8727,20 @@ def _scan_heartbeat_violations(scan):
 
 
 @functools.lru_cache(maxsize=8)
-def _scan_secure_proof_successor_offset(code):
-    """以 AST 定位安全條件敘述，再以該敘述對應的儲存指令後一條指令作完成證據。"""
+def _scan_return_offsets(code):
+    """code object 內所有返回指令的 offset；INSTRUCTION 事件到這些 offset，等同函式即將返回。"""
+    return frozenset(item.offset for item in dis.get_instructions(code)
+                     if item.opname in {"RETURN_VALUE", "RETURN_CONST"})
+
+
+@functools.lru_cache(maxsize=8)
+def _scan_secure_proof_store_offset(code):
+    """以 AST 定位安全條件敘述，再以位元組碼定位該敘述自己的儲存指令，回傳其 offset。
+
+    INSTRUCTION 事件在指令執行之前觸發；同一指令若同時有 line 事件，line 事件先到。所以觀察到這條儲存
+    指令時，安全條件已算完、儲存必定發生，中間沒有 Python 層可中斷點。不得改用「下一條指令」：
+    那是 ``if not output_secured:`` 的匯合點，未安全的路徑也會經過。
+    """
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     tree = ast.parse(source)
     secure_name = _SCAN_SEAM_REGISTRY["qualname.secure_output"][1]
@@ -8734,37 +8759,13 @@ def _scan_secure_proof_successor_offset(code):
     if len(conditions) != 1:
         raise AssertionError(f"安全條件敘述定位失敗：{output_name}，命中 {len(conditions)} 筆")
     statement = conditions[0]
-    stores = [index for index, instruction in enumerate(dis.get_instructions(code))
+    instructions = list(dis.get_instructions(code))
+    stores = [index for index, instruction in enumerate(instructions)
               if instruction.opname in {"STORE_FAST", "STORE_DEREF"} and instruction.argval == output_name
               and instruction.positions is not None and instruction.positions.lineno == statement.lineno]
     if len(stores) != 1:
         raise AssertionError(f"安全條件 STORE_FAST 定位失敗：{output_name}，命中 {len(stores)} 筆")
-    instructions = list(dis.get_instructions(code))
-    successor = stores[0] + 1
-    if successor >= len(instructions):
-        raise AssertionError(f"安全條件後沒有可觀察指令：{output_name}")
-    return instructions[successor].offset
-
-
-def _scan_secure_proof_expected(frame):
-    """依 AST 敘述位置判斷注入點是否已越過安全條件敘述。"""
-    if frame is None or frame.f_code.co_qualname != _scan_seam_value("qualname.secure_output"):
-        return False
-    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    function = _scan_product_functions(tree).get(_scan_seam_value("qualname.secure_output"))
-    if function is None:
-        raise AssertionError(f"觀察點名稱不存在：{_scan_seam_value('qualname.secure_output')}")
-    name = _scan_seam_value("local.output_secured")
-    statements = [node for node in ast.walk(function)
-                  if isinstance(node, (ast.Assign, ast.AnnAssign))
-                  and any(isinstance(target, ast.Name) and target.id == name
-                          for target in ([node.target] if isinstance(node, ast.AnnAssign) else node.targets))
-                  and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                          and call.func.attr in {"S_ISDIR", "S_ISLNK"} for call in ast.walk(node))]
-    if len(statements) != 1:
-        raise AssertionError(f"安全條件敘述定位失敗：{name}，命中 {len(statements)} 筆")
-    return frame.f_lineno > statements[0].end_lineno
+    return instructions[stores[0]].offset
 
 
 def _scan_secured_at_injection(scan):
@@ -9429,6 +9430,35 @@ _SCANNER_GENERATED_DEPENDENCY_POINTS = {
 }
 
 
+# 一次報告嘗試的各階段 scope：任一階段有例外逸出即該次嘗試失敗（第一次投影 run.result_reduce 失敗後
+# 由 fallback 接手，不算整次嘗試失敗，所以不在清單內）。
+_REPORT_ATTEMPT_SCOPES = frozenset({
+    "run.report_backfill", "run.result_reduce_fallback", "run.report_build", "run.report_dumps",
+    "run.result_projection", "run.report_atomic_write",
+})
+
+
+def _scan_install_report_attempt_observer(monkeypatch, flags):
+    """獨立觀察每次報告嘗試的成敗：包住 _event_scope，報告階段 scope 以例外結束就依 attempt 記失敗。
+
+    觀察來源不是產品的旗標、notes 或 journal；組裝（含 state.side_results() 的引數求值）、序列化、投影、
+    寫入任一階段的例外都經過各自的 scope。成功由寫入包裝在報告實際寫完時記錄。
+    """
+    original = ab_runner._event_scope
+
+    @contextlib.contextmanager
+    def observed_scope(round_number, side_label, phase, attempt=1):
+        with original(round_number, side_label, phase, attempt):
+            try:
+                yield
+            except BaseException:
+                if phase in _REPORT_ATTEMPT_SCOPES:
+                    flags["report_attempt_results"][attempt] = False
+                raise
+
+    monkeypatch.setattr(ab_runner, "_event_scope", observed_scope)
+
+
 def _scan_prepare(tmp_path, monkeypatch, scenario):
     from tools.stage3 import dut_state, jsonio, reason_codes
 
@@ -9714,6 +9744,7 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
         return original_result_type(*args, **kwargs)
 
     monkeypatch.setattr(ab_runner, "AbRunResult", result_projection)
+    _scan_install_report_attempt_observer(monkeypatch, flags)
     calls = _capture_events_with_objects(monkeypatch)
     flags["dependency_capture_installed"] = True
     return env, flags, calls, captured
@@ -9730,7 +9761,9 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     6. （OD-112 PASS 證據規則）以例外結束而磁碟上的報告是 PASS 時，注入必須在報告 rename 之後
        （已知限制二）；rename 之前到達的中斷不得留下 PASS 報告。
     7. （I9，第 12 輪補丁）fresh_instance 建立的每一個 instance，在 run_ab 結束時都已呼叫過 cleanup_instance。
-    8. （I3）SECURED 後有報告，除非兩次報告嘗試都失敗。
+    8. （I3）SECURED 後有報告，除非兩次報告嘗試都失敗。「失敗」以測試側獨立觀察為準：該次嘗試的任一階段
+       （補記、組裝、序列化、投影、寫入）有例外逸出，或注入的例外落在該次嘗試內；只有 attempt 1、2 都記為
+       失敗才適用例外。SECURED 的證明是 INSTRUCTION 事件觀察到證明敘述自己的儲存指令，加測試側實體檢查。
     9. 外部依賴呼叫不超過上限表；僅裁決列明的重試可放寬。
     10. 已保存的 cleanup／列冊違規不得因後續補做而從報告消失。
     """
@@ -9869,6 +9902,7 @@ def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
             **dict.fromkeys(_SCAN_SCENARIOS, "return"),
             **dict.fromkeys(_HSCAN_SCENARIOS, "return"),
             "unsafe-out-dir": HarnessError,
+            "r17-secured-lstat-fails": HarnessError,
         }.get(scenario)
         if expected_exit is None:
             raise AssertionError(f"記錄情境未宣告預期出口：{scenario}")
@@ -9923,16 +9957,27 @@ def _scan_capture_injection_facts(flags, scan, captured):
     redo = _scan_return_redo_requirement(scan)
     if redo is not None and redo not in flags["return_redos"]:
         flags["return_redos"].append(redo)
+    # 注入的例外本身就是這次報告嘗試的逸出例外：事件 scope 內以 scope 的 attempt 為準，scope 之間的行
+    # （例如 report_kwargs 組裝、_emit_observation）以測試側從堆疊讀到的嘗試序號為準。
     context = ab_runner._EVENT_CONTEXT.get()
-    if context is not None and context[2] == "run.report_backfill":
-        flags["report_attempts"].add(context[3])
-        flags["report_attempt_results"].setdefault(context[3], False)
-    if context is not None and context[2] in {
-        "run.report_backfill", "run.report_build", "run.report_dumps",
-        "run.result_projection", "run.report_atomic_write", "run.result_reduce_fallback",
-    }:
-        flags["report_attempts"].add(context[3])
-        flags["report_attempt_results"].setdefault(context[3], False)
+    injected_attempt = _scan_injected_report_attempt(scan)
+    if context is not None and context[2] in _REPORT_ATTEMPT_SCOPES:
+        injected_attempt = context[3]
+    if injected_attempt is not None:
+        flags["report_attempts"].add(injected_attempt)
+        flags["report_attempt_results"].setdefault(injected_attempt, False)
+
+
+def _scan_injected_report_attempt(scan):
+    """注入點在共同出口的報告迴圈內時，回傳目前是第幾次報告嘗試；否則 None（來源是堆疊，不是產品旗標）。"""
+    frame = scan.injection_frame
+    exit_name = _scan_seam_value("qualname.common_exit")
+    while frame is not None:
+        if frame.f_code.co_qualname == exit_name:
+            value = frame.f_locals.get(_scan_seam_value("local.report_attempt"))
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
+        frame = frame.f_back
+    return None
 
 
 def _scan_state_exists_at_injection(scan):
@@ -9945,10 +9990,12 @@ def _scan_state_exists_at_injection(scan):
     return False
 
 
-def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None, before_run=None, accept=None):
+def _scan_inject(tmp_path, monkeypatch, scenario, key, exception, *, before_judge=None, before_run=None, accept=None,
+                 record=None):
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
-        scan = _LineScan(key, exception, accept=accept, output_dir=tmp_path / "out")
+        scan = _LineScan(key, exception, accept=accept, output_dir=tmp_path / "out",
+                         expected_proof=getattr(record, "proof_at_key", None))
 
         def on_inject():
             _scan_capture_injection_facts(flags, scan, captured)
@@ -10014,7 +10061,7 @@ def _scan_run_cells(tmp_path, monkeypatch, scenario, keys, exception_factory, sc
     for index, key in enumerate(keys):
         cell = tmp_path / f"c{index}"
         cell.mkdir(parents=True)
-        found = _scan_inject(cell, monkeypatch, scenario, key, exception_factory())
+        found = _scan_inject(cell, monkeypatch, scenario, key, exception_factory(), record=scan)
         shutil.rmtree(cell, ignore_errors=True)
         if not any(item.startswith("0:") for item in found):
             injected_count += 1
@@ -11328,13 +11375,17 @@ class _DoubleScan(_LineScan):
         return self._local
 
 
-def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None):
-    """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。"""
+def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None, record=None):
+    """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。
+
+    「注入時應已看到證明」以第一個注入點 key_k 在記錄階段的值為準（record.proof_at_key），不比較行號。
+    """
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         k_exc = KeyboardInterrupt("handler scan K")
         scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11),
                            output_dir=tmp_path / "out")
+        scan.expected_proof = getattr(record, "proof_at_key", None)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
 
         def on_inject():
@@ -11379,7 +11430,8 @@ def _hscan_find_entry(tmp_path, monkeypatch, handler, recordings):
         for attempt, key in enumerate(candidates[:3]):
             cell = tmp_path / f"find-{scenario}-{attempt}-{handler['first'][0]}"
             cell.mkdir(parents=True)
-            scan, _found = _hscan_run(cell, monkeypatch, scenario, handler, key)
+            scan, _found = _hscan_run(cell, monkeypatch, scenario, handler, key,
+                                      record=recordings[scenario])
             shutil.rmtree(cell, ignore_errors=True)
             if scan.phase != "before":
                 return scenario, key, list(scan.window_keys)
@@ -11402,7 +11454,7 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None):
             cell = tmp_path / f"h{index}" / f"s{number}"
             cell.mkdir(parents=True)
             _scan, found = _hscan_run(
-                cell, monkeypatch, scenario, handler, key_k, key_s=key_s,
+                cell, monkeypatch, scenario, handler, key_k, key_s=key_s, record=recordings[scenario],
             )
             shutil.rmtree(cell, ignore_errors=True)
             cells += 1
@@ -13370,6 +13422,7 @@ def test_r17_a09_secure_output_return_uses_monitoring_and_physical_evidence(tmp_
     record = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
     target = _scan_seam_value("qualname.secure_output")
     keys = [key for key in record.keys if key[0] == target and _line_text(key[1]) == "return output_secured"]
+    print("DBG", {k: v for k, v in record.proof_at_key.items() if k[0] == target})
     assert len(keys) == 1, keys
     cell = tmp_path / "return-cell"
     cell.mkdir()
@@ -13382,7 +13435,8 @@ def test_r17_a09_secure_output_return_uses_monitoring_and_physical_evidence(tmp_
             "physical_output_verified_at_injection", "secured_at_injection",
         )})
 
-    violations = _scan_inject(cell, monkeypatch, "all-pass", keys[0], injected, before_judge=capture)
+    violations = _scan_inject(cell, monkeypatch, "all-pass", keys[0], injected, before_judge=capture,
+                              record=record)
     assert sampled == {
         "secure_proof_expected_at_injection": True,
         "proof_observed_at_injection": True,
@@ -13752,3 +13806,197 @@ def test_r17_a33_outer_inventory_anchor_is_registered_and_unique():
     rewritten = source.replace(anchor, anchor.replace("inventory,", "inventory_result,"), 1)
     assert any("anchor.inventory_call" in problem
                for problem in _scan_registered_observation_names(rewritten))
+
+
+
+_R17_ALL_PASS_RECORD = {}
+
+
+def _r17_all_pass_record(tmp_path, monkeypatch):
+    """all-pass 的記錄只由產品原始碼決定，補修用的專屬格共用同一份（只存鍵，不留 frame）。"""
+    if "record" not in _R17_ALL_PASS_RECORD:
+        _R17_ALL_PASS_RECORD["record"] = _scan_record(tmp_path / "record", monkeypatch, "all-pass")
+    return _R17_ALL_PASS_RECORD["record"]
+
+
+def _r17_cell_keys(record, qualname, text):
+    return [key for key in record.keys if key[0] == qualname and _line_text(key[1]) == text]
+
+
+def _r17_inject_all_pass(tmp_path, monkeypatch, record, key, label, *, before_run=None):
+    """在 all-pass 的單一鍵注入 K；回傳 (違反, 注入時旗標, 報告是否存在)。"""
+    cell = tmp_path / label
+    cell.mkdir()
+    seen = {}
+
+    def capture(flags, _outcome, out_dir):
+        seen.update({name: flags.get(name) for name in (
+            "secure_proof_expected_at_injection", "proof_observed_at_injection", "secured_at_injection",
+            "secured_observed", "report_attempts", "report_attempt_results",
+        )})
+        seen["report_exists"] = (out_dir / "ab-report.json").exists()
+
+    violations = _scan_inject(cell, monkeypatch, "all-pass", key, KeyboardInterrupt(f"r17 {label}"),
+                              before_judge=capture, before_run=before_run, record=record)
+    return violations, seen
+
+
+@_monitoring_only
+@_settrace_only
+def test_r17_a09_proof_is_observed_at_its_own_store_instruction(tmp_path, monkeypatch):
+    """修誤判一：證明完成以證明敘述自己的儲存指令為觀察點，不用匯合點。
+
+    all-pass 單注入 K：746（allocated）、761（secured）與 770～776（證明敘述本身）不得回報 I8，
+    且 secured_observed 為 False；785（if not output_secured）時證明已觀察、報告存在、無違反。
+    反向樣本：把觀察點改回儲存指令的下一條（匯合點），746 的專屬格必須回報 I8。
+    """
+    record = _r17_all_pass_record(tmp_path, monkeypatch)
+    target = _scan_seam_value("qualname.secure_output")
+    before_proof = [
+        ("allocated", _r17_cell_keys(record, target, "allocated = output.lstat()")),
+        ("secured", _r17_cell_keys(record, target, "secured = output.lstat()")),
+        ("statement", _r17_cell_keys(record, target, "output_secured = (")),
+        ("last-line", _r17_cell_keys(record, target, "secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700")),
+    ]
+    for label, keys in before_proof:
+        assert len(keys) == 1, (label, keys)
+        violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, keys[0], label)
+        assert violations == [], (label, violations)
+        assert seen["secured_observed"] is False and seen["secured_at_injection"] is False, (label, seen)
+        assert seen["report_exists"] is False, (label, seen)
+    after = _r17_cell_keys(record, target, "if not output_secured:")
+    assert len(after) == 1, after
+    violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, after[0], "condition")
+    assert violations == [], violations
+    assert seen["secure_proof_expected_at_injection"] is True and seen["proof_observed_at_injection"] is True, seen
+    assert seen["secured_at_injection"] is True and seen["report_exists"] is True, seen
+
+    secure_code = _nested_code(ab_runner.run_ab.__code__, _scan_seam_value("qualname.secure_output"))
+    instructions = {item.offset: item for item in dis.get_instructions(secure_code)}
+    store = instructions[_scan_secure_proof_store_offset(secure_code)]
+    assert store.opname in {"STORE_FAST", "STORE_DEREF"} and store.argval == _scan_seam_value("local.output_secured")
+
+    real_offset = _scan_secure_proof_store_offset
+
+    def join_point_offset(code):
+        ordered = list(dis.get_instructions(code))
+        index = next(i for i, item in enumerate(ordered) if item.offset == real_offset(code))
+        return ordered[index + 1].offset
+
+    monkeypatch.setitem(globals(), "_scan_secure_proof_store_offset", join_point_offset)
+    violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, before_proof[0][1][0], "join-point")
+    assert violations == ["8:SECURED 後未嘗試報告"], violations
+
+
+@_monitoring_only
+@_settrace_only
+def test_r17_a09_expected_proof_comes_from_record_and_detects_dead_observer(tmp_path, monkeypatch):
+    """修誤判二：注入格的「應已看到證明」取記錄階段該鍵的值；記錄後觀察器失效時同一格回報 A09。"""
+    record = _r17_all_pass_record(tmp_path, monkeypatch)
+    target = _scan_seam_value("qualname.secure_output")
+    keys = _r17_cell_keys(record, target, "if not output_secured:")
+    assert len(keys) == 1, keys
+    assert record.proof_at_key[keys[0]] is True
+    assert record.proof_at_key[_r17_cell_keys(record, target, "allocated = output.lstat()")[0]] is False
+
+    def kill_instruction_observer(_flags, scan, _captured):
+        def install(monitoring, tool_id, instruction_event, _return_event):
+            monitoring.register_callback(tool_id, instruction_event, lambda _code, _offset: None)
+
+        scan.after_monitor_install = install
+
+    violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, keys[0], "dead-observer",
+                                            before_run=kill_instruction_observer)
+    assert violations == ["A09:證據不足：安全條件敘述未觀察"], violations
+    assert seen["secure_proof_expected_at_injection"] is True and seen["proof_observed_at_injection"] is False
+
+
+@_settrace_only
+def test_r17_a16_add_side_interrupt_leaves_reportable_state(tmp_path, monkeypatch):
+    """產品缺口：側別登錄只剩單一敘述更新；在 add_side 的儲存行注入 K（A、B 兩側）後報告存在、無違反。"""
+    record = _r17_all_pass_record(tmp_path, monkeypatch)
+    keys = _r17_cell_keys(record, "_RunState.add_side", "self.sides[key] = progress")
+    assert [key[2][1] for key in keys] == ["A", "B"], keys
+    for key in keys:
+        violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, key, f"add-side-{key[2][1]}")
+        assert seen["report_exists"] is True, (key, seen)
+        assert violations == [], (key, violations)
+
+
+def test_r17_a16_report_attempt_outcome_is_observed_per_stage_not_by_write_only(tmp_path, monkeypatch):
+    """修誤判三：每次嘗試以「是否有例外逸出任一階段」獨立判定。
+
+    1. 兩次嘗試都在組裝階段拋例外、沒有報告：兩次都記為失敗，I8 不回報；
+    2. 第 1 次寫入失敗、第 2 次靜默略過寫入（沒有例外、沒有報告）：第 2 次沒有失敗紀錄，I8 回報。
+    """
+    from tools.stage3 import jsonio
+
+    outcomes = {}
+    for label in ("assembly", "silent-skip"):
+        cell = tmp_path / label
+        cell.mkdir()
+        with monkeypatch.context() as patch:
+            env, flags, calls, captured = _scan_prepare(cell, patch, "all-pass")
+            if label == "assembly":
+                def failing_build(*_args, **_kwargs):
+                    raise OSError("assembly failed")
+
+                patch.setattr(ab_runner, "_build_report", failing_build)
+            else:
+                def skipping_write(*_args, **_kwargs):
+                    context = ab_runner._EVENT_CONTEXT.get()
+                    if context[3] == 1:
+                        raise OSError("first write failed")
+                    return None
+
+                patch.setattr(jsonio, "atomic_write_text", skipping_write)
+            try:
+                _run(cell, env)
+            except BaseException:  # noqa: BLE001 - 只取觀察到的嘗試結果
+                pass
+            _scan_remove_leaked_run_dirs(flags["instances"])
+        assert not (cell / "out" / "ab-report.json").exists()
+        flags.update({"secured_at_injection": True, "renamed_at_injection": True})
+        injected = KeyboardInterrupt(f"r17 {label}")
+        outcomes[label] = (flags["report_attempt_results"], _scan_violations(
+            {"raised": injected}, injected, flags, calls, captured, cell / "out"))
+    assert outcomes["assembly"][0] == {1: False, 2: False}, outcomes["assembly"]
+    assert outcomes["assembly"][1] == [], outcomes["assembly"]
+    assert outcomes["silent-skip"][0] == {1: False}, outcomes["silent-skip"]
+    assert outcomes["silent-skip"][1] == ["8:SECURED 後未嘗試報告"], outcomes["silent-skip"]
+
+
+
+
+def _r17_scenario_secured_lstat_fails(tmp_path, monkeypatch):
+    """第二次 lstat 失敗：安全條件敘述不會執行，但執行流仍會到達 ``if not output_secured:``。"""
+    env = _env(tmp_path)
+    output = tmp_path / "out"
+    original = Path.lstat
+    calls = []
+
+    def lstat(path):
+        if Path(path) == output:
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("secured lstat failed")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    return env
+
+
+@_monitoring_only
+@_settrace_only
+def test_r17_a09_expected_proof_is_not_inferred_from_line_numbers(tmp_path, monkeypatch):
+    """行號在證明敘述之後，但這條路徑沒有執行證明敘述：記錄階段的值為 False，注入格不得回報 A09。"""
+    monkeypatch.setitem(_HSCAN_SCENARIOS, "r17-secured-lstat-fails", _r17_scenario_secured_lstat_fails)
+    record = _scan_record(tmp_path / "record", monkeypatch, "r17-secured-lstat-fails")
+    target = _scan_seam_value("qualname.secure_output")
+    keys = _r17_cell_keys(record, target, "if not output_secured:")
+    assert len(keys) == 1 and record.proof_at_key[keys[0]] is False, (keys, record.proof_at_key)
+    cell = tmp_path / "cell"
+    cell.mkdir()
+    violations = _scan_inject(cell, monkeypatch, "r17-secured-lstat-fails", keys[0],
+                              KeyboardInterrupt("r17 no proof statement"), record=record)
+    assert violations == [], violations
