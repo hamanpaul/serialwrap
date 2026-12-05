@@ -11507,16 +11507,24 @@ class _DoubleScan(_LineScan):
         return self._local
 
 
+def _hscan_first_exception(first):
+    """R18-01：雙注入的第一個中斷可選 K 或 S；S 先到時第二個預設為 K。回傳 (第一個, 第二個預設)。"""
+    if first == "S":
+        return SystemExit(12), KeyboardInterrupt("handler scan second K")
+    assert first == "K", first
+    return KeyboardInterrupt("handler scan K"), SystemExit(11)
+
+
 def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, before_judge=None, record=None,
-               s_exc=None):
-    """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。
+               s_exc=None, first="K"):
+    """一次雙注入（key_s 為 None 時只記錄 H 的視窗）；回傳 (scan, 違反)。first 是第一個中斷的種類（K 或 S）。
 
     「注入時應已看到證明」以第一個注入點 key_k 在記錄階段的值為準（record.proof_at_key），不比較行號。
     """
     with monkeypatch.context() as patch:
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
-        k_exc = KeyboardInterrupt("handler scan K")
-        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=SystemExit(11) if s_exc is None else s_exc,
+        k_exc, default_second = _hscan_first_exception(first)
+        scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=default_second if s_exc is None else s_exc,
                            output_dir=tmp_path / "out")
         scan.expected_proof = getattr(record, "proof_at_key", None)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
@@ -11549,7 +11557,7 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
 
 
 def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entries=False, by_line=False, run=None,
-                        record=None):
+                        record=None, first="K"):
     """找讓 K 被 handler 接住的單注入入口：依 _HSCAN_ORDER 的情境，取 H 的 try 本體內的行。
 
     固定子集（all_entries=False）：每個情境只試前三個候選、取第一個成功的入口就停。
@@ -11558,7 +11566,10 @@ def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entri
     回傳 ([(情境, 鍵, 視窗行), ...], 試過的候選數)。run、record 供測試以替身取代。"""
     run = _hscan_run if run is None else run
     record = _scan_record if record is None else record
+    first_kind = first
     first, last = handler["try"]
+    # 替身 run 不認得 first；只有 S 先到時才傳（R18-01：S 先到的入口與視窗以 S 先到的記錄另行求得）。
+    run_kwargs = {} if first_kind == "K" else {"first": first_kind}
     g_scenario = _HSCAN_G_FIRST.get(handler["locator"])
     entries, tried = [], 0
     for scenario in _HSCAN_ORDER:
@@ -11573,7 +11584,7 @@ def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entri
         for attempt, key in enumerate(candidates if all_entries else candidates[:3]):
             cell = tmp_path / f"find-{scenario}-{attempt}-{handler['first'][0]}"
             cell.mkdir(parents=True)
-            scan, _found = run(cell, monkeypatch, scenario, handler, key, record=recordings[scenario])
+            scan, _found = run(cell, monkeypatch, scenario, handler, key, record=recordings[scenario], **run_kwargs)
             shutil.rmtree(cell, ignore_errors=True)
             tried += 1
             if scan.phase != "before":
@@ -11624,16 +11635,35 @@ def _hscan_shard_handlers(handlers, shard):
     return [handler for position, handler in enumerate(handlers) if position % count == index]
 
 
+_HSCAN_FIRSTS = ("K", "S")
+
+
+def _hscan_units(handlers):
+    """R18-01：分片單位是（handler 索引，第一個中斷種類）的序列：(0,K)、(0,S)、(1,K)、(1,S)…"""
+    return [(handler_index, first) for handler_index in range(len(handlers)) for first in _HSCAN_FIRSTS]
+
+
+def _hscan_shard_units(handlers, shard):
+    """以單位序列的索引 `position % n == i` 分片；回傳 [(handler, first)]，讓大 handler 的 K、S 落在不同分片。"""
+    index, count = shard
+    return [(handlers[handler_index], first)
+            for position, (handler_index, first) in enumerate(_hscan_units(handlers)) if position % count == index]
+
+
 def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=False, details=None,
-           run=None, record=None, by_line=False, s_per_extra_entry=None, pass_full_window=False):
-    """雙注入掃描。details（清單）會附加每個 handler 的分母與實際注入數（A-20、A-31）。"""
+           run=None, record=None, by_line=False, s_per_extra_entry=None, pass_full_window=False, first="K",
+           measure_only=False):
+    """雙注入掃描。details（清單）會附加每個 handler 的分母與實際注入數（A-20、A-31）。first 是第一個中斷的
+    種類（K 或 S）；measure_only 只記錄入口與視窗、不注入第二個中斷（量測格數用）。"""
     run = _hscan_run if run is None else run
+    run_kwargs = {} if first == "K" else {"first": first}
     recordings = {}
     coverage, violations, cells = [], [], 0
     for index, handler in enumerate(handlers):
         entries, tried = _hscan_find_entries(tmp_path / f"h{index}", monkeypatch, handler, recordings,
-                                             all_entries=all_entries, by_line=by_line, run=run, record=record)
-        row = {"locator": handler["locator"], "candidates": tried, "entries": []}
+                                             all_entries=all_entries, by_line=by_line, run=run, record=record,
+                                             first=first)
+        row = {"locator": handler["locator"], "first": first, "candidates": tried, "entries": []}
         if details is not None:
             details.append(row)
         if not entries:
@@ -11647,11 +11677,13 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=F
             entry_row = {"scenario": scenario, "key_k": key_k, "window": len(window),
                          "targets": len(targets), "injected": 0}
             row["entries"].append(entry_row)
+            if measure_only:
+                continue
             for number, key_s in enumerate(targets):
                 cell = tmp_path / f"h{index}" / f"e{entry_number}s{number}"
                 cell.mkdir(parents=True)
                 scan, found = run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s,
-                                  record=recordings[scenario])
+                                  record=recordings[scenario], **run_kwargs)
                 shutil.rmtree(cell, ignore_errors=True)
                 cells += 1
                 entry_row["injected"] += 1 if scan.injected_s else 0
@@ -11742,18 +11774,22 @@ def _hscan_unreachable_problems(registry, handlers):
 _HSCAN_FIXED = 6
 
 
-@_settrace_only
-def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
-    """雙注入 handler 固定子集：驅動迴圈與兩個 G 先行可達 handler 必選，其餘以固定種子抽樣。"""
+def _hscan_fixed_handlers():
     handlers = _baseexception_handlers()
     driver = [item for item in handlers if item["qualname"] == "run_ab"]
     g_first = [item for item in handlers if item["locator"] in _HSCAN_G_FIRST]
     others = [item for item in handlers if item["qualname"] != "run_ab"
               and item["locator"] not in _HSCAN_G_FIRST
               and item["locator"] not in _HSCAN_UNREACHABLE]
-    chosen = driver + g_first + random.Random("handler-scan-1203").sample(
+    return driver + g_first + random.Random("handler-scan-1203").sample(
         others, _HSCAN_FIXED - len(driver) - len(g_first),
     )
+
+
+@_settrace_only
+def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
+    """雙注入 handler 固定子集：驅動迴圈與兩個 G 先行可達 handler 必選，其餘以固定種子抽樣。"""
+    chosen = _hscan_fixed_handlers()
     details = []
     coverage, violations, cells = _hscan(tmp_path, monkeypatch, chosen, s_per_handler=2, details=details)
     assert all(scenario is not None for _locator, scenario, _size in coverage), coverage
@@ -11763,46 +11799,78 @@ def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
     assert violations == []
 
 
+# R18-01：S 先到的雙注入裡，S 先到時入口不可達的 handler 登錄表（附理由）；以實際記錄核對沒有命中。目前為空。
+_HSCAN_S_UNREACHABLE = {}
+
+
+@_settrace_only
+def test_r18_01_handler_scan_s_first_fixed_subset(tmp_path, monkeypatch):
+    """R18-01：S 先到的雙注入固定子集（同一組 handler、每 handler 2 格）。入口與視窗以 S 先到的記錄另行求得，
+    第二個中斷為 K；每個 handler 都要有 S 先到的可達入口與非空視窗，且實際注入數等於分母。"""
+    chosen = _hscan_fixed_handlers()
+    details = []
+    coverage, violations, cells = _hscan(tmp_path, monkeypatch, chosen, s_per_handler=2, details=details, first="S")
+    assert all(scenario is not None for _locator, scenario, _size in coverage), coverage
+    assert all(row["first"] == "S" for row in details)
+    assert cells >= 6
+    assert _hscan_coverage_violations(chosen, details, _HSCAN_S_UNREACHABLE, _HSCAN_NO_WINDOW) == []
+    assert violations == []
+
+
 @_settrace_only
 @pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1", reason=f"全量掃描需設定 {_SCAN_FULL_ENV}=1")
 def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     """雙注入 handler 全量掃描所有 BaseException handler；目前 30 個都必須可涵蓋。"""
     all_handlers = _baseexception_handlers()
-    # R17-V1：SERIALWRAP_AB_FULL_HSCAN_SHARD=i/n 以 handler 索引 index % n == i 分片，讓多個行程並行；
-    # 分片時涵蓋斷言只對該分片的 handler 檢查。
+    # R17-V1／R18-01：SERIALWRAP_AB_FULL_HSCAN_SHARD=i/n 以（handler 索引，第一個中斷種類）單位序列的
+    # 索引 % n == i 分片，讓多個行程並行；分片時涵蓋斷言只對該分片的單位檢查。
     shard = _hscan_parse_shard(os.environ.get("SERIALWRAP_AB_FULL_HSCAN_SHARD"))
-    handlers = _hscan_shard_handlers(all_handlers, shard)
     # R17-V1：全 PASS 情境的每個入口都注入完整視窗（SERIALWRAP_AB_FULL_HSCAN_PASS_WINDOW=sampled 可還原為抽樣）。
     pass_full = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_PASS_WINDOW", "full") != "sampled"
     started = time.perf_counter()
     details = []
+    # R18-01：分片單位是（handler 索引，第一個中斷種類）；K、S 先到各自求入口與視窗。
+    units = _hscan_shard_units(all_handlers, shard)
     # 入口分母預設以「情境、行」計（每個可達入口各自記錄視窗並注入）；第一個入口注入完整視窗，其餘入口每個
     # 抽 S_PER_ENTRY 格。環境變數可放寬：ENTRIES=keys 改以含 scope 的鍵計；S_PER_ENTRY=all 全視窗。
     by_line = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_ENTRIES", "lines") != "keys"
     per_entry = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_S_PER_ENTRY", "2")
-    coverage, violations, cells = _hscan(tmp_path, monkeypatch, handlers, all_entries=True, details=details,
-                                         by_line=by_line, pass_full_window=pass_full,
-                                         s_per_extra_entry=None if per_entry == "all" else int(per_entry))
+    coverage, violations, cells = [], [], 0
+    for first in _HSCAN_FIRSTS:
+        group = [handler for handler, unit_first in units if unit_first == first]
+        if not group:
+            continue
+        part_coverage, part_violations, part_cells = _hscan(
+            tmp_path / f"first-{first}", monkeypatch, group, all_entries=True, details=details, by_line=by_line,
+            pass_full_window=pass_full, s_per_extra_entry=None if per_entry == "all" else int(per_entry),
+            first=first)
+        coverage += [(*item, first) for item in part_coverage]
+        violations += part_violations
+        cells += part_cells
     elapsed = round(time.perf_counter() - started, 1)
     # A-20：每個 handler 的入口分母（候選數、入口數、視窗大小、實際注入數）。
-    denominators = [{"locator": row["locator"], "candidates": row["candidates"],
+    denominators = [{"locator": row["locator"], "first": row["first"], "candidates": row["candidates"],
                      "entries": len(row["entries"]),
                      "window_total": sum(entry["window"] for entry in row["entries"]),
                      "injected": sum(entry["injected"] for entry in row["entries"])} for row in details]
     out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
     if out:
         with open(out, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"handler_scan": True, "shard": f"{shard[0]}/{shard[1]}", "handlers": len(handlers),
+            handle.write(json.dumps({"handler_scan": True, "shard": f"{shard[0]}/{shard[1]}", "handlers": len({handler["locator"] for handler, _first in units}),
+                                     "units": [(handler["locator"], first) for handler, first in units],
                                      "cells": cells,
                                      "seconds": elapsed, "coverage": coverage, "denominators": denominators,
                                      "violations": violations},
                                     ensure_ascii=False, default=str) + "\n")
-    uncovered = {locator for locator, scenario, _size in coverage if scenario is None}
-    shard_locators = {handler["locator"] for handler in handlers}
-    assert uncovered == set(_HSCAN_UNREACHABLE) & shard_locators
-    if not _HSCAN_UNREACHABLE:
-        assert len(coverage) == len(handlers)
-    assert _hscan_coverage_violations(handlers, details, _HSCAN_UNREACHABLE, _HSCAN_NO_WINDOW) == []
+    for first, unreachable in (("K", _HSCAN_UNREACHABLE), ("S", _HSCAN_S_UNREACHABLE)):
+        group = [handler for handler, unit_first in units if unit_first == first]
+        rows = [row for row in details if row["first"] == first]
+        uncovered = {locator for locator, scenario, _size, row_first in coverage
+                     if scenario is None and row_first == first}
+        assert uncovered == set(unreachable) & {handler["locator"] for handler in group}, first
+        if not unreachable:
+            assert len([item for item in coverage if item[3] == first]) == len(group)
+        assert _hscan_coverage_violations(group, rows, unreachable, _HSCAN_NO_WINDOW) == [], first
     assert violations == []
 
 
@@ -16150,15 +16218,87 @@ def _ks_pure_function(function, pure_calls):
     return True
 
 
-def _ks_branch_problems(source):
+# R18-01：K／S 分支的辨識改以資料流為準（作法 1），不只看判斷式有沒有提到 KeyboardInterrupt／SystemExit。
+# 例外來源：`except ... as NAME`（捕捉型別不全是一般例外者）、註記為 BaseException 的參數與變數，以及由它們
+# 經賦值、屬性、下標、呼叫結果導出的區域名稱；回傳來源的函式，其呼叫結果也是來源（逐位置追蹤 tuple）。
+# 凡分支（if、elif、while、條件運算式、match、and／or 短路、推導式的 if）的判斷式讀到例外來源，除下列
+# 讀法外，一律視為 K／S 分支，本體必須通過「純值選擇」證明：
+#   - `isinstance(x, Exception)`／`isinstance(x, BaseException)`／只含一般例外型別的 isinstance（不分 K、S）；
+#   - 與 None 的 is／is not 比較，及來源名稱本身的真值（物件、清單是否為空不揭露型別）；
+#   - 傳給登錄的 sink（只登記、入冊，不把例外內容帶回）的引數。
+_KS_SINKS = {
+    "_record_interrupt": "只把原物件追加到 journal 的原始中斷清單（結構規則一），回傳 None",
+    "_emit_exception": "依型別與接點規則組事件後入冊，回傳事件列；不把例外內容帶回呼叫端的判斷",
+    "_emit_candidate": "入冊候選事件並登記 abort，回傳事件列",
+    "_emit_observation": "入冊 observation 事件，回傳事件列",
+}
+
+
+# 只回傳值的診斷函式：本體可以依例外內容分支，但沒有任何狀態寫入，呼叫只限 builtin、彼此與唯讀的原因碼登錄表，
+# 所以分支只是在選回傳值（不會讓 S 走獨有的狀態變更路徑）。AST 核對見 test_r18_01_value_function_registry_*。
+_KS_VALUE_FUNCTIONS = {
+    "_safe_type_name": "回傳型別名稱字串",
+    "_harness_code": "回傳 HarnessError 的受控原因碼或 None",
+    "_exception_label": "回傳型別名稱與受控碼的標籤",
+    "_diagnostic_message": "回傳最後 RuntimeError 的診斷文字",
+    "_system_exit_code": "回傳 (是否整數碼, 碼) tuple",
+}
+_KS_VALUE_CALLS = frozenset({"reason_codes._load_registry"})
+# 只含 builtin 一般例外型別以外、已核對為 Exception 子類的產品型別。
+_KS_ORDINARY_TYPES = {"HarnessError": "reason_codes.HarnessError 是 Exception 子類（test_r18_01 核對）"}
+
+
+def _ks_value_function_problems(function, value_functions):
+    """函式沒有狀態寫入、global／nonlocal、await／yield，且呼叫只限 builtin、登錄的值函式與唯讀登錄表。"""
+    problems = []
+    for node in ast.walk(function):
+        if isinstance(node, (ast.Global, ast.Nonlocal, ast.Await, ast.Yield, ast.YieldFrom, ast.Delete)):
+            problems.append((node.lineno, type(node).__name__))
+        elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            problems.append((node.lineno, "state store"))
+        elif isinstance(node, ast.Call):
+            name = _dotted(node.func)
+            if not (name in value_functions or name in _KS_VALUE_CALLS or
+                    (isinstance(node.func, ast.Name) and hasattr(builtins, node.func.id))
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "get")):
+                problems.append((node.lineno, f"call {name}"))
+    return problems
+
+
+def _ks_annotation_mentions_base(annotation):
+    return annotation is not None and "BaseException" in ast.unparse(annotation)
+
+
+def _ks_ordinary_exception_type(node):
+    """型別運算式只含 builtin 一般例外型別（Exception 的子類，但不是 BaseException 本身）。"""
+    names = [item for item in (node.elts if isinstance(node, ast.Tuple) else [node])]
+    if not names:
+        return False
+    for item in names:
+        if not isinstance(item, ast.Name):
+            return False
+        found = getattr(builtins, item.id, None)
+        if item.id in _KS_ORDINARY_TYPES:
+            continue
+        if not (isinstance(found, type) and issubclass(found, Exception)):
+            return False
+    return True
+
+
+def _ks_branch_problems(source, *, dataflow=True, debug=None):
     """回傳依 K／S 分支但本體不是純值選擇的位置：[(函式, 行號, 原因)]；另回傳找到的分支數。"""
     tree = ast.parse(source)
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    functions = {node.name: node for node in ast.walk(tree)
-                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    all_functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    functions = {node.name: node for node in all_functions}
     pure_calls = {name for name in _KS_PURE_CALLS
                   if name == "isinstance" or (name in functions and _ks_pure_function(functions[name], pure_calls={"isinstance"}))}
     problems, sites = [], 0
+
+    def function_of(node):
+        while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node = parents.get(node)
+        return node
 
     def owner(node):
         names = []
@@ -16169,8 +16309,7 @@ def _ks_branch_problems(source):
         return ".".join(reversed(names)) or "<module>"
 
     def containers_of(node):
-        while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            node = parents.get(node)
+        node = function_of(node)
         names = set()
         for item in ast.walk(node) if node is not None else ():
             if isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, (ast.Dict, ast.List, ast.Set)):
@@ -16179,39 +16318,222 @@ def _ks_branch_problems(source):
                         names.add(target.id)
         return names
 
-    def prove_chain(node):
-        """node 是 K／S 的 If；證明本體與（非 G 專屬的）else 分支。"""
-        containers = containers_of(node)
-        for statement in node.body:
-            if not _ks_pure_statement(statement, containers, pure_calls):
-                problems.append((owner(node), statement.lineno, "S／K 分支本體含非純值選擇的敘述"))
-        orelse = node.orelse
-        if len(orelse) == 1 and isinstance(orelse[0], ast.If):
-            elif_node = orelse[0]
-            for statement in elif_node.body:
-                if not _ks_pure_statement(statement, containers, pure_calls):
-                    problems.append((owner(node), statement.lineno, "elif 分支本體含非純值選擇的敘述"))
-            if _ks_is_exception_negation(elif_node.test):
-                return  # 最後的 else 只有 G 會走
-            for statement in elif_node.orelse:
-                if not _ks_pure_statement(statement, containers, pure_calls):
-                    problems.append((owner(node), statement.lineno, "else 分支含非純值選擇的敘述"))
-            return
-        for statement in orelse:
-            if not _ks_pure_statement(statement, containers, pure_calls):
-                problems.append((owner(node), statement.lineno, "else 分支含非純值選擇的敘述"))
+    def own_nodes(function):
+        stack = list(function.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            yield node
+            stack.extend(ast.iter_child_nodes(node))
 
+    # ---- 資料流：每個函式的來源名稱（sources）與導出名稱（derived）、回傳來源的函式 ----
+    sources = {function: set() for function in all_functions}
+    derived = {function: set() for function in all_functions}
+    returns_taint = {}  # 函式名稱 -> {位置} 或 {"*"}
+
+    local_names = {}
+
+    def locals_of(function):
+        """函式自己綁定的名稱（參數、賦值、for／with／except 目標）；內層同名時遮蔽外層的污染。"""
+        if function not in local_names:
+            names = {arg.arg for arg in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]}
+            for node in own_nodes(function):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    names.add(node.id)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    names.add(node.name)
+            local_names[function] = names
+        return local_names[function]
+
+    def collect(function, tables):
+        names, shadow = set(), set()
+        while function is not None:
+            for table in tables:
+                names |= table[function] - shadow
+            shadow |= locals_of(function)
+            function = function_of(parents.get(function))
+        return names
+
+    def taint_of(function):
+        return collect(function, (sources, derived))
+
+    def source_names_of(function):
+        return collect(function, (sources,))
+
+    def uses(node, tainted):
+        """判斷式內帶資訊地讀到例外來源的位置（Name 或回傳來源的 Call）。"""
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in _KS_SINKS:
+                return
+            if (isinstance(func, ast.Name) and func.id == "isinstance" and len(node.args) == 2
+                    and (_ks_ordinary_exception_type(node.args[1])
+                         or (isinstance(node.args[1], ast.Name) and node.args[1].id in {"Exception", "BaseException"}))):
+                return
+            if isinstance(func, ast.Name) and func.id in returns_taint:
+                yield node
+        elif isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            if (all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+                    and any(isinstance(item, ast.Constant) and item.value is None for item in operands)
+                    and all(isinstance(item, (ast.Name, ast.Constant)) for item in operands)):
+                return  # 只問「有沒有那個物件」，不讀它的內容
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id in tainted:
+                yield node
+            return
+        for child in ast.iter_child_nodes(node):
+            yield from uses(child, tainted)
+
+    def test_uses(test, function):
+        """判斷式的資訊讀取：來源名稱本身的真值不算（物件恆為真、清單空否不揭露型別），導出名稱的真值算。"""
+        tainted, source_only = taint_of(function), source_names_of(function)
+        found = []
+
+        def visit(node):
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                visit(node.operand)
+            elif isinstance(node, ast.BoolOp):
+                for item in node.values:
+                    visit(item)
+            elif isinstance(node, ast.Name) and node.id in source_only and node.id not in derived_of(function):
+                return
+            else:
+                found.extend(uses(node, tainted))
+
+        def derived_of(fn):
+            return collect(fn, (derived,))
+
+        visit(test)
+        return found
+
+    def target_names(target, positions=None):
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, ast.Starred):
+            return target_names(target.value)
+        if isinstance(target, (ast.Tuple, ast.List)):
+            names = []
+            for index, item in enumerate(target.elts):
+                if positions is None or "*" in positions or index in positions:
+                    names.extend(target_names(item))
+            return names
+        return []
+
+    def call_positions(value):
+        """值是回傳來源的函式呼叫時，回傳被污染的位置集合；否則 None。"""
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            return returns_taint.get(value.func.id)
+        return None
+
+    if dataflow:
+        for function in all_functions:
+            args = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+            sources[function].update(arg.arg for arg in args if _ks_annotation_mentions_base(arg.annotation))
+            for node in own_nodes(function):
+                if isinstance(node, ast.ExceptHandler) and node.name is not None:
+                    if node.type is None or not _ks_ordinary_exception_type(node.type):
+                        sources[function].add(node.name)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    if _ks_annotation_mentions_base(node.annotation):
+                        sources[function].add(node.target.id)
+        changed = True
+        while changed:
+            changed = False
+            for function in all_functions:
+                tainted = taint_of(function)
+                for node in own_nodes(function):
+                    additions = []
+                    if isinstance(node, ast.Assign):
+                        positions = call_positions(node.value)
+                        if positions is not None:
+                            for target in node.targets:
+                                additions += target_names(target, positions)
+                        elif any(True for _ in uses(node.value, tainted)):
+                            for target in node.targets:
+                                additions += target_names(target)
+                    elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
+                        if any(True for _ in uses(node.value, tainted)):
+                            additions += target_names(node.target)
+                    elif isinstance(node, ast.NamedExpr):
+                        if any(True for _ in uses(node.value, tainted)):
+                            additions += target_names(node.target)
+                    elif isinstance(node, (ast.For, ast.comprehension)):
+                        if any(True for _ in uses(node.iter, tainted)):
+                            additions += target_names(node.target)
+                    elif isinstance(node, ast.With):
+                        for item in node.items:
+                            if item.optional_vars is not None and any(True for _ in uses(item.context_expr, tainted)):
+                                additions += target_names(item.optional_vars)
+                    for name in additions:
+                        if name not in derived[function] and name not in sources[function]:
+                            derived[function].add(name)
+                            changed = True
+
+    def pure_body(statements, containers, reason, node):
+        for statement in statements:
+            if not _ks_pure_statement(statement, containers, pure_calls):
+                problems.append((owner(node), statement.lineno, reason))
+
+    handled = set()
+
+    def prove_chain(node, containers, label):
+        """node 是 K／S 分支的 If／While；證明本體與（非 G 專屬的）else 分支。"""
+        pure_body(node.body, containers, f"{label}本體含非純值選擇的敘述", node)
+        orelse = node.orelse
+        if isinstance(node, ast.If) and len(orelse) == 1 and isinstance(orelse[0], ast.If):
+            elif_node = orelse[0]
+            handled.add(elif_node)
+            if _ks_is_exception_negation(elif_node.test):
+                pure_body(elif_node.body, containers, "elif 分支本體含非純值選擇的敘述", node)
+                return  # 最後的 else 只有 G 會走
+            prove_chain(elif_node, containers, "elif 分支")
+            return
+        pure_body(orelse, containers, "else 分支含非純值選擇的敘述", node)
+
+    def ks_site(test, function):
+        return _ks_mentions_type(test) or (dataflow and bool(test_uses(test, function)))
+
+    value_functions = {name for name in _KS_VALUE_FUNCTIONS
+                       if name in functions and not _ks_value_function_problems(functions[name], _KS_VALUE_FUNCTIONS)}
     for node in ast.walk(tree):
-        if isinstance(node, ast.If) and _ks_mentions_type(node.test):
+        function = function_of(node)
+        if function is not None and function.name in value_functions:
+            continue
+        if isinstance(node, (ast.If, ast.While)) and node not in handled and ks_site(node.test, function):
             sites += 1
-            if not _ks_pure_expression(node.test, pure_calls):
+            if not _ks_pure_expression(node.test, pure_calls) and _ks_mentions_type(node.test):
                 problems.append((owner(node), node.lineno, "判斷式不是純運算式"))
-            prove_chain(node)
-        elif isinstance(node, ast.IfExp) and _ks_mentions_type(node.test):
+            prove_chain(node, containers_of(node), "S／K 分支")
+        elif isinstance(node, ast.IfExp) and ks_site(node.test, function):
             sites += 1
             for arm in (node.body, node.orelse):
                 if not _ks_pure_expression(arm, pure_calls):
                     problems.append((owner(node), node.lineno, "條件運算式的臂含不純運算"))
+        elif isinstance(node, ast.BoolOp) and dataflow:
+            for index, item in enumerate(node.values[:-1]):
+                if test_uses(item, function):
+                    sites += 1
+                    for later in node.values[index + 1:]:
+                        if not _ks_pure_expression(later, pure_calls):
+                            problems.append((owner(node), node.lineno, "短路運算的後續運算含不純運算"))
+                    break
+        elif isinstance(node, ast.comprehension) and dataflow:
+            if any(test_uses(condition, function) for condition in node.ifs):
+                sites += 1
+                comprehension = parents.get(node)
+                parts = [comprehension.elt] if hasattr(comprehension, "elt") else [comprehension.key, comprehension.value]
+                for part in parts:
+                    if not _ks_pure_expression(part, pure_calls):
+                        problems.append((owner(node), part.lineno, "推導式的元素含不純運算"))
+        elif isinstance(node, ast.Match) and dataflow and test_uses(node.subject, function):
+            sites += 1
+            for case in node.cases:
+                pure_body(case.body, containers_of(node), "match 分支本體含非純值選擇的敘述", node)
+        elif isinstance(node, ast.ExceptHandler) and node.type is not None and _ks_mentions_type(node.type):
+            sites += 1
+            pure_body(node.body, containers_of(node), "except K／S 分支本體含非純值選擇的敘述", node)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance"
               and _ks_mentions_type(node)):
             # 值用途必須是賦值給區域名稱；If／IfExp 的判斷式已由上面的分支處理。
@@ -16222,7 +16544,7 @@ def _ks_branch_problems(source):
                 if isinstance(parent, ast.IfExp) and parent.test is child:
                     in_test = True
                 child, parent = parent, parents.get(parent)
-            if isinstance(parent, ast.If) and parent.test is child:
+            if isinstance(parent, (ast.If, ast.While)) and parent.test is child:
                 in_test = True
             if in_test:
                 continue
@@ -16230,6 +16552,8 @@ def _ks_branch_problems(source):
             if not (isinstance(parent, ast.Assign) and all(isinstance(target, ast.Name) for target in parent.targets)
                     and _ks_pure_expression(parent.value, pure_calls)):
                 problems.append((owner(node), node.lineno, "K／S 判斷用在無法證明的位置"))
+    if debug is not None:
+        debug.update({f.name: (sorted(sources[f]), sorted(derived[f])) for f in all_functions})
     return problems, sites
 
 
@@ -16267,6 +16591,61 @@ def test_r17_a21_guard_rejects_s_only_branch_that_loses_the_first_interrupt(sour
     problems, sites = _ks_branch_problems(source)
     assert sites >= 1
     assert bool(problems) is expect_problem, problems
+
+
+@pytest.mark.parametrize(
+    ("source", "expect_problem"),
+    [
+        ("def emit(state, exc: BaseException):\n    if hasattr(exc, 'code'):\n"
+         "        state.journal.interrupts.clear()\n", True),
+        ("def emit(state, exc: BaseException):\n    if type(exc).__name__ != 'SystemExit':\n"
+         "        state.lost = True\n", True),
+        ("def _system_exit_code(exc):\n    return True, getattr(exc, 'code', None)\n\n\n"
+         "def emit(state, exc: BaseException):\n    if _system_exit_code(exc)[0]:\n        forget(state)\n", True),
+        ("def emit(state, exc: BaseException):\n    is_exit = hasattr(exc, 'code')\n    if is_exit:\n"
+         "        state.lost = True\n", True),
+        ("def emit(state):\n    try:\n        run()\n    except BaseException as exc:\n"
+         "        flag = getattr(exc, 'code', None) is not None\n        if flag:\n            forget(state)\n", True),
+        ("def emit(state, exc: BaseException):\n    reason = 'a' if hasattr(exc, 'code') else state.other()\n", True),
+        ("def emit(state, exc: BaseException):\n    hasattr(exc, 'code') and state.items.append(1)\n", True),
+        ("def emit(state, exc: BaseException):\n    match type(exc).__name__:\n        case 'SystemExit':\n"
+         "            state.lost = True\n", True),
+        ("def emit(state, exc: BaseException):\n    while hasattr(exc, 'code'):\n        state.lost = True\n", True),
+        # 對照：純值選擇、例外型別的 isinstance、與 None 比較、sink 引數都不算 K／S 分支。
+        ("def emit(exc: BaseException):\n    reason = 'a' if hasattr(exc, 'code') else 'b'\n", False),
+        ("def emit(state, exc: BaseException):\n    if isinstance(exc, Exception):\n        state.note = 1\n", False),
+        ("def emit(state, exc: BaseException):\n    if exc is not None:\n        state.note = 1\n", False),
+        ("def emit(state, exc: BaseException):\n    if _record_interrupt(state, exc):\n        state.note = 1\n", False),
+    ],
+    ids=["hasattr-branch", "type-name-branch", "exit-code-subscript-branch", "local-flag-branch", "handler-local-flag",
+         "ternary-hasattr-impure-arm", "short-circuit", "match-type-name", "while-hasattr",
+         "hasattr-pure-value", "isinstance-exception", "is-none", "sink-argument"],
+)
+def test_r18_01_guard_identifies_ks_branches_by_data_flow(source, expect_problem):
+    """R18-01：不提 KeyboardInterrupt／SystemExit 名稱的 S 專屬分支也要被辨識為 K／S 分支（資料流），
+    本體含不純敘述就違反；每個對照樣本只違反資料流辨識，不違反其他規則。"""
+    problems, sites = _ks_branch_problems(source)
+    assert bool(problems) is expect_problem, (problems, sites)
+    if expect_problem:
+        assert sites >= 1
+        # 單點停用資料流辨識時（只剩型別名稱），同一份樣本不再被抓到。
+        assert _ks_branch_problems(source, dataflow=False)[0] == []
+
+
+def test_r18_01_value_function_registry_matches_the_product_ast():
+    """R18-01：登錄的值函式必須存在於產品，且沒有狀態寫入；登錄的產品型別必須是 Exception 子類；sink 必須存在。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for name, reason in {**_KS_VALUE_FUNCTIONS, **_KS_SINKS}.items():
+        assert name in functions and reason.strip(), name
+    for name in _KS_VALUE_FUNCTIONS:
+        assert _ks_value_function_problems(functions[name], _KS_VALUE_FUNCTIONS) == [], name
+    for name in _KS_ORDINARY_TYPES:
+        assert issubclass(getattr(ab_runner, name), Exception), name
+    # 值函式若出現狀態寫入，就不再被登錄豁免。
+    impure = ast.parse("def f(exc):\n    state.x = 1\n    return 1\n").body[0]
+    assert _ks_value_function_problems(impure, {"f": ""})
 
 
 def test_r17_a31_no_window_registry_matches_the_handler_shape():
@@ -16517,6 +16896,18 @@ def _r17_v1_emit_exception_pre_emit_lines():
 @_settrace_only
 @pytest.mark.parametrize("second", ["K", "S"])
 def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path, monkeypatch, second):
+    _r17_v1_result_reduce_cells(tmp_path, monkeypatch, "K", second)
+
+
+@_settrace_only
+@pytest.mark.parametrize("second", ["K", "S"])
+def test_r18_01_result_reduce_emit_interrupted_with_s_first_never_leaves_pass_report(tmp_path, monkeypatch, second):
+    """R18-01（審查者 M2）：同 R17-V1，但第一個中斷是 S。fallback 重放前的補記不得只對 K 生效；
+    重拋第一個 S（code 12），且若有報告，verdict 不是 PASS，events 含 S 的 exception 或 exception_backfill 事件。"""
+    _r17_v1_result_reduce_cells(tmp_path, monkeypatch, "S", second)
+
+
+def _r17_v1_result_reduce_cells(tmp_path, monkeypatch, first_kind, second):
     """R17-V1：全 PASS 情境，第一個 K 讓 result_reduce handler 接住，第二個中斷打在 `_emit_exception` 的 emit
     完成之前（含 `event = state.journal.emit(` 與其續行）時，fallback 重放前必須補記 K：重拋第一個 K，
     且若有報告，verdict 不是 PASS，events 含 K 的 exception 或 exception_backfill 事件。"""
@@ -16530,8 +16921,8 @@ def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path
     first, last = handler["try"]
     key_k = next(key for key in record.keys if key[0] == handler["qualname"] and first <= key[1] <= last)
     (tmp_path / "window").mkdir()
-    scan, _found = _hscan_run(tmp_path / "window", monkeypatch, "all-pass", handler, key_k, record=record)
-    assert scan.phase != "before", "第一個 K 未被 result_reduce handler 接住"
+    scan, _found = _hscan_run(tmp_path / "window", monkeypatch, "all-pass", handler, key_k, record=record, first=first_kind)
+    assert scan.phase != "before", "第一個中斷未被 result_reduce handler 接住"
     targets = []
     for key in scan.window_keys:
         if key[0] == name and key[1] in wanted and key[:2] not in [item[:2] for item in targets]:
@@ -16539,6 +16930,7 @@ def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path
     covered = {key[1] for key in targets}
     assert emit.lineno in covered and len(covered) >= 2, (covered, sorted(wanted))
     s_exc = SystemExit(11) if second == "S" else KeyboardInterrupt("second K")
+    first_type = SystemExit if first_kind == "S" else KeyboardInterrupt
     for number, key_s in enumerate(targets):
         seen = {}
 
@@ -16550,14 +16942,17 @@ def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path
         cell = tmp_path / f"cell{number}"
         cell.mkdir()
         scan, found = _hscan_run(cell, monkeypatch, "all-pass", handler, key_k, key_s=(key_s[0], key_s[1]),
-                                 record=record, before_judge=judge, s_exc=s_exc)
+                                 record=record, before_judge=judge, s_exc=s_exc, first=first_kind)
         assert scan.injected_s, key_s
         assert found == [], (key_s, found)
-        assert isinstance(seen["raised"], KeyboardInterrupt) and str(seen["raised"]) == "handler scan K", (key_s, seen)
+        expected_first, _default = _hscan_first_exception(first_kind)
+        assert type(seen["raised"]) is first_type and (
+            str(seen["raised"]) == str(expected_first) and getattr(seen["raised"], "code", None)
+            == getattr(expected_first, "code", None)), (key_s, seen)
         report = seen["report"]
         if report is not None:
             assert report["verdict"] != "PASS", key_s
-            assert any(event.get("exception_type") == "KeyboardInterrupt"
+            assert any(event.get("exception_type") == first_type.__name__
                        and event.get("kind") in {"exception", "exception_backfill"}
                        for event in report["events"]), key_s
 
