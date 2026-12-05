@@ -1,6 +1,6 @@
 # r2f2d6 h4a3 情況表對照（h4b／h4c 待交付）
 
-**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 的現有 hook 位於靜置未滿分支，發出時尚未呼叫分類器；因此只能證明已觀察該批 snapshot，不能證明已分類。逐批分類完成且尚未提交的事件證據仍缺；Q override 為 55,555,555 ns。
+**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 的批次 hook 自 h4c6b 起在靜置未滿分支先做一次純分類（只在 test-fakes hook 安裝時執行，不寫 evidence、不觸發 decision／evaluated hook），於「該批分類完成、尚未提交」時發出，三子例逐批斷言已分類出候選且仍 running；Q override 為 55,555,555 ns。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
@@ -84,9 +84,9 @@
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；產品 Q 採用後續印配對通過：`h4c5-logs/focused-bc22_daily_row_124.log`；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
 | 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；產品 Q−1 續印、第二批 Q 採用：`h4c5-logs/focused-bc22_daily_row_124.log`；新節點尚未登記 L1 |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；產品 Q 重設配對通過：`h4c5-logs/focused-bc22_daily_row_144.log`；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
-| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、150 ms 分別加入 L1、L2、L1 完整行；150 ms 在 deadline 當下注入後才結算；各批分類後釋放 evaluator，下一批分類事件時尚未終結，但前批處理完畢仍未證明；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
-| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01 ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
-| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
+| 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、150 ms 分別加入 L1、L2、L1 完整行；150 ms 在 deadline 當下注入後才結算；每批 hook 於該批純分類完成、尚未提交時發出，斷言 classified=true（已有候選）且 status=running；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行）；h4c6b 分類後 hook：`h4c6b-logs/c-row169-green.log` |
+| 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01（含 h4c6b 分類後 hook）；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
+| 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行）；h4c6b 分類後 hook：`h4c6b-logs/c-row169-green.log` |
 
 
 ## h4b 預定子例
@@ -209,8 +209,8 @@
 
 | 項目 | 目前證據與具體缺口 | 尚未完成原因 |
 |---|---|---|
-| generation／revision／epoch／profile／human／發布狀態／期限 | `crates/sw-core/src/uart_bridge.rs` 的 `wait_for_snapshot_until_from_inner` 採用前已比較部分欄位；`op_runner.rs` 的 evaluator 另檢查 epoch 與 prompt revision。逐欄變更與舊判定失效的紅燈測試尚未建立，發布在途狀態也沒有完整驗證。 | reader 在 `publish_raw_rx_inner` 先記錄 raw 活動，WAL 後才發布 RX 視窗；只比較當下 snapshot 與活動世代，尚不能證明 raw 活動後、發布前跨過 Q 的交錯安全。未釐清完整發布生命週期前不可宣稱修復。 |
-| 列 169 三個子例 | `line_quiet_batch_hook` 位於 `now < due` 分支，`matches(&snapshot)` 在該分支之後；既有 `bc22_daily_row_169_ri`、`_rs`、`_rt` 等到的是觀察事件而非分類完成。 | evaluator 在 `op_runner.rs` 還可能呼叫 `remember_prompt_evidence`，不能單為產生 hook 而提前執行並假定無副作用；需要先建立可測的分類與提交界線。 |
+| generation／revision／epoch／profile／human／發布狀態／期限 | **h4c6b 已交付**，見下方「h4c6b：採用前重驗逐欄與發布在途」。 | — |
+| 列 169 三個子例 | **h4c6b 已交付**，見下方「h4c6b：列 169 批次 hook」。 | — |
 | 控制事件與 §5.3 Service／RPC 五點 | `command_exec.rs::bc22_quiet_row_216` 使用 ActorRig；該測試不證明真 Service／RPC 的 submit、list、cancel、stop、發布、META／WAL 或排除路徑。 | 尚未建立控制事件與逐點接線的 Service／RPC 測試；列 217 已證明中間候選 META 與 RX snapshot 範圍，但不取代後續 Service／RPC 接線。 |
 | 產品預設與排除路徑 | 既有排除測試保留；第 1 輪 `h4c6-logs/precommit-sw-core.log` 的 `bc22_h4_excluded_self_test_does_not_wait_for_q` 失敗，起點對照通過。 | 單次結果不足以確定原因；本輪尚未取得逐路徑 Service／RPC 證據或該失敗的根因。 |
 
@@ -241,6 +241,43 @@
 | 排除路徑 | 已有 ActorRig 排除測試，但缺真 Service／RPC 分類入口及完整排除清單的接線證據；self-test 曾失敗尚未歸因。 |
 
 human 輸入、detach、release、stop 四種控制事件均尚未取得靜置等待期間經真 Service／RPC 路徑完成的獨立證據；現階段不得宣稱非阻塞。
+
+### h4c6b：採用前重驗逐欄與發布在途
+
+規則（每條一句、可測）：
+
+1. 決策（分類命中）之後、採用之前，generation、revision、epoch、profile、human、raw 發布狀態、期限任一改變，舊判定不提交、不寫 META、不學 evidence，之後照新狀態重新判定。
+2. prompt evidence 只在採用重驗通過的同一臨界區寫入；evaluator 為純分類，判定只帶「提議學習的字面」。
+3. 已讀到非空 raw RX、尚未完成視窗發布時（含遮罩暫緩），line 靜置等待已有候選也不以舊快照採用；該筆發布在同一視窗鎖內結清在途並以發布時間重新武裝 Q。一般阻塞中的 read 不算在途。
+4. 未滿 Q 的批次 hook 在該批純分類完成、尚未提交時發出；這次分類只在 test-fakes hook 安裝時存在，不寫 evidence、不觸發 decision／evaluated hook。
+
+逐欄向量（共用）：沿用列 045，regex=RB、READY 後 E=P、先 RX=`\r\n`；TX=`cd /new\n`，RX=`root@new:/# cd /new\r\nroot@new:/# `；產品 Q＝55,555,555 ns、timeout 2.0 s（D＝start＋2 s）。滿 Q 時 decision hook 停在「分類命中、尚未採用」，此時只改下表一欄；P'＝`root@new:/# `。正常採用會把 E 由 P 學成 P'，故「不學 evidence」有鑑別力。單欄變更以 test-fakes 輔助達成；產品的 epoch 接管與 profile 切換都會同時推進 revision（既有 `i294_r1_prompt_evidence_barrier`、`i294_r3_*`、列 135 以真實轉換涵蓋），本表只證明各欄本身也被重驗。
+
+| 欄位 | 只改的狀態 | 重新判定（事件） | 精確出口 | 修前紅點（`2c615dc7` 產品＋最終測試） | nodeid |
+|---|---|---|---|---|---|
+| generation | `bump_line_activity_generation_only_for_test`：活動世代＋1；時間、revision、epoch、在途不變 | 重新分類命中 → `Committed{start+Q}` | done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P'、零救援、READY；META mutual_echo（heuristic=false、boundary_proven=true、reasons=[]、partial=false），anchor=start、decision=start+Q、`rx_activity_generation`＝變更後世代 | 提交面為 regression（既有 generation 重驗已使舊判定重新分類）；紅：重新分類時 E 已被舊判定學成 P' | `cargo:sw-core::command_exec::bc22_h4c6_revalidate_generation` |
+| revision | `bump_rx_revision_only_for_test`：視窗 revision＋1 | 同 generation | 同 generation | 提交面 regression；紅：E 已學成 P' | `...::bc22_h4c6_revalidate_revision` |
+| epoch | `set_watermark_epoch_only_for_test`：watermark epoch＋1；revision、序號、evidence、active RX 不變 | 完成身分不符 → 重新分類無候選 `NoCandidate{start+Q}`；D 時 `DeadlineClassified{D}` | error、stdout=P'、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY、META 0（身分失效不寫 deadline META；U 保留未採用尾端，同列 207 形式） | **紅（提交面）**：舊判定被直接採用、未重新分類（等待重新分類逾時）；產品修正新增 watermark 重驗 | `...::bc22_h4c6_revalidate_epoch` |
+| profile | `bump_prompt_revision_only_for_test`：prompt revision＋1；regex、視窗 revision、evidence 不變 | 同 epoch | 同 epoch | 提交面 regression（既有 prompt revision 重驗）；紅：E 已學成 P' | `...::bc22_h4c6_revalidate_profile` |
+| human | `begin_human_submit`：human_in_flight 0→1（未開始 submit） | human 在途且尾端 P'≠E=P，不得沿原尾端完成 → `NoCandidate{start+Q}`；D 時 U | 同 epoch | 提交面 regression（既有 human_in_flight 重驗）；紅：E 已學成 P' | `...::bc22_h4c6_revalidate_human` |
+| 發布狀態 | `begin_raw_publication_only_for_test`：raw 在途 0→1；世代、時間、視窗不變 | `PublicationPending{start+Q}`（running、META 0、E=P）；釋放後 `Committed{start+Q}` | 同 generation（META 世代不變） | **紅（提交面）**：以舊快照 `Committed{start+Q}`，無 PublicationPending | `...::bc22_h4c6_revalidate_publication` |
+| 期限 | FakeClock 推到 D | 不再分類 → `DeadlineClassified{D}` | error、stdout=`""`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；META mutual_echo（reasons=[quiet_not_reached]、partial=true），decision=D | 提交面 regression（既有期限重驗）；紅：期限出口後 E 被未採用判定改成 P' | `...::bc22_h4c6_revalidate_deadline` |
+
+發布在途專測：
+
+| 刺激與時機 | 精確預期 | 修前紅點 | nodeid |
+|---|---|---|---|
+| RI、E=P、TX=`printf X\n`；RX1=`printf X\r\nX\r\nroot@t:/# ` 已發布（已有可提交候選）；RX2=L1＋n 已讀、已寫 WAL、卡在視窗發布前（`before_watermark` hook）；推到 Q、再推到 2Q | Q、2Q 各一個 `PublicationPending`，running、META 0、在途筆數 1；放行後 `Armed{2Q, 3Q}`、在途 0，Q−1 ns `Deferred`、Q `Committed{3Q}`；done、stdout=`X\n[   12.3] eth0: link up`、partial=true、error_code=null、recovery_action=null、E=P→P、零救援、READY；META 1 筆：anchor=2Q、decision=3Q、middle、completed、世代＝最終世代 | **紅**：Q 時以舊快照 `Committed{Q}` | `...::bc22_h4c6_publication_inflight_rearms_after_publish` |
+
+#### h4c6b：列 169 批次 hook
+
+`line_quiet_batch_hook` 型別改為（是否有候選, 快照）。未滿 Q 分支在 hook 已安裝時先以 `matches` 做一次純分類，再呼叫 hook、繼續等待；`matches` 自 h4c6b 起無副作用（evidence 移到採用臨界區），故沒有為產生 hook 提前執行有副作用的步驟。169.01～169.03 逐批斷言 classified=true 與 running，最終出口預期不變；列 205、206、207 只改 hook 型別。
+
+#### h4c6b 證據
+
+- 紅燈：`h4c6b-logs/a-red-new-tests.log`、`a-sw-core.log`（commit A，2455 passed、8 failed＝新節點）；最終測試在修前產品重建：`red-final-tests-prefix-product.log`（8/8 紅，紅點同上表）。
+- 綠燈：`b-sw-core.log`、`c-sw-core.log`、`d-sw-core-r2.log`（皆 2463 passed、0 failed、1 ignored）、`c-row169-green.log`；`d-sw-core.log` 首次另有 `console_keystroke_echo_p99_under_10ms`（p99 12.69 ms）與 `echo_out_escaped_for_telnet`（等待 ConsoleConnected 逾時）兩個實時門檻失敗，單獨各 5／5 通過（`d-rerun-latency-telnet.log`）、整套重跑 0 失敗。
+- `command_exec` 同時 4 份 × 3 輪，最終 HEAD `10c034bc`（`final-4x3-*.log`；binary mtime 晚於來源、sha256 記於各 log 開頭）：本項 11 個節點（7 欄、發布在途、169×3）與列 216、217 共 156／156 通過；唯一表外失敗 `bc22_h4_excluded_login_does_not_wait_for_q` 4／12（`wait_state("READY")` 實時 5 s 逾時、停在 ATTACHING）。起點 `3a1d81ac` 同條件（`base-4x3-*.log`）：同節點 4／12，另 `i309_background_capture_waits_for_rx_inflight_before_finalizing`、`self_test_during_recover_stays_busy_when_wal_health_recovers` 各 1／12，屬既有。`0099ed62` 的前一次 4×3（`4x3-*.log`）另見 `self_test_during_recover_after_boot_done_is_passive`、`bc22_h4_excluded_self_test_does_not_wait_for_q`、`i309_terminal_snapshot_waits_for_rx_publication` 各 1／12（均為實時逾時或 rig 時鐘多推 10 ms），皆曾在本項修改前的 `h4c6-logs`（`4x3-*.log`、`precommit-sw-core.log`）出現，`0099ed62` 單獨連跑 20 次 20／20 通過（`singletons-x20-head.log`），最終 4×3 未再出現。4×3 期間 load 59～82／24 cores，無法排除系統飽和。
 
 ### §5.2 既有節點產品 Q 配對進度
 
