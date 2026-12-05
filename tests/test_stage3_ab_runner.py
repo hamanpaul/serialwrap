@@ -11594,7 +11594,8 @@ def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entri
             nested = [key for key in recordings[scenario].keys
                       if key[0].startswith(handler["qualname"] + ".<locals>.")]
             if all_entries:
-                candidates = candidates + nested
+                # 成本：每個候選一次完整的追蹤執行（約 2 秒）；全量模式只在全 PASS 情境納入巢狀候選（約 300 個）。
+                candidates = candidates + (nested if scenario == _HSCAN_PASS_SCENARIO else [])
             else:
                 candidates = [key for suffix, text in deferred["fixed_entries"] for key in nested
                               if key[0].endswith(suffix) and _line_text(key[1]) == text][:len(deferred["fixed_entries"])]
