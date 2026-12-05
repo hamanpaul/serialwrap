@@ -11581,8 +11581,43 @@ def _hscan_find_entry(tmp_path, monkeypatch, handler, recordings):
     return entries[0] if entries else None
 
 
+_HSCAN_PASS_SCENARIO = "all-pass"
+
+
+def _hscan_select_targets(locator, entry_number, scenario, window, *, s_per_handler=None, s_per_extra_entry=None,
+                          pass_full_window=False):
+    """第二個中斷的注入目標：第一個入口取 s_per_handler 格（None 為全視窗），其餘入口取 s_per_extra_entry 格；
+    R17-V1：pass_full_window 時，全 PASS 情境的每個入口（含非第一入口）都注入完整視窗。不變式 6 只可能在
+    磁碟上出現 PASS 的情境違反，這些入口的視窗不得抽樣。"""
+    cap = s_per_handler if entry_number == 0 or s_per_extra_entry is None else s_per_extra_entry
+    if pass_full_window and scenario == _HSCAN_PASS_SCENARIO:
+        cap = None
+    if cap is None:
+        return list(window)
+    return random.Random(f"{locator}-{entry_number}-1203").sample(window, min(cap, len(window)))
+
+
+def _hscan_parse_shard(value):
+    """SERIALWRAP_AB_FULL_HSCAN_SHARD=i/n：回傳 (i, n)；未設定為 (0, 1)；格式錯誤或超出範圍直接拒絕。"""
+    if not value:
+        return 0, 1
+    index_text, sep, count_text = value.partition("/")
+    if not sep or not index_text.isdigit() or not count_text.isdigit():
+        raise ValueError(f"分片格式必須是 i/n：{value!r}")
+    index, count = int(index_text), int(count_text)
+    if count < 1 or not 0 <= index < count:
+        raise ValueError(f"分片超出範圍：{value!r}")
+    return index, count
+
+
+def _hscan_shard_handlers(handlers, shard):
+    """以 handler 索引 `index % n == i` 分片。"""
+    index, count = shard
+    return [handler for position, handler in enumerate(handlers) if position % count == index]
+
+
 def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=False, details=None,
-           run=None, record=None, by_line=False, s_per_extra_entry=None):
+           run=None, record=None, by_line=False, s_per_extra_entry=None, pass_full_window=False):
     """雙注入掃描。details（清單）會附加每個 handler 的分母與實際注入數（A-20、A-31）。"""
     run = _hscan_run if run is None else run
     recordings = {}
@@ -11598,9 +11633,9 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=F
             continue
         coverage.append((handler["locator"], entries[0][0], len(entries[0][2])))
         for entry_number, (scenario, key_k, window) in enumerate(entries):
-            cap = s_per_handler if entry_number == 0 or s_per_extra_entry is None else s_per_extra_entry
-            targets = window if cap is None else random.Random(
-                f"{handler['locator']}-{entry_number}-1203").sample(window, min(cap, len(window)))
+            targets = _hscan_select_targets(
+                handler["locator"], entry_number, scenario, window, s_per_handler=s_per_handler,
+                s_per_extra_entry=s_per_extra_entry, pass_full_window=pass_full_window)
             entry_row = {"scenario": scenario, "key_k": key_k, "window": len(window),
                          "targets": len(targets), "injected": 0}
             row["entries"].append(entry_row)
@@ -11724,7 +11759,13 @@ def test_r12b_handler_scan_fixed_subset(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.environ.get(_SCAN_FULL_ENV) != "1", reason=f"全量掃描需設定 {_SCAN_FULL_ENV}=1")
 def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     """雙注入 handler 全量掃描所有 BaseException handler；目前 30 個都必須可涵蓋。"""
-    handlers = _baseexception_handlers()
+    all_handlers = _baseexception_handlers()
+    # R17-V1：SERIALWRAP_AB_FULL_HSCAN_SHARD=i/n 以 handler 索引 index % n == i 分片，讓多個行程並行；
+    # 分片時涵蓋斷言只對該分片的 handler 檢查。
+    shard = _hscan_parse_shard(os.environ.get("SERIALWRAP_AB_FULL_HSCAN_SHARD"))
+    handlers = _hscan_shard_handlers(all_handlers, shard)
+    # R17-V1：全 PASS 情境的每個入口都注入完整視窗（SERIALWRAP_AB_FULL_HSCAN_PASS_WINDOW=sampled 可還原為抽樣）。
+    pass_full = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_PASS_WINDOW", "full") != "sampled"
     started = time.perf_counter()
     details = []
     # 入口分母預設以「情境、行」計（每個可達入口各自記錄視窗並注入）；第一個入口注入完整視窗，其餘入口每個
@@ -11732,7 +11773,7 @@ def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     by_line = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_ENTRIES", "lines") != "keys"
     per_entry = os.environ.get("SERIALWRAP_AB_FULL_HSCAN_S_PER_ENTRY", "2")
     coverage, violations, cells = _hscan(tmp_path, monkeypatch, handlers, all_entries=True, details=details,
-                                         by_line=by_line,
+                                         by_line=by_line, pass_full_window=pass_full,
                                          s_per_extra_entry=None if per_entry == "all" else int(per_entry))
     elapsed = round(time.perf_counter() - started, 1)
     # A-20：每個 handler 的入口分母（候選數、入口數、視窗大小、實際注入數）。
@@ -11743,12 +11784,14 @@ def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
     if out:
         with open(out, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"handler_scan": True, "handlers": len(handlers), "cells": cells,
+            handle.write(json.dumps({"handler_scan": True, "shard": f"{shard[0]}/{shard[1]}", "handlers": len(handlers),
+                                     "cells": cells,
                                      "seconds": elapsed, "coverage": coverage, "denominators": denominators,
                                      "violations": violations},
                                     ensure_ascii=False, default=str) + "\n")
     uncovered = {locator for locator, scenario, _size in coverage if scenario is None}
-    assert uncovered == set(_HSCAN_UNREACHABLE)
+    shard_locators = {handler["locator"] for handler in handlers}
+    assert uncovered == set(_HSCAN_UNREACHABLE) & shard_locators
     if not _HSCAN_UNREACHABLE:
         assert len(coverage) == len(handlers)
     assert _hscan_coverage_violations(handlers, details, _HSCAN_UNREACHABLE, _HSCAN_NO_WINDOW) == []
@@ -16432,3 +16475,27 @@ def test_r17_v1_result_reduce_emit_interrupted_never_leaves_pass_report(tmp_path
             assert any(event.get("exception_type") == "KeyboardInterrupt"
                        and event.get("kind") in {"exception", "exception_backfill"}
                        for event in report["events"]), key_s
+
+
+def test_r17_v1_hscan_pass_scenario_entries_get_full_window_even_when_not_first_entry():
+    """R17-V1（假入口資料，不跑產品）：全 PASS 情境的非第一入口也得到完整視窗；其他情境的非第一入口仍只抽 2 格；
+    第一個入口維持完整視窗；關閉開關時全 PASS 的非第一入口回到抽樣。"""
+    window = [("f", number, None) for number in range(1, 21)]
+    kwargs = {"s_per_handler": None, "s_per_extra_entry": 2}
+    # 第一入口在別的情境，全 PASS 是第二個入口：必須全視窗。
+    assert _hscan_select_targets("h", 1, "all-pass", window, pass_full_window=True, **kwargs) == window
+    # 其他情境的非第一入口仍只抽 2 格。
+    assert len(_hscan_select_targets("h", 1, "dependency-g", window, pass_full_window=True, **kwargs)) == 2
+    # 第一入口維持完整視窗。
+    assert _hscan_select_targets("h", 0, "dependency-g", window, pass_full_window=True, **kwargs) == window
+    # 開關關閉：全 PASS 的非第一入口抽樣。
+    assert len(_hscan_select_targets("h", 1, "all-pass", window, pass_full_window=False, **kwargs)) == 2
+    # 分片：index % n == i，30 個 handler 分 3 片恰好涵蓋一次。
+    handlers = [{"locator": number} for number in range(30)]
+    shards = [_hscan_shard_handlers(handlers, _hscan_parse_shard(f"{index}/3")) for index in range(3)]
+    assert sorted(item["locator"] for part in shards for item in part) == list(range(30))
+    assert [item["locator"] for item in shards[1]] == list(range(1, 30, 3))
+    assert _hscan_parse_shard(None) == (0, 1)
+    for bad in ("3/3", "x", "1/0", "-1/3"):
+        with pytest.raises(ValueError):
+            _hscan_parse_shard(bad)
