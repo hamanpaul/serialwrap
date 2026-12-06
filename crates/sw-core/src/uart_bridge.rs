@@ -28,6 +28,22 @@ use crate::Mono;
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitHook = Arc<dyn Fn(&RxSnapshot) + Send + Sync>;
 
+/// line 靜置等待的測試事件；產品等待策略由 h4c 接線發出。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineQuietEvent {
+    Armed { at_ns: u64, due_ns: u64 },
+    Deferred { at_ns: u64 },
+    Committed { at_ns: u64 },
+    DeadlineClassified { at_ns: u64 },
+    NoCandidate { at_ns: u64 },
+    /// 已有可採用候選，但仍有 raw RX 已讀到、尚未發布，故不採用舊快照。
+    PublicationPending { at_ns: u64 },
+}
+
+#[cfg(feature = "test-fakes")]
+type LineQuietHook = Arc<dyn Fn(LineQuietEvent) + Send + Sync>;
+
 #[cfg(feature = "test-fakes")]
 type SnapshotWaitDecisionHook = Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>;
 #[cfg(feature = "test-fakes")]
@@ -36,6 +52,15 @@ type SnapshotWaitEnterHook = Arc<dyn Fn() + Send + Sync>;
 type SnapshotWaitDeadlineHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(feature = "test-fakes")]
 type ActorDispatchGateHook = Arc<dyn Fn(ActorDispatchGateEvent) + Send + Sync>;
+
+/// 一般 line 命令在 snapshot 線性化點實際採用的靜置觀測。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineDecisionObservation {
+    pub quiet_required_ns: u64,
+    pub quiet_anchor_mono_ns: u64,
+    pub decision_mono_ns: u64,
+    pub rx_activity_generation: u64,
+}
 
 /// actor dispatch 與 timeout 救援判讀之間的線性化事件（測試觀察）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +309,7 @@ struct RxEvent {
     end_offset: u64,
     mono_ns: Mono,
     watermark: (u64, u64),
+    wal_seq: Option<u64>,
     text: String,
 }
 
@@ -315,6 +341,9 @@ struct RxWindow {
     epoch_start: u64,
     total_bytes: u64,
     last_rx_mono: Mono,
+    /// line 完成判定用的最近 raw RX 或資料發布時間與世代。
+    line_activity_mono: Mono,
+    line_activity_generation: u64,
     watermark: (u64, u64),
     /// 最近一次重設 prompt evidence 時的絕對 RX 字元 offset。
     prompt_evidence_barrier_offset: u64,
@@ -335,10 +364,55 @@ struct RxWindow {
     rx_event_chars: usize,
     completion_capture_op_id: Option<u64>,
     completion_deadline: Option<Mono>,
+    completion_deadline_line_activity: Option<(Mono, u64)>,
     command_tx_boundary: Option<(u64, CommandTxBoundary)>,
     tx_submit_pending: bool,
     tx_submit_pending_started_at: Option<Mono>,
     completion_tx_submit_crossed_deadline: bool,
+    /// 已讀到非空 raw RX、尚未完成視窗發布的筆數（不含一般阻塞中的 read）。
+    raw_publication_pending: usize,
+}
+
+/// 一筆已讀到非空 raw RX、尚未完成視窗發布的工作（設計 r2f2d6 §2.2）。
+/// 正常發布時在同一視窗鎖內結清，使「資料進視窗」與「在途結束」對等待者原子可見；
+/// 遮罩後無內容、panic 或 reader 結束而未經發布即釋放時，由 Drop 結清並喚醒等待者。
+pub(crate) struct RawPublicationToken {
+    rx: Option<Arc<RxShared>>,
+}
+
+impl RawPublicationToken {
+    fn settle_locked(&mut self, window: &mut RxWindow) {
+        if self.rx.take().is_some() {
+            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for RawPublicationToken {
+    fn drop(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            let mut window = rx.inner.lock().unwrap_or_else(|error| error.into_inner());
+            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
+            drop(window);
+            rx.wake_all();
+        }
+    }
+}
+
+/// h4c6b 測試：模擬一筆 raw 已讀到、尚未發布的工作；drop 時視同發布結束。
+#[cfg(feature = "test-fakes")]
+pub struct RawPublicationTestGuard {
+    rx: Arc<RxShared>,
+}
+
+#[cfg(feature = "test-fakes")]
+impl Drop for RawPublicationTestGuard {
+    fn drop(&mut self) {
+        let mut window = self.rx.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
+        drop(window);
+        self.rx.wake_all();
+    }
 }
 
 #[derive(Default)]
@@ -375,6 +449,18 @@ pub(crate) struct TerminalReceiveSnapshot {
 pub type BeforeWatermarkHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 impl RxWindow {
+    fn advance_line_activity(&mut self, at: Mono) {
+        self.line_activity_mono = self.line_activity_mono.max(at);
+        self.line_activity_generation = self.line_activity_generation.saturating_add(1);
+        if self
+            .completion_deadline
+            .is_some_and(|deadline| at <= deadline)
+        {
+            self.completion_deadline_line_activity =
+                Some((self.line_activity_mono, self.line_activity_generation));
+        }
+    }
+
     fn reset_passive_evidence(&mut self) {
         self.passive_rx_seq = 0;
         self.passive_last_rx_mono = None;
@@ -487,6 +573,14 @@ pub(crate) struct PassiveTxStart {
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
     inner: Mutex<RxWindow>,
+    /// 測試台每個 RX 實例的 line 靜置覆寫；None 保留產品值，尚待 h4c 接線。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_override_ns: Mutex<Option<u64>>,
+    #[cfg(feature = "test-fakes")]
+    line_quiet_hook: Mutex<Option<LineQuietHook>>,
+    /// 測試交錯：採用檢查完成且解鎖後，發布事件之前執行。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_before_commit_event: Mutex<Option<SnapshotWaitEnterHook>>,
     actor_dispatch_gate: Arc<ActorDispatchGate>,
     changed: Condvar,
     /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
@@ -514,6 +608,9 @@ pub struct RxShared {
     before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "test-fakes")]
     after_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 測試同步：RX 已寫入共享視窗，與 raw 接收活動區分。
+    #[cfg(feature = "test-fakes")]
+    after_line_publication_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 登入 FSM 提前武裝的內容遮罩器；reader 在任何出口前套用同一遮罩。
     secret_echo: Mutex<SecretEchoWindow>,
     /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
@@ -552,6 +649,8 @@ pub struct RxShared {
     snapshot_wait_checks: AtomicU64,
     #[cfg(feature = "test-fakes")]
     snapshot_wait_end: AtomicU64,
+    #[cfg(feature = "test-fakes")]
+    command_tx_line_origin_unproven_for_test: AtomicBool,
     /// 測試交錯：命中 completion snapshot 後、waiter 收到結果前暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_match_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -564,6 +663,9 @@ pub struct RxShared {
     /// 測試同步：在明確暴露 predicate 命中／未命中後，允許測試推進注入時鐘。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_decision_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
+    /// 測試同步：未滿 Q 時一批發布資料已完成純分類、尚未提交。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_batch_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -820,6 +922,42 @@ impl RxShared {
         Self::new_with_actor_dispatch_gate(max_chars, created_mono, ActorDispatchGate::new())
     }
 
+    /// 僅保存測試台選擇；不改變目前產品的完成判定。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_override_for_test(&self, value: Option<u64>) {
+        *self.line_quiet_override_ns.lock().unwrap() = value;
+    }
+
+    /// 供測試台與後續 line 等待策略讀取每實例的覆寫值。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_quiet_override_for_test(&self) -> Option<u64> {
+        *self.line_quiet_override_ns.lock().unwrap()
+    }
+
+    /// 設定一次性 RX 視窗發布完成事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_after_line_publication_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.after_line_publication_hook.lock().unwrap() = hook;
+    }
+
+    /// 設定單一 session 的靜置測試事件觀察者。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_hook_for_test(&self, hook: Option<LineQuietHook>) {
+        *self.line_quiet_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_before_commit_event_for_test(&self, hook: Option<SnapshotWaitEnterHook>) {
+        *self.line_quiet_before_commit_event.lock().unwrap() = hook;
+    }
+
+    /// 供後續產品靜置等待策略在各決策點發送測試事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn emit_line_quiet_event_for_test(&self, event: LineQuietEvent) {
+        let hook = self.line_quiet_hook.lock().unwrap().clone();
+        if let Some(hook) = hook { hook(event); }
+    }
+
     /// 建立同一 session 的新 epoch RX；actor dispatch 與 timeout 決策沿用 session gate。
     pub fn new_with_actor_dispatch_gate(
         max_chars: usize,
@@ -832,6 +970,12 @@ impl RxShared {
                 last_rx_mono: created_mono,
                 ..RxWindow::default()
             }),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_override_ns: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_before_commit_event: Mutex::new(None),
             actor_dispatch_gate: actor_dispatch_gate.clone(),
             changed: Condvar::new(),
             reader_gate: Mutex::new(RxReaderGate::default()),
@@ -853,6 +997,8 @@ impl RxShared {
             before_terminal_snapshot_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             after_terminal_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            after_line_publication_hook: Mutex::new(None),
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
@@ -877,6 +1023,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             snapshot_wait_end: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
+            command_tx_line_origin_unproven_for_test: AtomicBool::new(false),
+            #[cfg(feature = "test-fakes")]
             snapshot_wait_match_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_enter_hook: Mutex::new(None),
@@ -884,6 +1032,8 @@ impl RxShared {
             snapshot_wait_evaluated_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_decision_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_batch_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -2002,6 +2152,13 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner()) = hook;
     }
 
+    /// 未滿 Q 的每一批：該批已完成純分類（hook 第一個參數為是否有候選）、尚未提交時呼叫。
+    /// 分類只在 hook 安裝時執行，不觸發 decision／evaluated hook、不寫 evidence；產品未滿 Q 不分類。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_batch_hook_for_test(&self, hook: Option<SnapshotWaitDecisionHook>) {
+        *self.line_quiet_batch_hook.lock().unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn set_snapshot_wait_accepted_hook_for_test(
         &self,
@@ -3091,7 +3248,7 @@ impl RxShared {
     }
 
     pub fn append(&self, data: &[u8], now: Mono, epoch: u64, rx_seq: u64) {
-        self.append_with_time(data, data, data.len(), || now, epoch, rx_seq, true, None);
+        self.append_with_time(data, data, data.len(), || now, epoch, rx_seq, true, None, || now, None);
     }
 
     /// 使用同一 monotonic clock 在 RX 視窗鎖內記錄追加時間與 watermark。
@@ -3102,7 +3259,7 @@ impl RxShared {
         epoch: u64,
         rx_seq: u64,
     ) {
-        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, true, None);
+        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, true, None, || clock.mono_ns(), None);
     }
 
     /// Reader 已於 WAL append 前記錄原始 RX 時，追加一般視窗但不覆寫被動觀測時間。
@@ -3113,10 +3270,12 @@ impl RxShared {
         epoch: u64,
         rx_seq: u64,
     ) {
-        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, false, None);
+        self.append_with_time(data, data, data.len(), || clock.mono_ns(), epoch, rx_seq, false, None, || clock.mono_ns(), None);
     }
 
     /// reader 已記錄原始活動並完成遮罩後，將可發布位元組與登入視窗位元組線性化追加。
+    /// `publication` 為該筆 raw 的發布在途 token，於同一視窗鎖內結清。
+    #[allow(clippy::too_many_arguments)]
     fn append_sanitized_after_passive_observation(
         &self,
         data: &[u8],
@@ -3125,6 +3284,8 @@ impl RxShared {
         epoch: u64,
         rx_seq: u64,
         wal_seq: Option<u64>,
+        clock: &dyn Clock,
+        publication: Option<&mut RawPublicationToken>,
     ) {
         self.append_with_time(
             data,
@@ -3135,24 +3296,114 @@ impl RxShared {
             rx_seq,
             false,
             wal_seq,
+            || clock.mono_ns(),
+            publication,
         );
     }
 
     /// raw RX 活動統計保留原始 byte 數與到達時間，即使 secret 前綴仍在 matcher 暫存中。
-    fn record_rx_activity(&self, count: usize, now: Mono) {
+    /// 非空 raw 同時登記一筆發布在途，回傳的 token 須在該筆視窗發布時結清。
+    fn record_rx_activity(self: &Arc<Self>, count: usize, now: Mono) -> Option<RawPublicationToken> {
         if count == 0 {
-            return;
+            return None;
         }
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.total_bytes = window.total_bytes.saturating_add(count as u64);
         window.last_rx_mono = now;
+        window.advance_line_activity(now);
+        window.raw_publication_pending = window.raw_publication_pending.saturating_add(1);
         window.prune_rate(now);
         window.rate.push_back((now, count as u64));
         window.cap_rate();
         drop(window);
         self.wake_all();
+        Some(RawPublicationToken { rx: Some(Arc::clone(self)) })
     }
 
+    pub(crate) fn line_activity_generation(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner()).line_activity_generation
+    }
+
+    /// 測試使用同一個 RX 活動世代，驗證決策記錄未引用過期快照。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_activity_generation_for_test(&self) -> u64 {
+        self.line_activity_generation()
+    }
+
+    /// h4c6b 採用前重驗：只推進 raw 活動世代；視窗 revision、活動時間、epoch、發布狀態皆不變。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_line_activity_generation_only_for_test(&self) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.line_activity_generation = window.line_activity_generation.saturating_add(1);
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只推進視窗 revision；文字、活動世代、epoch 與 evidence 皆不變。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_rx_revision_only_for_test(&self) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.revision = window.revision.saturating_add(1);
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只改視窗 watermark 的 epoch；revision、序號、evidence 與 active RX 皆不變。
+    /// 產品的 epoch 接管必同時推進 revision，此單欄狀態只用於證明 epoch 本身也被重驗。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_watermark_epoch_only_for_test(&self, epoch: u64) {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.watermark.0 = epoch;
+        drop(window);
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只推進 profile（prompt）revision；regex、視窗 revision 與 evidence 皆不變。
+    /// 產品切換 profile 必同時推進視窗 revision，此單欄狀態只用於證明 profile revision 本身也被重驗。
+    #[cfg(feature = "test-fakes")]
+    pub fn bump_prompt_revision_only_for_test(&self) {
+        let mut state = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.prompt_revision = state.prompt_revision.saturating_add(1);
+        drop(state);
+        self.actor_dispatch_gate.changed.notify_all();
+        self.wake_all();
+    }
+
+    /// h4c6b 採用前重驗：只登記一筆 human 在途（gate 狀態）；視窗 revision、活動世代、epoch 與發布狀態皆不變。
+    /// 產品登記 human 在途必同時推進視窗 revision，此單欄狀態只用於證明 human 狀態本身也被重驗。
+    /// 回傳的 guard 釋放時走產品的 human 在途結束路徑。
+    #[cfg(feature = "test-fakes")]
+    pub fn begin_human_in_flight_only_for_test(self: &Arc<Self>) -> HumanInFlightGuard {
+        self.actor_dispatch_gate.note_human_in_flight(1);
+        self.wake_all();
+        self.new_human_in_flight_guard(false)
+    }
+
+    /// h4c6b 採用前重驗：建立一筆「raw 已讀到、尚未發布」的在途狀態；不改活動世代、時間與視窗。
+    /// 回傳的 guard 釋放時視同該筆發布結束（無可見內容）。
+    #[cfg(feature = "test-fakes")]
+    pub fn begin_raw_publication_only_for_test(self: &Arc<Self>) -> RawPublicationTestGuard {
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.raw_publication_pending = window.raw_publication_pending.saturating_add(1);
+        drop(window);
+        self.wake_all();
+        RawPublicationTestGuard { rx: Arc::clone(self) }
+    }
+
+    /// 測試讀取目前「raw 已讀到、尚未發布」的筆數。
+    #[cfg(feature = "test-fakes")]
+    pub fn raw_publication_pending_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .raw_publication_pending
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_with_time(
         &self,
         data: &[u8],
@@ -3163,6 +3414,8 @@ impl RxShared {
         rx_seq: u64,
         record_passive_rx: bool,
         wal_seq: Option<u64>,
+        publication_time: impl FnOnce() -> Mono,
+        publication: Option<&mut RawPublicationToken>,
     ) {
         let mut human = self
             .actor_dispatch_gate
@@ -3183,6 +3436,14 @@ impl RxShared {
             human.active_rx_epoch = Some(epoch);
         }
         let now = event_time();
+        if !data.is_empty() || !window_data.is_empty() {
+            let published_at = publication_time();
+            window.advance_line_activity(published_at);
+        }
+        // 新資料與在途結清在同一視窗鎖內可見，等待者不會看到「已進視窗但仍在途」或反之。
+        if let Some(publication) = publication {
+            publication.settle_locked(&mut window);
+        }
         if raw_activity_count > 0 {
             window.total_bytes = window.total_bytes.saturating_add(raw_activity_count as u64);
             window.last_rx_mono = now;
@@ -3221,6 +3482,7 @@ impl RxShared {
                     end_offset,
                     mono_ns: now,
                     watermark,
+                    wal_seq,
                     text: decoded,
                 });
             }
@@ -3230,6 +3492,10 @@ impl RxShared {
         }
         drop(window);
         drop(human);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = self.after_line_publication_hook.lock().unwrap().take() {
+            hook();
+        }
         if !data.is_empty() {
             let capture = self
                 .capture
@@ -3328,45 +3594,6 @@ impl RxShared {
         }
     }
 
-    /// 只把與同一 snapshot／profile revision 一致的完整 echo 前綴寫回 epoch 證據。
-    pub(crate) fn remember_prompt_evidence(
-        self: &Arc<Self>,
-        literal: String,
-        window_revision: u64,
-        watermark: (u64, u64),
-        prompt_revision: u64,
-    ) {
-        if !prompt_evidence_literal_is_identifiable(&literal) {
-            return;
-        }
-        let state = self
-            .actor_dispatch_gate
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if state.prompt_revision != prompt_revision
-            || state
-                .active_rx
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some_and(|active| !std::ptr::eq(Arc::as_ptr(&active), Arc::as_ptr(self)))
-        {
-            return;
-        }
-        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if window.revision != window_revision
-            || window.watermark != watermark
-            || literal.is_empty()
-        {
-            return;
-        }
-        window.prompt_evidence = Some(PromptEvidence {
-            literal,
-            watermark,
-            prompt_revision,
-        });
-    }
-
     pub fn snapshot_len(&self) -> u64 {
         let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window
@@ -3423,6 +3650,23 @@ impl RxShared {
             .prompt_evidence
             .as_ref()
             .map(|evidence| evidence.literal.clone())
+    }
+
+    /// 測試專用：建立明示人工 evidence，不宣稱其來自 READY probe。
+    #[cfg(feature = "test-fakes")]
+    pub fn inject_prompt_evidence_for_test(&self, literal: &str) {
+        assert!(prompt_evidence_literal_is_identifiable(literal));
+        let state = self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.prompt_evidence = Some(PromptEvidence {
+            literal: literal.to_string(),
+            watermark: window.watermark,
+            prompt_revision: state.prompt_revision,
+        });
+        window.revision = window.revision.saturating_add(1);
+        drop(window);
+        drop(state);
+        self.wake_all();
     }
 
     #[cfg(feature = "test-fakes")]
@@ -3521,9 +3765,19 @@ impl RxShared {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
+            let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
             });
+            #[cfg(feature = "test-fakes")]
+            if self
+                .command_tx_line_origin_unproven_for_test
+                .load(Ordering::Acquire)
+            {
+                if let Some(boundary) = boundary.as_mut() {
+                    boundary.line_prefix_before_from = None;
+                    boundary.line_prefix_fresh_for_evidence = false;
+                }
+            }
             window.tx_submit_pending = true;
             window.tx_submit_pending_started_at = Some(clock.mono_ns());
             drop(window);
@@ -3556,6 +3810,9 @@ impl RxShared {
                     if !command_boundary_recorded {
                         window.command_tx_boundary = Some((op_id, boundary));
                         boundary_recorded = true;
+                        #[cfg(feature = "test-fakes")]
+                        self.command_tx_line_origin_unproven_for_test
+                            .store(false, Ordering::Release);
                     }
                 }
                 match (human_payload, &step) {
@@ -3663,6 +3920,12 @@ impl RxShared {
             .map(|(_, boundary)| boundary.clone())
     }
 
+    #[cfg(feature = "test-fakes")]
+    pub fn set_command_tx_line_origin_unproven_for_test(&self) {
+        self.command_tx_line_origin_unproven_for_test
+            .store(true, Ordering::Release);
+    }
+
     pub(crate) fn begin_command_completion_observation(&self, op_id: u64) {
         let mut human = self
             .actor_dispatch_gate
@@ -3675,6 +3938,7 @@ impl RxShared {
         window.clear_rx_events();
         window.completion_capture_op_id = Some(op_id);
         window.completion_deadline = None;
+        window.completion_deadline_line_activity = None;
         window.completion_tx_submit_crossed_deadline = false;
     }
 
@@ -3684,6 +3948,8 @@ impl RxShared {
             return;
         }
         window.completion_deadline = Some(deadline);
+        window.completion_deadline_line_activity =
+            Some((window.line_activity_mono, window.line_activity_generation));
         window.completion_tx_submit_crossed_deadline = false;
         window.rx_events.retain(|event| event.mono_ns <= deadline);
         window.rx_event_chars = window
@@ -3707,6 +3973,7 @@ impl RxShared {
         if window.completion_capture_op_id == Some(op_id) {
             window.completion_capture_op_id = None;
             window.completion_deadline = None;
+            window.completion_deadline_line_activity = None;
             window.completion_tx_submit_crossed_deadline = false;
             window.clear_rx_events();
         }
@@ -3968,7 +4235,44 @@ impl RxShared {
         human_tx_before: HumanTxState,
         watermark_before: (u64, u64),
         clock: &dyn Clock,
+        matches: impl FnMut(&RxSnapshot) -> Option<T>,
+    ) -> SnapshotWaitResult<T> {
+        self.wait_for_snapshot_until_from_inner(
+            from, deadline, human_tx_before, watermark_before, clock, None, matches, no_prompt_evidence,
+        )
+    }
+
+    /// agent 命令完成等待：`quiet` 為一般 line 命令的靜置邊界（以完整 TX 後的時間及後續 RX／發布時間
+    /// 計算），其餘入口為 `None`。`matches` 只做純分類；`evidence_of` 取出該判定提議學習的 prompt
+    /// 字面，只在採用重驗通過的同一臨界區內寫入，失效判定不學 evidence。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wait_for_command_snapshot_until_from<T>(
+        &self,
+        from: u64,
+        deadline: Mono,
+        human_tx_before: HumanTxState,
+        watermark_before: (u64, u64),
+        clock: &dyn Clock,
+        quiet: Option<(u64, u64, u64)>,
+        matches: impl FnMut(&RxSnapshot) -> Option<T>,
+        evidence_of: impl Fn(&T) -> Option<&str>,
+    ) -> SnapshotWaitResult<T> {
+        self.wait_for_snapshot_until_from_inner(
+            from, deadline, human_tx_before, watermark_before, clock, quiet, matches, evidence_of,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_snapshot_until_from_inner<T>(
+        &self,
+        from: u64,
+        deadline: Mono,
+        human_tx_before: HumanTxState,
+        watermark_before: (u64, u64),
+        clock: &dyn Clock,
+        quiet: Option<(u64, u64, u64)>,
         mut matches: impl FnMut(&RxSnapshot) -> Option<T>,
+        evidence_of: impl Fn(&T) -> Option<&str>,
     ) -> SnapshotWaitResult<T> {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
@@ -3980,6 +4284,16 @@ impl RxShared {
             hook();
         }
 
+        #[cfg(feature = "test-fakes")]
+        let mut armed_due = None;
+        #[cfg(feature = "test-fakes")]
+        let mut deferred_at = None;
+        #[cfg(feature = "test-fakes")]
+        let mut no_candidate_revision = None;
+        #[cfg(feature = "test-fakes")]
+        let mut observed_batch = None;
+        #[cfg(feature = "test-fakes")]
+        let mut publication_pending_at = None;
         loop {
             let human = self
                 .actor_dispatch_gate
@@ -3992,6 +4306,57 @@ impl RxShared {
                 drop(window);
                 drop(human);
                 break;
+            }
+            if let Some((quiet_ns, tx_at, initial_generation)) = quiet {
+                let now = clock.mono_ns();
+                let activity = tx_at.max(window.line_activity_mono);
+                let due = activity.saturating_add(quiet_ns);
+                #[cfg(feature = "test-fakes")]
+                if quiet_ns != 0
+                    && window.line_activity_generation != initial_generation
+                    && armed_due != Some(due)
+                {
+                    armed_due = Some(due);
+                    drop(window);
+                    drop(human);
+                    self.emit_line_quiet_event_for_test(LineQuietEvent::Armed { at_ns: activity, due_ns: due });
+                    continue;
+                }
+                #[cfg(not(feature = "test-fakes"))]
+                let _ = initial_generation;
+                if quiet_ns != 0 && now < due {
+                    #[cfg(feature = "test-fakes")]
+                    if observed_batch != Some((window.revision, window.line_activity_generation)) {
+                        let hook = self.line_quiet_batch_hook.lock()
+                            .unwrap_or_else(|error| error.into_inner()).take();
+                        if let Some(hook) = hook {
+                            observed_batch = Some((window.revision, window.line_activity_generation));
+                            let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex.clone());
+                            drop(window);
+                            drop(human);
+                            // 該批分類完成、尚未提交：matches 為純分類（evidence 只在採用時寫入），
+                            // 未滿 Q 不得提交，故分類結果只交給測試觀察。
+                            let classified = matches(&snapshot).is_some();
+                            hook(classified, &snapshot);
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "test-fakes")]
+                    if armed_due.is_some() && now > activity && deferred_at != Some(now) {
+                        deferred_at = Some(now);
+                        drop(window);
+                        drop(human);
+                        self.emit_line_quiet_event_for_test(LineQuietEvent::Deferred { at_ns: now });
+                        continue;
+                    }
+                    let wait_for = Duration::from_nanos(deadline.min(due).saturating_sub(now))
+                        .min(RX_WAIT_CLOCK_SLICE);
+                    drop(human);
+                    let (next, _) = self.changed.wait_timeout(window, wait_for)
+                        .unwrap_or_else(|error| error.into_inner());
+                    drop(next);
+                    continue;
+                }
             }
             if window.tx_submit_pending {
                 let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
@@ -4006,12 +4371,17 @@ impl RxShared {
             }
             let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex);
             let revision = window.revision;
+            let line_activity_generation = window.line_activity_generation;
             drop(window);
             drop(human);
 
             let value = matches(&snapshot);
             #[cfg(feature = "test-fakes")]
             {
+                // 判定已提議學習 evidence、尚未重驗與採用；測試可在此改變狀態以驗證提議不被復活。
+                if value.as_ref().is_some_and(|value| evidence_of(value).is_some()) {
+                    self.prompt_evidence_before_write_hook_for_test(&snapshot);
+                }
                 let decision_hook = self
                     .snapshot_wait_decision_hook
                     .lock()
@@ -4048,14 +4418,17 @@ impl RxShared {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if clock.mono_ns() >= deadline {
                 drop(window);
                 drop(human);
                 break;
             }
+            // 採用前重驗（設計 r2f2d6 §2.2）：revision、raw generation、epoch、profile、active RX、human。
             let stale_snapshot = window.revision != revision
+                || (quiet.is_some() && window.line_activity_generation != line_activity_generation)
                 || window.revision != snapshot.revision
+                || window.watermark != snapshot.watermark
                 || human.prompt_revision != snapshot.prompt_revision
                 || human
                     .active_rx
@@ -4071,6 +4444,32 @@ impl RxShared {
                 drop(human);
                 continue;
             }
+            // 發布狀態：仍有已讀到、尚未發布的 raw 時，不得以尚未涵蓋它的舊快照採用；
+            // 該筆發布時會推進活動世代並以發布時間重新武裝靜置。
+            if value.is_some() && quiet.is_some() && window.raw_publication_pending > 0 {
+                #[cfg(feature = "test-fakes")]
+                {
+                    let now = clock.mono_ns();
+                    if publication_pending_at != Some(now) {
+                        publication_pending_at = Some(now);
+                        drop(window);
+                        drop(human);
+                        self.emit_line_quiet_event_for_test(LineQuietEvent::PublicationPending {
+                            at_ns: now,
+                        });
+                        continue;
+                    }
+                }
+                let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
+                let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                drop(human);
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(window, wait_for)
+                    .unwrap_or_else(|error| error.into_inner());
+                drop(next);
+                continue;
+            }
             #[cfg(feature = "test-fakes")]
             let accepted_hook = self
                 .snapshot_wait_accepted_hook
@@ -4078,8 +4477,30 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(value) = value {
+                // 採用與 evidence 學習在同一臨界區線性化；重驗已確認 revision、watermark、profile 與 active RX。
+                if let Some(literal) = evidence_of(&value) {
+                    store_prompt_evidence_locked(
+                        &mut window,
+                        literal,
+                        snapshot.watermark,
+                        snapshot.prompt_revision,
+                    );
+                }
+                let committed_at = clock.mono_ns();
+                let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
+                    quiet_required_ns: quiet_ns,
+                    quiet_anchor_mono_ns: tx_at.max(snapshot.line_activity_mono),
+                    decision_mono_ns: committed_at,
+                    rx_activity_generation: snapshot.line_activity_generation,
+                });
                 drop(window);
                 drop(human);
+                #[cfg(feature = "test-fakes")]
+                if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0) {
+                    let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
+                    if let Some(hook) = hook { hook(); }
+                    self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: committed_at });
+                }
                 #[cfg(feature = "test-fakes")]
                 if let Some(hook) = accepted_hook {
                     hook(&snapshot);
@@ -4093,7 +4514,25 @@ impl RxShared {
                 {
                     hook(&snapshot);
                 }
-                return SnapshotWaitResult::Matched { snapshot, value };
+                return SnapshotWaitResult::Matched {
+                    snapshot,
+                    value,
+                    observation,
+                };
+            }
+            #[cfg(feature = "test-fakes")]
+            if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0)
+                && no_candidate_revision != Some((revision, line_activity_generation))
+            {
+                no_candidate_revision = Some((revision, line_activity_generation));
+                let at_ns = clock.mono_ns();
+                drop(window);
+                drop(human);
+                if let Some(hook) = accepted_hook {
+                    hook(&snapshot);
+                }
+                self.emit_line_quiet_event_for_test(LineQuietEvent::NoCandidate { at_ns });
+                continue;
             }
             let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
@@ -4140,6 +4579,12 @@ impl RxShared {
                 active_prompt_regex,
             )
         };
+        let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
+            quiet_required_ns: quiet_ns,
+            quiet_anchor_mono_ns: tx_at.max(deadline_snapshot.line_activity_mono),
+            decision_mono_ns: deadline,
+            rx_activity_generation: deadline_snapshot.line_activity_generation,
+        });
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
             .snapshot_wait_deadline_hook
@@ -4151,6 +4596,7 @@ impl RxShared {
         }
         SnapshotWaitResult::TimedOut {
             last_snapshot: Some(deadline_snapshot),
+            observation,
         }
     }
 
@@ -4334,6 +4780,11 @@ pub struct RxSnapshot {
     pub text: String,
     /// 同一把鎖下讀取的 `(epoch, rx_seq)`。
     pub watermark: (u64, u64),
+    /// 同一把鎖下建立此 snapshot 時已記錄的最新 RX WAL seq（供 `command_prompt_decision` 凍結查證上界）。
+    pub last_wal_seq: u64,
+    /// 此 snapshot 線性化點已觀察到的最近 line 活動時間與世代。
+    pub(crate) line_activity_mono: Mono,
+    pub(crate) line_activity_generation: u64,
     /// 同一把鎖下目前生效的 RX window epoch；逾時 snapshot 的 `watermark` 為事件時間點，
     /// 此欄反映建立 snapshot 當下是否已切換至較新 epoch。
     pub(crate) active_epoch: u64,
@@ -4364,8 +4815,15 @@ pub struct PromptEvidence {
 
 /// 一次 completion snapshot 等待的結果。逾時時附上只含事件時間不晚於 deadline 的 snapshot。
 pub enum SnapshotWaitResult<T> {
-    Matched { snapshot: RxSnapshot, value: T },
-    TimedOut { last_snapshot: Option<RxSnapshot> },
+    Matched {
+        snapshot: RxSnapshot,
+        value: T,
+        observation: Option<LineDecisionObservation>,
+    },
+    TimedOut {
+        last_snapshot: Option<RxSnapshot>,
+        observation: Option<LineDecisionObservation>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4486,6 +4944,29 @@ impl Drop for HumanSubmitRescueGuard {
     }
 }
 
+/// 不學 evidence 的等待入口使用的取值函式。
+fn no_prompt_evidence<T>(_: &T) -> Option<&str> {
+    None
+}
+
+/// 採用臨界區內寫入已重驗判定提議的 prompt evidence；呼叫端已持有 gate state 與視窗鎖，
+/// 並確認 revision、watermark、profile revision 與 active RX 與判定快照一致。
+fn store_prompt_evidence_locked(
+    window: &mut RxWindow,
+    literal: &str,
+    watermark: (u64, u64),
+    prompt_revision: u64,
+) {
+    if literal.is_empty() || !prompt_evidence_literal_is_identifiable(literal) {
+        return;
+    }
+    window.prompt_evidence = Some(PromptEvidence {
+        literal: literal.to_string(),
+        watermark,
+        prompt_revision,
+    });
+}
+
 fn snapshot_from_window(
     window: &RxWindow,
     from: u64,
@@ -4512,6 +4993,9 @@ fn snapshot_from_window(
         line_prefix_before_from,
         text: window.text_from(base).to_string(),
         watermark,
+        last_wal_seq: window.last_wal_seq,
+        line_activity_mono: window.line_activity_mono,
+        line_activity_generation: window.line_activity_generation,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state(human, window.watermark.0),
@@ -4565,6 +5049,16 @@ fn snapshot_from_window_at(
         watermark,
         prompt_revision,
     );
+    let last_wal_seq = window
+        .rx_events
+        .iter()
+        .rev()
+        .find(|event| event.mono_ns <= deadline && event.wal_seq.is_some())
+        .and_then(|event| event.wal_seq)
+        .unwrap_or(window.last_wal_seq);
+    let (line_activity_mono, line_activity_generation) = window
+        .completion_deadline_line_activity
+        .unwrap_or((window.line_activity_mono, window.line_activity_generation));
     RxSnapshot {
         base,
         line_prefix_fresh_for_evidence: line_prefix_before_from.is_some()
@@ -4576,6 +5070,9 @@ fn snapshot_from_window_at(
         line_prefix_before_from,
         text,
         watermark,
+        last_wal_seq,
+        line_activity_mono,
+        line_activity_generation,
         active_epoch: window.watermark.0,
         active_prompt_regex: SnapshotPromptRegex(active_prompt_regex),
         human_tx_state: human_tx_state_for_epoch(human_tx_state, window.watermark.0),
@@ -5381,6 +5878,8 @@ struct DeferredRxChunk {
     chunk: MaskedRxChunk,
     received_at: Mono,
     rx_seq: u64,
+    /// 遮罩暫緩期間該筆 raw 仍屬發布在途。
+    publication: Option<RawPublicationToken>,
 }
 
 struct RecordedRxChunk {
@@ -5388,6 +5887,7 @@ struct RecordedRxChunk {
     received_at: Mono,
     rx_seq: u64,
     wal_entry: Option<crate::wal::WalAppend>,
+    publication: Option<RawPublicationToken>,
 }
 
 struct ReaderPublisher<'a> {
@@ -5419,12 +5919,12 @@ impl ReaderPublisher<'_> {
     fn publish_raw_rx_inner(&mut self, raw: &[u8]) -> bool {
         let mut publication = self.ctx.rx.lock_receive_publication();
         let received_at = self.ctx.clock.mono_ns();
+        let publication_token = self.ctx.rx.record_rx_activity(raw.len(), received_at);
         self.ctx.rx.pause_before_receive_sequence_for_test(raw);
         let rx_seq = publication.next_sequence();
         self.ctx.rx.pause_before_wal_for_test(raw);
 
         self.ctx.rx.observe_passive_rx(received_at, self.ctx.epoch);
-        self.ctx.rx.record_rx_activity(raw.len(), received_at);
         // 先關閉／推進提示世代，再做 echo 遮罩與任何發布，讓 TX writer 看見 UART RX 順序。
         self.ctx.rx.observe_password_prompt_bytes(raw);
         #[cfg(feature = "test-fakes")]
@@ -5436,6 +5936,7 @@ impl ReaderPublisher<'_> {
                 chunk,
                 received_at,
                 rx_seq,
+                publication: publication_token,
             });
             self.refresh_deferred_suffix(unresolved_suffix_len);
             drop(publication);
@@ -5448,6 +5949,7 @@ impl ReaderPublisher<'_> {
             chunk,
             received_at,
             rx_seq,
+            publication: publication_token,
         });
         drop(publication);
         self.ctx.rx.pause_after_wal_before_watermark_for_test(raw);
@@ -5458,6 +5960,7 @@ impl ReaderPublisher<'_> {
                 item.received_at,
                 item.rx_seq,
                 item.wal_entry,
+                item.publication,
             ) {
                 should_stop = true;
             }
@@ -5503,6 +6006,7 @@ impl ReaderPublisher<'_> {
                 received_at: deferred.received_at,
                 rx_seq: deferred.rx_seq,
                 wal_entry,
+                publication: deferred.publication,
             });
         }
         recorded
@@ -5520,6 +6024,7 @@ impl ReaderPublisher<'_> {
                 item.received_at,
                 item.rx_seq,
                 item.wal_entry,
+                item.publication,
             ) {
                 should_stop = true;
             }
@@ -5552,6 +6057,7 @@ impl ReaderPublisher<'_> {
         received_at: Mono,
         rx_seq: u64,
         wal_entry: Option<crate::wal::WalAppend>,
+        mut publication: Option<RawPublicationToken>,
     ) -> bool {
         let data = chunk.bytes.as_slice();
         if let Some(wal_entry) = wal_entry.as_ref() {
@@ -5586,7 +6092,10 @@ impl ReaderPublisher<'_> {
             self.ctx.epoch,
             rx_seq,
             wal_entry.as_ref().map(|w| w.seq),
+            &*self.ctx.clock,
+            publication.as_mut(),
         );
+        drop(publication);
         if let Some(hook) = self.after_rx_append {
             hook();
         }
@@ -5677,6 +6186,8 @@ impl ReaderPublisher<'_> {
             self.ctx.clock.mono_ns(),
             self.ctx.epoch,
             self.rx_seq,
+            None,
+            &*self.ctx.clock,
             None,
         );
         false

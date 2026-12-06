@@ -66,8 +66,12 @@
 2. **停機時進行中的 `session self-test`、`session recover`、interactive 操作會回 `EXCEPTION`**（#297）。呼叫端請視為已中止，daemon 重新啟動後再重試。
 3. **human／agent 完成判定（#294，0.5.1 已修，含 #262、#271）**
    - 0.5.0 可能讓 human 的舊 prompt 或 `Path => ` 命令輸出提前完成 agent 命令，也可能從 regex match 起點裁掉 `printf abc` 與 NUL 尾端檔案的同行 stdout。
-   - 0.5.1 的 Rust daemon 已用本命令 echo 與同一 RX snapshot 判定完成及裁切；READY 只收 probe 獨立輸出 nonce、其後同一已知 prompt。evidence 清除、被拒或 PS1 改變時，echo 前綴固定為該行真實行首到 echo 起點的完整字面；可在同 epoch、未修剪、行首可證明時跨 TX，但不得剝舊 evidence 或取 suffix。前綴與 echo 後行首到 tail 須完全相等才能重建；互證不成立時僅既有 evidence 對 tail 完整相等可完成。同一 snapshot 有 human job 在途或 submit 尚待 observer 登錄時不做跨 TX 互證；在途消失後只由 revision 變動重新評估，不加 TX 閘門。同行 `printf abc` 只在已有本命令 echo 時，以已證實完整 prompt suffix 裁切，保留 U+0000。
-   - 未知 prefix 採固定啟發式：沒有完整字面 evidence 時，最後一行須以 `[#$>%][ \t]*` 結尾，且 regex 整個實際 match 範圍不得含 `=>`；這只降低誤判，不證明 prompt 身分。條件同樣套用於 no-echo 與剛好匹配整段的片段。缺少任一條件的候選等待原期限後回 `PROMPT_TIMEOUT`／partial／NONE，保留 stdout、零救援、不降級 READY；無 human 且沒有候選才維持 9af187ca 既有 timeout 與救援 TX。echo 前綴行首已修剪、prompt 與 echo 不同行時不以該前綴恢復，同一行連續 prompt 亦保守回 partial。producer `--completion-regex` 契約不變。Windows 原生 peer 不回顯命令；Windows COM 與原生 L1 驗收待編排者執行，Linux ActorRig echo 案例只作對照。
+   - 0.5.1 的 Rust 一般 agent 命令將完成、stdout 裁切與 evidence 學習分開：新 prompt 符合 regex 時，即使與舊 echo 前綴不同仍可啟發式完成；只匹配結尾符號則保留尾行並回 `done`／partial。human 在途保護、真實行首互證與 stale／deadline 防線維持。詳細優先序見[完成規則](../command-completion.md)。
+   - TX 邊界 echo 假設可能誤剝不回顯裝置的首行同名輸出，或 TX 後同名非同步資料。一般 profile-prompt line 命令在最後非空 RX 或發布後等待依 UART 計算的 Q；`cat` 等輸出 prompt 樣式文字後停頓超過 Q 仍可能提早回 `done`／`partial=true`，新 prompt 不符合 regex 仍可能逾時。用 cmd_id 查 raw WAL 的 `command_prompt_decision` 與 RX 序號區間；寫入失敗及秘密遮罩下不能保證資料完整。
+   - rc.2 靜置修正仍在驗證；中間候選 decision META 與發布交錯尚未完成，raw log 可能缺少決策記號。
+   - Q 以 50 ms 加 64 個字元時間計算，詳細公式見[完成規則](../command-completion.md)。50 ms 依主機晚讀、64 依 USB 最大封包大小選定；一台 Windows 主機高負載下約 17.6 分鐘的連續輸出僅量測 CP210x 115200 與 CH340 38400，CH340 115200、FTDI、Linux／WSL usbip 未量測。現有 profile 無法表示 1.5 stop bits，Q 使用整數 stop bits。
+   - Windows 原生 peer 不回顯命令；Linux ActorRig 或等價測試只能提供實作對照，不能證明 Windows 原生 COM、實體 UART 或 Windows L1 驗收。原生與實機證據維持 BLOCKED-OWNER，待編排者／擁有者安排。
+
 4. **USB 序列埠短暫斷線又回來後，不會自動接回**（#300）
    - 裝置在 1 秒內斷線又回來（例如 USB 重新列舉）時，session 停在 `DETACHED`，`last_error` 為 `ATTACH_FAILED:FileNotFoundError`，之後不會自動接回。0.4.x 也有同樣的限制。
    - 恢復方式：`serialwrap session attach --selector <COM>`。

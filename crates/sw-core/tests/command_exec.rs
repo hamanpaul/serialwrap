@@ -304,6 +304,7 @@ fn run_i294_shipped_prefix_case(
         PyValue::from("running"),
         "舊 prompt／echo 尚未到達時命令應維持 running"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "run_i294_shipped_prefix_case initial running");
     if co_packed {
         let (classified_rx, resume_classification_tx) =
             bc22_daily_wait_for_snapshot_classification(&h, prompt);
@@ -315,6 +316,7 @@ fn run_i294_shipped_prefix_case(
             .recv_timeout(Duration::from_secs(5))
             .expect("合包的完整 prompt 已由完成 predicate 分類");
         assert!(matched, "完整合包 echo/prompt 應完成：{snapshot:?}");
+        bc22_assert_zero_decision_meta(&h, &id, "run_i294_shipped_prefix_case co_packed pre-commit");
         resume_classification_tx
             .send(())
             .expect("釋放合包完成判定");
@@ -334,6 +336,7 @@ fn run_i294_shipped_prefix_case(
             PyValue::from("running"),
             "分包的 human 舊 prompt 不得完成命令"
         );
+        bc22_assert_zero_decision_meta(&h, &id, "run_i294_shipped_prefix_case split old prompt");
 
         let response = format!("echo PREFIX\r\nPREFIX\r\n{prompt} extra\r\nmore");
         let (intermediate_rx, resume_intermediate_tx) =
@@ -351,6 +354,7 @@ fn run_i294_shipped_prefix_case(
             PyValue::from("running"),
             "prefix 後仍有資料時，命令必須維持 running"
         );
+        bc22_assert_zero_decision_meta(&h, &id, "run_i294_shipped_prefix_case split mid running");
         let (final_prompt_rx, resume_final_prompt_tx) =
             bc22_daily_wait_for_snapshot_suffix(&h, prompt);
         h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
@@ -370,12 +374,49 @@ fn run_i294_shipped_prefix_case(
     } else {
         format!("PREFIX\n{prompt} extra\nmore")
     };
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout));
+    assert_eq!(result["stdout"], PyValue::from(expected_stdout.clone()));
     assert_eq!(result["partial"], PyValue::Bool(false));
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["echo PREFIX", "PREFIX", prompt],
+        "run_i294_shipped_prefix_case terminal",
+    );
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"echo HUMAN\necho PREFIX\n".to_vec(),
         "prefix 完成判定不增加或重送 TX"
+    );
+    let expected = bc22_daily_expected(
+        "done",
+        &expected_stdout,
+        false,
+        None,
+        None,
+        None,
+        Some(prompt),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo PREFIX", "PREFIX", prompt],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho PREFIX\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let evidence_after = h.rx.prompt_evidence_literal_for_test();
     let state = state_of(&h);
@@ -431,6 +472,8 @@ fn i262_arrow_output_segments_are_preserved() {
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
     );
     let h = ActorRig::new(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let command = "obuspa -c get Device.DNS.Diagnostics.";
     let (waiter_tx, waiter_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -467,21 +510,48 @@ fn i262_arrow_output_segments_are_preserved() {
         PyValue::from("running"),
         "跨過 poll 間隔後，B =>  仍不得完成"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i262_arrow_output_segments_are_preserved running");
 
     h.inject_rx_processed(
         b"\r\nDevice.DNS.Diagnostics.HostName => 1\r\nroot@t:/# ",
     );
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"));
-    assert_eq!(
-        result["stdout"],
-        PyValue::from(
-            "Device.DNS.Diagnostics.NumberOfRepetitions => 0\n\
+    let expected_stdout = "Device.DNS.Diagnostics.NumberOfRepetitions => 0\n\
 Device.DNS.Diagnostics.DNSServer => \n\
-Device.DNS.Diagnostics.HostName => 1"
-        )
-    );
+Device.DNS.Diagnostics.HostName => 1";
+    assert_eq!(result["status"], PyValue::from("done"));
+    assert_eq!(result["stdout"], PyValue::from(expected_stdout));
     assert_eq!(result["partial"], PyValue::Bool(false));
+    let expected = bc22_daily_expected(
+        "done",
+        expected_stdout,
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"obuspa -c get Device.DNS.Diagnostics.\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn run_i262_unanchored_arrow_output(co_packed: bool) {
@@ -490,6 +560,8 @@ fn run_i262_unanchored_arrow_output(co_packed: bool) {
         r"(?m)^.*[>#][ \t]*",
     );
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let command = "obuspa -c get Device.DNS.Diagnostics.DNSServer";
     let output = "Device.DNS.Diagnostics.DNSServer => 8";
     let id = h.submit_ok(command);
@@ -524,12 +596,43 @@ fn run_i262_unanchored_arrow_output(co_packed: bool) {
         PyValue::from("running"),
         "=> 後的值仍是 #262 輸出；未收到真正 prompt 前不可完成"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "run_i262_unanchored_arrow_output running");
     h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
     h.advance(Duration::from_millis(51));
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from(output), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    let expected = bc22_daily_expected(
+        "done",
+        output,
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, output, "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"obuspa -c get Device.DNS.Diagnostics.DNSServer\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -594,6 +697,14 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
             assert_eq!(terminal["partial"], PyValue::Bool(false), "{terminal:?}");
             assert_eq!(terminal["error_code"], PyValue::Null, "{terminal:?}");
             assert_eq!(terminal["recovery_action"], PyValue::Null, "{terminal:?}");
+            bc22_assert_cmd_decision_meta(
+                &h,
+                &id,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+                &[command, "HostName => a# "],
+                "bc22_prefix_greedy_arrow_value split terminal",
+            );
+            let meta_before = bc22_decision_meta_records_for_cmd(&h, &id);
 
             h.inject_rx_reader_processed(b"b");
             assert_eq!(
@@ -613,6 +724,11 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
                 "已提交的結果不得被後到的真 prompt 回填"
             );
             assert_eq!(
+                bc22_decision_meta_records_for_cmd(&h, &id),
+                meta_before,
+                "後到 RX 不得新增或擴張已提交 META"
+            );
+            assert_eq!(
                 wal_tx_bytes_since(&h, tx_count),
                 format!("{command}\n").as_bytes(),
                 "後到 RX 不得觸發任何 TX"
@@ -630,6 +746,7 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
             PyValue::from("running"),
             "箭頭位於 greedy regex 的實際 match 範圍內時，真 prompt 前不得完成；co_packed={co_packed}"
         );
+        bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_greedy_arrow_value co_packed running");
 
         assert_eq!(
             wal_tx_bytes_since(&h, tx_count),
@@ -642,11 +759,172 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
         assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
         assert_eq!(result["stdout"], PyValue::from(output), "{result:?}");
         assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+            &[command, output, "root@t:/# "],
+            "bc22_prefix_greedy_arrow_value co_packed terminal",
+        );
         assert_eq!(
             state_of(&h),
             "READY",
             "完成後 session 維持 READY；co_packed={co_packed}"
         );
+    }
+
+    use sw_core::uart_bridge::LineQuietEvent;
+    let q = 55_555_555;
+    for late_value in [true, false] {
+        let label = if late_value { "Q 後補 b" } else { "Q 前補 b" };
+        let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+        let before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+            let _ = event_tx.send(event);
+        })));
+        let id = h.submit_with(command, |request| {
+            request.timeout_s = if late_value { 2.0 } else { 0.1 };
+        });
+        wait_tx(&h, format!("{command}\n").as_bytes());
+        h.inject_rx_reader_processed(
+            format!("{command}\r\nDevice.DNS.Diagnostics.HostName => a# ").as_bytes(),
+        );
+        let start = h.clock.mono_ns();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 QuietArmed"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q },
+            "{label}"
+        );
+        h.clock.advance(Duration::from_nanos(q - 1));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 Q−1"),
+            LineQuietEvent::Deferred { at_ns: start + q - 1 },
+            "{label}"
+        );
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "{label}：Q−1 ns 不得提交"
+        );
+        bc22_assert_zero_decision_meta(&h, &id, &format!("{label} Q−1"));
+
+        if late_value {
+            h.clock.advance(Duration::from_nanos(1));
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(5)).expect("等待 greedy 候選 Q 採用"),
+                LineQuietEvent::Committed { at_ns: start + q },
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected(
+                "done",
+                "",
+                false,
+                None,
+                None,
+                None,
+                Some("root@t:/# "),
+                true,
+                Some(Bc22ExpectedMeta::regex_tail(
+                    &["prompt_changed"],
+                    true,
+                    false,
+                )),
+            );
+            let wal_rows = h.wal_all_rows();
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                Some(before.as_deref()),
+                Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
+            let meta_before = bc22_decision_meta_records_for_cmd(&h, &id);
+            h.inject_rx_reader_processed(b"b");
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+            assert_eq!(
+                h.command_get(&id),
+                result,
+                "{label}：Q 後續印不得回填終態"
+            );
+            assert_eq!(
+                bc22_decision_meta_records_for_cmd(&h, &id),
+                meta_before,
+                "{label}：Q 後續印不得改寫 META"
+            );
+        } else {
+            h.inject_rx_reader_processed(b"b");
+            bc22_assert_zero_decision_meta(&h, &id, &format!("{label} 續印後"));
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 greedy Q 前續印重新武裝"),
+                LineQuietEvent::Armed {
+                    at_ns: start + q - 1,
+                    due_ns: start + 2 * q - 1,
+                },
+                "{label}"
+            );
+            h.clock.advance(Duration::from_nanos(100_000_000 - (q - 1)));
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 greedy Q 前續印期限分類"),
+                LineQuietEvent::DeadlineClassified { at_ns: start + 100_000_000 },
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected(
+                "error",
+                output,
+                true,
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                None,
+                Some("root@t:/# "),
+                false,
+                None,
+            );
+            let wal_rows = h.wal_all_rows();
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                Some(before.as_deref()),
+                Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
+        }
     }
 }
 
@@ -684,6 +962,7 @@ fn bc22_prefix_arrow_candidate_timeout_has_no_rescue() {
                 PyValue::from("running"),
                 "歧義箭頭候選在期限前須維持 running；{label}"
             );
+            bc22_assert_zero_decision_meta(&h, &id, &format!("arrow candidate running ({label})"));
 
             if silence_entry {
                 h.clock.advance(Duration::from_millis(201));
@@ -716,6 +995,7 @@ fn bc22_prefix_arrow_candidate_timeout_has_no_rescue() {
                 |rig| is_done(rig, &id),
             );
             let result = h.wait_done(&id);
+            bc22_assert_zero_decision_meta(&h, &id, &format!("arrow candidate terminal ({label})"));
             let expected_stdout = if silence_entry {
                 output.to_string()
             } else {
@@ -750,6 +1030,7 @@ fn bc22_identity_fragment_case(echo: bool) {
     h.rx.clear();
     assert!(h.rx.prompt_evidence_literal_for_test().is_none());
     let command = "printf BC22_IDENTITY";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf BC22_IDENTITY\n");
@@ -766,15 +1047,31 @@ fn bc22_identity_fragment_case(echo: bool) {
         .recv_timeout(Duration::from_secs(5))
         .expect("含裸 root@prplOS 的 RX 已由 evaluator 判定");
     assert!(evaluated.ends_with("root@prplOS"), "{label}: {evaluated:?}");
+    let running_record = h.command_get(&id);
     assert_eq!(
-        h.command_get(&id)["status"],
+        running_record["status"],
         PyValue::from("running"),
         "裸 root@prplOS 缺少固定尾端特徵，不得提前完成；{label}"
     );
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test(),
-        None,
-        "regex prefix 候選不得自行建立 prompt evidence；{label}"
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, None, false, None);
+    bc22_assert_exits(
+        &h,
+        &id,
+        &running_record,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_IDENTITY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     resume_evaluation_tx
         .send(())
@@ -796,22 +1093,41 @@ fn bc22_identity_fragment_case(echo: bool) {
         .expect("釋放已接受的完整 prompt snapshot");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
-    assert_eq!(result["stdout"], PyValue::from("BC22_IDENTITY"), "{label}: {result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{label}: {result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{label}: {result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf BC22_IDENTITY\n",
-        "補齊尾端特徵後只結算一次原命令；{label}"
-    );
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test(),
+    let expected_meta = if echo {
+        Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false)
+    } else {
+        Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)
+    };
+    let done_expected = bc22_daily_expected(
+        "done",
+        "BC22_IDENTITY",
+        false,
         None,
-        "prefix 完成後仍不得建立 prompt evidence；{label}"
+        None,
+        None,
+        None,
+        true,
+        Some(expected_meta),
     );
-    assert_eq!(state_of(&h), "READY", "{label}: prefix 完成不得降級 READY");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, "BC22_IDENTITY", "root@prplOS:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&done_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_IDENTITY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(done_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -853,6 +1169,7 @@ fn bc22_prefix_unknown_tail_without_prompt_end_is_uncertain() {
         assert!(evaluated.ends_with(response), "{label}: {evaluated:?}");
         h.clock.advance(Duration::from_millis(51));
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{label}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("bc22_prefix_unknown_tail ({label}) running"));
         resume_evaluation_tx
             .send(())
             .expect("釋放已判定的未閉合尾行 snapshot");
@@ -863,6 +1180,7 @@ fn bc22_prefix_unknown_tail_without_prompt_end_is_uncertain() {
         );
         advance_until(&h, Duration::from_millis(50), label, |rig| is_done(rig, &id));
         let result = h.wait_done(&id);
+        bc22_assert_zero_decision_meta(&h, &id, &format!("bc22_prefix_unknown_tail ({label}) terminal"));
         assert_eq!(result["status"], PyValue::from("error"), "{label}: {result:?}");
         assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{label}: {result:?}");
         assert_eq!(result["partial"], PyValue::Bool(true), "{label}: {result:?}");
@@ -899,6 +1217,23 @@ fn bc22_prefix_cwd_arrow_match_range_matrix() {
         h.advance(Duration::from_millis(51));
 
         let result = h.wait_done(&id);
+        let expected_meta = match label {
+            "identity without known suffix" | "greedy without known suffix" => {
+                Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)
+            }
+            "identity with known suffix" => {
+                Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)
+            }
+            "greedy with known suffix" => Bc22ExpectedMeta::exact_literal_proven(),
+            other => unreachable!("未知 cwd arrow case: {other}"),
+        };
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(expected_meta),
+            &[command.as_str(), cwd_prompt],
+            &format!("bc22_prefix_cwd_arrow_match_range_matrix ({label})"),
+        );
         assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
         assert_eq!(result["stdout"], PyValue::from(""), "{label}: {result:?}");
         assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
@@ -924,6 +1259,7 @@ fn bc22_prefix_known_suffix_precedes_line_start() {
         r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
     );
     let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let command = "printf BC22_SUFFIX_NUL";
     let output = format!("{prompt}diagnostic\0");
     let tx_count = h.wal_tx_payloads().len();
@@ -932,21 +1268,57 @@ fn bc22_prefix_known_suffix_precedes_line_start() {
     h.inject_rx_reader_processed(format!("{command}\r\n{output}{prompt}").as_bytes());
     h.advance(Duration::from_millis(51));
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(output), "完整字面 suffix 必須優先，保留 NUL：{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_SUFFIX_NUL\n");
-    assert_eq!(state_of(&h), "READY");
+    let expected = bc22_daily_expected(
+        "done",
+        &output,
+        false,
+        None,
+        None,
+        None,
+        Some(prompt),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, prompt, "diagnostic"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf BC22_SUFFIX_NUL\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
+    bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(false);
+    bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(true);
+}
+
+fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
     let prompt = "root@Speedport Smart 4 Typ A:~# ";
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
         r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
     );
-    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = if production_quiet { ActorRig::production_line_quiet(&profile) }
+        else { ActorRig::new(&profile) }.ready_with_prompt(prompt.as_bytes());
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     let command = "printf BC22_STALE_SUFFIX";
     let prompt_at_start = prompt.to_string();
     let id = h.submit_ok(command);
@@ -955,12 +1327,29 @@ fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
         snapshot.text.contains(command) && snapshot.text.ends_with(&prompt_at_start)
     });
     h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+    }
     let first_snapshot = evaluated_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個 suffix snapshot 已由命令路徑判定");
     assert!(first_snapshot.ends_with(prompt), "{first_snapshot:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_stale_snapshot pre-commit");
     h.inject_rx_reader_processed(format!("diagnostic\0{prompt}").as_bytes());
     resume_tx.send(()).expect("釋放第一個 snapshot，觸發 stale 重查");
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待新快照採用"),
+            LineQuietEvent::Committed { at_ns: start + 2 * q });
+    }
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(
@@ -969,6 +1358,13 @@ fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary() {
         "新 RX 先於完成提交抵達時，必須以同一有效 snapshot 的最後 suffix 裁切"
     );
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command, prompt, "diagnostic"],
+        "bc22_prefix_stale_snapshot terminal",
+    );
     assert_eq!(state_of(&h), "READY");
 }
 
@@ -998,12 +1394,24 @@ fn bc22_run_completion_matrix_case(
     h.inject_rx_reader_processed(response.as_bytes());
     h.advance(Duration::from_millis(51));
     let result = h.wait_done(&id);
+    let expected_meta = if label.starts_with("speedport/") {
+        Bc22ExpectedMeta::exact_literal_proven()
+    } else {
+        Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)
+    };
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(expected_meta),
+        &[output.as_str(), prompt],
+        &format!("bc22_run_completion_matrix_case ({label})"),
+    );
     assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
     assert_eq!(result["execution_mode"], PyValue::from(if background { "background" } else { "line" }));
     let actual_stdout = if background {
         let tail = h.request(SessionRequest::ResultTail {
-            cmd_id: id,
+            cmd_id: id.clone(),
             from_chunk: 0,
             limit: 200,
         });
@@ -1074,6 +1482,18 @@ fn bc22_prefix_full_match_without_evidence_uses_ending_heuristic() {
         h.advance(Duration::from_millis(51));
 
         let result = h.wait_done(&id);
+        let expected_meta = if echo {
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false)
+        } else {
+            Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)
+        };
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(expected_meta),
+            &[output.as_str(), prompt],
+            &format!("bc22_prefix_full_match_without_evidence (echo={echo})"),
+        );
         assert_eq!(
             result["status"],
             PyValue::from("done"),
@@ -1139,9 +1559,11 @@ fn bc22_prefix_human_context_never_clears_pending() {
         "pending human 的 echo prefix snapshot 已由 evaluator 檢查"
     );
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_human_context running");
     assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_HUMAN_PENDING\n");
     advance_until(&h, Duration::from_millis(50), "BC22 human pending timeout", |rig| is_done(rig, &id));
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_human_context terminal");
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -1156,10 +1578,30 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) -> PyDict {
     h.rx.clear();
     h.dev
         .on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
+    let (wait_entered_tx, wait_entered_rx) = bounded(1);
+    let (wait_resume_tx, wait_resume_rx) = bounded(1);
+    h.rx
+        .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+            wait_entered_tx.send(()).expect("stale prefix 命令完成等待已建立");
+            wait_resume_rx.recv().expect("釋放已建立的命令完成等待");
+        })));
+    let (recovery_wait_tx, recovery_wait_rx) = bounded(1);
+    let (resume_recovery_tx, resume_recovery_rx) = bounded::<()>(1);
+    h.rx
+        .set_regex_wait_enter_hook_for_test(Some(Arc::new(move || {
+            recovery_wait_tx
+                .send(())
+                .expect("stale prefix recovery prompt waiter 已建立");
+            let _ = resume_recovery_rx.recv();
+        })));
     let command = format!("printf BC22_STALE_{kind}");
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(&command, |request| request.timeout_s = 0.2);
     wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("確認命令完成等待已建立");
+    wait_resume_tx.send(()).expect("釋放已建立的命令完成等待");
     let matched_command = command.clone();
     let (evaluated_rx, resume_tx) = pause_on_snapshot_evaluated(&h.rx, move |snapshot| {
         snapshot.text.contains(&matched_command) && snapshot.text.ends_with("root@prplOS:/# ")
@@ -1176,6 +1618,7 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) -> PyDict {
         None,
         "{kind}: prefix 候選在 stale barrier 前不得自行寫回 evidence"
     );
+    bc22_assert_zero_decision_meta(&h, &id, &format!("bc22_assert_stale_prefix ({kind}) pre-barrier"));
     match kind {
         "clear" => h.rx.clear(),
         "profile" => h
@@ -1184,14 +1627,43 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) -> PyDict {
         "epoch" => h.rx.activate_epoch_for_test(9),
         other => panic!("未知 BC-22 stale barrier: {other}"),
     }
+    let (stale_event_tx, stale_event_rx) = bounded(1);
+    let (stale_resume_tx, stale_resume_rx) = bounded(1);
+    let stale_watch = Arc::new(Bc22DailyDecisionWatch {
+        rx: Arc::clone(&h.rx),
+        events: stale_event_tx,
+        resume: stale_resume_rx,
+        matches: Arc::new(|_| true),
+    });
+    h.rx
+        .set_snapshot_wait_decision_hook_for_test(Some(stale_watch.hook()));
     resume_tx.send(()).expect("釋放已判定的候選，讓 stale 檢查重跑");
+    let (stale_matched, stale_snapshot) = stale_event_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stale barrier 後的 snapshot 已重新分類");
+    assert!(!stale_matched, "{kind}: stale barrier 後舊候選不可重用：{stale_snapshot:?}");
     assert_eq!(
         h.command_get(&id)["status"],
         PyValue::from("running"),
         "{kind}: clear/profile/epoch 變更後不得提交舊 prefix 判定"
     );
-    advance_until(&h, Duration::from_millis(50), kind, |rig| is_done(rig, &id));
+    bc22_assert_zero_decision_meta(&h, &id, &format!("bc22_assert_stale_prefix ({kind}) running"));
+    h.clock.advance(Duration::from_millis(201));
+    h.send_control(ControlEvent::Tick);
+    stale_resume_tx.send(()).expect("釋放 stale barrier 後的重新分類");
+    recovery_wait_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Ctrl-C 送出後已進入 recovery prompt 等待");
+    h.wait_for("stale prefix Ctrl-C 的回覆已由 reader 追加", |rig| {
+        rig.rx.snapshot_from(0).text.ends_with("^C\r\nroot@prplOS:/# ")
+    });
+    resume_recovery_tx
+        .send(())
+        .expect("釋放 recovery prompt waiter");
     let result = h.wait_done(&id);
+    h.rx.set_regex_wait_enter_hook_for_test(None);
+    h.rx.set_snapshot_wait_decision_hook_for_test(None);
+    bc22_assert_zero_decision_meta(&h, &id, &format!("bc22_assert_stale_prefix ({kind}) terminal"));
     assert_eq!(result["partial"], PyValue::Bool(true), "{kind}: {result:?}");
     assert_ne!(result["stdout"], PyValue::from("BC22_STALE_OUTPUT"), "{kind}: stale completion 裁切了 stdout");
     assert_eq!(
@@ -1219,6 +1691,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
         "row 34 起點是 READY 流程自然取得的 Q evidence"
     );
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/new# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -1266,6 +1739,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
     }
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{kind}: barrier 清除舊 evidence");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{kind}: 尚未提交 stale 決定");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("row 034 ({kind}) running"));
 
     let (stale_event_tx, stale_event_rx) = bounded(1);
     let (stale_resume_tx, stale_resume_rx) = bounded(1);
@@ -1287,6 +1761,7 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
     h.send_control(ControlEvent::Tick);
     stale_resume_tx.send(()).expect("釋放 barrier 後的重新分類");
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, &format!("row 034 ({kind}) terminal"));
     assert_eq!(result["partial"], PyValue::Bool(true), "{kind}: {result:?}");
     let (expected_status, expected_stdout, expected_error, expected_recovery, rescue, recovered) =
         match kind {
@@ -1319,22 +1794,36 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
             ),
             other => panic!("未知 BC-22 stale barrier: {other}"),
         };
-    assert_eq!(result["status"], PyValue::from(expected_status), "{kind}: {result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{kind}: {result:?}");
-    assert_eq!(
-        result["error_code"],
-        expected_error.map_or(PyValue::Null, PyValue::from),
-        "{kind}: {result:?}"
-    );
-    assert_eq!(
-        result["recovery_action"],
-        expected_recovery.map_or(PyValue::Null, PyValue::from),
-        "{kind}: {result:?}"
-    );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        [b"printf X\n".as_slice(), rescue].concat(),
-        "{kind}: stale 候選不得提交；命令之後的 TX 逐 byte 等於預期（epoch：零救援）"
+    let expected = Bc22DailyExpected {
+        status: expected_status,
+        stdout: expected_stdout,
+        partial: true,
+        error_code: expected_error,
+        recovery_action: expected_recovery,
+        result_tail_error: recovered.then_some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: None,
+        matched: false,
+        rescue,
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/new# ")),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(rescue),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let mut expected_rx = b"printf X\r\nX\r\nroot@t:/new# ".to_vec();
     if recovered {
@@ -1345,7 +1834,6 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
         .flatten()
         .collect();
     assert_eq!(actual_rx, expected_rx, "{kind}: RX WAL 原 byte 與順序不變");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{kind}: 不學 stale Q");
     if recovered {
         let tail = h.request(SessionRequest::ResultTail {
             cmd_id: id,
@@ -1373,6 +1861,7 @@ fn bc22_prefix_no_candidate_preserves_recovery() {
     let profile = shell_profile_with_two_recovery_keys();
     for silence_entry in [false, true] {
         let h = ActorRig::new(&profile).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
         // peer 對 Ctrl-C 的回覆必須在 recovery prompt 等待的 FakeClock 期限內被讀到。FakeClock 只推進到
         // recovery waiter 進入為止；確認回覆已由 reader 追加後才放行 waiter，不靠實時節奏。
@@ -1407,13 +1896,26 @@ fn bc22_prefix_no_candidate_preserves_recovery() {
             .send(())
             .expect("釋放 no-candidate recovery prompt waiter");
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-        assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            format!("{command}\n\x03").as_bytes(),
-            "無候選仍走原有救援矩陣；silence_entry={silence_entry}"
+        let expected = bc22_daily_expected_recovered("ordinary output\n^C", Some("root@t:/# "));
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b"\x03"),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
         let recovered = h.request(SessionRequest::ResultTail {
             cmd_id: id,
@@ -1457,6 +1959,7 @@ fn bc22_prefix_empty_match_does_not_create_candidate_or_evidence() {
         PyValue::from("running"),
         "空 regex match 不得成為 prompt candidate"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_empty_match running");
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test(),
         None,
@@ -1491,6 +1994,7 @@ fn bc22_prefix_empty_match_does_not_create_candidate_or_evidence() {
         .expect("釋放 empty match 的逾時救援決策點");
     let result = h.wait_done(&id);
     h.rx.set_timeout_rescue_decision_hook_for_test(None);
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_prefix_empty_match terminal");
     assert_eq!(
         result["status"],
         PyValue::from("error"),
@@ -1545,6 +2049,207 @@ impl Bc22DailyDecisionWatch {
     }
 }
 
+fn bc22_daily_pause_on_decision(
+    rx: &Arc<sw_core::uart_bridge::RxShared>,
+    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> (
+    crossbeam_channel::Receiver<(bool, String)>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (event_tx, event_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let watch = Arc::new(Bc22DailyDecisionWatch {
+        rx: Arc::clone(rx),
+        events: event_tx,
+        resume: resume_rx,
+        matches: Arc::new(matches),
+    });
+    rx.set_snapshot_wait_decision_hook_for_test(Some(watch.hook()));
+    (event_rx, resume_tx)
+}
+
+/// 未滿 Q 單批屏障的 hook 型別：（是否有候選, 快照）。
+type Bc22QuietBatchHook = Arc<dyn Fn(bool, &sw_core::uart_bridge::RxSnapshot) + Send + Sync>;
+
+/// 未滿 Q 的單批屏障：hook 在該批純分類完成、尚未提交時觸發，事件帶「是否有候選」與快照文字。
+struct Bc22QuietBatchWatch {
+    rx: Arc<sw_core::uart_bridge::RxShared>,
+    events: crossbeam_channel::Sender<(bool, String)>,
+    resume: crossbeam_channel::Receiver<()>,
+    matches: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+impl Bc22QuietBatchWatch {
+    fn hook(self: &Arc<Self>) -> Bc22QuietBatchHook {
+        let watch = Arc::clone(self);
+        Arc::new(move |classified, snapshot| {
+            if (watch.matches)(&snapshot.text) {
+                watch.events.send((classified, snapshot.text.clone())).expect("送出已分類批次");
+                watch.resume.recv().expect("釋放已觀察批次");
+            } else {
+                watch.rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
+            }
+        })
+    }
+}
+
+fn bc22_pause_on_quiet_batch(
+    rx: &Arc<sw_core::uart_bridge::RxShared>,
+    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> (crossbeam_channel::Receiver<(bool, String)>, crossbeam_channel::Sender<()>) {
+    let (event_tx, event_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let watch = Arc::new(Bc22QuietBatchWatch {
+        rx: Arc::clone(rx), events: event_tx, resume: resume_rx, matches: Arc::new(matches),
+    });
+    rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
+    (event_rx, resume_tx)
+}
+
+/// BC-22 h2c：單一命令的 `command_prompt_decision` WAL META 精確預期。
+#[derive(Clone, Copy, Debug)]
+struct Bc22ExpectedMeta<'a> {
+    method: &'a str,
+    heuristic: bool,
+    boundary_proven: bool,
+    reasons: &'a [&'a str],
+    cut_is_some: bool,
+    partial: bool,
+}
+
+impl<'a> Bc22ExpectedMeta<'a> {
+    const fn exact_literal_proven() -> Self {
+        Self {
+            method: "exact_literal",
+            heuristic: false,
+            boundary_proven: true,
+            reasons: &[],
+            cut_is_some: true,
+            partial: false,
+        }
+    }
+
+    const fn exact_literal(reasons: &'a [&'a str], partial: bool) -> Self {
+        Self {
+            method: "exact_literal",
+            heuristic: false,
+            boundary_proven: false,
+            reasons,
+            cut_is_some: true,
+            partial,
+        }
+    }
+
+    const fn exact_literal_assumed_echo(reasons: &'a [&'a str], partial: bool) -> Self {
+        Self {
+            method: "exact_literal",
+            heuristic: true,
+            boundary_proven: false,
+            reasons,
+            cut_is_some: true,
+            partial,
+        }
+    }
+
+    const fn mutual_echo_proven() -> Self {
+        Self {
+            method: "mutual_echo",
+            heuristic: false,
+            boundary_proven: true,
+            reasons: &[],
+            cut_is_some: true,
+            partial: false,
+        }
+    }
+
+    const fn regex_tail(reasons: &'a [&'a str], cut_is_some: bool, partial: bool) -> Self {
+        Self {
+            method: "regex_tail",
+            heuristic: true,
+            boundary_proven: false,
+            reasons,
+            cut_is_some,
+            partial,
+        }
+    }
+}
+
+fn bc22_decision_meta_records_in_rows(rows: &[PyDict], cmd_id: &str) -> Vec<PyDict> {
+    rows.iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("META")
+                && row.get("cmd_id").and_then(PyValue::as_str) == Some(cmd_id)
+                && row
+                    .get("meta")
+                    .and_then(|v| v.get("event"))
+                    .and_then(PyValue::as_str)
+                    == Some("command_prompt_decision")
+        })
+        .cloned()
+        .collect()
+}
+
+fn bc22_assert_zero_decision_meta_in_rows(rows: &[PyDict], cmd_id: &str, context: &str) {
+    let metas = bc22_decision_meta_records_in_rows(rows, cmd_id);
+    assert!(
+        metas.is_empty(),
+        "{context}：cmd_id={cmd_id} 不得寫 command_prompt_decision META，實際 {} 筆：{metas:?}",
+        metas.len()
+    );
+}
+
+fn bc22_assert_zero_decision_meta(h: &ActorRig, cmd_id: &str, context: &str) {
+    bc22_assert_zero_decision_meta_in_rows(&h.wal_all_rows(), cmd_id, context);
+}
+
+fn bc22_assert_cmd_decision_meta_in_rows(
+    rows: &[PyDict],
+    cmd_id: &str,
+    expected: Option<Bc22ExpectedMeta<'_>>,
+    forbidden: &[&str],
+    context: &str,
+) -> Option<Bc22DecisionMetaFields> {
+    let metas = bc22_decision_meta_records_in_rows(rows, cmd_id);
+    match expected {
+        None => {
+            assert!(
+                metas.is_empty(),
+                "{context}：cmd_id={cmd_id} 不得寫 command_prompt_decision META，實際 {} 筆：{metas:?}",
+                metas.len()
+            );
+            None
+        }
+        Some(exp) => {
+            assert_eq!(
+                metas.len(),
+                1,
+                "{context}：cmd_id={cmd_id} 必須恰寫 1 筆 command_prompt_decision META：{metas:?}"
+            );
+            Some(bc22_assert_decision_meta(
+                &metas[0],
+                cmd_id,
+                exp.method,
+                exp.heuristic,
+                exp.boundary_proven,
+                exp.reasons,
+                exp.cut_is_some,
+                exp.partial,
+                forbidden,
+            ))
+        }
+    }
+}
+
+fn bc22_assert_cmd_decision_meta(
+    h: &ActorRig,
+    cmd_id: &str,
+    expected: Option<Bc22ExpectedMeta<'_>>,
+    forbidden: &[&str],
+    context: &str,
+) -> Option<Bc22DecisionMetaFields> {
+    bc22_assert_cmd_decision_meta_in_rows(&h.wal_all_rows(), cmd_id, expected, forbidden, context)
+}
+
 struct Bc22DailyExpected<'a> {
     status: &'a str,
     stdout: &'a str,
@@ -1555,6 +2260,196 @@ struct Bc22DailyExpected<'a> {
     evidence: Option<&'a str>,
     matched: bool,
     rescue: &'a [u8],
+    meta: Option<Bc22ExpectedMeta<'a>>,
+}
+
+/// 每個出口都必須明確填入預期，或說明為何不在本向量宣稱。
+#[derive(Clone, Copy)]
+enum Bc22Claim<T> {
+    Exact(T),
+    NotClaimed(&'static str),
+}
+
+struct Bc22Expect<'a> {
+    result: Bc22Claim<&'a Bc22DailyExpected<'a>>,
+    evidence_before: Bc22Claim<Option<&'a str>>,
+    evidence_after: Bc22Claim<Option<&'a str>>,
+    command_tx: Bc22Claim<&'a [u8]>,
+    rescue_tx: Bc22Claim<&'a [u8]>,
+    session: Bc22Claim<&'a str>,
+    meta: Bc22Claim<Option<Bc22ExpectedMeta<'a>>>,
+    capture: Bc22Claim<&'a str>,
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+fn bc22_assert_rows_exits(
+    wal_rows: Option<&[PyDict]>,
+    tx_bytes_since: Option<&[u8]>,
+    evidence_before: Option<Option<&str>>,
+    evidence_after: Option<Option<&str>>,
+    session_state: Option<&str>,
+    cmd_id: &str,
+    result: Option<&PyDict>,
+    forbidden: &[&str],
+    expected: Bc22Expect<'_>,
+) {
+    match expected.result {
+        Bc22Claim::Exact(tuple) => {
+            let result = result.expect("宣稱 result 時必須傳入 command.get 紀錄");
+            assert_eq!(result["status"], PyValue::from(tuple.status));
+            assert_eq!(result["stdout"], PyValue::from(tuple.stdout));
+            assert_eq!(result["partial"], PyValue::Bool(tuple.partial));
+            assert_eq!(
+                result["error_code"],
+                tuple.error_code.map_or(PyValue::Null, PyValue::from)
+            );
+            assert_eq!(
+                result["recovery_action"],
+                tuple.recovery_action.map_or(PyValue::Null, PyValue::from)
+            );
+        }
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱 result 須附理由");
+        }
+    }
+    match expected.evidence_before {
+        Bc22Claim::Exact(value) => assert_eq!(
+            evidence_before.expect("宣稱命令前 E 時必須傳入實際觀測"),
+            value,
+            "命令前 E"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(
+                evidence_before.is_none(),
+                "不宣稱命令前 E 時不得傳入實際觀測"
+            );
+        }
+    }
+    match expected.evidence_after {
+        Bc22Claim::Exact(value) => assert_eq!(
+            evidence_after.expect("宣稱命令後 E 時必須傳入實際觀測"),
+            value,
+            "命令後 E"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(
+                evidence_after.is_none(),
+                "不宣稱命令後 E 時不得傳入實際觀測"
+            );
+        }
+    }
+    match (expected.command_tx, expected.rescue_tx) {
+        (Bc22Claim::Exact(cmd_tx), Bc22Claim::Exact(rescue_tx)) => assert_eq!(
+            tx_bytes_since.expect("宣稱 TX 時必須傳入實際 TX 觀測"),
+            [cmd_tx, rescue_tx].concat().as_slice(),
+            "完整 TX 與救援 TX"
+        ),
+        (Bc22Claim::NotClaimed(cmd_reason), Bc22Claim::NotClaimed(rescue_reason)) => {
+            assert!(
+                !cmd_reason.trim().is_empty() && !rescue_reason.trim().is_empty(),
+                "不宣稱 TX 須附理由"
+            );
+            assert!(tx_bytes_since.is_none(), "不宣稱 TX 時不得傳入實際觀測");
+        }
+        _ => panic!("command_tx 與 rescue_tx 必須同時宣稱或同時不宣稱"),
+    }
+    match expected.session {
+        Bc22Claim::Exact(value) => assert_eq!(
+            session_state.expect("宣稱 session 狀態時必須傳入實際觀測"),
+            value,
+            "session 狀態"
+        ),
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(session_state.is_none(), "不宣稱 session 時不得傳入實際觀測");
+        }
+    }
+    match expected.meta {
+        Bc22Claim::Exact(expected_meta) => {
+            let wal_rows = wal_rows.expect("宣稱 META 時必須傳入實際 WAL rows");
+            if !cmd_id.is_empty() {
+                bc22_assert_cmd_decision_meta_in_rows(
+                    wal_rows,
+                    cmd_id,
+                    expected_meta,
+                    forbidden,
+                    "BC-22 出口",
+                );
+            } else {
+                assert!(expected_meta.is_none(), "無 cmd_id 時預期 META 必為 None");
+                let count = wal_rows
+                    .iter()
+                    .filter(|row| {
+                        row.get("dir").and_then(PyValue::as_str) == Some("META")
+                            && row
+                                .get("meta")
+                                .and_then(|v| v.get("event"))
+                                .and_then(PyValue::as_str)
+                                == Some("command_prompt_decision")
+                    })
+                    .count();
+                assert_eq!(
+                    count, 0,
+                    "無 agent 命令時不得寫入 command_prompt_decision META"
+                );
+            }
+        }
+        Bc22Claim::NotClaimed(reason) => {
+            assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+            assert!(wal_rows.is_none(), "不宣稱 META 時不得傳入實際 WAL rows");
+        }
+    }
+    if let Bc22Claim::NotClaimed(reason) = expected.capture {
+        assert!(!reason.trim().is_empty(), "不宣稱須附理由");
+    }
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+fn bc22_assert_exits(
+    h: &ActorRig,
+    cmd_id: &str,
+    result: &PyDict,
+    evidence_before: Option<&str>,
+    tx_count: usize,
+    rx_watermark: (u64, u64),
+    forbidden: &[&str],
+    expected: Bc22Expect<'_>,
+) {
+    let capture = expected.capture;
+    let tail_err = match expected.result {
+        Bc22Claim::Exact(tuple) => tuple.result_tail_error,
+        Bc22Claim::NotClaimed(_) => None,
+    };
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(h, tx_count)),
+        Some(evidence_before),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(h)),
+        cmd_id,
+        Some(result),
+        forbidden,
+        expected,
+    );
+    if let Some(code) = tail_err {
+        let tail = h.request(SessionRequest::ResultTail {
+            cmd_id: cmd_id.to_string(),
+            from_chunk: 0,
+            limit: 10,
+        });
+        assert_eq!(tail["error_code"], PyValue::from(code), "{tail:?}");
+    }
+    match capture {
+        Bc22Claim::Exact(value) => {
+            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
+            bc22_daily_assert_background_capture(h, cmd_id, rx_watermark, value, cmd_id);
+        }
+        Bc22Claim::NotClaimed(reason) => assert!(!reason.trim().is_empty(), "不宣稱須附理由"),
+    }
 }
 
 fn bc22_daily_assert_actor_vector(
@@ -1579,6 +2474,7 @@ fn bc22_daily_assert_actor_vector(
         response_marker,
         expected,
         false,
+        false,
     );
 }
 
@@ -1596,6 +2492,7 @@ fn bc22_daily_assert_actor_vector_in_mode(
     response_marker: &str,
     expected: Bc22DailyExpected<'_>,
     background: bool,
+    audit_empty_evidence_and_mirror: bool,
 ) {
     let h = if background {
         ActorRig::new_with_hub(profile).ready_with_prompt(ready_prompt)
@@ -1618,6 +2515,12 @@ fn bc22_daily_assert_actor_vector_in_mode(
     if let Some(prefix) = line_prefix {
         h.inject_rx_reader_processed(prefix);
     }
+
+    if audit_empty_evidence_and_mirror {
+        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "命令前 E=∅");
+    }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let mirror_before = h.wal_mirror_bytes();
 
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, event_rx) = bounded(1);
@@ -1645,6 +2548,7 @@ fn bc22_daily_assert_actor_vector_in_mode(
         .recv_timeout(Duration::from_secs(5))
         .expect("指定 RX 已由 completion predicate 分類");
     assert!(snapshot.contains(response_marker), "{snapshot:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_daily_assert_actor_vector running/pre-commit");
 
     if expected.status != "done" || !matched {
         h.clock.advance(Duration::from_millis(201));
@@ -1653,6 +2557,12 @@ fn bc22_daily_assert_actor_vector_in_mode(
     resume_tx.send(()).expect("釋放分類完成的 snapshot");
 
     let result = h.wait_done(&id);
+    if audit_empty_evidence_and_mirror {
+        let mut expected_mirror = mirror_before;
+        expected_mirror.extend_from_slice(format!("{command}\n").as_bytes());
+        expected_mirror.extend_from_slice(response);
+        assert_eq!(h.wal_mirror_bytes(), expected_mirror, "mirror 須精確保留 TX、RX，且不得加入 META");
+    }
     if background {
         assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
         bc22_daily_assert_background_capture(
@@ -1661,6 +2571,36 @@ fn bc22_daily_assert_actor_vector_in_mode(
             rx_watermark,
             &sw_proto::pycompat::clean_text(&String::from_utf8_lossy(response)),
             command,
+        );
+    }
+    let ready_prompt_str = String::from_utf8_lossy(ready_prompt);
+    let mut forbidden_tokens = Vec::new();
+    // 排除與 schema 固定鍵名／列舉字串重名的短 token（例如 U-Boot 命令 "version" 撞 JSON 鍵 "version"）
+    if command.len() >= 5 && command != "version" {
+        forbidden_tokens.push(command);
+    }
+    if ready_prompt_str.len() >= 4 {
+        forbidden_tokens.push(ready_prompt_str.as_ref());
+    }
+    if expected.stdout.len() >= 4 && !matches!(expected.stdout, "version" | "true" | "false") {
+        forbidden_tokens.push(expected.stdout);
+    }
+    if let Some(fields) = bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        expected.meta,
+        &forbidden_tokens,
+        "bc22_daily_assert_actor_vector terminal",
+    ) {
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            response,
+            "META 查證範圍 (wal_after_seq, wal_through_seq] 必須逐 byte 還原命令 RX"
         );
     }
     assert_eq!(matched, expected.matched, "predicate 分類：{result:?}");
@@ -1708,6 +2648,40 @@ fn bc22_daily_assert_actor_vector_in_mode(
         expected.evidence,
         "prompt evidence 前後的日常向量"
     );
+    let command_tx = format!("{command}\n");
+    let expected_capture = sw_proto::pycompat::clean_text(&String::from_utf8_lossy(response));
+    let expected_evidence_before = if clear_rx
+        || clear_evidence
+        || ready_prompt == b"root@prplOS:/# "
+        || ready_prompt == b"# "
+    {
+        None
+    } else {
+        Some(ready_prompt_str.as_ref())
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        rx_watermark,
+        &forbidden_tokens,
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(expected_evidence_before),
+            evidence_after: Bc22Claim::Exact(expected.evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(expected.rescue),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: if background {
+                Bc22Claim::Exact(&expected_capture)
+            } else {
+                Bc22Claim::NotClaimed("line 模式不建立 background capture")
+            },
+        },
+    );
     if let Some(error_code) = expected.result_tail_error {
         let tail = h.request(SessionRequest::ResultTail {
             cmd_id: id,
@@ -1719,16 +2693,18 @@ fn bc22_daily_assert_actor_vector_in_mode(
     assert_eq!(state_of(&h), "READY");
 }
 
-fn bc22_daily_expected(
-    status: &'static str,
-    stdout: &'static str,
+#[allow(clippy::too_many_arguments)]
+fn bc22_daily_expected<'a>(
+    status: &'a str,
+    stdout: &'a str,
     partial: bool,
-    error_code: Option<&'static str>,
-    recovery_action: Option<&'static str>,
-    result_tail_error: Option<&'static str>,
-    evidence: Option<&'static str>,
+    error_code: Option<&'a str>,
+    recovery_action: Option<&'a str>,
+    result_tail_error: Option<&'a str>,
+    evidence: Option<&'a str>,
     matched: bool,
-) -> Bc22DailyExpected<'static> {
+    meta: Option<Bc22ExpectedMeta<'a>>,
+) -> Bc22DailyExpected<'a> {
     Bc22DailyExpected {
         status,
         stdout,
@@ -1739,6 +2715,7 @@ fn bc22_daily_expected(
         evidence,
         matched,
         rescue: b"",
+        meta,
     }
 }
 
@@ -1762,7 +2739,17 @@ fn bc22_daily_row_025_inline_stdout() {
             "printf X",
             b"printf X\r\nabcroot@t:/# ",
             "abcroot@t:/# ",
-            bc22_daily_expected("done", "abc", false, None, None, None, Some(prompt), true),
+            bc22_daily_expected(
+                "done",
+                "abc",
+                false,
+                None,
+                None,
+                None,
+                Some(prompt),
+                true,
+                Some(Bc22ExpectedMeta::exact_literal_proven()),
+            ),
         );
     }
 
@@ -1777,12 +2764,24 @@ fn bc22_daily_row_025_inline_stdout() {
         "printf X",
         b"printf X\r\nabcroot@prplOS:~# ",
         prpl_prompt,
-        bc22_daily_expected("done", "abc", false, None, None, None, Some(prpl_prompt), true),
+        bc22_daily_expected(
+            "done",
+            "abc",
+            false,
+            None,
+            None,
+            None,
+            Some(prpl_prompt),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        ),
     );
 }
 
 /// 列 26：RI／RB × `e+"model\0"+P`，E=P → `D("model\0")`（NUL 原樣保留）、E 仍為 P。
-/// 另保留出貨 Speedport profile 的同形狀向量（026.03）。
+/// 另保留出貨 Speedport profile 的同形狀向量（026.03），並於 `bc22_daily_shipped_prefix_protected_companion`
+/// 完整重播受保護測試 `i271_r1_shipped_prefix_profiles_preserve_inline_stdout_and_nul` 之 prplOS／Speedport
+/// 同 session 先 plain、再 NUL 連續命令順序與逐筆 running／pre-commit=0、終態=1 META 斷言（026.04～026.05）。
 fn bc22_daily_row_026_nul_inline_stdout() {
     let prompt = "root@t:/# ";
     for (label, regex) in [("RI", BC22_DAILY_RI), ("RB", BC22_DAILY_RB)] {
@@ -1797,7 +2796,17 @@ fn bc22_daily_row_026_nul_inline_stdout() {
             "printf X",
             b"printf X\r\nmodel\0root@t:/# ",
             "model\0root@t:/# ",
-            bc22_daily_expected("done", "model\0", false, None, None, None, Some(prompt), true),
+            bc22_daily_expected(
+                "done",
+                "model\0",
+                false,
+                None,
+                None,
+                None,
+                Some(prompt),
+                true,
+                Some(Bc22ExpectedMeta::exact_literal_proven()),
+            ),
         );
     }
 
@@ -1824,8 +2833,278 @@ fn bc22_daily_row_026_nul_inline_stdout() {
             None,
             Some(speedport_prompt),
             true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         ),
     );
+    bc22_daily_shipped_prefix_protected_companion();
+}
+
+/// 保留受保護測試 `i271_r1_shipped_prefix_profiles_preserve_inline_stdout_and_nul` 本體不動，
+/// 以同刺激、同 profile（prplOS／Speedport）與同 session 先 plain（`printf abc`）、再 NUL（`cat model`）
+/// 連續命令順序，逐筆斷言 running／提交前 0 筆 META、終態 1 筆精確 META、座標與 WAL 原始 RX 還原。
+fn bc22_daily_shipped_prefix_protected_companion() {
+    use sw_proto::pycompat::clean_text;
+
+    for (label, prompt_regex, prompt) in [
+        (
+            "026.04 prplOS",
+            r"(?m)^root@prplOS:.*# ",
+            "root@prplOS:~# ",
+        ),
+        (
+            "026.05 Speedport",
+            r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+            "root@Speedport Smart 4 Typ A:~# ",
+        ),
+    ] {
+        let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", prompt_regex);
+        let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test().as_deref(),
+            Some(prompt),
+            "{label}: 初始 READY evidence 必須為 {prompt:?}"
+        );
+        let ev_before_plain = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let rx_count = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+
+        // 第一筆：同 session plain inline 命令 `printf abc`
+        let rx1_str = format!("printf abc\r\nabc{prompt}");
+        let rx1_marker = rx1_str.clone();
+        let (ev1_rx, resume1_tx) =
+            bc22_daily_pause_on_decision(&h.rx, move |snap| snap.ends_with(&rx1_marker));
+        let plain_id = h.submit_with("printf abc", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf abc\n");
+        assert_eq!(
+            h.command_get(&plain_id)["status"],
+            PyValue::from("running"),
+            "{label} plain: 收到 RX 前必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(&h, &plain_id, &format!("{label} plain before-rx running"));
+        h.inject_rx_reader_processed(rx1_str.as_bytes());
+        let (matched1, snap1) = ev1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label} plain 等待分類事件失敗：{e}"));
+        assert!(matched1, "{label} plain 應分類為完成：{snap1:?}");
+        assert_eq!(
+            h.command_get(&plain_id)["status"],
+            PyValue::from("running"),
+            "{label} plain: 提交前屏障期間必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(&h, &plain_id, &format!("{label} plain pre-commit"));
+        resume1_tx.send(()).expect("釋放 plain 完成快照");
+        let plain_res = h.wait_done(&plain_id);
+        bc22_daily_assert_done_tuple(&format!("{label} plain"), matched1, &plain_res, "abc");
+        let plain_expected = bc22_daily_expected(
+            "done",
+            "abc",
+            false,
+            None,
+            None,
+            None,
+            Some(prompt),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &plain_id,
+            &plain_res,
+            ev_before_plain.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["printf abc", prompt],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&plain_expected),
+                evidence_before: Bc22Claim::Exact(Some(prompt)),
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf abc\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(plain_expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let f1 = bc22_assert_cmd_decision_meta(
+            &h,
+            &plain_id,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+            &["printf abc", prompt],
+            &format!("{label} plain terminal"),
+        )
+        .expect("plain 終態必有 META");
+        assert_eq!(
+            f1.rx_through - f1.rx_from,
+            rx1_str.chars().count() as u64,
+            "{label} plain: rx_through - rx_from 精確等於快照字元數"
+        );
+        let cleaned1 = clean_text(&rx1_str);
+        assert_eq!(
+            bc22_char_slice(&cleaned1, f1.candidate_start, f1.candidate_end),
+            prompt,
+            "{label} plain: candidate 座標必須對齊尾端 prompt"
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(&h.wal_all_rows(), "COM0", f1.wal_after_seq, f1.wal_through_seq),
+            rx1_str.as_bytes(),
+            "{label} plain: WAL (wal_after_seq, wal_through_seq] 必須逐 byte 還原 RX1"
+        );
+
+        // 第二筆：同一 session 緊接著送 NUL inline 命令 `cat model`
+        let rx2_str = format!("cat model\r\nmodel\0{prompt}");
+        let rx2_marker = rx2_str.clone();
+        let (ev2_rx, resume2_tx) =
+            bc22_daily_pause_on_decision(&h.rx, move |snap| snap.ends_with(&rx2_marker));
+        let ev_before_nul = h.rx.prompt_evidence_literal_for_test();
+        let nul_id = h.submit_with("cat model", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cat model\n");
+        assert_eq!(
+            h.command_get(&nul_id)["status"],
+            PyValue::from("running"),
+            "{label} nul: 收到 RX 前必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(&h, &nul_id, &format!("{label} nul before-rx running"));
+        assert_eq!(
+            bc22_decision_meta_records_for_cmd(&h, &plain_id).len(),
+            1,
+            "{label} nul 開始前：第一筆 plain META 必須維持恰 1 筆"
+        );
+        h.inject_rx_reader_processed(rx2_str.as_bytes());
+        let (matched2, snap2) = ev2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label} nul 等待分類事件失敗：{e}"));
+        assert!(matched2, "{label} nul 應分類為完成：{snap2:?}");
+        assert_eq!(
+            h.command_get(&nul_id)["status"],
+            PyValue::from("running"),
+            "{label} nul: 提交前屏障期間必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(&h, &nul_id, &format!("{label} nul pre-commit"));
+        assert_eq!(
+            bc22_decision_meta_records_for_cmd(&h, &plain_id).len(),
+            1,
+            "{label} nul 提交前：第一筆 plain META 仍須維持恰 1 筆"
+        );
+        resume2_tx.send(()).expect("釋放 nul 完成快照");
+        let nul_res = h.wait_done(&nul_id);
+        bc22_daily_assert_done_tuple(&format!("{label} nul"), matched2, &nul_res, "model\0");
+        let nul_meta = Bc22ExpectedMeta::exact_literal_assumed_echo(
+            &["tx_boundary_echo_assumed"],
+            false,
+        );
+        let nul_expected = bc22_daily_expected(
+            "done",
+            "model\0",
+            false,
+            None,
+            None,
+            None,
+            Some(prompt),
+            true,
+            Some(nul_meta),
+        );
+        bc22_assert_exits(
+            &h,
+            &nul_id,
+            &nul_res,
+            ev_before_nul.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["cat model", "model", prompt, "\\u0000"],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&nul_expected),
+                evidence_before: Bc22Claim::Exact(Some(prompt)),
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf abc\ncat model\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(nul_expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let f2 = bc22_assert_cmd_decision_meta(
+            &h,
+            &nul_id,
+            Some(nul_meta),
+            &["cat model", "model", prompt, "\\u0000"],
+            &format!("{label} nul terminal"),
+        )
+        .expect("nul 終態必有 META");
+        assert_eq!(
+            f2.rx_through - f2.rx_from,
+            rx2_str.chars().count() as u64,
+            "{label} nul: rx_through - rx_from 精確等於快照字元數"
+        );
+        let cleaned2 = clean_text(&rx2_str);
+        assert_eq!(
+            bc22_char_slice(&cleaned2, f2.candidate_start, f2.candidate_end),
+            prompt,
+            "{label} nul: candidate 座標必須對齊尾端 prompt"
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(&h.wal_all_rows(), "COM0", f2.wal_after_seq, f2.wal_through_seq),
+            rx2_str.as_bytes(),
+            "{label} nul: WAL (wal_after_seq, wal_through_seq] 必須逐 byte 還原含 NUL 的 RX2"
+        );
+
+        // 同 session 跨兩筆命令的整體查核
+        assert_ne!(plain_id, nul_id, "{label}: 兩筆命令 cmd_id 必須不同");
+        assert_eq!(
+            bc22_decision_meta_records_for_cmd(&h, &plain_id).len(),
+            1,
+            "{label}: 結束後第一筆 plain 仍恰 1 筆 META"
+        );
+        assert_eq!(
+            bc22_decision_meta_records_for_cmd(&h, &nul_id).len(),
+            1,
+            "{label}: 結束後第二筆 nul 恰 1 筆 META"
+        );
+        let total_decision_metas = h
+            .wal_all_rows()
+            .into_iter()
+            .filter(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("META")
+                    && row
+                        .get("meta")
+                        .and_then(|v| v.get("event"))
+                        .and_then(PyValue::as_str)
+                        == Some("command_prompt_decision")
+            })
+            .count();
+        assert_eq!(
+            total_decision_metas, 2,
+            "{label}: 同 session 兩筆連續命令總計必須恰有 2 筆 command_prompt_decision META"
+        );
+        assert!(
+            f1.wal_through_seq <= f2.wal_after_seq,
+            "{label}: 第二筆查證起點 wal_after_seq={} 不得早於第一筆上界 wal_through_seq={}",
+            f2.wal_after_seq,
+            f1.wal_through_seq
+        );
+        assert_eq!(
+            wal_tx_bytes_since(&h, tx_count),
+            b"printf abc\ncat model\n",
+            "{label}: 兩筆連續命令零救援 TX"
+        );
+        let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
+            .into_iter()
+            .flatten()
+            .collect();
+        let expected_rx = [rx1_str.as_bytes(), rx2_str.as_bytes()].concat();
+        assert_eq!(
+            actual_rx, expected_rx,
+            "{label}: 同 session 兩筆 RX WAL 必須逐 byte 保留（含 NUL）"
+        );
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(
+            !mirror.contains("command_prompt_decision"),
+            "{label}: mirror 不得含 command_prompt_decision"
+        );
+    }
 }
 
 fn bc22_daily_row_031_exact_trimmed_output() {
@@ -1833,6 +3112,7 @@ fn bc22_daily_row_031_exact_trimmed_output() {
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
     h.rx.clear();
     assert!(h.rx.prompt_evidence_literal_for_test().is_none());
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -1858,19 +3138,41 @@ fn bc22_daily_row_031_exact_trimmed_output() {
         .expect("釋放修剪後的完成候選");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("TAIL"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf TRIMMED_TAIL\n");
+    let expected = bc22_daily_expected(
+        "done",
+        "TAIL",
+        true,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only", "rx_trimmed"], true, true)),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, "TAIL", "root@prplOS:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf TRIMMED_TAIL\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(actual_rx, response.as_bytes());
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_row_044_trim_boundary_cases() {
@@ -1897,6 +3199,7 @@ fn bc22_daily_row_044_trim_boundary_cases() {
                 }
             })));
         let command = "printf R3_TRIM";
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with(command, |request| request.timeout_s = 0.2);
         let op_id = op_id_rx
@@ -1962,22 +3265,41 @@ fn bc22_daily_row_044_trim_boundary_cases() {
             .expect("釋放 row 44 完成候選");
 
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-        assert_eq!(
-            result["stdout"],
-            PyValue::from(if post_tx_trim { "printf R3_TRIM\nOUT" } else { "OUT" }),
-            "post_tx_trim={post_tx_trim}: {result:?}"
+        let expected_meta = if post_tx_trim {
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin", "rx_trimmed"], true, true)
+        } else {
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false)
+        };
+        let expected = bc22_daily_expected(
+            "done",
+            if post_tx_trim { "printf R3_TRIM\nOUT" } else { "OUT" },
+            post_tx_trim,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(expected_meta),
         );
-        assert_eq!(
-            result["partial"],
-            PyValue::Bool(post_tx_trim),
-            "post_tx_trim={post_tx_trim}: {result:?}"
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, "OUT", "root@t:/different# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R3_TRIM\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
-        assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf R3_TRIM\n");
-        assert_eq!(state_of(&h), "READY");
     }
 }
 
@@ -1992,7 +3314,21 @@ fn bc22_tx_boundary_echo_after_clear_does_not_learn() {
         "printf X",
         b"printf X\r\nX\r\nroot@t:/# ",
         "root@t:/# ",
-        bc22_daily_expected("done", "X", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "X",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(
+                &["regex_only", "tx_boundary_echo_assumed"],
+                true,
+                false,
+            )),
+        ),
     );
 }
 
@@ -2012,7 +3348,21 @@ fn bc22_noecho_command_equal_output_uses_echo_assumption() {
         "printf EQUAL",
         b"printf EQUAL\r\nroot@t:/# ",
         "root@t:/# ",
-        bc22_daily_expected("done", "", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(
+                &["regex_only", "tx_boundary_echo_assumed"],
+                true,
+                false,
+            )),
+        ),
     );
 }
 
@@ -2065,12 +3415,20 @@ fn bc22_fake_prompt_prefix_after_clear_case() -> PyDict {
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("假 prompt 前綴與相等尾端已由 completion predicate 分類");
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_fake_prompt_prefix_after_clear_case pre-commit");
     if !matched {
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
     }
     resume_tx.send(()).expect("釋放假 prompt 前綴的分類結果");
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin"], true, true)),
+        &[command, "OUT", "root@fake:/# "],
+        "bc22_fake_prompt_prefix_after_clear_case terminal",
+    );
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test(),
         None,
@@ -2157,6 +3515,17 @@ fn bc22_cropped_prompt_prefix_never_learns() {
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
     assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
     assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+        &[command, "OUT", "root@t:/# "],
+        "bc22_cropped_prompt_prefix_never_learns subcase2 terminal",
+    );
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
     assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf CROPPED\n");
 }
@@ -2184,12 +3553,14 @@ fn bc22_human_half_line_survives_rx_clear() {
         .expect("raw 半行後的 human prompt 與候選 RX 已分類");
     assert!(evaluated.contains("echo AGENT") && evaluated.ends_with("root@t:/# "));
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_human_half_line_survives_rx_clear running");
     h.clock.advance(Duration::from_millis(201));
     resume_evaluation_tx
         .send(())
         .expect("釋放 raw 半行候選的 timeout snapshot");
 
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_human_half_line_survives_rx_clear terminal");
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(
         result["stdout"],
@@ -2267,11 +3638,21 @@ fn bc22_tx_boundary_echo_rejects_human_contexts() {
             PyValue::from("running"),
             "{context}: human 訊號否決甲的剝除假設"
         );
+        bc22_assert_zero_decision_meta(
+            &h,
+            &id,
+            &format!("bc22_tx_boundary_echo_rejects_human_contexts ({context}) running"),
+        );
         resume_evaluation_tx
             .send(())
             .expect("釋放 human context 候選");
         h.advance(Duration::from_millis(201));
         let result = h.wait_done(&id);
+        bc22_assert_zero_decision_meta(
+            &h,
+            &id,
+            &format!("bc22_tx_boundary_echo_rejects_human_contexts ({context}) terminal"),
+        );
         assert_eq!(result["status"], PyValue::from("error"), "{context}: {result:?}");
         assert_eq!(
             result["stdout"],
@@ -2359,6 +3740,18 @@ fn bc22_echo_trim_before_at_after_tx_boundary() {
         );
         assert_eq!(result["error_code"], PyValue::Null, "{boundary_case}: {result:?}");
         assert_eq!(result["recovery_action"], PyValue::Null, "{boundary_case}: {result:?}");
+        let expected_meta = if boundary_case == "after" {
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "rx_trimmed"], true, true)
+        } else {
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false)
+        };
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(expected_meta),
+            &[command, "root@t:/# "],
+            &format!("bc22_echo_trim_before_at_after_tx_boundary ({boundary_case}) terminal"),
+        );
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{boundary_case}");
         assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n", "{boundary_case}");
     }
@@ -2384,6 +3777,11 @@ fn bc22_cleaning_does_not_create_tx_boundary_echo() {
             None,
             None,
             true,
+            Some(Bc22ExpectedMeta::regex_tail(
+                &["regex_only", "unknown_origin"],
+                true,
+                true,
+            )),
         ),
     );
 }
@@ -2409,6 +3807,7 @@ fn bc22_interrupted_echo_is_not_reassembled() {
             None,
             Some("root@t:/# "),
             true,
+            Some(Bc22ExpectedMeta::exact_literal(&["unknown_origin"], true)),
         ),
     );
 }
@@ -2450,6 +3849,7 @@ fn bc22_daily_run_command_step_in_mode(
     command: &str,
     response: &[u8],
     background: bool,
+    expected_meta: Option<Bc22ExpectedMeta<'_>>,
 ) -> (bool, PyDict, String, (u64, u64)) {
     let marker = String::from_utf8_lossy(response).into_owned();
     let (event_tx, event_rx) = bounded(1);
@@ -2474,18 +3874,53 @@ fn bc22_daily_run_command_step_in_mode(
     let (matched, _snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("指定 RX 已由 completion predicate 分類");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "bc22_daily_run_command_step running/pre-commit: cmd_id={id}"
+    );
+    bc22_assert_zero_decision_meta(h, &id, "bc22_daily_run_command_step running/pre-commit");
     if !matched {
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
     }
     resume_tx.send(()).expect("釋放已分類的 snapshot");
-    (matched, h.wait_done(&id), id, rx_watermark)
+    let result = h.wait_done(&id);
+    let mut forbidden = Vec::new();
+    if command.len() >= 5 {
+        forbidden.push(command);
+    }
+    if let Some(fields) = bc22_assert_cmd_decision_meta(
+        h,
+        &id,
+        expected_meta,
+        &forbidden,
+        &format!("bc22_daily_run_command_step command={command}"),
+    ) {
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            response,
+            "bc22_daily_run_command_step command={command}: (wal_after_seq, wal_through_seq] 必須逐 byte 還原 RX"
+        );
+    }
+    (matched, result, id, rx_watermark)
 }
 
 /// 送出一筆 0.2 s 期限的命令並注入指定 RX；等 completion predicate 分類「以該 RX 結尾」的 snapshot。
 /// 被否決時推進 FakeClock 到期限讓命令走到終態。回傳 `(是否分類為完成, command.get 終態)`。
-fn bc22_daily_run_command_step(h: &ActorRig, command: &str, response: &[u8]) -> (bool, PyDict) {
-    let (matched, result, _, _) = bc22_daily_run_command_step_in_mode(h, command, response, false);
+fn bc22_daily_run_command_step(
+    h: &ActorRig,
+    command: &str,
+    response: &[u8],
+    expected_meta: Option<Bc22ExpectedMeta<'_>>,
+) -> (bool, PyDict) {
+    let (matched, result, _, _) =
+        bc22_daily_run_command_step_in_mode(h, command, response, false, expected_meta);
     (matched, result)
 }
 
@@ -2502,38 +3937,71 @@ fn bc22_daily_assert_done_tuple(label: &str, matched: bool, result: &PyDict, std
 /// 之後才到的真 prompt 不回填已提交的結果，E 仍為 P。
 fn bc22_daily_row_035_prompt_shaped_output_commits_first() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
-    );
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(evidence_before.as_deref(), Some("root@t:/# "));
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
         .iter()
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .count();
-    let (matched, terminal) =
-        bc22_daily_run_command_step(&h, "printf X", b"printf X\r\nroot@t:/# ");
+    let (matched, terminal) = bc22_daily_run_command_step(
+        &h,
+        "printf X",
+        b"printf X\r\nroot@t:/# ",
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
     bc22_daily_assert_done_tuple("row 35", matched, &terminal, "");
+    let id = terminal["cmd_id"].as_str().expect("cmd_id").to_string();
+    let meta_before = bc22_decision_meta_records_for_cmd(&h, &id);
+    assert_eq!(meta_before.len(), 1);
 
     h.inject_rx_reader_processed(b"root@t:/# ");
-    let id = terminal["cmd_id"].as_str().expect("cmd_id").to_string();
+    assert_eq!(
+        bc22_decision_meta_records_for_cmd(&h, &id),
+        meta_before,
+        "後到真 prompt 不得新增或擴張已提交 META"
+    );
     assert_eq!(
         h.command_get(&id),
         terminal,
         "已提交的結果不得被後到的真 prompt 回填"
     );
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
+    let expected = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &terminal,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf X", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(actual_rx, b"printf X\r\nroot@t:/# root@t:/# ");
-    assert_eq!(state_of(&h), "READY");
 }
 
 /// 列 114：RB、前=`BCM>`。`sh` 之後 prompt 變成 `root@t:/# `：當筆 `D("")`，E 不因 heuristic 更新；
@@ -2547,8 +4015,9 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
         } else {
             ActorRig::new(&profile).ready_with_prompt(b"BCM>")
         };
+        let evidence_before_sh = h.rx.prompt_evidence_literal_for_test();
         assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
+            evidence_before_sh.as_deref(),
             Some("BCM>"),
             "row 114 ({mode_label})"
         );
@@ -2559,50 +4028,97 @@ fn bc22_daily_row_114_mode_change_then_next_echo_relearns() {
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .count();
 
-        let (matched, result, id, rx_watermark) =
-            bc22_daily_run_command_step_in_mode(&h, "sh", b"sh\r\nroot@t:/# ", background);
+        let (matched, result, id, rx_watermark) = bc22_daily_run_command_step_in_mode(
+            &h,
+            "sh",
+            b"sh\r\nroot@t:/# ",
+            background,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
         bc22_daily_assert_done_tuple(&format!("row 114 sh ({mode_label})"), matched, &result, "");
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                rx_watermark,
-                "sh\nroot@t:/# ",
-                "row 114 sh background",
-            );
-        }
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
+        let sh_expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
             Some("BCM>"),
-            "模式切換當筆由 heuristic 完成，不得更新 evidence（{mode_label}）"
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before_sh.as_deref(),
+            tx_count,
+            rx_watermark,
+            &["root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&sh_expected),
+                evidence_before: Bc22Claim::Exact(Some("BCM>")),
+                evidence_after: Bc22Claim::Exact(Some("BCM>")),
+                command_tx: Bc22Claim::Exact(b"sh\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(sh_expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact("sh\nroot@t:/# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
         );
 
-        let (matched, result, id, rx_watermark) =
-            bc22_daily_run_command_step_in_mode(&h, "true", b"true\r\nroot@t:/# ", background);
-        bc22_daily_assert_done_tuple(&format!("row 114 下一筆 ({mode_label})"), matched, &result, "");
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                rx_watermark,
-                "true\nroot@t:/# ",
-                "row 114 true background",
-            );
-        }
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
-            Some("root@t:/# "),
-            "下一筆的完整前綴與尾 prompt 互證後才更新 evidence（{mode_label}）"
+        let evidence_before_true = h.rx.prompt_evidence_literal_for_test();
+        let (matched, result, id, rx_watermark) = bc22_daily_run_command_step_in_mode(
+            &h,
+            "true",
+            b"true\r\nroot@t:/# ",
+            background,
+            Some(Bc22ExpectedMeta::mutual_echo_proven()),
         );
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"sh\ntrue\n");
+        bc22_daily_assert_done_tuple(&format!("row 114 下一筆 ({mode_label})"), matched, &result, "");
+        let true_expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::mutual_echo_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before_true.as_deref(),
+            tx_count,
+            rx_watermark,
+            &["root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&true_expected),
+                evidence_before: Bc22Claim::Exact(Some("BCM>")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"sh\ntrue\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(true_expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact("true\nroot@t:/# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
             .flatten()
             .collect();
         assert_eq!(actual_rx, b"sh\r\nroot@t:/# true\r\nroot@t:/# ");
-        assert_eq!(state_of(&h), "READY");
     }
 }
 
@@ -2628,8 +4144,9 @@ fn bc22_daily_row_051_command_like_output_after_echo() {
         ),
     ] {
         let h = ActorRig::new(SHELL_PROFILE).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
+            evidence_before.as_deref(),
             Some("root@t:/# "),
             "{label}"
         );
@@ -2639,20 +4156,49 @@ fn bc22_daily_row_051_command_like_output_after_echo() {
             .iter()
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .count();
-        let (matched, result) = bc22_daily_run_command_step(&h, "printf X", response.as_bytes());
-        bc22_daily_assert_done_tuple(label, matched, &result, stdout);
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
-            Some("root@t:/# "),
-            "{label}"
+        let (matched, result) = bc22_daily_run_command_step(
+            &h,
+            "printf X",
+            response.as_bytes(),
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n", "{label}");
+        bc22_daily_assert_done_tuple(label, matched, &result, stdout);
+        let id = result["cmd_id"].as_str().expect("cmd_id");
+        let expected = bc22_daily_expected(
+            "done",
+            stdout,
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["printf X", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
             .flatten()
             .collect();
         assert_eq!(actual_rx, response.as_bytes(), "{label}");
-        assert_eq!(state_of(&h), "READY", "{label}");
     }
 }
 
@@ -2671,6 +4217,7 @@ fn bc22_daily_expected_recovered(
             Some("PROMPT_TIMEOUT_RECOVERED"),
             evidence,
             false,
+            None,
         )
     }
 }
@@ -2717,6 +4264,7 @@ fn bc22_daily_row_011_known_suffix_basic_vector() {
             None,
             Some(prompt),
             true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         ),
     );
 }
@@ -2747,6 +4295,7 @@ fn bc22_daily_row_015_017_arrow_tail_times_out(row: u16) {
             None,
             Some("root@t:/# "),
             false,
+            None,
         ),
     );
 }
@@ -2755,6 +4304,7 @@ fn bc22_daily_row_015_017_arrow_tail_times_out(row: u16) {
 fn bc22_daily_row_016_split_arrow_value_times_out() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*");
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -2772,6 +4322,7 @@ fn bc22_daily_row_016_split_arrow_value_times_out() {
     first_resume.send(()).expect("釋放箭頭尾行的分類");
     assert!(!first_matched, "文字箭頭尾行不得完成：{first_snapshot:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 016 running");
 
     let (second_rx, second_resume) = bc22_daily_wait_for_snapshot_suffix(&h, "Device.DNS.X => 8");
     h.inject_rx_reader_processed(b"8");
@@ -2784,22 +4335,41 @@ fn bc22_daily_row_016_split_arrow_value_times_out() {
 
     let result = h.wait_done(&id);
     assert!(!second_matched, "補入箭頭值後仍不得完成：{second_snapshot:?}");
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("Device.DNS.X => 8"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+    let expected = bc22_daily_expected(
+        "error",
+        "Device.DNS.X => 8",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(actual_rx, b"printf X\r\nDevice.DNS.X => 8");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
-    );
-    assert_eq!(state_of(&h), "READY");
 }
 
 /// 列 23：完整 router regex，E=該 prompt；`e+x+prompt` 與無 echo 的 `n+x+prompt` 都是 `D("X")`、E 不變。
@@ -2826,6 +4396,7 @@ fn bc22_daily_row_023_router_arrow_exact_vectors() {
                 evidence: Some(prompt),
                 matched: true,
                 rescue: b"",
+                meta: Some(Bc22ExpectedMeta::exact_literal_proven()),
             };
             bc22_daily_assert_actor_vector(
                 &profile,
@@ -2866,12 +4437,56 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
     let h = ActorRig::new(&profile).ready();
     h.rx.clear();
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+    let ev_before_first = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_first, None);
     let tx_count = h.wal_tx_payloads().len();
 
-    let (matched, result) =
-        bc22_daily_run_command_step(&h, "printf before", b"printf before\r\nbefore root@t:/# ");
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "printf before",
+        b"printf before\r\nbefore root@t:/# ",
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+    );
     bc22_daily_assert_done_tuple("row 39 首筆", matched, &result, "");
+    let before_id = result["cmd_id"].as_str().expect("cmd_id");
+    let before_expected = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+    );
+    bc22_assert_exits(
+        &h,
+        before_id,
+        &result,
+        ev_before_first.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf before", "before root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&before_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf before\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(before_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test(),
         None,
@@ -2879,19 +4494,45 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
     );
 
     h.inject_rx_reader_processed(b"\r\n");
+    let ev_before_second = h.rx.prompt_evidence_literal_for_test();
     let (matched, result) = bc22_daily_run_command_step(
         &h,
         "printf after",
         b"root@t:/# printf after\r\nafter\r\nroot@t:/# ",
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
     );
     bc22_daily_assert_done_tuple("row 39 下一筆", matched, &result, "after");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
+    let after_id = result["cmd_id"].as_str().expect("cmd_id");
+    let after_expected = bc22_daily_expected(
+        "done",
+        "after",
+        false,
+        None,
+        None,
+        None,
         Some("root@t:/# "),
-        "收到真實換行與完整新前綴後可以重新互證學習"
+        true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf before\nprintf after\n");
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        after_id,
+        &result,
+        ev_before_second.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf after", "after", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&after_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf before\nprintf after\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(after_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 /// 列 98→99 的自然序列：RT，先 `cd /new`（列 98），接著 `pwd`（列 99）。列 99 的「前=Q」在實際使用中
@@ -2903,37 +4544,88 @@ fn bc22_daily_row_039_clear_then_next_echo_relearns() {
 fn bc22_daily_row_098_099_natural_sequence() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
     let h = ActorRig::new(&profile).ready();
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+    let ev_before_cd = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_cd, None);
     let tx_count = h.wal_tx_payloads().len();
 
-    let (matched, result) = bc22_daily_run_command_step(&h, "cd /new", b"cd /new\r\nroot@t:/new# ");
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "cd /new",
+        b"cd /new\r\nroot@t:/new# ",
+        Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
+    );
     assert!(matched, "列 98：{result:?}");
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("root@t:/new# "), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "列 98：E=∅");
-
-    let (matched, result) =
-        bc22_daily_run_command_step(&h, "pwd", b"pwd\r\n/new\r\nroot@t:/new# ");
-    assert!(matched, "列 99：{result:?}");
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(
-        result["stdout"],
-        PyValue::from("/new\nroot@t:/new# "),
-        "列 99：符號 regex 的尾行保留在 stdout：{result:?}"
-    );
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test(),
+    let cd_id = result["cmd_id"].as_str().expect("cmd_id");
+    let cd_expected = bc22_daily_expected(
+        "done",
+        "root@t:/new# ",
+        true,
         None,
-        "列 99：符號 regex 不得由 echo 前綴互證學到 evidence"
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"cd /new\npwd\n");
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        cd_id,
+        &result,
+        ev_before_cd.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["cd /new", "root@t:/new# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&cd_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(cd_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+
+    let ev_before_pwd = h.rx.prompt_evidence_literal_for_test();
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "pwd",
+        b"pwd\r\n/new\r\nroot@t:/new# ",
+        Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
+    );
+    assert!(matched, "列 99：{result:?}");
+    let pwd_id = result["cmd_id"].as_str().expect("cmd_id");
+    let pwd_expected = bc22_daily_expected(
+        "done",
+        "/new\nroot@t:/new# ",
+        true,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
+    );
+    bc22_assert_exits(
+        &h,
+        pwd_id,
+        &result,
+        ev_before_pwd.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["root@t:/new# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&pwd_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"cd /new\npwd\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(pwd_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 /// silence 逾時的「另一種順序」：RX 在第一個 silence chunk 的 RX 基準**之後**才到。
@@ -2989,6 +4681,7 @@ fn bc22_silence_chunk_restarts_when_rx_arrives_after_baseline() {
         "第一個 chunk 到期不得直接作出逾時決策"
     );
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_silence_chunk_restarts running");
 
     h.clock.advance(Duration::from_millis(2_001));
     h.send_control(ControlEvent::Tick);
@@ -2996,6 +4689,7 @@ fn bc22_silence_chunk_restarts_when_rx_arrives_after_baseline() {
         .recv_timeout(Duration::from_secs(5))
         .expect("第二個 chunk 到期且期間沒有 RX 才作出逾時決策");
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "bc22_silence_chunk_restarts terminal");
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("printf X\npartial output"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -3037,6 +4731,7 @@ fn bc22_daily_new_vector(row: u16) {
                     $marker,
                     $expected,
                     true,
+                    false,
                 );
             }
         }};
@@ -3048,63 +4743,94 @@ fn bc22_daily_new_vector(row: u16) {
             "printf X", b"\r\nX\r\noutput root@prplOS:/# ", "root@prplOS:/# ",
             bc22_daily_expected(
                 "done", "X\noutput root@prplOS:/# ", true,
-                None, None, None, None, true
+                None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["inline_match"], false, true))
             )
         ),
         7 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nabc# ", "abc# ",
-            bc22_daily_expected("done", "abc# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "abc# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         8 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nabc # ", "abc # ",
-            bc22_daily_expected("done", "abc # ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "abc # ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         92 => run!(
             "root@prplOS", b"root@prplOS:/# ", true, None,
             "cd /new", b"cd /new\r\nroot@prplOS:/new# ", "root@prplOS:/new# ",
-            bc22_daily_expected("done", "", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         93 => run!(
             "root@prplOS", b"root@prplOS:/new# ", true, None,
             "pwd", b"pwd\r\n/new\r\nroot@prplOS:/new# ", "root@prplOS:/new# ",
-            bc22_daily_expected("done", "/new", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "/new", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         94 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "cd /new", b"cd /new\r\nroot@t:/new# ", "root@t:/new# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         36 => run!(
             "root@prplOS", b"root@prplOS:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@prplOS", "root@prplOS",
             bc22_daily_expected(
                 "error", "X\nroot@prplOS", true,
-                Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false
+                Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false,
+                None
             )
         ),
         96 => run!(
             r"(?m)^(?:~|/[^\s#]*) # $", b"~ # ", true, None,
             "cd /tmp", b"cd /tmp\r\n/tmp # ", "/tmp # ",
-            bc22_daily_expected("done", "", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         95 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, Some(b"\r\nroot@t:/new# "),
             "pwd", b"pwd\r\n/new\r\nroot@t:/new# ", "root@t:/new# ",
             bc22_daily_expected(
-                "done", "/new", false, None, None, None, Some("root@t:/new# "), true
+                "done", "/new", false, None, None, None, Some("root@t:/new# "), true,
+                Some(Bc22ExpectedMeta::mutual_echo_proven())
             )
         ),
         38 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", false, None,
             "printf UNKNOWN", b"printf UNKNOWN\r\nUNKNOWNroot@new:/# ", "UNKNOWNroot@new:/# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         39 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", true, None,
             "printf before", b"printf before\r\nbefore root@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(
+                    &["regex_only", "tx_boundary_echo_assumed"],
+                    true,
+                    false
+                ))
+            )
         ),
         // 列 42：沿用既有 fixture 的「連續前綴」刺激——TX 後 RX 先接續兩個 prompt，再是命令 echo。
         42 => run!(
@@ -3112,7 +4838,10 @@ fn bc22_daily_new_vector(row: u16) {
             "printf R3_CONTIGUOUS",
             b"root@t:/# root@t:/new# printf R3_CONTIGUOUS\r\nOUT\r\nroot@t:/new# ",
             "OUT\r\nroot@t:/new# ",
-            bc22_daily_expected("done", "OUT", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "OUT", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         43 => {
             // 列 43：前線上＝真實換行後的 `root@t:/`＋`x×2000`＋`# `（與既有 fixture 相同：clear 後注入），E=∅。
@@ -3127,155 +4856,249 @@ fn bc22_daily_new_vector(row: u16) {
                 "printf R3_LONG",
                 b"printf R3_LONG\r\nOUT\r\nroot@t:/different# ",
                 "root@t:/different# ",
-                bc22_daily_expected("done", "OUT", false, None, None, None, None, true),
+                bc22_daily_expected(
+                    "done", "OUT", false, None, None, None, None, true,
+                    Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+                ),
             );
         }
         21 => run!(
             r"(?m)^.*[>#][ \t]*", b"root@t:/# ", false, None,
             "printf CWD_ARROW", b"printf CWD_ARROW\r\nroot@prplOS:/tmp/a=>b# ", "root@prplOS:/tmp/a=>b# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         27 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "printf X", b"abcroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "abc", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "abc", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         98 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "cd /new", b"cd /new\r\nroot@t:/new# ", "root@t:/new# ",
-            bc22_daily_expected("done", "root@t:/new# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "root@t:/new# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         99 => run!(
             r"(?m)[>#]\s*$", b"root@t:/new# ", true, None,
             "pwd", b"pwd\r\n/new\r\nroot@t:/new# ", "root@t:/new# ",
-            bc22_daily_expected("done", "/new\nroot@t:/new# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "/new\nroot@t:/new# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         101 => run!(
             r"root@t:/#[ \t]*", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         102 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         103 => run!(
             r".*[$#] $", b"root@t:/# ", false, None,
             "echo hi", b"echo hi\r\nhi\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "hi", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "hi", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         105 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "echo hi", b"echo hi\r\nhi\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "hi", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "hi", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         106 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", false, None,
             "echo hi", b"echo hi\r\nhi\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "hi", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "hi", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         104 => run!(
             r"(?m)^root@(?:t|new):/#[ \t]*$", b"root@t:/# ", true, None,
             "printf AFTER_BARRIER", b"printf AFTER_BARRIER\r\nAFTER\r\nroot@new:/# ", "root@new:/# ",
-            bc22_daily_expected("done", "AFTER", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "AFTER", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         107 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", false, None,
             "cd /new", b"cd /new\r\nroot@t:/new# ", "root@t:/new# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         109 => run!(
             r".*[$#] $", b"root@t:/# ", false, None,
             "cd /new", b"cd /new\r\nroot@t:/new# ", "root@t:/new# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         110 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "echo hi", b"echo hi\r\nhi\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "hi\nroot@t:/# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "hi\nroot@t:/# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         111 => {
             run!(
                 r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
                 "cd /new", b"cd /new\r\nroot@t:/new# ", "root@t:/new# ",
-                bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+                bc22_daily_expected(
+                    "done", "", false, None, None, None, Some("root@t:/# "), true,
+                    Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+                )
             );
             run!(
                 r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
                 "cd /new", b"\r\nroot@t:/new# ", "root@t:/new# ",
-                bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+                bc22_daily_expected(
+                    "done", "", false, None, None, None, Some("root@t:/# "), true,
+                    Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+                )
             );
         }
         112 => run!(
             r"(?m)^(?:root|user)@t:.*# ", b"root@t:/# ", false, None,
             "su user", b"su user\r\nuser@t:/# ", "user@t:/# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         113 => run!(
             r"(?m)^root@[^:]+:.*# ", b"root@t:/# ", false, None,
             "hostname new", b"hostname new\r\nroot@new:/# ", "root@new:/# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         115 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", false, None,
             "exit", b"exit\r\nBCM>", "BCM>",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         117 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "true", b"true\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         118 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         119 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", false, None,
             "printf X", b"Xroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::exact_literal_proven())
+            )
         ),
         120 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "printf X", b"\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X\nroot@t:/# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "X\nroot@t:/# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         121 => run!(
             r"(?m)[>#]\s*$", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nmodel\0root@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "model\0root@t:/# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "model\0root@t:/# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true))
+            )
         ),
         122 => run!(
             "root@prplOS", b"root@prplOS:/# ", true, None,
             "printf X", b"Xroot@prplOS:/# ", "root@prplOS:/# ",
-            bc22_daily_expected("done", "Xroot@prplOS:/# ", true, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "Xroot@prplOS:/# ", true, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["inline_match"], false, true))
+            )
         ),
         125 => run!(
             r"(?m)^=>[ \t]*$", b"=> ", true, None,
             "version", b"version\r\nU-Boot\r\n=> ", "=> ",
-            bc22_daily_expected("done", "U-Boot", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "U-Boot", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         126 => run!(
             r"(?m)^=>[ \t]*$", b"=> ", true, None,
             "version", b"\r\nU-Boot\r\n=> ", "=> ",
-            bc22_daily_expected("done", "U-Boot", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "U-Boot", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         128 => run!(
             r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", b"root@t:/# ", false, None,
             "cd /tmp/a=>b", b"cd /tmp/a=>b\r\nroot@t:/tmp/a=>b# ", "root@t:/tmp/a=>b# ",
-            bc22_daily_expected("done", "", false, None, None, None, Some("root@t:/# "), true)
+            bc22_daily_expected(
+                "done", "", false, None, None, None, Some("root@t:/# "), true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false))
+            )
         ),
         132 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", true, None,
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(
+                    &["regex_only", "tx_boundary_echo_assumed"],
+                    true,
+                    false
+                ))
+            )
         ),
         133 => run!(
             r"(?m)^root@t:.*# ", b"root@t:/# ", true, Some(b"\r\n"),
             "printf X", b"printf X\r\nX\r\nroot@t:/# ", "root@t:/# ",
-            bc22_daily_expected("done", "X", false, None, None, None, None, true)
+            bc22_daily_expected(
+                "done", "X", false, None, None, None, None, true,
+                Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false))
+            )
         ),
         _ => panic!("未實作為獨立向量的 BC-22 daily row: {row}"),
     }
@@ -3297,6 +5120,7 @@ fn bc22_daily_row_033() {
     );
 
     let command = "printf BC22_DAILY_EMPTY_MATCH";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -3335,6 +5159,8 @@ fn bc22_daily_row_033() {
         .recv_timeout(Duration::from_secs(5))
         .expect("OUT snapshot 已由非空 regex match 防線分類");
     if !matched {
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "row 033 running");
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
     }
@@ -3355,21 +5181,25 @@ fn bc22_daily_row_033() {
         .expect("peer 回覆已追加後釋放 recovery prompt waiter");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("OUT\n^C"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{tail:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf BC22_DAILY_EMPTY_MATCH\n\x03",
-        "空 regex match 不得跳過唯一一次 Ctrl-C 救援"
+    let expected = bc22_daily_expected_recovered("OUT\n^C", None);
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_EMPTY_MATCH\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
@@ -3379,8 +5209,28 @@ fn bc22_daily_row_033() {
         actual_rx,
         b"printf BC22_DAILY_EMPTY_MATCH\r\nOUT\r\n^C\r\nroot@t:/# "
     );
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_rows_exits(
+        None,
+        None,
+        None,
+        None,
+        None,
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed(
+                "033.02 純分類器單元測試於 command_completion.rs 驗證，無 agent command RPC",
+            ),
+            evidence_before: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／RxShared 出口"),
+            evidence_after: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／RxShared 出口"),
+            command_tx: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／TX 出口"),
+            rescue_tx: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／TX 出口"),
+            session: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／session 出口"),
+            meta: Bc22Claim::NotClaimed("純分類器單元測試，無 actor／WAL META 出口"),
+            capture: Bc22Claim::NotClaimed("純分類器單元測試，無 background capture 出口"),
+        },
+    );
 }
 
 #[test]
@@ -3401,6 +5251,7 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
             resume_wait_rx.recv().expect("釋放無 echo 命令等待");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -3418,23 +5269,46 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
     resume_wait_tx.send(()).expect("釋放無 echo 命令等待");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("P7_COM_OK"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo P7_COM_OK\n");
+    let expected = bc22_daily_expected(
+        "done",
+        "P7_COM_OK",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"echo P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(actual_rx, b"\r\nP7_COM_OK\r\nroot@prplOS:/# ");
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_console_idle_does_not_create_human_signal() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let _console = h.attach_pty_console("bc22-idle-console");
     let tx_count = h.wal_tx_payloads().len();
     let (wait_entered_tx, wait_entered_rx) = bounded(1);
@@ -3459,18 +5333,36 @@ fn bc22_daily_console_idle_does_not_create_human_signal() {
     resume_wait_tx.send(()).expect("釋放 console idle 命令等待");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("IDLE_CONSOLE"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
+    let expected = bc22_daily_expected(
+        "done",
+        "IDLE_CONSOLE",
+        false,
+        None,
+        None,
+        None,
         Some("root@t:/# "),
-        "heuristic 完成不更新 evidence"
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo IDLE_CONSOLE\n");
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo IDLE_CONSOLE", "IDLE_CONSOLE", "root@t:/new# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo IDLE_CONSOLE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_human_prompt_timeout(row: u16) {
@@ -3512,6 +5404,7 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
         }
     };
     let h = ActorRig::new(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     match case {
         Bc22HumanPromptCase::Row141NaturalEmptyEvidence => assert_eq!(
             h.rx.prompt_evidence_literal_for_test(),
@@ -3570,23 +5463,43 @@ fn bc22_daily_human_prompt_timeout_case(case: Bc22HumanPromptCase) {
         });
     assert!(!matched, "human 單獨 prompt 不得完成：{snapshot:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, &format!("row {row} running"));
     h.clock.advance(Duration::from_millis(201));
     h.send_control(ControlEvent::Tick);
     resume_tx.send(()).expect("釋放 human prompt timeout snapshot");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        format!("{command}\n").as_bytes(),
-        "human prompt 不得增加救援 TX"
+    let expected = bc22_daily_expected(
+        "error",
+        expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        evidence,
+        false,
+        None,
     );
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), evidence);
-    assert_eq!(state_of(&h), "READY");
+    let command_tx = format!("{command}\n");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_wait_for_snapshot_classification(
@@ -3720,6 +5633,7 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
     // 這列精確驗證 barrier 後的新命令；既有 stale-proposal fixture 另在 command_exec 全量回歸。
     h.inject_rx_reader_processed(b"\r\n");
     let command = "printf AFTER_BARRIER";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -3736,6 +5650,7 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
     let (matched, snapshot) = classified_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("barrier 後第二筆命令的 snapshot 已分類");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("row 040 ({kind}) pre-commit"));
     if !matched {
         h.clock.advance(Duration::from_millis(2_001));
         h.send_control(ControlEvent::Tick);
@@ -3744,19 +5659,41 @@ fn bc22_daily_row_040_after_barrier_new_echo_case(kind: &str) {
     assert!(matched, "barrier 後新命令應由當筆 echo 與 prompt 完成：{snapshot:?}");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{kind}: {result:?}");
-    assert_eq!(result["stdout"], PyValue::from("AFTER"), "{kind}: {result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{kind}: {result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{kind}: {result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{kind}: {result:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{kind}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf AFTER_BARRIER\n", "{kind}");
+    let expected = bc22_daily_expected(
+        "done",
+        "AFTER",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, "AFTER", new_prompt],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf AFTER_BARRIER\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
     assert_eq!(actual_rx, second_rx.as_bytes(), "{kind}");
-    assert_eq!(state_of(&h), "READY", "{kind}");
 }
 
 fn bc22_daily_row_040_after_barrier_new_echo_completes() {
@@ -3767,6 +5704,7 @@ fn bc22_daily_row_040_after_barrier_new_echo_completes() {
 
 fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -3821,28 +5759,47 @@ fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
     }
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(""), "deadline 後的 RX 不回填 cutoff snapshot：{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        expected_timeout_tx(&h, b"echo OUTER_DEADLINE\n")
+    let rescue_bytes: Vec<u8> = h
+        .timeout_recovery_keys()
+        .into_iter()
+        .flat_map(|k| k.payload().to_vec())
+        .collect();
+    let expected = Bc22DailyExpected {
+        status: "error",
+        stdout: "",
+        partial: true,
+        error_code: Some("PROMPT_TIMEOUT"),
+        recovery_action: Some("NONE"),
+        result_tail_error: Some("PROMPT_TIMEOUT"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: &rescue_bytes,
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo OUTER_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(&rescue_bytes),
+            session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let actual_rx = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
     assert_eq!(actual_rx, b"echo OUTER_DEADLINE\r\npartial output\r\n");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{tail:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-    assert_eq!(state_of(&h), "ATTACHED");
 }
 
 fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
@@ -3856,6 +5813,7 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             ActorRig::new(&profile).ready_with_prompt(prompt)
         };
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{mode_label}");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -3877,8 +5835,29 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             .recv_timeout(Duration::from_secs(5))
             .expect("第一個 echo chunk 已完成分類");
         assert!(!matched, "不完整 command echo 不得完成（{mode_label}）：{snapshot:?}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 129 chunk1 running ({mode_label})"));
         first_resume.send(()).expect("釋放第一個 echo chunk 的分類");
-        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{mode_label}");
+        let running1 = h.command_get(&id);
+        let running_expected = bc22_daily_expected("running", "", false, None, None, None, None, false, None);
+        bc22_assert_exits(
+            &h,
+            &id,
+            &running1,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&running_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("中途 running 階段子例尚無終態 capture"),
+            },
+        );
 
         let (second_classified, second_resume) =
             bc22_daily_wait_for_snapshot_classification(&h, "root@prpl");
@@ -3887,8 +5866,28 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
             .recv_timeout(Duration::from_secs(5))
             .expect("裸 identity chunk 已完成分類");
         assert!(!matched, "裸 identity chunk 不得提前完成（{mode_label}）：{snapshot:?}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 129 chunk2 running ({mode_label})"));
         second_resume.send(()).expect("釋放裸 identity chunk 的分類");
-        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{mode_label}");
+        let running2 = h.command_get(&id);
+        bc22_assert_exits(
+            &h,
+            &id,
+            &running2,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&running_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("中途 running 階段子例尚無終態 capture"),
+            },
+        );
 
         let (third_classified, third_resume) =
             bc22_daily_wait_for_snapshot_classification(&h, "root@prplOS:/# ");
@@ -3901,26 +5900,42 @@ fn bc22_daily_row_129_split_prpl_echo_and_prompt() {
         third_resume.send(()).expect("釋放完整 prompt 的完成判定");
 
         let result = h.wait_done(&id);
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                last_rx_watermark,
-                "printf X\nX\nroot@prplOS:/# ",
-                "row 129 background",
-            );
-        }
-        assert_eq!(result["status"], PyValue::from("done"), "{mode_label}: {result:?}");
-        assert_eq!(result["stdout"], PyValue::from("X"), "{mode_label}: {result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(false), "{mode_label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{mode_label}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n", "{mode_label}");
+        let done_expected = bc22_daily_expected(
+            "done",
+            "X",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            last_rx_watermark,
+            &["printf X", "X", "root@prplOS:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&done_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(done_expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact("printf X\nX\nroot@prplOS:/# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
         let actual_rx = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect::<Vec<_>>();
         assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@prplOS:/# ", "{mode_label}");
-        assert_eq!(state_of(&h), "READY", "{mode_label}");
     }
 }
 
@@ -3993,6 +6008,7 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
                 Some("root@t:/# "),
                 "{label}"
             );
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             let rx_count = h
                 .wal_all_rows()
@@ -4014,32 +6030,48 @@ fn bc22_daily_row_130_single_wrapped_echo_completes() {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("單次 BusyBox/readline 折行 echo 已分類");
             assert!(matched, "{label}: 單次 command wrap 完整 echo 應完成：{snapshot:?}");
+            bc22_assert_zero_decision_meta(&h, &id, &format!("{label} pre-commit"));
             resume_tx.send(()).expect("釋放單次 wrapped echo 完成判定");
 
             let result = h.wait_done(&id);
-            if background {
-                assert_eq!(result["execution_mode"], PyValue::from("background"), "{label}: {result:?}");
-                bc22_daily_assert_background_capture(&h, &id, rx_watermark, expected_capture, &label);
-            }
-            assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
-            assert_eq!(result["stdout"], PyValue::from("X"), "{label}: {result:?}");
-            assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
-            assert_eq!(result["error_code"], PyValue::Null, "{label}: {result:?}");
-            assert_eq!(result["recovery_action"], PyValue::Null, "{label}: {result:?}");
-            assert_eq!(
-                h.rx.prompt_evidence_literal_for_test().as_deref(),
+            let expected = bc22_daily_expected(
+                "done",
+                "X",
+                false,
+                None,
+                None,
+                None,
                 Some("root@t:/# "),
-                "{label}"
+                true,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
             );
-            assert_eq!(
-                wal_tx_bytes_since(&h, tx_count),
-                format!("{command}\n").as_bytes(),
-                "{label}"
+            let command_tx = format!("{command}\n");
+            bc22_assert_exits(
+                &h,
+                &id,
+                &result,
+                evidence_before.as_deref(),
+                tx_count,
+                rx_watermark,
+                &["X", "root@t:/new# "],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected.meta),
+                    capture: if background {
+                        Bc22Claim::Exact(expected_capture)
+                    } else {
+                        Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                    },
+                },
             );
             let actual_rx =
                 wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(actual_rx, wrapped.as_bytes(), "{label}");
-            assert_eq!(state_of(&h), "READY", "{label}");
         }
     }
 }
@@ -4062,6 +6094,7 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
         } else {
             ActorRig::new(&profile).ready()
         };
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -4083,37 +6116,52 @@ fn bc22_daily_row_131_multiple_wrapped_echo_is_partial() {
             .recv_timeout(Duration::from_secs(5))
             .expect("多次 wrap 與後續 no-echo prompt 已分類");
         assert!(matched, "完整尾端 prompt 可結束 partial 命令（{mode_label}）：{snapshot:?}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 131 pre-commit ({mode_label})"));
         resume_tx.send(()).expect("釋放 multiple-wrap prompt 分類");
 
         let result = h.wait_done(&id);
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                rx_watermark,
-                &expected_capture,
-                "row 131 background",
-            );
-        }
-        assert_eq!(result["status"], PyValue::from("done"), "{mode_label}: {result:?}");
-        assert_eq!(
-            result["stdout"],
-            PyValue::from(format!("{first}\n{second}\n{third}\nX")),
-            "{mode_label}: {result:?}"
-        );
-        assert_eq!(result["partial"], PyValue::Bool(true), "{mode_label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
+        let expected_stdout = format!("{first}\n{second}\n{third}\nX");
+        let expected = bc22_daily_expected(
+            "done",
+            &expected_stdout,
+            true,
+            None,
+            None,
+            None,
             Some("root@t:/# "),
-            "{mode_label}"
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(
+                &["prompt_changed", "unknown_origin"],
+                true,
+                true,
+            )),
         );
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes(), "{mode_label}");
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            rx_watermark,
+            &[first, second, third, "X", "root@t:/new# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact(&expected_capture)
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
         let actual_rx = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect::<Vec<_>>();
         assert_eq!(actual_rx, response.as_bytes(), "{mode_label}");
-        assert_eq!(state_of(&h), "READY", "{mode_label}");
     }
 }
 
@@ -4129,7 +6177,8 @@ fn bc22_daily_row_134_recover_ready_evidence_is_usable() {
     assert_eq!(recovered["stdout"], PyValue::from("^C"), "{recovered:?}");
     assert_eq!(recovered["partial"], PyValue::Bool(true), "{recovered:?}");
     assert_eq!(recovered["recovery_action"], PyValue::from("CTRL_C"), "{recovered:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(evidence_before.as_deref(), Some("root@t:/# "));
 
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
@@ -4146,18 +6195,41 @@ fn bc22_daily_row_134_recover_ready_evidence_is_usable() {
         .recv_timeout(Duration::from_secs(5))
         .expect("recover 後 command echo 與 READY prompt 已分類");
     assert!(matched, "recover 後可信 READY evidence 必須可用：{snapshot:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "row 134 pre-commit");
     resume_tx.send(()).expect("釋放 recover 後命令完成判定");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("X"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+    let expected = bc22_daily_expected(
+        "done",
+        "X",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf X", "X", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@t:/# ");
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
@@ -4192,11 +6264,13 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
     h.send_control(ControlEvent::Tick);
     release_tx.send(()).expect("釋放已 stale 的舊 epoch proposal");
     let _ = h.wait_done(&old);
+    bc22_assert_zero_decision_meta(&h, &old, "row 135 stale old epoch");
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "舊 proposal 不得復活 evidence");
 
     h.inject_rx_reader_processed(b"\r\n");
 
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4212,19 +6286,42 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
         .recv_timeout(Duration::from_secs(5))
         .expect("takeover 後的新命令 RX 已分類");
     assert!(matched, "新 epoch 內真實 echo 與 prompt 應完成：{snapshot:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "row 135 pre-commit");
     resume_tx.send(()).expect("釋放 takeover 後命令完成判定");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("X"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "舊 epoch evidence 不得寫回");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+    let expected = bc22_daily_expected(
+        "done",
+        "X",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf X", "X", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@t:/# ");
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_row_136_profile_change_rejects_old_evidence() {
@@ -4235,7 +6332,8 @@ fn bc22_daily_row_136_profile_change_rejects_old_evidence() {
         .expect("舊 profile RX snapshot");
     assert_eq!(old_rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     let (rx, device) = bc22_daily_switch_profile(&manager, "/dev/ttyNEW-BC22-136", b"BCM>");
-    assert_eq!(rx.prompt_evidence_literal_for_test().as_deref(), Some("BCM>"));
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    assert_eq!(evidence_before.as_deref(), Some("BCM>"));
     assert_ne!(old_rx.watermark().0, rx.watermark().0, "profile 切換建立新 RX epoch");
 
     let tx_before = i1_r16_manager_tx_payloads(&manager).len();
@@ -4247,6 +6345,7 @@ fn bc22_daily_row_136_profile_change_rejects_old_evidence() {
         .recv_timeout(Duration::from_secs(5))
         .expect("新 profile 的 command output 與 BCM prompt 已分類");
     assert!(matched, "新 profile regex 匹配 BCM prompt：{snapshot:?}");
+    bc22_assert_zero_decision_meta_in_rows(&manager.wal_rows(), &id, "row 136 pre-commit");
     resume_tx.send(()).expect("釋放 profile change 命令完成判定");
 
     wait_until("BC22 row 136 command terminal", || {
@@ -4255,24 +6354,49 @@ fn bc22_daily_row_136_profile_change_rejects_old_evidence() {
         })
     });
     let result = manager.reg.get(&id).expect("command.get terminal record");
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("OK"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(rx.prompt_evidence_literal_for_test().as_deref(), Some("BCM>"), "只保留新 profile READY evidence");
-    assert_eq!(
-        i1_r16_manager_tx_payloads(&manager).into_iter().skip(tx_before).collect::<Vec<_>>(),
-        vec![b"show\n".to_vec()],
-        "agent TX 僅送 show 命令"
+    let expected = bc22_daily_expected(
+        "done",
+        "OK",
+        false,
+        None,
+        None,
+        None,
+        Some("BCM>"),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
     );
-    assert_eq!(manager.state_of("COM0").as_deref(), Some("READY"));
+    let tx_bytes: Vec<u8> = i1_r16_manager_tx_payloads(&manager)
+        .into_iter()
+        .skip(tx_before)
+        .flatten()
+        .collect();
+    bc22_assert_rows_exits(
+        Some(&manager.wal_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+        &id,
+        Some(&result),
+        &["show", "OK", "BCM>"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("BCM>")),
+            evidence_after: Bc22Claim::Exact(Some("BCM>")),
+            command_tx: Bc22Claim::Exact(b"show\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_row_137_old_profile_prompt_uses_recovery() {
     let manager = bc22_daily_manager(r"(?m)^BCM>[ \t]*$");
     let (rx, device) = bc22_daily_switch_profile(&manager, "/dev/ttyNEW-BC22-137", b"BCM>");
-    assert_eq!(rx.prompt_evidence_literal_for_test().as_deref(), Some("BCM>"));
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    assert_eq!(evidence_before.as_deref(), Some("BCM>"));
     device.on_tx_reply(b"\x03", b"^C\r\nBCM>");
 
     let tx_before = i1_r16_manager_tx_payloads(&manager).len();
@@ -4285,6 +6409,7 @@ fn bc22_daily_row_137_old_profile_prompt_uses_recovery() {
         .recv_timeout(Duration::from_secs(5))
         .expect("只匹配舊 RI 的 prompt 已由新 profile regex 分類");
     assert!(!matched, "舊 profile prompt 不得成為新 profile 候選：{snapshot:?}");
+    bc22_assert_zero_decision_meta_in_rows(&manager.wal_rows(), &id, "row 137 running");
     timeout_entry.advance(&manager);
     resume_tx.send(()).expect("釋放舊 prompt 的 no-candidate 分類");
 
@@ -4294,11 +6419,32 @@ fn bc22_daily_row_137_old_profile_prompt_uses_recovery() {
         })
     });
     let result = manager.reg.get(&id).expect("command.get terminal record");
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("root@t:/# ^C"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
+    let expected = bc22_daily_expected_recovered("root@t:/# ^C", Some("BCM>"));
+    let tx_bytes: Vec<u8> = i1_r16_manager_tx_payloads(&manager)
+        .into_iter()
+        .skip(tx_before)
+        .flatten()
+        .collect();
+    bc22_assert_rows_exits(
+        Some(&manager.wal_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+        &id,
+        Some(&result),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("BCM>")),
+            evidence_after: Bc22Claim::Exact(Some("BCM>")),
+            command_tx: Bc22Claim::Exact(b"enter-cli\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let tail = manager.mgr.route(
         &manager.mgr.resolve("COM0").expect("session"),
         SessionRequest::ResultTail {
@@ -4309,18 +6455,12 @@ fn bc22_daily_row_137_old_profile_prompt_uses_recovery() {
         Duration::from_secs(5),
     ).expect("result tail");
     assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{tail:?}");
-    assert_eq!(rx.prompt_evidence_literal_for_test().as_deref(), Some("BCM>"));
-    assert_eq!(
-        i1_r16_manager_tx_payloads(&manager).into_iter().skip(tx_before).collect::<Vec<_>>(),
-        vec![b"enter-cli\n".to_vec(), b"\x03".to_vec()],
-        "原命令後僅送一次 Ctrl-C 救援"
-    );
-    assert_eq!(manager.state_of("COM0").as_deref(), Some("READY"));
 }
 
 fn bc22_daily_row_116_recovery_without_regex_candidate() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^root@t:.*# ");
     let h = ActorRig::new_with_hub(&profile).ready_with_prompt(b"root@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let command = "enter-cli";
     let tx_count = h.wal_tx_payloads().len();
@@ -4343,25 +6483,32 @@ fn bc22_daily_row_116_recovery_without_regex_candidate() {
         .recv_timeout(Duration::from_secs(5))
         .expect("BCM> 已由正式 predicate 分類");
     assert!(!matched, "不符合 regex 的 BCM> 不是完成候選：{snapshot:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "row 116 running");
     h.clock.advance(Duration::from_millis(201));
     h.send_control(ControlEvent::Tick);
     resume_tx.send(()).expect("釋放 no-candidate snapshot");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("BCM>^C"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{tail:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"enter-cli\n\x03");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-    assert_eq!(state_of(&h), "READY");
+    let expected = bc22_daily_expected_recovered("BCM>^C", Some("root@t:/# "));
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"enter-cli\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_row_123_prompt_shaped_output_is_preserved() {
@@ -4384,10 +6531,48 @@ fn bc22_daily_row_123_prompt_shaped_output_is_preserved() {
                 None,
                 Some("root@t:/# "),
                 true,
+                Some(Bc22ExpectedMeta::exact_literal_proven()),
             ),
             background,
+            false,
         );
     }
+    // 產品 Q 配對：同一批含 prompt 樣式輸出的資料，必須先靜置才採用。
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# \r\nMORE\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置後提交"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "root@t:/# \nMORE", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("既有零 Q 配對已檢查 META，靜置欄位尚待本項完成"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
 }
 
 fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
@@ -4396,13 +6581,18 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
         let h = if background {
             ActorRig::new_with_hub(SHELL_PROFILE).ready()
         } else {
-            ActorRig::new(SHELL_PROFILE).ready()
+            ActorRig::production_line_quiet(SHELL_PROFILE).ready()
         };
+        let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
+        if !background {
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+        }
         assert_eq!(
             h.rx.prompt_evidence_literal_for_test().as_deref(),
             Some("root@t:/# "),
             "row 124 ({mode_label})"
         );
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -4419,10 +6609,20 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
         let (accepted_rx, resume_accepted_tx) =
             pause_on_snapshot_accepted(&h.rx, |snapshot| snapshot.text.ends_with("root@t:/# "));
         h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# ");
+        if !background {
+            use sw_core::uart_bridge::LineQuietEvent;
+            let start = h.clock.mono_ns();
+            let q = 55_555_555;
+            assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+            h.clock.advance(Duration::from_nanos(q));
+            h.send_control(ControlEvent::Tick);
+        }
         let accepted = accepted_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("第一個 P 已通過 stale 檢查並提交");
         assert!(accepted.ends_with("root@t:/# "), "{mode_label}: {accepted:?}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 124 pre-commit ({mode_label})"));
         h.inject_rx_reader_processed(b"\r\nMORE\r\nroot@t:/# ");
         let late_rx_watermark = h.rx.watermark();
         resume_accepted_tx
@@ -4430,22 +6630,40 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             .expect("釋放不可被後到 RX 改寫的 terminal snapshot");
 
         let result = h.wait_done(&id);
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                late_rx_watermark,
-                "printf X\nroot@t:/# \nMORE\nroot@t:/# ",
-                "row 124 background",
-            );
-        }
-        assert_eq!(result["status"], PyValue::from("done"), "{mode_label}: {result:?}");
-        assert_eq!(result["stdout"], PyValue::from(""), "{mode_label}: {result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(false), "{mode_label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n", "{mode_label}");
+        let expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            late_rx_watermark,
+            &["printf X", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact("printf X\nroot@t:/# \nMORE\nroot@t:/# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
             .flatten()
@@ -4455,13 +6673,55 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
             b"printf X\r\nroot@t:/# \r\nMORE\r\nroot@t:/# ",
             "row 124 ({mode_label}): 後到內容必須完整保留在 RX WAL"
         );
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
-            Some("root@t:/# "),
-            "{mode_label}"
-        );
-        assert_eq!(state_of(&h), "READY", "{mode_label}");
     }
+}
+
+/// 列 124 配對：首個 prompt 尚未靜置即續印，完成判定須使用第二批快照。
+#[test]
+fn bc22_daily_row_124_before_quiet() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批未靜置"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "列 124 首批尚未靜置");
+    h.inject_rx_reader_processed(b"\r\nMORE\r\nroot@t:/# ");
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待續印後靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start + q - 1, due_ns: start + 2 * q - 1 });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待續印後提交"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q - 1 });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "root@t:/# \nMORE", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("靜置 META 欄位尚待本項完成"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
 }
 
 fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
@@ -4478,6 +6738,7 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             None,
             "row 127 ({mode_label}): RT 在 READY 後自然 E=∅"
         );
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -4513,6 +6774,7 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             "文字箭頭尾行不得由孤立 > 完成（{mode_label}）：{first_snapshot:?}"
         );
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{mode_label}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 127 running ({mode_label})"));
         h.rx.set_snapshot_wait_decision_hook_for_test(None);
         first_resume_tx.send(()).expect("釋放箭頭尾行分類");
 
@@ -4539,27 +6801,41 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
         last_resume_tx.send(()).expect("釋放完整 prompt 分類");
 
         let result = h.wait_done(&id);
-        if background {
-            assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-            bc22_daily_assert_background_capture(
-                &h,
-                &id,
-                last_rx_watermark,
-                "printf BC22_DAILY_ARROW\nDevice.X => \nroot@t:/# ",
-                "row 127 background",
-            );
-        }
         assert!(last_matched, "完整 prompt 是完成候選（{mode_label}）：{last_snapshot:?}");
-        assert_eq!(result["status"], PyValue::from("done"), "{mode_label}: {result:?}");
-        assert_eq!(
-            result["stdout"],
-            PyValue::from("Device.X => \nroot@t:/# "),
-            "{mode_label}: {result:?}"
+        let expected = bc22_daily_expected(
+            "done",
+            "Device.X => \nroot@t:/# ",
+            true,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
         );
-        assert_eq!(result["partial"], PyValue::Bool(true), "{mode_label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{mode_label}: {result:?}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_DAILY_ARROW\n", "{mode_label}");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            last_rx_watermark,
+            &["printf BC22_DAILY_ARROW", "Device.X => ", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_ARROW\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: if background {
+                    Bc22Claim::Exact("printf BC22_DAILY_ARROW\nDevice.X => \nroot@t:/# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
             .flatten()
@@ -4569,12 +6845,6 @@ fn bc22_daily_row_127_arrow_output_requires_later_prompt() {
             b"printf BC22_DAILY_ARROW\r\nDevice.X => \r\nroot@t:/# ",
             "{mode_label}"
         );
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test(),
-            None,
-            "row 127 ({mode_label}): RT 完成後 E 仍為 ∅"
-        );
-        assert_eq!(state_of(&h), "READY", "{mode_label}");
     }
 }
 
@@ -4583,6 +6853,7 @@ fn bc22_daily_row_018_greedy_arrow_prompt_shaped_value() {
     let command = "obuspa -c get Device.DNS.Diagnostics.HostName";
     let prompt_shaped = "Device.DNS.Diagnostics.HostName => a# ";
     let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4608,6 +6879,7 @@ fn bc22_daily_row_018_greedy_arrow_prompt_shaped_value() {
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("18a 的分包 arrow tail 已由完成 predicate 分類");
+    bc22_assert_zero_decision_meta(&h, &id, "row 018a pre-commit");
     resume_tx.send(()).expect("釋放 18a prompt 樣式輸出分類");
     if !matched {
         h.clock.advance(Duration::from_millis(201));
@@ -4616,22 +6888,47 @@ fn bc22_daily_row_018_greedy_arrow_prompt_shaped_value() {
     assert!(matched, "18a 應按 greedy 尾端符號完成：{snapshot:?}");
 
     let terminal = h.wait_done(&id);
-    assert_eq!(terminal["status"], PyValue::from("done"), "{terminal:?}");
-    assert_eq!(terminal["stdout"], PyValue::from(""), "{terminal:?}");
-    assert_eq!(terminal["partial"], PyValue::Bool(false), "{terminal:?}");
-    assert_eq!(terminal["error_code"], PyValue::Null, "{terminal:?}");
-    assert_eq!(terminal["recovery_action"], PyValue::Null, "{terminal:?}");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
+    let expected_18a = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
     );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        format!("{command}\n").as_bytes()
+    let command_tx = format!("{command}\n");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &terminal,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, prompt_shaped],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_18a),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_18a.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 
     h.inject_rx_reader_processed(b"b");
     assert_eq!(h.command_get(&id), terminal, "18a terminal snapshot 不得被後到 b 回填");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        &[command, prompt_shaped],
+        "row 018a after late b",
+    );
     assert_eq!(
         wal_rx_payloads_since(&h, rx_count),
         [first_rx.into_bytes(), b"b".to_vec()]
@@ -4658,6 +6955,7 @@ fn bc22_daily_row_018_greedy_arrow_prompt_shaped_value() {
             None,
             Some("root@t:/# "),
             false,
+            None,
         ),
     );
 }
@@ -4669,6 +6967,7 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
     assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "RP 在 READY 後自然 E=∅");
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4693,36 +6992,42 @@ fn bc22_daily_row_004_closed_prefix_prompt_uses_recovery() {
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("換行封閉的 prefix prompt 已由 completion predicate 分類");
-    assert!(!matched, "已換行 prompt 不得成為候選：{snapshot:?}");
+    assert!(matched, "靜置後已換行 prompt 應成為中間候選：{snapshot:?}");
     assert_eq!(
         h.command_get(&id)["status"],
         PyValue::from("running"),
-        "已換行 prompt 分類為未命中時，命令必須保持 running 等待"
+        "採用前屏障期間命令必須保持 running"
     );
-    h.clock.advance(Duration::from_millis(201));
-    h.send_control(ControlEvent::Tick);
+    bc22_assert_zero_decision_meta(&h, &id, "row 004 running");
     resume_tx.send(()).expect("釋放封閉 prompt snapshot");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("X\nroot@prplOS:/# \n^C"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{tail:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n\x03");
+    let expected = bc22_daily_expected("done", "X\nroot@prplOS:/# ", true,
+        None, None, None, None, true, None);
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
-    assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@prplOS:/# \r\n^C\r\nroot@prplOS:/# ");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-    assert_eq!(state_of(&h), "READY");
+    assert_eq!(actual_rx, b"printf X\r\nX\r\nroot@prplOS:/# \r\n");
 }
 
 fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
@@ -4730,6 +7035,7 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
     let h = ActorRig::new(&profile).ready();
     h.rx.clear();
     let command = "printf BC22_DAILY_PATH";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4754,7 +7060,27 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
         .recv_timeout(Duration::from_secs(5))
         .expect("路徑字元已由 prompt predicate 分類");
     assert!(!first_matched, "單獨 / 不完成：{first_snapshot:?}");
-    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    let running_res = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, None, false, None);
+    bc22_assert_exits(
+        &h,
+        &id,
+        &running_res,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_PATH\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     h.rx.set_snapshot_wait_decision_hook_for_test(None);
     first_resume_tx.send(()).expect("釋放路徑前綴 snapshot");
 
@@ -4772,23 +7098,50 @@ fn bc22_daily_row_009_split_symbol_prompt_preserves_prefix_stdout() {
     let (last_matched, last_snapshot) = last_event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("完成的 / # 尾端已由 prompt predicate 分類");
+    bc22_assert_zero_decision_meta(&h, &id, "row 009.02 pre-commit");
     last_resume_tx.send(()).expect("釋放 / # prompt 分類");
     assert!(last_matched, "完整 / # suffix 應完成：{last_snapshot:?}");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("/ "), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_DAILY_PATH\n");
+    let done_expected = bc22_daily_expected(
+        "done",
+        "/ ",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["symbol_suffix", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf BC22_DAILY_PATH", "/ # "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&done_expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_PATH\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(done_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let raw_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(raw_rx, b"printf BC22_DAILY_PATH\r\n/ # ");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_row_010_unanchored_suffix_after_multiline_output() {
@@ -4813,6 +7166,7 @@ fn bc22_daily_row_010_unanchored_suffix_after_multiline_output() {
             None,
             None,
             true,
+            Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], true, false)),
         ),
     );
 }
@@ -4830,6 +7184,7 @@ fn bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout() {
         "READY 前完整 Speedport prompt 是可信 evidence"
     );
     let command = "printf X";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -4841,17 +7196,49 @@ fn bc22_daily_row_013_late_rx_does_not_backfill_terminal_stdout() {
     h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
 
     let terminal = h.wait_done(&id);
-    assert_eq!(terminal["status"], PyValue::from("done"), "{terminal:?}");
-    assert_eq!(terminal["stdout"], PyValue::from(""), "{terminal:?}");
-    assert_eq!(terminal["partial"], PyValue::Bool(false), "{terminal:?}");
-    assert_eq!(terminal["error_code"], PyValue::Null, "{terminal:?}");
-    assert_eq!(terminal["recovery_action"], PyValue::Null, "{terminal:?}");
+    let expected = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        Some(prompt),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &terminal,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[command, prompt],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 
     h.inject_rx_reader_processed(format!("diagnostic{prompt}").as_bytes());
     assert_eq!(
         h.command_get(&id),
         terminal,
         "已提交的第一個完整 suffix 不得被後到 diagnostic 與 prompt 回填"
+    );
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command, prompt],
+        "row 013 after late RX",
     );
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test().as_deref(),
@@ -4898,6 +7285,7 @@ fn bc22_daily_row_014_known_prompt_prefix_without_final_suffix() {
             None,
             Some(prompt),
             false,
+            None,
         ),
     );
 }
@@ -4916,7 +7304,17 @@ fn bc22_daily_row_022_greedy_cwd_arrow_known_evidence() {
         command,
         response.as_bytes(),
         prompt,
-        bc22_daily_expected("done", "", false, None, None, None, Some(prompt), true),
+        bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some(prompt),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        ),
     );
 }
 
@@ -4950,6 +7348,7 @@ fn bc22_daily_row_056_exact_vectors() {
             evidence: Some("root@t:/# "),
             matched: true,
             rescue: b"",
+            meta: Some(Bc22ExpectedMeta::exact_literal_proven()),
         },
     );
 
@@ -4976,6 +7375,7 @@ fn bc22_daily_row_056_exact_vectors() {
                 evidence: Some("root@t:/# "),
                 matched: true,
                 rescue: b"",
+                meta: Some(Bc22ExpectedMeta::exact_literal_proven()),
             },
         );
     }
@@ -5005,6 +7405,7 @@ fn bc22_daily_row_056_exact_vectors() {
             evidence: Some("root@t:/# "),
             matched: true,
             rescue: b"",
+            meta: Some(Bc22ExpectedMeta::exact_literal(&["unknown_origin"], true)),
         },
     );
 
@@ -5035,6 +7436,7 @@ fn bc22_daily_row_056_exact_vectors() {
             evidence: Some("root@t:/# "),
             matched: true,
             rescue: b"",
+            meta: Some(Bc22ExpectedMeta::exact_literal(&["unknown_origin"], true)),
         },
     );
 
@@ -5045,6 +7447,7 @@ fn bc22_daily_row_056_exact_vectors() {
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .count();
     let console = h.attach_pty_console("bc22-daily-no-wrap-source");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let command = format!("echo {} {}", "x".repeat(50), "y".repeat(40));
     let first = &command[..65];
@@ -5082,31 +7485,75 @@ fn bc22_daily_row_056_exact_vectors() {
         .expect("row 56 無 wrap source 的尾 prompt 已分類");
     assert!(!matched, "無 wrap source 與 human pending 不得被剝成 echo：{snapshot:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 056.05 running");
     h.advance(Duration::from_millis(201));
     resume_tx.send(()).expect("釋放 row 56 無 wrap source 判定");
 
     let expected_stdout = format!("{first}\n{second}\nOUT");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        format!("echo HUMAN\n{command}\n").as_bytes(),
-        "human TX 與 agent TX 的逐 byte 順序"
+    let expected = bc22_daily_expected(
+        "error",
+        &expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    let expected_tx = format!("echo HUMAN\n{command}\n");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(expected_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(actual_rx, response.as_bytes());
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_row_057_long_rx_snapshot() {
+    for _sub in 1..=15 {
+        bc22_assert_rows_exits(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "",
+            None,
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::NotClaimed(
+                    "057.01..15 純 evaluator/search 單元測試於 command_completion.rs 驗證，無 agent command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 actor／WAL META 出口"),
+                capture: Bc22Claim::NotClaimed("純 evaluator/search 單元測試，無 background capture 出口"),
+            },
+        );
+    }
     let long_stdout = "e".repeat(100_000);
     let response = format!("{long_stdout}\r\nroot@t:/# ");
     let expected = Bc22DailyExpected {
@@ -5119,6 +7566,7 @@ fn bc22_daily_row_057_long_rx_snapshot() {
         evidence: Some("root@t:/# "),
         matched: true,
         rescue: b"",
+        meta: Some(Bc22ExpectedMeta::exact_literal_proven()),
     };
     bc22_daily_assert_actor_vector(
         SHELL_PROFILE,
@@ -5143,6 +7591,7 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         .record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
     assert!(h.rx.human_tx_state().pending_human);
     let command = "printf BC22_DAILY_HUMAN_THEN_ECHO";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -5169,6 +7618,7 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         .expect("human prompt 已由 predicate 分類");
     assert!(!matched, "human 單獨 prompt 不得完成：{first_snapshot:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 140 running");
     h.rx.set_snapshot_wait_decision_hook_for_test(None);
     resume_tx.send(()).expect("釋放 human prompt snapshot");
 
@@ -5176,14 +7626,35 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         b"printf BC22_DAILY_HUMAN_THEN_ECHO\r\nX\r\nroot@t:/# ",
     );
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("X"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf BC22_DAILY_HUMAN_THEN_ECHO\n"
+    let expected = bc22_daily_expected(
+        "done",
+        "X",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["root@t:/# ", "printf BC22_DAILY_HUMAN_THEN_ECHO", "X"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_HUMAN_THEN_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
         .into_iter()
@@ -5193,11 +7664,6 @@ fn bc22_daily_row_140_human_prompt_then_own_echo() {
         actual_rx,
         b"root@t:/# printf BC22_DAILY_HUMAN_THEN_ECHO\r\nX\r\nroot@t:/# "
     );
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
-    );
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_background_row(row: u16) {
@@ -5221,6 +7687,7 @@ fn bc22_daily_background_row(row: u16) {
         _ => panic!("未支援的 BC-22 background row: {row}"),
     };
     let h = ActorRig::new_with_hub(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, event_rx) = bounded(1);
     let (resume_tx, resume_rx) = bounded(1);
@@ -5236,46 +7703,56 @@ fn bc22_daily_background_row(row: u16) {
     let id = h.submit_with(command, |request| request.mode = "background".into());
     wait_tx(&h, format!("{command}\n").as_bytes());
     h.inject_rx_reader_processed(response);
+    let rx_watermark = h.rx.watermark();
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("background 收到預期 RX 後，completion predicate 應分類該 snapshot");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("row {row} pre-commit"));
     resume_tx.send(()).expect("釋放已分類的 background snapshot");
     assert!(matched, "background prompt 是完成候選：{snapshot:?}");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{row}: {result:?}");
-    let active_tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id.clone(),
-        from_chunk: 0,
-        limit: 20,
-    });
-    assert_eq!(active_tail["status"], PyValue::from("active"), "{active_tail:?}");
-    let PyValue::List(active_chunks) = &active_tail["chunks"] else {
-        panic!("background capture chunks 應為 list：{active_tail:?}");
+    let expected_meta = match row {
+        142 => Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false),
+        143 => Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true),
+        _ => unreachable!(),
     };
-    let active_text: String = active_chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(active_text, expected_capture);
-    assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(result["partial"], PyValue::from(row == 143), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
-    let final_tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 20,
-    });
-    assert_eq!(final_tail["status"], PyValue::from("active"), "{final_tail:?}");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        if row == 142 { Some("root@t:/# ") } else { None },
-        "列 {row}：heuristic／suffix 完成不更新 evidence"
+    let expected_evidence = if row == 142 { Some("root@t:/# ") } else { None };
+    let expected = bc22_daily_expected(
+        "done",
+        expected_stdout,
+        row == 143,
+        None,
+        None,
+        None,
+        expected_evidence,
+        true,
+        Some(expected_meta),
     );
-    assert_eq!(state_of(&h), "READY");
+    let command_tx = format!("{command}\n");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        rx_watermark,
+        &[command, response_marker],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(expected_evidence),
+            evidence_after: Bc22Claim::Exact(expected_evidence),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::Exact(expected_capture),
+        },
+    );
 }
 
 fn bc22_daily_background_with_human_prompt_before_tx() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let console = h.attach_pty_console("bc22-daily-background-human");
     let tx_count = h.wal_tx_payloads().len();
     let human_generation = h.rx.human_tx_state().generation;
@@ -5311,38 +7788,47 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
         PyValue::from("running"),
         "送出前已收的舊 prompt 不得完成 background command"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "row 077 pre-TX human running");
     h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
+    let rx_watermark = h.rx.watermark();
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("BACKGROUND"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id.clone(),
-        from_chunk: 0,
-        limit: 20,
-    });
-    assert_eq!(tail["status"], PyValue::from("active"), "{tail:?}");
-    let PyValue::List(chunks) = &tail["chunks"] else {
-        panic!("background capture chunks 應為 list：{tail:?}");
-    };
-    let capture: String = chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(capture, "echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo HUMAN\necho BACKGROUND\n",
-        "背景完成判定不增加 TX"
+    let expected = bc22_daily_expected(
+        "done",
+        "BACKGROUND",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
     );
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        rx_watermark,
+        &["echo BACKGROUND", "BACKGROUND", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho BACKGROUND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::Exact("echo BACKGROUND\nBACKGROUND\nroot@t:/# "),
+        },
+    );
 }
 
 #[test]
 fn bc22_daily_row_077_post_tx_human_prompt() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let console = h.attach_pty_console("bc22-daily-row-077-post-tx-human");
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
@@ -5370,6 +7856,7 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
         .expect("TX 後 human prompt 已由 completion predicate 分類");
     assert!(!prompt_matched, "human prompt 不得完成 background command：{prompt:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 077 post-TX human running");
     let (barrier_tx, barrier_rx) = bounded(1);
     h.data_sender()
         .send(DataEvent::TestBarrier { reply: barrier_tx })
@@ -5395,50 +7882,61 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
         .expect("釋放 TX 後前置 prompt 的分類事件");
 
     h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
+    let rx_watermark = h.rx.watermark();
     let (response_matched, response) = response_event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("command echo 與完成 prompt 已由 completion predicate 分類");
     assert!(response_matched, "自身 echo 與 prompt 應完成命令：{response:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "row 077 post-TX human pre-commit");
     resume_response_tx
         .send(())
         .expect("釋放 background 完成候選");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["execution_mode"], PyValue::from("background"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("BACKGROUND"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::Null, "{result:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 20,
-    });
-    let PyValue::List(chunks) = &tail["chunks"] else {
-        panic!("background capture chunks 應為 list：{tail:?}");
-    };
-    let joined: String = chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(
-        joined,
-        "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# "
+    let expected = bc22_daily_expected(
+        "done",
+        "BACKGROUND",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
     );
-    assert_eq!(tail["status"], PyValue::from("active"), "{tail:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo HUMAN\necho BACKGROUND\n"
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        rx_watermark,
+        &["root@t:/# ", "echo BACKGROUND", "BACKGROUND"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho BACKGROUND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::Exact("root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# "),
+        },
     );
-    assert_eq!(state_of(&h), "READY");
 }
 
 fn bc22_daily_stale_rx_row_144() {
+    use sw_core::uart_bridge::LineQuietEvent;
     let profile = SHELL_PROFILE.replace(
         "(?m)^root@t:.*# ",
         r"(?m)^(?:root@t:/# |looks# )",
     );
-    let h = ActorRig::new(&profile).ready();
+    let h = ActorRig::production_line_quiet(&profile).ready();
+    let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
+        evidence_before.as_deref(),
         Some("root@t:/# "),
         "列 144 依共同前提保留 READY evidence P"
     );
@@ -5451,9 +7949,16 @@ fn bc22_daily_stale_rx_row_144() {
         snapshot.text.ends_with("looks# ")
     });
     h.inject_rx_reader_processed(b"\r\nlooks# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待首批靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
     evaluated_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個 heuristic snapshot 已評估、尚未通過 stale 檢查");
+    bc22_assert_zero_decision_meta(&h, &id, "row 144 pre-stale");
 
     let (event_tx, event_rx) = bounded(1);
     let (resume_decision_tx, resume_decision_rx) = bounded(1);
@@ -5470,6 +7975,10 @@ fn bc22_daily_stale_rx_row_144() {
     resume_evaluated_tx
         .send(())
         .expect("釋放尾行改變前的 heuristic snapshot");
+    assert_eq!(quiet_events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 靜置武裝"),
+        LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
     let (matched, snapshot) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("修改後的尾行已重新分類");
@@ -5478,6 +7987,7 @@ fn bc22_daily_stale_rx_row_144() {
         .send(())
         .expect("釋放重新分類後的 snapshot");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 144 running");
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         Some("root@t:/# ")
@@ -5486,21 +7996,41 @@ fn bc22_daily_stale_rx_row_144() {
     h.send_control(ControlEvent::Tick);
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("looks# more"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_DAILY_STALE_RX\n");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/# ")
+    let expected = bc22_daily_expected(
+        "error",
+        "looks# more",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
     );
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_STALE_RX\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_stale_human_row_145() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let command = "printf BC22_DAILY_HUMAN_STALE";
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
@@ -5512,6 +8042,7 @@ fn bc22_daily_stale_human_row_145() {
     evaluated_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("無 human 時 heuristic 候選已評估、尚未通過 stale 檢查");
+    bc22_assert_zero_decision_meta(&h, &id, "row 145 pre-stale");
     h.rx.record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
 
     let (event_tx, event_rx) = bounded(1);
@@ -5536,6 +8067,7 @@ fn bc22_daily_stale_human_row_145() {
         .send(())
         .expect("釋放 human guard 下的 snapshot");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "row 145 running");
     assert_eq!(
         h.rx.prompt_evidence_literal_for_test().as_deref(),
         Some("root@t:/# ")
@@ -5544,14 +8076,36 @@ fn bc22_daily_stale_human_row_145() {
     h.send_control(ControlEvent::Tick);
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("X\nroot@t:/new# "), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf BC22_DAILY_HUMAN_STALE\n");
-    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-    assert_eq!(state_of(&h), "READY");
+    let expected = bc22_daily_expected(
+        "error",
+        "X\nroot@t:/new# ",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf BC22_DAILY_HUMAN_STALE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn bc22_daily_row_003_human_contexts_preserve_pending() {
@@ -5560,6 +8114,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
 
     for context in ["pending", "in_flight", "submit_pending"] {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@prplOS:/# ");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         assert_eq!(
             h.rx.prompt_evidence_literal_for_test(),
             None,
@@ -5624,6 +8179,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
                 .expect("release row 03 submit-pending wait");
             h.inject_rx_reader_processed(response);
             assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{context}");
+            bc22_assert_zero_decision_meta(&h, &id, "row 003 submit_pending running (pre-clear)");
             assert!(
                 h.rx.snapshot_from(0).tx_submit_pending,
                 "{context}: prefix prompt RX 到達時不得清除 tx_submit_pending"
@@ -5648,6 +8204,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
             .expect("row 03 RX snapshot classified under the human guard");
         assert!(!matched, "human pending/in-flight must reject prefix fallback: {snapshot:?}");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{context}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 003 running ({context})"));
         match context {
             "pending" | "submit_pending" => {
                 assert!(
@@ -5673,6 +8230,7 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
             .expect("release row 03 completion decision");
 
         let result = h.wait_done(&id);
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 003 terminal ({context})"));
         assert_eq!(result["status"], PyValue::from("error"), "{context}: {result:?}");
         assert_eq!(result["stdout"], PyValue::from("\nX\nroot@prplOS:/# "), "{context}: {result:?}");
         assert_eq!(result["partial"], PyValue::Bool(true), "{context}: {result:?}");
@@ -5690,6 +8248,23 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
         );
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "{context}");
         assert_eq!(state_of(&h), "READY", "{context}");
+        let expected = bc22_daily_expected(
+            "error", "\nX\nroot@prplOS:/# ", true, Some("PROMPT_TIMEOUT"),
+            Some("NONE"), None, None, false, None,
+        );
+        bc22_assert_exits(
+            &h, &id, &result, evidence_before.as_deref(), tx_count, h.rx.watermark(), &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if context == "in_flight" {
             assert_eq!(
                 h.rx.human_in_flight_for_test(),
@@ -5705,10 +8280,13 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
 }
 
 /// 列 001 的獨立精確向量（保留指定保護測試 `i294_r2_echo_line_start_prefix_prompt_completes_without_rescue` 本體不動）：
-/// RP、前=A（不呼叫 `rx.clear()`，真實行首已知）、E=∅、`e+x+A` → `D("X")`、完整 tuple、E=∅、TX／RX WAL、READY。
+/// 1) 001.02：RP、前=A（不呼叫 `rx.clear()`，真實行首已知）、E=∅、`e+x+A` → `D("X")`、`reasons=[regex_only]`；
+/// 2) 001.01 伴隨 META 驗證：以與受保護測試完全相同之 `rx.clear()` 與兩段分包刺激
+///    （第一段 `printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS` 斷言 running＋0 META，
+///    第二段 `:/# ` 斷言提交前 0 META 與終態 `reasons=[regex_only, tx_boundary_echo_assumed]`）。
 fn bc22_daily_row_001_exact_vector() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
-    bc22_daily_assert_actor_vector(
+    bc22_daily_assert_actor_vector_in_mode(
         &profile,
         b"root@prplOS:/# ",
         false,
@@ -5717,15 +8295,183 @@ fn bc22_daily_row_001_exact_vector() {
         "printf X",
         b"printf X\r\nX\r\nroot@prplOS:/# ",
         "root@prplOS:/# ",
-        bc22_daily_expected("done", "X", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "X",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+        ),
+        false,
+        true,
+    );
+    bc22_daily_row_001_protected_companion(&profile);
+}
+
+/// 001.01 受保護測試 `i294_r2_echo_line_start_prefix_prompt_completes_without_rescue` 之同刺激、同分包伴隨向量：
+/// 保留受保護測試本體不動，嚴格依原兩段分包順序驗證 running 階段 0 筆 META、第二批補齊提交前 0 筆 META、
+/// 終態恰 1 筆 `regex_tail`（`reasons=[regex_only, tx_boundary_echo_assumed]`）與 WAL 原始 RX 重建。
+fn bc22_daily_row_001_protected_companion(profile: &str) {
+    use sw_proto::pycompat::clean_text;
+
+    let h = ActorRig::new(profile).ready_with_prompt(b"root@prplOS:/# ");
+    h.rx.clear();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "001.01 clear 後 E=∅");
+
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let rx_count = h
+        .wal_all_rows()
+        .iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+        .count();
+    let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf P7_COM_OK\n");
+
+    // 第一段：不完整裸 identity `root@prplOS`（與原保護測試完全相同的第一包 bytes）
+    let chunk1 = b"printf P7_COM_OK\r\nP7_COM_OK\r\nroot@prplOS";
+    let (ev1_rx, resume1_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.contains("printf P7_COM_OK") && snap.ends_with("root@prplOS")
+    });
+    h.inject_rx_reader_processed(chunk1);
+    let (matched1, snap1) = ev1_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("001.01 第一段分包（裸 identity）應由 evaluator 分類");
+    assert!(!matched1, "001.01 裸 identity 不得提前完成：{snap1:?}");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "001.01 第一段分包後必須維持 running"
+    );
+    bc22_assert_zero_decision_meta(&h, &id, "row 001.01 protected companion chunk1 running");
+    // 第一個分類尚在屏障內時安裝下一次分類的屏障，確保事件不可能來自第一次。
+    let (poll_rx, poll_resume_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.contains("printf P7_COM_OK") && snap.ends_with("root@prplOS")
+    });
+    h.clock.advance(Duration::from_millis(51));
+    resume1_tx.send(()).expect("釋放 001.01 第一段分包分類事件");
+    let (poll_matched, poll_snap) = poll_rx.recv_timeout(Duration::from_secs(5))
+        .expect("001.01 推進時鐘後應再次分類第一段");
+    assert!(!poll_matched, "001.01 跨 poll 分類不得匹配：{poll_snap:?}");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "001.01 跨過 poll 間隔後仍不得提前完成"
+    );
+    bc22_assert_zero_decision_meta(&h, &id, "row 001.01 protected companion chunk1 after-poll running");
+    poll_resume_tx.send(()).expect("釋放 001.01 跨 poll 分類事件");
+
+    // 第二段：補齊尾端 `:/# `（與原保護測試完全相同的第二包 bytes）
+    let chunk2 = b":/# ";
+    let (ev2_rx, resume2_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.contains("printf P7_COM_OK") && snap.ends_with("root@prplOS:/# ")
+    });
+    h.inject_rx_reader_processed(chunk2);
+    let (matched2, snap2) = ev2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("001.01 第二段補齊尾端應由 evaluator 分類為完成");
+    assert!(matched2, "001.01 第二段補齊 prompt 尾端應完成：{snap2:?}");
+    assert_eq!(
+        h.command_get(&id)["status"],
+        PyValue::from("running"),
+        "001.01 第二段提交前屏障期間仍須為 running"
+    );
+    bc22_assert_zero_decision_meta(&h, &id, "row 001.01 protected companion chunk2 pre-commit");
+    resume2_tx.send(()).expect("釋放 001.01 第二段完成快照");
+
+    let result = h.wait_done(&id);
+    bc22_daily_assert_done_tuple("001.01 protected companion", matched2, &result, "P7_COM_OK");
+    let expected = bc22_daily_expected(
+        "done",
+        "P7_COM_OK",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+
+    let fields = bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+        &["printf P7_COM_OK", "P7_COM_OK", "root@prplOS:/# "],
+        "row 001.01 protected companion terminal",
+    )
+    .expect("001.01 終態必有 META");
+    let expected_rx = [chunk1.as_slice(), chunk2.as_slice()].concat();
+    let expected_rx_str = String::from_utf8_lossy(&expected_rx);
+    assert_eq!(
+        fields.rx_through - fields.rx_from,
+        expected_rx_str.chars().count() as u64,
+        "001.01: rx_through - rx_from 精確等於兩段合併快照字元數"
+    );
+    let cleaned = clean_text(&expected_rx_str);
+    assert_eq!(
+        bc22_char_slice(&cleaned, fields.candidate_start, fields.candidate_end),
+        "root@prplOS:/# ",
+        "001.01: candidate 座標必須對齊補齊後的完整尾端 prompt"
+    );
+    assert_eq!(
+        bc22_reconstruct_rx_from_rows(
+            &h.wal_all_rows(),
+            "COM0",
+            fields.wal_after_seq,
+            fields.wal_through_seq,
+        ),
+        expected_rx,
+        "001.01: WAL (wal_after_seq, wal_through_seq] 必須逐 byte 還原兩段分包 RX"
+    );
+    let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(actual_rx, expected_rx, "001.01: RX WAL 必須保存兩段分包原 bytes");
+    let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+    assert!(
+        !mirror.contains("command_prompt_decision"),
+        "001.01: mirror 不得含 command_prompt_decision"
     );
 }
 
-/// 列 002 的獨立精確向量（保留既有回歸測試本體不動）：
+/// 列 002 的獨立精確向量（既有回歸測試保留原刺激並補充出口斷言）：
 /// RP、前=A（不呼叫 `rx.clear()`，真實行首已知）、E=∅、無 echo `n+x+A` → `D("X")`、完整 tuple、E=∅、TX／RX WAL、READY。
 fn bc22_daily_row_002_exact_vector() {
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
-    bc22_daily_assert_actor_vector(
+    bc22_daily_assert_actor_vector_in_mode(
         &profile,
         b"root@prplOS:/# ",
         false,
@@ -5734,7 +8480,19 @@ fn bc22_daily_row_002_exact_vector() {
         "printf X",
         b"\r\nX\r\nroot@prplOS:/# ",
         "root@prplOS:/# ",
-        bc22_daily_expected("done", "X", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "X",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+        ),
+        false,
+        true,
     );
 }
 
@@ -5754,6 +8512,7 @@ fn bc22_daily_row_012_exact_vectors() {
             "row 012 ({label}) 起點 E=S"
         );
         let command = "printf BC22_STALE_SUFFIX";
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -5773,28 +8532,41 @@ fn bc22_daily_row_012_exact_vectors() {
             .recv_timeout(Duration::from_secs(5))
             .expect("第一個 suffix snapshot 已由命令路徑判定");
         assert!(first_snapshot.ends_with(prompt), "{label}: {first_snapshot:?}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 012 pre-stale ({label})"));
         h.inject_rx_reader_processed(second_chunk.as_bytes());
         resume_tx.send(()).expect("釋放第一個 snapshot，觸發 stale 重查");
 
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("done"), "row 012 ({label}): {result:?}");
-        assert_eq!(
-            result["stdout"],
-            PyValue::from(format!("{prompt}{suffix_payload}")),
-            "row 012 ({label}): 必須以同一有效 snapshot 的最後 S 裁切"
-        );
-        assert_eq!(result["partial"], PyValue::Bool(false), "row 012 ({label}): {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "row 012 ({label}): {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "row 012 ({label}): {result:?}");
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test().as_deref(),
+        let expected_stdout = format!("{prompt}{suffix_payload}");
+        let expected = bc22_daily_expected(
+            "done",
+            &expected_stdout,
+            false,
+            None,
+            None,
+            None,
             Some(prompt),
-            "row 012 ({label}) 結束 E=S"
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            b"printf BC22_STALE_SUFFIX\n",
-            "row 012 ({label}) 救援 TX=0"
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, prompt, suffix_payload],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some(prompt)),
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf BC22_STALE_SUFFIX\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
@@ -5802,7 +8574,6 @@ fn bc22_daily_row_012_exact_vectors() {
             .collect();
         let expected_rx = format!("{first_chunk}{second_chunk}");
         assert_eq!(actual_rx, expected_rx.as_bytes(), "row 012 ({label}) RX WAL");
-        assert_eq!(state_of(&h), "READY", "row 012 ({label})");
     }
 }
 
@@ -5814,7 +8585,8 @@ fn bc22_daily_row_019_exact_vectors() {
     // 019.01: row 15 後補 `\r\nDevice.DNS.Diagnostics.HostName => 1\r\nP`
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -5833,34 +8605,61 @@ fn bc22_daily_row_019_exact_vectors() {
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019.01 中途分類");
         assert!(!matched, "019.01: 箭頭尾行不得提前完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.01 running");
         resume.send(()).expect("釋放 019.01 中途分類");
 
         let (rx_ev, resume) = bc22_daily_wait_for_snapshot_classification(&h, "root@t:/# ");
         h.inject_rx_reader_processed(chunk3.as_bytes());
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019.01 尾 prompt 分類");
         assert!(matched, "019.01: 補上真 prompt 應完成");
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.01 pre-commit");
         resume.send(()).expect("釋放 019.01 尾 prompt 分類");
 
         let result = h.wait_done(&id);
-        bc22_daily_assert_done_tuple(
-            "019.01",
-            matched,
-            &result,
-            "Device.DNS.Diagnostics.NumberOfRepetitions => 0\n\
+        let expected_stdout = "Device.DNS.Diagnostics.NumberOfRepetitions => 0\n\
 Device.DNS.Diagnostics.DNSServer => \n\
-Device.DNS.Diagnostics.HostName => 1",
+Device.DNS.Diagnostics.HostName => 1";
+        bc22_daily_assert_done_tuple("019.01", matched, &result, expected_stdout);
+        let expected = bc22_daily_expected(
+            "done",
+            expected_stdout,
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, "Device.DNS.Diagnostics.HostName => 1", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, format!("{chunk1}{chunk2}{chunk3}").as_bytes());
-        assert_eq!(state_of(&h), "READY");
     }
 
     // 019.02: row 16 分段 `=> ` + `8` + `\r\nP`
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.DNSServer";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -5878,6 +8677,7 @@ Device.DNS.Diagnostics.HostName => 1",
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019.02 第一段分類");
         assert!(!matched, "019.02 第一段不得完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.02 chunk1 running");
         resume.send(()).expect("釋放 019.02 第一段分類");
 
         let (rx_ev, resume) = bc22_daily_wait_for_snapshot_classification(&h, "DNSServer => 8");
@@ -5885,21 +8685,51 @@ Device.DNS.Diagnostics.HostName => 1",
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019.02 第二段分類");
         assert!(!matched, "019.02 第二段不得完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.02 chunk2 running");
         resume.send(()).expect("釋放 019.02 第二段分類");
 
         let (rx_ev, resume) = bc22_daily_wait_for_snapshot_classification(&h, "root@t:/# ");
         h.inject_rx_reader_processed(chunk3.as_bytes());
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019.02 尾 prompt 分類");
         assert!(matched, "019.02 補上真 prompt 應完成");
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.02 pre-commit");
         resume.send(()).expect("釋放 019.02 尾 prompt 分類");
 
         let result = h.wait_done(&id);
         bc22_daily_assert_done_tuple("019.02", matched, &result, "Device.DNS.Diagnostics.DNSServer => 8");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
+        let expected = bc22_daily_expected(
+            "done",
+            "Device.DNS.Diagnostics.DNSServer => 8",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, "Device.DNS.Diagnostics.DNSServer => 8", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, format!("{chunk1}{chunk2}{chunk3}").as_bytes());
-        assert_eq!(state_of(&h), "READY");
     }
 
     // 019.03 (row 17) & 019.04 (row 18b)
@@ -5916,7 +8746,8 @@ Device.DNS.Diagnostics.HostName => 1",
         ),
     ] {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -5932,27 +8763,58 @@ Device.DNS.Diagnostics.HostName => 1",
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019 合包段分類");
         assert!(!matched, "{label}: 未補真 prompt 前不得完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{label}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row {label} running"));
         resume.send(()).expect("釋放 019 合包段分類");
 
         let (rx_ev, resume) = bc22_daily_wait_for_snapshot_classification(&h, "root@t:/# ");
         h.inject_rx_reader_processed(chunk2.as_bytes());
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("019 尾 prompt 分類");
         assert!(matched, "{label}: 補上真 prompt 應完成");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row {label} pre-commit"));
         resume.send(()).expect("釋放 019 尾 prompt 分類");
 
         let result = h.wait_done(&id);
         bc22_daily_assert_done_tuple(label, matched, &result, output);
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
+        let expected = bc22_daily_expected(
+            "done",
+            output,
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, output, "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, format!("{chunk1}{chunk2}").as_bytes());
-        assert_eq!(state_of(&h), "READY");
     }
 
     // 019.05: split `=> a# ` 先到提早完成，補齊 E=P→P 與三段 RX WAL 斷言
     {
         let h = ActorRig::new(&profile).ready_with_prompt(b"root@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before.as_deref(), Some("root@t:/# "));
         let command = "obuspa -c get Device.DNS.Diagnostics.HostName";
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -5971,17 +8833,53 @@ Device.DNS.Diagnostics.HostName => 1",
             .recv_timeout(Duration::from_secs(5))
             .expect("019.05 split 正式匹配");
         assert!(matched_text.ends_with("Device.DNS.Diagnostics.HostName => a# "));
+        bc22_assert_zero_decision_meta(&h, &id, "row 019.05 pre-commit");
         resume_matched_tx.send(()).expect("釋放 019.05 split 判定");
         let terminal = h.wait_done(&id);
         bc22_daily_assert_done_tuple("019.05", true, &terminal, "");
+        let expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &terminal,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, "Device.DNS.Diagnostics.HostName => a# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         h.inject_rx_reader_processed(b"b");
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
         assert_eq!(h.command_get(&id), terminal, "019.05: 後到 RX 不回填");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+            &[command, "Device.DNS.Diagnostics.HostName => a# "],
+            "row 019.05 after late RX",
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, format!("{chunk1}b\r\nroot@t:/# ").as_bytes());
-        assert_eq!(state_of(&h), "READY");
     }
 }
 
@@ -5998,7 +8896,17 @@ fn bc22_daily_row_020_exact_vector() {
         "printf X",
         b"printf X\r\nroot@prplOS:/tmp/a=>b# ",
         "root@prplOS:/tmp/a=>b# ",
-        bc22_daily_expected("done", "", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        ),
     );
 }
 
@@ -6024,6 +8932,7 @@ fn bc22_daily_row_024_exact_vector() {
             None,
             None,
             false,
+            None,
         ),
     );
 }
@@ -6050,6 +8959,7 @@ fn bc22_daily_row_030_exact_vector() {
             None,
             None,
             false,
+            None,
         ),
     );
 }
@@ -6061,6 +8971,7 @@ fn bc22_daily_row_041_exact_vectors() {
     for (label, silence_entry) in [("041.01 silence", true), ("041.02 absolute", false)] {
         let h = ActorRig::new(&profile).ready();
         assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -6081,6 +8992,7 @@ fn bc22_daily_row_041_exact_vectors() {
         let (matched, evaluated) = evaluated_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("row 041 候選 snapshot 已分類");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row {label} pre-commit"));
         if !matched {
             h.advance(Duration::from_millis(if silence_entry { 1_001 } else { 201 }));
         }
@@ -6088,11 +9000,38 @@ fn bc22_daily_row_041_exact_vectors() {
         let result = h.wait_done(&id);
         assert!(evaluated.ends_with("candidate root@new:/# "), "{label}: {evaluated:?}");
         bc22_daily_assert_done_tuple(label, matched, &result, "");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n", "{label}");
+        let expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[command, "candidate root@new:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, b"printf X\r\ncandidate root@new:/# ", "{label}");
-        assert_eq!(state_of(&h), "READY", "{label}");
     }
 }
 
@@ -6104,6 +9043,7 @@ fn bc22_daily_row_045_exact_vector() {
     let h = ActorRig::new(&profile).ready();
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
     h.inject_rx_reader_processed(b"\r\n");
+    let ev_before_cd = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -6111,30 +9051,118 @@ fn bc22_daily_row_045_exact_vector() {
         .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
         .count();
 
-    let (matched, cd_result) =
-        bc22_daily_run_command_step(&h, "cd /new", b"root@new:/# cd /new\r\nroot@new:/# ");
+    let (matched, cd_result, cd_id, _) = bc22_daily_run_command_step_in_mode(
+        &h,
+        "cd /new",
+        b"root@new:/# cd /new\r\nroot@new:/# ",
+        false,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+    );
     bc22_daily_assert_done_tuple("row 045 cd /new", matched, &cd_result, "");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
+    let cd_expected = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
         Some("root@new:/# "),
-        "row 045: 新前綴互證必須直接更新 evidence 為 N"
+        true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
     );
-    assert_eq!(state_of(&h), "READY");
+    bc22_assert_exits(
+        &h,
+        &cd_id,
+        &cd_result,
+        ev_before_cd.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["cd /new", "root@new:/# ", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&cd_expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@new:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(cd_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 
-    let (matched, inline_result) =
-        bc22_daily_run_command_step(&h, "printf abc", b"printf abc\r\nabcroot@new:/# ");
-    bc22_daily_assert_done_tuple("row 045 printf abc", matched, &inline_result, "abc");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@new:/# ")
+    let ev_before_inline = h.rx.prompt_evidence_literal_for_test();
+    let (matched, inline_result, inline_id, _) = bc22_daily_run_command_step_in_mode(
+        &h,
+        "printf abc",
+        b"printf abc\r\nabcroot@new:/# ",
+        false,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"cd /new\nprintf abc\n");
+    bc22_daily_assert_done_tuple("row 045 printf abc", matched, &inline_result, "abc");
+    let inline_expected = bc22_daily_expected(
+        "done",
+        "abc",
+        false,
+        None,
+        None,
+        None,
+        Some("root@new:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &inline_id,
+        &inline_result,
+        ev_before_inline.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf abc", "root@new:/# ", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&inline_expected),
+            evidence_before: Bc22Claim::Exact(Some("root@new:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@new:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\nprintf abc\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(inline_expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+    assert_ne!(cd_id, inline_id, "row 045: 兩筆連續命令 cmd_id 必須不同");
+    assert_eq!(
+        bc22_decision_meta_records_for_cmd(&h, &cd_id).len(),
+        1,
+        "row 045: 第一筆 cd /new META 維持恰 1 筆"
+    );
+    assert_eq!(
+        bc22_decision_meta_records_for_cmd(&h, &inline_id).len(),
+        1,
+        "row 045: 第二筆 printf abc META 恰 1 筆"
+    );
+    let total_metas = h
+        .wal_all_rows()
+        .into_iter()
+        .filter(|row| {
+            row.get("dir").and_then(PyValue::as_str) == Some("META")
+                && row
+                    .get("meta")
+                    .and_then(|v| v.get("event"))
+                    .and_then(PyValue::as_str)
+                    == Some("command_prompt_decision")
+        })
+        .count();
+    assert_eq!(total_metas, 2, "row 045: 同 session 兩筆連續命令總計恰 2 筆 META");
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
     assert_eq!(
         actual_rx,
         b"root@new:/# cd /new\r\nroot@new:/# printf abc\r\nabcroot@new:/# "
     );
-    assert_eq!(state_of(&h), "READY");
+    let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+    assert!(
+        !mirror.contains("command_prompt_decision"),
+        "row 045: mirror 不得含 command_prompt_decision"
+    );
 }
 
 /// 列 046.01（clear）與 046.02（READY rejected）的獨立精確序列：
@@ -6150,30 +9178,72 @@ fn bc22_daily_row_046_exact_sequences() {
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .count();
         let steps = [
-            ("printf R2_NO_ECHO", b"NO ECHO\r\nroot@t:/# ".as_slice(), "NO ECHO", None),
+            (
+                "printf R2_NO_ECHO",
+                b"NO ECHO\r\nroot@t:/# ".as_slice(),
+                "NO ECHO",
+                None,
+                None,
+                Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false),
+            ),
             (
                 "printf R2_ECHO_ONE",
                 b"printf R2_ECHO_ONE\r\nECHO ONE\r\nroot@t:/# ".as_slice(),
                 "ECHO ONE",
+                None,
                 Some("root@t:/# "),
+                Bc22ExpectedMeta::mutual_echo_proven(),
             ),
             (
                 "printf R2_ECHO_TWO",
                 b"printf R2_ECHO_TWO\r\nECHO TWO\r\nroot@t:/# ".as_slice(),
                 "ECHO TWO",
                 Some("root@t:/# "),
+                Some("root@t:/# "),
+                Bc22ExpectedMeta::exact_literal_proven(),
             ),
         ];
         let mut expected_rx = Vec::new();
-        for (index, (command, raw, stdout, expected_evidence)) in steps.into_iter().enumerate() {
-            let (matched, result) = bc22_daily_run_command_step(&h, command, raw);
+        for (index, (command, raw, stdout, expected_before, expected_evidence, expected_meta)) in
+            steps.into_iter().enumerate()
+        {
+            let step_tx_count = h.wal_tx_payloads().len();
+            let ev_before = h.rx.prompt_evidence_literal_for_test();
+            let (matched, result) =
+                bc22_daily_run_command_step(&h, command, raw, Some(expected_meta));
             bc22_daily_assert_done_tuple(&format!("row 046 ({kind}) #{index}"), matched, &result, stdout);
-            assert_eq!(
-                h.rx.prompt_evidence_literal_for_test().as_deref(),
+            let id = result["cmd_id"].as_str().expect("cmd_id");
+            let step_expected = bc22_daily_expected(
+                "done",
+                stdout,
+                false,
+                None,
+                None,
+                None,
                 expected_evidence,
-                "row 046 ({kind}) #{index} evidence 精確值"
+                true,
+                Some(expected_meta),
             );
-            assert_eq!(state_of(&h), "READY", "row 046 ({kind}) #{index}");
+            let command_tx = format!("{command}\n");
+            bc22_assert_exits(
+                &h,
+                id,
+                &result,
+                ev_before.as_deref(),
+                step_tx_count,
+                h.rx.watermark(),
+                &[command, stdout, "root@t:/# "],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&step_expected),
+                    evidence_before: Bc22Claim::Exact(expected_before),
+                    evidence_after: Bc22Claim::Exact(expected_evidence),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(step_expected.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
             expected_rx.extend_from_slice(raw);
         }
         assert_eq!(
@@ -6202,19 +9272,53 @@ fn bc22_daily_row_047_exact_vectors() {
         let mut expected_tx = Vec::new();
         let mut expected_rx = Vec::new();
         for index in 0..3 {
+            let step_tx_count = h.wal_tx_payloads().len();
+            let ev_before = h.rx.prompt_evidence_literal_for_test();
             let command = format!("printf R3_BARE_{index}");
             let stdout = format!("BARE {index}");
             let raw = format!("{command}\r\n{stdout}\r\nroot@t:/# ");
             expected_tx.extend_from_slice(format!("{command}\n").as_bytes());
             expected_rx.extend_from_slice(raw.as_bytes());
-            let (matched, result) = bc22_daily_run_command_step(&h, &command, raw.as_bytes());
+            let expected_meta = if index == 0 {
+                Bc22ExpectedMeta::mutual_echo_proven()
+            } else {
+                Bc22ExpectedMeta::exact_literal_proven()
+            };
+            let (matched, result) =
+                bc22_daily_run_command_step(&h, &command, raw.as_bytes(), Some(expected_meta));
             bc22_daily_assert_done_tuple(&format!("row 047 ({kind}) #{index}"), matched, &result, &stdout);
-            assert_eq!(
-                h.rx.prompt_evidence_literal_for_test().as_deref(),
+            let id = result["cmd_id"].as_str().expect("cmd_id");
+            let step_expected = bc22_daily_expected(
+                "done",
+                &stdout,
+                false,
+                None,
+                None,
+                None,
                 Some("root@t:/# "),
-                "row 047 ({kind}) #{index} E=P"
+                true,
+                Some(expected_meta),
             );
-            assert_eq!(state_of(&h), "READY", "row 047 ({kind}) #{index}");
+            let command_tx = format!("{command}\n");
+            bc22_assert_exits(
+                &h,
+                id,
+                &result,
+                ev_before.as_deref(),
+                step_tx_count,
+                h.rx.watermark(),
+                &[command.as_str(), stdout.as_str(), "root@t:/# "],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&step_expected),
+                    evidence_before: Bc22Claim::Exact(if index == 0 { None } else { Some("root@t:/# ") }),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(step_expected.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
         }
         assert_eq!(wal_tx_bytes_since(&h, tx_count), expected_tx, "row 047 ({kind}) TX");
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
@@ -6228,6 +9332,7 @@ fn bc22_daily_row_048_exact_vectors() {
         let h = i294_r3_no_evidence_rig(kind);
         assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "row 048 ({kind})");
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -6244,29 +9349,48 @@ fn bc22_daily_row_048_exact_vectors() {
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("row 048 分類");
         assert!(!matched, "row 048 ({kind}): human guard 下不得完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "row 048 ({kind})");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("row 048 running ({kind})"));
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
         resume.send(()).expect("釋放 row 048 分類");
 
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("error"), "row 048 ({kind}): {result:?}");
-        assert_eq!(
-            result["stdout"],
-            PyValue::from("HUMAN PREFIX\nroot@t:/# "),
-            "row 048 ({kind}): {result:?}"
+        let expected = bc22_daily_expected(
+            "error",
+            "HUMAN PREFIX\nroot@t:/# ",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            None,
+            false,
+            None,
         );
-        assert_eq!(result["partial"], PyValue::Bool(true), "row 048 ({kind}): {result:?}");
-        assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "row 048 ({kind}): {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::from("NONE"), "row 048 ({kind}): {result:?}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf R3_HUMAN_PREFIX\n", "row 048 ({kind})");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R3_HUMAN_PREFIX\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(
             actual_rx,
             b"printf R3_HUMAN_PREFIX\r\nHUMAN PREFIX\r\nroot@t:/# ",
             "row 048 ({kind}) RX WAL"
         );
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "row 048 ({kind})");
-        assert_eq!(state_of(&h), "READY", "row 048 ({kind})");
     }
 
     // 048.05: R4 真實 human writer effect guard + 釋放後第二筆完整斷言
@@ -6275,7 +9399,8 @@ fn bc22_daily_row_048_exact_vectors() {
         let console = h.attach_pty_console("bc22-row-048-05-r4");
         h.rx.clear();
         h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_first, None);
         let human_generation = h.rx.human_tx_state().generation;
         let (pump_paused_tx, pump_paused_rx) = bounded(1);
         let (release_pump_tx, release_pump_rx) = bounded(1);
@@ -6306,18 +9431,42 @@ fn bc22_daily_row_048_exact_vectors() {
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("048.05 第一筆分類");
         assert!(!matched, "048.05: human effect guard 在途時不得完成");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "row 048.05 first running");
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
         resume.send(()).expect("釋放 048.05 第一筆分類");
 
         let first = h.wait_done(&id);
-        assert_eq!(first["status"], PyValue::from("error"), "048.05 first: {first:?}");
-        assert_eq!(first["stdout"], PyValue::from("GUARDED\nroot@t:/# "), "048.05 first: {first:?}");
-        assert_eq!(first["partial"], PyValue::Bool(true), "048.05 first: {first:?}");
-        assert_eq!(first["error_code"], PyValue::from("PROMPT_TIMEOUT"), "048.05 first: {first:?}");
-        assert_eq!(first["recovery_action"], PyValue::from("NONE"), "048.05 first: {first:?}");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test(), None);
-        assert_eq!(state_of(&h), "READY");
+        let first_expected = bc22_daily_expected(
+            "error",
+            "GUARDED\nroot@t:/# ",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            None,
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &first,
+            ev_before_first.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&first_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf R4_GUARDED\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
 
         release_pump_tx.send(()).expect("釋放 048.05 HumanTx");
         h.wait_for("048.05 HumanTx guard 結算", |rig| {
@@ -6330,23 +9479,50 @@ fn bc22_daily_row_048_exact_vectors() {
             !rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
         let (matched, second) = bc22_daily_run_command_step(
             &h,
             "printf R4_AFTER",
             b"printf R4_AFTER\r\nAFTER\r\nroot@t:/# ",
+            Some(Bc22ExpectedMeta::mutual_echo_proven()),
         );
         bc22_daily_assert_done_tuple("048.05 second", matched, &second, "AFTER");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            b"printf R4_GUARDED\necho R4_HUMAN\nprintf R4_AFTER\n"
+        let second_id = second["cmd_id"].as_str().expect("cmd_id");
+        let second_expected = bc22_daily_expected(
+            "done",
+            "AFTER",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::mutual_echo_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            second_id,
+            &second,
+            ev_before_second.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["printf R4_AFTER", "AFTER", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&second_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R4_GUARDED\necho R4_HUMAN\nprintf R4_AFTER\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(second_expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(
             actual_rx,
             b"printf R4_GUARDED\r\nGUARDED\r\nroot@t:/# \r\nroot@t:/# printf R4_AFTER\r\nAFTER\r\nroot@t:/# "
         );
-        assert_eq!(state_of(&h), "READY");
     }
 }
 
@@ -6363,7 +9539,17 @@ fn bc22_daily_row_050_exact_vector() {
         "printf ok",
         b"printf ok\r\nok\r\n# ",
         "# ",
-        bc22_daily_expected("done", "ok", false, None, None, None, None, true),
+        bc22_daily_expected(
+            "done",
+            "ok",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+        ),
     );
 }
 
@@ -6415,26 +9601,60 @@ fn bc22_daily_row_052_exact_vectors() {
             !rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_052_01 = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
             .iter()
             .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
             .count();
-        let (matched, result) =
-            bc22_daily_run_command_step(&h, "printf NO_ECHO", b"NO_ECHO\r\nroot@t:/# ");
+        let (matched, result) = bc22_daily_run_command_step(
+            &h,
+            "printf NO_ECHO",
+            b"NO_ECHO\r\nroot@t:/# ",
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
         bc22_daily_assert_done_tuple("052.01", matched, &result, "NO_ECHO");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf NO_ECHO\n");
+        let id = result["cmd_id"].as_str().expect("cmd_id");
+        let expected = bc22_daily_expected(
+            "done",
+            "NO_ECHO",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            id,
+            &result,
+            ev_before_052_01.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["printf NO_ECHO", "NO_ECHO", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf NO_ECHO\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, b"NO_ECHO\r\nroot@t:/# ");
-        assert_eq!(state_of(&h), "READY");
     }
 
     // 052.02: human 回覆不完整（無 prompt）→ 下一筆無 echo `U("AGENT")`
     {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
+        let ev_before_052_02 = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_052_02.as_deref(), Some("root@t:/# "));
         let console = h.attach_pty_console("bc22-row-052-02");
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
@@ -6453,21 +9673,44 @@ fn bc22_daily_row_052_exact_vectors() {
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("052.02 分類");
         assert!(!matched, "052.02: human pending 未結案不得完成無 echo 命令");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "052.02 running");
         h.clock.advance(Duration::from_millis(201));
         h.send_control(ControlEvent::Tick);
         resume.send(()).expect("釋放 052.02 分類");
 
         let result = h.wait_done(&id);
-        assert_eq!(result["status"], PyValue::from("error"), "052.02: {result:?}");
-        assert_eq!(result["stdout"], PyValue::from("AGENT"), "052.02: {result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(true), "052.02: {result:?}");
-        assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "052.02: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::from("NONE"), "052.02: {result:?}");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo HUMAN\nprintf AGENT\n");
+        let expected = bc22_daily_expected(
+            "error",
+            "AGENT",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before_052_02.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo HUMAN\nprintf AGENT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(actual_rx, b"echo HUMAN\r\nHUMAN\r\nAGENT\r\nroot@t:/# ");
-        assert_eq!(state_of(&h), "READY");
     }
 }
 
@@ -6492,6 +9735,7 @@ fn bc22_daily_row_055_exact_vectors() {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
         assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
         let console = h.attach_pty_console(&format!("bc22-row-{label}"));
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let rx_count = h
             .wal_all_rows()
@@ -6509,6 +9753,7 @@ fn bc22_daily_row_055_exact_vectors() {
         let (matched, _) = rx_ev.recv_timeout(Duration::from_secs(5)).expect("055 無關標記分類");
         assert!(!matched, "{label}: 無關 wrap marker 不得拼接候選 echo");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{label}");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("{label} running"));
         resume.send(()).expect("釋放 055 無關標記分類");
 
         let true_echo = format!("{command}\r\nOK\r\nroot@t:/# ");
@@ -6520,11 +9765,36 @@ fn bc22_daily_row_055_exact_vectors() {
 
         let result = h.wait_done(&id);
         bc22_daily_assert_done_tuple(label, matched, &result, "OK");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "), "{label}");
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            format!("echo HUMAN\n{command}\n").as_bytes(),
-            "{label}"
+        let expected = bc22_daily_expected(
+            "done",
+            "OK",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        let expected_tx = format!("echo HUMAN\n{command}\n");
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[&command, "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(expected_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
         assert_eq!(
@@ -6532,7 +9802,6 @@ fn bc22_daily_row_055_exact_vectors() {
             format!("echo HUMAN\r\nHUMAN\r\n{unrelated}{true_echo}").as_bytes(),
             "{label} RX WAL"
         );
-        assert_eq!(state_of(&h), "READY", "{label}");
     }
 }
 
@@ -6557,18 +9826,48 @@ fn bc22_daily_row_097_relearn_evidence() {
         None,
         "row 097: 命令送出前 E 仍為 ∅（未由 READY 預填 `/tmp # `）"
     );
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
-    let (matched, result) = bc22_daily_run_command_step(&h, "true", b"true\r\n/tmp # ");
-    bc22_daily_assert_done_tuple("row 097", matched, &result, "");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("/tmp # "),
-        "row 097: 本次 `true` 的前綴與尾端 `/tmp # ` 互證後必須學到 E=`/tmp # `"
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "true",
+        b"true\r\n/tmp # ",
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"true\n");
+    bc22_daily_assert_done_tuple("row 097", matched, &result, "");
+    let id = result["cmd_id"].as_str().expect("cmd_id");
+    let expected = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        Some("/tmp # "),
+        true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["/tmp # "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(Some("/tmp # ")),
+            command_tx: Bc22Claim::Exact(b"true\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
     assert_eq!(actual_rx, b"\r\n/tmp # true\r\n/tmp # ");
-    assert_eq!(state_of(&h), "READY");
 }
 
 /// 列 108：RB、READY 起點 P=`root@t:/# `（E=P），前線上切換為真實行首 Q=`root@t:/new# `，
@@ -6592,19 +9891,2100 @@ fn bc22_daily_row_108_relearn_evidence() {
         Some("root@t:/# "),
         "row 108: 命令送出前 E 仍為 P（未由 READY 預填 Q）"
     );
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
-    let (matched, result) =
-        bc22_daily_run_command_step(&h, "pwd", b"pwd\r\n/new\r\nroot@t:/new# ");
-    bc22_daily_assert_done_tuple("row 108", matched, &result, "/new");
-    assert_eq!(
-        h.rx.prompt_evidence_literal_for_test().as_deref(),
-        Some("root@t:/new# "),
-        "row 108: 本次 `pwd` 的前綴與尾端 Q 互證後必須把 E 由 P 更新為 Q"
+    let (matched, result) = bc22_daily_run_command_step(
+        &h,
+        "pwd",
+        b"pwd\r\n/new\r\nroot@t:/new# ",
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
     );
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"pwd\n");
+    bc22_daily_assert_done_tuple("row 108", matched, &result, "/new");
+    let id = result["cmd_id"].as_str().expect("cmd_id");
+    let expected = bc22_daily_expected(
+        "done",
+        "/new",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/new# "),
+        true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["root@t:/new# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/new# ")),
+            command_tx: Bc22Claim::Exact(b"pwd\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
     assert_eq!(actual_rx, b"\r\nroot@t:/new# pwd\r\n/new\r\nroot@t:/new# ");
-    assert_eq!(state_of(&h), "READY");
+}
+
+/// BC-22 h2：從現行 WAL 取得指定 `cmd_id` 的 `command_prompt_decision` 外層紀錄。
+fn bc22_decision_meta_records_for_cmd(h: &ActorRig, cmd_id: &str) -> Vec<PyDict> {
+    bc22_decision_meta_records_in_rows(&h.wal_all_rows(), cmd_id)
+}
+
+/// BC-22 h2：依 `(wal_after_seq, wal_through_seq]` 與 `com`、`dir=RX` 還原原始 RX bytes。
+fn bc22_reconstruct_rx_from_rows(
+    rows: &[PyDict],
+    com: &str,
+    wal_after_seq: u64,
+    wal_through_seq: u64,
+) -> Vec<u8> {
+    let mut seq_rows: Vec<(u64, &PyDict)> = rows
+        .iter()
+        .filter_map(|row| {
+            if row.get("com").and_then(PyValue::as_str) != Some(com)
+                || row.get("dir").and_then(PyValue::as_str) != Some("RX")
+            {
+                return None;
+            }
+            let seq = row.get("seq").and_then(PyValue::as_i64)?;
+            let seq = u64::try_from(seq).ok()?;
+            (seq > wal_after_seq && seq <= wal_through_seq).then_some((seq, row))
+        })
+        .collect();
+    seq_rows.sort_by_key(|(seq, _)| *seq);
+    seq_rows.dedup_by_key(|(seq, _)| *seq);
+    seq_rows
+        .into_iter()
+        .flat_map(|(_, row)| b64(row))
+        .collect()
+}
+
+/// BC-22 h2：讀取 `PyDict` 內非負整數欄位。
+fn bc22_meta_u64(meta: &PyDict, key: &str) -> u64 {
+    let raw = meta
+        .get(key)
+        .and_then(PyValue::as_i64)
+        .unwrap_or_else(|| panic!("META 欄位 `{key}` 應為整數：{meta:?}"));
+    u64::try_from(raw).unwrap_or_else(|_| panic!("META 欄位 `{key}` 不得為負：{raw}"))
+}
+
+#[allow(dead_code)]
+struct Bc22DecisionMetaFields {
+    epoch: u64,
+    prompt_revision: u64,
+    snapshot_revision: u64,
+    rx_from: u64,
+    rx_through: u64,
+    wal_after_seq: u64,
+    wal_through_seq: u64,
+    candidate_start: usize,
+    candidate_end: usize,
+    cut_start: Option<usize>,
+}
+
+/// BC-22 h2／h4：斷言 `command_prompt_decision` 的外層欄位、舊 17 欄或 line 24 欄、不變式與零敏感原文。
+#[allow(clippy::too_many_arguments)]
+fn bc22_assert_decision_meta(
+    rec: &PyDict,
+    cmd_id: &str,
+    method: &str,
+    heuristic: bool,
+    boundary_proven: bool,
+    expected_reasons: &[&str],
+    cut_is_some: bool,
+    partial: bool,
+    forbidden_substrings: &[&str],
+) -> Bc22DecisionMetaFields {
+    assert_eq!(rec.get("dir"), Some(&PyValue::from("META")), "{rec:?}");
+    assert_eq!(rec.get("source"), Some(&PyValue::from("system")), "{rec:?}");
+    assert_eq!(rec.get("com"), Some(&PyValue::from("COM0")), "{rec:?}");
+    assert_eq!(rec.get("cmd_id"), Some(&PyValue::from(cmd_id)), "{rec:?}");
+    assert_eq!(rec.get("payload_b64"), Some(&PyValue::from("")), "{rec:?}");
+    assert_eq!(rec.get("len"), Some(&PyValue::from(0)), "{rec:?}");
+    assert_eq!(rec.get("crc32"), Some(&PyValue::from("00000000")), "{rec:?}");
+    assert_eq!(rec.get("loss_flag"), Some(&PyValue::Bool(false)), "{rec:?}");
+
+    let meta = match rec.get("meta") {
+        Some(PyValue::Dict(d)) => d,
+        other => panic!("外層 meta 應為 object：{other:?}"),
+    };
+    let base_keys = [
+        "boundary_proven",
+        "candidate_end",
+        "candidate_start",
+        "cut_start",
+        "epoch",
+        "event",
+        "heuristic",
+        "method",
+        "partial",
+        "prompt_revision",
+        "reasons",
+        "rx_from",
+        "rx_through",
+        "snapshot_revision",
+        "version",
+        "wal_after_seq",
+        "wal_through_seq",
+    ];
+    let line_keys = [
+        "boundary_proven",
+        "candidate_end",
+        "candidate_position",
+        "candidate_start",
+        "cut_start",
+        "decision_kind",
+        "decision_mono_ns",
+        "epoch",
+        "event",
+        "heuristic",
+        "method",
+        "observation_mode",
+        "partial",
+        "prompt_revision",
+        "quiet_anchor_mono_ns",
+        "quiet_required_ns",
+        "reasons",
+        "rx_activity_generation",
+        "rx_from",
+        "rx_through",
+        "snapshot_revision",
+        "version",
+        "wal_after_seq",
+        "wal_through_seq",
+    ];
+    let actual_keys: Vec<&str> = meta.0.keys().map(String::as_str).collect();
+    assert!(
+        actual_keys == base_keys || actual_keys == line_keys,
+        "command_prompt_decision 必須恰含舊 17 欄或完整 line 24 欄，不得夾帶額外欄位：{meta:?}"
+    );
+    assert_eq!(
+        meta.get("event"),
+        Some(&PyValue::from("command_prompt_decision"))
+    );
+    assert_eq!(meta.get("version"), Some(&PyValue::from(1)));
+    assert_eq!(meta.get("method"), Some(&PyValue::from(method)));
+    assert_eq!(meta.get("heuristic"), Some(&PyValue::Bool(heuristic)));
+    assert_eq!(
+        meta.get("boundary_proven"),
+        Some(&PyValue::Bool(boundary_proven))
+    );
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(partial)));
+    let reasons: Vec<&str> = meta
+        .get("reasons")
+        .and_then(PyValue::as_array)
+        .expect("reasons 應為陣列")
+        .iter()
+        .map(|v| v.as_str().expect("reason 應為字串"))
+        .collect();
+    assert_eq!(reasons, expected_reasons, "reasons 精確比對：{meta:?}");
+
+    if actual_keys == line_keys {
+        assert_eq!(
+            meta.get("observation_mode"),
+            Some(&PyValue::from("line_quiet")),
+            "line META 必須記錄觀測模式：{meta:?}"
+        );
+        let quiet_required_ns = bc22_meta_u64(meta, "quiet_required_ns");
+        let quiet_anchor_mono_ns = bc22_meta_u64(meta, "quiet_anchor_mono_ns");
+        let decision_mono_ns = bc22_meta_u64(meta, "decision_mono_ns");
+        let _rx_activity_generation = bc22_meta_u64(meta, "rx_activity_generation");
+        let candidate_position = meta
+            .get("candidate_position")
+            .and_then(PyValue::as_str)
+            .expect("candidate_position 應為字串");
+        assert!(
+            matches!(candidate_position, "tail" | "middle"),
+            "candidate_position 非法：{candidate_position}"
+        );
+        let decision_kind = meta
+            .get("decision_kind")
+            .and_then(PyValue::as_str)
+            .expect("decision_kind 應為字串");
+        assert!(
+            matches!(decision_kind, "completed" | "deadline"),
+            "decision_kind 非法：{decision_kind}"
+        );
+        assert_eq!(
+            candidate_position == "middle",
+            reasons.contains(&"middle_prompt"),
+            "middle 位置與原因須一致：{meta:?}"
+        );
+        if decision_kind == "completed" {
+            assert!(
+                decision_mono_ns
+                    >= quiet_anchor_mono_ns.saturating_add(quiet_required_ns),
+                "completed 不得早於 Q：{meta:?}"
+            );
+            assert!(
+                !reasons.contains(&"quiet_not_reached"),
+                "completed 不得記 quiet_not_reached：{meta:?}"
+            );
+        } else {
+            assert!(
+                reasons.contains(&"quiet_not_reached"),
+                "deadline 必須記 quiet_not_reached：{meta:?}"
+            );
+        }
+    }
+
+    let epoch = bc22_meta_u64(meta, "epoch");
+    let prompt_revision = bc22_meta_u64(meta, "prompt_revision");
+    let snapshot_revision = bc22_meta_u64(meta, "snapshot_revision");
+    let rx_from = bc22_meta_u64(meta, "rx_from");
+    let rx_through = bc22_meta_u64(meta, "rx_through");
+    let wal_after_seq = bc22_meta_u64(meta, "wal_after_seq");
+    let wal_through_seq = bc22_meta_u64(meta, "wal_through_seq");
+    let candidate_start = usize::try_from(bc22_meta_u64(meta, "candidate_start")).unwrap();
+    let candidate_end = usize::try_from(bc22_meta_u64(meta, "candidate_end")).unwrap();
+    let cut_start = match meta.get("cut_start") {
+        Some(PyValue::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .unwrap_or_else(|| panic!("cut_start 應為整數或 null：{v:?}"));
+            Some(usize::try_from(n).expect("cut_start 不得為負"))
+        }
+        None => panic!("缺 cut_start"),
+    };
+    assert!(rx_from <= rx_through, "rx_from <= rx_through: {meta:?}");
+    assert!(
+        wal_after_seq <= wal_through_seq,
+        "wal_after_seq <= wal_through_seq: {meta:?}"
+    );
+    assert!(
+        candidate_start <= candidate_end,
+        "candidate_start <= candidate_end: {meta:?}"
+    );
+    if cut_is_some {
+        assert_eq!(
+            cut_start,
+            Some(candidate_start),
+            "裁切時 cut_start 應等於 candidate_start：{meta:?}"
+        );
+    } else {
+        assert_eq!(cut_start, None, "保留尾行時 cut_start 必須為 null：{meta:?}");
+    }
+
+    for forbidden in forbidden_substrings {
+        if forbidden.is_empty() {
+            continue;
+        }
+        for (field_name, field_value) in &meta.0 {
+            let serialized_value =
+                sw_proto::pyjson::dumps(field_value, &sw_proto::pyjson::DISK_STABLE);
+            assert!(
+                !serialized_value.contains(forbidden),
+                "META 欄位 {field_name} 的值不得包含敏感／原文子字串 {forbidden:?}：{serialized_value}"
+            );
+        }
+    }
+
+    Bc22DecisionMetaFields {
+        epoch,
+        prompt_revision,
+        snapshot_revision,
+        rx_from,
+        rx_through,
+        wal_after_seq,
+        wal_through_seq,
+        candidate_start,
+        candidate_end,
+        cut_start,
+    }
+}
+
+fn bc22_char_slice(text: &str, start: usize, end: usize) -> String {
+    text.chars().skip(start).take(end.saturating_sub(start)).collect()
+}
+
+/// 列 146：heuristic 成功且 WAL 正常；原 RX 完整存在、由 cmd_id 找到 META 再還原 (wal_after_seq, wal_through_seq]、
+/// background 變體、晚到 RX 不擴張已提交 META，以及全 method/reasons 與不寫入路徑矩陣。
+fn bc22_daily_row_146_raw_rx_and_meta_lookup() {
+    use sw_proto::pycompat::clean_text;
+
+    // 146.01 (line) & 146.02 (background)
+    for is_bg in [false, true] {
+        let h = if is_bg {
+            ActorRig::new_with_hub(SHELL_PROFILE).ready()
+        } else {
+            ActorRig::new(SHELL_PROFILE).ready()
+        };
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with("cd /new", |request| {
+            request.timeout_s = 0.2;
+            if is_bg {
+                request.mode = "background".into();
+            }
+        });
+        wait_tx(&h, b"cd /new\n");
+        let raw_rx = b"cd /new\r\nroot@t:/new# ";
+        h.inject_rx_reader_processed(raw_rx);
+        let rx_watermark = h.rx.watermark();
+        let result = h.wait_done(&id);
+        let expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            rx_watermark,
+            &["root@t:/new# ", "root@t:/# ", "cd /new"],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: if is_bg {
+                    Bc22Claim::Exact("cd /new\nroot@t:/new# ")
+                } else {
+                    Bc22Claim::NotClaimed("line 模式不建立 background capture")
+                },
+            },
+        );
+
+        let metas = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(
+            metas.len(),
+            1,
+            "is_bg={is_bg}: 每筆命令必須且只能寫 1 筆 command_prompt_decision META：{metas:?}"
+        );
+        let fields = bc22_assert_decision_meta(
+            &metas[0],
+            &id,
+            "regex_tail",
+            true,
+            false,
+            &["prompt_changed"],
+            true,
+            false,
+            &["root@t:/new# ", "root@t:/# ", "cd /new"],
+        );
+        assert!(
+            fields.wal_after_seq < fields.wal_through_seq,
+            "wal_after_seq < wal_through_seq: {} vs {}",
+            fields.wal_after_seq,
+            fields.wal_through_seq
+        );
+        assert_eq!(
+            fields.rx_through - fields.rx_from,
+            "cd /new\r\nroot@t:/new# ".chars().count() as u64
+        );
+        let cleaned = clean_text("cd /new\r\nroot@t:/new# ");
+        assert_eq!(
+            bc22_char_slice(&cleaned, fields.candidate_start, fields.candidate_end),
+            "root@t:/new# ",
+            "candidate 座標必須對齊 snapshot 清理後字元座標（不含 line_prefix_before_from 偏移）"
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            raw_rx,
+            "由 META 範圍解碼之 RX 必須含遭裁切之尾端 prompt"
+        );
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(
+            !mirror.contains("command_prompt_decision"),
+            "空 payload META 不得寫入 mirror：{mirror:?}"
+        );
+    }
+
+    // 146.03：晚到 RX 不擴張已提交 META 的 rx_through／wal_through_seq
+    {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let rx_count = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cd /new\n");
+        let rx1 = b"cd /new\r\nroot@t:/new# ";
+        h.inject_rx_reader_processed(rx1);
+        let result = h.wait_done(&id);
+        let expected = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["root@t:/new# ", "cd /new"],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let metas_before = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(metas_before.len(), 1);
+        let before = bc22_assert_decision_meta(
+            &metas_before[0],
+            &id,
+            "regex_tail",
+            true,
+            false,
+            &["prompt_changed"],
+            true,
+            false,
+            &["root@t:/new# ", "cd /new"],
+        );
+
+        let rx2 = b"LATE_AFTER_COMMIT\r\n";
+        h.inject_rx_reader_processed(rx2);
+        assert_eq!(
+            h.command_get(&id),
+            result,
+            "146.03: 晚到 RX2 不得回填已終結 command.get 結果"
+        );
+        let metas_after = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(metas_after.len(), 1, "晚到 RX 不得補寫第二筆 META");
+        let after = bc22_assert_decision_meta(
+            &metas_after[0],
+            &id,
+            "regex_tail",
+            true,
+            false,
+            &["prompt_changed"],
+            true,
+            false,
+            &["LATE_AFTER_COMMIT"],
+        );
+        assert_eq!(after.rx_through, before.rx_through);
+        assert_eq!(after.wal_through_seq, before.wal_through_seq);
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                after.wal_after_seq,
+                after.wal_through_seq
+            ),
+            rx1,
+            "已提交 META 的查證範圍不得被晚到 RX 擴張"
+        );
+        let actual_rx_all: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            actual_rx_all,
+            [rx1.as_slice(), rx2.as_slice()].concat(),
+            "146.03: WAL 應依序保留 RX1 與晚到 RX2 原 bytes"
+        );
+        let late_rx_seq = h
+            .wal_all_rows()
+            .into_iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .filter(|row| b64(row) == rx2)
+            .filter_map(|row| row.get("seq").and_then(PyValue::as_i64))
+            .next_back()
+            .expect("晚到 RX 仍應寫入 WAL");
+        assert!(
+            u64::try_from(late_rx_seq).unwrap() > after.wal_through_seq,
+            "晚到 RX 的 seq 必須大於已提交 META 的 wal_through_seq"
+        );
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(
+            !mirror.contains("command_prompt_decision"),
+            "146.03: mirror 不得含 command_prompt_decision"
+        );
+    }
+
+    // 146.04.01～146.04.13：全 method / reasons 與不寫入路徑矩陣（逐子例精確斷言 stdout、完整終態欄位、E、TX、META 與 WAL 原始 RX）
+    #[allow(clippy::too_many_arguments)]
+    fn assert_row146_general_subcase(
+        label: &str,
+        h: &ActorRig,
+        command: &str,
+        raw_rx: &[u8],
+        expected_snapshot_text: &str,
+        expected_stdout: &str,
+        expected_partial: bool,
+        expected_evidence_before: Option<&str>,
+        expected_evidence_after: Option<&str>,
+        expected_meta: Bc22ExpectedMeta<'_>,
+        expected_candidate_slice: &str,
+        forbidden_substrings: &[&str],
+    ) {
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let rx_count = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let tail_marker = expected_candidate_slice.to_string();
+        let (ev_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |snap| {
+            snap.ends_with(&tail_marker)
+        });
+        let id = h.submit_ok(command);
+        wait_tx(h, format!("{command}\n").as_bytes());
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "{label}: 收到 RX 前必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(h, &id, &format!("{label} before-rx running"));
+        h.inject_rx_reader_processed(raw_rx);
+        let (matched, snap) = ev_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label}: 等待分類事件失敗：{e}"));
+        assert!(matched, "{label}: 應分類為完成：{snap:?}");
+        assert_eq!(
+            h.command_get(&id)["status"],
+            PyValue::from("running"),
+            "{label}: 提交前屏障期間必須仍為 running"
+        );
+        bc22_assert_zero_decision_meta(h, &id, &format!("{label} pre-commit"));
+        resume_tx.send(()).expect("釋放 146.04 完成快照");
+
+        let res = h.wait_done(&id);
+        let expected = bc22_daily_expected(
+            "done",
+            expected_stdout,
+            expected_partial,
+            None,
+            None,
+            None,
+            expected_evidence_after,
+            true,
+            Some(expected_meta),
+        );
+        let command_tx = format!("{command}\n");
+        bc22_assert_exits(
+            h,
+            &id,
+            &res,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            forbidden_substrings,
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected),
+                evidence_before: Bc22Claim::Exact(expected_evidence_before),
+                evidence_after: Bc22Claim::Exact(expected_evidence_after),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+
+        let fields = bc22_assert_cmd_decision_meta(
+            h,
+            &id,
+            Some(expected_meta),
+            forbidden_substrings,
+            &format!("{label} terminal"),
+        )
+        .expect("146.04 一般命令終態必有 1 筆 META");
+        assert!(
+            fields.wal_after_seq < fields.wal_through_seq,
+            "{label}: wal_after_seq < wal_through_seq"
+        );
+        assert_eq!(
+            fields.rx_through - fields.rx_from,
+            expected_snapshot_text.chars().count() as u64,
+            "{label}: rx_through - rx_from 精確等於快照字元數"
+        );
+        let cleaned = clean_text(expected_snapshot_text);
+        assert_eq!(
+            bc22_char_slice(&cleaned, fields.candidate_start, fields.candidate_end),
+            expected_candidate_slice,
+            "{label}: candidate_start..candidate_end 必須精確對應清理後候選片段"
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq,
+            ),
+            raw_rx,
+            "{label}: WAL (wal_after_seq, wal_through_seq] 必須逐 byte 還原原始 RX"
+        );
+        let actual_rx: Vec<u8> = wal_rx_payloads_since(h, rx_count)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(actual_rx, raw_rx, "{label}: 命令期間 RX WAL 必須逐 byte 保留原刺激");
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(
+            !mirror.contains("command_prompt_decision"),
+            "{label}: mirror 不得含 command_prompt_decision"
+        );
+    }
+
+    {
+        // 146.04.01 (a) exact_literal
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let raw = b"echo EX\r\nEX\r\nroot@t:/# ";
+        assert_row146_general_subcase(
+            "146.04.01 exact_literal",
+            &h,
+            "echo EX",
+            raw,
+            "echo EX\r\nEX\r\nroot@t:/# ",
+            "EX",
+            false,
+            Some("root@t:/# "),
+            Some("root@t:/# "),
+            Bc22ExpectedMeta::exact_literal_proven(),
+            "root@t:/# ",
+            &["echo EX", "EX", "root@t:/# "],
+        );
+
+        // 146.04.02 (b) mutual_echo（clear 後注入真實換行＋新前綴 Q 互證）
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        h.rx.clear();
+        h.inject_rx_reader_processed(b"\r\nroot@t:/new# ");
+        let raw = b"echo MUT\r\nMUT\r\nroot@t:/new# ";
+        assert_row146_general_subcase(
+            "146.04.02 mutual_echo",
+            &h,
+            "echo MUT",
+            raw,
+            "echo MUT\r\nMUT\r\nroot@t:/new# ",
+            "MUT",
+            false,
+            None,
+            Some("root@t:/new# "),
+            Bc22ExpectedMeta::mutual_echo_proven(),
+            "root@t:/new# ",
+            &["echo MUT", "MUT", "root@t:/new# "],
+        );
+
+        // 146.04.03 (c) regex_tail + regex_only（RP, E=∅）
+        let rp = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+        let h = ActorRig::new(&rp).ready_with_prompt(b"root@prplOS:/# ");
+        let raw = b"printf X\r\nX\r\nroot@prplOS:/# ";
+        assert_row146_general_subcase(
+            "146.04.03 regex_only",
+            &h,
+            "printf X",
+            raw,
+            "printf X\r\nX\r\nroot@prplOS:/# ",
+            "X",
+            false,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false),
+            "root@prplOS:/# ",
+            &["printf X", "root@prplOS:/# "],
+        );
+
+        // 146.04.04 (d) regex_tail + inline_match（RP, E=∅, "output "+A -> cut_start=null, partial=true）
+        let raw = b"printf INLINE\r\noutput root@prplOS:/# ";
+        assert_row146_general_subcase(
+            "146.04.04 inline_match",
+            &h,
+            "printf INLINE",
+            raw,
+            "printf INLINE\r\noutput root@prplOS:/# ",
+            "output root@prplOS:/# ",
+            true,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["inline_match"], false, true),
+            "output root@prplOS:/# ",
+            &["printf INLINE", "output", "root@prplOS:/# "],
+        );
+
+        // 146.04.05 (e1) regex_tail + symbol_suffix（保留尾行 cut_start=null, partial=true）
+        let rt = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
+        let h = ActorRig::new(&rt).ready();
+        let raw = b"echo hi\r\nhi\r\nroot@t:/# ";
+        assert_row146_general_subcase(
+            "146.04.05 symbol_suffix retain",
+            &h,
+            "echo hi",
+            raw,
+            "echo hi\r\nhi\r\nroot@t:/# ",
+            "hi\nroot@t:/# ",
+            true,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true),
+            "root@t:/# ",
+            &["echo hi", "root@t:/# "],
+        );
+
+        // 146.04.06 (e2) regex_tail + symbol_suffix（short_line_prompt `/ # ` cut_start=Some, partial=false）
+        let raw = b"printf SLASH\r\nRESULT\r\n/ # ";
+        assert_row146_general_subcase(
+            "146.04.06 symbol_suffix short_line_prompt",
+            &h,
+            "printf SLASH",
+            raw,
+            "printf SLASH\r\nRESULT\r\n/ # ",
+            "RESULT\n/ ",
+            false,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], true, false),
+            "# ",
+            &["printf SLASH", "RESULT", "/ # "],
+        );
+
+        // 146.04.07 (f1) regex_tail + tx_boundary_echo_assumed（clear 後實際採用 TX 邊界 echo 假設剝除首行）
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        h.rx.clear();
+        let raw = b"printf UNK\r\nUNK\r\nroot@t:/# ";
+        assert_row146_general_subcase(
+            "146.04.07 regex_tail tx_boundary_echo_assumed",
+            &h,
+            "printf UNK",
+            raw,
+            "printf UNK\r\nUNK\r\nroot@t:/# ",
+            "UNK",
+            false,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "tx_boundary_echo_assumed"], true, false),
+            "root@t:/# ",
+            &["printf UNK", "UNK", "root@t:/# "],
+        );
+
+        // 146.04.08 (f2) exact_literal + tx_boundary_echo_assumed（pre-TX trim 保留 E=P 且行首未證，採用 TX 邊界 echo 假設剝除首行）
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test().as_deref(),
+            Some("root@t:/# ")
+        );
+        let pre_trim = vec![b'\r'; sw_core::resources::RX_WINDOW_MAX_CHARS];
+        h.inject_rx_reader_processed(&pre_trim);
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test().as_deref(),
+            Some("root@t:/# "),
+            "pre-TX 修剪不清除已認證的 E=P"
+        );
+        let raw = b"printf EXACT_TX\r\nEXACT_TX\r\nroot@t:/# ";
+        assert_row146_general_subcase(
+            "146.04.08 exact_literal tx_boundary_echo_assumed",
+            &h,
+            "printf EXACT_TX",
+            raw,
+            "printf EXACT_TX\r\nEXACT_TX\r\nroot@t:/# ",
+            "EXACT_TX",
+            false,
+            Some("root@t:/# "),
+            Some("root@t:/# "),
+            Bc22ExpectedMeta::exact_literal_assumed_echo(&["tx_boundary_echo_assumed"], false),
+            "root@t:/# ",
+            &["printf EXACT_TX", "EXACT_TX", "root@t:/# "],
+        );
+
+        // 146.04.09 (f3) regex_tail + unknown_origin（未採用 TX 邊界 echo 假設、精確保留未證命令樣式內容 → DP("root@fake:/# printf UNK_RETAIN\nOUT")）
+        let any_root = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^root@.*# ");
+        let h = ActorRig::new(&any_root).ready();
+        h.rx.clear();
+        let raw = b"root@fake:/# printf UNK_RETAIN\r\nOUT\r\nroot@fake:/# ";
+        assert_row146_general_subcase(
+            "146.04.09 unknown_origin",
+            &h,
+            "printf UNK_RETAIN",
+            raw,
+            "root@fake:/# printf UNK_RETAIN\r\nOUT\r\nroot@fake:/# ",
+            "root@fake:/# printf UNK_RETAIN\nOUT",
+            true,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin"], true, true),
+            "root@fake:/# ",
+            &["printf UNK_RETAIN", "OUT", "root@fake:/# "],
+        );
+
+        // 146.04.10 (g) regex_tail + unknown_origin + rx_trimmed（post-TX trim 精確保留未證命令樣式內容 → DP("printf TRIM\nOUT")，且 WAL 完整留存含 LOST\r\n）
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        h.rx.clear();
+        let window_max = sw_core::resources::RX_WINDOW_MAX_CHARS;
+        let head = "printf TRIM\r\n";
+        let tail = "OUT\r\nroot@t:/different# ";
+        let filler = window_max - head.chars().count() - tail.chars().count();
+        let expected_snapshot = format!("{head}{}{tail}", "\r".repeat(filler));
+        let response = format!("LOST\r\n{expected_snapshot}");
+        assert_row146_general_subcase(
+            "146.04.10 unknown_origin rx_trimmed",
+            &h,
+            "printf TRIM",
+            response.as_bytes(),
+            &expected_snapshot,
+            "printf TRIM\nOUT",
+            true,
+            None,
+            None,
+            Bc22ExpectedMeta::regex_tail(&["regex_only", "unknown_origin", "rx_trimmed"], true, true),
+            "root@t:/different# ",
+            &["printf TRIM", "OUT", "root@t:/different# "],
+        );
+
+        // 146.04.11 (h1) 不寫入路徑：completion_regex（僅寫既有 command_completion META）
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before_cr = h.rx.prompt_evidence_literal_for_test();
+        assert_eq!(ev_before_cr.as_deref(), Some("root@t:/# "));
+        let tx_count_cr = h.wal_tx_payloads().len();
+        let rx_count_cr = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let id_cr = h.submit_with("echo DONE_CMD", |request| {
+            request.completion_regex = Some("(?m)^DONE_MARK\\r?$".into());
+        });
+        wait_tx(&h, b"echo DONE_CMD\n");
+        let raw_cr = b"echo DONE_CMD\r\nDONE_MARK\r\nroot@t:/# ";
+        h.inject_rx_reader_processed(raw_cr);
+        let res_cr = h.wait_done(&id_cr);
+        let expected_cr = bc22_daily_expected(
+            "done",
+            "DONE_MARK",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id_cr,
+            &res_cr,
+            ev_before_cr.as_deref(),
+            tx_count_cr,
+            h.rx.watermark(),
+            &["echo DONE_CMD", "DONE_MARK", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_cr),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo DONE_CMD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let actual_rx_cr: Vec<u8> = wal_rx_payloads_since(&h, rx_count_cr)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(actual_rx_cr, raw_cr, "146.04.11: completion_regex RX WAL 精確留存");
+        assert!(
+            bc22_decision_meta_records_for_cmd(&h, &id_cr).is_empty(),
+            "completion_regex 不得寫 command_prompt_decision META"
+        );
+        assert!(
+            h.wal_all_rows().iter().any(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("META")
+                    && row.get("cmd_id").and_then(PyValue::as_str) == Some(id_cr.as_str())
+                    && row.get("meta").and_then(|v| v.get("event")).and_then(PyValue::as_str)
+                        == Some("command_completion")
+            }),
+            "completion_regex 應保留該 cmd_id 既有的 command_completion META"
+        );
+        let mirror_cr = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_cr.contains("command_prompt_decision"));
+
+        // 146.04.12 (h2) 不寫入路徑：expect_reboot（僅寫既有 command_expect_reboot META）
+        let ev_before_rb = h.rx.prompt_evidence_literal_for_test();
+        let tx_count_rb = h.wal_tx_payloads().len();
+        let id_rb = h.submit_with("echo RB_CMD", |request| {
+            request.expect_reboot = true;
+            request.timeout_s = 0.2;
+        });
+        wait_tx(&h, b"echo RB_CMD\n");
+        advance_until(&h, Duration::from_millis(50), "expect_reboot 結算", |h| {
+            is_done(h, &id_rb)
+        });
+        let res_rb = h.wait_done(&id_rb);
+        let expected_rb = bc22_daily_expected(
+            "done",
+            "",
+            true,
+            None,
+            Some("EXPECT_REBOOT"),
+            None,
+            Some("root@t:/# "),
+            true,
+            None,
+        );
+        let rb_session = state_of(&h);
+        bc22_assert_exits(
+            &h,
+            &id_rb,
+            &res_rb,
+            ev_before_rb.as_deref(),
+            tx_count_rb,
+            h.rx.watermark(),
+            &["echo RB_CMD", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_rb),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo RB_CMD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact(&rb_session),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        assert_eq!(res_rb["expect_reboot"], PyValue::Bool(true), "{res_rb:?}");
+        assert!(
+            bc22_decision_meta_records_for_cmd(&h, &id_rb).is_empty(),
+            "expect_reboot 不得寫 command_prompt_decision META"
+        );
+        assert!(
+            h.wal_all_rows().iter().any(|row| {
+                row.get("dir").and_then(PyValue::as_str) == Some("META")
+                    && row.get("cmd_id").and_then(PyValue::as_str) == Some(id_rb.as_str())
+                    && row.get("meta").and_then(|v| v.get("event")).and_then(PyValue::as_str)
+                        == Some("command_expect_reboot")
+            }),
+            "expect_reboot 應保留該 cmd_id 既有的 command_expect_reboot META"
+        );
+        let mirror_rb = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_rb.contains("command_prompt_decision"));
+
+        // 146.04.13 (h3) 不寫入路徑：passthrough
+        let hp = passthrough_ready(UBOOT_PASSTHROUGH_PROFILE);
+        let ev_before_pt = hp.rx.prompt_evidence_literal_for_test();
+        let tx_count_pt = hp.wal_tx_payloads().len();
+        let rx_count_pt = hp
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let id_pt = hp.submit_with("version", |request| request.timeout_s = 0.2);
+        wait_tx(&hp, b"version\n");
+        let raw_pt = b"version\r\nU-Boot\r\n=> ";
+        hp.inject_rx_reader_processed(raw_pt);
+        let res_pt = hp.wait_done(&id_pt);
+        let expected_pt = bc22_daily_expected(
+            "done",
+            "U-Boot",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+        );
+        bc22_assert_exits(
+            &hp,
+            &id_pt,
+            &res_pt,
+            ev_before_pt.as_deref(),
+            tx_count_pt,
+            hp.rx.watermark(),
+            &["U-Boot", "=> "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_pt),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"version\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let actual_rx_pt: Vec<u8> = wal_rx_payloads_since(&hp, rx_count_pt)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(actual_rx_pt, raw_pt, "146.04.13: passthrough RX WAL 精確留存");
+        assert!(
+            bc22_decision_meta_records_for_cmd(&hp, &id_pt).is_empty(),
+            "passthrough 不得寫 command_prompt_decision META"
+        );
+        let mirror_pt = String::from_utf8_lossy(&hp.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_pt.contains("command_prompt_decision"));
+    }
+}
+
+/// 列 147：suffix DP 含 NUL 與 ANSI 時，WAL 保留原 bytes、mirror 含 `\x00`／`\x1b`、stdout 保留 NUL；
+/// 既有秘密遮罩保留，且 META 絕不包含秘密、prompt、命令或 stdout 原文。
+fn bc22_daily_row_147_nul_ansi_and_secret_raw_log() {
+    use sw_proto::pycompat::clean_text;
+
+    // 147.01：RT、NUL + ANSI、suffix DP
+    {
+        let rt = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
+        let h = ActorRig::new(&rt).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_ok("printf X");
+        wait_tx(&h, b"printf X\n");
+        let raw_rx = b"printf X\r\nmodel\x00\x1b[31mOK\x1b[0mroot@t:/# ";
+        h.inject_rx_reader_processed(raw_rx);
+        let res = h.wait_done(&id);
+        let expected_147_01 = bc22_daily_expected(
+            "done",
+            "model\0OKroot@t:/# ",
+            true,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["model", "OK", "root@t:/# ", "printf X", "\\u0000", "\\u001b"],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_147_01),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_147_01.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+
+        let metas = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(metas.len(), 1);
+        let fields = bc22_assert_decision_meta(
+            &metas[0],
+            &id,
+            "regex_tail",
+            true,
+            false,
+            &["symbol_suffix"],
+            false,
+            true,
+            &["model", "OK", "root@t:/# ", "printf X", "\\u0000", "\\u001b"],
+        );
+        let cleaned = clean_text(&String::from_utf8_lossy(raw_rx));
+        assert_eq!(
+            bc22_char_slice(&cleaned, fields.candidate_start, fields.candidate_end),
+            "model\0OKroot@t:/# "
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            raw_rx,
+            "WAL RX 必須逐 byte 保留 NUL 與 ANSI"
+        );
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(mirror.contains("\\x00"), "mirror 應含 \\x00：{mirror:?}");
+        assert!(mirror.contains("\\x1b"), "mirror 應含 \\x1b：{mirror:?}");
+        assert!(
+            !mirror.contains("command_prompt_decision"),
+            "mirror 不得含 META 事件名稱"
+        );
+    }
+
+    // 147.02：既有密碼遮罩保存（Password: 後人類輸入秘密），且 META 絕不洩漏秘密／命令／輸出／prompt 原文
+    {
+        let password_profile = SHELL_PROFILE.replace(
+            "timeout_s: 2.0",
+            "password_regex: 'Password: ?$'\n    timeout_s: 2.0",
+        );
+        let h = ActorRig::new_with_hub(&password_profile).ready();
+        let console = h.attach_pty_console("bc22-row147-secret");
+        let secret = "S3CR3T_H2_TOKEN";
+        h.inject_rx_reader_processed(b"\r\nPassword: ");
+        console.push_input(format!("{secret}\n").as_bytes());
+        h.wait_for("secret_tx META 已寫入 WAL", |rig| {
+            rig.wal_meta_events()
+                .iter()
+                .any(|m| m.get("event") == Some(&PyValue::from("secret_tx")))
+        });
+        h.inject_rx_reader_processed(format!("{secret}\r\nroot@t:/# ").as_bytes());
+        h.wait_for("human secret prompt 結案", |rig| {
+            !rig.rx.human_tx_state().pending_human
+        });
+
+        // 全 WAL 與 mirror 均不得出現明文秘密
+        let all_rows = h.wal_all_rows();
+        for row in &all_rows {
+            let line = sw_proto::pyjson::dumps_dict(row, &sw_proto::pyjson::DISK_STABLE);
+            assert!(
+                !line.contains(secret),
+                "WAL 紀錄不得含明文秘密：{line}"
+            );
+            let decoded = String::from_utf8_lossy(&b64(row)).into_owned();
+            assert!(
+                !decoded.contains(secret),
+                "WAL payload 解碼後不得含明文秘密：{decoded:?}"
+            );
+        }
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror.contains(secret), "mirror 不得含明文秘密：{mirror:?}");
+
+        // 後續一般含敏感字樣命令驗證 META 絕不複製命令／輸出／prompt／秘密，並逐欄斷言終態與 WAL RX 重建
+        let ev_before_plain = h.rx.prompt_evidence_literal_for_test();
+        let raw_plain = b"echo TOP_SECRET_BODY\r\nTOP_SECRET_BODY\r\nroot@t:/# ";
+        let tx_count_plain = h.wal_tx_payloads().len();
+        let id_plain = h.submit_ok("echo TOP_SECRET_BODY");
+        wait_tx(&h, b"echo TOP_SECRET_BODY\n");
+        h.inject_rx_reader_processed(raw_plain);
+        let res_plain = h.wait_done(&id_plain);
+        let expected_147_02 = bc22_daily_expected(
+            "done",
+            "TOP_SECRET_BODY",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &id_plain,
+            &res_plain,
+            ev_before_plain.as_deref(),
+            tx_count_plain,
+            h.rx.watermark(),
+            &["TOP_SECRET_BODY", "echo ", "root@t:/# ", secret],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_147_02),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo TOP_SECRET_BODY\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_147_02.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let mirror_plain = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror_plain.contains("command_prompt_decision"));
+        let metas = bc22_decision_meta_records_for_cmd(&h, &id_plain);
+        assert_eq!(metas.len(), 1);
+        let f_plain = bc22_assert_decision_meta(
+            &metas[0],
+            &id_plain,
+            "exact_literal",
+            false,
+            true,
+            &[],
+            true,
+            false,
+            &["TOP_SECRET_BODY", "echo ", "root@t:/# ", secret],
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                f_plain.wal_after_seq,
+                f_plain.wal_through_seq,
+            ),
+            raw_plain
+        );
+    }
+}
+
+/// 列 148：clear／profile／epoch 使快照 stale 時不記成功 META，後續有效命令可另記；
+/// 另驗證列 12（stale 重評只記 1 筆最終 META）與列 144／145（Uncertain 0 筆 META）。
+/// 每個 barrier 前都必須先透過 `Bc22DailyDecisionWatch` 觀察到 evaluator 實際產生成功提案（`matched=true`），
+/// 並在寫入 stale 後於逾時前確認重評不再匹配（`matched=false`）且 running 階段為 0 筆 META。
+fn bc22_daily_row_148_stale_barriers_and_single_meta() {
+    // 148.01～148.03：clear / profile / epoch
+    for barrier in ["clear", "profile", "epoch"] {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let initial_prompt_rev = h.rx.snapshot_from(0).prompt_revision;
+        h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+
+        let (matched_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |snapshot| {
+            snapshot.contains("cd /new") && snapshot.ends_with("root@t:/new# ")
+        });
+
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
+        let first_tx_count = h.wal_tx_payloads().len();
+        let first_id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cd /new\n");
+        h.inject_rx_reader_processed(b"cd /new\r\nroot@t:/new# ");
+        let (matched, proposed) = matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("barrier={barrier}: 等待 heuristic 提案失敗: {e}"));
+        assert!(
+            matched,
+            "barrier={barrier}: 注入 stale barrier 前必須先觀察到 evaluator 實際產生成功提案（matched=true）：{proposed:?}"
+        );
+        assert!(proposed.ends_with("root@t:/new# "));
+        bc22_assert_zero_decision_meta(&h, &first_id, &format!("148 barrier={barrier} pre-stale"));
+
+        let expected_prompt_rev = match barrier {
+            "clear" => {
+                h.rx.clear();
+                initial_prompt_rev
+            }
+            "profile" => {
+                h.rx.set_human_prompt_regex_for_test(r"(?m)^root@t:.*# ");
+                let rev = h.rx.snapshot_from(0).prompt_revision;
+                assert_eq!(
+                    rev,
+                    initial_prompt_rev + 1,
+                    "148.02: profile barrier 應使 prompt_revision 精確遞增 1"
+                );
+                rev
+            }
+            "epoch" => {
+                h.rx.activate_epoch_for_test(9);
+                initial_prompt_rev
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            h.rx.prompt_evidence_literal_for_test(),
+            None,
+            "barrier={barrier}: evidence 應已失效"
+        );
+
+        // 先放行已過期提案（不推進 FakeClock），確認 stale 重檢拒絕該提案並重評為 matched=false、仍 running 且 0 META
+        let (recheck_rx, recheck_resume_tx) = bc22_daily_pause_on_decision(&h.rx, |_| true);
+        resume_tx.send(()).expect("釋放已過期之提案");
+        let (recheck_matched, recheck_snap) = recheck_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("barrier={barrier}: 等待 stale 後重評事件失敗: {e}"));
+        assert!(
+            !recheck_matched,
+            "barrier={barrier}: stale barrier 後重評必須為 matched=false：{recheck_snap:?}"
+        );
+        assert_eq!(
+            h.command_get(&first_id)["status"],
+            PyValue::from("running"),
+            "barrier={barrier}: stale 重檢後命令仍須為 running"
+        );
+        bc22_assert_zero_decision_meta(&h, &first_id, &format!("148 barrier={barrier} running"));
+
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+        recheck_resume_tx.send(()).expect("釋放重評後逾時結算");
+        let first_res = h.wait_done(&first_id);
+        h.rx.set_snapshot_wait_decision_hook_for_test(None);
+        let (first_expected, first_rescue): (Bc22DailyExpected<'_>, &[u8]) = if barrier == "clear"
+        {
+            (
+                Bc22DailyExpected {
+                    status: "done",
+                    stdout: "^C",
+                    partial: true,
+                    error_code: None,
+                    recovery_action: Some("CTRL_C"),
+                    result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+                    evidence: None,
+                    matched: false,
+                    rescue: b"\x03",
+                    meta: None,
+                },
+                b"\x03",
+            )
+        } else {
+            // profile（同 pattern 僅遞增 prompt_revision）與 epoch barrier 皆保留 RX 窗內已證 echo＋尾端候選，
+            // 依 D-3 走 CompletionUncertain（U("root@t:/new# ")、零救援）。
+            (
+                bc22_daily_expected(
+                    "error",
+                    "root@t:/new# ",
+                    true,
+                    Some("PROMPT_TIMEOUT"),
+                    Some("NONE"),
+                    None,
+                    None,
+                    false,
+                    None,
+                ),
+                b"",
+            )
+        };
+        bc22_assert_exits(
+            &h,
+            &first_id,
+            &first_res,
+            ev_before_first.as_deref(),
+            first_tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&first_expected),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(first_rescue),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+
+        // 後續有效命令應可另寫 1 筆 META
+        h.inject_rx_reader_processed(b"\r\n");
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
+        let second_tx_count = h.wal_tx_payloads().len();
+        let second_id = h.submit_with("printf AFTER", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf AFTER\n");
+        let second_rx = b"printf AFTER\r\nAFTER\r\nroot@t:/new# ";
+        h.inject_rx_reader_processed(second_rx);
+        let second_res = h.wait_done(&second_id);
+        let second_expected = bc22_daily_expected(
+            "done",
+            "AFTER",
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &second_id,
+            &second_res,
+            ev_before_second.as_deref(),
+            second_tx_count,
+            h.rx.watermark(),
+            &["printf AFTER", "AFTER", "root@t:/new# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&second_expected),
+                evidence_before: Bc22Claim::Exact(None),
+                evidence_after: Bc22Claim::Exact(None),
+                command_tx: Bc22Claim::Exact(b"printf AFTER\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(second_expected.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+
+        let metas = bc22_decision_meta_records_for_cmd(&h, &second_id);
+        assert_eq!(
+            metas.len(),
+            1,
+            "barrier={barrier}: 後續有效命令應寫精確 1 筆 META"
+        );
+        let fields = bc22_assert_decision_meta(
+            &metas[0],
+            &second_id,
+            "regex_tail",
+            true,
+            false,
+            &["regex_only"],
+            true,
+            false,
+            &["printf AFTER", "AFTER", "root@t:/new# "],
+        );
+        assert_eq!(
+            fields.prompt_revision, expected_prompt_rev,
+            "barrier={barrier}: META prompt_revision 必須精確等於當下值 {expected_prompt_rev}"
+        );
+        if barrier == "epoch" {
+            assert_eq!(fields.epoch, 9, "epoch barrier 後 META 應記錄新 epoch=9");
+        }
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            second_rx
+        );
+    }
+
+    // 148.04a：列 12 Speedport（第一個 S 提案實際 matched=true 後因新 RX 變 stale，第二個 S 採納後僅 1 筆最終 META）
+    {
+        let prompt = "root@Speedport Smart 4 Typ A:~# ";
+        let profile = SHELL_PROFILE.replace(
+            "(?m)^root@t:.*# ",
+            r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
+        );
+        let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let prompt_match = prompt.to_string();
+        let (first_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |snapshot| {
+            snapshot.ends_with(&prompt_match) && !snapshot.contains("diagnostic")
+        });
+
+        let id = h.submit_ok("printf STALE_ONCE");
+        wait_tx(&h, b"printf STALE_ONCE\n");
+        let chunk1 = format!("printf STALE_ONCE\r\n{prompt}");
+        let chunk2 = format!("diagnostic{prompt}");
+        h.inject_rx_reader_processed(chunk1.as_bytes());
+        let (first_matched, first_snap) = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("第一個 S 提案已由 evaluator 分類");
+        assert!(
+            first_matched,
+            "148.04a: 注入新 RX 前必須先觀察到第一個 S 的成功提案（matched=true）：{first_snap:?}"
+        );
+        assert!(first_snap.ends_with(prompt));
+        bc22_assert_zero_decision_meta(&h, &id, "148.04a pre-stale");
+        h.inject_rx_reader_processed(chunk2.as_bytes());
+        resume_tx.send(()).expect("釋放已過期之第一個 S 提案");
+        let res = h.wait_done(&id);
+        h.rx.set_snapshot_wait_decision_hook_for_test(None);
+
+        let expected_stdout_148a = format!("{prompt}diagnostic");
+        let expected_148a = bc22_daily_expected(
+            "done",
+            &expected_stdout_148a,
+            false,
+            None,
+            None,
+            None,
+            Some(prompt),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[prompt, "diagnostic", "printf STALE_ONCE"],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_148a),
+                evidence_before: Bc22Claim::Exact(Some(prompt)),
+                evidence_after: Bc22Claim::Exact(Some(prompt)),
+                command_tx: Bc22Claim::Exact(b"printf STALE_ONCE\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_148a.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let metas = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(
+            metas.len(),
+            1,
+            "列 12：重評後只允許 1 筆最終 META，不得為 stale 提案多寫：{metas:?}"
+        );
+        let fields = bc22_assert_decision_meta(
+            &metas[0],
+            &id,
+            "exact_literal",
+            false,
+            true,
+            &[],
+            true,
+            false,
+            &[prompt, "diagnostic", "printf STALE_ONCE"],
+        );
+        let expected_rx = format!("{chunk1}{chunk2}");
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            expected_rx.as_bytes()
+        );
+    }
+
+    // 148.04b：列 144（先觀察到 looks# 成功提案 matched=true，提交前新 RX 使尾行變 `looks# more` → stale 重評為 false → Uncertain，0 筆 META）
+    {
+        let profile = SHELL_PROFILE.replace(
+            "(?m)^root@t:.*# ",
+            r"(?m)^(?:root@t:/# |looks# )",
+        );
+        let h = ActorRig::new(&profile).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let rx_count = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let (matched_rx, resume_tx) =
+            bc22_daily_pause_on_decision(&h.rx, |snapshot| snapshot.ends_with("looks# "));
+        let id = h.submit_with("printf R144", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf R144\n");
+        h.inject_rx_reader_processed(b"printf R144\r\nlooks# ");
+        let (matched, snap) = matched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matched,
+            "148.04b: 注入 `more` 前必須先觀察到 `looks# ` 的成功提案（matched=true）：{snap:?}"
+        );
+        bc22_assert_zero_decision_meta(&h, &id, "148.04b pre-stale");
+        h.inject_rx_reader_processed(b"more");
+        let (recheck_rx, recheck_resume_tx) =
+            bc22_daily_pause_on_decision(&h.rx, |snapshot| snapshot.ends_with("looks# more"));
+        resume_tx.send(()).unwrap();
+        let (recheck_matched, recheck_snap) =
+            recheck_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !recheck_matched,
+            "148.04b: `looks# more` 重評必須為 matched=false：{recheck_snap:?}"
+        );
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "148.04b running");
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+        recheck_resume_tx.send(()).unwrap();
+        let res = h.wait_done(&id);
+        h.rx.set_snapshot_wait_decision_hook_for_test(None);
+        let expected_148b = bc22_daily_expected(
+            "error",
+            "looks# more",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_148b),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R144\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
+        assert_eq!(actual_rx, b"printf R144\r\nlooks# more");
+    }
+
+    // 148.04c：列 145（先觀察到 Q 成功提案 matched=true，提交前出現 human guard → stale 重評為 false → U("X\nroot@t:/new# ")，0 筆 META）
+    {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let rx_count = h
+            .wal_all_rows()
+            .iter()
+            .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+            .count();
+        let (matched_rx, resume_tx) =
+            bc22_daily_pause_on_decision(&h.rx, |snapshot| snapshot.ends_with("root@t:/new# "));
+        let id = h.submit_with("printf R145", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"printf R145\n");
+        h.inject_rx_reader_processed(b"X\r\nroot@t:/new# ");
+        let (matched, snap) = matched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matched,
+            "148.04c: 注入 human TX 前必須先觀察到 `root@t:/new# ` 的成功提案（matched=true）：{snap:?}"
+        );
+        bc22_assert_zero_decision_meta(&h, &id, "148.04c pre-stale");
+        h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*h.clock);
+        let (recheck_rx, recheck_resume_tx) =
+            bc22_daily_pause_on_decision(&h.rx, |snapshot| snapshot.ends_with("root@t:/new# "));
+        resume_tx.send(()).unwrap();
+        let (recheck_matched, recheck_snap) =
+            recheck_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !recheck_matched,
+            "148.04c: human guard 注入後重評必須為 matched=false：{recheck_snap:?}"
+        );
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, "148.04c running");
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+        recheck_resume_tx.send(()).unwrap();
+        let res = h.wait_done(&id);
+        h.rx.set_snapshot_wait_decision_hook_for_test(None);
+        let expected_148c = bc22_daily_expected(
+            "error",
+            "X\nroot@t:/new# ",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_148c),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf R145\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
+        assert_eq!(actual_rx, b"X\r\nroot@t:/new# ");
+    }
+}
+
+/// 列 149：mirror 寫失敗、RX 前 WAL 寫失敗、RX 成功後僅 META 寫失敗——健康／loss 證據必須反映故障，
+/// 不得假稱 raw log 完整，也不得重送命令或補救援 TX。
+fn bc22_daily_row_149_wal_and_mirror_write_failures() {
+    // 149.01：RX WAL 成功但 mirror 寫失敗
+    {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cd /new\n");
+        h.fail_mirror_writes(PalError::io(28, "mirror full"));
+        let raw_rx = b"cd /new\r\nroot@t:/new# ";
+        h.inject_rx_reader_processed(raw_rx);
+        let res = h.wait_done(&id);
+        let expected_149_01 = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &["cd /new", "root@t:/new# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_149_01),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_149_01.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+
+        let metas = bc22_decision_meta_records_for_cmd(&h, &id);
+        assert_eq!(metas.len(), 1, "空 payload META 仍應入 WAL");
+        let fields = bc22_assert_decision_meta(
+            &metas[0],
+            &id,
+            "regex_tail",
+            true,
+            false,
+            &["prompt_changed"],
+            true,
+            false,
+            &["cd /new", "root@t:/new# "],
+        );
+        assert_eq!(
+            bc22_reconstruct_rx_from_rows(
+                &h.wal_all_rows(),
+                "COM0",
+                fields.wal_after_seq,
+                fields.wal_through_seq
+            ),
+            raw_rx
+        );
+        let health = h.wal_health();
+        let health_dict = health.to_pydict();
+        assert!(
+            health.write_failures >= 1,
+            "mirror 寫失敗必須反映在 write_failures：{health_dict:?}"
+        );
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .is_some_and(|e| e.contains("mirror full")),
+            "last_write_error 應揭露 mirror 故障：{health_dict:?}"
+        );
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(
+            !mirror.contains("root@t:/new# "),
+            "mirror 寫入已失敗，不得含本次 RX"
+        );
+    }
+
+    // 149.02：WAL 於 RX 前即失敗（RX 與 META 皆寫失敗）
+    {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cd /new\n");
+        h.fail_wal_writes(PalError::io(28, "wal disk full"));
+        h.inject_rx_reader_processed(b"cd /new\r\nroot@t:/new# ");
+        let res = h.wait_done(&id);
+        let expected_149_02 = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_149_02),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        let health = h.wal_health();
+        let health_dict = health.to_pydict();
+        assert!(!health.healthy, "WAL 必須揭露不健康：{health_dict:?}");
+        assert_eq!(health.unhealthy_reason, Some("write_failed"), "{health_dict:?}");
+        assert!(
+            health.write_failures >= 2,
+            "RX 與 META 兩次 WAL 失敗皆應計入 write_failures：{health_dict:?}"
+        );
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .is_some_and(|e| e.contains("wal disk full")),
+            "{health_dict:?}"
+        );
+    }
+
+    // 149.03：RX WAL 成功後，僅 command_prompt_decision META 寫入失敗
+    {
+        let h = ActorRig::new(SHELL_PROFILE).ready();
+        let ev_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
+        let (matched_tx, matched_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        h.rx
+            .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
+                if snapshot.text.contains("cd /new") && snapshot.text.ends_with("root@t:/new# ") {
+                    let _ = matched_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+            })));
+        let id = h.submit_with("cd /new", |request| request.timeout_s = 0.2);
+        wait_tx(&h, b"cd /new\n");
+        let raw_rx = b"cd /new\r\nroot@t:/new# ";
+        h.inject_rx_reader_processed(raw_rx);
+        matched_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("RX 已入 WAL 並進入 match hook");
+        h.fail_wal_writes(PalError::io(28, "meta disk full"));
+        resume_tx.send(()).expect("釋放提交並觸發 META 寫入失敗");
+        let res = h.wait_done(&id);
+        h.rx.set_snapshot_wait_match_hook_for_test(None);
+
+        let expected_149_03 = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &res,
+            ev_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_149_03),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"cd /new\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        assert!(
+            h.wal_all_rows()
+                .iter()
+                .any(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX") && b64(row) == raw_rx),
+            "先寫入的 RX 應仍在 WAL"
+        );
+        let health = h.wal_health();
+        let health_dict = health.to_pydict();
+        assert!(!health.healthy, "META 寫失敗必須反映為 unhealthy：{health_dict:?}");
+        assert_eq!(health.unhealthy_reason, Some("write_failed"), "{health_dict:?}");
+        assert!(health.write_failures >= 1, "{health_dict:?}");
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .is_some_and(|e| e.contains("meta disk full")),
+            "{health_dict:?}"
+        );
+    }
+}
+
+/// 列 150：146 跨 WAL 輪替且現行檔需多頁讀取——META 範圍可跨歸檔與多頁重建，不把 `truncated=true` 當遺失。
+fn bc22_daily_row_150_cross_rotation_and_paged_reconstruction() {
+    let h = ActorRig::new_with_wal_rotate(SHELL_PROFILE, 1200).ready();
+    let ev_before = h.rx.prompt_evidence_literal_for_test();
+    let seq_before_cmd = h
+        .wal_all_rows()
+        .last()
+        .and_then(|r| r.get("seq").and_then(PyValue::as_i64))
+        .unwrap_or(0);
+    let id = h.submit_with("cd /new", |request| request.timeout_s = 10.0);
+    wait_tx(&h, b"cd /new\n");
+
+    let body1 = "A".repeat(900);
+    let rx1 = format!("cd /new\r\n{body1}\r\n");
+    let rx2 = "PART2\r\n";
+    let rx3 = "root@t:/new# ";
+    h.inject_rx_reader_processed(rx1.as_bytes());
+    h.clock.advance(Duration::from_secs(1));
+    h.inject_rx_reader_processed(rx2.as_bytes());
+    h.clock.advance(Duration::from_secs(1));
+    h.inject_rx_reader_processed(rx3.as_bytes());
+
+    let res = h.wait_done(&id);
+    let archives = h.wal_archive_paths();
+    assert!(
+        !archives.is_empty(),
+        "小 rotate_bytes 下應至少產生 1 份 WAL 輪替歸檔"
+    );
+
+    // 收集所有歸檔紀錄，另對現行檔以 limit=1 分頁讀取並確認遇到 truncated=true 不視為遺失。
+    let mut combined_rows: Vec<PyDict> = Vec::new();
+    for archive in &archives {
+        combined_rows.extend(h.wal_rows_at_path(archive));
+    }
+
+    let mut cursor: i128 = 0;
+    let mut saw_truncated = false;
+    let mut current_pages = 0usize;
+    loop {
+        let (page, truncated) = h
+            .wal_tail_raw_with_meta(Some(cursor), Some("COM0"), 1)
+            .expect("分頁讀取現行 WAL 應成功");
+        current_pages += 1;
+        if truncated {
+            saw_truncated = true;
+        }
+        if let Some(last) = page.last() {
+            let last_seq = last
+                .get("seq")
+                .and_then(PyValue::as_i64)
+                .expect("WAL 紀錄應含 seq");
+            cursor = i128::from(last_seq);
+        }
+        combined_rows.extend(page);
+        if !truncated {
+            break;
+        }
+        assert!(current_pages < 200, "分頁迴圈不得無窮進行");
+    }
+    assert!(
+        saw_truncated && current_pages >= 2,
+        "limit=1 分頁必須實際觀測到 truncated=true 並走完多頁（pages={current_pages}）"
+    );
+
+    // 跨歸檔＋現行檔確認本次命令 TX 只有 `cd /new\n`，無額外救援 TX。
+    let mut tx_after: Vec<(i64, Vec<u8>)> = combined_rows
+        .iter()
+        .filter(|r| r.get("dir").and_then(PyValue::as_str) == Some("TX"))
+        .filter_map(|r| {
+            let seq = r.get("seq").and_then(PyValue::as_i64)?;
+            (seq > seq_before_cmd).then(|| (seq, b64(r)))
+        })
+        .collect();
+    tx_after.sort_by_key(|(s, _)| *s);
+    tx_after.dedup_by_key(|(s, _)| *s);
+    let tx_bytes: Vec<u8> = tx_after.into_iter().flat_map(|(_, b)| b).collect();
+    let expected_stdout_150 = format!("{body1}\nPART2");
+    let expected_150 = bc22_daily_expected(
+        "done",
+        &expected_stdout_150,
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+    );
+    bc22_assert_rows_exits(
+        Some(&combined_rows),
+        Some(&tx_bytes),
+        Some(ev_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        &id,
+        Some(&res),
+        &["cd /new", "PART2", "root@t:/new# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_150),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_150.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+
+    let metas = bc22_decision_meta_records_in_rows(&combined_rows, &id);
+    assert_eq!(metas.len(), 1, "跨輪替後仍只能有 1 筆 command_prompt_decision META");
+    let fields = bc22_assert_decision_meta(
+        &metas[0],
+        &id,
+        "regex_tail",
+        true,
+        false,
+        &["prompt_changed"],
+        true,
+        false,
+        &["cd /new", "PART2", "root@t:/new# "],
+    );
+    let available = h
+        .wal_available_from_seq()
+        .expect("現行 WAL 應有 available_from_seq");
+    assert!(
+        i128::from(fields.wal_after_seq) + 1 < available,
+        "命令起始 wal_after_seq={} 應已輪替出現行檔（available_from_seq={available}）",
+        fields.wal_after_seq
+    );
+
+    let expected_rx = format!("{rx1}{rx2}{rx3}");
+    let reconstructed = bc22_reconstruct_rx_from_rows(
+        &combined_rows,
+        "COM0",
+        fields.wal_after_seq,
+        fields.wal_through_seq,
+    );
+    assert_eq!(
+        reconstructed,
+        expected_rx.as_bytes(),
+        "跨歸檔＋多頁重建 (wal_after_seq, wal_through_seq] 必須完整還原 RX1+RX2+RX3（含遭裁切 prompt）"
+    );
+    let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+    assert!(
+        !mirror.contains("command_prompt_decision"),
+        "150.01: mirror 不得含 command_prompt_decision"
+    );
+    for _sub in 2..=6 {
+        bc22_assert_rows_exits(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "",
+            None,
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::NotClaimed(
+                    "150.02..06 WalWriter/op_runner/command_completion/Python 契約白箱測試無 ActorRig command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("白箱與契約單元測試，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed(
+                    "白箱與契約單元測試於原測試檔逐欄驗證 META／schema／座標，無 ActorRig WAL 出口",
+                ),
+                capture: Bc22Claim::NotClaimed("白箱與契約單元測試，無 background capture 出口"),
+            },
+        );
+    }
 }
 
 fn bc22_daily_dispatch(row: u16) {
@@ -6907,6 +12287,11 @@ fn bc22_daily_dispatch(row: u16) {
         144 => bc22_daily_stale_rx_row_144(),
         142 | 143 => bc22_daily_background_row(row),
         145 => bc22_daily_stale_human_row_145(),
+        146 => bc22_daily_row_146_raw_rx_and_meta_lookup(),
+        147 => bc22_daily_row_147_nul_ansi_and_secret_raw_log(),
+        148 => bc22_daily_row_148_stale_barriers_and_single_meta(),
+        149 => bc22_daily_row_149_wal_and_mirror_write_failures(),
+        150 => bc22_daily_row_150_cross_rotation_and_paged_reconstruction(),
         _ => panic!("未登記的 BC-22 daily row: {row}"),
     }
 }
@@ -6972,7 +12357,1497 @@ bc22_daily_rows![
     (bc22_daily_row_139, 139), (bc22_daily_row_140, 140), (bc22_daily_row_141, 141),
     (bc22_daily_row_142, 142), (bc22_daily_row_143, 143), (bc22_daily_row_144, 144),
     (bc22_daily_row_145, 145),
+    (bc22_daily_row_146, 146), (bc22_daily_row_147, 147), (bc22_daily_row_148, 148),
+    (bc22_daily_row_149, 149), (bc22_daily_row_150, 150),
 ];
+
+/// 測試台的靜置選擇彼此隔離，未使用測試台的 RX 保留產品預設。
+#[test]
+fn bc22_h4_actor_rig_quiet_override_is_per_instance() {
+    let zero = ActorRig::new(SHELL_PROFILE);
+    let production = ActorRig::production_line_quiet(SHELL_PROFILE);
+    let standalone = sw_core::uart_bridge::RxShared::new(1024, 0);
+    assert_eq!(zero.rx.line_quiet_override_for_test(), Some(0));
+    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(standalone.line_quiet_override_for_test(), None);
+    zero.rx.set_line_quiet_override_for_test(Some(42));
+    assert_eq!(zero.rx.line_quiet_override_for_test(), Some(42));
+    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(standalone.line_quiet_override_for_test(), None);
+}
+
+/// 兩個 session 同時執行，測試台零等待不得改變另一個 session 的產品值。
+#[test]
+fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
+    use sw_core::uart_bridge::LineQuietEvent;
+
+    let zero = ActorRig::new(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let product = ActorRig::production_line_quiet(SHELL_PROFILE)
+        .ready_with_prompt(b"root@t:/# ");
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    product.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    let zero_id = zero.submit_with("printf X", |_| {});
+    let product_id = product.submit_with("printf X", |_| {});
+    wait_tx(&zero, b"printf X\n");
+    wait_tx(&product, b"printf X\n");
+    zero.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    product.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    assert_eq!(zero.wait_done(&zero_id)["status"], PyValue::from("done"));
+    let start = product.clock.mono_ns();
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值靜置事件"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + 55_555_555 });
+    product.clock.advance(Duration::from_nanos(55_555_554));
+    product.send_control(ControlEvent::Tick);
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值延後事件"),
+        LineQuietEvent::Deferred { at_ns: start + 55_555_554 });
+    assert_eq!(product.command_get(&product_id)["status"], PyValue::from("running"));
+    product.clock.advance(Duration::from_nanos(1));
+    product.send_control(ControlEvent::Tick);
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待產品值採用事件"),
+        LineQuietEvent::Committed { at_ns: start + 55_555_555 });
+    assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
+}
+
+/// 完整登入及 ready nonce 回覆均到達時，產品 Q 不影響登入。
+///
+/// 登入的第一個 prompt 等待（`probe_prompt`，`timeout_s: 2.0`）依 Python 基線必須等滿期限才會改判 login 提示；
+/// 非 threaded 的 `FakeClock` 以每 5 ms 實時推進 10 ms 的方式走完這 2 s，高負載下 5 s 安全網內只推進到約 1.88 s，
+/// 使 `wait_state("READY")` 在 ATTACHING 逾時（h4c7 以診斷輸出歸因：TX 只有 `\n`、RX 已是 `login:`、時鐘 1.88 s）。
+/// 本測試改用只由測試推進的 threaded 時鐘：等該 prompt 等待登記後只推進 2 s；之後每一步都由 RX 事件驅動，
+/// 若登入在 nonce 回覆後還等 Q，時鐘不會再前進、狀態到不了 READY。
+#[test]
+fn bc22_h4_excluded_login_does_not_wait_for_q() {
+    const PROFILE: &str = "profiles:\n  e:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: 'login: ?$'\n    password_regex: 'Password: ?$'\n    user_env: SW_T_U\n    pass_env: SW_T_P\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: e, act_no: 1, alias: e+1, device_by_id: /s/by-id/usb-A}\n";
+    let h = ActorRig::production_line_quiet_controlled(PROFILE);
+    h.set_env("SW_T_U", "root");
+    h.set_env("SW_T_P", "s3cret");
+    h.dev.on_tx_reply(b"\n", b"\r\nlogin: ");
+    h.dev.on_tx_reply(b"root\n", b"root\r\nPassword: ");
+    h.dev.on_tx_reply(b"s3cret\n", b"\r\nroot@t:/# ");
+    let (reply_tx, reply_rx) = bounded(1);
+    let reply_clock = h.clock.clone();
+    h.dev.on_tx_match(r"__READY__[0-9a-f]+", Box::new(move |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        let nonce = text.split("__READY__").nth(1).unwrap_or("").trim();
+        let _ = reply_tx.try_send(reply_clock.mono_ns());
+        format!("__READY__{nonce}\r\nroot@t:/# ").into_bytes()
+    }));
+    let h = h.attach();
+    // 等第一個 prompt 等待登記到時鐘（threaded 時鐘把等待的剩餘時間記入 sleeps）；逾時只是安全網。
+    let registered = Instant::now() + Duration::from_secs(10);
+    while !h.clock.sleeps_s().iter().any(|s| *s >= 1.999) {
+        assert!(Instant::now() < registered, "登入 prompt 等待未登記到時鐘");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.advance(Duration::from_secs(2));
+    h.wait_state("READY");
+    let replied_at = reply_rx.recv_timeout(Duration::from_secs(5)).expect("收到 nonce probe");
+    let transmitted = h.dev.tx_since(0);
+    assert_eq!(transmitted.windows(b"root\n".len()).filter(|s| *s == b"root\n").count(), 1);
+    assert_eq!(transmitted.windows(b"s3cret\n".len()).filter(|s| *s == b"s3cret\n").count(), 1);
+    assert_eq!(h.clock.mono_ns(), replied_at);
+    assert_eq!(h.clock.mono_ns(), 2_000_000_000, "只有第一個 prompt 等待消耗 2 s，登入沒有再等 Q");
+    assert_eq!(state_of(&h), "READY");
+}
+
+/// self-test 不等 Q。時鐘只由測試推進：非 threaded 時鐘的等待器會在 reader 交付稍晚時自行推進 10 ms 切片，
+/// 使「時鐘等於起點」在高負載下偶發落空（h4c6c 歸因，見 `ActorRig::production_line_quiet_controlled`）。
+#[test]
+fn bc22_h4_excluded_self_test_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet_controlled(SHELL_PROFILE).ready();
+    let start = h.clock.mono_ns();
+    let r = h.request(SessionRequest::SelfTest { timeout_s: 2.0, strict_human_lock: false });
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["classification"], PyValue::from("OK"));
+    assert_eq!(r["probe_ok"], PyValue::Bool(true));
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_recover_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let r = h.request(SessionRequest::Recover { timeout_s: 2.0, force: false });
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"));
+    assert_eq!(r["stdout"], PyValue::from("^C"));
+    assert_eq!(r["partial"], PyValue::Bool(true));
+    assert_eq!(r["recovery_action"], PyValue::from("CTRL_C"));
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_passthrough_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(UBOOT_PASSTHROUGH_PROFILE).attach();
+    h.wait_state("ATTACHED");
+    h.advance(Duration::from_secs(30));
+    h.wait_state("READY");
+    h.dev.on_tx_reply(b"printenv\n", b"printenv\r\nbootcmd=x\r\n=> ");
+    let start = h.clock.mono_ns();
+    let id = h.submit_ok("printenv");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("done"));
+    assert_eq!(r["stdout"], PyValue::from("bootcmd=x"));
+    assert_eq!(r["partial"], PyValue::Bool(false));
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_interactive_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let start = h.clock.mono_ns();
+    let id = h.submit_with("echo x", |r| r.mode = "interactive".into());
+    wait_tx(&h, b"echo x\n");
+    h.inject_rx_reader_processed(b"echo x\r\nx\r\nroot@t:/# ");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("interactive"));
+    assert_eq!(r["error_code"], PyValue::Null);
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_reboot_does_not_wait_for_q() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    h.dev.on_tx_reply(b"reboot\n", b"reboot\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let id = h.submit_ok("reboot");
+    let r = h.wait_done(&id);
+    assert_eq!(r["status"], PyValue::from("done"));
+    assert_eq!(r["partial"], PyValue::Bool(false));
+    assert_eq!(r["recovery_action"], PyValue::Null);
+    assert_eq!(state_of(&h), "READY");
+    assert_eq!(h.clock.mono_ns(), start);
+}
+
+#[test]
+fn bc22_h4_excluded_file_transfer_does_not_wait_for_q() {
+    use support::fake_shell::ShellCaps;
+    use support::file_transfer_session::{push_req, XferRig};
+    let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, ShellCaps::busybox_base64());
+    x.rig.rx.set_line_quiet_override_for_test(None);
+    let data = b"serialwrap Q";
+    let local = x.tmp.write("input.bin", data);
+    let start = x.rig.clock.mono_ns();
+    let r = x.transfer_ok(push_req(&local, "/tmp/q-test.bin"));
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(r["bytes"], PyValue::from(data.len() as i64));
+    assert_eq!(r["chunks"], PyValue::from(1_i64));
+    assert_eq!(r["md5"], PyValue::from(sw_core::file_transfer::templates::md5_hex(data)));
+    assert_eq!(r["remote_path"], PyValue::from("/tmp/q-test.bin"));
+    assert_eq!(x.peer.file("/tmp/q-test.bin").as_deref(), Some(&data[..]));
+    assert_eq!(x.rig.clock.mono_ns(), start);
+}
+
+/// 兩個產品鮑率共用的 Clock 邊界向量；靜置事件目前等待 h4c 接線。
+#[test]
+fn bc22_h4_commit_event_keeps_acceptance_time_after_unlock() {
+    use sw_core::uart_bridge::LineQuietEvent;
+
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let clock = h.clock.clone();
+    h.rx.set_line_quiet_before_commit_event_for_test(Some(Arc::new(move || {
+        clock.advance(Duration::from_nanos(1));
+    })));
+    let (tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = tx.send(event); })));
+    let id = h.submit_with("printf X", |_| {});
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待靜置事件"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待採用事件"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    assert_eq!(h.clock.mono_ns(), start + q + 1);
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    bc22_assert_rows_exits(None, None, None, None, None, &id, Some(&result), &[], Bc22Expect {
+        result: Bc22Claim::Exact(&expected),
+        evidence_before: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        evidence_after: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        command_tx: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        rescue_tx: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        session: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        meta: Bc22Claim::NotClaimed("本測試只檢查採用時間"),
+        capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+    });
+}
+
+fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n",
+        &format!("    timeout_s: 2.0\n    timeout_recovery_keys: []\n    uart:\n      baud: {baud}\n"));
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    if kind == "human" {
+        h.rx.record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
+        assert!(h.rx.human_tx_state().pending_human);
+    }
+    let human_guard = if kind == "human" { Some(h.rx.begin_human_submit()) } else { None };
+    let before = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(before.as_deref(), Some("root@t:/# "));
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    let id = h.submit_with("printf X", |request| {
+        request.timeout_s = match kind {
+            "deadline" => q as f64 / 1_000_000_000.0,
+            "deadline_before" => (q - 1) as f64 / 1_000_000_000.0,
+            "cutoff" => { request.expected_duration_s = Some(1.0); 0.05 },
+            _ => 2.0,
+        };
+    });
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let final_generation = h.rx.line_activity_generation_for_test();
+    let deadline_barrier = if matches!(kind, "deadline" | "deadline_before") {
+        let (entered_tx, entered_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
+            entered_tx.send(()).expect("通知期限 snapshot 已凍結");
+            resume_rx.recv().expect("等待晚到 RX 完成後釋放期限分類");
+        })));
+        Some((entered_rx, resume_tx))
+    } else {
+        None
+    };
+    let event = event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed 事件（h4c 接線）");
+    assert_eq!(event, LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    if kind == "wall_forward" { h.clock.set_wall_us(i64::MAX / 2); }
+    if kind == "wall_backward" { h.clock.set_wall_us(i64::MIN / 2); }
+    if kind == "cutoff" {
+        h.clock.advance(Duration::from_millis(50));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 50 ms cutoff"),
+            LineQuietEvent::Deferred { at_ns: start + 50_000_000 });
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf X\n");
+        h.clock.advance(Duration::from_nanos(q - 1 - 50_000_000));
+    } else {
+        h.clock.advance(Duration::from_nanos(q - 1));
+    }
+    h.send_control(ControlEvent::Tick);
+    if kind == "deadline_before" {
+        let (entered_rx, resume_tx) = deadline_barrier.as_ref().expect("期限前分支 barrier");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("等待期限 snapshot 已凍結");
+        h.clock.advance(Duration::from_nanos(1));
+        h.inject_rx_reader_processed(b"[   99.9] deadline late\r\n");
+        assert!(
+            h.rx.line_activity_generation_for_test() > final_generation,
+            "晚到 RX 必須推進當前活動世代"
+        );
+        resume_tx.send(()).expect("釋放已凍結的期限分類");
+    }
+    if kind == "deadline_before" {
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q 前期限分類"),
+            LineQuietEvent::DeadlineClassified { at_ns: start + q - 1 });
+        let result = h.wait_done(&id);
+        let expected = bc22_daily_expected("error", "X", true, Some("PROMPT_TIMEOUT"),
+            Some("NONE"), None, Some("root@t:/# "), false, None);
+        let observed_tx = wal_tx_bytes_since(&h, tx_count);
+        let after = h.rx.prompt_evidence_literal_for_test();
+        let state = state_of(&h);
+        bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+            Some(&state), &id, Some(&result), &[], Bc22Expect {
+                result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+                rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::NotClaimed("期限 META 於下方精確斷言"),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            });
+        bc22_assert_deadline_observation_meta(
+            &h,
+            &id,
+            q,
+            start,
+            start + q - 1,
+            final_generation,
+        );
+        return;
+    }
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q−1 Deferred"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 });
+    let running = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None,
+        Some("root@t:/# "), false, None);
+    let running_tx = wal_tx_bytes_since(&h, tx_count);
+    let running_evidence = h.rx.prompt_evidence_literal_for_test();
+    let running_state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&running_tx), Some(before.as_deref()),
+        Some(running_evidence.as_deref()), Some(&running_state), &id, Some(&running), &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("running 尚未產生終態 META"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null, "尚未產生終態：{running:?}");
+    if kind == "running" { return; }
+    let mut expected_at = start + q;
+    if kind == "reset" || kind.starts_with("invisible_") {
+        if kind.starts_with("invisible_") {
+            // 僅以新的 Armed 事件確認 raw RX 已處理，不以可見字元數當代理。
+            let raw: &[u8] = match kind {
+                "invisible_ansi" => b"\x1b[0m",
+                "invisible_bel" => b"\x07",
+                "invisible_nul" => b"\0",
+                _ => unreachable!(),
+            };
+            let (published_tx, published_rx) = crossbeam_channel::bounded(1);
+            h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+                let _ = published_tx.send(());
+            })));
+            h.dev.push_rx(raw);
+            published_rx.recv_timeout(Duration::from_secs(5)).expect("等待 RX 視窗發布完成");
+        } else {
+            h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+        }
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 的 QuietArmed"),
+            LineQuietEvent::Armed { at_ns: start + q - 1, due_ns: start + 2 * q - 1 });
+        if kind == "invisible_nul" {
+            // NUL 會保留在清理後文字；本子例只宣稱活動使靜置期限更新。
+            bc22_assert_rows_exits(None, None, Some(before.as_deref()), None, None,
+                &id, None, &[], Bc22Expect {
+                    result: Bc22Claim::NotClaimed("NUL 保留於文字，本子例只檢查靜置事件"),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::NotClaimed("命令尚未結算"),
+                    command_tx: Bc22Claim::NotClaimed("本子例只檢查靜置事件"),
+                    rescue_tx: Bc22Claim::NotClaimed("命令尚未結算"),
+                    session: Bc22Claim::NotClaimed("本子例只檢查靜置事件"),
+                    meta: Bc22Claim::NotClaimed("命令尚未結算"),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                });
+            return;
+        }
+        h.clock.advance(Duration::from_nanos(q - 1));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待新 Q−1 Deferred"),
+            LineQuietEvent::Deferred { at_ns: start + 2 * q - 2 });
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        expected_at = start + 2 * q - 1;
+    }
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    if kind == "deadline" {
+        let (entered_rx, resume_tx) = deadline_barrier.as_ref().expect("期限同點分支 barrier");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("等待期限 snapshot 已凍結");
+        h.clock.advance(Duration::from_nanos(1));
+        h.inject_rx_reader_processed(b"[   99.9] deadline late\r\n");
+        assert!(
+            h.rx.line_activity_generation_for_test() > final_generation,
+            "晚到 RX 必須推進當前活動世代"
+        );
+        resume_tx.send(()).expect("釋放已凍結的期限分類");
+    }
+    let last_event = if kind == "deadline" {
+        LineQuietEvent::DeadlineClassified { at_ns: expected_at }
+    } else { LineQuietEvent::Committed { at_ns: expected_at } };
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 Q 決策事件"), last_event);
+    let result = h.wait_done(&id);
+    let (status, stdout, partial, error, recovery) = match kind {
+        "deadline" => ("error", "X", true, Some("PROMPT_TIMEOUT"), Some("NONE")),
+        "reset" => ("done", "X\n[   12.3] eth0: link up", true, None, None),
+        _ => ("done", "X", false, None, None),
+    };
+    let expected = bc22_daily_expected(status, stdout, partial, error, recovery, None,
+        Some("root@t:/# "), kind != "deadline", None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本出口向量不重複斷言 META；欄位由 213／214／217 精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    if kind == "deadline" {
+        bc22_assert_deadline_observation_meta(
+            &h,
+            &id,
+            q,
+            start,
+            start + q,
+            final_generation,
+        );
+    }
+    if human_guard.is_some() {
+        assert_eq!(h.rx.human_in_flight_for_test(), 1);
+        assert!(h.rx.human_tx_state().pending_human);
+    }
+
+    fn bc22_assert_deadline_observation_meta(
+        h: &ActorRig,
+        cmd_id: &str,
+        q: u64,
+        quiet_anchor_mono_ns: u64,
+        decision_mono_ns: u64,
+        rx_activity_generation: u64,
+    ) {
+        let metas = bc22_decision_meta_records_for_cmd(h, cmd_id);
+        assert_eq!(metas.len(), 1, "期限候選必須恰寫一筆決策 META：{metas:?}");
+        let meta = metas[0].get("meta").expect("期限 META");
+        assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+        assert_eq!(
+            meta.get("quiet_required_ns"),
+            Some(&PyValue::from(q as i64)),
+        );
+        assert_eq!(
+            meta.get("quiet_anchor_mono_ns"),
+            Some(&PyValue::from(quiet_anchor_mono_ns as i64)),
+        );
+        assert_eq!(
+            meta.get("decision_mono_ns"),
+            Some(&PyValue::from(decision_mono_ns as i64)),
+        );
+        assert_eq!(
+            meta.get("rx_activity_generation"),
+            Some(&PyValue::from(rx_activity_generation as i64)),
+        );
+        assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("tail")));
+        assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("deadline")));
+        assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+        let reasons = meta
+            .get("reasons")
+            .and_then(PyValue::as_array)
+            .expect("期限原因應為陣列");
+        assert_eq!(
+            reasons,
+            &[PyValue::from("quiet_not_reached")],
+            "期限 tail 候選必須精確記錄未滿 Q：{meta:?}"
+        );
+    }
+    drop(human_guard);
+}
+
+macro_rules! bc22_h4_quiet_boundaries {
+    ($(($name:ident, $baud:expr, $q:expr, $kind:expr)),+ $(,)?) => {
+        $(#[test] fn $name() { bc22_h4_product_quiet_boundary($baud, $q, $kind); })+
+    };
+}
+bc22_h4_quiet_boundaries![
+    (bc22_quiet_row_196, 115200, 55_555_555, "running"),
+    (bc22_quiet_row_197, 115200, 55_555_555, "commit"),
+    (bc22_quiet_row_198, 115200, 55_555_555, "reset"),
+    (bc22_quiet_row_214, 115200, 55_555_555, "deadline"),
+    (bc22_quiet_row_213, 115200, 55_555_555, "deadline_before"),
+    (bc22_quiet_row_208, 115200, 55_555_555, "human"),
+    (bc22_quiet_row_222, 115200, 55_555_555, "cutoff"),
+    (bc22_quiet_row_218_forward, 115200, 55_555_555, "wall_forward"),
+    (bc22_quiet_row_218_backward, 115200, 55_555_555, "wall_backward"),
+    (bc22_quiet_115200_q_minus_one_running, 115200, 55_555_555, "running"),
+    (bc22_quiet_115200_q_commit, 115200, 55_555_555, "commit"),
+    (bc22_quiet_115200_rx_resets_q, 115200, 55_555_555, "reset"),
+    (bc22_quiet_115200_deadline_equals_q, 115200, 55_555_555, "deadline"),
+    (bc22_quiet_9600_q_minus_one_running, 9600, 116_666_666, "running"),
+    (bc22_quiet_9600_q_commit, 9600, 116_666_666, "commit"),
+    (bc22_quiet_9600_rx_resets_q, 9600, 116_666_666, "reset"),
+    (bc22_quiet_9600_deadline_equals_q, 9600, 116_666_666, "deadline"),
+];
+
+/// 列 219：ANSI 與 BEL 不改變可見文字；NUL 僅驗證靜置事件。
+#[test]
+fn bc22_quiet_row_219() {
+    for kind in ["invisible_ansi", "invisible_bel", "invisible_nul"] {
+        bc22_h4_product_quiet_boundary(115200, 55_555_555, kind);
+    }
+}
+
+/// 首批 prompt 與續印分批到達；事件記錄各批 Q 與採用次序。
+fn bc22_h4_quiet_split(row: u16) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let prompt = "root@t:/# ";
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let cat = row == 203 || row == 204;
+    let early = row == 199 || row == 203;
+    let command = if cat { "cat dump" } else { "printf X" };
+    let first = if cat { "cat dump\r\nroot@t:/# \r\n" } else { "printf X\r\nroot@t:/# " };
+    let second = if cat { b"MORE\r\nroot@t:/# ".as_slice() } else { b"\r\nMORE\r\nroot@t:/# ".as_slice() };
+    let id = h.submit_with(command, |request| request.timeout_s = 2.0);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    h.inject_rx_reader_processed(first.as_bytes());
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    if early {
+        h.clock.advance(Duration::from_millis(50));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待 50 ms Deferred"),
+            LineQuietEvent::Deferred { at_ns: start + 50_000_000 });
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        h.inject_rx_reader_processed(second);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待續印 QuietArmed"),
+            LineQuietEvent::Armed { at_ns: start + 50_000_000, due_ns: start + 50_000_000 + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待續印後採用"),
+            LineQuietEvent::Committed { at_ns: start + 50_000_000 + q });
+    } else {
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(event_rx.recv_timeout(Duration::from_secs(5)).expect("等待首批採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    }
+    let result = h.wait_done(&id);
+    if !early {
+        h.clock.advance(Duration::from_millis(1));
+        h.inject_rx_reader_processed(second);
+        assert_eq!(h.command_get(&id), result, "已完成結果不得被續印改寫");
+    }
+    let stdout = if early { "root@t:/# \nMORE" } else { "" };
+    let expected = bc22_daily_expected("done", stdout, cat && !early, None, None, None,
+        Some(prompt), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    let tx = format!("{command}\n");
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言分批 Q；META 欄位由 213／214／217 精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test] fn bc22_quiet_row_199() { bc22_h4_quiet_split(199); }
+#[test] fn bc22_quiet_row_200() { bc22_h4_quiet_split(200); }
+#[test] fn bc22_quiet_row_203() { bc22_h4_quiet_split(203); }
+#[test] fn bc22_quiet_row_204() { bc22_h4_quiet_split(204); }
+
+/// 列 004 的新預期：已換行的 prpl prefix 在靜置後完成，不送救援鍵。
+#[test]
+fn bc22_daily_row_004_h4_closed_prefix_no_rescue() {
+    bc22_daily_row_004_h4_closed_prefix_vector(false);
+    bc22_daily_row_004_h4_closed_prefix_vector(true);
+}
+
+fn bc22_daily_row_004_h4_closed_prefix_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let prompt = "root@prplOS:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(&profile)
+    } else {
+        ActorRig::new(&profile)
+    }.ready_with_prompt(prompt.as_bytes());
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |s| {
+        s.ends_with("root@prplOS:/# \r\n")
+    });
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@prplOS:/# \r\n");
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q - 1));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 靜置未到"),
+            LineQuietEvent::Deferred { at_ns: start + q - 1 });
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        h.clock.advance(Duration::from_nanos(1));
+        h.send_control(ControlEvent::Tick);
+    }
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("封閉 prompt 已分類");
+    if !matched {
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    resume_tx.send(()).expect("釋放分類屏障");
+    if production_quiet {
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待列 004 採用"),
+            LineQuietEvent::Committed { at_ns: h.clock.mono_ns() });
+    }
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X\nroot@prplOS:/# ", true, None, None, None,
+        None, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言完成出口；中間候選 META 由列 217 精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// h4 同一批 RX：prompt 後接完整 log，驗證命令實際出口。
+fn bc22_h4_complete_log_vector(regex: &str, known: bool, two_logs: bool, echo_hi: bool) {
+    bc22_h4_complete_log_recovery_vector(regex, known, two_logs, echo_hi, false, false);
+}
+
+fn bc22_h4_complete_log_recovery_vector(regex: &str, known: bool, two_logs: bool, echo_hi: bool, recovery: bool, recovery_reply: bool) {
+    let prompt = "root@t:/# ";
+    let log1 = "[   12.3] eth0: link up";
+    let log2 = "[   12.4] eth1: link down";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let profile = if recovery {
+        profile.replace("timeout_recovery_keys: []", "timeout_recovery_keys: [CTRL_C]")
+    } else { profile };
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if recovery_reply {
+        h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    }
+    if known && regex == r"(?m)[>#]\s*$" {
+        h.rx.inject_prompt_evidence_for_test(prompt);
+    } else if !known {
+        h.rx.clear_prompt_evidence_for_test();
+    }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let command = if echo_hi { "echo hi" } else { "printf X" };
+    let value = if echo_hi { "hi" } else { "X" };
+    let mut response = format!("{command}\r\n{value}\r\n{prompt}{log1}\r\n");
+    if two_logs {
+        response.push_str(&format!("{log2}\r\n"));
+    }
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log1));
+    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    let tx = format!("{command}\n");
+    wait_tx(&h, tx.as_bytes());
+    h.inject_rx_reader_processed(response.as_bytes());
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("指定 RX 已分類");
+    if !matched {
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let stdout = format!("{value}\n{}{log1}{}", if known { "" } else { prompt },
+        if two_logs { format!("\n{log2}") } else { String::new() });
+    let expected_evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected("done", &stdout, true, None, None, None,
+        expected_evidence, true, None);
+    let tx_observed = wal_tx_bytes_since(&h, tx_count);
+    let evidence_after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&tx_observed), Some(evidence_before.as_deref()),
+        Some(evidence_after.as_deref()), Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(expected_evidence),
+            evidence_after: Bc22Claim::Exact(expected_evidence),
+            command_tx: Bc22Claim::Exact(tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("Q=0 測試台保留既有出口向量；產品 Q META 由列 217 精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+macro_rules! bc22_h4_log_rows {
+    ($(($name:ident, $regex:expr, $known:expr, $two:expr)),+ $(,)?) => {
+        $(#[test] fn $name() { bc22_h4_complete_log_vector($regex, $known, $two, false); })+
+    };
+}
+
+bc22_h4_log_rows![
+    (bc22_daily_row_151, BC22_DAILY_RI, true, false),
+    (bc22_daily_row_152, BC22_DAILY_RI, false, false),
+    (bc22_daily_row_153, r".*[$#] $", true, false),
+    (bc22_daily_row_154, r".*[$#] $", false, false),
+    (bc22_daily_row_155, r"(?m)[>#]\s*$", true, false),
+    (bc22_daily_row_156, r"(?m)[>#]\s*$", false, false),
+    (bc22_daily_row_157, BC22_DAILY_RI, true, true),
+    (bc22_daily_row_158, BC22_DAILY_RI, false, true),
+    (bc22_daily_row_159, r".*[$#] $", true, true),
+    (bc22_daily_row_160, r".*[$#] $", false, true),
+    (bc22_daily_row_161, r"(?m)[>#]\s*$", true, true),
+    (bc22_daily_row_162, r"(?m)[>#]\s*$", false, true),
+];
+
+/// 救援鍵可用或有回應時，中間候選仍須在靜置後完成且不送救援。
+#[test]
+fn bc22_daily_row_193() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $"] {
+        bc22_h4_complete_log_recovery_vector(regex, true, false, false, true, true);
+    }
+}
+
+#[test]
+fn bc22_daily_row_194() {
+    bc22_h4_complete_log_recovery_vector(r"(?m)[>#]\s*$", false, false, false, true, true);
+}
+
+#[test]
+fn bc22_daily_row_195() {
+    for (regex, known) in [(BC22_DAILY_RI, true), (r".*[$#] $", true), (r"(?m)[>#]\s*$", false)] {
+        bc22_h4_complete_log_recovery_vector(regex, known, false, false, true, false);
+    }
+}
+
+#[test]
+fn bc22_daily_row_192() {
+    let rx = "printf X\r\nX\r\nroot@t:/# \r\n";
+    for (regex, known, stdout) in [
+        (BC22_DAILY_RI, true, "X"),
+        (r".*[$#] $", true, "X"),
+        (r"(?m)[>#]\s*$", false, "X\nroot@t:/# "),
+    ] {
+        bc22_h4_order_vector(regex, known, "printf X", rx, stdout, true);
+    }
+}
+
+/// 情況列 201 的內容語意；產品 Q 的時鐘證據另待靜置事件接線。
+#[test]
+fn bc22_quiet_row_201() {
+    bc22_h4_complete_log_vector(BC22_DAILY_RI, true, false, false);
+}
+
+/// 兩個 regex 分別執行，避免首個紅燈遮蔽另一個子例。
+#[test]
+fn bc22_quiet_row_202_rs() {
+    bc22_h4_complete_log_vector(r".*[$#] $", false, true, false);
+}
+
+#[test]
+fn bc22_quiet_row_202_rt() {
+    bc22_h4_complete_log_vector(r"(?m)[>#]\s*$", false, true, false);
+}
+
+#[test]
+fn bc22_quiet_row_221() {
+    bc22_h4_order_vector(BC22_DAILY_RI, true, "printf X",
+        "printf X\r\nabcroot@t:/# [   12.3] eth0: link up\r\n",
+        "abc[   12.3] eth0: link up", true);
+}
+
+#[test]
+fn bc22_quiet_row_209() {
+    bc22_h4_order_vector(BC22_DAILY_RI, true, "printf X",
+        "\r\nX\r\nroot@t:/# ", "X", false);
+}
+
+#[test]
+fn bc22_quiet_row_210() {
+    bc22_h4_order_vector(r"(?m)[>#]\s*$", false, "printf X",
+        "\r\nX\r\nroot@t:/# ", "X\nroot@t:/# ", true);
+}
+
+/// 明示 completion regex 不走 line prompt 的 Q 等待。
+#[test]
+fn bc22_quiet_row_212() {
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let start = h.clock.mono_ns();
+    let id = h.submit_with("echo MARK", |request| {
+        request.completion_regex = Some(r"(?m)^MARK\r?$".to_string());
+    });
+    wait_tx(&h, b"echo MARK\n");
+    h.inject_rx_reader_processed(b"echo MARK\r\nMARK\r\n");
+    let result = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), start, "明示 regex 不需要推進 Clock");
+    assert!(event_rx.try_recv().is_err(), "明示 regex 不得武裝 prompt 靜置");
+    let expected = bc22_daily_expected("done", "MARK", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"echo MARK\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("明示 regex 不要求靜置 META"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// background 在產品 Q 下仍可立即完成，capture 持續收集 RX。
+#[test]
+fn bc22_quiet_row_211() {
+    let h = ActorRig::new_with_hub(SHELL_PROFILE);
+    h.rx.set_line_quiet_override_for_test(None);
+    let h = h.ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let start = h.clock.mono_ns();
+    let id = h.submit_with("printf X", |request| request.mode = "background".into());
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let rx_watermark = h.rx.watermark();
+    let result = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), start, "background 不需要推進 Clock");
+    assert!(event_rx.try_recv().is_err(), "background 不得武裝 line 靜置");
+    assert_eq!(result["execution_mode"], PyValue::from("background"));
+    let expected = bc22_daily_expected("done", "X", false, None, None, None,
+        Some("root@t:/# "), true, None);
+    bc22_assert_exits(&h, &id, &result, before.as_deref(), tx_count, rx_watermark, &[], Bc22Expect {
+        result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+        evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+        rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+        meta: Bc22Claim::Exact(Some(Bc22ExpectedMeta::exact_literal_proven())),
+        capture: Bc22Claim::Exact("printf X\nX\nroot@t:/# "),
+    });
+}
+
+/// 沒有任何 RX 時，50 ms 期限仍決定逾時，不延長到產品 Q。
+#[test]
+fn bc22_quiet_row_215() {
+    let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    let (deadline_tx, deadline_rx) = bounded(1);
+    let deadline_clock = Arc::clone(&h.clock);
+    h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        entered_tx.send(()).expect("等待命令期限建立");
+        resume_rx.recv().expect("釋放命令等待");
+    })));
+    h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
+        deadline_tx.send(deadline_clock.mono_ns()).expect("等待期限事件");
+    })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.05);
+    wait_tx(&h, b"printf X\n");
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("期限已建立");
+    let start = h.clock.mono_ns();
+    h.clock.advance(Duration::from_millis(50));
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放命令等待");
+    assert_eq!(deadline_rx.recv_timeout(Duration::from_secs(5)).expect("期限分類完成"), start + 50_000_000);
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+        None, Some("root@t:/# "), false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::NotClaimed("本列只驗證無 RX 的期限"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// 文字箭頭即使換行也不能成為靜置後的完成候選。
+#[test]
+fn bc22_quiet_row_220() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*")
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    bc22_daily_assert_actor_vector(&profile, b"root@t:/# ", false, false, None, "printf X",
+        b"printf X\r\nDevice.X => \r\n", "Device.X => ",
+        bc22_daily_expected("error", "Device.X => ", true, Some("PROMPT_TIMEOUT"),
+            Some("NONE"), None, Some("root@t:/# "), false, None));
+}
+
+#[test]
+fn bc22_quiet_row_224() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)^.*[>#][ \t]*")
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    bc22_daily_assert_actor_vector(&profile, b"root@t:/# ", true, false, None, "printf X",
+        b"printf X\r\nX\r\nDevice.X => [   12.3] eth0: link up\r\n", "Device.X => ",
+        bc22_daily_expected("error", "X\nDevice.X => [   12.3] eth0: link up", true,
+            Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false, None));
+}
+
+#[test]
+fn bc22_daily_row_151_original_echo_hi_kernel_log() {
+    bc22_h4_complete_log_vector(BC22_DAILY_RI, true, false, true);
+}
+
+#[test]
+fn bc22_daily_row_152_original_echo_hi_kernel_log() {
+    bc22_h4_complete_log_vector(BC22_DAILY_RI, false, false, true);
+}
+
+#[test]
+fn bc22_daily_row_153_original_echo_hi_kernel_log() {
+    bc22_h4_complete_log_vector(r".*[$#] $", true, false, true);
+}
+
+#[test]
+fn bc22_daily_row_154_original_echo_hi_kernel_log() {
+    bc22_h4_complete_log_vector(r".*[$#] $", false, false, true);
+}
+
+#[test]
+fn bc22_daily_row_156_original_echo_hi_kernel_log() {
+    bc22_h4_complete_log_vector(r"(?m)[>#]\s*$", false, false, true);
+}
+
+/// 以真實命令出口驗證非同步輸出向量；分類 hook 是推進期限的明確事件。
+fn bc22_h4_order_vector(regex: &str, known: bool, command: &str, response: &str, stdout: &str, partial: bool) {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known {
+        h.rx.clear_prompt_evidence_for_test();
+    }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let full_response = response.to_string();
+    let expected_snapshot = full_response.clone();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |snapshot| {
+        snapshot.contains(&expected_snapshot)
+    });
+    let id = h.submit_with(command, |request| request.timeout_s = 0.2);
+    let tx = format!("{command}\n");
+    wait_tx(&h, tx.as_bytes());
+    h.inject_rx_reader_processed(full_response.as_bytes());
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("指定 RX 已分類");
+    if !matched {
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let expected_evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected("done", stdout, partial, None, None, None,
+        expected_evidence, true, None);
+    let tx_observed = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&tx_observed), Some(before.as_deref()),
+        Some(after.as_deref()), Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(expected_evidence),
+            evidence_after: Bc22Claim::Exact(expected_evidence),
+            command_tx: Bc22Claim::Exact(tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("中間候選的 META 欄位由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+macro_rules! bc22_h4_order_rows {
+    ($(($name:ident, $regex:expr, $known:expr, $rx:expr, $stdout:expr, $partial:expr)),+ $(,)?) => {
+        $(#[test] fn $name() { bc22_h4_order_vector($regex, $known, "printf X", $rx, $stdout, $partial); })+
+    };
+}
+
+bc22_h4_order_rows![
+    (bc22_daily_row_170, BC22_DAILY_RI, true, "printf X\r\nX\r\nroot@t:/# \r\n[   12.3] eth0: link up\r\n", "X\n\n[   12.3] eth0: link up", true),
+    (bc22_daily_row_171, r".*[$#] $", true, "printf X\r\nX\r\nroot@t:/# \r\n[   12.3] eth0: link up\r\n", "X\n\n[   12.3] eth0: link up", true),
+    (bc22_daily_row_172, r"(?m)[>#]\s*$", false, "printf X\r\nX\r\nroot@t:/# \r\n[   12.3] eth0: link up\r\n", "X\nroot@t:/# \n[   12.3] eth0: link up", true),
+    (bc22_daily_row_174, BC22_DAILY_RI, true, "pri[   12.3] eth0: link up\r\nntf X\r\nX\r\nroot@t:/# ", "pri[   12.3] eth0: link up\nntf X\nX", false),
+    (bc22_daily_row_175, r".*[$#] $", true, "pri[   12.3] eth0: link up\r\nntf X\r\nX\r\nroot@t:/# ", "pri[   12.3] eth0: link up\nntf X\nX", false),
+    (bc22_daily_row_176, r"(?m)[>#]\s*$", false, "pri[   12.3] eth0: link up\r\nntf X\r\nX\r\nroot@t:/# ", "pri[   12.3] eth0: link up\nntf X\nX\nroot@t:/# ", true),
+    (bc22_daily_row_177, BC22_DAILY_RI, true, "[   12.3] eth0: link up\r\nprintf X\r\nX\r\nroot@t:/# ", "X", false),
+    (bc22_daily_row_178, r".*[$#] $", true, "[   12.3] eth0: link up\r\nprintf X\r\nX\r\nroot@t:/# ", "X", false),
+    (bc22_daily_row_179, r"(?m)[>#]\s*$", false, "[   12.3] eth0: link up\r\nprintf X\r\nX\r\nroot@t:/# ", "X\nroot@t:/# ", true),
+    (bc22_daily_row_180, BC22_DAILY_RI, true, "printf X\r\nX\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "X\n[   12.3] eth0: link up", false),
+    (bc22_daily_row_181, r".*[$#] $", true, "printf X\r\nX\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "X\n[   12.3] eth0: link up", false),
+    (bc22_daily_row_182, r"(?m)[>#]\s*$", false, "printf X\r\nX\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "X\n[   12.3] eth0: link up\nroot@t:/# ", true),
+];
+
+macro_rules! bc22_h4_echo_hi_order_rows {
+    ($(($name:ident, $regex:expr, $known:expr, $rx:expr, $stdout:expr, $partial:expr)),+ $(,)?) => {
+        $(#[test] fn $name() { bc22_h4_order_vector($regex, $known, "echo hi", $rx, $stdout, $partial); })+
+    };
+}
+
+bc22_h4_echo_hi_order_rows![
+    (bc22_daily_row_174_probe_echo_hi, BC22_DAILY_RI, true, "ec[   12.3] eth0: link up\r\nho hi\r\nhi\r\nroot@t:/# ", "ec[   12.3] eth0: link up\nho hi\nhi", false),
+    (bc22_daily_row_175_probe_echo_hi, r".*[$#] $", true, "ec[   12.3] eth0: link up\r\nho hi\r\nhi\r\nroot@t:/# ", "ec[   12.3] eth0: link up\nho hi\nhi", false),
+    (bc22_daily_row_176_probe_echo_hi, r"(?m)[>#]\s*$", false, "ec[   12.3] eth0: link up\r\nho hi\r\nhi\r\nroot@t:/# ", "ec[   12.3] eth0: link up\nho hi\nhi\nroot@t:/# ", true),
+    (bc22_daily_row_177_probe_echo_hi, BC22_DAILY_RI, true, "[   12.3] eth0: link up\r\necho hi\r\nhi\r\nroot@t:/# ", "hi", false),
+    (bc22_daily_row_178_probe_echo_hi, r".*[$#] $", true, "[   12.3] eth0: link up\r\necho hi\r\nhi\r\nroot@t:/# ", "hi", false),
+    (bc22_daily_row_179_probe_echo_hi, r"(?m)[>#]\s*$", false, "[   12.3] eth0: link up\r\necho hi\r\nhi\r\nroot@t:/# ", "hi\nroot@t:/# ", true),
+    (bc22_daily_row_180_probe_echo_hi, BC22_DAILY_RI, true, "echo hi\r\nhi\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "hi\n[   12.3] eth0: link up", false),
+    (bc22_daily_row_181_probe_echo_hi, r".*[$#] $", true, "echo hi\r\nhi\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "hi\n[   12.3] eth0: link up", false),
+    (bc22_daily_row_182_probe_echo_hi, r"(?m)[>#]\s*$", false, "echo hi\r\nhi\r\n[   12.3] eth0: link up\r\nroot@t:/# ", "hi\n[   12.3] eth0: link up\nroot@t:/# ", true),
+];
+
+/// 已採用的 snapshot 後到 log 不回填；採用事件由現有 hook 明確標示。
+fn bc22_h4_post_commit_log(regex: &str, known: bool, stdout: &str, partial: bool) {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex);
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known {
+        h.rx.clear_prompt_evidence_for_test();
+    }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    let (accepted_rx, resume_tx) = pause_on_snapshot_accepted(&h.rx, |s| s.text.ends_with("root@t:/# "));
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    accepted_rx.recv_timeout(Duration::from_secs(5)).expect("首批 snapshot 已採用");
+    h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    resume_tx.send(()).expect("釋放已採用 snapshot");
+    let result = h.wait_done(&id);
+    let evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected("done", stdout, partial, None, None, None, evidence, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量只驗證採用後結果及 evidence 不被後到 RX 改寫"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test]
+fn bc22_daily_row_163() { bc22_h4_post_commit_log(BC22_DAILY_RI, true, "X", false); }
+#[test]
+fn bc22_daily_row_164() { bc22_h4_post_commit_log(r".*[$#] $", true, "X", false); }
+#[test]
+fn bc22_daily_row_165() { bc22_h4_post_commit_log(r"(?m)[>#]\s*$", false, "X\nroot@t:/# ", true); }
+
+/// 首次判定與採用之間插入 log，讓舊判定失效後重新判定。
+fn bc22_h4_stale_log(regex: &str, known: bool) {
+    let prompt = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known {
+        h.rx.clear_prompt_evidence_for_test();
+    }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    let (first_rx, first_resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@t:/# "));
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let (first_matched, _) = first_rx.recv_timeout(Duration::from_secs(5)).expect("首個 prompt 已判定");
+    assert!(first_matched, "首個開放尾端必須先形成候選");
+    h.inject_rx_reader_processed(format!("{log}\r\n").as_bytes());
+    let (second_rx, second_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log));
+    first_resume.send(()).expect("釋放已失效判定");
+    let (second_matched, _) = second_rx.recv_timeout(Duration::from_secs(5)).expect("新 snapshot 已判定");
+    if !second_matched {
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    second_resume.send(()).expect("釋放新 snapshot 判定");
+    let result = h.wait_done(&id);
+    let stdout = format!("X\n{}{log}", if known { "" } else { prompt });
+    let evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected("done", &stdout, true, None, None, None, evidence, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("中間候選 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test]
+fn bc22_daily_row_166() { bc22_h4_stale_log(BC22_DAILY_RI, true); }
+#[test]
+fn bc22_daily_row_167() { bc22_h4_stale_log(r".*[$#] $", true); }
+#[test]
+fn bc22_daily_row_168() { bc22_h4_stale_log(r"(?m)[>#]\s*$", false); }
+
+/// 持續收到完整 log 直到絕對期限，期限出口保留全部資料且不救援。
+fn bc22_h4_deadline_log_flood(regex: &str, known: bool) {
+    let prompt = "root@t:/# ";
+    let log1 = "[   12.3] eth0: link up";
+    let log2 = "[   12.4] eth1: link down";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    // 115200 8N1 的 Q；每筆 50 ms 內的 RX 都必須重置觀察期。
+    h.rx.set_line_quiet_override_for_test(Some(55_555_555));
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let evidence = if known { Some(prompt) } else { None };
+    assert_eq!(before.as_deref(), evidence, "必須使用自然取得的 evidence");
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_rx, mut resume_tx) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(log2));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(format!("printf X\r\nX\r\n{log1}\r\n{prompt}{log2}\r\n").as_bytes());
+    let (classified, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("首批完整輸出已分類");
+    // 該批已分類出中間候選，但未滿 Q 不得提交。
+    assert!(classified, "首批應已分類出候選");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    // 下一批的分類事件證明前一批放行後命令仍在執行；屏障不跨整段洪流。
+    for (elapsed, line, suffix) in [
+        (50, "[   12.3] eth0: link up", "[   12.4] eth1: link down\r\n[   12.3] eth0: link up\r\n"),
+        (50, "[   12.4] eth1: link down", "[   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n"),
+    ] {
+        let (next_rx, next_resume) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(suffix));
+        resume_tx.send(()).expect("釋放前一批分類");
+        h.clock.advance(Duration::from_millis(elapsed));
+        h.inject_rx_reader_processed(format!("{line}\r\n").as_bytes());
+        let (classified, _) = next_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("後續完整輸出已分類，命令尚未提前終結");
+        assert!(classified, "續印批次仍有候選，但未滿 Q 不得提交");
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        resume_tx = next_resume;
+    }
+    // D 當下注入最後一批後才放行結算，避免 deadline 先於 RX 發布。
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    resume_tx.send(()).expect("釋放最後一批分類");
+    h.send_control(ControlEvent::Tick);
+    let result = h.wait_done(&id);
+    let stdout = format!("X\n{log1}\n{}{log2}\n{log1}\n{log2}\n{log1}",
+        if known { "" } else { prompt });
+    let expected = bc22_daily_expected("error", &stdout, true, Some("PROMPT_TIMEOUT"),
+        Some("NONE"), None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// 列 205 的三個 regex 均使用與列 169 相同的 deadline 注入向量。
+#[test]
+fn bc22_quiet_row_205() {
+    bc22_h4_deadline_log_flood(BC22_DAILY_RI, true);
+    bc22_h4_deadline_log_flood(r".*[$#] $", true);
+    bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false);
+}
+
+#[test]
+fn bc22_daily_row_169_ri() { bc22_h4_deadline_log_flood(BC22_DAILY_RI, true); }
+#[test]
+fn bc22_daily_row_169_rs() { bc22_h4_deadline_log_flood(r".*[$#] $", true); }
+#[test]
+fn bc22_daily_row_169_rt() { bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false); }
+
+/// human job 一直在途：僅已證明 echo 與相等字面允許原尾端路徑完成。
+fn bc22_h4_inflight_echo(regex: &str, known: bool, log_before_echo: bool) {
+    let prompt = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known { h.rx.clear_prompt_evidence_for_test(); }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let guard = h.rx.begin_human_submit();
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    let response = if log_before_echo {
+        format!("{log}\r\nprintf X\r\nX\r\n{prompt}")
+    } else {
+        format!("printf X\r\nX\r\n{log}\r\n{prompt}")
+    };
+    let marker = response.clone();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(&marker));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(response.as_bytes());
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途 snapshot 已分類");
+    if !known {
+        assert!(!matched, "無相等字面不得在 human 在途時提交");
+        h.clock.advance(Duration::from_millis(201));
+        h.send_control(ControlEvent::Tick);
+    }
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let stdout = match (known, log_before_echo) {
+        (true, true) => "X".to_string(),
+        (true, false) => format!("X\n{log}"),
+        (false, true) => format!("X\n{prompt}"),
+        (false, false) => format!("X\n{log}\n{prompt}"),
+    };
+    let evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected(if known { "done" } else { "error" }, &stdout, !known,
+        if known { None } else { Some("PROMPT_TIMEOUT") },
+        if known { None } else { Some("NONE") }, None, evidence, known, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence), evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"), rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量驗證 human guard 與命令出口"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    drop(guard);
+}
+
+#[test]
+fn bc22_daily_row_188() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $"] {
+        for first in [true, false] { bc22_h4_inflight_echo(regex, true, first); }
+    }
+}
+
+#[test]
+fn bc22_daily_row_189() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $", r"(?m)[>#]\s*$"] {
+        for first in [true, false] { bc22_h4_inflight_echo(regex, false, first); }
+    }
+}
+
+/// 先形成候選或先持有 human guard，再以完整 log 檢查不可跨越 guard。
+fn bc22_h4_human_split(regex: &str, initial_guard: bool) {
+    let prompt = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    let evidence = if regex == r"(?m)[>#]\s*$" { None } else { Some(prompt) };
+    let before = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(before.as_deref(), evidence);
+    let tx_count = h.wal_tx_payloads().len();
+    let mut guard = if initial_guard { Some(h.rx.begin_human_submit()) } else { None };
+    let (first_rx, first_resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@t:/# "));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    if initial_guard { h.inject_rx_reader_processed(prompt.as_bytes()); }
+    else { h.inject_rx_reader_processed(b"\r\nX\r\nroot@t:/# "); }
+    let (matched, _) = first_rx.recv_timeout(Duration::from_secs(5)).expect("首批已分類");
+    assert_eq!(matched, !initial_guard, "首批候選須遵守 human guard");
+    if !initial_guard { guard = Some(h.rx.begin_human_submit()); }
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    h.inject_rx_reader_processed(format!("{log}\r\n").as_bytes());
+    let (second_rx, second_resume) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(log));
+    first_resume.send(()).expect("釋放舊判定");
+    let (second_matched, _) = second_rx.recv_timeout(Duration::from_secs(5)).expect("新 snapshot 已分類");
+    assert!(!second_matched, "human guard 下不得採用舊判定或中間候選");
+    h.clock.advance(Duration::from_millis(201));
+    h.send_control(ControlEvent::Tick);
+    second_resume.send(()).expect("釋放新判定");
+    let result = h.wait_done(&id);
+    let stdout = if initial_guard { format!("{prompt}{log}\n") } else { format!("\nX\n{prompt}{log}\n") };
+    let expected = bc22_daily_expected("error", &stdout, true, Some("PROMPT_TIMEOUT"), Some("NONE"), None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量驗證 human guard 與命令出口"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    drop(guard);
+}
+
+#[test]
+fn bc22_daily_row_190() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $", r"(?m)[>#]\s*$"] { bc22_h4_human_split(regex, false); }
+}
+
+#[test]
+fn bc22_daily_row_191() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $", r"(?m)[>#]\s*$"] { bc22_h4_human_split(regex, true); }
+}
+
+/// 未換行的 log 不符合中間候選的完整 suffix；三種 regex 的到期分流不可混同。
+fn bc22_h4_unterminated_log(regex: &str, known: bool, uncertain: bool) {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known { h.rx.clear_prompt_evidence_for_test(); }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, |s| s.contains("eth0: link up"));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up");
+    event_rx.recv_timeout(Duration::from_secs(5)).expect("未換行 snapshot 已分類");
+    h.clock.advance(Duration::from_millis(201));
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let evidence = if known { Some(prompt) } else { None };
+    let stdout = if uncertain { "X\nroot@t:/# [   12.3] eth0: link up" } else { "" };
+    let expected = bc22_daily_expected("error", stdout, true, Some("PROMPT_TIMEOUT"),
+        Some("NONE"), None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact(if uncertain { "READY" } else { "ATTACHED" }),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// 無已知字面且 suffix 未換行時，不得把它當作完整中間候選。
+#[test]
+fn bc22_quiet_row_223() {
+    bc22_h4_unterminated_log(BC22_DAILY_RI, false, true);
+    bc22_h4_unterminated_log(r".*[$#] $", false, false);
+    bc22_h4_unterminated_log(r"(?m)[>#]\s*$", false, false);
+}
+
+#[test]
+fn bc22_daily_row_173() {
+    bc22_h4_unterminated_log(BC22_DAILY_RI, true, true);
+    bc22_h4_unterminated_log(r".*[$#] $", true, false);
+    bc22_h4_unterminated_log(r"(?m)[>#]\s*$", false, false);
+}
+
+/// human 在途時以相同 snapshot 驗證逾時出口與零救援。
+fn bc22_h4_human_log(regex: &str, known: bool, response: &[u8], stdout: &str) {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE
+        .replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::new(&profile).ready_with_prompt(prompt.as_bytes());
+    if known && regex == r"(?m)[>#]\s*$" {
+        h.rx.inject_prompt_evidence_for_test(prompt);
+    } else if !known {
+        h.rx.clear_prompt_evidence_for_test();
+    }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    h.rx.record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
+    let tx_count = h.wal_tx_payloads().len();
+    let marker = String::from_utf8(response.to_vec()).expect("測試刺激為 UTF-8");
+    let (event_rx, resume_tx) = bc22_daily_pause_on_decision(&h.rx, move |s| s.contains(&marker));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(response);
+    let (matched, _) = event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途 snapshot 已分類");
+    assert!(!matched, "human 在途時不得提早提交");
+    h.clock.advance(Duration::from_millis(201));
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let evidence = if known { Some(prompt) } else { None };
+    let expected = bc22_daily_expected("error", stdout, true, Some("PROMPT_TIMEOUT"),
+        Some("NONE"), None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected),
+            evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence),
+            command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test]
+fn bc22_daily_row_183() {
+    let response = b"\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n";
+    for regex in [BC22_DAILY_RI, r".*[$#] $", r"(?m)[>#]\s*$"] {
+        for known in [false, true] {
+            bc22_h4_human_log(regex, known, response, "\nX\nroot@t:/# [   12.3] eth0: link up\n");
+        }
+    }
+}
+
+#[test]
+fn bc22_daily_row_184() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $"] {
+        bc22_h4_human_log(regex, true,
+            b"\r\nX\r\n[   12.3] eth0: link up\r\nroot@t:/# ",
+            "X\n[   12.3] eth0: link up");
+    }
+}
+
+#[test]
+fn bc22_daily_row_185() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $", r"(?m)[>#]\s*$"] {
+        bc22_h4_human_log(regex, false,
+            b"\r\nX\r\n[   12.3] eth0: link up\r\nroot@t:/# ",
+            "\nX\n[   12.3] eth0: link up\nroot@t:/# ");
+    }
+}
+
+#[test]
+fn bc22_daily_row_186() {
+    for regex in [BC22_DAILY_RI, r".*[$#] $"] {
+        bc22_h4_human_log(regex, true,
+            b"pri[   12.3] eth0: link up\r\nntf X\r\nX\r\nroot@t:/# ",
+            "pri[   12.3] eth0: link up\nntf X\nX");
+    }
+}
+
+#[test]
+fn bc22_daily_row_187() {
+    bc22_h4_human_log(r"(?m)[>#]\s*$", false,
+        b"pri[   12.3] eth0: link up\r\nntf X\r\nX\r\nroot@t:/# ",
+        "pri[   12.3] eth0: link up\nntf X\nX\nroot@t:/# ");
+}
 
 #[test]
 fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
@@ -7010,6 +13885,59 @@ fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
         "完整 prompt suffix 必須先裁切，保留前面的 prompt 字面與診斷輸出：{result:?}"
     );
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+
+    use sw_core::uart_bridge::LineQuietEvent;
+    let q = 55_555_555;
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let id = h.submit_ok(command);
+    wait_tx(&h, format!("{command}\n").as_bytes());
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    h.inject_rx_reader_processed(format!("{command}\r\n{prompt}").as_bytes());
+    let start = h.clock.mono_ns();
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q }
+    );
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport Q−1"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 }
+    );
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "Speedport Q−1");
+    h.inject_rx_reader_processed(format!("diagnostic{prompt}").as_bytes());
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 新 RX QuietArmed"),
+        LineQuietEvent::Armed {
+            at_ns: start + q - 1,
+            due_ns: start + 2 * q - 1,
+        }
+    );
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(5)).expect("等待 Speedport 新 Q 採用"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q - 1 }
+    );
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(
+        result["stdout"],
+        PyValue::from(format!("{prompt}diagnostic")),
+        "產品 Q 下續印必須使舊決策失效並保留首個 prompt 與診斷：{result:?}"
+    );
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command, prompt, "diagnostic"],
+        "i271_speedport 產品 Q",
+    );
 }
 
 #[test]
@@ -7028,6 +13956,13 @@ fn i271_prpl_prefix_prompt_allows_arrow_in_working_directory() {
         |rig| is_done(rig, &id),
     );
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        &[command, "root@prplOS:/tmp/a=>b# "],
+        "i271_prpl_prefix_prompt_allows_arrow_in_working_directory",
+    );
     assert_eq!(
         result["status"],
         PyValue::from("done"),
@@ -7121,6 +14056,7 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
     );
     h.inject_rx_reader_processed(b"\r\n");
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -7147,6 +14083,7 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
     let (matched, evaluated) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("後續命令的 EVIDENCE snapshot 已由完成 predicate 分類");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_run_ready_evidence_case pre-commit ({label})"));
     if !matched {
         // 候選被否決時推進到期限，讓命令走到終態；完成與否由下方依模式斷言。
         h.clock.advance(Duration::from_millis(201));
@@ -7156,11 +14093,35 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         .send(())
         .expect("釋放已分類的 EVIDENCE snapshot");
     let result = h.wait_done(&id);
+    if matched {
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+            &["printf EVIDENCE", rejected_literal],
+            &format!("i294_r1_run_ready_evidence_case terminal ({label})"),
+        );
+    } else {
+        bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_run_ready_evidence_case timeout ({label})"));
+    }
     assert!(
         evaluated.contains("printf EVIDENCE") && evaluated.ends_with(rejected_literal),
         "{label}: {evaluated:?}"
     );
 
+    let expected_meta_037 =
+        matched.then_some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false));
+    let exact_037 = bc22_daily_expected(
+        "done",
+        "",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        expected_meta_037,
+    );
     if asserts != I294R1Asserts::ProtectionOnly {
         // 設計 r2f2d4 §3.9 A 表（列 37）：READY 曾拒絕某字面不構成後續新命令的黑名單；
         // 後續命令當筆完成，改前為 running→error／PROMPT_TIMEOUT／partial／NONE。
@@ -7168,36 +14129,39 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
             matched,
             "READY 拒絕來源後的新命令應由當筆 echo 與尾 prompt 完成: {label}: {result:?}"
         );
-        assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
-        assert_eq!(result["stdout"], PyValue::from(""), "{label}: {result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{label}: {result:?}");
     }
     if asserts != I294R1Asserts::NewCommandOnly {
         h.advance(Duration::from_millis(200));
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            b"printf EVIDENCE\n",
-            "錯誤 READY evidence 不得觸發救援 TX: {label}"
-        );
         assert_ne!(
             h.rx.prompt_evidence_literal_for_test().as_deref(),
             Some(rejected_literal),
             "後續不具互證前綴的命令不得反向學入被拒字面: {label}"
         );
     }
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf EVIDENCE", rejected_literal],
+        Bc22Expect {
+            result: if asserts == I294R1Asserts::ProtectionOnly {
+                Bc22Claim::NotClaimed("037.04 舊保護節點不斷言後續命令完成 tuple")
+            } else {
+                Bc22Claim::Exact(&exact_037)
+            },
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf EVIDENCE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_meta_037),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     if asserts == I294R1Asserts::NewCommandOnly {
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            b"printf EVIDENCE\n",
-            "列 37 救援 TX=0 bytes: {label}"
-        );
-        assert_eq!(
-            h.rx.prompt_evidence_literal_for_test(),
-            None,
-            "列 37 E=∅→∅: {label}"
-        );
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
             .into_iter()
             .flatten()
@@ -7207,7 +14171,6 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
             follow_up_rx.as_bytes(),
             "列 37 RX WAL 逐 byte 保留: {label}"
         );
-        assert_eq!(state_of(&h), "READY", "{label}");
     }
 }
 
@@ -7268,11 +14231,24 @@ fn i294_r2_run_liveness_sequence(h: &ActorRig, label: &str) {
             .unwrap_or_else(|_| panic!("{label}: command {index} completion snapshot 未被接受"));
         assert!(matched.contains(stdout), "{label}: {matched:?}");
         assert!(matched.ends_with("root@t:/# "), "{label}: {matched:?}");
+        bc22_assert_zero_decision_meta(h, &id, &format!("i294_r2_run_liveness_sequence pre-commit ({label} #{index})"));
         resume_tx
             .send(())
             .expect("釋放已接受的 liveness completion snapshot");
         h.wait_for("liveness 命令已結算", |rig| is_done(rig, &id));
         let result = h.wait_done(&id);
+        let expected_meta = match index {
+            0 => Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false),
+            1 => Bc22ExpectedMeta::mutual_echo_proven(),
+            _ => Bc22ExpectedMeta::exact_literal_proven(),
+        };
+        bc22_assert_cmd_decision_meta(
+            h,
+            &id,
+            Some(expected_meta),
+            &[stdout, "root@t:/# "],
+            &format!("i294_r2_run_liveness_sequence terminal ({label} #{index})"),
+        );
         h.advance(Duration::from_millis(200));
         h.rx.set_snapshot_wait_match_hook_for_test(None);
         assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
@@ -7365,9 +14341,17 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
         .recv_timeout(Duration::from_secs(5))
         .expect("READY arrow 本次命令的完成 snapshot");
     assert!(matched.contains("printf R2_READY") && matched.ends_with(prompt), "{matched:?}");
+    bc22_assert_zero_decision_meta(&h, &ready, "i294_r2_run_router_arrow_matrix ready pre-commit");
     resume_tx.send(()).expect("釋放 READY arrow completion snapshot");
     h.wait_for("READY arrow 命令已結算", |rig| is_done(rig, &ready));
     let result = h.wait_done(&ready);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &ready,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["printf R2_READY", "READY", prompt],
+        "i294_r2_run_router_arrow_matrix ready terminal",
+    );
     h.advance(Duration::from_millis(200));
     h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
@@ -7390,14 +14374,23 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
         .recv_timeout(Duration::from_secs(5))
         .expect("echo arrow 本次命令的完成 snapshot");
     assert!(matched.contains("printf R2_ECHO") && matched.ends_with(prompt), "{matched:?}");
+    bc22_assert_zero_decision_meta(&h, &echo, "i294_r2_run_router_arrow_matrix echo pre-commit");
     resume_tx.send(()).expect("釋放 echo arrow completion snapshot");
     h.wait_for("echo arrow 命令已結算", |rig| is_done(rig, &echo));
     let result = h.wait_done(&echo);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &echo,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+        &["printf R2_ECHO", "ECHO", prompt],
+        "i294_r2_run_router_arrow_matrix echo terminal",
+    );
     h.advance(Duration::from_millis(200));
     h.rx.set_snapshot_wait_match_hook_for_test(None);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("ECHO"), "{result:?}");
 
+    let ev_before_no_echo = h.rx.prompt_evidence_literal_for_test();
     let no_echo_prompt = matched_prompt.clone();
     let (matched_rx, resume_tx) = pause_on_snapshot_match(&h.rx, move |snapshot| {
         snapshot.text.contains("NO ECHO") && snapshot.text.ends_with(&no_echo_prompt)
@@ -7409,17 +14402,41 @@ fn i294_r2_run_router_arrow_matrix(prompt_regex: &str, prompt: &str) {
         .recv_timeout(Duration::from_secs(5))
         .expect("no-echo arrow 本次命令的完成 snapshot");
     assert!(matched.contains("NO ECHO") && matched.ends_with(prompt), "{matched:?}");
+    bc22_assert_zero_decision_meta(&h, &no_echo, "i294_r2_run_router_arrow_matrix no_echo pre-commit");
     resume_tx.send(()).expect("釋放 no-echo arrow completion snapshot");
     h.wait_for("no-echo arrow 命令已結算", |rig| is_done(rig, &no_echo));
     let result = h.wait_done(&no_echo);
     h.advance(Duration::from_millis(200));
     h.rx.set_snapshot_wait_match_hook_for_test(None);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("NO ECHO"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf R2_READY\nprintf R2_ECHO\nprintf R2_NO_ECHO\n"
+    let expected_023_05 = bc22_daily_expected(
+        "done",
+        "NO ECHO",
+        false,
+        None,
+        None,
+        None,
+        Some(prompt),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &no_echo,
+        &result,
+        ev_before_no_echo.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["NO ECHO", prompt],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_023_05),
+            evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)),
+            command_tx: Bc22Claim::Exact(b"printf R2_READY\nprintf R2_ECHO\nprintf R2_NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_023_05.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -7598,11 +14615,24 @@ fn i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier() {
                 .unwrap_or_else(|_| panic!("{kind}: bare echo {index} 的完成 snapshot 未被接受"));
             assert!(accepted.text.contains(&command), "{kind}: {accepted:?}");
             assert!(accepted.text.contains(&stdout), "{kind}: {accepted:?}");
+            bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r3_bare_echo pre-commit ({kind} #{index})"));
             resume_tx
                 .send(())
                 .expect("R3 測試應釋放已接受的完成 snapshot");
             h.wait_for("R3 bare echo 命令已結算", |rig| is_done(rig, &id));
             let result = h.wait_done(&id);
+            let expected_meta = if index == 0 {
+                Bc22ExpectedMeta::mutual_echo_proven()
+            } else {
+                Bc22ExpectedMeta::exact_literal_proven()
+            };
+            bc22_assert_cmd_decision_meta(
+                &h,
+                &id,
+                Some(expected_meta),
+                &[command.as_str(), stdout.as_str(), "root@t:/# "],
+                &format!("i294_r3_bare_echo terminal ({kind} #{index})"),
+            );
             h.advance(Duration::from_millis(200));
             h.rx.set_snapshot_wait_match_hook_for_test(None);
             assert_eq!(result["status"], PyValue::from("done"), "{kind}: {result:?}");
@@ -7666,6 +14696,7 @@ fn i294_r3_cross_boundary_prefix_yields_to_human_path() {
             PyValue::from("running"),
             "{kind}: TX 前前綴不得繞過 human 訊號"
         );
+        bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r3_cross_boundary_prefix running ({kind})"));
         advance_until(
             &h,
             Duration::from_millis(200),
@@ -7673,6 +14704,7 @@ fn i294_r3_cross_boundary_prefix_yields_to_human_path() {
             |rig| is_done(rig, &id),
         );
         let result = h.wait_done(&id);
+        bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r3_cross_boundary_prefix terminal ({kind})"));
         assert_eq!(result["status"], PyValue::from("error"), "{kind}: {result:?}");
         assert_eq!(
             result["stdout"],
@@ -7732,16 +14764,25 @@ fn i294_r3_contiguous_prompt_prefix_must_not_replace_evidence_with_suffix() {
                 PyValue::from("running"),
                 "連續 prompt 的完整前綴不同於尾端，不得用 suffix 互證：human={human_tx_seen}"
             );
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_contiguous_prompt running");
             i294_r3_advance_until_done(&h, &id, "R3 contiguous prompt timeout");
         }
         let result = h.wait_done(&id);
         if human_tx_seen {
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_contiguous_prompt timeout");
             assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
             assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
         } else {
             // 設計 r2f2d4 §3.9 A 表（列 42）：無 human 時前綴與尾 prompt 不同只禁止互證學習，
             // 不禁止當筆完成。
+            bc22_assert_cmd_decision_meta(
+                &h,
+                &id,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+                &["printf R3_CONTIGUOUS", "OUT", "root@t:/new# "],
+                "i294_r3_contiguous_prompt terminal",
+            );
             assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
             assert_eq!(result["stdout"], PyValue::from("OUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -7764,7 +14805,16 @@ fn i294_r3_contiguous_prompt_prefix_must_not_replace_evidence_with_suffix() {
 fn i294_r3_assert_barrier_does_not_revive_evidence(
     kind: &str,
     human_tx_seen: bool,
-) -> (PyDict, Vec<u8>, String, PyValue) {
+) -> (
+    PyDict,
+    Vec<u8>,
+    String,
+    PyValue,
+    Vec<PyDict>,
+    String,
+    Option<String>,
+    Option<String>,
+) {
     use sw_core::tx_writer::TxClass;
 
     let profile = SHELL_PROFILE.replace(
@@ -7820,6 +14870,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         stale.text
     );
     assert!(stale.prompt_evidence.is_some(), "R3 READY 應先提供舊 evidence");
+    bc22_assert_zero_decision_meta(&h, &first, &format!("i294_r3_assert_barrier first pre-barrier ({kind})"));
     match kind {
         "clear" => h.rx.clear(),
         "profile" => h
@@ -7891,6 +14942,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         None,
         "{kind}: barrier 後被攔截的 root@new:/# 不得寫回 evidence"
     );
+    bc22_assert_zero_decision_meta(&h, &first, &format!("i294_r3_assert_barrier first terminal ({kind})"));
 
     let tx_count = h.wal_tx_payloads().len();
     let (timeout_tx, timeout_rx) = crossbeam_channel::bounded(1);
@@ -7929,6 +14981,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
                     .expect("R3 no-human timeout decision observed");
             })));
     }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let second = h.submit_with("printf R3_STALE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R3_STALE\n");
     if human_tx_seen {
@@ -7954,6 +15007,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         PyValue::from("running"),
         "{kind}: stale root@new:/# 不得完成後續命令：human={human_tx_seen}"
     );
+    bc22_assert_zero_decision_meta(&h, &second, &format!("i294_r3_assert_barrier second running ({kind})"));
     h.clock.advance(Duration::from_millis(201));
     timeout_rx
         .recv_timeout(Duration::from_secs(5))
@@ -7976,6 +15030,7 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         }
     }
     let result = h.wait_done(&second);
+    bc22_assert_zero_decision_meta(&h, &second, &format!("i294_r3_assert_barrier second terminal ({kind})"));
     assert!(
         h.rx.prompt_evidence_literal_for_test().is_none(),
         "{kind}: 後續歧義不得重新學習 root@new:/#"
@@ -8014,13 +15069,24 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
         }
     }
     let state = state_of(&h);
+    let wal_rows = h.wal_all_rows();
+    let evidence_after = h.rx.prompt_evidence_literal_for_test();
     let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: second,
+        cmd_id: second.clone(),
         from_chunk: 0,
         limit: 10,
     });
     let tail_error = tail.get("error_code").cloned().unwrap_or(PyValue::Null);
-    (result, tx, state, tail_error)
+    (
+        result,
+        tx,
+        state,
+        tail_error,
+        wal_rows,
+        second,
+        evidence_before,
+        evidence_after,
+    )
 }
 
 #[test]
@@ -8035,16 +15101,24 @@ fn i294_r3_barriers_never_revive_stale_evidence_with_human_or_without_human() {
 fn bc22_daily_row_049_exact_outcomes() {
     for kind in ["clear", "profile", "takeover"] {
         for human_tx_seen in [false, true] {
-            let (result, tx, state, tail_error) =
-                i294_r3_assert_barrier_does_not_revive_evidence(kind, human_tx_seen);
-            let (status, stdout, error_code, recovery, expected_tx, expected_state) =
+            let (
+                result,
+                tx,
+                state,
+                tail_error,
+                wal_rows,
+                second_id,
+                evidence_before,
+                evidence_after,
+            ) = i294_r3_assert_barrier_does_not_revive_evidence(kind, human_tx_seen);
+            let (status, stdout, error_code, recovery, rescue, expected_state) =
                 match (kind, human_tx_seen) {
                     ("clear", false) | ("profile", false) => (
                         "error",
                         "",
                         Some("PROMPT_TIMEOUT"),
                         "NONE",
-                        b"printf R3_STALE\n\x03".as_slice(),
+                        b"\x03".as_slice(),
                         "ATTACHED",
                     ),
                     ("clear", true) | ("profile", true) | ("takeover", true) => (
@@ -8052,7 +15126,7 @@ fn bc22_daily_row_049_exact_outcomes() {
                         "printf R3_STALE\nSTAL Eroot@new:/# ",
                         Some("PROMPT_TIMEOUT"),
                         "NONE",
-                        b"printf R3_STALE\n".as_slice(),
+                        b"".as_slice(),
                         "READY",
                     ),
                     ("takeover", false) => (
@@ -8060,22 +15134,44 @@ fn bc22_daily_row_049_exact_outcomes() {
                         "STAL Eroot@new:/# ^C",
                         None,
                         "CTRL_C",
-                        b"printf R3_STALE\n\x03".as_slice(),
+                        b"\x03".as_slice(),
                         "READY",
                     ),
                     _ => unreachable!(),
                 };
-            assert_eq!(result["status"], PyValue::from(status), "{kind}: {result:?}");
-            assert_eq!(result["stdout"], PyValue::from(stdout), "{kind}: {result:?}");
-            assert_eq!(result["partial"], PyValue::Bool(true), "{kind}: {result:?}");
-            assert_eq!(
-                result["error_code"],
-                error_code.map_or(PyValue::Null, PyValue::from),
-                "{kind}: {result:?}"
+            let expected_049 = Bc22DailyExpected {
+                status,
+                stdout,
+                partial: true,
+                error_code,
+                recovery_action: Some(recovery),
+                result_tail_error: (kind == "takeover" && !human_tx_seen)
+                    .then_some("PROMPT_TIMEOUT_RECOVERED"),
+                evidence: None,
+                matched: false,
+                rescue,
+                meta: None,
+            };
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&tx),
+                Some(evidence_before.as_deref()),
+                Some(evidence_after.as_deref()),
+                Some(&state),
+                &second_id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_049),
+                    evidence_before: Bc22Claim::Exact(None),
+                    evidence_after: Bc22Claim::Exact(None),
+                    command_tx: Bc22Claim::Exact(b"printf R3_STALE\n"),
+                    rescue_tx: Bc22Claim::Exact(rescue),
+                    session: Bc22Claim::Exact(expected_state),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
             );
-            assert_eq!(result["recovery_action"], PyValue::from(recovery), "{kind}: {result:?}");
-            assert_eq!(tx, expected_tx, "{kind}/human={human_tx_seen}: TX");
-            assert_eq!(state, expected_state, "{kind}/human={human_tx_seen}");
             if kind == "takeover" && !human_tx_seen {
                 assert_eq!(tail_error, PyValue::from("PROMPT_TIMEOUT_RECOVERED"));
             }
@@ -8117,15 +15213,24 @@ fn i294_r3_long_prefix_with_different_tail_never_completes_or_learns() {
                 PyValue::from("running"),
                 "長前綴與不同尾端不得互證：human={human_tx_seen}"
             );
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_long_prefix running");
             i294_r3_advance_until_done(&h, &id, "R3 long prefix timeout");
         }
         let result = h.wait_done(&id);
         if human_tx_seen {
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_long_prefix timeout");
             assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
             assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
         } else {
             // 設計 r2f2d4 §3.9 A 表（列 43）：無 human 時長前綴與不同尾端仍當筆完成，但不學 evidence。
+            bc22_assert_cmd_decision_meta(
+                &h,
+                &id,
+                Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+                &["printf R3_LONG", "OUT", "root@t:/different# "],
+                "i294_r3_long_prefix terminal",
+            );
             assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
             assert_eq!(result["stdout"], PyValue::from("OUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -8187,14 +15292,27 @@ fn i294_r3_trimmed_echo_prefix_line_start_never_mutually_confirms() {
                 PyValue::from("running"),
                 "human TX 後不得由甲剝除或以乙互證"
             );
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_trimmed_echo_prefix running");
             i294_r3_advance_until_done(&h, &id, "R3 trimmed prefix timeout");
         }
         let result = h.wait_done(&id);
         if human_tx_seen {
+            bc22_assert_zero_decision_meta(&h, &id, "i294_r3_trimmed_echo_prefix timeout");
             assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
             assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
         } else {
+            bc22_assert_cmd_decision_meta(
+                &h,
+                &id,
+                Some(Bc22ExpectedMeta::regex_tail(
+                    &["regex_only", "tx_boundary_echo_assumed"],
+                    true,
+                    false,
+                )),
+                &["printf R3_TRIM", "OUT", "root@t:/different# "],
+                "i294_r3_trimmed_echo_prefix terminal",
+            );
             assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
             assert_eq!(result["stdout"], PyValue::from("OUT"), "{result:?}");
             assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -8294,6 +15412,7 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
         PyValue::from("running"),
         "human guard 在途時不得以跨 TX 前綴完成 agent 命令"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r4_cross_tx_prefix first running");
     assert!(
         h.rx.prompt_evidence_literal_for_test().is_none(),
         "human guard 在途的跨 TX 前綴不得寫回 evidence"
@@ -8304,6 +15423,7 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
         .send(())
         .expect("釋放已接受的 R4 human snapshot");
     let first = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r4_cross_tx_prefix first terminal");
     assert_eq!(first["status"], PyValue::from("error"), "{first:?}");
     assert_eq!(
         first["stdout"],
@@ -8332,6 +15452,13 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
         b"printf R4_AFTER\r\nAFTER\r\nroot@t:/# ",
     );
     let next_result = h.wait_done(&next);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &next,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+        &["printf R4_AFTER", "AFTER", "root@t:/# "],
+        "i294_r4_cross_tx_prefix next terminal",
+    );
     assert_eq!(next_result["status"], PyValue::from("done"), "{next_result:?}");
     assert_eq!(next_result["stdout"], PyValue::from("AFTER"));
     assert_eq!(next_result["partial"], PyValue::Bool(false));
@@ -8368,6 +15495,7 @@ fn i294_r1_no_echo_known_prompt_requires_true_last_line_start() {
         PyValue::from("running"),
         "無 echo 的 stdout 片段不能完成"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r1_no_echo_known_prompt inline running");
     // 設計 r2f2d4 §3.9 A 表（列 27）：無 human、無 echo，但尾端是相等的完整已知 prompt 字面時，
     // 精確裁切並當筆完成；等待的是正式匹配事件，不再等到 PROMPT_TIMEOUT。
     let (matched_rx, resume_matched_tx) =
@@ -8377,11 +15505,19 @@ fn i294_r1_no_echo_known_prompt_requires_true_last_line_start() {
         .recv_timeout(Duration::from_secs(5))
         .expect("no-echo inline prompt snapshot 已由 evaluator 正式匹配");
     assert_eq!(matched, "abcroot@t:/# ");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r1_no_echo_known_prompt inline pre-commit");
     resume_matched_tx
         .send(())
         .expect("釋放已匹配的 no-echo inline prompt snapshot");
     h.rx.set_snapshot_wait_match_hook_for_test(None);
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["abc", "root@t:/# "],
+        "i294_r1_no_echo_known_prompt inline terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("abc"), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -8398,8 +15534,16 @@ fn i294_r1_no_echo_known_prompt_requires_true_last_line_start() {
     wait_tx(&h, b"printf LINE\n");
     h.inject_rx_processed(b"line output\r\nroot");
     assert_eq!(h.command_get(&line_start)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &line_start, "i294_r1_no_echo_known_prompt line_start running");
     h.inject_rx_processed(b"@t:/# ");
     let result = h.wait_done(&line_start);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &line_start,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["line output", "root@t:/# "],
+        "i294_r1_no_echo_known_prompt line_start terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("line output"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -8412,7 +15556,13 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
     h.dev
         .on_tx_reply(b"\x03", b"^C\r\nroot@prplOS:/# ");
     h.rx.clear();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "002.01 命令前 E=∅");
+    let mirror_before = h.wal_mirror_bytes();
+    let rx_count = h.wal_all_rows().iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("RX"))
+        .count();
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf P7_COM_OK", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf P7_COM_OK\n");
@@ -8428,6 +15578,7 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
         PyValue::from("running"),
         "無尾端特徵的裸 identity prefix 不得提前完成"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r2_no_echo_line_start_prefix running");
     // 完成由補齊的 prompt 尾端觸發；等正式匹配事件，不在提交前以實時節奏推進 FakeClock。
     let (matched_rx, resume_matched_tx) =
         pause_on_snapshot_match(&h.rx, |snapshot| snapshot.text.ends_with("root@prplOS:/# "));
@@ -8436,21 +15587,48 @@ fn i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue() {
         .recv_timeout(Duration::from_secs(5))
         .expect("補齊尾端特徵的 no-echo prompt 已由 evaluator 正式匹配");
     assert!(matched.ends_with("root@prplOS:/# "), "{matched:?}");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r2_no_echo_line_start_prefix pre-commit");
     resume_matched_tx
         .send(())
         .expect("釋放已匹配的 no-echo prefix prompt snapshot");
     h.rx.set_snapshot_wait_match_hook_for_test(None);
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("P7_COM_OK"));
-    assert_eq!(result["partial"], PyValue::Bool(false));
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf P7_COM_OK\n",
-        "完成候選不得送出 timeout rescue"
+    let expected_002_01 = bc22_daily_expected(
+        "done",
+        "P7_COM_OK",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
     );
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["P7_COM_OK", "root@prplOS:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_002_01),
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf P7_COM_OK\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_002_01.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+    let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count).into_iter().flatten().collect();
+    assert_eq!(actual_rx, b"\r\nP7_COM_OK\r\nroot@prplOS:/# ", "002.01 WAL 原始 RX");
+    let mut expected_mirror = mirror_before;
+    expected_mirror.extend_from_slice(b"printf P7_COM_OK\n\r\nP7_COM_OK\r\nroot@prplOS:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "002.01 mirror 的 TX、RX 與格式");
 }
 
 #[test]
@@ -8536,6 +15714,7 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
                 .expect("無候選輸出 snapshot 已分類");
             assert!(!matched, "無候選輸出不可完成：{evaluated:?}");
             assert!(evaluated.contains("no candidate"), "{label}: {evaluated:?}");
+            bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_timeout_candidate no-cand running ({label})"));
             let (attempt_tx, attempt_rx) = crossbeam_channel::bounded(1);
             h.rx
                 .set_timeout_rescue_attempt_hook_for_test(Some(Arc::new(move || {
@@ -8568,6 +15747,7 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
                 .expect("row 41 recovery prompt waiter 已進入明確等待");
             h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
             let result = h.wait_done(&id);
+            bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_timeout_candidate no-cand terminal ({label})"));
             assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
             assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{label}: {result:?}");
             assert_eq!(result["partial"], PyValue::Bool(true), "{label}: {result:?}");
@@ -8606,6 +15786,7 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
         let (matched, evaluated) = evaluated_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("尾 prompt 候選 snapshot 已分類");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_timeout_candidate cand pre-commit (silence={silence_entry})"));
         if !matched {
             // 候選被否決時讓命令走到終態再報告，避免 waiter 停在掛鉤裡。
             h.advance(Duration::from_millis(if silence_entry { 1_001 } else { 201 }));
@@ -8614,6 +15795,13 @@ fn i294_r1_timeout_candidate_matrix_preserves_no_candidate_recovery() {
             .send(())
             .expect("釋放已分類的尾 prompt 候選 snapshot");
         let result = h.wait_done(&id);
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+            &[command.as_str(), "candidate root@new:/# "],
+            &format!("i294_r1_timeout_candidate cand terminal (silence={silence_entry})"),
+        );
         assert!(
             matched,
             "尾 prompt 候選應在期限前當筆完成：silence={silence_entry}, {evaluated:?}, {result:?}"
@@ -8668,6 +15856,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
         stale.text
     );
     assert!(stale.prompt_evidence.is_some(), "READY 應已提供舊 evidence");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_prompt_evidence_barrier first pre-barrier ({kind})"));
     match kind {
         "clear" => h.rx.clear(),
         "profile" => h
@@ -8713,6 +15902,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
     }
     let first = h.wait_done(&id);
     h.rx.set_regex_wait_enter_hook_for_test(None);
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r1_prompt_evidence_barrier first terminal ({kind})"));
     let label = format!("{kind}, asserts={asserts:?}");
     if asserts != I294R1Asserts::NewCommandOnly {
         assert!(
@@ -8729,6 +15919,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
     );
 
     h.inject_rx_reader_processed(b"\r\n");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let rx_count = h
         .wal_all_rows()
@@ -8758,6 +15949,7 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
     let (matched, evaluated) = event_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("barrier 後第二筆命令的 snapshot 已由完成 predicate 分類");
+    bc22_assert_zero_decision_meta(&h, &second, &format!("i294_r1_prompt_evidence_barrier second pre-commit ({label})"));
     if !matched {
         // 候選被否決時推進到期限，讓命令走到終態；完成與否由下方依模式斷言。
         h.clock.advance(Duration::from_millis(201));
@@ -8767,11 +15959,35 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
         .send(())
         .expect("釋放 barrier 後第二筆命令的分類結果");
     let result = h.wait_done(&second);
+    if matched {
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &second,
+            Some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false)),
+            &["printf AFTER_BARRIER", "AFTER", "root@new:/# "],
+            &format!("i294_r1_prompt_evidence_barrier second terminal ({label})"),
+        );
+    } else {
+        bc22_assert_zero_decision_meta(&h, &second, &format!("i294_r1_prompt_evidence_barrier second timeout ({label})"));
+    }
     assert!(
         evaluated.contains("printf AFTER_BARRIER") && evaluated.ends_with("root@new:/# "),
         "{label}: {evaluated:?}"
     );
 
+    let expected_meta_040 =
+        matched.then_some(Bc22ExpectedMeta::regex_tail(&["regex_only"], true, false));
+    let exact_040 = bc22_daily_expected(
+        "done",
+        "AFTER",
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+        expected_meta_040,
+    );
     if asserts != I294R1Asserts::ProtectionOnly {
         // 設計 r2f2d4 §3.9 A 表（列 40）：proposal 被 barrier 撤銷不構成後續新命令的黑名單；
         // 第二筆當筆完成，改前為 running→error／PROMPT_TIMEOUT。
@@ -8779,20 +15995,29 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
             matched,
             "{label}: barrier 後的新命令應由當筆 echo 與尾 prompt 完成：{result:?}"
         );
-        assert_eq!(result["status"], PyValue::from("done"), "{label}: {result:?}");
-        assert_eq!(result["stdout"], PyValue::from("AFTER"), "{label}: {result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(false), "{label}: {result:?}");
-        assert_eq!(result["error_code"], PyValue::Null, "{label}: {result:?}");
-        assert_eq!(result["recovery_action"], PyValue::Null, "{label}: {result:?}");
     }
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"printf AFTER_BARRIER\n",
-        "{label}: 第二筆不得送救援 TX"
-    );
-    assert!(
-        h.rx.prompt_evidence_literal_for_test().is_none(),
-        "{label}: 後續命令不得讓 stale evidence 復活"
+    bc22_assert_exits(
+        &h,
+        &second,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf AFTER_BARRIER", "AFTER", "root@new:/# "],
+        Bc22Expect {
+            result: if asserts == I294R1Asserts::ProtectionOnly {
+                Bc22Claim::NotClaimed("040.04 舊保護節點不斷言第二筆完成 tuple")
+            } else {
+                Bc22Claim::Exact(&exact_040)
+            },
+            evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None),
+            command_tx: Bc22Claim::Exact(b"printf AFTER_BARRIER\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_meta_040),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     if asserts == I294R1Asserts::NewCommandOnly {
         let actual_rx: Vec<u8> = wal_rx_payloads_since(&h, rx_count)
@@ -8800,7 +16025,6 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
             .flatten()
             .collect();
         assert_eq!(actual_rx, second_rx, "{label}: 列 40 RX WAL 逐 byte 保留");
-        assert_eq!(state_of(&h), "READY", "{label}");
     }
 }
 
@@ -8914,11 +16138,13 @@ fn i294_r1_path_arrow_output_cannot_become_echo_prefix_evidence() {
         .expect("Path => snapshot 已通過一致性檢查");
     assert!(evaluated.contains("printf PATH") && evaluated.ends_with("Path => "), "{evaluated:?}");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r1_path_arrow_output running");
     resume_evaluation_tx
         .send(())
         .expect("釋放已接受的 Path => snapshot");
     h.advance(Duration::from_millis(201));
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r1_path_arrow_output terminal");
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("Path => "), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -8981,22 +16207,129 @@ fn i271_no_newline_stdout_and_nul_are_exact() {
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
     );
     let h = ActorRig::new(&profile).ready();
+    let ev_before_plain = h.rx.prompt_evidence_literal_for_test();
+    assert_eq!(ev_before_plain.as_deref(), Some("root@t:/# "));
+    let tx_count = h.wal_tx_payloads().len();
+    let mut expected_mirror = h.wal_mirror_bytes();
 
+    let raw_plain = b"printf abc\r\nabcroot@t:/# ";
+    let (ev1_rx, resume1_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.ends_with("abcroot@t:/# ")
+    });
     let plain = h.submit_ok("printf abc");
     wait_tx(&h, b"printf abc\n");
-    h.inject_rx_processed(b"printf abc\r\nabcroot@t:/# ");
+    bc22_assert_zero_decision_meta(&h, &plain, "i271_no_newline plain before-rx running");
+    h.inject_rx_reader_processed(raw_plain);
+    let (matched1, _) = ev1_rx.recv_timeout(Duration::from_secs(5)).expect("plain snapshot");
+    assert!(matched1);
+    bc22_assert_zero_decision_meta(&h, &plain, "i271_no_newline plain pre-commit");
+    resume1_tx.send(()).expect("release plain");
     let plain_result = h.wait_done(&plain);
-    assert_eq!(plain_result["stdout"], PyValue::from("abc"));
-    assert_eq!(plain_result["partial"], PyValue::Bool(false));
+    expected_mirror.extend_from_slice(b"printf abc\nprintf abc\r\nabcroot@t:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "026.06 第一筆命令後 mirror");
+    let plain_expected_026 = bc22_daily_expected(
+        "done",
+        "abc",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &plain,
+        &plain_result,
+        ev_before_plain.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf abc", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&plain_expected_026),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf abc\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(plain_expected_026.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+    let f1 = bc22_assert_cmd_decision_meta(
+        &h,
+        &plain,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["printf abc", "root@t:/# "],
+        "i271_no_newline plain terminal",
+    )
+    .expect("plain META");
+    assert_eq!(
+        bc22_reconstruct_rx_from_rows(&h.wal_all_rows(), "COM0", f1.wal_after_seq, f1.wal_through_seq),
+        raw_plain
+    );
 
+    let raw_nul = b"cat /proc/device-tree/model\r\nmodel\0root@t:/# ";
+    let (ev2_rx, resume2_tx) = bc22_daily_pause_on_decision(&h.rx, |snap| {
+        snap.ends_with("model\0root@t:/# ")
+    });
+    let ev_before_nul = h.rx.prompt_evidence_literal_for_test();
     let nul = h.submit_ok("cat /proc/device-tree/model");
     wait_tx(&h, b"cat /proc/device-tree/model\n");
-    h.inject_rx_processed(
-        b"cat /proc/device-tree/model\r\nmodel\0root@t:/# ",
-    );
+    bc22_assert_zero_decision_meta(&h, &nul, "i271_no_newline nul before-rx running");
+    h.inject_rx_reader_processed(raw_nul);
+    let (matched2, _) = ev2_rx.recv_timeout(Duration::from_secs(5)).expect("nul snapshot");
+    assert!(matched2);
+    bc22_assert_zero_decision_meta(&h, &nul, "i271_no_newline nul pre-commit");
+    resume2_tx.send(()).expect("release nul");
     let nul_result = h.wait_done(&nul);
-    assert_eq!(nul_result["stdout"], PyValue::from("model\0"));
-    assert_eq!(nul_result["partial"], PyValue::Bool(false));
+    expected_mirror.extend_from_slice(b"cat /proc/device-tree/model\ncat /proc/device-tree/model\r\nmodel\\x00root@t:/# ");
+    assert_eq!(h.wal_mirror_bytes(), expected_mirror, "026.06 第二筆命令後 mirror");
+    let nul_expected_026 = bc22_daily_expected(
+        "done",
+        "model\0",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &nul,
+        &nul_result,
+        ev_before_nul.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["cat /proc/device-tree/model", "root@t:/# ", "\\u0000"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&nul_expected_026),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf abc\ncat /proc/device-tree/model\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(nul_expected_026.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
+    let f2 = bc22_assert_cmd_decision_meta(
+        &h,
+        &nul,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["cat /proc/device-tree/model", "root@t:/# ", "\\u0000"],
+        "i271_no_newline nul terminal",
+    )
+    .expect("nul META");
+    assert_eq!(
+        bc22_reconstruct_rx_from_rows(&h.wal_all_rows(), "COM0", f2.wal_after_seq, f2.wal_through_seq),
+        raw_nul
+    );
+    assert_eq!(bc22_decision_meta_records_for_cmd(&h, &plain).len(), 1);
+    assert_eq!(bc22_decision_meta_records_for_cmd(&h, &nul).len(), 1);
 }
 
 #[test]
@@ -9004,9 +16337,11 @@ fn i294_trimmed_no_echo_completion_is_partial() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
     let id = h.submit_ok("printf TRIM");
     wait_tx(&h, b"printf TRIM\n");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_trimmed_no_echo before-rx running");
 
     let filler = "x".repeat(131_200);
-    h.inject_rx_processed(format!("{filler}TAIL\r\nroot@t:/# ").as_bytes());
+    let raw = format!("{filler}TAIL\r\nroot@t:/# ");
+    h.inject_rx_processed(raw.as_bytes());
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["partial"], PyValue::Bool(true));
@@ -9015,6 +16350,18 @@ fn i294_trimmed_no_echo_completion_is_partial() {
             .as_str()
             .is_some_and(|stdout| stdout.ends_with("TAIL")),
         "修剪後仍須保留 snapshot 內的可用輸出：{result:?}"
+    );
+    let fields = bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal(&["rx_trimmed"], true)),
+        &["printf TRIM", "TAIL", "root@t:/# "],
+        "i294_trimmed_no_echo terminal",
+    )
+    .expect("trimmed no-echo META");
+    assert_eq!(
+        bc22_reconstruct_rx_from_rows(&h.wal_all_rows(), "COM0", fields.wal_after_seq, fields.wal_through_seq),
+        raw.as_bytes()
     );
 }
 
@@ -9034,6 +16381,13 @@ fn i271_unknown_prompt_keeps_output_partial() {
     let evidence_before = h.rx.prompt_evidence_literal_for_test();
     h.inject_rx_processed(b"printf UNKNOWN\r\nUNKNOWNroot@new:/# ");
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(&["prompt_changed"], true, false)),
+        &["printf UNKNOWN", "UNKNOWNroot@new:/# "],
+        "i271_unknown_prompt terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -9062,11 +16416,13 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
     h.inject_rx_processed(b"# ");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i271_short_prompt inline running");
     advance_until(&h, Duration::from_millis(200), "short prompt ambiguity", |h| {
         is_done(h, &id)
     });
 
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i271_short_prompt inline terminal");
     assert_eq!(result["status"], PyValue::from("error"));
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"));
     assert_eq!(result["partial"], PyValue::Bool(true));
@@ -9086,6 +16442,17 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     wait_tx(&h, b"printf ok\n");
     h.inject_rx_processed(b"printf ok\r\nok\r\n# ");
     let result = h.wait_done(&line_prompt);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &line_prompt,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+        &["printf ok", "ok", "# "],
+        "i271_short_prompt line_prompt terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("ok"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9099,10 +16466,18 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
         wait_tx(&h, b"printf candidate\n");
         h.inject_rx_processed(b"printf candidate\r\nabc");
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &id, &format!("i271_short_prompt broad running ({candidate_tail:?})"));
         // 設計 r2f2d4 §3.9 A 表（列 07、08）：符號 regex 的同行候選改為當筆完成、
         // 整個尾行保留在 stdout、partial=true；不再等到 PROMPT_TIMEOUT。
         h.inject_rx_processed(candidate_tail.as_bytes());
         let result = h.wait_done(&id);
+        bc22_assert_cmd_decision_meta(
+            &h,
+            &id,
+            Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], false, true)),
+            &[command, "abc", candidate_tail],
+            &format!("i271_short_prompt broad terminal ({candidate_tail:?})"),
+        );
         assert_eq!(
             result["status"],
             PyValue::from("done"),
@@ -9141,8 +16516,16 @@ fn i271_short_prompt_does_not_cut_inline_stdout() {
     wait_tx(&h, b"printf path\n");
     h.inject_rx_processed(b"printf path\r\n/ ");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i271_short_prompt path running");
     h.inject_rx_processed(b"# ");
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::regex_tail(&["symbol_suffix"], true, false)),
+        &["printf path", "/ # "],
+        "i271_short_prompt path terminal",
+    );
     assert_eq!(
         result["status"],
         PyValue::from("done"),
@@ -9191,6 +16574,17 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
     // 完成由 RX 觸發，不需要推進 FakeClock；在提交前把期限推過反而會讓合法完成被 deadline 規則丟棄。
     h.inject_rx_processed(b"printf before\r\nbefore root@t:/# ");
     let result = h.wait_done(&uncertain);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &uncertain,
+        Some(Bc22ExpectedMeta::regex_tail(
+            &["regex_only", "tx_boundary_echo_assumed"],
+            true,
+            false,
+        )),
+        &["printf before", "before root@t:/# "],
+        "i271_clear_invalidates before terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
@@ -9209,6 +16603,13 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
         b"root@t:/# printf after\r\nafter\r\nroot@t:/# ",
     );
     let result = h.wait_done(&relearn);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &relearn,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+        &["root@t:/# ", "printf after"],
+        "i271_clear_invalidates relearn terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("after"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9218,6 +16619,7 @@ fn i271_clear_invalidates_prompt_evidence_until_clean_echo_prefix() {
 fn i294_human_prompt_before_agent_echo_does_not_complete() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-human");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
@@ -9231,20 +16633,43 @@ fn i294_human_prompt_before_agent_echo_does_not_complete() {
         PyValue::from("running"),
         "human 的舊 prompt 不得完成 agent 命令：{before_agent_echo:?}"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_human_prompt_before_agent_echo running");
 
     h.inject_rx_processed(b"echo AGENT\r\nAGENT\r\nroot@t:/# ");
     let rec = h.wait_done(&id);
-    assert_eq!(rec["status"], PyValue::from("done"));
-    assert_eq!(rec["stdout"], PyValue::from("AGENT"));
-    assert_eq!(rec["partial"], PyValue::Bool(false));
+    let expected_006_02 = bc22_daily_expected(
+        "done",
+        "AGENT",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &rec,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["root@t:/# ", "echo AGENT", "AGENT"],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_006_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\necho AGENT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_006_02.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     assert!(
         !h.wal_tx_payloads().iter().any(|payload| payload == b"\x03" || payload == b"\x04"),
         "完成判定不得送救援鍵"
-    );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo HUMAN\necho AGENT\n".to_vec(),
-        "只送原本的人類行與 agent 命令"
     );
 }
 
@@ -9285,9 +16710,17 @@ fn i294_unrelated_busybox_wrap_marker_does_not_join_plain_crlf_echo() {
         PyValue::from("running"),
         "無關的 BusyBox 標記不得拼接普通 CRLF；未完成 human TX 後的舊 prompt 也不能完成命令"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_unrelated_busybox_wrap running");
 
     h.inject_rx_processed(format!("{command}\r\nOK\r\nroot@t:/# ").as_bytes());
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command.as_str(), "OK", "root@t:/# "],
+        "i294_unrelated_busybox_wrap terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("OK"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9331,9 +16764,17 @@ fn i294_unrelated_readline_wrap_marker_does_not_join_plain_space_echo() {
         PyValue::from("running"),
         "無關的 readline 標記不得授權候選 echo 的普通空白；human 舊 prompt 也不能完成命令"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_unrelated_readline_wrap running");
 
     h.inject_rx_processed(format!("{command}\r\nOK\r\nroot@t:/# ").as_bytes());
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &[command.as_str(), "OK", "root@t:/# "],
+        "i294_unrelated_readline_wrap terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("OK"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9415,6 +16856,13 @@ fn i294_human_reply_arriving_inside_submit_does_not_poison_next_no_echo_command(
         rig.command_get(&id).get("status") != Some(&PyValue::from("running"))
     });
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["NO_ECHO", "root@t:/# "],
+        "i294_human_reply_arriving_inside_submit terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("NO_ECHO"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9448,6 +16896,7 @@ fn i294_incomplete_human_reply_still_makes_no_echo_command_partial() {
         PyValue::from("running"),
         "human 回應尚無 prompt 時，不可由無 echo agent prompt 降階完成"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_incomplete_human_reply running");
     let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
         snapshot.text.contains("AGENT") && snapshot.text.ends_with("root@t:/# ")
     });
@@ -9461,6 +16910,7 @@ fn i294_incomplete_human_reply_still_makes_no_echo_command_partial() {
         .send(())
         .expect("釋放已接受的 AGENT partial snapshot");
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_incomplete_human_reply terminal");
     assert_eq!(result["status"], PyValue::from("error"));
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"));
     assert_eq!(result["stdout"], PyValue::from("AGENT"));
@@ -9525,7 +16975,18 @@ fn bc22_daily_row_054_exact_outcomes() {
 
 #[test]
 fn i294_completion_snapshot_ignores_later_rx() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_completion_snapshot_ignores_later_rx_vector(false);
+    i294_completion_snapshot_ignores_later_rx_vector(true);
+}
+
+fn i294_completion_snapshot_ignores_later_rx_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+        else { ActorRig::new(SHELL_PROFILE) }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     let tx_count = h.wal_tx_payloads().len();
     let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -9540,12 +17001,24 @@ fn i294_completion_snapshot_ignores_later_rx() {
 
     let id = h.submit_ok("echo SNAPSHOT");
     wait_tx(&h, b"echo SNAPSHOT\n");
-    h.dev
-        .push_rx(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+    if production_quiet {
+        h.inject_rx_reader_processed(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待靜置採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    } else {
+        h.dev.push_rx(b"echo SNAPSHOT\r\nSNAPSHOT\r\nroot@t:/# ");
+    }
     let accepted = matched_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("evaluator 應接受原始 completion snapshot");
     assert!(accepted.text.ends_with("SNAPSHOT\r\nroot@t:/# "));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_completion_snapshot_ignores_later_rx pre-commit");
 
     h.inject_rx_reader_processed(b"\r\nLATE_RX");
     resume_tx
@@ -9553,6 +17026,13 @@ fn i294_completion_snapshot_ignores_later_rx() {
         .expect("completion snapshot waiter 應仍在暫停");
 
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["echo SNAPSHOT", "SNAPSHOT", "root@t:/# "],
+        "i294_completion_snapshot_ignores_later_rx terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("SNAPSHOT"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -9565,7 +17045,18 @@ fn i294_completion_snapshot_ignores_later_rx() {
 
 #[test]
 fn i294_r8_completion_decided_before_deadline_remains_done() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_r8_completion_decided_before_deadline_vector(false);
+    i294_r8_completion_decided_before_deadline_vector(true);
+}
+
+fn i294_r8_completion_decided_before_deadline_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+        else { ActorRig::new(SHELL_PROFILE) }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let (matched_tx, matched_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -9578,29 +17069,68 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
             .expect("test releases pre-deadline completion decision");
     })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("echo PRE_DEADLINE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo PRE_DEADLINE\n");
     h.inject_rx_reader_processed(b"echo PRE_DEADLINE\r\nPRE_DEADLINE\r\nroot@t:/# ");
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    }
     let accepted = matched_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("evaluator 已在 deadline 前判定完成");
     assert!(accepted.text.ends_with("PRE_DEADLINE\r\nroot@t:/# "));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r8_completion_decided_before_deadline pre-commit");
     assert!(h.clock.mono_ns() < 200_000_000, "FakeClock 仍在 deadline 前");
     h.advance(Duration::from_millis(201));
     resume_tx.send(()).expect("釋放 pre-deadline completion barrier");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("PRE_DEADLINE"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo PRE_DEADLINE\n".to_vec());
+    let expected_058_02 = bc22_daily_expected(
+        "done",
+        "PRE_DEADLINE",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo PRE_DEADLINE", "PRE_DEADLINE", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_058_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo PRE_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_058_02.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (deadline_tx, deadline_rx) = crossbeam_channel::bounded(1);
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
@@ -9623,28 +17153,42 @@ fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
     deadline_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("waiter must reach the configured deadline before late RX");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_late_echo_and_prompt at deadline");
     h.inject_rx_reader_processed(b"echo LATE\r\nLATE\r\nroot@t:/# ");
     h.rx
         .record_human_tx_for_test(b"late human TX", &*h.clock);
     resume_tx.send(()).expect("deadline waiter remains paused");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "截止後、timeout 決策前才開始的 human submit 保守走 human timeout：{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(""), "截止後 RX 不回填 partial snapshot：{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo LATE\n".to_vec());
-    let recovered = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(recovered["ok"], PyValue::Bool(true), "{recovered:?}");
-    assert_eq!(
-        recovered["error_code"],
-        PyValue::from("PROMPT_TIMEOUT"),
-        "截止後、決策前開始的 submit 必須走 timeout partial：{recovered:?}"
+    let expected_059 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        Some("PROMPT_TIMEOUT"),
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_059),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo LATE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -9688,6 +17232,7 @@ fn i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait() {
         h.advance(Duration::from_secs(2));
     }
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r7_absolute_deadline terminal");
     assert_ne!(result["status"], PyValue::from("done"), "外層期限後的 echo 不得完成：{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
     assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
@@ -9710,6 +17255,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf NO_ECHO", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"printf NO_ECHO\n");
@@ -9720,15 +17266,40 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
     h.clock.advance(Duration::from_millis(500));
     h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*h.clock);
     h.clock.advance(Duration::from_millis(500));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r7_deadline_settlement_human running");
     resume_tx.send(()).expect("釋放 evaluator barrier");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf NO_ECHO\n".to_vec());
+    let expected_061_01 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_061_01),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -9743,6 +17314,7 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("echo DEADLINE_RX", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"echo DEADLINE_RX\n");
@@ -9754,36 +17326,44 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
     h.inject_rx_reader_processed(b"echo DEADLINE_RX\r\nDEADLINE_RX\r\nroot@t:/# ");
     h.clock.advance(Duration::from_millis(501));
     h.inject_rx_reader_processed(&vec![b'z'; 140_000]);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r7_deadline_settlement_rx running");
     resume_tx.send(()).expect("釋放 evaluator barrier");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "期限後不得事後採用 RX 完成判定；只有 Ctrl-C 找回 prompt 才回成功：{result:?}");
     let baseline_stdout = format!(
         "{}^C",
         "z".repeat(sw_core::resources::RX_WINDOW_MAX_CHARS - b"^C\r\nroot@t:/# ".len())
     );
-    assert_eq!(
-        result["stdout"],
-        PyValue::from(baseline_stdout),
-        "無 human TX 時 timeout stdout 必須採用完整 recovery 結果，與 9af187ca 基線相同：{result:?}"
-    );
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "無 human TX 時保留基線救援：{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo DEADLINE_RX\n\x03".to_vec(),
-        "期限內尚未判定完成且無 human TX 時維持基線 Ctrl-C 救援"
-    );
-    let recovered = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(recovered["ok"], PyValue::Bool(true), "{recovered:?}");
-    assert_eq!(
-        recovered["error_code"],
-        PyValue::from("PROMPT_TIMEOUT_RECOVERED"),
-        "期限前 RX 不得事後改判正常完成：{recovered:?}"
+    let expected_061_02 = Bc22DailyExpected {
+        status: "done",
+        stdout: &baseline_stdout,
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_C"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x03",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_061_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo DEADLINE_RX\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -9806,6 +17386,7 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
             resume_rx.recv().expect("test releases first snapshot wait");
         })));
 
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("echo FIRST_WAIT", |request| request.timeout_s = 0.2);
         wait_tx(&h, b"echo FIRST_WAIT\n");
@@ -9831,26 +17412,79 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
         if human_state == "pending" {
             h.rx.set_tx_submit_pending_for_test(false);
         }
-        assert_eq!(result["partial"], PyValue::Bool(true), "state={human_state}, echo={echo_found}: {result:?}");
         if human_state == "none" {
-            assert_eq!(result["status"], PyValue::from("done"), "期限後只可由 recovery 找回 prompt：{result:?}");
-            assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-            assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-            assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo FIRST_WAIT\n\x03".to_vec());
-            let recovered = h.request(SessionRequest::ResultTail {
-                cmd_id: id,
-                from_chunk: 0,
-                limit: 10,
-            });
-            assert_eq!(recovered["ok"], PyValue::Bool(true), "{recovered:?}");
-            assert_eq!(recovered["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{recovered:?}");
+            let expected_stdout = if echo_found {
+                "FIRST_WAIT\nroot@t:/# ^C"
+            } else {
+                "partial output\nroot@t:/# ^C"
+            };
+            let expected_062_none = Bc22DailyExpected {
+                status: "done",
+                stdout: expected_stdout,
+                partial: true,
+                error_code: None,
+                recovery_action: Some("CTRL_C"),
+                result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+                evidence: Some("root@t:/# "),
+                matched: false,
+                rescue: b"\x03",
+                meta: None,
+            };
+            bc22_assert_exits(
+                &h,
+                &id,
+                &result,
+                evidence_before.as_deref(),
+                tx_count,
+                h.rx.watermark(),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_062_none),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo FIRST_WAIT\n"),
+                    rescue_tx: Bc22Claim::Exact(b"\x03"),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
         } else {
-            assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-            assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-            assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-            assert_eq!(result["stdout"], PyValue::from(if echo_found { "FIRST_WAIT" } else { "partial output" }), "{result:?}");
-            assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-            assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo FIRST_WAIT\n".to_vec());
+            let expected_stdout = if echo_found {
+                "FIRST_WAIT"
+            } else {
+                "partial output"
+            };
+            let expected_062_human = bc22_daily_expected(
+                "error",
+                expected_stdout,
+                true,
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                None,
+                Some("root@t:/# "),
+                false,
+                None,
+            );
+            bc22_assert_exits(
+                &h,
+                &id,
+                &result,
+                evidence_before.as_deref(),
+                tx_count,
+                h.rx.watermark(),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_062_human),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo FIRST_WAIT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
         }
     }
 }
@@ -9867,6 +17501,7 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
             resume_rx.recv().expect("test releases deadline settlement");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf NO_OUTPUT", |request| request.timeout_s = 0.2);
     let (checks, _) = h.rx.snapshot_wait_progress_for_test();
@@ -9889,23 +17524,40 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
     deadline_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("等待器已取得逾時 snapshot");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r8_timeout_after_deadline at deadline");
     resume_tx.send(()).expect("釋放逾時結算");
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf NO_OUTPUT\n\x03".to_vec());
-    let recovered = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(recovered["ok"], PyValue::Bool(true), "{recovered:?}");
-    assert_eq!(
-        recovered["error_code"],
-        PyValue::from("PROMPT_TIMEOUT_RECOVERED"),
-        "只有救援鍵找回 prompt 才回報基線 recovery code：{recovered:?}"
+    let expected_062_07 = Bc22DailyExpected {
+        status: "done",
+        stdout: "^C",
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_C"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x03",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_062_07),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf NO_OUTPUT\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -9922,6 +17574,7 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
                 resume_rx.recv().expect("test releases deadline settlement");
             })));
 
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let id = h.submit_with("printf HUMAN_PENDING", |request| request.timeout_s = 0.2);
         let (checks, _) = h.rx.snapshot_wait_progress_for_test();
@@ -9947,6 +17600,11 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
         deadline_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("deadline snapshot 已建立；第一輪在途、第二輪在截止後啟動");
+        bc22_assert_zero_decision_meta(
+            &h,
+            &id,
+            &format!("i294_r8_tx_submit_pending at deadline ({pending_before_deadline})"),
+        );
         if !pending_before_deadline {
             h.rx.set_tx_submit_pending_for_test(true);
         }
@@ -9954,15 +17612,35 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
 
         let result = h.wait_done(&id);
         h.rx.set_tx_submit_pending_for_test(false);
-        assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-        assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-        assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-        assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-        assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-        assert_eq!(
-            wal_tx_bytes_since(&h, tx_count),
-            b"printf HUMAN_PENDING\n".to_vec(),
-            "結算時有在途 human submit 必須抑制所有救援 TX；pending_before_deadline={pending_before_deadline}"
+        let expected_062_08 = bc22_daily_expected(
+            "error",
+            "",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &id,
+            &result,
+            evidence_before.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_062_08),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"printf HUMAN_PENDING\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
     }
 }
@@ -10004,6 +17682,7 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
         })));
 
     let command = "printf R9_SILENCE";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -10056,6 +17735,7 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
     first_timeout_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個靜默 chunk 已到期；operation deadline 仍在 90 秒後");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r9_run_silence_timeout chunk1");
     assert!(h.clock.mono_ns() < 120_000_000_000);
 
     let (second_wait_tx, second_wait_rx) = crossbeam_channel::bounded(1);
@@ -10111,19 +17791,41 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
     if pending_submit {
         h.rx.set_tx_submit_pending_for_test(false);
     }
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
     let expected_stdout = if echo_found {
         "printf R9_SILENCE\npartial output"
     } else {
         "partial output\n"
     };
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf R9_SILENCE\n");
+    let expected_063 = bc22_daily_expected(
+        "error",
+        expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_063),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_SILENCE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -10311,6 +18013,7 @@ fn i294_r10_run_silence_submit_race(
                 && (!echo_found || snapshot.text.contains(&matched_command))
         });
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -10376,18 +18079,37 @@ fn i294_r10_run_silence_submit_race(
     } else {
         "partial output\n"
     };
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
     let mut expected_tx = format!("{command}\n").into_bytes();
     expected_tx.extend_from_slice(b"echo HUMAN\n");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        expected_tx,
-        "human 交錯 timeout 必須是零救援 TX；point={point:?}, echo_found={echo_found}"
+    let expected_067 = bc22_daily_expected(
+        "error",
+        expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_067),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(&expected_tx),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -10477,6 +18199,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
                 .expect("釋放 timeout rescue decision barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| {
         request.timeout_s = 30.0;
@@ -10503,6 +18226,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
     decision_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("無 human timeout 已完成救援決策，第一鍵尚未送出");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r10_no_human_decision at decision");
 
     let gate_available_at_decision = h.rx.timeout_rescue_gate_available_for_test();
     let submit_count_before = h.rx.human_submit_start_count_for_test();
@@ -10598,20 +18322,6 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
         "timeout 讀取完成且無 human 後，第一個救援鍵必須先進 writer queue"
     );
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("partial output\n^C"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    assert_eq!(
-        h.request(SessionRequest::ResultTail {
-            cmd_id: id.clone(),
-            from_chunk: 0,
-            limit: 10,
-        })["error_code"],
-        PyValue::from("PROMPT_TIMEOUT_RECOVERED"),
-        "result tail 記錄救援原因；command.get.error_code 維持 null"
-    );
     assert!(
         !gate_available_at_decision,
         "timeout 無 human 判定至第一救援鍵入列期間必須持有同一 human submit gate"
@@ -10621,15 +18331,45 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
         submit_count_before,
         "decision 與第一救援鍵互斥期間，新 human submit 尚未開始"
     );
-    let mut expected_tx = format!("{command}\n").into_bytes();
-    expected_tx.extend_from_slice(b"\x03echo HUMAN\n");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), expected_tx);
+    let command_tx = format!("{command}\n");
+    let expected_068 = Bc22DailyExpected {
+        status: "done",
+        stdout: "partial output\n^C",
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_C"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x03echo HUMAN\n",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_068),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03echo HUMAN\n"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_submit() {
     let profile = shell_profile_with_two_recovery_keys().replace("[CTRL_C, CTRL_D]", "[]");
     let h = ActorRig::new_with_hub(&profile).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"cat\n");
@@ -10638,6 +18378,7 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
     assert!(evaluated.is_empty(), "cat command 的空 timeout snapshot: {evaluated:?}");
     i294_r10_advance_clock(&h, Duration::from_secs(2));
     let result = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r20_empty_recovery terminal");
     assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
     assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
@@ -10677,6 +18418,37 @@ fn i294_r20_empty_recovery_releases_timeout_rescue_guard_and_allows_later_human_
         command_and_recovery_tx,
         b"cat\n",
         "空 timeout_recovery_keys 必須走 recovery 且不得送救援鍵"
+    );
+    let expected_075_01 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&command_and_recovery_tx),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        &id,
+        Some(&result),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_075_01),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     let reprobe_tx = tx_since
         .iter()
@@ -10741,6 +18513,7 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
     let h = ActorRig::new(&profile).ready();
     h.dev.on_tx_reply(b"\x04", b"\r\nroot@t:/# ");
     let tx_start = h.dev.tx_len();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
     wait_tx(&h, b"cat\n");
@@ -10762,6 +18535,7 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
         "設定順序的第一鍵必須是 CTRL_D，且 writer 尚在此鍵的 report 等待中"
     );
     assert!(!is_done(&h, &id), "第一鍵 writer 尚未回報，OpRunner 不得已收尾");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r20_non_ctrl_c running");
     // OpRunner 在入列後才釋放 guard，writer 可能先一步卡在 BlockForever；以有界等待觀察釋放。
     // writer 在整段等待期間都卡住（report 未返回），所以仍證明「report 返回前就釋放」。
     wait_until("CTRL_D 入列後、writer report 尚未返回時就必須釋放 rescue guard", || {
@@ -10819,25 +18593,36 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
     ));
     human_submit.join().expect("human submit worker 正常結束");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(""), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_D"), "{result:?}");
-    let result_tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id.clone(),
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(
-        result_tail["error_code"],
-        PyValue::from("PROMPT_TIMEOUT_RECOVERED"),
-        "CTRL_D recovery 只由 result tail 表示"
-    );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"cat\n\x04echo AFTER_FIRST_KEY\n",
-        "非 CTRL_C 首鍵後 human bytes 緊接入列，不得多送 CTRL_C"
+    let expected_075_02 = Bc22DailyExpected {
+        status: "done",
+        stdout: "",
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_D"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x04echo AFTER_FIRST_KEY\n",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_075_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat\n"),
+            rescue_tx: Bc22Claim::Exact(b"\x04echo AFTER_FIRST_KEY\n"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -10943,6 +18728,7 @@ impl Drop for I294R15ReleaseWriterOnDrop {
 #[test]
 fn i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let console = h.attach_pty_console("i294-r15-pump-full");
     let tx_count = h.wal_tx_payloads().len();
     h.dev.script_write(vec![FakeWriteStep::BlockForever]);
@@ -10992,13 +18778,25 @@ fn i294_r15_pump_yields_timeout_decision_while_writer_queue_is_full() {
         .recv_timeout(Duration::from_secs(5))
         .expect("writer blocker 已收斂");
     h.wait_for("pump job 在容量恢復後送出", |rig| wal_tx_has(rig, b"P"));
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count)
-            .iter()
-            .filter(|byte| **byte == 3 || **byte == 4)
-            .count(),
-        0,
-        "滿載 pump 案例不得送出救援鍵"
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("074.01 無 agent command RPC，直接斷言 timeout human tuple"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"P"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
     );
 }
 
@@ -11020,6 +18818,7 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
             .send(())
             .expect("timeout 已完成四項訊號讀取");
     })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| match timeout_entry {
         I294R11TimeoutEntry::Silence => {
@@ -11081,14 +18880,36 @@ fn i294_r15_human_line_full_queue_case(timeout_entry: I294R11TimeoutEntry) {
         .recv_timeout(Duration::from_secs(5))
         .expect("writer 尚未釋放時 timeout 已讀完四項訊號");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        format!("{command}\n").as_bytes(),
-        "timeout 讀取完成至 writer 釋放前沒有救援 TX"
+    let command_tx = format!("{command}\n");
+    let expected_074 = bc22_daily_expected(
+        "error",
+        "printf R15_HUMAN_LINE\npartial output",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_074),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
     assert_eq!(h.rx.human_in_flight_for_test(), 1, "HumanLine 仍在容量等待中");
 
@@ -11189,6 +19010,7 @@ fn i294_r11_run_timeout_case(
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let command = "printf R11_HUMAN";
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let writes_before = h.dev.write_calls();
     let mut steps = vec![FakeWriteStep::BlockForever, FakeWriteStep::Accept(usize::MAX)];
@@ -11418,15 +19240,43 @@ fn i294_r11_run_timeout_case(
     } else {
         "partial output\n".to_string()
     };
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-
     let tx_bytes = wal_tx_bytes_since(&h, tx_count);
     assert!(!tx_bytes.contains(&0x03) && !tx_bytes.contains(&0x04), "timeout human route has zero rescue TX: {tx_bytes:?}");
+    let expected_069 = bc22_daily_expected(
+        "error",
+        &expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&tx_bytes),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        &id,
+        Some(&result),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_069),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(match human_state {
+                I294R11HumanState::FenceRejectedBeforeReport => b"\nprintf R11_HUMAN\n",
+                I294R11HumanState::QueuedAtDecision => b"\nprintf R11_HUMAN\n\necho HUMAN\n",
+                I294R11HumanState::RegisteredBeforeDecision => b"\nprintf R11_HUMAN\necho HUMAN\n",
+            }),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn i294_r11_run_matrix(human_state: I294R11HumanState) {
@@ -11473,6 +19323,7 @@ fn i294_r12_run_pump_timeout_case(
     echo_found: bool,
 ) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     settle_auto_replies_before_tx_report(&h);
     let (pump_paused_tx, pump_paused_rx) = crossbeam_channel::bounded(1);
@@ -11575,19 +19426,40 @@ fn i294_r12_run_pump_timeout_case(
     } else {
         "partial output\n".to_string()
     };
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(expected_stdout), "{result:?}");
+    let command_tx = format!("{command}\n");
+    let expected_070 = bc22_daily_expected(
+        "error",
+        &expected_stdout,
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_070),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     assert_eq!(
         in_flight_at_pause, 1,
         "actor lane 已產生 HumanTx effect 且 job 位於 pump channel／pump local 時，guard 必須已可見"
-    );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        format!("{command}\n").as_bytes(),
-        "human job 在途時 timeout 不可送救援 TX"
     );
 
     let (replay_effect_tx, replay_effect_rx) = crossbeam_channel::bounded(1);
@@ -11646,6 +19518,8 @@ fn i294_r12_human_job_guarded_after_pump_take_suppresses_rescue() {
 #[test]
 fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r14-actor-barrier");
     let starts_before = h.rx.human_submit_start_count_for_test();
     let (dispatch_entered_tx, dispatch_entered_rx) = crossbeam_channel::bounded(1);
@@ -11699,6 +19573,26 @@ fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
         starts_before + 1,
         "writer enqueue 成功後才記錄 submit 起點"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("071.01 無 agent command RPC，僅驗證 HumanTx guard 建立"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
@@ -11708,6 +19602,7 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
     let command = "printf R14_NO_HUMAN";
     h.dev
         .on_tx_reply(format!("{command}\n").as_bytes(), b"partial output\r\n");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let starts_before = h.rx.human_submit_start_count_for_test();
     let (wait_started_tx, wait_started_rx) = crossbeam_channel::bounded(1);
@@ -11768,6 +19663,7 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
         .expect("timeout 已嘗試進入線性化判讀");
     assert!(read_rx.try_recv().is_err(), "dispatch 未結束前不得讀取 timeout 訊號");
     assert!(!is_done(&h, &id), "dispatch 屏障期間 command 尚未完成");
+    bc22_assert_zero_decision_meta(&h, &id, "i294_r13_transition_to_effect_barrier running");
     assert_eq!(h.rx.human_in_flight_for_test(), 0, "無 HumanTx 的 dispatch 不改變在途數");
     assert_eq!(h.rx.human_submit_start_count_for_test(), starts_before);
     assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n").as_bytes());
@@ -11780,18 +19676,38 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
         .expect("dispatch 完成後 timeout 讀取四項訊號");
     assert_eq!(h.rx.human_in_flight_for_test(), 0);
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("partial output\n^C"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id.clone(),
-        from_chunk: 0,
-        limit: 10,
-    });
-    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT_RECOVERED"), "{tail:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n\x03").as_bytes());
+    let command_tx = format!("{command}\n");
+    let expected_071_02 = Bc22DailyExpected {
+        status: "done",
+        stdout: "partial output\n^C",
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_C"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x03",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_071_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 fn i294_r13_wait_without_actor_rpc(
@@ -11827,6 +19743,7 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
     {
         for echo_found in [true, false] {
             let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let command = "printf R14_EFFECT";
             let response = if echo_found {
                 format!("{command}\r\npartial output\r\n")
@@ -11874,14 +19791,16 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                         .send(())
                         .expect("獨立 OpRunner 已開始 command completion wait");
                 })));
+            let op_wfs = FakeWalFs::new();
             let op_wal = Arc::new(WalWriter::open(
                 WalConfig {
                     dir: PathBuf::from(format!("/fake/i294-r13-op-{case_index}-{echo_found}")),
                     rotate_bytes: 67_108_864,
                 },
-                FakeWalFs::new(),
+                op_wfs.clone(),
                 h.clock.clone(),
             ));
+            let op_wal_ref = Arc::clone(&op_wal);
             let (op_tx, op_rx) = crossbeam_channel::bounded(1);
             let runner = OpRunner::spawn(OpCtx {
                 com: "COM0".into(),
@@ -11900,6 +19819,7 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                 registry: CommandRegistry::new(),
             });
             let cmd_id = format!("i294-r13-direct-{case_index}-{echo_found}");
+            let cmd_id_check = cmd_id.clone();
             let mut request = agent_submit(command);
             match timeout_entry {
                 I294R12TimeoutEntry::Silence => {
@@ -12017,6 +19937,59 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                         "partial output\n".to_string()
                     };
                     assert_eq!(stdout, expected_stdout);
+                    let op_rows: Vec<PyDict> = String::from_utf8_lossy(
+                        &op_wfs.contents(&op_wal_ref.wal_path()).unwrap_or_default(),
+                    )
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| match sw_proto::pyjson::loads(l).expect("op_wal 行應為合法 JSON") {
+                        PyValue::Dict(d) => d,
+                        other => panic!("op_wal 行應為 object，實際 {other:?}"),
+                    })
+                    .collect();
+                    bc22_assert_zero_decision_meta_in_rows(
+                        &op_rows,
+                        &cmd_id_check,
+                        &format!("i294_r13_actor_effect_barrier terminal ({case_index}, echo={echo_found})"),
+                    );
+                    let mut synthetic_result = PyDict::new();
+                    synthetic_result.insert("status", PyValue::from("error"));
+                    synthetic_result.insert("stdout", PyValue::from(stdout.as_str()));
+                    synthetic_result.insert("partial", PyValue::Bool(true));
+                    synthetic_result.insert("error_code", PyValue::from("PROMPT_TIMEOUT"));
+                    synthetic_result.insert("recovery_action", PyValue::from("NONE"));
+                    let command_tx = format!("{command}\n");
+                    let expected_071_effect = bc22_daily_expected(
+                        "error",
+                        &expected_stdout,
+                        true,
+                        Some("PROMPT_TIMEOUT"),
+                        Some("NONE"),
+                        None,
+                        Some("root@t:/# "),
+                        false,
+                        None,
+                    );
+                    bc22_assert_rows_exits(
+                        Some(&op_rows),
+                        Some(&wal_tx_bytes_since(&h, tx_count)),
+                        Some(evidence_before.as_deref()),
+                        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+                        Some(&state_of(&h)),
+                        &cmd_id_check,
+                        Some(&synthetic_result),
+                        &[],
+                        Bc22Expect {
+                            result: Bc22Claim::Exact(&expected_071_effect),
+                            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                            rescue_tx: Bc22Claim::Exact(b""),
+                            session: Bc22Claim::Exact("READY"),
+                            meta: Bc22Claim::Exact(None),
+                            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                        },
+                    );
                 } else {
                     panic!("實際 Effect::HumanTx guard 下應回 CompletionUncertain");
                 }
@@ -12059,6 +20032,7 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_started_tx.send(()).expect("completion waiter 已開始");
         })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
     wait_tx(&h, format!("{command}\n").as_bytes());
@@ -12129,12 +20103,38 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
         .recv_timeout(Duration::from_secs(5))
         .expect("決策只等候一次進行中的 dispatch 後完成讀取");
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("partial output\n^C"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::Null, "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("CTRL_C"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), format!("{command}\n\x03").as_bytes());
+    let command_tx = format!("{command}\n");
+    let expected_072 = Bc22DailyExpected {
+        status: "done",
+        stdout: "partial output\n^C",
+        partial: true,
+        error_code: None,
+        recovery_action: Some("CTRL_C"),
+        result_tail_error: Some("PROMPT_TIMEOUT_RECOVERED"),
+        evidence: Some("root@t:/# "),
+        matched: false,
+        rescue: b"\x03",
+        meta: None,
+    };
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_072),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+            rescue_tx: Bc22Claim::Exact(b"\x03"),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 
     let (decision_waits, actor_waits) = h.rx.actor_dispatch_gate_waits_for_test();
     assert!(decision_waits <= 1, "decision 最多等候一次 dispatch：{decision_waits}");
@@ -12187,16 +20187,19 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-r14-self-test");
     h.dev.clear_replies();
+    let probe_tx_count = h.wal_tx_payloads().len();
     let self_test = h.request_async(SessionRequest::SelfTest {
         timeout_s: 0.5,
         strict_human_lock: false,
     });
     h.wait_for("self-test probe TX", |rig| {
-        rig.wal_tx_payloads().iter().any(|payload| {
+        rig.wal_tx_payloads().iter().skip(probe_tx_count).any(|payload| {
             String::from_utf8_lossy(payload).contains("__READY__")
         })
     });
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let previous = h.actor_probe().data_items();
     console.push_input(b"Q");
     i294_r14_wait_for_actor_data(&h, previous, "self-test suspend 期間的 human 輸入");
@@ -12206,6 +20209,29 @@ fn i294_r14_actor_guards_self_test_op_finished_human_replay() {
         .expect("self-test probe 應經 OpFinished 收尾");
     h.wait_for("OpFinished 回放的 human byte", |rig| wal_tx_has(rig, b"Q"));
     assert!(wal_tx_has(&h, b"Q"), "self-test 收尾應恰好送出緩衝的 human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("073.01 無 agent command RPC，OpFinished 回放 human TX=Q"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Q"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 fn i294_r14_open_agent_lease_with_deferred_human(
@@ -12232,6 +20258,8 @@ fn i294_r14_buffer_human_until_actor_accepts(h: &ActorRig, console: &sw_pal::fak
 #[test]
 fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = i294_r14_open_agent_lease_with_deferred_human(&h, "i294-r14-open");
     i294_r14_buffer_human_until_actor_accepts(&h, &console);
     h.clock.advance(Duration::from_millis(900));
@@ -12251,11 +20279,36 @@ fn i294_r14_actor_guards_interactive_open_lazy_lease_replay() {
     let _reply = refresh.recv_timeout(Duration::from_secs(5));
     h.wait_for("InteractiveOpen 惰性刷新回放的 human byte", |rig| wal_tx_has(rig, b"Q"));
     assert!(wal_tx_has(&h, b"Q"), "InteractiveOpen refresh 應送出 deferred human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("073.02 無 agent command RPC，InteractiveOpen lazy refresh 回放 human TX=Q"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Q"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
 fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r14-submit");
     let opened = h.request(SessionRequest::InteractiveOpen {
         owner: "agent:i294-r14-submit".into(),
@@ -12268,6 +20321,9 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
     h.clock.advance(Duration::from_millis(900));
 
     h.dev.on_tx_reply(b"echo R14_SUBMIT\n", b"echo R14_SUBMIT\r\nR14_SUBMIT\r\nroot@t:/# ");
+    let (evaluated_rx, resume_evaluation_tx) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("R14_SUBMIT") && snapshot.text.ends_with("root@t:/# ")
+    });
     let pause = h.pause_before_event("Request");
     let response = h.request_async(SessionRequest::Submit(agent_submit("echo R14_SUBMIT")));
     pause
@@ -12276,11 +20332,44 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
         .expect("一般 Submit 已取出；停在 transition 前");
     h.clock.advance(Duration::from_millis(600));
     pause.resume.send(()).expect("釋放 Submit transition");
-    let _reply = response.recv_timeout(Duration::from_secs(5));
+    let reply = response.recv_timeout(Duration::from_secs(5)).expect("Submit 回應");
     h.wait_for("Submit execute-time lease refresh 回放的 human byte", |rig| {
         wal_tx_has(rig, b"Q")
     });
     assert!(wal_tx_has(&h, b"Q"), "一般 Submit refresh 應送出 deferred human byte");
+    h.wait_for("human 回放的 writer report 已收斂", |rig| {
+        rig.rx.human_in_flight_for_test() == 0
+    });
+    wait_tx(&h, b"echo R14_SUBMIT\n");
+    evaluated_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("agent 命令回應已通過 evaluator，尚未提交決策");
+    if let Ok(dict) = &reply {
+        if let Some(cmd_id) = dict.get("cmd_id").and_then(PyValue::as_str) {
+            bc22_assert_zero_decision_meta(&h, cmd_id, "i294_r14_actor_guards_submit_execute_time_lease_replay");
+        }
+    }
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("073.03 Submit execute-time lease refresh 回放 human TX=Q"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"Qecho R14_SUBMIT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
+    resume_evaluation_tx.send(()).expect("釋放 agent 命令 evaluator");
 }
 
 fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
@@ -12293,6 +20382,7 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
                 .send(())
                 .expect("completion waiter 已建立 operation deadline");
         })));
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf R9_DEADLINE", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"printf R9_DEADLINE\n");
@@ -12340,12 +20430,36 @@ fn i294_r9_run_deadline_timeout_full_echo_with_human(pending_submit: bool) {
     if pending_submit {
         h.rx.set_tx_submit_pending_for_test(false);
     }
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("printf R9_DEADLINE\npartial output"), "{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf R9_DEADLINE\n");
+    let expected_064 = bc22_daily_expected(
+        "error",
+        "printf R9_DEADLINE\npartial output",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_064),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_DEADLINE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -12379,6 +20493,7 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
                 .expect("釋放成功判定線性化 barrier");
         })));
 
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let initial_rx = h.rx.total_bytes();
     let id = h.submit_with("printf R9_STALE", |request| request.timeout_s = 0.2);
@@ -12402,6 +20517,7 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
         .recv_timeout(Duration::from_secs(5))
         .expect("舊 snapshot 已由無 echo 相容路徑判定 Complete");
     assert_eq!(stale.text, "root@t:/# ");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r9_assert_stale_no_echo pre-stale ({pending_submit})"));
 
     if pending_submit {
         h.rx.set_tx_submit_pending_for_test(true);
@@ -12418,13 +20534,36 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
     if pending_submit {
         h.rx.set_tx_submit_pending_for_test(false);
     }
-    assert_eq!(result["status"], PyValue::from("error"), "{result:?}");
-    assert_eq!(result["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(true), "{result:?}");
-    assert_eq!(result["recovery_action"], PyValue::from("NONE"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from(""), "逾時 stdout 必須取自重新結算的 snapshot：{result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf R9_STALE\n");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
+    let expected_065 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_065),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf R9_STALE\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -12439,6 +20578,7 @@ fn i294_r9_stale_no_echo_completion_rechecked_after_pending_submit() {
 
 fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -12480,6 +20620,7 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
         .expect("R7 evaluator 應先接受本次 long prompt completion snapshot");
     assert!(accepted.text.contains("echo x"), "{accepted:?}");
     assert!(accepted.text.ends_with(&changed_prompt), "{accepted:?}");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r7_assert_long_prompt pre-commit (human={human_tx})"));
     h.advance(Duration::from_millis(200));
     resume_tx
         .send(())
@@ -12487,10 +20628,36 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
 
     let result = h.wait_done(&id);
     h.rx.set_snapshot_wait_match_hook_for_test(None);
-    assert_eq!(result["status"], PyValue::from("done"), "human_tx={human_tx}: {result:?}");
-    assert_eq!(result["stdout"], PyValue::from("x"), "human_tx={human_tx}: {result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "human_tx={human_tx}: {result:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo x\n".to_vec(), "不得額外 TX 或重送");
+    let expected_066 = bc22_daily_expected(
+        "done",
+        "x",
+        false,
+        None,
+        None,
+        None,
+        Some(&changed_prompt),
+        true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo x", changed_prompt.as_str()],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_066),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some(&changed_prompt)),
+            command_tx: Bc22Claim::Exact(b"echo x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_066.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -12505,27 +20672,88 @@ fn i294_r7_long_prompt_prefix_echo_completes_with_human_tx() {
 
 #[test]
 fn i294_completion_before_deadline_still_completes() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    i294_completion_before_deadline_vector(false);
+    i294_completion_before_deadline_vector(true);
+}
+
+fn i294_completion_before_deadline_vector(production_quiet: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(SHELL_PROFILE)
+    } else {
+        ActorRig::new(SHELL_PROFILE)
+    }.ready();
+    let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
+    if production_quiet {
+        h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
+    }
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let (checks, _) = h.rx.snapshot_wait_progress_for_test();
     let id = h.submit_with("echo ON_TIME", |request| request.timeout_s = 0.2);
     wait_tx(&h, b"echo ON_TIME\n");
-    assert!(h.rx.wait_for_snapshot_wait_progress_for_test(
-        checks,
-        h.rx.snapshot_len(),
-        Duration::from_secs(5),
-    ));
-    h.inject_rx_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    if !production_quiet {
+        assert!(h.rx.wait_for_snapshot_wait_progress_for_test(
+            checks,
+            h.rx.snapshot_len(),
+            Duration::from_secs(5),
+        ));
+    }
+    if production_quiet {
+        h.inject_rx_reader_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    } else {
+        h.inject_rx_processed(b"echo ON_TIME\r\nON_TIME\r\nroot@t:/# ");
+    }
+
+    if production_quiet {
+        let start = h.clock.mono_ns();
+        let q = 55_555_555;
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前靜置武裝"),
+            LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+        h.clock.advance(Duration::from_nanos(q));
+        h.send_control(ControlEvent::Tick);
+        assert_eq!(quiet_rx.recv_timeout(Duration::from_secs(5)).expect("等待期限前採用"),
+            LineQuietEvent::Committed { at_ns: start + q });
+    }
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(result["stdout"], PyValue::from("ON_TIME"), "{result:?}");
-    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
+    let expected_058_01 = bc22_daily_expected(
+        "done",
+        "ON_TIME",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo ON_TIME", "ON_TIME", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_058_01),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo ON_TIME\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_058_01.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-deferred-order");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
 
     // A 以 producer marker 收尾，不在 B 的命令邊界前留下 shell prompt；
@@ -12541,6 +20769,7 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
     h.inject_rx_reader_processed(b"echo FIRST\r\nFIRST\r\n");
     let first_result = h.wait_done(&first);
     assert_eq!(first_result["stdout"], PyValue::from("FIRST"));
+    bc22_assert_zero_decision_meta(&h, &first, "i294_deferred_human first completion_regex");
     wait_tx(&h, b"echo HUMAN\n");
 
     wait_tx(&h, b"echo SECOND\n");
@@ -12556,59 +20785,108 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
         PyValue::from("running"),
         "deferred human 的 prompt 在第二筆 command echo 前不得完成"
     );
+    bc22_assert_zero_decision_meta(&h, &second, "i294_deferred_human second running");
 
     h.inject_rx_processed(b"echo SECOND\r\nSECOND\r\nroot@t:/# ");
     let second_result = h.wait_done(&second);
-    assert_eq!(second_result["status"], PyValue::from("done"));
-    assert_eq!(second_result["stdout"], PyValue::from("SECOND"));
-    assert_eq!(second_result["partial"], PyValue::Bool(false));
-    assert_eq!(second_result["error_code"], PyValue::Null, "{second_result:?}");
-    assert_eq!(second_result["recovery_action"], PyValue::Null, "{second_result:?}");
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo FIRST\necho HUMAN\necho SECOND\n".to_vec(),
-        "deferred 回放與兩筆 agent 命令依既有仲裁送出，不增加 TX"
+    let expected_076 = bc22_daily_expected(
+        "done",
+        "SECOND",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &second,
+        &second_result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["echo SECOND", "SECOND", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_076),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo FIRST\necho HUMAN\necho SECOND\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_076.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
 #[test]
 fn i294_background_uses_command_echo_boundary() {
+    i294_background_uses_command_echo_boundary_vector(false);
+    i294_background_uses_command_echo_boundary_vector(true);
+}
+
+fn i294_background_uses_command_echo_boundary_vector(production_quiet: bool) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    if production_quiet {
+        h.rx.set_line_quiet_override_for_test(None);
+    }
     let console = h.attach_pty_console("i294-background-human");
     let tx_count = h.wal_tx_payloads().len();
+    let human_generation = h.rx.human_tx_state().generation;
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
-    h.inject_rx(b"echo HUMAN\r\nHUMAN\r\n");
+    h.wait_for("human TX observation 已提交且 writer 已回報", |rig| {
+        let state = rig.rx.human_tx_state();
+        state.generation > human_generation
+            && state.pending_human
+            && rig.rx.human_in_flight_for_test() == 0
+    });
+    h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
+    let pre_bg_watermark = h.rx.watermark();
+    h.wait_for("actor 已分派 pre-TX human RX watermark", |rig| {
+        rig.actor_probe()
+            .last_rx_dispatched()
+            .is_some_and(|dispatched| dispatched >= pre_bg_watermark)
+    });
 
+    let before = h.clock.mono_ns();
     let id = h.submit_with("echo BACKGROUND", |r| r.mode = "background".into());
     wait_tx(&h, b"echo BACKGROUND\n");
-    h.inject_rx(b"root@t:/# ");
+    h.inject_rx_processed(b"root@t:/# ");
     let before_echo = h.command_get(&id);
     assert_eq!(
         before_echo["status"],
         PyValue::from("running"),
         "背景命令同樣不得由命令前的 prompt 完成：{before_echo:?}"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_background_uses_command_echo running");
 
-    h.inject_rx(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"echo BACKGROUND\r\nBACKGROUND\r\nroot@t:/# ");
+    let rx_watermark = h.rx.watermark();
     let rec = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), before, "背景命令不得等待產品 Q");
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["root@t:/# ", "echo BACKGROUND", "BACKGROUND"],
+        "i294_background_uses_command_echo terminal",
+    );
     assert_eq!(rec["status"], PyValue::from("done"));
     assert_eq!(rec["execution_mode"], PyValue::from("background"));
     assert_eq!(rec["stdout"], PyValue::from("BACKGROUND"), "{rec:?}");
     assert_eq!(rec["partial"], PyValue::Bool(false), "{rec:?}");
     assert_eq!(rec["error_code"], PyValue::Null, "{rec:?}");
     assert_eq!(rec["recovery_action"], PyValue::Null, "{rec:?}");
-    let tail = h.request(SessionRequest::ResultTail {
-        cmd_id: id,
-        from_chunk: 0,
-        limit: 200,
-    });
-    assert_eq!(tail["status"], PyValue::from("active"));
-    let PyValue::List(chunks) = tail["chunks"].clone() else {
-        panic!("capture 應為 list")
-    };
-    let joined: String = chunks.iter().filter_map(PyValue::as_str).collect();
-    assert_eq!(joined, "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# ");
+    bc22_daily_assert_background_capture(
+        &h,
+        &id,
+        rx_watermark,
+        "root@t:/# echo BACKGROUND\nBACKGROUND\nroot@t:/# ",
+        "i294_background_uses_command_echo",
+    );
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
         b"echo HUMAN\necho BACKGROUND\n".to_vec(),
@@ -12619,23 +20897,49 @@ fn i294_background_uses_command_echo_boundary() {
 #[test]
 fn i294_no_echo_without_pending_human_tx_uses_tail_prompt() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("printf x", |r| r.timeout_s = 0.2);
     wait_tx(&h, b"printf x\n");
-    h.inject_rx(b"x\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"x\r\nroot@t:/# ");
 
     let rec = h.wait_done(&id);
-    assert_eq!(rec["status"], PyValue::from("done"));
-    assert_eq!(rec["stdout"], PyValue::from("x"));
-    assert_eq!(rec["partial"], PyValue::Bool(false));
-    assert_eq!(rec["error_code"], PyValue::Null, "{rec:?}");
-    assert_eq!(rec["recovery_action"], PyValue::Null, "{rec:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf x\n".to_vec());
+    let expected_078_01 = bc22_daily_expected(
+        "done",
+        "x",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &rec,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf x", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_078_01),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_078_01.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
 
@@ -12649,21 +20953,47 @@ fn i294_prompt_before_command_tx_is_outside_no_echo_window() {
         PyValue::from("running"),
         "command TX 前到達的舊 prompt 不得觸發無 echo 降階"
     );
+    bc22_assert_zero_decision_meta(&h, &id, "i294_prompt_before_command_tx running");
 
-    h.inject_rx(b"x\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"x\r\nroot@t:/# ");
     let rec = h.wait_done(&id);
-    assert_eq!(rec["status"], PyValue::from("done"));
-    assert_eq!(rec["stdout"], PyValue::from("x"));
-    assert_eq!(rec["partial"], PyValue::Bool(false));
-    assert_eq!(rec["error_code"], PyValue::Null, "{rec:?}");
-    assert_eq!(rec["recovery_action"], PyValue::Null, "{rec:?}");
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"printf x\n".to_vec());
+    let expected_078_02 = bc22_daily_expected(
+        "done",
+        "x",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &rec,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["printf x", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_078_02),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"printf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_078_02.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
 fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console("i294-no-echo-human");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
@@ -12680,8 +21010,9 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
     deadline_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
-    h.inject_rx(b"root@t:/# ");
+    h.inject_rx_reader_processed(b"root@t:/# ");
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_no_echo_with_pending_human running");
     let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
         snapshot.text.ends_with("root@t:/# ")
     });
@@ -12689,20 +21020,39 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
 
     h.advance(Duration::from_millis(200));
     let rec = h.wait_done(&id);
-    assert_eq!(rec["status"], PyValue::from("error"));
-    assert_eq!(rec["stdout"], PyValue::from(""), "{rec:?}");
-    assert_eq!(rec["error_code"], PyValue::from("PROMPT_TIMEOUT"));
-    assert_eq!(rec["partial"], PyValue::Bool(true));
-    assert_eq!(rec["recovery_action"], PyValue::from("NONE"));
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
+    let expected_079 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &rec,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_079),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo HUMAN\nprintf x\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     assert!(
         !h.wal_tx_payloads().iter().any(|payload| payload == b"\x03" || payload == b"\x04"),
         "歧義結算不得送救援鍵"
-    );
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo HUMAN\nprintf x\n".to_vec(),
-        "無 echo 歧義不額外送救援鍵或重送"
     );
 }
 
@@ -12726,7 +21076,7 @@ fn i294_raw_half_line_does_not_anchor_agent_echo() {
     deadline_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
-    h.inject_rx(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
     let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
         snapshot.text.contains("echo AGENT") && snapshot.text.ends_with("root@t:/# ")
     });
@@ -12734,6 +21084,7 @@ fn i294_raw_half_line_does_not_anchor_agent_echo() {
     h.advance(Duration::from_millis(200));
 
     let rec = h.wait_done(&id);
+    bc22_assert_zero_decision_meta(&h, &id, "i294_raw_half_line_does_not_anchor terminal");
     assert_eq!(rec["status"], PyValue::from("error"));
     assert_eq!(rec["error_code"], PyValue::from("PROMPT_TIMEOUT"));
     assert_eq!(rec["partial"], PyValue::Bool(true));
@@ -12769,7 +21120,7 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
     deadline_started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("推進假時鐘前 operation deadline 已建立");
-    h.inject_rx(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"root@t:/# echo AGENT\r\nAGENT\r\nroot@t:/# ");
     let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| {
         snapshot.text.contains("echo AGENT") && snapshot.text.ends_with("root@t:/# ")
     });
@@ -12777,11 +21128,19 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
     h.advance(Duration::from_millis(200));
     let first_result = h.wait_done(&first);
     assert_eq!(first_result["partial"], PyValue::Bool(true));
+    bc22_assert_zero_decision_meta(&h, &first, "i294_raw_half_line_does_not_poison first terminal");
 
     let second = h.submit_ok("echo NEXT");
     wait_tx(&h, b"echo NEXT\n");
-    h.inject_rx(b"echo NEXT\r\nNEXT\r\nroot@t:/# ");
+    h.inject_rx_reader_processed(b"echo NEXT\r\nNEXT\r\nroot@t:/# ");
     let second_result = h.wait_done(&second);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &second,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["echo NEXT", "NEXT", "root@t:/# "],
+        "i294_raw_half_line_does_not_poison second terminal",
+    );
     assert_eq!(second_result["status"], PyValue::from("done"));
     assert_eq!(second_result["stdout"], PyValue::from("NEXT"));
     assert_eq!(second_result["partial"], PyValue::Bool(false));
@@ -12790,6 +21149,7 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
 fn bc22_daily_row_053_exact_outcomes() {
     for include_next_echo in [false, true] {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let console = h.attach_pty_console("bc22-daily-raw-half-line");
         let tx_count = h.wal_tx_payloads().len();
         console.push_input(b"e");
@@ -12813,39 +21173,77 @@ fn bc22_daily_row_053_exact_outcomes() {
         });
         assert!(evaluated.contains("echo AGENT") && evaluated.ends_with("root@t:/# "));
         assert_eq!(h.command_get(&first)["status"], PyValue::from("running"));
+        bc22_assert_zero_decision_meta(&h, &first, &format!("row 053 first running (next={include_next_echo})"));
         h.advance(Duration::from_millis(200));
 
         let first_result = h.wait_done(&first);
-        assert_eq!(first_result["status"], PyValue::from("error"), "{first_result:?}");
-        assert_eq!(
-            first_result["stdout"],
-            PyValue::from("root@t:/# echo AGENT\nAGENT"),
-            "{first_result:?}"
+        let first_expected_053 = bc22_daily_expected(
+            "error",
+            "root@t:/# echo AGENT\nAGENT",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
         );
-        assert_eq!(first_result["partial"], PyValue::Bool(true), "{first_result:?}");
-        assert_eq!(
-            first_result["error_code"],
-            PyValue::from("PROMPT_TIMEOUT"),
-            "{first_result:?}"
+        bc22_assert_exits(
+            &h,
+            &first,
+            &first_result,
+            ev_before_first.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&first_expected_053),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo AGENT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
-        assert_eq!(first_result["recovery_action"], PyValue::from("NONE"), "{first_result:?}");
-        assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo AGENT\n");
-        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-        assert_eq!(state_of(&h), "READY");
 
         if include_next_echo {
+            let ev_before_second = h.rx.prompt_evidence_literal_for_test();
             let second = h.submit_ok("echo NEXT");
             wait_tx(&h, b"echo NEXT\n");
             h.inject_rx_reader_processed(b"echo NEXT\r\nNEXT\r\nroot@t:/# ");
             let second_result = h.wait_done(&second);
-            assert_eq!(second_result["status"], PyValue::from("done"), "{second_result:?}");
-            assert_eq!(second_result["stdout"], PyValue::from("NEXT"), "{second_result:?}");
-            assert_eq!(second_result["partial"], PyValue::Bool(false), "{second_result:?}");
-            assert_eq!(second_result["error_code"], PyValue::Null, "{second_result:?}");
-            assert_eq!(second_result["recovery_action"], PyValue::Null, "{second_result:?}");
-            assert_eq!(wal_tx_bytes_since(&h, tx_count), b"echo AGENT\necho NEXT\n");
-            assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some("root@t:/# "));
-            assert_eq!(state_of(&h), "READY");
+            let second_expected_053 = bc22_daily_expected(
+                "done",
+                "NEXT",
+                false,
+                None,
+                None,
+                None,
+                Some("root@t:/# "),
+                true,
+                Some(Bc22ExpectedMeta::exact_literal_proven()),
+            );
+            bc22_assert_exits(
+                &h,
+                &second,
+                &second_result,
+                ev_before_second.as_deref(),
+                tx_count,
+                h.rx.watermark(),
+                &["echo NEXT", "NEXT", "root@t:/# "],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&second_expected_053),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo AGENT\necho NEXT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(second_expected_053.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
         }
     }
 }
@@ -12870,6 +21268,7 @@ fn i294_fragmented_wrapped_echo_waits_for_complete_command() {
     // 若把折行前綴誤認為完整 echo，這個 prompt 會讓命令提早 done，下面 running 斷言會失敗。
     h.inject_rx_processed(incomplete.as_bytes());
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_fragmented_wrapped_echo incomplete running");
 
     let first = format!(
         "\r\nroot@t:/# {}\x1b[31m\r\r\n\x1b[0m",
@@ -12877,10 +21276,18 @@ fn i294_fragmented_wrapped_echo_waits_for_complete_command() {
     );
     h.inject_rx_processed(first.as_bytes());
     assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "i294_fragmented_wrapped_echo first running");
 
     let tail = format!("{}\r\nWRAPPED\r\nroot@t:/# ", &command[65..]);
     h.inject_rx_processed(tail.as_bytes());
     let rec = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["WRAPPED", "root@t:/# "],
+        "i294_fragmented_wrapped_echo terminal",
+    );
     assert_eq!(rec["status"], PyValue::from("done"));
     assert_eq!(rec["stdout"], PyValue::from("WRAPPED"));
     assert_eq!(rec["partial"], PyValue::Bool(false));
@@ -12943,6 +21350,13 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
     );
     h.advance(Duration::from_millis(200));
     let result = h.wait_done(&id);
+    bc22_assert_cmd_decision_meta(
+        &h,
+        &id,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+        &["OUT", "root@t:/# "],
+        "i294_busybox_wrap_after_command_space terminal",
+    );
     assert_eq!(result["status"], PyValue::from("done"));
     assert_eq!(result["stdout"], PyValue::from("OUT"));
     assert_eq!(result["partial"], PyValue::Bool(false));
@@ -12956,6 +21370,7 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
 #[test]
 fn i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let command = "cat /tmp/job";
     let id = h.submit_ok(command);
@@ -12966,13 +21381,35 @@ fn i294_documented_repeated_echo_compatibility_drops_command_equal_stdout_line()
     );
 
     let result = h.wait_done(&id);
-    assert_eq!(result["status"], PyValue::from("done"));
-    assert_eq!(result["stdout"], PyValue::from("next"));
-    assert_eq!(result["partial"], PyValue::Bool(false));
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"cat /tmp/job\n".to_vec(),
-        "文件化的重複 echo 相容處理不增加或重送 TX"
+    let expected_080_01 = bc22_daily_expected(
+        "done",
+        "next",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        Some(Bc22ExpectedMeta::exact_literal_proven()),
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &result,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["cat /tmp/job", "next", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_080_01),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"cat /tmp/job\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected_080_01.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -13508,13 +21945,24 @@ fn quiet_rechecked_before_each_recover_key() {
 
 #[test]
 fn completion_regex_meta_and_extraction() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    completion_regex_meta_and_extraction_vector(false);
+    completion_regex_meta_and_extraction_vector(true);
+}
+
+fn completion_regex_meta_and_extraction_vector(production_quiet: bool) {
+    let h = if production_quiet {
+        ActorRig::production_line_quiet(SHELL_PROFILE)
+    } else {
+        ActorRig::new(SHELL_PROFILE)
+    }.ready();
+    let before = h.clock.mono_ns();
     h.dev
         .on_tx_reply(b"runit\n", b"runit\r\nout\r\nRC=0\r\nroot@t:/# ");
     let id = h.submit_with("runit", |r| {
         r.completion_regex = Some("(?m)^RC=0\\r?$".into())
     });
     let rec = h.wait_done(&id);
+    assert_eq!(h.clock.mono_ns(), before, "明示 completion regex 不應等待 Q");
     assert_eq!(rec["status"], PyValue::from("done"));
     // 保留完成標記、裁掉其後 prompt。
     assert_eq!(rec["stdout"], PyValue::from("out\nRC=0"));
@@ -13740,20 +22188,70 @@ fn i294_producer_stdout_matches_base_9af187ca_oracle() {
             producer_oracle_9af187ca(&raw, &command, &prompt, completion),
             "producer output differs from 9af187ca for command={command:?}, raw={raw:?}"
         );
+        bc22_assert_rows_exits(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "",
+            None,
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::NotClaimed(
+                    "080.02.01..40 純 producer 單元向量無 agent command RPC",
+                ),
+                evidence_before: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／RxShared 出口"),
+                evidence_after: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／RxShared 出口"),
+                command_tx: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／TX 出口"),
+                rescue_tx: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／TX 出口"),
+                session: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／session 出口"),
+                meta: Bc22Claim::NotClaimed("純 producer 單元向量，無 actor／WAL META 出口"),
+                capture: Bc22Claim::NotClaimed("純 producer 單元向量，無 background capture 出口"),
+            },
+        );
     }
 
     // 確認完成標記實際經一般 producer 呼叫路徑時也維持基線結果。
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev
         .on_tx_reply(b"ls\n", b"ls\r\nls\r\na b \r\nDONE\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let id = h.submit_with("ls", |request| {
         request.completion_regex = Some("(?m)^DONE\\r?$".into())
     });
     let rec = h.wait_done(&id);
-    assert_eq!(rec["status"], PyValue::from("done"));
-    assert_eq!(rec["stdout"], PyValue::from("a b \nDONE"));
-    assert_eq!(wal_tx_bytes_since(&h, tx_count), b"ls\n");
+    let expected_080_41 = bc22_daily_expected(
+        "done",
+        "a b \nDONE",
+        false,
+        None,
+        None,
+        None,
+        Some("root@t:/# "),
+        true,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &rec,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &["a b \nDONE", "root@t:/# "],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_080_41),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"ls\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
 }
 
 #[test]
@@ -19754,6 +28252,7 @@ fn i294_wait_command_snapshot_accepted(h: &ActorRig, id: &str) -> String {
     accepted
 }
 
+#[allow(dead_code)]
 fn i294_r17_assert_timeout_partial(record: &PyDict) {
     assert_eq!(record.get("status"), Some(&PyValue::from("error")), "{record:?}");
     assert_eq!(record.get("error_code"), Some(&PyValue::from("PROMPT_TIMEOUT")), "{record:?}");
@@ -19942,6 +28441,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
     ] {
         // 舊 epoch human 已收到 prompt；新 epoch 無 human TX。無 echo 的新命令仍須正常完成。
         let (manager, rx, device) = i1_r16_reconnect_after_old_human(true);
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_SETTLED_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -19965,6 +28465,11 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
             .recv_timeout(Duration::from_secs(5))
             .expect("R16 evaluator 已接受本次 SETTLED_RESULT prompt snapshot");
         assert!(matched.contains("SETTLED_RESULT") && matched.ends_with("root@t:/# "));
+        bc22_assert_zero_decision_meta_in_rows(
+            &manager.wal_rows(),
+            &cmd_id,
+            &format!("i294_r16_epoch settled pre-commit ({timeout_entry:?})"),
+        );
         resume_tx
             .send(())
             .expect("釋放已接受的 R16 settled completion snapshot");
@@ -19976,6 +28481,43 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         timeout_entry.advance(&manager);
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
         rx.set_snapshot_wait_match_hook_for_test(None);
+        let tx = i1_r16_manager_tx_payloads(&manager)
+            .into_iter()
+            .skip(tx_count)
+            .collect::<Vec<_>>();
+        let tx_flat: Vec<u8> = tx.iter().flatten().copied().collect();
+        let command_tx = format!("{command}\n");
+        let expected_081_settled = bc22_daily_expected(
+            "done",
+            "SETTLED_RESULT",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(evidence_before.as_deref()),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &["SETTLED_RESULT", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_081_settled),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_081_settled.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if record.get("status") != Some(&PyValue::from("done"))
             || record.get("stdout") != Some(&PyValue::from("SETTLED_RESULT"))
             || record.get("partial") != Some(&PyValue::Bool(false))
@@ -19987,10 +28529,6 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
                 record.get("partial")
             ));
         }
-        let tx = i1_r16_manager_tx_payloads(&manager)
-            .into_iter()
-            .skip(tx_count)
-            .collect::<Vec<_>>();
         if tx != [format!("{command}\n").into_bytes()] {
             mismatches.push(format!("settled old epoch／{timeout_entry:?}: unexpected TX {tx:?}"));
         }
@@ -20004,6 +28542,7 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         device.push_rx(baseline_prompt);
         assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
 
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_INTERLEAVED_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -20047,7 +28586,49 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
                 "window human／{timeout_entry:?}: command left running at human prompt: {after_prompt:?}"
             ));
         }
+        bc22_assert_zero_decision_meta_in_rows(
+            &manager.wal_rows(),
+            &cmd_id,
+            &format!("i294_r16_epoch window human running ({timeout_entry:?})"),
+        );
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
+        let tx = i1_r16_manager_tx_payloads(&manager)
+            .into_iter()
+            .skip(tx_count)
+            .collect::<Vec<_>>();
+        let tx_flat: Vec<u8> = tx.iter().flatten().copied().collect();
+        let command_tx = format!("{command}\n");
+        let expected_081_interleaved = bc22_daily_expected(
+            "error",
+            "echo R16_WINDOW\nR16_WINDOW",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(evidence_before.as_deref()),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_081_interleaved),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if record.get("status") != Some(&PyValue::from("error"))
             || record.get("error_code") != Some(&PyValue::from("PROMPT_TIMEOUT"))
             || record.get("partial") != Some(&PyValue::Bool(true))
@@ -20057,10 +28638,6 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
                 "window human／{timeout_entry:?}: expected timeout partial, got {record:?}"
             ));
         }
-        let tx = i1_r16_manager_tx_payloads(&manager)
-            .into_iter()
-            .skip(tx_count)
-            .collect::<Vec<_>>();
         if tx != [format!("{command}\n").into_bytes()] {
             mismatches.push(format!("window human／{timeout_entry:?}: rescue or retry TX {tx:?}"));
         }
@@ -20085,6 +28662,7 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         device.push_rx(new_epoch_prompt);
         assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
 
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R16_PENDING_{timeout_entry:?}");
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -20118,6 +28696,11 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
             .expect("R16 evaluator 應先接受本次 new epoch human prompt completion snapshot");
         assert!(accepted.text.contains("PENDING_RESULT"), "{accepted:?}");
         assert!(accepted.text.ends_with("root@t:/# "), "{accepted:?}");
+        bc22_assert_zero_decision_meta_in_rows(
+            &manager.wal_rows(),
+            &cmd_id,
+            &format!("i294_r16_unsettled pre-commit ({timeout_entry:?})"),
+        );
         resume_tx
             .send(())
             .expect("R16 測試應釋放已接受的完成 snapshot");
@@ -20129,6 +28712,43 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         timeout_entry.advance(&manager);
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
         rx.set_snapshot_wait_match_hook_for_test(None);
+        let tx = i1_r16_manager_tx_payloads(&manager)
+            .into_iter()
+            .skip(tx_count)
+            .collect::<Vec<_>>();
+        let tx_flat: Vec<u8> = tx.iter().flatten().copied().collect();
+        let command_tx = format!("{command}\n");
+        let expected_081_pending = bc22_daily_expected(
+            "done",
+            "PENDING_RESULT",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(evidence_before.as_deref()),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &["PENDING_RESULT", "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_081_pending),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_081_pending.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if record.get("status") != Some(&PyValue::from("done"))
             || record.get("stdout") != Some(&PyValue::from("PENDING_RESULT"))
             || record.get("partial") != Some(&PyValue::Bool(false))
@@ -20137,10 +28757,6 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
                 "new epoch human prompt／{timeout_entry:?}: expected normal completion, got {record:?}"
             ));
         }
-        let tx = i1_r16_manager_tx_payloads(&manager)
-            .into_iter()
-            .skip(tx_count)
-            .collect::<Vec<_>>();
         if tx != [format!("{command}\n").into_bytes()] {
             mismatches.push(format!("pending old human／{timeout_entry:?}: rescue or retry TX {tx:?}"));
         }
@@ -20173,6 +28789,7 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                         .expect("釋放 completion timeout barrier");
                 }
             })));
+            let evidence_before = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             h.inject_rx_reader_processed(b"root@t:/# ");
 
@@ -20201,6 +28818,11 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 before_timeout.get("status"),
                 Some(&PyValue::from("running")),
                 "{suffix_name} 舊 prompt 不得讓無 echo agent 命令提前完成：{before_timeout:?}"
+            );
+            bc22_assert_zero_decision_meta(
+                &h,
+                &id,
+                &format!("i294_r17_human_prompt running ({suffix_name}/{timeout_entry:?})"),
             );
 
             timeout_entry.advance_actor(&h);
@@ -20239,12 +28861,35 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
                 timeout_entry.advance_actor(&h);
             }
             let record = h.wait_done(&id);
-            i294_r17_assert_timeout_partial(&record);
-            assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-            assert_eq!(
-                wal_tx_bytes_since(&h, tx_count),
-                b"echo R17_HUMAN\nprintf R17_AGENT\n",
-                "{suffix_name}/{timeout_entry:?}: no rescue or retry TX"
+            let expected_082 = bc22_daily_expected(
+                "error",
+                "R17_HUMAN",
+                true,
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                None,
+                Some("root@t:/# "),
+                false,
+                None,
+            );
+            bc22_assert_exits(
+                &h,
+                &id,
+                &record,
+                evidence_before.as_deref(),
+                tx_count,
+                h.rx.watermark(),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_082),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"echo R17_HUMAN\nprintf R17_AGENT\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
             );
         }
     }
@@ -20255,6 +28900,8 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-write-boundary");
     let rx = Arc::clone(&h.rx);
     let dev = h.dev.clone();
@@ -20285,11 +28932,33 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
         h.rx.human_tx_state().pending_human,
         "write 返回前已追加的 prompt 必須位於 post-write watermark 之前，不能結案"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("083.01 無 agent command RPC，驗證 OS write 返回前 prompt 不結案"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_WRITE_BOUNDARY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
 fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-split-prompt");
     console.push_input(b"echo R18_SPLIT\n");
     wait_tx(&h, b"echo R18_SPLIT\n");
@@ -20307,11 +28976,33 @@ fn i294_r18_split_prompt_settles_only_after_complete_post_boundary_line() {
         !h.rx.human_tx_state().pending_human,
         "清理後完整 prompt 位於邊界之後時應結案"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("083.02 無 agent command RPC，驗證分包 prompt 補齊後結案"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_SPLIT\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
 fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-cross-boundary-line");
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_CROSS_BOUNDARY\n");
@@ -20325,11 +29016,33 @@ fn i294_r18_prompt_line_start_before_tx_boundary_does_not_settle() {
         h.rx.human_tx_state().pending_human,
         "完整清理視窗的最後一行起點在 TX 邊界之前，不得用切片開頭當行首"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("083.03 無 agent command RPC，驗證行首在 TX 邊界前不結案"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_CROSS_BOUNDARY\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
 fn i294_r18_trimmed_line_start_does_not_settle() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let console = h.attach_pty_console("i294-r18-trimmed-line-start");
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_TRIMMED\n");
@@ -20347,12 +29060,33 @@ fn i294_r18_trimmed_line_start_does_not_settle() {
         h.rx.human_tx_state().pending_human,
         "行首被修剪且無法證明位於邊界之後時保持 pending"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("083.04 無 agent command RPC，驗證修剪行首不結案"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_TRIMMED\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let console = h.attach_pty_console(&format!("i294-r18-cross-timeout-{timeout_entry:?}"));
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_TIMEOUT_HUMAN\n");
@@ -20377,15 +29111,38 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
     timeout_seen_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("指定 timeout 入口抵達受控 barrier");
+    bc22_assert_zero_decision_meta(&h, &id, &format!("i294_r18_cross_boundary at deadline ({timeout_entry:?})"));
     release_timeout_tx.send(()).expect("釋放 timeout barrier");
     let record = h.wait_done(&id);
-    i294_r17_assert_timeout_partial(&record);
-    assert_eq!(record["stdout"], PyValue::from(""), "{record:?}");
-    assert_eq!(h.get_state()["state"], PyValue::from("READY"));
-    assert_eq!(
-        wal_tx_bytes_since(&h, tx_count),
-        b"echo R18_TIMEOUT_HUMAN\nprintf R18_NO_ECHO\n",
-        "human／agent 真實路徑不得重送或送救援 TX"
+    let expected_084 = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        &h,
+        &id,
+        &record,
+        evidence_before.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_084),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_TIMEOUT_HUMAN\nprintf R18_NO_ECHO\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
     );
 }
 
@@ -20404,6 +29161,8 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
     let old_rx = Arc::clone(&h.rx);
     let old_epoch = old_rx.watermark().0;
     let new_epoch = old_epoch.saturating_add(1);
@@ -20470,6 +29229,26 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
         !new_rx.human_tx_state().pending_human,
         "old writer 的成功 submit 登錄到 active epoch offset 0 後，已有新 epoch prompt 應可結案"
     );
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&wal_tx_bytes_since(&h, tx_count)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("085 無 agent command RPC，驗證跨 epoch old writer report 結案"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R18_LATE_OLD\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -20488,6 +29267,7 @@ fn i294_r18_run_writer_handoff_case(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let h = ActorRig::new(SHELL_PROFILE).ready();
+    let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let old_rx = Arc::clone(&h.rx);
     let old_epoch = old_rx.watermark().0;
     let new_epoch = old_epoch.saturating_add(1);
@@ -20676,6 +29456,26 @@ fn i294_r18_run_writer_handoff_case(
             h.dev.tx_since(tx_start)
         ));
     }
+    bc22_assert_rows_exits(
+        Some(&h.wal_all_rows()),
+        Some(&h.dev.tx_since(tx_start)),
+        Some(evidence_before.as_deref()),
+        Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(&state_of(&h)),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("086.01..16 無 agent command RPC，驗證真實 human writer 接管矩陣"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(expected_tx),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
     Ok(())
 }
 
@@ -20738,6 +29538,8 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
 
     let tx_before_commands = i1_r16_manager_tx_payloads(&manager).len();
     for index in 0..3 {
+        let evidence_before = new_rx.prompt_evidence_literal_for_test();
+        let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R18_NO_ECHO_{index}");
         let cmd_id = i1_r16_submit_manager_command(
             &manager,
@@ -20761,13 +29563,39 @@ fn i294_r18_real_writer_reconnect_unblocks_consecutive_no_echo_commands() {
                 == Some("done")
         });
         let record = manager.reg.get(&cmd_id).expect("no-echo command record");
-        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
-        assert_eq!(
-            record.get("stdout"),
-            Some(&PyValue::from(format!("R18_NO_ECHO_{index}"))),
-            "{record:?}"
+        let expected_stdout = format!("R18_NO_ECHO_{index}");
+        let command_tx_one = format!("{command}\n");
+        let expected_086_cmd = bc22_daily_expected(
+            "done",
+            &expected_stdout,
+            false,
+            None,
+            None,
+            None,
+            Some("root@prpl:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
-        assert_eq!(record.get("partial"), Some(&PyValue::Bool(false)), "{record:?}");
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
+            Some(evidence_before.as_deref()),
+            Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &[&expected_stdout, "root@prpl:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_086_cmd),
+                evidence_before: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx_one.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_086_cmd.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
     }
     let command_tx = i1_r16_manager_tx_payloads(&manager)
         .into_iter()
@@ -20876,6 +29704,7 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
         .mgr
         .actor_snapshot_for_test(&sid)
         .expect("舊 profile RX snapshot");
+    let evidence_before = old_rx.prompt_evidence_literal_for_test();
     let console = i294_r17_manager_console(&manager, &factory);
     let human_tx_count = i294_r17_manager_human_tx_payloads(&manager).len();
     console.push_input(b"echo R17_OLD_PROFILE_HUMAN\n");
@@ -20907,6 +29736,26 @@ fn i294_r17_profile_switch_new_prompt_settles_old_human() {
             .any(|payload| payload.iter().any(|byte| matches!(*byte, 3 | 4))),
         "profile 接管不得送出救援按鍵"
     );
+    bc22_assert_rows_exits(
+        Some(&manager.wal_rows()),
+        Some(&human_tx[human_tx_count..].concat()),
+        Some(evidence_before.as_deref()),
+        Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+        Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+        "",
+        None,
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::NotClaimed("087.01 無 agent command RPC，驗證 profile 切換後新 READY prompt 結清舊 human"),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+            command_tx: Bc22Claim::Exact(b"echo R17_OLD_PROFILE_HUMAN\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+        },
+    );
 }
 
 #[test]
@@ -20920,6 +29769,7 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
             &manager,
             &format!("/dev/ttyNEW-R17-PROFILE-OLD-{timeout_entry:?}"),
         );
+        let evidence_before = rx.prompt_evidence_literal_for_test();
         let console = i294_r17_manager_console(&manager, &factory);
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
         console.push_input(b"echo R17_NEW_PROFILE_HUMAN\n");
@@ -20961,17 +29811,48 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
             Some(&PyValue::from("running")),
             "舊 profile prompt 不得解除 human pending 並讓無 echo 命令提前結束：{record:?}"
         );
+        bc22_assert_zero_decision_meta_in_rows(
+            &manager.wal_rows(),
+            &cmd_id,
+            &format!("i294_r17_profile_switch running ({timeout_entry:?})"),
+        );
         timeout_entry.advance(&manager);
         let record = i1_r16_finish_if_running(&manager, &rx, &cmd_id, timeout_entry);
-        i294_r17_assert_timeout_partial(&record);
-        assert_eq!(
-            i1_r16_manager_tx_payloads(&manager)
-                .into_iter()
-                .skip(tx_count)
-                .flatten()
-                .collect::<Vec<_>>(),
-            b"echo R17_NEW_PROFILE_HUMAN\nprintf R17_OLD_PROMPT\n",
-            "{timeout_entry:?}: 不增加救援 TX 或重送"
+        let tx_flat = i1_r16_manager_tx_payloads(&manager)
+            .into_iter()
+            .skip(tx_count)
+            .flatten()
+            .collect::<Vec<_>>();
+        let expected_087_old = bc22_daily_expected(
+            "error",
+            "R17_HUMAN",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@prpl:/# "),
+            false,
+            None,
+        );
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&tx_flat),
+            Some(evidence_before.as_deref()),
+            Some(rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_087_old),
+                evidence_before: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@prpl:/# ")),
+                command_tx: Bc22Claim::Exact(b"echo R17_NEW_PROFILE_HUMAN\nprintf R17_OLD_PROMPT\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
         );
     }
 }
@@ -21074,6 +29955,8 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
     let tx_count = i1_r16_manager_tx_payloads(&manager).len();
     let mut expected_tx = Vec::new();
     for index in 0..3 {
+        let evidence_before = new_rx.prompt_evidence_literal_for_test();
+        let command_tx_start = i1_r16_manager_tx_payloads(&manager).len();
         let command = format!("printf R17_RECONNECTED_{index}");
         let cmd_id = i1_r16_submit_manager_command(
             &manager,
@@ -21095,6 +29978,11 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
             .recv_timeout(Duration::from_secs(5))
             .expect("R17 reconnect evaluator 已接受本次輸出與 prompt snapshot");
         assert!(matched.contains(&expected_stdout) && matched.ends_with("root@t:/# "));
+        bc22_assert_zero_decision_meta_in_rows(
+            &manager.wal_rows(),
+            &cmd_id,
+            &format!("i294_r17_reconnect pre-commit (#{index})"),
+        );
         resume_tx
             .send(())
             .expect("釋放已接受的 R17 reconnect completion snapshot");
@@ -21104,14 +29992,39 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
             &cmd_id,
             I1R16TimeoutEntry::OperationDeadline,
         );
-        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
-        assert_eq!(
-            record.get("stdout"),
-            Some(&PyValue::from(format!("R17_RECONNECTED_{index}"))),
-            "{record:?}"
+        let command_tx_one = format!("{command}\n");
+        let expected_087_rec = bc22_daily_expected(
+            "done",
+            &expected_stdout,
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
         );
-        assert_eq!(record.get("partial"), Some(&PyValue::Bool(false)), "{record:?}");
-        expected_tx.extend_from_slice(format!("{command}\n").as_bytes());
+        bc22_assert_rows_exits(
+            Some(&manager.wal_rows()),
+            Some(&i1_r16_manager_tx_payloads(&manager)[command_tx_start..].concat()),
+            Some(evidence_before.as_deref()),
+            Some(new_rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(manager.state_of("COM0").as_deref().unwrap_or("")),
+            &cmd_id,
+            Some(&record),
+            &[&expected_stdout, "root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_087_rec),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(command_tx_one.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_087_rec.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
+        expected_tx.extend_from_slice(command_tx_one.as_bytes());
     }
     assert_eq!(
         i1_r16_manager_tx_payloads(&manager)
@@ -21257,11 +30170,42 @@ fn i294_r19_run_three_no_echo_commands(
     label: &str,
 ) -> Vec<String> {
     let mut mismatches = Vec::new();
+    let ev_before_first = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let first_id = i294_r17_submit_no_echo_actor(h, "true", timeout_entry);
     i294_wait_command_snapshot_accepted(h, &first_id);
     timeout_entry.advance_actor(h);
     let first = h.wait_done(&first_id);
+    let expected_089_first = bc22_daily_expected(
+        "error",
+        "",
+        true,
+        Some("PROMPT_TIMEOUT"),
+        Some("NONE"),
+        None,
+        Some("root@t:/# "),
+        false,
+        None,
+    );
+    bc22_assert_exits(
+        h,
+        &first_id,
+        &first,
+        ev_before_first.as_deref(),
+        tx_count,
+        h.rx.watermark(),
+        &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(&expected_089_first),
+            evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+            command_tx: Bc22Claim::Exact(b"true\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(None),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        },
+    );
     if !i294_r19_assert_timeout_partial(&first) {
         mismatches.push(format!(
             "{label}/{timeout_entry:?}: 第一筆應走 human timeout partial，實際 {first:?}"
@@ -21269,12 +30213,45 @@ fn i294_r19_run_three_no_echo_commands(
     }
 
     for index in 1..=2 {
+        let ev_before_step = h.rx.prompt_evidence_literal_for_test();
+        let step_tx_count = h.wal_tx_payloads().len();
         let command = format!("true # R19_{index}");
         let id = i294_r17_submit_no_echo_actor(h, &command, timeout_entry);
         i294_r17_push_actor_rx_and_wait(h, b"root@t:/# ");
         // 舊程式若仍保留 pending，該 prompt 只會留作 timeout 的 partial 證據。
         i294_r19_advance_prompt_timeout_if_still_running(h, &id, timeout_entry);
         let record = h.wait_done(&id);
+        let step_command_tx = format!("{command}\n");
+        let expected_089_next = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            h,
+            &id,
+            &record,
+            ev_before_step.as_deref(),
+            step_tx_count,
+            h.rx.watermark(),
+            &["root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_089_next),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(step_command_tx.as_bytes()),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_089_next.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_no_echo_done(&record) {
             mismatches.push(format!(
                 "{label}/{timeout_entry:?}: 第 {index} 筆應與基線相同地正常完成，實際 {record:?}"
@@ -21309,6 +30286,8 @@ fn i294_r19_trimmed_window_head_never_counts_as_a_real_line_start() {
         ("greater", 1usize, 2usize),
     ] {
         let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+        let evidence_before = h.rx.prompt_evidence_literal_for_test();
+        let tx_count = h.wal_tx_payloads().len();
         let console = h.attach_pty_console(&format!("i294-r19-trim-{case}"));
         if case == "less" {
             h.inject_rx_reader_processed(b"\r\n");
@@ -21350,6 +30329,26 @@ fn i294_r19_trimmed_window_head_never_counts_as_a_real_line_start() {
                 snapshot.base, boundary
             ));
         }
+        bc22_assert_rows_exits(
+            Some(&h.wal_all_rows()),
+            Some(&wal_tx_bytes_since(&h, tx_count)),
+            Some(evidence_before.as_deref()),
+            Some(h.rx.prompt_evidence_literal_for_test().as_deref()),
+            Some(&state_of(&h)),
+            "",
+            None,
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::NotClaimed("088.01..03 無 agent command RPC，驗證修剪窗頭不當作真實行首"),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("無 agent command RPC"),
+            },
+        );
     }
 
     assert!(failures.is_empty(), "R19-01 修剪行首反例：\n{}", failures.join("\n"));
@@ -21401,6 +30400,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
 
         let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
@@ -21418,27 +30418,110 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
         i294_wait_command_snapshot_accepted(&h, &first_id);
         timeout_entry.advance_actor(&h);
         let first = h.wait_done(&first_id);
+        let expected_090_timeout = bc22_daily_expected(
+            "error",
+            "",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &first_id,
+            &first,
+            ev_before_first.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_timeout),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\necho R19_NEW_HUMAN\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_timeout_partial(&first) || !h.rx.human_tx_state().pending_human {
             failures.push(format!(
                 "{timeout_entry:?}: 第一筆 timeout 前的新 human submit 必須保留 pending，record={first:?}"
             ));
         }
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
+        let second_tx_count = h.wal_tx_payloads().len();
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
         i294_wait_command_snapshot_accepted(&h, &second_id);
         timeout_entry.advance_actor(&h);
         let second = h.wait_done(&second_id);
+        bc22_assert_exits(
+            &h,
+            &second_id,
+            &second,
+            ev_before_second.as_deref(),
+            second_tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_timeout),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
             failures.push(format!(
                 "{timeout_entry:?}: 第二筆仍走 human partial，並在無新 human 動作後 timeout 消耗 pending，record={second:?}"
             ));
         }
+        let ev_before_third = h.rx.prompt_evidence_literal_for_test();
+        let third_tx_count = h.wal_tx_payloads().len();
         let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
         i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
         h.wait_for("第三筆 prompt 完成線性化", |rig| {
             rig.command_get(&third_id).get("status") != Some(&PyValue::from("running"))
         });
         let third = h.wait_done(&third_id);
+        let expected_090_third = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &third_id,
+            &third,
+            ev_before_third.as_deref(),
+            third_tx_count,
+            h.rx.watermark(),
+            &["root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_third),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_090_third.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_no_echo_done(&third) {
             failures.push(format!("{timeout_entry:?}: 第三筆應正常完成，record={third:?}"));
         }
@@ -21466,6 +30549,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
+        let ev_before_first = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
 
@@ -21509,6 +30593,36 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         i294_wait_command_snapshot_accepted(&h, &first_id);
         timeout_entry.advance_actor(&h);
         let first = h.wait_done(&first_id);
+        let expected_090_inflight_timeout = bc22_daily_expected(
+            "error",
+            "",
+            true,
+            Some("PROMPT_TIMEOUT"),
+            Some("NONE"),
+            None,
+            Some("root@t:/# "),
+            false,
+            None,
+        );
+        bc22_assert_exits(
+            &h,
+            &first_id,
+            &first,
+            ev_before_first.as_deref(),
+            tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_inflight_timeout),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_timeout_partial(&first) || !h.rx.human_tx_state().pending_human {
             failures.push(format!(
                 "{timeout_entry:?}: 在途 human writer 期間不得 timeout 消耗 pending，record={first:?}"
@@ -21531,17 +30645,70 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
 
+        let ev_before_second = h.rx.prompt_evidence_literal_for_test();
+        let second_tx_count = h.wal_tx_payloads().len();
         let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
         i294_wait_command_snapshot_accepted(&h, &second_id);
         timeout_entry.advance_actor(&h);
         let second = h.wait_done(&second_id);
+        bc22_assert_exits(
+            &h,
+            &second_id,
+            &second,
+            ev_before_second.as_deref(),
+            second_tx_count,
+            h.rx.watermark(),
+            &[],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_inflight_timeout),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(None),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
             failures.push(format!("{timeout_entry:?}: writer 收斂後下一個 timeout 應消耗 pending，record={second:?}"));
         }
+        let ev_before_third = h.rx.prompt_evidence_literal_for_test();
+        let third_tx_count = h.wal_tx_payloads().len();
         let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
         i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
         i294_r19_advance_prompt_timeout_if_still_running(&h, &third_id, timeout_entry);
         let third = h.wait_done(&third_id);
+        let expected_090_inflight_third = bc22_daily_expected(
+            "done",
+            "",
+            false,
+            None,
+            None,
+            None,
+            Some("root@t:/# "),
+            true,
+            Some(Bc22ExpectedMeta::exact_literal_proven()),
+        );
+        bc22_assert_exits(
+            &h,
+            &third_id,
+            &third,
+            ev_before_third.as_deref(),
+            third_tx_count,
+            h.rx.watermark(),
+            &["root@t:/# "],
+            Bc22Expect {
+                result: Bc22Claim::Exact(&expected_090_inflight_third),
+                evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                rescue_tx: Bc22Claim::Exact(b""),
+                session: Bc22Claim::Exact("READY"),
+                meta: Bc22Claim::Exact(expected_090_inflight_third.meta),
+                capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+            },
+        );
         if !i294_r19_assert_no_echo_done(&third) {
             failures.push(format!("{timeout_entry:?}: 第三筆應正常完成，record={third:?}"));
         }
@@ -21571,6 +30738,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             h.wait_for("初始 human guard 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
             });
+            let ev_before_first = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
             let first_id = i294_r17_submit_no_echo_actor(&h, "true", timeout_entry);
             let (decision_seen_tx, decision_seen_rx) = crossbeam_channel::bounded(1);
@@ -21666,23 +30834,106 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
                     && rig.rx.human_tx_state().pending_human
             });
             let first = h.wait_done(&first_id);
+            let expected_091_timeout = bc22_daily_expected(
+                "error",
+                "",
+                true,
+                Some("PROMPT_TIMEOUT"),
+                Some("NONE"),
+                None,
+                Some("root@t:/# "),
+                false,
+                None,
+            );
+            bc22_assert_exits(
+                &h,
+                &first_id,
+                &first,
+                ev_before_first.as_deref(),
+                tx_count,
+                h.rx.watermark(),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_091_timeout),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true\necho R19_RACE\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
             if !i294_r19_assert_timeout_partial(&first) || !h.rx.human_tx_state().pending_human {
                 failures.push(format!(
                     "{timeout_entry:?}/{label}: 交錯 submit 不得遺失，第一筆= {first:?}"
                 ));
             }
 
+            let ev_before_second = h.rx.prompt_evidence_literal_for_test();
+            let second_tx_count = h.wal_tx_payloads().len();
             let second_id = i294_r17_submit_no_echo_actor(&h, "true # R19_SECOND", timeout_entry);
             i294_wait_command_snapshot_accepted(&h, &second_id);
             timeout_entry.advance_actor(&h);
             let second = h.wait_done(&second_id);
+            bc22_assert_exits(
+                &h,
+                &second_id,
+                &second,
+                ev_before_second.as_deref(),
+                second_tx_count,
+                h.rx.watermark(),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_091_timeout),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true # R19_SECOND\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(None),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
             if !i294_r19_assert_timeout_partial(&second) || h.rx.human_tx_state().pending_human {
                 failures.push(format!("{timeout_entry:?}/{label}: 第二筆應消耗穩定 pending，record={second:?}"));
             }
+            let ev_before_third = h.rx.prompt_evidence_literal_for_test();
+            let third_tx_count = h.wal_tx_payloads().len();
             let third_id = i294_r17_submit_no_echo_actor(&h, "true # R19_THIRD", timeout_entry);
             i294_r17_push_actor_rx_and_wait(&h, b"root@t:/# ");
             i294_r19_advance_prompt_timeout_if_still_running(&h, &third_id, timeout_entry);
             let third = h.wait_done(&third_id);
+            let expected_091_third = bc22_daily_expected(
+                "done",
+                "",
+                false,
+                None,
+                None,
+                None,
+                Some("root@t:/# "),
+                true,
+                Some(Bc22ExpectedMeta::exact_literal_proven()),
+            );
+            bc22_assert_exits(
+                &h,
+                &third_id,
+                &third,
+                ev_before_third.as_deref(),
+                third_tx_count,
+                h.rx.watermark(),
+                &["root@t:/# "],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected_091_third),
+                    evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(b"true # R19_THIRD\n"),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(expected_091_third.meta),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
             if !i294_r19_assert_no_echo_done(&third) {
                 failures.push(format!("{timeout_entry:?}/{label}: 第三筆應正常完成，record={third:?}"));
             }
@@ -21788,3 +31039,1056 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
     assert_eq!(tail["status"], PyValue::from("error"));
 }
 
+
+// 各子例獨立執行，避免第一個修前紅燈遮蔽後續 regex。
+#[test]
+fn bc22_h4b2_row_192_rs() {
+    bc22_h4_order_vector(r".*[$#] $", true, "printf X",
+        "printf X\r\nX\r\nroot@t:/# \r\n", "X", true);
+}
+#[test]
+fn bc22_h4b2_row_192_rt() {
+    bc22_h4_order_vector(r"(?m)[>#]\s*$", false, "printf X",
+        "printf X\r\nX\r\nroot@t:/# \r\n", "X\nroot@t:/# ", true);
+}
+#[test]
+fn bc22_h4b2_row_193_rs() {
+    bc22_h4_complete_log_recovery_vector(r".*[$#] $", true, false, false, true, true);
+}
+#[test]
+fn bc22_h4b2_row_195_rs() {
+    bc22_h4_complete_log_recovery_vector(r".*[$#] $", true, false, false, true, false);
+}
+#[test]
+fn bc22_h4b2_row_195_rt() {
+    bc22_h4_complete_log_recovery_vector(r"(?m)[>#]\s*$", false, false, false, true, false);
+}
+#[test]
+fn bc22_h4b2_row_205_rs() {
+    bc22_h4_deadline_log_flood(r".*[$#] $", true);
+}
+#[test]
+fn bc22_h4b2_row_205_rt() {
+    bc22_h4_deadline_log_flood(r"(?m)[>#]\s*$", false);
+}
+
+/// 表列單批 RX 在產品 Q 到達前不得完成；各刺激保留獨立的出口預期。
+fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &str, partial: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    if !known { h.rx.clear_prompt_evidence_for_test(); }
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let evidence = if known { Some(prompt) } else { None };
+    assert_eq!(before.as_deref(), evidence, "{row} 初始 evidence");
+    let tx_count = h.wal_tx_payloads().len();
+    let (tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(rx);
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q−1 Deferred"),
+        LineQuietEvent::Deferred { at_ns: start + q - 1 });
+    let running = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, evidence, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&running), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("無合格候選的 timeout 出口不宣稱決策 META"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null);
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q 採用"),
+        LineQuietEvent::Committed { at_ns: start + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", stdout, partial, None, None, None, evidence, true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(evidence),
+            evidence_after: Bc22Claim::Exact(evidence), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("本向量只斷言發布後 Q；META 欄位由列 213／214／217 精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+#[test] fn bc22_h4b2_timed_201() {
+    bc22_h4b2_timed_row("201", BC22_DAILY_RI, true, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n", "X\n[   12.3] eth0: link up", true);
+}
+#[test] fn bc22_h4b2_timed_202_rs() {
+    bc22_h4b2_timed_row("202 RS", r".*[$#] $", false, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n", "X\nroot@t:/# [   12.3] eth0: link up\n[   12.4] eth1: link down", true);
+}
+#[test] fn bc22_h4b2_timed_202_rt() {
+    bc22_h4b2_timed_row("202 RT", r"(?m)[>#]\s*$", false, b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n[   12.4] eth1: link down\r\n", "X\nroot@t:/# [   12.3] eth0: link up\n[   12.4] eth1: link down", true);
+}
+#[test] fn bc22_h4b2_timed_209() {
+    bc22_h4b2_timed_row("209", BC22_DAILY_RI, true, b"\r\nX\r\nroot@t:/# ", "X", false);
+}
+#[test] fn bc22_h4b2_timed_210() {
+    bc22_h4b2_timed_row("210", r"(?m)[>#]\s*$", false, b"\r\nX\r\nroot@t:/# ", "X\nroot@t:/# ", true);
+}
+#[test] fn bc22_h4b2_timed_221() {
+    bc22_h4b2_timed_row("221", BC22_DAILY_RI, true, b"printf X\r\nabcroot@t:/# [   12.3] eth0: link up\r\n", "abc[   12.3] eth0: link up", true);
+}
+
+/// 列 207：human job 全程在途，沒有自身 echo，期限分類不得採用中間候選。
+#[test]
+fn bc22_quiet_row_207() {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let guard = h.rx.begin_human_submit();
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    let (event_rx, resume_tx) = bc22_pause_on_quiet_batch(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"\r\nX\r\nroot@t:/# [   12.3] eth0: link up\r\n");
+    event_rx.recv_timeout(Duration::from_secs(5)).expect("human 在途輸出已觀察");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "human 在途時不得提早採用");
+    h.clock.advance(Duration::from_millis(200));
+    h.send_control(ControlEvent::Tick);
+    resume_tx.send(()).expect("釋放分類屏障");
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("error", "\nX\nroot@t:/# [   12.3] eth0: link up\n", true,
+        Some("PROMPT_TIMEOUT"), Some("NONE"), None, Some(prompt), false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(h.rx.human_in_flight_for_test(), 1);
+    drop(guard);
+}
+
+/// 列 206：沒有 prompt 候選的持續輸出維持一般 timeout 與空 stdout。
+#[test]
+fn bc22_quiet_row_206() {
+    let prompt = "root@t:/# ";
+    let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let base = h.rx.snapshot_len();
+    let tx_count = h.wal_tx_payloads().len();
+    let (first_rx, mut resume) = bc22_pause_on_quiet_batch(&h.rx, |s| s.contains("eth0: link up\r\n"));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.15);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\n[   12.3] eth0: link up\r\n");
+    first_rx.recv_timeout(Duration::from_secs(5)).expect("首批已觀察");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    for copies in 1..=2 {
+        let suffix = "[   12.4] eth1: link down\r\n".repeat(copies);
+        let (next_rx, next_resume) = bc22_pause_on_quiet_batch(&h.rx, move |s| s.contains(&suffix));
+        resume.send(()).expect("釋放前一批分類");
+        h.clock.advance(Duration::from_millis(50));
+        h.inject_rx_reader_processed(b"[   12.4] eth1: link down\r\n");
+        next_rx.recv_timeout(Duration::from_secs(5)).expect("續印已觀察");
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+        resume = next_resume;
+    }
+    h.clock.advance(Duration::from_millis(50));
+    h.inject_rx_reader_processed(b"[   12.4] eth1: link down\r\n");
+    resume.send(()).expect("釋放期限分類");
+    h.send_control(ControlEvent::Tick);
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+        None, Some(prompt), false, None);
+    let captured = h.rx.snapshot_from(base).text;
+    assert_eq!(captured, concat!("printf X\r\n[   12.3] eth0: link up\r\n",
+        "[   12.4] eth1: link down\r\n[   12.4] eth1: link down\r\n",
+        "[   12.4] eth1: link down\r\n"));
+    let tail = h.request(SessionRequest::ResultTail { cmd_id: id.clone(), from_chunk: 0, limit: 10 });
+    assert_eq!(tail["status"], PyValue::from("error"));
+    assert_eq!(tail["error_code"], PyValue::from("PROMPT_TIMEOUT"));
+    assert_eq!(i309_tail_text(&tail), concat!("printf X\n[   12.3] eth0: link up\n",
+        "[   12.4] eth1: link down\n[   12.4] eth1: link down\n",
+        "[   12.4] eth1: link down\n"), "命令的 result_tail 保留期限前 capture");
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(prompt)),
+            evidence_after: Bc22Claim::Exact(Some(prompt)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("ATTACHED"),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 終態 capture 由上方 result_tail 直接驗證"),
+        });
+}
+
+/// 列 216：reader 已收資料但發布受阻時，靜置應從發布完成才起算。
+#[test]
+fn bc22_quiet_row_216() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let (entered_tx, entered_rx) = bounded(1);
+    let (resume_tx, resume_rx) = bounded(1);
+    h.rx.set_before_wal_hook_for_test(Some(Arc::new(move |data| {
+        if data == b"printf X\r\nX\r\nroot@t:/# " {
+            entered_tx.send(()).expect("通知 RX 已讀");
+            resume_rx.recv_timeout(Duration::from_secs(5)).expect("等待發布放行");
+        }
+    })));
+    let (wait_started_tx, wait_started_rx) = bounded(1);
+    h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        wait_started_tx.send(()).expect("通知完成等待已開始");
+    })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    wait_started_rx.recv_timeout(Duration::from_secs(5)).expect("TX 結算後完成等待已開始");
+    h.dev.push_rx(b"printf X\r\nX\r\nroot@t:/# ");
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("reader 已讀、尚未發布");
+    h.clock.advance(Duration::from_millis(150));
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    // 先結算發布前的空快照，避免其事件與發布後重新武裝交錯。
+    h.send_control(ControlEvent::Tick);
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).expect("等待發布前快照分類") {
+            LineQuietEvent::NoCandidate { at_ns: 150_000_000 } => break,
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns < 150_000_000 && due_ns == at_ns + 55_555_555 => {},
+            event => panic!("發布前快照分類收到非預期事件：{event:?}"),
+        }
+    }
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    let published_at = h.clock.mono_ns();
+    resume_tx.send(()).expect("放行發布");
+    let q = 55_555_555;
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 QuietArmed") {
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns == published_at && due_ns == published_at + q => break,
+            LineQuietEvent::Armed { at_ns, due_ns }
+                if at_ns < published_at && due_ns == at_ns + q => {},
+            event => panic!("發布後重新武裝前收到非預期事件：{event:?}"),
+        }
+    }
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 Q−1"),
+        LineQuietEvent::Deferred { at_ns: published_at + q - 1 });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待發布後 Q 採用"),
+        LineQuietEvent::Committed { at_ns: published_at + q });
+    let result = h.wait_done(&id);
+    let expected = bc22_daily_expected("done", "X", false, None, None, None, Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("未換行 suffix 向量只斷言期限出口"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// 列 217：採用前新 RX 使舊 snapshot 失效，不得寫入舊決策 META。
+#[test]
+fn bc22_quiet_row_217() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let (decision, resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@t:/# "));
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    let (matched, _) = decision.recv_timeout(Duration::from_secs(5)).expect("等待舊決策採用前屏障");
+    assert!(matched);
+    h.inject_rx_reader_processed(b"[   12.3] eth0: link up\r\n");
+    let final_generation = h.rx.line_activity_generation_for_test();
+    bc22_assert_zero_decision_meta(&h, &id, "新 RX 到達時不得提交舊決策");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    resume.send(()).expect("釋放舊決策");
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start + q, due_ns: start + 2 * q });
+    bc22_assert_zero_decision_meta(&h, &id, "舊決策釋放並重新等待後不得寫入 META");
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待新 RX 後採用"),
+        LineQuietEvent::Committed { at_ns: start + 2 * q });
+    let result = h.wait_done(&id);
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    assert_eq!(metas.len(), 1, "最終只允許新決策寫入一筆 META：{metas:?}");
+    let meta = metas[0].get("meta").expect("META 內層欄位");
+    assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+    assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
+    assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from((start + q) as i64)));
+    assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from((start + 2 * q) as i64)));
+    assert_eq!(meta.get("rx_activity_generation"), Some(&PyValue::from(final_generation as i64)));
+    assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("middle")));
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
+    assert_eq!(meta.get("heuristic"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("method"), Some(&PyValue::from("exact_literal")));
+    assert_eq!(meta.get("boundary_proven"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("candidate_start"), Some(&PyValue::from(11)));
+    assert_eq!(meta.get("candidate_end"), Some(&PyValue::from(21)));
+    assert_eq!(meta.get("cut_start"), Some(&PyValue::from(11)));
+    let reasons = meta.get("reasons").and_then(PyValue::as_array).expect("原因清單");
+    for reason in ["quiet_settled", "middle_prompt", "post_prompt_lines"] {
+        assert!(reasons.contains(&PyValue::from(reason)), "缺少原因 {reason}：{reasons:?}");
+    }
+    let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
+        Some("root@t:/# "), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+            evidence_after: Bc22Claim::Exact(Some("root@t:/# ")), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("META 數量與靜置欄位均於上方精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// h4c6b 採用前重驗的單一欄位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bc22RevalidateField {
+    Generation,
+    Revision,
+    Epoch,
+    Profile,
+    Human,
+    Publication,
+    Deadline,
+}
+
+impl Bc22RevalidateField {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Generation => "generation",
+            Self::Revision => "revision",
+            Self::Epoch => "epoch",
+            Self::Profile => "profile",
+            Self::Human => "human",
+            Self::Publication => "publication",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
+/// h4c6b：採用前重驗七欄的目前值；每個子例在改欄前後各取一次，證明恰只改了那一欄。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bc22RevalidateFields {
+    generation: u64,
+    revision: u64,
+    epoch: u64,
+    profile: u64,
+    /// human TX 狀態、human submit 起點計數、human 在途數、OS submit 在途。
+    human: (sw_core::uart_bridge::HumanTxState, u64, usize, bool),
+    publication: usize,
+    now: u64,
+}
+
+impl Bc22RevalidateFields {
+    fn read(h: &ActorRig) -> Self {
+        let snapshot = h.rx.snapshot_from(0);
+        Self {
+            generation: h.rx.line_activity_generation_for_test(),
+            revision: snapshot.revision,
+            epoch: snapshot.watermark.0,
+            profile: snapshot.prompt_revision,
+            human: (
+                snapshot.human_tx_state,
+                snapshot.human_submit_start_count,
+                snapshot.human_in_flight,
+                snapshot.tx_submit_pending,
+            ),
+            publication: h.rx.raw_publication_pending_for_test(),
+            now: h.clock.mono_ns(),
+        }
+    }
+
+    fn changed(&self, after: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.generation != after.generation { changed.push("generation"); }
+        if self.revision != after.revision { changed.push("revision"); }
+        if self.epoch != after.epoch { changed.push("epoch"); }
+        if self.profile != after.profile { changed.push("profile"); }
+        if self.human != after.human { changed.push("human"); }
+        if self.publication != after.publication { changed.push("publication"); }
+        if self.now != after.now { changed.push("deadline"); }
+        changed
+    }
+}
+
+/// h4c6b：產品 Q 下，決策之後、採用之前只改一欄，舊判定不得提交、不得學 evidence、不得寫 META，
+/// 之後照新狀態重新判定。向量沿用列 045（RB、E=P、`cd /new` 回 `P'+cd /new\r\n+P'`）：
+/// 正常採用為 D("")、E 由 P 學成 P'、META 為 mutual_echo；E 會改變，「不學 evidence」才有鑑別力。
+fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let p = "root@t:/# ";
+    let p_new = "root@new:/# ";
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
+    let h = ActorRig::production_line_quiet(&profile).ready();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some(p), "READY 後 E=P");
+    h.inject_rx_reader_processed(b"\r\n");
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("cd /new", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"cd /new\n");
+    h.inject_rx_reader_processed(b"root@new:/# cd /new\r\nroot@new:/# ");
+    let start = h.clock.mono_ns();
+    let q: u64 = 55_555_555;
+    let deadline = start + 2_000_000_000;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let (decision, resume) = bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@new:/# "));
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    let (matched, _) = decision.recv_timeout(Duration::from_secs(5)).expect("舊判定已分類、尚未採用");
+    assert!(matched, "{field:?}：滿 Q 後應有可採用的正常候選");
+    // 決策之後、採用之前：分類本身不得帶出 evidence、META 或終態。evidence 於此記錄、最後斷言，
+    // 讓修前紅燈先呈現各欄自己的失效點。
+    let evidence_at_decision = h.rx.prompt_evidence_literal_for_test();
+    bc22_assert_zero_decision_meta(&h, &id, &format!("{field:?}：採用前"));
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+
+    // 只改這一欄。
+    let fields_before = Bc22RevalidateFields::read(&h);
+    let generation_before = h.rx.line_activity_generation_for_test();
+    let mut human_guard = None;
+    let mut publication_guard = None;
+    match field {
+        Bc22RevalidateField::Generation => h.rx.bump_line_activity_generation_only_for_test(),
+        Bc22RevalidateField::Revision => h.rx.bump_rx_revision_only_for_test(),
+        Bc22RevalidateField::Epoch => {
+            let epoch = h.rx.watermark().0;
+            h.rx.set_watermark_epoch_only_for_test(epoch + 1);
+        }
+        Bc22RevalidateField::Profile => h.rx.bump_prompt_revision_only_for_test(),
+        // 產品 `begin_human_submit` 會同時推進視窗 revision，故改用只動 human 在途的單欄狀態。
+        Bc22RevalidateField::Human => human_guard = Some(h.rx.begin_human_in_flight_only_for_test()),
+        Bc22RevalidateField::Publication => {
+            publication_guard = Some(h.rx.begin_raw_publication_only_for_test());
+        }
+        Bc22RevalidateField::Deadline => h.clock.advance(Duration::from_nanos(deadline - start - q)),
+    }
+    let fields_after = Bc22RevalidateFields::read(&h);
+    assert_eq!(fields_before.changed(&fields_after), vec![field.name()],
+        "{field:?}：決策後、採用前必須恰只改這一欄：前 {fields_before:?}、後 {fields_after:?}");
+    let generation_after_change = h.rx.line_activity_generation_for_test();
+    if field == Bc22RevalidateField::Generation {
+        assert_eq!(generation_after_change, generation_before + 1);
+    } else {
+        assert_eq!(generation_after_change, generation_before, "{field:?}：不得連帶改變活動世代");
+    }
+
+    // 舊判定放行後的第一個結果：重新分類（或期限、發布在途），不得直接採用。
+    let redecision = match field {
+        Bc22RevalidateField::Publication | Bc22RevalidateField::Deadline => None,
+        _ => Some(bc22_daily_pause_on_decision(&h.rx, |s| s.ends_with("root@new:/# "))),
+    };
+    resume.send(()).expect("釋放舊判定");
+    let assert_old_decision_void = |context: &str| {
+        assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some(p),
+            "{field:?}：{context}：舊判定不得學 evidence");
+        bc22_assert_zero_decision_meta(&h, &id, &format!("{field:?}：{context}"));
+        assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{field:?}：{context}");
+    };
+    let rejudged = match redecision {
+        Some((redecision, reresume)) => {
+            let (rematched, _) = redecision
+                .recv_timeout(Duration::from_secs(5))
+                .expect("舊判定失效後依新狀態重新分類");
+            assert_old_decision_void("重新分類時");
+            reresume.send(()).expect("釋放重新分類");
+            Some(rematched)
+        }
+        None => None,
+    };
+    let expected_rejudge = match field {
+        Bc22RevalidateField::Generation | Bc22RevalidateField::Revision => Some(true),
+        // 身分失效：舊命令的完成身分不再成立；human 在途：尾端 P' 與 E=P 不相等，不得沿原尾端完成。
+        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile | Bc22RevalidateField::Human => Some(false),
+        Bc22RevalidateField::Publication | Bc22RevalidateField::Deadline => None,
+    };
+    assert_eq!(rejudged, expected_rejudge, "{field:?}：重新分類結果");
+
+    let normal = bc22_daily_expected("done", "", false, None, None, None, Some(p_new), true,
+        Some(Bc22ExpectedMeta::mutual_echo_proven()));
+    let deadline_meta = Bc22ExpectedMeta {
+        method: "mutual_echo",
+        heuristic: false,
+        boundary_proven: true,
+        reasons: &["quiet_not_reached"],
+        cut_is_some: true,
+        partial: true,
+    };
+    // 新狀態下沒有可採用候選，期限出口為 U：stdout 保留 echo 後未獲採用的尾端 P'（同列 207 的 U 形式），
+    // 零救援；身分失效與 human 在途都不寫 deadline META。
+    let rejected_u = bc22_daily_expected("error", p_new, true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+        None, Some(p), false, None);
+    let deadline_u = bc22_daily_expected("error", "", true, Some("PROMPT_TIMEOUT"), Some("NONE"),
+        None, Some(p), false, Some(deadline_meta));
+    let expected = match field {
+        Bc22RevalidateField::Generation | Bc22RevalidateField::Revision => {
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("依新狀態採用"),
+                LineQuietEvent::Committed { at_ns: start + q });
+            &normal
+        }
+        Bc22RevalidateField::Publication => {
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("發布在途時不採用"),
+                LineQuietEvent::PublicationPending { at_ns: start + q });
+            assert_old_decision_void("發布在途時");
+            drop(publication_guard.take());
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("發布結束後依新狀態採用"),
+                LineQuietEvent::Committed { at_ns: start + q });
+            &normal
+        }
+        Bc22RevalidateField::Epoch | Bc22RevalidateField::Profile | Bc22RevalidateField::Human => {
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("新狀態下無可採用候選"),
+                LineQuietEvent::NoCandidate { at_ns: start + q });
+            assert_old_decision_void("新狀態下");
+            h.clock.advance(Duration::from_nanos(deadline - start - q));
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類"),
+                LineQuietEvent::DeadlineClassified { at_ns: deadline });
+            &rejected_u
+        }
+        Bc22RevalidateField::Deadline => {
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類"),
+                LineQuietEvent::DeadlineClassified { at_ns: deadline });
+            &deadline_u
+        }
+    };
+    let result = h.wait_done(&id);
+    drop(human_guard.take());
+    let evidence_after = expected.evidence;
+    bc22_assert_exits(&h, &id, &result, before.as_deref(), tx_count, h.rx.watermark(), &[],
+        Bc22Expect {
+            result: Bc22Claim::Exact(expected),
+            evidence_before: Bc22Claim::Exact(Some(p)),
+            evidence_after: Bc22Claim::Exact(evidence_after),
+            command_tx: Bc22Claim::Exact(b"cd /new\n"),
+            rescue_tx: Bc22Claim::Exact(b""),
+            session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::Exact(expected.meta),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    if let Some(record) = metas.first() {
+        let meta = record.get("meta").expect("META 內層欄位");
+        assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
+        assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from(start as i64)));
+        let decided_at = if field == Bc22RevalidateField::Deadline { deadline } else { start + q };
+        assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from(decided_at as i64)));
+        assert_eq!(meta.get("rx_activity_generation"),
+            Some(&PyValue::from(generation_after_change as i64)), "{field:?}：META 引用新狀態世代");
+    }
+    assert_eq!(evidence_at_decision.as_deref(), Some(p), "{field:?}：分類後、採用前不得先學 evidence");
+}
+
+#[test]
+fn bc22_h4c6_revalidate_generation() { bc22_h4c6_revalidate(Bc22RevalidateField::Generation); }
+#[test]
+fn bc22_h4c6_revalidate_revision() { bc22_h4c6_revalidate(Bc22RevalidateField::Revision); }
+#[test]
+fn bc22_h4c6_revalidate_epoch() { bc22_h4c6_revalidate(Bc22RevalidateField::Epoch); }
+#[test]
+fn bc22_h4c6_revalidate_profile() { bc22_h4c6_revalidate(Bc22RevalidateField::Profile); }
+#[test]
+fn bc22_h4c6_revalidate_human() { bc22_h4c6_revalidate(Bc22RevalidateField::Human); }
+#[test]
+fn bc22_h4c6_revalidate_publication() { bc22_h4c6_revalidate(Bc22RevalidateField::Publication); }
+#[test]
+fn bc22_h4c6_revalidate_deadline() { bc22_h4c6_revalidate(Bc22RevalidateField::Deadline); }
+
+/// h4c6b 發布在途：已發布快照已有可提交候選；第二批 raw 已讀到、已寫 WAL、尚未發布並持續超過 Q 時，
+/// 不得採用舊的已發布快照；發布完成後以發布時間重新武裝，再滿 Q 才採用涵蓋新資料的快照。
+#[test]
+fn bc22_h4c6_publication_inflight_rearms_after_publish() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let p = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q: u64 = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let second = format!("{log}\r\n");
+    let held = second.clone().into_bytes();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (publish_tx, publish_rx) = bounded::<()>(1);
+    h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
+        if data == held.as_slice() {
+            entered_tx.send(()).expect("通知第二批已寫 WAL、尚未發布");
+            let _ = publish_rx.recv_timeout(Duration::from_secs(5));
+        }
+    })));
+    h.dev.push_rx(second.as_bytes());
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("第二批已讀到、尚未發布");
+    assert!(!h.rx.snapshot_from(0).text.contains(log), "第二批尚未進入完成視窗");
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("Q 到時第二批仍在發布途中"),
+        LineQuietEvent::PublicationPending { at_ns: start + q });
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 1, "在途狀態只含已讀到、尚未發布的一筆");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "發布在途時不得以舊快照提交");
+    // 在途持續超過 Q 仍不採用舊快照。
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("在途持續超過 Q"),
+        LineQuietEvent::PublicationPending { at_ns: start + 2 * q });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "在途持續超過 Q 仍不得提交");
+    let published_at = start + 2 * q;
+    publish_tx.send(()).expect("放行第二批發布");
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("發布完成後重新武裝"),
+        LineQuietEvent::Armed { at_ns: published_at, due_ns: published_at + q });
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 0, "發布完成即結清在途狀態");
+    h.clock.advance(Duration::from_nanos(q - 1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("發布後 Q−1"),
+        LineQuietEvent::Deferred { at_ns: published_at + q - 1 });
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("發布後 Q 採用"),
+        LineQuietEvent::Committed { at_ns: published_at + q });
+    let final_generation = h.rx.line_activity_generation_for_test();
+    let result = h.wait_done(&id);
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    assert_eq!(metas.len(), 1, "只允許涵蓋新資料的決策寫入一筆 META：{metas:?}");
+    let meta = metas[0].get("meta").expect("META 內層欄位");
+    assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from(published_at as i64)));
+    assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from((published_at + q) as i64)));
+    assert_eq!(meta.get("rx_activity_generation"), Some(&PyValue::from(final_generation as i64)));
+    assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("middle")));
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
+    let expected = bc22_daily_expected("done", "X\n[   12.3] eth0: link up", true, None, None, None,
+        Some(p), true, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(p)),
+            evidence_after: Bc22Claim::Exact(Some(p)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("META 數量與靜置欄位均於上方精確驗證"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+
+/// h4c6b 發布在途撐到期限：已發布快照已有可提交候選，第二批 raw 已讀到、已寫 WAL、
+/// 尚未發布並一路持續到 D。發布在途不得以舊快照採用，也不得讓等待卡住；D 到時期限優先
+/// （D3、D13、D14），已有合格候選但未獲採用 → U("X")、零救援。命令結束後才放行的發布
+/// 必須結清在途狀態，且不改變已結算的結果與 META。
+#[test]
+fn bc22_h4c6_publication_inflight_until_deadline() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let p = "root@t:/# ";
+    let log = "[   12.3] eth0: link up";
+    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = events_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let start = h.clock.mono_ns();
+    let q: u64 = 55_555_555;
+    let deadline = start + 2_000_000_000;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待首批 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    let second = format!("{log}\r\n");
+    let held = second.clone().into_bytes();
+    let (entered_tx, entered_rx) = bounded(1);
+    let (publish_tx, publish_rx) = bounded::<()>(1);
+    h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
+        if data == held.as_slice() {
+            entered_tx.send(()).expect("通知第二批已寫 WAL、尚未發布");
+            let _ = publish_rx.recv_timeout(Duration::from_secs(5));
+        }
+    })));
+    h.dev.push_rx(second.as_bytes());
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("第二批已讀到、尚未發布");
+    assert!(!h.rx.snapshot_from(0).text.contains(log), "第二批尚未進入完成視窗");
+    // raw 讀到時已推進活動世代；期限快照沿用此世代（第二批尚未發布）。
+    let generation_at_deadline = h.rx.line_activity_generation_for_test();
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("Q 到時第二批仍在發布途中"),
+        LineQuietEvent::PublicationPending { at_ns: start + q });
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 1, "在途狀態只含已讀到、尚未發布的一筆");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"));
+    bc22_assert_zero_decision_meta(&h, &id, "發布在途時不得以舊快照提交");
+    // 在途一路持續到 D：期限優先，不採用舊快照、不卡在在途等待。
+    h.clock.advance(Duration::from_nanos(deadline - start - q));
+    h.send_control(ControlEvent::Tick);
+    // 等待器若正好在期限檢查與在途檢查之間，會先誠實回報 D 當下仍在途；兩種順序都必須以 D 分類結束。
+    let mut event = events.recv_timeout(Duration::from_secs(5)).expect("D 到時的事件");
+    if event == (LineQuietEvent::PublicationPending { at_ns: deadline }) {
+        event = events.recv_timeout(Duration::from_secs(5)).expect("D 在途回報後的期限分類");
+    }
+    assert_eq!(event, LineQuietEvent::DeadlineClassified { at_ns: deadline });
+    let result = h.wait_done(&id);
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 1, "命令結算時第二批仍未發布");
+    let expected = bc22_daily_expected("error", "X", true, Some("PROMPT_TIMEOUT"), Some("NONE"), None,
+        Some(p), false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some(p)),
+            evidence_after: Bc22Claim::Exact(Some(p)), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("期限 META 於下方逐欄精確斷言"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    let metas = bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id);
+    assert_eq!(metas.len(), 1, "期限候選恰寫一筆決策 META：{metas:?}");
+    let meta = metas[0].get("meta").expect("META 內層欄位");
+    assert_eq!(meta.get("observation_mode"), Some(&PyValue::from("line_quiet")));
+    assert_eq!(meta.get("quiet_required_ns"), Some(&PyValue::from(q as i64)));
+    assert_eq!(meta.get("quiet_anchor_mono_ns"), Some(&PyValue::from(start as i64)));
+    assert_eq!(meta.get("decision_mono_ns"), Some(&PyValue::from(deadline as i64)));
+    assert_eq!(meta.get("rx_activity_generation"), Some(&PyValue::from(generation_at_deadline as i64)));
+    assert_eq!(meta.get("candidate_position"), Some(&PyValue::from("tail")));
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("deadline")));
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(true)));
+    assert_eq!(meta.get("reasons").and_then(PyValue::as_array).expect("原因清單"),
+        &[PyValue::from("quiet_not_reached")], "期限 META 依契約記 quiet_not_reached：{meta:?}");
+    // 命令結算後才放行第二批：在途結清，已結算結果與 META 不變。
+    let (published_tx, published_rx) = bounded(1);
+    h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+        let _ = published_tx.send(());
+    })));
+    publish_tx.send(()).expect("放行第二批發布");
+    published_rx.recv_timeout(Duration::from_secs(5)).expect("第二批發布完成");
+    assert_eq!(h.rx.raw_publication_pending_for_test(), 0, "發布完成即結清在途狀態");
+    assert!(h.rx.snapshot_from(0).text.contains(log), "第二批已進入 RX 視窗");
+    let settled = h.command_get(&id);
+    assert_eq!(settled["status"], PyValue::from("error"));
+    assert_eq!(settled["stdout"], PyValue::from("X"));
+    assert_eq!(bc22_decision_meta_records_in_rows(&h.wal_all_rows(), &id).len(), 1,
+        "結算後的發布不得追加決策 META");
+}
+
+/// 列 223：未換行 suffix 在產品 Q 後仍不可完成，只能在 D 分類出口。
+fn bc22_h4b2_timed_223(regex: &str, uncertain: bool) {
+    use sw_core::uart_bridge::LineQuietEvent;
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+        .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
+    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    h.rx.clear_prompt_evidence_for_test();
+    let before = h.rx.prompt_evidence_literal_for_test();
+    let tx_count = h.wal_tx_payloads().len();
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+    let id = h.submit_with("printf X", |request| request.timeout_s = 0.2);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# [   12.3] eth0: link up");
+    let start = h.clock.mono_ns();
+    let q = 55_555_555;
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 QuietArmed"),
+        LineQuietEvent::Armed { at_ns: start, due_ns: start + q });
+    h.clock.advance(Duration::from_nanos(q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 Q 無可提交候選"),
+        LineQuietEvent::NoCandidate { at_ns: start + q });
+    let running = h.command_get(&id);
+    let running_expected = bc22_daily_expected("running", "", false, None, None, None, None, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&running), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&running_expected), evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+            meta: Bc22Claim::NotClaimed("未換行 suffix 向量只斷言期限出口"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+    assert_eq!(running["done_at"], PyValue::Null);
+    h.clock.advance(Duration::from_nanos(200_000_000 - q));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("等待 D 分類"),
+        LineQuietEvent::DeadlineClassified { at_ns: start + 200_000_000 });
+    let result = h.wait_done(&id);
+    let stdout = if uncertain { "X\nroot@t:/# [   12.3] eth0: link up" } else { "" };
+    let expected = bc22_daily_expected("error", stdout, true, Some("PROMPT_TIMEOUT"), Some("NONE"), None, None, false, None);
+    let observed_tx = wal_tx_bytes_since(&h, tx_count);
+    let after = h.rx.prompt_evidence_literal_for_test();
+    let state = state_of(&h);
+    bc22_assert_rows_exits(None, Some(&observed_tx), Some(before.as_deref()), Some(after.as_deref()),
+        Some(&state), &id, Some(&result), &[], Bc22Expect {
+            result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(None),
+            evidence_after: Bc22Claim::Exact(None), command_tx: Bc22Claim::Exact(b"printf X\n"),
+            rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact(if uncertain { "READY" } else { "ATTACHED" }),
+            meta: Bc22Claim::NotClaimed("期限分類 META 由 h4c 定義"),
+            capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+        });
+}
+#[test] fn bc22_h4b2_timed_223_ri() { bc22_h4b2_timed_223(BC22_DAILY_RI, true); }
+#[test] fn bc22_h4b2_timed_223_rs() { bc22_h4b2_timed_223(r".*[$#] $", false); }
+#[test] fn bc22_h4b2_timed_223_rt() { bc22_h4b2_timed_223(r"(?m)[>#]\s*$", false); }
+
+/// TX 前修剪時，期限中間候選不可先裁壞可由 TX 邊界剝除的 echo。
+#[test]
+fn bc22_review_echo_literal_deadline_matrix() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    for command in ["echo X # root@t:/# tail", "echo X # root@t:/# "] {
+        for reset in [false, true] {
+            let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+            h.inject_rx_reader_processed(&vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS]);
+            let before = h.rx.prompt_evidence_literal_for_test();
+            let tx_count = h.wal_tx_payloads().len();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
+            let id = h.submit_with(command, |request| request.timeout_s = 0.05);
+            wait_tx(&h, format!("{command}\n").as_bytes());
+            h.inject_rx_reader_processed(format!("{command}\r\nX\r\n").as_bytes());
+            let start = h.clock.mono_ns();
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("首批靜置事件"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + 55_555_555 });
+            if reset {
+                h.clock.advance(Duration::from_millis(25));
+                h.inject_rx_reader_processed(b"Y\r\n");
+                loop {
+                    match events.recv_timeout(Duration::from_secs(5)).expect("續印靜置事件") {
+                        LineQuietEvent::Deferred { at_ns } if at_ns == start + 25_000_000 => {},
+                        LineQuietEvent::Armed { at_ns, due_ns }
+                            if at_ns == start + 25_000_000 && due_ns == start + 80_555_555 => break,
+                        event => panic!("續印重新武裝前的非預期事件：{event:?}"),
+                    }
+                }
+                h.clock.advance(Duration::from_millis(25));
+            } else {
+                h.clock.advance(Duration::from_millis(50));
+            }
+            h.send_control(ControlEvent::Tick);
+            assert_eq!(events.recv_timeout(Duration::from_secs(5)).expect("期限分類事件"),
+                LineQuietEvent::DeadlineClassified { at_ns: start + 50_000_000 });
+            let result = h.wait_done(&id);
+            let expected = bc22_daily_expected("error", if reset { "X\nY" } else { "X" }, true,
+                Some("PROMPT_TIMEOUT"), Some("NONE"), None, Some("root@t:/# "), false, None);
+            let tx = wal_tx_bytes_since(&h, tx_count);
+            let after = h.rx.prompt_evidence_literal_for_test();
+            let state = state_of(&h);
+            bc22_assert_rows_exits(None, Some(&tx), Some(before.as_deref()), Some(after.as_deref()),
+                Some(&state), &id, Some(&result), &[], Bc22Expect {
+                    result: Bc22Claim::Exact(&expected), evidence_before: Bc22Claim::Exact(Some("root@t:/# ")),
+                    evidence_after: Bc22Claim::Exact(Some("root@t:/# ")),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""), session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::NotClaimed(
+                        "本案例只驗證 echo 內 prompt 字面的輸出；分離 P 的 assumed-echo META 由下方四路矩陣精確驗證"
+                    ),
+                    capture: Bc22Claim::NotClaimed("line 不建立背景 capture"),
+                });
+        }
+    }
+
+    let q = 55_555_555;
+    let command = "printf X";
+    for known_literal in [true, false] {
+        for deadline in [false, true] {
+            let label = format!(
+                "known_literal={known_literal}, exit={}",
+                if deadline { "deadline" } else { "completed" }
+            );
+            let h = ActorRig::production_line_quiet(SHELL_PROFILE)
+                .ready_with_prompt(b"root@t:/# ");
+            h.inject_rx_reader_processed(
+                &vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS],
+            );
+            if !known_literal {
+                h.rx.clear_prompt_evidence_for_test();
+            }
+            let tx_count = h.wal_tx_payloads().len();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+                let _ = event_tx.send(event);
+            })));
+            h.rx.set_command_tx_line_origin_unproven_for_test();
+            let id = h.submit_with(command, |request| {
+                request.timeout_s = if deadline { 0.05 } else { 2.0 };
+            });
+            wait_tx(&h, format!("{command}\n").as_bytes());
+            h.inject_rx_reader_processed(
+                b"printf X\r\nX\r\nroot@t:/# \r\nLOG\r\n",
+            );
+            let start = h.clock.mono_ns();
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(5)).expect("等待 echo 假設候選武裝"),
+                LineQuietEvent::Armed { at_ns: start, due_ns: start + q },
+                "{label}"
+            );
+            h.clock.advance(Duration::from_nanos(if deadline { 50_000_000 } else { q }));
+            h.send_control(ControlEvent::Tick);
+            let terminal_event = if deadline {
+                LineQuietEvent::DeadlineClassified { at_ns: start + 50_000_000 }
+            } else {
+                LineQuietEvent::Committed { at_ns: start + q }
+            };
+            assert_eq!(
+                events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("等待 echo 假設候選結算"),
+                terminal_event,
+                "{label}"
+            );
+            let result = h.wait_done(&id);
+            let (status, error, recovery) = if deadline {
+                ("error", Some("PROMPT_TIMEOUT"), Some("NONE"))
+            } else {
+                ("done", None, None)
+            };
+            let expected = bc22_daily_expected(
+                status,
+                if known_literal {
+                    "X\n\nLOG"
+                } else {
+                    "X\nroot@t:/# \nLOG"
+                },
+                true,
+                error,
+                recovery,
+                None,
+                if known_literal { Some("root@t:/# ") } else { None },
+                !deadline,
+                None,
+            );
+            let quiet_reason = if deadline {
+                "quiet_not_reached"
+            } else {
+                "quiet_settled"
+            };
+            let exact_reasons = [
+                "tx_boundary_echo_assumed",
+                quiet_reason,
+                "middle_prompt",
+                "post_prompt_lines",
+            ];
+            let regex_reasons = [
+                "regex_only",
+                "tx_boundary_echo_assumed",
+                quiet_reason,
+                "middle_prompt",
+                "post_prompt_lines",
+            ];
+            let expected_meta = if known_literal {
+                Bc22ExpectedMeta::exact_literal_assumed_echo(
+                    &exact_reasons,
+                    true,
+                )
+            } else {
+                Bc22ExpectedMeta::regex_tail(&regex_reasons, false, true)
+            };
+            let wal_rows = h.wal_all_rows();
+            let metas = bc22_decision_meta_records_in_rows(&wal_rows, &id);
+            assert_eq!(metas.len(), 1, "{label}: {metas:?}");
+            let meta = metas[0].get("meta").expect("{label}: command_prompt_decision META");
+            assert_eq!(
+                meta.get("quiet_required_ns"),
+                Some(&PyValue::from(q as i64)),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("quiet_anchor_mono_ns"),
+                Some(&PyValue::from(start as i64)),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("decision_mono_ns"),
+                Some(&PyValue::from(
+                    (start + if deadline { 50_000_000 } else { q }) as i64
+                )),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("decision_kind"),
+                Some(&PyValue::from(if deadline { "deadline" } else { "completed" })),
+                "{label}: {meta:?}"
+            );
+            assert_eq!(
+                meta.get("candidate_position"),
+                Some(&PyValue::from("middle")),
+                "{label}: {meta:?}"
+            );
+            bc22_assert_rows_exits(
+                Some(&wal_rows),
+                Some(&wal_tx_bytes_since(&h, tx_count)),
+                None,
+                None,
+                Some(state_of(&h).as_str()),
+                &id,
+                Some(&result),
+                &[],
+                Bc22Expect {
+                    result: Bc22Claim::Exact(&expected),
+                    evidence_before: Bc22Claim::NotClaimed(
+                        "本矩陣以已知字面或 regex-only 方法分類 echo 假設"
+                    ),
+                    evidence_after: Bc22Claim::NotClaimed(
+                        "本矩陣只宣稱 echo 假設在 META 的 completed/deadline 配對"
+                    ),
+                    command_tx: Bc22Claim::Exact(format!("{command}\n").as_bytes()),
+                    rescue_tx: Bc22Claim::Exact(b""),
+                    session: Bc22Claim::Exact("READY"),
+                    meta: Bc22Claim::Exact(Some(expected_meta)),
+                    capture: Bc22Claim::NotClaimed("line 模式不建立 background capture"),
+                },
+            );
+        }
+    }
+}

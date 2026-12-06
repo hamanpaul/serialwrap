@@ -449,6 +449,7 @@ mod observed_tx_submit_tests {
         );
         let crate::uart_bridge::SnapshotWaitResult::TimedOut {
             last_snapshot: Some(snapshot),
+            observation: _,
         } = timed_out
         else {
             panic!("WouldBlock 對照應取得 deadline snapshot");
@@ -526,6 +527,7 @@ mod observed_tx_submit_tests {
         );
         let SnapshotWaitResult::TimedOut {
             last_snapshot: Some(snapshot),
+            observation: _,
         } = settled
         else {
             panic!("deadline 必須以 timeout snapshot 結算");
@@ -557,6 +559,7 @@ mod observed_tx_submit_tests {
         );
         let SnapshotWaitResult::TimedOut {
             last_snapshot: Some(snapshot),
+            observation: _,
         } = timed_out
         else {
             panic!("deadline 後應立即結算 timeout");
@@ -599,6 +602,7 @@ mod observed_tx_submit_tests {
         );
         let SnapshotWaitResult::TimedOut {
             last_snapshot: Some(snapshot),
+            observation: _,
         } = after_late_submit
         else {
             panic!("期限後 submit 對照仍須取得 deadline snapshot");

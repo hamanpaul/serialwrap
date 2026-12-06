@@ -2036,3 +2036,737 @@ fn rotate_deferred_warning_rate_limited_and_tick_completes() {
     assert!(!w.tick());
     assert_eq!(w.current_seq(), last_seq + 1);
 }
+
+// ---------------------------------------------------------------------------
+// BC-22 h2（列 146～150）：command_prompt_decision META 契約、輪替分頁與失敗證據
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_command_prompt_decision_meta(
+    method: &str,
+    heuristic: bool,
+    boundary_proven: bool,
+    reasons: &[&str],
+    epoch: u64,
+    prompt_revision: u64,
+    snapshot_revision: u64,
+    rx_from: u64,
+    rx_through: u64,
+    wal_after_seq: u64,
+    wal_through_seq: u64,
+    candidate_start: u64,
+    candidate_end: u64,
+    cut_start: Option<u64>,
+    partial: bool,
+) -> PyDict {
+    let mut meta = PyDict::new();
+    meta.insert("event", PyValue::from("command_prompt_decision"));
+    meta.insert("version", PyValue::Int(PyInt::Small(1)));
+    meta.insert("method", PyValue::from(method));
+    meta.insert("heuristic", PyValue::Bool(heuristic));
+    meta.insert("boundary_proven", PyValue::Bool(boundary_proven));
+    meta.insert(
+        "reasons",
+        PyValue::List(reasons.iter().map(|r| PyValue::from(*r)).collect()),
+    );
+    meta.insert("epoch", PyValue::Int(PyInt::Small(i128::from(epoch))));
+    meta.insert(
+        "prompt_revision",
+        PyValue::Int(PyInt::Small(i128::from(prompt_revision))),
+    );
+    meta.insert(
+        "snapshot_revision",
+        PyValue::Int(PyInt::Small(i128::from(snapshot_revision))),
+    );
+    meta.insert("rx_from", PyValue::Int(PyInt::Small(i128::from(rx_from))));
+    meta.insert(
+        "rx_through",
+        PyValue::Int(PyInt::Small(i128::from(rx_through))),
+    );
+    meta.insert(
+        "wal_after_seq",
+        PyValue::Int(PyInt::Small(i128::from(wal_after_seq))),
+    );
+    meta.insert(
+        "wal_through_seq",
+        PyValue::Int(PyInt::Small(i128::from(wal_through_seq))),
+    );
+    meta.insert(
+        "candidate_start",
+        PyValue::Int(PyInt::Small(i128::from(candidate_start))),
+    );
+    meta.insert(
+        "candidate_end",
+        PyValue::Int(PyInt::Small(i128::from(candidate_end))),
+    );
+    meta.insert(
+        "cut_start",
+        cut_start
+            .map(|v| PyValue::Int(PyInt::Small(i128::from(v))))
+            .unwrap_or(PyValue::Null),
+    );
+    meta.insert("partial", PyValue::Bool(partial));
+    meta
+}
+
+fn assert_command_prompt_decision_matches_contract_schema(rec: &PyDict) {
+    let schema_text = std::fs::read_to_string(repo_path("contracts/wal_meta_events.schema.json"))
+        .expect("契約 wal_meta_events.schema.json 應存在");
+    let schema = loads(&schema_text).expect("schema 應為合法 JSON");
+    let catalog_rev = pv_dict(&schema)
+        .get("x-catalog-revision")
+        .and_then(PyValue::as_i64)
+        .expect("x-catalog-revision 應為整數");
+    assert!(
+        catalog_rev >= 11,
+        "新增 line 靜置／中間候選觀測後 x-catalog-revision 應前進至 >= 11，實際 {catalog_rev}"
+    );
+    let entries = pv_dict(&schema)
+        .get("oneOf")
+        .and_then(PyValue::as_array)
+        .expect("oneOf 應為陣列");
+    let entry = entries
+        .iter()
+        .find(|e| {
+            e.get("title").and_then(PyValue::as_str) == Some("command_prompt_decision")
+        })
+        .expect("wal_meta_events.schema.json 必須含 command_prompt_decision 分支");
+    let entry = pv_dict(entry);
+
+    // 外層紀錄規則（x-outer-record）
+    let outer = pv_dict(entry.get("x-outer-record").expect("x-outer-record"));
+    assert_eq!(str_of(rec, "dir"), outer.get("dir").and_then(PyValue::as_str));
+    assert_eq!(
+        str_of(rec, "source"),
+        outer.get("source").and_then(PyValue::as_str)
+    );
+    assert_eq!(rec.get("payload_b64"), Some(&PyValue::from("")));
+    assert_eq!(rec.get("len"), Some(&PyValue::from(0)));
+    assert_eq!(rec.get("crc32"), Some(&PyValue::from("00000000")));
+    assert_eq!(rec.get("loss_flag"), Some(&PyValue::Bool(false)));
+    assert!(
+        str_of(rec, "cmd_id").is_some_and(|id| !id.is_empty()),
+        "外層 cmd_id 必須為非空字串"
+    );
+
+    // 內層 required 與 additionalProperties: false
+    let props = pv_dict(entry.get("properties").expect("properties"));
+    let meta = meta_of(rec);
+    let required = entry
+        .get("required")
+        .and_then(PyValue::as_array)
+        .expect("required");
+    assert_eq!(
+        required.len(),
+        17,
+        "舊 background 事件仍由 17 個 base required 維持相容"
+    );
+    for key in [
+        "observation_mode",
+        "quiet_required_ns",
+        "quiet_anchor_mono_ns",
+        "decision_mono_ns",
+        "rx_activity_generation",
+        "candidate_position",
+        "decision_kind",
+    ] {
+        assert!(
+            props.get(key).is_some(),
+            "line 靜置 META 應定義 {key}"
+        );
+    }
+    for k in required.iter().filter_map(PyValue::as_str) {
+        assert!(meta.get(k).is_some(), "缺 required 鍵 {k}");
+    }
+    assert_eq!(
+        entry.get("additionalProperties"),
+        Some(&PyValue::Bool(false))
+    );
+    for k in meta.0.keys() {
+        assert!(
+            props.get(k).is_some(),
+            "額外鍵 {k} 違反 additionalProperties:false"
+        );
+    }
+
+    assert_eq!(
+        meta.get("event"),
+        props.get("event").and_then(|x| x.get("const"))
+    );
+    assert_eq!(
+        meta.get("version"),
+        props.get("version").and_then(|x| x.get("const"))
+    );
+
+    let method_enum = props
+        .get("method")
+        .and_then(|x| x.get("enum"))
+        .and_then(PyValue::as_array)
+        .expect("method enum");
+    let method = str_of(meta, "method").expect("method 應為字串");
+    assert!(
+        method_enum.iter().any(|v| v.as_str() == Some(method)),
+        "method {method} 不在契約列舉"
+    );
+    let reason_enum = props
+        .get("reasons")
+        .and_then(|x| x.get("items"))
+        .and_then(|x| x.get("enum"))
+        .and_then(PyValue::as_array)
+        .expect("reasons items enum");
+    let reasons = meta
+        .get("reasons")
+        .and_then(PyValue::as_array)
+        .expect("reasons 應為陣列");
+    for r in reasons {
+        let s = r.as_str().expect("reason 項應為字串");
+        assert!(
+            reason_enum.iter().any(|v| v.as_str() == Some(s)),
+            "reason {s} 不在契約列舉"
+        );
+    }
+    let has_tx_assumed = reasons
+        .iter()
+        .any(|v| v.as_str() == Some("tx_boundary_echo_assumed"));
+    let has_unknown_origin = reasons
+        .iter()
+        .any(|v| v.as_str() == Some("unknown_origin"));
+    let heuristic = meta
+        .get("heuristic")
+        .and_then(PyValue::as_bool)
+        .expect("heuristic 應為 bool");
+    assert_eq!(
+        heuristic,
+        method == "regex_tail" || has_tx_assumed,
+        "heuristic 應在 method=regex_tail 或含 tx_boundary_echo_assumed 時為 true：{meta:?}"
+    );
+    if has_tx_assumed {
+        assert_ne!(
+            method, "mutual_echo",
+            "tx_boundary_echo_assumed 不得與 mutual_echo 並存：{meta:?}"
+        );
+        assert!(
+            !has_unknown_origin,
+            "tx_boundary_echo_assumed 不得與 unknown_origin 並存：{meta:?}"
+        );
+    }
+    let boundary_proven = meta
+        .get("boundary_proven")
+        .and_then(PyValue::as_bool)
+        .expect("boundary_proven 應為 bool");
+    if heuristic {
+        assert!(!boundary_proven, "heuristic=true 時 boundary_proven 必須為 false");
+    }
+    if boundary_proven {
+        assert!(
+            reasons.is_empty(),
+            "boundary_proven=true 時 reasons 必須為空"
+        );
+    } else {
+        assert!(
+            !reasons.is_empty(),
+            "boundary_proven=false 時 reasons 不得為空"
+        );
+    }
+    // 跨欄位座標不變式
+    let rx_from = meta.get("rx_from").and_then(PyValue::as_i64).expect("rx_from");
+    let rx_through = meta.get("rx_through").and_then(PyValue::as_i64).expect("rx_through");
+    let wal_after = meta.get("wal_after_seq").and_then(PyValue::as_i64).expect("wal_after_seq");
+    let wal_through = meta
+        .get("wal_through_seq")
+        .and_then(PyValue::as_i64)
+        .expect("wal_through_seq");
+    let cand_start = meta
+        .get("candidate_start")
+        .and_then(PyValue::as_i64)
+        .expect("candidate_start");
+    let cand_end = meta
+        .get("candidate_end")
+        .and_then(PyValue::as_i64)
+        .expect("candidate_end");
+    assert!(rx_from <= rx_through);
+    assert!(wal_after <= wal_through);
+    assert!(cand_start <= cand_end);
+    if let Some(cut) = meta.get("cut_start").and_then(PyValue::as_i64) {
+        assert_eq!(cut, cand_start, "cut_start 非 null 時必須等於 candidate_start");
+    }
+}
+
+#[test]
+fn command_prompt_decision_meta_matches_contract_schema() {
+    let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+    let rx = w.append(req("RX", "device", b"cd /new\r\nroot@t:/new# "));
+    assert!(rx.ok);
+
+    let cases = [
+        (
+            "cmd-exact",
+            "exact_literal",
+            false,
+            true,
+            &[][..],
+            Some(9u64),
+            false,
+        ),
+        (
+            "cmd-mutual",
+            "mutual_echo",
+            false,
+            true,
+            &[][..],
+            Some(9u64),
+            false,
+        ),
+        (
+            "cmd-heuristic-cut",
+            "regex_tail",
+            true,
+            false,
+            &["prompt_changed"][..],
+            Some(9u64),
+            false,
+        ),
+        (
+            "cmd-heuristic-retain",
+            "regex_tail",
+            true,
+            false,
+            &["symbol_suffix"][..],
+            None,
+            true,
+        ),
+        (
+            "cmd-exact-tx-assumed",
+            "exact_literal",
+            true,
+            false,
+            &["tx_boundary_echo_assumed"][..],
+            Some(9u64),
+            false,
+        ),
+        (
+            "cmd-regex-tx-assumed",
+            "regex_tail",
+            true,
+            false,
+            &["regex_only", "tx_boundary_echo_assumed"][..],
+            Some(9u64),
+            false,
+        ),
+    ];
+
+    for (cmd_id, method, heuristic, boundary_proven, reasons, cut_start, partial) in cases {
+        let meta = build_command_prompt_decision_meta(
+            method,
+            heuristic,
+            boundary_proven,
+            reasons,
+            1,
+            2,
+            3,
+            10,
+            31,
+            0,
+            rx.seq,
+            9,
+            21,
+            cut_start,
+            partial,
+        );
+        let appended = w.append(WalAppendReq {
+            com: "COM0",
+            dir: "META",
+            source: "system",
+            payload: b"",
+            cmd_id: Some(cmd_id),
+            loss_flag: false,
+            meta: Some(meta),
+        });
+        assert!(appended.ok && !appended.loss_flag);
+    }
+
+    let rows = dict_lines(&read_text(&fs, WAL));
+    let decision_rows: Vec<&PyDict> = rows
+        .iter()
+        .filter(|r| {
+            str_of(r, "dir") == Some("META")
+                && str_of(meta_of(r), "event") == Some("command_prompt_decision")
+        })
+        .collect();
+    assert_eq!(decision_rows.len(), 6);
+    for rec in decision_rows {
+        assert_command_prompt_decision_matches_contract_schema(rec);
+    }
+
+    let mirror = read_text(&fs, MIRROR);
+    assert!(
+        !mirror.contains("command_prompt_decision"),
+        "空 payload META 不得寫入 raw.mirror.log：{mirror:?}"
+    );
+}
+
+#[test]
+fn command_prompt_decision_meta_cross_rotation_and_paged_range() {
+    let (w, fs, clock) = writer(400);
+    let after_seq = w.current_seq();
+    let rx1 = b"cd /new\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n";
+    let r1 = w.append(req("RX", "device", rx1));
+    assert!(r1.ok);
+    clock.advance(Duration::from_secs(1));
+
+    let rx2 = b"PART2\r\n";
+    let r2 = w.append(req("RX", "device", rx2));
+    assert!(r2.ok);
+    clock.advance(Duration::from_secs(1));
+
+    let rx3 = b"root@t:/new# ";
+    let r3 = w.append(req("RX", "device", rx3));
+    assert!(r3.ok);
+
+    let meta = build_command_prompt_decision_meta(
+        "regex_tail",
+        true,
+        false,
+        &["prompt_changed"],
+        1,
+        1,
+        4,
+        0,
+        (rx1.len() + rx2.len() + rx3.len()) as u64,
+        after_seq,
+        r3.seq,
+        80,
+        93,
+        Some(80),
+        false,
+    );
+    let m = w.append(WalAppendReq {
+        com: "COM0",
+        dir: "META",
+        source: "system",
+        payload: b"",
+        cmd_id: Some("cmd-rot-150"),
+        loss_flag: false,
+        meta: Some(meta),
+    });
+    assert!(m.ok);
+
+    let archives: Vec<PathBuf> = fs
+        .list_dir(p(DIR))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("raw.wal.ndjson."))
+        })
+        .collect();
+    assert!(!archives.is_empty(), "應產生至少一份歸檔");
+
+    let mut all_rows: Vec<PyDict> = Vec::new();
+    for arch in &archives {
+        let content = fs.contents(arch).unwrap_or_default();
+        all_rows.extend(dict_lines(&String::from_utf8_lossy(&content)));
+    }
+
+    // 現行檔以 limit=1 分頁讀取，確認遇到 truncated=true 並續讀到結尾。
+    let mut cursor: i128 = 0;
+    let mut saw_truncated = false;
+    let mut pages = 0usize;
+    loop {
+        let (page, truncated) = w
+            .tail_raw_with_meta(Some(cursor), Some("COM0"), 1)
+            .expect("分頁 tail 應成功");
+        pages += 1;
+        if truncated {
+            saw_truncated = true;
+        }
+        if let Some(last) = page.last() {
+            cursor = i128::from(seq_of(last).expect("seq"));
+        }
+        all_rows.extend(page);
+        if !truncated {
+            break;
+        }
+        assert!(pages < 100);
+    }
+    assert!(saw_truncated && pages >= 2, "應觀測到多頁且 truncated=true");
+
+    let meta_row = all_rows
+        .iter()
+        .find(|r| {
+            str_of(r, "dir") == Some("META")
+                && str_of(r, "cmd_id") == Some("cmd-rot-150")
+                && str_of(meta_of(r), "event") == Some("command_prompt_decision")
+        })
+        .expect("應在歸檔或現行檔找到 command_prompt_decision META");
+    assert_command_prompt_decision_matches_contract_schema(meta_row);
+
+    let wal_after = meta_of(meta_row)
+        .get("wal_after_seq")
+        .and_then(PyValue::as_i64)
+        .unwrap();
+    let wal_through = meta_of(meta_row)
+        .get("wal_through_seq")
+        .and_then(PyValue::as_i64)
+        .unwrap();
+    let available = w.available_from_seq().expect("現行檔應非空");
+    assert!(
+        i128::from(wal_after) + 1 < available,
+        "起點已輪替出現行檔（rotated_out=true）"
+    );
+
+    let mut rx_rows: Vec<(i64, &PyDict)> = all_rows
+        .iter()
+        .filter_map(|r| {
+            if str_of(r, "dir") != Some("RX") || str_of(r, "com") != Some("COM0") {
+                return None;
+            }
+            let seq = seq_of(r)?;
+            (seq > wal_after && seq <= wal_through).then_some((seq, r))
+        })
+        .collect();
+    rx_rows.sort_by_key(|(s, _)| *s);
+    rx_rows.dedup_by_key(|(s, _)| *s);
+    let mut reconstructed = Vec::new();
+    for (_, row) in rx_rows {
+        let payload_b64 = str_of(row, "payload_b64").unwrap_or("");
+        reconstructed.extend(
+            sw_proto::pycompat::a2b_base64_lenient(payload_b64.as_bytes()).expect("base64"),
+        );
+    }
+    let mut expected = Vec::new();
+    expected.extend_from_slice(rx1);
+    expected.extend_from_slice(rx2);
+    expected.extend_from_slice(rx3);
+    assert_eq!(reconstructed, expected);
+}
+
+#[test]
+fn command_prompt_decision_meta_write_failure_surfaces_health_and_loss() {
+    // 1. WAL 寫失敗：ok=false, loss_flag=true, healthy=false, unhealthy_reason=write_failed
+    let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+    let ok_rx = w.append(req("RX", "device", b"cd /new\r\nroot@t:/new# "));
+    assert!(ok_rx.ok);
+    // 先對正常寫入驗一次契約，確保測試本身綁定契約分支。
+    let valid_meta = build_command_prompt_decision_meta(
+        "regex_tail",
+        true,
+        false,
+        &["prompt_changed"],
+        1,
+        1,
+        2,
+        0,
+        22,
+        0,
+        ok_rx.seq,
+        9,
+        22,
+        Some(9),
+        false,
+    );
+    let ok_meta = w.append(WalAppendReq {
+        com: "COM0",
+        dir: "META",
+        source: "system",
+        payload: b"",
+        cmd_id: Some("cmd-ok"),
+        loss_flag: false,
+        meta: Some(valid_meta.clone()),
+    });
+    assert!(ok_meta.ok);
+    let rows = dict_lines(&read_text(&fs, WAL));
+    assert_command_prompt_decision_matches_contract_schema(rows.last().unwrap());
+
+    fs.fail_next_writes(p(WAL), 4, PalError::io(28, ENOSPC_MSG));
+    let failed_meta = w.append(WalAppendReq {
+        com: "COM0",
+        dir: "META",
+        source: "system",
+        payload: b"",
+        cmd_id: Some("cmd-fail-wal"),
+        loss_flag: false,
+        meta: Some(valid_meta.clone()),
+    });
+    assert!(!failed_meta.ok);
+    assert!(failed_meta.loss_flag);
+    let h = w.health();
+    assert!(!h.healthy);
+    assert_eq!(h.unhealthy_reason, Some("write_failed"));
+    assert!(h.write_failures >= 1);
+    assert!(h.last_write_error.as_deref().unwrap_or("").contains("No space left"));
+
+    // 2. mirror 寫失敗（RX 時失敗）：write_failures 遞增且 last_write_error 保留錯誤
+    let (w2, fs2, _clock2) = writer(DEFAULT_ROTATE);
+    fs2.fail_next_writes(p(MIRROR), 4, PalError::io(28, ENOSPC_MSG));
+    let rx_mirror_fail = w2.append(req("RX", "device", b"cd /new\r\nroot@t:/new# "));
+    assert!(!rx_mirror_fail.ok, "mirror 寫失敗時 WalAppend.ok 應為 false");
+    assert!(!rx_mirror_fail.loss_flag, "WAL 主檔已成功寫入，loss_flag 為 false");
+    let h2 = w2.health();
+    assert!(h2.write_failures >= 1);
+    assert!(h2.last_write_error.as_deref().unwrap_or("").contains("No space left"));
+}
+
+#[test]
+fn command_prompt_decision_meta_rejects_invalid_cross_field_coordinates() {
+    let invalid_cases = [
+        (
+            "cut_start_mismatch",
+            build_command_prompt_decision_meta(
+                "regex_tail",
+                true,
+                false,
+                &["prompt_changed"],
+                1,
+                1,
+                2,
+                100,
+                150,
+                20,
+                23,
+                30,
+                50,
+                Some(31),
+                false,
+            ),
+            "cut_start",
+        ),
+        (
+            "candidate_inverted",
+            build_command_prompt_decision_meta(
+                "regex_tail",
+                true,
+                false,
+                &["prompt_changed"],
+                1,
+                1,
+                2,
+                100,
+                150,
+                20,
+                23,
+                51,
+                50,
+                Some(51),
+                false,
+            ),
+            "candidate_start",
+        ),
+        (
+            "rx_inverted",
+            build_command_prompt_decision_meta(
+                "exact_literal",
+                false,
+                true,
+                &[],
+                1,
+                1,
+                2,
+                151,
+                150,
+                20,
+                23,
+                30,
+                50,
+                Some(30),
+                false,
+            ),
+            "rx_from",
+        ),
+        (
+            "wal_seq_inverted",
+            build_command_prompt_decision_meta(
+                "exact_literal",
+                false,
+                true,
+                &[],
+                1,
+                1,
+                2,
+                100,
+                150,
+                24,
+                23,
+                30,
+                50,
+                Some(30),
+                false,
+            ),
+            "wal_after_seq",
+        ),
+        (
+            "mutual_echo_with_tx_assumed",
+            build_command_prompt_decision_meta(
+                "mutual_echo",
+                true,
+                false,
+                &["tx_boundary_echo_assumed"],
+                1,
+                1,
+                2,
+                100,
+                150,
+                20,
+                23,
+                30,
+                50,
+                Some(30),
+                false,
+            ),
+            "tx_boundary_echo_assumed",
+        ),
+    ];
+
+    for (label, bad_meta, expected_err_substr) in invalid_cases {
+        let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+        let ok_rx = w.append(req("RX", "device", b"cd /new\r\nroot@t:/new# "));
+        assert!(ok_rx.ok);
+        let seq_before = w.current_seq();
+
+        let res = w.append(WalAppendReq {
+            com: "COM0",
+            dir: "META",
+            source: "system",
+            payload: b"",
+            cmd_id: Some(label),
+            loss_flag: false,
+            meta: Some(bad_meta),
+        });
+        assert!(
+            !res.ok && res.loss_flag,
+            "{label}: 違規 META 必須拒絕寫入並回報 ok=false, loss_flag=true：{res:?}"
+        );
+        assert_eq!(
+            w.current_seq(),
+            seq_before,
+            "{label}: 拒絕違規 META 不得推進 seq"
+        );
+        let rows = dict_lines(&read_text(&fs, WAL));
+        let leaked = rows
+            .iter()
+            .filter(|r| {
+                str_of(r, "dir") == Some("META")
+                    && str_of(meta_of(r), "event") == Some("command_prompt_decision")
+            })
+            .count();
+        assert_eq!(leaked, 0, "{label}: 違規 META 不得寫入 WAL");
+
+        let health = w.health();
+        assert!(!health.healthy, "{label}: 拒絕違規 META 後健康狀態必須轉為 unhealthy");
+        assert_eq!(
+            health.unhealthy_reason,
+            Some("write_failed"),
+            "{label}: unhealthy_reason 應為 write_failed"
+        );
+        assert_eq!(health.write_failures, 1, "{label}: write_failures 應遞增");
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .unwrap_or("")
+                .contains(expected_err_substr),
+            "{label}: last_write_error 應含 {expected_err_substr}，實際 {:?}",
+            health.last_write_error
+        );
+    }
+}
