@@ -781,6 +781,20 @@ entries:
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_submit_publish_get_115200
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_submit_publish_get_9600
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_wait_session_list_and_cancel
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_cancel_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_cancel_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_detach_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_detach_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_release_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_release_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_stop_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_stop_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_cancel_after_adoption_keeps_decision_and_stays_canceled
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_not_aborted_past_deadline_writes_deadline_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision
+    - cargo:sw-daemon::file_transfer_rpc::bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet
     owner_phase: P5
   bc:BC-23:
     nodeids:
