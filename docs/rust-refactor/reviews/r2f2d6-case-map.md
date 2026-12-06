@@ -473,4 +473,44 @@
 
 ### 修前紅燈
 
-（於測試 commit 之後以修前產品碼取得，見下節。）
+修前紅燈綁定測試 commit `dc8f35e6`（tree `1566609f9454374194bc6a67395d8cf6744bfa64`，工作樹 clean，產品碼尚未修改）。log 為 `target/r2f2/h4c9-logs/red-bc22_line_quiet_rpc.log`（本機證據，不入版控）；log 開頭記錄 HEAD、tree、工作樹狀態、環境變數與下列檔案的 sha256：
+
+| 檔案 | sha256（修前） |
+|---|---|
+| `crates/sw-core/src/op_runner.rs` | `14d4496c4e4d6fce7e3b80530de077fa9a58b54609084093890c163e13621ae4` |
+| `crates/sw-core/src/uart_bridge.rs` | `669f9575e80f09587e66deae9a18abd3c3317c2e4741eb439e9f97110ea28171` |
+| `crates/sw-core/src/arbiter.rs` | `5071c18a2bdfa5edcddbb82f148f0fe73745867821ce71d88568485997bad957` |
+| `crates/sw-core/src/tx_writer.rs` | `d6c08500d04a4d59040699e2c6374c2483519c053e5ddfb571852bd8319ca107` |
+| `crates/sw-daemon/tests/bc22_line_quiet_rpc.rs` | `df179bc7ec1bf145ab1b7304fa3db0be844d4eb82b19b0b0b357b1985b18e668` |
+| `crates/sw-daemon/tests/file_transfer_rpc.rs` | `aeebc0e114ed3061578455ea0d1dffe0caf91d06432c63ae39a207609e5918b7` |
+
+命令（單一行程）：`cargo test -p sw-daemon --features test-fakes --test bc22_line_quiet_rpc --no-fail-fast`；結果：`12 passed; 13 failed`。
+
+| 列 | 修前結果 | 紅燈內容（log 內的失敗訊息） | 標記 |
+|---|---|---|---|
+| H9-01、H9-02（cancel 越過 Q／期限） | 紅 | Q：寫出 1 筆 `completed` META，且 evidence 由 `root@t:/# ` 被學成 `root@t:/new# `；期限：寫出 1 筆 `decision_kind=deadline` META | 修前即有缺陷 |
+| H9-03～H9-08（detach／release／stop 越過 Q／期限） | 紅 | 同上（Q 列 META＋evidence 外洩；期限列 META 外洩） | 修前即有缺陷 |
+| H9-12（registry 先 canceled、fence 尚未撤銷） | 紅 | 寫出 1 筆 META，且 evidence 由 `root@t:/# ` 被學成 `root@t:/new# ` | 修前即有缺陷 |
+| H9-13（既有 4 支控制事件測試補 `assert_no_decision_meta`） | 紅 | `bc22_rpc_control_{detach,release,stop}_during_quiet`、`bc22_rpc_quiet_wait_session_list_and_cancel` 各在新斷言處失敗（既有斷言原本即綠） | 修前即有缺陷 |
+| H9-09、H9-10（未中止對照） | 綠 | — | regression（刻畫既有行為，修前即 0 缺陷；修後仍須綠，證明正常路徑的 META 與 evidence 沒有被丟） |
+| H9-11（採用先於中止） | 綠 | — | regression（既有語意：已採用後才中止，META 與 evidence 保留） |
+| H9-15（Q 重算） | 綠 | — | regression（`OpRunner::spawn` 於每個連線世代計算一次，本來就正確；補測試鎖定） |
+| H9-16（檔案傳輸） | 綠（另一個測試二進位 `file_transfer_rpc`） | — | regression（排除清單本來就生效；補真 Service／RPC 測試鎖定） |
+
+「修前即為 0」的列（上表標 regression 者）不是紅燈證據，只用來鎖定既有行為；紅燈只由前四列所列的 13 個節點提供。
+
+### 修後綠燈
+
+產品修正 commit `9e2c02ac`（各 log 標頭記錄當次 HEAD 與 tree；其後只有文件、coverage_map 與 L1 鎖檔變更，產品檔 sha256 不變）：以既有的撤銷訊號（`Fence.cancelled`、`active_epoch=None`、`frozen`）加上命令紀錄是否已為終態，作為採用重驗的第八欄；中止的命令仍於原時間點（Q 或期限）返回，前景槽釋放時機不變，但不寫決策記號、不學 evidence、不觸發採用／比對 hook。修後 `crates/sw-core/src/op_runner.rs` sha256＝`b2abe866edc2cc2627292ab6dadb0201341119c42c09e535f96b2eadd50b8040`、`uart_bridge.rs`＝`e6968b1bedd97ad016112b294d555539e12c12a324802f148441034374450316`、`arbiter.rs`＝`42c2107ada331330dc52731c974f565ede0cd6eaae5bb3c271226693bc49af04`、`tx_writer.rs`＝`32f9ec498d3fabc9997601c4646a0754d4109b895119a088c1c26f8fbb7d1bb2`。
+
+| 驗收 | 命令（皆單一行程） | 結果 | log（`target/r2f2/h4c9-logs/`） |
+|---|---|---|---|
+| sw-core 全套 | `cargo test -p sw-core --features test-fakes --no-fail-fast` | 78 個二進位，2,464 passed、0 failed、1 ignored；無 `os error 11` | `green-sw-core-full.log` |
+| sw-daemon 全套 | `cargo test -p sw-daemon --features test-fakes --no-fail-fast -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon` | 630 passed、0 failed、8 ignored；無 `os error 11`；`bc22_line_quiet_rpc` 25 passed（含 13 個新節點）、`file_transfer_rpc` 新節點 passed | `green-sw-daemon-safe.log` |
+| 整個 workspace | `cargo test --workspace --features test-fakes --no-fail-fast -- --skip <上列兩支>` | 222 個二進位，4,613 passed、0 failed、54 ignored；無 `os error 11` | `green-workspace.log` |
+| Windows GNU 編譯 | `cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu` | exit 0 | `green-win-gnu-check.log` |
+| clippy | `cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn`、`-p sw-daemon` 同 | exit 0；本項改動行與新測試檔無任何警告（既有警告行號皆在未改動區段） | `green-clippy-sw-core.log`、`green-clippy-sw-daemon.log` |
+| 契約、政策、鎖檔 | `tools.contracts check`、`regen_lock.py --check`、`gen_error_codes.py --check`、`check_cfg_boundary.py`、`policy_check --repo . --pr-base-ref origin/main --pr-labels release:0.5.1` | 全綠（policy：24 pass、0 fail、2 warn〔R-19、R-22 既有〕、1 skip〔R-07，release label〕） | `gate-*.log` |
+| pytest（lock／case freeze／slice24／契約文件） | 單一行程，20 個檔，`tests/test_slice21_case_freeze.py`、`tests/test_slice24_cases.py` 整檔；collect-only 確認未收到 s24 systemd 黑箱 | 642 passed、1 xfailed（既有設計內 xfail）、0 failed | `green-pytest-gates.log`、`pytest-files.txt` |
+
+L1 登記：14 個新節點（`bc22_line_quiet_rpc` 13＋`file_transfer_rpc` 1）以 `regen_lock.py --l1-add-only --platform linux` 登記到 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`，各新增 14 筆、核准移除 0 筆；Windows 集合不登記，待發布前以原生 Windows 收集補齊。
