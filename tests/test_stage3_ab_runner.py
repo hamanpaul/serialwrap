@@ -11573,7 +11573,8 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         if key_s is not None:
             # 已知限制五：第二個中斷落在驅動迴圈最外層的回邊與離開點時，以弱化條件判定（單注入與其他 handler 不適用）。
             found, scan.l5_exempted = _hscan_l5_judge(
-                handler, key_s, outcome, found, k_exc, default_second if s_exc is None else s_exc, tmp_path / "out")
+                handler, key_s, outcome, found, k_exc, default_second if s_exc is None else s_exc, tmp_path / "out",
+                renamed=bool(flags.get("renamed_at_injection")))
         return scan, found
 
 
@@ -11927,9 +11928,12 @@ def _hscan_l5_applies(handler, key_s):
             and key_s[0] == handler["qualname"] and key_s[1] in _hscan_l5_lines(handler))
 
 
-def _hscan_l5_positive_problems(outcome, first, second, out_dir):
+def _hscan_l5_positive_problems(outcome, first, second, out_dir, renamed=False):
     """已知限制五的正向斷言：拋出的必須是第二個注入物件本身；磁碟上沒有 PASS 報告，有報告則必為非 PASS 且
-    報告看得到中斷紀錄（exception 或 exception_backfill 事件）；不得正常返回。"""
+    報告看得到中斷紀錄（exception 或 exception_backfill 事件）；不得正常返回。
+    renamed：第一個中斷發生時報告已 rename 到位（已知限制二，例如共同出口報告迴圈的 `break`）。那份 PASS 報告
+    早於兩個中斷，不是已知限制五造成的，與不變式 6 同一規則放行（第 21 輪全量掃描 shard 4／5 的 4 格）；
+    此時報告不要求有中斷紀錄，其餘斷言照舊。"""
     problems = []
     if "result" in outcome:
         problems.append("L5:正常返回")
@@ -11942,7 +11946,9 @@ def _hscan_l5_positive_problems(outcome, first, second, out_dir):
         except Exception:  # noqa: BLE001 - 不完整由不變式 5 回報；這裡只保證不留下可讀為 PASS 的內容
             report = None
         if report is not None:
-            if report.get("verdict") == "PASS":
+            if report.get("verdict") == "PASS" and renamed:
+                pass
+            elif report.get("verdict") == "PASS":
                 problems.append("L5:留下 PASS 報告")
             elif not any(event.get("kind") in {"exception", "exception_backfill"}
                          and event.get("exception_type") in {type(first).__name__, type(second).__name__}
@@ -11951,7 +11957,7 @@ def _hscan_l5_positive_problems(outcome, first, second, out_dir):
     return problems
 
 
-def _hscan_l5_judge(handler, key_s, outcome, found, first, second, out_dir):
+def _hscan_l5_judge(handler, key_s, outcome, found, first, second, out_dir, renamed=False):
     """已知限制五的判定：適用時只濾掉登錄表列出的不變式（2、8），再加上正向斷言；回傳 (違反, 被豁免的違反)。
     不適用時原樣回傳。"""
     if not _hscan_l5_applies(handler, key_s):
@@ -11959,7 +11965,7 @@ def _hscan_l5_judge(handler, key_s, outcome, found, first, second, out_dir):
     exempt = tuple(f"{code}:" for code in _KNOWN_LIMIT_FIVE[handler["locator"]]["exempt"])
     exempted = [item for item in found if item.startswith(exempt)]
     kept = [item for item in found if item not in exempted]
-    return kept + _hscan_l5_positive_problems(outcome, first, second, out_dir), exempted
+    return kept + _hscan_l5_positive_problems(outcome, first, second, out_dir, renamed), exempted
 
 
 def _hscan_deferred_problems(registry, handlers, source=None):
@@ -17774,6 +17780,11 @@ def test_r18_l5_judge_filters_only_invariants_2_and_8_and_adds_positive_assertio
     ):
         report.write_text(json.dumps(payload), encoding="utf-8")
         assert _hscan_l5_judge(handler, key_s, {"raised": second}, [], first, second, tmp_path)[0] == expected, payload
+    # 第一個中斷發生時報告已 rename（已知限制二）：早於兩個中斷的 PASS 報告放行，其餘斷言照舊。
+    report.write_text(json.dumps({"verdict": "PASS", "events": []}), encoding="utf-8")
+    assert _hscan_l5_judge(handler, key_s, {"raised": second}, [], first, second, tmp_path, renamed=True)[0] == []
+    assert _hscan_l5_judge(handler, key_s, {"raised": first}, [], first, second, tmp_path, renamed=True)[0] == [
+        "L5:拋出的不是第二個注入物件"]
 
 
 def _r18_l5_mutated_source(edit):
@@ -17887,3 +17898,23 @@ def test_r18_l5_a09_relaxation_does_not_make_secured_hold_for_a_secured_run(tmp_
     assert seen["flags"]["secured_at_injection"] is True
     assert found == [], found
     assert seen["report"] is not None and seen["report"]["verdict"] != "PASS"
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+@pytest.mark.parametrize("second_where", ["while", "try"])
+def test_r18_l5_pass_report_written_before_both_interrupts_is_known_limit_two_not_five(
+    tmp_path, monkeypatch, second_where, first_kind,
+):
+    """第 21 輪全量掃描發現：第一個中斷落在共同出口報告迴圈、報告已 rename 之後的 `break`（已知限制二），驅動 handler
+    登記後，第二個中斷落在回邊或 try 標頭而逸出：磁碟上的 PASS 報告早於兩個中斷，豁免只放行這個前提
+    （renamed_at_injection），仍要求拋出第二個物件、不正常返回，且不變式 6 以外的檢查照舊。"""
+    record = _r18_l5_record(tmp_path, monkeypatch, "all-pass")
+    key_k = next(key for key in record.keys if key[0].endswith(".common_exit") and _line_text(key[1]) == "break")
+    line = _r18_l5_targets()[second_where]
+    scan, found, seen, second = _r18_l5_run_cell(tmp_path, monkeypatch, first_kind, key_k, ("run_ab", line))
+    assert scan.injected_s and found == [], found
+    assert seen["raised"] is second and not seen["returned"]
+    assert seen["flags"]["renamed_at_injection"] is True
+    assert seen["report"] is not None and seen["report"]["verdict"] == "PASS"
+    assert _R18_L5_RAISED_2 in scan.l5_exempted
