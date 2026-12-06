@@ -1414,6 +1414,8 @@ impl Drop for FlashRig {
         if let Some(h) = lock(&s.emu).take() {
             let _ = h.join();
         }
+        // h4t：本測試台自己建的 SessionManager 也要收尾，否則每個測試留下全部 session 的 actor、rx reader 與 manager 背景 thread。
+        super::teardown_manager(&s.mgr);
     }
 }
 

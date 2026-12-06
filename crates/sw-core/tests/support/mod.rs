@@ -1393,6 +1393,9 @@ impl EffectExecutor for RigExec {
                 });
             }
             Effect::BeginDrain { stop_id, epoch } => {
+                // h4t：與產品 executor 一致（`session_manager.rs` 的 `BeginDrain`）：排空的 epoch 卸除其 OpRunner，
+                // op lane 在跑完已收到的工作後結束；否則單一測試反覆 attach／release 時每輪留下兩條 op lane thread。
+                self.runners.remove(&epoch);
                 if let Some(pump) = self.pumps.remove(&epoch) {
                     pump.stop();
                 }
