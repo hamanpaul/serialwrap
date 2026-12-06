@@ -794,6 +794,8 @@ entries:
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile
     - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_shutdown_gate_window_past_q_still_commits_decision
     - cargo:sw-daemon::file_transfer_rpc::bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet
     owner_phase: P5
   bc:BC-23:
