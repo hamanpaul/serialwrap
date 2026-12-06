@@ -465,6 +465,105 @@ pub struct ServiceRig {
     pub flash: Option<FlashParts>,
 }
 
+/// h4t：`ServiceRig` 收尾的總等待上限（安全網，不是判定依據）。產品停止序加補送 `Shutdown` 共用這一個期限：
+/// 正常收尾只要數毫秒到數十毫秒；刻意卡住的情境（關閉失敗、在途開埠不回）只會吃滿這一次，不會每個階段各吃一次。
+const RIG_TEARDOWN_WAIT: Duration = Duration::from_secs(1);
+/// h4t：呼叫端（測試 thread 的 Drop）最多等 helper thread 收尾多久。正常收尾只要數毫秒到數十毫秒；
+/// 刻意卡住的情境（關閉失敗、在途開埠不回）不讓測試多等一整個 [`RIG_TEARDOWN_WAIT`]：呼叫端先放手，
+/// helper 在背景用自己的期限收完（至多再多活 [`RIG_TEARDOWN_WAIT`]）。
+const RIG_TEARDOWN_CALLER_WAIT: Duration = Duration::from_millis(300);
+/// h4t：對單一 actor 送出 `Shutdown` 的上限。
+const RIG_TEARDOWN_SEND: Duration = Duration::from_millis(200);
+
+impl Drop for ServiceRig {
+    /// h4t：測試結束時收尾（見 [`teardown_manager`]）；否則每個 session 的 actor、rx reader、op lane、human-tx、
+    /// console hub 與 manager 自己的背景 thread 都累積到 test binary 結束。
+    /// 測試本身已先停止 manager 時，再呼叫一次的結果只是「已無 actor 可停」，不影響收尾。
+    fn drop(&mut self) {
+        teardown_manager(&self.mgr);
+    }
+}
+
+/// h4t：目前測試的名稱（診斷訊息用；libtest 以測試名稱命名測試 thread）。
+fn rig_test_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
+/// h4t：收尾 `SessionManager`，等待有硬上限、panic 不外逸。
+///
+/// 實際工作在 helper thread 執行（`teardown_manager_inner`），呼叫端只用 `recv_timeout` 等它：
+/// - 收尾會呼叫產品的 `SessionManager::shutdown`，路徑上有產品的鎖，以及測試以 `*_for_test` 安裝的鉤子；鉤子 panic、
+///   或正在 unwind 的測試 thread 仍握著鉤子等待的東西時，直接在原 thread 執行會讓 Drop 無限等待或 panic
+///   （unwind 中 panic 會 abort 整個 test binary、丟失其他測試的結果）。
+/// - 呼叫端只等 [`RIG_TEARDOWN_CALLER_WAIT`]；helper thread 之後仍在背景用 [`RIG_TEARDOWN_WAIT`] 期限收完
+///   （收不完就多留一條 thread，並印出報告），不拖慢測試。
+///
+/// 建立 helper thread 失敗時略過收尾（只印報告），不得 panic。
+pub fn teardown_manager(mgr: &Arc<SessionManager>) {
+    let test = rig_test_name();
+    let helper_mgr = Arc::clone(mgr);
+    let helper_test = test.clone();
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("serialwrap-rig-teardown".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                teardown_manager_inner(&helper_mgr, &helper_test);
+            }));
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        eprintln!("h4t: [{test}] 無法建立收尾 thread，略過 SessionManager 收尾");
+        return;
+    }
+    if done_rx.recv_timeout(RIG_TEARDOWN_CALLER_WAIT).is_err() {
+        eprintln!("h4t: [{test}] SessionManager 收尾超過 {RIG_TEARDOWN_CALLER_WAIT:?} 仍未結束，交給背景 thread 收完");
+    }
+}
+
+/// h4t：`teardown_manager` 的實際內容。
+///
+/// 1. 產品停止序 `SessionManager::shutdown`（對每個需 drain 的 session actor 送 Shutdown、等回條、停 reaper／deliverer）。
+/// 2. 產品停止序刻意只對 DETACHED／RELEASED 的 session 送 `ShutdownFlushWaiters`、不結束其 actor（行程結束時一併消失）；
+///    測試行程要常駐到所有測試跑完，這些 actor 連同它們持有的 job queue、StateStore、`Shared` 會累積，
+///    因此補送一次 `Shutdown` 並以回條為屏障。
+///
+/// 兩步共用同一個期限 [`RIG_TEARDOWN_WAIT`]。
+fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let stalled: Vec<String> = mgr
+        .shutdown(RIG_TEARDOWN_WAIT)
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+    if !stalled.is_empty() {
+        eprintln!("h4t: [{test}] SessionManager 停止序回報未收斂：{stalled:?}");
+    }
+    let mut waits = Vec::new();
+    for sid in mgr.session_ids() {
+        let Some(control) = mgr.actor_control_for_test(&sid) else {
+            continue;
+        };
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        if control
+            .send_timeout(
+                sw_core::mailbox::ControlEvent::Shutdown { reply },
+                RIG_TEARDOWN_SEND,
+            )
+            .is_ok()
+        {
+            waits.push((sid, rx));
+        }
+    }
+    for (sid, rx) in waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+            eprintln!("h4t: [{test}] session {sid} 的 actor 未在期限內回覆 Shutdown");
+        }
+    }
+}
+
 struct ServiceRigBuildOptions {
     console: Option<Arc<RigPtyFactory>>,
     code_fingerprint: Option<String>,

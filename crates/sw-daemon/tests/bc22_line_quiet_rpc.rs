@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver};
 use support::{wait_until, RigSpec, ServiceRig, BY_ID_A, REAL_A};
-use sw_core::uart_bridge::LineQuietEvent;
+use sw_core::uart_bridge::{LineQuietEvent, RxShared};
 use sw_pal::traits::DeviceInfo;
 use sw_pal::Clock;
 use sw_proto::pycompat::a2b_base64_lenient;
@@ -168,8 +168,18 @@ fn arm_candidate(
     cmd: &str,
     out: &str,
 ) -> (String, u64, u64) {
+    arm_with_reply(rig, events, cmd, &reply_bytes(cmd, out))
+}
+
+/// 同 [`arm_candidate`]，回覆位元組由呼叫端決定（例如 cwd 變更後 prompt 改變的回覆）。
+fn arm_with_reply(
+    rig: &ServiceRig,
+    events: &Receiver<LineQuietEvent>,
+    cmd: &str,
+    reply: &[u8],
+) -> (String, u64, u64) {
     let dev = rig.device(REAL_A).clone();
-    dev.on_tx_reply(format!("{cmd}\n").as_bytes(), &reply_bytes(cmd, out));
+    dev.on_tx_reply(format!("{cmd}\n").as_bytes(), reply);
     let id = submit(rig, cmd, 2.0);
     let LineQuietEvent::Armed { at_ns, due_ns } = next_event(events, "發布後 Armed") else {
         panic!("第一個靜置事件應為 Armed");
@@ -240,6 +250,33 @@ fn metas_of_event(rig: &ServiceRig, cmd_id: &str, event: &str) -> Vec<(i64, PyDi
         .into_iter()
         .filter(|(_, meta)| meta.get("event").and_then(PyValue::as_str) == Some(event))
         .collect()
+}
+
+/// 命令已中止後，舊等待者越過 Q 或期限也不得留下決策記號（裁決第 24 點缺口 1）。
+fn assert_no_decision_meta(rig: &ServiceRig, cmd_id: &str, what: &str) {
+    let decisions = metas_of_event(rig, cmd_id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 0, "{what}：已中止的命令不得寫決策記號 {decisions:?}");
+}
+
+/// COM0 現行 bridge 的 RX（re-attach 後 RX 會換新；中止前先保留舊 RX 才查得到舊等待者的 evidence 副作用）。
+fn current_rx(rig: &ServiceRig) -> Arc<RxShared> {
+    let sid = rig.mgr.resolve("COM0").expect("COM0 已建立");
+    let (rx, _data, _probe, _epoch) = rig.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");
+    rx
+}
+
+/// 在 `rx` 上掛一次性屏障：op lane 的 `execute` 已返回（等待者已結案，其 META／evidence 副作用必已完成）。
+fn op_returned_barrier(rx: &RxShared) -> Receiver<()> {
+    let (tx, done) = unbounded();
+    rx.set_before_op_finished_watermark_hook_for_test(Some(Arc::new(move |_| {
+        let _ = tx.send(());
+    })));
+    done
+}
+
+fn wait_op_returned(done: &Receiver<()>, what: &str) {
+    done.recv_timeout(SAFETY)
+        .unwrap_or_else(|error| panic!("等待舊等待者返回（{what}）失敗：{error}"));
 }
 
 fn int_of(meta: &PyDict, key: &str) -> i64 {
@@ -376,6 +413,7 @@ fn bc22_rpc_control_human_input_during_quiet() {
 fn bc22_rpc_control_detach_during_quiet() {
     let (rig, events) = product_rig("");
     let (id, at, _) = arm_candidate(&rig, &events, "printf X", "X");
+    let old_rx = current_rx(&rig);
 
     rig.mgr.update_devices(&[]);
     rig.wait_state("COM0", "DETACHED");
@@ -384,11 +422,14 @@ fn bc22_rpc_control_detach_during_quiet() {
     let aborted = ("error", "", false, Some("COMMAND_ABORTED_IN_FLIGHT"), None);
     assert_record(&rig, &id, aborted, "detach 之後");
 
-    // 舊等待者在時鐘越過 Q 與期限後不得復活命令。
+    // 舊等待者在時鐘越過 Q 與期限後不得復活命令，也不得寫決策記號。
+    let returned = op_returned_barrier(&old_rx);
     rig.clock.advance(Duration::from_secs(3));
+    wait_op_returned(&returned, "detach 越過 Q 與期限");
     rig.settle();
     assert_record(&rig, &id, aborted, "時鐘越過 Q 與期限之後");
     assert_eq!(metas_of_event(&rig, &id, "command_aborted_in_flight").len(), 1);
+    assert_no_decision_meta(&rig, &id, "detach：時鐘越過 Q 與期限之後");
 
     install_login_reply(&rig);
     replug(&rig);
@@ -404,6 +445,7 @@ fn bc22_rpc_control_detach_during_quiet() {
 fn bc22_rpc_control_release_during_quiet() {
     let (rig, events) = product_rig("");
     let (id, at, _) = arm_candidate(&rig, &events, "printf X", "X");
+    let old_rx = current_rx(&rig);
 
     let released = rig.call("device.release", r#"{"selector":"COM0"}"#);
     assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
@@ -417,10 +459,13 @@ fn bc22_rpc_control_release_during_quiet() {
     let aborted = ("error", "", false, Some("COMMAND_ABORTED_IN_FLIGHT"), None);
     assert_record(&rig, &id, aborted, "release 之後");
 
+    let returned = op_returned_barrier(&old_rx);
     rig.clock.advance(Duration::from_secs(3));
+    wait_op_returned(&returned, "release 越過 Q 與期限");
     rig.settle();
     assert_record(&rig, &id, aborted, "時鐘越過 Q 與期限之後");
     assert_eq!(metas_of_event(&rig, &id, "command_aborted_in_flight").len(), 1);
+    assert_no_decision_meta(&rig, &id, "release：時鐘越過 Q 與期限之後");
 
     install_login_reply(&rig);
     let attached = rig.call("device.attach", r#"{"selector":"COM0"}"#);
@@ -438,6 +483,7 @@ fn bc22_rpc_control_stop_during_quiet() {
     let (rig, events) = product_rig("");
     let dev = rig.device(REAL_A).clone();
     let (id, at, _) = arm_candidate(&rig, &events, "printf X", "X");
+    let old_rx = current_rx(&rig);
     let queued = submit(&rig, "printf Y", 2.0);
     assert_eq!(status(&rig, &queued), PyValue::from("accepted"));
 
@@ -451,10 +497,13 @@ fn bc22_rpc_control_stop_during_quiet() {
     let flushed = ("error", "", false, Some("FLUSHED_BY_SHUTDOWN"), None);
     assert_record(&rig, &queued, flushed, "stop 之後的排隊命令");
 
+    let returned = op_returned_barrier(&old_rx);
     rig.clock.advance(Duration::from_secs(3));
+    wait_op_returned(&returned, "stop 越過 Q 與期限");
     rig.settle();
     assert_record(&rig, &id, aborted, "時鐘越過 Q 與期限之後");
     assert_record(&rig, &queued, flushed, "時鐘越過 Q 與期限之後的排隊命令");
+    assert_no_decision_meta(&rig, &id, "stop：時鐘越過 Q 與期限之後");
     let uart = dev.take_tx();
     let uart = String::from_utf8_lossy(&uart);
     assert!(uart.ends_with("printf X\n"), "只送出執行中那一筆：{uart:?}");
@@ -470,6 +519,7 @@ fn bc22_rpc_quiet_wait_session_list_and_cancel() {
     let (rig, events) = product_rig("");
     let dev = rig.device(REAL_A).clone();
     let (id, at, _) = arm_candidate(&rig, &events, "printf X", "X");
+    let old_rx = current_rx(&rig);
     dev.on_tx_reply(b"printf Y\n", &reply_bytes("printf Y", "Y"));
     let queued = submit(&rig, "printf Y", 2.0);
 
@@ -493,18 +543,415 @@ fn bc22_rpc_quiet_wait_session_list_and_cancel() {
     assert_no_event(&events, "cancel");
     assert_record(&rig, &id, ("canceled", "", false, None, None), "取消執行中命令");
 
-    // Q 到達後：舊命令不被改寫、被取消的排隊命令不會送出。
+    // Q 到達後：舊命令不被改寫、不寫決策記號、被取消的排隊命令不會送出。
+    let returned = op_returned_barrier(&old_rx);
     rig.clock.advance(Duration::from_nanos(Q_115200));
+    wait_op_returned(&returned, "cancel 越過 Q");
     wait_until("前景槽在 Q 之後釋放", || {
         session_row(&rig, "COM0").get("foreground_busy") == Some(&PyValue::Bool(false))
     });
     rig.settle();
     assert_record(&rig, &id, ("canceled", "", false, None, None), "Q 之後執行中命令");
+    assert_no_decision_meta(&rig, &id, "cancel：越過 Q 之後");
     assert_record(&rig, &queued, ("canceled", "", false, None, None), "Q 之後排隊命令");
     let uart = dev.take_tx();
     let uart = String::from_utf8_lossy(&uart);
     assert!(uart.ends_with("printf X\n"), "{uart:?}");
     assert!(!uart.contains("printf Y"), "被取消的排隊命令不得送出：{uart:?}");
+}
+
+// ---------------------------------------------------------------------------
+// h4c9：命令已中止後，舊等待者越過 Q 或期限不得寫決策記號、不得學 prompt evidence
+// （裁決第 24 點缺口 1；r2f2d7 定案第 5 點）
+// ---------------------------------------------------------------------------
+
+/// 漂移後的 prompt（前一筆命令或使用者 `cd /new` 之後）：下一筆命令以 mutual echo 證明邊界並採用時，
+/// evidence 由 READY 時學到的 [`PROMPT`] 改為此值，使「是否學 evidence」可由外部觀察。
+const NEW_PROMPT: &str = "root@t:/new# ";
+
+#[derive(Clone, Copy, Debug)]
+enum Abort {
+    Cancel,
+    Detach,
+    Release,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cross {
+    /// 時鐘只推進到 Q：舊等待者走「採用」出口（Completed）。
+    Q,
+    /// 時鐘一次越過期限：舊等待者走期限出口（Deadline）。
+    Deadline,
+}
+
+impl Cross {
+    fn advance(self, rig: &ServiceRig) {
+        match self {
+            Cross::Q => rig.clock.advance(Duration::from_nanos(Q_115200)),
+            Cross::Deadline => rig.clock.advance(Duration::from_secs(3)),
+        }
+    }
+}
+
+/// 中止之後 `command.get` 的終態 tuple（cancel 為 canceled；其餘為 `COMMAND_ABORTED_IN_FLIGHT`）。
+fn aborted_tuple(abort: Abort) -> (&'static str, &'static str, bool, Option<&'static str>, Option<&'static str>) {
+    match abort {
+        Abort::Cancel => ("canceled", "", false, None, None),
+        Abort::Detach | Abort::Release | Abort::Stop => {
+            ("error", "", false, Some("COMMAND_ABORTED_IN_FLIGHT"), None)
+        }
+    }
+}
+
+/// 先讓畫面上的 prompt 漂移到 [`NEW_PROMPT`]（evidence 仍是 [`PROMPT`]），再送出 `pwd`（回覆以同一新 prompt 結尾）
+/// 並等真 reader 發布後的 `Armed`。這個候選的邊界可證明（mutual echo），採用時會學到新 prompt。
+fn arm_drifted_candidate(
+    rig: &ServiceRig,
+    events: &Receiver<LineQuietEvent>,
+    rx: &RxShared,
+) -> (String, u64, u64) {
+    let published = rx.snapshot_len();
+    rig.device(REAL_A).push_rx(format!("\r\n{NEW_PROMPT}").as_bytes());
+    wait_until("漂移後的 prompt 已發布", || rx.snapshot_len() > published);
+    arm_with_reply(rig, events, "pwd", format!("pwd\r\n/new\r\n{NEW_PROMPT}").as_bytes())
+}
+
+/// 在 Q 之前以 `abort` 中止執行中的命令，再讓時鐘越過 `cross`：舊等待者結案後不得留下決策記號、
+/// 不得改變 prompt evidence，命令紀錄維持中止終態。
+fn abort_then_cross_writes_nothing(abort: Abort, cross: Cross) {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    assert_eq!(evidence_before.as_deref(), Some(PROMPT), "READY 時已學到的 evidence");
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+
+    match abort {
+        Abort::Cancel => {
+            let canceled = rig.call("command.cancel", &format!(r#"{{"cmd_id":"{id}"}}"#));
+            assert_eq!(canceled.get("status"), Some(&PyValue::from("canceled")), "{canceled:?}");
+        }
+        Abort::Detach => {
+            rig.mgr.update_devices(&[]);
+            rig.wait_state("COM0", "DETACHED");
+        }
+        Abort::Release => {
+            let released = rig.call("device.release", r#"{"selector":"COM0"}"#);
+            assert_eq!(released.get("aborted_cmd"), Some(&PyValue::Bool(true)), "{released:?}");
+        }
+        Abort::Stop => {
+            rig.svc.shutdown_freeze();
+            let drained = rig.mgr.shutdown(SAFETY);
+            assert_eq!(drained, vec![("t:COM0".to_string(), true)], "排空在 Q 之前收斂");
+        }
+    }
+    assert_eq!(rig.clock.mono_ns(), at, "Q 尚未到");
+    assert_no_event(&events, "中止");
+    assert_record(&rig, &id, aborted_tuple(abort), "中止之後、Q 之前");
+    assert_no_decision_meta(&rig, &id, "中止之後、Q 之前");
+
+    let returned = op_returned_barrier(&rx);
+    cross.advance(&rig);
+    wait_op_returned(&returned, &format!("{abort:?} 之後越過 {cross:?}"));
+    // 兩項副作用一起檢查，修前紅燈才能同時顯示決策記號與 evidence 兩種外洩。
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision").len();
+    let evidence_after = rx.prompt_evidence_literal_for_test();
+    assert!(
+        decisions == 0 && evidence_after == evidence_before,
+        "{abort:?} 之後越過 {cross:?}：已中止命令的舊等待者不得寫決策記號（實得 {decisions} 筆）、\
+         不得學 prompt evidence（中止前 {evidence_before:?}、之後 {evidence_after:?}）"
+    );
+    assert_record(&rig, &id, aborted_tuple(abort), "越過之後");
+}
+
+#[test]
+fn bc22_rpc_abort_cancel_past_q_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Cancel, Cross::Q);
+}
+
+#[test]
+fn bc22_rpc_abort_cancel_past_deadline_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Cancel, Cross::Deadline);
+}
+
+#[test]
+fn bc22_rpc_abort_detach_past_q_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Detach, Cross::Q);
+}
+
+#[test]
+fn bc22_rpc_abort_detach_past_deadline_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Detach, Cross::Deadline);
+}
+
+#[test]
+fn bc22_rpc_abort_release_past_q_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Release, Cross::Q);
+}
+
+#[test]
+fn bc22_rpc_abort_release_past_deadline_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Release, Cross::Deadline);
+}
+
+#[test]
+fn bc22_rpc_abort_stop_past_q_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Stop, Cross::Q);
+}
+
+#[test]
+fn bc22_rpc_abort_stop_past_deadline_writes_no_decision() {
+    abort_then_cross_writes_nothing(Abort::Stop, Cross::Deadline);
+}
+
+/// 交錯（採用先於中止）：判定已在採用臨界區線性化、META 尚未寫出的空檔才收到 `command.cancel`。
+/// 採用早於中止，故照既有語意：決策記號保留（恰 1 筆 `completed`）、evidence 已學到、`command.get` 為 canceled。
+#[test]
+fn bc22_rpc_cancel_after_adoption_keeps_decision_and_stays_canceled() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+    let svc = rig.svc.clone();
+    let cancel_params = match sw_proto::pyjson::loads(&format!(r#"{{"cmd_id":"{id}"}}"#)).expect("params") {
+        PyValue::Dict(params) => params,
+        other => panic!("params 應為 object：{other:?}"),
+    };
+    let (canceled_tx, canceled) = unbounded();
+    // match hook 在採用臨界區之後、結果返回（含 META 寫入）之前執行；在這個空檔發出 command.cancel。
+    rx.set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |_| {
+        let _ = canceled_tx.send(svc.rpc("command.cancel", &cancel_params));
+    })));
+    let returned = op_returned_barrier(&rx);
+    Cross::Q.advance(&rig);
+    let canceled = canceled
+        .recv_timeout(SAFETY)
+        .expect("採用之後應觸發 command.cancel")
+        .expect("command.cancel 回字典");
+    assert_eq!(canceled.get("status"), Some(&PyValue::from("canceled")), "{canceled:?}");
+    wait_op_returned(&returned, "採用之後才 cancel");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "採用早於中止：決策記號保留 {decisions:?}");
+    assert_eq!(decisions[0].1.get("decision_kind"), Some(&PyValue::from("completed")));
+    assert_eq!(int_of(&decisions[0].1, "decision_mono_ns"), (at + Q_115200) as i64);
+    assert_eq!(
+        rx.prompt_evidence_literal_for_test().as_deref(),
+        Some(NEW_PROMPT),
+        "採用早於中止：evidence 已學到"
+    );
+    assert_record(&rig, &id, aborted_tuple(Abort::Cancel), "採用之後才 cancel：終態仍是 canceled");
+}
+
+/// 交錯（中止先於採用，RPC 內部窗口）：`command.cancel` 先把命令紀錄改為 canceled（registry），
+/// 尚未輪到 actor 撤銷 fence 時，等待者已提議的判定不得採用——`command.get` 已是 canceled 就不得再有決策記號或新 evidence。
+/// 以判定提議之後、採用重驗之前的 hook 直接取消 registry 紀錄，重現這個窗口（fence 沒有被撤銷）。
+#[test]
+fn bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    let (id, _at, _) = arm_drifted_candidate(&rig, &events, &rx);
+    let registry = rig.registry.clone();
+    let cmd_id = id.clone();
+    let wall_iso = rig.mgr.now_iso();
+    rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |proposed, _snapshot| {
+        if proposed {
+            assert_eq!(registry.cancel(&cmd_id, &wall_iso).get("status"), Some(&PyValue::from("canceled")));
+        }
+    })));
+    let returned = op_returned_barrier(&rx);
+    Cross::Q.advance(&rig);
+    wait_op_returned(&returned, "registry 先 canceled");
+
+    assert_record(&rig, &id, aborted_tuple(Abort::Cancel), "registry 先 canceled");
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision").len();
+    let evidence_after = rx.prompt_evidence_literal_for_test();
+    assert!(
+        decisions == 0 && evidence_after == evidence_before,
+        "registry 已 canceled：不得寫決策記號（實得 {decisions} 筆）、不得學 evidence（{evidence_before:?} → {evidence_after:?}）"
+    );
+}
+
+/// H9-17（停止序前段，不是中止）：daemon 停止序步驟 1a 的 `begin_shutdown` 只凍結 fence 並沖刷尚未啟動的命令，
+/// 「不終止目前前景工作」；真正中止前景命令的是之後的 phase1 排空（把 `active_epoch` 設為 `None`）。
+/// 兩者之間越過 Q 的命令照常以 `done` 結案，必須寫恰 1 筆 `completed` 決策記號並學到新 evidence——
+/// 凍結本身不得被當成「命令已中止」（h4c9 第一輪把 `frozen` 併入中止判斷，讓這個窗口的正常完成漏寫記號）。
+#[test]
+fn bc22_rpc_shutdown_gate_window_past_q_still_commits_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+
+    rig.mgr.begin_shutdown();
+    assert_eq!(rig.clock.mono_ns(), at, "Q 尚未到");
+    assert_no_event(&events, "begin_shutdown");
+    assert_running(&rig, &id, "begin_shutdown 之後、Q 之前：目前前景工作不被終止");
+
+    let returned = op_returned_barrier(&rx);
+    Cross::Q.advance(&rig);
+    wait_op_returned(&returned, "停止序前段越過 Q");
+    wait_status(&rig, &id, "done");
+    assert_record(&rig, &id, ("done", "/new", false, None, None), "停止序前段越過 Q");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "停止序前段不是中止：決策記號恰 1 筆 {decisions:?}");
+    let meta = &decisions[0].1;
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")), "{meta:?}");
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(false)), "{meta:?}");
+    assert_eq!(int_of(meta, "decision_mono_ns"), (at + Q_115200) as i64);
+    assert_eq!(
+        rx.prompt_evidence_literal_for_test().as_deref(),
+        Some(NEW_PROMPT),
+        "停止序前段不是中止：evidence 已學到"
+    );
+
+    // 收尾：之後的 phase1 排空不得再改這筆已結案命令的紀錄或補寫記號。
+    let drained = rig.mgr.shutdown(SAFETY);
+    assert_eq!(drained, vec![("t:COM0".to_string(), true)]);
+    rig.settle();
+    assert_record(&rig, &id, ("done", "/new", false, None, None), "phase1 排空之後");
+    assert_eq!(metas_of_event(&rig, &id, "command_prompt_decision").len(), 1);
+}
+
+/// H9-18：同 H9-17，但時鐘一次越過期限——停止序前段不是中止，期限出口照常寫恰 1 筆 `deadline` 決策記號，
+/// 命令以 `PROMPT_TIMEOUT`／`partial=true` 結案，期限路徑不學 evidence。
+#[test]
+fn bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+
+    rig.mgr.begin_shutdown();
+    assert_eq!(rig.clock.mono_ns(), at, "Q 尚未到");
+    assert_running(&rig, &id, "begin_shutdown 之後、期限之前：目前前景工作不被終止");
+
+    let returned = op_returned_barrier(&rx);
+    Cross::Deadline.advance(&rig);
+    wait_op_returned(&returned, "停止序前段越過期限");
+    wait_status(&rig, &id, "error");
+    let record = get(&rig, &id);
+    assert_eq!(text(&record, "error_code"), PyValue::from("PROMPT_TIMEOUT"), "{record:?}");
+    assert_eq!(text(&record, "partial"), PyValue::Bool(true), "{record:?}");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "停止序前段不是中止：期限記號恰 1 筆 {decisions:?}");
+    assert_eq!(decisions[0].1.get("decision_kind"), Some(&PyValue::from("deadline")));
+    assert_eq!(rx.prompt_evidence_literal_for_test(), evidence_before, "期限路徑不學 evidence");
+
+    let drained = rig.mgr.shutdown(SAFETY);
+    assert_eq!(drained, vec![("t:COM0".to_string(), true)]);
+    rig.settle();
+    assert_eq!(metas_of_event(&rig, &id, "command_prompt_decision").len(), 1);
+}
+
+/// 對照（正常完成不變）：同一候選、未中止，越過 Q 寫恰 1 筆 `completed` 決策記號並學到新 evidence。
+#[test]
+fn bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+    let returned = op_returned_barrier(&rx);
+    Cross::Q.advance(&rig);
+    wait_op_returned(&returned, "未中止越過 Q");
+    wait_status(&rig, &id, "done");
+    assert_eq!(rig.clock.mono_ns(), at + Q_115200);
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    let meta = &decisions[0].1;
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")));
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(false)));
+    assert_eq!(int_of(meta, "decision_mono_ns"), (at + Q_115200) as i64);
+    assert_eq!(
+        rx.prompt_evidence_literal_for_test().as_deref(),
+        Some(NEW_PROMPT),
+        "採用時學到新 prompt evidence"
+    );
+}
+
+/// 對照（期限出口不變）：同一候選、未中止，越過期限寫恰 1 筆 `deadline` 決策記號；期限路徑不學 evidence。
+#[test]
+fn bc22_rpc_not_aborted_past_deadline_writes_deadline_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    let (id, _at, _) = arm_drifted_candidate(&rig, &events, &rx);
+    let returned = op_returned_barrier(&rx);
+    Cross::Deadline.advance(&rig);
+    wait_op_returned(&returned, "未中止越過期限");
+    wait_status(&rig, &id, "error");
+    let record = get(&rig, &id);
+    assert_eq!(text(&record, "error_code"), PyValue::from("PROMPT_TIMEOUT"), "{record:?}");
+    assert_eq!(text(&record, "partial"), PyValue::Bool(true), "{record:?}");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].1.get("decision_kind"), Some(&PyValue::from("deadline")));
+    assert_eq!(rx.prompt_evidence_literal_for_test(), evidence_before, "期限路徑不學 evidence");
+}
+
+// ---------------------------------------------------------------------------
+// h4c9：Q 在每個連線世代重算（裁決第 24 點缺口 2）
+// ---------------------------------------------------------------------------
+
+/// 動態偵測的兩個 template：預設 `t`（115200）與可 pin 的 `slow`（9600）。
+const DYNAMIC_TWO_BAUDS: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\n  slow:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\n    uart:\n      baud: 9600\n";
+
+/// 同一個 COM 經裝置移除→`session.pin` 換成 9600 profile→裝置插回重新 attach 後，
+/// 下一筆命令的 `Armed.due` 使用新鮑率的 Q（115200 → 9600：55,555,555 → 116,666,666 ns）。
+/// profile 只在沒有連線世代時套用（DETACHED 即無連線世代），所以換 profile 必經新世代，Q 由新世代重算。
+#[test]
+fn bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile() {
+    let rig = ServiceRig::build_product_line_quiet(RigSpec {
+        yaml: DYNAMIC_TWO_BAUDS.to_string(),
+        devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
+        explicit_target_count: 0,
+        allowlist: None,
+        wait_ready: Vec::new(),
+    });
+    // 受控時鐘下 DeviceWatcher 不自行輪詢：以裝置事件入口（與熱插相同的 `update_devices`）讓動態 session 出現。
+    install_login_reply(&rig);
+    replug(&rig);
+    wait_until("動態 COM0 session", || {
+        rig.clock.advance(Duration::from_millis(50));
+        rig.session("COM0").is_some()
+    });
+    wait_until("動態 COM0 READY", || {
+        rig.clock.advance(Duration::from_millis(50));
+        rig.session("COM0").and_then(|s| s.get("state").and_then(PyValue::as_str).map(str::to_string)).as_deref() == Some("READY")
+    });
+    assert_eq!(session_row(&rig, "COM0").get("profile"), Some(&PyValue::from("t")));
+    let events = attach_quiet_events(&rig);
+
+    // 第一個世代：115200 的 Q。
+    let (id, at, due) = arm_candidate(&rig, &events, "printf X", "X");
+    assert_eq!(due, at + Q_115200, "舊世代使用 115200 的 Q");
+    finish_at_q(&rig, &events, &id, at, Q_115200);
+    assert_record(&rig, &id, ("done", "X", false, None, None), "舊世代命令");
+
+    // 換 profile：裝置移除（無連線世代）→ pin 9600 profile → 裝置插回，重新 attach 成為新世代。
+    rig.mgr.update_devices(&[]);
+    rig.wait_state("COM0", "DETACHED");
+    let pinned = rig.call("session.pin", r#"{"selector":"COM0","profile":"slow"}"#);
+    assert_eq!(pinned.get("ok"), Some(&PyValue::Bool(true)), "{pinned:?}");
+    replug(&rig);
+    wait_until("重新 attach 後 COM0 READY", || {
+        rig.clock.advance(Duration::from_millis(50));
+        rig.session("COM0").and_then(|s| s.get("state").and_then(PyValue::as_str).map(str::to_string)).as_deref() == Some("READY")
+    });
+    assert_eq!(
+        session_row(&rig, "COM0").get("profile"),
+        Some(&PyValue::from("slow")),
+        "重新 attach 後套用 pin 的 9600 profile"
+    );
+
+    // 第二個世代：新 RX、新執行器，Q 依 9600 重算。
+    let events = attach_quiet_events(&rig);
+    let (id, at, due) = arm_candidate(&rig, &events, "printf Z", "Z");
+    assert_eq!(due, at + Q_9600, "新世代使用 9600 的 Q");
+    finish_at_q(&rig, &events, &id, at, Q_9600);
+    assert_record(&rig, &id, ("done", "Z", false, None, None), "新世代命令");
 }
 
 // ---------------------------------------------------------------------------

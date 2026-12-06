@@ -36,7 +36,8 @@ use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
 use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
-    LineDecisionObservation, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome,
+    LineDecisionObservation, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
+    WaitMatchOutcome,
     WaitOutcome,
 };
 use crate::tx_writer::SecretTx;
@@ -1204,15 +1205,18 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 pre_offset, wait_deadline, human_tx_before, watermark_before,
                 &*ctx.clock, line_quiet, evaluate,
                 |value: &(String, bool, Option<CompletionDecision>, Option<String>)| value.3.as_deref(),
+                || command_op_authority(ctx, grant, cmd_id),
             );
             match outcome {
                 SnapshotWaitResult::Matched {
                     snapshot,
                     value: (stdout, partial, decision, _),
                     observation,
+                    authorized,
                 } => {
                     // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。
-                    if let Some(decision) = decision {
+                    // 命令已中止（`authorized=false`，BC-22 h4c9）：判定已過期，不寫決策記號；結果照原時機返回。
+                    if let Some(decision) = decision.filter(|_| authorized) {
                         append_command_prompt_decision_meta(
                             ctx,
                             cmd_id,
@@ -1524,17 +1528,21 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         if !decision.reasons.contains(&DecisionReason::QuietNotReached) {
                             decision.reasons.insert(0, DecisionReason::QuietNotReached);
                         }
-                        append_command_prompt_decision_meta(
-                            ctx,
-                            cmd_id,
-                            capture_start_wal_seq,
-                            &snapshot,
-                            decision,
-                            CommandPromptDecisionCommit {
-                                observation: Some(observation),
-                                kind: DecisionKind::Deadline,
-                            },
-                        );
+                        // 命令已中止（BC-22 h4c9）：期限判定同樣視為過期，不寫決策記號。此處已離開 RX／gate 鎖，
+                        // 可阻塞等 fence 鎖；中止與寫入之間的交錯等同「判定已採用之後才中止」，照既有語意保留記號。
+                        if !command_op_aborted(ctx, grant, cmd_id) {
+                            append_command_prompt_decision_meta(
+                                ctx,
+                                cmd_id,
+                                capture_start_wal_seq,
+                                &snapshot,
+                                decision,
+                                CommandPromptDecisionCommit {
+                                    observation: Some(observation),
+                                    kind: DecisionKind::Deadline,
+                                },
+                            );
+                        }
                     }
                 }
                 let (_, last_rx_wal_seq) =
@@ -2213,6 +2221,26 @@ fn validate_command_prompt_decision_invariants(
         );
     }
     Ok(())
+}
+
+/// BC-22 h4c9：命令（op）是否已中止——撤銷（`command.cancel`）、連線世代失效（detach／release／stop 的排空、重連），
+/// 或命令紀錄已被終結（`command.cancel` 先改紀錄、fence 稍後才撤銷的 RPC 內部窗口）。
+/// 沿用 TX fence 的授權失效訊號（`Fence::op_revoked`，與 `Fence::admit` 的 epoch／cancelled 同源）。
+/// 單純的停機凍結（`frozen`，停止序 `begin_shutdown`）不算中止：前景命令仍可正常收尾，排空時才由 epoch 失效。
+/// 可能等待 fence 鎖，只能在未持有 RX／gate 鎖時呼叫。
+fn command_op_aborted(ctx: &OpCtx, grant: &OpGrant, cmd_id: &str) -> bool {
+    ctx.tx.op_revoked(grant.op_id, grant.epoch) || ctx.registry.is_terminal(cmd_id)
+}
+
+/// 同 [`command_op_aborted`] 的非阻塞版，作為採用前重驗的第八欄（在 RX 採用臨界區內呼叫）：
+/// fence 鎖被 TX 提交持有時回 [`OpAuthority::Unknown`]，由等待者放鎖稍候重試（鎖序 fence→gate→RX）。
+fn command_op_authority(ctx: &OpCtx, grant: &OpGrant, cmd_id: &str) -> OpAuthority {
+    match ctx.tx.try_op_revoked(grant.op_id, grant.epoch) {
+        None => OpAuthority::Unknown,
+        Some(true) => OpAuthority::Revoked,
+        Some(false) if ctx.registry.is_terminal(cmd_id) => OpAuthority::Revoked,
+        Some(false) => OpAuthority::Valid,
+    }
 }
 
 #[derive(Clone, Copy)]

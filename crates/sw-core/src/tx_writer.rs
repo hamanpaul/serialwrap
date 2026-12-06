@@ -815,6 +815,20 @@ impl Fence {
         out
     }
 
+    /// BC-22 h4c9：op 的授權是否已**永久**失效（只認「這筆命令已被中止」的不可逆訊號）：連線世代已不是
+    /// active epoch（detach／release／stop 的排空、重連都會清除或更換 `active_epoch`）、op 已被撤銷
+    /// （`command.cancel` 的 `revoke_ops`）。
+    ///
+    /// **不含 `frozen`**：`frozen` 只表示「不再接受新 TX」，不等於前景命令已中止。daemon 停止序步驟 1a 的
+    /// `begin_shutdown`（`freeze_for_shutdown_settling`）只凍結 fence、沖刷尚未啟動的命令，目前前景工作仍可
+    /// 正常收尾；真正中止前景命令的是之後的 phase1／drain，它們在設 `frozen` 的同一個 fence 臨界區把
+    /// `active_epoch` 設為 `None`（`session_core.rs` 各 drain 路徑），所以仍由 epoch 判定涵蓋。把 `frozen`
+    /// 併進來會讓停止序前段（凍結之後、排空之前）正常完成的命令漏寫判定記號、漏學 evidence。
+    /// 也不含 quiet／reconfirm／flash／`handoff_frozen` 這類可撤銷的暫時條件——那些不是命令中止。
+    pub fn op_revoked(st: &FenceState, op: OpId, epoch: u64) -> bool {
+        st.active_epoch != Some(epoch) || st.cancelled.contains(&op)
+    }
+
     pub fn admit(st: &FenceState, p: &TxPermit) -> Result<(), FenceReject> {
         if st.frozen || st.handoff_frozen {
             return Err(FenceReject::Frozen);
@@ -1435,6 +1449,19 @@ impl TxWriterHandle {
     /// 分類「此刻送出會被拒的原因」；不是授權——真正的授權仍在每次 OS 提交的 gate 內重驗。
     pub fn fence_verdict(&self, permit: &TxPermit) -> Result<(), FenceReject> {
         self.fence.with(|state| Fence::admit(state, permit))
+    }
+
+    /// BC-22 h4c9：op 的授權是否已永久失效（見 [`Fence::op_revoked`]）。可能等待 fence 鎖，
+    /// 因此只能在未持有 RX／gate 鎖時呼叫（鎖序：fence 先於 gate／RX；TX 提交持 fence 鎖再取 RX 鎖）。
+    pub fn op_revoked(&self, op: OpId, epoch: u64) -> bool {
+        self.fence.with(|state| Fence::op_revoked(state, op, epoch))
+    }
+
+    /// 同 [`TxWriterHandle::op_revoked`] 的非阻塞版：fence 鎖被持有時回 `None`，供已持有 RX／gate 鎖的
+    /// 採用重驗使用（不得在 RX 鎖內等 fence 鎖，否則與 TX 提交形成反序）。
+    pub fn try_op_revoked(&self, op: OpId, epoch: u64) -> Option<bool> {
+        self.fence
+            .try_with(|state| Fence::op_revoked(state, op, epoch))
     }
 
     /// issue 282：將目前 echo-paced 行的取消／軟喚醒旗標登記到 Fence。

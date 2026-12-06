@@ -14,7 +14,7 @@
 #   - s24-*（P8 Task 1）：suite 新增 rust-l1、family 新增 S24（schema 列舉只增不改）；SC-33 依 OD-79 撤回，原列 SC-33 的案例改列 SC-03；
 #     s24-xfer-abort-on-release 依 OD-62 比照 BC-03；source_ref／evidence 中尚未建立的節點由承接 Task 依此命名建立。
 schema_version: 1
-revision: 2026-12-02.1
+revision: 2026-12-06.1
 spec: docs/rust-refactor/serialwrap-rust-spec-final.md
 invariant_ids: [zero_tx_on_reject, no_forbidden_interleave, no_stale_context_replay, no_reopen_before_handoff, no_auto_resend, insufficient_evidence_not_pass]
 features:
@@ -169,6 +169,31 @@ cases:
   necessity: required
   issues: ['#15']
   behavior_changes: []
+  destructive: false
+  expected: PASS
+  sentinel: null
+  evidence: [report.json, report.md]
+  implemented_by: existing
+  cross_slice_reason: null
+- case_id: f1-prompt-cwd-change-completes
+  suite: regression
+  source_ref: regression/serialwrap_regression/cases/f01_prompt_cwd.py:122
+  family: F1
+  title: 切換 cwd 後新 prompt 可完成且恢復原目錄
+  contract: '#294、#262、#271：真實 shell 切換 cwd 使 prompt 改變後，agent 命令仍以自身 echo 與新 prompt 證據判定完成（done、非 partial、stdout 不被裁切）；case 恢復原 cwd 並逐筆保存結果與 WAL 區間，取不到完整 WAL 證據時記 SKIP 而非 PASS。'
+  invariants: []
+  layer: L2
+  platforms: [linux, windows]
+  windows_status: native
+  windows_gap_reason: null
+  capabilities: [physical_uart]
+  cli_stage: 1A
+  daemon_slice: '2.1'
+  stage0_required: false
+  prerequisites: [arbiter, shell_login_min]
+  necessity: conditional
+  issues: ['#294', '#262', '#271']
+  behavior_changes: [BC-22]
   destructive: false
   expected: PASS
   sentinel: null

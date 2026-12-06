@@ -814,6 +814,46 @@ entries:
     - cargo:sw-core::command_exec::bc22_quiet_9600_q_minus_one_running
     - cargo:sw-core::command_exec::bc22_quiet_9600_rx_resets_q
     - cargo:sw-core::sw_core::line_quiet::tests::bc22_line_quiet_formula
+    - cargo:sw-core::command_exec::bc22_daily_row_004_h4_closed_prefix_no_rescue
+    - cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet
+    - cargo:sw-core::command_exec::bc22_h4c6_publication_inflight_rearms_after_publish
+    - cargo:sw-core::command_exec::bc22_h4c6_publication_inflight_until_deadline
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_deadline
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_epoch
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_generation
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_human
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_profile
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_publication
+    - cargo:sw-core::command_exec::bc22_h4c6_revalidate_revision
+    - cargo:sw-core::command_exec::bc22_review_echo_literal_deadline_matrix
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_control_detach_during_quiet
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_control_human_input_during_quiet
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_control_release_during_quiet
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_control_stop_during_quiet
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_excluded_passthrough_does_not_wait_for_q
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_excluded_paths_do_not_wait_for_q
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_excluded_reboot_does_not_wait_for_q
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_middle_candidate_meta_matches_rx_wal_range
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_product_quiet_not_polluted_by_zero_rig
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_submit_publish_get_115200
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_submit_publish_get_9600
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_wait_session_list_and_cancel
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_cancel_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_cancel_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_detach_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_detach_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_release_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_release_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_stop_past_deadline_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_abort_stop_past_q_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_cancel_after_adoption_keeps_decision_and_stays_canceled
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_not_aborted_past_deadline_writes_deadline_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision
+    - cargo:sw-daemon::bc22_line_quiet_rpc::bc22_rpc_shutdown_gate_window_past_q_still_commits_decision
+    - cargo:sw-daemon::file_transfer_rpc::bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet
     owner_phase: P5
   bc:BC-23:
     nodeids:

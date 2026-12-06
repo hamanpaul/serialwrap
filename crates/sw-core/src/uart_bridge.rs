@@ -4239,12 +4239,14 @@ impl RxShared {
     ) -> SnapshotWaitResult<T> {
         self.wait_for_snapshot_until_from_inner(
             from, deadline, human_tx_before, watermark_before, clock, None, matches, no_prompt_evidence,
+            op_always_authorized,
         )
     }
 
     /// agent 命令完成等待：`quiet` 為一般 line 命令的靜置邊界（以完整 TX 後的時間及後續 RX／發布時間
     /// 計算），其餘入口為 `None`。`matches` 只做純分類；`evidence_of` 取出該判定提議學習的 prompt
-    /// 字面，只在採用重驗通過的同一臨界區內寫入，失效判定不學 evidence。
+    /// 字面，只在採用重驗通過的同一臨界區內寫入，失效判定不學 evidence。`authority` 是採用重驗的第八欄：
+    /// 在採用臨界區內（持有 gate／RX 鎖）呼叫，必須非阻塞（見 [`OpAuthority`]）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn wait_for_command_snapshot_until_from<T>(
         &self,
@@ -4256,9 +4258,11 @@ impl RxShared {
         quiet: Option<(u64, u64, u64)>,
         matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
+        authority: impl Fn() -> OpAuthority,
     ) -> SnapshotWaitResult<T> {
         self.wait_for_snapshot_until_from_inner(
             from, deadline, human_tx_before, watermark_before, clock, quiet, matches, evidence_of,
+            authority,
         )
     }
 
@@ -4273,6 +4277,7 @@ impl RxShared {
         quiet: Option<(u64, u64, u64)>,
         mut matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
+        authority: impl Fn() -> OpAuthority,
     ) -> SnapshotWaitResult<T> {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
@@ -4470,6 +4475,27 @@ impl RxShared {
                 drop(next);
                 continue;
             }
+            // 第八欄：op 是否仍有權採用（BC-22 h4c9）。與其他七欄不同，已中止是永久條件，不能併入
+            // `stale_snapshot`（那會 `continue` 空轉、也讓被取消的 op 到不了 Q 結案而卡住前景槽）：
+            // 結果照原時機返回，只是不學 evidence、不通知採用，呼叫端不寫決策記號。
+            let authorized = if value.is_some() {
+                match authority() {
+                    OpAuthority::Valid => true,
+                    OpAuthority::Revoked => false,
+                    OpAuthority::Unknown => {
+                        // fence 鎖被 TX 提交持有（鎖序 fence→gate→RX）：放掉鎖稍候重試，期限檢查在迴圈頂。
+                        drop(human);
+                        let (next, _) = self
+                            .changed
+                            .wait_timeout(window, Duration::from_millis(1))
+                            .unwrap_or_else(|error| error.into_inner());
+                        drop(next);
+                        continue;
+                    }
+                }
+            } else {
+                true
+            };
             #[cfg(feature = "test-fakes")]
             let accepted_hook = self
                 .snapshot_wait_accepted_hook
@@ -4478,13 +4504,15 @@ impl RxShared {
                 .take();
             if let Some(value) = value {
                 // 採用與 evidence 學習在同一臨界區線性化；重驗已確認 revision、watermark、profile 與 active RX。
-                if let Some(literal) = evidence_of(&value) {
-                    store_prompt_evidence_locked(
-                        &mut window,
-                        literal,
-                        snapshot.watermark,
-                        snapshot.prompt_revision,
-                    );
+                if authorized {
+                    if let Some(literal) = evidence_of(&value) {
+                        store_prompt_evidence_locked(
+                            &mut window,
+                            literal,
+                            snapshot.watermark,
+                            snapshot.prompt_revision,
+                        );
+                    }
                 }
                 let committed_at = clock.mono_ns();
                 let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
@@ -4495,29 +4523,35 @@ impl RxShared {
                 });
                 drop(window);
                 drop(human);
+                // 測試事件與 hook 只描述「已採用」：已中止的 op 沒有採用，不發 Committed、不呼叫採用 hook。
                 #[cfg(feature = "test-fakes")]
-                if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0) {
+                if authorized && quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0) {
                     let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
                     if let Some(hook) = hook { hook(); }
                     self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: committed_at });
                 }
                 #[cfg(feature = "test-fakes")]
-                if let Some(hook) = accepted_hook {
-                    hook(&snapshot);
+                if authorized {
+                    if let Some(hook) = accepted_hook {
+                        hook(&snapshot);
+                    }
                 }
                 #[cfg(feature = "test-fakes")]
-                if let Some(hook) = self
-                    .snapshot_wait_match_hook
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone()
-                {
-                    hook(&snapshot);
+                if authorized {
+                    if let Some(hook) = self
+                        .snapshot_wait_match_hook
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone()
+                    {
+                        hook(&snapshot);
+                    }
                 }
                 return SnapshotWaitResult::Matched {
                     snapshot,
                     value,
                     observation,
+                    authorized,
                 };
             }
             #[cfg(feature = "test-fakes")]
@@ -4813,12 +4847,31 @@ pub struct PromptEvidence {
     prompt_revision: u64,
 }
 
+/// 命令等待者的採用權限（BC-22 h4c9，採用前重驗的第八欄）：這筆命令（op）是否仍有權採用判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpAuthority {
+    /// op 仍有效：照常採用（學 evidence、讓呼叫端寫決策記號）。
+    Valid,
+    /// op 已中止（撤銷、連線世代失效或命令紀錄已終結；單純的停機凍結不算）：判定視為過期，
+    /// 不學 evidence、不通知採用；結果照原時機返回，由呼叫端不寫決策記號。
+    Revoked,
+    /// 暫時無法判定（fence 鎖被 TX 提交持有；鎖序要求 fence 先於 RX 鎖，不可在 RX 鎖內等它）：稍後重試。
+    Unknown,
+}
+
+/// 不檢查授權的等待（非命令等待者）。
+fn op_always_authorized() -> OpAuthority {
+    OpAuthority::Valid
+}
+
 /// 一次 completion snapshot 等待的結果。逾時時附上只含事件時間不晚於 deadline 的 snapshot。
 pub enum SnapshotWaitResult<T> {
     Matched {
         snapshot: RxSnapshot,
         value: T,
         observation: Option<LineDecisionObservation>,
+        /// `false`＝採用重驗時 op 已中止（見 [`OpAuthority::Revoked`]）：未學 evidence，呼叫端不得寫決策記號。
+        authorized: bool,
     },
     TimedOut {
         last_snapshot: Option<RxSnapshot>,
