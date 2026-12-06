@@ -33,7 +33,8 @@ Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
 
 - **適用範圍**：未指定 `completion_regex`、非 passthrough、非 reboot 的一般 agent `line` 命令。`background`、指定 `completion_regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加這項等待，維持各自既有的完成出口。
 - **期限優先**：命令期限與 Q 同時到達時算期限到。期限當下只分類並擷取 partial，不補成正常成功：已有合格候選但未滿 Q 時回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵，session 維持 `READY`；完全沒有候選時沿用原本的 recovery。短於 Q 的 silence cutoff 不得提前結束觀察（絕對期限仍優先）。
-- **採用前重驗**：判定被採用前，在同一臨界區重新檢查 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態與期限；任一改變，舊判定不提交、不寫 decision META、不學 prompt evidence，並依新狀態重新判定。
+- **採用前重驗**：判定被採用前，在同一臨界區重新檢查 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態、期限與這筆命令是否已中止；前七項任一改變，舊判定不提交、不寫 decision META、不學 prompt evidence，並依新狀態重新判定。
+- **已中止的命令**：命令被 `command.cancel`、detach、`device.release` 或停止序中止（授權已撤銷、連線世代已失效，或命令紀錄已是終態）後，舊的靜置等待者之後越過 Q 或期限，其判定視為過期：不寫 decision META、不學 prompt evidence、不改命令紀錄；等待者照原時機結束，前景槽的釋放時機不變（被取消的執行中命令仍於 Q 或期限後釋放）。判定已經採用、META 已寫出之後才中止者，記號保留，命令終態沿用既有的 canceled／`COMMAND_ABORTED_IN_FLIGHT` 語意。
 - **中間候選**：沒有 human 訊號時，靜置後也可接受 prompt 之後只有完整行的中間候選。有相等的已知完整字面時只移除該字面、其後各行保留在 stdout；只有 regex 時整個候選行與其後內容都保留。結果為 `done`、`partial=true`，不學 evidence。prompt 後面若還有尚未換行的內容，不屬於中間候選。
 - **控制事件不被阻塞**：靜置等待期間，human 輸入、裝置移除（detach）、`device.release`、manager 停止排空（daemon 停止序的 manager 部分）、`session.list` 與 `command.cancel` 都照常處理，不需等到 Q 或期限（經真 Service／RPC 路徑驗證）。
 
@@ -56,20 +57,20 @@ human pending、submit 在途、in-flight 或 raw 半行不能被 heuristic 當�
 | 無 echo | `abcroot@t:/# ` 尾端恰為已知完整 `P` | 精確裁掉 `P`，保留 `abc` |
 | 符號 suffix | 無已知完整字面，尾行 `root@t:/# `，regex 只匹配 `# ` | `done`、`partial=true`，保留整個尾行 |
 | human 在途 | 無自身 echo，收到 `P`；human 訊號持續到期限 | 不因 prompt 解除保護；逾時 uncertain，不送救援鍵 |
-| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 停頓超過 Q 後可能提早 `done`（`partial` 視候選種類）；後來 RX 不回填已提交結果 |
+| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 停頓超過 Q 後可能提早 `done`（`partial` 視候選種類；TX 之後的 RX 有遺失或保留未證明的命令樣式前綴時仍為 `true`）；後來 RX 不回填已提交結果 |
 
 prompt 後的完整非同步行可由上述中間候選保留；未完成的尾行仍可能使結果逾時。先收到並已提交 prompt 後的 RX 不會回填。新 prompt 不符合 profile regex、又無可用字面或明示完成條件時仍可能逾時。若要取得更可靠的命令專屬條件，考慮下方 `--completion-regex` 與唯一 nonce；仍須由呼叫端驗證結果。
 
 ### 已知限制與量測範圍
 
-- **提早完成**：`cat` 之類的命令印出 prompt 樣式內容後停頓超過 Q，仍可能被判成完成（`done`；`partial` 視候選種類：中間候選與保留整個尾行的 regex 候選為 `true`，已知字面或行首 regex 裁切者為 `false`），後續輸出不回填；decision META 與 raw log 可查證。要避開請改用 `--completion-regex` 與唯一 nonce。
+- **提早完成**：`cat` 之類的命令印出 prompt 樣式內容後停頓超過 Q，仍可能被判成完成（`done`；`partial` 視候選種類：中間候選與保留整個尾行的 regex 候選為 `true`，已知字面或行首 regex 裁切者為 `false`（但 TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 `true`）），後續輸出不回填；decision META 與 raw log 可查證。要避開請改用 `--completion-regex` 與唯一 nonce。
 - **1.5 stop bits**：`UartProfile.stop_bits` 是整數，YAML 的 `1.5` 在載入時已被截斷；Q 照載入後的整數值計算，不改設定格式與載入行為。1.5 stop bits 只出現在 5 data bits 的少見設定，此情形 Q 的字元時間略有低估。
 - **量測範圍**：Q 的兩個常數只依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出，晶片為 115200 的 CP210x 與 38400 的 CH340；CH340 在 115200、FTDI、Linux／WSL usbip 路徑沒有實測。
 - **驗證範圍**：靜置規則以 Linux 的 ActorRig（注入時鐘）與真 Service／RPC 測試驗證；Windows 原生 COM、實體 UART 與 Stage 3 的真機時序尚未驗證。
 
 ## WAL 查證
 
-以 `serialwrap log tail-raw --selector COM0 --from-seq 0 --limit 200` 從適當游標分頁，依外層 `cmd_id` 找 `dir=META`、`meta.event=command_prompt_decision`；此記號在一般 agent 命令的 evaluator 採納成功 snapshot 時寫入；`line` 命令在期限出口以「未滿 Q 的合格候選」結算時也寫一筆（`decision_kind=deadline`）。無候選的 timeout、判定失效或身分過期、producer 命令（指定 `completion_regex`）不寫，所以不是所有 timeout 或命令都有。以記號的 `meta.wal_after_seq` 與 `meta.wal_through_seq` 查同 COM 的 `(wal_after_seq, wal_through_seq]`，將該範圍 RX 的 `payload_b64` 解碼；RX 本身沒有 `cmd_id`，不可單憑 cmd_id 搜 RX。若 `truncated=true`，依最後 `seq` 翻頁；輪替後也要涵蓋歸檔。META 另有 `method`、`heuristic`、`boundary_proven`、`reasons`、`partial`；`tx_boundary_echo_assumed` 表示實際用了該假設，並帶 `heuristic=true`、`boundary_proven=false`。
+以 `serialwrap log tail-raw --selector COM0 --from-seq 0 --limit 200` 從適當游標分頁，依外層 `cmd_id` 找 `dir=META`、`meta.event=command_prompt_decision`；此記號在一般 agent 命令的 evaluator 採納成功 snapshot 時寫入；`line` 命令在期限出口以「未滿 Q 的合格候選」結算時也寫一筆（`decision_kind=deadline`）。無候選的 timeout、判定失效或身分過期、producer 命令（指定 `completion_regex`）不寫，所以不是所有 timeout 或命令都有。**命令已中止時也沒有決策記號**：`command.get` 為 `canceled`，或為 `error` 且 `error_code=COMMAND_ABORTED_IN_FLIGHT`／`FLUSHED_BY_*` 的命令，其舊等待者之後越過 Q 或期限不會補寫記號（查證時以命令終態為準，不會看到與終態矛盾的 `decision_kind=completed`／`deadline`）；只有判定已採用並寫出記號之後才中止者，記號仍在。以記號的 `meta.wal_after_seq` 與 `meta.wal_through_seq` 查同 COM 的 `(wal_after_seq, wal_through_seq]`，將該範圍 RX 的 `payload_b64` 解碼；RX 本身沒有 `cmd_id`，不可單憑 cmd_id 搜 RX。若 `truncated=true`，依最後 `seq` 翻頁；輪替後也要涵蓋歸檔。META 另有 `method`、`heuristic`、`boundary_proven`、`reasons`、`partial`；`tx_boundary_echo_assumed` 表示實際用了該假設，並帶 `heuristic=true`、`boundary_proven=false`。
 
 一般 `line` 命令的 META 另帶七個靜置觀測欄位（全缺或成套出現，共 24 欄；無此七欄者為 17 欄）：`observation_mode`（固定 `line_quiet`）、`quiet_required_ns`（該筆命令實際使用的 Q）、`quiet_anchor_mono_ns`（採用所用的靜置起算 monotonic 時刻）、`decision_mono_ns`（採用或期限的 monotonic 時刻）、`rx_activity_generation`（該快照採用的 raw 活動世代）、`candidate_position`（`tail`／`middle`）與 `decision_kind`（`completed`／`deadline`）。`reasons` 另可含 `quiet_settled`（滿 Q 後採用）、`quiet_not_reached`（期限先到、未滿 Q，必與 `decision_kind=deadline` 並存）、`middle_prompt` 與 `post_prompt_lines`（中間候選，兩者成對）。`decision_kind=completed` 時 `decision_mono_ns` 不早於 `quiet_anchor_mono_ns + quiet_required_ns`。判定在採用前因新活動而失效、或 epoch／profile 變更使身分過期時不寫記號；晚到的 RX 不回填已提交的 snapshot。META 本身不記命令、prompt 或 stdout 原文，mirror 格式不變。
 
