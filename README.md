@@ -46,7 +46,7 @@ and rebuild notes in [docs/architecture/README.md](docs/architecture/README.md).
 ### Linux
 
 Requirements: x86_64, glibc >= 2.39 (Ubuntu 24.04 or later), and
-`/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the 0.5.0
+`/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the current
 bundle still ships a Python runtime tied to this interpreter, so `install.sh`
 checks it. You also need `curl` or `wget` to download the release, plus `jq`
 and `minicom` for human consoles. PyYAML is in the bundle.
@@ -294,7 +294,7 @@ Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/s
 
 ### Linux
 
-系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但 0.5.0 的 bundle 仍內附綁定此直譯器的 Python runtime，所以 `install.sh` 會檢查它。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。
+系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附綁定此直譯器的 Python runtime，所以 `install.sh` 會檢查它。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。
 
 ```bash
 git clone https://github.com/hamanpaul/serialwrap && cd serialwrap
