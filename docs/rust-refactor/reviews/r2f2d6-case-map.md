@@ -410,3 +410,67 @@
    - `cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn`、`-p sw-daemon`：exit 0；`line_quiet.rs`、`bc22_line_quiet_rpc.rs` 無警告（其餘警告為既有；`clippy-sw-core.log`、`clippy-sw-daemon.log`）。
    - `python3 -m tools.contracts check`、`regen_lock.py --check`、`scripts/rust/gen_error_codes.py --check`、`scripts/rust/check_cfg_boundary.py`：皆 exit 0（`gate-*.log`）。
    - `python3 -m pytest -q tests/test_s22_l1_lock_rust.py tests/test_l1_judge.py tests/test_slice21_case_freeze.py tests/test_slice24_cases.py`（單一行程）：132 passed（`pytest-lock.log`）。
+
+## h4c9：命令已中止後不寫決策記號、不學 evidence；Q 重算與檔案傳輸的 RPC 測試（裁決第 24 點）
+
+本節為 h4c9 的規則、情況表與「情況表列 → 測試」對照；產品修正與綠燈證據在同一節後段補記。
+
+### 規則（不變式）
+
+1. **R1**：命令已中止（`command.cancel`、detach、`device.release`、stop 任一）後，該命令的舊等待者越過 Q 或期限結案時，不寫 `command_prompt_decision`。
+2. **R2**：同上情況，舊等待者不學 prompt evidence（不改變該 RX 的 evidence 字面）。
+3. **R3**：同上情況，命令紀錄維持中止終態（`canceled`，或 `error`＋`COMMAND_ABORTED_IN_FLIGHT`），前景槽釋放時機不變（cancel 於 Q 或期限後釋放；其餘於中止當下已清）。
+4. **R4**：未中止的命令不變：越過 Q 寫恰 1 筆 `decision_kind=completed`，並學到邊界可證明的新 evidence；越過期限寫恰 1 筆 `decision_kind=deadline`，期限路徑不學 evidence。
+5. **R5**：中止與採用的先後以「採用重驗的線性化點」為準：中止先到（fence 已撤銷、epoch 已失效、或命令紀錄已非執行中）→ 無 META、無 evidence；判定已採用之後才中止 → 照既有行為，META 與 evidence 保留，終態為中止終態，不新增規則。
+6. **R6**：Q 在每個連線世代建立命令執行器時計算一次；經裝置移除、`session.pin` 換 profile、裝置插回重新 attach 後，下一筆命令的 `Armed.due` 使用新鮑率的 Q。
+7. **R7**：`file.push`／`file.pull` 經真 Service／RPC 在產品 Q 下不等 Q（時鐘凍結下仍回覆成功，且沒有靜置事件）。
+
+### 情況表（維度：中止種類 × 越過的時機 × 先後順序）
+
+預設前提：產品 Q rig（115200，Q＝55,555,555 ns；超時 2.0 s）、COM0 READY、evidence＝`root@t:/# `（READY 時學到）。候選＝畫面 prompt 先漂移到 `root@t:/new# `，再送 `pwd`、回覆 `pwd\r\n/new\r\nroot@t:/new# `（mutual echo，邊界可證明，採用時會把 evidence 學成 `root@t:/new# `）。中止都發生在 Q 之前（時鐘凍結在 `Armed.at`）。「越過 Q」＝時鐘只推進 Q；「越過期限」＝時鐘一次推進 3 s。
+
+| 列 | 中止 | 先後／時機 | 預期（精確） | 不測的理由 |
+|---|---|---|---|---|
+| H9-01 | cancel（執行中） | 中止先到；越過 Q | `command_prompt_decision`＝0 筆；evidence 仍 `root@t:/# `；`command.get`＝`canceled`／`""`／`partial=false`／`error_code=null`／`recovery_action=null` | |
+| H9-02 | cancel | 中止先到；越過期限 | 同 H9-01 | |
+| H9-03 | detach（裝置移除） | 中止先到；越過 Q | `command_prompt_decision`＝0 筆；evidence 不變；`error`／`COMMAND_ABORTED_IN_FLIGHT`／`partial=false`／`recovery_action=null` | |
+| H9-04 | detach | 中止先到；越過期限 | 同 H9-03 | |
+| H9-05 | release（`device.release`） | 中止先到；越過 Q | 同 H9-03 | |
+| H9-06 | release | 中止先到；越過期限 | 同 H9-03 | |
+| H9-07 | stop（`shutdown_freeze`→`shutdown`） | 中止先到；越過 Q | 同 H9-03 | |
+| H9-08 | stop | 中止先到；越過期限 | 同 H9-03 | |
+| H9-09 | 無（對照） | 越過 Q | META 恰 1 筆：`decision_kind=completed`、`partial=false`、`decision_mono_ns`＝`Armed.at`＋Q；evidence＝`root@t:/new# ` | |
+| H9-10 | 無（對照） | 越過期限 | `command.get`＝`error`／`PROMPT_TIMEOUT`／`partial=true`；META 恰 1 筆 `decision_kind=deadline`；evidence 不變 | |
+| H9-11 | cancel | **採用先於中止**（match hook：採用之後、META 之前發出 cancel） | META 恰 1 筆 `completed`（`decision_mono_ns`＝`Armed.at`＋Q）；evidence＝`root@t:/new# `；`command.get` 仍為 `canceled` | |
+| H9-12 | cancel（registry 先 canceled、fence 尚未撤銷） | **中止先於採用**（RPC 內部窗口：decision hook 於提議之後、重驗之前取消 registry 紀錄） | META＝0 筆；evidence 不變；`command.get`＝`canceled` | |
+| H9-13 | 既有四支控制事件測試補斷言 | detach／release／stop 越過 Q＋期限、cancel 越過 Q | 各 `assert_no_decision_meta`＝0 筆；以 op lane 返回屏障取代單靠 `settle()` | |
+| H9-14 | detach／release 之後的下一筆命令 | 重新 attach 後 | 走完整 Q 週期（既有 `second_command_completes_after_q`），舊命令紀錄不變 | 沿用既有測試，不重複 |
+| H9-15 | profile 換鮑率重新 attach | 裝置移除→pin→插回 | 舊世代 `Armed.due`＝`at`＋55,555,555；新世代 `Armed.due`＝`at`＋116,666,666；`session.list` 的 profile 由 `t` 變 `slow` | |
+| H9-16 | 檔案傳輸 | `file.push`、`file.pull` 於產品 Q | 兩個 RPC 於時鐘 0 ns 回 `ok=true`、DUT 檔案內容與回拉內容＝原資料；COM0 無靜置事件；對照 `command.submit` 的 line 命令收到 `Armed`（`due`＝`at`＋Q） | |
+| — | human 輸入 | 靜置期間 | 不是中止（命令不受影響） | 既有 `bc22_rpc_control_human_input_during_quiet` 已覆蓋，不屬本項 |
+| — | 中止之後、Q 之前的決策記號 | 中止當下 | META＝0 筆 | 由 H9-01～08 在「中止之後、Q 之前」同樣斷言，不另列 |
+
+### 情況表列 → 測試
+
+| 列 | 測試（`crates/sw-daemon/tests/bc22_line_quiet_rpc.rs`，另註者除外） | 斷言（精確值） |
+|---|---|---|
+| H9-01 | `bc22_rpc_abort_cancel_past_q_writes_no_decision` | decisions＝0 且 evidence＝`Some("root@t:/# ")`；record＝`("canceled","",false,None,None)` |
+| H9-02 | `bc22_rpc_abort_cancel_past_deadline_writes_no_decision` | 同上 |
+| H9-03 | `bc22_rpc_abort_detach_past_q_writes_no_decision` | decisions＝0 且 evidence 不變；record＝`("error","",false,Some("COMMAND_ABORTED_IN_FLIGHT"),None)` |
+| H9-04 | `bc22_rpc_abort_detach_past_deadline_writes_no_decision` | 同上 |
+| H9-05 | `bc22_rpc_abort_release_past_q_writes_no_decision` | 同上 |
+| H9-06 | `bc22_rpc_abort_release_past_deadline_writes_no_decision` | 同上 |
+| H9-07 | `bc22_rpc_abort_stop_past_q_writes_no_decision` | 同上 |
+| H9-08 | `bc22_rpc_abort_stop_past_deadline_writes_no_decision` | 同上 |
+| H9-09 | `bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence` | decisions＝1、`decision_kind="completed"`、`partial=false`、`decision_mono_ns=at+55555555`；evidence＝`Some("root@t:/new# ")` |
+| H9-10 | `bc22_rpc_not_aborted_past_deadline_writes_deadline_decision` | `error_code="PROMPT_TIMEOUT"`、`partial=true`；decisions＝1、`decision_kind="deadline"`；evidence 不變 |
+| H9-11 | `bc22_rpc_cancel_after_adoption_keeps_decision_and_stays_canceled` | decisions＝1（`completed`、`decision_mono_ns=at+55555555`）；evidence＝`Some("root@t:/new# ")`；record＝canceled tuple |
+| H9-12 | `bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision` | decisions＝0 且 evidence 不變；record＝canceled tuple |
+| H9-13 | `bc22_rpc_control_{detach,release,stop}_during_quiet`、`bc22_rpc_quiet_wait_session_list_and_cancel`（既有名稱，只加斷言） | `assert_no_decision_meta`（0 筆）；既有 record／`command_aborted_in_flight` 斷言不變 |
+| H9-14 | 既有 `bc22_rpc_control_{detach,release}_during_quiet` | 沿用，未改 |
+| H9-15 | `bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile` | 舊世代 `due==at+55555555`；新世代 `due==at+116666666`；profile 由 `"t"` 變 `"slow"`；兩筆命令終態 `("done","X"/"Z",false,None,None)` |
+| H9-16 | `bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet`（`file_transfer_rpc.rs`） | push／pull `ok=true`、`bytes=700`、`chunks=2`、DUT 檔案＝原資料、回拉檔案＝原資料、時鐘＝0 ns、`events.try_recv()＝None`；對照命令 `due==at+55555555` |
+
+### 修前紅燈
+
+（於測試 commit 之後以修前產品碼取得，見下節。）
