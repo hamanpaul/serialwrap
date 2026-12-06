@@ -9933,7 +9933,7 @@ def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
         if not scan.record_complete:
             raise AssertionError(f"記錄情境 {scenario} 未完成")
         if not scan.secure_output_returned:
-            # A09（第 21 輪）：證明敘述被執行不等於產品宣稱 SECURED。記錄階段是完整、無注入的一次執行，
+            # A09（第 18 輪，已知限制五／A09）：證明敘述被執行不等於產品宣稱 SECURED。記錄階段是完整、無注入的一次執行，
             # secure_output 的 RETURN 指令沒有被觀察到，代表這條路徑的結果是拒絕（例如 unsafe-out-dir：條件算出
             # False、目錄被移除、重拋第一個中斷），之後的鍵都不要求「已看到證明」與實體檢查。
             # 依據是獨立的返回指令觀察，不讀產品的 output_secured；這個放寬只讓「不要求證明」成立，
@@ -12143,7 +12143,7 @@ def _hscan_l5_positive_problems(outcome, first, second, out_dir, renamed=False):
     """已知限制五的正向斷言：拋出的必須是第二個注入物件本身；磁碟上沒有 PASS 報告，有報告則必為非 PASS 且
     報告看得到中斷紀錄（exception 或 exception_backfill 事件）；不得正常返回。
     renamed：第一個中斷發生時報告已 rename 到位（已知限制二，例如共同出口報告迴圈的 `break`）。那份 PASS 報告
-    早於兩個中斷，不是已知限制五造成的，與不變式 6 同一規則放行（第 21 輪全量掃描 shard 4／5 的 4 格）；
+    早於兩個中斷，不是已知限制五造成的，與不變式 6 同一規則放行（與已知限制二重疊的格）；
     此時報告不要求有中斷紀錄，其餘斷言照舊。"""
     problems = []
     if "result" in outcome:
@@ -12885,7 +12885,7 @@ _SINGLE_STATE_CHANGE_REGISTRY = {
     ("run_ab.<locals>.main_flow", "base_env = dict(os.environ)"):
         (_C_SINGLE_PURE, "複製環境變數字典，只讀；純度無法自動證明（os.environ 迭代）"),
     ("run_ab.<locals>.inventory", 'inventory_outcome["value"] = _output_files(output, state.notes, required_paths=required)'):
-        (_C_SINGLE_PURE, "列冊走訪只回傳清單；入冊由 record_inventory 負責，本敘述只有一個狀態變更"),
+        (_C_SINGLE_PURE, "列冊走訪回傳清單，入冊由 record_inventory 負責；_output_files 另會把診斷追加到 run notes（報告端去重，補做只多重複 note，不影響 verdict、事件與 files）"),
     ("run_ab.<locals>.finish_timestamp", 'finished["primary_value"] = _timestamp(now)'):
         (_C_SINGLE_PURE, "時間字串格式化，時鐘失敗已在 _timestamp 內處理；只保存一個值"),
     ("run_ab.<locals>.secure_output", "output = requested.resolve()"):
@@ -17778,7 +17778,7 @@ def test_r17_v1_hscan_pass_scenario_entries_get_full_window_even_when_not_first_
             _hscan_parse_shard(bad)
 
 
-# ---- 第 21 輪：已知限制五（驅動迴圈最外層的回邊與離開點）與 A09 判定修正 ------------------------------
+# ---- 第 18 輪（已知限制五／A09）：驅動迴圈最外層的回邊與離開點，與 A09 判定修正 ------------------------------
 
 
 _R18_L5_DRIVER = next(iter(_KNOWN_LIMIT_FIVE))
@@ -18069,7 +18069,7 @@ def test_r18_l5_new_statements_never_fall_silently_into_the_exemption(name):
 @_settrace_only
 @pytest.mark.parametrize("first_kind", ["K", "S"])
 def test_r18_l5_a09_refused_unsafe_out_dir_is_not_a_secured_claim(tmp_path, monkeypatch, first_kind):
-    """A09 判定修正（第 21 輪）：unsafe-out-dir 情境下，產品拒絕不安全目錄（條件算出 False、目錄被移除、重拋第一個
+    """A09 判定修正（第 18 輪，已知限制五／A09）：unsafe-out-dir 情境下，產品拒絕不安全目錄（條件算出 False、目錄被移除、重拋第一個
     中斷、沒有報告）。第一個中斷落在驅動迴圈延後處理的 `escaped = caught.pop()`（證明敘述早已執行），第二個中斷
     落在同一行再度到達時：證明敘述被執行不是「產品宣稱 SECURED」，不得要求實體輸出檢查（修前誤報 A09）。
     斷言重現原情境的事實：證明敘述已觀察、實體檢查未通過、SECURED 未成立；判定 0 違規。"""
@@ -18117,7 +18117,7 @@ def test_r18_l5_a09_relaxation_does_not_make_secured_hold_for_a_secured_run(tmp_
 def test_r18_l5_pass_report_written_before_both_interrupts_is_known_limit_two_not_five(
     tmp_path, monkeypatch, second_where, first_kind,
 ):
-    """第 21 輪全量掃描發現：第一個中斷落在共同出口報告迴圈、報告已 rename 之後的 `break`（已知限制二），驅動 handler
+    """與已知限制二重疊的格：第一個中斷落在共同出口報告迴圈、報告已 rename 之後的 `break`（已知限制二），驅動 handler
     登記後，第二個中斷落在回邊或 try 標頭而逸出：磁碟上的 PASS 報告早於兩個中斷，豁免只放行這個前提
     （renamed_at_injection），仍要求拋出第二個物件、不正常返回，且不變式 6 以外的檢查照舊。"""
     record = _r18_l5_record(tmp_path, monkeypatch, "all-pass")
