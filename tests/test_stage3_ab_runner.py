@@ -9836,12 +9836,14 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
     if ((flags.get("secured_at_injection") or flags.get("secured_observed"))
             and report is None and not both_writes_failed):
         violations.append("8:SECURED 後未嘗試報告")
+    interrupted_redos = flags.get("redo_interrupted_before_entry", ())
     for point, round_number, side_label, attempt in flags.get("return_redos", ()):
         if not any(event.get("point") == point and event.get("round") == round_number
                    and event.get("side") == side_label and event.get("attempt") == attempt
                    and event.get("kind") in {"observation", "exception", "exception_backfill"}
                    for event in events):
-            violations.append(f"9:未補做 {point} attempt={attempt}")
+            violations.extend(_scan_missing_redo_violations(
+                (point, round_number, side_label, attempt), interrupted_redos, events, report))
     return_attempts = flags.get("return_attempts", ())
     for point, round_number, side_label, attempt, interrupted, saved in return_attempts:
         if not interrupted or saved or attempt >= 2:
@@ -9849,7 +9851,8 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
         attempts = [row[3] for row in return_attempts
                     if row[:3] == (point, round_number, side_label)]
         if attempts.count(attempt + 1) != 1:
-            violations.append(f"9:未補做 {point} attempt={attempt + 1}")
+            violations.extend(_scan_missing_redo_violations(
+                (point, round_number, side_label, attempt + 1), interrupted_redos, events, report))
     for saved in flags.get("saved_return_violations", ()):
         if report is None or not _scan_saved_violation_matches(saved, report):
             violations.append(f"10:已保存的 {saved['point']} 違規未保留")
@@ -9858,6 +9861,35 @@ def _scan_violations(outcome, injected, flags, calls, captured, out_dir):
         violations.extend(f"9:{point} 呼叫 {count} 次，上限 {limit} 次"
                           for point, count, limit, _basis in over_limits)
     return violations
+
+
+# R19-01（編排者裁定，依 s3.md 第 15 輪裁決第 3 項「補做也被中斷時，衍生結果照舊成立」）：雙注入時，第二個中斷落在
+# 第一個中斷之後、補做的依賴進入之前，就是補做被中斷：不要求補做事件，改要求衍生結果成立。
+_SCAN_REDO_DERIVED_POINTS = ("run.output_inventory", "run.finished_at", "run.finished_at_fallback")
+
+
+def _scan_redo_derived_holds(point, events, report):
+    """補做被中斷時的衍生結果：列冊有 run.output_inventory_incomplete；結束時間主來源降級到 fallback（有 fallback
+    的事件）；fallback 退回開始時間（報告的 finished_at 等於 started_at）。"""
+    if point == "run.output_inventory":
+        return any(event.get("point") == "run.output_inventory_incomplete" and event.get("kind") == "derived"
+                   for event in events)
+    if point == "run.finished_at":
+        return any(event.get("point") == "run.finished_at_fallback" for event in events)
+    if point == "run.finished_at_fallback":
+        return report is None or report.get("finished_at") == report.get("started_at")
+    return False
+
+
+def _scan_missing_redo_violations(redo, interrupted_redos, events, report):
+    """沒有補做事件時的判定：補做在進入前被第二個中斷打斷（以實際事實判定）且屬於登錄的三個點者，改驗衍生結果；
+    其餘一律是「未補做」。"""
+    point, _round, _side, attempt = redo
+    if redo in interrupted_redos and point in _SCAN_REDO_DERIVED_POINTS:
+        if _scan_redo_derived_holds(point, events, report):
+            return []
+        return [f"9:補做被中斷但衍生結果缺失 {point} attempt={attempt}"]
+    return [f"9:未補做 {point} attempt={attempt}"]
 
 
 def _dependency_limit_violations(flags):
@@ -9969,6 +10001,14 @@ def _scan_capture_injection_facts(flags, scan, captured):
     for saved_violation in _scan_saved_return_violations(scan, captured):
         if saved_violation not in flags["saved_return_violations"]:
             flags["saved_return_violations"].append(saved_violation)
+    # 第二次（含）以後的注入：先前已要求的補做若這時還沒有進入依賴（依賴呼叫紀錄沒有該 attempt），
+    # 這次注入就打在補做進入之前，補做被中斷（事實：注入次數與依賴呼叫紀錄，不看位置）。
+    flags["injection_count"] = flags.get("injection_count", 0) + 1
+    if flags["injection_count"] > 1:
+        called = {tuple(call[:4]) for call in flags.get("dependency_calls", ())}
+        for pending in flags["return_redos"]:
+            if pending not in called and pending not in flags.setdefault("redo_interrupted_before_entry", []):
+                flags["redo_interrupted_before_entry"].append(pending)
     redo = _scan_return_redo_requirement(scan)
     if redo is not None and redo not in flags["return_redos"]:
         flags["return_redos"].append(redo)
@@ -11905,9 +11945,9 @@ _HSCAN_CALLER_WINDOW = {
         "reason": "依賴包裝吞掉中斷並返回 (False, 例外, 事件列)；呼叫端解包後到保存結果、設旗標之間的行是第二個中斷的目標",
         "stop_calls": ("_call_dependency", "dependency", "guard"),
         "exit_done": False,
-        # 下一個依賴呼叫行是「補做」本身的進入行：第二個中斷落在補做呼叫之前，等於補做被第二個中斷吃掉，
-        # 不屬不變式 9 的保證（見 fix10-report §30.4 待協調者裁定）；所以此列的停止行不計入視窗。
-        "stop_inclusive": False,
+        # 下一個依賴呼叫行是「補做」本身的進入行；停止行計入視窗（協調者裁定 (b)）：第二個中斷落在補做進入之前就是
+        # 補做被中斷，判斷器改驗 s3.md 第 15 輪第 3 項的衍生結果（見 _scan_missing_redo_violations）。
+        "stop_inclusive": True,
     },
 }
 
@@ -16748,6 +16788,12 @@ def _ks_is_exception_negation(node):
 def _ks_pure_expression(node, pure_calls):
     if isinstance(node, (ast.Constant, ast.Name)):
         return True
+    if isinstance(node, ast.Attribute):
+        # 登錄為值函式的唯讀 property（first_interrupt 等）：讀取只得到純值；底座必須是名稱或屬性鏈。
+        base = node.value
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        return node.attr in _KS_VALUE_PROPERTIES and isinstance(base, ast.Name)
     if isinstance(node, (ast.Tuple, ast.List)):
         return all(_ks_pure_expression(item, pure_calls) for item in node.elts)
     if isinstance(node, ast.IfExp):
@@ -16809,18 +16855,47 @@ def _ks_pure_function(function, pure_calls):
 
 # R18-01：K／S 分支的辨識改以資料流為準（作法 1），不只看判斷式有沒有提到 KeyboardInterrupt／SystemExit。
 # 例外來源：`except ... as NAME`（捕捉型別不全是一般例外者）、註記為 BaseException 的參數與變數，以及由它們
-# 經賦值、屬性、下標、呼叫結果導出的區域名稱；回傳來源的函式，其呼叫結果也是來源（逐位置追蹤 tuple）。
+# 經賦值、屬性、下標導出的區域名稱；R19-02（編排者裁定）再補三類來源：（a）入冊 sink 回傳的事件列、（b）journal 的
+# 原始中斷屬性、（c）事件列的 `exception_type` 讀取。
 # 凡分支（if、elif、while、條件運算式、match、and／or 短路、推導式的 if）的判斷式讀到例外來源，除下列
 # 讀法外，一律視為 K／S 分支，本體必須通過「純值選擇」證明：
 #   - `isinstance(x, Exception)`／`isinstance(x, BaseException)`／只含一般例外型別的 isinstance（不分 K、S）；
-#   - 與 None 的 is／is not 比較，及來源名稱本身的真值（物件、清單是否為空不揭露型別）；
-#   - 傳給登錄的 sink（只登記、入冊，不把例外內容帶回）的引數。
+#   - 與 None 的 is／is not 比較、兩個物件之間的 is／is not identity 比較（不帶型別資訊），及來源名稱本身的真值
+#     （物件、清單是否為空不揭露型別）；
+#   - 事件列的 `["seq"]`、`["attempt"]`、`.get("seq")`（序號與嘗試次數不帶型別資訊；形狀限定為常數字串下標）；
+#   - 傳給登錄的 sink 的引數。
+# 與資料流並行、不看來源的「判別式規則」（R19-02）：判斷式的任何運算元使用 K／S 判別式（`hasattr(x, "code")`、
+# `getattr(x, "code", …)`、`type(x)`、`_system_exit_code(…)`，以及型別名稱 KeyboardInterrupt／SystemExit）就是 K／S 分支。
+#
+# ledger（R19-02，編排者裁定，未做為來源者與理由）：
+#   - 一般函式回傳值追蹤（逐位置追蹤 tuple）：實測會把依賴結果的整段收尾與判定邏輯標成 K／S 分支（133 個命中），
+#     不做；依賴包裝回傳的例外物件（審查者 X4）改由判別式規則與差分選集抓到。
+#   - 事件列的 `verdict`、`reason_code` 讀取：它們是 reducer 與收尾判定的正常輸入，列入會把整個判定邏輯標成 K／S
+#     分支（31 個命中，含上列）；X1 這類改由 sink 回傳值來源抓到。
 _KS_SINKS = {
-    "_record_interrupt": "只把原物件追加到 journal 的原始中斷清單（結構規則一），回傳 None",
-    "_emit_exception": "依型別與接點規則組事件後入冊，回傳事件列；不把例外內容帶回呼叫端的判斷",
-    "_emit_candidate": "入冊候選事件並登記 abort，回傳事件列",
-    "_emit_observation": "入冊 observation 事件，回傳事件列",
+    "_record_interrupt": "只把原物件追加到 journal 的原始中斷清單（結構規則一），回傳 None；呼叫本身是 sink",
+    "_emit_exception": "依型別與接點規則組事件後入冊；呼叫本身是 sink，回傳的事件列是來源（verdict、exception_type 由例外型別決定）",
+    "_emit_candidate": "入冊候選事件並登記 abort；呼叫本身是 sink，回傳的事件列是來源",
+    "_emit_observation": "入冊 observation 事件；呼叫本身是 sink，回傳的事件列是來源",
 }
+# 回傳事件列的 sink（回傳值是來源；`_record_interrupt` 回傳 None）。
+_KS_SINK_RETURNS = ("_emit_exception", "_emit_candidate", "_emit_observation")
+# 事件列下標與 `.get` 讀取不帶型別資訊者（形狀限定：常數字串下標）。
+_KS_PLAIN_ROW_KEYS = {"seq": "事件序號", "attempt": "嘗試次數"}
+# 事件列帶型別資訊的欄位（只列 exception_type；verdict、reason_code 見上方 ledger）。
+_KS_TYPED_ROW_KEYS = {"exception_type": "例外型別名稱"}
+# journal 的原始中斷屬性（含原物件）；以 AST 核對 `_EventJournal` 真的有這些屬性。
+_KS_JOURNAL_ATTRS = {
+    "interrupts": "原始中斷清單（含原物件）",
+    "first_interrupt": "最早的原始中斷物件",
+    "non_general": "非一般例外事件的 (seq, 原物件) 清單",
+    "first_non_general": "最早的非一般例外原物件",
+}
+# 唯讀 property，登錄為值函式（見 _KS_VALUE_FUNCTIONS）；讀它的結果是純值，可出現在短路的後續運算。
+_KS_VALUE_PROPERTIES = ("first_interrupt", "first_non_general")
+# 判別式規則：以 K／S 的區別為用途的呼叫。
+_KS_DISCRIMINATOR_CALLS = ("type", "_system_exit_code")
+_KS_DISCRIMINATOR_ATTRIBUTE_NAMES = ("code",)
 
 
 # 只回傳值的診斷函式：本體可以依例外內容分支，但沒有任何狀態寫入，呼叫只限 builtin、彼此與唯讀的原因碼登錄表，
@@ -16831,6 +16906,8 @@ _KS_VALUE_FUNCTIONS = {
     "_exception_label": "回傳型別名稱與受控碼的標籤",
     "_diagnostic_message": "回傳最後 RuntimeError 的診斷文字",
     "_system_exit_code": "回傳 (是否整數碼, 碼) tuple",
+    "first_interrupt": "唯讀 property：回傳最早的原始中斷物件或 None（AST 核對沒有狀態寫入）",
+    "first_non_general": "唯讀 property：回傳最早的非一般例外原物件或 None（AST 核對沒有狀態寫入）",
 }
 _KS_VALUE_CALLS = frozenset({"reason_codes._load_registry"})
 # 只含 builtin 一般例外型別以外、已核對為 Exception 子類的產品型別。
@@ -16874,7 +16951,8 @@ def _ks_ordinary_exception_type(node):
     return True
 
 
-def _ks_branch_problems(source, *, dataflow=True, debug=None):
+def _ks_branch_problems(source, *, dataflow=True, debug=None, sink_returns=True, journal=True,
+                        discriminators=True, identity_exempt=True):
     """回傳依 K／S 分支但本體不是純值選擇的位置：[(函式, 行號, 原因)]；另回傳找到的分支數。"""
     tree = ast.parse(source)
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -16916,10 +16994,9 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
             yield node
             stack.extend(ast.iter_child_nodes(node))
 
-    # ---- 資料流：每個函式的來源名稱（sources）與導出名稱（derived）、回傳來源的函式 ----
+    # ---- 資料流：每個函式的來源名稱（sources）與導出名稱（derived）----
     sources = {function: set() for function in all_functions}
     derived = {function: set() for function in all_functions}
-    returns_taint = {}  # 函式名稱 -> {位置} 或 {"*"}
 
     local_names = {}
 
@@ -16955,25 +17032,73 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in _KS_SINKS:
+                if sink_returns and func.id in _KS_SINK_RETURNS:
+                    yield node  # sink 回傳的事件列是來源；引數內的讀取不另算
                 return
+            if (isinstance(func, ast.Attribute) and func.attr == "get" and node.args
+                    and isinstance(node.args[0], ast.Constant)):
+                if node.args[0].value in _KS_PLAIN_ROW_KEYS:
+                    return  # `.get("seq")`：不帶型別資訊
+                if journal and node.args[0].value in _KS_TYPED_ROW_KEYS:
+                    yield node
+                    return
             if (isinstance(func, ast.Name) and func.id == "isinstance" and len(node.args) == 2
                     and (_ks_ordinary_exception_type(node.args[1])
                          or (isinstance(node.args[1], ast.Name) and node.args[1].id in {"Exception", "BaseException"}))):
                 return
-            if isinstance(func, ast.Name) and func.id in returns_taint:
-                yield node
         elif isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
+            if (identity_exempt and all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+                    and all(isinstance(item, (ast.Name, ast.Attribute, ast.Constant)) for item in operands)):
+                return  # 兩個物件之間的 identity 比較不帶型別資訊（形狀限定：只有名稱、屬性、常數）
             if (all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
                     and any(isinstance(item, ast.Constant) and item.value is None for item in operands)
                     and all(isinstance(item, (ast.Name, ast.Constant)) for item in operands)):
                 return  # 只問「有沒有那個物件」，不讀它的內容
+        elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            element = node.elt
+            if (identity_exempt and isinstance(element, ast.Compare)
+                    and all(isinstance(op, (ast.Is, ast.IsNot)) for op in element.ops)
+                    and all(isinstance(item, (ast.Name, ast.Attribute, ast.Constant))
+                            for item in [element.left, *element.comparators])
+                    and all(not generator.ifs for generator in node.generators)):
+                return  # 「清單裡有沒有這個物件」：元素只是 identity 比較，結果不帶型別資訊（形狀限定）
+            for child in ast.iter_child_nodes(node):
+                yield from uses(child, tainted)
+            return
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+            if node.slice.value in _KS_PLAIN_ROW_KEYS:
+                return  # `["seq"]`、`["attempt"]`：不帶型別資訊的下標讀取
+            if journal and node.slice.value in _KS_TYPED_ROW_KEYS:
+                yield node
+                return
+        elif isinstance(node, ast.Attribute):
+            if journal and node.attr in _KS_JOURNAL_ATTRS and isinstance(node.ctx, ast.Load):
+                yield node
+                return
         elif isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load) and node.id in tainted:
                 yield node
             return
         for child in ast.iter_child_nodes(node):
             yield from uses(child, tainted)
+
+    def discriminates(test):
+        """判別式規則：判斷式的任何運算元使用 K／S 判別式（不看來源）。"""
+        if not discriminators:
+            return False
+        for node in ast.walk(test):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id in _KS_DISCRIMINATOR_CALLS:
+                    return True
+                if (func.id in {"hasattr", "getattr"} and len(node.args) >= 2
+                        and isinstance(node.args[1], ast.Constant)
+                        and node.args[1].value in _KS_DISCRIMINATOR_ATTRIBUTE_NAMES):
+                    return True
+        return False
 
     def test_uses(test, function):
         """判斷式的資訊讀取：來源名稱本身的真值不算（物件恆為真、清單空否不揭露型別），導出名稱的真值算。"""
@@ -17010,12 +17135,6 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
             return names
         return []
 
-    def call_positions(value):
-        """值是回傳來源的函式呼叫時，回傳被污染的位置集合；否則 None。"""
-        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-            return returns_taint.get(value.func.id)
-        return None
-
     if dataflow:
         for function in all_functions:
             args = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
@@ -17035,11 +17154,7 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
                 for node in own_nodes(function):
                     additions = []
                     if isinstance(node, ast.Assign):
-                        positions = call_positions(node.value)
-                        if positions is not None:
-                            for target in node.targets:
-                                additions += target_names(target, positions)
-                        elif any(True for _ in uses(node.value, tainted)):
+                        if any(True for _ in uses(node.value, tainted)):
                             for target in node.targets:
                                 additions += target_names(target)
                     elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
@@ -17081,8 +17196,12 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
             return
         pure_body(orelse, containers, "else 分支含非純值選擇的敘述", node)
 
+    def ks_flow(test, function):
+        return (dataflow and bool(test_uses(test, function))) or discriminates(test)
+
     def ks_site(test, function):
-        return _ks_mentions_type(test) or (dataflow and bool(test_uses(test, function)))
+        return (_ks_mentions_type(test) or discriminates(test)
+                or (dataflow and bool(test_uses(test, function))))
 
     value_functions = {name for name in _KS_VALUE_FUNCTIONS
                        if name in functions and not _ks_value_function_problems(functions[name], _KS_VALUE_FUNCTIONS)}
@@ -17100,23 +17219,23 @@ def _ks_branch_problems(source, *, dataflow=True, debug=None):
             for arm in (node.body, node.orelse):
                 if not _ks_pure_expression(arm, pure_calls):
                     problems.append((owner(node), node.lineno, "條件運算式的臂含不純運算"))
-        elif isinstance(node, ast.BoolOp) and dataflow:
+        elif isinstance(node, ast.BoolOp) and (dataflow or discriminators):
             for index, item in enumerate(node.values[:-1]):
-                if test_uses(item, function):
+                if ks_flow(item, function):
                     sites += 1
                     for later in node.values[index + 1:]:
                         if not _ks_pure_expression(later, pure_calls):
                             problems.append((owner(node), node.lineno, "短路運算的後續運算含不純運算"))
                     break
-        elif isinstance(node, ast.comprehension) and dataflow:
-            if any(test_uses(condition, function) for condition in node.ifs):
+        elif isinstance(node, ast.comprehension) and (dataflow or discriminators):
+            if any(ks_flow(condition, function) for condition in node.ifs):
                 sites += 1
                 comprehension = parents.get(node)
                 parts = [comprehension.elt] if hasattr(comprehension, "elt") else [comprehension.key, comprehension.value]
                 for part in parts:
                     if not _ks_pure_expression(part, pure_calls):
                         problems.append((owner(node), part.lineno, "推導式的元素含不純運算"))
-        elif isinstance(node, ast.Match) and dataflow and test_uses(node.subject, function):
+        elif isinstance(node, ast.Match) and (dataflow or discriminators) and ks_flow(node.subject, function):
             sites += 1
             for case in node.cases:
                 pure_body(case.body, containers_of(node), "match 分支本體含非純值選擇的敘述", node)
@@ -17218,7 +17337,107 @@ def test_r18_01_guard_identifies_ks_branches_by_data_flow(source, expect_problem
     if expect_problem:
         assert sites >= 1
         # 單點停用資料流辨識時（只剩型別名稱），同一份樣本不再被抓到。
-        assert _ks_branch_problems(source, dataflow=False)[0] == []
+        assert _ks_branch_problems(source, dataflow=False, discriminators=False)[0] == []
+
+
+# R19-02（編排者裁定）：三類補充來源、判別式規則、identity 例外的反向樣本與正例。每個樣本在對應規則停用時回空。
+_KS_R19_CASES = [
+    # (id, 原始碼, 預期有問題, 停用的規則)
+    ("x1-sink-return-verdict",
+     "def emit(state, exc):\n    event = _emit_exception(state, 'p', exc)\n    if event['verdict'] == 'ABORTED':\n"
+     "        state.lost = True\n", True, "sink_returns"),
+    ("sink-return-seq-is-exempt",
+     "def emit(state, exc):\n    event = _emit_exception(state, 'p', exc)\n    if event['seq'] > 1:\n"
+     "        state.lost = True\n", False, None),
+    ("sink-return-attempt-get-is-exempt",
+     "def emit(state, exc):\n    event = _emit_candidate(state, 'p', 'v', None)\n    if event.get('seq'):\n"
+     "        state.lost = True\n", False, None),
+    ("x2-journal-interrupts-attribute",
+     "def emit(state):\n    if state.journal.interrupts:\n        state.lost = True\n", True, "journal"),
+    ("journal-first-non-general-attribute",
+     "def emit(state):\n    if state.journal.first_non_general is not None and state.journal.non_general:\n"
+     "        state.lost = True\n", True, "journal"),
+    ("journal-exception-type-read",
+     "def emit(state, row):\n    if row['exception_type'] == 'SystemExit':\n        state.lost = True\n", True, "journal"),
+    ("journal-exception-type-get",
+     "def emit(state, row):\n    if row.get('exception_type') == 'SystemExit':\n        state.lost = True\n", True, "journal"),
+    ("verdict-read-is-not-a-source",
+     "def emit(state, row):\n    if row['verdict'] == 'ABORTED':\n        state.lost = True\n", False, None),
+    ("x2-journal-attribute-with-discriminator",
+     "def emit(state):\n    if hasattr(state.journal.first_interrupt, 'code'):\n        state.lost = True\n",
+     True, ("journal", "discriminators")),
+    ("x4-dependency-return-with-discriminator",
+     "def emit(state):\n    ok, value, _ = call_dependency(state)\n    if hasattr(value, 'code'):\n"
+     "        state.lost = True\n", True, "discriminators"),
+    ("discriminator-getattr-code",
+     "def emit(state, value):\n    if getattr(value, 'code', None) == 7:\n        state.lost = True\n", True,
+     "discriminators"),
+    ("discriminator-type-name",
+     "def emit(state, value):\n    if type(value).__name__ == 'SystemExit':\n        state.lost = True\n", True,
+     "discriminators"),
+    ("discriminator-type-comparison",
+     "def emit(state, value, other):\n    if type(value) is type(other):\n        state.lost = True\n", True,
+     "discriminators"),
+    ("discriminator-system-exit-code",
+     "def emit(state, value):\n    if _system_exit_code(value)[0]:\n        state.lost = True\n", True,
+     "discriminators"),
+    ("discriminator-short-circuit-operand",
+     "def emit(state, value):\n    state.flag = state.ok and hasattr(value, 'code') and state.items.append(1)\n", True,
+     "discriminators"),
+    ("discriminator-pure-value-selection-is-allowed",
+     "def emit(value):\n    reason = 'a' if hasattr(value, 'code') else 'b'\n", False, None),
+    ("hasattr-other-name-is-not-a-discriminator",
+     "def emit(state):\n    if hasattr(state, 'items'):\n        state.lost = True\n", False, None),
+    ("identity-between-objects-is-exempt",
+     "def emit(state, exc: BaseException):\n    if exc is state.other:\n        state.lost = True\n", False,
+     "identity_exempt"),
+    ("identity-in-membership-comprehension-is-exempt",
+     "def emit(state, exc: BaseException):\n    if any(item is exc for item in state.journal.non_general):\n"
+     "        state.lost = True\n", False, "identity_exempt"),
+    ("identity-comprehension-with-value-read-is-not-exempt",
+     "def emit(state, exc: BaseException):\n    if any(item.code == 1 for item in state.journal.non_general):\n"
+     "        state.lost = True\n", True, "journal"),
+]
+
+
+@pytest.mark.parametrize(("source", "expect_problem", "disabled"), [case[1:] for case in _KS_R19_CASES],
+                         ids=[case[0] for case in _KS_R19_CASES])
+def test_r19_02_sources_discriminators_and_identity_exemption(source, expect_problem, disabled):
+    """R19-02：sink 回傳值、journal 屬性與 exception_type、判別式規則的反向樣本；identity 例外與 verdict 讀取的正例。
+    每個樣本只由對應的規則抓到：停用該規則時回空（identity 例外相反：停用後才出現問題）。"""
+    problems, _sites = _ks_branch_problems(source)
+    assert bool(problems) is expect_problem, problems
+    if disabled == "identity_exempt":
+        assert _ks_branch_problems(source, identity_exempt=False)[0]
+    elif disabled is not None:
+        rules = (disabled,) if isinstance(disabled, str) else disabled
+        assert _ks_branch_problems(source, **{rule: False for rule in rules})[0] == []
+        if len(rules) > 1:  # 兩條規則各自都能抓到：只停用其中一條仍有問題
+            assert all(_ks_branch_problems(source, **{rule: False})[0] for rule in rules)
+
+
+def test_r19_02_source_registries_match_the_product_ast():
+    """R19-02：三類來源的登錄表與產品 AST 核對。journal 屬性必須真的存在於 `_EventJournal`；`exception_type` 必須
+    是事件列的欄位；回傳事件列的 sink 必須存在且有 return；登錄為值函式的 property 必須是唯讀 property 且
+    沒有狀態寫入。"""
+    tree = ast.parse(Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8"))
+    journal = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_EventJournal")
+    members = {item.name for item in journal.body if isinstance(item, ast.FunctionDef)}
+    members |= {item.target.id for item in journal.body
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)}
+    assert set(_KS_JOURNAL_ATTRS) <= members, set(_KS_JOURNAL_ATTRS) - members
+    row_keys = {key.value for node in ast.walk(journal) if isinstance(node, ast.Dict)
+                for key in node.keys if isinstance(key, ast.Constant)}
+    assert set(_KS_TYPED_ROW_KEYS) <= row_keys and set(_KS_PLAIN_ROW_KEYS) <= row_keys
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    for name in _KS_SINK_RETURNS:
+        assert name in _KS_SINKS and any(isinstance(node, ast.Return) and node.value is not None
+                                         for node in ast.walk(functions[name])), name
+    for name in _KS_VALUE_PROPERTIES:
+        assert name in _KS_VALUE_FUNCTIONS and name in members
+        function = next(item for item in journal.body if isinstance(item, ast.FunctionDef) and item.name == name)
+        assert any(isinstance(deco, ast.Name) and deco.id == "property" for deco in function.decorator_list), name
+        assert _ks_value_function_problems(function, _KS_VALUE_FUNCTIONS) == [], name
 
 
 def test_r18_01_value_function_registry_matches_the_product_ast():
@@ -18411,3 +18630,40 @@ def test_r19_01_call_dependency_window_continues_in_the_caller(tmp_path, monkeyp
         run_scan, found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s, record=record)
         assert run_scan.injected_s, key_s
         assert found == [], (key_s, _line_text(key_s[1]), found)
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+def test_r19_01_redo_interrupted_before_its_entry_requires_the_derived_result(tmp_path, monkeypatch, first_kind):
+    """s3.md 第 15 輪第 3 項（協調者裁定 (b)）：第一個中斷（K 或 S）打斷列冊依賴的第一次呼叫，第二個 K 落在補做
+    （attempt=2）進入之前（呼叫端 `call_inventory` 的依賴呼叫行，停止行計入視窗）：補做被中斷，判斷器不回
+    `9:未補做`，改要求衍生結果成立（`run.output_inventory_incomplete` derived）。條件以實際事實判定
+    （第二次注入時依賴呼叫紀錄沒有 attempt=2）。敏感度：變異 r19-03-redo-interrupt-no-derived-event。"""
+    first = KeyboardInterrupt("r19 redo first") if first_kind == "K" else SystemExit(5)
+    steps = [(*_R19_INVENTORY_LINE, first), (*_R19_CALL_LINE, KeyboardInterrupt("r19 redo second"))]
+    scan, outcome, report, found = _r19_run_sequence(tmp_path, monkeypatch, "all-pass", steps)
+    assert scan.next_step == 2, scan.fired
+    assert outcome.get("raised") is first
+    assert report is not None
+    assert _r19_count(report, "run.output_inventory_incomplete", "derived") == 1, report["events"]
+    assert not any(event["point"] == "run.output_inventory" and event["attempt"] == 2 for event in report["events"])
+    assert found == [], found
+
+
+def test_r19_01_missing_redo_judgement_depends_on_facts_not_position():
+    """補做事件缺失時的判定單元測試：事實顯示補做在進入前被第二個中斷打斷（僅限登錄的三個點）才改驗衍生結果；
+    衍生結果缺失回報 `9:補做被中斷但衍生結果缺失`；沒有這個事實一律是 `9:未補做`。"""
+    inventory = ("run.output_inventory", None, None, 2)
+    derived = [{"point": "run.output_inventory_incomplete", "kind": "derived"}]
+    assert _scan_missing_redo_violations(inventory, [inventory], derived, None) == []
+    assert _scan_missing_redo_violations(inventory, [inventory], [], None) == [
+        "9:補做被中斷但衍生結果缺失 run.output_inventory attempt=2"]
+    assert _scan_missing_redo_violations(inventory, [], derived, None) == ["9:未補做 run.output_inventory attempt=2"]
+    primary = ("run.finished_at", None, None, 2)
+    assert _scan_missing_redo_violations(primary, [primary], [{"point": "run.finished_at_fallback"}], None) == []
+    assert _scan_missing_redo_violations(primary, [primary], [], None)
+    fallback = ("run.finished_at_fallback", None, None, 2)
+    assert _scan_missing_redo_violations(fallback, [fallback], [], {"finished_at": "t", "started_at": "t"}) == []
+    assert _scan_missing_redo_violations(fallback, [fallback], [], {"finished_at": "u", "started_at": "t"})
+    cleanup = ("side.cleanup", 1, "A", 2)
+    assert _scan_missing_redo_violations(cleanup, [cleanup], derived, None) == ["9:未補做 side.cleanup attempt=2"]
