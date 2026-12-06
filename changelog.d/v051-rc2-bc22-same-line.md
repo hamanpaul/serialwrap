@@ -19,3 +19,4 @@ Rust BC-22 完成判定、stdout 裁切與 prompt evidence 學習全面分離，
 
 - 更新中英操作文件及完成規則、WAL 查證與限制；新增實機回歸案例 `f1-prompt-cwd-change-completes`，實體 UART 驗證待擁有者安排。
 - 修正實機回歸案例對原 cwd 的還原：保留目錄名稱尾端的空白與 tab，並精確驗證還原結果。
+- 登錄實機回歸案例 `f1-prompt-cwd-change-completes` 至驗收案例清單（`necessity: conditional`、不入切片分母、BLOCKED-OWNER）；cases revision 前進至 2026-12-06.1，Slice 2.1～2.4 以 OD-76 追加 revision advance，分母維持 48／93／154／187。
