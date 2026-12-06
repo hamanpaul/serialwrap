@@ -508,9 +508,11 @@
 | sw-core 全套 | `cargo test -p sw-core --features test-fakes --no-fail-fast` | 78 個二進位，2,464 passed、0 failed、1 ignored；無 `os error 11` | `green-sw-core-full.log` |
 | sw-daemon 全套 | `cargo test -p sw-daemon --features test-fakes --no-fail-fast -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon` | 630 passed、0 failed、8 ignored；無 `os error 11`；`bc22_line_quiet_rpc` 25 passed（含 13 個新節點）、`file_transfer_rpc` 新節點 passed | `green-sw-daemon-safe.log` |
 | 整個 workspace | `cargo test --workspace --features test-fakes --no-fail-fast -- --skip <上列兩支>` | 222 個二進位，4,613 passed、0 failed、54 ignored；無 `os error 11` | `green-workspace.log` |
+| 產品組態編譯（不帶 `test-fakes`） | `cargo check --workspace --all-targets` | exit 0；本項改動的四個產品檔無錯誤，警告皆為既有（行號不在改動區段） | `green-check-no-features.log` |
+| 整個 workspace（字面，不帶 feature） | `cargo test --workspace --no-fail-fast` | 207 個二進位，1,840 passed、0 failed、47 ignored；無 `os error 11`（`test-fakes` 專屬測試在此組態不編譯，兩支被 `--skip` 的測試也不存在） | `green-workspace-literal.log` |
 | Windows GNU 編譯 | `cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu` | exit 0 | `green-win-gnu-check.log` |
 | clippy | `cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn`、`-p sw-daemon` 同 | exit 0；本項改動行與新測試檔無任何警告（既有警告行號皆在未改動區段） | `green-clippy-sw-core.log`、`green-clippy-sw-daemon.log` |
 | 契約、政策、鎖檔 | `tools.contracts check`、`regen_lock.py --check`、`gen_error_codes.py --check`、`check_cfg_boundary.py`、`policy_check --repo . --pr-base-ref origin/main --pr-labels release:0.5.1` | 全綠（policy：24 pass、0 fail、2 warn〔R-19、R-22 既有〕、1 skip〔R-07，release label〕） | `gate-*.log` |
-| pytest（lock／case freeze／slice24／契約文件） | 單一行程，20 個檔，`tests/test_slice21_case_freeze.py`、`tests/test_slice24_cases.py` 整檔；collect-only 確認未收到 s24 systemd 黑箱 | 642 passed、1 xfailed（既有設計內 xfail）、0 failed | `green-pytest-gates.log`、`pytest-files.txt` |
+| pytest（lock／case freeze／slice24／契約文件） | 單一行程，20 個檔，`tests/test_slice21_case_freeze.py`、`tests/test_slice24_cases.py` 整檔；collect-only 確認未收到 s24 systemd 黑箱 | 642 passed、1 xfailed、0 failed（xfail 為 `tests/test_rust_readme_trust_scope.py::test_no_same_user_isolation_claim_in_docs_and_help`，既有的 strict xfail〔P3-T18 紅燈，待擁有者裁決〕；h4d3 同組檔案亦為 1 xfailed） | `green-pytest-gates.log`、`pytest-files.txt` |
 
 L1 登記：14 個新節點（`bc22_line_quiet_rpc` 13＋`file_transfer_rpc` 1）以 `regen_lock.py --l1-add-only --platform linux` 登記到 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`，各新增 14 筆、核准移除 0 筆；Windows 集合不登記，待發布前以原生 Windows 收集補齊。
