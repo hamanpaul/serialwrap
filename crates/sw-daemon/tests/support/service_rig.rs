@@ -433,6 +433,41 @@ pub fn wait_until_within(what: &str, limit: Duration, mut cond: impl FnMut() -> 
     }
 }
 
+/// 等整段 RX 發布的安全網（不是判定依據）。
+pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(10);
+
+/// 命令送出前 RX 的發布基準（reader 沒有在途發布時的已計數位元組與視窗字元數）。
+pub struct RxBaseline {
+    pub total_bytes: u64,
+    pub window_end: u64,
+}
+
+/// 取發布基準。reader 對一筆 RX 分兩步：先累計 `total_bytes` 並登記在途發布（`record_rx_activity`），
+/// 再把文字追加進視窗並結清（`append_with_time`）；先等沒有在途發布，兩個數字才指的是同一個狀態。
+pub fn rx_baseline(rx: &sw_core::uart_bridge::RxShared) -> RxBaseline {
+    wait_until("RX 沒有在途發布", || rx.raw_publication_pending_for_test() == 0);
+    RxBaseline { total_bytes: rx.total_bytes(), window_end: rx.snapshot_len() }
+}
+
+/// 等「`bytes` 這整段 RX 已發布」：reader 已累計收齊、且文字已追加進視窗（視窗結尾到達預期）。
+///
+/// 產品會對同一筆 raw 兩度推進 line 活動世代：讀到時（anchor＝讀到時刻）與發布進視窗時（anchor＝發布時刻，
+/// 並以此重新武裝靜置，見 `uart_bridge.rs` 的「發布狀態」段）。前者就足以讓等待者發出 `Armed`，
+/// 此時回覆尚未發布；若測試在這之後推進時鐘，reader 才發布時 anchor 會落在推進後的時刻，
+/// 等到的就是第二個 `Armed`（高負載下的排程；rc2fix-1）。因此任何要推進時鐘的測試，
+/// 都要先等整段回覆發布。等的是產品狀態（計數＋視窗），不是實時延遲；`RX_PUBLISH_SAFETY` 只是安全網。
+pub fn wait_reply_published(rx: &sw_core::uart_bridge::RxShared, base: &RxBaseline, bytes: &[u8], what: &str) {
+    let expected_total = base.total_bytes + bytes.len() as u64;
+    // 這些 fixture 的 RX 全是 ASCII、沒有 secret 遮罩：視窗多出的字元數就是 lossy 解碼後的字元數。
+    let expected_end = base.window_end + String::from_utf8_lossy(bytes).chars().count() as u64;
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, RX_PUBLISH_SAFETY),
+        "{what}：reader 未完成位元組計數與視窗追加：total={expected_total}（目前 {}）、end={expected_end}（目前 {}）",
+        rx.total_bytes(),
+        rx.snapshot_len(),
+    );
+}
+
 /// ServiceRig 組裝選項。
 pub struct RigSpec {
     /// profiles.yaml 全文。

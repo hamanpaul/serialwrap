@@ -471,10 +471,14 @@ fn bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet() {
     );
 
     // 對照：同一個 session 的一般 line 命令會等 Q，hook 收得到 `Armed`。
-    dev.on_tx_reply(b"printf X\n", b"printf X\r\nX\r\nroot@t:/# ");
+    let reply: &[u8] = b"printf X\r\nX\r\nroot@t:/# ";
+    let base = rx_baseline(&rx);
+    dev.on_tx_reply(b"printf X\n", reply);
     let submitted = rig.call("command.submit", r#"{"selector":"COM0","cmd":"printf X","timeout_s":2.0}"#);
     assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{}", wire(&submitted));
     let cmd_id = submitted.get("cmd_id").and_then(PyValue::as_str).expect("cmd_id").to_string();
+    // `Armed` 在 reader 讀到回覆時就會發出（早於發布）；先等整段回覆發布，才可以推進時鐘（rc2fix-1，見 `wait_reply_published`）。
+    wait_reply_published(&rx, &base, reply, "命令的整段回覆");
     let armed = events.recv_timeout(std::time::Duration::from_secs(10)).expect("line 命令應發出 Armed");
     let LineQuietEvent::Armed { at_ns, due_ns } = armed else {
         panic!("第一個靜置事件應為 Armed：{armed:?}");

@@ -7,6 +7,8 @@
 //!
 //! 同步只等明確事件：`LineQuietEvent`（Armed／Deferred／Committed）、產品狀態（`wait_state`、
 //! `command.get`、`foreground_busy`）與 RPC 回覆；10 秒實時上限只是安全網，不是判定依據。
+//! 推進時鐘之前一律先等「整段回覆已發布」（reader 已計數並把文字追加進視窗，`wait_reply_published`）：
+//! `Armed` 在 reader 讀到時就會發出，早於發布；發布時產品會以發布時刻重新武裝。
 //! 「事件在 Q 之前被處理」的證據是：時鐘凍結在 due 之前，RPC 已回覆、效果已可觀測，
 //! 且沒有 Deferred／Committed 事件。
 //!
@@ -18,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver};
-use support::{wait_until, RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{rx_baseline, wait_reply_published, wait_until, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::uart_bridge::{LineQuietEvent, RxShared};
 use sw_pal::traits::DeviceInfo;
 use sw_pal::Clock;
@@ -161,7 +163,7 @@ fn reply_bytes(cmd: &str, out: &str) -> Vec<u8> {
 }
 
 /// 登記 `cmd` 的一次性應答（觸發字串為該命令，登記時尚未出現在累積 TX 中）、提交，
-/// 並等真 reader 發布後的 `Armed`。回 (cmd_id, at_ns, due_ns)；時鐘凍結，故 `at_ns` 為發布當下的時鐘。
+/// 並等整段回覆已由真 reader 發布後的 `Armed`。回 (cmd_id, at_ns, due_ns)；時鐘凍結，故 `at_ns` 為發布當下的時鐘。
 fn arm_candidate(
     rig: &ServiceRig,
     events: &Receiver<LineQuietEvent>,
@@ -178,9 +180,15 @@ fn arm_with_reply(
     cmd: &str,
     reply: &[u8],
 ) -> (String, u64, u64) {
+    let rx = current_rx(rig);
+    let base = rx_baseline(&rx);
     let dev = rig.device(REAL_A).clone();
     dev.on_tx_reply(format!("{cmd}\n").as_bytes(), reply);
     let id = submit(rig, cmd, 2.0);
+    // Armed 在 reader「讀到」回覆時就會發出，不代表整段回覆已發布（見 `wait_reply_published`）；
+    // 先等整段回覆發布，之後測試才可以推進時鐘。時鐘凍結，兩次活動推進的 anchor 相同、due 相同，
+    // 等待者只發一次 Armed，所以下面取到的就是這一筆回覆唯一的 Armed。
+    wait_reply_published(&rx, &base, reply, "命令的整段回覆");
     let LineQuietEvent::Armed { at_ns, due_ns } = next_event(events, "發布後 Armed") else {
         panic!("第一個靜置事件應為 Armed");
     };
@@ -611,9 +619,10 @@ fn arm_drifted_candidate(
     events: &Receiver<LineQuietEvent>,
     rx: &RxShared,
 ) -> (String, u64, u64) {
-    let published = rx.snapshot_len();
-    rig.device(REAL_A).push_rx(format!("\r\n{NEW_PROMPT}").as_bytes());
-    wait_until("漂移後的 prompt 已發布", || rx.snapshot_len() > published);
+    let drift = format!("\r\n{NEW_PROMPT}");
+    let base = rx_baseline(rx);
+    rig.device(REAL_A).push_rx(drift.as_bytes());
+    wait_reply_published(rx, &base, drift.as_bytes(), "漂移後的 prompt");
     arm_with_reply(rig, events, "pwd", format!("pwd\r\n/new\r\n{NEW_PROMPT}").as_bytes())
 }
 
@@ -1000,13 +1009,9 @@ fn bc22_rpc_product_quiet_not_polluted_by_zero_rig() {
 fn bc22_rpc_middle_candidate_meta_matches_rx_wal_range() {
     let (rig, events) = product_rig("");
     let log = "[   12.3] eth0: link up";
-    let dev = rig.device(REAL_A).clone();
     let reply = format!("printf X\r\nX\r\n{PROMPT}{log}\r\n");
-    dev.on_tx_reply(b"printf X\n", reply.as_bytes());
-    let id = submit(&rig, "printf X", 2.0);
-    let LineQuietEvent::Armed { at_ns, due_ns } = next_event(&events, "發布後 Armed") else {
-        panic!("第一個靜置事件應為 Armed");
-    };
+    // 整段回覆（含 prompt 之後的 log 行）發布後才取 Armed 並推進時鐘（`arm_with_reply`／`wait_reply_published`）。
+    let (id, at_ns, due_ns) = arm_with_reply(&rig, &events, "printf X", reply.as_bytes());
     assert_eq!(due_ns, at_ns + Q_115200);
     finish_at_q(&rig, &events, &id, at_ns, Q_115200);
     // 中間成功一律 partial：prompt 之後的完整 log 行保留在 stdout。
