@@ -11458,9 +11458,17 @@ class _DoubleScan(_LineScan):
     """第一個中斷 K 在 key_k（含 scope 的單注入鍵）注入；K 被 handler H 的第一個敘述登記之後，記錄（或在 key_s
     注入 S）H 本體內、以及 H 呼叫的 ab_runner 函式內執行的行，直到 K 離開 H（H 的 frame 跑出本體範圍或返回）。"""
 
-    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None, output_dir=None, stop_lines=None):
+    def __init__(self, key_k, k_exc, handler, *, key_s=None, s_exc=None, output_dir=None, stop_lines=None,
+                 caller_spec=None):
         super().__init__(key_k, k_exc, output_dir=output_dir)
         self.handler = handler
+        # R19-01：handler 登記第一個中斷後正常返回呼叫端時（_HSCAN_CALLER_WINDOW），視窗在直接呼叫端 frame 延續到
+        # 停止點（停止行本身計入）為止；停止點由呼叫端函式的 AST 求得（見 _hscan_caller_stop_lines）。
+        self.caller_spec = caller_spec
+        self.cframe = None
+        self.cstop = frozenset()
+        self.cstop_inclusive = True
+        self.caller_start = None  # 進入呼叫端延續視窗時 window_keys 的長度（量測用）
         # R18-03：延後處理的 handler（驅動迴圈）。視窗不在 handler 本體內結束，而是持續到 handler frame 執行到
         # 停止行（呼叫下一個階段或 break）為止；stop_lines 是那些行號。
         self.stop_lines = frozenset(stop_lines) if stop_lines is not None else None
@@ -11489,17 +11497,43 @@ class _DoubleScan(_LineScan):
         return record
 
     def _local(self, frame, event, arg):
-        if self.phase != "window":
+        if self.phase not in ("window", "caller", "pending"):
             return super()._local(frame, event, arg)
-        if frame is self.hframe and event == "return":
+        if frame is self.hframe and event == "return" and self.phase in ("window", "pending"):
+            caller = frame.f_back
+            while caller is not None and caller.f_code.co_filename != _AB_RUNNER_CODE_FILE and caller.f_back is not None \
+                    and caller.f_code.co_filename == __file__:
+                caller = caller.f_back  # 測試替身（例如計數包裝）夾在中間時，直接呼叫端是替身背後的產品 frame
+            if (self.caller_spec is not None and caller is not None
+                    and caller.f_code.co_filename == _AB_RUNNER_CODE_FILE):
+                # R19-01：handler 正常返回呼叫端；視窗延續到呼叫端的停止點（追蹤裝到直接呼叫端 frame）。
+                self.phase = "caller"
+                self.caller_start = len(self.window_keys)
+                self.cframe = caller
+                self.cstop = _hscan_caller_stop_lines(caller.f_code, self.caller_spec)
+                self.cstop_inclusive = bool(self.caller_spec["stop_inclusive"])
+                caller.f_trace = self._local
+                return self._local
             self.phase = "after"
             return None
-        if event != "line":
+        if frame is self.cframe and event == "return" and self.phase == "caller":
+            self.phase = "after"
+            return None
+        if self.phase == "pending" or event != "line":
             return self._local
         body_first, body_last = self.handler["body"]
-        if (self.stop_lines is None and frame is self.hframe
+        if (self.phase == "window" and self.stop_lines is None and frame is self.hframe
                 and not body_first <= frame.f_lineno <= body_last):
+            if self.caller_spec is not None:
+                # 返回型 handler 離開本體（例如 `with` 的離開行、guard 的 `continue` 回到迴圈）：本體之外的行不屬視窗，
+                # 但 handler 仍可能正常返回呼叫端，所以只等它的 return 事件（R19-01）。
+                self.phase = "pending"
+                return self._local
             self.phase = "after"
+            return None
+        if (self.phase == "caller" and not self.cstop_inclusive and frame is self.cframe
+                and frame.f_lineno in self.cstop):
+            self.phase = "after"  # 停止行不計入視窗（登錄列的 stop_inclusive 為 False）
             return None
         # A-30：視窗鍵與單注入一致，帶事件 scope（round、side、point、attempt）；同一行在不同 scope 各自取樣。
         window_scope = ab_runner._EVENT_CONTEXT.get()
@@ -11517,8 +11551,12 @@ class _DoubleScan(_LineScan):
                 self.on_inject()
             self.phase = "after"
             raise self.s_exc
-        if self.stop_lines is not None and frame is self.hframe and frame.f_lineno in self.stop_lines:
+        if (self.phase == "window" and self.stop_lines is not None and frame is self.hframe
+                and frame.f_lineno in self.stop_lines):
             self.phase = "after"  # 停止行本身已記入視窗與可注入；其後是下一個階段，不再屬於延後處理
+            return None
+        if self.phase == "caller" and frame is self.cframe and frame.f_lineno in self.cstop:
+            self.phase = "after"  # 呼叫端延續視窗的停止行（下一個完成標記或下一個受保護呼叫）本身計入
             return None
         return self._local
 
@@ -11541,7 +11579,8 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
         env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
         k_exc, default_second = _hscan_first_exception(first)
         scan = _DoubleScan(key_k, k_exc, handler, key_s=key_s, s_exc=default_second if s_exc is None else s_exc,
-                           output_dir=tmp_path / "out", stop_lines=_hscan_deferred_stop_lines(handler))
+                           output_dir=tmp_path / "out", stop_lines=_hscan_deferred_stop_lines(handler),
+                           caller_spec=_HSCAN_CALLER_WINDOW.get(handler["locator"]))
         scan.expected_proof = getattr(record, "proof_at_key", None)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
 
@@ -11836,6 +11875,178 @@ def _hscan_deferred_stop_lines(handler):
     if handler["locator"] not in _HSCAN_DEFERRED:
         return None
     return _hscan_deferred_stop_lines_for(handler["locator"], handler["try"], handler["qualname"])
+
+
+# R19-01（第 19 輪）：handler 登記第一個中斷後「正常返回呼叫端」的延續視窗。
+# 雙注入視窗原本在 handler 的 frame 返回時結束，所以 handler 吞掉第一個中斷、返回呼叫端之後，呼叫端在「保存返回值、
+# 設完成標記」之前的行永遠不是第二次注入的目標（審查者 R19-01：列冊入冊的 guard 返回後兩行）。返回型 handler 就是
+# 本體含明確 `return` 的 handler（AST 求得；本體只會重拋、只會在同一個 frame 延續的不屬此類）。登錄表為每個返回型
+# handler 登錄停止點的形狀：視窗在直接呼叫端 frame 延續到「下一個 `exit_done.add(...)`、或下一個登錄的受保護呼叫、
+# 或呼叫端 frame 返回」三者先到者，停止行本身計入；停止行由呼叫端函式的 AST 求得，不寫行號。
+# 只延續到直接呼叫端：更外層的呼叫端由該層自己的 handler 或單注入涵蓋（見 fix10-report §30.3 的稽核）。
+_HSCAN_CALLER_WINDOW = {
+    ("run_ab.<locals>.guard", "_record_interrupt(state, exc, point)", 1): {
+        "reason": "guard 吞掉中斷並返回事件列；呼叫端在保存返回值與設完成標記之間的行（共同出口各段）是第二個中斷的目標",
+        "stop_calls": ("guard",),
+        "exit_done": True,
+        "stop_inclusive": True,
+    },
+    ("_call_dependency", "_record_interrupt(state, exc, point, round, side, attempt)", 1): {
+        "reason": "依賴包裝吞掉中斷並返回 (False, 例外, 事件列)；呼叫端解包後到保存結果、設旗標之間的行是第二個中斷的目標",
+        "stop_calls": ("_call_dependency", "dependency", "guard"),
+        "exit_done": False,
+        # 下一個依賴呼叫行是「補做」本身的進入行：第二個中斷落在補做呼叫之前，等於補做被第二個中斷吃掉，
+        # 不屬不變式 9 的保證（見 fix10-report §30.4 待協調者裁定）；所以此列的停止行不計入視窗。
+        "stop_inclusive": False,
+    },
+}
+
+
+def _hscan_function_nodes(tree):
+    return [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+
+def _hscan_statements(function):
+    """函式本身的敘述（含複合敘述的巢狀本體），不進入巢狀函式、lambda 與類別。"""
+    stack = list(function.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for field in ("body", "orelse", "finalbody"):
+            stack.extend(item for item in getattr(node, field, []) if isinstance(item, ast.stmt))
+        stack.extend(item for handler in getattr(node, "handlers", []) for item in handler.body)
+        stack.extend(item for case in getattr(node, "cases", []) for item in case.body)
+
+
+def _hscan_statement_exprs(node):
+    """敘述自己會在該行求值的運算式：簡單敘述整句，複合敘述只取標頭（test、iter、with 項目）。"""
+    if isinstance(node, (ast.If, ast.While)):
+        return [node.test]
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return [node.iter]
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [item.context_expr for item in node.items]
+    if isinstance(node, (ast.Try, ast.Match, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return []
+    return [node]
+
+
+def _hscan_stop_statement_lines(function, spec):
+    """呼叫端函式中，符合登錄停止形狀的敘述行：呼叫登錄的受保護函式（stop_calls）、`exit_done.add(...)`。"""
+    lines = set()
+    for node in _hscan_statements(function):
+        for expr in _hscan_statement_exprs(node):
+            for sub in ast.walk(expr):
+                if not isinstance(sub, ast.Call):
+                    continue
+                if isinstance(sub.func, ast.Name) and sub.func.id in spec["stop_calls"]:
+                    lines.add(node.lineno)
+                if (spec["exit_done"] and isinstance(sub.func, ast.Attribute) and sub.func.attr == "add"
+                        and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "exit_done"):
+                    lines.add(node.lineno)
+    return frozenset(lines)
+
+
+@functools.lru_cache(maxsize=64)
+def _hscan_caller_stop_lines_for(first_line, name, stop_calls, exit_done):
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    spec = {"stop_calls": stop_calls, "exit_done": exit_done}
+    for function in _hscan_function_nodes(ast.parse(source)):
+        if function.name == name and function.lineno == first_line:
+            return _hscan_stop_statement_lines(function, spec)
+    return frozenset()  # lambda 等沒有自己的敘述：呼叫端 frame 一返回視窗就結束
+
+
+def _hscan_caller_stop_lines(code, spec):
+    """呼叫端 frame 的停止行（呼叫端的 code object 對應到產品 AST 的函式）。"""
+    return _hscan_caller_stop_lines_for(code.co_firstlineno, code.co_name, tuple(spec["stop_calls"]),
+                                        bool(spec["exit_done"]))
+
+
+def _hscan_returning_handlers(handlers, source=None):
+    """AST：本體（不含巢狀函式）含明確 `return` 的 handler 定位；這些 handler 吞掉中斷後正常返回呼叫端。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8") if source is None else source
+    tree = ast.parse(source)
+    firsts = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try):
+            for clause in node.handlers:
+                firsts[clause.body[0].lineno] = clause
+    found = set()
+    for handler in handlers:
+        clause = firsts.get(handler["first"][0])
+        if clause is None:
+            continue
+        stack = list(clause.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Return):
+                found.add(handler["locator"])
+                break
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _hscan_caller_window_problems(registry, handlers, source=None):
+    """R19-01：呼叫端延續視窗登錄表的 AST 核對。登錄的 handler 必須是產品中真實存在的返回型 handler 且附理由；
+    停止形狀至少一種；每個登錄的受保護函式在產品中恰好定義一次（不唯一就回報）且至少有一個呼叫點（缺停止點就回報）；
+    `exit_done` 停止形狀需要產品真有 `exit_done.add(...)`；產品中的返回型 handler 都必須已登錄。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8") if source is None else source
+    tree = ast.parse(source)
+    functions = _hscan_function_nodes(tree)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+    exit_done_adds = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute) and node.func.attr == "add"
+                      and isinstance(node.func.value, ast.Name) and node.func.value.id == "exit_done"]
+    returning = _hscan_returning_handlers(handlers, source)
+    known = {handler["locator"] for handler in handlers}
+    problems = []
+    for locator, spec in registry.items():
+        if locator not in known:
+            problems.append(f"{locator} 不是產品中的 handler")
+        elif locator not in returning:
+            problems.append(f"{locator} 不是返回型 handler（本體沒有 return）")
+        if not isinstance(spec.get("reason"), str) or not spec["reason"].strip():
+            problems.append(f"{locator} 缺少理由")
+        if not isinstance(spec.get("stop_inclusive"), bool):
+            problems.append(f"{locator} 缺少 stop_inclusive")
+        if not spec.get("stop_calls") and not spec.get("exit_done"):
+            problems.append(f"{locator} 缺少停止點形狀")
+        for name in spec.get("stop_calls", ()):
+            definitions = [node for node in functions if node.name == name]
+            if len(definitions) != 1:
+                problems.append(f"{locator} 的停止呼叫 {name} 在產品中定義 {len(definitions)} 次，必須恰好一次")
+            if not any(call.func.id == name for call in calls):
+                problems.append(f"{locator} 的停止呼叫 {name} 在產品中沒有呼叫點")
+        if spec.get("exit_done") and not exit_done_adds:
+            problems.append(f"{locator} 的停止形狀 exit_done.add 在產品中不存在")
+        own = locator[0].split(".")[-1]
+        if not any(call.func.id == own for call in calls):
+            problems.append(f"{locator} 所在函式 {own} 在產品中沒有呼叫點")
+    problems.extend(f"{locator} 是返回型 handler 卻未登錄" for locator in sorted(returning - set(registry)))
+    return problems
+
+
+def _hscan_caller_audit(handlers, source=None):
+    """稽核：每個返回型 handler 的呼叫點（所在函式、行、原文）。回傳 {locator: [(呼叫端 qualname 尾名, 行, 原文)]}。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8") if source is None else source
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    rows = {}
+    for locator in sorted(_hscan_returning_handlers(handlers, source)):
+        own = locator[0].split(".")[-1]
+        sites = []
+        for function in _hscan_function_nodes(tree):
+            for node in _hscan_statements(function):
+                for expr in _hscan_statement_exprs(node):
+                    if any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == own
+                           for sub in ast.walk(expr)):
+                        sites.append((function.name, node.lineno, lines[node.lineno - 1].strip()))
+        rows[locator] = sorted(set(sites), key=lambda site: site[1])
+    return rows
 
 
 # 已知限制五（2026-12-06 編排者裁決，依 OD-112；擁有者可推翻）：驅動迴圈最外層的回邊與離開點。
@@ -17918,3 +18129,257 @@ def test_r18_l5_pass_report_written_before_both_interrupts_is_known_limit_two_no
     assert seen["flags"]["renamed_at_injection"] is True
     assert seen["report"] is not None and seen["report"]["verdict"] == "PASS"
     assert _R18_L5_RAISED_2 in scan.l5_exempted
+
+
+# ==== 第 19 輪 R19-01（編排者裁決，依 OD-112）：重入路徑上不重複提交事件 ========================================
+
+
+class _R19Seq(_SeqScan):
+    """R19-01：依序注入多個中斷（與 _SeqScan 相同的步驟格式），並讓判斷器取得第一次注入的事實。
+    任何一次 `_record_interrupt` 之後，把追蹤裝回堆疊上所有 ab_runner 的 frame（guard 接住中斷時，
+    共同出口與驅動迴圈的 frame 都還在堆疊上，之後落在它們身上的行才會被下一個步驟選中）。"""
+
+    def _local(self, frame, event, _arg):
+        if event != "line" or self.next_step >= len(self.steps):
+            return self._local
+        suffix, text, exception = self.steps[self.next_step]
+        if frame.f_code.co_qualname.endswith(suffix) and _line_text(frame.f_lineno) == text:
+            self.next_step += 1
+            self.fired.append((frame.f_code.co_qualname, frame.f_lineno))
+            self.injected = True
+            self.injection_frame = frame
+            if self.on_inject is not None:
+                self.on_inject()
+            raise exception
+        return self._local
+
+    def record_hook(self, original):
+        def record(state, exc, point, *args, **kwargs):
+            caller = sys._getframe(1)
+            result = original(state, exc, point, *args, **kwargs)
+            if self.next_step < len(self.steps):
+                sys.settrace(self._global)
+                frame = caller
+                while frame is not None:
+                    if frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
+                        frame.f_trace = self._local
+                    frame = frame.f_back
+            return result
+
+        return record
+
+
+def _r19_run_sequence(tmp_path, monkeypatch, scenario, steps):
+    """依序注入 steps（(qualname 結尾, 行原文, 例外)）；回傳 (scan, outcome, 報告或 None, 判斷器違反)。"""
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path, patch, scenario)
+        scan = _R19Seq(steps, output_dir=tmp_path / "out")
+        scan.on_inject = lambda: _scan_capture_injection_facts(flags, scan, captured)
+        patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["monitor_heartbeat_ok"] = scan.monitor_heartbeat_ok
+        flags["created_output_identity"] = scan.created_output_identity = flags.get("created_output_identity")
+        flags["output_dir"] = scan.output_dir
+        _scan_finalize_security_samples(flags, scan)
+        flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        path = tmp_path / "out" / "ab-report.json"
+        report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        found = _scan_violations(outcome, steps[0][2], flags, calls, captured, tmp_path / "out")
+        return scan, outcome, report, found
+
+
+def _r19_count(report, point, kind):
+    return sum(1 for event in report["events"] if event["point"] == point and event["kind"] == kind)
+
+
+_R19_RECORDED = (".record_inventory", "inventory_recorded = True")
+_R19_SAVE_LINES = ("inventory_interrupt = record_guard_result", 'exit_done.add("inventory_record")')
+_R19_INVENTORY_LINE = (".inventory", "required = _required_output_paths(manifest, state.side_results(), output)")
+_R19_CALL_LINE = (".call_inventory", "ok, value, event = _call_dependency(")
+
+
+@_settrace_only
+@pytest.mark.parametrize("save_line", _R19_SAVE_LINES)
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+def test_r19_01_inventory_value_event_is_committed_once_when_the_record_is_redone(
+    tmp_path, monkeypatch, first_kind, save_line,
+):
+    """R19-01：列冊入冊的第一個中斷落在 `inventory_recorded = True`（value 事件已提交、旗標未設），由 guard 接住並
+    返回；第二個中斷落在 guard 返回後、完成標記之前（保存返回值的行或 `exit_done.add`），逸出共同出口。重新進入時
+    `record_inventory` 重做，value 事件以 journal 判斷已提交、不再發：判斷器（A-17 恰好一筆）無違反，
+    報告恰好一筆 run.output_inventory value 事件。K 先到、S 先到各一。敏感度：變異 r19-01-inventory-redo-emits-again。"""
+    first = KeyboardInterrupt("r19-01 first") if first_kind == "K" else SystemExit(5)
+    second = SystemExit(7) if first_kind == "K" else KeyboardInterrupt("r19-01 second")
+    steps = [(*_R19_RECORDED, first), (".common_exit", save_line, second)]
+    scan, outcome, report, found = _r19_run_sequence(tmp_path, monkeypatch, "saved-return-violation", steps)
+    assert scan.next_step == 2, scan.fired
+    assert outcome.get("raised") is first
+    assert report is not None
+    assert _r19_count(report, "run.output_inventory", "value") == 1, report["events"]
+    assert found == [], found
+
+
+@_settrace_only
+@pytest.mark.parametrize("save_line", _R19_SAVE_LINES)
+def test_r19_01_control_all_pass_same_sequence_has_no_inventory_violation(tmp_path, monkeypatch, save_line):
+    """R19-01 對照：列冊沒有違規（all-pass）時走同一個兩次中斷序列，不發 value 事件，判斷器無違反。"""
+    steps = [(*_R19_RECORDED, KeyboardInterrupt("r19-01 control")), (".common_exit", save_line, SystemExit(7))]
+    scan, outcome, report, found = _r19_run_sequence(tmp_path, monkeypatch, "all-pass", steps)
+    assert scan.next_step == 2, scan.fired
+    assert report is not None
+    assert _r19_count(report, "run.output_inventory", "value") == 0
+    assert found == [], found
+
+
+@_settrace_only
+@pytest.mark.parametrize("branch", ["exception", "not-attempted"])
+def test_r19_01_inventory_incomplete_derived_event_from_the_record_is_committed_once(tmp_path, monkeypatch, branch):
+    """R19-01 原則性稽核：`record_inventory` 另外兩處 derived 事件（列冊依賴以非一般例外結束；列冊根本沒完成）
+    也以 journal 判斷，重做時不重發。兩次列冊嘗試都被 K 打斷（exception：K 落在列冊函式內，由依賴包裝接住；
+    not-attempted：第二次嘗試的依賴呼叫行前被打斷），第三個 K 落在 `inventory_recorded = True`（derived 已提交），
+    第四個落在保存行而逸出：報告恰好一筆 run.output_inventory_incomplete derived。
+    屬收斂條件 8 之外的多次中斷，只驗證不重發。敏感度：變異 r19-01-inventory-derived-exception-redo、
+    r19-01-inventory-not-attempted-redo。"""
+    second_attempt = _R19_INVENTORY_LINE if branch == "exception" else _R19_CALL_LINE
+    steps = [(*_R19_INVENTORY_LINE, KeyboardInterrupt("r19-01 inventory 1")),
+             (*second_attempt, KeyboardInterrupt("r19-01 inventory 2")),
+             (*_R19_RECORDED, KeyboardInterrupt("r19-01 recorded")),
+             (".common_exit", "inventory_interrupt = record_guard_result", SystemExit(7))]
+    scan, outcome, report, _found = _r19_run_sequence(tmp_path, monkeypatch, "all-pass", steps)
+    assert scan.next_step == 4, scan.fired
+    assert report is not None
+    assert _r19_count(report, "run.output_inventory_incomplete", "derived") == 1, report["events"]
+
+
+@_settrace_only
+def test_r19_01_inventory_incomplete_record_derived_event_is_committed_once(tmp_path, monkeypatch):
+    """R19-01 原則性稽核：`record_inventory_incomplete` 的 derived 事件。第一個中斷打斷 `record_inventory`
+    （guard 返回非 None），第二個中斷落在 `record_inventory_incomplete` 的 derived 事件之後、guard 接住並返回，
+    第三個落在 `exit_done.add("inventory_incomplete")` 而逸出；重新進入時這一段重做，derived 以 journal
+    （point、kind、attempt、cause_seq）判斷已提交，不重發。屬收斂條件 8 之外的三次中斷。
+    敏感度：變異 r19-01-inventory-incomplete-derived-redo。"""
+    steps = [(*_R19_RECORDED, KeyboardInterrupt("r19-01 first")),
+             (".record_inventory_incomplete", 'state.notes.append("output file inventory incomplete")',
+              SystemExit(8)),
+             (".common_exit", 'exit_done.add("inventory_incomplete")', KeyboardInterrupt("r19-01 third"))]
+    scan, outcome, report, _found = _r19_run_sequence(tmp_path, monkeypatch, "saved-return-violation", steps)
+    assert scan.next_step == 3, scan.fired
+    assert report is not None
+    assert _r19_count(report, "run.output_inventory_incomplete", "derived") == 1, report["events"]
+    assert _r19_count(report, "run.output_inventory", "value") == 1, report["events"]
+
+
+def test_r19_01_caller_window_registry_matches_the_product_ast():
+    """R19-01：呼叫端延續視窗登錄表以 AST 核對（返回型 handler 都已登錄、停止形狀在產品中存在且唯一），並附反向樣本：
+    未登錄、缺理由、缺停止形狀、停止呼叫不存在、停止呼叫不唯一、停止呼叫沒有呼叫點、新增未登錄的返回型 handler 都回報。
+    稽核表每個返回型 handler 至少一個呼叫點。敏感度：變異 r19-01-caller-window-off（掃描格）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    handlers = _baseexception_handlers()
+    assert _hscan_caller_window_problems(_HSCAN_CALLER_WINDOW, handlers) == []
+    assert set(_hscan_returning_handlers(handlers)) == set(_HSCAN_CALLER_WINDOW)
+    audit = _hscan_caller_audit(handlers)
+    assert set(audit) == set(_HSCAN_CALLER_WINDOW) and all(audit.values()), audit
+    guard_locator = next(locator for locator in _HSCAN_CALLER_WINDOW if locator[0].endswith(".guard"))
+    spec = _HSCAN_CALLER_WINDOW[guard_locator]
+    assert any("未登錄" in item for item in _hscan_caller_window_problems({}, handlers))
+    assert any("缺少理由" in item for item in _hscan_caller_window_problems(
+        {**_HSCAN_CALLER_WINDOW, guard_locator: {**spec, "reason": " "}}, handlers))
+    assert any("缺少停止點形狀" in item for item in _hscan_caller_window_problems(
+        {**_HSCAN_CALLER_WINDOW, guard_locator: {**spec, "stop_calls": (), "exit_done": False}}, handlers))
+    assert any("定義 0 次" in item for item in _hscan_caller_window_problems(
+        {**_HSCAN_CALLER_WINDOW, guard_locator: {**spec, "stop_calls": ("no_such_function",)}}, handlers))
+    duplicated = source + "\n\ndef guard():\n    pass\n"
+    assert any("定義 2 次" in item for item in _hscan_caller_window_problems(
+        _HSCAN_CALLER_WINDOW, _baseexception_handlers(duplicated), duplicated))
+    lonely = source + "\n\ndef lonely():\n    pass\n"
+    assert any("沒有呼叫點" in item for item in _hscan_caller_window_problems(
+        {**_HSCAN_CALLER_WINDOW, guard_locator: {**spec, "stop_calls": ("lonely",)}},
+        _baseexception_handlers(lonely), lonely))
+    returning = source + (
+        "\n\ndef another_swallower(state):\n    try:\n        state.run()\n"
+        "    except BaseException as exc:\n        _record_interrupt(state, exc, \"x.y\")\n        return None\n")
+    assert any("返回型 handler 卻未登錄" in item for item in _hscan_caller_window_problems(
+        _HSCAN_CALLER_WINDOW, _baseexception_handlers(returning), returning))
+
+
+def test_r19_01_caller_stop_lines_come_from_the_ast_shape():
+    """R19-01：guard 的停止行是呼叫端（共同出口）的 `exit_done.add(...)` 與每一個 guard 呼叫敘述；
+    保存返回值的行（`inventory_interrupt = record_guard_result`）不是停止行，它在視窗內。"""
+    tree = ast.parse(Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8"))
+    common_exit = next(node for node in _hscan_function_nodes(tree) if node.name == "common_exit")
+    guard_locator = next(locator for locator in _HSCAN_CALLER_WINDOW if locator[0].endswith(".guard"))
+    stops = _hscan_stop_statement_lines(common_exit, _HSCAN_CALLER_WINDOW[guard_locator])
+    texts = [_line_text(line) for line in sorted(stops)]
+    assert 'exit_done.add("inventory_record")' in texts
+    assert 'record_guard_result = guard("run.common_exit", record_inventory)' in texts
+    assert "inventory_interrupt = record_guard_result" not in texts
+    assert all(text.startswith(("exit_done.add(", "guard(", "call_guard_result = guard(", "record_guard_result = guard("))
+               or "guard(" in text for text in texts), texts
+
+
+def _r19_window_cells(tmp_path, monkeypatch, handler_filter, scenario, first_key, wanted_texts, first="K"):
+    """記錄 handler 的視窗（K 在 first_key 注入），回傳 (視窗鍵, 在 wanted 呼叫端函式的視窗鍵, handler, 記錄)。"""
+    record = _scan_record(tmp_path / "rec", monkeypatch, scenario)
+    handler = next(item for item in _baseexception_handlers() if handler_filter(item))
+    key_k = next(key for key in record.keys if first_key(key))
+    cell = tmp_path / "window"
+    cell.mkdir()
+    scan, _found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, record=record, first=first)
+    return scan, handler, key_k, record
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+def test_r19_01_guard_window_continues_in_the_caller_until_the_completion_marker(tmp_path, monkeypatch, first_kind):
+    """R19-01 代表格（審查者重現的情境）：guard 接住 `record_inventory` 的 `inventory_recorded = True` 上的第一個中斷
+    後返回，視窗延續到共同出口：含保存返回值的 `inventory_interrupt = record_guard_result`，並以 `exit_done.add(...)`
+    為停止行（計入）；在這兩行注入第二個中斷，判斷器無違反（修正後不重發 value 事件）。K、S 先到各一。
+    敏感度：變異 r19-01-caller-window-off（視窗沒有這兩行）、r19-01-inventory-redo-emits-again（判斷器回 10:）。"""
+    scenario = "saved-return-violation"
+    scan, handler, key_k, record = _r19_window_cells(
+        tmp_path, monkeypatch, lambda item: item["qualname"].endswith(".guard") and item["text"].startswith("_record_interrupt"),
+        scenario, lambda key: key[0].endswith(".record_inventory") and _line_text(key[1]) == "inventory_recorded = True",
+        None, first=first_kind)
+    assert scan.phase == "after", scan.phase
+    caller_keys = [key for key in scan.window_keys if key[0].endswith(".common_exit")]
+    texts = [_line_text(key[1]) for key in caller_keys]
+    assert "inventory_interrupt = record_guard_result" in texts, texts
+    assert 'exit_done.add("inventory_record")' in texts, texts
+    # 停止行是 `exit_done.add`，視窗到此為止：之後的 `if "inventory_record" not in exit_done and inventory_recorded:` 不在視窗。
+    assert texts[-1] == 'exit_done.add("inventory_record")', texts
+    for number, text in enumerate(("inventory_interrupt = record_guard_result", 'exit_done.add("inventory_record")')):
+        key_s = next(key for key in caller_keys if _line_text(key[1]) == text)
+        cell = tmp_path / f"cell{number}"
+        cell.mkdir()
+        run_scan, found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s, record=record,
+                                     first=first_kind)
+        assert run_scan.injected_s, text
+        assert found == [], (text, found)
+
+
+@_settrace_only
+def test_r19_01_call_dependency_window_continues_in_the_caller(tmp_path, monkeypatch):
+    """R19-01：依賴包裝 `_call_dependency` 接住列冊函式內的第一個 K 後返回呼叫端 `call_inventory`；視窗延續到呼叫端
+    （解包後的判斷與保存旗標的行），到下一個受保護呼叫或 frame 返回為止；在這些行注入第二個中斷都不違反。"""
+    scenario = "saved-return-violation"
+    scan, handler, key_k, record = _r19_window_cells(
+        tmp_path, monkeypatch,
+        lambda item: item["qualname"] == "_call_dependency" and item["text"].startswith("_record_interrupt"),
+        scenario,
+        lambda key: key[0].endswith(".inventory") and _line_text(key[1]).startswith("required = _required_output_paths"),
+        None)
+    caller_keys = [key for key in scan.window_keys if key[0].endswith(".call_inventory")]
+    assert caller_keys, scan.window_keys
+    for number, key_s in enumerate(caller_keys):
+        cell = tmp_path / f"cell{number}"
+        cell.mkdir()
+        run_scan, found = _hscan_run(cell, monkeypatch, scenario, handler, key_k, key_s=key_s, record=record)
+        assert run_scan.injected_s, key_s
+        assert found == [], (key_s, _line_text(key_s[1]), found)

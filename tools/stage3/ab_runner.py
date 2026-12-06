@@ -523,6 +523,16 @@ def _journal_count(
                and row["kind"] in kinds)
 
 
+def _event_committed(
+    state: _RunState, point: str, kind: str, attempt: int, cause_seq: int | None = None,
+) -> bool:
+    """以 journal 的唯一提交點判斷某個執行層事件（沒有輪、沒有側）是否已發出（R19-01：重入時不重發）。
+    只讀；照一般程式被掃描。"""
+    return any(row["point"] == point and row["kind"] == kind and row["attempt"] == attempt
+               and row["cause_seq"] == cause_seq and row["round"] is None and row["side"] is None
+               for row in state.journal.events)
+
+
 def _abort_owed_note(progress: "_SideProgress", code: str, note: str, owed: int) -> None:
     """收尾段重入時的 abort：code 冪等；note 只補到「已提交事件數」那麼多則，不重複加入同一則。"""
     present = progress.notes.count(note) if progress.notes else 0
@@ -1157,30 +1167,38 @@ def run_ab(
             files = []
             inventory_error = True
             state.notes.append("附件列冊未完成：not attempted")
-            _emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                            stop="none", reason_use="run_only", kind="derived",
-                            attempt=inventory_outcome.get("attempts", 1),
-                            cause_seq=inventory_call_interrupt["seq"] if inventory_call_interrupt else None)
+            not_attempted_attempt = inventory_outcome.get("attempts", 1)
+            not_attempted_cause = inventory_call_interrupt["seq"] if inventory_call_interrupt else None
+            # R19-01：入冊被打斷後重做時，事件是否已發出以 journal 的唯一提交點判斷，不重發。
+            if not _event_committed(state, "run.output_inventory_incomplete", "derived",
+                                    not_attempted_attempt, not_attempted_cause):
+                _emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                                stop="none", reason_use="run_only", kind="derived",
+                                attempt=not_attempted_attempt, cause_seq=not_attempted_cause)
         elif inventory_ok:
             files = inventory_result[0]
             inventory_error = inventory_result[1]
-            if inventory_error:
+            value_attempt = inventory_outcome.get("attempts", 1)
+            # R19-01：同一筆列冊違規 value 事件只提交一次（A-17）；重做時以 journal 判斷。
+            if inventory_error and not _event_committed(state, "run.output_inventory", "value", value_attempt):
                 _emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                                 stop="none", reason_use="run_only",
-                                attempt=inventory_outcome.get("attempts", 1))
+                                attempt=value_attempt)
         else:
             exc = inventory_error_result
             files = []
             inventory_error = True
             label = _exception_label(exc)
             state.notes.append(f"附件列冊未完成：{label}")
-            if not isinstance(exc, Exception):
+            derived_attempt = (inventory_event["attempt"] if inventory_event is not None
+                               else inventory_outcome.get("attempts", 1))
+            derived_cause = inventory_event["seq"] if inventory_event is not None else None
+            if not isinstance(exc, Exception) and not _event_committed(
+                    state, "run.output_inventory_incomplete", "derived", derived_attempt, derived_cause):
                 _emit_candidate(
                     state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                     stop="none", reason_use="run_only", kind="derived",
-                    attempt=(inventory_event["attempt"] if inventory_event is not None
-                             else inventory_outcome.get("attempts", 1)),
-                    cause_seq=inventory_event["seq"] if inventory_event is not None else None,
+                    attempt=derived_attempt, cause_seq=derived_cause,
                 )
         inventory_recorded = True
         if inventory_error and not any("output file inventory" in note for note in state.notes):
@@ -1318,10 +1336,12 @@ def run_ab(
                                 state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                                 stop="none", reason_use="run_only", attempt=saved_attempt,
                             )
-                    _emit_candidate(
-                        state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
-                        stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
-                    )
+                    if not _event_committed(state, "run.output_inventory_incomplete", "derived", 1,
+                                            inventory_interrupt["seq"]):
+                        _emit_candidate(
+                            state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="none", reason_use="run_only", kind="derived", cause_seq=inventory_interrupt["seq"],
+                        )
                     state.notes.append("output file inventory incomplete")
 
                 guard("run.common_exit", record_inventory_incomplete)
