@@ -10062,11 +10062,19 @@ _KNOWN_LIMITS = {"已知限制一", "已知限制二", "已知限制三"}
 # A-22：每列排除都要綁定（不變式代碼, 可驗證的事件前提）；只濾掉符合的那一條違反，同格其他違反照樣 FAIL。
 # 鍵為排除列的內容定位 (函式, 原文, 第幾次)。目前 _SCAN_EXCLUSIONS 為空，所以綁定表也為空。
 _SCAN_EXCLUSION_BINDINGS = {}
-# 各已知限制可排除的不變式代碼（新增排除列前須與擁有者確認此對應）。
+# 各已知限制可排除的不變式代碼（擁有者 2026-12-06 核准的 A-22 收緊版）：已知限制一不開放用表豁免，將來逐案由
+# 編排者裁決；已知限制二只可排除不變式 3、6；已知限制三只可排除不變式 5。
 _SCAN_LIMIT_INVARIANTS = {
-    "已知限制一": {"2", "3"},
+    "已知限制一": set(),
     "已知限制二": {"3", "6"},
     "已知限制三": {"5"},
+}
+# 前提與限制的綁定（同一份核准）：排除列的事件前提必須屬於該列已知限制可用的前提，「限制與前提不相配」
+# 就是格式問題；已知限制一沒有可用的前提。
+_SCAN_LIMIT_PREMISES = {
+    "已知限制一": set(),
+    "已知限制二": {"report_renamed_before_injection"},
+    "已知限制三": {"tmp_residue_present"},
 }
 
 
@@ -10077,7 +10085,6 @@ def _scan_tmp_residue(facts):
 
 # 可驗證的事件前提：以注入當下收集的事實（facts）判斷，不憑位置。
 _SCAN_PREMISES = {
-    "verified_fail_before_injection": lambda facts: bool(facts.get("fail_at_injection")),
     "report_renamed_before_injection": lambda facts: bool(facts.get("renamed_at_injection")),
     "tmp_residue_present": _scan_tmp_residue,
 }
@@ -10108,8 +10115,9 @@ def _scan_split_excluded(qualname, lineno, span, found, facts, *, exclusions=Non
     return _scan_filter_bound(found, table.get(locator), facts, premises)
 
 
-def _scan_exclusion_format_problems(entries, bindings, limit_invariants, premises):
-    """A-22/A-27：排除列的格式核對：每列都有綁定；不變式屬該已知限制可排除者；前提已登錄；理由非空；無孤兒綁定。"""
+def _scan_exclusion_format_problems(entries, bindings, limit_invariants, premises, limit_premises):
+    """A-22/A-27：排除列的格式核對：每列都有綁定；不變式屬該已知限制可排除者；前提已登錄且與該限制相配；
+    理由非空；無孤兒綁定。"""
     problems = []
     locators = set()
     for entry in entries:
@@ -10127,6 +10135,8 @@ def _scan_exclusion_format_problems(entries, bindings, limit_invariants, premise
             problems.append(f"{locator} 的不變式 {code} 不屬於 {limit} 可排除的範圍")
         if premise not in premises:
             problems.append(f"{locator} 的事件前提 {premise} 未登錄")
+        elif premise not in limit_premises.get(limit, set()):
+            problems.append(f"{locator} 的事件前提 {premise} 與 {limit} 不相配")
     problems.extend(f"{locator} 的綁定沒有對應的排除列" for locator in bindings if locator not in locators)
     return problems
 
@@ -17421,8 +17431,6 @@ def test_r17_a22_exclusion_filters_only_the_bound_violation(tmp_path):
 
 def test_r17_a22_registered_premises_are_verifiable_from_facts(tmp_path):
     """A-22：事件前提由注入當下收集的事實判斷，不憑位置。"""
-    assert _SCAN_PREMISES["verified_fail_before_injection"]({"fail_at_injection": True})
-    assert not _SCAN_PREMISES["verified_fail_before_injection"]({})
     assert _SCAN_PREMISES["report_renamed_before_injection"]({"renamed_at_injection": True})
     assert not _SCAN_PREMISES["report_renamed_before_injection"]({"renamed_at_injection": False})
     assert not _SCAN_PREMISES["tmp_residue_present"]({"output_dir": tmp_path})
@@ -17431,33 +17439,53 @@ def test_r17_a22_registered_premises_are_verifiable_from_facts(tmp_path):
 
 
 _A22_ROW = ("tools/stage3/ab_runner.py", "run_ab", "x = 1", 1, "已知限制二", "理由")
+_A22_ROW_ONE = (*_A22_ROW[:4], "已知限制一", "理由")
+_A22_ROW_THREE = (*_A22_ROW[:4], "已知限制三", "理由")
+_A22_KEY = ("run_ab", "x = 1", 1)
 
 
 @pytest.mark.parametrize(
     ("entries", "bindings", "expect_problem"),
     [
         ([], {}, False),
-        ([_A22_ROW], {("run_ab", "x = 1", 1): ("6", "tmp_residue_present")}, False),
+        ([_A22_ROW], {_A22_KEY: ("6", "tmp_residue_present")}, True),
+        ([_A22_ROW], {_A22_KEY: ("6", "report_renamed_before_injection")}, False),
+        ([_A22_ROW], {_A22_KEY: ("3", "report_renamed_before_injection")}, False),
+        ([_A22_ROW_THREE], {_A22_KEY: ("5", "tmp_residue_present")}, False),
+        ([_A22_ROW_THREE], {_A22_KEY: ("5", "report_renamed_before_injection")}, True),
+        ([_A22_ROW_ONE], {_A22_KEY: ("2", "report_renamed_before_injection")}, True),
+        ([_A22_ROW_ONE], {_A22_KEY: ("3", "tmp_residue_present")}, True),
         ([_A22_ROW], {}, True),
         ([_A22_ROW], {("run_ab", "x = 1", 1): ("5", "tmp_residue_present")}, True),
         ([_A22_ROW], {("run_ab", "x = 1", 1): ("6", "no_such_premise")}, True),
         ([], {("run_ab", "x = 1", 1): ("6", "tmp_residue_present")}, True),
         ([(*_A22_ROW[:5], " ")], {("run_ab", "x = 1", 1): ("6", "tmp_residue_present")}, True),
     ],
-    ids=["empty-table", "bound-row", "unbound-row", "invariant-outside-limit", "unknown-premise",
-         "orphan-binding", "blank-reason"],
+    ids=["empty-table", "mismatched-premise-limit-two", "matched-limit-two-invariant-6",
+         "matched-limit-two-invariant-3", "matched-limit-three", "mismatched-premise-limit-three",
+         "limit-one-closed-invariant-2", "limit-one-closed-invariant-3-premise-mismatch",
+         "unbound-row", "invariant-outside-limit", "unknown-premise", "orphan-binding", "blank-reason"],
 )
 def test_r17_a22_exclusion_rows_must_be_bound_to_invariant_limit_and_premise(entries, bindings, expect_problem):
     """A-22／A-27：排除列的格式核對（每列綁定不變式、已知限制與事件前提）；現有表也必須通過。"""
-    problems = _scan_exclusion_format_problems(entries, bindings, _SCAN_LIMIT_INVARIANTS, _SCAN_PREMISES)
+    problems = _scan_exclusion_format_problems(entries, bindings, _SCAN_LIMIT_INVARIANTS, _SCAN_PREMISES,
+                                               _SCAN_LIMIT_PREMISES)
     assert bool(problems) is expect_problem, problems
 
 
 def test_r17_a22_product_exclusion_table_is_bound():
     problems = _scan_exclusion_format_problems(_SCAN_EXCLUSIONS, _SCAN_EXCLUSION_BINDINGS,
-                                               _SCAN_LIMIT_INVARIANTS, _SCAN_PREMISES)
+                                               _SCAN_LIMIT_INVARIANTS, _SCAN_PREMISES, _SCAN_LIMIT_PREMISES)
     assert problems == []
     assert set(_SCAN_LIMIT_INVARIANTS) == _KNOWN_LIMITS
+    # 擁有者 2026-12-06 核准的 A-22 收緊版：限制一在兩張表都是空集合；限制二、三的不變式與前提固定。
+    assert set(_SCAN_LIMIT_PREMISES) == _KNOWN_LIMITS
+    assert _SCAN_LIMIT_INVARIANTS["已知限制一"] == set() and _SCAN_LIMIT_PREMISES["已知限制一"] == set()
+    assert _SCAN_LIMIT_INVARIANTS["已知限制二"] == {"3", "6"}
+    assert _SCAN_LIMIT_PREMISES["已知限制二"] == {"report_renamed_before_injection"}
+    assert _SCAN_LIMIT_INVARIANTS["已知限制三"] == {"5"}
+    assert _SCAN_LIMIT_PREMISES["已知限制三"] == {"tmp_residue_present"}
+    assert "verified_fail_before_injection" not in _SCAN_PREMISES
 
 
 # ---- A-25：情境矩陣的獨立契約 -------------------------------------------------------------------------------
