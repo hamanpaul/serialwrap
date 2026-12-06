@@ -12411,10 +12411,16 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
 }
 
 /// 完整登入及 ready nonce 回覆均到達時，產品 Q 不影響登入。
+///
+/// 登入的第一個 prompt 等待（`probe_prompt`，`timeout_s: 2.0`）依 Python 基線必須等滿期限才會改判 login 提示；
+/// 非 threaded 的 `FakeClock` 以每 5 ms 實時推進 10 ms 的方式走完這 2 s，高負載下 5 s 安全網內只推進到約 1.88 s，
+/// 使 `wait_state("READY")` 在 ATTACHING 逾時（h4c7 以診斷輸出歸因：TX 只有 `\n`、RX 已是 `login:`、時鐘 1.88 s）。
+/// 本測試改用只由測試推進的 threaded 時鐘：等該 prompt 等待登記後只推進 2 s；之後每一步都由 RX 事件驅動，
+/// 若登入在 nonce 回覆後還等 Q，時鐘不會再前進、狀態到不了 READY。
 #[test]
 fn bc22_h4_excluded_login_does_not_wait_for_q() {
     const PROFILE: &str = "profiles:\n  e:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: 'login: ?$'\n    password_regex: 'Password: ?$'\n    user_env: SW_T_U\n    pass_env: SW_T_P\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: e, act_no: 1, alias: e+1, device_by_id: /s/by-id/usb-A}\n";
-    let h = ActorRig::production_line_quiet(PROFILE);
+    let h = ActorRig::production_line_quiet_controlled(PROFILE);
     h.set_env("SW_T_U", "root");
     h.set_env("SW_T_P", "s3cret");
     h.dev.on_tx_reply(b"\n", b"\r\nlogin: ");
@@ -12429,12 +12435,20 @@ fn bc22_h4_excluded_login_does_not_wait_for_q() {
         format!("__READY__{nonce}\r\nroot@t:/# ").into_bytes()
     }));
     let h = h.attach();
+    // 等第一個 prompt 等待登記到時鐘（threaded 時鐘把等待的剩餘時間記入 sleeps）；逾時只是安全網。
+    let registered = Instant::now() + Duration::from_secs(10);
+    while !h.clock.sleeps_s().iter().any(|s| *s >= 1.999) {
+        assert!(Instant::now() < registered, "登入 prompt 等待未登記到時鐘");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.advance(Duration::from_secs(2));
     h.wait_state("READY");
     let replied_at = reply_rx.recv_timeout(Duration::from_secs(5)).expect("收到 nonce probe");
     let transmitted = h.dev.tx_since(0);
     assert_eq!(transmitted.windows(b"root\n".len()).filter(|s| *s == b"root\n").count(), 1);
     assert_eq!(transmitted.windows(b"s3cret\n".len()).filter(|s| *s == b"s3cret\n").count(), 1);
     assert_eq!(h.clock.mono_ns(), replied_at);
+    assert_eq!(h.clock.mono_ns(), 2_000_000_000, "只有第一個 prompt 等待消耗 2 s，登入沒有再等 Q");
     assert_eq!(state_of(&h), "READY");
 }
 
