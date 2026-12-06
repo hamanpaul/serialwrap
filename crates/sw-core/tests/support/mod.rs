@@ -21,7 +21,7 @@ pub mod transfer_port;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1217,6 +1217,8 @@ struct RigExec {
     drain_pause: Arc<Mutex<Option<DrainPauseState>>>,
     /// transition 實際輸出的 HumanTx effect 對應 guard，依 effect 順序轉交給 pump。
     prepared_human_guards: VecDeque<sw_core::uart_bridge::HumanInFlightGuard>,
+    /// h4t：`ActorRig` 收尾時設定；`Effect::Schedule` 的輪詢 thread 看到後結束（FakeClock 不再推進時不會永遠輪詢）。
+    closed: Arc<AtomicBool>,
 }
 
 struct DrainPauseState {
@@ -1379,8 +1381,12 @@ impl EffectExecutor for RigExec {
                 // 以 FakeClock 輪詢到期後投遞（測試替身；期限一律依 monotonic）。
                 let clock = self.clock.clone();
                 let tx = tx.clone();
+                let closed = Arc::clone(&self.closed);
                 std::thread::spawn(move || {
                     while clock.mono_ns() < at {
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     let _ = tx.send(ControlEvent::Timer(ev));
@@ -1624,6 +1630,88 @@ pub struct ActorRig {
     hub_fake: Option<sw_pal::fakes::console::FakeConsoleFactory>,
     pending_pty: Arc<Mutex<HashMap<u64, sw_pal::PtyPair>>>,
     next_token: std::sync::atomic::AtomicU64,
+    /// h4t：收尾旗標（與 `RigExec::closed` 共用）。
+    closed: Arc<AtomicBool>,
+    /// h4t：ConsoleHub 控制代碼（與 executor 共用）；hub thread 只有 `shutdown()` 會結束，drop 不會。
+    hub: Option<Arc<sw_core::human_console::hub::HubHandle>>,
+}
+
+/// h4t 測試台收尾的等待上限（安全網，不是判定依據）：對單一 actor 送出 `Shutdown` 的上限。
+const RIG_TEARDOWN_SEND: Duration = Duration::from_millis(200);
+/// h4t：收尾的總等待上限。正常收尾只要數毫秒到數十毫秒；刻意卡住的情境只會吃滿這一次
+/// （`teardown_manager` 的產品停止序與補送 `Shutdown` 共用同一個期限，不會每個階段各吃一次）。
+const RIG_TEARDOWN_WAIT: Duration = Duration::from_secs(1);
+/// h4t：呼叫端（測試 thread 的 Drop）最多等 helper thread 收尾多久。正常收尾只要數毫秒到數十毫秒；
+/// 刻意卡住的情境（關閉失敗、在途開埠不回）不讓測試多等一整個 [`RIG_TEARDOWN_WAIT`]：呼叫端先放手，
+/// helper 在背景用自己的期限收完（至多再多活 [`RIG_TEARDOWN_WAIT`]）。
+const RIG_TEARDOWN_CALLER_WAIT: Duration = Duration::from_millis(300);
+
+/// h4t：讓 `ActorHandle` 的 actor thread 結束（送 `ControlEvent::Shutdown`，等 thread 結束）。
+///
+/// actor thread 自己持有 mailbox 的 sender 副本，所以 handle 被 drop 後 mailbox 不會斷線；只有 `Shutdown`
+/// 走完 `begin_stop(Shutdown)` → `shutdown_complete()` 才會結束，這時 executor 一併被 drop，
+/// op lane、rx reader、console hub、human-tx pump 才會隨之結束。
+///
+/// 可在 unwind 中呼叫：不 panic、每一步有上限；回傳 thread 是否已結束（false 表示 actor 卡住，會留下 thread）。
+pub fn teardown_actor(actor: &ActorHandle) -> bool {
+    if actor.join.is_finished() {
+        return true;
+    }
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let (reply, _reply_rx) = bounded(1);
+    // 送不出（lane 滿、actor 已停）就直接等 thread 結束，不重試。
+    let _ = actor
+        .control
+        .send_timeout(ControlEvent::Shutdown { reply }, RIG_TEARDOWN_SEND);
+    while !actor.join.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+impl Drop for ActorRig {
+    fn drop(&mut self) {
+        // 整段以 catch_unwind 隔離：任何 panic 都不得從 Drop 逸出（可能正在 unwind，逸出會 abort 整個 test binary）。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 先讓 Schedule 輪詢 thread 結束（FakeClock 不會再被推進）。
+            self.closed.store(true, Ordering::Release);
+            if !teardown_actor(&self.actor) {
+                // 留下的 thread 由量測腳本觀察；這裡只報告。
+                eprintln!(
+                    "h4t: [{}] ActorRig 收尾逾時（actor 未在 {RIG_TEARDOWN_WAIT:?} 內結束）",
+                    rig_test_name()
+                );
+            }
+            // actor 的 Shutdown 會先對 hub 送 close-all；hub 之後才 shutdown，順序與產品停止序一致。
+            if let Some(hub) = self.hub.as_ref() {
+                teardown_hub(hub);
+            }
+        }));
+    }
+}
+
+/// h4t：目前測試的名稱（診斷訊息用；libtest 以測試名稱命名測試 thread）。
+fn rig_test_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
+/// h4t：讓 ConsoleHub thread 結束（`shutdown()` 後等它自行離開主迴圈；等待有上限，不得 panic）。
+pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
+    hub.shutdown();
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    while !hub.status.exited.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "h4t: [{}] ConsoleHub 收尾逾時（hub 未在 {RIG_TEARDOWN_WAIT:?} 內結束）",
+                rig_test_name()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 const RIG_WAIT: Duration = Duration::from_secs(5);
@@ -1832,11 +1920,13 @@ impl ActorRig {
         } else {
             (None, None)
         };
+        let rig_hub = hub.clone();
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let state_store = FakeStateStore::new();
         let drain_pause = Arc::new(Mutex::new(None));
         let rig_fence = fence.clone();
         let rig_rx = rx.clone();
+        let closed = Arc::new(AtomicBool::new(false));
         let exec = RigExec {
             serial,
             wal: wal.clone(),
@@ -1858,6 +1948,7 @@ impl ActorRig {
             registry: reg.clone(),
             drain_pause: drain_pause.clone(),
             prepared_human_guards: VecDeque::new(),
+            closed: closed.clone(),
         };
         let actor = spawn_actor(core, mailbox, Box::new(exec), clock.clone());
         ActorRig {
@@ -1879,6 +1970,8 @@ impl ActorRig {
             hub_fake,
             pending_pty,
             next_token: std::sync::atomic::AtomicU64::new(0),
+            closed,
+            hub: rig_hub,
         }
     }
 
@@ -3010,6 +3103,86 @@ pub struct ManagerRig {
     warnings: Arc<Mutex<Vec<String>>>,
     shared: Arc<RigShared>,
     console: Arc<dyn ConsoleTransportFactory>,
+}
+
+impl Drop for ManagerRig {
+    /// h4t：測試結束時收尾（見 [`teardown_manager`]）；否則每個 session 的 actor、rx reader、op lane 與 manager 自己的
+    /// 背景 thread 都累積到行程結束。
+    fn drop(&mut self) {
+        teardown_manager(&self.mgr);
+    }
+}
+
+/// h4t：收尾 `SessionManager`，等待有硬上限、panic 不外逸。
+///
+/// 實際工作在 helper thread 執行（`teardown_manager_inner`），呼叫端只用 `recv_timeout` 等它：
+/// - 收尾會呼叫產品的 `SessionManager::shutdown`，路徑上有產品的鎖，以及測試以 `*_for_test` 安裝的鉤子；鉤子 panic、
+///   或正在 unwind 的測試 thread 仍握著鉤子等待的東西時，直接在原 thread 執行會讓 Drop 無限等待或 panic
+///   （unwind 中 panic 會 abort 整個 test binary、丟失其他測試的結果）。
+/// - 呼叫端只等 [`RIG_TEARDOWN_CALLER_WAIT`]；helper thread 之後仍在背景用 [`RIG_TEARDOWN_WAIT`] 期限收完
+///   （收不完就多留一條 thread，並印出報告），不拖慢測試。
+///
+/// 建立 helper thread 失敗時略過收尾（只印報告），不得 panic。
+pub fn teardown_manager(mgr: &Arc<SessionManager>) {
+    let test = rig_test_name();
+    let helper_mgr = Arc::clone(mgr);
+    let helper_test = test.clone();
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("serialwrap-rig-teardown".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                teardown_manager_inner(&helper_mgr, &helper_test);
+            }));
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        eprintln!("h4t: [{test}] 無法建立收尾 thread，略過 SessionManager 收尾");
+        return;
+    }
+    if done_rx.recv_timeout(RIG_TEARDOWN_CALLER_WAIT).is_err() {
+        eprintln!("h4t: [{test}] SessionManager 收尾超過 {RIG_TEARDOWN_CALLER_WAIT:?} 仍未結束，交給背景 thread 收完");
+    }
+}
+
+/// h4t：`teardown_manager` 的實際內容。
+///
+/// 1. 產品停止序 `SessionManager::shutdown`（對每個需 drain 的 session actor 送 Shutdown、等回條、停 reaper／deliverer）。
+/// 2. 產品停止序刻意只對 DETACHED／RELEASED 的 session 送 `ShutdownFlushWaiters`、不結束其 actor（行程結束時一併消失）；
+///    測試行程要常駐到所有測試跑完，這些 actor 連同它們持有的 job queue、StateStore、`Shared` 會累積，
+///    因此補送一次 `Shutdown` 並以回條為屏障。
+///
+/// 兩步共用同一個期限 [`RIG_TEARDOWN_WAIT`]。
+fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let stalled: Vec<String> = mgr
+        .shutdown(RIG_TEARDOWN_WAIT)
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+    if !stalled.is_empty() {
+        eprintln!("h4t: [{test}] SessionManager 停止序回報未收斂：{stalled:?}");
+    }
+    let mut waits = Vec::new();
+    for sid in mgr.session_ids() {
+        let Some(control) = mgr.actor_control_for_test(&sid) else {
+            continue;
+        };
+        let (reply, rx) = bounded(1);
+        if control
+            .send_timeout(ControlEvent::Shutdown { reply }, RIG_TEARDOWN_SEND)
+            .is_ok()
+        {
+            waits.push((sid, rx));
+        }
+    }
+    for (sid, rx) in waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+            eprintln!("h4t: [{test}] session {sid} 的 actor 未在期限內回覆 Shutdown");
+        }
+    }
 }
 
 /// 快照與實體路徑登錄（restart 之間共享）。

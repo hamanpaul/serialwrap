@@ -46,6 +46,14 @@ struct EventRig {
     _dir: tempfile::TempDir,
 }
 
+/// h4t：測試結束時停止 EventEngine（dispatcher 的 `event-dispatch-N` 與 `event-matcher` thread 只有 `stop` 會結束；
+/// 與 `event_rpc.rs` 的 `Rig` 同一做法），否則每個測試留下約十條 thread 直到 test binary 結束。
+impl Drop for EventRig {
+    fn drop(&mut self) {
+        self.engine.stop(Instant::now() + Duration::from_secs(1));
+    }
+}
+
 fn event_rig() -> EventRig {
     let dir = tempfile::tempdir().expect("事件目錄位於 TMPDIR");
     let clock: Arc<dyn Clock> = FakeClock::new();
