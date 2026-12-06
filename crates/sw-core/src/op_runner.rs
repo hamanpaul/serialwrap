@@ -2223,9 +2223,10 @@ fn validate_command_prompt_decision_invariants(
     Ok(())
 }
 
-/// BC-22 h4c9：命令（op）是否已中止——撤銷（`command.cancel`）、連線世代失效（detach／release／stop／重連）、
-/// drain 凍結，或命令紀錄已被終結（`command.cancel` 先改紀錄、fence 稍後才撤銷的 RPC 內部窗口）。
-/// 沿用 TX fence 的授權失效訊號（`Fence::op_revoked`，與 `Fence::admit` 的 frozen／epoch／cancelled 同源）。
+/// BC-22 h4c9：命令（op）是否已中止——撤銷（`command.cancel`）、連線世代失效（detach／release／stop 的排空、重連），
+/// 或命令紀錄已被終結（`command.cancel` 先改紀錄、fence 稍後才撤銷的 RPC 內部窗口）。
+/// 沿用 TX fence 的授權失效訊號（`Fence::op_revoked`，與 `Fence::admit` 的 epoch／cancelled 同源）。
+/// 單純的停機凍結（`frozen`，停止序 `begin_shutdown`）不算中止：前景命令仍可正常收尾，排空時才由 epoch 失效。
 /// 可能等待 fence 鎖，只能在未持有 RX／gate 鎖時呼叫。
 fn command_op_aborted(ctx: &OpCtx, grant: &OpGrant, cmd_id: &str) -> bool {
     ctx.tx.op_revoked(grant.op_id, grant.epoch) || ctx.registry.is_terminal(cmd_id)

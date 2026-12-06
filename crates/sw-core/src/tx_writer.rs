@@ -815,12 +815,18 @@ impl Fence {
         out
     }
 
-    /// BC-22 h4c9：op 的授權是否已**永久**失效（只認不可逆的中止訊號，與 [`Fence::admit`] 的前三項同源）：
-    /// drain／停機凍結（`frozen`）、連線世代已不是 active epoch（detach／release／stop／重連都會清除或更換）、
-    /// op 已被撤銷（`command.cancel` 的 `revoke_ops`）。不含 quiet／reconfirm／flash／`handoff_frozen`
-    /// 這類可撤銷的暫時條件——那些不是命令中止，不得讓正常完成漏寫判定記號。
+    /// BC-22 h4c9：op 的授權是否已**永久**失效（只認「這筆命令已被中止」的不可逆訊號）：連線世代已不是
+    /// active epoch（detach／release／stop 的排空、重連都會清除或更換 `active_epoch`）、op 已被撤銷
+    /// （`command.cancel` 的 `revoke_ops`）。
+    ///
+    /// **不含 `frozen`**：`frozen` 只表示「不再接受新 TX」，不等於前景命令已中止。daemon 停止序步驟 1a 的
+    /// `begin_shutdown`（`freeze_for_shutdown_settling`）只凍結 fence、沖刷尚未啟動的命令，目前前景工作仍可
+    /// 正常收尾；真正中止前景命令的是之後的 phase1／drain，它們在設 `frozen` 的同一個 fence 臨界區把
+    /// `active_epoch` 設為 `None`（`session_core.rs` 各 drain 路徑），所以仍由 epoch 判定涵蓋。把 `frozen`
+    /// 併進來會讓停止序前段（凍結之後、排空之前）正常完成的命令漏寫判定記號、漏學 evidence。
+    /// 也不含 quiet／reconfirm／flash／`handoff_frozen` 這類可撤銷的暫時條件——那些不是命令中止。
     pub fn op_revoked(st: &FenceState, op: OpId, epoch: u64) -> bool {
-        st.frozen || st.active_epoch != Some(epoch) || st.cancelled.contains(&op)
+        st.active_epoch != Some(epoch) || st.cancelled.contains(&op)
     }
 
     pub fn admit(st: &FenceState, p: &TxPermit) -> Result<(), FenceReject> {

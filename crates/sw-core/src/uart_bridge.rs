@@ -4425,7 +4425,7 @@ pub struct PromptEvidence {
 pub(crate) enum OpAuthority {
     /// op 仍有效：照常採用（學 evidence、讓呼叫端寫決策記號）。
     Valid,
-    /// op 已中止（撤銷、連線世代失效、drain 凍結或命令紀錄已終結）：判定視為過期，
+    /// op 已中止（撤銷、連線世代失效或命令紀錄已終結；單純的停機凍結不算）：判定視為過期，
     /// 不學 evidence、不通知採用；結果照原時機返回，由呼叫端不寫決策記號。
     Revoked,
     /// 暫時無法判定（fence 鎖被 TX 提交持有；鎖序要求 fence 先於 RX 鎖，不可在 RX 鎖內等它）：稍後重試。
