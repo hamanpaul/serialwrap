@@ -9932,6 +9932,13 @@ def _scan_record(tmp_path, monkeypatch, scenario, *, accept=None):
         scan.record_complete = True
         if not scan.record_complete:
             raise AssertionError(f"記錄情境 {scenario} 未完成")
+        if not scan.secure_output_returned:
+            # A09（第 21 輪）：證明敘述被執行不等於產品宣稱 SECURED。記錄階段是完整、無注入的一次執行，
+            # secure_output 的 RETURN 指令沒有被觀察到，代表這條路徑的結果是拒絕（例如 unsafe-out-dir：條件算出
+            # False、目錄被移除、重拋第一個中斷），之後的鍵都不要求「已看到證明」與實體檢查。
+            # 依據是獨立的返回指令觀察，不讀產品的 output_secured；這個放寬只讓「不要求證明」成立，
+            # SECURED 仍只由 _scan_secured_at_injection（證明加實體檢查）判定。
+            scan.proof_at_key = dict.fromkeys(scan.proof_at_key, False)
     return scan
 
 
@@ -11463,6 +11470,8 @@ class _DoubleScan(_LineScan):
         self.phase = "before"
         self.hframe = None
         self.injected_s = False
+        # 已知限制五的豁免實際濾掉的違反（固定格斷言「被豁免的違規確實出現」；全量掃描統計用）。
+        self.l5_exempted = []
 
     def record_hook(self, original):
         def record(state, exc, point, *args, **kwargs):
@@ -11560,7 +11569,12 @@ def _hscan_run(tmp_path, monkeypatch, scenario, handler, key_k, *, key_s=None, b
             return scan, ["0:S 未注入"]
         if before_judge is not None:
             before_judge(flags, outcome, tmp_path / "out")
-        return scan, _scan_violations(outcome, k_exc, flags, calls, captured, tmp_path / "out")
+        found = _scan_violations(outcome, k_exc, flags, calls, captured, tmp_path / "out")
+        if key_s is not None:
+            # 已知限制五：第二個中斷落在驅動迴圈最外層的回邊與離開點時，以弱化條件判定（單注入與其他 handler 不適用）。
+            found, scan.l5_exempted = _hscan_l5_judge(
+                handler, key_s, outcome, found, k_exc, default_second if s_exc is None else s_exc, tmp_path / "out")
+        return scan, found
 
 
 def _hscan_find_entries(tmp_path, monkeypatch, handler, recordings, *, all_entries=False, by_line=False, run=None,
@@ -11685,7 +11699,7 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=F
         entries, tried = _hscan_find_entries(tmp_path / f"h{index}", monkeypatch, handler, recordings,
                                              all_entries=all_entries, by_line=by_line, run=run, record=record,
                                              first=first)
-        row = {"locator": handler["locator"], "first": first, "candidates": tried, "entries": []}
+        row = {"locator": handler["locator"], "first": first, "candidates": tried, "entries": [], "l5_exempt_cells": 0}
         if details is not None:
             details.append(row)
         if not entries:
@@ -11709,6 +11723,7 @@ def _hscan(tmp_path, monkeypatch, handlers, *, s_per_handler=None, all_entries=F
                 shutil.rmtree(cell, ignore_errors=True)
                 cells += 1
                 entry_row["injected"] += 1 if scan.injected_s else 0
+                row["l5_exempt_cells"] += 1 if getattr(scan, "l5_exempted", None) else 0
                 if found:
                     violations.append((handler["locator"], key_s, _line_text(key_s[1]), found))
     return coverage, violations, cells
@@ -11820,6 +11835,131 @@ def _hscan_deferred_stop_lines(handler):
     if handler["locator"] not in _HSCAN_DEFERRED:
         return None
     return _hscan_deferred_stop_lines_for(handler["locator"], handler["try"], handler["qualname"])
+
+
+# 已知限制五（2026-12-06 編排者裁決，依 OD-112；擁有者可推翻）：驅動迴圈最外層的回邊與離開點。
+# 驅動 handler 把第一個中斷登記後，延後處理視窗內再到達的第二個中斷若落在 `while True:` 標頭（回邊）、迴圈本體的
+# `try:`，或迴圈自己的 `break`，這些行都在 try 保護之外（或 handler 已被 CPython 拆掉），第二個中斷直接逸出 run_ab：
+# 重拋的是第二個物件（不變式 2），SECURED 之後也沒有報告（不變式 8）。產品結構不改（裁決採 A）。
+# 登錄表綁定驅動 handler 的定位（必須同時在 _HSCAN_DEFERRED），行集合一律由 AST 求得，不寫行號。
+# 豁免只在「延後處理 handler 的雙注入格，且第二次注入的鍵落在行集合」時適用，只豁免 exempt 列的不變式；
+# 其餘不變式照驗，另加正向斷言（見 _hscan_l5_positive_problems）。單注入掃描與其他 handler 一律不適用。
+_KNOWN_LIMIT_FIVE = {
+    ("run_ab", "_record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)", 1): {
+        "reason": "第二個中斷落在驅動迴圈的回邊、迴圈本體 try 的標頭或迴圈自己的 break：不在任何 try 保護內，直接逸出",
+        "exempt": ("2", "8"),
+    },
+}
+
+
+def _hscan_l5_shape_problems(registry, handlers, source=None):
+    """已知限制五登錄表的形狀核對：登錄的 handler 必須同時是延後處理 handler；其迴圈是 `while True`，本體恰好
+    一個 Try（沒有 else／finally），該 Try 有且只有一個 `except BaseException` handler、本體是單一登記敘述，
+    迴圈自己至少有一個 break；附非空理由與合法的豁免不變式。形狀不符就回報（不得默默擴大豁免）。"""
+    by_locator = {handler["locator"]: handler for handler in handlers}
+    shape = _hscan_single_statement_handlers(handlers)
+    problems = []
+    for locator, spec in registry.items():
+        if not isinstance(spec.get("reason"), str) or not spec["reason"].strip():
+            problems.append(f"{locator} 缺少理由")
+        if not spec.get("exempt") or not set(spec["exempt"]) <= {"2", "8"}:
+            problems.append(f"{locator} 的豁免不變式只能是 2、8")
+        if locator not in _HSCAN_DEFERRED:
+            problems.append(f"{locator} 不是延後處理 handler")
+        handler = by_locator.get(locator)
+        if handler is None or locator not in shape:
+            problems.append(f"{locator} 不是產品中本體為單一登記敘述的 handler")
+            continue
+        _text, loop = _hscan_deferred_loop(handler, source)
+        if loop is None:
+            problems.append(f"{locator} 不在 while 迴圈內")
+            continue
+        if not (isinstance(loop.test, ast.Constant) and loop.test.value is True) or loop.orelse:
+            problems.append(f"{locator} 的迴圈不是無 else 的 while True")
+        if len(loop.body) != 1 or not isinstance(loop.body[0], ast.Try):
+            problems.append(f"{locator} 的迴圈本體不是恰好一個 try（本體有 {len(loop.body)} 個敘述）")
+            continue
+        node = loop.body[0]
+        if node.orelse or node.finalbody:
+            problems.append(f"{locator} 的 try 有 else 或 finally")
+        if len(node.handlers) != 1:
+            problems.append(f"{locator} 的 try 不是恰好一個 except handler")
+            continue
+        clause = node.handlers[0]
+        if not (isinstance(clause.type, ast.Name) and clause.type.id == "BaseException"):
+            problems.append(f"{locator} 的 handler 不是 except BaseException")
+        if len(clause.body) != 1 or (clause.body[0].lineno, clause.body[0].end_lineno) != handler["first"]:
+            problems.append(f"{locator} 的 handler 本體不是登記敘述")
+        if (node.body[0].lineno, node.body[-1].end_lineno) != handler["try"]:
+            problems.append(f"{locator} 的 try 不是此 handler 保護的區段")
+        if not _hscan_deferred_breaks(loop):
+            problems.append(f"{locator} 的迴圈沒有 break")
+    return problems
+
+
+def _hscan_l5_line_set(loop):
+    """已知限制五的行集合：迴圈的 While 標頭行、迴圈本體直接底下的 Try 行，加上迴圈自己的 break 行
+    （不含巢狀迴圈與巢狀函式內的 break）。迴圈本體若多出別的敘述，它的行不在集合內，形狀核對另行報錯。"""
+    if loop is None:
+        return frozenset()
+    lines = {loop.lineno}
+    lines.update(node.lineno for node in loop.body if isinstance(node, ast.Try))
+    lines.update(node.lineno for node in _hscan_deferred_breaks(loop))
+    return frozenset(lines)
+
+
+@functools.lru_cache(maxsize=8)
+def _hscan_l5_lines_for(try_range, qualname):
+    _text, loop = _hscan_deferred_loop({"try": try_range, "qualname": qualname})
+    return _hscan_l5_line_set(loop)
+
+
+def _hscan_l5_lines(handler):
+    """handler 是已知限制五登錄的驅動 handler 時回傳行集合，否則空集合。"""
+    if handler["locator"] not in _KNOWN_LIMIT_FIVE:
+        return frozenset()
+    return _hscan_l5_lines_for(handler["try"], handler["qualname"])
+
+
+def _hscan_l5_applies(handler, key_s):
+    """豁免適用條件：延後處理的驅動 handler、雙注入（有第二次注入的鍵）、鍵落在已知限制五的行集合。"""
+    return (key_s is not None and handler["locator"] in _KNOWN_LIMIT_FIVE and handler["locator"] in _HSCAN_DEFERRED
+            and key_s[0] == handler["qualname"] and key_s[1] in _hscan_l5_lines(handler))
+
+
+def _hscan_l5_positive_problems(outcome, first, second, out_dir):
+    """已知限制五的正向斷言：拋出的必須是第二個注入物件本身；磁碟上沒有 PASS 報告，有報告則必為非 PASS 且
+    報告看得到中斷紀錄（exception 或 exception_backfill 事件）；不得正常返回。"""
+    problems = []
+    if "result" in outcome:
+        problems.append("L5:正常返回")
+    if outcome.get("raised") is not second:
+        problems.append("L5:拋出的不是第二個注入物件")
+    path = out_dir / "ab-report.json"
+    if path.is_file():
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 不完整由不變式 5 回報；這裡只保證不留下可讀為 PASS 的內容
+            report = None
+        if report is not None:
+            if report.get("verdict") == "PASS":
+                problems.append("L5:留下 PASS 報告")
+            elif not any(event.get("kind") in {"exception", "exception_backfill"}
+                         and event.get("exception_type") in {type(first).__name__, type(second).__name__}
+                         for event in report.get("events", ())):
+                problems.append("L5:報告沒有中斷紀錄")
+    return problems
+
+
+def _hscan_l5_judge(handler, key_s, outcome, found, first, second, out_dir):
+    """已知限制五的判定：適用時只濾掉登錄表列出的不變式（2、8），再加上正向斷言；回傳 (違反, 被豁免的違反)。
+    不適用時原樣回傳。"""
+    if not _hscan_l5_applies(handler, key_s):
+        return found, []
+    exempt = tuple(f"{code}:" for code in _KNOWN_LIMIT_FIVE[handler["locator"]]["exempt"])
+    exempted = [item for item in found if item.startswith(exempt)]
+    kept = [item for item in found if item not in exempted]
+    return kept + _hscan_l5_positive_problems(outcome, first, second, out_dir), exempted
 
 
 def _hscan_deferred_problems(registry, handlers, source=None):
@@ -11936,6 +12076,8 @@ def test_r18_01_handler_scan_s_first_fixed_subset(tmp_path, monkeypatch):
 def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     """雙注入 handler 全量掃描所有 BaseException handler；目前 30 個都必須可涵蓋。"""
     all_handlers = _baseexception_handlers()
+    # 已知限制五的登錄表形狀必須與產品一致，才可使用弱化判定。
+    assert _hscan_l5_shape_problems(_KNOWN_LIMIT_FIVE, all_handlers) == []
     # R17-V1／R18-01：SERIALWRAP_AB_FULL_HSCAN_SHARD=i/n 以（handler 索引，第一個中斷種類）單位序列的
     # 索引 % n == i 分片，讓多個行程並行；分片時涵蓋斷言只對該分片的單位檢查。
     shard = _hscan_parse_shard(os.environ.get("SERIALWRAP_AB_FULL_HSCAN_SHARD"))
@@ -11966,7 +12108,8 @@ def test_r12b_handler_scan_full(tmp_path, monkeypatch):
     denominators = [{"locator": row["locator"], "first": row["first"], "candidates": row["candidates"],
                      "entries": len(row["entries"]),
                      "window_total": sum(entry["window"] for entry in row["entries"]),
-                     "injected": sum(entry["injected"] for entry in row["entries"])} for row in details]
+                     "injected": sum(entry["injected"] for entry in row["entries"]),
+                     "l5_exempt_cells": row.get("l5_exempt_cells", 0)} for row in details]
     out = os.environ.get("SERIALWRAP_AB_FULL_SCAN_OUT")
     if out:
         with open(out, "a", encoding="utf-8") as handle:
@@ -17416,3 +17559,331 @@ def test_r17_v1_hscan_pass_scenario_entries_get_full_window_even_when_not_first_
     for bad in ("3/3", "x", "1/0", "-1/3"):
         with pytest.raises(ValueError):
             _hscan_parse_shard(bad)
+
+
+# ---- 第 21 輪：已知限制五（驅動迴圈最外層的回邊與離開點）與 A09 判定修正 ------------------------------
+
+
+_R18_L5_DRIVER = next(iter(_KNOWN_LIMIT_FIVE))
+_R18_L5_FIRSTS = {"pre": (".secure_output", 'report_path = output / "ab-report.json"'),
+                  "post": (".secure_output", "return output_secured")}
+_R18_L5_RECORDS = {}
+
+
+def _r18_l5_handler(source=None):
+    handlers = _baseexception_handlers(source)
+    return next(item for item in handlers if item["locator"] == _R18_L5_DRIVER)
+
+
+def _r18_l5_record(tmp_path, monkeypatch, scenario):
+    """固定格共用的記錄（只讀 keys 與 proof_at_key），同一行程內每個情境只記錄一次。"""
+    if scenario not in _R18_L5_RECORDS:
+        _R18_L5_RECORDS[scenario] = _scan_record(tmp_path / f"l5-record-{scenario}", monkeypatch, scenario)
+    return _R18_L5_RECORDS[scenario]
+
+
+def _r18_l5_independent_lines(source):
+    """與產品登錄函式不同的求法（遞迴下降、明確停在巢狀迴圈與函式）：{While 標頭行, Try 行} 加迴圈自己的 break 行。"""
+    tree = ast.parse(source)
+    function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "run_ab")
+    loops = [node for node in ast.walk(function) if isinstance(node, ast.While)
+             and "_DRIVER_POINTS[phase]" in ast.get_source_segment(source, node)
+             and not any(isinstance(inner, ast.While) and inner is not node
+                         and "_DRIVER_POINTS[phase]" in ast.get_source_segment(source, inner)
+                         for inner in ast.walk(node))]
+    assert len(loops) == 1, loops
+    loop = loops[0]
+    found = {loop.lineno}
+
+    def descend(statements):
+        for statement in statements:
+            if isinstance(statement, ast.Break):
+                found.add(statement.lineno)
+            elif isinstance(statement, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef,
+                                        ast.ClassDef)):
+                continue
+            else:
+                for field in ("body", "orelse", "finalbody"):
+                    descend(getattr(statement, field, []))
+                for clause in getattr(statement, "handlers", []):
+                    descend(clause.body)
+                for case in getattr(statement, "cases", []):
+                    descend(case.body)
+
+    for statement in loop.body:
+        if isinstance(statement, ast.Try):
+            found.add(statement.lineno)
+    descend(loop.body)
+    return found
+
+
+def _r18_l5_targets():
+    """固定格的第二個注入行：迴圈回邊、迴圈本體 try、預安全路徑的 break、`phase = "done"` 之後的最後一個 break。"""
+    handler = _r18_l5_handler()
+    source, loop = _hscan_deferred_loop(handler)
+    guard = next(node for node in ast.walk(loop) if isinstance(node, ast.If)
+                 and ast.get_source_segment(source, node.test) == "not output_secured")
+    pre_breaks = [node.lineno for node in _hscan_deferred_breaks(guard)]
+    done_breaks = [node.lineno for node in loop.body[0].body if isinstance(node, ast.Break)]
+    assert len(pre_breaks) == 1 and len(done_breaks) == 1, (pre_breaks, done_breaks)
+    return {"while": loop.lineno, "try": loop.body[0].lineno, "break-pre": pre_breaks[0], "break-done": done_breaks[0]}
+
+
+def _r18_l5_run_cell(tmp_path, monkeypatch, first_kind, key_k, key_s, scenario="all-pass"):
+    """跑一格驅動 handler 的雙注入；回傳 (scan, 違反, 看到的事實, 第二個注入物件)。"""
+    record = _r18_l5_record(tmp_path, monkeypatch, scenario)
+    _first, second = _hscan_first_exception(first_kind)
+    seen = {}
+
+    def judge(flags, outcome, out_dir):
+        seen["raised"] = outcome.get("raised")
+        seen["returned"] = "result" in outcome
+        path = out_dir / "ab-report.json"
+        seen["report"] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        seen["flags"] = dict(flags)
+
+    cell = tmp_path / "l5-cell"
+    cell.mkdir()
+    scan, found = _hscan_run(cell, monkeypatch, scenario, _r18_l5_handler(), key_k, key_s=key_s, record=record,
+                             before_judge=judge, s_exc=second, first=first_kind)
+    return scan, found, seen, second
+
+
+def _r18_l5_first_key(tmp_path, monkeypatch, where):
+    suffix, text = _R18_L5_FIRSTS[where]
+    record = _r18_l5_record(tmp_path, monkeypatch, "all-pass")
+    return next(key for key in record.keys if key[0].endswith(suffix) and _line_text(key[1]) == text)
+
+
+_R18_L5_RAISED_2 = "2:重拋的不是注入物件"
+_R18_L5_NO_REPORT_8 = "8:SECURED 後未嘗試報告"
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+@pytest.mark.parametrize("first_where, second_where", [
+    ("pre", "while"), ("pre", "try"), ("pre", "break-pre"), ("post", "while"), ("post", "try"),
+])
+def test_r18_l5_second_interrupt_at_driver_outermost_lines_is_judged_by_the_weakened_conditions(
+    tmp_path, monkeypatch, first_where, second_where, first_kind,
+):
+    """已知限制五固定子集（K→S、S→K × 第一個中斷在 SECURED 前／後 × 第二個中斷落在回邊 `while True:`、迴圈本體 `try:`、
+    預安全路徑的 `break`，後者只在第一個中斷發生於 SECURED 前可達）。被豁免的違規必須確實出現
+    （證明格有打到：第二個物件逸出 run_ab、SECURED 後沒有報告），弱化條件（L5 正向斷言與其餘不變式）全部成立。"""
+    key_k = _r18_l5_first_key(tmp_path, monkeypatch, first_where)
+    line = _r18_l5_targets()[second_where]
+    scan, found, seen, second = _r18_l5_run_cell(tmp_path, monkeypatch, first_kind, key_k, ("run_ab", line))
+    assert scan.injected_s, (first_where, second_where)
+    assert found == [], found
+    assert seen["raised"] is second and not seen["returned"], seen
+    expected = {_R18_L5_RAISED_2} if first_where == "pre" else {_R18_L5_RAISED_2, _R18_L5_NO_REPORT_8}
+    assert set(scan.l5_exempted) == expected, scan.l5_exempted
+    assert seen["report"] is None, seen["report"]
+    assert seen["flags"].get("secured_at_injection") is (first_where == "post")
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+@pytest.mark.parametrize("entry", ["secured-return", "common-exit-repair"])
+def test_r18_l5_done_break_is_unreachable_within_a_double_injection_window(tmp_path, monkeypatch, entry, first_kind):
+    """`phase = "done"` 之後的最後一個 break 在 SECURED 之後到不了（雙注入視窗內）：正常路徑的視窗到共同出口的
+    `common_exit()` 呼叫為止（停止行），要走到那個 break 只能是共同出口第三次逸出（`exit_reentries > 2`），
+    需要三個中斷，超出雙注入。此格釘住「到不了」：第二個中斷指定在該行時沒有注入（0:S 未注入）；若產品改動使它
+    可達，這格變紅，必須重新評估是否仍屬已知限制五。"""
+    if entry == "secured-return":
+        key_k = _r18_l5_first_key(tmp_path, monkeypatch, "post")
+    else:
+        record = _r18_l5_record(tmp_path, monkeypatch, "all-pass")
+        key_k = next(key for key in record.keys if key[0].endswith(".common_exit")
+                     and _line_text(key[1]) == 'exit_done.add("repair")')
+    line = _r18_l5_targets()["break-done"]
+    scan, found, _seen, _second = _r18_l5_run_cell(tmp_path, monkeypatch, first_kind, key_k, ("run_ab", line))
+    assert scan.phase != "before", "第一個中斷未被驅動 handler 接住"
+    assert not scan.injected_s and found == ["0:S 未注入"], (scan.injected_s, found)
+    assert line not in {key[1] for key in scan.window_keys if key[0] == "run_ab"}
+
+
+def test_r18_l5_registry_matches_the_product_ast():
+    """已知限制五的登錄表與產品 AST 核對：形狀完整、理由非空、豁免只列不變式 2 與 8、綁定延後處理 handler。"""
+    handlers = _baseexception_handlers()
+    assert _hscan_l5_shape_problems(_KNOWN_LIMIT_FIVE, handlers) == []
+    assert set(_KNOWN_LIMIT_FIVE) <= set(_HSCAN_DEFERRED)
+    assert all(spec["exempt"] == ("2", "8") for spec in _KNOWN_LIMIT_FIVE.values())
+    spec = _KNOWN_LIMIT_FIVE[_R18_L5_DRIVER]
+    assert _hscan_l5_shape_problems({_R18_L5_DRIVER: {**spec, "reason": " "}}, handlers)
+    assert _hscan_l5_shape_problems({_R18_L5_DRIVER: {**spec, "exempt": ("2", "7")}}, handlers)
+    assert _hscan_l5_shape_problems({_R18_L5_DRIVER: {**spec, "exempt": ()}}, handlers)
+    assert _hscan_l5_shape_problems({("run_ab", "x", 1): spec}, handlers)
+    other = next(item["locator"] for item in handlers if item["locator"] not in _HSCAN_DEFERRED)
+    assert _hscan_l5_shape_problems({other: spec}, handlers)
+
+
+def test_r18_l5_line_set_is_exactly_the_independent_ast_nodes():
+    """登錄集合恰好是 {While 標頭行, 迴圈本體 Try 行} 加迴圈自己的 break 行：由另一種寫法的 AST 求得，與豁免函式
+    實際採用的集合（_hscan_l5_applies 對迴圈每一行的判定）逐行相等。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    handler = _r18_l5_handler()
+    independent = _r18_l5_independent_lines(source)
+    assert _hscan_l5_lines(handler) == independent
+    assert sorted(_line_text(line) for line in independent) == ["break", "break", "try:", "while True:"]
+    _text, loop = _hscan_deferred_loop(handler)
+    adopted = {line for line in range(loop.lineno, loop.end_lineno + 1)
+               if _hscan_l5_applies(handler, ("run_ab", line, None))}
+    assert adopted == independent
+
+
+def test_r18_l5_exemption_applies_only_to_the_deferred_driver_double_injection_at_those_lines():
+    """適用條件：單注入（沒有第二次注入的鍵）、其他 handler、其他函式、不在行集合的行一律不適用。"""
+    handler = _r18_l5_handler()
+    line = next(iter(_hscan_l5_lines(handler)))
+    assert _hscan_l5_applies(handler, ("run_ab", line, None))
+    assert _hscan_l5_applies(handler, ("run_ab", line))
+    assert not _hscan_l5_applies(handler, None)
+    assert not _hscan_l5_applies(handler, ("run_ab.<locals>.main_flow", line, None))
+    inside = next(key for key in range(handler["try"][0], handler["try"][1]) if key not in _hscan_l5_lines(handler))
+    assert not _hscan_l5_applies(handler, ("run_ab", inside, None))
+    other = next(item for item in _baseexception_handlers() if item["locator"] != handler["locator"])
+    assert not _hscan_l5_applies(other, ("run_ab", line, None))
+    found = [_R18_L5_RAISED_2, _R18_L5_NO_REPORT_8]
+    assert _hscan_l5_judge(other, ("run_ab", line, None), {"raised": 1}, found, 1, 2, Path("/nonexistent")) == (found, [])
+    assert _hscan_l5_judge(handler, None, {"raised": 1}, found, 1, 2, Path("/nonexistent")) == (found, [])
+
+
+def test_r18_l5_judge_filters_only_invariants_2_and_8_and_adds_positive_assertions(tmp_path):
+    """弱化判定：只濾不變式 2、8；其餘（1、3、7、A09…）照留；正向斷言逐條可辨識。"""
+    handler = _r18_l5_handler()
+    key_s = ("run_ab", next(iter(_hscan_l5_lines(handler))), None)
+    first, second = KeyboardInterrupt("first"), SystemExit(11)
+    others = ["7:instance 沒有呼叫 cleanup", "A09:證據不足：實體輸出檢查未通過", "6:rename 前的中斷留下 PASS 報告"]
+    found, exempted = _hscan_l5_judge(handler, key_s, {"raised": second},
+                                      [_R18_L5_RAISED_2, *others, _R18_L5_NO_REPORT_8], first, second, tmp_path)
+    assert found == others and exempted == [_R18_L5_RAISED_2, _R18_L5_NO_REPORT_8]
+    assert _hscan_l5_judge(handler, key_s, {"raised": first}, [], first, second, tmp_path)[0] == [
+        "L5:拋出的不是第二個注入物件"]
+    assert _hscan_l5_judge(handler, key_s, {"result": object()}, [], first, second, tmp_path)[0] == [
+        "L5:正常返回", "L5:拋出的不是第二個注入物件"]
+    report = tmp_path / "ab-report.json"
+    interrupt_event = {"kind": "exception_backfill", "exception_type": "SystemExit"}
+    for payload, expected in (
+        ({"verdict": "PASS", "events": [interrupt_event]}, ["L5:留下 PASS 報告"]),
+        ({"verdict": "FAIL", "events": []}, ["L5:報告沒有中斷紀錄"]),
+        ({"verdict": "FAIL", "events": [{"kind": "exception", "exception_type": "ValueError"}]},
+         ["L5:報告沒有中斷紀錄"]),
+        ({"verdict": "FAIL", "events": [interrupt_event]}, []),
+        ({"verdict": "INFRA_ERROR", "events": [{"kind": "exception", "exception_type": "KeyboardInterrupt"}]}, []),
+    ):
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        assert _hscan_l5_judge(handler, key_s, {"raised": second}, [], first, second, tmp_path)[0] == expected, payload
+
+
+def _r18_l5_mutated_source(edit):
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    mutated = edit(source)
+    assert mutated != source
+    return mutated
+
+
+@pytest.mark.parametrize("name", ["statement-before-try", "statement-after-try", "second-try", "nested-loop-break",
+                                  "statement-inside-try", "no-break", "else-clause", "second-handler"])
+def test_r18_l5_new_statements_never_fall_silently_into_the_exemption(name):
+    """修改過的原始碼：在迴圈本體 `try` 之前或之後多一個敘述、多一個 try、移除全部 break、加 else／第二個 handler，
+    形狀核對必須報錯；把 break 放進巢狀迴圈、在 try 本體多一個敘述則形狀仍合法，但新增的行不在集合內
+    （集合仍等於獨立求得的 {While 標頭、Try} 加迴圈自己的 break，且不含巢狀 break）。"""
+    marker = "    while True:\n        try:\n            if caught:\n"
+    handler_text = "        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈"
+
+    def edit(source):
+        assert source.count(marker) == 1
+        if name == "statement-before-try":
+            return source.replace(marker, "    while True:\n        unguarded = 1\n        try:\n            if caught:\n")
+        if name == "second-try":
+            return source.replace(marker, "    while True:\n        try:\n            pass\n        except Exception:\n"
+                                          "            pass\n        try:\n            if caught:\n")
+        if name == "nested-loop-break":
+            return source.replace(marker, "    while True:\n        try:\n            for _spare in ():\n"
+                                          "                break\n            if caught:\n")
+        if name == "statement-inside-try":
+            return source.replace(marker, "    while True:\n        try:\n            inside = 1\n            if caught:\n")
+        if name == "else-clause":
+            return source.replace(marker, "    while True:\n        try:\n            if caught:\n").replace(
+                "            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)\n",
+                "            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)\n"
+                "        else:\n            pass\n")
+        if name == "second-handler":
+            return source.replace(
+                "            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)\n",
+                "            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)\n"
+                "        except Exception:\n            pass\n")
+        if name == "no-break":
+            return source.replace("                    break\n", "                    pass\n").replace(
+                "            break\n        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈",
+                "            pass\n        except BaseException as exc:  # noqa: BLE001 - 驅動迴圈")
+        assert name == "statement-after-try"
+        tail = "            _record_interrupt(state, exc, _DRIVER_POINTS[phase]) or caught.append(exc)\n"
+        assert source.count(tail) == 1
+        return source.replace(tail, tail + "        trailing = 1\n")
+
+    assert handler_text in Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    source = _r18_l5_mutated_source(edit)
+    handlers = _baseexception_handlers(source)
+    problems = _hscan_l5_shape_problems(_KNOWN_LIMIT_FIVE, handlers, source)
+    handler = next((item for item in handlers if item["locator"] == _R18_L5_DRIVER), None)
+    if name in {"nested-loop-break", "statement-inside-try"}:
+        # 形狀仍合法：新增的行不得在集合內，集合與獨立求得的相同，且仍只有原來的 4 個節點。
+        assert problems == [], problems
+        lines = _hscan_l5_line_set(_hscan_deferred_loop(handler, source)[1])
+        assert lines == _r18_l5_independent_lines(source)
+        texts = source.splitlines()
+        assert sorted(texts[line - 1].strip() for line in lines) == ["break", "break", "try:", "while True:"]
+        extra = "inside = 1" if name == "statement-inside-try" else "for _spare in ():"
+        extra_line = next(number for number, text in enumerate(texts, 1) if text.strip() == extra)
+        assert extra_line not in lines
+        assert not any(texts[line - 1].strip() == "break" and texts[line - 2].strip() == "for _spare in ():"
+                       for line in lines)
+    else:
+        assert problems, name
+
+
+@_settrace_only
+@pytest.mark.parametrize("first_kind", ["K", "S"])
+def test_r18_l5_a09_refused_unsafe_out_dir_is_not_a_secured_claim(tmp_path, monkeypatch, first_kind):
+    """A09 判定修正（第 21 輪）：unsafe-out-dir 情境下，產品拒絕不安全目錄（條件算出 False、目錄被移除、重拋第一個
+    中斷、沒有報告）。第一個中斷落在驅動迴圈延後處理的 `escaped = caught.pop()`（證明敘述早已執行），第二個中斷
+    落在同一行再度到達時：證明敘述被執行不是「產品宣稱 SECURED」，不得要求實體輸出檢查（修前誤報 A09）。
+    斷言重現原情境的事實：證明敘述已觀察、實體檢查未通過、SECURED 未成立；判定 0 違規。"""
+    record = _r18_l5_record(tmp_path, monkeypatch, "unsafe-out-dir")
+    key_k = next(key for key in record.keys if key[0] == "run_ab" and _line_text(key[1]) == "escaped = caught.pop()")
+    scan, found, seen, _second = _r18_l5_run_cell(
+        tmp_path, monkeypatch, first_kind, key_k, ("run_ab", key_k[1]), scenario="unsafe-out-dir")
+    assert scan.injected_s
+    assert found == [], found  # 修前：['A09:證據不足：實體輸出檢查未通過']
+    # 修前的期望值：證明敘述在該鍵之前已執行（只看敘述，不看結果）；修後記錄階段以返回指令判定，期望為假。
+    assert record.proof_at_key[key_k] is False and not record.secure_output_returned
+    flags = seen["flags"]
+    assert flags["proof_observed_at_injection"] is True, flags
+    assert flags["physical_output_verified_at_injection"] is False, flags
+    assert flags["secured_at_injection"] is False and flags["secure_proof_expected_at_injection"] is False, flags
+    assert seen["report"] is None and not seen["returned"]
+    assert type(seen["raised"]) is (KeyboardInterrupt if first_kind == "K" else SystemExit)
+    assert not os.path.lexists(tmp_path / "out")
+
+
+@_settrace_only
+def test_r18_l5_a09_relaxation_does_not_make_secured_hold_for_a_secured_run(tmp_path, monkeypatch):
+    """A09 放寬只讓「不要求證明」成立，不讓 SECURED 成立：全 PASS 情境（secure_output 回傳）的記錄仍要求證明；
+    第一個 K 在 SECURED 之後、第二個中斷落在 `if not output_secured:`（產品若在此錯認未 SECURED 就會不寫報告）時，
+    SECURED 仍由獨立觀察成立（flags），且必須有報告（不變式 8）。"""
+    record = _r18_l5_record(tmp_path, monkeypatch, "all-pass")
+    assert record.secure_output_returned
+    after_proof = [key for key in record.keys if key[0].endswith(".secure_output")
+                   and _line_text(key[1]) == "if not output_secured:"]
+    assert after_proof and all(record.proof_at_key[key] is True for key in after_proof)
+    key_k = _r18_l5_first_key(tmp_path, monkeypatch, "post")
+    source, loop = _hscan_deferred_loop(_r18_l5_handler())
+    line = next(node.lineno for node in ast.walk(loop) if isinstance(node, ast.If)
+                and ast.get_source_segment(source, node.test) == "not output_secured")
+    scan, found, seen, _second = _r18_l5_run_cell(tmp_path, monkeypatch, "K", key_k, ("run_ab", line))
+    assert scan.injected_s
+    assert seen["flags"]["secured_at_injection"] is True
+    assert found == [], found
+    assert seen["report"] is not None and seen["report"]["verdict"] != "PASS"
