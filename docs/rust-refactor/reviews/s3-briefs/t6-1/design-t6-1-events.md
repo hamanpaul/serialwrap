@@ -349,11 +349,12 @@ class RunState:
           - 唯讀或純值呼叫，敘述只有一個狀態變更（10 列，例如 `base_env = dict(os.environ)`、`inventory_outcome["value"] = _output_files(...)`、`progress.release = _failed_release()`）；其中 `output_secured = (...)` 是 A-09 的證明敘述，觀察點是它的 STORE 指令，拆開會改變證明觀察；
           - 依賴返回值在同一敘述投影後保存（R12-04）：`progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]`。
         - AST 雙向核對：每列在產品中恰好出現一次；單一 Assign、恰一個狀態位置、其餘目標為區域名稱、沒有海象；值內不得有入冊或狀態原語（`_emit_*`、`_record_interrupt`、`_register_*`、`guard`、`journal`、對 state／progress 的方法呼叫）；登錄列仍做推導式倍數檢查。
-        - 共同出口的兩個 `guard(...)` 接收是真正的兩步（guard 內已入冊或重試，再保存返回值），不登錄，改為「區域名稱接收、下一行保存」；沒有中斷時行為相同，新的行邊界由單注入全量掃描涵蓋。
+        - 共同出口的兩個 `guard(...)` 接收是真正的兩步（guard 內已入冊或重試，再保存返回值），不登錄，改為「區域名稱接收、下一行保存」；沒有中斷時行為相同。
+          - 第 19 輪更正（R19-01）：原寫「新的行邊界由單注入全量掃描涵蓋」不成立。這一行只有在 guard 返回非 None 時才有後果，而 guard 返回非 None 必須先有一個被 guard 接住的中斷，單注入到不了；雙注入的 guard 視窗又在 guard 返回時結束。改由重入路徑的封閉稽核與「handler 返回呼叫端」延續視窗涵蓋，見 §3.9「重入路徑稽核」。
     - 可捕捉 K／S 的 handler 辨識（第 17 輪，A-23）：
       - 掃描涵蓋以型別解析自動延伸：裸 `except`、tuple、別名、直接指名 `KeyboardInterrupt`／`SystemExit` 都列入；
       - 產品只准使用字面 `except BaseException`，其他形式由 AST 守門擋下。
-- **已知限制五：驅動迴圈最外層的回邊與離開點**（2026-12-06 編排者裁決，第 21 輪；依 OD-112，擁有者可推翻）。
+- **已知限制五：驅動迴圈最外層的回邊與離開點**（2026-12-06 編排者裁決，第 18 輪；依 OD-112，擁有者可推翻）。
   - 範圍：只限 `run_ab` 驅動迴圈的 `while True:` 標頭、迴圈本體的 `try:`，以及**迴圈自己的** `break`（不含巢狀迴圈與巢狀函式內的 `break`）。目前迴圈自己的 `break` 有兩個：預安全路徑的 `break`，以及 `phase = "done"` 之後的 `break`。
   - 現象：驅動 handler 已登記第一個中斷、還沒離開迴圈時，第二個中斷落在這些行，會直接逸出 `run_ab`：
     - 回邊（`while True:`、`try:`）的 line 事件在 try 之外。重拋的是第二個物件（不變式 2）；第一個中斷若在 SECURED 之後，也不會有報告嘗試（不變式 8）；
@@ -395,7 +396,7 @@ class RunState:
   - 測試（固定子集，每次都跑）：
     - 回邊與 `try:`：K→S、S→K × 第一個中斷在 SECURED 前／後，共 8 格；
     - 預安全路徑的 `break`：SECURED 前，K→S、S→K 共 2 格；
-    - 已知限制二重疊：第一個中斷落在共同出口報告迴圈 rename 之後的 `break`，第二個中斷落在回邊或 `try:`，K、S 各 2 格，共 4 格。這 4 格是第 21 輪全量掃描找到的；
+    - 已知限制二重疊：第一個中斷落在共同出口報告迴圈 rename 之後的 `break`，第二個中斷落在回邊或 `try:`，K、S 各 2 格，共 4 格。這 4 格是第 18 輪送審前的全量掃描找到的；
     - 每格斷言被豁免的違反確實出現（證明格有打到），且正向斷言與其餘不變式全部成立；
     - `phase = "done"` 之後的 `break`：在雙注入的延後視窗內到不了，以斷言釘住（`test_r18_l5_done_break_is_unreachable_within_a_double_injection_window`）。
       - 原因：正常路徑的視窗到 `common_exit()` 呼叫為止；要走到這個 `break`，共同出口必須第三次逸出，需要三個中斷。
@@ -550,9 +551,31 @@ class RunState:
     - 每個應掃的 handler 要有可達入口、S 視窗非空，各入口注入數等於分母；分母寫入全量輸出；
     - 5 個 handler 的本體只有一個 `_record_interrupt(...)` 登記敘述，登記後沒有行邊界，視窗天生為空。這 5 個列在 `_HSCAN_NO_WINDOW`，每列附理由，並以 AST 形狀雙向核對（本體恰一個登記敘述 ⇔ 已登錄於本表或延後處理表）；其餘 24 個視窗必須非空；
     - 驅動迴圈的 except 本體也只有一個登記敘述，但處理延到下一輪 try 開頭的 `if caught:` 區塊，實際有視窗（第 18 輪，R18-03）。它列在 `_HSCAN_DEFERRED`：視窗從驅動 handler 登記第一個中斷起，到下一輪呼叫下一個階段（`secure_output()`／`main_flow()`／`common_exit()`）或 `break` 為止，停止行本身計入；AST 核對 handler 本體為單一登記敘述、`if caught:` 為 try 本體第一個敘述且唯一、各終點敘述恰好一個。入口以「第一個中斷打在會逸出到驅動迴圈的行」實際執行求得；全量模式只在全 PASS 情境納入巢狀階段函式的入口候選（每個候選要一次完整追蹤執行），其他情境只用驅動層的鍵。直接測試另守住共同出口逸出一次、兩次仍有報告，第三次停止重入並重拋第一個中斷，以及 SECURED 後中斷落在延後處理仍有報告；
+    - 返回型 handler 的呼叫端延續視窗（第 19 輪，R19-01）：handler 吞掉第一個中斷後正常返回呼叫端時，視窗不在 handler frame 返回時結束，而在直接呼叫端延續到停止點，停止行本身計入。
+      - 以 AST 求得的返回型 handler 只有 `guard` 與 `_call_dependency` 兩個，登錄在 `_HSCAN_CALLER_WINDOW`。
+      - 停止點以 AST 求得，取先到者：呼叫端下一個 `exit_done.add(...)`、下一個受保護呼叫（`guard`；`_call_dependency` 另含 `dependency` 包裝），或呼叫端 frame 返回。
+      - 登錄表核對：未登錄、缺理由、缺停止形狀、停止呼叫不存在或不唯一、沒有呼叫點，或新增未登錄的返回型 handler，都會紅。
+      - 這個視窗是驗證手段。重入路徑不重複提交事件，主要由「重入路徑稽核」的原則性修正保證。
     - `_HSCAN_UNREACHABLE` 也以 AST 核對。
   - S 先到的路徑（第 17 輪，A-21）：產品依 K／S 分支的位置，分支本體只做純值選擇（條件運算式的臂是常數或名稱；敘述分支只對區域名稱賦值；呼叫只限 `isinstance` 與只讀的值函式）。S 先到時多走的敘述只改區域值，中斷落在其中等同落在分支後第一個共同敘述之前。AST 守門 `test_r17_a21_product_ks_branches_only_select_values` 守住這個性質。
     - 分支辨識以資料流為準（第 18 輪，R18-01）：例外來源是非一般例外型別的 `except ... as NAME`、註記含 `BaseException` 的參數與變數，以及經賦值、屬性、下標、呼叫結果導出的區域名稱；凡分支（`if`／`elif`／`while`／條件運算式／`match`／`and`、`or` 短路／推導式的 `if`／`except KeyboardInterrupt`）的判斷式讀到例外來源，一律視為 K／S 分支。例外：`isinstance(x, Exception)` 與只含一般例外型別的 `isinstance`、與 None 的 `is` 比較、來源名稱本身的真值、作為登記或入冊原語的引數。只讀的值函式（`_safe_type_name`、`_harness_code`、`_exception_label`、`_diagnostic_message`、`_system_exit_code`）與登記原語各有登錄表，以 AST 核對沒有狀態寫入。理由：舊守門只認 `KeyboardInterrupt`／`SystemExit` 名稱，以 `hasattr(exc, "code")` 區分 S 的分支不會被檢查。
+      - 來源補三類（第 19 輪，R19-02）：
+        - 入冊原語（`_emit_exception`／`_emit_candidate`／`_emit_observation`）回傳的事件列。只讀 `["seq"]`、`["attempt"]` 與 `.get("seq")` 的豁免，形狀限定為常數字串下標；
+        - journal 的中斷屬性 `interrupts`、`first_interrupt`、`non_general`、`first_non_general`，以 AST 核對屬性存在；
+        - 事件列的 `exception_type` 讀取。
+      - 例外再加兩條：
+        - 兩個物件之間的 `is`／`is not` identity 比較，包括元素只是 identity 比較的推導式；
+        - `first_interrupt`、`first_non_general` 兩個唯讀 property 登錄為值函式。
+      - 判別式規則與資料流並行，不看來源：判斷式的任何運算元用到下列判別式時，一律視為 K／S 分支：
+        - `hasattr(x, "code")`、`getattr(x, "code", …)`；
+        - `type(x)`，含比較與 `.__name__`；
+        - `_system_exit_code(…)`；
+        - 既有的型別名稱。
+      - 不列為來源（記入 s3.md 第 19 輪的 ledger）：
+        - 一般依賴回傳值追蹤：列入會讓產品 133 個判定分支命中；
+        - 事件列的 `verdict`、`reason_code` 讀取：列入會讓 31 個命中。
+        - 理由：兩者是 reducer 與收尾判定的正常輸入，列為來源等於把整個判定邏輯當成 K／S 分支，不合 A-21 的原意。
+      - 驗收：審查者的三個產品變異（sink 回傳值、journal 屬性、依賴回傳值以判別式區分 K／S）都讓 A-21 守門變紅。
     - S 先到的雙注入（第 18 輪，R18-01）：handler 掃描的第一個中斷可為 K 或 S，S 先到的入口與視窗以 S 先到的記錄另行求得，入口與視窗規則與 K 先到相同；快速模式有 S 先到的固定子集。全量模式的分片單位是「（handler 索引，第一個中斷種類）」序列，涵蓋斷言對 K、S 各自適用；S 先到不可達的 handler 列 `_HSCAN_S_UNREACHABLE`（目前為空）。
 - **不變式**：每格只檢查下列 10 條，不寫逐格預期。
   1. 不得正常返回；
@@ -576,10 +599,10 @@ class RunState:
        - 測試側在注入當下自行 `lstat`：本次建立的目錄 identity（建立時獨立記下的 dev、inode）、是目錄、不是 symlink；POSIX 上 owner 為目前 euid、mode 恰為 0700；
        - 注入之後才成立的證明（例如 chmod 前注入、產品照設計繼續證明）與注入當下的實體檢查配對，仍算 SECURED；
        - 「注入時應已看到證明」由記錄階段每個鍵的觀察值推導，不比較行號；應看到卻沒看到，回報「證據不足：安全條件敘述未觀察」；雙注入以第一個注入點的記錄值為準；
-       - 拒絕路徑（第 21 輪）：記錄階段是完整、無注入的一次執行。若在記錄階段沒有觀察到 `secure_output` 的返回指令，這個情境的 `secure_output` 走的就是拒絕路徑，例如 `unsafe-out-dir`：條件算出 False、目錄被移除、重拋。這時該情境的所有鍵都不要求「注入時應已看到證明」與實體檢查。
+       - 拒絕路徑（第 18 輪）：記錄階段是完整、無注入的一次執行。若在記錄階段沒有觀察到 `secure_output` 的返回指令，這個情境的 `secure_output` 走的就是拒絕路徑，例如 `unsafe-out-dir`：條件算出 False、目錄被移除、重拋。這時該情境的所有鍵都不要求「注入時應已看到證明」與實體檢查。
          - 依據是獨立的返回指令觀察，不讀產品的 `output_secured`。
          - 這個放寬只讓「不要求證明」成立；SECURED 仍只由證明加實體檢查判定。
-         - 理由：第 21 輪全量掃描在驅動 handler 的延後視窗回報 6 格 A09。這幾格的證明敘述有執行，但值為 False，目錄也已移除，實體檢查必然失敗，所以是誤報。
+         - 理由：第 18 輪送審前的全量掃描在驅動 handler 的延後視窗回報 6 格 A09。這幾格的證明敘述有執行，但值為 False，目錄也已移除，實體檢查必然失敗，所以是誤報。
          - 對照：變異 `r18-l5-a09-false-claim`（證明成立、目錄已安全之後，把 `output_secured` 錯設為 False）仍被抓到。
        - CPython 3.12：同一個 code object 同時開 INSTRUCTION 與 PY_RETURN 時，行程內第一次執行收不到 INSTRUCTION 事件。`secure_output` 因此只開 INSTRUCTION，返回改觀察 `RETURN_VALUE`／`RETURN_CONST` 指令；
      - 每格以與產品狀態無關的 PY_RETURN 心跳確認監測仍在交付事件，沒收到就判「證據不足：監測失效」（A-10）。工具 ID 在設定失敗時逐項回滾並明確 FAIL（A-32）；
@@ -592,6 +615,14 @@ class RunState:
      - 每列有超限的負向樣本；
      - 守門測試確保每個被呼叫的依賴都在表中（第 14 輪，R14-02）；
      - 下限（第 15 輪，R15-01）：三組返回語意的依賴被中斷、且沒有觀察到返回時，必須恰好補做一次，否則回報 `9:未補做`；
+       - 補做被中斷（第 19 輪，依第 15 輪裁決第 3 項）：雙注入時，第二個中斷在補做進入依賴之前到達，屬「補做也被中斷」。
+         - 判定看事實，不看位置：注入次數大於 1，且依賴呼叫紀錄沒有該 attempt。
+         - 列冊、結束時間主來源、fallback 三點此時不回 `9:未補做`，改驗衍生結果：
+           - 列冊有 `run.output_inventory_incomplete`；
+           - 主來源降級到 fallback；
+           - fallback 退回開始時間。
+         - 衍生結果缺失時，回報 `9:補做被中斷但衍生結果缺失`。
+         - 其餘點（例如 `side.cleanup`）照舊回報 `9:未補做`。
      - 第 16 輪（R16-03）起，掃描器對每一次 attempt 獨立記錄是否被中斷、值是否已保存，下限對外層與依賴內的入口一體適用。負向格 `test_r16_03_scan_flags_missing_cleanup_retry_from_dependency_interior` 從真實掃描入口停用 cleanup 補做；
   10. 注入時已保存的 cleanup／列冊違規，不得在報告中消失（第 16 輪，R16-01）。
      - 第 17 輪（R17-01）起，每次注入都從呼叫堆疊與 run state 收集全部已保存違規，雙注入兩次取樣取聯集；沒有報告時逐筆回報；
@@ -611,9 +642,17 @@ class RunState:
   - 不採「被打斷就再試」：第 3 次一樣可能被打斷，窗口只是往後移。
 - **排除清單**：`_SCAN_EXCLUSIONS`。
   - 只能排除違反不變式、且屬已知限制一～三的行，以內容定位，不用行號。
-  - 第 17 輪（A-22）起，每列綁定「不變式代碼、已知限制、事件前提」：`_SCAN_LIMIT_INVARIANTS` 列出每個已知限制可排除的不變式；`_SCAN_PREMISES` 列出三個可由注入當下事實驗證的前提（已核實 FAIL、報告已 rename、暫存檔殘留）。只濾掉代碼相符且前提成立的那一條違反，同格其他違反照樣 FAIL。**對應表待擁有者確認**（2026-12-06）。
-    - 編排者建議收緊後核可：已知限制二只配「報告已 rename」、已知限制三只配「暫存檔殘留」，已知限制一不得表列排除。
-    - 擁有者裁決前維持現狀；排除清單目前為空，不影響本輪結果。
+  - 第 17 輪（A-22）起，每列綁定「不變式代碼、已知限制、事件前提」，只濾掉代碼相符且前提成立的那一條違反，同格其他違反照樣 FAIL。
+  - 對應表（擁有者 2026-12-06 核准收緊版）：
+
+    | 已知限制 | 可排除的不變式（`_SCAN_LIMIT_INVARIANTS`） | 可搭配的前提（`_SCAN_LIMIT_PREMISES`） |
+    |---|---|---|
+    | 已知限制一 | 無（不開放用表豁免） | 無 |
+    | 已知限制二 | 3、6 | `report_renamed_before_injection`（報告已 rename，取第一次注入的樣本） |
+    | 已知限制三 | 5 | `tmp_residue_present`（暫存檔殘留） |
+
+    - 已知限制一：將來若要排除它的不變式 2 或 3，逐案由編排者裁決，不得以表列開放。
+    - 前提綁定到特定限制：格式核對拒絕「限制與前提不相配」的列。原有的「已核實 FAIL」前提不再綁定任何限制，已移除。
   - 目前是空的。
   - `test_r12_scan_exclusions_are_registered_and_current` 守住清單：每列須屬已知限制一～三、有理由、不重複，且仍對應到真實存在的行。
 - **執行分層**：
@@ -622,20 +661,22 @@ class RunState:
   - slow marker 正式化記在 s3.md 待辦。
   - 全量在送審前與開 PR 前的最終 HEAD 各跑一次。
 - **全量結果**：
-  - 依據：協調者在 `8e850287` 上的送審前完整驗證（2026-12-06）。三個情境行程、十個 handler 分片與四個變異行程並行，掃描牆鐘約 38 分鐘。
-  - 單注入：16214 格（K 13514、S 2700），違反 0，排除 0。各情境 K／S 格數：
-    - 全 PASS：1913／382；
-    - 單側產品 FAIL：1991／398；
-    - 比較區 safety FAIL：2007／401；
-    - 依賴拋 G：2053／410；
-    - cleanup 失敗：1898／379；
-    - 報告第 1 次寫入失敗：2290／458；
-    - 列冊與 cleanup 第一次返回違規後恢復：1362／272。
-  - 雙注入 handler：29941 格（K 先到 13876、S 先到 16065；分 10 片），K 先到、S 先到各 30 個 handler 全部涵蓋，違反 0。其中 823 格是第二個中斷落在已知限制五的行，以弱化條件判定（K 先到 412、S 先到 411），正向斷言全部成立。
+  - 依據：協調者在 `4fd0d3a3` 上的送審前完整驗證（2026-12-07）。三個情境行程、十個 handler 分片與四個變異行程並行，掃描牆鐘約 38 分鐘。
+  - 單注入：16226 格（K 13525、S 2701），違反 0，排除 0。各情境 K／S 格數：
+    - 全 PASS：1914／382；
+    - 單側產品 FAIL：1992／398；
+    - 比較區 safety FAIL：2008／401；
+    - 依賴拋 G：2054／410；
+    - cleanup 失敗：1899／379；
+    - 報告第 1 次寫入失敗：2291／458；
+    - 列冊與 cleanup 第一次返回違規後恢復：1367／273。
+  - 雙注入 handler：29957 格（K 先到 13884、S 先到 16073；分 10 片），K 先到、S 先到各 30 個 handler 全部涵蓋，違反 0。
+    - 其中 823 格的第二個中斷落在已知限制五的行，以弱化條件判定，正向斷言全部成立。
+    - 返回型 handler（`guard`、`_call_dependency`）的視窗含呼叫端延續段。
     - 分母依「入口以情境、行計；第一入口與全 PASS 入口全視窗，其餘入口各抽 2 格」；驅動迴圈的延後視窗另含全 PASS 情境的巢狀階段函式入口。
     - 各 handler 的候選數、入口數、視窗大小、實際注入數與已知限制五的格數，寫在全量輸出。
-  - 變異：125 個全部變紅；四個行程的未變異基準皆 0 失敗。
-  - 整檔 `tests/test_stage3_ab_runner.py`：1722 passed、8 skipped（全量掃描格），456 秒。
+  - 變異：140 個全部變紅；四個行程的未變異基準皆 0 失敗。
+  - 整檔 `tests/test_stage3_ab_runner.py`：1766 passed、8 skipped（全量掃描格），477 秒。
   - 歷次紅燈：
     - 掃描在 `29c4ef9e` 上找到 421 格違反（實作者報告 16.7）；
     - 雙注入在 `53c7b171` 上找到驅動迴圈 except 本體的違反（17.2）；
@@ -662,6 +703,37 @@ class RunState:
     - `run_ab` 正常返回；
     - 有報告卻看不到中斷紀錄；
     - 重拋的不是注入的第二個物件。
+  - 第 20 輪起（s3.md 第 19 輪）：
+    - 有 High，或有產品行為錯誤的 Medium（報告內容錯、PASS 誤判、該有的報告或事件遺失或重複、instance 未收尾），照修再審；
+    - 只剩掃描器或守門完整性類的 Medium，而審查者拿不出「現行差分選集與全量掃描都抓不到的產品變異」時，不再開修正輪。這類 finding 記進 s3.md 的 ledger，在 T6-2「K／S 延後送達」評估時一併處理，T6-1 進 PR 準備。
+
+**重入路徑稽核（第 19 輪，R19-01；封閉稽核）：**
+
+- 背景：重入路徑上重複提交事件已出現三次：列冊觀察事件、收尾段 cleanup／release／tree，以及第 19 輪的 `record_inventory`。依擁有者「同一條規則的另一條路徑出現就停止點修」，改做封閉稽核與原則性修正。
+- 重入路徑：
+  - ① 共同出口重新進入，最多兩次；
+  - ② guard 接住中斷後返回，呼叫端繼續或重做，含 `retry_if` 重試；
+  - ③ 報告重試，即第 2 次嘗試；
+  - ④ 依賴返回語意的補做：列冊、結束時間、finish_owned 各段重做一次、collect_findings 兩次嘗試。
+- 範圍：`ab_runner.py` 全部提交原語（`_emit_*`、`journal.emit`、`abort`、登記與補登）與 `notes` 寫入的呼叫點，以 AST 列出，共 155 個，逐點分類：
+
+  | 類 | 判斷方式 | 點數 |
+  |---|---|---|
+  | A | journal 唯一提交點，含 registered_sources、`_journal_count` | 15 |
+  | B | 已保存值或旗標，例如已進入旗標、`phase`、attempts | 11 |
+  | G | journal 狀態推導：`seal_incomplete_rounds` 在任何非一般例外入冊後必已 `stop_run`，重做直接返回 | 1 |
+  | D | 第 19 輪新增 journal 判斷（`_event_committed`：point、kind、attempt、cause_seq）：`record_inventory` 的 value 事件與兩處 derived 事件、`record_inventory_incomplete` 的 derived 事件 | 4 |
+  | E | 只重複追加 note，報告端 `_unique` 去重，不改 | 14 |
+  | F | 以 attempt 或例外物件為鍵，每次嘗試或每個例外各一筆，是設計如此 | 42 |
+  | C | 不在重入路徑上：`secure_output`、`main_flow`、`_compare_round`、`_run_side` 本體等 | 63 |
+  | P | 提交原語本身 | 5 |
+
+- 結論：沒有判斷、而重做會重複提交事件的點只有 D 類 4 個，修前都會重複，已改成由 journal 推導（R12-01 的原則）。沒有中斷時，journal 中必沒有同一鍵的事件，行為不變。
+- 驗證：
+  - D 類每點都有直接測試：`test_r19_01_*`，含 K→S、S→K、多次中斷與全 PASS 對照；
+  - D 類每點都有還原修正的變異：`r19-01-inventory-*`，皆紅；
+  - A、B、G、F 類沿用既有格：`test_r15_redo_*`、`test_r16_*`、`test_r17_a17_*` 的收尾段重入、`test_r18_03_*` 的共同出口重入、`multi_event_cells`。
+- 新增提交點或重入路徑時，必須補進本表並歸類。
 
 **例外處理稽核表（2026-12-03 第 12 輪收斂措施，守 R12-02 這一類）：**
 
