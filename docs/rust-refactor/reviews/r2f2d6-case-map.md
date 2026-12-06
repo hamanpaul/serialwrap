@@ -1,6 +1,6 @@
 # r2f2d6 情況表對照（h4 全部節點已交付；最終驗收與 L1 登記見末節 h4d3）
 
-**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（進度與實測狀態見各列），列 004、123、124、144 歸 h4c。列 169 的批次 hook 自 h4c6b 起在靜置未滿分支先做一次純分類（只在 test-fakes hook 安裝時執行，不寫 evidence、不觸發 decision／evaluated hook），於「該批分類完成、尚未提交」時發出，三子例逐批斷言已分類出候選且仍 running；Q override 為 55,555,555 ns。
+**範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（均已交付；各列「紅綠」欄記錄修前紅燈，最終綠燈見末節 h4d3），列 004、123、124、144 已由 h4c 完成。列 169 的批次 hook 自 h4c6b 起在靜置未滿分支先做一次純分類（只在 test-fakes hook 安裝時執行，不寫 evidence、不觸發 decision／evaluated hook），於「該批分類完成、尚未提交」時發出，三子例逐批斷言已分類出候選且仍 running；Q override 為 55,555,555 ns。
 
 符號：`P="root@t:/# "`；`L1="[   12.3] eth0: link up"`；`L2="[   12.4] eth1: link down"`；`RI=(?m)^root@t:.*# `；`RS=.*[$#] $`；`RT=(?m)[>#]\s*$`。`e="printf X\r\n"`；`x="X\r\n"`；`n="\r\n"`。各列模式為 line、無 human、無 trim；命令 TX／echo 分別為 `printf X\n`／`printf X\r\n`，原始刺激為 `echo hi\n`／`echo hi\r\n`。本表的終態是設計預期；列測試不需逐列 Q 時間資格；由 h4b／h4c 驗證。
 
@@ -75,25 +75,25 @@
 
 ## h4c 既有列與 h4a 列 169
 
-### 逐子例與預定交付項目
+### 逐子例與交付項目（均已交付）
 
-| 列／子例 | 刺激與前提 | 預定／既有 nodeid | 精確預期與證據狀態 |
+| 列／子例 | 刺激與前提 | nodeid（原預定／既有） | 精確預期與證據狀態 |
 |---|---|---|---|
 | 004.01 | RP=`root@prplOS`、E=∅、line、無 human；TX=`printf X\n`，RX=`printf X\r\nX\r\nroot@prplOS:/# \r\n` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_004_h4_closed_prefix_no_rescue` | Q 後 done、stdout=`X\nroot@prplOS:/# `、partial=true、error_code=null、recovery_action=null、E=∅→∅、零救援、READY；`r4-sw-core.log` 修前紅（stdout 多出 `\n^C`），產品 Q＝55,555,555 ns，Q−1 ns 為 running、Q 後採用，定向通過 `h4c5-logs/r2-row004.log`；`h4a3-logs/sw-core-r2.log`：修前紅（FAIL，後續斷言未必執行） |
 | 123.01 | RI、E=P、line；TX=`printf X\n`；一次 RX=`e+P+n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_123` | Q 後 done、stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；產品 Q 配對通過：`h4c5-logs/focused-bc22_daily_row_123.log`；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
 | 124.01 | RI、E=P、line；RX1=`e+P`，待採用後 RX2=`n+MORE+n+P` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_124` | RX1 通過 Q 並已採用後 done、stdout=`""`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；RX2 不回填、WAL 保留；產品 Q 採用後續印配對通過：`h4c5-logs/focused-bc22_daily_row_124.log`；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
-| 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；產品 Q−1 續印、第二批 Q 採用：`h4c5-logs/focused-bc22_daily_row_124.log`；新節點尚未登記 L1 |
+| 124.02 | 同 124.01，但 RX2 在 RX1 的 Q 前到達 | `cargo:sw-core::command_exec::bc22_daily_row_124_before_quiet` | 第二批後 Q 才 done；stdout=P＋`\nMORE`、partial=false、error_code=null、recovery_action=null、E=P→P、零救援、READY；產品 Q−1 續印、第二批 Q 採用：`h4c5-logs/focused-bc22_daily_row_124.log`；新節點已於 h4d3 登記 L1（三個 Linux 集合） |
 | 144.01 | regex=`(?m)^(?:root@t:/# 丨looks# )`（表中 `丨` 表示 regex 交替符）、E=P；TX=`printf BC22_DAILY_STALE_RX\n`，先 RX=`\r\nlooks# `，再於採用前 RX=`more` | **h4c** `cargo:sw-core::command_exec::bc22_daily_row_144` | 首批 Q 後判定、RX2 使舊判定 stale 並重設 Q；期限時 error、stdout=`looks# more`、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY；產品 Q 重設配對通過：`h4c5-logs/focused-bc22_daily_row_144.log`；`h4a3-logs/sw-core-r2.log`：修前綠（regression） |
 | 169.01 | RI、E=P；第一批 `e+x+L1+n+P+L2+n`；50、100、150 ms 分別加入 L1、L2、L1 完整行；150 ms 在 deadline 當下注入後才結算；每批 hook 於該批純分類完成、尚未提交時發出，斷言 classified=true（已有候選）且 status=running；150 ms deadline 結算 | `cargo:sw-core::command_exec::bc22_daily_row_169_ri` | deadline error、stdout=`X\n`＋L1＋`\n`＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=P→P、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行）；h4c6b 分類後 hook：`h4c6b-logs/c-row169-green.log` |
 | 169.02 | 同 169.01，RS、E=P | `cargo:sw-core::command_exec::bc22_daily_row_169_rs` | 同 169.01（含 h4c6b 分類後 hook）；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行） |
 | 169.03 | 同 169.01，RT、E=∅ | `cargo:sw-core::command_exec::bc22_daily_row_169_rt` | deadline error、stdout=`X\n`＋L1＋`\n`＋P＋L2＋`\n`＋L1＋`\n`＋L2＋`\n`＋L1、partial=true、PROMPT_TIMEOUT、NONE、E=∅→∅、零救援、READY ；`h4b-logs/row-169.log`：deadline 當下注入後修前紅（FAIL，後續斷言未必執行）；h4c6b 分類後 hook：`h4c6b-logs/c-row169-green.log` |
 
 
-## h4b 預定子例
+## h4b 子例（原預定，均已交付）
 
-依設計第 3.6、3.7 節，以下為預定名稱及原表向量；各列以實測結果註記，未完成者仍標 h4b。設計稿中固定時間記法已按擁有者裁決改讀為 Q；50 ms 等獨立刺激間隔維持原值。205-RT 是同節點內預定子例。
+依設計第 3.6、3.7 節，以下為原表向量與測試名稱；「紅綠」欄記錄修前紅燈或既有綠（regression），h4b／h4c 後續已將全部節點轉綠，最終綠燈見末節 h4d3。設計稿中固定時間記法已按擁有者裁決改讀為 Q；50 ms 等獨立刺激間隔維持原值。205-RT 是同節點內預定子例。
 
-| 列／子例 | 設計刺激／事件 | 設計精確預期與時間 | 預定完整 nodeid | 紅綠 |
+| 列／子例 | 設計刺激／事件 | 設計精確預期與時間 | 完整 nodeid | 紅綠 |
 |---|---|---|---|---|
 | 188.01 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 177 | D(`"X"`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
 | 188.02 | RI／RS；E=P；**有可證明的自身完整 echo**，RX同177或180，各一子例；human job 持續在途、raw_half_line=false，guard 保持至判定／timeout reservation；本子例=RI／RX 同 180 | D(`"X\n"+L1`)、partial=false，E=P；Q，零救援 | `cargo:sw-core::command_exec::bc22_daily_row_188` | 修前綠：`h4b-logs/daily-188-189.log` |
@@ -207,6 +207,8 @@
 
 ### h4c6 第 2 輪：未交付證據的具體位置
 
+（h4c6 第 2 輪當時的狀態；下表缺口已由 h4c6b、h4c6c 補齊，見其後各節，保留作歷史對照。）
+
 | 項目 | 目前證據與具體缺口 | 尚未完成原因 |
 |---|---|---|
 | generation／revision／epoch／profile／human／發布狀態／期限 | **h4c6b 已交付**，見下方「h4c6b：採用前重驗逐欄與發布在途」。 | — |
@@ -217,6 +219,8 @@
 本輪以已明確重新編譯的 binary 執行 `h4c6-logs/r2-rebuilt-4x3-{1..3}-{1..4}.log`：列 216 為 12／12 通過；全部 binary 仍失敗，不能作為整體 4×3 通過或發布在途重驗的證據。前輪測試檔雜湊雖與提交一致，但其 log 未記錄 binary 重編譯，故不單靠前輪結果判斷。
 
 #### 採用前重驗：逐欄證據邊界
+
+（h4c6b 前的靜態定位，已由下方「h4c6b：採用前重驗逐欄與發布在途」的逐欄紅綠與停用矩陣取代，保留作歷史對照。）
 
 下列均為靜態定位，沒有宣稱逐欄紅綠測試或完整正確性：
 
@@ -231,6 +235,8 @@
 | 期限 | 採用鎖內再次讀取 clock 並與 deadline 比較。 | 既有邊界測試不等於決策後、採用前期限單獨到達的完整回歸。 |
 
 #### §5.3 接線：逐項證據邊界
+
+（h4c6c 前的缺口登記，已由下方「h4c6c」一節的 12 個 Service／RPC 節點補齊，保留作歷史對照。）
 
 | 要求 | 目前缺口與未完成原因 |
 |---|---|
@@ -375,7 +381,7 @@
 | 文件敘述 | 實作位置 | 測試 |
 |---|---|---|
 | Q 公式、對照值（115200／38400／9600＝55,555,555／66,666,666／116,666,666 ns）、鮑率 0＝50 ms、7E2＠9600＝123,333,333 ns、飽和 | `crates/sw-core/src/line_quiet.rs`：`quiet_ns`、`quiet_ns_for_uart` | `cargo:sw-core::sw_core::line_quiet::tests::bc22_line_quiet_formula` |
-| Q 在每個連線世代建立命令執行器時依當時 UART profile 計算一次並沿用 | `op_runner.rs`：`OpRunner::spawn` 取 `ctx.profile.template.uart` 計算；`session_manager.rs`：`start_op` 於每個 epoch 第一次 op 建立 runner | 無專屬測試（見 SPEC-GAP 1）；兩鮑率產品值由 `bc22_quiet_{115200,9600}_*`、`bc22_rpc_quiet_submit_publish_get_*` 驗證 |
+| Q 在每個連線世代建立命令執行器時依當時 UART profile 計算一次並沿用；換 profile 與重新 attach 都經新世代重算 | `op_runner.rs`：`OpRunner::spawn` 取 `ctx.profile.template.uart` 計算；`session_manager.rs`：`start_op` 於每個 epoch 第一次 op 建立 runner、`Effect::BeginDrain` 移除；`session_core.rs`：`SetProfile` 於有 `conn_epoch`／排空／開埠中回 `SESSION_RECOVERING`，故 profile 只在無連線世代時套用 | 無「換 profile／重新 attach 後 Q 重算」的專屬測試（讀碼結論，列為測試缺口，見回報 SPEC-GAPS）；兩鮑率產品值由 `bc22_quiet_{115200,9600}_*`、`bc22_rpc_quiet_submit_publish_get_*` 驗證 |
 | 起算點＝TX 送完或最後一次非空 raw RX／發布（取較晚者）；Q−1 ns 仍 running、Q 採用；新 RX 重置 | `op_runner.rs`：`line_quiet=(mode=="line"&&Q≠0)` 帶 `tx_settled_at`；`uart_bridge.rs`：`wait_for_command_snapshot_until_from`、`record_rx_activity` | 列 196～199、`bc22_quiet_{115200,9600}_{q_minus_one_running,q_commit,rx_resets_q,deadline_equals_q}` |
 | 適用範圍與排除清單 | `op_runner.rs`：`echo_evaluator`（一般 agent、非 passthrough、無 `completion_regex`、非 reboot）內且 `mode=="line"` 才帶 `line_quiet` | ActorRig：`bc22_h4_excluded_{login,self_test,recover,file_transfer,passthrough,interactive,reboot}_does_not_wait_for_q`、列 211、212；Service／RPC：`bc22_rpc_excluded_{paths,reboot,passthrough}_does_not_wait_for_q` |
 | 期限優先、未滿 Q 有合格候選回 U（`PROMPT_TIMEOUT`／`partial=true`／`NONE`／零救援／READY） | `op_runner.rs` 期限分支：`DeadlineClassified`、`CommandPromptDecisionCommit{kind: Deadline}` | 列 213、214、220、222（silence cutoff）、223、224；`bc22_quiet_*_deadline_equals_q` |
@@ -399,7 +405,7 @@
 3. 稽核表：`target/r2f2/h4d3-logs/audit.log`（`h2-audit-gen.py`：435 子例＋h4 列 196～224 共 35 子例，待核對 0、同源比較 0、exit 0）。
 4. **最終 gate（單份、一次一個行程，皆在 HEAD `ac9e5f39`，log 開頭記命令／HEAD／tree／環境／來源 sha256）**：
    - `cargo test -p sw-core --features test-fakes --no-fail-fast`：**2464 passed、0 failed、1 ignored**（`sw-core-full.log`）；本案例表引用的 122 個 `command_exec` nodeid 全數 `ok`。
-   - `cargo test -p sw-daemon --features test-fakes --no-fail-fast -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon`（排除兩個會查正式 `serialwrap.service` 的 handoff 節點）：**616 passed、0 failed、8 ignored**（`sw-daemon-safe.log`）。同一命令的第一次執行有 1 個表外失敗 `login_retention_rpc::bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner`（「在途 TX 應是實際 ready nonce probe：[]」，`sw-daemon-safe-run1-1fail.log`）；該測試檔本分支未修改，同一 binary 單一行程序列連跑 20 次（整個 binary，`login-retention-bin-loop20.log`）與該節點單獨序列連跑 20 次（`login-retention-loop20.log`）皆 0 失敗，之後整套重跑 0 失敗，記為負載下的間歇、非本項回歸（本項未改任何 Rust 碼）。
+   - `cargo test -p sw-daemon --features test-fakes --no-fail-fast -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon`（排除兩個會查正式 `serialwrap.service` 的 handoff 節點）：**616 passed、0 failed、8 ignored**（`sw-daemon-safe.log`）。同一命令的第一次執行有 1 個表外失敗 `login_retention_rpc::bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner`（「在途 TX 應是實際 ready nonce probe：[]」，`sw-daemon-safe-run1-1fail.log`）；該測試檔本分支未修改，但它使用的 `crates/sw-daemon/tests/support/service_rig.rs` 在本包（h4c6c、h4t）改過，故不能僅憑「檔案未改」排除；同一 binary 單一行程序列連跑 20 次（整個 binary，`login-retention-bin-loop20.log`）與該節點單獨序列連跑 20 次（`login-retention-loop20.log`）皆 0 失敗，之後整套重跑 0 失敗，本項未改任何 Rust 碼，起點（`ac9e5f39`）即含此間歇；記為負載下的間歇，是否為 rc.2 回歸待編排者以起點與 rc.1 基準同條件對照（比照 `sticky_retarget_*` 等既有觀察節點）。
    - `cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu`：exit 0（`windows-gnu-check.log`）。
    - `cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn`、`-p sw-daemon`：exit 0；`line_quiet.rs`、`bc22_line_quiet_rpc.rs` 無警告（其餘警告為既有；`clippy-sw-core.log`、`clippy-sw-daemon.log`）。
    - `python3 -m tools.contracts check`、`regen_lock.py --check`、`scripts/rust/gen_error_codes.py --check`、`scripts/rust/check_cfg_boundary.py`：皆 exit 0（`gate-*.log`）。
