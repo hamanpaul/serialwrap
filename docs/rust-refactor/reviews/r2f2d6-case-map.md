@@ -389,7 +389,7 @@
 
 ### 最終驗收證據（全部在 HEAD `ac9e5f39`、tree `98304d99c6ff3475bdd2d7153245639c28011c2d`）
 
-1. **L1 登記前置（編排者親自執行，裁決第 23 點；本項不重跑）**：`/home/paul_chen/b-log/rust-refactor/exec/v051/r2f2/final-4x3-ac9e5f39/`（`header.txt` 記 HEAD／tree／dirty=0）。本項以 log 重新統計：
+1. **L1 登記前置（編排者親自執行，裁決第 23 點；本項不重跑）**：編排者證據目錄 `b-log/rust-refactor/exec/v051/r2f2/final-4x3-ac9e5f39/`（位於擁有者主機 `b-log`，不隨 repo 發布；`header.txt` 記 HEAD／tree／dirty=0）。本項以 log 重新統計：
    - `command_exec`（562 tests／份）同時 4 份×3 輪＝12 份：0 失敗（6,744 次通過）；
    - `bc22_line_quiet_rpc`（12 tests／份）4 份×3 輪＝12 份：0 失敗（144 次通過）；追加 4×12＝48 份：0 失敗（576 次通過）；
    - sw-core lib 單元測試（含 `line_quiet::tests::bc22_line_quiet_formula`）`cmp-base-35d276bd/headlib-sw_core-r*-c*.log` 12 份：0 失敗（480 次通過）；
