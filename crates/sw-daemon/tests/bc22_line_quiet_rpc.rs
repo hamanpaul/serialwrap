@@ -772,6 +772,79 @@ fn bc22_rpc_registry_canceled_before_fence_revoked_writes_no_decision() {
     );
 }
 
+/// H9-17（停止序前段，不是中止）：daemon 停止序步驟 1a 的 `begin_shutdown` 只凍結 fence 並沖刷尚未啟動的命令，
+/// 「不終止目前前景工作」；真正中止前景命令的是之後的 phase1 排空（把 `active_epoch` 設為 `None`）。
+/// 兩者之間越過 Q 的命令照常以 `done` 結案，必須寫恰 1 筆 `completed` 決策記號並學到新 evidence——
+/// 凍結本身不得被當成「命令已中止」（h4c9 第一輪把 `frozen` 併入中止判斷，讓這個窗口的正常完成漏寫記號）。
+#[test]
+fn bc22_rpc_shutdown_gate_window_past_q_still_commits_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+
+    rig.mgr.begin_shutdown();
+    assert_eq!(rig.clock.mono_ns(), at, "Q 尚未到");
+    assert_no_event(&events, "begin_shutdown");
+    assert_running(&rig, &id, "begin_shutdown 之後、Q 之前：目前前景工作不被終止");
+
+    let returned = op_returned_barrier(&rx);
+    Cross::Q.advance(&rig);
+    wait_op_returned(&returned, "停止序前段越過 Q");
+    wait_status(&rig, &id, "done");
+    assert_record(&rig, &id, ("done", "/new", false, None, None), "停止序前段越過 Q");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "停止序前段不是中止：決策記號恰 1 筆 {decisions:?}");
+    let meta = &decisions[0].1;
+    assert_eq!(meta.get("decision_kind"), Some(&PyValue::from("completed")), "{meta:?}");
+    assert_eq!(meta.get("partial"), Some(&PyValue::Bool(false)), "{meta:?}");
+    assert_eq!(int_of(meta, "decision_mono_ns"), (at + Q_115200) as i64);
+    assert_eq!(
+        rx.prompt_evidence_literal_for_test().as_deref(),
+        Some(NEW_PROMPT),
+        "停止序前段不是中止：evidence 已學到"
+    );
+
+    // 收尾：之後的 phase1 排空不得再改這筆已結案命令的紀錄或補寫記號。
+    let drained = rig.mgr.shutdown(SAFETY);
+    assert_eq!(drained, vec![("t:COM0".to_string(), true)]);
+    rig.settle();
+    assert_record(&rig, &id, ("done", "/new", false, None, None), "phase1 排空之後");
+    assert_eq!(metas_of_event(&rig, &id, "command_prompt_decision").len(), 1);
+}
+
+/// H9-18：同 H9-17，但時鐘一次越過期限——停止序前段不是中止，期限出口照常寫恰 1 筆 `deadline` 決策記號，
+/// 命令以 `PROMPT_TIMEOUT`／`partial=true` 結案，期限路徑不學 evidence。
+#[test]
+fn bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision() {
+    let (rig, events) = product_rig("");
+    let rx = current_rx(&rig);
+    let evidence_before = rx.prompt_evidence_literal_for_test();
+    let (id, at, _) = arm_drifted_candidate(&rig, &events, &rx);
+
+    rig.mgr.begin_shutdown();
+    assert_eq!(rig.clock.mono_ns(), at, "Q 尚未到");
+    assert_running(&rig, &id, "begin_shutdown 之後、期限之前：目前前景工作不被終止");
+
+    let returned = op_returned_barrier(&rx);
+    Cross::Deadline.advance(&rig);
+    wait_op_returned(&returned, "停止序前段越過期限");
+    wait_status(&rig, &id, "error");
+    let record = get(&rig, &id);
+    assert_eq!(text(&record, "error_code"), PyValue::from("PROMPT_TIMEOUT"), "{record:?}");
+    assert_eq!(text(&record, "partial"), PyValue::Bool(true), "{record:?}");
+
+    let decisions = metas_of_event(&rig, &id, "command_prompt_decision");
+    assert_eq!(decisions.len(), 1, "停止序前段不是中止：期限記號恰 1 筆 {decisions:?}");
+    assert_eq!(decisions[0].1.get("decision_kind"), Some(&PyValue::from("deadline")));
+    assert_eq!(rx.prompt_evidence_literal_for_test(), evidence_before, "期限路徑不學 evidence");
+
+    let drained = rig.mgr.shutdown(SAFETY);
+    assert_eq!(drained, vec![("t:COM0".to_string(), true)]);
+    rig.settle();
+    assert_eq!(metas_of_event(&rig, &id, "command_prompt_decision").len(), 1);
+}
+
 /// 對照（正常完成不變）：同一候選、未中止，越過 Q 寫恰 1 筆 `completed` 決策記號並學到新 evidence。
 #[test]
 fn bc22_rpc_not_aborted_past_q_commits_decision_and_learns_evidence() {
