@@ -424,6 +424,7 @@
 5. **R5**：中止與採用的先後以「採用重驗的線性化點」為準：中止先到（fence 已撤銷、epoch 已失效、或命令紀錄已非執行中）→ 無 META、無 evidence；判定已採用之後才中止 → 照既有行為，META 與 evidence 保留，終態為中止終態，不新增規則。
 6. **R6**：Q 在每個連線世代建立命令執行器時計算一次；經裝置移除、`session.pin` 換 profile、裝置插回重新 attach 後，下一筆命令的 `Armed.due` 使用新鮑率的 Q。
 7. **R7**：`file.push`／`file.pull` 經真 Service／RPC 在產品 Q 下不等 Q（時鐘凍結下仍回覆成功，且沒有靜置事件）。
+8. **R8**（第 2 輪，審查 V051-a36e623-1）：單純的停機凍結（`frozen`，停止序步驟 1a 的 `begin_shutdown`；只凍結 fence、沖刷尚未啟動的命令，不終止目前前景工作）**不是中止**：凍結之後、排空之前越過 Q 或期限的命令，照 R4 結案——越過 Q 寫恰 1 筆 `completed` 並學新 evidence；越過期限寫恰 1 筆 `deadline`、不學 evidence。真正的中止由排空（phase1／drain）把 `active_epoch` 設為 `None`，在設 `frozen` 的同一個 fence 臨界區生效，所以仍由 R1～R3 涵蓋。
 
 ### 情況表（維度：中止種類 × 越過的時機 × 先後順序）
 
@@ -447,6 +448,8 @@
 | H9-14 | detach／release 之後的下一筆命令 | 重新 attach 後 | 走完整 Q 週期（既有 `second_command_completes_after_q`），舊命令紀錄不變 | 沿用既有測試，不重複 |
 | H9-15 | profile 換鮑率重新 attach | 裝置移除→pin→插回 | 舊世代 `Armed.due`＝`at`＋55,555,555；新世代 `Armed.due`＝`at`＋116,666,666；`session.list` 的 profile 由 `t` 變 `slow` | |
 | H9-16 | 檔案傳輸 | `file.push`、`file.pull` 於產品 Q | 兩個 RPC 於時鐘 0 ns 回 `ok=true`、DUT 檔案內容與回拉內容＝原資料；COM0 無靜置事件；對照 `command.submit` 的 line 命令收到 `Armed`（`due`＝`at`＋Q） | |
+| H9-17 | 停機凍結（`begin_shutdown`，不是中止） | 凍結之後、排空之前；越過 Q | `command.get`＝`done`／`/new`／`partial=false`；META 恰 1 筆 `decision_kind=completed`、`partial=false`、`decision_mono_ns`＝`Armed.at`＋Q；evidence＝`root@t:/new# `；之後 `shutdown` 排空不改紀錄、不補寫記號 | |
+| H9-18 | 停機凍結（`begin_shutdown`，不是中止） | 凍結之後、排空之前；越過期限 | `command.get`＝`error`／`PROMPT_TIMEOUT`／`partial=true`；META 恰 1 筆 `decision_kind=deadline`；evidence 不變；之後 `shutdown` 排空不補寫記號 | |
 | — | human 輸入 | 靜置期間 | 不是中止（命令不受影響） | 既有 `bc22_rpc_control_human_input_during_quiet` 已覆蓋，不屬本項 |
 | — | 中止之後、Q 之前的決策記號 | 中止當下 | META＝0 筆 | 由 H9-01～08 在「中止之後、Q 之前」同樣斷言，不另列 |
 
@@ -470,6 +473,8 @@
 | H9-14 | 既有 `bc22_rpc_control_{detach,release}_during_quiet` | 沿用，未改 |
 | H9-15 | `bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile` | 舊世代 `due==at+55555555`；新世代 `due==at+116666666`；profile 由 `"t"` 變 `"slow"`；兩筆命令終態 `("done","X"/"Z",false,None,None)` |
 | H9-16 | `bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet`（`file_transfer_rpc.rs`） | push／pull `ok=true`、`bytes=700`、`chunks=2`、DUT 檔案＝原資料、回拉檔案＝原資料、時鐘＝0 ns、`events.try_recv()＝None`；對照命令 `due==at+55555555` |
+| H9-17 | `bc22_rpc_shutdown_gate_window_past_q_still_commits_decision` | begin_shutdown 後 record＝`("running","",false,None,None)`；越過 Q 後 record＝`("done","/new",false,None,None)`；decisions＝1、`decision_kind="completed"`、`partial=false`、`decision_mono_ns=at+55555555`；evidence＝`Some("root@t:/new# ")`；`shutdown` 後 record 不變、decisions 仍為 1 |
+| H9-18 | `bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision` | 越過期限後 `error_code="PROMPT_TIMEOUT"`、`partial=true`；decisions＝1、`decision_kind="deadline"`；evidence 不變；`shutdown` 後 decisions 仍為 1 |
 
 ### 修前紅燈
 
@@ -501,7 +506,7 @@
 
 ### 修後綠燈
 
-產品修正 commit `9e2c02ac`（各 log 標頭記錄當次 HEAD 與 tree；其後只有文件、coverage_map 與 L1 鎖檔變更，產品檔 sha256 不變）：以既有的撤銷訊號（`Fence.cancelled`、`active_epoch=None`、`frozen`）加上命令紀錄是否已為終態，作為採用重驗的第八欄；中止的命令仍於原時間點（Q 或期限）返回，前景槽釋放時機不變，但不寫決策記號、不學 evidence、不觸發採用／比對 hook。修後 `crates/sw-core/src/op_runner.rs` sha256＝`b2abe866edc2cc2627292ab6dadb0201341119c42c09e535f96b2eadd50b8040`、`uart_bridge.rs`＝`e6968b1bedd97ad016112b294d555539e12c12a324802f148441034374450316`、`arbiter.rs`＝`42c2107ada331330dc52731c974f565ede0cd6eaae5bb3c271226693bc49af04`、`tx_writer.rs`＝`32f9ec498d3fabc9997601c4646a0754d4109b895119a088c1c26f8fbb7d1bb2`。
+產品修正 commit `9e2c02ac`（各 log 標頭記錄當次 HEAD 與 tree；其後只有文件、coverage_map 與 L1 鎖檔變更，產品檔 sha256 不變）：以既有的撤銷訊號（`Fence.cancelled`、`active_epoch` 失效；第 2 輪起不含 `frozen`，見末段「第 2 輪」）加上命令紀錄是否已為終態，作為採用重驗的第八欄；中止的命令仍於原時間點（Q 或期限）返回，前景槽釋放時機不變，但不寫決策記號、不學 evidence、不觸發採用／比對 hook。修後 `crates/sw-core/src/op_runner.rs` sha256＝`b2abe866edc2cc2627292ab6dadb0201341119c42c09e535f96b2eadd50b8040`、`uart_bridge.rs`＝`e6968b1bedd97ad016112b294d555539e12c12a324802f148441034374450316`、`arbiter.rs`＝`42c2107ada331330dc52731c974f565ede0cd6eaae5bb3c271226693bc49af04`、`tx_writer.rs`＝`32f9ec498d3fabc9997601c4646a0754d4109b895119a088c1c26f8fbb7d1bb2`。
 
 | 驗收 | 命令（皆單一行程） | 結果 | log（`target/r2f2/h4c9-logs/`） |
 |---|---|---|---|
@@ -516,3 +521,44 @@
 | pytest（lock／case freeze／slice24／契約文件） | 單一行程，20 個檔，`tests/test_slice21_case_freeze.py`、`tests/test_slice24_cases.py` 整檔；collect-only 確認未收到 s24 systemd 黑箱 | 642 passed、1 xfailed、0 failed（xfail 為 `tests/test_rust_readme_trust_scope.py::test_no_same_user_isolation_claim_in_docs_and_help`，既有的 strict xfail〔P3-T18 紅燈，待擁有者裁決〕；h4d3 同組檔案亦為 1 xfailed） | `green-pytest-gates.log`、`pytest-files.txt` |
 
 L1 登記：14 個新節點（`bc22_line_quiet_rpc` 13＋`file_transfer_rpc` 1）以 `regen_lock.py --l1-add-only --platform linux` 登記到 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`，各新增 14 筆、核准移除 0 筆；Windows 集合不登記，待發布前以原生 Windows 收集補齊。
+
+### 第 2 輪：審查 V051-a36e623-1（停機凍結不算中止；規則 R8、情況表 H9-17／H9-18）
+
+**缺陷**：第 1 輪的 `Fence::op_revoked` 含 `st.frozen`。daemon 停止序步驟 1a 的 `begin_shutdown`（`freeze_for_shutdown_settling`）只凍結 fence、沖刷尚未啟動的命令，`ShutdownGate` 不終止目前前景工作；真正中止前景命令的是之後的 phase1／drain（`session_core.rs` 各 drain 路徑在設 `frozen` 的同一個 fence 臨界區把 `active_epoch` 設為 `None`）。凍結之後、排空之前越過 Q 或期限的命令會正常結案（`done`／`PROMPT_TIMEOUT`），卻因 `frozen` 被誤判為已中止而漏寫決策記號、漏學 evidence，與 `docs/command-completion.md`「WAL 查證」節的敘述相矛盾。第 1 輪的情況表把 stop 當成不可分的單一事件，漏了這個維度（H9-07／08 與 `bc22_rpc_control_stop_during_quiet` 都在同一次呼叫內完成 begin_shutdown 與 phase1，從未在兩者之間越過 Q）。
+
+**修前紅燈**：log `target/r2f2/h4c9-logs/r2-red-bc22_line_quiet_rpc.log`（本機證據，不入版控），標頭記錄 HEAD `a36e623ebd6bab832213a407ba87bbcd5f697179`、tree `47c7a71c4b47c2ba437b647b057005d75f0152d5`、工作樹只有測試檔有未提交變更（產品碼＝HEAD）、環境變數與下列 sha256。命令（單一行程）：`cargo test -p sw-daemon --features test-fakes --test bc22_line_quiet_rpc -- bc22_rpc_shutdown_gate_window bc22_rpc_abort_stop`；結果 `2 passed; 2 failed`。
+
+| 檔案 | sha256（修前） |
+|---|---|
+| `crates/sw-core/src/tx_writer.rs` | `32f9ec498d3fabc9997601c4646a0754d4109b895119a088c1c26f8fbb7d1bb2` |
+| `crates/sw-core/src/op_runner.rs` | `b2abe866edc2cc2627292ab6dadb0201341119c42c09e535f96b2eadd50b8040` |
+| `crates/sw-core/src/uart_bridge.rs` | `e6968b1bedd97ad016112b294d555539e12c12a324802f148441034374450316` |
+| `crates/sw-daemon/tests/bc22_line_quiet_rpc.rs` | `6bc72921851c765299af44d5e8b5cc6e27007e73ab3d3c1b3b97b97542cca04a` |
+
+| 列 | 修前結果 | 紅燈內容 | 標記 |
+|---|---|---|---|
+| H9-17 | 紅 | `assertion left == right failed: 停止序前段不是中止：決策記號恰 1 筆 []`（left 0、right 1）：命令 `done`、`stdout=/new` 正確，但決策記號 0 筆 | 修前即有缺陷 |
+| H9-18 | 紅 | `assertion left == right failed: 停止序前段不是中止：期限記號恰 1 筆 []`（left 0、right 1）：命令 `PROMPT_TIMEOUT`／`partial=true` 正確，但期限記號 0 筆 | 修前即有缺陷 |
+| H9-07、H9-08（stop 排空之後越過 Q／期限） | 綠 | — | regression（修前即綠；修後仍須綠，證明拿掉 `frozen` 後排空路徑仍由 `active_epoch` 失效判定） |
+
+**修法**：`Fence::op_revoked` 拿掉 `st.frozen`，只認 `active_epoch != Some(epoch)` 與 `cancelled.contains(&op)`；同步更新 `op_revoked`、`command_op_aborted` 與 `OpAuthority::Revoked` 的註解，以及 `docs/command-completion.md`、changelog fragment、BC-22 條文（catalog revision 56→57、BC-22 `approved_at_revision` 同步）。檢查過所有設 `frozen` 的位置：`session_core.rs` 的 drain／phase1／release 各路徑與 `login_fsm.rs` 都在同一臨界區同時把 `active_epoch` 設為 `None`；只有停止序步驟 1a 的 `freeze_for_shutdown`／`freeze_for_shutdown_settling`／`force_shutdown_freeze` 單獨設 `frozen`，那正是不該算中止的窗口。
+
+**交錯語意（與既有 cancel 一致，不新增規則）**：中止先到（`active_epoch` 已失效、op 已撤銷或命令紀錄已終結）→ 無 META、不學 evidence；判定已採用並寫出 META 之後才中止 → 記號保留、終態為中止終態（H9-11）；停止序只凍結、尚未排空 → 不是中止（H9-17／18）。
+
+**修後綠燈**（log 標頭記錄當次 HEAD、tree、工作樹與 sha256；測試 commit `15774556`、修正 commit `8d472472`，其後 commit 只有文件、coverage_map 與 L1 鎖檔，產品檔 sha256 不變）：修後 `tx_writer.rs`＝`321197a219fc2d97209b9c7727f2633f12426b82da937deacf4e57e12bcdf40b`、`op_runner.rs`＝`6f0a062b041eaaf01fb9b53de25a3324e069e38e3878c07cc228ea3e3bdb1f31`、`uart_bridge.rs`＝`7025e30eda638bb68cc3dbe3ff14f2b4f148376fb4c2c0c1500e8f9da4410f29`；測試檔 sha256 與紅燈相同。
+
+| 驗收 | 命令（皆單一行程） | 結果 | log（`target/r2f2/h4c9-logs/`） |
+|---|---|---|---|
+| `bc22_line_quiet_rpc` | `cargo test -p sw-daemon --features test-fakes --test bc22_line_quiet_rpc` | 27 passed、0 failed；H9-01～08、H9-09～12、H9-17／18 全綠 | `r2-green-bc22_line_quiet_rpc.log`（HEAD `a36e623e`＋未提交修正） |
+| sw-core 全套 | `cargo test -p sw-core --features test-fakes --no-fail-fast` | 第一次：78 個二進位，2,463 passed、1 failed（`command_exec::i309_background_capture_waits_for_rx_inflight_before_finalizing`，背景 capture 路徑，不經 `op_revoked`；無 `os error 11`，load 約 15～18），log `r2-green-sw-core-full.log`；之後單檔 `command_exec` 重跑 562 passed、該測試單獨連跑 10 次 10／10 通過、整套重跑 2,464 passed、0 failed、1 ignored | `r2-green-sw-core-full.log`、`r2-rerun-command_exec-1.log`、`r2-rerun-i309-bg-capture-10x.log`、`r2-green-sw-core-full-rerun.log` |
+| sw-daemon 全套 | `cargo test -p sw-daemon --features test-fakes --no-fail-fast -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon` | 34 個二進位，632 passed、0 failed、8 ignored（630＋2 個新節點）；無 `os error 11` | `r2-green-sw-daemon-safe.log` |
+| 整個 workspace | `cargo test --workspace --features test-fakes --no-fail-fast -- --skip <上列兩支>` | 222 個二進位，4,615 passed、0 failed、54 ignored；無 `os error 11` | `r2-green-workspace.log` |
+| 整個 workspace（字面，不帶 feature） | `cargo test --workspace --no-fail-fast` | 207 個二進位，1,840 passed、0 failed、47 ignored；無 `os error 11` | `r2-green-workspace-literal.log` |
+| Windows GNU 編譯 | `cargo check --workspace --tests --features test-fakes --target x86_64-pc-windows-gnu` | exit 0 | `r2-green-win-gnu-check.log` |
+| clippy | `cargo clippy -p sw-core --tests --features test-fakes -- --cap-lints warn`、`-p sw-daemon` 同 | exit 0；警告行號皆在未改動區段（本輪改動：`tx_writer.rs` `op_revoked`、`op_runner.rs` `command_op_aborted` 註解、`uart_bridge.rs` 註解、新測試） | `r2-green-clippy-sw-core.log`、`r2-green-clippy-sw-daemon.log` |
+| 契約、鎖檔、政策 | `tools.contracts check`、`regen_lock.py --check`（含 `--base 117f7876`）、`gen_error_codes.py --check`、`check_cfg_boundary.py`、`policy_check --repo . --pr-base-ref origin/main --pr-labels release:0.5.1` | 全綠（policy：24 pass、0 fail、2 warn〔R-19、R-22 既有〕、1 skip〔R-07〕） | `r2-gate-*.log` |
+| pytest（lock／case freeze／slice24／契約文件） | 單一行程，20 個檔（與第 1 輪相同）；`--collect-only` 確認 643 個、未收到 s24 systemd 黑箱 | 642 passed、1 xfailed（既有 strict xfail，P3-T18）、0 failed | `r2-green-pytest-gates.log` |
+
+L1 登記：2 個新節點（`bc22_rpc_shutdown_gate_window_past_q_still_commits_decision`、`bc22_rpc_shutdown_gate_window_past_deadline_still_writes_deadline_decision`）以 `regen_lock.py --l1-add-only --platform linux` 登記到 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`，各新增 2 筆、核准移除 0 筆；`coverage_map` 同步登記；Windows 集合不登記，待發布前以原生 Windows 收集補齊。
+
+**待編排者 4×3 驗證的 binary**：`bc22_line_quiet_rpc`（現為 27 個測試，含新增 H9-17／18；兩者在 `begin_shutdown` 與時鐘推進之間只等 op 返回屏障與 `command.get` 狀態，不用實時上限）與 `file_transfer_rpc`。
