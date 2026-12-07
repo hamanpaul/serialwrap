@@ -463,6 +463,14 @@ fn event_match_texts(rig: &SinkRig) -> Vec<String> {
         .collect()
 }
 
+/// agent log 以 Python 文字模式寫入（Windows 的換行為 `\r\n`，見 `sw_pal::fs_ops::text_mode_bytes`）；
+/// 預期內容一律以 `\n` 撰寫，比對前轉成本平台的文字模式位元組（POSIX 原樣不變）。
+/// 只用於 agent log 預期值：WAL、mirror、console 為原始 RX bytes，capture／result_tail 為記憶體內
+/// clean_text 結果，皆不經文字模式。
+fn agent_log_text(expected: &str) -> Vec<u8> {
+    sw_pal::fs_ops::text_mode_bytes(expected)
+}
+
 /// 出口 5：agent log 檔案全文。
 fn agent_log_bytes(rig: &SinkRig) -> Vec<u8> {
     std::fs::read(&rig.log_path).expect("agent log")
@@ -651,10 +659,12 @@ fn close_sample(
         "actor data lane 已處理完收尾標記之前的資料"
     );
     if let AgentLogEnd::EndsWith(tail) = agent_log_end {
+        // 標記以 `\n` 撰寫；agent log 是文字模式檔案，Windows 上為 `\r\n`。
+        let tail = agent_log_text(std::str::from_utf8(tail).expect("agent log 收尾標記為 UTF-8"));
         support::wait_until("收尾標記已寫入 agent log", || {
             agent_log_bytes(rig)
                 .get(marks.agent_log..)
-                .is_some_and(|delta| delta.ends_with(tail))
+                .is_some_and(|delta| delta.ends_with(&tail))
         });
     }
     SinkDelta {
@@ -1272,7 +1282,11 @@ fn run_command_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec) ->
         &secret_mask,
     );
     check_byte_sink("human console", &delta.console, &expected_wal, &masked);
-    check_unmasked_byte_sink("agent log", &delta.agent_log, expected_agent_log.as_bytes());
+    check_unmasked_byte_sink(
+        "agent log",
+        &delta.agent_log,
+        &agent_log_text(&expected_agent_log),
+    );
     check_byte_sink(
         "command.result_tail",
         capture.as_bytes(),
@@ -1350,7 +1364,7 @@ fn run_async_sample(rig: &SinkRig, route: &ConsoleRoute, spec: &SampleSpec, fini
     check_byte_sink(
         "async agent log",
         &delta.agent_log,
-        expected_agent_log.as_bytes(),
+        &agent_log_text(&expected_agent_log),
         &masked,
     );
     assert_eq!(
@@ -1632,7 +1646,7 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     assert_exact(
         "C13 agent log",
         &human_delta.agent_log,
-        expected_agent_log.as_bytes(),
+        &agent_log_text(&expected_agent_log),
     );
     for (sink, sample) in [
         (
@@ -1743,7 +1757,7 @@ fn run_six_exit_prompt_candidate_case(line_buffer: bool) {
     assert_exact(
         "C13 後續命令 agent log",
         &command_delta.agent_log,
-        format!("\n{END_MARK}\n").as_bytes(),
+        &agent_log_text(&format!("\n{END_MARK}\n")),
     );
     assert_exact(
         "C13 後續命令 command.result_tail",
@@ -1984,7 +1998,7 @@ fn run_disconnect_backlog_case(line_buffer: bool) {
         check_byte_sink(
             "C20a agent log",
             &delta.agent_log,
-            expected_agent_log.as_bytes(),
+            &agent_log_text(&expected_agent_log),
             &secret_mask,
         );
     }
@@ -2062,7 +2076,7 @@ fn run_wall_skew_case(wall_at_build_us: i64, wall_after_line_us: i64) {
     check_unmasked_byte_sink(
         "wall skew agent log",
         &delta.agent_log,
-        format!("Access granted\n\n{END_MARK}\n").as_bytes(),
+        &agent_log_text(&format!("Access granted\n\n{END_MARK}\n")),
     );
 }
 
