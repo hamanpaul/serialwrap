@@ -103,6 +103,7 @@ if [[ "$list_only" == "0" ]]; then
     contracts/cli_schema.json \
     contracts/rpc_schema.json \
     contracts/release_manifest.schema.json \
+    contracts/state_file.schema.json \
     tests/acceptance/slice21_scope.yaml \
     tests/contract_blackbox/data \
     crates/sw-cli/tests/golden \

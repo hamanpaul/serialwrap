@@ -758,6 +758,26 @@ impl ServiceRig {
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
         clock: Arc<FakeClock>,
     ) -> ServiceRig {
+        ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
+            spec,
+            env,
+            serial_backend,
+            observers,
+            clock,
+            RigPathStyle::Posix,
+        )
+    }
+
+    /// 同 `build_with_env_serial_console_observers_and_clock`，另指定記憶體 profile 目錄的路徑格式；
+    /// YAML 含真實暫存路徑（例如 `defaults.log_dir`）的測試傳 `RigPathStyle::Native`。
+    pub fn build_with_env_serial_console_observers_clock_and_paths(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Arc<FakeClock>,
+        paths: RigPathStyle,
+    ) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
             created: Mutex::new(Vec::new()),
@@ -776,6 +796,7 @@ impl ServiceRig {
             Some(env),
             observers,
             Some(clock),
+            paths,
         )
     }
 
@@ -1135,11 +1156,13 @@ impl ServiceRig {
         env: Option<Arc<FakeEnv>>,
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
         clock: Option<Arc<FakeClock>>,
+        paths: RigPathStyle,
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs_and_observers(
             spec,
             ServiceRigBuildOptions {
                 clock,
+                paths,
                 ..ServiceRigBuildOptions::legacy(
                     console,
                     code_fingerprint,

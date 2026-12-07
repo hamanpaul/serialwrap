@@ -154,7 +154,8 @@ def test_runner_stages_fixture_dir(win_exe, tmp_path):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     keep = _runner(win_exe, "--version", env={"SW_WIN_KEEP": "1", "SW_WIN_PRINT_STAGING": "1"})
     staging = Path(keep.stderr.decode().strip().splitlines()[-1])
-    for rel in ("data/contracts/golden/pyjson.tsv", "data/contracts/cli_help/_meta.json", "data/VERSION",
+    for rel in ("data/contracts/golden/pyjson.tsv", "data/contracts/cli_help/_meta.json", "data/contracts/state_file.schema.json",
+                "data/VERSION",
                 "data/sw_core/assets/skill/SKILL.md", "data/tests/contract_blackbox/data/rpc_params.json"):
         assert (staging / rel).is_file(), rel
     shutil.rmtree(staging)

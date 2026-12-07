@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
-use support::{install_shell_replies, RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{install_shell_replies, RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_core::uart_bridge::{RxObserver, RxShared};
 use sw_pal::fakes::serial::{FakeSerialBackend, FakeWriteStep};
@@ -235,7 +235,7 @@ fn build_sink_rig_with_clock(service_clock: Arc<FakeClock>) -> SinkRig {
         prompt_barrier.clone(),
         step_barrier.clone(),
     ];
-    let service = ServiceRig::build_with_env_serial_console_observers_and_clock(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -247,6 +247,7 @@ fn build_sink_rig_with_clock(service_clock: Arc<FakeClock>) -> SinkRig {
         serial as Arc<dyn SerialBackend>,
         observers,
         service_clock,
+        RigPathStyle::Native,
     );
     device.clear_replies();
     assert!(service.svc.attach_engine(event.engine.clone()));
