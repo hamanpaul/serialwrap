@@ -12413,11 +12413,13 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
     assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
 }
 
-/// 0.5.1 產品值（Q=0）：console 持續印 log、間隔短於公式 Q（115200 為 55.6 ms）時，line 命令仍在 prompt 到達那一批完成。
+/// 0.5.1 產品值（Q=0）：console 持續印 log、間隔短於公式 Q（115200 為 55.6 ms）時，line 命令仍以 done 完成。
 ///
-/// 產品 rig（不設覆寫、時鐘只由測試推進）：prompt 之前每 10 ms 夾一行 log，prompt 到達後時鐘不再推進；
-/// 命令必須以 done 完成，且完成時刻等於 prompt 到達時刻（沒有加 Q）。若產品值仍是公式 Q，時鐘凍結下
-/// 永遠等不到靜置、`wait_done` 逾時。
+/// 產品 rig（不設覆寫、時鐘只由測試推進）：prompt 之前每 10 ms 夾一行 log；prompt 到達後 console 仍每 10 ms 印一行
+/// log，共 10 行（總長 100 ms，超過一個公式 Q，而每個間隔都短於 Q）。公式 Q 下 prompt 只是候選，每筆新 RX 都使
+/// 靜置期重新起算（Deferred），時鐘又只由測試推進，命令永遠等不到靜置、`wait_done` 逾時；產品值為 0 時命令在
+/// prompt 到達那一批就完成，其後的 log 不影響結果。這正是 e2e 假板子每 50 ms 印一行造成 PROMPT_TIMEOUT 的情境。
+/// prompt 前後的雜訊是否被收進 stdout 取決於 actor 處理時序（中間候選規則），故只斷言 status=done。
 #[test]
 fn bc22_q_off_product_noisy_console_completes_without_q() {
     let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
@@ -12431,11 +12433,14 @@ fn bc22_q_off_product_noisy_console_completes_without_q() {
     }
     h.clock.advance(Duration::from_millis(10));
     h.inject_rx_reader_processed(b"root@t:/# ");
-    let prompt_at = h.clock.mono_ns();
+    // prompt 之後 console 持續印 log：每筆間隔 10 ms（短於 Q），共 100 ms（超過一個 Q）。
+    for _ in 0..10 {
+        h.clock.advance(Duration::from_millis(10));
+        h.inject_rx_reader_processed(b"[log] tick\r\n");
+    }
+    assert!(h.clock.mono_ns() > 55_555_555, "雜訊總長超過一個公式 Q，每個間隔皆短於 Q");
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(h.clock.mono_ns(), prompt_at, "完成不得消耗任何時間（沒有 Q）");
-    assert!(prompt_at < 55_555_555, "雜訊間隔皆短於公式 Q");
 }
 
 /// 0.5.1 產品值（Q=0）：無雜訊的一般命令在 prompt 到達那一批完成，不加 Q。

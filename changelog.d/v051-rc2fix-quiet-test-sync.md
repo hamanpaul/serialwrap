@@ -2,7 +2,7 @@
 type: fix
 scope: tests
 ---
-BC-22 產品 Q 的 Service／RPC 測試同步修正（rc2fix-1，issue 294）：`bc22_rpc_middle_candidate_meta_matches_rx_wal_range` 在 4 份並行的高負載下偶發失敗（`Armed { at_ns: 55555554 }` ≠ `Deferred`）。
+BC-22 啟用靜置（測試以 override 注入公式值；0.5.1 產品不啟用）時的 Service／RPC 測試同步修正（rc2fix-1，issue 294）：`bc22_rpc_middle_candidate_meta_matches_rx_wal_range` 在 4 份並行的高負載下偶發失敗（`Armed { at_ns: 55555554 }` ≠ `Deferred`）。
 
 根因在測試、產品行為正確：reader 對同一筆 raw RX 會兩度推進 line 活動世代——讀到時（anchor＝讀到時刻）與發布進視窗時（anchor＝發布時刻，產品依規則以發布時刻重新武裝靜置）。等待者在第一次推進就會發出 `Armed`，此時回覆尚未發布；測試取到該 `Armed` 就把它當成發布點、立刻把時鐘推到 Q−1，reader 在這之後才發布，等到的就成了第二個 `Armed`。
 
