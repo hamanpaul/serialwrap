@@ -813,3 +813,150 @@ def test_caps_only_requires_caps(tmp_path: Path) -> None:
     r = subprocess.run([sys.executable, str(SCRIPT), "--caps-only", "--out", str(out), "--", "--workspace"],
                        cwd=tmp_path, capture_output=True, text=True, check=False)
     assert r.returncode == 2 and not out.exists(), (r.returncode, r.stderr)
+
+
+# --- 清單探測（--list／--ignored --list）的有界重試（0.5.1 rc.2 gate 基礎設施修正）---
+# 假 runner 以 Python 寫成（POSIX 用 shebang、Windows 用 .cmd 轉呼叫），依 config.json 對「list／ignored-list／run」
+# 各自的前 N 次呼叫回傳指定的 rc／stdout／stderr，之後轉呼叫真正的假 libtest 執行檔；呼叫次數記在 count.<kind>。
+_FLAKY_RUNNER_PY = r"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+exe, *rest = sys.argv[2:]
+if rest[:1] == ["--list"]:
+    kind = "list"
+elif rest[:2] == ["--ignored", "--list"]:
+    kind = "ignored-list"
+else:
+    kind = "run"
+counter = state / ("count." + kind)
+n = (int(counter.read_text()) if counter.exists() else 0) + 1
+counter.write_text(str(n))
+cfg = json.loads((state / "config.json").read_text()).get(kind)
+if cfg and n <= cfg["fail_first"]:
+    sys.stdout.write(cfg.get("stdout", ""))
+    sys.stderr.write(cfg.get("stderr", "fake interop failure #%d (%s)" % (n, kind)))
+    raise SystemExit(cfg["rc"])
+done = subprocess.run([exe, *rest], capture_output=True, text=True)
+sys.stdout.write(done.stdout)
+sys.stderr.write(done.stderr)
+raise SystemExit(done.returncode)
+"""
+
+
+def _flaky_runner(tmp_path: Path, config: dict[str, dict[str, Any]]) -> tuple[Path, Path]:
+    state = tmp_path / "flaky-state"
+    state.mkdir()
+    (state / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    script = tmp_path / "flaky_runner.py"
+    script.write_text(_FLAKY_RUNNER_PY, encoding="utf-8")
+    if os.name == "nt":
+        runner = tmp_path / "flaky_runner.cmd"
+        runner.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script}" "{state}" %*\r\nexit /b %errorlevel%\r\n', encoding="ascii"
+        )
+    else:
+        runner = tmp_path / "flaky_runner.sh"
+        runner.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "{state}" "$@"\n', encoding="utf-8")
+        runner.chmod(0o755)
+    return runner, state
+
+
+def _probe_calls(state: Path, kind: str) -> int:
+    counter = state / f"count.{kind}"
+    return int(counter.read_text()) if counter.exists() else 0
+
+
+def _flaky_run(tmp_path: Path, config: dict[str, dict[str, Any]], *flags: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    exe = _write_exe(tmp_path / "exe_a", TARGET, run_out="run_a_ok.txt")
+    bin_dir = tmp_path / "bin"
+    _write_cargo(bin_dir, [_artifact(exe, TARGET)])
+    runner, state = _flaky_runner(tmp_path, config)
+    out = tmp_path / "l1.json"
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "SW_WIN_PROBE_DELAYS": "0 0 0"}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--platform", "windows", "--runner", str(runner), *flags, "--out", str(out), "--", "--workspace"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    return r, out, state
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("probe", ["list", "ignored-list"])
+def test_list_probe_launch_failure_is_retried_then_succeeds(tmp_path: Path, probe: str) -> None:
+    """清單探測第一次啟動失敗（無任何 stdout、rc=1）、第二次成功：報告完整，且重試記錄在 provenance。"""
+    _assert_script()
+    r, out, state = _flaky_run(tmp_path, {probe: {"fail_first": 1, "rc": 1}})
+    rep = _report(out, r)
+    assert rep["finished"] is True and rep["exit_code"] == 0, r.stderr
+    assert sorted(rep["collected"]) == sorted([A, B, C])
+    assert _probe_calls(state, probe) == 2
+    assert _probe_calls(state, "run") == 1                                   # 實際執行測試的啟動只有一次
+    failures = rep["provenance"]["list_probe_failures"]
+    assert len(failures) == 1
+    row = failures[0]
+    assert (row["crate"], row["target"], row["probe"], row["attempt"], row["rc"]) == (CRATE, TARGET, probe, 1, 1)
+    assert row["retried"] is True and "fake interop failure #1" in row["stderr"]
+    assert "清單探測" in r.stderr                                             # 失敗也印到 stderr，不靜默
+
+
+@pytest.mark.process_rpc
+def test_list_probe_retry_exhausted_stays_fail_closed(tmp_path: Path) -> None:
+    """連續失敗到用盡（4 次）：維持 finished=False／非 0 結束碼、不執行任何測試，且四次失敗都留在報告。"""
+    _assert_script()
+    r, out, state = _flaky_run(tmp_path, {"list": {"fail_first": 99, "rc": 1}})
+    rep = _report(out, r)
+    assert rep["finished"] is False and rep["exit_code"] == 1 and r.returncode != 0
+    assert _probe_calls(state, "list") == 4
+    assert _probe_calls(state, "run") == 0
+    assert rep["collected"] == [] and rep["results"] == []
+    failures = rep["provenance"]["list_probe_failures"]
+    assert [(row["attempt"], row["rc"], row["retried"]) for row in failures] == [(1, 1, True), (2, 1, True), (3, 1, True), (4, 1, False)]
+    assert _load_judge().judge(rep, [A], platform="windows")["verdict"] == "INSUFFICIENT"
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    ("rc", "stdout"),
+    [
+        (1, "error: real list failure\n"),   # 有輸出的非 0：清單探測回報的真實錯誤，不得被重試掩蓋
+        (2, ""),                              # win-runner.sh 自身的 fail-closed 出口（其內部探測已重試；exe 不存在等為確定性錯誤）
+        (101, ""),                            # libtest panic 結束碼
+        (124, ""),                            # 逾時
+    ],
+    ids=["real-error-with-output", "runner-explicit-exit-2", "libtest-panic-101", "timeout-124"],
+)
+def test_list_probe_real_errors_are_not_retried(tmp_path: Path, rc: int, stdout: str) -> None:
+    _assert_script()
+    r, out, state = _flaky_run(tmp_path, {"list": {"fail_first": 99, "rc": rc, "stdout": stdout}})
+    rep = _report(out, r)
+    assert rep["finished"] is False and rep["exit_code"] == rc
+    assert _probe_calls(state, "list") == 1
+    assert _probe_calls(state, "run") == 0
+    failures = rep["provenance"]["list_probe_failures"]
+    assert [(row["attempt"], row["rc"], row["retried"]) for row in failures] == [(1, rc, False)]
+
+
+@pytest.mark.process_rpc
+def test_test_execution_launch_is_never_retried(tmp_path: Path) -> None:
+    """實際執行測試的啟動失敗（與清單探測同樣的 rc=1、無輸出）不重試：run 只呼叫一次，報告 exit_code=1。"""
+    _assert_script()
+    r, out, state = _flaky_run(tmp_path, {"run": {"fail_first": 99, "rc": 1}})
+    rep = _report(out, r)
+    assert _probe_calls(state, "list") == 1 and _probe_calls(state, "ignored-list") == 1
+    assert _probe_calls(state, "run") == 1
+    assert rep["exit_code"] == 1 and rep["provenance"]["list_probe_failures"] == []
+
+
+@pytest.mark.process_rpc
+def test_list_only_retries_launch_failure_without_extra_keys(tmp_path: Path) -> None:
+    """--list-only（regen_lock 輸入，Linux／Windows 共用）同樣重試；輸出鍵集合不變（只有 collected／ignored）。"""
+    _assert_script()
+    r, out, state = _flaky_run(tmp_path, {"list": {"fail_first": 2, "rc": 1}}, "--list-only")
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data) == {"collected", "ignored"} and sorted(data["collected"]) == sorted([A, B, C]), r.stderr
+    assert r.returncode == 0 and _probe_calls(state, "list") == 3
+    assert _probe_calls(state, "run") == 0

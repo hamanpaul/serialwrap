@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -39,6 +40,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROVENANCE_SCHEMA = "cargo-l1-provenance.v1"
 WINDOWS_TARGET_TRIPLE = "x86_64-pc-windows-gnu"
 RUSTFLAGS_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+# 清單探測（`--list`／`--ignored --list`）的有界重試，常數與 win-runner.sh 的 probe_retry 相同：最多 4 次，次間睡 2、5、10 s
+# （`SW_WIN_PROBE_DELAYS` 可覆寫，僅供測試）。清單探測不執行任何測試、無副作用；實際執行測試的啟動（含 cap run）不重試。
+PROBE_DELAYS_S = (2.0, 5.0, 10.0)
+PROBE_DELAYS_ENV = "SW_WIN_PROBE_DELAYS"
+# 只有「沒有任何 stdout」且結束碼屬啟動失敗類才重試：1＝WSL interop 啟動失敗（rc.2 a2 事故實測的結束碼）、
+# 126／127＝timeout 無法啟動／找不到暫存的執行檔（cp 失敗後的 staging 不完整）或 runner 無法 spawn。
+# 不含 2（win-runner.sh 自身的 fail-closed 出口：內部探測已重試用盡，或 exe 不存在等確定性錯誤，再重試只會疊加）、
+# 101（libtest panic）、124（逾時）、訊號結束（>128）與任何有 stdout 輸出的失敗（真實錯誤）。
+PROBE_LAUNCH_FAILURE_RCS = frozenset({1, 126, 127})
+PROBE_STDERR_KEEP = 2000
 
 
 @dataclass
@@ -235,6 +246,7 @@ def _provenance(
     toolchain: dict[str, Any],
     rustflags: dict[str, Any],
     targets: Sequence[TargetRun],
+    probe_failures: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """組出 `cargo-l1-provenance.v1`；`git.end` 於呼叫當下重新取得，故須在所有測試執行之後呼叫。"""
     return {
@@ -244,6 +256,8 @@ def _provenance(
         "git": {"head": git_start["head"], "clean": git_start["clean"], "end": _git_state()},
         "toolchain": toolchain,
         "rustflags": rustflags,
+        # 清單探測每一次失敗的紀錄（含已重試成功者）；空陣列＝所有探測一次成功。重試成功與否另以報告 finished 為準。
+        "list_probe_failures": list(probe_failures or []),
         "executables": [
             {
                 "crate": target.crate,
@@ -276,6 +290,57 @@ def _run(argv: list[str], timeout_s: float) -> tuple[int, str, str, bool]:
         return 124, _capture_text(exc.stdout), _capture_text(exc.stderr), False
     except OSError as exc:
         return 127, "", str(exc), False
+
+
+def _probe_delays() -> list[float]:
+    raw = os.environ.get(PROBE_DELAYS_ENV)
+    if raw is None:
+        return list(PROBE_DELAYS_S)
+    try:
+        return [float(item) for item in raw.split()]
+    except ValueError:
+        return list(PROBE_DELAYS_S)
+
+
+def _is_probe_launch_failure(rc: int, stdout: str) -> bool:
+    return rc in PROBE_LAUNCH_FAILURE_RCS and not stdout.strip()
+
+
+def _list_probe(
+    runner_argv: list[str], flags: list[str], timeout_s: float, target: TargetRun, probe: str, failures: list[dict[str, Any]]
+) -> tuple[int, str, str, bool]:
+    """清單探測（不執行任何測試）：啟動失敗類（見 PROBE_LAUNCH_FAILURE_RCS，且無 stdout）才有界重試；
+    每次失敗（含最後一次）都記入 `failures` 並印到 stderr，用盡仍失敗即回傳最後一次的結果（呼叫端維持 fail-closed）。"""
+    delays = _probe_delays()
+    attempt = 1
+    while True:
+        rc, stdout, stderr, complete = _run(runner_argv + flags, timeout_s)
+        if rc == 0 and complete:
+            return rc, stdout, stderr, complete
+        retry = attempt <= len(delays) and _is_probe_launch_failure(rc, stdout)
+        failures.append(
+            {
+                "crate": target.crate,
+                "target": target.target,
+                "probe": probe,
+                "attempt": attempt,
+                "rc": rc,
+                "complete": complete,
+                "stdout_empty": not stdout.strip(),
+                "stderr": stderr[-PROBE_STDERR_KEEP:],
+                "retried": retry,
+            }
+        )
+        print(
+            f"cargo_l1_results.py: {target.crate}-{target.target} 清單探測（{probe}）第 {attempt} 次失敗 rc={rc}；"
+            + ("將重試" if retry else "不重試")
+            + (f"；stderr={stderr[-PROBE_STDERR_KEEP:]!r}" if stderr else ""),
+            file=sys.stderr,
+        )
+        if not retry:
+            return rc, stdout, stderr, complete
+        time.sleep(delays[attempt - 1])
+        attempt += 1
 
 
 def _parse_results(text: str, target: TargetRun) -> list[dict[str, Any]]:
@@ -386,6 +451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for target in targets:
         target.sha256 = _sha256_file(Path(target.executable))
     collected: list[str] = []
+    probe_failures: list[dict[str, Any]] = []
     finished = build_rc == 0 and build_complete and bool(targets) and all(t.sha256 for t in targets)
     exit_code = build_rc
 
@@ -415,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "exit_code": exit_code,
                     "finished": False,
                     "core_portable_platform_skips": [],
-                    "provenance": _provenance(args, git_start, toolchain, rustflags, targets),
+                    "provenance": _provenance(args, git_start, toolchain, rustflags, targets, probe_failures),
                     "deployed_content": None,
                 },
             )
@@ -425,11 +491,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for target in targets:
         runner_argv = [args.runner, target.executable] if args.runner else [target.executable]
-        list_rc, list_stdout, list_stderr, list_complete = _run(
-            runner_argv + ["--list", "--format", "terse"], args.timeout
+        list_rc, list_stdout, list_stderr, list_complete = _list_probe(
+            runner_argv, ["--list", "--format", "terse"], args.timeout, target, "list", probe_failures
         )
-        ignored_rc, ignored_stdout, ignored_stderr, ignored_complete = _run(
-            runner_argv + ["--ignored", "--list", "--format", "terse"], args.timeout
+        ignored_rc, ignored_stdout, ignored_stderr, ignored_complete = _list_probe(
+            runner_argv, ["--ignored", "--list", "--format", "terse"], args.timeout, target, "ignored-list", probe_failures
         )
         if list_rc != 0 or ignored_rc != 0 or not list_complete or not ignored_complete:
             finished = False
@@ -557,7 +623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "exit_code": exit_code,
         "finished": finished,
         "core_portable_platform_skips": [],
-        "provenance": _provenance(args, git_start, toolchain, rustflags, targets),
+        "provenance": _provenance(args, git_start, toolchain, rustflags, targets, probe_failures),
         "deployed_content": None,
     }
     _read_report(args.out, report)
