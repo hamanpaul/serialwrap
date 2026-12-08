@@ -1072,6 +1072,11 @@ pub fn error_code(r: &Result<PyDict, PyErr>) -> String {
 // ---------------------------------------------------------------------------
 
 /// 解析單一 target 的 profiles YAML 為 `SessionProfile`（與 `CoreHarness::new` 相同的 P3 載入路徑）。
+/// 該 profile 的 UART 設定以公式算出的 line 靜置值（ns）；測試以 override 注入，驗證 Q 機制本身。
+pub fn formula_line_quiet_ns(profile_yaml: &str) -> u64 {
+    sw_core::line_quiet::quiet_ns_for_uart(&profile_of(profile_yaml).template.uart)
+}
+
 pub fn profile_of(profile_yaml: &str) -> SessionProfile {
     let fs = MemProfileFs {
         yaml: profile_yaml.to_string(),
@@ -1740,20 +1745,30 @@ impl ActorRig {
         )
     }
 
-    /// 保留產品靜置時間的測試台；靜置等待由 h4c 接線。
-    pub fn production_line_quiet(profile_yaml: &str) -> ActorRig {
+    /// 以公式 Q 驗證靜置機制的測試台：以 override 明確注入該 profile 的公式值
+    /// （`line_quiet::quiet_ns_for_uart`）。0.5.1 產品值為 0（擁有者 2026-12-08 決定），
+    /// 產品值請用 [`ActorRig::product_line_quiet_controlled`]。
+    pub fn formula_line_quiet(profile_yaml: &str) -> ActorRig {
         let rig = Self::new(profile_yaml);
-        rig.rx.set_line_quiet_override_for_test(None);
+        rig.rx.set_line_quiet_override_for_test(Some(formula_line_quiet_ns(profile_yaml)));
         rig
     }
 
-    /// 保留產品靜置時間，且時鐘只由測試明確推進（threaded FakeClock）。
+    /// 注入公式 Q，且時鐘只由測試明確推進（threaded FakeClock）。
     ///
-    /// `production_line_quiet` 以非 threaded 的 `FakeClock::new()` 建構：該時鐘的 `wait_until_or_cancel` 在
+    /// `formula_line_quiet` 以非 threaded 的 `FakeClock::new()` 建構：該時鐘的 `wait_until_or_cancel` 在
     /// RX 於 5 ms 實時內未到時，會每片自行推進 10 ms，使「時鐘等於起點」這類精確斷言在高負載下偶發落空
     /// （h4c6c 歸因：`bc22_h4_excluded_self_test_does_not_wait_for_q` 的差值只出現 10／20 ms，從無 Q）。
     /// 需要精確證明「排除路徑沒有時間消耗」的測試改用本 helper。
-    pub fn production_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
+    pub fn formula_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new_with_controlled_clock(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(Some(formula_line_quiet_ns(profile_yaml)));
+        rig
+    }
+
+    /// 0.5.1 產品值測試台（擁有者 2026-12-08 決定）：不設任何靜置覆寫，Q 取自產品碼（0.5.1 為 0），
+    /// 時鐘只由測試明確推進（threaded FakeClock，起點 0）。
+    pub fn product_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
         let rig = Self::new_with_controlled_clock(profile_yaml);
         rig.rx.set_line_quiet_override_for_test(None);
         rig

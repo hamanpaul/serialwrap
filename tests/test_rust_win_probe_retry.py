@@ -130,7 +130,6 @@ def test_stage_lib_localappdata_retry_and_fail_closed(tmp_path: Path) -> None:
     assert _count(tmp_path, "lad") == 4
 
 
-@pytest.mark.memory_only
 def test_runner_does_not_retry_test_executable_launch() -> None:
     text = RUNNER.read_text(encoding="utf-8")
     assert text.count("probe_retry ") == 3  # 定義＋preflight＋LOCALAPPDATA；其餘呼叫不得套用

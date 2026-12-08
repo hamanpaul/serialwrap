@@ -777,7 +777,7 @@ fn bc22_prefix_greedy_arrow_value_split_and_co_packed() {
     let q = 55_555_555;
     for late_value in [true, false] {
         let label = if late_value { "Q 後補 b" } else { "Q 前補 b" };
-        let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+        let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
         let before = h.rx.prompt_evidence_literal_for_test();
         let tx_count = h.wal_tx_payloads().len();
         let (event_tx, events) = crossbeam_channel::unbounded();
@@ -1313,7 +1313,7 @@ fn bc22_prefix_stale_snapshot_rechecks_suffix_boundary_vector(production_quiet: 
         "(?m)^root@t:.*# ",
         r"(?m)^root@Speedport Smart 4 Typ [AB]:[^\r\n#]*#[ \t]*",
     );
-    let h = if production_quiet { ActorRig::production_line_quiet(&profile) }
+    let h = if production_quiet { ActorRig::formula_line_quiet(&profile) }
         else { ActorRig::new(&profile) }.ready_with_prompt(prompt.as_bytes());
     let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
     if production_quiet {
@@ -6539,7 +6539,7 @@ fn bc22_daily_row_123_prompt_shaped_output_is_preserved() {
     }
     // 產品 Q 配對：同一批含 prompt 樣式輸出的資料，必須先靜置才採用。
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, events) = crossbeam_channel::unbounded();
@@ -6581,7 +6581,7 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
         let h = if background {
             ActorRig::new_with_hub(SHELL_PROFILE).ready()
         } else {
-            ActorRig::production_line_quiet(SHELL_PROFILE).ready()
+            ActorRig::formula_line_quiet(SHELL_PROFILE).ready()
         };
         let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
         if !background {
@@ -6680,7 +6680,7 @@ fn bc22_daily_row_124_terminal_snapshot_is_immutable() {
 #[test]
 fn bc22_daily_row_124_before_quiet() {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, events) = crossbeam_channel::unbounded();
@@ -7931,7 +7931,7 @@ fn bc22_daily_stale_rx_row_144() {
         "(?m)^root@t:.*# ",
         r"(?m)^(?:root@t:/# |looks# )",
     );
-    let h = ActorRig::production_line_quiet(&profile).ready();
+    let h = ActorRig::formula_line_quiet(&profile).ready();
     let (quiet_tx, quiet_events) = crossbeam_channel::unbounded();
     h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = quiet_tx.send(event); })));
     let evidence_before = h.rx.prompt_evidence_literal_for_test();
@@ -12361,28 +12361,31 @@ bc22_daily_rows![
     (bc22_daily_row_149, 149), (bc22_daily_row_150, 150),
 ];
 
-/// 測試台的靜置選擇彼此隔離，未使用測試台的 RX 保留產品預設。
+/// 測試台的靜置選擇彼此隔離：零等待、公式注入與產品值（未覆寫）各自獨立；未使用測試台的 RX 保留產品預設（未覆寫）。
 #[test]
 fn bc22_h4_actor_rig_quiet_override_is_per_instance() {
     let zero = ActorRig::new(SHELL_PROFILE);
-    let production = ActorRig::production_line_quiet(SHELL_PROFILE);
+    let formula = ActorRig::formula_line_quiet(SHELL_PROFILE);
+    let product = ActorRig::product_line_quiet_controlled(SHELL_PROFILE);
     let standalone = sw_core::uart_bridge::RxShared::new(1024, 0);
     assert_eq!(zero.rx.line_quiet_override_for_test(), Some(0));
-    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(formula.rx.line_quiet_override_for_test(), Some(55_555_555));
+    assert_eq!(product.rx.line_quiet_override_for_test(), None);
     assert_eq!(standalone.line_quiet_override_for_test(), None);
     zero.rx.set_line_quiet_override_for_test(Some(42));
     assert_eq!(zero.rx.line_quiet_override_for_test(), Some(42));
-    assert_eq!(production.rx.line_quiet_override_for_test(), None);
+    assert_eq!(formula.rx.line_quiet_override_for_test(), Some(55_555_555));
+    assert_eq!(product.rx.line_quiet_override_for_test(), None);
     assert_eq!(standalone.line_quiet_override_for_test(), None);
 }
 
-/// 兩個 session 同時執行，測試台零等待不得改變另一個 session 的產品值。
+/// 兩個 session 同時執行，測試台零等待不得改變另一個 session 注入的公式值。
 #[test]
 fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
     use sw_core::uart_bridge::LineQuietEvent;
 
     let zero = ActorRig::new(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
-    let product = ActorRig::production_line_quiet(SHELL_PROFILE)
+    let product = ActorRig::formula_line_quiet(SHELL_PROFILE)
         .ready_with_prompt(b"root@t:/# ");
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     product.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
@@ -12410,6 +12413,44 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
     assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
 }
 
+/// 0.5.1 產品值（Q=0）：console 持續印 log、間隔短於公式 Q（115200 為 55.6 ms）時，line 命令仍在 prompt 到達那一批完成。
+///
+/// 產品 rig（不設覆寫、時鐘只由測試推進）：prompt 之前每 10 ms 夾一行 log，prompt 到達後時鐘不再推進；
+/// 命令必須以 done 完成，且完成時刻等於 prompt 到達時刻（沒有加 Q）。若產品值仍是公式 Q，時鐘凍結下
+/// 永遠等不到靜置、`wait_done` 逾時。
+#[test]
+fn bc22_q_off_product_noisy_console_completes_without_q() {
+    let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    assert_eq!(h.rx.line_quiet_override_for_test(), None, "產品 rig 不覆寫 Q");
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\n");
+    for chunk in [&b"[log] a\r\n"[..], b"X\r\n", b"[log] b\r\n"] {
+        h.clock.advance(Duration::from_millis(10));
+        h.inject_rx_reader_processed(chunk);
+    }
+    h.clock.advance(Duration::from_millis(10));
+    h.inject_rx_reader_processed(b"root@t:/# ");
+    let prompt_at = h.clock.mono_ns();
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(h.clock.mono_ns(), prompt_at, "完成不得消耗任何時間（沒有 Q）");
+    assert!(prompt_at < 55_555_555, "雜訊間隔皆短於公式 Q");
+}
+
+/// 0.5.1 產品值（Q=0）：無雜訊的一般命令在 prompt 到達那一批完成，不加 Q。
+#[test]
+fn bc22_q_off_product_plain_command_completes_at_prompt_batch() {
+    let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
+    wait_tx(&h, b"printf X\n");
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    let prompt_at = h.clock.mono_ns();
+    let result = h.wait_done(&id);
+    assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
+    assert_eq!(h.clock.mono_ns(), prompt_at, "完成不得消耗任何時間（沒有 Q）");
+}
+
 /// 完整登入及 ready nonce 回覆均到達時，產品 Q 不影響登入。
 ///
 /// 登入的第一個 prompt 等待（`probe_prompt`，`timeout_s: 2.0`）依 Python 基線必須等滿期限才會改判 login 提示；
@@ -12420,7 +12461,7 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
 #[test]
 fn bc22_h4_excluded_login_does_not_wait_for_q() {
     const PROFILE: &str = "profiles:\n  e:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: 'login: ?$'\n    password_regex: 'Password: ?$'\n    user_env: SW_T_U\n    pass_env: SW_T_P\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: e, act_no: 1, alias: e+1, device_by_id: /s/by-id/usb-A}\n";
-    let h = ActorRig::production_line_quiet_controlled(PROFILE);
+    let h = ActorRig::formula_line_quiet_controlled(PROFILE);
     h.set_env("SW_T_U", "root");
     h.set_env("SW_T_P", "s3cret");
     h.dev.on_tx_reply(b"\n", b"\r\nlogin: ");
@@ -12453,10 +12494,10 @@ fn bc22_h4_excluded_login_does_not_wait_for_q() {
 }
 
 /// self-test 不等 Q。時鐘只由測試推進：非 threaded 時鐘的等待器會在 reader 交付稍晚時自行推進 10 ms 切片，
-/// 使「時鐘等於起點」在高負載下偶發落空（h4c6c 歸因，見 `ActorRig::production_line_quiet_controlled`）。
+/// 使「時鐘等於起點」在高負載下偶發落空（h4c6c 歸因，見 `ActorRig::formula_line_quiet_controlled`）。
 #[test]
 fn bc22_h4_excluded_self_test_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet_controlled(SHELL_PROFILE).ready();
+    let h = ActorRig::formula_line_quiet_controlled(SHELL_PROFILE).ready();
     let start = h.clock.mono_ns();
     let r = h.request(SessionRequest::SelfTest { timeout_s: 2.0, strict_human_lock: false });
     assert_eq!(r["ok"], PyValue::Bool(true));
@@ -12467,7 +12508,7 @@ fn bc22_h4_excluded_self_test_does_not_wait_for_q() {
 
 #[test]
 fn bc22_h4_excluded_recover_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let start = h.clock.mono_ns();
     let r = h.request(SessionRequest::Recover { timeout_s: 2.0, force: false });
@@ -12482,7 +12523,7 @@ fn bc22_h4_excluded_recover_does_not_wait_for_q() {
 
 #[test]
 fn bc22_h4_excluded_passthrough_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet(UBOOT_PASSTHROUGH_PROFILE).attach();
+    let h = ActorRig::formula_line_quiet(UBOOT_PASSTHROUGH_PROFILE).attach();
     h.wait_state("ATTACHED");
     h.advance(Duration::from_secs(30));
     h.wait_state("READY");
@@ -12498,7 +12539,7 @@ fn bc22_h4_excluded_passthrough_does_not_wait_for_q() {
 
 #[test]
 fn bc22_h4_excluded_interactive_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready();
     let start = h.clock.mono_ns();
     let id = h.submit_with("echo x", |r| r.mode = "interactive".into());
     wait_tx(&h, b"echo x\n");
@@ -12511,7 +12552,7 @@ fn bc22_h4_excluded_interactive_does_not_wait_for_q() {
 
 #[test]
 fn bc22_h4_excluded_reboot_does_not_wait_for_q() {
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready();
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready();
     h.dev.on_tx_reply(b"reboot\n", b"reboot\r\nroot@t:/# ");
     let start = h.clock.mono_ns();
     let id = h.submit_ok("reboot");
@@ -12528,7 +12569,7 @@ fn bc22_h4_excluded_file_transfer_does_not_wait_for_q() {
     use support::fake_shell::ShellCaps;
     use support::file_transfer_session::{push_req, XferRig};
     let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, ShellCaps::busybox_base64());
-    x.rig.rx.set_line_quiet_override_for_test(None);
+    x.rig.rx.set_line_quiet_override_for_test(Some(support::formula_line_quiet_ns(SHELL_PROFILE)));
     let data = b"serialwrap Q";
     let local = x.tmp.write("input.bin", data);
     let start = x.rig.clock.mono_ns();
@@ -12547,7 +12588,7 @@ fn bc22_h4_excluded_file_transfer_does_not_wait_for_q() {
 fn bc22_h4_commit_event_keeps_acceptance_time_after_unlock() {
     use sw_core::uart_bridge::LineQuietEvent;
 
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let clock = h.clock.clone();
     h.rx.set_line_quiet_before_commit_event_for_test(Some(Arc::new(move || {
         clock.advance(Duration::from_nanos(1));
@@ -12585,7 +12626,7 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
     use sw_core::uart_bridge::LineQuietEvent;
     let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n",
         &format!("    timeout_s: 2.0\n    timeout_recovery_keys: []\n    uart:\n      baud: {baud}\n"));
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
     if kind == "human" {
         h.rx.record_human_tx_for_test(b"echo HUMAN_PENDING\n", &*h.clock);
         assert!(h.rx.human_tx_state().pending_human);
@@ -12875,7 +12916,7 @@ fn bc22_quiet_row_219() {
 /// 首批 prompt 與續印分批到達；事件記錄各批 Q 與採用次序。
 fn bc22_h4_quiet_split(row: u16) {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let prompt = "root@t:/# ";
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
@@ -12952,7 +12993,7 @@ fn bc22_daily_row_004_h4_closed_prefix_vector(production_quiet: bool) {
     let prompt = "root@prplOS:/# ";
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", "root@prplOS");
     let h = if production_quiet {
-        ActorRig::production_line_quiet(&profile)
+        ActorRig::formula_line_quiet(&profile)
     } else {
         ActorRig::new(&profile)
     }.ready_with_prompt(prompt.as_bytes());
@@ -13168,7 +13209,7 @@ fn bc22_quiet_row_210() {
 /// 明示 completion regex 不走 line prompt 的 Q 等待。
 #[test]
 fn bc22_quiet_row_212() {
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
@@ -13201,7 +13242,7 @@ fn bc22_quiet_row_212() {
 #[test]
 fn bc22_quiet_row_211() {
     let h = ActorRig::new_with_hub(SHELL_PROFILE);
-    h.rx.set_line_quiet_override_for_test(None);
+    h.rx.set_line_quiet_override_for_test(Some(support::formula_line_quiet_ns(SHELL_PROFILE)));
     let h = h.ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
@@ -13231,7 +13272,7 @@ fn bc22_quiet_row_211() {
 #[test]
 fn bc22_quiet_row_215() {
     let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (entered_tx, entered_rx) = bounded(1);
@@ -13888,7 +13929,7 @@ fn i271_speedport_prompt_text_and_diagnostic_precede_true_prompt() {
 
     use sw_core::uart_bridge::LineQuietEvent;
     let q = 55_555_555;
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
     let id = h.submit_ok(command);
     wait_tx(&h, format!("{command}\n").as_bytes());
     let (event_tx, events) = crossbeam_channel::unbounded();
@@ -16981,7 +17022,7 @@ fn i294_completion_snapshot_ignores_later_rx() {
 
 fn i294_completion_snapshot_ignores_later_rx_vector(production_quiet: bool) {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+    let h = if production_quiet { ActorRig::formula_line_quiet(SHELL_PROFILE) }
         else { ActorRig::new(SHELL_PROFILE) }.ready();
     let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
     if production_quiet {
@@ -17051,7 +17092,7 @@ fn i294_r8_completion_decided_before_deadline_remains_done() {
 
 fn i294_r8_completion_decided_before_deadline_vector(production_quiet: bool) {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = if production_quiet { ActorRig::production_line_quiet(SHELL_PROFILE) }
+    let h = if production_quiet { ActorRig::formula_line_quiet(SHELL_PROFILE) }
         else { ActorRig::new(SHELL_PROFILE) }.ready();
     let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded();
     if production_quiet {
@@ -20679,7 +20720,7 @@ fn i294_completion_before_deadline_still_completes() {
 fn i294_completion_before_deadline_vector(production_quiet: bool) {
     use sw_core::uart_bridge::LineQuietEvent;
     let h = if production_quiet {
-        ActorRig::production_line_quiet(SHELL_PROFILE)
+        ActorRig::formula_line_quiet(SHELL_PROFILE)
     } else {
         ActorRig::new(SHELL_PROFILE)
     }.ready();
@@ -20830,7 +20871,7 @@ fn i294_background_uses_command_echo_boundary() {
 fn i294_background_uses_command_echo_boundary_vector(production_quiet: bool) {
     let h = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     if production_quiet {
-        h.rx.set_line_quiet_override_for_test(None);
+        h.rx.set_line_quiet_override_for_test(Some(support::formula_line_quiet_ns(SHELL_PROFILE)));
     }
     let console = h.attach_pty_console("i294-background-human");
     let tx_count = h.wal_tx_payloads().len();
@@ -21951,7 +21992,7 @@ fn completion_regex_meta_and_extraction() {
 
 fn completion_regex_meta_and_extraction_vector(production_quiet: bool) {
     let h = if production_quiet {
-        ActorRig::production_line_quiet(SHELL_PROFILE)
+        ActorRig::formula_line_quiet(SHELL_PROFILE)
     } else {
         ActorRig::new(SHELL_PROFILE)
     }.ready();
@@ -31078,7 +31119,7 @@ fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &
     let prompt = "root@t:/# ";
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
         .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
     if !known { h.rx.clear_prompt_evidence_for_test(); }
     let before = h.rx.prompt_evidence_literal_for_test();
     let evidence = if known { Some(prompt) } else { None };
@@ -31154,7 +31195,7 @@ fn bc22_h4b2_timed_row(row: &str, regex: &str, known: bool, rx: &[u8], stdout: &
 fn bc22_quiet_row_207() {
     let prompt = "root@t:/# ";
     let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let guard = h.rx.begin_human_submit();
@@ -31191,7 +31232,7 @@ fn bc22_quiet_row_207() {
 fn bc22_quiet_row_206() {
     let prompt = "root@t:/# ";
     let profile = SHELL_PROFILE.replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(prompt.as_bytes());
     let before = h.rx.prompt_evidence_literal_for_test();
     let base = h.rx.snapshot_len();
     let tx_count = h.wal_tx_payloads().len();
@@ -31245,7 +31286,7 @@ fn bc22_quiet_row_206() {
 #[test]
 fn bc22_quiet_row_216() {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (events_tx, events) = crossbeam_channel::unbounded();
@@ -31320,7 +31361,7 @@ fn bc22_quiet_row_216() {
 #[test]
 fn bc22_quiet_row_217() {
     use sw_core::uart_bridge::LineQuietEvent;
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (events_tx, events) = crossbeam_channel::unbounded();
@@ -31465,7 +31506,7 @@ fn bc22_h4c6_revalidate(field: Bc22RevalidateField) {
     let p = "root@t:/# ";
     let p_new = "root@new:/# ";
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", BC22_DAILY_RB);
-    let h = ActorRig::production_line_quiet(&profile).ready();
+    let h = ActorRig::formula_line_quiet(&profile).ready();
     assert_eq!(h.rx.prompt_evidence_literal_for_test().as_deref(), Some(p), "READY 後 E=P");
     h.inject_rx_reader_processed(b"\r\n");
     let before = h.rx.prompt_evidence_literal_for_test();
@@ -31648,7 +31689,7 @@ fn bc22_h4c6_publication_inflight_rearms_after_publish() {
     use sw_core::uart_bridge::LineQuietEvent;
     let p = "root@t:/# ";
     let log = "[   12.3] eth0: link up";
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (events_tx, events) = crossbeam_channel::unbounded();
@@ -31735,7 +31776,7 @@ fn bc22_h4c6_publication_inflight_until_deadline() {
     use sw_core::uart_bridge::LineQuietEvent;
     let p = "root@t:/# ";
     let log = "[   12.3] eth0: link up";
-    let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
+    let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(p.as_bytes());
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
     let (events_tx, events) = crossbeam_channel::unbounded();
@@ -31828,7 +31869,7 @@ fn bc22_h4b2_timed_223(regex: &str, uncertain: bool) {
     use sw_core::uart_bridge::LineQuietEvent;
     let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
         .replace("timeout_s: 2.0", "timeout_s: 2.0\n    timeout_recovery_keys: []");
-    let h = ActorRig::production_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
+    let h = ActorRig::formula_line_quiet(&profile).ready_with_prompt(b"root@t:/# ");
     h.rx.clear_prompt_evidence_for_test();
     let before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
@@ -31888,7 +31929,7 @@ fn bc22_review_echo_literal_deadline_matrix() {
     use sw_core::uart_bridge::LineQuietEvent;
     for command in ["echo X # root@t:/# tail", "echo X # root@t:/# "] {
         for reset in [false, true] {
-            let h = ActorRig::production_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+            let h = ActorRig::formula_line_quiet(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
             h.inject_rx_reader_processed(&vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS]);
             let before = h.rx.prompt_evidence_literal_for_test();
             let tx_count = h.wal_tx_payloads().len();
@@ -31946,7 +31987,7 @@ fn bc22_review_echo_literal_deadline_matrix() {
                 "known_literal={known_literal}, exit={}",
                 if deadline { "deadline" } else { "completed" }
             );
-            let h = ActorRig::production_line_quiet(SHELL_PROFILE)
+            let h = ActorRig::formula_line_quiet(SHELL_PROFILE)
                 .ready_with_prompt(b"root@t:/# ");
             h.inject_rx_reader_processed(
                 &vec![b'z'; sw_core::resources::RX_WINDOW_MAX_CHARS],

@@ -599,6 +599,15 @@ fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
     }
 }
 
+/// manager 的 line 靜置測試選擇。
+#[derive(Clone, Copy)]
+enum RigLineQuiet {
+    /// 固定覆寫：既有測試台一律 `Fixed(0)`（只消除時間資格）。
+    Fixed(u64),
+    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.1 產品值為 0）。
+    Formula,
+}
+
 struct ServiceRigBuildOptions {
     console: Option<Arc<RigPtyFactory>>,
     code_fingerprint: Option<String>,
@@ -608,8 +617,8 @@ struct ServiceRigBuildOptions {
     env: Option<Arc<FakeEnv>>,
     paths: RigPathStyle,
     clock: Option<Arc<FakeClock>>,
-    /// manager 的 line 靜置測試覆寫：既有測試台一律 `Some(0)`（只消除時間資格）；`None` 保留產品公式值。
-    line_quiet_override: Option<u64>,
+    /// manager 的 line 靜置測試選擇；既有測試台為 `Fixed(0)`。
+    line_quiet_override: RigLineQuiet,
     /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
     controlled_clock: bool,
 }
@@ -633,7 +642,7 @@ impl ServiceRigBuildOptions {
             env,
             paths: RigPathStyle::Posix,
             clock: None,
-            line_quiet_override: Some(0),
+            line_quiet_override: RigLineQuiet::Fixed(0),
             controlled_clock: false,
         }
     }
@@ -973,15 +982,16 @@ impl ServiceRig {
         )
     }
 
-    /// 產品靜置值測試台（BC-22 h4c6c）：manager 不設測試覆寫（`line_quiet_override=None`，Q 取自 session 的
-    /// `UartProfile` 公式值），時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
+    /// 公式 Q 測試台（BC-22 h4c6c）：0.5.1 產品值為 0（擁有者 2026-12-08 決定），本測試台以 manager 的
+    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制；
+    /// 時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
     /// §5.3 Service／RPC 接線測試使用；既有測試台不受影響。
-    pub fn build_product_line_quiet(spec: RigSpec) -> ServiceRig {
-        Self::build_product_line_quiet_with_console(spec, None)
+    pub fn build_formula_line_quiet(spec: RigSpec) -> ServiceRig {
+        Self::build_formula_line_quiet_with_console(spec, None)
     }
 
-    /// 同 [`ServiceRig::build_product_line_quiet`]，另掛 PTY console 替身（human 輸入入口）。
-    pub fn build_product_line_quiet_with_pty_console(spec: RigSpec) -> ServiceRig {
+    /// 同 [`ServiceRig::build_formula_line_quiet`]，另掛 PTY console 替身（human 輸入入口）。
+    pub fn build_formula_line_quiet_with_pty_console(spec: RigSpec) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
             created: Mutex::new(Vec::new()),
@@ -990,10 +1000,10 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
         });
-        Self::build_product_line_quiet_with_console(spec, Some(console))
+        Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
 
-    fn build_product_line_quiet_with_console(
+    fn build_formula_line_quiet_with_console(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
     ) -> ServiceRig {
@@ -1005,7 +1015,7 @@ impl ServiceRig {
             LoadedState::default(),
             None,
         );
-        options.line_quiet_override = None;
+        options.line_quiet_override = RigLineQuiet::Formula;
         options.controlled_clock = true;
         Self::build_with_code_identity_and_state_fs(spec, options, Arc::new(RigFs::default()))
     }
@@ -1263,8 +1273,11 @@ impl ServiceRig {
             mgr.add_rx_observer(observer);
         }
         // 既有測試台使用可控時鐘；只消除靜置時間資格，保留候選判定語意。
-        // `line_quiet_override=None`（產品值測試台）保留公式 Q，須在建立 bridge 前設定。
-        mgr.set_line_quiet_override_for_test(line_quiet_override);
+        // 公式 Q 測試台（`RigLineQuiet::Formula`）須在建立 bridge 前設定。
+        match line_quiet_override {
+            RigLineQuiet::Fixed(value) => mgr.set_line_quiet_override_for_test(Some(value)),
+            RigLineQuiet::Formula => mgr.set_line_quiet_formula_for_test(),
+        }
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         let svc = Arc::new(Service::new(ServiceDeps {

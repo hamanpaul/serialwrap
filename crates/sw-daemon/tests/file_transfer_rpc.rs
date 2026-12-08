@@ -421,7 +421,7 @@ fn bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet() {
     use sw_pal::Clock;
 
     const Q_115200: u64 = 55_555_555;
-    let rig = ServiceRig::build_product_line_quiet(RigSpec {
+    let rig = ServiceRig::build_formula_line_quiet(RigSpec {
         yaml: format!(
             "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
         ),
@@ -433,7 +433,7 @@ fn bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet() {
     assert_eq!(rig.clock.mono_ns(), 0, "bootstrap 到 READY 全程沒有時間消耗");
     let sid = rig.mgr.resolve("COM0").expect("COM0 已建立");
     let (rx, _data, _probe, _epoch) = rig.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");
-    assert_eq!(rx.line_quiet_override_for_test(), None, "產品值 rig：不覆寫 Q");
+    assert_eq!(rx.line_quiet_override_for_test(), Some(Q_115200), "公式 Q rig：注入公式值");
     let (event_tx, events) = crossbeam_channel::unbounded();
     rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
         let _ = event_tx.send(event);

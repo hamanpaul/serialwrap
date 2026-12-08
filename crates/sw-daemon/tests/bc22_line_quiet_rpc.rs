@@ -2,8 +2,8 @@
 //!
 //! 全部經真 `Service::rpc`（`command.submit`／`command.get`／`session.list`／`device.release`…）、真
 //! `SessionManager` actor、真 reader 發布與 WAL（`wal.range`）。時鐘是只由測試推進的 threaded FakeClock
-//! （起點 0），產品 Q 取自 session 的 `UartProfile` 公式值（不設測試覆寫，見
-//! `ServiceRig::build_product_line_quiet`）。
+//! （起點 0）。0.5.1 產品不啟用靜置（Q=0，擁有者 2026-12-08 決定）；本檔以 override 明確注入各 session 的
+//! `UartProfile` 公式值（見 `ServiceRig::build_formula_line_quiet`）驗證 Q 機制，機制與公式保留給 0.5.2。
 //!
 //! 同步只等明確事件：`LineQuietEvent`（Armed／Deferred／Committed）、產品狀態（`wait_state`、
 //! `command.get`、`foreground_busy`）與 RPC 回覆；10 秒實時上限只是安全網，不是判定依據。
@@ -27,9 +27,9 @@ use sw_pal::Clock;
 use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::{PyDict, PyValue};
 
-/// 8N1 在 115200 baud 的產品 Q（`line_quiet::quiet_ns` 對照值）。
+/// 8N1 在 115200 baud 的公式 Q（`line_quiet::quiet_ns` 對照值）。
 const Q_115200: u64 = 55_555_555;
-/// 8N1 在 9600 baud 的產品 Q。
+/// 8N1 在 9600 baud 的公式 Q。
 const Q_9600: u64 = 116_666_666;
 /// 等待明確事件的安全網（不是判定依據）。
 const SAFETY: Duration = Duration::from_secs(10);
@@ -53,9 +53,9 @@ fn spec_of(yaml: String, wait_ready: &[&str]) -> RigSpec {
     }
 }
 
-/// 產品值 rig（無測試覆寫、時鐘只由測試推進）與 COM0 的靜置事件通道。
+/// 公式 Q rig（注入公式值、時鐘只由測試推進）與 COM0 的靜置事件通道。
 fn product_rig(uart: &str) -> (ServiceRig, Receiver<LineQuietEvent>) {
-    let rig = ServiceRig::build_product_line_quiet(spec_of(yaml(uart), &["COM0"]));
+    let rig = ServiceRig::build_formula_line_quiet(spec_of(yaml(uart), &["COM0"]));
     // login／ready probe 屬排除路徑：bootstrap 到 READY 全程沒有任何時間消耗。
     assert_eq!(rig.clock.mono_ns(), 0, "bootstrap 登入與 ready probe 不得等 Q");
     let events = attach_quiet_events(&rig);
@@ -73,7 +73,7 @@ fn attach_quiet_events(rig: &ServiceRig) -> Receiver<LineQuietEvent> {
     events
 }
 
-/// COM0 現行 bridge 的 RX 測試覆寫值（`None`＝產品公式值）。
+/// COM0 現行 bridge 的 RX 測試覆寫值（`None`＝產品值，0.5.1 為 0）。
 fn quiet_override(rig: &ServiceRig) -> Option<u64> {
     let sid = rig.mgr.resolve("COM0").expect("COM0 已建立");
     let (rx, _data, _probe, _epoch) = rig.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");
@@ -380,7 +380,7 @@ fn bc22_rpc_quiet_submit_publish_get_9600() {
 /// 按鍵在命令結束後才回放到 UART，且只一次。
 #[test]
 fn bc22_rpc_control_human_input_during_quiet() {
-    let rig = ServiceRig::build_product_line_quiet_with_pty_console(spec_of(yaml(""), &["COM0"]));
+    let rig = ServiceRig::build_formula_line_quiet_with_pty_console(spec_of(yaml(""), &["COM0"]));
     let events = attach_quiet_events(&rig);
     let attach = rig.call("session.console_attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "{attach:?}");
@@ -912,7 +912,7 @@ const DYNAMIC_TWO_BAUDS: &str = "profiles:\n  t:\n    platform: shell\n    promp
 /// profile 只在沒有連線世代時套用（DETACHED 即無連線世代），所以換 profile 必經新世代，Q 由新世代重算。
 #[test]
 fn bc22_rpc_quiet_recomputed_after_reattach_with_other_baud_profile() {
-    let rig = ServiceRig::build_product_line_quiet(RigSpec {
+    let rig = ServiceRig::build_formula_line_quiet(RigSpec {
         yaml: DYNAMIC_TWO_BAUDS.to_string(),
         devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
         explicit_target_count: 0,
@@ -976,8 +976,8 @@ fn bc22_rpc_product_quiet_not_polluted_by_zero_rig() {
     let (fast, fast_events) = product_rig("");
     let (slow, slow_events) = product_rig(BAUD_9600);
     assert_eq!(quiet_override(&legacy), Some(0), "既有測試台的覆寫只在自己的 manager");
-    assert_eq!(quiet_override(&fast), None);
-    assert_eq!(quiet_override(&slow), None);
+    assert_eq!(quiet_override(&fast), Some(Q_115200));
+    assert_eq!(quiet_override(&slow), Some(Q_9600));
 
     let (fast_id, fast_at, fast_due) = arm_candidate(&fast, &fast_events, "printf X", "X");
     let (slow_id, slow_at, slow_due) = arm_candidate(&slow, &slow_events, "printf X", "X");
@@ -1141,7 +1141,7 @@ fn bc22_rpc_excluded_reboot_does_not_wait_for_q() {
 /// passthrough：attach 零 TX 停在 ATTACHED，連續 30 秒無 RX 升 READY；之後的命令以可用 prompt 完成、不等 Q。
 #[test]
 fn bc22_rpc_excluded_passthrough_does_not_wait_for_q() {
-    let rig = ServiceRig::build_product_line_quiet(spec_of(
+    let rig = ServiceRig::build_formula_line_quiet(spec_of(
         format!(
             "profiles:\n  u:\n    platform: passthrough\n    prompt_regex: '(?mi)^(=>|u-boot>|cfe>) $'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: 'echo __READY__${{nonce}}'\ntargets:\n  - {{com: COM0, profile: u, device_by_id: {BY_ID_A}}}\n"
         ),

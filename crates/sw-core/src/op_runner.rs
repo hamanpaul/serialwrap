@@ -189,8 +189,9 @@ impl OpRunner {
     /// 前景 lane（命令、interactive、self-test）與並行 lane（[`OpSpec::runs_beside_foreground`]）各一條 thread；
     /// 兩者的 TX 一律經同一 epoch 的 TxWriter（單一寫入者不變）。
     pub fn spawn(ctx: OpCtx) -> OpRunner {
-        // 每次連線世代建立 runner 時依該 session 的 UART profile 計算一次。
-        let line_quiet_ns = crate::line_quiet::quiet_ns_for_uart(&ctx.profile.template.uart);
+        // 每次連線世代建立 runner 時取一次。0.5.1 產品不啟用靜置（值為 0，擁有者決定 2026-12-08）：
+        // 公式 `quiet_ns_for_uart` 與等待機制保留給 0.5.2，測試以 override 注入公式值。
+        let line_quiet_ns = crate::line_quiet::product_quiet_ns_for_uart(&ctx.profile.template.uart);
         let side = spawn_lane(ctx.clone(), "-side", line_quiet_ns);
         let jobs = spawn_lane(ctx, "", line_quiet_ns);
         OpRunner { jobs, side }
