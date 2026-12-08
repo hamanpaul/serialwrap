@@ -129,6 +129,17 @@ impl Drop for FileLockGuard {
                 UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &mut overlapped);
             }
         }
+        // POSIX 的 flock 屬於「開啟檔案描述」：fork 到 exec 之間的子行程、dup 出來的複本都共用它，
+        // 只 close 這個 fd 不會放鎖。關檔前先明確 LOCK_UN（比照 lock/posix.rs 的 InstanceLockGuard::release）；
+        // 失敗只能忽略（與 Windows 分支一致），close 仍會盡力釋放。
+        #[cfg(unix)]
+        if let Some(file) = self.file.as_ref() {
+            use std::os::fd::AsRawFd;
+            // SAFETY: fd 由仍存活的 `file` 持有；LOCK_UN 僅解除此開啟檔案描述上的 flock。
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
         drop(self.file.take());
     }
 }
@@ -307,5 +318,44 @@ pub trait FsOps: FsRead {
     /// 刪除單一檔案；`false`＝不存在（P4 `remove_file` 簽章不變）。
     fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
         todo!("P7 Task 6")
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lock_guard_tests {
+    use std::os::fd::AsRawFd;
+
+    /// 鎖屬於「開啟檔案描述」而非單一 fd：fork 到 exec 之間的子行程、或任何 dup 出來的複本，
+    /// 都會讓只做 close 的 drop 無法釋放鎖。drop 必須先明確 `flock(LOCK_UN)`，複本存在時鎖也要放開。
+    #[test]
+    fn drop_unlocks_even_when_fd_duplicate_remains_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dup.lock");
+        let fsops = crate::native().fs;
+        let guard = fsops
+            .file_lock_exclusive(&path, false)
+            .expect("第一次非阻塞取鎖應成功");
+        // 模擬 fork 後尚未 exec 的子行程持有的 fd 複本：與 guard 共用同一個開啟檔案描述。
+        let duplicate = guard
+            .file
+            .as_ref()
+            .expect("guard 應持有鎖檔")
+            .try_clone()
+            .expect("dup 鎖檔 fd 失敗");
+        drop(guard);
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("重新開啟鎖檔失敗");
+        // SAFETY: fd 由仍存活的 `probe` 持有；flock 僅對此開啟檔案描述設定非阻塞獨占鎖。
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            rc, 0,
+            "guard drop 後即使 fd 複本仍開著也必須已解鎖，實際取鎖失敗：{error}"
+        );
+        drop(duplicate);
     }
 }
