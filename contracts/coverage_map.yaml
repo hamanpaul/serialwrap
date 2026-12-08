@@ -909,7 +909,13 @@ entries:
     - cargo:sw-cli::sw_cli::user_path::tests::path_reorder_is_idempotent_and_only_deduplicates_same_directory
     - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_exact_value_and_registry_kind
     - cargo:sw-cli::sw_cli::user_path::tests::path_backup_round_trip_restores_absent_registry_value
-    - cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
+    # 已移出：cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated
+    # (1) 該節點為 #[cfg(windows)]，只在 Windows 編譯；coverage_map 目前無法對單一節點標平台，
+    #     留在 BC-24 會讓 Linux 的 Slice 2.4 契約覆蓋必然判缺（nodeid not collected）。
+    # (2) 必過證據不變、沒有被放寬：l1_required.lock.json 的三個 Windows 集合
+    #     （s21_core、p7_gate:win-test-sh-non-com、s22_gate:win_test）仍要求它通過。
+    # (3) 0.5.2 待辦：讓 contract_coverage.py 支援單一節點的平台限定後，把引用加回 BC-24。
+    # (4) 出處：rulings v051 2026-12-09 編排者裁決（BC-24 Windows 專屬節點）；依 OD-112，擁有者可推翻。
     owner_phase: P4
   bc:DF-01:
     nodeids:
