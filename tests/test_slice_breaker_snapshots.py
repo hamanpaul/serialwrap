@@ -271,3 +271,82 @@ def test_slice24_report_lists_actual_breaker_state_not_just_pass(tmp_path: pathl
     markdown = _run_slice24_report_postprocessor(tmp_path / "missing", breaker=None, breaker_exit="2")
     row = next(line for line in markdown.splitlines() if line.startswith("| `slice-breaker`"))
     assert "**FAIL**" in row and "評估輸出缺漏" in markdown, markdown
+
+
+# 2.4 的擁有者豁免裁決（與 scripts/rust/slice_breaker.py 的 _EXEMPTION_RULES["2.4"] 一致）
+S24_EXEMPTION_DECISION = "OD-116"
+S24_EXEMPTION_DATE = "2026-12-09"
+
+
+@pytest.mark.memory_only
+def test_real_s24_freeze_has_owner_exemption_and_keeps_actual_state() -> None:
+    """真實 2.4 凍結檔：有擁有者豁免時 gate_verdict 為豁免，同時保留實際 INSUFFICIENT、快照數與判定原因。"""
+    freeze_module = _load("freeze_for_s24_real_exempt", "scripts/rust/freeze_slice_cases.py")
+    breaker = _load("slice_breaker_s24_real_exempt", "scripts/rust/slice_breaker.py")
+    freeze_path = ROOT / "tests/acceptance/breaker/slice_2.4.json"
+    freeze = freeze_module.load_effective_freeze(freeze_path)
+    snapshots = [
+        json.loads(line)
+        for line in freeze_path.with_name("slice_2.4.snapshots.ndjson").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    exemption = breaker.owner_breaker_exemption(freeze)
+    assert exemption is not None and exemption["decision"] == S24_EXEMPTION_DECISION, exemption
+    assert exemption["date"] == S24_EXEMPTION_DATE and exemption["slice"] == "2.4", exemption
+    for today in (S24_EXEMPTION_DATE, "2026-12-31"):
+        state = breaker.gate_assessment(freeze, snapshots, today=today, stage2_estimate_weeks=0.0)
+        assert state["actual_verdict"] == "INSUFFICIENT", state
+        assert state["gate_verdict"] == "OD-87_EXEMPT", state
+        assert state["exemption"]["decision"] == S24_EXEMPTION_DECISION, state
+        assert state["assessment"]["insufficient_evidence"] is True and state["assessment"]["reason"], state
+        assert state["snapshot_count"] == len(snapshots) and state["denominator"] == freeze["denominator"], state
+
+
+@pytest.mark.memory_only
+def test_s24_exemption_cli_exits_zero_and_breaker_json_keeps_actual_state(tmp_path: pathlib.Path) -> None:
+    """slice24_exit.sh 走的 evaluate-gate：有豁免時 exit 0，breaker.json 仍寫實際 INSUFFICIENT 與豁免出處。"""
+    breaker = _load("slice_breaker_s24_cli_exempt", "scripts/rust/slice_breaker.py")
+    out = tmp_path / "breaker.json"
+    rc = breaker.main(["evaluate-gate",
+                       "--freeze", str(ROOT / "tests/acceptance/breaker/slice_2.4.json"),
+                       "--snapshots", str(ROOT / "tests/acceptance/breaker/slice_2.4.snapshots.ndjson"),
+                       "--today", S24_EXEMPTION_DATE, "--out", str(out)])
+    assert rc == 0
+    state = json.loads(out.read_text(encoding="utf-8"))
+    assert state["actual_verdict"] == "INSUFFICIENT" and state["gate_verdict"] == "OD-87_EXEMPT", state
+    assert state["exemption"]["decision"] == S24_EXEMPTION_DECISION, state
+
+
+@pytest.mark.memory_only
+def test_s24_exemption_rule_table_is_enforced_on_synthetic_freeze() -> None:
+    """合成夾具驗證規則表：裁決編號／日期不符即拒絕、od02 不被豁免、2.1～2.3 不接受 2.4 的裁決。"""
+    breaker = _load("slice_breaker_s24_rules", "scripts/rust/slice_breaker.py")
+
+    def freeze(slice_id: str, **overrides: str) -> dict:
+        exemption = {"decision": S24_EXEMPTION_DECISION, "date": S24_EXEMPTION_DATE, "slice": slice_id,
+                      "scope": "breaker_blocking_effect", "reason": "合成夾具"}
+        exemption.update(overrides)
+        return {
+            "schema_version": 1, "slice": slice_id, "denominator": 4,
+            "required_case_ids": ["case-a", "case-b", "case-c", "case-d"],
+            "window": {"start": "2026-11-08", "weeks": 3}, "stage2_started_at": "2026-10-21",
+            "amendments": [{"amendment": 1, "breaker_exemption": exemption}],
+        }
+
+    snapshots = [{"date": "2026-11-14", "denominator": 4, "passed": 1, "rate": 0.25}]
+    state = breaker.gate_assessment(freeze("2.4"), snapshots, today="2026-12-09", stage2_estimate_weeks=0.0)
+    assert state["actual_verdict"] == "INSUFFICIENT" and state["gate_verdict"] == "OD-87_EXEMPT", state
+    # 裁決編號、日期、scope 任一不符 → 拒絕（不得被當作有效豁免）
+    for bad in ({"decision": "OD-87"}, {"date": "2026-11-14"}, {"scope": "other"}, {"reason": " "}):
+        with pytest.raises(ValueError):
+            breaker.gate_assessment(freeze("2.4", **bad), snapshots, today="2026-12-09", stage2_estimate_weeks=0.0)
+    # od02（Stage 2 耗時＋預估超限）不被豁免
+    over = breaker.gate_assessment(freeze("2.4"), snapshots, today="2026-12-09", stage2_estimate_weeks=30.0)
+    assert over["actual_verdict"] == "FAIL" and over["gate_verdict"] == "FAIL", over
+    # 2.1～2.3 仍只認 OD-87，不接受 2.4 的裁決；規則表以外的切片一律拒絕
+    for slice_id in ("2.1", "2.2", "2.3", "2.5"):
+        with pytest.raises(ValueError):
+            breaker.gate_assessment(freeze(slice_id), snapshots, today="2026-12-09", stage2_estimate_weeks=0.0)
+    ok = breaker.gate_assessment(freeze("2.3", decision="OD-87", date="2026-11-14"), snapshots,
+                                 today="2026-12-09", stage2_estimate_weeks=0.0)
+    assert ok["gate_verdict"] == "OD-87_EXEMPT" and ok["exemption"]["decision"] == "OD-87", ok

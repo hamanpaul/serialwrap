@@ -610,7 +610,8 @@ for row in driver_path.read_text(encoding="utf-8").splitlines():
     if name == "slice-breaker":
         breaker_exit = code
         if code == "0" and breaker is not None and breaker.get("gate_verdict") == "OD-87_EXEMPT":
-            state = f"豁免（實際 {breaker.get('actual_verdict')}）"
+            decision = (breaker.get("exemption") or {}).get("decision") if isinstance(breaker.get("exemption"), dict) else None
+            state = f"豁免（{decision}；實際 {breaker.get('actual_verdict')}）"
         elif code == "0" and breaker is None:
             state = "FAIL（exit 0 但缺 breaker.json 或內容無法解析，無法確認實際狀態）"
     lines.append(f"| `{name}` | {code} | **{state}** |")
@@ -630,6 +631,9 @@ else:
     if assessment.get("reason"):
         lines.append(f"- 實際判定原因: {str(assessment['reason']).replace('|', '/')}")
     lines.append(f"- gate 判定（gate_verdict）：**{breaker.get('gate_verdict')}**")
+    if breaker.get("gate_verdict") == "OD-87_EXEMPT":
+        # 字串值沿用（p7_gate_report／slice21_gate_judge／s22_gate_check 以它判斷）；實際裁決編號與日期在下一行的豁免欄。
+        lines.append("- 註：`OD-87_EXEMPT` 為泛指擁有者豁免的字串值，實際裁決編號與日期見下列「豁免」。")
     if exemption:
         lines.append(f"- 豁免：`{exemption.get('decision')}`（{exemption.get('date')}）；{exemption.get('reason')}")
     else:
