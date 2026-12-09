@@ -250,7 +250,7 @@ Most documents under `docs/` are in Traditional Chinese.
 | Setup and TCP endpoints | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows install, update, rollback | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent permission model | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
-| 0.5.0 install notes and known issues | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| Install notes and known issues | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
 | Login-failure console recovery | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust refactor specification | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | Contracts governance | [docs/contracts-governance.md](docs/contracts-governance.md) |
@@ -459,7 +459,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 | setup 與既有 TCP endpoint | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows 安裝、更新與回滾 | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent 權限模型 | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
-| 0.5.0 安裝說明與已知問題 | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| 安裝說明與已知問題 | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
 | 登入失敗後的 console 恢復 | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust 重構規格 | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | 契約治理 | [docs/contracts-governance.md](docs/contracts-governance.md) |
