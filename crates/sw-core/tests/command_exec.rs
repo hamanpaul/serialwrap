@@ -28348,11 +28348,12 @@ fn i1_r16_reconnect_after_old_human(
     if prompt_returned {
         let reply = b"echo R16_OLD\r\nR16_OLD\r\nroot@t:/# ";
         let expected = old_rx.total_bytes().saturating_add(reply.len() as u64);
+        let expected_end = old_rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(reply).chars().count() as u64);
         manager.dev.push_rx(reply);
-        assert!(
-            old_rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)),
-            "舊 epoch human prompt 已經由 reader 收到"
-        );
+        // 舊 epoch human prompt 必須在重接前已追加進舊 RX 視窗；只等位元組計數會在「已計數、尚未追加」時提前返回。
+        wait_reader_published(&old_rx, expected, expected_end, "舊 epoch human prompt");
     }
 
     manager.retarget_by_id(DEVICE_BY_ID, "/dev/ttyNEW-R16");
@@ -28585,8 +28586,12 @@ fn i294_r16_epoch_human_counter_domain_matrix() {
         rx.record_human_tx_for_test(b"echo R16_BASELINE\n", &*manager.clock);
         let baseline_prompt = b"echo R16_BASELINE\r\nR16_BASELINE\r\nroot@t:/# ";
         let expected = rx.total_bytes().saturating_add(baseline_prompt.len() as u64);
+        let expected_end = rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(baseline_prompt).chars().count() as u64);
         device.push_rx(baseline_prompt);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        // 基準 prompt 必須在下一筆命令取 TX 邊界之前已追加進視窗（見 `wait_reader_published`）。
+        wait_reader_published(&rx, expected, expected_end, "新 epoch 基準 prompt");
 
         let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
@@ -28705,8 +28710,12 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
         rx.record_human_tx_for_test(b"echo R16_NEW_EPOCH\n", &*manager.clock);
         let new_epoch_prompt = b"echo R16_NEW_EPOCH\r\nR16_NEW_EPOCH\r\nroot@t:/# ";
         let expected = rx.total_bytes().saturating_add(new_epoch_prompt.len() as u64);
+        let expected_end = rx
+            .snapshot_len()
+            .saturating_add(String::from_utf8_lossy(new_epoch_prompt).chars().count() as u64);
         device.push_rx(new_epoch_prompt);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        // 新 epoch prompt 必須在下一筆命令取 TX 邊界之前已追加進視窗（見 `wait_reader_published`）。
+        wait_reader_published(&rx, expected, expected_end, "新 epoch human prompt");
 
         let evidence_before = rx.prompt_evidence_literal_for_test();
         let tx_count = i1_r16_manager_tx_payloads(&manager).len();
@@ -28847,11 +28856,15 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
             });
 
             let before_suffix = h.rx.total_bytes();
+            let before_suffix_end = h.rx.snapshot_len();
             h.dev.push_rx(suffix);
-            assert!(h.rx.wait_for_reader_bytes_for_test(
+            // 尾綴必須在下一筆命令取 TX 邊界之前已追加進視窗（見 `wait_reader_published`）。
+            wait_reader_published(
+                &h.rx,
                 before_suffix + suffix.len() as u64,
-                Duration::from_secs(5),
-            ));
+                before_suffix_end + String::from_utf8_lossy(suffix).chars().count() as u64,
+                "human prompt 尾綴",
+            );
 
             let id = i294_r17_submit_no_echo_actor(
                 &h,
@@ -28960,8 +28973,10 @@ fn i294_r18_prompt_received_before_human_os_write_return_is_before_boundary() {
         }
         let prompt = b"root@t:/# ";
         let expected = rx.total_bytes().saturating_add(prompt.len() as u64);
+        let expected_end = rx.snapshot_len().saturating_add(prompt.len() as u64);
         dev.push_rx(prompt);
-        assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+        // 「OS write 返回前已追加」的前提要由測試自己建立：同時等位元組計數與視窗追加。
+        wait_reader_published(&rx, expected, expected_end, "OS write 前 prompt");
         prompt_seen_tx.send(()).expect("OS write 前 prompt 已由 reader 收到");
     }));
 
@@ -29825,12 +29840,19 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
         });
 
         let old_prompt = b"\r\nroot@t:/# ";
+        // 前提：此刻沒有在途的 raw 發布，下面取的位元組計數與視窗結尾是同一時間點的基準。
+        assert_eq!(rx.raw_publication_pending_for_test(), 0, "取舊 prompt 基準前不得有在途 raw 發布");
         let before_old_prompt = rx.total_bytes();
+        let before_old_prompt_end = rx.snapshot_len();
         device.push_rx(old_prompt);
-        assert!(rx.wait_for_reader_bytes_for_test(
+        // 舊 prompt 必須在下一筆命令取 TX 邊界之前已追加進 RX 視窗；只等位元組計數會在「已計數、尚未追加」
+        // 的窗口提前返回，命令邊界就落在舊 prompt 之前，舊 prompt 被算進命令輸出（見 `wait_reader_published`）。
+        wait_reader_published(
+            &rx,
             before_old_prompt + old_prompt.len() as u64,
-            Duration::from_secs(5),
-        ));
+            before_old_prompt_end + old_prompt.len() as u64,
+            "舊 profile prompt",
+        );
         assert!(
             rx.human_tx_state().pending_human,
             "舊 regex 命中但不是現行 profile prompt，不得結案"
@@ -30111,8 +30133,10 @@ fn i294_r19_prime_pending(
                 }
                 let prompt = b"root@t:/# ";
                 let expected = rx.total_bytes().saturating_add(prompt.len() as u64);
+                let expected_end = rx.snapshot_len().saturating_add(prompt.len() as u64);
                 dev.push_rx(prompt);
-                assert!(rx.wait_for_reader_bytes_for_test(expected, Duration::from_secs(5)));
+                // 「write 返回前已追加」的前提要由測試自己建立：同時等位元組計數與視窗追加。
+                wait_reader_published(&rx, expected, expected_end, "write 返回前 prompt");
                 prompt_tx.send(()).expect("human write 返回前 prompt 已抵達");
             }));
             console.push_input(b"echo R19_PREWRITE\n");
