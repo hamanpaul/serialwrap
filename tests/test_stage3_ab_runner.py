@@ -12019,7 +12019,10 @@ def _hscan_deferred_stop_lines(handler):
 # 本體含明確 `return` 的 handler（AST 求得；本體只會重拋、只會在同一個 frame 延續的不屬此類）。登錄表為每個返回型
 # handler 登錄停止點的形狀：視窗在直接呼叫端 frame 延續到「下一個 `exit_done.add(...)`、或下一個登錄的受保護呼叫、
 # 或呼叫端 frame 返回」三者先到者，停止行本身計入；停止行由呼叫端函式的 AST 求得，不寫行號。
-# 只延續到直接呼叫端：更外層的呼叫端由該層自己的 handler 或單注入涵蓋（見 fix10-report §30.3 的稽核）。
+# 只延續到直接呼叫端：更外層的呼叫端（例如 `stage_cleanup` 補做呼叫行，在 `dependency` 包裝的上一層）不在視窗內，
+# 也不是任何 handler 自己的視窗，單注入到不了（第二個中斷只在第一個之後才可達）。這些位置由兩部分涵蓋：
+# 封閉稽核的逐點表（`_R20_POINT_AUDIT`，每個提交原語、notes 寫入與外部收尾呼叫都登錄並逐點論證）與
+# 逐列的直接測試（`test_r20_cleanup_row_*`、`test_r20_finish_owned_*`：進入前／進入後的中斷各 0～2 個）。
 _HSCAN_CALLER_WINDOW = {
     ("run_ab.<locals>.guard", "_record_interrupt(state, exc, point)", 1): {
         "reason": "guard 吞掉中斷並返回事件列；呼叫端在保存返回值與設完成標記之間的行（共同出口各段）是第二個中斷的目標",
@@ -19310,6 +19313,436 @@ def test_r20_i9_relaxation_needs_the_redo_to_have_started(tmp_path):
     events = [{"point": "run.output_inventory_incomplete", "kind": "derived"}]
     assert _scan_missing_redo_violations(redo, [], events, None) == ["9:未補做 run.output_inventory attempt=2"]
     assert _scan_missing_redo_violations(redo, [redo], events, None) == []
+
+
+# ==== R20-05：重入路徑封閉稽核的逐點表（AST 雙向核對）==========================================================
+#
+# 範圍：`ab_runner.py` 中每個提交原語呼叫（事件、例外入冊、abort、備份補記、來源補登、依賴呼叫與其包裝、guard）、
+# `notes` 的 append／extend、以及外部收尾效果（遺漏就會留下殘骸或缺報告的外部呼叫：`dut_state.cleanup_instance`、
+# 報告寫入 `jsonio.atomic_write_text`〔暫存檔、rename、失敗時暫存檔清除都在其內〕、`output.rmdir()`）。
+# 路徑：①共同出口重新進入（最多兩次）；②guard 接住中斷後返回，呼叫端繼續或重做（含 retry_if）；③報告重試（第 2 次嘗試）；
+# ④依賴返回語意的補做（列冊、結束時間、cleanup、finish_owned 各段、collect_findings 兩次嘗試）；
+# ⑤finish_owned 段落放棄（每段最多 `_REDO_ATTEMPT_LIMIT` 次後才放棄；模型外的已知限制）；
+# ⑥補做被中斷（兩個中斷：第一個在進入前、第二個在補做進入前）。
+# 類別：A＝journal 唯一提交點判斷；B＝已保存值或旗標判斷；G＝journal 狀態（stop_run）推導；D＝發出前查 journal
+# （`_event_committed`，或 cleanup 以 journal 與 traceback 推導）；E＝只重複追加 note（報告端 `_unique` 去重）；
+# F＝以 attempt 或例外物件為鍵；C＝不在重入路徑上；P＝提交原語本身；X＝外部收尾效果。
+# 每列：（函式 qualname，該呼叫的原文〔空白正規化，前 100 字〕，同一函式內同文第幾次出現）→（類別，理由代號）。
+_R20_AUDIT_REASONS = {
+    "primitive": "提交原語本身：是否重做由呼叫端決定（見各呼叫點的列）",
+    "register": "來源鍵已入冊（registered_sources）就不再發；補登只補缺的來源，重做不重發",
+    "count": "`_journal_count`（point、輪、側、kind）判斷已提交，重做不重發",
+    "journal": "journal 唯一提交點判斷：重做時以 journal 已有的同鍵事件、原物件或已存在的 note 為準，不重發",
+    "committed": "第 19 輪：發出前以 `_event_committed`（point、kind、attempt、cause_seq）查 journal，重做不重發",
+    "flag": "已保存值或已進入旗標判斷：重做不重呼叫、不重發",
+    "abort": "只寫 abort 碼，冪等",
+    "stop_run": "journal 狀態（stop_run）推導：任何 K／S 入冊後必已 stop_run，重做直接返回；只有兩個一般例外（模型外）才會重發",
+    "attempt": "以 attempt 或例外物件為鍵：每次嘗試、每個被接住的例外各一筆是設計，不是重做；驅動迴圈在入冊前就 pop，同一物件不會入冊兩次",
+    "note_attempt": "note 文字含 attempt 序號與接點，各次嘗試文字不同，且每次嘗試只一則",
+    "once": "不在重入路徑上：一次 run、一輪或一側只執行一次，逸出後由驅動迴圈或 finally 收尾，不再進入",
+    "run_note": "只重複追加 run note：報告端 `_build_report` 以 `_unique` 去重；不同來源的同類診斷文字各帶來源（序號、目錄、路徑），不會被併掉",
+    "side_note": "只重複追加側別 note：`SideResult.notes` 以 `_unique` 輸出",
+    "cleanup": "第 20 輪：已進入外部的次數與上一次是否一般例外由 journal 與 traceback 推導，不用包裝層計數；包裝嘗試上限 `_REDO_ATTEMPT_LIMIT`、外部呼叫上限 `_CLEANUP_CALL_LIMIT`",
+    "report": "外部收尾效果：`jsonio.atomic_write_text`（暫存檔寫入、rename、失敗時 unlink 暫存檔都在其內）；報告嘗試最多 2 次（設計 §3.8、I3 明文例外：兩次都失敗時可以沒有報告），暫存檔殘留屬已知限制一",
+    "rmdir": "外部收尾效果：secure_output 拒絕不安全目錄時的 `output.rmdir()`；只在 phase==secure 執行一次，失敗由 `out_dir.rmdir` 入冊",
+}
+_R20_AUDIT_CLASSES = {"A", "B", "C", "D", "E", "F", "G", "P", "X"}
+_R20_AUDIT_X_REASON = {"cleanup": "外部收尾效果：`dut_state.cleanup_instance`（Python 函式，吞掉一般例外）。進入前被打斷的嘗試不消耗外部呼叫，兩個中斷內仍至少呼叫一次、至多 2 次（`test_r20_cleanup_row_*`）"}
+_R20_POINT_AUDIT = {
+    # _SideProgress.abort
+    ('_SideProgress.abort', 'self.notes.append(note)', 1): ('E', 'side_note'),
+    # _emit_exception
+    ('_emit_exception', 'state.journal.emit( point, kind="exception", round=round, side=side, attempt=attempt, verdict=verdic', 1): ('P', 'primitive'),
+    ('_emit_exception', 'side_progress.abort(reason, side_note)', 1): ('P', 'primitive'),
+    # _emit_candidate
+    ('_emit_candidate', 'state.journal.emit( point, kind=kind, round=round, side=side, attempt=attempt, verdict=verdict, reas', 1): ('P', 'primitive'),
+    ('_emit_candidate', 'side_progress.abort(reason_code)', 1): ('P', 'primitive'),
+    # _abort_owed_note
+    ('_abort_owed_note', 'progress.abort(code, note if present < owed else None)', 1): ('P', 'primitive'),
+    # _record_interrupt
+    ('_record_interrupt', 'state.journal.record_interrupt(exc, point, round, side, attempt)', 1): ('P', 'primitive'),
+    # _backfill_interrupts
+    ('_backfill_interrupts', 'state.journal.emit( point, kind="exception_backfill", round=round, side=side, attempt=attempt, verdi', 1): ('P', 'primitive'),
+    # _register_product_failure
+    ('_register_product_failure', '_emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none", reason_use="finding', 1): ('A', 'register'),
+    # _register_safety_finding
+    ('_register_safety_finding', '_emit_candidate(state, point, "FAIL", None, round=round, side=side, stop="none", reason_use="finding', 1): ('A', 'register'),
+    # _emit_observation
+    ('_emit_observation', 'state.journal.emit( point, kind=kind, round=round, side=side, attempt=attempt, stop="none", reason_u', 1): ('P', 'primitive'),
+    # _call_dependency
+    ('_call_dependency', '_record_interrupt(state, exc, point, round, side, attempt)', 1): ('F', 'attempt'),
+    ('_call_dependency', '_emit_exception( state, point, exc, round=round, side=side, attempt=attempt, general_reason=general_', 1): ('F', 'attempt'),
+    ('_call_dependency', '_emit_observation(state, point, round=round, side=side, attempt=attempt)', 1): ('F', 'attempt'),
+    # run_ab.<locals>.secure_output
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.resolve")', 1): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.mkdir")', 1): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.lstat")', 1): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.chmod")', 1): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.lstat")', 2): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.metadata")', 1): ('C', 'once'),
+    ('run_ab.<locals>.secure_output', 'output.rmdir()', 1): ('X', 'rmdir'),
+    ('run_ab.<locals>.secure_output', '_record_interrupt(state, exc, "out_dir.rmdir")', 1): ('C', 'once'),
+    # run_ab.<locals>.main_flow
+    ('run_ab.<locals>.main_flow', '_emit_exception(state, "out_dir.chmod", chmod_error, general_reason="HARNESS_SUITE_INFRA_ERROR", gen', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append("out_dir chmod failed; verified metadata permits report finalization")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.started_at", _timestamp, now, general_reason="HARNESS_SUITE_INFRA_ERRO', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.started_at_fallback", jsonio.utc_now_iso, general_reason="HARNESS_SUIT', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.context_copy", _copy_and_verify_candidate_context, manifest, output, s', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.context_copy", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", stop="block_side', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.layer_guard", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="block_si', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.harness_identity", _harness_identity, general_reason="HARNESS_RELEASE_', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.identity_projection", _project_harness_identity, identity, general_rea', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append("harness identity is root, privileged, or unavailable")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.harness_identity", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", stop="b', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.boot_ticks", release_check.boot_ticks_now, general_reason="HARNESS_REL', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append("boot ticks unavailable")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.tool_revision", _tool_revision, run, root, general_reason="HARNESS_SUI', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append("tool revision unavailable")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.verify_frozen", ab_manifest.verify_frozen, manifest, general_reason="H', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.verify_frozen", "INFRA_ERROR", reason_code, stop="block_sides")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.extend(_text(item) for item in violations)', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_observation(state, "run.verify_frozen")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.bundle_tree", ab_manifest.bundle_tree_sha256, side.bundle_dir, attempt', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.runtime_tree", ab_manifest.runtime_tree_sha256, side.bundle_dir, attem', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.append("daemon_status_version not observed by bridge runner")', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.default_probe", release_check.default_probe, general_reason="HARNESS_S', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_record_interrupt(state, exc, "runner.run_side_call", round_number, label)', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_exception(state, "runner.run_side_call", exc, round=round_number, side=label, general_reason="', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'progress.abort("HARNESS_ABORTED" if isinstance(exc, KeyboardInterrupt) else "HARNESS_SUITE_INFRA_ERR', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_observation(state, "runner.run_side_call", round=round_number, side=label)', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_record_interrupt(state, exc, "round.projection", round_number)', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_exception( state, "round.projection", exc, round=round_number, general_reason="HARNESS_SUITE_I', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_record_interrupt(state, exc, "round.projection", round_number)', 2): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_exception( state, "round.projection", exc, round=round_number, general_reason="HARNESS_SUITE_I', 2): ('C', 'once'),
+    # run_ab.<locals>.guard
+    ('run_ab.<locals>.guard', '_record_interrupt(state, exc, point)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.guard', '_emit_exception(state, point, exc, general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="none", ', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.guard', '_record_interrupt(state, nested, point)', 1): ('F', 'attempt'),
+    # run_ab.<locals>.repair_owned_sides
+    ('run_ab.<locals>.repair_owned_sides', '_record_interrupt(state, exc, "run.finish_owned_side", progress.round, progress.label)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.repair_owned_sides', '_emit_exception(state, "run.finish_owned_side", exc, round=progress.round, side=progress.label, gene', 1): ('F', 'attempt'),
+    # run_ab.<locals>.seal_incomplete_rounds
+    ('run_ab.<locals>.seal_incomplete_rounds', '_emit_candidate(state, "run.run_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="none"', 1): ('G', 'stop_run'),
+    ('run_ab.<locals>.seal_incomplete_rounds', 'state.notes.append("planned round has no recorded completion or failure event")', 1): ('E', 'run_note'),
+    # run_ab.<locals>.call_inventory
+    ('run_ab.<locals>.call_inventory', '_call_dependency( state, "run.output_inventory", inventory, attempt=attempt, general_reason="HARNESS', 1): ('B', 'flag'),
+    # run_ab.<locals>.record_inventory
+    ('run_ab.<locals>.record_inventory', 'state.notes.append("附件列冊未完成：not attempted")', 1): ('E', 'run_note'),
+    ('run_ab.<locals>.record_inventory', '_emit_candidate(state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"', 1): ('D', 'committed'),
+    ('run_ab.<locals>.record_inventory', '_emit_candidate(state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="non', 1): ('D', 'committed'),
+    ('run_ab.<locals>.record_inventory', 'state.notes.append(f"附件列冊未完成：{label}")', 1): ('E', 'run_note'),
+    ('run_ab.<locals>.record_inventory', '_emit_candidate( state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR', 1): ('D', 'committed'),
+    ('run_ab.<locals>.record_inventory', 'state.notes.append("output file inventory incomplete")', 1): ('A', 'journal'),
+    # run_ab.<locals>.record_finished_at
+    ('run_ab.<locals>.record_finished_at', '_call_dependency( state, "run.finished_at", finish_timestamp, attempt=primary_attempt, general_reaso', 1): ('B', 'flag'),
+    ('run_ab.<locals>.record_finished_at', '_call_dependency( state, "run.finished_at_fallback", fallback_timestamp, attempt=fallback_attempt, g', 1): ('B', 'flag'),
+    # run_ab.<locals>.common_exit
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", repair_owned_sides)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", lambda: _backfill_interrupts(state))', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_backfill_interrupts(state)', 1): ('A', 'journal'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", seal_incomplete_rounds)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", lambda: _call_dependency( state, "run.round_results_projection", project_ro', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_call_dependency( state, "run.round_results_projection", project_round_results, general_reason="HARN', 1): ('A', 'journal'),
+    ('run_ab.<locals>.common_exit', 'guard( "run.common_exit", call_inventory, retry_if=lambda: "value" not in inventory_outcome and not ', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", record_inventory)', 1): ('F', 'attempt'),
+    # run_ab.<locals>.common_exit.<locals>.record_inventory_incomplete
+    ('run_ab.<locals>.common_exit.<locals>.record_inventory_incomplete', '_emit_candidate( state, "run.output_inventory", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="no', 1): ('A', 'journal'),
+    ('run_ab.<locals>.common_exit.<locals>.record_inventory_incomplete', '_emit_candidate( state, "run.output_inventory_incomplete", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR', 1): ('D', 'committed'),
+    ('run_ab.<locals>.common_exit.<locals>.record_inventory_incomplete', 'state.notes.append("output file inventory incomplete")', 1): ('E', 'run_note'),
+    # run_ab.<locals>.common_exit
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", record_inventory_incomplete)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", record_finished_at, retry_if=finished_retry_pending)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_backfill_interrupts(state)', 2): ('A', 'journal'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, exc, "run.report_backfill", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_exception(state, "run.report_backfill", exc, attempt=report_attempt, general_reason="HARNESS_S', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'state.notes.append(f"報告收尾第 {report_attempt} 次失敗：run.report_backfill: {label}")', 1): ('F', 'note_attempt'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, nested, "run.report_backfill", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_observation(state, "run.result_reduce", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, exc, "run.result_reduce", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_exception(state, "run.result_reduce", exc, attempt=report_attempt, general_reason="HARNESS_SUI', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, nested, "run.result_reduce", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_backfill_interrupts(state)', 3): ('A', 'journal'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, fallback_exc, "run.result_reduce_fallback", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_exception(state, "run.result_reduce_fallback", fallback_exc, attempt=report_attempt, general_r', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'state.notes.append(f"報告收尾第 {report_attempt} 次失敗：run.result_reduce_fallback: {label}")', 1): ('F', 'note_attempt'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, nested, "run.result_reduce_fallback", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_observation(state, "run.report_build", attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_observation(state, report_point, attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'jsonio.atomic_write_text(report_path, serialized)', 1): ('X', 'report'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, exc, report_point, attempt=report_attempt)', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', '_emit_exception( state, report_point, exc, attempt=report_attempt, general_reason="HARNESS_SUITE_INF', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'state.notes.append(f"報告收尾第 {report_attempt} 次失敗：{report_point}: {label}")', 1): ('F', 'note_attempt'),
+    ('run_ab.<locals>.common_exit', '_record_interrupt(state, nested, report_point, attempt=report_attempt)', 1): ('F', 'attempt'),
+    # run_ab
+    ('run_ab', '_emit_exception(state, "run.unhandled", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR", general', 1): ('B', 'flag'),
+    ('run_ab', 'state.notes.append(f"A/B 執行器例外：{label}")', 1): ('B', 'flag'),
+    ('run_ab', '_emit_exception(state, "run.common_exit", escaped, general_reason="HARNESS_SUITE_INFRA_ERROR", gener', 1): ('F', 'attempt'),
+    ('run_ab', '_record_interrupt(state, exc, _DRIVER_POINTS[phase])', 1): ('F', 'attempt'),
+    # _compare_round.<locals>.call
+    ('_compare_round.<locals>.call', '_call_dependency( state, point, function, *args, round=round_number, attempt=1, general_reason="HARN', 1): ('C', 'once'),
+    ('_compare_round.<locals>.call', 'progress.notes.append(f"comparator failed: {point}: {label}")', 1): ('C', 'once'),
+    # _compare_round
+    ('_compare_round', '_record_diff_safety(state, diff, round_number, report_refs)', 1): ('C', 'once'),
+    # _compare_round.<locals>.collect_product_failures
+    ('_compare_round.<locals>.collect_product_failures', '_register_t7_rows(state, rows, round_number, report_refs)', 1): ('C', 'once'),
+    # _compare_round
+    ('_compare_round', '_emit_candidate(state, "round.combine", verdict, reason, round=round_number, stop="none", reason_use', 1): ('C', 'once'),
+    # _record_diff_safety
+    ('_record_diff_safety', '_register_safety_finding(state, token, report_ref=report_refs.get(side) if side is not None else Non', 1): ('A', 'register'),
+    # _register_t7_rows
+    ('_register_t7_rows', '_register_product_failure(state, { **(row if isinstance(row, Mapping) else {"row": row}), "round": r', 1): ('A', 'register'),
+    # _recover_round_sources
+    ('_recover_round_sources', '_record_diff_safety(state, progress.diff, progress.round, progress.report_refs, backfill=True)', 1): ('A', 'register'),
+    ('_recover_round_sources', '_register_t7_rows(state, progress.t7_rows, progress.round, progress.report_refs, backfill=True)', 1): ('A', 'register'),
+    # _run_side.<locals>.dependency
+    ('_run_side.<locals>.dependency', '_call_dependency( state, point, function, *args, round=round_number, side=label, attempt=attempt, ge', 1): ('B', 'flag'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_match_paths
+    ('_run_side.<locals>.finish_owned.<locals>.stage_match_paths', 'dependency( "side.release_match_paths", "release_match_paths", normalized_match_paths, reason="HARNE', 1): ('B', 'flag'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_snapshot
+    ('_run_side.<locals>.finish_owned.<locals>.stage_snapshot', 'dependency("side.snapshot", "snapshot", snapshot_endpoints, reason="HARNESS_RELEASE_UNCONFIRMED")', 1): ('B', 'flag'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_verify
+    ('_run_side.<locals>.finish_owned.<locals>.stage_verify', 'dependency("side.verify_released", "verify_released", verify_released, reason="HARNESS_RELEASE_UNCON', 1): ('B', 'flag'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_release_result
+    ('_run_side.<locals>.finish_owned.<locals>.stage_release_result', '_emit_observation(state, "side.release_result", round=round_number, side=label)', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.stage_release_result', '_emit_candidate( state, "side.release_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=r', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.stage_release_result', '_abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "release unconfirmed", owed)', 1): ('A', 'count'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_cleanup.<locals>.cleanup_instance
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup.<locals>.cleanup_instance', 'dut_state.cleanup_instance(instance)', 1): ('X', 'cleanup'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_cleanup
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup', 'dependency( "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED", attem', 1): ('D', 'cleanup'),
+    # _run_side.<locals>.finish_owned.<locals>.stage_cleanup_result
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup_result', '_emit_candidate( state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=r', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup_result', '_abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", cleanup_note, owed)', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup_result', '_emit_candidate( state, "side.cleanup_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round=r', 2): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.stage_cleanup_result', 'progress.abort("HARNESS_RELEASE_UNCONFIRMED")', 1): ('B', 'abort'),
+    # _run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_call
+    ('_run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_call', 'dependency(tree_point, tree_point, tree_digest, reason="HARNESS_MANIFEST_DRIFT")', 1): ('B', 'flag'),
+    # _run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_record
+    ('_run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_record', '_emit_candidate( state, tree_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", round=round_number, sid', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_record', '_abort_owed_note(progress, "HARNESS_MANIFEST_DRIFT", "bundle tree changed during side", owed)', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_record', '_emit_candidate( state, unverified_point, "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", round=round_numbe', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.tree_stages.<locals>.stage_record', 'progress.abort("HARNESS_MANIFEST_DRIFT")', 1): ('B', 'abort'),
+    # _run_side.<locals>.finish_owned
+    ('_run_side.<locals>.finish_owned', '_record_interrupt(state, exc, point, round_number, label, stage_attempt)', 1): ('F', 'attempt'),
+    ('_run_side.<locals>.finish_owned', '_emit_exception( state, point, exc, round=round_number, side=label, attempt=stage_attempt, general_r', 1): ('F', 'attempt'),
+    # _run_side.<locals>.collect_findings_once
+    ('_run_side.<locals>.collect_findings_once', '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 1): ('F', 'attempt'),
+    ('_run_side.<locals>.collect_findings_once', '_emit_exception( state, "side.collect_findings_projection", exc, round=round_number, side=label, gen', 1): ('F', 'attempt'),
+    ('_run_side.<locals>.collect_findings_once', '_register_side_findings(state, progress, progress.found, progress.findings_report_ref or "", backfil', 1): ('A', 'register'),
+    ('_run_side.<locals>.collect_findings_once', '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 2): ('F', 'attempt'),
+    ('_run_side.<locals>.collect_findings_once', '_emit_exception( state, "side.collect_findings_projection", exc, round=round_number, side=label, gen', 2): ('F', 'attempt'),
+    # _run_side
+    ('_run_side', 'dependency("side.started_at", "started_at", _timestamp, now, reason="HARNESS_SUITE_INFRA_ERROR")', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.verify_frozen", "verify_frozen", ab_manifest.verify_frozen, manifest, reason="HARN', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.verify_frozen", "INFRA_ERROR", reason, round=round_number, side=label, ', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort(reason, "; ".join(_text(item) for item in violations))', 1): ('C', 'once'),
+    ('_run_side', 'dependency("side.pre_bundle_tree", "pre_bundle_tree", ab_manifest.bundle_tree_sha256, side.bundle_di', 1): ('C', 'once'),
+    ('_run_side', 'dependency("side.pre_runtime_tree", "pre_runtime_tree", ab_manifest.runtime_tree_sha256, side.bundle', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.pre_bundle_tree", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", round=round_', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")', 1): ('C', 'once'),
+    ('_run_side', 'dependency("side.fresh_instance", "fresh_instance", acquire_instance, reason="HARNESS_DUT_NOT_CLEAN"', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.verify_clean", "verify_clean", dut_state.verify_clean, manifest, instance, side, r', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.verify_clean", "INFRA_ERROR", "HARNESS_DUT_NOT_CLEAN", round=round_numb', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(_text(item) for item in violations))', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.suite", "suite", run_suite, reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=Tru', 1): ('C', 'once'),
+    ('_run_side', 'progress.notes.extend(suite_run.notes)', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.suite_status", "INFRA_ERROR", code, round=round_number, side=label, sto', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort(code, "; ".join(suite_run.notes))', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.suite_status", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", round=round_', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort("HARNESS_SUITE_INFRA_ERROR", f"unsupported suite status: {suite_run.status!r}")', 1): ('C', 'once'),
+    ('_run_side', '_emit_observation(state, "side.suite_status", round=round_number, side=label)', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.verify_identity", "verify_identity", suites.verify_run_identity, manifest, side, s', 1): ('C', 'once'),
+    ('_run_side', '_emit_candidate(state, "side.verify_identity", "INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH", round=rou', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort("HARNESS_ARTIFACT_MISMATCH", "; ".join(identity_violations))', 1): ('C', 'once'),
+    ('_run_side', '_record_interrupt(state, exc, "runner.run_side_call", round_number, label)', 1): ('C', 'once'),
+    ('_run_side', '_emit_exception(state, "runner.run_side_call", exc, round=round_number, side=label, general_reason="', 1): ('C', 'once'),
+    ('_run_side', '_record_interrupt(state, exc, "side.collect_findings_projection", round_number, label)', 1): ('F', 'attempt'),
+    ('_run_side', '_emit_exception(state, "side.collect_findings_projection", exc, round=round_number, side=label, gene', 1): ('F', 'attempt'),
+    ('_run_side', '_record_interrupt(state, exc, "side.finish_owned", round_number, label)', 1): ('F', 'attempt'),
+    ('_run_side', '_emit_exception( state, "side.finish_owned", exc, round=round_number, side=label, general_reason="HA', 1): ('F', 'attempt'),
+    ('_run_side', 'dependency( "side.finished_at", "finished_at", _timestamp, now, reason="HARNESS_SUITE_INFRA_ERROR", ', 1): ('C', 'once'),
+    # _collect_findings
+    ('_collect_findings', '_record_interrupt(state, exc, "side.collect_findings", progress.round, progress.label, attempt)', 1): ('F', 'attempt'),
+    ('_collect_findings', '_emit_exception(state, "side.collect_findings", exc, round=progress.round, side=progress.label, atte', 1): ('F', 'attempt'),
+    ('_collect_findings', 'progress.abort(reason, "side findings collection interrupted")', 1): ('F', 'attempt'),
+    ('_collect_findings', '_emit_observation(state, "side.collect_findings", round=progress.round, side=progress.label, attempt', 1): ('F', 'attempt'),
+    ('_collect_findings', 'progress.notes.append(f"{progress.label} side findings unavailable after two attempts")', 1): ('F', 'note_attempt'),
+    ('_collect_findings', '_register_side_findings(state, progress, found, report_ref)', 1): ('A', 'register'),
+    # _register_side_findings
+    ('_register_side_findings', '_register_product_failure(state, row, point="side.collect_findings", round=progress.round, side=prog', 1): ('A', 'register'),
+    ('_register_side_findings', '_register_safety_finding(state, token, report_ref=report_ref, point="side.collect_findings", round=p', 1): ('A', 'register'),
+    # _output_files
+    ('_output_files', 'notes.append(f"required output file is outside out_dir or has an invalid path: #{required_index}")', 1): ('E', 'run_note'),
+    # _output_files.<locals>.onerror
+    ('_output_files.<locals>.onerror', 'notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}: {failed_text}")', 1): ('E', 'run_note'),
+    # _output_files
+    ('_output_files', 'notes.append(f"output symlink or non-directory omitted: {_relative_text(path, out_dir)}")', 1): ('E', 'run_note'),
+    ('_output_files', 'notes.append(f"output directory unavailable: {_relative_text(path, out_dir)}")', 1): ('E', 'run_note'),
+    ('_output_files', 'notes.append(f"output symlink or non-regular file omitted: {_relative_text(path, out_dir)}")', 1): ('E', 'run_note'),
+    ('_output_files', 'notes.append(f"output file could not be inventoried: {_relative_text(path, out_dir)}")', 1): ('E', 'run_note'),
+    ('_output_files', 'notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}")', 1): ('E', 'run_note'),
+    ('_output_files', 'notes.append(f"required output file unavailable: {relative}")', 1): ('E', 'run_note'),
+    # _copy_candidate_context
+    ('_copy_candidate_context', 'notes.append("candidate context changed after manifest load")', 1): ('C', 'once'),
+}
+
+
+_R20_AUDIT_CALLEES = {
+    "_emit_exception", "_emit_candidate", "_emit_observation", "_abort_owed_note", "_record_interrupt",
+    "_backfill_interrupts", "_register_product_failure", "_register_safety_finding", "_register_side_findings",
+    "_record_diff_safety", "_register_t7_rows", "_call_dependency", "dependency", "guard",
+}
+
+
+def _r20_audit_kind(call):
+    """提交原語、note 寫入或外部收尾效果的呼叫回傳類型，否則 None。"""
+    func = call.func
+    parts = []
+    node = func
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    dotted = ".".join(reversed(parts))
+    last = parts[0]
+    if isinstance(func, ast.Name) and dotted in _R20_AUDIT_CALLEES:
+        return "primitive"
+    if last in {"emit", "record_interrupt"} and "journal" in dotted:
+        return "primitive"
+    if last == "abort" and isinstance(func, ast.Attribute):
+        return "primitive"
+    if dotted.endswith(("notes.append", "notes.extend")):
+        return "note"
+    if dotted in {"dut_state.cleanup_instance", "jsonio.atomic_write_text"} or last == "rmdir":
+        return "external"
+    return None
+
+
+def _r20_audit_points(source):
+    """AST 求得全部登錄點：{(qualname, 正規化原文前 100 字, 同函式內第幾次): (類型, 行號)}。"""
+    tree = ast.parse(source)
+    points = {}
+    seen = {}
+
+    def walk(node, stack):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, [*stack, (child.name, True)])
+                continue
+            if isinstance(child, ast.ClassDef):
+                walk(child, [*stack, (child.name, False)])
+                continue
+            if isinstance(child, ast.Call):
+                kind = _r20_audit_kind(child)
+                if kind is not None:
+                    qualname = ""
+                    for index, (name, _is_function) in enumerate(stack):
+                        if index:
+                            qualname += ".<locals>." if stack[index - 1][1] else "."
+                        qualname += name
+                    text = re.sub(r"\s+", " ", ast.get_source_segment(source, child)).strip()[:100]
+                    key = (qualname or "<module>", text)
+                    seen[key] = seen.get(key, 0) + 1
+                    points[(*key, seen[key])] = (kind, child.lineno)
+            walk(child, stack)
+
+    walk(tree, [])
+    return points
+
+
+def _r20_audit_problems(source, table):
+    """雙向核對：產品中的點必須都在表中；表中每列必須恰好對應一個點；類別與理由代號合法。"""
+    points = _r20_audit_points(source)
+    problems = []
+    problems.extend(("未登錄的點", key) for key in points if key not in table)
+    problems.extend(("表列沒有對應的點", key) for key in table if key not in points)
+    for key, (category, reason) in table.items():
+        if category not in _R20_AUDIT_CLASSES or (reason not in _R20_AUDIT_REASONS and reason != "cleanup"):
+            problems.append(("類別或理由代號不合法", key))
+        kind = points.get(key, (None,))[0]
+        if kind == "external" and category != "X":
+            problems.append(("外部收尾效果必須歸 X", key))
+        if kind == "note" and category not in {"A", "B", "C", "E", "F"}:
+            problems.append(("note 寫入的類別不合法", key))
+    return problems
+
+
+def test_r20_point_audit_table_matches_the_product_ast():
+    """逐點表與 `ab_runner.py` 的 AST 雙向一致；點數以表為準。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    assert _r20_audit_problems(source, _R20_POINT_AUDIT) == []
+    points = _r20_audit_points(source)
+    assert len(points) == len(_R20_POINT_AUDIT)
+    by_kind = {}
+    for kind, _line in points.values():
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    assert by_kind == {"primitive": 156, "note": 29, "external": 3}, by_kind
+    by_class = {}
+    for category, _reason in _R20_POINT_AUDIT.values():
+        by_class[category] = by_class.get(category, 0) + 1
+    assert by_class == {"A": 25, "B": 12, "C": 70, "D": 5, "E": 13, "F": 51, "G": 1, "P": 8, "X": 3}, by_class
+
+
+def test_r20_point_audit_rejects_an_unregistered_commit_point_and_a_dropped_row():
+    """反向樣本：新增一個未登錄的提交點會紅；刪掉一列會紅；多出一列對不到點也會紅。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    added = source + "\n\ndef _r20_sample_unregistered(state):\n    _emit_observation(state, \"sample.point\")\n"
+    problems = _r20_audit_problems(added, _R20_POINT_AUDIT)
+    assert problems == [("未登錄的點", ("_r20_sample_unregistered", '_emit_observation(state, "sample.point")', 1))]
+    added_note = source + "\n\ndef _r20_sample_note(state):\n    state.notes.append(\"sample\")\n"
+    assert [kind for kind, _key in _r20_audit_problems(added_note, _R20_POINT_AUDIT)] == ["未登錄的點"]
+    key = next(iter(_R20_POINT_AUDIT))
+    dropped = {item: value for item, value in _R20_POINT_AUDIT.items() if item != key}
+    assert _r20_audit_problems(source, dropped) == [("未登錄的點", key)]
+    extra = {**_R20_POINT_AUDIT, ("_r20_missing", "_emit_observation(state)", 1): ("P", "primitive")}
+    assert _r20_audit_problems(source, extra) == [("表列沒有對應的點", ("_r20_missing", "_emit_observation(state)", 1))]
+    primitive = next(item for item, value in _R20_POINT_AUDIT.items() if value[0] == "P")
+    wrong = {**_R20_POINT_AUDIT, primitive: ("Z", "primitive")}
+    assert [kind for kind, _key in _r20_audit_problems(source, wrong)] == ["類別或理由代號不合法"]
+
+
+def test_r20_external_closing_effects_are_listed_in_class_x():
+    """外部收尾效果：cleanup_instance、報告寫入、rmdir 各一個點，且都歸 X（遺漏會留下殘骸或缺報告）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    externals = {key: value for key, value in _r20_audit_points(source).items() if value[0] == "external"}
+    assert sorted(key[1] for key in externals) == [
+        "dut_state.cleanup_instance(instance)", "jsonio.atomic_write_text(report_path, serialized)", "output.rmdir()"]
+    assert all(_R20_POINT_AUDIT[key][0] == "X" for key in externals)
+
+
+def test_r20_note_rows_in_class_e_flow_through_a_unique_at_the_report():
+    """E 類的前提（報告端 `_unique` 去重）逐點核對：run 層級 note 經 `_build_report` 的 `_unique(notes)`，
+    側別 note 經 `SideResult.notes`；run 層級 note 的文字不得被併掉不同來源（路徑、序號、目錄在文字內）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    build = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_build_report")
+    assert any(isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "report_notes"
+               and ast.unparse(node.value) == "_unique(notes)" for node in ast.walk(build))
+    progress = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_SideProgress")
+    result = next(node for node in progress.body if isinstance(node, ast.FunctionDef) and node.name == "result")
+    assert any(isinstance(node, ast.keyword) and node.arg == "notes" and "_unique(self.notes" in ast.unparse(node.value)
+               for node in ast.walk(result))
+    receivers = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _r20_audit_kind(node) == "note":
+            receivers[node.lineno] = ast.unparse(node.func.value)
+    points = _r20_audit_points(source)
+    for key, (category, _reason) in _R20_POINT_AUDIT.items():
+        point = points[key]
+        if point[0] != "note" or category != "E":
+            continue
+        receiver = receivers[point[1]]
+        assert receiver in {"state.notes", "notes", "self.notes"}, (key, receiver)
+        if receiver == "notes":
+            assert key[0].startswith("_output_files"), key
+        if receiver == "self.notes":
+            assert key[0] == "_SideProgress.abort" and _R20_POINT_AUDIT[key][1] == "side_note", key
+    calls = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and ast.unparse(node.func) == "_output_files"]
+    assert calls and all(call.startswith("_output_files(output, state.notes,") for call in calls), calls
 
 
 @_settrace_only
