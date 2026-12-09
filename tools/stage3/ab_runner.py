@@ -679,6 +679,54 @@ def _harness_identity() -> HarnessIdentity:
     return HarnessIdentity(platform="posix", euid=euid, cap_eff=cap_eff)
 
 
+# 故障模型的中斷上限（收斂條件第 8 點：同一次 run 至多兩個 K／S）。「進入前被打斷」不消耗外部呼叫，所以
+# 外部只執行 1 次的重做迴圈，要在兩個中斷全落在進入前時仍能呼叫到外部，嘗試上限必須是中斷數加 1。
+# cleanup 的包裝嘗試與 finish_owned 的段落重做共用這個常數推導的上限；模型外（三個以上中斷）不保證。
+_MODEL_MAX_INTERRUPTS = 2
+_REDO_ATTEMPT_LIMIT = _MODEL_MAX_INTERRUPTS + 1
+# 外部 cleanup 的實際呼叫上限（s3.md 第 14 輪第 4 項：每組最多呼叫 2 次；cleanup 可重入，第二次只補償「呼叫中被中斷」）。
+_CLEANUP_CALL_LIMIT = 2
+
+
+def _raised_in(exc: BaseException, code: Any) -> bool:
+    """被呼叫者（`code` 那個函式）的 frame 是否出現在例外的 traceback 中。
+
+    只要被呼叫者或它的下層 Python frame 拋出，traceback 就會經過被呼叫者的 frame；在呼叫者自己的行拋出
+    （呼叫尚未發生）、在 `_call_dependency`／包裝的 frame 拋出，都不會。刻意不用「被呼叫者之後還有沒有下一節」：
+    由 trace 函式或 Python 層的信號處理函式拋出的例外，traceback 末端會多一節處理函式自己的 frame，
+    即使中斷其實落在進入前也有「下一節」。`code` 為 None（被呼叫者不是 Python 函式）時回 False。
+    """
+    if code is None:
+        return False
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code is code:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _cleanup_entries(state: _RunState, round_number: int, label: str, callee_code: Any) -> int:
+    """本輪、本側外部 cleanup「已進入」的次數（純讀 journal）。
+
+    已進入外部：觀察到返回、一般例外（Exception），或 K／S 的 traceback 經過外部被呼叫者
+    （`dut_state.cleanup_instance`，`callee_code` 為它的 code object）的 frame。
+    在區域包裝自己的行、`_call_dependency`／`dependency` 包裝拋出屬進入前。
+    同一敘述內「外部已返回、賦值未完成」的時窗屬已知限制四：多呼叫一次無害（cleanup 可重入）。
+    """
+    entered = 0
+    for row in state.journal.events:
+        if row["point"] != "side.cleanup" or row["round"] != round_number or row["side"] != label:
+            continue
+        if row["kind"] == "observation":
+            entered += 1
+        elif row["kind"] == "exception":
+            exc = row.get("_exception")
+            if exc is None or _raised_in(exc, callee_code):
+                entered += 1
+    return entered
+
+
 # 驅動迴圈各階段逸出例外的登記接點（R12-03）。
 _DRIVER_POINTS = {
     "secure": "out_dir.secure",
@@ -1518,7 +1566,7 @@ def run_ab(
         # 兩次都失敗且沒有非一般例外時，帶診斷的 RuntimeError 是唯一出口（I13）。它不是報告欄位；
         # 原例外文字以不會再拋錯的方式格式化，格式化失敗只留型別，不得蓋掉此出口（R10-03）。
         failure_text = _diagnostic_message(report_failure) if report_failure is not None else "unknown"
-        diagnostics = "; ".join(note for note in state.notes if isinstance(note, str))
+        diagnostics = "; ".join(_unique(state.notes))
         raise RuntimeError(f"ab-report.json 收尾失敗：{failure_text}；{diagnostics}") from report_failure
     return result
 
@@ -1803,8 +1851,10 @@ def _run_side(
 
         每一段都可重入：外部呼叫以「已進入」旗標避免重複，結果在受保護的呼叫內先保存。
         T6 自己在某段拋出時，先以 ``point`` 入冊（G 依本側收尾列：INFRA／SUITE_INFRA_ERROR、
-        block_sides；K/S 依 E1／E2），立即重做該段一次；仍失敗才放棄該段，並由後續段依
-        實際未完成的事實記 derived 事件。任何一段失敗都不跳過後面的釋放、清理與 tree 核對。
+        block_sides；K/S 依 E1／E2），立即重做該段；每段最多執行 ``_REDO_ATTEMPT_LIMIT`` 次
+        （1 次加故障模型的兩個中斷），所以兩個中斷都從同一段逸出時，第三次仍會完整執行該段，
+        不會走到放棄路徑。三個以上中斷（模型外的已知限制）才會放棄該段：放棄路徑只設旗標，
+        該段應有的事件與外部呼叫（例如 cleanup）可能遺失。任何一段失敗都不跳過後面的釋放、清理與 tree 核對。
         """
         instance = progress.instance
         if instance is None or progress.finalized:
@@ -1914,27 +1964,33 @@ def _run_side(
                 progress.release = _failed_release()
 
         def stage_cleanup() -> None:
-            if progress.cleanup_returned is not None or progress.cleanup_attempts >= 2:
-                return
-
             def cleanup_instance() -> list[str]:
                 progress.cleanup_entered = True
                 progress.cleanup_returned = [_text(item) for item in dut_state.cleanup_instance(instance)]
                 return progress.cleanup_returned
 
-            progress.cleanup_attempts += 1
-            cleanup_ok, cleanup_value = dependency(
-                "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
-                attempt=progress.cleanup_attempts,
-            )
-            if (progress.cleanup_returned is None and not cleanup_ok
-                    and isinstance(cleanup_value, BaseException)
-                    and not isinstance(cleanup_value, Exception) and progress.cleanup_attempts < 2):
+            def may_call_cleanup() -> bool:
+                # 是否（再）試只看事實：尚未觀察到返回、已進入外部 cleanup 的次數 < 上限（一般例外算一次進入；
+                # 迴圈內遇一般例外不再試，段落重做時沿用既有行為，與 HEAD 相同）、
+                # 包裝嘗試 < 上限（1 次加故障模型的兩個中斷）。「已進入外部」由 journal 與 traceback 推導，
+                # 不用包裝層的計數：計數與實際呼叫之間必隔一個敘述邊界，兩個中斷都落在那裡就會零呼叫。
+                if progress.cleanup_returned is not None or progress.cleanup_attempts >= _REDO_ATTEMPT_LIMIT:
+                    return False
+                entered = _cleanup_entries(
+                    state, round_number, label, getattr(dut_state.cleanup_instance, "__code__", None))
+                return entered < _CLEANUP_CALL_LIMIT
+
+            cleanup_ok = True
+            cleanup_value: Any = None
+            while may_call_cleanup():
                 progress.cleanup_attempts += 1
                 cleanup_ok, cleanup_value = dependency(
                     "side.cleanup", "cleanup", cleanup_instance, reason="HARNESS_RELEASE_UNCONFIRMED",
                     attempt=progress.cleanup_attempts,
                 )
+                if cleanup_ok or not isinstance(cleanup_value, BaseException) \
+                        or isinstance(cleanup_value, Exception):
+                    break
             if not cleanup_ok:
                 progress.cleanup_failure = _exception_label(cleanup_value)
 
@@ -2039,7 +2095,7 @@ def _run_side(
             *tree_stages("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256"),
         ]
         for stage, abandon in stages:
-            for stage_attempt in (1, 2):
+            for stage_attempt in range(1, _REDO_ATTEMPT_LIMIT + 1):
                 try:
                     stage()
                     break
@@ -2428,7 +2484,7 @@ def _build_report(
         None,
     )
     host_name: str = socket.gethostname()
-    report_notes = list(notes)
+    report_notes = _unique(notes)
     dut_com_pair = _jsonable(manifest.dut.com_pair)
     host_platform = platform.platform()
     host_machine = platform.machine()
@@ -2610,7 +2666,9 @@ def _output_files(
     files: list[dict[str, str]] = []
     inventory_error = False
     required: set[str] = set()
+    required_index = 0
     for path in required_paths:
+        required_index += 1
         try:
             relative = Path(path).relative_to(out_dir).as_posix()
             if not relative or relative == "." or relative.startswith("../"):
@@ -2618,12 +2676,16 @@ def _output_files(
             required.add(relative)
         except (TypeError, ValueError):
             inventory_error = True
-            notes.append("required output file is outside out_dir or has an invalid path")
+            # 報告端以文字去重（_unique）：不同必要路徑的同一類錯誤要帶各自的來源（序號），不得併成一則。
+            notes.append(f"required output file is outside out_dir or has an invalid path: #{required_index}")
 
     def onerror(exc: OSError) -> None:
         nonlocal inventory_error
         inventory_error = True
-        notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}")
+        # 同上：不同目錄的走訪錯誤帶各自的目錄，與整個走訪失敗（下方）的文字不同。
+        failed_dir = exc.filename if isinstance(getattr(exc, "filename", None), (str, os.PathLike)) else None
+        failed_text = _relative_text(Path(failed_dir), out_dir) if failed_dir is not None else "unknown directory"
+        notes.append(f"output file inventory incomplete: {_safe_type_name(exc)}: {failed_text}")
 
     try:
         for current, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False, onerror=onerror):
