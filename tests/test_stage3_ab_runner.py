@@ -5293,6 +5293,7 @@ def test_finish_stage_candidate_emission_failing_twice_still_reports_and_finishe
     _inject_t6_fault(monkeypatch, "emit", target, second_exception, round_number=1, side_label="A")
     _inject_t6_fault(monkeypatch, "emit", target, first_exception, round_number=1, side_label="A")
     created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    call_counts = _r20_install_call_counter(monkeypatch)
     expected_raise = first_exception if first != "runtime-error" else None
     result = _run_expecting(tmp_path, env, expected_raise if expected_raise is not None else RuntimeError())
     report = _read_out_report(tmp_path)
@@ -5302,6 +5303,9 @@ def test_finish_stage_candidate_emission_failing_twice_still_reports_and_finishe
     faults = [event for event in report["events"] if event["point"] == "side.finish_owned"]
     assert [(event["attempt"], event["exception_type"]) for event in faults] == [(1, first_type), (2, second_type)]
     assert sum(1 for event in report["events"] if event["point"] == target) == 1
+    # D3 補充：第三次執行該段沒有重複外部副作用（cleanup、release、tree 核對的實際呼叫次數不超過上限表）。
+    # 判斷器（_scan_violations）需要 _scan_prepare 的 flags 與 captured，這條 _env 路徑沒有，改以上限表逐點核對。
+    _r20_assert_calls_within_limits(call_counts)
     rows = []
     if stage == "derived-release-result":
         rows.append(_xf("runtime-error", "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides",
@@ -5443,7 +5447,8 @@ def _install_scenario_injection(monkeypatch, env, spec):
 def _scenario(scenario_id, rows, injections, *, prestate="N", reverify=False, rethrow=None, no_report=False,
               b_fail_rounds=None):
     """多事件格：rows 為手寫預期列（佔位見 _expand_rows），rethrow 為應重拋的注入序號。"""
-    return pytest.param({"rows": rows, "injections": injections, "prestate": prestate, "reverify": reverify,
+    return pytest.param({"id": scenario_id, "rows": rows, "injections": injections, "prestate": prestate,
+                         "reverify": reverify,
                          "rethrow": rethrow, "no_report": no_report, "b_fail_rounds": b_fail_rounds},
                         id=scenario_id)
 
@@ -5819,6 +5824,8 @@ def _run_scenario(tmp_path, monkeypatch, scenario):
     captured = _capture_run_state(monkeypatch)
     injected = [_install_scenario_injection(monkeypatch, env, spec) for spec in scenario["injections"]]
     created, _released, cleaned = _install_cleanup_spies(monkeypatch)
+    call_counts = _r20_install_call_counter(monkeypatch) \
+        if scenario["id"] == "finish-stage-fails-twice-then-abandoned" else None
     expected_raise = injected[scenario["rethrow"]][0] if scenario["rethrow"] is not None else None
     if expected_raise is None and not scenario["no_report"]:
         result = _run(tmp_path, env)
@@ -5846,6 +5853,8 @@ def _run_scenario(tmp_path, monkeypatch, scenario):
         _assert_public_events_match_oracle(report, expected, planned)
         assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
     _assert_owned_instances_finished(journal, created, cleaned)
+    if call_counts is not None:
+        _r20_assert_calls_within_limits(call_counts)
     return env
 
 
@@ -18816,6 +18825,15 @@ def _r20_dut_state_file():
     return dut_state._cleanup_run_dir.__code__.co_filename
 
 
+def _r20_real_cleanup():
+    from tools.stage3 import dut_state
+    return dut_state.cleanup_instance
+
+
+_R20_REAL_CLEANUP = _r20_real_cleanup()
+_R20_REAL_CLEANUP_CODE = _R20_REAL_CLEANUP.__code__
+
+
 class _R20Seq(_R19Seq):
     """第 20 輪：依序注入，並能把中斷放在 dut_state（真正的外部 cleanup 被呼叫者）的 frame 內；
     同時以 qualname 計算 ab_runner 函式被呼叫的次數（判斷段落重做、放棄函式有沒有被執行）。"""
@@ -18824,15 +18842,29 @@ class _R20Seq(_R19Seq):
         super().__init__(steps, output_dir=output_dir)
         self.dut_file = _r20_dut_state_file()
         self.calls = {}
+        # 生產組態（不替換模組屬性）：以 trace 的 call 事件計真函式的進入次數，並餵進判斷器的紀錄。
+        self.record_real_calls = False
+        self.flags = None
+        self.real_calls = []
 
     def _global(self, frame, event, arg):
         if event == "call":
             if frame.f_code.co_filename == self.dut_file:
+                if self.record_real_calls and frame.f_code is _R20_REAL_CLEANUP_CODE:
+                    self._note_real_cleanup(frame)
                 return self._local
             if frame.f_code.co_filename == _AB_RUNNER_CODE_FILE:
                 name = frame.f_code.co_qualname
                 self.calls[name] = self.calls.get(name, 0) + 1
         return super()._global(frame, event, arg)
+
+    def _note_real_cleanup(self, frame):
+        instance = frame.f_locals.get("inst")
+        self.real_calls.append(id(instance))
+        self.flags["cleaned"].append(id(instance))
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "side.cleanup":
+            self.flags["dependency_calls"].append(("side.cleanup", context[0], context[1], context[3]))
 
     def _local(self, frame, event, _arg):
         if event != "line" or self.next_step >= len(self.steps):
@@ -18866,7 +18898,7 @@ class _R20Seq(_R19Seq):
         return record
 
 
-def _r20_run(tmp_path, monkeypatch, steps, *, scenario="all-pass", setup=None):
+def _r20_run(tmp_path, monkeypatch, steps, *, scenario="all-pass", setup=None, real_callee=False):
     """依序注入 steps（(qualname 結尾, 行原文, 例外)）；回傳 SimpleNamespace(scan, outcome, report, found, flags, events)。
     steps 為空時不注入（對照格），found 為 None。"""
     with monkeypatch.context() as patch:
@@ -18874,6 +18906,13 @@ def _r20_run(tmp_path, monkeypatch, steps, *, scenario="all-pass", setup=None):
         if setup is not None:
             setup(patch, tmp_path)
         scan = _R20Seq(steps, output_dir=tmp_path / "out")
+        if real_callee:
+            from tools.stage3 import dut_state
+            patch.setattr(dut_state, "cleanup_instance", _R20_REAL_CLEANUP)
+            assert dut_state.cleanup_instance.__code__ is _R20_REAL_CLEANUP_CODE
+            assert dut_state.cleanup_instance.__code__.co_filename == _r20_dut_state_file()
+            scan.record_real_calls = True
+            scan.flags = flags
         scan.on_inject = lambda: _scan_capture_injection_facts(flags, scan, captured)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
         outcome = {}
@@ -18893,6 +18932,8 @@ def _r20_run(tmp_path, monkeypatch, steps, *, scenario="all-pass", setup=None):
         report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
         found = _scan_violations(outcome, steps[0][2], flags, calls, captured, tmp_path / "out") if steps else None
         events = list(captured["state"].journal.events) if "state" in captured else []
+        if real_callee:
+            assert dut_state.cleanup_instance is _R20_REAL_CLEANUP
         return SimpleNamespace(scan=scan, outcome=outcome, report=report, found=found, flags=flags, events=events)
 
 
@@ -19759,3 +19800,102 @@ def test_r20_cleanup_general_failure_whose_handling_is_interrupted_keeps_the_hea
              if row["point"] in {"side.cleanup", "side.finish_owned"} and row["round"] == 1 and row["side"] == "B"]
     assert shape == [("exception", 1), ("exception", 1), ("observation", 2)], shape
     assert len([call for call in cell.flags["dependency_calls"] if call[:3] == ("side.cleanup", 1, "B")]) == 2
+
+
+# ==== 第 20 輪補充：生產組態（不替換 dut_state.cleanup_instance 屬性）的真 callee 格 ====================================
+
+
+def _r20_real_calls(cell):
+    return cell.scan.real_calls.count(id(cell.flags["instances"][0]))
+
+
+def _r20_assert_real_cell(cell, calls, first):
+    """判斷器照常跑（上限表、I9、不變式 7）；實際呼叫次數由 trace 對真函式 code 的 call 事件計，不經任何替身。"""
+    assert cell.found == [], cell.found
+    assert cell.scan.next_step == len(cell.scan.steps), cell.scan.fired
+    assert cell.outcome.get("raised") is first
+    assert all(id(item) in cell.flags["cleaned"] for item in cell.flags["instances"])
+    assert _r20_real_calls(cell) == calls, (_r20_real_calls(cell), cell.scan.fired)
+    assert cell.report is not None
+
+
+@_settrace_only
+@pytest.mark.parametrize("order", ["K", "S"])
+@pytest.mark.parametrize("where", ["dut-first-line", "dut-deep"])
+def test_r20_real_callee_row_0_1_one_post_entry_interrupt_is_entered_and_called_twice(tmp_path, monkeypatch, where, order):
+    """(0,1)：模組屬性不替換，產品比對到的是 dut_state.py 內定義的真函式 code；中斷落在真函式第一行或其下層
+    `_cleanup_run_dir`：判定已進入，外部實際呼叫恰 2 次，判斷器無違反。"""
+    first = KeyboardInterrupt("r20") if order == "K" else SystemExit(5)
+    position = {"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[where]
+    cell = _r20_run(tmp_path, monkeypatch, [(*position, first)], real_callee=True)
+    _r20_assert_real_cell(cell, 2, first)
+
+
+@_settrace_only
+@pytest.mark.parametrize("order", ["KS", "SK"])
+@pytest.mark.parametrize("second", ["stage-call", "dep-wrapper", "call-dependency-try", "entered"])
+@pytest.mark.parametrize("first", ["entered", "call"])
+def test_r20_real_callee_row_2_0_two_pre_entry_interrupts_call_the_external_once(tmp_path, monkeypatch, first, second, order):
+    """(2,0)：兩個都在區域包裝或 `_call_dependency` 進入前：外部實際呼叫恰 1 次、instance 已清理、判斷器無違反。"""
+    a, b = _r20_pair(order)
+    place = {"entered": _R20_PRE_ENTERED, "call": _R20_PRE_CALL, "stage-call": _R20_PRE_STAGE_CALL,
+             "dep-wrapper": _R20_PRE_DEP_WRAPPER, "call-dependency-try": _R20_PRE_CD_TRY}
+    cell = _r20_run(tmp_path, monkeypatch, [(*place[first], a), (*place[second], b)], real_callee=True)
+    _r20_assert_real_cell(cell, 1, a)
+
+
+@_settrace_only
+@pytest.mark.parametrize("order", ["KS", "SK"])
+@pytest.mark.parametrize("second", ["dut-first-line", "dut-deep"])
+def test_r20_real_callee_row_0_2_two_post_entry_interrupts_do_not_call_a_third_time(tmp_path, monkeypatch, second, order):
+    """(0,2)：兩個都在真函式內：外部實際呼叫恰 2 次，不做第三次；cleanup_result 衍生事件記下；判斷器無違反。"""
+    a, b = _r20_pair(order)
+    steps = [(*_R20_POST_FIRST, a), (*{"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[second], b)]
+    cell = _r20_run(tmp_path, monkeypatch, steps, real_callee=True)
+    _r20_assert_real_cell(cell, 2, a)
+    derived = [row for row in cell.events if row["point"] == "side.cleanup_result" and row["kind"] == "derived"
+               and row["round"] == 1 and row["side"] == "A"]
+    assert len(derived) == 1
+
+
+@_settrace_only
+def test_r20_real_callee_control_without_interrupt_calls_the_real_function_once(tmp_path, monkeypatch):
+    cell = _r20_run(tmp_path, monkeypatch, [], real_callee=True)
+    assert _r20_real_calls(cell) == 1
+    assert all(id(item) in cell.flags["cleaned"] for item in cell.flags["instances"])
+
+
+# ---- D3 補充：第三次執行該段沒有重複外部副作用（外部依賴實際呼叫次數不超過各自上限）------------------------------------
+
+
+def _r20_install_call_counter(monkeypatch):
+    """計 side.* 範圍內外部依賴的實際呼叫次數：{(接點, 輪, 側): 次數}（包在既有替身之外，不改行為）。"""
+    from tools.stage3 import dut_state
+
+    counts = {}
+
+    def wrap(module, name):
+        original = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            if context is not None and context[2] in _DEPENDENCY_CALL_LIMITS and context[2].startswith("side."):
+                key = (context[2], context[0], context[1])
+                counts[key] = counts.get(key, 0) + 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    wrap(release_check, "snapshot_from_endpoints")
+    wrap(release_check, "verify_released")
+    wrap(ab_manifest, "bundle_tree_sha256")
+    wrap(ab_manifest, "runtime_tree_sha256")
+    wrap(dut_state, "cleanup_instance")
+    return counts
+
+
+def _r20_assert_calls_within_limits(counts):
+    over = {key: (count, _DEPENDENCY_CALL_LIMITS[key[0]]["limit"]) for key, count in counts.items()
+            if isinstance(_DEPENDENCY_CALL_LIMITS[key[0]]["limit"], int) and count > _DEPENDENCY_CALL_LIMITS[key[0]]["limit"]}
+    assert not over, over
+    assert counts, "計數器沒有看到任何外部依賴呼叫（替身沒有生效）"
