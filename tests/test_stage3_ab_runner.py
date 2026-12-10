@@ -10060,11 +10060,17 @@ def _scan_cleanup_in_callee(frame, flags):
 
 def _scan_cleanup_second_call_allowed(flags, key, attempts):
     """side.cleanup 第二次實際呼叫只在兩種成因下允許（其餘一律上限 1）：
-    (a) 對齊 D1：較早那次呼叫在外部被呼叫者內被 K／S 打斷（替身記到該次以 K／S 結束，或注入點的 frame 鏈含被呼叫者的
-        code；後者涵蓋不替換模組屬性的真 callee 格）；
+    (a) 較早那次嘗試在返回值保存之前被 K／S 打斷（第 16 輪返回語意，與不變式 9 的補做下限共用 `return_attempts` 的
+        `interrupted=True, saved=False`）：涵蓋外部被呼叫者內被打斷（對齊 D1），以及外部已返回、保存前被打斷
+        （例如 `_text` 在區域包裝內）；仍保留 `callee_injections` 與替身 outcome `base` 供真 callee 路徑使用。
+        返回值一保存（`saved=True`）之後的 K／S 不放寬，上限 1；
     (c') 成因：較早那次外部呼叫以一般例外結束，而且包住它的 stage_cleanup frame 或 finish_owned frame 因例外回捲
         （例外類別 K、S、G 都算）。找不到成因紀錄（沒有替身的路徑）時不放寬：真 callee 格的 K／S 在外部內，由 (a) 涵蓋。"""
-    if (key[1], key[2], min(attempts)) in flags.get("callee_injections", ()):
+    earlier_attempt = min(attempts)
+    if any(row[:4] == (key[0], key[1], key[2], earlier_attempt) and row[4] and not row[5]
+           for row in flags.get("return_attempts", ())):
+        return True
+    if (key[1], key[2], earlier_attempt) in flags.get("callee_injections", ()):
         return True
     calls = sorted((entry for entry in flags.get("cleanup_call_log", ())
                     if entry["key"] == (key[0], key[1], key[2])), key=lambda entry: entry["start"])
@@ -10110,8 +10116,8 @@ def _dependency_limit_violations(flags):
         limit = (flags.get("release_poll_limit", 1) if rule["limit"] == "release_poll_bound"
                  else rule["limit"])
         if rule["retry_on_interrupt"] and count > 1:
-            # 第二次實際呼叫只在兩種成因成立（見 _scan_cleanup_second_call_allowed；上限仍為 2，其餘一律 1，
-            # 且兩次呼叫的 attempt 必須相異）。
+            # 第二次實際呼叫只在兩種成因成立（見 _scan_cleanup_second_call_allowed：(a) 較早嘗試在返回值保存前
+            # 被 K／S 打斷，(c') 一般例外回捲；上限仍為 2，其餘一律 1，且兩次呼叫的 attempt 必須相異）。
             attempts = attempts_by_key[key]
             if point == "side.cleanup":
                 interrupted = _scan_cleanup_second_call_allowed(flags, key, attempts)
@@ -20389,3 +20395,153 @@ def test_r21_c5_general_exception_swallowed_by_safe_type_name_in_the_handler(tmp
     assert len(cell.log) == 1, cell.log
     assert (cell.log[0]["stage_unwound"], cell.log[0]["fin_unwound"]) == (False, False), cell.log[0]
     assert [item for item in _dependency_limit_violations(cell.flags) if item[0] == "side.cleanup"] == []
+
+
+# 第 21 輪補正：cleanup 返回非空清單時，外部已返回、返回值保存之前（區域包裝內的 `_text`）收到 K／S，D1 不算已進入，
+# 迴圈補做一次（第 14、16 輪返回語意；不變式 9 的補做下限也要求）：外部 2 次，上限檢查與 I9 都不得報。
+_R21B_LINES = ["if isinstance(value, bytes):", "return str(value)"]
+
+
+@_settrace_only
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit], ids=["K", "S"])
+@pytest.mark.parametrize("line_text", _R21B_LINES)
+def test_r21b_cleanup_interrupted_after_external_return_before_save_redoes_once(
+    tmp_path, monkeypatch, exception_type, line_text,
+):
+    record = _scan_record(tmp_path / "record", monkeypatch, "saved-return-violation")
+    targets = [key for key in record.keys
+               if key[0] == "_text" and key[2] == (1, "A", "side.cleanup", 1) and _line_text(key[1]) == line_text]
+    assert len(targets) == 1, (line_text, targets)
+    (tmp_path / "case").mkdir()
+    facts = {}
+    found = _scan_inject(tmp_path / "case", monkeypatch, "saved-return-violation", targets[0],
+                         exception_type("r21b"), facts_out=facts)
+    calls = [row for row in facts["dependency_calls"] if row[:3] == ("side.cleanup", 1, "A")]
+    assert [row[3] for row in calls] == [1, 2], calls
+    assert ("side.cleanup", 1, "A", 1, True, False) in facts["return_attempts"], facts["return_attempts"]
+    assert [item for item in _dependency_limit_violations(facts) if item[0] == "side.cleanup"] == []
+    assert found == [], found
+    assert not any(item.startswith("9:") for item in found), found
+
+
+def test_r21b_judge_keeps_limit_one_for_an_interrupt_after_the_return_is_saved():
+    """合成 flags：較早嘗試的 K／S 在返回值保存之後（saved=True），呼叫 2 次 → 上限 1；保存之前 → 無違反。"""
+    def flags(saved):
+        return {"dependency_calls": [("side.cleanup", 1, "A", 1), ("side.cleanup", 1, "A", 2)],
+                "cleanup_call_log": [],
+                "return_attempts": [("side.cleanup", 1, "A", 1, True, saved), ("side.cleanup", 1, "A", 2, False, True)]}
+
+    over = [item for item in _dependency_limit_violations(flags(True)) if item[0] == "side.cleanup"]
+    assert [(item[1], item[2]) for item in over] == [(2, 1)], over
+    assert [item for item in _dependency_limit_violations(flags(False)) if item[0] == "side.cleanup"] == []
+
+
+# 第 21 輪補正的情況表（第 22 輪表第 9 節）：saved-return-violation 情境、A 側第 1 輪，逐類代表鍵 × K、S、G。
+# 窗口：A 側 stage_cleanup 第一次執行的第一行，到 A 側 `_run_side` 返回；追蹤 ab_runner、外部被呼叫者（探針包裝與 dut_state 的
+# 真函式）的 frame；鍵＝(qualname, 行開頭, 窗口內第幾次)。呼叫次數：外部已進入、返回值保存之前（外部內、返回途中、返回後保存前）
+# 的 K／S 2 次，其餘 1 次；G 一律 1 次（落在外部被呼叫之前的 G 為 0 次：外部從未被呼叫）。判斷器：上限檢查與 `_scan_violations` 都無違反。
+class _R21bSaved(_R20Seq):
+    def __init__(self, target, exc, *, output_dir=None):
+        super().__init__([], output_dir=output_dir)
+        self.target, self.exc = target, exc
+        self.win = False
+        self.done = False
+        self.run_side = None
+        self.hits = 0
+
+    def _global(self, frame, event, arg):
+        if event == "call" and self.flags is not None and frame.f_code in self.flags.get("callee_codes", ()):
+            return self._local
+        return super()._global(frame, event, arg)
+
+    def _local(self, frame, event, _arg):
+        if not self.win and not self.done and event == "line" and frame.f_code.co_filename == _AB_RUNNER_CODE_FILE \
+                and frame.f_code.co_qualname.endswith("stage_cleanup") and _line_text(frame.f_lineno) in (
+                    "while may_call_cleanup():",
+                    "if progress.cleanup_returned is not None or progress.cleanup_attempts >= 2:"):
+            walk = frame
+            while walk is not None and walk.f_code.co_qualname != "_run_side":
+                walk = walk.f_back
+            local = walk.f_locals if walk is not None else {}
+            if local.get("label") == "A" and local.get("round_number") == 1:
+                self.win, self.run_side = True, walk
+        if not self.win:
+            return self._local
+        if event == "return":
+            if frame is self.run_side:
+                self.win, self.done = False, True
+            return self._local
+        if event != "line":
+            return self._local
+        qualname = frame.f_code.co_qualname
+        text = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+        if qualname == self.target[0] and text.startswith(self.target[1]):
+            self.hits += 1
+        if qualname == self.target[0] and text.startswith(self.target[1]) and self.hits == self.target[2] \
+                and not self.injected:
+            self.fired.append((qualname, frame.f_lineno))
+            self.injected = True
+            self.injection_frame = frame
+            self.injection_exception = self.exc
+            if self.on_inject is not None:
+                self.on_inject()
+            raise self.exc
+        return self._local
+
+
+_R21B_Q = "_run_side.<locals>.finish_owned"
+_R21B_WRAP = "_run_side.<locals>.finish_owned.<locals>.stage_cleanup.<locals>.cleanup_instance"
+# (類, 鍵, K／S 的呼叫次數)；鍵在 OLDPROD 與目前的產品上都存在。
+_R21B_CELLS = [
+    ("進入前：_call_dependency", ("_call_dependency", "call_kwargs: dict[str, Any] = dict(kwargs or {})", 1), 1),
+    ("進入前：區域包裝第一行", (_R21B_WRAP, "progress.cleanup_entered = True", 1), 1),
+    ("進入前：探針包裝", ("_scan_prepare.<locals>.cleanup_instance", "entry = None", 1), 1),
+    ("外部內：探針包裝", ("_scan_prepare.<locals>.cleanup_instance", "try:", 1), 2),
+    ("外部內：真被呼叫者", ("_cleanup_run_dir", "record = root / _RUN_DIR_RECORD", 1), 2),
+    ("外部返回途中：探針包裝", ("_scan_prepare.<locals>.cleanup_instance", "return result", 1), 2),
+    ("返回後保存前：_text 第一行", ("_text", "if isinstance(value, bytes):", 1), 2),
+    ("返回後保存前：_text 返回", ("_text", "return str(value)", 1), 2),
+    ("返回後保存前：區域包裝同一句", (_R21B_WRAP, "progress.cleanup_returned = [_text(item) for item", 2), 2),
+    ("保存後：區域包裝返回", (_R21B_WRAP, "return progress.cleanup_returned", 1), 1),
+    ("保存後：scope 結束", ("_event_scope", "_EVENT_CONTEXT.reset(token)", 1), 1),
+    ("保存後：stage_cleanup scope 外", ("_call_dependency", "event = _emit_observation(state, point, round=round, side=side", 1), 1),
+    ("其他段：stage_cleanup_result", (_R21B_Q + ".<locals>.stage_cleanup_result", "if progress.cleanup_recorded:", 1), 1),
+    ("其他段：tree 段", (_R21B_Q + ".<locals>.tree_stages.<locals>.stage_call", "if progress.post_tree_entered.get(tree_point):", 1), 1),
+    ("finish_owned 本身", (_R21B_Q, "break", 1), 1),
+    ("finalized 之後", ("_run_side", "if state.journal.stop_run or not started_ok:", 1), 1),
+]
+
+
+@_settrace_only
+@pytest.mark.parametrize("kind", ["K", "S", "G"])
+@pytest.mark.parametrize("name, key, calls", _R21B_CELLS, ids=[row[0] for row in _R21B_CELLS])
+def test_r21b_saved_return_violation_cleanup_call_counts_by_position(tmp_path, monkeypatch, name, key, calls, kind):
+    exception = {"K": KeyboardInterrupt("r21b"), "S": SystemExit(7), "G": RuntimeError("r21b")}[kind]
+    with monkeypatch.context() as patch:
+        env, flags, call_log, captured = _scan_prepare(tmp_path, patch, "saved-return-violation")
+        scan = _R21bSaved(key, exception, output_dir=tmp_path / "out")
+        scan.flags = flags
+        scan.on_inject = lambda: _scan_capture_injection_facts(flags, scan, captured)
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["monitor_heartbeat_ok"] = scan.monitor_heartbeat_ok
+        flags["created_output_identity"] = scan.created_output_identity = flags.get("created_output_identity")
+        flags["output_dir"] = scan.output_dir
+        _scan_finalize_security_samples(flags, scan)
+        flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        assert len(scan.fired) == 1, scan.fired
+        found = _scan_violations(outcome, exception, flags, call_log, captured, tmp_path / "out") if kind != "G" else None
+    actual = len([row for row in flags["dependency_calls"] if row[:3] == ("side.cleanup", 1, "A")])
+    expected = calls if kind != "G" else 1
+    if kind == "G" and name.startswith("進入前"):
+        expected = 0  # 一般例外落在外部被呼叫之前：外部從未被呼叫，產品也不補做
+    assert actual == expected, (name, kind, actual)
+    assert [item for item in _dependency_limit_violations(flags) if item[0] == "side.cleanup"] == []
+    if found is not None:
+        assert found == [], found
