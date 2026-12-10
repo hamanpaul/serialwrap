@@ -5303,9 +5303,9 @@ def test_finish_stage_candidate_emission_failing_twice_still_reports_and_finishe
     faults = [event for event in report["events"] if event["point"] == "side.finish_owned"]
     assert [(event["attempt"], event["exception_type"]) for event in faults] == [(1, first_type), (2, second_type)]
     assert sum(1 for event in report["events"] if event["point"] == target) == 1
-    # D3 補充：第三次執行該段沒有重複外部副作用（cleanup、release、tree 核對的實際呼叫次數不超過上限表）。
+    # D3 補充：第三次執行該段沒有重複外部副作用（cleanup、release、tree 核對的實際呼叫次數恰各 1 次）。
     # 判斷器（_scan_violations）需要 _scan_prepare 的 flags 與 captured，這條 _env 路徑沒有，改以上限表逐點核對。
-    _r20_assert_calls_within_limits(call_counts)
+    _r20_assert_calls_exactly_once(call_counts)
     rows = []
     if stage == "derived-release-result":
         rows.append(_xf("runtime-error", "side.snapshot", "HARNESS_RELEASE_UNCONFIRMED", "block_sides",
@@ -5854,7 +5854,7 @@ def _run_scenario(tmp_path, monkeypatch, scenario):
         assert result is None or (result.verdict, result.reason_code) == (report["verdict"], report["reason_code"])
     _assert_owned_instances_finished(journal, created, cleaned)
     if call_counts is not None:
-        _r20_assert_calls_within_limits(call_counts)
+        _r20_assert_calls_exactly_once(call_counts)
     return env
 
 
@@ -9367,7 +9367,7 @@ _DEPENDENCY_CALL_LIMITS = {
                                         rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
     "side.verify_released": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：已進入收尾呼叫不得重做",
                                                rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
-    "side.cleanup": _dependency_limit(2, (1, "A", 1, 4),
+    "side.cleanup": _dependency_limit(2, (1, "A", 1, 2),
                                        "第 14 輪第 4 項：外部 cleanup 實際呼叫最多 2 次（第二次只補償呼叫中被中斷，依賴可重入；"
                                        "第 20 輪驗證補正：或補償外部以一般例外失敗之後、重做開始之前被 K／S 打斷）；"
                                        "第 20 輪：包裝嘗試序號為 1 加故障模型的兩個中斷（進入前被打斷的嘗試不消耗外部呼叫），"
@@ -9737,6 +9737,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
             # 第 20 輪驗證補正：每次實際呼叫的開始序號與結果（測試側事實，與注入共用同一個單調序號）。
             entry = {"key": ("side.cleanup", context[0], context[1]), "attempt": context[3],
                      "start": _scan_next_seq(flags), "end": None, "outcome": None}
+            # 第 21 輪 R21-01：成因事實（方案 D）。持有 stage_cleanup 與 finish_owned 的 frame 參考，run 結束後判定。
+            entry["stage_frame"], entry["fin_frame"] = _scan_cleanup_cause_frames(sys._getframe(1))
             flags.setdefault("cleanup_call_log", []).append(entry)
         try:
             result = original_cleanup(instance, *args, **kwargs)
@@ -9750,6 +9752,7 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
             entry["outcome"] = "return"
         return result
 
+    flags["callee_codes"] = {cleanup_instance.__code__, original_cleanup.__code__}
     monkeypatch.setattr(dut_state, "cleanup_instance", cleanup_instance)
     _scan_install_fail_flags(monkeypatch, flags, captured)
     original_write = jsonio.atomic_write_text
@@ -10000,16 +10003,80 @@ def _scan_missing_redo_violations(redo, interrupted_redos, events, report):
     return [f"9:未補做 {point} attempt={attempt}"]
 
 
-def _scan_general_failure_then_injection(flags, key):
-    """條件 (c)：該鍵較早那次外部 cleanup 呼叫以一般例外結束，且在它結束之後、較晚那次呼叫開始之前至少有一次 K／S 類中斷的注入（一般例外類的注入不算）。"""
+# 第 21 輪 R21-01：cleanup 第二次呼叫以成因界定。成因事實取自外部 cleanup 替身被呼叫時堆疊上的 frame（方案 D）：
+# run 結束後以 frame 的最後一個執行指令是否為 RETURN 判定正常返回或因例外回捲。只在 CPython 3.12 驗證過，
+# 其他版本一律回「不能判定」（None），判斷器不放寬。
+_FRAME_END_OK = sys.implementation.name == "cpython" and sys.version_info >= (3, 12)
+_frame_end_only = pytest.mark.skipif(
+    not _FRAME_END_OK, reason="方案 D 的 frame 結束狀態判定只在 CPython 3.12 驗證過",
+)
+_RETURN_OPCODES = {code for code in (dis.opmap.get(name) for name in ("RETURN_VALUE", "RETURN_CONST"))
+                   if code is not None}
+_SCAN_STAGE_CLEANUP_SUFFIX = "finish_owned.<locals>.stage_cleanup"
+_SCAN_FINISH_OWNED_SUFFIX = "_run_side.<locals>.finish_owned"
+
+
+def _scan_frame_unwound(frame):
+    """frame 是否因例外回捲（True）、正常返回（False）；找不到 frame、版本未驗證或取不到指令時回 None（不能判定）。"""
+    if frame is None or not _FRAME_END_OK or not _RETURN_OPCODES:
+        return None
+    try:
+        return frame.f_code.co_code[frame.f_lasti] not in _RETURN_OPCODES
+    except (IndexError, AttributeError):
+        return None
+
+
+def _scan_cleanup_cause_frames(frame):
+    """從外部 cleanup 替身的呼叫者往上，找包住它的 stage_cleanup 與 finish_owned 的 frame（持有參考，run 結束後才判定）。"""
+    stage_frame = finish_frame = None
+    while frame is not None:
+        name = frame.f_code.co_qualname
+        if stage_frame is None and name.endswith(_SCAN_STAGE_CLEANUP_SUFFIX):
+            stage_frame = frame
+        if finish_frame is None and name.endswith(_SCAN_FINISH_OWNED_SUFFIX):
+            finish_frame = frame
+        frame = frame.f_back
+    return stage_frame, finish_frame
+
+
+def _scan_resolve_cleanup_cause(entry):
+    """把紀錄裡的 frame 轉成布林（stage_unwound、fin_unwound，None＝不能判定）並放掉 frame 參考；已有布林者不動
+    （合成 flags 直接給布林）。判斷器只讀布林。"""
+    for name, key in (("stage_unwound", "stage_frame"), ("fin_unwound", "fin_frame")):
+        frame = entry.pop(key, None)
+        if name not in entry:
+            entry[name] = _scan_frame_unwound(frame)
+
+
+def _scan_cleanup_in_callee(frame, flags):
+    """注入點的 frame 鏈是否含外部 cleanup 被呼叫者的 code（替身或真函式皆可）。"""
+    codes = flags.get("callee_codes", ())
+    while frame is not None:
+        if frame.f_code in codes:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _scan_cleanup_second_call_allowed(flags, key, attempts):
+    """side.cleanup 第二次實際呼叫只在兩種成因下允許（其餘一律上限 1）：
+    (a) 對齊 D1：較早那次呼叫在外部被呼叫者內被 K／S 打斷（替身記到該次以 K／S 結束，或注入點的 frame 鏈含被呼叫者的
+        code；後者涵蓋不替換模組屬性的真 callee 格）；
+    (c') 成因：較早那次外部呼叫以一般例外結束，而且包住它的 stage_cleanup frame 或 finish_owned frame 因例外回捲
+        （例外類別 K、S、G 都算）。找不到成因紀錄（沒有替身的路徑）時不放寬：真 callee 格的 K／S 在外部內，由 (a) 涵蓋。"""
+    if (key[1], key[2], min(attempts)) in flags.get("callee_injections", ()):
+        return True
     calls = sorted((entry for entry in flags.get("cleanup_call_log", ())
                     if entry["key"] == (key[0], key[1], key[2])), key=lambda entry: entry["start"])
-    if len(calls) < 2:
+    if not calls:
         return False
-    earlier, later = calls[0], calls[1]
-    if earlier["outcome"] != "exception" or earlier["end"] is None:
+    earlier = calls[0]
+    if earlier["outcome"] == "base":
+        return True
+    if earlier["outcome"] != "exception":
         return False
-    return any(earlier["end"] < seq < later["start"] for seq in flags.get("interrupt_injection_seqs", ()))
+    _scan_resolve_cleanup_cause(earlier)
+    return earlier.get("stage_unwound") is True or earlier.get("fin_unwound") is True
 
 
 def _dependency_limit_violations(flags):
@@ -10043,19 +10110,14 @@ def _dependency_limit_violations(flags):
         limit = (flags.get("release_poll_limit", 1) if rule["limit"] == "release_poll_bound"
                  else rule["limit"])
         if rule["retry_on_interrupt"] and count > 1:
-            # 第二次實際呼叫只在三種情形成立（上限仍為 2，其餘一律 1，且兩次呼叫的 attempt 必須相異）：
-            #  (a) 較早那次呼叫在外部內被 K／S 打斷（dependency_interrupts）；
-            #  (b) 注入落在較早那次嘗試的 side.cleanup 事件 scope 內（scope_injections，入冊該例外時被打斷）；
-            #  (c) 較早那次外部呼叫以一般例外（Exception 子類）結束，而且在它結束之後、較晚那次呼叫開始之前
-            #      至少有一次 K／S 類中斷的注入（一般例外類的注入不算；產品行為與 HEAD 相同：一般例外算一次進入，stage_cleanup 的段落迴圈或整個
-            #      finish_owned 在完成前被 K／S 打斷時，重做會再呼叫外部一次）。(c) 由測試側記錄的呼叫結果與
-            #      共用序號判定，不讀產品旗標；不替換模組屬性的真 callee 格拿不到呼叫的結束結果，(c) 不適用
-            #      （保守不放寬；這些格不是一般例外情境）。
+            # 第二次實際呼叫只在兩種成因成立（見 _scan_cleanup_second_call_allowed；上限仍為 2，其餘一律 1，
+            # 且兩次呼叫的 attempt 必須相異）。
             attempts = attempts_by_key[key]
-            retry_key = (point, key[1], key[2], min(attempts))
-            interrupted = (retry_key in flags.get("dependency_interrupts", ())
-                           or retry_key in flags.get("scope_injections", ())
-                           or _scan_general_failure_then_injection(flags, key))
+            if point == "side.cleanup":
+                interrupted = _scan_cleanup_second_call_allowed(flags, key, attempts)
+            else:
+                # 其他補做點（列冊、結束時間）維持第 15 輪的條件：較早那次依賴呼叫以 K／S 結束。
+                interrupted = (point, key[1], key[2], min(attempts)) in flags.get("dependency_interrupts", ())
             if not interrupted or len(set(attempts)) != len(attempts):
                 limit = 1
         if count > limit:
@@ -10145,16 +10207,11 @@ def _scan_capture_injection_facts(flags, scan, captured):
     redo = _scan_return_redo_requirement(scan)
     if redo is not None and redo not in flags["return_redos"]:
         flags["return_redos"].append(redo)
-    # 注入的序號：在注入點被觸發、例外尚未拋出之前取得，與外部 cleanup 呼叫的開始與結束共用同一個序號。
-    # 條件 (c) 只認 K／S 類中斷（非 Exception 的 BaseException）；一般例外類的注入不算（取不到類別時不算）。
-    injected = getattr(scan, "injection_exception", None)
-    seq = _scan_next_seq(flags)
-    flags.setdefault("injection_seqs", []).append(seq)
-    if isinstance(injected, BaseException) and not isinstance(injected, Exception):
-        flags.setdefault("interrupt_injection_seqs", []).append(seq)
+    # 第 21 輪 R21-01 (a)：注入點的 frame 鏈含外部 cleanup 的被呼叫者（替身或真函式）時，記下這次注入打斷的
+    # 是哪個 (輪, 側, attempt) 的外部呼叫。
     scope = ab_runner._EVENT_CONTEXT.get()
-    if scope is not None and scope[2] == "side.cleanup":
-        flags.setdefault("scope_injections", []).append(("side.cleanup", scope[0], scope[1], scope[3]))
+    if scope is not None and scope[2] == "side.cleanup" and _scan_cleanup_in_callee(scan.injection_frame, flags):
+        flags.setdefault("callee_injections", []).append((scope[0], scope[1], scope[3]))
     # 注入的例外本身就是這次報告嘗試的逸出例外：事件 scope 內以 scope 的 attempt 為準，scope 之間的行
     # （例如 report_kwargs 組裝、_emit_observation）以測試側從堆疊讀到的嘗試序號為準。
     context = ab_runner._EVENT_CONTEXT.get()
@@ -18859,9 +18916,12 @@ _R20_LOOP_AUDIT = {
         "上限 2 由第 15 輪第 3 項裁決：補做被中斷時降級到 fallback／開始時間，衍生結果成立"),
     "guard retry_if": (
         "排除", "外部：被保護的入冊或判斷呼叫",
-        "retry_if 只重試一次，且重試對象是 T6 自己的入冊（無外部副作用）；進入前中斷由共同出口重入涵蓋"),
+        "實際上限來自嘗試計數（`call_inventory` 的 `range(first_attempt, 3)`）：進入前的中斷不消耗嘗試，"
+        "兩個進入前中斷會重試兩次；重試對象是 T6 自己的入冊與唯讀列冊（無外部副作用）；進入前中斷由共同出口重入涵蓋"),
     "共同出口重新進入": (
-        "排除", "外部：無（T6 自有收尾）", "第三次逸出後 phase 設為 done 直接重拋第一個中斷（既有裁決），不涉外部呼叫"),
+        "排除", "外部：重入會重跑尚未完成的段落，包括 `repair_owned_sides` 經 `finish_owned` 對外部 cleanup 等的呼叫，以及報告寫入",
+        "第三次逸出後 phase 設為 done 直接重拋第一個中斷（既有裁決）；重跑的段落各自由 `exit_done` 與旗標約束，"
+        "外部呼叫次數另由上限表與 `side.cleanup` 的成因判定約束"),
     "報告嘗試迴圈": (
         "排除", "外部：報告寫入", "最多兩次嘗試（設計 §3.8）；兩次都失敗是 I3 的明文例外"),
     "_collect_findings 兩次嘗試": (
@@ -18968,6 +19028,7 @@ def _r20_run(tmp_path, monkeypatch, steps, *, scenario="all-pass", setup=None, r
             assert dut_state.cleanup_instance.__code__.co_filename == _r20_dut_state_file()
             scan.record_real_calls = True
             scan.flags = flags
+            flags["callee_codes"].add(_R20_REAL_CLEANUP_CODE)
         scan.on_inject = lambda: _scan_capture_injection_facts(flags, scan, captured)
         patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
         outcome = {}
@@ -19435,11 +19496,11 @@ _R20_AUDIT_REASONS = {
     "stop_run": "journal 狀態（stop_run）推導：任何 K／S 入冊後必已 stop_run，重做直接返回；只有兩個一般例外（模型外）才會重發",
     "attempt": "以 attempt 或例外物件為鍵：每次嘗試、每個被接住的例外各一筆是設計，不是重做；驅動迴圈在入冊前就 pop，同一物件不會入冊兩次",
     "note_attempt": "note 文字含 attempt 序號與接點，各次嘗試文字不同，且每次嘗試只一則",
-    "once": "不在重入路徑上：一次 run、一輪或一側只執行一次，逸出後由驅動迴圈或 finally 收尾，不再進入",
+    "once": "不在重入路徑上：一次 run、一輪或一側只執行一次（含以旗標約束只做一次者，例如 `findings_attempted`，該 note 文字不含 attempt、每側只寫一次），逸出後由驅動迴圈或 finally 收尾，不再進入",
     "run_note": "只重複追加 run note：報告端 `_build_report` 以 `_unique` 去重；不同來源的同類診斷文字各帶來源（序號、目錄、路徑），不會被併掉",
     "side_note": "只重複追加側別 note：`SideResult.notes` 以 `_unique` 輸出",
     "cleanup": "第 20 輪：已進入外部的次數與上一次是否一般例外由 journal 與 traceback 推導，不用包裝層計數；包裝嘗試上限 `_REDO_ATTEMPT_LIMIT`、外部呼叫上限 `_CLEANUP_CALL_LIMIT`",
-    "report": "外部收尾效果：`jsonio.atomic_write_text`（暫存檔寫入、rename、失敗時 unlink 暫存檔都在其內）；報告嘗試最多 2 次（設計 §3.8、I3 明文例外：兩次都失敗時可以沒有報告），暫存檔殘留屬已知限制一",
+    "report": "外部收尾效果：`jsonio.atomic_write_text`（暫存檔寫入、rename、失敗時 unlink 暫存檔都在其內）；報告嘗試最多 2 次（設計 §3.8、I3 明文例外：兩次都失敗時可以沒有報告），暫存檔殘留屬已知限制三",
     "rmdir": "外部收尾效果：secure_output 拒絕不安全目錄時的 `output.rmdir()`；只在 phase==secure 執行一次，失敗由 `out_dir.rmdir` 入冊",
 }
 _R20_AUDIT_CLASSES = {"A", "B", "C", "D", "E", "F", "G", "P", "X"}
@@ -19663,7 +19724,7 @@ _R20_POINT_AUDIT = {
     ('_collect_findings', '_emit_exception(state, "side.collect_findings", exc, round=progress.round, side=progress.label, atte', 1): ('F', 'attempt'),
     ('_collect_findings', 'progress.abort(reason, "side findings collection interrupted")', 1): ('F', 'attempt'),
     ('_collect_findings', '_emit_observation(state, "side.collect_findings", round=progress.round, side=progress.label, attempt', 1): ('F', 'attempt'),
-    ('_collect_findings', 'progress.notes.append(f"{progress.label} side findings unavailable after two attempts")', 1): ('F', 'note_attempt'),
+    ('_collect_findings', 'progress.notes.append(f"{progress.label} side findings unavailable after two attempts")', 1): ('C', 'once'),
     ('_collect_findings', '_register_side_findings(state, progress, found, report_ref)', 1): ('A', 'register'),
     # _register_side_findings
     ('_register_side_findings', '_register_product_failure(state, row, point="side.collect_findings", round=progress.round, side=prog', 1): ('A', 'register'),
@@ -19779,7 +19840,7 @@ def test_r20_point_audit_table_matches_the_product_ast():
     by_class = {}
     for category, _reason in _R20_POINT_AUDIT.values():
         by_class[category] = by_class.get(category, 0) + 1
-    assert by_class == {"A": 25, "B": 12, "C": 70, "D": 5, "E": 13, "F": 51, "G": 1, "P": 8, "X": 3}, by_class
+    assert by_class == {"A": 25, "B": 12, "C": 71, "D": 5, "E": 13, "F": 50, "G": 1, "P": 8, "X": 3}, by_class
 
 
 def test_r20_point_audit_rejects_an_unregistered_commit_point_and_a_dropped_row():
@@ -19798,6 +19859,18 @@ def test_r20_point_audit_rejects_an_unregistered_commit_point_and_a_dropped_row(
     primitive = next(item for item, value in _R20_POINT_AUDIT.items() if value[0] == "P")
     wrong = {**_R20_POINT_AUDIT, primitive: ("Z", "primitive")}
     assert [kind for kind, _key in _r20_audit_problems(source, wrong)] == ["類別或理由代號不合法"]
+
+
+def test_r21_point_audit_rules_for_external_effects_and_note_writes_have_negative_samples():
+    """第 21 輪 R21-02：兩條規則各補一個反向樣本，各只違反自己（類別與理由代號本身仍合法）。"""
+    source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
+    points = _r20_audit_points(source)
+    external = next(key for key, value in points.items() if value[0] == "external")
+    not_x = {**_R20_POINT_AUDIT, external: ("C", "once")}
+    assert _r20_audit_problems(source, not_x) == [("外部收尾效果必須歸 X", external)]
+    note = next(key for key, value in points.items() if value[0] == "note")
+    bad_note = {**_R20_POINT_AUDIT, note: ("P", "primitive")}
+    assert _r20_audit_problems(source, bad_note) == [("note 寫入的類別不合法", note)]
 
 
 def test_r20_external_closing_effects_are_listed_in_class_x():
@@ -19842,14 +19915,15 @@ def test_r20_note_rows_in_class_e_flow_through_a_unique_at_the_report():
 
 
 @_settrace_only
+@_frame_end_only
 @pytest.mark.parametrize("kind", ["K", "S"])
 def test_r20_cleanup_general_failure_whose_handling_is_interrupted_keeps_the_head_behavior(tmp_path, monkeypatch, kind):
     """1 次中斷的格（預期與修前相同）：外部 cleanup 以一般例外失敗（cleanup-failure 情境的 B 側），入冊該例外時
     （journal 已提交、`side_note` 尚未算完）被打斷；段落重做時外部再呼叫一次（共 2 次，與修前相同），
     判斷器不得誤報。事件序列固定：attempt 1 的一般例外、段落故障、attempt 2 的觀察（注入只有一次）。
-    判斷器放寬的事實（第 20 輪驗證補正）：第二次呼叫成立於 (a) 較早那次在外部內被 K／S 打斷、(b) 注入落在較早那次嘗試的
-    side.cleanup 事件 scope 內（本格即此）、(c) 較早那次外部呼叫以一般例外結束，且之後、較晚呼叫開始之前有注入
-    （見 test_r20v_*；(c) 的注入限 K／S 類，一般例外類的注入不算）；其餘情形上限一律 1。"""
+    判斷器放寬的事實（第 21 輪，以成因界定）：第二次呼叫成立於 (a) 較早那次在外部被呼叫者內被 K／S 打斷、(c') 較早那次以
+    一般例外結束且 stage_cleanup 或 finish_owned frame 因例外回捲（本格即此，stage 回捲；見 test_r20v_*、test_r21_*）；
+    其餘情形上限一律 1。"""
     first = KeyboardInterrupt("r20") if kind == "K" else SystemExit(5)
     cell = _r20_run(tmp_path, monkeypatch, [("_emit_exception", 'side_note = f"{point} raised {label}"', first)],
                     scenario="cleanup-failure")
@@ -19867,12 +19941,18 @@ _R20V_POSITIONS = {
 }
 
 
+# 成因：release-error、cleanup-failure 兩個注入點在 stage_cleanup 內（stage 回捲）；finalized 在 finish_owned 本身（fin 回捲）。
+_R20V_CAUSE = {"release-error": "stage", "cleanup-failure": "stage", "finalized": "fin"}
+
+
 @_settrace_only
+@_frame_end_only
 @pytest.mark.parametrize("kind", ["K", "S"])
 @pytest.mark.parametrize("where", sorted(_R20V_POSITIONS))
 def test_r20v_cleanup_general_failure_then_interrupt_after_the_event_scope(tmp_path, monkeypatch, where, kind):
-    """第 20 輪驗證補正：外部 cleanup 以一般例外失敗（B 側第 1 輪），事件 scope 關閉之後才被 K／S 打斷（三個注入點），
-    段落迴圈或共同出口重入時外部再呼叫一次，共 2 次；判斷器以條件 (c) 放行。"""
+    """第 20 輪驗證補正（第 21 輪改以成因界定）：外部 cleanup 以一般例外失敗（B 側第 1 輪），事件 scope 關閉之後才被
+    K／S 打斷（三個注入點），段落迴圈或共同出口重入時外部再呼叫一次，共 2 次；判斷器以成因 (c')
+    （包住較早那次呼叫的 stage_cleanup 或 finish_owned frame 因例外回捲）放行。"""
     first = KeyboardInterrupt("r20v") if kind == "K" else SystemExit(5)
     cell = _r20_run(tmp_path, monkeypatch, [(*_R20V_POSITIONS[where], first)], scenario="cleanup-failure",
                     only_label="B")
@@ -19883,7 +19963,8 @@ def test_r20v_cleanup_general_failure_then_interrupt_after_the_event_scope(tmp_p
     assert len(calls) == 2, calls
     log = [entry for entry in cell.flags["cleanup_call_log"] if entry["key"] == ("side.cleanup", 1, "B")]
     assert log[0]["outcome"] == "exception" and len(log) == 2, log
-    assert flags_interrupt_seq_between(cell.flags, log[0], log[1])
+    _scan_resolve_cleanup_cause(log[0])
+    assert (log[0]["stage_unwound"], log[0]["fin_unwound"]) == _R21_CAUSE_PAIR[_R20V_CAUSE[where]], log[0]
     assert all(id(item) in cell.flags["cleaned"] for item in cell.flags["instances"])
     shape = [(row["kind"], row["attempt"]) for row in cell.events
              if row["point"] in {"side.cleanup", "side.finish_owned"} and row["round"] == 1 and row["side"] == "B"]
@@ -19891,45 +19972,51 @@ def test_r20v_cleanup_general_failure_then_interrupt_after_the_event_scope(tmp_p
     assert cell.report is not None
 
 
-def flags_interrupt_seq_between(flags, earlier, later):
-    return any(earlier["end"] < seq < later["start"] for seq in flags.get("interrupt_injection_seqs", ()))
+# 成因布林（stage_unwound, fin_unwound）。
+_R21_CAUSE_PAIR = {"stage": (True, False), "fin": (False, True), None: (False, False)}
 
 
 # 事件形狀（B 側第 1 輪，side.cleanup 與 side.finish_owned 的 kind／attempt）：外部一般例外、段落故障、重做後的觀察。
 _R20V_SHAPE = [("exception", 1), ("exception", 1), ("observation", 2)]
 
 
-def _r20v_build(order):
-    """order：['inj-K','call:exception','inj-G','call:return',...] 依序；回傳 flags（序號依出現次序遞增）。"""
-    flags = {"dependency_calls": [], "cleanup_call_log": [], "injection_seqs": [], "interrupt_injection_seqs": []}
-    attempt = 0
-    for item in order:
-        kind, _, detail = item.partition(":")
-        if kind == "call":
-            attempt += 1
-            flags["dependency_calls"].append(("side.cleanup", 1, "B", attempt))
-            flags["cleanup_call_log"].append({"key": ("side.cleanup", 1, "B"), "attempt": attempt,
-                                              "start": _scan_next_seq(flags), "end": _scan_next_seq(flags),
-                                              "outcome": detail})
-        else:
-            number = _scan_next_seq(flags)
-            flags["injection_seqs"].append(number)
-            if kind == "K":
-                flags["interrupt_injection_seqs"].append(number)
+def _r20v_build(calls, *, callee=()):
+    """合成 flags（第 21 輪）。calls：依序每次外部 cleanup 呼叫的 (outcome, stage_unwound, fin_unwound)；
+    布林可為 None（找不到 frame）。callee：注入點在外部被呼叫者內的 (輪, 側, attempt)。"""
+    flags = {"dependency_calls": [], "cleanup_call_log": [], "callee_injections": list(callee)}
+    for attempt, (outcome, stage_unwound, fin_unwound) in enumerate(calls, start=1):
+        flags["dependency_calls"].append(("side.cleanup", 1, "B", attempt))
+        flags["cleanup_call_log"].append({"key": ("side.cleanup", 1, "B"), "attempt": attempt,
+                                          "start": _scan_next_seq(flags), "end": _scan_next_seq(flags),
+                                          "outcome": outcome, "stage_unwound": stage_unwound,
+                                          "fin_unwound": fin_unwound})
     return flags
 
 
-@pytest.mark.parametrize("order, expected", [
-    pytest.param(["call:exception", "call:return"], 1, id="general-failure-no-injection"),
-    pytest.param(["K", "call:exception", "call:return"], 1, id="injection-before-the-earlier-call"),
-    pytest.param(["call:return", "K", "call:return"], 1, id="earlier-call-returned-normally"),
-    pytest.param(["call:exception", "K", "call:exception", "call:return"], 2, id="three-calls"),
-    pytest.param(["call:exception", "G", "call:return"], 1, id="only-general-exception-injection"),
-    pytest.param(["call:exception", "K", "call:return"], None, id="general-failure-then-interrupt-between"),
+@_frame_end_only
+@pytest.mark.parametrize("calls, callee, expected", [
+    # 反例：每項都要有違反（上限欄為 1 或 2）。
+    pytest.param([("exception", False, False), ("return", False, False)], (), 1,
+                 id="general-exception-no-cause-two-calls"),
+    pytest.param([("return", True, False), ("return", False, False)], (), 1, id="earlier-returned-normally-with-cause"),
+    pytest.param([("return", False, True), ("return", False, False)], (), 1, id="earlier-returned-normally-with-fin-cause"),
+    pytest.param([("exception", True, False), ("exception", True, False), ("return", False, False)], (), 2,
+                 id="cause-holds-three-calls"),
+    pytest.param([("exception", None, None), ("return", None, None)], (), 1, id="cause-unknown-two-calls"),
+    pytest.param([("exception", False, False), ("return", False, False)], ((1, "A", 1), (1, "B", 2)), 1,
+                 id="callee-injection-for-other-key-or-attempt"),
+    # 正例：無違反（None）。
+    pytest.param([("exception", True, False), ("return", False, False)], (), None, id="general-exception-stage-unwound"),
+    pytest.param([("exception", False, True), ("return", False, False)], (), None, id="general-exception-fin-unwound"),
+    pytest.param([("exception", True, False), ("exception", False, False)], (), None, id="stage-unwound-second-also-fails"),
+    pytest.param([("base", False, False), ("return", False, False)], (), None, id="earlier-interrupted-in-callee-outcome"),
+    pytest.param([("return", False, False), ("return", False, False)], ((1, "B", 1),), None,
+                 id="earlier-interrupted-in-callee-injection-chain"),
 ])
-def test_r20v_judge_relaxation_is_limited_to_general_failure_then_interrupt(order, expected):
-    """第 20 輪驗證補正：條件 (c) 的邊界。expected 為違反的上限（1 或 2）；None 表示無違反。"""
-    flags = _r20v_build(order)
+def test_r20v_judge_relaxation_is_limited_to_the_cause(calls, callee, expected):
+    """第 21 輪 R21-01：第二次呼叫只在 (a) 較早那次在外部被呼叫者內被 K／S 打斷、(c') 較早那次以一般例外結束且 stage_cleanup
+    或 finish_owned frame 因例外回捲 成立；其餘一律上限 1。expected 為違反的上限；None 表示無違反。"""
+    flags = _r20v_build(calls, callee=callee)
     violations = [item for item in _dependency_limit_violations(flags) if item[0] == "side.cleanup"]
     if expected is None:
         assert violations == [], violations
@@ -19937,11 +20024,34 @@ def test_r20v_judge_relaxation_is_limited_to_general_failure_then_interrupt(orde
         assert len(violations) == 1 and violations[0][2] == expected, violations
 
 
-def test_r20v_judge_without_call_outcomes_does_not_relax():
-    """不替換屬性的真 callee 格拿不到呼叫的結束結果：(c) 不適用，保守不放寬。"""
-    flags = _r20v_build(["call:exception", "K", "call:return"])
+@_frame_end_only
+def test_r20v_judge_without_call_records_does_not_relax():
+    """沒有替身的路徑拿不到成因紀錄（呼叫紀錄與注入點事實都沒有）：不放寬。"""
+    flags = _r20v_build([("exception", True, False), ("return", False, False)])
     flags.pop("cleanup_call_log")
     assert [item[2] for item in _dependency_limit_violations(flags) if item[0] == "side.cleanup"] == [1]
+
+
+@_frame_end_only
+def test_r20v_cause_resolution_reads_frame_end_state_and_is_conservative():
+    """成因轉布林：frame 因例外回捲為 True，正常返回為 False，找不到 frame 為 None；已有布林者不動。"""
+    def returns():
+        return sys._getframe()
+
+    def raises():
+        raise RuntimeError("unwound")
+
+    assert _scan_frame_unwound(returns()) is False
+    try:
+        raises()
+    except RuntimeError as exc:
+        unwound_frame = exc.__traceback__.tb_next.tb_frame
+    assert _scan_frame_unwound(unwound_frame) is True
+    assert _scan_frame_unwound(None) is None
+    entry = {"stage_frame": unwound_frame, "fin_frame": None, "fin_unwound": True}
+    _scan_resolve_cleanup_cause(entry)
+    assert entry == {"stage_unwound": True, "fin_unwound": True}
+    assert _RETURN_OPCODES <= set(dis.opmap.values())
 
 
 # ==== 第 20 輪補充：生產組態（不替換 dut_state.cleanup_instance 屬性）的真 callee 格 ====================================
@@ -20033,11 +20143,249 @@ def _r20_install_call_counter(monkeypatch):
     wrap(ab_manifest, "bundle_tree_sha256")
     wrap(ab_manifest, "runtime_tree_sha256")
     wrap(dut_state, "cleanup_instance")
+    wrap(suites, "release_match_paths")
     return counts
 
 
-def _r20_assert_calls_within_limits(counts):
-    over = {key: (count, _DEPENDENCY_CALL_LIMITS[key[0]]["limit"]) for key, count in counts.items()
-            if isinstance(_DEPENDENCY_CALL_LIMITS[key[0]]["limit"], int) and count > _DEPENDENCY_CALL_LIMITS[key[0]]["limit"]}
-    assert not over, over
+def _r20_assert_calls_exactly_once(counts):
+    """第 21 輪 R21-03：D3 的 5 格（零中斷、兩個一般失敗，第三次執行該段）每個外部依賴恰 1 次（不是上限表的最大值：
+    side.cleanup 的表上限是 2，但沒有 K／S 時只允許 1）。"""
     assert counts, "計數器沒有看到任何外部依賴呼叫（替身沒有生效）"
+    assert {key: count for key, count in counts.items() if count != 1} == {}, counts
+
+
+# ==== 第 21 輪 R21-01：cleanup 第二次呼叫以成因界定的固定格（情況表 C1～C8、P1、P2；C5 雙注入）==========================
+#
+# 情境 `cleanup-failure`、B 側第 1 輪：外部 cleanup 的替身拋一般例外（OSError）。窗口＝第一次外部呼叫結束之後到 B 側
+# `_run_side` 返回；鍵＝(qualname, 該行原文的開頭, 該行在窗口內第幾次執行)。每格一個注入（K、S、G 三種），
+# C5 在第一注入之後的第二窗口（到下一次 `stage()` 為止，含該行）再注入第二個。
+# 斷言（每格）：注入有打到（fired）、`side.cleanup`(1, B) 的實際呼叫次數、成因布林（stage／fin 回捲，方案 D）、
+# 判斷器（上限檢查；K／S 單注入另跑 `_scan_violations`）。成因與呼叫次數的對應（2 次 ⇔ 成因成立）逐列固定在下表。
+# 版本守門：`_frame_end_only`（方案 D 的 frame 結束狀態判定只在 CPython 3.12 驗證過）加 `_settrace_only`。
+
+
+class _R21Win(_R20Seq):
+    """窗口內逐行注入。第一注入由 trace 函式拋出，CPython 會取消整個執行緒的 trace，所以注入時順帶安裝 profile
+    函式，在第一個後續事件重新安裝 trace 與堆疊上 ab_runner frame 的 f_trace，才能在 handler 內注入第二個。"""
+
+    def __init__(self, first, exc1, second=None, exc2=None, *, output_dir=None):
+        super().__init__([], output_dir=output_dir)
+        self.first, self.exc1, self.second, self.exc2 = first, exc1, second, exc2
+        self.win = False
+        self.ended = False
+        self.occ = {}
+        self.occ2 = {}
+        self.counting2 = True
+        self.injected2 = False
+
+    def _rearm(self, frame, _event, _arg):
+        if sys.gettrace() is None:
+            sys.settrace(self._global)
+            walk = frame
+            while walk is not None:
+                if walk.f_code.co_filename == _AB_RUNNER_CODE_FILE:
+                    walk.f_trace = self._local
+                walk = walk.f_back
+        sys.setprofile(None)
+
+    @staticmethod
+    def _matches(target, qualname, text, occurrence):
+        return target is not None and qualname == target[0] and text.startswith(target[1]) and occurrence == target[2]
+
+    def _local(self, frame, event, _arg):
+        if not self.win or frame.f_code.co_filename != _AB_RUNNER_CODE_FILE:
+            return self._local
+        if event == "return":
+            if frame.f_code.co_qualname.endswith("_run_side") and not self.ended:
+                self.ended = True
+                self.win = False
+            return self._local
+        if event != "line":
+            return self._local
+        qualname = frame.f_code.co_qualname
+        text = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+        if self.injected:
+            if self.second is None or not self.counting2:
+                return self._local
+            occurrence = self.occ2[(qualname, text)] = self.occ2.get((qualname, text), 0) + 1
+            if self._matches(self.second, qualname, text, occurrence) and not self.injected2:
+                self.injected2 = True
+                self._fire(frame, self.exc2)
+            if text == "stage()" and qualname.endswith(_SCAN_FINISH_OWNED_SUFFIX):
+                self.counting2 = False
+            return self._local
+        occurrence = self.occ[(qualname, text)] = self.occ.get((qualname, text), 0) + 1
+        if self._matches(self.first, qualname, text, occurrence):
+            self._fire(frame, self.exc1)
+        return self._local
+
+    def _fire(self, frame, exception):
+        self.fired.append((frame.f_code.co_qualname, frame.f_lineno))
+        self.injected = True
+        self.injection_frame = frame
+        self.injection_exception = exception
+        if self.on_inject is not None:
+            self.on_inject()
+        sys.setprofile(self._rearm)
+        raise exception
+
+
+def _r21_run(tmp_path, monkeypatch, first, exc1, second=None, exc2=None):
+    """cleanup-failure 情境、B 側窗口內注入 first（與 second）。回傳 SimpleNamespace(scan, outcome, flags, found, log)；
+    found 為 `_scan_violations` 的結果（以第一個 K／S 為判斷依據；兩個都是一般例外時為 None）。"""
+    with monkeypatch.context() as patch:
+        env, flags, calls, captured = _scan_prepare(tmp_path, patch, "cleanup-failure")
+        scan = _R21Win(first, exc1, second, exc2, output_dir=tmp_path / "out")
+        scan.on_inject = lambda: _scan_capture_injection_facts(flags, scan, captured)
+        patch.setattr(ab_runner, "_record_interrupt", scan.record_hook(ab_runner._record_interrupt))
+        inner = dut_state_module().cleanup_instance
+
+        def window_opener(instance, *args, **kwargs):
+            context = ab_runner._EVENT_CONTEXT.get()
+            mine = context is not None and context[2] == "side.cleanup" and context[:2] == (1, "B")
+            try:
+                return inner(instance, *args, **kwargs)
+            finally:
+                if mine:
+                    scan.win = not scan.ended
+
+        flags["callee_codes"].add(window_opener.__code__)
+        patch.setattr(dut_state_module(), "cleanup_instance", window_opener)
+        outcome = {}
+        try:
+            outcome["result"] = scan.run(lambda: _run(tmp_path, env))
+        except pytest.skip.Exception:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - 檢查出口物件
+            outcome["raised"] = exc
+        _scan_remove_leaked_run_dirs(flags["instances"])
+        flags["monitor_heartbeat_ok"] = scan.monitor_heartbeat_ok
+        flags["created_output_identity"] = scan.created_output_identity = flags.get("created_output_identity")
+        flags["output_dir"] = scan.output_dir
+        _scan_finalize_security_samples(flags, scan)
+        flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        judge = next((item for item in (exc1, exc2) if not isinstance(item, Exception)), None)
+        found = (_scan_violations(outcome, judge, flags, calls, captured, tmp_path / "out")
+                 if judge is not None else None)
+        log = [entry for entry in flags["cleanup_call_log"] if entry["key"] == ("side.cleanup", 1, "B")]
+        for entry in log:
+            _scan_resolve_cleanup_cause(entry)
+        return SimpleNamespace(scan=scan, outcome=outcome, flags=flags, found=found, log=log)
+
+
+def dut_state_module():
+    from tools.stage3 import dut_state
+    return dut_state
+
+
+_R21_EXC = {"K": lambda number: KeyboardInterrupt(f"r21-{number}"), "S": lambda number: SystemExit(5 + number),
+            "G": lambda number: RuntimeError(f"r21-{number}")}
+_R21_Q = "_run_side.<locals>.finish_owned"
+_R21_STAGE = _R21_Q + ".<locals>.stage_cleanup"
+_R21_RESULT = _R21_Q + ".<locals>.stage_cleanup_result"
+_R21_CALL = _R21_Q + ".<locals>.tree_stages.<locals>.stage_call"
+
+# 單注入窗口的代表鍵：(類／鍵名, (qualname, 行開頭, 第幾次), 呼叫次數, 成因)。成因：stage＝stage_cleanup frame 回捲，
+# fin＝finish_owned frame 回捲，None＝不成立。數值取自情況表（第 22 輪前置，兩版逐格相同）。
+_R21_KEYS = [
+    ("C1-except", ("_call_dependency", "except BaseException as exc:", 1), 2, "stage"),
+    ("C1-record-interrupt", ("_call_dependency", "_record_interrupt(state, exc, point, round, side, attempt)", 1), 2, "stage"),
+    ("C2-if-not-cleanup-ok", (_R21_STAGE, "if not cleanup_ok:", 1), 2, "stage"),
+    ("C2-cleanup-failure", (_R21_STAGE, "progress.cleanup_failure = _exception_label(cleanup_value)", 1), 2, "stage"),
+    ("C3-finalized", (_R21_Q, "progress.finalized = True", 1), 2, "fin"),
+    ("C3-loop-head", (_R21_Q, "for stage_attempt in", 1), 2, "fin"),
+    ("C4-stage-first", (_R21_Q, "stage()", 1), 1, None),
+    ("C4-stage-last", (_R21_Q, "stage()", 5), 1, None),
+    ("C6-recorded-check", (_R21_RESULT, "if progress.cleanup_recorded:", 1), 1, None),
+    ("C6-recorded-set", (_R21_RESULT, "progress.cleanup_recorded = True", 1), 1, None),
+    ("C7-call-kwargs-bundle", ("_call_dependency", "call_kwargs: dict[str, Any] = dict(kwargs or {})", 1), 1, None),
+    ("C7-call-kwargs-runtime", ("_call_dependency", "call_kwargs: dict[str, Any] = dict(kwargs or {})", 2), 1, None),
+    ("C8-stage-call", (_R21_CALL, "if progress.post_tree_entered.get(tree_point):", 1), 1, None),
+    ("P1-stop-run", ("_run_side", "if state.journal.stop_run or not started_ok:", 1), 1, None),
+    ("P1-result", ("_SideProgress.result", "return SideResult(", 17), 1, None),
+    ("P2a-event-scope", ("_event_scope", "try:", 3), 1, None),
+    ("P2a-call-dependency", ("_call_dependency", "try:", 3), 1, None),
+    ("P2b-call-kwargs", ("_call_dependency", "call_kwargs: dict[str, Any] = dict(kwargs or {})", 3), 1, None),
+]
+
+
+@_settrace_only
+@_frame_end_only
+@pytest.mark.parametrize("kind", ["K", "S", "G"])
+@pytest.mark.parametrize("name, key, calls, cause", _R21_KEYS, ids=[row[0] for row in _R21_KEYS])
+def test_r21_cleanup_second_call_is_bounded_by_the_cause(tmp_path, monkeypatch, name, key, calls, cause, kind):
+    """情況表單注入各列的代表鍵：外部 cleanup 的實際呼叫次數、成因（stage／fin 回捲）與判斷器輸出逐格固定。
+    2 次 ⇔ 成因成立；判斷器對所有代表格都無違反（G 在 C2、C3 位置修前的判斷器報「2 次，上限 1」，見第 33 節）。"""
+    cell = _r21_run(tmp_path, monkeypatch, key, _R21_EXC[kind](1))
+    assert len(cell.scan.fired) == 1, cell.scan.fired
+    assert len(cell.log) == calls, [(entry["attempt"], entry["outcome"]) for entry in cell.log]
+    assert (cell.log[0]["stage_unwound"], cell.log[0]["fin_unwound"]) == _R21_CAUSE_PAIR[cause], cell.log[0]
+    assert [item for item in _dependency_limit_violations(cell.flags) if item[0] == "side.cleanup"] == []
+    if kind != "G":
+        assert cell.found == [], cell.found
+        assert all(id(item) in cell.flags["cleaned"] for item in cell.flags["instances"])
+
+
+# C1、C2 內 `_safe_type_name` 的 G 被它自己的 try 吞掉：不影響任何流程，外部 1 次、成因不成立。
+@_settrace_only
+@_frame_end_only
+@pytest.mark.parametrize("where, occurrence", [("C1", 1), ("C2", 3)])
+def test_r21_general_exception_swallowed_by_safe_type_name_keeps_one_call_and_no_cause(
+    tmp_path, monkeypatch, where, occurrence,
+):
+    cell = _r21_run(tmp_path, monkeypatch, ("_safe_type_name", "name = type(exc).__name__", occurrence), _R21_EXC["G"](1))
+    assert len(cell.scan.fired) == 1, cell.scan.fired
+    assert len(cell.log) == 1, cell.log
+    assert (cell.log[0]["stage_unwound"], cell.log[0]["fin_unwound"]) == (False, False), cell.log[0]
+    assert [item for item in _dependency_limit_violations(cell.flags) if item[0] == "side.cleanup"] == []
+
+
+# C5（雙注入）：第一注入使其他段進入段落迴圈的 handler，第二注入落在 handler 內（第二窗口，到下一次 `stage()` 為止）。
+# 第一注入：stage_cleanup_result 的 `if progress.cleanup_recorded:`（K、G）、bundle tree stage_call 第一行（K）。
+_R21_FIRSTS = {
+    "88K": ((_R21_RESULT, "if progress.cleanup_recorded:", 1), "K"),
+    "88G": ((_R21_RESULT, "if progress.cleanup_recorded:", 1), "G"),
+    "269K": ((_R21_CALL, "if progress.post_tree_entered.get(tree_point):", 1), "K"),
+}
+_R21_SECONDS = [
+    ("H1-except", (_R21_Q, "except BaseException as exc:", 1), 2, "fin"),
+    ("H2-record-interrupt", (_R21_Q, "_record_interrupt(state, exc, point, round_number, label,", 1), 2, "fin"),
+    ("H4-emit-exception", (_R21_Q, "event = _emit_exception(", 1), 2, "fin"),
+    ("H5-release-cause-seq", (_R21_Q, 'progress.release_cause_seq = event["seq"]', 1), 2, "fin"),
+    ("H7-next-stage", (_R21_Q, "stage()", 1), 1, None),
+]
+# （第一注入, 第二種類）：第一注入 K 加 K／S／G，另加一組 G 加 G。
+_R21_PAIRS = [("88K", "K"), ("88K", "S"), ("88K", "G"), ("269K", "K"), ("269K", "S"), ("269K", "G"), ("88G", "G")]
+
+
+@_settrace_only
+@_frame_end_only
+@pytest.mark.parametrize("first_id, second_kind", _R21_PAIRS, ids=[f"{a}-{b}" for a, b in _R21_PAIRS])
+@pytest.mark.parametrize("name, key, calls, cause", _R21_SECONDS, ids=[row[0] for row in _R21_SECONDS])
+def test_r21_c5_double_injection_in_the_segment_handler(
+    tmp_path, monkeypatch, name, key, calls, cause, first_id, second_kind,
+):
+    """C5：第二注入從 handler 逸出使 finish_owned 回捲、經共同出口重入（fin 成因，外部 2 次）；落在下一次 `stage()`
+    則被迴圈再接住（1 次，成因不成立）。判斷器：上限檢查，加 `_scan_violations` 中不變式 7、9 的項目（雙注入不用其
+    「2:重拋的不是注入物件」項，那是 `_scan_violations` 只為單注入設計的假象，情況表註 3）；每格 fired=2。"""
+    first, first_kind = _R21_FIRSTS[first_id]
+    cell = _r21_run(tmp_path, monkeypatch, first, _R21_EXC[first_kind](1), key, _R21_EXC[second_kind](2))
+    assert len(cell.scan.fired) == 2, cell.scan.fired
+    assert len(cell.log) == calls, [(entry["attempt"], entry["outcome"]) for entry in cell.log]
+    assert (cell.log[0]["stage_unwound"], cell.log[0]["fin_unwound"]) == _R21_CAUSE_PAIR[cause], cell.log[0]
+    assert [item for item in _dependency_limit_violations(cell.flags) if item[0] == "side.cleanup"] == []
+    if cell.found is not None:
+        assert [item for item in cell.found if item.startswith(("7:", "9:"))] == [], cell.found
+
+
+@_settrace_only
+@_frame_end_only
+def test_r21_c5_general_exception_swallowed_by_safe_type_name_in_the_handler(tmp_path, monkeypatch):
+    """C5 的 G 被吞：第二窗口內 `_emit_exception` 之下的 `_safe_type_name`，第二個 G 被它的 try 吞掉：1 次、成因不成立。"""
+    first, first_kind = _R21_FIRSTS["88K"]
+    cell = _r21_run(tmp_path, monkeypatch, first, _R21_EXC[first_kind](1),
+                    ("_safe_type_name", "name = type(exc).__name__", 1), _R21_EXC["G"](2))
+    assert len(cell.scan.fired) == 2, cell.scan.fired
+    assert len(cell.log) == 1, cell.log
+    assert (cell.log[0]["stage_unwound"], cell.log[0]["fin_unwound"]) == (False, False), cell.log[0]
+    assert [item for item in _dependency_limit_violations(cell.flags) if item[0] == "side.cleanup"] == []
