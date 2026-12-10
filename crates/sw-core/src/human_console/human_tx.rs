@@ -91,6 +91,8 @@ pub struct HumanLane {
     next_seq: u64,
     /// drain Phase 1 `reset` 時仍在途那筆的 `(seq, op_id, epoch)`：晚到結算仍須結算舊帳本（D-15(6)）。
     orphan: Option<(u64, crate::tx_writer::OpId, u64)>,
+    /// 與 orphan 帳本配對的 console 身分；供延後移除等候該筆結算。
+    orphan_client: Option<(String, u64)>,
 }
 
 impl HumanLane {
@@ -98,6 +100,25 @@ impl HumanLane {
     pub fn is_busy_for(&self, client_id: &str) -> bool {
         self.in_flight.as_ref().is_some_and(|j| j.tag.client_id == client_id)
             || self.backlog.iter().any(|b| b.tag.client_id == client_id)
+    }
+
+    /// 該 console 尚有已受理、未出列的 Human TX backlog。
+    pub fn has_backlogged_for(&self, client_id: &str, lifetime: u64) -> bool {
+        self.backlog.iter().any(|item| {
+            item.tag.client_id == client_id
+                && item.tag.client_lifetime == lifetime
+        })
+    }
+
+    /// 該 console 是否仍有在途、排隊或 Phase 1 orphan 工作。
+    pub fn has_outstanding_for(&self, client_id: &str, lifetime: u64) -> bool {
+        self.in_flight.as_ref().is_some_and(|job| {
+            job.tag.client_id == client_id && job.tag.client_lifetime == lifetime
+        }) || self.backlog.iter().any(|item| {
+            item.tag.client_id == client_id && item.tag.client_lifetime == lifetime
+        }) || self.orphan_client.as_ref().is_some_and(|(id, life)| {
+            id == client_id && *life == lifetime
+        })
     }
 
     pub fn in_flight(&self) -> Option<&HumanTxTag> {
@@ -149,6 +170,7 @@ impl HumanLane {
         match self.orphan {
             Some((s, op_id, epoch)) if s == seq => {
                 self.orphan = None;
+                self.orphan_client = None;
                 Some((op_id, epoch))
             }
             _ => None,
@@ -217,8 +239,49 @@ impl HumanLane {
         out
     }
 
+    /// 移除該 console 的回放項目，但保留已接收的原始輸入順序。
+    pub fn remove_replays_for_client(&mut self, client_id: &str) -> Vec<BacklogItem> {
+        let mut out = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.backlog.len());
+        for item in self.backlog.drain(..) {
+            if item.tag.client_id == client_id && matches!(item.kind, BacklogKind::Replay { .. }) {
+                self.backlog_bytes -= item.payload.len();
+                out.push(item);
+            } else {
+                keep.push_back(item);
+            }
+        }
+        self.backlog = keep;
+        out
+    }
+
+    /// 待失效的已接收輸入（含 Input 與 Replay）總 bytes 與項目數，供 WARNING／WAL 拒絕紀錄使用。
+    pub fn pending_input_summary(
+        &self,
+        client_id: &str,
+        lifetime: u64,
+    ) -> (usize, usize, Option<u64>) {
+        self.backlog
+            .iter()
+            .filter(|item| {
+                item.tag.client_id == client_id
+                    && item.tag.client_lifetime == lifetime
+            })
+            .fold((0usize, 0usize, None), |(bytes, count, epoch), item| {
+                (
+                    bytes.saturating_add(item.payload.len()),
+                    count.saturating_add(1),
+                    epoch.or(Some(item.tag.input_epoch)),
+                )
+            })
+    }
+
     /// drain Phase 1：清空在途簿記與 backlog；在途那筆只留帳本身分（`take_orphan`），回傳被丟棄的 backlog 項目。
     pub fn reset(&mut self) -> Vec<BacklogItem> {
+        self.orphan_client = self
+            .in_flight
+            .as_ref()
+            .map(|job| (job.tag.client_id.clone(), job.tag.client_lifetime));
         self.orphan = self
             .in_flight
             .take()

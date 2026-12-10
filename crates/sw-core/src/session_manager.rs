@@ -240,6 +240,58 @@ impl SerialHandle for ReassembledHandle {
     }
 }
 
+/// RPC attach 與 executor 共同使用的 PTY 所有權及結果狀態。
+struct PendingPty {
+    state: Mutex<PendingPtyState>,
+}
+
+struct PendingPtyState {
+    outcome: PendingPtyOutcome,
+    pair: Option<sw_pal::PtyPair>,
+}
+
+enum PendingPtyOutcome {
+    Pending,
+    Adopted(Option<PyDict>),
+    Cancelled,
+    Failed,
+}
+
+impl PendingPty {
+    fn new(pair: sw_pal::PtyPair) -> PendingPty {
+        PendingPty {
+            state: Mutex::new(PendingPtyState {
+                outcome: PendingPtyOutcome::Pending,
+                pair: Some(pair),
+            }),
+        }
+    }
+
+    /// timeout 與 ConsoleHub handoff 以此鎖線性化；回傳 Some 僅代表 handoff 勝出。
+    fn timeout_or_cancel(&self) -> Option<PyDict> {
+        let mut state = lock(&self.state);
+        match &state.outcome {
+            PendingPtyOutcome::Adopted(Some(response)) => return Some(response.clone()),
+            PendingPtyOutcome::Pending => {
+                state.outcome = PendingPtyOutcome::Cancelled;
+                drop(state.pair.take());
+            }
+            PendingPtyOutcome::Adopted(None)
+            | PendingPtyOutcome::Cancelled
+            | PendingPtyOutcome::Failed => {}
+        }
+        None
+    }
+
+    fn discard(&self) {
+        let mut state = lock(&self.state);
+        if matches!(state.outcome, PendingPtyOutcome::Pending) {
+            state.outcome = PendingPtyOutcome::Cancelled;
+            drop(state.pair.take());
+        }
+    }
+}
+
 /// actor executor 與 manager 共享的 per-session I/O 狀態。
 struct SessionIo {
     sid: Mutex<String>,
@@ -249,8 +301,8 @@ struct SessionIo {
     #[cfg(feature = "test-fakes")]
     current_rx: Mutex<Arc<RxShared>>,
     preopened: Mutex<Option<Preopened>>,
-    /// P6 Task 10：RPC thread 預建、等待 core `ConsoleAdopt`／`ConsoleDiscard` 的 PTY（token → PtyPair）。
-    pending_pty: Mutex<HashMap<u64, sw_pal::PtyPair>>,
+    /// P6 Task 10：RPC thread 預建、等待 core `ConsoleAdopt`／`ConsoleDiscard` 的 PTY（token → 狀態門）。
+    pending_pty: Mutex<HashMap<u64, Arc<PendingPty>>>,
     next_pty_token: AtomicU64,
 }
 
@@ -714,8 +766,34 @@ impl Inner {
     }
 }
 
+/// 測試台的 line 靜置選擇（產品與 daemon 建構一律為 `Product`）。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineQuietTestMode {
+    /// 不覆寫：Q 取自產品碼（0.5.1 為 0）。
+    Product,
+    /// 固定覆寫（`Some(0)` 為既有測試台預設）。
+    Fixed(u64),
+    /// 每個 session 以自己的 UART 設定套用公式 Q（`line_quiet::quiet_ns_for_uart`），用於驗證 Q 機制本身。
+    Formula,
+}
+
+#[cfg(feature = "test-fakes")]
+impl LineQuietTestMode {
+    fn resolve(self, uart: &UartProfile) -> Option<u64> {
+        match self {
+            LineQuietTestMode::Product => None,
+            LineQuietTestMode::Fixed(value) => Some(value),
+            LineQuietTestMode::Formula => Some(crate::line_quiet::quiet_ns_for_uart(uart)),
+        }
+    }
+}
+
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    /// 測試台專用的每個 manager 覆寫；產品與 daemon 建構預設為 None。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_override_ns: Mutex<LineQuietTestMode>,
     serial: Arc<dyn SerialBackend>,
     uart_excl: Arc<dyn UartExclusive>,
     /// console 後端：哨兵 PTY 工廠（審查 F43）與 P6 Task 9／10 的 PTY 建立、ConsoleHub 的 mux。
@@ -760,6 +838,12 @@ struct Shared {
     /// 鉤子先複製出鎖外再呼叫：暫停中的鉤子不得卡住其他 by_id 的 PROBE（審查 P8-7e34afb-1）。
     #[cfg(feature = "test-fakes")]
     probe_pre_submit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 只供測試（test-fakes）：console timeout 後、handler 尚未處理暫存 PTY 的交錯點。
+    #[cfg(feature = "test-fakes")]
+    console_attach_timeout_before_cleanup_hook: Mutex<Option<SidTestHook>>,
+    /// 只供測試（test-fakes）：PTY 已送進 ConsoleHub、actor 尚未執行 Reply 的交錯點。
+    #[cfg(feature = "test-fakes")]
+    console_adopt_after_handoff_hook: Mutex<Option<SidTestHook>>,
     /// 只供測試（test-fakes）：release 的 `ClaimForStop` 已在 actor 執行緒上寫入取消之後呼叫（S2-PAR-wp510r R5：佔位 W1
     /// 改由 actor 之後，「release 已取得並取消在途佔位開埠」的等價確認點）。
     #[cfg(feature = "test-fakes")]
@@ -2364,6 +2448,10 @@ impl Shared {
             RX_WINDOW_MAX_CHARS,
             self.clock.mono_ns(),
             actor_dispatch_gate.clone(),
+        );
+        #[cfg(feature = "test-fakes")]
+        rx.set_line_quiet_override_for_test(
+            lock(&self.line_quiet_override_ns).resolve(&profile.template.uart),
         );
         let clock = self.clock.clone();
         let fs = self.fs.clone();
@@ -4867,7 +4955,7 @@ impl OpenCtx {
         };
         let token = self.io.next_pty_token.fetch_add(1, Ordering::Relaxed) + 1;
         let slave_path = pair.slave_path.clone();
-        lock(&self.io.pending_pty).insert(token, pair);
+        lock(&self.io.pending_pty).insert(token, Arc::new(PendingPty::new(pair)));
         Some(crate::session_core::PtyInfo {
             token,
             slave_path,
@@ -5528,6 +5616,13 @@ impl OpenCtx {
             self.shared.clock.mono_ns(),
             self.io.actor_dispatch_gate.clone(),
         );
+        #[cfg(feature = "test-fakes")]
+        {
+            let quiet_mode = *lock(&self.shared.line_quiet_override_ns);
+            rx.set_line_quiet_override_for_test(
+                quiet_mode.resolve(&lock(&self.io.profile).template.uart),
+            );
+        }
         // reader 啟動前先裝上此 bridge 的 profile matcher：UART 緩衝區可能已含密碼提示，reader
         // 必須在第一個 RX byte 發布前就能辨識並遞增 prompt generation。
         rx.set_password_prompt_matcher(password_regex, unlock_env);
@@ -6332,6 +6427,85 @@ impl ManagerExec {
             _ => {}
         }
     }
+
+    fn adopt_console(
+        &mut self,
+        token: u64,
+        client_id: String,
+        client_lifetime: u64,
+        label: String,
+        response: Option<PyDict>,
+        feedback: &mut VecDeque<ControlEvent>,
+    ) {
+        let pending = lock(&self.io.pending_pty).remove(&token);
+        let adopted = match (self.hub.as_ref(), pending) {
+            (Some(hub), Some(pending)) => {
+                let mut pending_state = lock(&pending.state);
+                if !matches!(pending_state.outcome, PendingPtyOutcome::Pending) {
+                    false
+                } else if let Some(pair) = pending_state.pair.take() {
+                    let sent = hub
+                        .cmd
+                        .try_send(crate::human_console::hub::HubCmd::AdoptPty {
+                            client_id: client_id.clone(),
+                            client_lifetime,
+                            label,
+                            pair,
+                        })
+                        .is_ok();
+                    if sent {
+                        pending_state.outcome = PendingPtyOutcome::Adopted(response);
+                        hub.waker.wake();
+                    } else {
+                        pending_state.outcome = PendingPtyOutcome::Failed;
+                    }
+                    sent
+                } else {
+                    pending_state.outcome = PendingPtyOutcome::Failed;
+                    false
+                }
+            }
+            (None, Some(pending)) => {
+                let mut pending_state = lock(&pending.state);
+                pending_state.outcome = PendingPtyOutcome::Failed;
+                drop(pending_state.pair.take());
+                false
+            }
+            (_, None) => false,
+        };
+        if !adopted {
+            // 未交給 hub 的 client 只能用 detach 結算，才能一併清除 raw owner 與 human lease。
+            self.shared.warn(format!(
+                "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 佇列已滿",
+                self.com()
+            ));
+            let (reply, _ignored) = crossbeam_channel::bounded(1);
+            let detach = ControlEvent::Request {
+                req: SessionRequest::ConsoleDetach {
+                    client_id: client_id.clone(),
+                },
+                reply,
+            };
+            // 立即回饋先於 actor 下一筆 mailbox 事件處理，不會被有界 control/data lane 滿載丟棄。
+            feedback.push_back(detach);
+        }
+        #[cfg(feature = "test-fakes")]
+        if adopted {
+            let sid = lock(&self.io.sid).clone();
+            let hook = {
+                let mut slot = lock(&self.shared.console_adopt_after_handoff_hook);
+                match slot.as_ref() {
+                    Some((target, _)) if target == &sid => {
+                        slot.take().map(|(_, hook)| hook)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
 }
 
 impl EffectExecutor for ManagerExec {
@@ -6376,6 +6550,20 @@ impl EffectExecutor for ManagerExec {
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
+            Effect::ConsoleAdopt {
+                token,
+                client_id,
+                client_lifetime,
+                label,
+                response,
+            } => self.adopt_console(
+                token,
+                client_id,
+                client_lifetime,
+                label,
+                response,
+                feedback,
+            ),
             Effect::PrepareHandoffWorker => self.prepare_handoff_worker(feedback),
             Effect::RetirePlaceholder {
                 token,
@@ -6799,56 +6987,12 @@ impl EffectExecutor for ManagerExec {
                 }
             }
             Effect::ConsoleAdopt {
-                token,
-                client_id,
-                client_lifetime,
-                label,
-            } => {
-                let pair = lock(&self.io.pending_pty).remove(&token);
-                let adopted = match (self.hub.as_ref(), pair) {
-                    (Some(hub), Some(pair)) => {
-                        let sent = hub
-                            .cmd
-                            .try_send(crate::human_console::hub::HubCmd::AdoptPty {
-                                client_id: client_id.clone(),
-                                client_lifetime,
-                                label,
-                                pair,
-                            })
-                            .is_ok();
-                        if sent {
-                            hub.waker.wake();
-                        }
-                        sent
-                    }
-                    _ => false,
-                };
-                if !adopted {
-                    // PTY 已不在（RPC 逾時已丟棄）或 hub 佇列滿：讓 core 移除這個沒有 fd 的 console（含其 owner／lease），
-                    // 不留下幽靈 console（審查 1fb9612 Medium）。以 detach 語意（ERR-7.5-b：一併關閉自己的 human lease）
-                    // 送 control lane；斷線語意（`ConsoleDisconnected`）會保留 lease，使之後 attach 的 console 取不到
-                    // lease 與 raw ownership。此 console 從未交給 hub，data lane 上沒有它的輸入可被超車。
-                    self.shared.warn(format!(
-                        "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 佇列已滿",
-                        self.com()
-                    ));
-                    let (reply, _ignored) = crossbeam_channel::bounded(1);
-                    let detach = ControlEvent::Request {
-                        req: SessionRequest::ConsoleDetach {
-                            client_id: client_id.clone(),
-                        },
-                        reply,
-                    };
-                    if tx.try_send(detach).is_err() {
-                        let _ = self.data.try_send(DataEvent::ConsoleDisconnected {
-                            client_id,
-                            client_lifetime,
-                        });
-                    }
-                }
-            }
+                ..
+            } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
             Effect::ConsoleDiscard { token } => {
-                lock(&self.io.pending_pty).remove(&token);
+                if let Some(pending) = lock(&self.io.pending_pty).remove(&token) {
+                    pending.discard();
+                }
             }
             // P6 Task 6（07 D-15(5)）：交給 per-epoch pump（try_send，actor 永不阻塞）；送不出去以 NotSubmitted 回報。
             Effect::HumanTx {
@@ -7095,6 +7239,8 @@ impl SessionManager {
         // 交接延後共用同一物件），正式交接凍結即暫停送達、凍結區間不計入 30 s 總時限（設計 §3.1.7、C4）。
         let admission = registry.admission_gate();
         let shared = Arc::new(Shared {
+            #[cfg(feature = "test-fakes")]
+            line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
             serial,
             uart_excl,
             console: console.clone(),
@@ -7139,6 +7285,10 @@ impl SessionManager {
             alias_operation_lock: Mutex::new(()),
             #[cfg(feature = "test-fakes")]
             probe_pre_submit_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            console_attach_timeout_before_cleanup_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            console_adopt_after_handoff_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             placeholder_release_cancel_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -8724,7 +8874,7 @@ impl SessionManager {
 
     /// `attach_console`（`session_manager.py:6740-6773`）：PTY 後端先在 RPC thread 建 PTY（`create_pty`），
     /// 以 token 暫存後送 `ConsoleAttach{pty: Some(PtyInfo)}`；core 回 `ConsoleAdopt` 時交給 hub、`ConsoleDiscard`
-    /// 時丟棄。request 失敗（逾時等）時 PTY 仍在暫存區者於此丟棄，不洩漏 fd。
+    /// 時丟棄。timeout 與 hub handoff 在同一個 per-token mutex 下競爭；handoff 勝出時回傳已備妥的成功結果。
     pub fn console_attach(
         &self,
         selector: &str,
@@ -8742,6 +8892,7 @@ impl SessionManager {
             return Ok(console_not_ready(selector));
         };
         let mut token = None;
+        let mut pending_pty = None;
         let pty = if self.shared.console.kind() == sw_pal::ConsoleKind::Pty {
             let pair = self
                 .shared
@@ -8754,17 +8905,42 @@ impl SessionManager {
                 slave_path: pair.slave_path.clone(),
                 client_id: SessionCore::new_console_client_id(&fill_random),
             };
-            lock(&io.pending_pty).insert(t, pair);
+            let pending = Arc::new(PendingPty::new(pair));
+            lock(&io.pending_pty).insert(t, Arc::clone(&pending));
+            pending_pty = Some(pending);
             token = Some(t);
             Some(info)
         } else {
             None
         };
         self.shared.send_console_scan(&sid);
-        let result =
+        let mut result =
             self.shared
                 .request(&sid, SessionRequest::ConsoleAttach { label, pty }, timeout);
+        #[cfg(feature = "test-fakes")]
+        if result.is_err() {
+            let hook = {
+                let mut slot = lock(&self.shared.console_attach_timeout_before_cleanup_hook);
+                match slot.as_ref() {
+                    Some((target, _)) if target == &sid => {
+                        slot.take().map(|(_, hook)| hook)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if let Some(t) = token {
+            if result.is_err() {
+                if let Some(response) = pending_pty
+                    .as_ref()
+                    .and_then(|pending| pending.timeout_or_cancel())
+                {
+                    result = Ok(response);
+                }
+            }
             lock(&io.pending_pty).remove(&t);
         }
         Ok(with_raw_selector(result?, selector))
@@ -9207,6 +9383,20 @@ impl SessionManager {
         let rx = lock(&io.current_rx).clone();
         let epoch = fence.with(|state| state.active_epoch);
         Some((rx, actor.data.clone(), Arc::clone(&actor.probe), epoch))
+    }
+
+    /// 設定此 manager 之後建立的 bridge 所使用的測試靜置覆寫。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_override_for_test(&self, value: Option<u64>) {
+        *lock(&self.shared.line_quiet_override_ns) =
+            value.map_or(LineQuietTestMode::Product, LineQuietTestMode::Fixed);
+    }
+
+    /// 只供測試：此 manager 之後建立的 bridge 各自以該 session 的 UART 設定套用公式 Q
+    /// （0.5.1 產品值為 0；用本設定才能驗證 Q 機制本身）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_line_quiet_formula_for_test(&self) {
+        *lock(&self.shared.line_quiet_override_ns) = LineQuietTestMode::Formula;
     }
 
     /// 只供測試：取得 release 真正使用的 safety lane，以確定性重現「請求未入列」。
@@ -10248,6 +10438,64 @@ impl SessionManager {
         let sid = self.resolve(selector)?;
         let actor = self.shared.actor_of(&sid)?;
         Some(actor.probe.pause_before_next("Request"))
+    }
+
+    /// 只供測試（test-fakes）：request 入列後、呼叫端開始等待回覆前暫停。
+    #[cfg(feature = "test-fakes")]
+    pub fn pause_after_next_request_send_for_test(
+        &self,
+        selector: &str,
+    ) -> Option<(
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    )> {
+        let sid = self.resolve(selector)?;
+        let actor = self.shared.actor_of(&sid)?;
+        Some(actor.probe.pause_after_next_send())
+    }
+
+    /// 只供測試（test-fakes）：PTY 已送進 ConsoleHub、RPC Reply 尚未執行時暫停 actor。
+    #[cfg(feature = "test-fakes")]
+    pub fn pause_after_console_adopt_for_test(
+        &self,
+        selector: &str,
+    ) -> Option<(
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    )> {
+        let sid = self.resolve(selector)?;
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+        *lock(&self.shared.console_adopt_after_handoff_hook) = Some((
+            sid,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv();
+            }),
+        ));
+        Some((entered_rx, resume_tx))
+    }
+
+    /// 只供測試（test-fakes）：handler timeout 後、處理暫存 PTY 前暫停。
+    #[cfg(feature = "test-fakes")]
+    pub fn pause_after_console_attach_timeout_for_test(
+        &self,
+        selector: &str,
+    ) -> Option<(
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    )> {
+        let sid = self.resolve(selector)?;
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+        *lock(&self.shared.console_attach_timeout_before_cleanup_hook) = Some((
+            sid,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv();
+            }),
+        ));
+        Some((entered_rx, resume_tx))
     }
 
     /// 只供測試：bind 已入列、套用之前暫停，保留正式 RPC 的查詢與 8 秒等待期限。

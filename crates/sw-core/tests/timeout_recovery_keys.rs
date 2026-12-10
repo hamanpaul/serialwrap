@@ -286,7 +286,13 @@ fn stale_mailbox_input_after_recovery_is_not_replayed() {
         h.rx.regex_wait_starts_for_test() > wait_start
     });
     let pause = h.pause_before_event("RecoveryStart");
-    h.advance(Duration::from_secs(2));
+    // 不得用 `h.advance`：它結尾的同步 `get_state` 與 op runner 自行送出的 RecoveryStart 同走 control lane，
+    // RecoveryStart 先入列時 actor 會停在上面的屏障，`get_state` 等滿 RIG_WAIT 後 internal timeout。
+    // 屏障 entered 之前只推 FakeClock 並投遞 Tick，不做任何同步 RPC（get_state／wait_for／submit）。
+    for _ in 0..2 {
+        h.clock.advance(Duration::from_secs(1));
+        h.send_control(ControlEvent::Tick);
+    }
     pause
         .entered
         .recv_timeout(Duration::from_secs(5))

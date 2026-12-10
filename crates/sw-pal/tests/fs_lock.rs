@@ -47,10 +47,10 @@ fn file_lock_nonblocking_contention_wouldblock() {
         Ok(_) => panic!("第一個鎖仍持有時，第二個非阻塞鎖不得成功"),
     }
     drop(first);
-    assert!(
-        fsops.file_lock_exclusive(&path, false).is_ok(),
-        "第一個 guard drop 後應可再次取得鎖"
-    );
+    match fsops.file_lock_exclusive(&path, false) {
+        Ok(_) => {}
+        Err(error) => panic!("第一個 guard drop 後應可再次取得鎖，實際失敗：{error:?}"),
+    }
 }
 
 #[test]

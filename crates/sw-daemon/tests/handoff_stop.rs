@@ -1434,7 +1434,24 @@ fn handoff_then_successor_never_double_held() {
 
 #[test]
 fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
-    let cargo_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    // 編譯期路徑在本平台是絕對路徑（Linux 原生建置）且執行期未覆寫時，必須沿用 Cargo 提供的目錄；
+    // 交叉建置的 Windows 執行檔拿到 Linux 路徑時，必須改用執行期覆寫或本機暫存目錄，不得解析到磁碟根目錄。
+    let compiled_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let runtime_tmp = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let cargo_tmp = handoff_cli::cargo_target_tmpdir();
+    let expected_base = match (&runtime_tmp, compiled_tmp.is_absolute()) {
+        (Some(runtime), _) => runtime.clone(),
+        (None, true) => compiled_tmp.clone(),
+        (None, false) => std::env::temp_dir(),
+    };
+    assert_eq!(
+        cargo_tmp, expected_base,
+        "handoff 證據基底目錄選擇錯誤：編譯期={} 執行期={runtime_tmp:?}",
+        compiled_tmp.display()
+    );
     assert!(
         cargo_tmp.is_absolute(),
         "Cargo 提供的測試暫存目錄必須是絕對路徑：{}",
@@ -1456,6 +1473,10 @@ fn handoff_artifact_dir_uses_cargo_target_tmpdir_with_relative_target_dir() {
         let resolved_target = expected_target
             .canonicalize()
             .expect("解析 Cargo 實際 target 目錄");
+        assert_eq!(
+            cargo_tmp, compiled_tmp,
+            "相對 target 回歸必須使用 Cargo 編譯期提供的測試暫存目錄"
+        );
         let resolved_tmp = cargo_tmp.canonicalize().expect("解析 Cargo 測試暫存目錄");
         assert!(
             resolved_tmp.starts_with(&resolved_target),

@@ -7,6 +7,46 @@ usage() {
   echo "用法：scripts/rust/win-runner.sh <exe> [args…]" >&2
 }
 
+# WSL interop 偶發暫時性無法啟動 cmd.exe（hv_sock 配置失敗）；以下兩個唯讀探測無副作用，可有界重試。
+# 最多 4 次，次間睡 2、5、10 s（SW_WIN_PROBE_DELAYS 可覆寫，僅供測試）；全失敗時保留最後一次的 stderr 與 rc
+# 印到 stderr，之後的失敗訊息與結束碼維持不變（fail-closed）。不得用於測試執行檔的啟動或任何有副作用的呼叫。
+# probe_retry <label> <validator> <cmd…>：<validator> 為 `rc`（結束碼 0）或 `localappdata`（stdout 末行非空且非字面量）。
+# 成功時結果在 PROBE_OUT（已去 \r、取末行）；失敗時回傳 1，PROBE_RC／PROBE_ERR 為最後一次嘗試的狀態。
+PROBE_OUT=""
+PROBE_RC=0
+PROBE_ERR=""
+probe_retry() {
+  local label="$1" validator="$2"
+  shift 2
+  local -a delays
+  read -r -a delays <<<"${SW_WIN_PROBE_DELAYS:-2 5 10}"
+  local attempt=1 max=$((${#delays[@]} + 1)) errf out
+  while :; do
+    errf="$(mktemp)" || return 1
+    out="$("$@" 2>"$errf")"
+    PROBE_RC=$?
+    PROBE_ERR="$(cat -- "$errf" 2>/dev/null)"
+    rm -f -- "$errf"
+    PROBE_OUT="$(printf '%s\n' "$out" | tr -d '\r' | tail -n 1)"
+    case "$validator" in
+      rc)
+        [[ "$PROBE_RC" == "0" ]] && return 0
+        ;;
+      localappdata)
+        # 與重試前一致：只看輸出末行（原 pipeline 的 rc 是 tail 的），有值且非字面量即採用。
+        [[ -n "$PROBE_OUT" && "$PROBE_OUT" != '%LOCALAPPDATA%' ]] && return 0
+        ;;
+    esac
+    if (( attempt >= max )); then
+      printf '%s: %s 探測 %d 次皆失敗；最後一次 rc=%s stderr=%s\n' \
+        "win-runner.sh" "$label" "$attempt" "$PROBE_RC" "${PROBE_ERR:-<空>}" >&2
+      return 1
+    fi
+    sleep "${delays[$((attempt - 1))]}"
+    attempt=$((attempt + 1))
+  done
+}
+
 if [[ $# -lt 1 ]]; then
   usage
   exit 2
@@ -15,7 +55,7 @@ if ! command -v cmd.exe >/dev/null 2>&1 || ! command -v wslpath >/dev/null 2>&1;
   echo "win-runner.sh: 需要可執行的 WSL interop（cmd.exe、wslpath）" >&2
   exit 2
 fi
-if ! cmd.exe /c exit 0 >/dev/null 2>&1; then
+if ! probe_retry "cmd.exe preflight" rc cmd.exe /c exit 0; then
   echo "win-runner.sh: cmd.exe 存在但 WSL interop 無法啟動它；證據不足" >&2
   exit 2
 fi
@@ -35,7 +75,10 @@ if [[ ! -f "$exe_source" ]]; then
   exit 2
 fi
 
-local_appdata="$(cmd.exe /c echo %LOCALAPPDATA% 2>/dev/null | tr -d '\r' | tail -n 1)"
+local_appdata=""
+if probe_retry "LOCALAPPDATA" localappdata cmd.exe /c echo %LOCALAPPDATA%; then
+  local_appdata="$PROBE_OUT"
+fi
 if [[ -z "$local_appdata" || "$local_appdata" == '%LOCALAPPDATA%' ]]; then
   echo "win-runner.sh: 無法讀取 Windows LOCALAPPDATA" >&2
   exit 2
@@ -103,6 +146,7 @@ if [[ "$list_only" == "0" ]]; then
     contracts/cli_schema.json \
     contracts/rpc_schema.json \
     contracts/release_manifest.schema.json \
+    contracts/state_file.schema.json \
     tests/acceptance/slice21_scope.yaml \
     tests/contract_blackbox/data \
     crates/sw-cli/tests/golden \
@@ -169,8 +213,18 @@ append_wsl_env() {
   wsl_env="${wsl_env//::/:}"
 }
 
+# SW_TEST_PYTHON：Windows 端 JSON Schema 驗證器使用的 Python 直譯器（需含 jsonschema；Windows 的 `python3`
+# 常是 Store 別名樁）。只轉送、不預設；WSL 路徑先轉成 Windows 路徑，Windows 路徑原樣轉送。
+if [[ -n "${SW_TEST_PYTHON:-}" && "$SW_TEST_PYTHON" == /* ]]; then
+  if ! SW_TEST_PYTHON="$(wslpath -w "$SW_TEST_PYTHON" 2>/dev/null)"; then
+    echo "win-runner.sh: 無法轉換 SW_TEST_PYTHON 路徑" >&2
+    exit 2
+  fi
+  export SW_TEST_PYTHON
+fi
+
 # SW_TEST_ALLOW_SCHTASKS：P8 Task 13 擁有者授權旗標（建立暫時排程工作 sw-p8-test-<pid>），只轉送、不預設。
-for name in SW_TEST_CAPS SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_ALLOW_SCHTASKS RUST_BACKTRACE RUST_TEST_THREADS; do
+for name in SW_TEST_CAPS SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_ALLOW_SCHTASKS SW_TEST_PYTHON RUST_BACKTRACE RUST_TEST_THREADS; do
   [[ -v "$name" ]] && append_wsl_env "${name}"
 done
 while IFS= read -r name; do

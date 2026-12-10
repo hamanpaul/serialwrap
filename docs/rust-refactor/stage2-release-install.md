@@ -66,8 +66,12 @@
 2. **停機時進行中的 `session self-test`、`session recover`、interactive 操作會回 `EXCEPTION`**（#297）。呼叫端請視為已中止，daemon 重新啟動後再重試。
 3. **human／agent 完成判定（#294，0.5.1 已修，含 #262、#271）**
    - 0.5.0 可能讓 human 的舊 prompt 或 `Path => ` 命令輸出提前完成 agent 命令，也可能從 regex match 起點裁掉 `printf abc` 與 NUL 尾端檔案的同行 stdout。
-   - 0.5.1 的 Rust daemon 已用本命令 echo 與精確尾端邊界判定；READY 只收 probe 獨立輸出 nonce、其後同一已知 prompt。evidence 清除、被拒或 PS1 改變時，echo 前綴固定為該行真實行首到 echo 起點的完整字面；可在同 epoch、未修剪、行首可證明時跨 TX，但不得剝舊 evidence 或取 suffix。前綴與 echo 後行首到 tail 須完全相等才能重建；互證不成立時僅既有 evidence 對 tail 完整相等可完成。同一 snapshot 有 human job 在途或 submit 尚待 observer 登錄時不做跨 TX 互證；在途消失後只由 revision 變動重新評估，不加 TX 閘門。同行 `printf abc` 只在已有本命令 echo 時，以已證實完整 prompt suffix 裁切，保留 U+0000。無 echo 且無 human TX 時不要求 evidence；目前 regex 從真實最後一行行首完整匹配到 snapshot 尾端即可完成，必要 RX 修剪時回 `ok:true`、`partial:true`。echo 前綴行首已修剪、prompt 與 echo 不同行時不以該前綴恢復，同一行連續 prompt 亦保守回 partial。
-   - tail candidate 的判準是最後一行完整符合 prompt regex、snapshot 尾端完整等於已知 prompt，或 profile 可辨識的純符號短 suffix。短／未知／變更候選，或 human 交錯且無 echo 時，等待原上限後回 partial，不重送、不另送救援鍵；無 human 且完全沒有候選時維持 9af187ca 既有 timeout 與救援 TX。producer `--completion-regex` 契約不變；prpl／Speedport prefix prompt 已納入 Rust Cargo／RPC 驗收。
+   - 0.5.1 的 Rust 一般 agent 命令將完成、stdout 裁切與 evidence 學習分開：新 prompt 符合 regex 時，即使與舊 echo 前綴不同仍可啟發式完成；只匹配結尾符號則保留尾行並回 `done`／partial。human 在途保護、真實行首互證與 stale／deadline 防線維持。詳細優先序見[完成規則](../command-completion.md)。
+   - TX 邊界 echo 假設可能誤剝不回顯裝置的首行同名輸出，或 TX 後同名非同步資料；新 prompt 不符合 regex 時仍可能逾時。用 cmd_id 查 raw WAL 的 `command_prompt_decision` 與其記錄的 RX 序號區間；寫入失敗及秘密遮罩下不能保證資料完整。
+   - 靜置觀察期（0.5.1 產品不啟用，Q = 0；擁有者決定，2026-12-08；機制與公式保留，0.5.2 與人機仲裁閘門一起重新設計）。以下為保留機制的說明，僅在啟用靜置時適用（測試以 override 注入公式值）：一般 profile-prompt `line` 命令的 prompt 只是候選，須在命令 TX 送完或最後一次非空 RX／資料發布（取較晚者）之後靜置 Q 才完成；`background`、`--completion-regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不等待。期限先到而未滿 Q、已有合格候選時回 `PROMPT_TIMEOUT`／`partial=true`／`recovery_action=NONE` 且不送救援鍵；沒有候選仍走原 recovery。無 human 訊號時，prompt 後只有完整行的中間候選可完成為 `done`／`partial=true`。啟用靜置時 `line` 命令的 decision META 另記 Q、起算與決策時間、候選位置（`tail`／`middle`）與結算點（`completed`／`deadline`）。
+   - Q 的公式以 50 ms 加 64 個字元時間計算（0.5.1 產品值為 0），詳細公式見[完成規則](../command-completion.md)；在每個連線世代依 session 的 UART profile 計算一次。50 ms 依主機晚讀、64 依 USB 最大封包大小選定，兩者是擁有者同意試行的常數，不可設定。0.5.1 已知限制：命令輸出中途出現符合 prompt 的內容時，可能提早完成（與 0.4.x、rc.1 相同；`partial` 視候選種類），持續印 log 不再讓命令等到期限；現有 profile 無法表示 1.5 stop bits（YAML 載入時截斷，Q 使用整數 stop bits）；常數僅依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出（CP210x 115200、CH340 38400），CH340 115200、FTDI、Linux／WSL usbip 未量測，Windows 原生 COM 與實體 UART 時序待驗證。
+   - Windows 原生 peer 不回顯命令；Linux ActorRig 或等價測試只能提供實作對照，不能證明 Windows 原生 COM、實體 UART 或 Windows L1 驗收。原生與實機證據維持 BLOCKED-OWNER，待編排者／擁有者安排。
+
 4. **USB 序列埠短暫斷線又回來後，不會自動接回**（#300）
    - 裝置在 1 秒內斷線又回來（例如 USB 重新列舉）時，session 停在 `DETACHED`，`last_error` 為 `ATTACH_FAILED:FileNotFoundError`，之後不會自動接回。0.4.x 也有同樣的限制。
    - 恢復方式：`serialwrap session attach --selector <COM>`。

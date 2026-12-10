@@ -9,7 +9,7 @@ use support::*;
 use sw_core::drain::{StopId, WorkerStoppedReceipt};
 use sw_core::login_fsm::{LoginOutcome, LoginPlan};
 use sw_core::mailbox::{ControlEvent, DetachReason, MailboxItem, OpenFailure, TimerEvent};
-use sw_core::op_runner::OpOutcome;
+use sw_core::op_runner::{OpOutcome, OpSpec};
 use sw_core::session_core::{Effect, SessionRequest, SessionState};
 use sw_core::tx_writer::{EvidenceGap, OpId, TxLedger, TxOpLedger};
 use sw_pal::traits::{Clock, HolderReport, HolderScanStatus, PalError};
@@ -360,6 +360,620 @@ fn release_flushes_accepted_with_flushed_by_recovery() {
     }
     let (epoch, stop) = h.pending_stop();
     h.receipt(epoch, stop).confirmed(running.op_id, 0).feed();
+}
+
+fn recover_grant(effects: &[Effect]) -> sw_core::session_core::OpGrant {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::Recover { .. },
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("READY recover 應產生獨立 Recover op")
+}
+
+fn command_grants(effects: &[Effect]) -> Vec<sw_core::session_core::OpGrant> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::Command(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn queued_recovery_commands(h: &mut CoreHarness) -> Vec<String> {
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let (response, effects) = h.rpc_full(SessionRequest::Submit(agent_submit(&format!(
+            "echo q{index}"
+        ))));
+        let response = response.expect("佇列命令應受理");
+        assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)));
+        let cmd_id = response["cmd_id"].as_str().unwrap().to_string();
+        assert!(command_grants(&effects).is_empty(), "前景忙碌時不可出列");
+        assert_eq!(
+            h.reg.get(&cmd_id).unwrap()["status"],
+            PyValue::from("accepted"),
+            "{cmd_id} 應保持 accepted"
+        );
+        ids.push(cmd_id);
+    }
+    ids
+}
+
+fn assert_recovery_flushed(h: &CoreHarness, ids: &[String]) {
+    for id in ids {
+        let row = h.reg.get(id).unwrap();
+        assert_eq!(row["status"], PyValue::from("error"), "{id}: {row:?}");
+        assert_eq!(
+            row["error_code"],
+            PyValue::from("FLUSHED_BY_RECOVERY"),
+            "{id}: {row:?}"
+        );
+    }
+}
+
+fn assert_recovery_commands_not_transmitted(h: &CoreHarness) {
+    let tx = h.tx_order();
+    for index in 0..5 {
+        let expected = format!("echo q{index}\n").into_bytes();
+        assert!(
+            !tx.iter().any(|(class, payload)| {
+                class == &sw_core::tx_writer::TxClass::Command && payload == &expected
+            }),
+            "q{index} 不得有 TX effect"
+        );
+    }
+}
+
+#[test]
+fn ready_recover_flushes_queue_before_foreground_finished_dispatches() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    // 先讓前景 OpFinished 到達；Recover 尚在途時，任何 queued 命令都不能產生 StartOp。
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(
+        command_grants(&effects).is_empty(),
+        "Recover 在途時前景結束不得取出 q0"
+    );
+    assert_eq!(
+        h.reg.get(&queued[0]).unwrap()["status"],
+        PyValue::from("accepted"),
+        "q0 必須仍保持 accepted"
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Recovered {
+            key: "CTRL_C",
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recovered 先 flush 再派送");
+    assert_recovery_flushed(&h, &queued);
+    assert_recovery_commands_not_transmitted(&h);
+    let reply = recover_reply.try_recv().unwrap().unwrap();
+    assert_eq!(
+        reply.get("error_code"),
+        Some(&PyValue::from("PROMPT_TIMEOUT_RECOVERED"))
+    );
+
+    let (echo_reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo ok")));
+    let echo_id = echo_reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        command_grants(&effects)
+            .iter()
+            .map(|grant| grant.cmd_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        vec![echo_id.as_str()],
+        "recover 完成後新命令仍應派送"
+    );
+}
+
+#[test]
+fn ready_recover_flushes_queue_when_recover_finishes_before_foreground() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Recovered {
+            key: "CTRL_C",
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "前景槽仍忙碌");
+    assert_recovery_flushed(&h, &queued);
+    assert_recovery_commands_not_transmitted(&h);
+    assert_eq!(
+        recover_reply.try_recv().unwrap().unwrap()["error_code"],
+        PyValue::from("PROMPT_TIMEOUT_RECOVERED")
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty());
+    assert_recovery_flushed(&h, &queued);
+}
+
+#[test]
+fn ready_recover_error_releases_queue_and_dispatches_each_command_once() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "有效 Recover 期間不可出列");
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed")),
+        after_rx_seq: None,
+    });
+    assert!(recover_reply.try_recv().unwrap().is_err());
+
+    let mut current = command_grants(&effects)
+        .into_iter()
+        .next()
+        .expect("Recover 失敗後應恢復派送 q0");
+    let mut started_ids = Vec::new();
+    for expected in &queued {
+        let cmd_id = current.cmd_id.clone().expect("queued command grant 含 cmd_id");
+        assert_eq!(&cmd_id, expected, "佇列應維持 FIFO");
+        started_ids.push(cmd_id);
+        let effects = h.feed(ControlEvent::OpFinished {
+            op_id: current.op_id,
+            epoch: current.epoch,
+            outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true }),
+            after_rx_seq: None,
+        });
+        let next = command_grants(&effects);
+        if started_ids.len() < queued.len() {
+            current = next.into_iter().next().expect("下一筆 queued command 應派送");
+        } else {
+            assert!(next.is_empty(), "佇列清空後不得重複派送");
+        }
+    }
+    assert_eq!(started_ids, queued, "每筆佇列命令恰派送一次");
+}
+
+#[test]
+fn ready_recover_flushes_queue_before_file_transfer_rejection() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let mut queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    queued.push(q5.clone());
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送新佇列命令");
+    assert_eq!(
+        h.reg.get(&queued[0]).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 成功前，file.push 不得先將 q0 結算為 SESSION_BUSY"
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Recovered {
+            key: "CTRL_C",
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+        after_rx_seq: None,
+    });
+    assert!(effects.iter().all(|effect| !matches!(effect, Effect::StartOp { .. })));
+    assert_recovery_flushed(&h, &queued);
+    assert_recovery_commands_not_transmitted(&h);
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 不得有 TX effect"
+    );
+    assert_eq!(
+        recover_reply.try_recv().unwrap().unwrap()["error_code"],
+        PyValue::from("PROMPT_TIMEOUT_RECOVERED")
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+}
+
+#[test]
+fn ready_recover_error_after_file_transfer_finishes_rejects_only_commands_queued_during_transfer() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    // Recover 在途時前景槽空出，file.push 可取得前景槽；其間 q5 應依原有規則拒絕。
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列命令");
+
+    // file.push 先完成；Recover 屏障仍應暫停派送，但須保留 q5 的 SESSION_BUSY 結算條件。
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送 q5");
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 尚未結算前 q5 保持 accepted"
+    );
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+
+    // 傳輸結束後的新命令不符合 file-transfer 期間的拒絕條件，Recover 失敗後仍須派送。
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q6")));
+    let q6 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送 q6");
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed")),
+        after_rx_seq: None,
+    });
+    assert!(recover_reply.try_recv().unwrap().is_err());
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["status"],
+        PyValue::from("error"),
+        "file.push 結束前已排隊的 q5 必須拒絕，不得延後派送"
+    );
+    assert_eq!(
+        h.reg.get(&q5).unwrap()["error_code"],
+        PyValue::from("SESSION_BUSY"),
+        "q5 應保留 file-transfer 的 SESSION_BUSY 結算"
+    );
+    let grants = command_grants(&effects);
+    assert_eq!(grants.len(), 1, "Recover 失敗後只派送傳輸結束後的新 q6");
+    assert_eq!(grants[0].cmd_id.as_deref(), Some(q6.as_str()));
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 必須零 TX"
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: grants[0].op_id,
+        epoch: grants[0].epoch,
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true }),
+        after_rx_seq: None,
+    });
+}
+
+#[test]
+fn ready_recover_error_keeps_file_transfer_queue_rejection_semantics() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let mut queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送佇列");
+
+    let req = FileTransferRequest {
+        kind: FileTransferKind::Push,
+        selector: "COM0".into(),
+        source: "agent:t".into(),
+        local_path: Some("/l".into()),
+        remote_path: "/r".into(),
+        chunk_size: 512,
+        chunk_timeout_s: None,
+        ack_mode: "auto".into(),
+    };
+    let (transfer_reply, effects) = h.rpc_deferred(SessionRequest::FileTransfer(req));
+    let transfer = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartOp {
+                grant,
+                spec: OpSpec::FileTransfer(_),
+            } => Some(grant.clone()),
+            _ => None,
+        })
+        .expect("Recover 在途但前景槽空出時 file.push 可取得前景槽");
+
+    let (reply, effects) = h.rpc_full(SessionRequest::Submit(agent_submit("echo q5")));
+    let q5 = reply.unwrap()["cmd_id"].as_str().unwrap().to_string();
+    queued.push(q5);
+    assert!(command_grants(&effects).is_empty(), "Recover 在途時不得派送新佇列命令");
+    assert_eq!(
+        h.reg.get(&queued[0]).unwrap()["status"],
+        PyValue::from("accepted"),
+        "Recover 結算前不應由 file.push 提早拒絕佇列"
+    );
+
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed")),
+        after_rx_seq: None,
+    });
+    assert!(recover_reply.try_recv().unwrap().is_err());
+    assert!(effects.iter().all(|effect| !matches!(effect, Effect::StartOp { .. })));
+    for id in &queued {
+        let row = h.reg.get(id).unwrap();
+        assert_eq!(row["status"], PyValue::from("error"), "{id}: {row:?}");
+        assert_eq!(
+            row["error_code"],
+            PyValue::from("SESSION_BUSY"),
+            "{id}: {row:?}"
+        );
+    }
+    assert_recovery_commands_not_transmitted(&h);
+    assert!(
+        !h.tx_order().iter().any(|(_, payload)| payload == b"echo q5\n"),
+        "q5 不得有 TX effect"
+    );
+
+    h.feed(ControlEvent::OpFinished {
+        op_id: transfer.op_id,
+        epoch: transfer.epoch,
+        outcome: OpOutcome::FileTransfer(Ok(sw_proto::pydict! { "ok" => true })),
+        after_rx_seq: None,
+    });
+    assert_eq!(
+        transfer_reply.try_recv().unwrap().unwrap()["ok"],
+        PyValue::Bool(true)
+    );
+}
+
+#[test]
+fn stale_ready_recover_does_not_block_queue_after_bridge_restarts() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let (clear_reply, _) = h.rpc_deferred(SessionRequest::Clear);
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    assert_eq!(clear_reply.try_recv().unwrap().unwrap()["ok"], PyValue::Bool(true));
+    h.to_ready();
+
+    let foreground = h.start_foreground_command("sleep 30");
+    let queued = queued_recovery_commands(&mut h);
+    let effects = h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    });
+    let mut current = command_grants(&effects)
+        .into_iter()
+        .next()
+        .expect("舊 epoch 的 Recover 不得阻塞新 epoch 命令");
+
+    let stale = h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("stale recover")),
+        after_rx_seq: None,
+    });
+    assert!(stale.iter().all(|effect| !matches!(effect, Effect::StartOp { .. })));
+    assert!(recover_reply.try_recv().unwrap().is_err());
+
+    let mut started_ids = Vec::new();
+    for expected in &queued {
+        let cmd_id = current.cmd_id.clone().expect("queued command grant 含 cmd_id");
+        assert_eq!(&cmd_id, expected, "新 epoch 佇列應維持 FIFO");
+        started_ids.push(cmd_id);
+        let effects = h.feed(ControlEvent::OpFinished {
+            op_id: current.op_id,
+            epoch: current.epoch,
+            outcome: OpOutcome::CommandResult(sw_proto::pydict! { "ok" => true }),
+            after_rx_seq: None,
+        });
+        let next = command_grants(&effects);
+        if started_ids.len() < queued.len() {
+            current = next.into_iter().next().expect("下一筆 queued command 應派送");
+        } else {
+            assert!(next.is_empty(), "佇列清空後不得重複派送");
+        }
+    }
+    assert_eq!(started_ids, queued);
+}
+
+#[test]
+fn shutdown_during_ready_recover_flushes_queue_and_stops_actor() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let foreground = h.start_foreground_command("sleep 30");
+    let queued = queued_recovery_commands(&mut h);
+    let (recover_reply, effects) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 60.0,
+        force: false,
+    });
+    let recover = recover_grant(&effects);
+
+    let (shutdown_tx, shutdown_rx) = bounded(1);
+    h.feed(ControlEvent::Shutdown { reply: shutdown_tx });
+    let recover_result = recover_reply.try_recv().unwrap().unwrap();
+    assert_eq!(
+        recover_result.get("error_code"),
+        Some(&PyValue::from("FLUSHED_BY_SHUTDOWN"))
+    );
+    for id in &queued {
+        assert_eq!(
+            h.reg.get(id).unwrap()["error_code"],
+            PyValue::from("FLUSHED_BY_SHUTDOWN"),
+            "{id}"
+        );
+    }
+
+    // Shutdown 已撤銷前景與 Recover；晚到結果不得讓 actor 卡在停止中或重複回覆。
+    h.feed(ControlEvent::OpFinished {
+        op_id: foreground.op_id,
+        epoch: h.epoch(),
+        outcome: OpOutcome::SendFailed,
+        after_rx_seq: None,
+    });
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    assert!(shutdown_rx.try_recv().unwrap().unwrap()["ok"].as_bool().unwrap());
+    assert!(h.core.shutdown_complete(), "WorkerStopped 後 actor 應完成停止");
+    assert!(h.feed(ControlEvent::OpFinished {
+        op_id: recover.op_id,
+        epoch: recover.epoch,
+        outcome: OpOutcome::Recovered {
+            key: "CTRL_C",
+            stdout: String::new(),
+            last_rx_wal_seq: None,
+        },
+        after_rx_seq: None,
+    }).is_empty(), "晚到 recover 不得再改停機狀態");
+    assert!(recover_reply.try_recv().is_err(), "recover 只能由 Shutdown 回覆一次");
 }
 
 #[test]

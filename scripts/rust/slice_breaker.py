@@ -174,11 +174,20 @@ def _effective_freeze(path: pathlib.Path) -> dict:
 
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_OD87_SLICES = frozenset({"2.1", "2.2", "2.3"})
+# 擁有者對「斷路器阻擋效果」的豁免規則：切片 -> （裁決編號, 裁決日期）。
+# 2.1～2.3 依 OD-87（2026-11-14）；2.4 依本次裁決。凍結修訂檔的 breaker_exemption 必須與這張表逐項相符才生效，
+# 且只解除 gate 阻擋、不覆蓋實際狀態（OD-87：出口報告寫明缺漏與實際進度）。
+# gate_verdict 的字串值沿用 "OD-87_EXEMPT"（泛指擁有者豁免；實際裁決編號見 exemption.decision）。
+_EXEMPTION_RULES: dict[str, tuple[str, str]] = {
+    "2.1": ("OD-87", "2026-11-14"),
+    "2.2": ("OD-87", "2026-11-14"),
+    "2.3": ("OD-87", "2026-11-14"),
+    "2.4": ("OD-116", "2026-12-09"),
+}
 
 
 def owner_breaker_exemption(freeze: Mapping[str, object]) -> dict[str, str] | None:
-    """讀 OD-87 對斷路器阻擋效果的明確豁免；實際評估仍由 `evaluate` 完整保留。"""
+    """讀擁有者對斷路器阻擋效果的明確豁免（規則表見 `_EXEMPTION_RULES`）；實際評估仍由 `evaluate` 完整保留。"""
     entries = freeze.get("amendments") or []
     if not isinstance(entries, list):
         raise ValueError("凍結修訂紀錄格式錯誤")
@@ -190,19 +199,20 @@ def owner_breaker_exemption(freeze: Mapping[str, object]) -> dict[str, str] | No
         raise ValueError("breaker_exemption 須恰有一筆 object")
     exemption = dict(exemptions[0])
     slice_id = str(freeze.get("slice", ""))
+    rule = _EXEMPTION_RULES.get(slice_id)
+    if rule is None:
+        raise ValueError(f"斷路器豁免不得套用於 slice {slice_id!r}")
     expected = {
-        "decision": "OD-87",
-        "date": "2026-11-14",
+        "decision": rule[0],
+        "date": rule[1],
         "slice": slice_id,
         "scope": "breaker_blocking_effect",
     }
     for key, value in expected.items():
         if exemption.get(key) != value:
-            raise ValueError(f"OD-87 豁免 {key} 必須為 {value!r}")
-    if slice_id not in _OD87_SLICES:
-        raise ValueError(f"OD-87 豁免不得套用於 slice {slice_id!r}")
+            raise ValueError(f"{rule[0]} 豁免 {key} 必須為 {value!r}")
     if not isinstance(exemption.get("reason"), str) or not exemption["reason"].strip():
-        raise ValueError("OD-87 豁免須記錄 reason")
+        raise ValueError(f"{rule[0]} 豁免須記錄 reason")
     return {str(key): str(value) for key, value in exemption.items()}
 
 

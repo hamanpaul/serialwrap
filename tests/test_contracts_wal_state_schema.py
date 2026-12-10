@@ -149,6 +149,59 @@ def _range_order_violation(meta: dict[str, Any]) -> str | None:
     return None
 
 
+def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> list[str]:
+    """輔助檢查 command_prompt_decision 的跨欄位座標關係（Draft 2020-12 無法以靜態 schema 表達）。
+
+    JSON Schema 只負責欄位型別、非負與單欄位／列舉條件；跨欄位相等與序關係由產品寫前檢查與本測試保證：
+    - rx_from <= rx_through
+    - wal_after_seq <= wal_through_seq
+    - candidate_start <= candidate_end
+    - cut_start is None or cut_start == candidate_start
+    - completed 的 decision_mono_ns 不早於 quiet_anchor_mono_ns + quiet_required_ns
+    """
+    violations: list[str] = []
+
+    def _non_bool_int(key: str) -> int | None:
+        value = meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    rx_from = _non_bool_int("rx_from")
+    rx_through = _non_bool_int("rx_through")
+    if rx_from is not None and rx_through is not None and rx_from > rx_through:
+        violations.append(f"rx_from({rx_from}) > rx_through({rx_through})")
+
+    wal_after = _non_bool_int("wal_after_seq")
+    wal_through = _non_bool_int("wal_through_seq")
+    if wal_after is not None and wal_through is not None and wal_after > wal_through:
+        violations.append(f"wal_after_seq({wal_after}) > wal_through_seq({wal_through})")
+
+    cand_start = _non_bool_int("candidate_start")
+    cand_end = _non_bool_int("candidate_end")
+    if cand_start is not None and cand_end is not None and cand_start > cand_end:
+        violations.append(f"candidate_start({cand_start}) > candidate_end({cand_end})")
+
+    cut_start = meta.get("cut_start")
+    if cut_start is not None and not isinstance(cut_start, bool) and isinstance(cut_start, int):
+        if cand_start is not None and cut_start != cand_start:
+            violations.append(f"cut_start({cut_start}) != candidate_start({cand_start})")
+
+    if meta.get("decision_kind") == "completed":
+        quiet_anchor = _non_bool_int("quiet_anchor_mono_ns")
+        quiet_required = _non_bool_int("quiet_required_ns")
+        decision_mono = _non_bool_int("decision_mono_ns")
+        if all(value is not None for value in (quiet_anchor, quiet_required, decision_mono)):
+            due = quiet_anchor + quiet_required
+            if decision_mono < due:
+                violations.append(
+                    f"decision_mono_ns({decision_mono}) < quiet_anchor_mono_ns + "
+                    f"quiet_required_ns({due})"
+                )
+
+    return violations
+
+
 def _assert_keys_sorted(node: Any, path: str = "$") -> None:
     if isinstance(node, dict):
         keys = list(node.keys())
@@ -367,6 +420,432 @@ def test_wal_command_completion_invalid_rejected() -> None:
             validator.validate({**base, "meta": meta})
 
 
+def _sample_command_prompt_decision(**overrides: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "event": "command_prompt_decision",
+        "version": 1,
+        "method": "regex_tail",
+        "heuristic": True,
+        "boundary_proven": False,
+        "reasons": ["symbol_suffix"],
+        "epoch": 1,
+        "prompt_revision": 2,
+        "snapshot_revision": 3,
+        "rx_from": 100,
+        "rx_through": 150,
+        "wal_after_seq": 20,
+        "wal_through_seq": 23,
+        "candidate_start": 30,
+        "candidate_end": 50,
+        "cut_start": None,
+        "partial": True,
+    }
+    meta.update(overrides)
+    return meta
+
+
+def test_wal_command_prompt_decision_validates() -> None:
+    validator = _wal_validator()
+    meta_schema = _load_schema(META_SCHEMA)
+    assert meta_schema.get("x-catalog-revision", 0) >= 11
+
+    base = {
+        "cmd_id": "c_h2_01",
+        "com": "COM0",
+        "crc32": "00000000",
+        "dir": "META",
+        "len": 0,
+        "loss_flag": False,
+        "mono_ts_ns": 5798623144560,
+        "payload_b64": "",
+        "seq": 24,
+        "source": "system",
+        "wall_ts": "2026-10-15T03:06:17+00:00",
+    }
+    valid_metas = [
+        _sample_command_prompt_decision(),  # regex_tail + symbol_suffix + cut_start=null
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["prompt_changed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["regex_only", "tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["symbol_suffix", "tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["regex_only", "unknown_origin", "rx_trimmed"],
+            cut_start=30,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["inline_match"],
+            cut_start=None,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=[],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=False,
+            reasons=["unknown_origin"],
+            cut_start=30,
+            partial=True,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="mutual_echo",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=[],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["quiet_settled", "middle_prompt", "post_prompt_lines"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55_555_555,
+            quiet_anchor_mono_ns=100_000_000,
+            decision_mono_ns=155_555_555,
+            rx_activity_generation=4,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_not_reached"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55_555_555,
+            quiet_anchor_mono_ns=100_000_000,
+            decision_mono_ns=150_000_000,
+            rx_activity_generation=3,
+            candidate_position="tail",
+            decision_kind="deadline",
+        ),
+    ]
+    for meta in valid_metas:
+        validator.validate({**base, "meta": meta})
+        assert _command_prompt_decision_cross_field_violations(meta) == []
+
+
+def test_wal_command_prompt_decision_invalid_rejected() -> None:
+    from jsonschema import ValidationError
+
+    validator = _wal_validator()
+    base = {
+        "cmd_id": "c_h2_02",
+        "com": "COM0",
+        "crc32": "00000000",
+        "dir": "META",
+        "len": 0,
+        "loss_flag": False,
+        "mono_ts_ns": 5798623144560,
+        "payload_b64": "",
+        "seq": 25,
+        "source": "system",
+        "wall_ts": "2026-10-15T03:06:17+00:00",
+    }
+    # 確認基準正例有效，避免因分支尚未定義造成假綠。
+    validator.validate({**base, "meta": _sample_command_prompt_decision()})
+
+    invalid_metas: list[dict[str, Any]] = [
+        # 缺少必填欄位
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "version"},
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "cut_start"},
+        {k: v for k, v in _sample_command_prompt_decision().items() if k != "wal_through_seq"},
+        # 禁止夾帶 prompt／stdout／命令／秘密等額外欄位
+        _sample_command_prompt_decision(prompt="root@t:/# "),
+        _sample_command_prompt_decision(stdout="hi"),
+        _sample_command_prompt_decision(command="cd /new"),
+        _sample_command_prompt_decision(secret="S3CR3T"),
+        # 版本與 method 違規
+        _sample_command_prompt_decision(version=2),
+        _sample_command_prompt_decision(method="guess"),
+        # heuristic 與 method 矛盾
+        _sample_command_prompt_decision(method="regex_tail", heuristic=False),
+        _sample_command_prompt_decision(method="exact_literal", heuristic=True, boundary_proven=False),
+        _sample_command_prompt_decision(method="mutual_echo", heuristic=True, boundary_proven=False),
+        # tx_boundary_echo_assumed 必須搭配 heuristic=true、boundary_proven=false，且不得與 mutual_echo 或 unknown_origin 並存
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=False,
+            reasons=["tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="mutual_echo",
+            heuristic=False,
+            boundary_proven=False,
+            reasons=["tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="mutual_echo",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=["regex_only", "unknown_origin", "tx_boundary_echo_assumed"],
+            cut_start=30,
+            partial=False,
+        ),
+        # line 觀測欄位必須完整成套出現。
+        _sample_command_prompt_decision(observation_mode="line_quiet"),
+        _sample_command_prompt_decision(
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        # middle 與 completed／deadline 必須與原因一致。
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_settled", "middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=99,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="deadline",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_not_reached"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=99,
+            rx_activity_generation=1,
+            candidate_position="middle",
+            decision_kind="deadline",
+        ),
+        # boundary_proven 與 heuristic / reasons 矛盾
+        _sample_command_prompt_decision(method="regex_tail", heuristic=True, boundary_proven=True),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["unknown_origin"],
+            cut_start=30,
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=False,
+            reasons=[],
+            cut_start=30,
+            partial=False,
+        ),
+        # heuristic=true 不得無理由
+        _sample_command_prompt_decision(
+            method="regex_tail",
+            heuristic=True,
+            boundary_proven=False,
+            reasons=[],
+        ),
+        # 非法或重複 reason
+        _sample_command_prompt_decision(reasons=["unknown_reason"]),
+        _sample_command_prompt_decision(reasons=["symbol_suffix", "symbol_suffix"]),
+        # 非法座標／負數／型別
+        _sample_command_prompt_decision(epoch=-1),
+        _sample_command_prompt_decision(rx_from=-1),
+        _sample_command_prompt_decision(wal_after_seq=-1),
+        _sample_command_prompt_decision(cut_start=-1),
+        _sample_command_prompt_decision(cut_start="30"),
+        _sample_command_prompt_decision(cut_start=True),
+    ]
+    for meta in invalid_metas:
+        with pytest.raises(ValidationError):
+            validator.validate({**base, "meta": meta})
+
+
+def test_wal_command_prompt_decision_cross_field_invariants() -> None:
+    """驗證 schema x-constraint 標註與可執行跨欄位不變式檢查（含正例與反例）。"""
+    validator = _wal_validator()
+    meta_schema = _load_schema(META_SCHEMA)
+    branch = next(
+        b for b in meta_schema.get("oneOf", []) if _branch_event(b) == "command_prompt_decision"
+    )
+    props = branch["properties"]
+    assert props["rx_through"].get("x-constraint") == "rx_from <= rx_through"
+    assert props["wal_through_seq"].get("x-constraint") == "wal_after_seq <= wal_through_seq"
+    assert props["candidate_end"].get("x-constraint") == "candidate_start <= candidate_end"
+    assert props["cut_start"].get("x-constraint") == "cut_start == null || cut_start == candidate_start"
+    assert (
+        props["decision_mono_ns"].get("x-constraint")
+        == "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns"
+    )
+
+    base = {
+        "cmd_id": "c_h2_cross",
+        "com": "COM0",
+        "crc32": "00000000",
+        "dir": "META",
+        "len": 0,
+        "loss_flag": False,
+        "mono_ts_ns": 5798623144560,
+        "payload_b64": "",
+        "seq": 26,
+        "source": "system",
+        "wall_ts": "2026-10-15T03:06:17+00:00",
+    }
+
+    # 正例：同時通過 Draft 2020-12 schema 與跨欄位關係檢查
+    positive_samples = [
+        _sample_command_prompt_decision(candidate_start=30, candidate_end=50, cut_start=30, partial=False),
+        _sample_command_prompt_decision(candidate_start=30, candidate_end=50, cut_start=None, partial=True),
+        _sample_command_prompt_decision(
+            rx_from=100,
+            rx_through=100,
+            wal_after_seq=20,
+            wal_through_seq=20,
+            candidate_start=0,
+            candidate_end=0,
+            cut_start=0,
+            partial=False,
+        ),
+        _sample_command_prompt_decision(
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=155,
+            rx_activity_generation=4,
+            candidate_position="tail",
+            decision_kind="completed",
+        ),
+    ]
+    for meta in positive_samples:
+        validator.validate({**base, "meta": meta})
+        assert _command_prompt_decision_cross_field_violations(meta) == []
+
+    # 反例：JSON Schema（Draft 2020-12）只驗型別與非負因此放行，必須由跨欄位檢查攔截
+    negative_cases = [
+        (
+            "cut_start != candidate_start（+1）",
+            _sample_command_prompt_decision(candidate_start=30, candidate_end=50, cut_start=31),
+            "cut_start(31) != candidate_start(30)",
+        ),
+        (
+            "cut_start != candidate_start（-1）",
+            _sample_command_prompt_decision(candidate_start=30, candidate_end=50, cut_start=29),
+            "cut_start(29) != candidate_start(30)",
+        ),
+        (
+            "candidate_start > candidate_end",
+            _sample_command_prompt_decision(candidate_start=51, candidate_end=50, cut_start=51),
+            "candidate_start(51) > candidate_end(50)",
+        ),
+        (
+            "rx_from > rx_through",
+            _sample_command_prompt_decision(rx_from=151, rx_through=150, cut_start=30),
+            "rx_from(151) > rx_through(150)",
+        ),
+        (
+            "wal_after_seq > wal_through_seq",
+            _sample_command_prompt_decision(wal_after_seq=24, wal_through_seq=23, cut_start=30),
+            "wal_after_seq(24) > wal_through_seq(23)",
+        ),
+        (
+            "completed 未滿 Q",
+            _sample_command_prompt_decision(
+                observation_mode="line_quiet",
+                quiet_required_ns=55,
+                quiet_anchor_mono_ns=100,
+                decision_mono_ns=154,
+                rx_activity_generation=4,
+                candidate_position="tail",
+                decision_kind="completed",
+            ),
+            "decision_mono_ns(154) < quiet_anchor_mono_ns + quiet_required_ns(155)",
+        ),
+    ]
+    for label, meta, expected_err in negative_cases:
+        # 確認 Draft 2020-12 schema 本身確實不報錯，證明跨欄位防線不可缺
+        validator.validate({**base, "meta": meta})
+        violations = _command_prompt_decision_cross_field_violations(meta)
+        assert expected_err in violations, f"{label}: 預期違規 {expected_err!r}，實際 {violations!r}"
+
+
 def test_wal_unknown_meta_event_rejected() -> None:
     from jsonschema import ValidationError
 
@@ -492,3 +971,24 @@ def test_state_extra_top_key_rejected() -> None:
     doc["version"] = 1
     with pytest.raises(ValidationError):
         Draft202012Validator(_load_schema(STATE_SCHEMA)).validate(doc)
+
+
+def test_state_session_alias_row_source_bc18() -> None:
+    """BC-18（2026-12-02 擁有者決定）：session alias 列可帶選填 `source`，值以 Rust 實作寫出者為準
+    （`crates/sw-core/src/alias_registry.rs` 的 automatic／session／yaml）；未知值與其他額外欄位仍拒絕。"""
+    from jsonschema import Draft202012Validator, ValidationError
+
+    validator = Draft202012Validator(_load_schema(STATE_SCHEMA))
+    for source in ("automatic", "session", "yaml"):
+        doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+        doc["aliases"]["lab+1"]["source"] = source
+        validator.validate(doc)
+    for bad in ("unknown", 1, None):
+        doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+        doc["aliases"]["lab+1"]["source"] = bad
+        with pytest.raises(ValidationError):
+            validator.validate(doc)
+    doc = json.loads(_STATE_INVENTORY_EXAMPLE)
+    doc["aliases"]["lab+1"]["extra"] = "x"
+    with pytest.raises(ValidationError):
+        validator.validate(doc)

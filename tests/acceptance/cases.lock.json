@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-11-29.1",
+  "cases_revision": "2026-12-06.1",
   "sets": {
     "stage0": [
       "brcm-01-login-flow",
@@ -143,6 +143,7 @@
       "f1-cmdid-survives-timeout",
       "f1-near-limit-no-logout",
       "f1-newline-rejected",
+      "f1-prompt-cwd-change-completes",
       "f1-too-long-rejected",
       "f10-creds-fixed-then-ready",
       "f10-release-aborts-inflight-command",
@@ -313,6 +314,7 @@
       "f1-limits-queryable",
       "f1-near-limit-no-logout",
       "f1-newline-rejected",
+      "f1-prompt-cwd-change-completes",
       "f1-too-long-rejected",
       "f10-creds-fixed-then-ready",
       "f10-release-aborts-inflight-command",
@@ -1669,6 +1671,19 @@
       "daemon_slice": "2.1",
       "cli_stage": "1A",
       "stage0_required": true
+    },
+    "f1-prompt-cwd-change-completes": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.1",
+      "cli_stage": "1A",
+      "stage0_required": false
     },
     "f1-too-long-rejected": {
       "suite": "regression",

@@ -546,6 +546,20 @@ impl CommandRegistry {
         }
     }
 
+    /// BC-22 h4c9：命令紀錄是否已到終態（`done`／`error`／`canceled`）。執行中的命令其等待者仍在進行，
+    /// 紀錄只會被 actor 在等待者結案後完成；等待者還在時紀錄已是終態，代表命令已被中止
+    /// （`command.cancel` 先改紀錄、detach／release／stop 的中止結案），其判定須視為過期。
+    /// 紀錄已被淘汰或不存在回 `false`。只取登錄表鎖（葉節點鎖，內部不碰 RX／gate／fence）。
+    pub fn is_terminal(&self, cmd_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("命令登錄表鎖 poisoned")
+            .records
+            .get(cmd_id)
+            .and_then(|record| record.get("status").and_then(PyValue::as_str))
+            .is_some_and(|status| matches!(status, "done" | "error" | "canceled"))
+    }
+
     /// 取得命令紀錄副本。
     pub fn get(&self, cmd_id: &str) -> Option<PyDict> {
         self.inner

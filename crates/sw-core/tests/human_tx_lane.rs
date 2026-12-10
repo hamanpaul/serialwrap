@@ -14,6 +14,7 @@ use sw_core::session_core::*;
 use sw_core::tx_writer::{FenceReject, TxClass, TxReport};
 use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
+use sw_proto::pyjson::PyValue;
 
 fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String, Vec<u8>)> {
     effects
@@ -55,6 +56,255 @@ fn single_job_in_flight() {
     assert!(human_txs(&fx2).is_empty(), "同時只有一筆在途");
     let fx3 = h.complete_human_tx(TxOutcome::Completed(1), None);
     assert_eq!(human_txs(&fx3), vec![(TxClass::HumanRaw, "human:c1".to_string(), b"b".to_vec())]);
+}
+
+#[test]
+fn tcp_disconnect_preserves_backlogged_input_until_the_lane_finishes() {
+    let mut control = manual(&["c1"]);
+    control.input("c1", b"first");
+    control.input("c1", b"status\r");
+    let control_next = control.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&control_next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())],
+        "不斷線對照仍依序送出 backlog"
+    );
+
+    let mut disconnected = manual(&["c1"]);
+    disconnected.input("c1", b"first");
+    disconnected.input("c1", b"status\r");
+    disconnected.disconnect("c1");
+    assert!(
+        disconnected.core.human_console().consoles.contains_key("c1"),
+        "backlog 尚未送出時不得移除 TCP console"
+    );
+
+    let next = disconnected.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())],
+        "斷線前已入 lane 的輸入仍依序送出"
+    );
+    let finished = disconnected.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(human_txs(&finished).is_empty());
+    assert!(
+        !disconnected.core.human_console().consoles.contains_key("c1"),
+        "最後一筆 TX 結算後才移除 TCP console"
+    );
+    assert_eq!(
+        disconnected
+            .human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        1,
+        "status 只能送出一次"
+    );
+}
+
+#[test]
+fn pty_console_detach_rpc_preserves_backlogged_input_until_the_lane_finishes() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+
+    let (reply, _) = h.rpc_full(SessionRequest::ConsoleDetach {
+        client_id: "c1".into(),
+    });
+    assert_eq!(reply.expect("detach RPC 回覆")["ok"], PyValue::Bool(true));
+    assert!(
+        h.core.human_console().consoles.contains_key("c1"),
+        "detach RPC 後仍需保留已受理輸入的 client"
+    );
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"status\r".to_vec())]
+    );
+    h.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(
+        !h.core.human_console().consoles.contains_key("c1"),
+        "detach RPC 的 client 要在 backlog 結算後移除"
+    );
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        1,
+        "status 只能送出一次"
+    );
+}
+
+#[test]
+fn disconnect_pending_input_rejected_by_recovery_has_warning_and_wal() {
+    let mut h = manual(&["c1"]);
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+    h.disconnect("c1");
+
+    let invalidated = h.invalidate(InvalidateReason::Recovery);
+    assert!(
+        invalidated.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("recovery"))),
+        "recovery 拒絕待送輸入時必須有 WARNING"
+    );
+    assert!(
+        invalidated.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "recovery 拒絕待送輸入時必須有 WAL META"
+    );
+
+    let settled = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert!(human_txs(&settled).is_empty(), "失效輸入不得送到 UART");
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, _, payload)| payload == b"status\r")
+            .count(),
+        0,
+        "不可送狀態中的 backlog 不得重送"
+    );
+    assert!(
+        !h.core.human_console().consoles.contains_key("c1"),
+        "拒絕待送輸入並結算在途 job 後移除已斷線 client"
+    );
+}
+
+#[test]
+fn disconnect_preserves_replay_before_later_input_in_original_order() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+
+    let (adm, _) = h.fg_begin(true);
+    h.seed_deferred("c1", b"x");
+    let replayed = h.fg_finish(adm);
+    assert!(human_txs(&replayed).is_empty(), "first 尚在途，x 應排在 lane 中");
+
+    h.input("c1", b"y");
+    h.disconnect("c1");
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"x".to_vec())],
+        "已受理的 Replay x 必須先於後續 Input y"
+    );
+    let last = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert_eq!(
+        human_txs(&last),
+        vec![(TxClass::HumanRaw, "human:c1".to_string(), b"y".to_vec())]
+    );
+    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(1), None)).is_empty());
+    let sent = h.human_tx();
+    for payload in [b"first".as_slice(), b"x".as_slice(), b"y".as_slice()] {
+        assert_eq!(
+            sent.iter().filter(|(_, _, actual)| actual.as_slice() == payload).count(),
+            1,
+            "每段已受理輸入只送出一次：{sent:?}"
+        );
+    }
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
+
+    let mut invalidated = manual_lease();
+    invalidated.input("c1", b"first");
+    let (adm, _) = invalidated.fg_begin(true);
+    invalidated.seed_deferred("c1", b"x");
+    invalidated.fg_finish(adm);
+    invalidated.input("c1", b"y");
+    invalidated.disconnect("c1");
+    let rejected = invalidated.invalidate(InvalidateReason::Recovery);
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(2)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(2))),
+        "狀態失效須同時記錄待送 Replay x 與 Input y"
+    );
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("reason=recovery") && message.contains("bytes=2"))),
+        "狀態失效時不得無聲丟棄已受理輸入"
+    );
+    assert!(human_txs(&invalidated.complete_human_tx(TxOutcome::Completed(5), None)).is_empty());
+    assert_eq!(
+        invalidated.human_tx().iter().filter(|(_, _, payload)| payload == b"x" || payload == b"y").count(),
+        0,
+        "Recovery 後不得送出已拒絕的 Replay／Input"
+    );
+}
+
+#[test]
+fn disconnected_in_flight_input_rejection_tracks_recovery_outcome() {
+    let mut rejected = manual(&["c1"]);
+    rejected.input("c1", b"first");
+    rejected.input("c1", b"status\r");
+    rejected.disconnect("c1");
+    let started = rejected.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(human_txs(&started).len(), 1, "status 已出列並等待 writer 結算");
+    let invalidated = rejected.invalidate(InvalidateReason::Recovery);
+    assert!(
+        !invalidated.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "在途輸入的提交結果未明前不得先記為拒絕"
+    );
+
+    let not_submitted = rejected.complete_human_tx(TxOutcome::NotSubmitted, None);
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("reason=recovery") && message.contains("bytes=7"))),
+        "Recovery 下未提交的在途輸入必須有 WARNING"
+    );
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(7)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
+        "Recovery 下未提交的在途輸入必須寫入精確 WAL 拒絕紀錄"
+    );
+    assert!(human_txs(&not_submitted).is_empty(), "失效輸入不得重新送到 UART");
+    assert!(
+        !rejected.core.human_console().consoles.contains_key("c1"),
+        "在途輸入結算後移除已斷線 client"
+    );
+
+    let mut accepted = manual(&["c1"]);
+    accepted.input("c1", b"first");
+    accepted.input("c1", b"status\r");
+    accepted.disconnect("c1");
+    accepted.complete_human_tx(TxOutcome::Completed(5), None);
+    accepted.invalidate(InvalidateReason::Recovery);
+    let completed = accepted.complete_human_tx(TxOutcome::Completed(7), None);
+    assert!(
+        !completed.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))),
+        "已完整提交的輸入不得誤記為拒絕"
+    );
+    assert!(
+        !completed.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("reason=recovery"))),
+        "已完整提交的輸入不得產生拒絕 WARNING"
+    );
+}
+
+#[test]
+fn disconnected_in_flight_input_rejection_survives_release_orphaning() {
+    let mut h = manual(&["c1"]);
+    h.input("c1", b"first");
+    h.input("c1", b"status\r");
+    h.disconnect("c1");
+    h.complete_human_tx(TxOutcome::Completed(5), None);
+
+    h.begin_stop(sw_core::drain::StopKind::Release);
+    let not_submitted = h.complete_human_tx(TxOutcome::NotSubmitted, None);
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::Warn(message) if message.contains("client_id=c1") && message.contains("reason=release") && message.contains("bytes=7"))),
+        "Release drain 將在途 job 轉為 orphan 後仍須 WARNING"
+    );
+    assert!(
+        not_submitted.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("release")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(7)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
+        "Release drain 的 orphan 未提交輸入仍須寫入 WAL 拒絕紀錄"
+    );
 }
 
 #[test]
@@ -333,7 +583,7 @@ fn deferred_replay_after_revoked_waits_for_idle_foreground() {
     assert!(pos_cmd < pos_xn, "回放在命令之後：{order:?}");
 }
 
-/// High（2f4f76a）：斷線刪掉 backlog 中的回放時要結算 hold，佇列不得永久卡住。
+/// 斷線前已接受的 Replay backlog 依序送出，直到完成後才移除 console。
 #[test]
 fn disconnect_settles_backlogged_replay_hold() {
     let mut h = manual(&["c1", "c2"]);
@@ -343,12 +593,141 @@ fn disconnect_settles_backlogged_replay_hold() {
     h.fg_finish(adm);
     assert_eq!(h.replay_hold().unwrap().remaining, 2);
     h.disconnect("c2");
-    h.complete_human_tx(TxOutcome::Completed(1), None);
-    assert_eq!(h.replay_hold(), None, "c2 的回放已隨斷線刪除，hold 應釋放");
+    let next = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanReplay, "human:c2".to_string(), b"y".to_vec())],
+        "c2 唯一的 Replay backlog 必須在 c1 的在途 job 後送出"
+    );
+    assert_eq!(h.replay_hold().unwrap().remaining, 1, "c2 的 Replay 尚未結算");
+    assert!(h.core.human_console().consoles.contains_key("c2"));
+    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(1), None)).is_empty());
+    assert_eq!(h.replay_hold(), None, "所有 Replay 結算後才釋放 hold");
     assert_eq!(h.fence_replay_auth(), None);
     assert!(!h.foreground_busy(), "hold 釋放後前景不忙");
+    let sent = h.human_tx();
+    assert_eq!(
+        sent.iter().filter(|(_, source, payload)| source == "human:c2" && payload == b"y").count(),
+        1,
+        "斷線前已接受的 Replay 只能送出一次"
+    );
+    assert!(!h.core.human_console().consoles.contains_key("c2"));
     let c = h.start_foreground_command("echo after");
     let _ = c;
+
+    let mut invalidated = manual(&["c1", "c2"]);
+    let (adm, _) = invalidated.fg_begin(false);
+    invalidated.input("c1", b"x");
+    invalidated.seed_deferred("c2", b"y");
+    invalidated.fg_finish(adm);
+    invalidated.disconnect("c2");
+    let rejected = invalidated.invalidate(InvalidateReason::Recovery);
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::Warn(message)
+            if message.contains("client_id=c2") && message.contains("reason=recovery") && message.contains("bytes=1"))),
+        "Replay backlog 因 Recovery 失效時必須寫 WARNING"
+    );
+    assert!(
+        rejected.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
+            if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
+                && meta.get("client_id").and_then(PyValue::as_str) == Some("c2")
+                && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
+                && meta.get("bytes").and_then(PyValue::as_i64) == Some(1)
+                && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
+        "Replay backlog 因 Recovery 失效時必須寫完整 WAL 拒絕紀錄"
+    );
+    assert!(human_txs(&invalidated.complete_human_tx(TxOutcome::Completed(1), None)).is_empty());
+    assert_eq!(
+        invalidated
+            .human_tx()
+            .iter()
+            .filter(|(_, source, payload)| source == "human:c2" && payload == b"y")
+            .count(),
+        0,
+        "Recovery 後不得送出已拒絕的 Replay"
+    );
+}
+
+#[test]
+fn detach_preserves_replay_only_backlog_until_the_lane_finishes() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+    let (adm, _) = h.fg_begin(true);
+    h.seed_deferred("c1", b"replay");
+    h.fg_finish(adm);
+    assert_eq!(h.replay_hold().unwrap().remaining, 1);
+
+    let (reply, _) = h.rpc_full(SessionRequest::ConsoleDetach {
+        client_id: "c1".into(),
+    });
+    assert_eq!(reply.expect("detach RPC 回覆")["ok"], PyValue::Bool(true));
+    assert!(
+        h.core.human_console().consoles.contains_key("c1"),
+        "Replay-only backlog 尚未送完時不得移除 detach 的 console"
+    );
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"replay".to_vec())],
+        "detach 前已接受的 Replay 須排在在途輸入之後"
+    );
+    assert!(h.core.human_console().consoles.contains_key("c1"));
+    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(6), None)).is_empty());
+    assert_eq!(h.replay_hold(), None);
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, source, payload)| source == "human:c1" && payload == b"replay")
+            .count(),
+        1,
+        "detach 前已接受的 Replay 只能送出一次"
+    );
+}
+
+#[test]
+fn disconnect_preserves_deferred_input_until_it_is_replayed() {
+    let mut h = manual_lease();
+    h.input("c1", b"first");
+    let (adm, _) = h.fg_begin(true);
+    h.seed_deferred("c1", b"deferred");
+    assert_eq!(h.deferred_len("c1"), b"deferred".len());
+
+    let replayed = h.fg_finish(adm);
+    assert!(human_txs(&replayed).is_empty(), "Replay 應排在 first 的在途 job 後");
+    assert_eq!(h.deferred_len("c1"), 0, "deferred input 已轉成 Replay");
+    let backlog = h
+        .core
+        .human_console()
+        .lane
+        .backlog_front()
+        .expect("deferred input 已形成 Replay backlog");
+    assert!(matches!(backlog.kind, BacklogKind::Replay { .. }));
+    assert_eq!(backlog.payload, b"deferred");
+
+    h.disconnect("c1");
+    assert!(
+        h.core.human_console().consoles.contains_key("c1"),
+        "已轉成 Replay 的已接受輸入仍須延後移除 console"
+    );
+
+    let next = h.complete_human_tx(TxOutcome::Completed(5), None);
+    assert_eq!(
+        human_txs(&next),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"deferred".to_vec())],
+        "斷線前已接受的 Replay 須在 first 的在途 job 後送出"
+    );
+    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(8), None)).is_empty());
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
+    assert_eq!(
+        h.human_tx()
+            .iter()
+            .filter(|(_, source, payload)| source == "human:c1" && payload == b"deferred")
+            .count(),
+        1,
+        "deferred input 回放只能送出一次"
+    );
 }
 
 /// High（2f4f76a）：backlog 溢位清掉某 client 的回放時同樣要結算 hold，且 hold 釋放後佇列可出列。

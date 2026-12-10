@@ -2552,12 +2552,40 @@ def test_verify_bundle_rechecks_complete_component_file_identity(tmp_path):
     assert ab_manifest.verify_bundle(tmp_path, doc, label="side A") == []
 
 
+# 本條目的第一句；發版 collate 後以它在 CHANGELOG.md 內定位已收斂的對應條目
+_STAGE3_T3_CHANGELOG_ANCHOR = "新增 Sequential A/B manifest 載入與凍結檢查"
+
+
+def _changelog_entry_containing(changelog_text: str, anchor: str) -> str:
+    """回傳 CHANGELOG.md 內含 anchor 的那一條 bullet 全文（collate 會把 fragment 內文縮排成單一 bullet）。"""
+    lines = changelog_text.splitlines()
+    for index, line in enumerate(lines):
+        if anchor not in line:
+            continue
+        start = index
+        while start > 0 and not lines[start].startswith("- "):
+            start -= 1
+        assert lines[start].startswith("- "), f"{anchor!r} 不在 CHANGELOG.md 的 bullet 內"
+        end = index + 1
+        while end < len(lines) and lines[end] != "" and not lines[end].startswith(("- ", "#")):
+            end += 1
+        return "\n".join(lines[start:end])
+    raise AssertionError(f"CHANGELOG.md 找不到 {anchor!r} 對應的已收斂條目")
+
+
 def test_stage3_t3_changelog_has_only_current_optional_base_behavior():
     repo = Path(__file__).resolve().parents[1]
     assert not (repo / "changelog.d" / "stage3-t3-ab-manifest-r1.md").exists()
-    fragment = (repo / "changelog.d" / "rust-p9-03-ab-manifest.md").read_text(encoding="utf-8")
-    assert "`base_revision` 是選用" in fragment
-    assert "要求可信 base revision" not in fragment
+    fragment_path = repo / "changelog.d" / "rust-p9-03-ab-manifest.md"
+    if fragment_path.is_file():
+        # 發版前：fragment 還在 changelog.d/
+        entry = fragment_path.read_text(encoding="utf-8")
+    else:
+        # 發版 `policy_check.changelog collate` 之後：fragment 已被刪除並收斂進 CHANGELOG.md 的 dated 段
+        entry = _changelog_entry_containing(
+            (repo / "CHANGELOG.md").read_text(encoding="utf-8"), _STAGE3_T3_CHANGELOG_ANCHOR)
+    assert "`base_revision` 是選用" in entry
+    assert "要求可信 base revision" not in entry
 
 
 @pytest.mark.parametrize(

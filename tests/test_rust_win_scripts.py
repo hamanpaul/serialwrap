@@ -20,7 +20,6 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WIN_EXE = ROOT / "target" / "x86_64-pc-windows-gnu" / "debug" / "serialwrap.exe"
 RUNNER = ROOT / "scripts/rust/win-runner.sh"
 WIN_TEST = ROOT / "scripts/rust/win-test.sh"
 AB_BLACKBOX = ROOT / "scripts/rust/ab_blackbox.sh"
@@ -66,11 +65,25 @@ def _is_pytest_xfail_reference(node: ast.AST, pytest_aliases: set[str], mark_ali
     return dotted in targets or dotted in xfail_aliases
 
 
+def _cargo_target_dir() -> Path:
+    """cargo 實際使用的 target 目錄：CARGO_TARGET_DIR（相對路徑依 cargo 的 cwd＝repo 根解析），未設時為 `<repo>/target`。
+
+    gate 會把 CARGO_TARGET_DIR 指到 worktree 外；寫死 `<repo>/target` 會找不到剛建好的執行檔，或誤用 worktree
+    內殘留的舊執行檔而假綠（與 scripts/rust/win-test.sh 的 `${CARGO_TARGET_DIR:-$ROOT/target}` 一致）。"""
+    value = os.environ.get("CARGO_TARGET_DIR")
+    if not value:
+        return ROOT / "target"
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
 @pytest.fixture(scope="module")
 def win_exe():
     subprocess.run(["cargo", "build", "-p", "sw-cli", "--target", "x86_64-pc-windows-gnu"], cwd=ROOT, check=True,
                    env={**os.environ, **XENV})
-    return WIN_EXE
+    exe = _cargo_target_dir() / "x86_64-pc-windows-gnu" / "debug" / "serialwrap.exe"
+    assert exe.is_file(), f"cargo build 後找不到 Windows 執行檔：{exe}"
+    return exe
 
 
 def _runner(*args, env=None):
@@ -141,7 +154,8 @@ def test_runner_stages_fixture_dir(win_exe, tmp_path):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     keep = _runner(win_exe, "--version", env={"SW_WIN_KEEP": "1", "SW_WIN_PRINT_STAGING": "1"})
     staging = Path(keep.stderr.decode().strip().splitlines()[-1])
-    for rel in ("data/contracts/golden/pyjson.tsv", "data/contracts/cli_help/_meta.json", "data/VERSION",
+    for rel in ("data/contracts/golden/pyjson.tsv", "data/contracts/cli_help/_meta.json", "data/contracts/state_file.schema.json",
+                "data/VERSION",
                 "data/sw_core/assets/skill/SKILL.md", "data/tests/contract_blackbox/data/rpc_params.json"):
         assert (staging / rel).is_file(), rel
     shutil.rmtree(staging)

@@ -410,3 +410,83 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
     assert_eq!(std::fs::read(&out).unwrap(), data);
 }
 
+
+/// BC-22 h4c9（裁決第 24 點缺口 3）：產品 Q（不覆寫為 0）、時鐘只由測試推進的 rig 上，經真 `Service::rpc` 的
+/// `file.push`／`file.pull` 不等 Q。傳輸內部的每一行命令若套用 Q，時鐘凍結下會永遠等不到 due；
+/// 證據是兩個 RPC 都在時鐘凍結（0 ns）下回覆成功、DUT 端檔案內容正確，且 COM0 的 RX 上沒有任何靜置事件。
+/// 最後以一般 `command.submit` 對照：同一個 hook 在 line 命令上確實會收到 `Armed`（證明「沒有事件」不是 hook 失效）。
+#[test]
+fn bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet() {
+    use sw_core::uart_bridge::LineQuietEvent;
+    use sw_pal::Clock;
+
+    const Q_115200: u64 = 55_555_555;
+    let rig = ServiceRig::build_formula_line_quiet(RigSpec {
+        yaml: format!(
+            "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
+        ),
+        devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".to_string()],
+    });
+    assert_eq!(rig.clock.mono_ns(), 0, "bootstrap 到 READY 全程沒有時間消耗");
+    let sid = rig.mgr.resolve("COM0").expect("COM0 已建立");
+    let (rx, _data, _probe, _epoch) = rig.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");
+    assert_eq!(rx.line_quiet_override_for_test(), Some(Q_115200), "公式 Q rig：注入公式值");
+    let (event_tx, events) = crossbeam_channel::unbounded();
+    rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| {
+        let _ = event_tx.send(event);
+    })));
+    let dev = rig.device(REAL_A);
+    let fs = install_xfer_shell(dev);
+    let tmp = Tmp::new();
+    let data: Vec<u8> = (0..700u32).map(|i| (i % 253) as u8).collect();
+    let local = tmp.path("q-src.bin");
+    std::fs::write(&local, &data).unwrap();
+
+    let pushed = rig.call(
+        "file.push",
+        &format!(r#"{{"selector":"COM0","local_path":{},"remote_path":"/tmp/q.bin","ack_mode":"none"}}"#, json_string(&local)),
+    );
+    assert_eq!(pushed.get("ok"), Some(&PyValue::Bool(true)), "{}", wire(&pushed));
+    assert_eq!(pushed.get("bytes"), Some(&PyValue::Int(PyInt::Small(700))));
+    assert_eq!(pushed.get("chunks"), Some(&PyValue::Int(PyInt::Small(2))));
+    assert_eq!(fs.lock().unwrap().get("/tmp/q.bin"), Some(&data), "外部 oracle：DUT 端檔案內容");
+    assert_eq!(rig.clock.mono_ns(), 0, "file.push 不等 Q：時鐘全程凍結");
+
+    let back = tmp.path("q-back.bin");
+    let pulled = rig.call(
+        "file.pull",
+        &format!(r#"{{"selector":"COM0","remote_path":"/tmp/q.bin","local_path":{}}}"#, json_string(&back)),
+    );
+    assert_eq!(pulled.get("ok"), Some(&PyValue::Bool(true)), "{}", wire(&pulled));
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+    assert_eq!(rig.clock.mono_ns(), 0, "file.pull 不等 Q：時鐘全程凍結");
+    assert_eq!(events.try_recv().ok(), None, "檔案傳輸不得產生任何靜置事件（Armed／Deferred／Committed）");
+    assert_eq!(
+        rig.session("COM0").unwrap().get("foreground_busy"),
+        Some(&PyValue::Bool(false)),
+        "傳輸結束後釋放前景槽"
+    );
+
+    // 對照：同一個 session 的一般 line 命令會等 Q，hook 收得到 `Armed`。
+    let reply: &[u8] = b"printf X\r\nX\r\nroot@t:/# ";
+    let base = rx_baseline(&rx);
+    dev.on_tx_reply(b"printf X\n", reply);
+    let submitted = rig.call("command.submit", r#"{"selector":"COM0","cmd":"printf X","timeout_s":2.0}"#);
+    assert_eq!(submitted.get("ok"), Some(&PyValue::Bool(true)), "{}", wire(&submitted));
+    let cmd_id = submitted.get("cmd_id").and_then(PyValue::as_str).expect("cmd_id").to_string();
+    // `Armed` 在 reader 讀到回覆時就會發出（早於發布）；先等整段回覆發布，才可以推進時鐘（rc2fix-1，見 `wait_reply_published`）。
+    wait_reply_published(&rx, &base, reply, "命令的整段回覆");
+    let armed = events.recv_timeout(std::time::Duration::from_secs(10)).expect("line 命令應發出 Armed");
+    let LineQuietEvent::Armed { at_ns, due_ns } = armed else {
+        panic!("第一個靜置事件應為 Armed：{armed:?}");
+    };
+    assert_eq!(due_ns, at_ns + Q_115200, "line 命令等產品 Q");
+    rig.clock.advance(std::time::Duration::from_nanos(Q_115200));
+    wait_until("一般命令在 Q 採用後完成", || {
+        let got = rig.call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
+        matches!(got.get("command"), Some(PyValue::Dict(record)) if record.get("status").and_then(PyValue::as_str) == Some("done"))
+    });
+}

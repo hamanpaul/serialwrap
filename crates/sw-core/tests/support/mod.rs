@@ -21,7 +21,7 @@ pub mod transfer_port;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1072,6 +1072,11 @@ pub fn error_code(r: &Result<PyDict, PyErr>) -> String {
 // ---------------------------------------------------------------------------
 
 /// 解析單一 target 的 profiles YAML 為 `SessionProfile`（與 `CoreHarness::new` 相同的 P3 載入路徑）。
+/// 該 profile 的 UART 設定以公式算出的 line 靜置值（ns）；測試以 override 注入，驗證 Q 機制本身。
+pub fn formula_line_quiet_ns(profile_yaml: &str) -> u64 {
+    sw_core::line_quiet::quiet_ns_for_uart(&profile_of(profile_yaml).template.uart)
+}
+
 pub fn profile_of(profile_yaml: &str) -> SessionProfile {
     let fs = MemProfileFs {
         yaml: profile_yaml.to_string(),
@@ -1217,6 +1222,8 @@ struct RigExec {
     drain_pause: Arc<Mutex<Option<DrainPauseState>>>,
     /// transition 實際輸出的 HumanTx effect 對應 guard，依 effect 順序轉交給 pump。
     prepared_human_guards: VecDeque<sw_core::uart_bridge::HumanInFlightGuard>,
+    /// h4t：`ActorRig` 收尾時設定；`Effect::Schedule` 的輪詢 thread 看到後結束（FakeClock 不再推進時不會永遠輪詢）。
+    closed: Arc<AtomicBool>,
 }
 
 struct DrainPauseState {
@@ -1379,14 +1386,21 @@ impl EffectExecutor for RigExec {
                 // 以 FakeClock 輪詢到期後投遞（測試替身；期限一律依 monotonic）。
                 let clock = self.clock.clone();
                 let tx = tx.clone();
+                let closed = Arc::clone(&self.closed);
                 std::thread::spawn(move || {
                     while clock.mono_ns() < at {
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     let _ = tx.send(ControlEvent::Timer(ev));
                 });
             }
             Effect::BeginDrain { stop_id, epoch } => {
+                // h4t：與產品 executor 一致（`session_manager.rs` 的 `BeginDrain`）：排空的 epoch 卸除其 OpRunner，
+                // op lane 在跑完已收到的工作後結束；否則單一測試反覆 attach／release 時每輪留下兩條 op lane thread。
+                self.runners.remove(&epoch);
                 if let Some(pump) = self.pumps.remove(&epoch) {
                     pump.stop();
                 }
@@ -1524,6 +1538,7 @@ impl EffectExecutor for RigExec {
                 client_id,
                 client_lifetime,
                 label,
+                ..
             } => {
                 let pair = self.pending_pty.lock().unwrap().remove(&token);
                 if let (Some(hub), Some(pair)) = (self.hub.as_ref(), pair) {
@@ -1624,6 +1639,88 @@ pub struct ActorRig {
     hub_fake: Option<sw_pal::fakes::console::FakeConsoleFactory>,
     pending_pty: Arc<Mutex<HashMap<u64, sw_pal::PtyPair>>>,
     next_token: std::sync::atomic::AtomicU64,
+    /// h4t：收尾旗標（與 `RigExec::closed` 共用）。
+    closed: Arc<AtomicBool>,
+    /// h4t：ConsoleHub 控制代碼（與 executor 共用）；hub thread 只有 `shutdown()` 會結束，drop 不會。
+    hub: Option<Arc<sw_core::human_console::hub::HubHandle>>,
+}
+
+/// h4t 測試台收尾的等待上限（安全網，不是判定依據）：對單一 actor 送出 `Shutdown` 的上限。
+const RIG_TEARDOWN_SEND: Duration = Duration::from_millis(200);
+/// h4t：收尾的總等待上限。正常收尾只要數毫秒到數十毫秒；刻意卡住的情境只會吃滿這一次
+/// （`teardown_manager` 的產品停止序與補送 `Shutdown` 共用同一個期限，不會每個階段各吃一次）。
+const RIG_TEARDOWN_WAIT: Duration = Duration::from_secs(1);
+/// h4t：呼叫端（測試 thread 的 Drop）最多等 helper thread 收尾多久。正常收尾只要數毫秒到數十毫秒；
+/// 刻意卡住的情境（關閉失敗、在途開埠不回）不讓測試多等一整個 [`RIG_TEARDOWN_WAIT`]：呼叫端先放手，
+/// helper 在背景用自己的期限收完（至多再多活 [`RIG_TEARDOWN_WAIT`]）。
+const RIG_TEARDOWN_CALLER_WAIT: Duration = Duration::from_millis(300);
+
+/// h4t：讓 `ActorHandle` 的 actor thread 結束（送 `ControlEvent::Shutdown`，等 thread 結束）。
+///
+/// actor thread 自己持有 mailbox 的 sender 副本，所以 handle 被 drop 後 mailbox 不會斷線；只有 `Shutdown`
+/// 走完 `begin_stop(Shutdown)` → `shutdown_complete()` 才會結束，這時 executor 一併被 drop，
+/// op lane、rx reader、console hub、human-tx pump 才會隨之結束。
+///
+/// 可在 unwind 中呼叫：不 panic、每一步有上限；回傳 thread 是否已結束（false 表示 actor 卡住，會留下 thread）。
+pub fn teardown_actor(actor: &ActorHandle) -> bool {
+    if actor.join.is_finished() {
+        return true;
+    }
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let (reply, _reply_rx) = bounded(1);
+    // 送不出（lane 滿、actor 已停）就直接等 thread 結束，不重試。
+    let _ = actor
+        .control
+        .send_timeout(ControlEvent::Shutdown { reply }, RIG_TEARDOWN_SEND);
+    while !actor.join.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+impl Drop for ActorRig {
+    fn drop(&mut self) {
+        // 整段以 catch_unwind 隔離：任何 panic 都不得從 Drop 逸出（可能正在 unwind，逸出會 abort 整個 test binary）。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 先讓 Schedule 輪詢 thread 結束（FakeClock 不會再被推進）。
+            self.closed.store(true, Ordering::Release);
+            if !teardown_actor(&self.actor) {
+                // 留下的 thread 由量測腳本觀察；這裡只報告。
+                eprintln!(
+                    "h4t: [{}] ActorRig 收尾逾時（actor 未在 {RIG_TEARDOWN_WAIT:?} 內結束）",
+                    rig_test_name()
+                );
+            }
+            // actor 的 Shutdown 會先對 hub 送 close-all；hub 之後才 shutdown，順序與產品停止序一致。
+            if let Some(hub) = self.hub.as_ref() {
+                teardown_hub(hub);
+            }
+        }));
+    }
+}
+
+/// h4t：目前測試的名稱（診斷訊息用；libtest 以測試名稱命名測試 thread）。
+fn rig_test_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
+/// h4t：讓 ConsoleHub thread 結束（`shutdown()` 後等它自行離開主迴圈；等待有上限，不得 panic）。
+pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
+    hub.shutdown();
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    while !hub.status.exited.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "h4t: [{}] ConsoleHub 收尾逾時（hub 未在 {RIG_TEARDOWN_WAIT:?} 內結束）",
+                rig_test_name()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 const RIG_WAIT: Duration = Duration::from_secs(5);
@@ -1636,6 +1733,47 @@ impl ActorRig {
         ActorRig::new_with(profile_yaml, |_| {})
     }
 
+    /// 使用只由測試明確推進的時鐘，避免非同步等待自行改變時間。
+    pub fn new_with_controlled_clock(profile_yaml: &str) -> ActorRig {
+        Self::new_inner_with_clock(
+            profile_yaml,
+            |_| {},
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+            FakeClock::at(0, 0),
+        )
+    }
+
+    /// 以公式 Q 驗證靜置機制的測試台：以 override 明確注入該 profile 的公式值
+    /// （`line_quiet::quiet_ns_for_uart`）。0.5.1 產品值為 0（擁有者 2026-12-08 決定），
+    /// 產品值請用 [`ActorRig::product_line_quiet_controlled`]。
+    pub fn formula_line_quiet(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(Some(formula_line_quiet_ns(profile_yaml)));
+        rig
+    }
+
+    /// 注入公式 Q，且時鐘只由測試明確推進（threaded FakeClock）。
+    ///
+    /// `formula_line_quiet` 以非 threaded 的 `FakeClock::new()` 建構：該時鐘的 `wait_until_or_cancel` 在
+    /// RX 於 5 ms 實時內未到時，會每片自行推進 10 ms，使「時鐘等於起點」這類精確斷言在高負載下偶發落空
+    /// （h4c6c 歸因：`bc22_h4_excluded_self_test_does_not_wait_for_q` 的差值只出現 10／20 ms，從無 Q）。
+    /// 需要精確證明「排除路徑沒有時間消耗」的測試改用本 helper。
+    pub fn formula_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new_with_controlled_clock(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(Some(formula_line_quiet_ns(profile_yaml)));
+        rig
+    }
+
+    /// 0.5.1 產品值測試台（擁有者 2026-12-08 決定）：不設任何靜置覆寫，Q 取自產品碼（0.5.1 為 0），
+    /// 時鐘只由測試明確推進（threaded FakeClock，起點 0）。
+    pub fn product_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
+        let rig = Self::new_with_controlled_clock(profile_yaml);
+        rig.rx.set_line_quiet_override_for_test(None);
+        rig
+    }
+
     /// P6 Task 9：附 ConsoleHub（PTY 替身工廠）的 actor rig。
     pub fn new_with_hub(profile_yaml: &str) -> ActorRig {
         ActorRig::new_inner(
@@ -1643,6 +1781,18 @@ impl ActorRig {
             |_| {},
             true,
             sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+        )
+    }
+
+    /// BC-22 h2：自訂 WAL 輪替門檻的 actor rig，用於測試跨輪替與多頁查證範圍重建。
+    pub fn new_with_wal_rotate(profile_yaml: &str, rotate_bytes: u64) -> ActorRig {
+        ActorRig::new_inner(
+            profile_yaml,
+            |_| {},
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            rotate_bytes,
         )
     }
 
@@ -1682,6 +1832,7 @@ impl ActorRig {
             setup,
             false,
             sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
         )
     }
 
@@ -1691,7 +1842,7 @@ impl ActorRig {
         setup: impl FnOnce(&mut SessionCore),
         bg_index: Arc<sw_core::capture::BackgroundIndex>,
     ) -> ActorRig {
-        ActorRig::new_inner(profile_yaml, setup, false, bg_index)
+        ActorRig::new_inner(profile_yaml, setup, false, bg_index, 67_108_864)
     }
 
     fn new_inner(
@@ -1699,16 +1850,27 @@ impl ActorRig {
         setup: impl FnOnce(&mut SessionCore),
         with_hub: bool,
         bg_index: Arc<sw_core::capture::BackgroundIndex>,
+        rotate_bytes: u64,
+    ) -> ActorRig {
+        Self::new_inner_with_clock(profile_yaml, setup, with_hub, bg_index, rotate_bytes, FakeClock::new())
+    }
+
+    fn new_inner_with_clock(
+        profile_yaml: &str,
+        setup: impl FnOnce(&mut SessionCore),
+        with_hub: bool,
+        bg_index: Arc<sw_core::capture::BackgroundIndex>,
+        rotate_bytes: u64,
+        clock: Arc<FakeClock>,
     ) -> ActorRig {
         let profile = profile_of(profile_yaml);
-        let clock = FakeClock::new();
         let fence = Fence::new();
         let reg = CommandRegistry::new();
         let wfs = FakeWalFs::new();
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from("/fake/wal"),
-                rotate_bytes: 67_108_864,
+                rotate_bytes,
             },
             wfs.clone(),
             clock.clone(),
@@ -1717,6 +1879,7 @@ impl ActorRig {
         fanout.register(fence.clone());
         wal.set_health_sink(fanout);
         let rx = RxShared::new(131_072, clock.mono_ns());
+        rx.set_line_quiet_override_for_test(Some(0));
         rx.set_human_prompt_regex_for_test(&profile.template.prompt_regex);
         let epochs = EpochAllocator::new();
         let serial = FakeSerialBackend::new();
@@ -1776,11 +1939,13 @@ impl ActorRig {
         } else {
             (None, None)
         };
+        let rig_hub = hub.clone();
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let state_store = FakeStateStore::new();
         let drain_pause = Arc::new(Mutex::new(None));
         let rig_fence = fence.clone();
         let rig_rx = rx.clone();
+        let closed = Arc::new(AtomicBool::new(false));
         let exec = RigExec {
             serial,
             wal: wal.clone(),
@@ -1802,6 +1967,7 @@ impl ActorRig {
             registry: reg.clone(),
             drain_pause: drain_pause.clone(),
             prepared_human_guards: VecDeque::new(),
+            closed: closed.clone(),
         };
         let actor = spawn_actor(core, mailbox, Box::new(exec), clock.clone());
         ActorRig {
@@ -1823,6 +1989,8 @@ impl ActorRig {
             hub_fake,
             pending_pty,
             next_token: std::sync::atomic::AtomicU64::new(0),
+            closed,
+            hub: rig_hub,
         }
     }
 
@@ -1927,6 +2095,12 @@ impl ActorRig {
     pub fn fail_wal_writes(&self, err: PalError) {
         self.wfs
             .fail_next_writes(&self.wal.wal_path(), WAL_FAIL_FOREVER, err);
+    }
+
+    /// 讓之後所有 mirror 寫入失敗，保留 WAL 主檔寫入能力（BC-22 列 149）。
+    pub fn fail_mirror_writes(&self, err: PalError) {
+        self.wfs
+            .fail_next_writes(&self.wal.mirror_path(), WAL_FAIL_FOREVER, err);
     }
 
     /// 只讓下一筆 WAL append 失敗，供暫時健康狀態回復的交錯測試使用。
@@ -2250,6 +2424,61 @@ impl ActorRig {
             .filter_map(|r| match r.get("meta") {
                 Some(PyValue::Dict(m)) => Some(m.clone()),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// `raw.mirror.log` 現行檔位元組內容。
+    pub fn wal_mirror_bytes(&self) -> Vec<u8> {
+        self.wfs.contents(&self.wal.mirror_path()).unwrap_or_default()
+    }
+
+    /// 現行 WAL 檔案的第一筆 `seq`（`WalWriter::available_from_seq()`）。
+    pub fn wal_available_from_seq(&self) -> Option<i128> {
+        self.wal.available_from_seq()
+    }
+
+    /// 分頁讀取現行 WAL（`WalWriter::tail_raw_with_meta()`）。
+    pub fn wal_tail_raw_with_meta(
+        &self,
+        from_seq: Option<i128>,
+        com: Option<&str>,
+        limit: i128,
+    ) -> sw_pal::PalResult<(Vec<PyDict>, bool)> {
+        self.wal.tail_raw_with_meta(from_seq, com, limit)
+    }
+
+    /// WAL 目錄下已輪替出的 `raw.wal.ndjson.<ts>` 歸檔路徑（依檔名排序）。
+    pub fn wal_archive_paths(&self) -> Vec<PathBuf> {
+        let dir = self
+            .wal
+            .wal_path()
+            .parent()
+            .expect("WAL 路徑應有父目錄")
+            .to_path_buf();
+        let mut archives: Vec<PathBuf> = self
+            .wfs
+            .list_dir(&dir)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("raw.wal.ndjson."))
+            })
+            .collect();
+        archives.sort();
+        archives
+    }
+
+    /// 讀取指定 WAL 檔案（現行或歸檔）的所有 JSON 紀錄。
+    pub fn wal_rows_at_path(&self, path: &Path) -> Vec<PyDict> {
+        let bytes = self.wfs.contents(path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| match loads(l).expect("WAL 行應為合法 JSON") {
+                PyValue::Dict(d) => d,
+                other => panic!("WAL 行應為 object，實際 {other:?}"),
             })
             .collect()
     }
@@ -2871,7 +3100,9 @@ fn assemble_manager(
                 .push(msg)
         }),
     };
-    (SessionManager::new(deps), wal, registry)
+    let manager = SessionManager::new(deps);
+    manager.set_line_quiet_override_for_test(Some(0));
+    (manager, wal, registry)
 }
 
 /// `SessionManager` 測試驅動（plan 06 Task 16 Step 0）：真 `SessionManager`＋RigSerial＋RigFs＋FakeWalFs＋FakeClock。
@@ -2891,6 +3122,86 @@ pub struct ManagerRig {
     warnings: Arc<Mutex<Vec<String>>>,
     shared: Arc<RigShared>,
     console: Arc<dyn ConsoleTransportFactory>,
+}
+
+impl Drop for ManagerRig {
+    /// h4t：測試結束時收尾（見 [`teardown_manager`]）；否則每個 session 的 actor、rx reader、op lane 與 manager 自己的
+    /// 背景 thread 都累積到行程結束。
+    fn drop(&mut self) {
+        teardown_manager(&self.mgr);
+    }
+}
+
+/// h4t：收尾 `SessionManager`，等待有硬上限、panic 不外逸。
+///
+/// 實際工作在 helper thread 執行（`teardown_manager_inner`），呼叫端只用 `recv_timeout` 等它：
+/// - 收尾會呼叫產品的 `SessionManager::shutdown`，路徑上有產品的鎖，以及測試以 `*_for_test` 安裝的鉤子；鉤子 panic、
+///   或正在 unwind 的測試 thread 仍握著鉤子等待的東西時，直接在原 thread 執行會讓 Drop 無限等待或 panic
+///   （unwind 中 panic 會 abort 整個 test binary、丟失其他測試的結果）。
+/// - 呼叫端只等 [`RIG_TEARDOWN_CALLER_WAIT`]；helper thread 之後仍在背景用 [`RIG_TEARDOWN_WAIT`] 期限收完
+///   （收不完就多留一條 thread，並印出報告），不拖慢測試。
+///
+/// 建立 helper thread 失敗時略過收尾（只印報告），不得 panic。
+pub fn teardown_manager(mgr: &Arc<SessionManager>) {
+    let test = rig_test_name();
+    let helper_mgr = Arc::clone(mgr);
+    let helper_test = test.clone();
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("serialwrap-rig-teardown".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                teardown_manager_inner(&helper_mgr, &helper_test);
+            }));
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        eprintln!("h4t: [{test}] 無法建立收尾 thread，略過 SessionManager 收尾");
+        return;
+    }
+    if done_rx.recv_timeout(RIG_TEARDOWN_CALLER_WAIT).is_err() {
+        eprintln!("h4t: [{test}] SessionManager 收尾超過 {RIG_TEARDOWN_CALLER_WAIT:?} 仍未結束，交給背景 thread 收完");
+    }
+}
+
+/// h4t：`teardown_manager` 的實際內容。
+///
+/// 1. 產品停止序 `SessionManager::shutdown`（對每個需 drain 的 session actor 送 Shutdown、等回條、停 reaper／deliverer）。
+/// 2. 產品停止序刻意只對 DETACHED／RELEASED 的 session 送 `ShutdownFlushWaiters`、不結束其 actor（行程結束時一併消失）；
+///    測試行程要常駐到所有測試跑完，這些 actor 連同它們持有的 job queue、StateStore、`Shared` 會累積，
+///    因此補送一次 `Shutdown` 並以回條為屏障。
+///
+/// 兩步共用同一個期限 [`RIG_TEARDOWN_WAIT`]。
+fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let stalled: Vec<String> = mgr
+        .shutdown(RIG_TEARDOWN_WAIT)
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+    if !stalled.is_empty() {
+        eprintln!("h4t: [{test}] SessionManager 停止序回報未收斂：{stalled:?}");
+    }
+    let mut waits = Vec::new();
+    for sid in mgr.session_ids() {
+        let Some(control) = mgr.actor_control_for_test(&sid) else {
+            continue;
+        };
+        let (reply, rx) = bounded(1);
+        if control
+            .send_timeout(ControlEvent::Shutdown { reply }, RIG_TEARDOWN_SEND)
+            .is_ok()
+        {
+            waits.push((sid, rx));
+        }
+    }
+    for (sid, rx) in waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+            eprintln!("h4t: [{test}] session {sid} 的 actor 未在期限內回覆 Shutdown");
+        }
+    }
 }
 
 /// 快照與實體路徑登錄（restart 之間共享）。
@@ -3222,6 +3533,12 @@ impl ManagerRig {
     pub fn fail_wal_writes(&self, err: PalError) {
         self.wfs
             .fail_next_writes(&self.wal.wal_path(), WAL_FAIL_FOREVER, err);
+    }
+
+    /// 讓之後所有 mirror 寫入失敗，保留 WAL 主檔寫入能力（BC-22 列 149）。
+    pub fn fail_mirror_writes(&self, err: PalError) {
+        self.wfs
+            .fail_next_writes(&self.wal.mirror_path(), WAL_FAIL_FOREVER, err);
     }
 
     /// WAL 內所有行（JSON 物件）。

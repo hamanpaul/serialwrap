@@ -396,6 +396,7 @@ fn snapshot_serial_alive_and_running_semantics() {
 #[test]
 fn snapshot_tracks_handle_liveness_across_eof_error_and_stop() {
     let (h, worker, device, _epoch) = worker_fixture();
+    let sleeps_before_eof = h.clock.sleeps_s().len();
     device.close_peer();
     assert!(wait_until(Duration::from_secs(2), || device.eof_reads() > 0));
     assert_snapshot(
@@ -406,6 +407,10 @@ fn snapshot_tracks_handle_liveness_across_eof_error_and_stop() {
         },
     );
 
+    // EOF 計數在 reader 進入 Clock 等待前增加；須等該等待建立，才能精確推進其期限。
+    assert!(wait_until(Duration::from_secs(2), || {
+        h.clock.sleeps_s().len() > sleeps_before_eof
+    }));
     device.remove();
     h.clock.advance(Duration::from_millis(200));
     assert!(wait_until(Duration::from_secs(2), || {
