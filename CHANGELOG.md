@@ -4,6 +4,286 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-10
+
+### Added
+- Rust CLI 的 `serialwrap doctor` 新增 Rust-only advisory 檢查 `profile_template_fields`：比較出貨資產與線上單一 `profiles/default.yaml` 中共同 template 的頂層欄位存在性，不比較值與巢狀欄位。check.extra 提供 `comparison_status`、`missing_fields`、`compared_templates`、`reason`；未物化、不可讀、不可解析、結構錯誤或沒有共同 template 時明確標示不可比較且 check `ok=false`，但不改整體 doctor 結果或 exit code。OD-33 只豁免一般 `devices` advisory；新 check 依執行前選定的受版控情境政策嚴格核對唯一性、可比較狀態、payload 與完整缺漏集合。p290 政策識別 `p290-template-migration-v1` 僅對管理目錄中缺欄的 `platform: prpl` template 補 `timeout_recovery_keys: [CTRL_C]`，其他 profile 保存由 p290 負責。本項保留 Python 19 項基線，僅增加 Rust 行為與 Rust-only 黑箱證據。
+  
+  OD-33 升級 driver 依執行模式選擇 `migrated` 或 `materialized` 政策，並在升級完成時分別核對 p290 候選資產與實際管理目錄的 `prpl-template.timeout_recovery_keys`。
+  
+  issue 289 升級 gate 以候選 bundle runtime 的 PyYAML 解析 profile；候選 runtime 缺 PyYAML 時回退舊版安裝 venv，並在 evidence 記錄直譯器路徑與 PyYAML 版本。解析失敗、結果非 mapping、template 不存在或候選／live 欄位缺漏一律 FAIL。安裝完成後比對實際 CLI 與 bundle 候選的 SHA-256，再對安裝副本執行內嵌資產檢查；候選 CLI 路徑不符也回結構化 FAIL。
+- 受監管與前景啟動的 Rust daemon 現在可從 config.yaml 頂層 `wal_dir` 解析 WAL 目錄；優先序為 `SERIALWRAP_WAL_DIR`、config 設定、預設 `<state_dir>/wal`。複製 system fallback 到新建的 user config 時，相對 `wal_dir` 會依 system config 所在目錄解析並寫成絕對路徑；Windows 磁碟機相對值依該磁碟的原生目前目錄解析後也會固化成完整絕對路徑。含 `~` 的值會在複製時展開，原本的絕對路徑維持原字串；使用者之後編輯的相對值一律依目前 config 所在目錄解析。config 不寫入來源中繼資料，既有使用者設定鍵保持原樣。daemon status 回報實際 WAL 路徑；doctor 比對 Windows 路徑時會處理大小寫、分隔符與 verbatim prefix，保留磁碟機差異且不在 symlink 解析前消去 `..`。setup、監管切換、更新與 rollback 會保留設定。
+- 正式 Windows 發佈 zip 內含 com0com 3.0.0.0 選用元件，預設不安裝；使用 `serialwrap setup --with-com0com` 安裝時僅 helper 需要 UAC 提權。元件仍屬實驗性，並附 GPLv2 授權與原始碼提供說明。
+- 新增 Stage 3 前置工具的契約檔：A/B manifest、Canary policy（draft，OD-10 配額下限不可下修）與帳本紀錄 schema、Stage 0～3 出口項目錄（OD-113 新定義，必要／參考角色分離）、證據索引、`HARNESS_*` 原因碼登錄表與 Python daemon 退役開關（預設關閉）。
+- 新增 Sequential A/B manifest 載入與凍結檢查：依 OD-113 錨定出口 ID、候選 context、B 退役候選與同 CLI SHA 配對；依 R4-01 重驗 T1 逐出口分母、固定 seed、family 不可重分類與只增契約。`tool_revision` 是 repo 凍結輸入的唯一版本錨點；檔案比對原始 Git blob，工具與 contracts 樹比較完整成員集合並逐檔核對。`base_revision` 是選用的額外只增檢查，Task 6 可照原介面呼叫。loader 從明確的 `repo_root` 讀取 A/B schema 與 Windows L1.5 的可信 pair schema，保存實際載入 schema 位元組摘要，凍結檢查再比對目前檔案及 tool_revision；loader 獨立要求 `tools/stage3` 樹，並要求 import 快照、目前 `tools/stage3` 樹與該 FrozenTree 三者一致，執行根目錄固定為本模組 checkout。manifest source、release sidecar、候選 context、Stage 3 source-manifest 與 Windows L1.5 transport map 都以單次讀取的位元組解析並計算 SHA，保存載入摘要；凍結檢查核對載入摘要、目前檔案與宣告值。依 R12-01 加入僅適用 Windows L1.5 出口的逐案傳輸映射格式與驗證，以注入的 `trusted_pair_map` 綁定核准 COM pair、兩個不同的 COM 埠、不同的去識別 port ID 與精確 allowlist；未注入時回報 BLOCKED-OWNER（BO-P9-01），映射必須位於 repo 內並納入 tool_revision；權威映射與實際對照內容由 T5B 建立。執行產物以 SHA 與交叉綁定凍結；repo 外 profile 僅接受絕對路徑，載入時雜湊並於執行前重驗；repo 內 profile 維持 tool_revision 控制。repo 內的 FrozenTree、release component、package 與 delegate 樹成員統一經同一路徑分類；repo 內執行產物只對 ASCII 路徑使用 Git `:(icase,literal)` 查詢；含非 ASCII 字元的路徑保守拒絕，拼字不符或有歧義亦拒絕；只有 index 與 tool_revision 均確認未追蹤時才豁免版本比對。缺少 release component `path` 會回報明確違規，具名 digest-only assets 保持合法。1A／1B 的 Python 基線元件與 Docker image 亦須通過最小身分驗證。依 R2-F7 驗證 bundle 元件、完整樹與路徑邊界；依 R3-F2 提供 runtime manifest 摘要及排除根層 metadata 的受測樹摘要；依 R4-03 拒絕 bundle 樹中的 symlink 與非一般檔案。
+  
+  第 7 輪將 `load_manifest`、`verify_frozen` 與其案例／seed 驗證呼叫鏈改為每次呼叫共用 resolved-path bytes 快照，解析、SHA、coverage、授權與工具版本比對均使用同一份輸入。Git NUL 路徑清單改以 bytes 擷取並 fail closed；repo 路徑含 ASCII 控制字元（0x00–0x1F、0x7F）時拒絕，以保留路徑身分。
+  
+  案例涵蓋的 invariant 判定在「選集涵蓋」與「該 layer／platform 原有引用」兩側一致套用 layer 與 manifest platform 條件；任何已選且存在於 `cases.yaml` 的 destructive 案例都檢查授權，不因 layer 或 platform 不符而略過。新增 AST 靜態讀檔白名單稽核，與既有執行期讀取計數共同檢查快照讀取路徑。
+- 擁有者於 2026-11-28 追認 B11 `foreign_holders` 窄版規則，新增 `contracts/ab_normalization.yaml` 的 `b11_foreign_holders_self_snapshot` 契約鍵，並將 `approved_revision` 從 3 升至 4。`ab_diff.py` 改由契約載入與驗證規則；既有比對行為不變。
+- 依 OD-113 實作 Stage 0～3 出口證據索引與分平台判定：逐項保留目錄中的 required/reference 真實狀態，required 項全滿足才可通過；同 artifact 的正式 FAIL 優先保留，依 A5 換新 RC 與共同輪次、重設兩平台 target 並完整重跑。R1-02 驗證凍結的 S3-E／B5 義務清冊、來源快照、審閱引用與 resolutions，尚未裁決的 BO-P9-14／BO-P9-19 維持阻擋；R3-01 綁定共同候選輪次、archive、target、entry 與歷史 OD-09／合法歷史例外；R4-01 重驗逐出口案例鎖、指定 revision 的 seed 與附件；R7-01 不把私有 hash 或遮罩摘要當成 BO-P9-19 的公開替代驗證；R8-01 以最小 restricted FAIL 列保全已核實失敗；R9-01／R10-01 提供 entries 完整內容只增純函式，並在 PR workflow 逐提交、逐父節點檢查，歷史缺失時 fail closed；R11-01 只接受指定 revision 的靜態 seed 來源與原位元組 SHA。
+  
+  `.github/workflows/tests.yml` 使用既有 `fetch-depth: 0`，在 PR pytest job 內不加路徑過濾地呼叫跨提交檢查；索引曾於任一 commit 改動即逐父節點檢查，並另比對 merge-base 與 PR head。T14 不修改正式 evidence index、T1 schema 或既有 BO 裁決。
+  
+  PR 332 審查修正：索引只增檢查在逐提交、逐父節點與 merge-base/head 比對之外，也對照目前 base_ref 端點，確保 base 後續新增的 entry 仍完整存在於 PR head；缺少時提示先合入 base 或 rebase。workflow guard 移到釘住的 CPython 3.12.3 setup-python 步驟之後。
+  
+  SPEC-GAPS：`legacy_obligations_scope.schema.json` 的 `item_id` 不接受 plan 所允許的 null，測試 fixture 使用合成 ID，本步不改 T1 schema；review `record` 的 schema 目前只固定 FrozenFile，T14 讀取附件中的 `source_hashes` 與 `scope_sha256`，其細部格式仍待規格裁決。T1 `candidate_context` 固定七個身分欄位，未定義原始報告引用；在引用欄位及其驗證方式補齊前，所有 Stage 3 執行 evidence kind（含 reference）均為 `STALE`，`satisfying_entries` 留空，已成立 `FAIL` 仍優先，reference 不改變 stage 完成性分母。若任一 legacy scope source 無法解析、缺機器義務鍵／範圍或 inventory 為空，T14 回 `BLOCKED` 並列 SPEC-GAP；不允許其他可讀來源代替。BO-P9-14 與 BO-P9-19 均維持阻擋，未假設擁有者已裁決。
+  
+  第 1 輪審查修正：所有索引讀取後修改入口共用跨平台鎖；Stage 3 判定重驗 T1 執行 context、seed 與分母治理，拒絕跨輪 reuse，archive 逐檔對照已驗證 bundle；reuse 比對平台、證據 kind、凍結案例與報告範圍。BO-P9-19 影響的必要來源在核定公開替代驗證前一律回 MISSING；legacy gate 先保留正式 FAIL，再驗完整義務清冊與逐平台 resolutions。分母鎖快照改為依內容 hash 不可變保存；Git 歷史測試改走 production guard、正式 CLI 與 workflow 形狀；memory-only fixture 注入固定 revision 來源 bytes。新增紅綠紀錄與回歸案例，未修改正式 evidence index 或 T1／契約檔。
+  
+  第 2 輪審查修正：OD-09 凍結報告仍不重寫，但其 target 與分平台 entry 必須綁定目前共同輪次及 archive；每份 legacy source 都須有非空、可機器核對的義務鍵與範圍，任一來源不可讀即 SPEC-GAP／BLOCKED；T1 尚無原始報告引用契約時，Stage 3 執行 item（含 reference）個別維持 STALE 且不產生 satisfying entry；legacy 正式 FAIL 僅套用目前 target artifact，替換 artifact 後舊 FAIL 保留歷史，同 artifact 換 revision 仍阻擋。
+- 新增 Stage 3 OD-09 凍結結果的唯讀消費端 `tools/stage3/od09_consume.py`（plan 10 Task 15，OD-113 移植驗收）。導出結果前，先以原始 bytes 核對凍結報告：artifact path 與 SHA 必須符合 Stage 0 `S0-OD09-DEFERRED-FROZEN`；再依序核對 acceptance SHA、凍結欄位，以及候選長跑的最早開跑時刻。最後由 P2 `check_frozen_before` 推導結果，不手寫 PASS。
+  
+  P2 `realhw/acceptance/od09_freeze.py` 同步調整如下：
+  
+  - **候選清單**：只保留 Stage 1B 與 2.4。兩個舊 S3 長跑 ID 只保留歷史讀取，不得新登記。
+  - **帳本檢查點**：檢查點涵蓋整本帳本，內容為 SHA-256 加筆數。新增一次性 `init-candidate-ledger`；日常 `register-candidate` 接受檢查點檔，或沿用明確的 SHA／筆數，兩者擇一。帳本追加後會 fsync，再以同目錄的 `O_EXCL` 暫存檔原子更新檢查點。
+  - **共用解析器**：registration 與 consumer 共用同一個唯讀解析器。以下一律拒收：缺檔、截短、替換、錯帳本、錯檢查點、重複 `run_id`、新登記不含時區。舊帳本中無時區的時間，依 P2 舊語意視為 UTC，原始 bytes 不變。
+  - **路徑規則**：帳本、sidecar 鎖、檢查點、暫存檔各用專用後綴，彼此分開。開啟時不跟隨連結，並在取鎖後核對檔案身分；遇到符號連結、硬連結、reparse point，或操作期間被替換，一律拒收。
+  - **合作併發**：取鎖前若檢查點被合法前進，會在上限內重讀；等鎖期間帳本 inode 不得改變，檢查點只能前進。Windows 替換檢查點時若遇到共享衝突，也會在上限內重試；重試用完就回報新檢查點，改走人工復原程序。
+  
+  帳本威脅模型已由編排者依 OD-112 追認，記錄在 plan 10 §0.4 契約 2、模組 docstring，以及 `procedures/od09-deferred-freeze.md`。範圍內要防的是合作呼叫併發、意外損壞、設定錯誤造成的別名，以及崩潰窗口。「有目錄寫入權、主動製造競態的攻擊者」列為已知限制，對應防線是 checkout 外可信 run context 中的檢查點、T14 index 只增，以及 hosted 端重驗。
+  
+  交接給 T6 與 T14B 的事項，已寫入 plan 10 各 Task 的「T15 交接」：run context 要在 checkout 外固定帳本與檢查點；T14B ingest 必須與 T15 使用同一份檢查點，以及同一個 Stage 0 報告 SHA。
+
+### Changed
+- - 強化 issue 227 在途 TCP console 的零 human TX 驗收：確認 actor data lane 已處理 A、B 各段輸入，等待 human TX writer 結算，並以 submit 前暫停涵蓋部分 byte 延後外洩；另標記 BC-20 後僅能注入的重探前置。
+- 承接 PR 290（原作者 weisheng-lin-227），並納入 issue 308：Rust profile 支援 `timeout_recovery_keys` 的 template 預設、target 繼承與覆寫；逾時恢復預設改為只送 `[CTRL_C]`，不再自動送可能讓已登入 shell 登出的 Ctrl-D。`[]` 不送救援鍵，一般 recovery 仍使 deferred human 輸入失效。setup 會在管理目錄中為缺欄位的 prpl template 精確補 `[CTRL_C]`，保留既有值與其他位元組，並在降級時保留新增欄位。POSIX 原子遷移同時保留 system profile 的 access ACL；若無法讀取或複製 ACL，會拒絕替換並保留原檔。
+- - 架構文件改為「架構總覽＋13 個功能頁」：總覽改釘 `12eb9a0e`（main，含 issue 282 停機行收尾），逐條重核 evidence；加上四個行程／函式庫／外部邊界（使用者端、serialwrapd、平台層 sw-pal、外部）；sw-pal 拆成序列埠、RPC transport、console 端點、實例鎖、裝置來源、檔案層／行程掃描六個平台能力節點，Linux｜Windows 差異只寫在這些節點。
+  - 新增 `tools/architecture_overlay.py`（與 custom-skills `architecture-fact-layer/scripts/viewer_overlay.py` 逐位元組相同）為每頁加上滾輪縮放與功能導覽列；`docs/architecture/pages.json` 為頁面清單的單一來源；`toolchain.json` 改為 schema 2，逐頁記錄 facts／IR／原版交付／最終 HTML 雜湊與加工版本。
+  - `tools/architecture_review.py`、`tools/architecture_browser.py` 涵蓋總覽與已整合的功能頁（含滾輪與導覽列驗證；導覽列依加工版本 2 的定位規則判定：工具列帶→頁頂到圖容器上緣的空白帶→一般區塊）；新增 `tools/architecture_integrate.py` 串起功能頁整合；`tools/architecture_feature_check.py` 加入篇幅上限、variant、自畫箭頭、phase 至少兩則訊息等規則。
+- 流程架構圖（`docs/architecture/`）依 Stage 2 的 Rust CLI＋Rust daemon（0.5.0，來源 revision `85a16533`）重繪：26 個元件、40 條方向關係，新增 Session actor、TX Fence、ConsoleHub、serialwrapd 主流程與 sw-pal 平台後端，並以「Linux｜Windows」標出 RPC、序列埠、console、實例鎖與裝置來源的後端差異。Archify 引擎由 `a07fa1d5` 升至 v3.2.0（`208acba8`），Viewer 固定介面改為繁體中文；`tools/architecture_review.py` 重建時關閉 Archify 的連網更新檢查，`tools/architecture_browser.py` 的一屏判定改採 Archify 3.x 的定義（圖下方的節點索引側欄不計入，另直接量主 SVG 是否完整落在第一屏）。
+- 新增 Stage 3 共用測試替身，提供穩定時間、WAL、bundle、A/B manifest、stub CLI、假時鐘／探針與命令記錄 runner。OD-113 增量加入可重現的 Linux tar.gz／Windows zip RC archive，以及隔離假 repo 的 current 與 historical-deferred 接受資料；R4-01 增量以 T1 逐出口完整分母鎖、seed 附件與同一 SHA 建立 manifest 和候選 context。補上各階段案例分母與 A/B 身分、跨平台共用輪次、依 release manifest 只涵蓋 `sw_core/` 的 Python package/delegate tree digest 與 CLI SHA 覆寫；runner 依明定程式分類和值旗標清單產生精確命令鍵，archive 另以兩平台成員、內容及 metadata 測試固定佈局。R4-01 修正 bundle 摘要，使 profiles 以來源目錄樹計算、wheel 無來源時為 `null`，並以實際 bundle 資產檔案重算 skills／supervisor／package／delegate 欄位。
+- OD-09 延後項凍結（擁有者核准 OD-109，核准人 hamanpaul）：`longrun_acceptance.yaml` revision `2026-11-21.1`，`resources`、`min_effective_load`、`comparison_uncertainty` 依 Linux（兩塊 BRCM 板）與 Windows（OPI）各 24 小時 Python 0.4.1 基線以固定公式凍結，無覆寫。兩平台基線判定檔與凍結報告登記於 Stage 0 證據索引（`evidence/stage0/baseline/`、`evidence/stage0/od09/`）；`.project-policy.yml` 的 R-21 放行清單加入基線判定檔路徑。
+- 長跑判定的觀測缺口（observer、快照、daemon pid 空值、Windows 獨占探測）超出 `max_observation_gap_factor × interval` 不超過 `observation_gap_tolerance_s`（1 秒）時視為量測誤差（擁有者 OD-107）；門檻檔 revision 2026-11-20.1。
+- - 契約目錄驗證器的 BC 核准來源改為逐項對照：BC-01～BC-05 仍必須是 OD-04，BC-06 起必須是 OD-111（Python 凍結後的 Rust-only 行為差異）；不在對照表內的來源一律拒絕。
+  - 釘定測試改為 add-only 擴充：五項 BC 的斷言不變，0.5.1 新增的 BC 只能是 `_V051_BC_IDS` 明列者；OD-88 靜態 universe 維持 269，新增 ID 以 `_V051_ADDED_CONTRACT_IDS` 逐項計入。
+- README（中英）與 Windows 安裝指南補上 com0com 選用元件的用途與設定方式：serialwrap 只在 `config.yaml` 設定 `windows.serial_console` 時使用它（Serial console：daemon 開虛擬序列埠對的一端，終端機以 Serial 模式開另一端）；`setup --with-com0com` 只安裝驅動並建立 `COM20`↔`COM21`，不修改設定；安裝後未設定時，這兩個埠會被當成一般序列埠列舉，可用 `windows.exclude_coms` 排除。
+- `crates/sw-core/tests/command_exec.rs` 的測試台順序競態修正（純測試，不改產品碼）：推入 RX 後只等 `wait_for_reader_bytes_for_test`（位元組計數），該函式在 reader「已累計位元組、尚未寫 WAL 並追加進 RX 視窗」時就返回；若測試前提是「這段 RX 必須在下一個邊界（命令 TX、human write 返回、重接）之前已進視窗」，reader 被排程延後時這段 RX 就落在邊界之後，被算進命令輸出。
+  
+  受影響節點與症狀：`bc22_daily_row_087`（`i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts`，nodeid 與同名測試共用同一函式）推入舊 profile prompt 後提交命令，`command.get.stdout` 變成 `root@t:/# R17_HUMAN`（0.5.1 rc.2 共用證據 a1 一次；12-04 h2i 4x3、12-06 r2f2 加壓、12-07 x0-4x 各出現同型紀錄一次）。同檔同型用法依情況表 081／082／083／089 逐一核對，前提都是「RX 先於下一個邊界」（081.01～06：old／new epoch prompt 已結案後才提交命令；082：suffix 先於 agent TX；083.01／089：prompt 在 human write 返回前已追加），一併改成等「位元組計數與視窗結尾都到位」：`i1_r16_reconnect_after_old_human`（081）、`i294_r16_epoch_human_counter_domain_matrix` 的基準 prompt、`i294_r16_unsettled_human_remains_pending_after_reconnect` 的新 epoch prompt、`i294_r17_human_prompt_must_follow_tx_boundary` 的 BEL／ANSI 尾綴（082）、`i294_r18_prompt_received_before_human_os_write_return_is_before_boundary`（083）與 `i294_r19_prime_pending` 的 `PromptBeforeWriteReturn`（089）。
+  
+  修法：改用既有的 `wait_reader_published`（產品狀態，不是實時延遲），並在 087 取基準前斷言沒有在途 raw 發布（`raw_publication_pending_for_test() == 0`，既有測試 API）。斷言、預期值、情況表不變，不新增、改名或移除任何 nodeid，不加實時 sleep。
+  
+  驗證（單份循序、PATH 去掉 /mnt/）：以 reader before-WAL 掛鉤把發布延後 150 ms 的強制交錯，修正前 `bc22_daily_row_087`、`bc22_daily_row_081` 各 0/20 通過（20/20 紅）、修正後各 20/20 通過；綁兩核加 3 個忙迴圈時 `--exact bc22_daily_row_087` 修正前 296/300 通過（4 次紅，訊息與 gate 相同）、修正後 300/300。081 的 helper（`i1_r16_reconnect_after_old_human`）與 082、083、089 在強制延遲下修正前也不紅（150 ms 與 1 s 皆然），無法由強制延遲區分，其修正依情況表的前提判定，非由延遲重現驗證；修正後各 100 次一般與 100 次加壓皆通過。
+
+### Fixed
+- Rust 0.5.1（BC-20）於核准的初次登入／readiness 錯誤後保留有效 UART bridge 並停在 `ATTACHED`，讓 human console 可經 broker 手動處理；agent 命令維持 `SESSION_NOT_READY` 零 TX，只有原 bridge 上的 nonce 與 prompt 重新驗證成功才進入 `READY`。未知失敗、TX／開埠／UART I/O 故障與拔除仍沿既有停止流程。Python 基線維持不變。
+  
+  出貨的 `minicom_router.sh` 現在會在 attach 等待失敗後重新查詢 session，以最新狀態輸出 selector、錯誤與重試診斷，並以非零狀態結束；若 session 已是 `ATTACHED`，仍透過 broker 開啟人工 console。
+  
+  若啟用 `MINICOM_WAIT_READY=1`，attach 等待失敗後會直接以已選 selector 在既有上限內輪詢 READY；短暫缺少 session row 或查詢失敗不會中止輪詢，逾時仍以非零狀態附診斷結束。
+- issue 267（BC-21）：Rust session 對目前 bridge epoch 的非空原始 RX 與已確認 TX 增加零副作用的條件式 `transport_health`。reader 在 WAL／observer 前記錄 RX；RX 靜默滿 60 秒與有效 TX 完成後再滿 10 秒仍無 RX 是兩個獨立條件，兩者齊備才顯示 `stall_suspected`。`CREDENTIALS_UNRESOLVED` 等帳密終態、state、detail 與重探資料保持不變；沒有較高優先分類時，self-test 疑似停流回 `TRANSPORT_STALL`／`check_host_transport`，不送 probe。診斷固定 `corroboration=not_collected`，RX 恢復、bridge 更換或離開監測狀態即清並於重入從新證據累積，不包含 kernel 佐證、通知或自動 USB 復原。
+- Rust 0.5.1 的 console-unlock profile 缺少 secret 時，若目前 shell prompt 已可見，允許透過既有 post-login 與 nonce READY 驗證恢復；無合格 prompt 時維持 `CREDENTIALS_UNRESOLVED` 並保證零 TX，不主動送空行。若設備需 Enter 喚出 prompt，操作者先由 human console 送 Enter，再手動 attach/recover。Python 基線與有 secret 的既有 unlock 順序不變。
+  
+  被動辨識目前 prompt 時，先按原始 RX 行界切分，再清理目前行的 ANSI 與編輯控制字元；backspace/delete 不會跨越已結束的行。
+- Rust 0.5.1（BC-23）為 Windows TCP console 的 raw owner 在 session lease 層補上 lifetime 鏡像，使 `self-test`、reprobe 與 agent interactive 仲裁能看見 TCP human。EOF 僅撤除對應 client lifetime 的鏡像；A 斷線後 B 接手時，不會清除 B 的 raw owner。閒置 human 可被 agent soft preempt；close／expiry 沿既有 `execute_post_close`／`resume_human` 恢復 raw ownership，再由同步路徑依現況建立 mirror。明確的 `session.interactive_close` 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不會立即補回 mirror。self-heal、retained／stash 還原與 `interactive_open` 等既有授權路徑重新授予該 client 時，會以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；`interactive_open` 的普通 human lease 仍是 `Insert`，不帶 `mirror_client_lifetime`。`console_detach`、EOF、stale prune 與 release close-all 在 lifetime 離開 `human.consoles` 時立即清除撤權，不必等待 EOF。撤權只影響 Lease／LeaseIndex 簿記，不改 raw ownership、admission、suspend／resume、deferred input、回放或 raw／line 輸入路由。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease，既有 mirror 簿記由同步路徑撤除；其他 raw 行為維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 與 Python 語意不變。活躍 human 維持 `SESSION_INTERACTIVE_BUSY`。鏡像只記於內部 LeaseIndex，不產生 handoff 的 `AdmissionFlag::Lease`。已有 human lease 時，預設 line mode 的 bare `--source human` `command.submit` 在執行 gate 終結為 `SESSION_INTERACTIVE_BUSY` 且零 UART TX。`file.push`／`file.pull` 保留 agent 執行政策與既有傳輸 gate。Linux native TCP + fake UART/WAL 覆蓋本次接線；Windows 原生與 Tera Term smoke 待另行驗證。
+- 修正 Windows `windows-task` 監管模式下，`daemon stop` 被中途打斷（Ctrl-C、關閉視窗）後排程工作一直停在停用、之後 `daemon start`／`service start` 只回 `UNKNOWN_ERROR`（schtasks「排程工作已被停用」）的問題。stop 停止期間本來就會暫時停用工作、停完才恢復；現在 `service start`（含 `daemon start` 轉送）只有在監管切換 hold（`autostart-hold.json`）與更新／回滾 journal（`install-journal.json`）都不存在時，才先 `schtasks /Change /ENABLE` 再 `/Run`。任一 hold 存在時只執行 `/Run`，維持原 JSON 回應與 exit code，並在 stderr 說明原因及等待 `serialwrap setup` 完成。start 會在安裝交易鎖及 autostart 鎖下序列化，分別最多等待 5 秒與 15 秒。鎖逾時維持 exit code 2 與 `TIMEOUT`（或鎖錯誤傳出的碼），並保留 `message`：安裝鎖回 `phase=install_lock`；autostart 鎖依 rollback.rs 的既有形狀回 `phase=update_autostart_hold`、`reason=autostart_lock_timeout`，兩者都不以 `hint` 取代，也不執行 `/Run`。取得兩把鎖後會重讀 `config.yaml`；若監管模式已不是 `windows-task`，會釋放生命週期鎖並依新模式重新分派原命令一次；`daemon start` 重讀為 `on-demand` 時會繼續走 daemon 啟動流程。涉及 `windows-task` 的 `supervision-mode set` 也會取得安裝交易鎖，逾時可能回 `TIMEOUT`（`phase=install_lock`）。持鎖時 hold 檢查與 schtasks 動作依序執行；setup hold 復原亦使用同一安裝交易鎖，即使 hold 已存在而 `.install.lock` 尚未建立。`service restart` 逾時提示要使用者執行的 `serialwrap service start` 也因此能正常運作（#276）。
+  
+  SC-18 的巢狀 autostart 若等待 `autostart.lock` 期間切成 `windows-task`，`/Run` 成功只代表排程已接受；CLI 最多等待 10 秒，以正式 `health.ping` 回應的 `ok`／`pong` 判定 daemon 就緒，另以 `health.status` 取得 PID 後重送原 RPC。若 status 沒有可用 PID，仍依 ping 結果處理且不虛報 PID；逾時回既有 `DAEMON_NOT_READY` 且不重送。
+  
+  這項 Rust 與 Python 的行為差異登錄為 BC-07（OD-111，Rust-only）。
+- 修正 Rust dynamic／pin session 的自訂 alias 在 daemon 重啟後遺失，以及 `alias assign --by-id` 不會立即生效的問題。by-id alias 優先於 session alias 與自動 alias；有效名稱跨重啟和 pin template 切換保留，`alias list` 顯示有效狀態與衝突。YAML `targets` 行為不變。
+  
+  延伸修正 issue 281 alias 持久化的名稱衝突與即時解析：保留離線 registry claim、避免 alias 遮蔽其他 session 的 COM／session ID、序列化 alias 更新，並讓 `alias.unassign` 立即更新線上 session。`alias.list` schema 同時接受既有 Python 與 Rust 輸出。
+  
+  補強 alias 操作的提交重驗與 selector 唯一性：同名執行期並行設定只有一方成功；dynamic session 對 YAML 原始配置名稱呼叫 `alias.set` 維持基線成功行為，只有原配置的 YAML target 仍是 registry owner 時才適用此例外，並以自動名稱供 dynamic session 使用、標記 `conflict=true`。YAML target 執行期改設的新 alias，或原名稱已由其他 session 接手，仍依 registry owner 衝突回 `INVALID_ARGS`。由另一個 runtime session 持有的名稱也回既有 `INVALID_ARGS`。COM 與 session ID 形狀的 alias 一律拒絕，舊登錄資料在載入時停用；解除名稱若等於原自動名稱不會復活。`alias.unassign` 的 Rust 交錯錯誤也同步登錄既有錯誤碼與 RPC 契約。
+- - 新增 issue 282 停機行收尾所需的待凍結 Fence 狀態與傳輸持有者軟喚醒基礎。
+  - echo-paced 傳輸持有命令列並在 750 ms 內完成行尾或送 `\x15\n` 清除半行；停機對所有 session 共用最多 1250 ms，並從既有 drain 預算扣除耗時。
+  - 停機旗標與待凍結／凍結狀態在同一 fence 臨界區發布，避免持有者落入誤拒窗口而留下半行。
+- Rust 0.5.1（BC-11）在真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零，且 session 自 attach 起無 RX 歷史時，維持 `PROMPT_UNAVAILABLE` 並附上收發方向與可能原因的 detail。取消或 TX 拒絕不附提示；Python 0.4.x 基線與既有 Python golden 不變。零 RX 不足以單獨判定接線、鮑率或 USB 原因。
+- 承接外部 PR 288（原作者 weisheng-lin-227，保留其提交歷史）。Rust daemon 的 `cmd submit` 改為遵守 profile 的 `max_console_line_chars`：命令的 UTF-8 長度超過這個 console 單行上限時，在入列與任何 TX 之前回 `CMD_TOO_LONG`，`limit` 為該 profile 的值（broker 的 16 KB 硬上限仍回 `limit: 16384`）。超限命令不建立紀錄、不入列、不送 UART；檢查順序為 16 KB 硬上限之後、換行檢查之前。計法與 file transfer 相同（完整命令的 UTF-8 bytes，不含結尾換行）；未設此欄位的 profile 行為不變，出貨 template 也沒有預設值。所有 `command.submit` mode 均套用，human console 的整行輸入不套用。
+- - Rust 一般 agent line／background 命令完成與 stdout 共用同一 snapshot；完整 command echo 仍是輸出下界，BusyBox／readline 單一局部折行與狹義重複 echo 相容規則保留。READY evidence 只取 probe 的獨立 nonce 輸出＋相同既知 prompt；probe echo、舊 prompt 與非同步輸出三類拒絕字面不寫入 evidence，後續同字面缺互證前綴時也不提前完成。evidence 清除、被拒或 PS1 改變時，echo 前綴固定為該行真實行首到 echo 起點的完整字面，可跨 TX 延伸到同 epoch、未修剪且行首可證明的前一段，不再剝除舊 evidence 或改取 suffix。完整前綴與 echo 後真實行首 prompt 完全相等才完成並重建 evidence；否則只有既有 evidence 與 tail 完整相等可完成。只作命令輸出的 `Path => ` 不得學成 evidence。
+  - 已找到本命令 echo 時，已知且至少含字母或數字的完整 prompt 可裁掉無換行 stdout 尾端 suffix，精確保留 `printf abc`、`router => `、`router=> ` 與 NUL；純符號 `=> `、`> `、`# ` 只在行首接受，不成為 evidence。沒有 human 訊號的無 echo 命令不要求 evidence，只由 profile regex 從真實最後一行行首完整匹配到 snapshot 尾端；同行 suffix 仍不完成，必要 post-TX RX 修剪時回 `ok:true`、`partial=true`。
+  - evidence 寫回與完成線性化共同驗證 snapshot revision、profile revision、RX watermark／epoch；clear、換 epoch、profile rebind 與接管後舊 evidence 不可復活。跨 TX 前綴遇 human 訊號時走既有 human partial、不互證學習；同一 snapshot 的 `human_in_flight > 0` 或 `tx_submit_pending` 也算在途訊號，在途消失後才由 revision 變動重新評估。前綴所在行首被修剪、或 prompt 與 echo 不在同一行時，不由該前綴恢復；這類與同一行連續 prompt 仍回保守 partial，已列為已知限制。tail candidate 為最後一行完整 profile match、已知 prompt suffix，或 profile 可辨識的純符號短 suffix。無 human 且完全沒有候選時保留 9af187ca timeout／recovery 與救援 TX；有候選但身分不足時回 `PROMPT_TIMEOUT`、`partial=true`、`NONE`、保留輸出、零救援。
+  - 無 human 且無候選的 timeout，只有在 `timeout_recovery_keys` 設定相同時，結算與救援 TX 才與 9af187ca 基線逐位元組相同；預設鍵集合依 BC-09 為 `[CTRL_C]`。
+  - human 交錯且無 echo 時維持既有 pending 線性化與一次性消耗規則；未改 `completion_regex`／producer、passthrough、登入、reboot／recover、檔案傳輸、Python、錯誤碼集合或案例分母。
+  - Human TX guard 不變式違反只在 `test-fakes` build 下 panic；一般產品 build（包含 debug profile）仍只警告一次並使用後備 guard。
+- ### Fixed
+  
+  - 為 issue 294 的測試新增 accepted-snapshot 屏障，確認 evaluator 已辨識本次命令的輸出／prompt，或已接受本次負例 snapshot，再推進 FakeClock；成功案例等命令結算後才跨過期限，避免 RX 到達與 evaluator 完成之間的排程競態。
+  - 修正測試用 snapshot hook 的鎖釋放與重新掛載順序，並記錄 regex waiter 已檢查的 RX 終點，讓 recovery 與 timeout 測試能等待本回合指定輸出。
+- issue 297：Shutdown Phase 1 凍結 Fence 後立即取消在途 self-test、recover、interactive open／send 等待，並在 WorkerStopped 前以 `FLUSHED_BY_SHUTDOWN` 回覆；已送出的 probe、救援鍵或 interactive bytes 不回滾，Fence 凍結後不再新增 TX，不延長停機上限。沿用 Phase 1 清除 interactive lease，忽略晚到完成結果。可重送性改為 conditional：排隊中、未送出的命令可在 READY 後重送；停機時在途的 self-test、recover、interactive open／send 也回此碼，bytes 可能已送出，須先確認副作用，不得只憑此碼自動重送。
+- Rust 0.5.1 對裝置仍在清單中的 DETACHED `ATTACH_FAILED:FileNotFoundError` 沿用既有 reprobe 預算與退避最多自動重試 10 次；其他 attach 錯誤不取得重試資格，耗盡後提示人工 attach／recover。release、shutdown、拔除與 bind 會取消等待中或在途的重試；在途開埠的遲到 handle 先完成關閉，再回覆 release 或提交新 bind。人工 attach 在自動重試開埠在途時可重置預算，但保留該作業身分到終態；關閉屏障拒絕後以重置後的預算恢復可重試狀態。
+- passthrough 靜默升為 READY 時沿用共用 reprobe 重置，避免前一輪已耗盡的自動重試預算阻止後續斷線恢復。
+- issue 306／307（BC-13）：Rust self-test 在前景操作、有效 queue、login／Recover、agent interactive lease、另一個 probe 或進行中 background capture 時被動回 busy／wait，不送 probe、不 suspend human、不更新 `last_probe_at`、不 confirm ready。閒置 probe 取得排他的前景槽，並以完整 TX、TX 外執行標記、零 RC、標記後 prompt 與有效世代確認 READY；標記行終止後仍保留自訂 prompt regex 所需的 CRLF／LF 行界，略過結尾未越過 marker 的早期命中，並支援同 chunk 與分 chunk 回應。Shutdown、Recover 介入及晚到結果依核准生命週期收尾。Python golden 維持不變；自訂 `ready_probe` 須符合 POSIX shell 框架，不相容時失敗關閉。
+- Rust 0.5.1（BC-15，issue 309）將 `command.result_tail` 改為純讀取：命令仍在執行時，即使 RX 靜默超過 `quiet_window_s`，capture 仍維持 active。reader 在同一發布臨界區取得 RX 接收時間與單調接收序號，並寫入對應 WAL 紀錄；actor 以原子接收序號取得終態快照，不等待 reader 的 WAL 寫入。終態前後依接收序號區分；`last_seq` 只使用本 capture 已納入 RX 的 WAL seq，尚未納入 RX 時為 0，不以全域 WAL 序號或終態邊界推進。逾時回填會把 stdout 與其 RX WAL seq 一起快照，避免快照後的 RX 抬高 `last_seq`。`quiet_window_s: 0` 時，序號不大於快照的 RX 收入 capture；序號大於快照的 RX 直接排除，不依接收時間判斷。非零靜默窗口仍依接收時間計算。晚 dispatch 的較早 RX 不會把終態活動時間往回改寫，無人輪詢時 capture 仍會自行收尾；快速完成輸出保留，輪詢不改變收錄內容或完成時機。
+- 未開始送出 secret 前，保留含未決回顯前綴的遮罩 RX read；失配、完整命中或登入結束時依原接收序號與順序發布安全資料及遮罩前綴。reader 停止時依序發布所有已結算資料至 WAL、RX event、RX 視窗、console 與 capture，分別結算 WAL 與 RX 視窗以完整保留已安全釋出的內容，只省略未決前綴並回報 evidence gap；RX event 無法交付時記錄有界缺口並保留未決前綴容量，飽和時記錄溢位警告後繼續其他出口。登入流程開始送出 secret 後，逐 byte 收到的回顯仍即時以遮罩內容記錄。
+- - BC-16 的密碼 echo 與 prompt 先於 writer 回報時，讓符合 profile 的 prompt 進入內部完成判定窗口；一般輸出行仍遮罩，後續行繼續檢查 prompt，regex 接受的尾隨水平空白也保留於內部窗口。密碼與 echo 在外部輸出仍維持遮罩。
+- Windows 本機管理動作統一解析 endpoint；setup 在內建 TCP 埠不可用時自動選用並保存可用埠，且以 singleton lock 區分未回應與未執行的 daemon。daemon 執行期 bind 失敗會提供 Windows 保留埠診斷。更新、回滾與監管模式切換保留設定的 `socket_path`。
+  
+  自動選埠的 config 寫入納入安裝交易，supervisor 查詢、切換或健康檢查失敗時還原原始狀態；若安裝前沒有 `config.yaml`，失敗回復會移除交易新建的檔案。寫回只接受可安全編輯的根 block mapping 或獨立空 `{}`；非空根 flow mapping 會 fail closed 並提示手動設定。首次 bundle 安裝使用原始 YAML 格式保留註解，並對新選埠執行 health check。
+  
+  中斷復原的 journal 綁定交易原本使用的 config 絕對路徑、存在狀態、SHA-256 與 POSIX owner/group/mode；mtime、ctime 不作為授權依據。config 還原後、重新啟動 daemon 前先驗證 journal 記錄的內容、中繼資料與存在狀態；記錄為不存在且實際仍不存在時可繼續，任何不符都保留 journal。daemon 啟動後只驗健康與 endpoint，因此合法寫回 config 不會阻止回滾完成。on-demand daemon 沿用載入環境檔後的有效環境與 config 路徑，不再覆蓋為交易快照。Rust daemon 啟動時若讀寫目標相同且 `socket_path` 已等於啟動 endpoint，也略過 config 重寫，保留原始 YAML 位元組與 metadata。回復既有 config 時使用 SHA-256 驗證的快照，保留原始 POSIX owner/group/mode。config 回復不保留 POSIX ACL 與延伸屬性；若有設定，回復後需重新套用。
+  
+  更新安全檢查仍以 `SESSION_BUSY` 拒絕，但會列出所有忙碌 session、各自的原因與建議處置。bundle 內未列入 manifest 的 `__pycache__/*.pyc` 改列驗證警告；manifest 內檔案的修改或缺少及其他未宣告檔案仍會失敗。bundle Python 呼叫停用 bytecode 寫入。Windows setup、service start 與 daemon start 啟動的 daemon 不繼承呼叫端標準串流。Windows bundle setup/update 依當下的 HKCU User PATH 與登錄型別重新計算排序，把目前安裝 `bin` 排在 PATH 最前及舊 serialwrap 安裝之前；第一次實際調整前只記錄一次原始值與登錄型別於安裝根 `user-path-original.json`，發生調整時 setup 輸出調整及紀錄檔位置，並廣播 `WM_SETTINGCHANGE`。不改 System PATH、不刪除舊 exe。
+  
+  User PATH 不再有版本交易快照或 pending 狀態；每次 setup/update 都從當下值重算，失敗時回報 `user_path_update_failed` 並提示重跑 setup，bundle 安裝保持完成。rollback 不修改 User PATH；需要還原時由使用者依安裝根 `user-path-original.json` 手動恢復原始值與登錄型別。未列入 manifest 的 bytecode 警告只涵蓋直接位於 `__pycache__` 的 `.pyc`，巢狀路徑仍判失敗。
+  
+  User PATH 寫入或廣播失敗時，重試提示只提供可直接貼入 PowerShell 的單引號字面值命令；路徑中的五種 PowerShell 單引號字元（U+0027、U+2018、U+2019、U+201A、U+201B）都以相同字元成對跳脫，並另起一行原樣列出完整安裝路徑，避免特殊字元被 shell 解讀或舊 PATH 遮蔽重試入口。
+- 第 3 輪修正：`absolute_only` 差異一律不建立產品 FAIL；僅沿用 T7B 已核實的 B 側 FAIL 記錄，狀態不足、未知或缺案則記完整性問題並進入 comparator INFRA。歷史 gate 的產品 FAIL 僅取已驗證 candidate 的 engine FAIL 或非 evidence、非 safety 的明確 check FAIL；evidence check 非 PASS 會記具體側別完整性原因，頂層彙總 FAIL 本身不作產品失敗來源。`combine` 先處理產品／安全 FAIL、suite INFRA 與 integrity，再判定完整 gate 的 BLOCKED／證據不足分支。
+  修正 A/B 判定的失敗優先與來源驗證：L1.5 依差異實際引用的來源逐筆核實 `verified`；CLI 差異核對原始觀測 hash，bridge verdict 核對 comparison／manifest 身分與 artifact 身分，非 bridge verdict 核對已映射的原始 L1 結果列。同 case 的其他未核實線索不會遮蔽獨立有效差異。已核實且未豁免的差異保留為產品 FAIL，公開 `collect_product_failures` 供報告消費端取得結構化失敗與正確側別來源；未核實差異仍保留 INFRA 診斷。A FAIL／B PASS 的 verdict 差異依基線規則回報 `BASELINE_INVALID`。L2 與非長跑 L3 在已成立的產品／安全 FAIL 後檢查 suite `INFRA_ERROR`，一般 suite `FAIL` 不推導逐案結果。XFAIL 僅在兩側都有有效且可比較結果時因差異列入 needs_review。L2 的 TestPilot 結果沒有逐案安全欄位，因此安全違規保持空清單，不從 `cases.yaml` 的 `invariants` 覆蓋項推論；歷史 L3 只採用 P2 gate `checks` 中明確的 `group: safety`、`result: FAIL`，並保留兩側來源。歷史 gate 依 P2 `release-gate.v1` 檢查必要欄位及每筆 check 的 `group`、`id`、`result` 列舉，核對 `release_gate_result` 是否符合 P2 對 checks 的彙總；evidence check 僅接受 PASS，另接受 baseline 模式 P2 定義的不適用值。先驗證 A `baseline`／B `candidate` mode，再收集對應側的失敗。L2 產品失敗 `source_ref` 指向相對側 `report_dir` 的 TestPilot／realhw `report.json#/results/<index>`，額外 evidence 引用另列於 `evidence_refs`。L3 一般逐案比較仍走 required case 與 sentinel 規則，不讀取長跑 gate；`case_changes` 展開所有 scope（包括 rust_only）。
+- 第 3 輪補正 CLI 來源契約：非 bridge 的 argv、rc、stdout 比較值與 source_ref 一律取自 hash 已核實的 `source/cli-observations.ndjson` 第 i 列；`runner-observation.json` 的 `cli_observations` 僅供一致性核對，不一致時記完整性問題而不改比較資料。`call_count` 的 `verified` 要求 A、B 兩側整份觀測集合 hash 正確、每列可解析且無截斷；任一側受損或 A/B CLI SHA 不同時，CLI 類差異均不得核實。
+  修正 L1.5 A/B 報告差分的身分、來源與 FAIL 歸屬：Python daemon 驗 package tree，Rust daemon 驗 executable SHA；非 bridge 的身分只有在原始 release manifest 存在、列於 `source_files`、位元組雜湊已核實且適用 artifact 欄位一致時才成立。Rust L1 依 Cargo 收集器的頂層 `runner`／`finished` 與 `_provenance()` 實際欄位驗證；pytest L1 fixture 對齊資源報告收集器。逐筆保留已映射的原始 FAIL，並獨立掃描 envelope verdict 與原始／envelope invariant FAIL；識別欄位無效或來源未核實時仍以原始索引留在 `unverified_failures`。CLI artifact 自身身分與 A/B CLI SHA 配對分開記錄；配對不符令 B 側 integrity 失敗，但不降級已核實的 B 產品 FAIL 或安全違規。比較每次呼叫的 logical argv，保留未列明的參數，只移除 CLI 執行檔與 `--endpoint`、`--socket`、`--bench` 及其值，並替換 instance root；命令差異以新增的 `kind: "argv"` 記錄，呼叫數差異逐筆以新增的 `kind: "call_count"` 記錄，兩者均含來源引用。每筆差異另有 `verified`，只依該差異實際引用的來源與身分判定（各 kind 的條件見下段）；同 case 的其他未核實線索不會單獨降級獨立來源；`call_count` 須 A、B 兩側整份觀測集合都已核實，缺少的一側只是 `source_refs` 為 null。缺少來源、完成狀態或必要觀測會令 integrity 失敗，但退出碼不單獨推導產品 FAIL。A 側一般 FAIL 列入 `baseline_failures`；B 側只有當側身分、來源及 required case 對應已核實的 FAIL 才列入 `product_failures`。T7B 保留差異與 `registered_change`，T7 依 `absolute_only` 處理，B 側 FAIL 保留。`foreign_holders` 子樹不套用通用 volatile 欄位刪除或 instance-root 替換；B11 自身 PID 快照仍是候選規則，待擁有者追認。
+  
+  第 3 輪審查補強未核實 FAIL 的 fail-closed 行為：每筆 `unverified_failures` 都會在該側新增對應 `integrity_problems`，令 `integrity=false` 與 `ok=false`；非 bridge envelope 的 FAIL 只有在原始 failed 結果映射到本 case 時才由原始證據佐證，否則保留 envelope 自身來源。Bridge 與三種 runner 的 CLI observation 都拒絕空 argv、只有執行檔或只有實例路由選項，並以缺少必要 argv observation 診斷。logical argv 現依 Python root parser 與 Rust root spec 的語法，只在子命令前移除 `--socket`、`--endpoint`、`--bench` 及其值，支援分離值和 `--flag=value`；`--` 後與子命令層級 token 全部保留。`--socket`／`--endpoint` 由 CLI resolver 選定 daemon endpoint，`--bench` 經已儲存 bench 解析 endpoint，因此三者屬實例路由參數；其他 root 選項及所有子命令參數保留。差異 `verified` 改依實際來源逐筆核實：`value`、`rc`、`argv`、`call_count` 檢查 CLI 原始觀測檔 hash 與兩側 run／case 身分；bridge `verdict` 檢查 comparison／manifest 的 case／run 身分與 artifact 身分，若 manifest 有 comparison hash 宣告則一併核對；非 bridge `verdict` 指向已映射且已核實的 `l1-results.json` 結果列。同 case 的其他未核實線索不會單獨降級獨立來源。測試新增兩側來源矛盾反例與同一 case 映射 passed／failed 的混合結果覆蓋。
+- `test_login_with_delay_and_noise` 的 Python 基線輪改為只觀察（擁有者裁決 2026-11-21）：Python 0.4.x 在每 50 ms 一行雜訊下會回 `*_PROMPT_TIMEOUT` 並自動重探，可能到期限仍未收斂，結果取決於主機排程；現在未收斂時發出警告而不判失敗，但整段期間出現的錯誤碼必須全部屬於登入逾時類，其他錯誤照樣失敗。Rust 輪維持必須 READY。
+- OD-09 相關測試不再假設 `realhw/acceptance/longrun_acceptance.yaml` 的延後項仍是 `deferred`，門檻檔凍結前後都通過：`od09_env` 與 `LongrunFixture` 改由真門檻檔衍生尚未凍結的內容（`tests/fakes_od09.py` 的 `deferred_acceptance`，衍生結果以 schema 驗證）；`test_acceptance_file_schema` 與 `test_stage0_index_od09_item_ids` 改為斷言凍結前後兩種合法狀態各自的不變量。
+- 修正 hosted CI 的 Python 相依、跨平台測試 fixture 與 Windows 路徑處理；將依賴 Bash／POSIX 的測項標為 `posix_only`，並保留 Rust 專屬測項在 Rust 輪執行。
+- PR #278 十輪 hosted CI 審查的一批修正（只動 workflow 與測試，不動產品碼）：`rust.yml`／`tests.yml` 的後續步驟改為 `if: !cancelled()`、Linux `cargo test` 加 `--no-fail-fast`，前面步驟失敗時仍跑完第二遍 pytest、L1 鎖檢查與 Stage 2 黑箱（job 結論仍為失敗）；`test_login_with_delay_and_noise` 失敗時印出 session 狀態變化序列；`test_cmd_judge_reloads_parity_like_assemble` 固定日期（原自 2027-04-08 起必紅）；`test_stop_during_push_flushes_wal` 記錄 issue #282 的可觀察量並限制重啟後至多多執行一個 chunk 命令；結構檢查改以 AST／Dockerfile 指令序判定，不再釘字面次數與行序；sw-daemon 測試 rig 的共用等待上限改回 10 秒，只有 reboot recovery 那一處保留 60 秒。
+- L1.5 Docker smoke 以逐行 BuildKit 輸出保留建置診斷；逾時時附上輸出尾端，並延長 hosted runner 的 smoke 等待上限。
+- rust-linux 黑箱契約步驟改用 Stage 2 Rust CLI 與 daemon；Stage 1A 保留專用 CLI 委派回歸，避免以 Rust label 搭配 Python daemon 執行 Stage 2 測項。
+- 放寬 hosted runner 上三項測試的外層等待上限，保留 Python 登入終態、Rust ServiceRig 狀態與 Windows 鎖路徑互斥的原判定。
+- CI 的 Stage 2 黑箱步驟以 `tmp_path_retention_policy=failed` 讓通過的測試即時清掉暫存，避免 tmpfs（8G）被各測試複製的 bundle 塞滿；p7 golden 新鮮度測試改為 `posix_only`（重現的是 Linux Python 基線，Windows 的 Python 走不同平台分支）。
+- PR #278 第六輪 hosted CI：systemd 黑箱等待 READY 的觀察上限 20 s → 60 s；bridge writer 停滯測試依比例放大時間（50 ms／500 ms）避開 Windows 計時粒度；p7 golden 新鮮度測試在安裝 google-re2 的測試輪略過（擷取以無 re2 為前置，由無 re2 輪覆蓋）。
+- `test_stop_during_push_flushes_wal` 的 no_auto_resend 判準改以 DUT 端位元組位移檢查「重啟後才收到的 bytes 不含 chunk 命令」，取代完整行數比對；停機時寫到一半的 chunk 行被新 daemon 的換行補成完整行，不再被誤算為重送（判準仍在 DUT 端，真的重送仍會失敗）。
+- PR #278 第八輪：rust.yml 結構檢查改驗 systemd 停機黑箱的三個 RX 靜定同步點與位移判定；`windows_pid_alive_never_terminates_target` 的 `cmd /c pause` 子行程改持有 stdin 管線，hosted runner 的 EOF stdin 不再讓它提前結束。
+- `od09_freeze.propose()` 新增可注入的 `generated_at`（預設仍為現在 UTC）；od09 凍結測試改以固定時點產生提案，不再於 2026-11-20T09:00Z 之後因「now 早於 proposal.generated_at」全數失敗。
+- Hosted Docker 驗證映像改用 HTTPS 連線至 Ubuntu archive；P7 auth golden fixture 同時設定 `HOME` 與 `USERPROFILE`，讓兩平台以相同合成家目錄解析 `~`，維持 Linux golden 不變。
+- P7 golden 擷取將 profile 與暫存路徑正規化為相同的 `/` 格式，並以 `ntpath` 窮舉模擬 19 組情境；保留 Linux golden，不變更凍結鎖。
+- 長跑 observer 在 Windows 獨占探測提早喚醒時，不再多取一筆樣本並跳過下一筆排定取樣；修正每 300 秒出現約 19.5 秒觀測缺口、僅比 gate 門檻少 0.5 秒的問題。
+- `sw-pal` 的 `handler_spawner` 測試在 GitHub hosted Windows runner 上不再互相干擾：同檔測試依序執行，避免平行測試以 std `Command` 起的子行程繼承探針 handle 而誤判 LEAKED；期限溢位測試的子行程延長存活、偵測窗口放寬，斷言不變。
+- 修正停止 daemon 時進行中的 `file.push`／`file.pull` 偶發回 framing `EXCEPTION`（`session actor stopped`）而非 OD-62 中止碼：drain 收尾的 `WorkerStopped` 先於傳輸 op 的 `OpFinished` 被 session actor 處理時，actor 隨即結束並丟棄傳輸的回覆通道。現在停機已排空但傳輸回覆仍待 OpRunner 結果時，actor 等該結果回覆後才結束，回應維持 `COMMAND_ABORTED_IN_FLIGHT`（已寫出 ≥1 byte，附 `chunks_sent`／`chunks_total`）或 `FLUSHED_BY_RECOVERY`；停止序順序、期限與其他命令不變。
+- dev profile 將 `sha2` 以 `opt-level = 3` 編譯（`[profile.dev.package.sha2]`），消除黑箱更新測試（`test_cli_mgmt_update.py`、`test_cli_mgmt_l15.py` 共 6 支）在 hosted CI 成批逾時。根因是 `mkbundle.sh --dev` 的 debug bundle 約 230 MiB，`setup` 在預檢（`safety_check`）前要對來源與 staging 各驗一次、共約 850 MiB 的 SHA-256，而未最佳化的 sha2 只有約 60 MiB/s（軟體後端約 30 MiB/s）：本機到 `handoff_stop:replied` 掛鉤即需 12.7～15.9 s，2 核加負載時 20.2～22.9 s，超過測試的 20 s 等待上限。最佳化後同一段為 1.1～1.2 s（2 核加負載 1.7～2.1 s）。只影響 dev／test profile；release profile 設定與正式候選執行檔位元組不變，測試判準與等待上限未改。
+- `wp73_rpc_reboot_clears_rx_for_console_unlock_service_rig` 等待 recovery 時每圈改推 10 ms 假時間（原為 200 ms）：原本的節奏會在較慢的 CI runner 上把 `ensure_console_unlocked` 的 2 秒假時間預算耗盡，使每次解鎖嘗試都在送出密鑰前逾時，session 落在 ATTACHED 而測試等到上限。等待上限由 60 秒改回 10 秒，逾時或落入終態時印出 session 狀態與 TX。只改測試，產品行為不變。
+- 將長跑 observer 樣本測試改為完成六筆樣本後停止，以虛擬時鐘取代固定真實時間窗；同時保留至少四筆樣本須在原 0.3 秒窗口內完成的頻率判準與原有紀錄形狀斷言。
+  
+  另將 UART writer 停滯測試的期限與每步等待等比例放大，並驗證總排空時間確實超過停滯期限；L1.5 update 測試改以 rig 私有 by-id 目錄的 inotify 事件確認連結移除與復原後各有一次新掃描，仍保留 3 秒窗口及零 TX 判準。console overflow 測試先持有兩個 console PTY，再以 h1 的明確 client_id detach，固定 line-buffered 測試前提。
+  
+  依擁有者 OD-115，DF-23 黑箱測試改為只在 Rust 執行，並記錄 Python 0.4.x 的時序相依終態與偶發一次自動重試。
+  P7 coverage 在 Python A 輪的 rust-only 節點已由 selector 精確 deselect 時，仍要求 A JUnit 可解析；缺檔或 XML 損壞會回報明確的證據缺失 GAP，不再讓診斷程式中止。
+  
+  補強 update 黑箱證據：僅掛入拋棄式 daemon 的 `opendir/closedir` trace，記錄 `opendir` 入口時間、PID、watcher TID、同一目錄 handle 與 link 狀態；掃描必須在 bridge 控制呼叫完成後開始。排空窗口使用啟動 CLI 子行程前的 monotonic 下界，並在 pause marker 後加入 150 ms observer 延遲驗證截止時間不被推後。舊版與新版 bundle 以各自版本輸入建置，rig 核對 manifest、版本與實際 executable。
+  
+  console overflow 測試持續保留 16390-byte payload、2 秒零 RX 與 warning 斷言；ownership 異常先記錄，待 DUT TX、WAL、stderr 與 attach/detach 回應都擷取後才判 FAIL，並以受控 ownership 交錯鎖定診斷完整性。hosted Windows bridge 測試容忍狀態檔原子替換瞬間的 `PermissionError` 後重試同一等待上限。
+  
+  ci-thin 雙版本更新驗收從同一乾淨 HEAD 建舊版與目前版 bundle；舊版由 HEAD 封存到指定 CARGO_TARGET_DIR 的隔離來源快照，只改快照內的 `VERSION`，不改寫目前 worktree 或其 Git 中繼資料。每次切換來源建置前僅清除共用 target 中的 `sw-proto`，避免沿用另一版來源內嵌的版本。準備器核對 CLI、manifest 與實際 daemon RPC 版本，並將 bundle 與 cargo artifacts 放在指定的 CARGO_TARGET_DIR 範圍內。
+  
+  黑箱沙箱入口先用相同 pytest 參數收集選取結果，只在被選 item 的 fixture closure 含 `update_bundles` 時預建雙版本 bundle；單檔、目錄與 nodeid 選取一致，marker 與 `--deselect` 完整排除後不建置。使用者自己的 collect-only 與收集失敗直接交回 pytest，不觸發預建。測試結束後預設回收自動建立的 bundle pair，並保留小型來源與 manifest 雜湊報告；只有 SW_G5_KEEP_BUNDLE_PAIR=1 才保留完整 pair。
+  
+  預收集與正式測試統一從 repo 根目錄解析 selector，並把 JUnit、resource report、coverage 與 pytest 輸出重導向到一次性探針目錄；預建失敗或正式 pytest 未啟動時，呼叫者的驗收檔不會被預收集覆寫。
+  
+  預收集外掛在 pytest-cov 初始化 controller 前改寫覆蓋報告參數，並隔離 pytest 設定檔中的 `log_file`；即使建置器隨後失敗，原有 XML 報告與日誌仍保持不變。
+  
+  sticky retarget 取消測試以既有 close／open hook 固定 actor 的取消事件順序：兩個窗口都先精確確認 `RECOVERING`，再放行 open worker，並在作業與 actor 完成後重新讀取公開的 `DETACHED` 終態；避免以發布前快照取代終態，同時保留取消後新路徑零開埠斷言。
+- console attach 的 PTY handoff 與 timeout 現在以單一 token 狀態同步。timeout 勝出時關閉暫存 PTY，並撤回遲到的 console／lease；handoff 勝出時，即使 RPC 等待期限已到，呼叫端仍收到成功回覆。
+- Rust BC-22 完成判定、stdout 裁切與 prompt evidence 學習全面分離，涵蓋日常使用情境與行首來源防線（issue 294）：
+  
+  - **靜置觀察期（0.5.1 產品不啟用，值為 0；機制保留給 0.5.2，見 `v051-rc2-line-quiet-off.md`）**：啟用靜置時，一般 profile-prompt agent `line` 命令的 prompt 只是候選，須在命令 TX 送完或最後一次非空 raw RX／資料發布（取較晚者）之後再靜置 Q 才完成；Q 為 `50 ms + 64 個字元時間`（`Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)`，飽和運算），依各連線世代 session 的 UART profile 計算一次，8N1 於 115200／38400／9600 為 55,555,555／66,666,666／116,666,666 ns。`background`、`completion_regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不等待。50 ms 與 64 是擁有者同意試行的常數，不提供 profile／CLI／RPC／環境變數設定。
+  - **期限與中間候選**：命令期限與 Q 同時到達算期限到，期限當下只分類與擷取 partial；未滿 Q 但已有合格候選時回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵、session 維持 `READY`，沒有候選仍走原 recovery；較短的 silence cutoff 不得提前結束觀察。無 human 訊號時，prompt 之後只有完整行的中間候選可在滿 Q 後以 `done`／`partial=true` 完成：已知字面只移除字面、後續行保留；只有 regex 時保留候選行與其後內容；不學 evidence。
+  - **採用前重驗**：line 命令採用前在同一臨界區重驗 RX 活動世代、視窗 revision、epoch、profile、human、raw 發布在途狀態、期限與這筆命令是否已中止；已讀到但尚未發布的 raw RX 不以舊快照採用，發布後依發布時間重新起算靜置；prompt evidence 只在判定通過重驗、實際採用時寫入，失效判定不學 evidence。命令已被 `command.cancel`、detach、release 或 stop 中止後，舊等待者越過 Q 或期限不再寫決策記號、不學 evidence、不改命令紀錄（沿用 TX fence 的授權失效訊號 `active_epoch` 失效與 op 已撤銷，等待者照原時機結束，前景槽釋放時機不變）；單純的停機凍結（停止序 `begin_shutdown` 只凍結 fence、不終止前景命令）不算中止，凍結之後、排空之前正常完成的命令照常寫決策記號（採用者並學 evidence，期限出口不學，與未中止相同）。human 輸入、detach、release、stop、list、cancel 在靜置等待期間不被阻塞（經真 Service／RPC 驗證），啟用靜置時（0.5.1 產品不啟用，測試以 override 注入公式值），Q 在重新 attach 換 profile 後依新鮑率重算、檔案傳輸在該 Q 下不等 Q 亦經真 Service／RPC 驗證。
+  - **已知限制**：`cat` 等輸出中途出現 prompt 樣式內容時仍可能提早 `done`（0.5.1 不啟用靜置，與 0.4.x、rc.1 相同）（`partial` 視候選種類；TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 `true`），以 decision META 與 raw log 查證；現有 profile 的整數 `stop_bits` 無法表示 1.5 stop bits（YAML 載入時截斷，Q 用整數值計算，只見於 5 data bits 的少見設定）；Q 的常數僅依據一台 Windows 主機高負載下約 17.6 分鐘連續輸出（CP210x 於 115200、CH340 於 38400），CH340 於 115200、FTDI 與 Linux／WSL usbip 未量測，Windows 原生 COM 與實體 UART 時序待驗證。
+  
+  - **完成與尾行裁切**：無 human、無 raw 半行時，優先以既有完整字面 evidence（echo 與無 echo 路徑皆支援同行 suffix 精確裁切，保留 NUL 與 prpl／Speedport prefix）或同 epoch 真實行首之完整 echo 前綴互證完成，其次為純符號短 prompt，最後採尾行非空 regex 啟發式（只觀測尚未換行的最後一行，zero-width 空匹配不為候選，須以 `[#$>%][ \t]*` 結尾且不以文字箭頭 `=>` 結尾，純 `=>` 加水平空白且完整覆蓋者除外）。行首匹配裁去尾行；非行首匹配（含只匹配結尾符號的 regex）仍可完成，保留整個尾行並設 `partial=true`。
+  - **echo 剝除與 TX 邊界 echo 假設**：分開「已證明真實行首來源的 echo 剝除」與「TX 邊界 echo 假設」（須同時滿足完整命令緊接換行、原始起點等於本命令 TX `from` 且不以清理後 index 0 代替、post-TX RX 未遺失、起點與命令窗口均無 human 訊號含跨 `clear()` 保留之 raw 半行）；兩者同時成立時只剝除一次，不重複剝除唯一一行恰等於命令的輸出。假設於成功與逾時 stdout 出口一致套用，但僅作 stdout 剝除，不建立行首證據、不學 evidence、不影響候選分類與 recovery 分流。**已知限制**：不回顯裝置輸出第一行恰等於命令，或 TX 後非同步資料恰等於命令時會被誤剝（與 Python 0.4.x 及先前 Rust 行為相同，須以 raw WAL 查證）。
+  - **兩種修剪與未證明內容**：僅遺失 TX 前前綴行首（`window_start <= from`）不可學習，但符合 TX 邊界假設者可剝除且不單獨設 `partial=true`；post-TX RX 遺失（`from < window_start`）則假設不成立、保留內容並設 `partial=true`。stdout 開頭保留未證明命令樣式內容（清理後才落於 index 0、clear／修剪後未證明帶前綴行、多次或混合折行、首行為命令真前綴的打斷 echo）時一律 `partial=true`。
+  - **prompt evidence 來源**：僅接受同 epoch READY probe 獨立 nonce 後重現之完整 prompt，或真實行首可證明、位於最近一次 evidence 重設後且 regex 從頭完整匹配（`matched.start == 0 && matched.end == literal.len()`）的完整 echo 前綴互證；符號 regex、`clear()`／修剪窗頭與截取 suffix 不得建立 evidence。
+  - **human 否決與過期逾時救援分流**：human 否決完成時只以已知完整 prompt 字面界定 stdout，否則保留未修剪全文。期限出口除既有 human／`Uncertain` 零救援外，因 epoch／profile 變更而過期無法提交時，依當下生效的 profile regex 重新檢查（不套用 TX 邊界假設）：仍有已證明行首之完整命令 echo 與其後 prompt 候選時回 `CompletionUncertain`（保留尾行、零救援），否則維持既有救援鍵流程。
+  - **raw log 完成判定記號（`command_prompt_decision` WAL META）**：一般 agent `line`／`background` 命令經 `echo_evaluator` 線性化採納完成快照後、離開 gate 與 RX 鎖且結果發布前，以空 payload 寫入一次 `command_prompt_decision` META；具產品 Q 的 `line` 命令另記實際 `quiet_required_ns`、活動 anchor、decision monotonic 時刻、活動世代、尾端／中間候選位置及 `completed`／`deadline` 結算點，期限優先採納未滿 Q 候選時保留 `quiet_not_reached` 原因（catalog revision 11）。META 既有 `method`（`exact_literal`／`mutual_echo`／`regex_tail`）、`heuristic`、`boundary_proven`、`reasons`、epoch／revision、snapshot 與候選／裁切座標、WAL 查證範圍及 `partial` 不含 prompt、stdout、命令或秘密；寫出前於產品層與 `WalWriter::append` 檢查跨欄位與規則一致性，違規時透過既有 WAL 健康／loss 機制回報。stale 提案、無候選路徑與已中止的命令不寫決策記號，晚到 RX 不回填已提交 snapshot；期限分類記號的 `decision_kind=deadline` 不改 `command.get` 的 error／partial 結果，也不更動 mirror 或 Python 基線。
+  
+  - 更新中英操作文件及完成規則、WAL 查證與限制；新增實機回歸案例 `f1-prompt-cwd-change-completes`，實體 UART 驗證待擁有者安排。
+  - 修正實機回歸案例對原 cwd 的還原：保留目錄名稱尾端的空白與 tab，並精確驗證還原結果。
+  - 登錄實機回歸案例 `f1-prompt-cwd-change-completes` 至驗收案例清單（`necessity: conditional`、不入切片分母、BLOCKED-OWNER）；cases revision 前進至 2026-12-06.1，Slice 2.1～2.4 以 OD-76 追加 revision advance，分母維持 48／93／154／187。
+- console 斷線或 detach 時，保留已接受且排在 human TX lane backlog 的輸入（包含已轉成 Replay 的項目）；在途工作結算後依序送出，再移除 client。若 session 在送出前失效，依 writer 的提交結果記錄未送出的輸入，寫 WARNING 與 WAL 拒絕原因，避免將已送出的輸入誤記為拒絕。
+  - BC-16 手動密碼回顯窗口改用注入的單調 Clock；五秒只作讀空結算門檻，非空 RX 持續遮罩，主 reader 與零期限 drain 共用判準，持續資料沒有強制放行上限。
+- 0.5.1 關閉 line 命令的靜置觀察期（擁有者決定，2026-12-08），並保留公式與機制給 0.5.2：
+  
+  - **使用者可見的變化**：一般 agent `line` 命令符合完成規則的 prompt 在該次判定即完成，不再另等 Q（115200 約 55.6 ms）。console 持續印 log、間隔短於 Q 時，命令不再等滿期限而回 `PROMPT_TIMEOUT`＋partial；`tests/test_multiagent_e2e.py`（假板子每 50 ms 印一行，5 agent × 3 輪）在 rc.2 候選決定性失敗，關閉後 rc.1 水準的 0.6 秒內通過。
+  - **與 rc.1／0.4.x 同類的已知限制**：命令輸出中途出現符合 prompt 的內容時，可能提早完成，後續輸出不回填。rc.2 起有中間候選，範圍略大於 rc.1：prompt 樣式行之後全是完整行時，即使該行不是尾行也會以 `done`、`partial=true` 完成。
+  - **不變的規則**：已知字面與 evidence、symbol／regex heuristic、文字箭頭 `=>` 結尾不算 prompt、human 保護、中間候選、期限優先與 recovery 全部維持。
+  - **decision META**：不啟用靜置時 `line` 命令的 `command_prompt_decision` 不帶 `observation_mode`、`quiet_required_ns` 等七個靜置觀測欄位（17 欄）；以中間候選完成的命令不寫 `command_prompt_decision`。
+  - **實作**：`OpRunner::spawn` 的 line 靜置值改取 `line_quiet::product_quiet_ns_for_uart`（常數 `PRODUCT_LINE_QUIET_NS_0_5_1`＝0，所有鮑率）；`quiet_ns`／`quiet_ns_for_uart` 公式、等待機制與測試 override 保留。測試台改以 override 明確注入公式值（`ActorRig::formula_line_quiet*`、`ServiceRig::build_formula_line_quiet*`），既有 Q 機制測試的 nodeid 不變；新增 `bc22_q_off_product_noisy_console_completes_without_q`、`bc22_q_off_product_plain_command_completes_at_prompt_batch`（產品 rig；前者在 prompt 前後 console 都持續每 10 ms 印 log，總長超過一個公式 Q）與 `line_quiet::tests::bc22_product_line_quiet_is_off_in_0_5_1` 證明產品值為 0。
+  - 更新 `docs/command-completion.md`、README 中英段、`docs/rust-refactor/stage2-release-install.md` 與 `docs/rust-refactor/reviews/r2f2d6-case-map.md` 的靜置觀察期敘述。
+- READY 階段的 `session recover` 完成前暫停佇列派送；Recover 成功時先以 `FLUSHED_BY_RECOVERY` 結束所有已受理的排隊命令，避免競態送出 q0。若 Recover 失敗且 file.push 已先結束，傳輸期間已排隊的命令仍以 `SESSION_BUSY`、零 TX 結算，傳輸結束後才提交的命令則恢復派送。
+- 0.5.1 rc.2 修正批次的測試、L1 鎖檔登記、fixture 與環境修正。
+  
+  `contracts/state_file.schema.json` 的 session alias 列改為接受選填的 `source`（automatic／session／yaml，以 Rust 實作寫出的值為準），BC-18 補記 YAML target 列也會記 `source:"yaml"`、alias 行為不變、Python 0.4.x 讀到保留不動。孤立 surrogate 的 fail-closed 黑箱測試改依 BC-18 計算錯誤位置：Python 參考位置加上受測 artifact 在 aliases 區段插入的 `source` 欄位元組數；rc 1、Traceback 首行、原檔不動與不產生 `.corrupt` 的斷言不變。
+  
+  L1.5 情境 `l15-dut-reboot-port-alive`：重開機輸出補上產品認得的 boot banner（`U-Boot`／`Hit any key to stop autoboot`），在重開機期間的命令送出後才出現；原 fixture 只有 `boot done`，daemon 認不出重開機，重開機前未換行的 human 輸入會在重開後送上 wire。`no_stale_context_replay` 改在兩筆命令都到終態之後才判定，判定窗口從 DUT 重開那一刻起算；重開機期間送出的命令明確斷言以 `AUTOBOOT_QUIET` 結束且零 TX（Python 與 Rust 相同）；等待命令終態的上限放寬為 30 秒（命令 timeout 10 秒加 banner 延遲 3 秒再加餘裕）。
+  
+  `crates/sw-cli/tests/mgmt_update.rs` 的 journal recovery 測試改以同行程的 `set_mode`（chmod(2)）變更隔離 config 的權限位，不再 fork `chmod` 子行程。子行程在 exec 前持有測試行程所有 fd 的複本，會讓並行測試剛釋放的 `.install.lock` flock 延後放開，`rollback_twice_rolls_forward` 因而偶發 install_lock TIMEOUT。
+  
+  `tests/test_rust_win_scripts.py` 的 Windows 執行檔路徑改依 `CARGO_TARGET_DIR`（未設時為 `<repo>/target`），與 `scripts/rust/win-test.sh` 一致；gate 把 target 指到 worktree 外時不再找不到剛建好的執行檔，也不會誤用 worktree 內殘留的舊執行檔而假綠。
+  
+  L1 鎖檔更正（2026-12-02 編排者裁決，例外於 add-only）：`test_line_overflow_owner_change_keeps_full_diagnostics` 補登 `p7_gate:contract-blackbox-slice22-b` 與 `s22_gate:blackbox_rust`（linux）。
+  
+  SC-30 比照 OD-115：`p7_gate:contract-blackbox-p7-a` 的 selector、`scripts/rust/run_p7_ab.sh` 的 `P7_A_TESTS` 與 `tests/test_p7_gate_collection.py` 一起精確 `--deselect` `test_rust_quiet_mid_login_aborts_sc30`，Python A 輪 collect-only 不再多出這個 rust_only 節點；`tests/acceptance/regen_lock.py` 只放行這一個精確的 selector 遷移（不移除任何 nodeid）。
+  
+  p289 的 3 個 rust_only `test_doctor_profile_template_fields_*` 移出 Python 的 `p7_gate:python3-m-pytest-q-tests` 與 `s21_gate:pytest_full`（Python 輪必定 skip），CI 的 `regen_lock --check --base` 逐名核准這 6 筆移除。
+  
+  i294 登記的 18 個 lib 單元測試 nodeid 少了 `sw_core::`／`sw_proto::` 段，在 `p7_gate:cargo-test-workspace`、`s21_core`、`s22_gate:cargo_workspace`（linux）改為 cargo 測試清單中的真實 nodeid；CI 的 `regen_lock --check --base` 逐名核准舊名移除。
+  
+  上述 3 個 rust_only doctor 測試改由新的 `p7_gate:rust-only-doctor-profile-template-fields`（linux）承擔：`scripts/rust/p7_gate.sh` 新增「Rust-only doctor profile template fields」列，以 Rust CLI／daemon 執行 `-m rust_only tests/contract_blackbox/test_cli_mgmt_doctor.py -k test_doctor_profile_template_fields`，`p7_gate_report.py` 列為必要列。
+  
+  `contracts/state_file.schema.json` 再依「契約跟著實作改」補上 Rust 0.5.1（BC-18／i281）實際寫出的其餘 alias 列欄位：session 列的 `device_by_id`、兩種列的 `active:false`、`conflicting_session_ids`、`conflicting_device_by_ids`，以及 by-id 列的 `source:"by_id"`；這些欄位 0.5.0 都還沒有。新增 Rust 測試以 alias set／assign、by-id alias、衝突與舊列停用的情境產生 state.json，逐欄確認有寫出並以 schema 驗證。
+- 0.5.1 rc.2 修正 Windows 原生 L1 的測試可攜性（不改產品碼）：`cargo_l1_results.py` 只採計 libtest `failures:` 段之前的結果行，父行程 panic 訊息內嵌的子行程輸出不再造成重複 nodeid。
+  
+  `ServiceRig` 新增 `RigPathStyle`：預設仍為 POSIX；把真實暫存路徑寫進 YAML 的 issue 311／312 測試改用 `Native`，在 Windows 依 `ntpath` 解析 `C:\…` 的 agent log 目錄，不再被接到 `/fake/profiles` 之後。
+  
+  issue 311／312 視窗回歸測試在 Windows 原生的第二層修正：agent log 預期內容改依 Python 文字模式（Windows `\r\n`）比對；事件規則完成的同步點另等 counter 寫回，避免下一筆 match 遇到同規則仍 busy 而被丟棄；over-1024 逐 byte echo 驗證依擁有者 2026-12-02 裁決改為結尾比對：逐 byte 只以不 sleep 的輪詢等 fake reader 恰讀出一 byte、EventEngine 之後的 observer 收到該次遮罩 chunk，console、WAL、mirror、agent log 與 event.tail 在整行結束後一次比對完整內容，不再因測試逐 byte 讀檔把 echo 拖過產品實時 5 秒的手動窗口（產品面加固另案處理）。
+  
+  `issue312_unfinished_wal_record_survives_abrupt_process_exit` 依 `session.console_attach` 回應的 `transport` 選擇 console 連線：Windows 原生（`tcp`）以 loopback TCP 連線並先讀掉 Telnet greeting，POSIX 照舊開 PTY。
+  
+  `daemon_process` 7 個依賴 PTY 假 DUT 的 wal_dir 測試依 OD-95 只在 POSIX 執行；另以 in-process daemon（FakeSerial）新增 4 個跨平台測試，在子行程以指定工作目錄啟動，涵蓋相對 `SERIALWRAP_WAL_DIR`、config 相對路徑的 `..`、system config 複製固化與重啟、config 目錄 symlink 後的 `..`。
+  
+  handoff 證據目錄改在執行期決定基底：執行期 `CARGO_TARGET_TMPDIR`（本平台絕對路徑）優先，其次為本平台是絕對路徑的編譯期值，否則改用 `std::env::temp_dir()`；交叉建置的 Windows 執行檔不再在 `C:\home\…` 留下目錄。
+  
+  issue 281 的 alias.list JSON Schema 驗證器改由 `SW_TEST_PYTHON` 指定直譯器（預設 `python3`），先探測能否匯入 jsonschema；不可用時回報「直譯器不可用」，不再誤報為 schema 不符。`win-runner.sh` 轉送 `SW_TEST_PYTHON`（WSL 路徑轉成 Windows 路徑）。
+  
+  `i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait` 與 `self_test_during_recover_after_boot_done_is_passive` 推進 FakeClock 前，改以 regex 等待已起算期限（`regex_wait_checks`）為同步點，不再於救援等待起算前推進而永不到期；判準與實時逾時不變。`self_test_during_recover_after_boot_done_is_passive` 另有一個成因：ActorRig 的非 threaded FakeClock 會在 regex 等待內自行推進（約 1 s 實時就耗盡 2 s 首鍵等待），測試執行緒在注入 boot_done 前被搶占時首鍵等待在 U-Boot quiet 解除前到期、Ctrl-D 被拒而 Recover 不回覆；改為情境期間持有 `FakeClock::sleeps` 鎖凍結自行推進，到測試自己推進時鐘前才釋放，self-test 被動回覆的 1 s 實時上限改為安全網。推進時 actor Tick 觸發的 READY 再確認 reprobe 若晚於 Ctrl-D 才清 RX 視窗，Recover 仍會看不到 prompt；此交錯涉及產品 reprobe 與 READY recover 並行，未以測試修正，轉觀察。
+  
+  rc.2 第 2 類偶發失敗（測試時序問題、產品行為正確）只改測試的等待時機與條件，判準不變：`issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order` 釋放 writer 前改等 reader 已把部分 echo 後的 RX 行尾發布到 WAL 與 human console，不再以 fake 讀取計數當作 daemon 已處理。`i294_r19_timeout_submit_interleavings_preserve_pending` 的「決策後新 human submit 可在 timeout hook 釋放前入列」改為在 hook 仍卡住時等待入列事件（10 s 安全網，短於 hook 自身 30 s 的自行釋放），不再以 100 ms 實時上限判定。`issue311_secret_split_across_one_byte_rx_chunks_is_masked` 每個 byte 改等該次 read 的 RX WAL row 寫出後再檢查列數與遮罩內容（fake 讀取計數在 reader 寫 WAL 前就遞增）；逐 byte 迴圈期間持有 ServiceRig 的 `FakeClock::sleeps` 鎖凍結登入等待的自行推進，避免測試的實時延遲被換成假時間、使登入在 echo 送完前逾時。
+  
+  `bc16_window` 的 agent log 預期內容改依 Python 文字模式比對（Windows `\r\n`，與 issue 311／312 相同的 `text_mode_bytes` 作法）：新增 `agent_log_text`，`close_sample` 的 `EndsWith` 收尾標記與六出口／async／C13／C20a／wall skew 的 agent log 精確比對都先轉成本平台的文字模式位元組；WAL、mirror、console、result_tail 與空出口檢查不變。POSIX 行為不變。
+  
+  Windows gate 腳本對 WSL interop 的暫時性失敗（hv_sock 配置失敗導致 `cmd.exe` 偶發無法啟動）加有界重試：`win-runner.sh` 的 `cmd.exe /c exit 0` preflight 與 `%LOCALAPPDATA%` 讀取、`win-stage-lib.sh` 的 `%LOCALAPPDATA%` 讀取，最多 4 次、間隔 2／5／10 s；全失敗時印出最後一次的 rc 與 stderr，之後的訊息與結束碼不變（fail-closed）。測試執行檔的啟動與有副作用的呼叫不重試。新增 `tests/test_rust_win_probe_retry.py`。
+- `contracts/coverage_map.yaml` 的 `bc:BC-24` 移除 `#[cfg(windows)]` 節點 `cargo:sw-pal::process_ctl::spawn_daemon_detached_standard_handles_are_isolated`（rc.2 Linux gate 探路中 Slice 2.4 contract-coverage 因此對 `bc:BC-24` 判 `nodeid not collected`，exit 1）。
+  
+  這個節點只在 Windows 編譯，`coverage_map` 目前無法對單一節點標平台，留在 BC-24 會讓 Linux 契約覆蓋必然判缺。它的必過證據沒有放寬：`tests/acceptance/l1_required.lock.json` 的 `s21_core`、`p7_gate:win-test-sh-non-com`、`s22_gate:win_test` 三個 Windows 集合仍要求它通過。0.5.2 待辦：`contract_coverage.py` 支援單一節點的平台限定後，把引用加回 BC-24。不改 `contract_coverage.py`、不改任何測試與 nodeid；`contract_revision` 因 `contracts/` 內容變動而前進（見 commit 訊息）。依 OD-112 的編排者裁決（rulings v051 2026-12-09，BC-24 Windows 專屬節點），擁有者可推翻。
+- POSIX `FileLockGuard` 在 drop 時先明確 `flock(LOCK_UN)` 再關閉 fd，符合型別文件「drop 時明確解鎖，再關閉 handle」（與 `InstanceLockGuard::release` 一致）。
+  
+  根因：flock 綁在「開啟檔案描述」而非單一 fd，原本 drop 只 close；同一行程在別的執行緒 fork 子行程時，子行程在 exec 前持有 fd 複本，鎖要到子行程 exec（close-on-exec 關閉複本）才放開，期間重取鎖回 `EWOULDBLOCK`。rc.2 Linux gate 探路中 `sw-pal` `fs_lock::file_lock_nonblocking_contention_wouldblock` 整支 binary 約 5.4% 因此偶發紅。rc.1 卡關點第 10 項（`sw-cli` `rollback_twice_rolls_forward` 安裝鎖逾時）走同一條鎖取得與釋放路徑（`install_layout::install_lock` → `FileLockGuard`），經讀碼確認機制相同；該測試端的 fork 已於 f36759e8 移除，本修正讓產品鎖本身不再受 fork 窗口影響。
+  
+  新增單元測試 `fs_ops::lock_guard_tests::drop_unlocks_even_when_fd_duplicate_remains_open`：以 `try_clone` 複製鎖檔 fd 模擬 fork 窗口，drop guard 後新開檔必須能非阻塞取鎖（只 close 的實作必然失敗）。`crates/sw-pal/tests/fs_lock.rs` 的重取鎖斷言失敗時改印出 Err 內容，節點名稱不變。
+- BC-22 啟用靜置（測試以 override 注入公式值；0.5.1 產品不啟用）時的 Service／RPC 測試同步修正（rc2fix-1，issue 294）：`bc22_rpc_middle_candidate_meta_matches_rx_wal_range` 在 4 份並行的高負載下偶發失敗（`Armed { at_ns: 55555554 }` ≠ `Deferred`）。
+  
+  根因在測試、產品行為正確：reader 對同一筆 raw RX 會兩度推進 line 活動世代——讀到時（anchor＝讀到時刻）與發布進視窗時（anchor＝發布時刻，產品依規則以發布時刻重新武裝靜置）。等待者在第一次推進就會發出 `Armed`，此時回覆尚未發布；測試取到該 `Armed` 就把它當成發布點、立刻把時鐘推到 Q−1，reader 在這之後才發布，等到的就成了第二個 `Armed`。
+  
+  修法只等明確事件、不放寬斷言、不改產品與預期值：`crates/sw-daemon/tests/support/service_rig.rs` 新增 `rx_baseline`／`wait_reply_published`（reader 已計數收齊並把文字追加進視窗，與 sw-core 測試台 `inject_rx_reader_processed` 同一種屏障）；`bc22_line_quiet_rpc.rs` 的 `arm_with_reply`／`arm_drifted_candidate` 與 `bc22_rpc_middle_candidate_meta_matches_rx_wal_range` 先等整段回覆發布才取 `Armed` 並推進時鐘；`file_transfer_rpc.rs` 的 `bc22_rpc_file_transfer_does_not_wait_for_q_under_product_quiet` 對照段有同一缺口，一併修正。`crates/sw-core/tests/command_exec.rs` 的產品 Q 節點逐一核對，回覆皆經 `inject_rx_reader_processed` 或刻意以 hook 暫停發布，無同類缺口。不新增、改名或移除任何 nodeid。
+- Slice 2.4 出口腳本 `scripts/rust/slice24_exit.sh` 的斷路器列改走 `slice_breaker.py evaluate-gate`（與 `p7_gate.sh` 對 2.3 相同）並寫出 `breaker.json`；`slice24.md` 新增「承接率斷路器」段，列出實際狀態、gate 判定、豁免出處與 `breaker.json` sha256／exit，driver 列在豁免時註明實際狀態、缺 `breaker.json` 時判 FAIL。
+  
+  這一項只改出口腳本的呼叫方式與報告，不含豁免：沒有擁有者豁免時，窗口結束後 evaluate-gate 維持 exit 3（fail-closed），`breaker.json` 與 `slice24.md` 仍保留實際 INSUFFICIENT 與判定原因。2.4 的擁有者豁免（OD-116）由另一項變更套用，見同版「Slice 2.4 承接率斷路器納入擁有者豁免」。`docs/rust-refactor/plans/09-slice24-transfer-flash.md` 對斷路器呼叫方式的描述同步更新。
+  
+  新增測試（`tests/test_slice_breaker_snapshots.py`，資源標記比照 `tests/test_slice24_cases.py`：模組層只留 `core_portable`，逐支 `memory_only`／`process_rpc`，子行程帶 `-I -X utf8`）：無豁免／有豁免兩種情境都用 tmp_path 的合成凍結檔與快照夾具驗證，對 repo 內真實 `slice_2.4` 凍結檔只驗結構，不斷言有沒有豁免。
+- Slice 2.4 承接率斷路器納入擁有者豁免（OD-116，2026-12-09）：`scripts/rust/slice_breaker.py` 的豁免規則由「只認 OD-87／2026-11-14 的 2.1～2.3」改成「每個切片一組（裁決編號、裁決日期）」規則表，2.4 對應 OD-116（2026-12-09）；`tests/acceptance/breaker/slice_2.4.amendments.json` 在套用當下的最後一筆修訂原地新增 `breaker_exemption` 欄位（做法比照 d42d5558 對 2.1～2.3 的 OD-87 豁免；修訂筆數不變）。理由：比照 OD-87——0.5.0 收尾漏記窗口內快照屬流程缺漏（快照沒記，不是沒有進展）；豁免只解除 gate 阻擋，實際判定值（INSUFFICIENT）與原因仍保留於 breaker.json 與出口報告；OD-02 超限不在豁免範圍。
+  
+  豁免只解除 gate 阻擋，不覆蓋實際狀態：`breaker.json` 與 `slice24.md` 仍保留實際 INSUFFICIENT、快照數／分母與判定原因，`gate_verdict` 為 `OD-87_EXEMPT`（字串值沿用，泛指擁有者豁免；實際裁決見 `exemption.decision`），`slice24_exit.sh` 的 `slice-breaker` 列因而 exit 0。OD-02 超限（Stage 2 已耗週數＋剩餘預估 > 24 週）不在豁免範圍：2.4 一旦 OD-02 超限，實際與 gate 判定皆為 FAIL、exit 1。2.1～2.3 的豁免規則（OD-87／2026-11-14）與行為不變。
+  
+  新增測試（`tests/test_slice_breaker_snapshots.py`）：真實 2.4 凍結檔的「有豁免」斷言與 CLI exit 0 且保留實際值；合成夾具驗證規則表（裁決編號／日期不符即拒絕、od02 不被豁免、2.1～2.3 不接受本裁決）。
+  
+  `slice24_exit.sh` 的 `slice24.md`：driver 列改顯示「豁免（裁決編號；實際狀態）」，「承接率斷路器」段加註 `OD-87_EXEMPT` 為泛指字串值、實際裁決編號與日期見「豁免」列；`docs/rust-refactor/plans/09-slice24-transfer-flash.md` 對豁免語意改為依 `slice_breaker.py` 實際行為描述（豁免解除 INSUFFICIENT 與「tripped 但 OD-02 未超限」，OD-02 超限不豁免）。
+- `tests/test_stage3_ab_manifest.py::test_stage3_t3_changelog_has_only_current_optional_base_behavior` 不再無條件讀取 `changelog.d/rust-p9-03-ab-manifest.md`：發版時 `python3 -m policy_check.changelog collate` 會刪除該 fragment 並收斂進 `CHANGELOG.md`，原測試在合回 main 後必紅。改成 fragment 存在就讀它；不存在時改以第一句錨定 `CHANGELOG.md` 內已收斂的對應 bullet，做同樣的關鍵內容斷言（`base_revision` 是選用、不得出現「要求可信 base revision」；找不到條目或關鍵內容不符都會失敗，不是無條件通過）。節點名稱不變，不新增、改名或移除任何 nodeid。
+- `crates/sw-core/tests/timeout_recovery_keys.rs` 的 `stale_mailbox_input_after_recovery_is_not_replayed` 測試台順序競態修正（純測試，不改產品碼）：裝上 `RecoveryStart` 屏障後原本呼叫 `h.advance(2s)`，其結尾的同步 `get_state` 與 op runner 自行送出的 `RecoveryStart` 同走 control lane；`RecoveryStart` 先入列時 actor 停在測試屏障上，`get_state` 等滿 5 s 後 internal timeout（`--exact` 單跑約 1/100）。
+  
+  修法：屏障 entered 之前只推進 FakeClock（兩次 1 s）並投遞 `ControlEvent::Tick`，不做任何同步 RPC；斷言與語意不變（recovery 之後 stale mailbox 輸入不得重播）。以暫時移除 `RecoveryStart` 的 `invalidate_input` 驗證測試仍會紅在「舊 epoch input 不得回放」斷言（`--exact` 19/20 與修正前相同；整支 binary 平行跑修正後 83/100、修正前 94/100，差異可能來自時序雜訊，也可能是推進方式改變所致，未能分辨）；該負向斷言本身在 `is_done` 後立刻檢查，回放尚未寫出時會漏紅，修正前就存在，不在本修正範圍。同檔其餘 `h.advance`／`advance_until` 呼叫都在屏障之外，不受影響；另一個 `RecoveryStart` 屏障測試（`stale_recovery_start_does_not_invalidate_new_connection_input`）在 entered 前不做同步 RPC。不新增、改名或移除任何 nodeid。
+- `scripts/rust/cargo_l1_results.py` 對測試執行檔的清單探測（`--list`、`--ignored --list`；不執行任何測試、無副作用）加有界重試，消除 WSL interop 偶發啟動失敗使整份 L1 報告 `finished=false` 的基礎設施中斷（rc.2 共用證據第 2 輪 `test_win_test_report_schema`：25 支 exe 只收集到 2 支、0 個測試失敗）。
+  
+  - 重試條件：該次探測無任何 stdout，且結束碼屬啟動失敗類（1、126、127）才重試；有輸出的非 0（清單探測回報的真實錯誤）、`win-runner.sh` 自身的 `exit 2`、libtest panic（101）、逾時（124）、訊號結束一律不重試。
+  - 次數與間隔比照 `win-runner.sh` 的 `probe_retry`：最多 4 次，次間 2／5／10 s（`SW_WIN_PROBE_DELAYS` 可覆寫，僅供測試）；`--list` 與 `--ignored --list` 各自獨立重試。用盡仍失敗維持原行為（`finished=false`、非 0 結束碼、不執行任何測試）。
+  - 稽核：每次失敗（含最後一次與重試成功者）寫入報告 `provenance.list_probe_failures`（crate、target、probe、attempt、rc、complete、stdout_empty、stderr 末 2000 字元、是否重試）並印到 stderr；`--list-only` 輸出鍵集合不變，只印 stderr。順手補上 list 階段 stderr 未留存的觀測缺口。
+  - 實際執行測試的啟動（含 cap run）仍不重試。Linux 與 Windows 共用同一收集器，同樣受益。
+  
+  新增 `tests/test_rust_cargo_l1_results.py` 的 9 個案例（假 runner，不呼叫任何 Windows 程式）並登記於 L1 鎖。
+
+### Security
+- - 自動登入密碼在 TX 前啟用單一 pattern 內容遮罩：完整回顯在寫 WAL 前換成等長 `*`；可能是 secret 開頭的尾段會扣住、不發布也不參與 prompt 判定，一旦已比對 prefix，後續失配或行尾前仍以 `*` 結算，真正的非 prefix byte 依原順序發布，絕不因逾時明文放行。首次完整命中後停止遮罩；登入結束時未決前綴以 `*` 釋出。secret 等於 prompt，或 secret 以 prompt 開頭且 DUT 不回顯時，登入會以既有 prompt-timeout 錯誤碼結束；有回顯的重疊情境仍可完成登入。WAL META 僅記 byte 長度。
+  - issue 312：手動登入密碼仍在 actor 接收當下依 session 提示窗口分類；TX payload 省略 secret bytes，並記錄長度與 `human:<client_id>` source META。RX 遮罩窗口在 writer 嘗試寫出第一個 secret byte 前開啟，窗口內所有非 CR/LF RX bytes 等長換成 `*`；RX 行尾維持原值與順序。輸入者換行寫出後，reader 看到下一個 RX 換行時窗口結束；輸入者換行確認寫出後以注入的單調 Clock 設五秒門檻；門檻已到且同一窗口取得 TimedOut 或 Data(0) 才因期限結束，Woken、EOF、讀取錯誤與 stop 不算讀空。非空 RX 持續遮罩，不設強制時間或位元組放行上限，bridge epoch 結束時清除。窗口不保存密碼內容、不做增量比對。已知限制：write would-block 且 0 byte 尚未送出期間的 DUT 輸出仍被遮罩；reader 若在 writer 回報換行前先處理 echo 行尾，最多多遮下一個 RX 行；若密碼回顯前先到一行非回顯輸出，窗口會提早結束，後到回顯可能明文發布。窗口內其他非回顯非同步輸出（例如 kernel log）也會被遮罩。提示送到 console 前已輸入的 bytes 屬窗口外；沒有匹配的 `password_regex` 且沒有可辨識的 console unlock 提示時，輸入仍可能明文記錄。
+  - i311-f6：line-buffer 的模式與 secret 分類共用出列當下的 password generation 快照，實際被當作 secret 的文字一律以一般 line 模式送出；先入列的普通 `vim` 仍可在 secret 窗口結束後建立 lease，反向排隊亦不得因文字開啟 lease。tracker 鎖只在分類與窗口狀態更新的短區段持有，TX would-block 時 RX reader、cancel 與 shutdown 仍可前進。raw 模式每個接收 chunk 各有一筆判定與 META，line-buffer 每次出列整行判定一次。
+  - i311-f7：human secret 分類改在 actor 接收當下只判定一次；line mode 出列與 raw chunk、backlog、deferred replay、interactive lease、TxWriter 與 WAL/META 共用同一判定，writer 不再依提交當下窗口重新分類。deferred 合併與撤銷後 restore 保留每筆 actor 輸入邊界；手動密碼 RX 出口依 BC-16 窗口規則共用同一遮罩與位元組順序。issue 311 自動登入維持原有單一 pattern 的內容遮罩。
+  - i311-f10：line-buffer 在同一輸入 chunk 內將相鄰 LFCR 與 CRLF 摺成單一行尾，跨 chunk 行為維持原狀；raw 與 deferred replay 在同一輸入的首個行尾後清除 secret TX 分類，後續一般命令保留 TX WAL payload，且不重新開啟 RX 遮罩窗口。BC-16 與其已知限制不變。
+  - i311-f11：raw 輸入 chunk 維持單一 TX job；actor 將 secret 範圍帶到 writer，由 writer 將首個密碼行及其完整 CRLF／LFCR 行尾記為長度 META、後續一般內容記為 TX WAL，直接送出與 deferred replay 共用此分段。writer 確認第一個行終止 byte 後先發布提示世代已消耗，再等待 reader 排空。
+  - i311-f13：新 bridge 在 reader 啟動前依 actor 已接受的 profile matcher 初始化，並隨 `OpenBridge`／`ClaimCustody` 傳入開埠工作，避免 manager profile 鏡像更新前 reader 使用舊 matcher；adopt 不清除已辨識的提示世代。只有確認寫出行終止 byte 才消耗世代，結果不明時保留 secret 判定。human secret drain 逾時後由成功同步恢復行尾結算，最多額外遮一行；`secret_tx` 契約分列自動登入與手動輸入的 WAL 外層形狀。BC-16 與既有窗口限制維持不變。
+
 ## [0.5.0] - 2026-11-22
 
 ### Added
