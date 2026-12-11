@@ -12,7 +12,9 @@
 - endpoints.json 的 ``ephemeral.endpoints`` 擴及 contract-blackbox 的 CLI 觀測（§4.7）；
 - plan 1937／1938 的 contract-blackbox 版（只寫 5B-2 範圍的情境）。
 
-不在本批（等設計審查）：invariant evidence 內容、零 CLI 案的 0 位元組觀測檔，以及 N1a／N1b／N3 的列。
+第三批（design-newwork §7.4）補上：``invariants: []``（U4 已定，SPEC-GAP）、零 CLI 案寫出 0 位元組觀測檔（U2 已定：
+adapter 不判斷零觀測，交給 T7B）、參數化案例折疊成單一 verdict（§7.3）。
+不在本批：N1a／N1b／N3 的列（含「宣告根」「NA」「verdict-only」情境）。
 adapter 不依賴 ``SW_STAGE3_CLI_LOG`` 的寫入端（由 ``tests/test_stage3_suites_blackbox_producers.py`` 釘住）；
 本檔以 ``fakes_suites_blackbox`` 替身代寫 pytest 子行程的三個原始檔。
 
@@ -764,6 +766,108 @@ def test_blackbox_runs_alongside_unsupported_runner(make_ctx):
     assert len(ctx.calls_for(BB)) == 1, "contract-blackbox 案此時會被執行"
     assert (fb.run_dir(inst.report_dir, BB) / "runner-observation.json").is_file()
     assert (inst.report_dir / "endpoints.json").is_file()
+
+
+# ---------------------------------------------------------------- 13b. invariant 證據、零 CLI 案、參數化折疊（第三批）
+
+INVARIANT_REL = "source/invariant-evidence.json"
+
+
+def test_blackbox_invariant_evidence_written(make_ctx):
+    """U4 已定：每案 ``invariants: []``；原始檔與 envelope 一致，``safety_violations`` 為空（SPEC-GAP）。
+
+    contract-blackbox 不產生 invariant 證據：``safety_violations`` 恆為空不代表做過安全檢查，
+    產品的 invariant 違反只會以測試本體失敗（``product_failures``）呈現。
+    """
+    cases = (BB, BB2)
+    ctx = make_ctx(case_ids=cases)
+    ctx.bb.set(BB2, side="B", outcomes=("failed",))        # B 側失敗的案例也不得產生 invariant 證據
+    a_dir, b_dir = _run_ab(ctx)
+    for report_dir in (a_dir, b_dir):
+        for case_id in cases:
+            run = fb.run_dir(report_dir, case_id)
+            raw = (run / INVARIANT_REL).read_bytes()
+            assert json.loads(raw.decode("utf-8")) == {"schema_version": "stage3-invariant-evidence.v1", "invariants": []}
+            envelope = fb.read_envelope(report_dir, case_id)
+            assert envelope["invariants"] == []
+            hashes = {row["path"]: row["sha256"] for row in envelope["source_files"]}
+            assert hashes[INVARIANT_REL] == _sha256(raw)
+    result = _diff(a_dir, b_dir, set(cases))
+    assert result["safety_violations"] == []
+    assert [item["case"] for item in result["product_failures"]] == [BB2]
+    assert not any("invariant" in problem for problem in _problems(result, "a") + _problems(result, "b"))
+
+
+def test_blackbox_zero_cli_case_writes_empty_observation_file(make_ctx):
+    """零 CLI 呼叫的案：寫出 0 位元組觀測檔並列入 ``source_files``；verdict 依 l1 結果；adapter 不另判 INFRA。
+
+    不得 PASS 的保證改由 T7B 負責：交給 ``diff_l15`` 時，未列名的案得到 ``missing required observation: cli_observations[0]``。
+    """
+    ctx = make_ctx(case_ids=(BB, BB2))
+    ctx.bb.set(BB, calls=())                                   # 零呼叫（l1 全 passed）
+    ctx.bb.set(BB2, side="A", calls=())                        # 零呼叫（l1 全 passed）
+    ctx.bb.set(BB2, side="B", calls=(), outcomes=("failed",))  # 零呼叫且 l1 failed
+    a_inst, a_result = ctx.run("A")
+    b_inst, b_result = ctx.run("B")
+    assert (a_result.status, b_result.status) == ("PASS", "FAIL"), (a_result.notes, b_result.notes)
+    for result in (a_result, b_result):
+        assert not _has_note(result, "unsupported runner")
+        assert not _has_note(result, "no product cli observation"), "adapter 不判斷零觀測（U2 已定）"
+
+    expected = {"A": {BB: "PASS", BB2: "PASS"}, "B": {BB: "PASS", BB2: "FAIL"}}
+    for label, inst in (("A", a_inst), ("B", b_inst)):
+        for case_id in (BB, BB2):
+            run = fb.run_dir(inst.report_dir, case_id)
+            log = run / "source" / "cli-observations.ndjson"
+            assert log.is_file() and log.read_bytes() == b"", f"{label}/{case_id} 必須有 0 位元組觀測檔"
+            envelope = fb.read_envelope(inst.report_dir, case_id)
+            assert envelope["verdict"] == expected[label][case_id], "envelope verdict 依 l1 結果決定，不因零觀測改判"
+            assert envelope["cli_observations"] == []
+            hashes = {row["path"]: row["sha256"] for row in envelope["source_files"]}
+            assert hashes["source/cli-observations.ndjson"] == _sha256(b"")
+
+    # 零觀測不被 adapter 判 INFRA（上面 A 側 PASS）；T7B 才負責擋下。
+    result = _diff(a_inst.report_dir, b_inst.report_dir, {BB, BB2})
+    assert result["ok"] is False
+    for side in ("a", "b"):
+        assert result["integrity"][side] is False
+        assert any("missing required observation: cli_observations[0]" in problem for problem in _problems(result, side))
+
+
+@pytest.mark.parametrize(
+    "outcomes, expected, note",
+    [
+        (("passed", "passed", "passed"), "PASS", None),
+        (("passed", "failed", "passed"), "FAIL", None),
+        (("passed", "skipped", "passed"), "INFRA_ERROR", "required case skipped: {case}"),
+    ],
+    ids=["all-passed", "one-failed", "one-skipped"],
+)
+def test_blackbox_parametrized_case_folded_verdict(make_ctx, outcomes, expected, note):
+    """參數化案例折疊（§7.3）：以基底 nodeid 跑一個 session；任一變體 failed → FAIL；skipped → INFRA；全 passed → PASS。
+
+    ``case_results`` 逐變體列出 nodeid（分母以案為單位，變體不另算一案）。
+    """
+    ctx = make_ctx(case_ids=(MATRIX,))
+    ctx.bb.set(MATRIX, outcomes=outcomes)
+    inst, result = ctx.run("B")
+    assert result.status == expected, result.notes
+    assert not _has_note(result, "unsupported runner")
+    if note is not None:
+        assert _has_note(result, note.format(case=MATRIX))
+    assert len(ctx.calls_for(MATRIX)) == 1, "全部變體只在一個 pytest session 內執行"
+
+    base = fb.source_ref_of(MATRIX, ctx.m.repo_root)
+    nodeids = [f"{base}[{variant}]" for variant in fb.DEFAULT_VARIANTS[MATRIX]]
+    assert len(nodeids) == 3
+    if expected in {"PASS", "FAIL"}:
+        envelope = fb.read_envelope(inst.report_dir, MATRIX)
+        assert envelope["verdict"] == expected
+        assert [row["nodeid"] for row in envelope["case_results"]] == nodeids
+        assert result.rc == (0 if expected == "PASS" else 1)
+        assert set(load_case_runs(inst.report_dir)) == {MATRIX}, "一案一份 run（不因變體增加案）"
+        raw = _json(fb.run_dir(inst.report_dir, MATRIX) / "source" / "l1-results.json")
+        assert raw["collected"] == nodeids
 
 
 # ---------------------------------------------------------------- 14. endpoints.json 的 ephemeral 來源

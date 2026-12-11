@@ -16,17 +16,24 @@
 本檔由紅燈釘住的、設計文件與裁決「尚未命名」的兩個名稱（見回報）：
 ``CLI_LOG_ENV``＝``SW_STAGE3_CLI_LOG``（設計 §4.2 建議名）與 helper 參數 ``observe``（設計 U3 選項 B）。
 
+第三批（design-newwork §7.2／§7.3／§7.4）補上產生端的六項定案：開始時取號、完成後依號延後寫出；逾時列
+（``timeout:true``）、錯誤列（``error:"<型別名>"``）與行程結束時的 ``incomplete`` 列；flush 後的晚到完成事件丟棄；
+紀錄檔已存在則結束碼 2；零呼叫寫 0 位元組檔；參數化變體寫進同一份檔；``observe`` 為 keyword-only。
+
 不碰 ``tests/contract_blackbox/**`` 底下的 nodeid（本檔在 ``tests/`` 根層，不進 ``s3_release_contract`` selector）。
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -357,13 +364,28 @@ if verb == "noisy":
 if verb == "bytes":
     sys.stdout.buffer.write(b"\\xff\\xfe-bytes\\n")
     sys.exit(0)
+if verb == "sleep":
+    time.sleep(float(args[1]))
+    print(json.dumps({"ok": True, "slept": args[1]}))
+    sys.exit(0)
 if verb == "hold":
-    open(os.path.join(state_dir, "started-" + args[1]), "w").close()
+    # started-<id> 寫入自己的 pid（先寫暫存檔再改名，讓「檔案存在」時內容必然完整）；
+    # 離開前寫 exited-<id>，供測試以明確事件確認替身已放行並結束（design-newwork §7.4 執行細節第 5 點）。
+    started = os.path.join(state_dir, "started-" + args[1])
+    with open(started + ".tmp", "w") as fp:
+        fp.write(str(os.getpid()))
+    os.replace(started + ".tmp", started)
     gate = os.path.join(state_dir, "gate-" + args[1])
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 120      # 最後防線；正常由測試寫 gate 放行
     while not os.path.exists(gate) and time.monotonic() < deadline:
         time.sleep(0.01)
-    print(json.dumps({"ok": True, "held": args[1]}))
+    with open(os.path.join(state_dir, "exited-" + args[1]), "w") as fp:
+        fp.write("exited")
+    try:                                    # driver 可能已結束（stdout pipe 已無讀端）
+        print(json.dumps({"ok": True, "held": args[1]}))
+        sys.stdout.flush()
+    except OSError:
+        pass
     sys.exit(0)
 print(json.dumps({"ok": True, "argv": args}))
 '''
@@ -372,10 +394,24 @@ _DRIVER_SRC = '''\
 import inspect
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+import atexit
+
+# 「晚到完成事件」情境要在寫入端的 flush 之後才執行：atexit 為後進先出，所以本掛鉤必須在 import
+# bb_harness 之前註冊（寫入端無論在 import 或第一次取號時註冊，都會晚於本掛鉤，因此先執行）。
+_AFTER_FLUSH = []
+
+
+def _run_after_flush():
+    for hook in _AFTER_FLUSH:
+        hook()
+
+
+atexit.register(_run_after_flush)
 
 ROOT = Path(os.environ["SW_TEST_REPO"])
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
@@ -504,8 +540,106 @@ def start_order():
         holder.join()
 
 
+def timeout_row():
+    bb_harness.run_cli(["ping", "a"], env=ENV)
+    try:
+        bb_harness.run_cli(["sleep", "30"], env=ENV, timeout_s=1.0)
+    except subprocess.TimeoutExpired as exc:
+        RESULT["raised"] = type(exc).__name__
+        RESULT["timeout_attr"] = exc.timeout
+    bb_harness.run_cli(["ping", "c"], env=ENV)
+
+
+def error_row():
+    # 啟動前的 SERIALWRAP_CLI_EXE 指向不存在的路徑（由測試於 driver 啟動時設定）。
+    try:
+        bb_harness.run_cli(["ping", "x"], env=ENV)
+    except FileNotFoundError as exc:
+        RESULT["raised"] = type(exc).__name__
+        RESULT["message"] = str(exc)
+    import bb_l15
+
+    bb_l15.run_cli(Path(sys.executable), [STUB2, "after", "y"], ENV)
+
+
+def _hold_a_then_ping_b():
+    """A 取號後被替身卡住（daemon 執行緒）；B 在 A 之後開始、先完成；主程式不 join 直接結束。"""
+    done = threading.Event()
+    held = {}
+
+    def hold_a():
+        try:
+            held["rc"] = bb_harness.run_cli(["hold", "A"], env=ENV).rc
+        finally:
+            done.set()
+
+    threading.Thread(target=hold_a, daemon=True).start()
+    started = STATE / "started-A"
+    deadline = time.monotonic() + 60
+    while not started.exists():              # 等替身發出「A 已開始」的明確事件
+        assert time.monotonic() < deadline, "A 未開始"
+        time.sleep(0.005)
+    bb_harness.run_cli(["ping", "B"], env=ENV)
+    log = Path(os.environ["SW_STAGE3_CLI_LOG"])
+    snapshot = {"exists": log.exists(), "size": log.stat().st_size if log.exists() else 0}
+    (STATE / "pre-exit.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    return done, held
+
+
+def incomplete_at_exit():
+    _hold_a_then_ping_b()          # 回傳後行程結束，A 仍未完成
+
+
+def late_completion_after_flush():
+    done, held = _hold_a_then_ping_b()
+
+    def after_flush():
+        (STATE / "gate-A").write_text("go", encoding="utf-8")     # 放行 A：它的完成事件晚於寫入端的 flush
+        a_returned = done.wait(60)
+        c = bb_harness.run_cli(["ping", "C"], env=ENV)             # flush 之後的新呼叫：不配號、不記錄
+        (STATE / "post-flush.json").write_text(json.dumps(
+            {"a_returned": a_returned, "a_rc": held.get("rc"), "c_rc": c.rc}), encoding="utf-8")
+
+    _AFTER_FLUSH.append(after_flush)
+
+
+def observe_helpers():
+    import bb_l15
+    import bb_p7
+    from slice21 import harness as sh
+
+    helpers = {"bb_harness.run_cli": bb_harness.run_cli, "Slice21Daemon.sw": sh.Slice21Daemon.sw,
+               "bb_p7.cli_json": bb_p7.cli_json, "bb_l15.run_cli": bb_l15.run_cli}
+    signatures = {}
+    for name, fn in helpers.items():
+        param = inspect.signature(fn).parameters.get("observe")
+        signatures[name] = None if param is None else {"kind": param.kind.name, "default": repr(param.default)}
+    RESULT["signatures"] = signatures
+
+    seen = {"bb_p7.wait_state": [], "Slice21Daemon.wait_state": [], "Slice21Daemon.wait_command_done": []}
+
+    def recorder(bucket):
+        def run(args, **kwargs):
+            bucket.append(kwargs.get("observe", "UNSET"))
+            if "cmd" in list(args):
+                body = {"command": {"done_at": 1}}
+            else:
+                body = {"sessions": [{"com": "COM0", "state": "READY"}]}
+            return bb_harness.CliResult(rc=0, stdout=json.dumps(body).encode("utf-8"), stderr=b"")
+        return run
+
+    bb_p7.run_cli = recorder(seen["bb_p7.wait_state"])
+    bb_p7.wait_state(ENV, "COM0", "READY", timeout_s=5.0)
+    sh.run_cli = recorder(seen["Slice21Daemon.wait_state"])
+    _daemon().wait_state("COM0", "READY", timeout=5.0)
+    sh.run_cli = recorder(seen["Slice21Daemon.wait_command_done"])
+    _daemon().wait_command_done("c-1", timeout=5.0)
+    RESULT["polling_observe"] = seen
+
+
 SCENARIOS = {f.__name__: f for f in (records, slice21_sw, bb_l15_run_cli, shared_sequence, polling_bb_p7,
-                                     polling_slice21, many_threads, start_order)}
+                                     polling_slice21, many_threads, start_order, timeout_row, error_row,
+                                     incomplete_at_exit, late_completion_after_flush, observe_helpers)}
 
 if __name__ == "__main__":
     SCENARIOS[sys.argv[1]]()
@@ -534,7 +668,21 @@ class _Run:
         self.stdout = stdout
 
 
-def _run_driver(root: Path, scenario: str, *, log: bool, script: dict[str, Any] | None = None) -> _Run:
+class _Prepared:
+    def __init__(self, env: dict[str, str], driver: Path, stub: Path, stub2: Path, state: Path, logdir: Path,
+                 workdir: Path, log_path: Path):
+        self.env = env
+        self.driver = driver
+        self.stub = stub
+        self.stub2 = stub2
+        self.state = state
+        self.logdir = logdir
+        self.workdir = workdir
+        self.log_path = log_path
+
+
+def _prepare_driver(root: Path, *, log: bool, script: dict[str, Any] | None = None,
+                    env_overrides: dict[str, str] | None = None) -> _Prepared:
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True)
     stub = bin_dir / "stub-cli.py"
@@ -559,10 +707,18 @@ def _run_driver(root: Path, scenario: str, *, log: bool, script: dict[str, Any] 
     log_path = logdir / "cli-observations.ndjson"
     if log:
         env[CLI_LOG_ENV] = str(log_path)
-    result = subprocess.run([sys.executable, str(driver), scenario], cwd=str(workdir), env=env,
+    env.update(env_overrides or {})
+    return _Prepared(env, driver, stub, stub2, state, logdir, workdir, log_path)
+
+
+def _run_driver(root: Path, scenario: str, *, log: bool, script: dict[str, Any] | None = None,
+                env_overrides: dict[str, str] | None = None) -> _Run:
+    prep = _prepare_driver(root, log=log, script=script, env_overrides=env_overrides)
+    result = subprocess.run([sys.executable, str(prep.driver), scenario], cwd=str(prep.workdir), env=prep.env,
                             capture_output=True, text=True, timeout=300, check=False)
     assert result.returncode == 0, f"driver {scenario} 失敗：\n{result.stdout}\n{result.stderr}"
-    return _Run(json.loads(result.stdout.splitlines()[-1]), log_path, logdir, workdir, stub2, result.stdout)
+    return _Run(json.loads(result.stdout.splitlines()[-1]), prep.log_path, prep.logdir, prep.workdir, prep.stub2,
+                result.stdout)
 
 
 def _rows(log: Path) -> list[dict[str, Any]]:
@@ -613,7 +769,9 @@ def test_cli_observation_capture_records_each_call(tmp_path: Path):
     "polling-bb-p7-wait-state", "polling-slice21-waits",
 ])
 def test_cli_observation_capture_covers_bypass_paths(tmp_path: Path, scenario: str):
-    """繞過 ``bb_harness.run_cli`` 的呼叫路徑也要寫；輪詢只由 helper 的明確參數排除，不依呼叫內容猜測。"""
+    """繞過 ``bb_harness.run_cli`` 的呼叫路徑也要寫（slice21 ``Slice21Daemon.sw`` 的 ``cli_cmd`` 分支、
+    ``bb_l15.run_cli``——它自己呼叫 ``subprocess.run``，同屬繞道，設計 §7.2(5)）；輪詢只依 helper 的明確
+    ``observe=False`` 排除，不依呼叫內容（例如 argv 是否為 ``session list``）猜測（§7.2(1)）。"""
     if scenario == "slice21-sw-bypass":
         run = _run_driver(tmp_path, "slice21_sw", log=True)
         rows = _rows(run.log)
@@ -625,6 +783,7 @@ def test_cli_observation_capture_covers_bypass_paths(tmp_path: Path, scenario: s
         assert json.loads(rows[1]["stdout"]) == {"ok": True, "argv": ["session", "list"]}
         assert run.result["bypass"]["_rc"] == 0
     elif scenario == "bb-l15-run-cli":
+        # bb_l15.run_cli 不經 bb_harness.run_cli，自行呼叫 subprocess.run：同樣必須寫一行。
         run = _run_driver(tmp_path, "bb_l15_run_cli", log=True)
         rows = _rows(run.log)
         assert len(rows) == 1
@@ -643,6 +802,7 @@ def test_cli_observation_capture_covers_bypass_paths(tmp_path: Path, scenario: s
         assert [row["argv"][len(run.result["prefix"]):] for row in rows] == [["session", "list"], ["fail", "after"]], \
             "輪詢與 observe=False 的呼叫不得記錄、也不得佔用 call_index；與輪詢同形但無明確參數的呼叫必須記錄"
     else:
+        # 預設分支與繞過分支（cli_cmd）上的輪詢，都只靠 observe=False 排除；同形的直接呼叫不排除。
         assert scenario == "polling-slice21-waits"
         run = _run_driver(tmp_path, "polling_slice21", log=True, script=_POLL_SCRIPT)
         assert run.result["session_list_calls"] == 6 and run.result["cmd_status_calls"] == 2
@@ -665,3 +825,280 @@ def test_cli_observation_capture_is_append_safe(tmp_path: Path, scenario: str):
         rows = _rows(run.log)
         assert [row["argv"][-2:] for row in rows] == [["hold", "A"], ["ping", "B"]], \
             "先開始的 A（後完成）必須是 call_index 0；call_index 依開始順序，不是完成順序"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 三、第三批：逾時／錯誤／incomplete 列、flush 後丟棄、已存在即拒絕、零呼叫、變體串接、observe 參數
+# ──────────────────────────────────────────────────────────────────────────
+
+_NORMAL_KEYS = {"call_index", "argv", "rc", "stdout"}
+
+
+def _all_rows(log: Path) -> list[dict[str, Any]]:
+    """讀 cli-observations.ndjson，容許 timeout／error／incomplete 列（``_rows`` 只收正常完成的四鍵列）。
+
+    每列逐位元組須等於 ``sort_keys``＋緊湊分隔符的序列化（設計 §7.2(3)：與其他列相同），``call_index`` 等於行號減 1。
+    """
+    assert log.is_file(), f"設了 {CLI_LOG_ENV} 卻沒有產生 CLI 觀測檔"
+    raw = log.read_bytes()
+    assert raw == b"" or raw.endswith(b"\n"), "檔尾必須是 LF"
+    rows = []
+    for index, line in enumerate(raw.decode("utf-8").split("\n")[:-1]):
+        row = json.loads(line)
+        assert line == json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False), line
+        assert row["call_index"] == index and not isinstance(row["call_index"], bool), \
+            f"call_index 必須等於行號減 1：第 {index + 1} 行為 {row['call_index']!r}"
+        assert isinstance(row["argv"], list) and row["argv"] and all(isinstance(t, str) for t in row["argv"])
+        keys = set(row)
+        if keys == _NORMAL_KEYS:
+            assert isinstance(row["rc"], int) and not isinstance(row["rc"], bool) and isinstance(row["stdout"], str)
+        elif keys == _NORMAL_KEYS | {"timeout"}:
+            assert row["timeout"] is True and row["rc"] is None and row["stdout"] is None, line
+        elif keys == _NORMAL_KEYS | {"error"}:
+            assert isinstance(row["error"], str) and row["rc"] is None and row["stdout"] is None, line
+        else:
+            raise AssertionError(f"未預期的列鍵集合 {sorted(keys)}：{line}")
+        rows.append(row)
+    return rows
+
+
+def _argv_tail(row: dict[str, Any], count: int = 2) -> list[str]:
+    return row["argv"][-count:]
+
+
+def test_cli_observation_timeout_row_written(tmp_path: Path):
+    """替身 CLI 睡過 ``timeout_s``：照舊拋 ``TimeoutExpired``；該列恰為逾時列（不寫部分 stdout）；之後接續編號。"""
+    run = _run_driver(tmp_path, "timeout_row", log=True)
+    assert run.result.get("raised") == "TimeoutExpired", "逾時必須原樣重新拋出（測試行為不變）"
+    assert run.result.get("timeout_attr") == 1.0
+    rows = _all_rows(run.log)
+    assert [row["call_index"] for row in rows] == [0, 1, 2]
+    prefix = run.result["prefix"]
+    assert rows[1] == {"argv": [*prefix, "sleep", "30"], "call_index": 1, "rc": None, "stdout": None, "timeout": True}
+    assert [_argv_tail(rows[0]), _argv_tail(rows[2])] == [["ping", "a"], ["ping", "c"]]
+    assert rows[0]["rc"] == rows[2]["rc"] == 0, "逾時列前後的呼叫仍是正常完成列"
+
+
+def test_cli_observation_error_row_written(tmp_path: Path):
+    """CLI 路徑不存在：照舊拋 ``FileNotFoundError``；該列為 ``error:"FileNotFoundError"``，不含訊息與路徑。"""
+    missing = tmp_path / "no-such-dir-zz" / "serialwrap-cli"
+    run = _run_driver(tmp_path / "run", "error_row", log=True, env_overrides={"SERIALWRAP_CLI_EXE": str(missing)})
+    assert run.result.get("raised") == "FileNotFoundError", "啟動例外必須原樣重新拋出"
+    message = run.result["message"]
+    assert message, "前提：例外本身帶有訊息，才能證明列裡沒有它"
+    rows = _all_rows(run.log)
+    assert [row["call_index"] for row in rows] == [0, 1]
+    assert rows[0]["argv"] == [str(missing), "ping", "x"]
+    assert {key: value for key, value in rows[0].items() if key != "argv"} == {
+        "call_index": 0, "error": "FileNotFoundError", "rc": None, "stdout": None}
+    # argv[0] 本來就是 CLI 路徑；除 argv 外的欄位不得含例外訊息或路徑字串，整行也不得含例外訊息。
+    line = (run.log.read_bytes().decode("utf-8").split("\n"))[0]
+    assert message not in line and "No such file" not in line
+    assert str(missing) not in json.dumps({key: value for key, value in rows[0].items() if key != "argv"})
+    assert rows[1]["rc"] == 0 and _argv_tail(rows[1], 2) == ["after", "y"], "錯誤列之後的呼叫（bb_l15.run_cli 路徑）接續編號"
+
+
+@contextlib.contextmanager
+def _held_driver(root: Path, scenario: str) -> Iterator[_Prepared]:
+    """以 ``Popen`` 啟動 driver（輸出導到檔案，不用 pipe），等它結束；``finally`` 放行替身並確認不留孤兒行程。
+
+    替身 CLI 在 driver 結束後仍存活；若它繼承測試持有的 pipe，讀到 EOF 前會一直等，所以輸出一律導到檔案
+    （design-newwork §7.4 執行細節 1）。等的是「行程結束」這個明確事件（§7.4 執行細節 3）。
+    """
+    prep = _prepare_driver(root, log=True)
+    out_path, err_path = root / "driver.out", root / "driver.err"
+    with out_path.open("wb") as out, err_path.open("wb") as err:
+        proc = subprocess.Popen([sys.executable, str(prep.driver), scenario], cwd=str(prep.workdir), env=prep.env,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+    try:
+        try:
+            returncode = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pytest.fail("driver 在 60 秒內沒有結束")
+        assert returncode == 0, f"driver {scenario} 失敗：\n{out_path.read_text(errors='replace')}\n" \
+                                f"{err_path.read_text(errors='replace')}"
+        yield prep
+    finally:
+        _release_and_reap(proc, prep)
+
+
+def _stub_pids(stub: Path) -> list[int]:
+    """掃 ``/proc/*/cmdline`` 找以該替身腳本為 argv 的行程（不用 pgrep -f／pkill -f）；無 /proc 的平台回空。"""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    needle = str(stub).encode("utf-8")
+    pids = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if needle in argv:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _kill(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _release_and_reap(proc: subprocess.Popen[bytes], prep: _Prepared) -> None:
+    """放行替身（寫 gate-A）、等它寫出 exited-A（上限 10 秒）；逾時依 started-A 的 pid 送 SIGKILL 並讓測試失敗。"""
+    problems: list[str] = []
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+        problems.append("driver 沒有結束，已強制中止")
+    (prep.state / "gate-A").write_text("go", encoding="utf-8")
+    exited = prep.state / "exited-A"
+    deadline = time.monotonic() + 10
+    while not exited.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    started = prep.state / "started-A"
+    pid = int(started.read_text(encoding="utf-8")) if started.exists() else None
+    if started.exists() and not exited.exists():
+        problems.append("替身沒有在 10 秒內寫出 exited-A")
+        _kill(pid)
+    # exited-A 先於替身真正結束：以 /proc 掃描確認該替身腳本已無行程（無 /proc 的平台略過）。
+    deadline = time.monotonic() + 10
+    while _stub_pids(prep.stub) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    leftovers = _stub_pids(prep.stub)
+    for leftover in leftovers:
+        _kill(leftover)
+    if leftovers:
+        problems.append(f"殘留替身行程已強制結束：{leftovers}")
+    if problems:
+        pytest.fail("；".join(problems))
+
+
+def test_cli_observation_incomplete_flushed_at_exit(tmp_path: Path):
+    """行程結束時仍未完成的呼叫：寫 ``incomplete`` 列並 flush pending；退出處理在「取號時」就已註冊。
+
+    driver：daemon 執行緒呼叫 ``hold A``（被替身卡住）→ 等 ``started-A`` → 主執行緒 ``ping B`` 完成 →
+    寫 ``pre-exit.json`` 快照 → 不 join 直接結束。依延後寫出規則，B 的列在 A 完成前都暫留記憶體，所以快照時
+    觀測檔不存在或為 0 位元組；若退出處理要等到第一次寫出才註冊，結束時 pending 的列會全部遺失。
+    """
+    with _held_driver(tmp_path, "incomplete_at_exit") as held:
+        snapshot = json.loads((held.state / "pre-exit.json").read_text(encoding="utf-8"))
+        assert snapshot["exists"] is False or snapshot["size"] == 0, \
+            f"driver 結束前（A 未完成）觀測檔不得已有內容：{snapshot}"
+        rows = _all_rows(held.log_path)
+        assert len(rows) == 2, rows
+        prefix = json.loads(_driver_prefix(held))
+        assert rows[0] == {"argv": [*prefix, "hold", "A"], "call_index": 0, "error": "incomplete", "rc": None,
+                           "stdout": None}
+        assert set(rows[1]) == _NORMAL_KEYS and rows[1]["call_index"] == 1 and rows[1]["rc"] == 0
+        assert _argv_tail(rows[1]) == ["ping", "B"]
+
+
+def _driver_prefix(held: _Prepared) -> str:
+    """driver 的 ``cli_prefix()``：替身是 ``.py``，故為 ``[sys.executable, <stub>]``。"""
+    return json.dumps([sys.executable, str(held.stub)])
+
+
+def test_cli_observation_late_completion_after_flush_dropped(tmp_path: Path):
+    """flush 之後才完成的呼叫：不寫第二列、不改寫既有列；flush 之後的新呼叫不配號、不記錄。
+
+    driver 在寫入端的 flush 之後（atexit 後進先出，掛鉤於 import 前註冊）才放行 A，等 A 的完成事件送達，
+    再呼叫 ``ping C``；兩者的回傳值都不受影響，觀測檔仍只有 flush 時寫下的兩列。
+    """
+    with _held_driver(tmp_path, "late_completion_after_flush") as held:
+        post = json.loads((held.state / "post-flush.json").read_text(encoding="utf-8"))
+        assert post == {"a_returned": True, "a_rc": 0, "c_rc": 0}, \
+            f"前提：A 必須在 flush 之後真的完成，且 flush 之後的呼叫回傳值不變：{post}"
+        rows = _all_rows(held.log_path)
+        assert len(rows) == 2, f"晚到的完成事件與關閉後的新呼叫都不得新增列：{rows}"
+        assert [row["call_index"] for row in rows] == [0, 1], "不得有重複的 call_index"
+        assert rows[0] == {"argv": [*json.loads(_driver_prefix(held)), "hold", "A"], "call_index": 0,
+                           "error": "incomplete", "rc": None, "stdout": None}, "第 0 列必須維持 incomplete"
+        assert _argv_tail(rows[1]) == ["ping", "B"] and rows[1]["rc"] == 0
+
+
+def test_cli_observation_existing_log_exits_2(tmp_path: Path):
+    """子程序 pytest 前先放一份舊檔 → 結束碼 2；測試本體沒有執行；舊檔位元組不變（重來，不接續）。"""
+    stale = b"stale-evidence-must-not-be-touched\n"
+    for with_report in (True, False):
+        root = tmp_path / ("with-report" if with_report else "no-report-env")
+        child = _make_child(root / "child")
+        log = root / "logdir" / "cli-observations.ndjson"
+        log.parent.mkdir()
+        log.write_bytes(stale)
+        markers = root / "markers"
+        markers.mkdir()
+        extra = {CLI_LOG_ENV: str(log), "SW_TEST_MARKER_DIR": str(markers)}
+        if with_report:
+            extra[REPORT_ENV] = str(root / "out" / "l1-results.json")
+        result = _run_child(child, select="test_pass", env=_clean_env(**extra))
+        output = result.stdout + result.stderr
+        assert result.returncode == 2, f"預期退出碼 2（with_report={with_report}），實際 {result.returncode}\n{output}"
+        assert list(markers.iterdir()) == [], "紀錄檔已存在時不得執行任何案例本體"
+        assert log.read_bytes() == stale, "舊檔位元組必須不變（不接續、不截斷、不改寫）"
+
+
+def test_cli_observation_empty_file_when_no_calls(tmp_path: Path):
+    """設 env、零呼叫的子程序 pytest：結束時建立 0 位元組的觀測檔（零 CLI 案仍有檔可列入 source_files）。"""
+    child = _make_child(tmp_path / "child")
+    log = tmp_path / "logdir" / "cli-observations.ndjson"
+    log.parent.mkdir()
+    result = _run_child(child, select="test_pass", env=_clean_env(
+        **{CLI_LOG_ENV: str(log), REPORT_ENV: str(tmp_path / "out" / "l1-results.json")}))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.is_file(), "零呼叫時 pytest_sessionfinish 必須建立觀測檔"
+    assert log.read_bytes() == b""
+
+
+_CHILD_PARAM_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+@pytest.mark.parametrize("variant", ["shell", "bcm", "prpl"])
+def test_variants(variant):
+    for index in range(2):
+        result = bb_harness.run_cli(["ping", f"{variant}-{index}"], env=dict(os.environ))
+        assert result.rc == 0
+'''
+
+
+def test_cli_observation_parametrized_variants_concatenate(tmp_path: Path):
+    """基底 nodeid 有 3 個變體、各呼叫 2 次：6 列依收集順序排列，``call_index`` 為 0～5（一案一個 pytest session）。"""
+    child = _make_child(tmp_path / "child")
+    (child / "test_param.py").write_text(_CHILD_PARAM_TESTS, encoding="utf-8")
+    prep = _prepare_driver(tmp_path / "prep", log=True)
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_param.py::test_variants"]
+    result = subprocess.run(argv, cwd=str(child), env=prep.env, capture_output=True, text=True, timeout=120,
+                            check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "3 passed" in result.stdout
+    rows = _rows(prep.log_path)
+    assert [row["call_index"] for row in rows] == [0, 1, 2, 3, 4, 5]
+    assert [row["argv"][-1] for row in rows] == [
+        f"{variant}-{index}" for variant in ("shell", "bcm", "prpl") for index in range(2)], "必須依收集順序串接"
+    assert all(row["argv"][-2] == "ping" and row["rc"] == 0 for row in rows)
+
+
+def test_cli_observation_observe_keyword_only_on_helpers(tmp_path: Path):
+    """4 個 helper 都有 keyword-only 的 ``observe``（預設 True）；輪詢 helper 內部呼叫時一律傳 ``observe=False``。"""
+    run = _run_driver(tmp_path, "observe_helpers", log=False)
+    assert set(run.result["signatures"]) == {"bb_harness.run_cli", "Slice21Daemon.sw", "bb_p7.cli_json",
+                                              "bb_l15.run_cli"}
+    for name, signature in run.result["signatures"].items():
+        assert signature == {"kind": "KEYWORD_ONLY", "default": "True"}, \
+            f"{name} 必須有 keyword-only 的 observe: bool = True，實際 {signature!r}"
+    # 以替身 run_cli 計數：每個輪詢 helper 至少呼叫一次，且每次都明確傳 observe=False（不是缺省、不是 True）。
+    polling = run.result["polling_observe"]
+    assert set(polling) == {"bb_p7.wait_state", "Slice21Daemon.wait_state", "Slice21Daemon.wait_command_done"}
+    for name, seen in polling.items():
+        assert seen and all(value is False for value in seen), f"{name} 內部呼叫必須明確傳 observe=False：{seen!r}"
