@@ -58,5 +58,6 @@
   "fix/v051-rc2-yaml-alias-source": "a41c45d",
   "fix/v051-rc2-attach-timeout": "348e5be",
   "fix/v051-rc2-console-input": "3636849",
-  "feature/v051-rc2": "0f24050"
+  "feature/v051-rc2": "0f24050",
+  "feature/stage3-t5b-contract-blackbox": "81fd77b"
 }
