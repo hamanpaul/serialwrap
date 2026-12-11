@@ -38,7 +38,7 @@ def _sent(stub, method: str) -> int:
 def test_side_effect_methods_not_retried(env, stubd):
     for method, args in SIDE_EFFECT:
         s = stubd({"methods": {method: [{"close": True}]}})
-        r = run_cli(["--retries", "3", "--socket", s.endpoint, *args], env=env)
+        r = run_cli(["--retries", "3", "--socket", s.endpoint, *args], env=env, observe=True)
         assert r.rc != 0, (method, r.rc)
         assert _sent(s, method) == 1, f"{method} 不得重試：{s.requests()}"
     s = stubd({"methods": {"mcu.status": [{"close": True}]}})

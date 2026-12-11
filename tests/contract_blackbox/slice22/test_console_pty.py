@@ -180,7 +180,7 @@ def test_raw_ownership_survives_agent_rounds(console_daemon) -> None:
     fd1 = open_vtty(a1["vtty"])
     try:
         for n in range(5):
-            sub = d.sw("cmd", "submit", "--selector", "COM0", "--cmd", f"echo R{n}", "--cmd-timeout", "5")
+            sub = d.sw("cmd", "submit", "--selector", "COM0", "--cmd", f"echo R{n}", "--cmd-timeout", "5", observe=True)
             assert sub["ok"] is True, sub
             d.wait_command_done(sub["cmd_id"])
             # done_at 之後 resume 才還原 owner（Python `finally` 先 resume 再結束前景），短暫輪詢。

@@ -21,7 +21,7 @@ def test_normal_suspend_loses_no_keystroke(console_daemon) -> None:
     cmd_ids: list[str] = []
     try:
         for n in range(10):
-            sub = d.sw("cmd", "submit", "--selector", "COM0", "--cmd", "sleep 0.6", "--cmd-timeout", "5")
+            sub = d.sw("cmd", "submit", "--selector", "COM0", "--cmd", "sleep 0.6", "--cmd-timeout", "5", observe=True)
             assert sub["ok"] is True, sub
             cid = sub["cmd_id"]
             cmd_ids.append(cid)

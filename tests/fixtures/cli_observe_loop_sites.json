@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "sites": {
+    "tests/contract_blackbox/slice22/test_console_bc02.py::test_normal_suspend_loses_no_keystroke::sw#0": "True",
+    "tests/contract_blackbox/slice22/test_console_pty.py::test_raw_ownership_survives_agent_rounds::sw#0": "True",
+    "tests/contract_blackbox/test_s24_no_retry.py::test_side_effect_methods_not_retried::run_cli#0": "True"
+  }
+}
