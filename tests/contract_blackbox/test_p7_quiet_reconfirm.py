@@ -59,8 +59,8 @@ def test_rust_quiet_mid_login_aborts_sc30(p7, tmp_path):
     assert s["last_error"] == "PROMPT_UNAVAILABLE", s
 
 
-def _row(p7, sel: str = "COM0") -> dict:
-    rc, j = p7.cli("session", "list")
+def _row(p7, sel: str = "COM0", *, observe: bool = True) -> dict:
+    rc, j = p7.cli("session", "list", observe=observe)
     assert rc == 0 and j, (rc, j)
     return [x for x in j["sessions"] if x["com"] == sel][0]
 
@@ -135,7 +135,7 @@ def test_ready_bootloader_tail_terminal_d1(p7, tmp_path):
     while not s["ready_reconfirm_failed"]:
         assert time.monotonic() - t0 <= 182.0, f"180 s＋2 s 內應判定 ready_reconfirm_failed：{s!r}"
         time.sleep(1.0)
-        s = _row(p7)
+        s = _row(p7, observe=False)
     assert (s["state"], s["last_error"], s["ready_reconfirm_pending"]) == ("READY", None, False), s
     rc, j = p7.cli("cmd", "submit", "--selector", "COM0", "--cmd", "echo x")
     assert rc == 2, (rc, j)
@@ -165,7 +165,7 @@ def test_attached_bootloader_probe_sets_stuck(p7, tmp_path):
     while s["last_error"] != "BOOTLOADER_STUCK":
         assert time.monotonic() - t0 <= 182.0 + 60.0, f"quiet 過期後自動 reprobe 應判定 BOOTLOADER_STUCK：{s!r}"
         time.sleep(1.0)
-        s = _row(p7)
+        s = _row(p7, observe=False)
     assert s["boot_quiet_remaining_s"] is None, s
     assert (s["state"], s["last_error_detail"], s["reprobe_exhausted"]) == ("ATTACHED", "matched_prompt=^=> $", True), s
     rc, j = p7.cli("session", "recover", "--selector", "COM0")

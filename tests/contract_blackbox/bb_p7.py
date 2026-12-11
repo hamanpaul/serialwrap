@@ -133,12 +133,13 @@ class P7Rig:
         self.daemon = PyDaemon(daemon_env, profile_dir=pdir, socket=self.env[SOCKET_ENV], lock=self.tmp / "p7.lock")
         self.daemon.start()
 
-    def cli(self, *args: str, timeout_s: float = 60.0) -> tuple[int, dict | None]:
-        return cli_json(args, self.env, timeout_s=timeout_s)
+    def cli(self, *args: str, timeout_s: float = 60.0, observe: bool = True) -> tuple[int, dict | None]:
+        """``observe``（keyword-only）原樣交給 ``cli_json``：此呼叫是否為 Stage 3 A/B 的 CLI 觀測。"""
+        return cli_json(args, self.env, timeout_s=timeout_s, observe=observe)
 
-    def wal_records(self, sel: str, limit: int = 500) -> list[dict]:
-        """經 CLI ``log tail-raw``（latest 模式）取最新 ``limit`` 筆 WAL 記錄。"""
-        rc, obj = self.cli("log", "tail-raw", "--selector", sel, "--limit", str(limit))
+    def wal_records(self, sel: str, limit: int = 500, *, observe: bool = True) -> list[dict]:
+        """經 CLI ``log tail-raw``（latest 模式）取最新 ``limit`` 筆 WAL 記錄；``observe`` 同 ``cli``。"""
+        rc, obj = self.cli("log", "tail-raw", "--selector", sel, "--limit", str(limit), observe=observe)
         if rc != 0 or not obj or not obj.get("ok"):
             raise AssertionError(f"log tail-raw 失敗：rc={rc} obj={obj!r}")
         return list(obj.get("records") or [])

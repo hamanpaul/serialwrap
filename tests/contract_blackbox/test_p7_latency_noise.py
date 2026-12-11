@@ -62,7 +62,7 @@ def _measure_tool():
     return mod
 
 
-def _add_all_rule(d, tmp: Path) -> None:
+def _add_all_rule(d, tmp: Path, *, observe: bool = True) -> None:
     """比對每一行洪水的規則；handler 執行 0.2 s，期間的後續比對由 dispatcher 以 per_rule_busy 丟棄。"""
     rule = {"schema_version": 1, "owner": "p7", "name": "flood-all", "kind": "tool", "selectors": ["COM0"],
             "pattern": {"kind": "contains", "value": FLOOD_MARK}, "scope": "any",
@@ -70,7 +70,7 @@ def _add_all_rule(d, tmp: Path) -> None:
             "auto_enable_com_on_load": True, "timeout_ms": 3000}
     path = tmp / "flood-all.json"
     path.write_text(json.dumps(rule), encoding="utf-8")
-    r = d.sw("event", "add", "--file", str(path))
+    r = d.sw("event", "add", "--file", str(path), observe=observe)
     assert r["_rc"] == 0 and r.get("ok") is True, r
 
 
@@ -79,7 +79,7 @@ def _judged(tool, values, errors, load_problems, *, want, limit, before, monitor
                           errors=errors, load_problems=load_problems, host_samples=monitor.samples)
 
 
-def _cancel_run(tool, harness, root: Path, limit: float, flood_cfg: dict) -> tuple[dict, dict]:
+def _cancel_run(tool, harness, root: Path, limit: float, flood_cfg: dict, *, observe: bool = True) -> tuple[dict, dict]:
     """在途命令的 command.cancel（每輪 CANCEL_SAMPLES 筆）；整輪 DUT 持續洪水且 ALL 規則載入中。"""
     rate, chunk, seconds = int(flood_cfg["bytes_per_s"]), int(flood_cfg["chunk_bytes"]), float(flood_cfg["seconds"])
     values: list[float] = []
@@ -91,7 +91,7 @@ def _cancel_run(tool, harness, root: Path, limit: float, flood_cfg: dict) -> tup
         rpc = tool._Rpc(d.endpoint)
         try:
             tool._wait_state(rpc, "READY")
-            _add_all_rule(d, root)
+            _add_all_rule(d, root, observe=observe)
             fl = tool._Flood(d.targets["COM0"], rate, chunk)
             with fl:
                 for n in range(CANCEL_SAMPLES):
@@ -119,7 +119,7 @@ def _cancel_run(tool, harness, root: Path, limit: float, flood_cfg: dict) -> tup
     return run, events
 
 
-def _stop_run(tool, harness, root: Path, limit: float, flood_cfg: dict) -> dict:
+def _stop_run(tool, harness, root: Path, limit: float, flood_cfg: dict, *, observe: bool = True) -> dict:
     """daemon.stop（每樣本一個新 daemon，READY＋ALL 規則載入後以 flood 暖機 stop_warmup_s 再送出）。"""
     rate, chunk, warmup = int(flood_cfg["bytes_per_s"]), int(flood_cfg["chunk_bytes"]), float(flood_cfg["stop_warmup_s"])
     values: list[float] = []
@@ -134,7 +134,7 @@ def _stop_run(tool, harness, root: Path, limit: float, flood_cfg: dict) -> dict:
             rpc = tool._Rpc(d.endpoint)
             try:
                 tool._wait_state(rpc, "READY")
-                _add_all_rule(d, sub)
+                _add_all_rule(d, sub, observe=observe)
                 fl = tool._Flood(d.targets["COM0"], rate, chunk)
                 with fl:
                     fl.stop_evt.wait(warmup)                # 暖機：daemon 已在持續 RX＋規則比對下才送 stop
@@ -601,7 +601,7 @@ def test_login_with_delay_and_noise(p7, tmp_path):
     slowest_poll_s = 0.0
     while time.monotonic() < deadline:
         poll_t0 = time.monotonic()
-        s = _session_row(p7.env, "COM0")
+        s = _session_row(p7.env, "COM0", observe=False)
         poll_s = time.monotonic() - poll_t0
         polls += 1
         slowest_poll_s = max(slowest_poll_s, poll_s)
@@ -699,9 +699,9 @@ def test_control_latency_under_flood_with_events(tmp_path):
             for attempt in range(VOID_RETRIES + 1):
                 root = tmp_path / f"{event}-r{repeat + 1}-{attempt}"
                 if event == "command_cancel":
-                    run, events = _cancel_run(tool, harness, root, limit, flood_cfg)
+                    run, events = _cancel_run(tool, harness, root, limit, flood_cfg, observe=attempt == 0)
                 else:
-                    run = _stop_run(tool, harness, root, limit, flood_cfg)
+                    run = _stop_run(tool, harness, root, limit, flood_cfg, observe=attempt == 0)
                     events = None
                 if not (run["void"] and attempt < VOID_RETRIES):
                     break

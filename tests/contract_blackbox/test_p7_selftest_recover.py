@@ -32,8 +32,8 @@ pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process
 BANNER = "\r\nU-Boot 2024.04 (Jan 01 2024 - 00:00:00 +0000)\r\nHit any key to stop autoboot:  3"
 
 
-def _row(p7, sel: str = "COM0") -> dict:
-    rc, j = p7.cli("session", "list")
+def _row(p7, sel: str = "COM0", *, observe: bool = True) -> dict:
+    rc, j = p7.cli("session", "list", observe=observe)
     assert rc == 0 and j, (rc, j)
     return [x for x in j["sessions"] if x["com"] == sel][0]
 
@@ -288,12 +288,12 @@ def test_attach_recover_last_error_field(p7, tmp_path):
     p7.start("shell_unresolved", [tgt])
     wait_state(p7.env, "COM0", "ATTACHED")
     deadline = time.monotonic() + 15.0
-    while _row(p7)["last_error"] != "CREDENTIALS_UNRESOLVED":
+    while _row(p7, observe=False)["last_error"] != "CREDENTIALS_UNRESOLVED":
         assert time.monotonic() < deadline
         time.sleep(0.2)
 
     def check(expect_error: str, *, detail_nonnull: bool) -> None:
-        rc, a = p7.cli("session", "attach", "--selector", "COM0")
+        rc, a = p7.cli("session", "attach", "--selector", "COM0", observe=True)
         assert rc == 2, (rc, a)
         assert (a["ok"], a["error_code"], a["last_error"]) == (False, "SESSION_NOT_READY", expect_error), a
         assert "last_error_detail" in a and a["last_error_detail"] == a["session"]["last_error_detail"], a
@@ -382,7 +382,7 @@ def test_recover_ready_ctrl_c(p7, tmp_path):
     deadline = time.monotonic() + 20.0
     cmd = None
     while time.monotonic() < deadline:
-        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"])
+        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"], observe=False)
         cmd = (st or {}).get("command")
         if isinstance(cmd, dict) and cmd.get("done_at"):
             break

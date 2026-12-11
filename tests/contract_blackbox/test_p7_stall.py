@@ -20,15 +20,15 @@ from bb_p7 import wait_state
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process_rpc]
 
 
-def _row(p7, sel: str = "COM0") -> dict:
-    rc, j = p7.cli("session", "list")
+def _row(p7, sel: str = "COM0", *, observe: bool = True) -> dict:
+    rc, j = p7.cli("session", "list", observe=observe)
     assert rc == 0 and j, (rc, j)
     return [x for x in j["sessions"] if x["com"] == sel][0]
 
 
-def _stall_metas(p7) -> int:
+def _stall_metas(p7, *, observe: bool = True) -> int:
     return sum(
-        1 for r in p7.wal_records("COM0", limit=2000)
+        1 for r in p7.wal_records("COM0", limit=2000, observe=observe)
         if r.get("dir") == "META" and (r.get("meta") or {}).get("event") == "transport_stall_suspected"
     )
 
@@ -43,10 +43,10 @@ def _stall_and_observe(p7, tgt, want_metas: int) -> None:
     while s["last_error"] != "TRANSPORT_STALL":
         assert time.monotonic() < deadline, f"stall 未於 40 s 內翻轉為 TRANSPORT_STALL：{s!r}"
         time.sleep(0.5)
-        s = _row(p7)
+        s = _row(p7, observe=False)
     assert isinstance(s["last_error_detail"], str) and s["last_error_detail"].startswith("零 RX "), s
     deadline = time.monotonic() + 10.0
-    while _stall_metas(p7) < want_metas:
+    while _stall_metas(p7, observe=False) < want_metas:
         assert time.monotonic() < deadline, "WAL META transport_stall_suspected 未出現"
         time.sleep(0.5)
     time.sleep(15.0)   # 持續 stall 的重試期間不得重複告警

@@ -19,8 +19,8 @@ SECRET = "S3cr3t-P7pw"
 BANNER = "\r\nU-Boot 2024.04 (Jan 01 2024 - 00:00:00 +0000)\r\nHit any key to stop autoboot:  3"
 
 
-def _row(p7, sel: str = "COM0") -> dict:
-    rc, j = p7.cli("session", "list")
+def _row(p7, sel: str = "COM0", *, observe: bool = True) -> dict:
+    rc, j = p7.cli("session", "list", observe=observe)
     assert rc == 0 and j, (rc, j)
     return [x for x in j["sessions"] if x["com"] == sel][0]
 
@@ -52,7 +52,7 @@ def _submit_wait(p7, cmd: str, sel: str = "COM0", timeout_s: float = 30.0) -> di
     deadline = time.monotonic() + timeout_s
     last = None
     while time.monotonic() < deadline:
-        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"])
+        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"], observe=False)
         last = (st or {}).get("command")
         if isinstance(last, dict) and last.get("done_at"):
             return last
@@ -67,7 +67,7 @@ def test_unresolved_credentials_terminal_zero_empty_secret_tx(p7, tmp_path):
     deadline = time.monotonic() + 15.0
     while s.get("last_error") != "CREDENTIALS_UNRESOLVED" and time.monotonic() < deadline:
         time.sleep(0.2)
-        s = _row(p7)
+        s = _row(p7, observe=False)
     assert s["last_error"] == "CREDENTIALS_UNRESOLVED", s
     assert tgt.rx_log() == b"", "宣告帳密但未解析時 attach 不得送任何 probe／login byte"
     mark = tgt.rx_mark()
@@ -84,7 +84,7 @@ def _wait_unresolved(p7) -> dict:
     s = _row(p7)
     while s.get("last_error") != "CREDENTIALS_UNRESOLVED" and time.monotonic() < deadline:
         time.sleep(0.2)
-        s = _row(p7)
+        s = _row(p7, observe=False)
     assert s["last_error"] == "CREDENTIALS_UNRESOLVED", s
     return s
 

@@ -12,8 +12,8 @@ from .console_helpers import open_vtty, read_until, tx_payload, wait_for, wait_r
 pytestmark = pytest.mark.cap_posix_pty
 
 
-def _consoles(d) -> list[dict]:
-    return d.sw("session", "console-list", "--selector", "COM0")["consoles"]
+def _consoles(d, *, observe: bool = True) -> list[dict]:
+    return d.sw("session", "console-list", "--selector", "COM0", observe=observe)["consoles"]
 
 
 def test_first_console_raw_second_line_buffered(console_daemon) -> None:
@@ -251,7 +251,7 @@ def test_line_overflow_warning(console_daemon) -> None:
                 continue
             view = view[n:]
             read_until(fd2, b"\x00", 0.01)
-            ownership_trace.append(_consoles(d))
+            ownership_trace.append(_consoles(d, observe=False))
         sent = wait_rx_contains(target, b"aaaa", 2.0)
         tx_delta = target.written(0.2)[target_before:]
         ownership_violation = any(
@@ -343,7 +343,7 @@ def test_line_overflow_owner_change_keeps_full_diagnostics(monkeypatch, capsys) 
         if fd not in (51, 52):
             real_close(fd)
 
-    def fake_consoles(_daemon) -> list[dict]:
+    def fake_consoles(_daemon, *, observe: bool = True) -> list[dict]:
         nonlocal console_snapshots
         console_snapshots += 1
         return [{"client_id": "client-2", "interactive_owner": console_snapshots > 1}]

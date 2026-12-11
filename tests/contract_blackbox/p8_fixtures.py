@@ -313,8 +313,9 @@ class SwEnv:
                 shutil.rmtree(self._sock_root, ignore_errors=True)
 
     # ---------------------------------------------------------------- CLI／RPC
-    def cli(self, *args: str, timeout_s: float = 120.0) -> CliRun:
-        r = run_cli(["--socket", self.endpoint, *args], env=self._env, timeout_s=timeout_s)
+    def cli(self, *args: str, timeout_s: float = 120.0, observe: bool = True) -> CliRun:
+        """``observe``（keyword-only）原樣交給 ``run_cli``：此呼叫是否為 Stage 3 A/B 的 CLI 觀測。"""
+        r = run_cli(["--socket", self.endpoint, *args], env=self._env, timeout_s=timeout_s, observe=observe)
         obj: dict | None = None
         text = r.stdout.decode("utf-8", errors="replace").strip()
         if text:

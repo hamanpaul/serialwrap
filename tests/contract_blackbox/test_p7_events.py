@@ -56,8 +56,8 @@ def _ready(p7, tmp_path) -> FakeTarget:
     return tgt
 
 
-def _tail(p7) -> list[dict]:
-    rc, j = p7.cli("event", "tail", "-n", "50")
+def _tail(p7, *, observe: bool = True) -> list[dict]:
+    rc, j = p7.cli("event", "tail", "-n", "50", observe=observe)
     assert rc == 0 and j and j["ok"] is True, (rc, j)
     return j["entries"]
 
@@ -65,7 +65,7 @@ def _tail(p7) -> list[dict]:
 def _wait_tail(p7, want_type: str, timeout_s: float = 10.0) -> list[dict]:
     deadline = time.monotonic() + timeout_s
     while True:
-        entries = _tail(p7)
+        entries = _tail(p7, observe=False)
         if any(e["type"] == want_type for e in entries):
             return entries
         assert time.monotonic() < deadline, f"event tail 未出現 {want_type}：{entries!r}"

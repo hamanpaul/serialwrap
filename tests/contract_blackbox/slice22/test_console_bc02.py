@@ -101,11 +101,11 @@ def test_input_during_recovery_not_replayed(console_daemon) -> None:
 
         target.hold_reply(True)
         rec = threading.Thread(
-            target=lambda: d.sw("session", "recover", "--selector", "COM0", "--force"), daemon=True
+            target=lambda: d.sw("session", "recover", "--selector", "COM0", "--force", observe=True), daemon=True
         )
         rec.start()
         assert wait_for(
-            lambda: d._session("COM0")["state"] in ("RECOVERING", "ATTACHING"), 5.0, 0.02
+            lambda: d._session("COM0", observe=False)["state"] in ("RECOVERING", "ATTACHING"), 5.0, 0.02
         ), "進入恢復窗"
         os.write(fd1, b"R")
         time.sleep(0.3)
