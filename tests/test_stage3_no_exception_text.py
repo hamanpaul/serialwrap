@@ -35,7 +35,7 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  N01  SN-04  一般例外／HarnessError × P1～P4   `run_side: {L} (PLAIN)`
  N02  SN-05  同上                                `endpoints.json write failed: {L} (cases: PLAIN)`
  N03  SN-15  同上                                `PLAIN: func-test result inspection failed: {L}`
- N04  SN-17  同上（檔案缺漏／不可列舉）          `PLAIN: cannot enumerate bridge runs: {L}`
+ N04  SN-17  OSError／HarnessError 等（檔案缺漏／不可列舉）  `PLAIN: cannot enumerate bridge runs: {L}`（僅 OSError 型別走此 sink；其他型別由 N03、N10 兩個 sink 收斂）
  N05  SN-22  同上                                `PLAIN: cannot establish DUT reboot allowance: {L}`
  N06  SN-26  同上（docker 查詢）                 `PLAIN: docker cleanup query failed for <run_id>: {L}`
  N07  SN-32  同上                                `cannot load frozen cases for PLAIN: {L}`
@@ -49,6 +49,7 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  N15  SN-14  驗證失敗 × 非 bool 的 timed_out              `PLAIN: func-test timeout state is invalid: _Evil`
  N16  SN-18  檔案缺漏／異常 × 非標準目錄項目名（非 ASCII、空白）  `PLAIN: bridge run entry has a non-canonical name: <withheld>`
  N17  SN-30  驗證失敗 × manifest extra arg（含路徑、多行、非 ASCII）  `unsupported func-test extra argument: <withheld>`
+                                                 （選項只留名稱：`--selftest-report=<path>` → `--selftest-report`）
  N18  SN-40  驗證失敗 × 行程 comm（含路徑、多行）          `leaked daemon scan excluded: pid=501 comm=<withheld> starttime=7000`
  N19  SN-06  驗證失敗 × 凍結 cases.yaml 的 suite 名       `unsupported runner: <withheld> (1 cases): PLAIN`
  N20  SN-08  驗證失敗 × manifest case id（含路徑、多行）   `run_side: ValueError (<withheld>)`
@@ -77,7 +78,7 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  N06  …[docker_query-*]      N07 …[load_rows-*]            N08 …[preserve_report-*]        N09 …[launch-*]
  N10  …[inspect_evidence-*]  N11 …[docker_inspection-*]    N12 …[clock_check-*]            N13 …[l15_run-*]
  N14  test_notes_rc_and_timeout_objects_are_typed[rc]         N15 …[timed_out]
- N16  test_notes_non_canonical_bridge_entry_name_is_withheld  N17 test_notes_extra_arg_token_is_withheld
+ N16  test_notes_non_canonical_bridge_entry_name_is_withheld  N17 test_notes_extra_arg_token_is_withheld、test_notes_extra_arg_option_keeps_only_the_name[*]
  N18  test_notes_excluded_process_comm_is_sanitized           N19 test_notes_unsupported_suite_name_is_withheld
  N20  test_notes_case_id_token_is_withheld
  V01  test_frozen_repo_root_mismatch_has_no_paths             V02/V03 test_frozen_manifest_source_has_no_paths[missing|changed]
@@ -119,7 +120,7 @@ from test_stage3_ab_manifest import (  # noqa: F401  (autouse fixture 需在本�
     _verify,
     _write_json,
 )
-from test_stage3_suites import NOW, PLAIN, _manifests, make_ctx  # noqa: F401
+from test_stage3_suites import NOW, PLAIN, _flag, _manifests, make_ctx  # noqa: F401
 from tools.stage3 import ab_manifest
 from tools.stage3.reason_codes import HarnessError
 
@@ -174,7 +175,7 @@ def _safe_text() -> Any:
 def test_safe_text_exception_label_uses_type_name_and_registered_code_only():
     label = _safe_text().exception_label
     assert label(ValueError(SENT_DETAIL)) == "ValueError"
-    assert label(OSError(2, SENT_PATH)) == "OSError"
+    assert label(OSError(2, SENT_PATH)) == "FileNotFoundError"  # errno 2 會建出子類別
     assert label(HarnessError("HARNESS_MANIFEST_INVALID", SENT_DETAIL)) == "HarnessError(HARNESS_MANIFEST_INVALID)"
     assert label(HarnessError("HARNESS_CASE_SET_INCOMPLETE")) == "HarnessError(HARNESS_CASE_SET_INCOMPLETE)"
 
@@ -238,6 +239,28 @@ def test_safe_text_token_name_and_path_labels():
     for bad in ("", "/abs/x", "C:\\x\\y", "reports\\x", "a/../b", "a//b", "./a", "a/", "a b", "a\nb", "é/x", "../x",
                 "x/" * 130, SENT_PATH, None, 5):
         assert st.path_label(bad) == "<withheld>", bad
+
+
+def test_safe_text_option_label_keeps_only_the_option_name():
+    st = _safe_text()
+    for token, shown in (
+        ("--repeat", "--repeat"),
+        ("--repeat=5", "--repeat"),
+        ("--selftest-report=/other/report.json", "--selftest-report"),
+        ("-v", "-v"),
+        ("unexpected-token", "unexpected-token"),
+        ("--a=b=c", "--a"),
+        ("--", "<withheld>"),
+        ("---x", "<withheld>"),
+        ("--x y", "<withheld>"),
+        ("--é", "<withheld>"),
+        ("--" + "x" * 65, "<withheld>"),
+        ("", "<withheld>"),
+        (None, "<withheld>"),
+        (SENT_PATH, "<withheld>"),
+        (SENT_DETAIL, "<withheld>"),
+    ):
+        assert st.option_label(token) == shown, token
 
 
 def test_safe_text_value_label_and_hex_label():
@@ -350,8 +373,11 @@ EXCEPTION_SINKS: dict[str, dict[str, Any]] = {
     "verdict_inspection": dict(inject=_inject_verdict_inspection,
                                note=f"{PLAIN}: func-test result inspection failed: {{L}}", exact=False,
                                outcome=("INFRA_ERROR", 0)),
+    # `_run_directories` 只攔 OSError；其他例外型別由外層的 _case_verdict／_identity_from_reports 兩個 sink 收斂。
     "enumerate_bridge_runs": dict(inject=_inject_enumerate_bridge_runs,
                                   note=f"{PLAIN}: cannot enumerate bridge runs: {{L}}", exact=False,
+                                  other_notes=(f"{PLAIN}: func-test result inspection failed: {{L}}",
+                                               f"{PLAIN}: cannot inspect L1.5 evidence: {{L}}"),
                                   outcome=("INFRA_ERROR", 0)),
     "reboot_allowance": dict(inject=_inject_reboot_allowance,
                              note=f"{PLAIN}: cannot establish DUT reboot allowance: {{L}}", exact=False,
@@ -386,21 +412,27 @@ def _run_sink(make_ctx, monkeypatch, sink_id: str, payload_id: str):
     ctx = make_ctx(case_ids=(PLAIN,), docker=bool(sink.get("docker")))
     sink["inject"](ctx, monkeypatch, exc)
     inst, result = ctx.run("B")
-    note = sink["note"].replace("{L}", label)
-    if "{RUN}" in note:
-        run_id = _manifests(inst.report_dir)[0]["run_id"]
-        note = note.replace("{RUN}", run_id)
-    return result, note
+    templates = [sink["note"]]
+    if "other_notes" in sink and not isinstance(exc, OSError):
+        templates = list(sink["other_notes"])
+    notes = []
+    for template in templates:
+        note = template.replace("{L}", label)
+        if "{RUN}" in note:
+            note = note.replace("{RUN}", _manifests(inst.report_dir)[0]["run_id"])
+        notes.append(note)
+    return result, notes
 
 
 @pytest.mark.parametrize("payload_id", PAYLOAD_IDS)
 @pytest.mark.parametrize("sink_id", SINK_IDS)
 def test_notes_exact_for_exception_sinks(make_ctx, monkeypatch, sink_id, payload_id):
-    result, note = _run_sink(make_ctx, monkeypatch, sink_id, payload_id)
+    result, expected = _run_sink(make_ctx, monkeypatch, sink_id, payload_id)
     sink = EXCEPTION_SINKS[sink_id]
-    assert note in result.notes, result.notes
+    for note in expected:
+        assert note in result.notes, result.notes
     if sink["exact"]:
-        assert result.notes == (note,)
+        assert result.notes == tuple(expected)
     assert (result.status, result.rc) == sink["outcome"]
 
 
@@ -470,7 +502,7 @@ def test_notes_non_canonical_bridge_entry_name_is_withheld(make_ctx):
 
     def runner(argv, **kwargs):
         result = real(argv, **kwargs)
-        bridge = Path(ctx.inst("B").report_dir) / PLAIN / "bridge"
+        bridge = Path(_flag(list(argv), "--report-dir") or "") / PLAIN / "bridge"
         if bridge.is_dir():
             (bridge / "ünï secret").mkdir(exist_ok=True)
         return result
@@ -488,6 +520,24 @@ def test_notes_extra_arg_token_is_withheld(make_ctx):
     m = dataclasses.replace(ctx.m, suite=dataclasses.replace(ctx.m.suite, extra_args=(SENT_DETAIL,)))
     _inst, result = ctx.run("B", m=m)
     assert result.notes == ("unsupported func-test extra argument: <withheld>",)
+    assert (result.status, result.rc) == ("INFRA_ERROR", None)
+
+
+@pytest.mark.parametrize(
+    ("token", "shown"),
+    [
+        ("--selftest-report=/home/sentinel_user/secret dir/r.json", "--selftest-report"),
+        ("--repeat=5", "--repeat"),
+        ("--case", "--case"),
+        ("unexpected-token", "unexpected-token"),
+        ("--" + SENT_DETAIL, "<withheld>"),
+    ],
+)
+def test_notes_extra_arg_option_keeps_only_the_name(make_ctx, token, shown):
+    ctx = make_ctx(case_ids=(PLAIN,))
+    m = dataclasses.replace(ctx.m, suite=dataclasses.replace(ctx.m.suite, extra_args=(token,)))
+    _inst, result = ctx.run("B", m=m)
+    assert result.notes == (f"unsupported func-test extra argument: {shown}",)
     assert (result.status, result.rc) == ("INFRA_ERROR", None)
 
 
@@ -756,13 +806,31 @@ def _calls_exception_label(node: ast.AST) -> bool:
 
 
 def _interpolated_exception_variables(tree: ast.AST) -> list[tuple[str, int, str]]:
+    """回傳 (函式, 行號, 名稱)：f-string 內插了 ``except ... as NAME`` 綁定的例外或 ``.detail``。
+
+    `raise` 敘述內建構例外訊息的 f-string 不算（那是例外來源；它們只能經 sink 進入回傳文字，
+    而 sink 一律改用 ``exception_label``）。
+    """
     findings: list[tuple[str, int, str]] = []
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+
+    def inside_raise(node: ast.AST) -> bool:
+        current: ast.AST | None = parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.Raise):
+                return True
+            current = parents.get(id(current))
+        return False
+
     for function in ast.walk(tree):
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         names = _bound_exception_names(function)
         for node in ast.walk(function):
-            if not isinstance(node, ast.JoinedStr):
+            if not isinstance(node, ast.JoinedStr) or inside_raise(node):
                 continue
             for part in ast.walk(node):
                 if not isinstance(part, ast.FormattedValue) or _calls_exception_label(part.value):
@@ -776,24 +844,38 @@ def _interpolated_exception_variables(tree: ast.AST) -> list[tuple[str, int, str
 
 
 def test_products_never_interpolate_bound_exception_variables():
-    """`f"…{exc}"`、`f"…{type(exc).__name__}: {exc}"`、`{exc.detail}` 一律不得出現在回傳文字的產生處。
+    """`f"…{exc}"`、`f"…{type(exc).__name__}: {exc}"`、`{exc.detail}` 一律不得出現在回傳文字的產生處（R9）。
 
-    允許把例外變數傳給 `safe_text.exception_label(exc)`（它不是 f-string 內插）；
-    `{launch_error}` 等其他綁定名稱同樣受規範（以 `except ... as NAME` 的名稱為準）。
+    允許把例外變數傳給 `safe_text.exception_label(exc)`（它不是 f-string 內插）；`{launch_error}` 等其他綁定名稱
+    同樣受規範（以 `except ... as NAME` 的名稱為準）。`raise` 內的例外訊息不在範圍（例外來源，見 R7）。
     """
     offenders: list[tuple[str, str, int, str]] = []
-    for relative in ("tools/stage3/suites/__init__.py", "tools/stage3/suites/l15_functest.py", "tools/stage3/ab_manifest.py"):
+    for relative in ("tools/stage3/suites/__init__.py", "tools/stage3/suites/l15_functest.py",
+                     "tools/stage3/ab_manifest.py"):
         tree = ast.parse((REPO_ROOT / relative).read_text(encoding="utf-8"))
         for function, line, name in _interpolated_exception_variables(tree):
             offenders.append((relative, function, line, name))
-    # ab_manifest 內 render_argv／_read_cases 等「拋出的」例外訊息不在回傳文字範圍：只允許這兩個函式與其來源 helper。
-    allowed_sources = {
-        ("tools/stage3/ab_manifest.py", "render_argv"),
-        ("tools/stage3/ab_manifest.py", "_read_cases"),
-        ("tools/stage3/ab_manifest.py", "required_cases"),
-        ("tools/stage3/ab_manifest.py", "_validate_windows_l15_transport"),
-        ("tools/stage3/suites/__init__.py", "_read_case_rows"),
-        ("tools/stage3/suites/l15_functest.py", "_case_reboot_count"),
-    }
-    remaining = [item for item in offenders if (item[0], item[1]) not in allowed_sources]
-    assert remaining == [], remaining
+    assert offenders == [], offenders
+
+
+def test_ast_guard_detects_the_historical_leak_shapes():
+    """守門自己的正反例：舊寫法必須被抓到，標籤寫法與 raise 內的來源訊息不得誤報。"""
+    leaking = ast.parse(
+        "def f():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as exc:\n"
+        "        a = f'x {type(exc).__name__}: {exc}'\n"
+        "    except OSError as err:\n"
+        "        b = f'y {err.detail}'\n"
+    )
+    assert [item[2] for item in _interpolated_exception_variables(leaking)] == ["exc", "exc", "detail", "err"]
+    clean = ast.parse(
+        "def f():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as exc:\n"
+        "        a = f'x {exception_label(exc)}'\n"
+        "        raise ValueError(f'cannot read: {exc}') from exc\n"
+    )
+    assert _interpolated_exception_variables(clean) == []

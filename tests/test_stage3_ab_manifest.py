@@ -204,12 +204,12 @@ def test_manifest_source_sha_is_rechecked_after_load(tmp_path, operation):
     manifest = _load(path)
     if operation == "delete":
         path.unlink()
-        assert f"file missing: {path.resolve()}" in _verify(manifest, tmp_path)
+        assert "file missing: manifest source" in _verify(manifest, tmp_path)
     else:
         doc = _read_json(path)
         doc["run_id"] = "changed-after-load"
         _write_json(path, doc)
-        assert f"manifest sha256 mismatch: {path.resolve()}" in _verify(manifest, tmp_path)
+        assert "manifest sha256 mismatch: manifest source" in _verify(manifest, tmp_path)
 
 
 def test_manifest_source_sha_uses_the_bytes_that_were_parsed(tmp_path, monkeypatch):
@@ -355,9 +355,7 @@ def test_loaded_repo_root_is_shared_by_frozen_checks(tmp_path, operation):
     other_root = tmp_path / "other-repo"
     other_root.mkdir()
     if operation == "verify":
-        assert ab_manifest.verify_frozen(manifest, repo_root=other_root) == [
-            f"manifest repo_root mismatch: loaded {repo_root.resolve()} supplied {other_root.resolve()}"
-        ]
+        assert ab_manifest.verify_frozen(manifest, repo_root=other_root) == ["manifest repo_root mismatch"]
     else:
         with pytest.raises(HarnessError, match="manifest repo_root mismatch") as caught:
             ab_manifest.required_cases(
@@ -444,7 +442,7 @@ def test_candidate_context_drift_after_load_is_detected(tmp_path, operation):
     context_path = tmp_path / manifest.candidate_context.path
     if operation == "delete":
         context_path.unlink()
-        assert f"file missing: {context_path}" in _verify(manifest, tmp_path)
+        assert f"file missing: {manifest.candidate_context.path}" in _verify(manifest, tmp_path)
     else:
         context = _read_json(context_path)
         context["candidate_round_id"] = "00000000000000000000000000000002"
@@ -467,7 +465,7 @@ def test_case_list_missing_detected(tmp_path):
     manifest = _load(fakes.write_ab_manifest(tmp_path))
     path = tmp_path / manifest.case_list.path
     path.unlink()
-    assert f"file missing: {path}" in _verify(manifest, tmp_path)
+    assert f"file missing: {manifest.case_list.path}" in _verify(manifest, tmp_path)
 
 
 def test_candidate_launcher_swapped_detected(tmp_path):
@@ -512,7 +510,7 @@ def test_stage3_candidate_component_delete_is_detected(tmp_path):
     manifest = _load(fakes.write_ab_manifest(tmp_path, stage="3"))
     launcher = manifest.sides[1].bundle_dir / "bin" / "serialwrapd"
     launcher.unlink()
-    assert f"file missing: {launcher}" in _verify(manifest, tmp_path)
+    assert "file missing: side B daemon.launcher" in _verify(manifest, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -888,7 +886,7 @@ def test_release_manifest_missing_detected(tmp_path):
     manifest = _load(fakes.write_ab_manifest(tmp_path))
     path = tmp_path / manifest.sides[1].release_manifest.path
     path.unlink()
-    assert f"file missing: {path}" in _verify(manifest, tmp_path)
+    assert "file missing: release manifest side B" in _verify(manifest, tmp_path)
 
 
 def test_invariant_not_covered(tmp_path):
@@ -1373,7 +1371,7 @@ def test_verify_bundle_missing_cli(tmp_path, platform, executable):
     manifest_doc = _read_json(bundle / "release-manifest.json")
     cli = bundle / "bin" / executable
     cli.unlink()
-    assert ab_manifest.verify_bundle(bundle, manifest_doc, label="side A") == [f"file missing: {cli}"]
+    assert ab_manifest.verify_bundle(bundle, manifest_doc, label="side A") == ["file missing: side A cli"]
 
 
 @pytest.mark.parametrize("path_kind", ["relative", "absolute"], ids=["relative-escape", "absolute-path"])
@@ -2806,7 +2804,7 @@ def test_task6_original_load_order_cannot_verify_another_repo_root(tmp_path):
         return
 
     violations = ab_manifest.verify_frozen(manifest, repo_root=tmp_path)
-    assert violations == [f"manifest repo_root mismatch: loaded {manifest.repo_root} supplied {tmp_path.resolve()}"]
+    assert violations == ["manifest repo_root mismatch"]
 
 
 def test_absolute_external_profile_is_sha_frozen_and_rechecked(tmp_path):
@@ -2820,7 +2818,7 @@ def test_absolute_external_profile_is_sha_frozen_and_rechecked(tmp_path):
     manifest = _load(path, repo_root=tmp_path)
     assert _verify(manifest, tmp_path) == []
     private_profile.write_text("profile: changed\n", encoding="utf-8")
-    assert f"profile sha256 mismatch: {private_profile}" in _verify(manifest, tmp_path)
+    assert "profile sha256 mismatch: <withheld>" in _verify(manifest, tmp_path)
 
 
 def test_external_profile_with_stale_declared_sha_is_rejected_during_load(tmp_path):
@@ -3127,7 +3125,9 @@ def test_required_cases_uses_one_lock_read_for_validation_and_selection(tmp_path
             "stage3 source-manifest sha256 mismatch",
         ),
         (
-            "seed-attachment", "linux", "docs/rust-refactor/evidence/denominators/cases.yaml", "種子附件",
+            # 舊值為 T1 自由文字「種子附件 … SHA 不符」；回傳文字改只留序號，第 1 筆即種子附件 SHA 不符
+            "seed-attachment", "linux", "docs/rust-refactor/evidence/denominators/cases.yaml",
+            "required cases invalid: lock validation error 1",
         ),
         (
             "windows-runner-map", "windows",
@@ -3959,7 +3959,7 @@ def test_frozen_input_read_apis_are_static_allowlisted():
     assert modules == {
         "tools.stage3", "tools.stage3.ab_manifest", "tools.stage3.candidate_context",
         "tools.stage3.jsonio", "tools.stage3.proc", "tools.stage3.reason_codes",
-        "tools.stage3.required_cases",
+        "tools.stage3.required_cases", "tools.stage3.safe_text",
     }
 
 

@@ -279,7 +279,9 @@ def test_repo_package_tree_members_use_execution_path_classifier(tmp_path, relat
 
     violations = _verify_with_revision(manifest_path, root, revision)
 
-    assert any(expected in item and relative in item for item in violations)
+    # 非 ASCII 路徑不進回傳文字（2026-12-11 s3 待辦）：舊值為 `{expected}: {relative}` 原樣含路徑
+    shown = relative if relative_name.isascii() else "<withheld>"
+    assert f"{expected}: {shown}" in violations
 
 
 def test_repo_package_tree_case_alias_of_committed_member_is_rejected(tmp_path):
@@ -398,7 +400,7 @@ def test_non_ascii_staged_execution_alias_is_rejected(tmp_path, relative):
     _git(tmp_path, "add", "--", "reports/Évidence.json")
 
     violations = _execution_path_errors(tmp_path, relative, revision)
-    assert violations == [f"tool revision path contains non-ASCII characters: {relative}"]
+    assert violations == ["tool revision path contains non-ASCII characters: <withheld>"]
 
 
 @pytest.mark.parametrize("relative", ["reports/Évidence.json", "reports/évidence.json"])
@@ -411,7 +413,7 @@ def test_non_ascii_committed_execution_alias_is_rejected(tmp_path, relative):
     revision = _git(tmp_path, "rev-parse", "HEAD")
 
     violations = _execution_path_errors(tmp_path, relative, revision)
-    assert violations == [f"tool revision path contains non-ASCII characters: {relative}"]
+    assert violations == ["tool revision path contains non-ASCII characters: <withheld>"]
 
 
 def test_tool_revision_rejects_staged_new_file_used_as_frozen_selftest_report(tmp_path):
@@ -548,7 +550,7 @@ def test_real_git_rejects_tracked_control_character_path_after_content_drift(tmp
     tracked.write_bytes(b"drifted report\n")
 
     assert _execution_path_errors(tmp_path, relative, revision) == [
-        f"tool revision path contains ASCII control characters: {relative!r}"
+        "tool revision path contains ASCII control characters: <withheld>"
     ]
     assert ab_manifest._tool_revision_path_inventory(
         repo_root=tmp_path, revision=revision, run=run_cmd,
@@ -566,7 +568,7 @@ def test_real_git_rejects_staged_control_character_path(tmp_path, control_name):
     _git(tmp_path, "add", "--", relative)
 
     assert _execution_path_errors(tmp_path, relative, revision) == [
-        f"tool revision path contains ASCII control characters: {relative!r}"
+        "tool revision path contains ASCII control characters: <withheld>"
     ]
     assert ab_manifest._tool_revision_path_inventory(
         repo_root=tmp_path, revision=revision, run=run_cmd,

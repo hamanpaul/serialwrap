@@ -15,6 +15,7 @@ from typing import Any, Callable
 import yaml
 
 from tools.stage3 import release_check
+from tools.stage3.safe_text import exception_label, name_label, option_label, token_label, value_label
 from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
 
 
@@ -24,7 +25,12 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _note_case(notes: list[str], case_id: str, detail: str) -> None:
-    notes.append(f"{case_id}: {detail}")
+    notes.append(f"{token_label(case_id)}: {detail}")
+
+
+def _ids(case_ids: Sequence[str]) -> str:
+    """回傳文字中的案例清單；每個 id 都過 ``token_label``。"""
+    return ", ".join(token_label(value) for value in case_ids)
 
 
 def _clock_value(clock: Callable[[], float]) -> float | None:
@@ -149,14 +155,14 @@ def _case_verdict(
                 infra = True
 
         if "SKIP" in verdicts:
-            _note_case(notes, case_id, f"required case skipped: {case_id}")
+            _note_case(notes, case_id, f"required case skipped: {token_label(case_id)}")
             infra = True
         if "INSUFFICIENT_EVIDENCE" in verdicts:
             _note_case(notes, case_id, "func-test reported INSUFFICIENT_EVIDENCE")
             infra = True
 
         if isinstance(rc, bool) or not isinstance(rc, int) or rc not in {0, 1}:
-            _note_case(notes, case_id, f"func-test rc is outside {{0, 1}}: {rc!r}")
+            _note_case(notes, case_id, f"func-test rc is outside {{0, 1}}: {value_label(rc)}")
             infra = True
         elif product_fail:
             # 可核對的 FAIL 由 suite 保全；rc=0 或 1 都不會抹除它。
@@ -169,14 +175,14 @@ def _case_verdict(
             _note_case(notes, case_id, "func-test timed out")
             infra = True
         elif timed_out is not False:
-            _note_case(notes, case_id, f"func-test timeout state is invalid: {timed_out!r}")
+            _note_case(notes, case_id, f"func-test timeout state is invalid: {value_label(timed_out)}")
             infra = True
         if not product_fail and not all(value == "PASS" for value in verdicts):
             infra = True
         return product_fail, infra
     except Exception as exc:
         # 逐筆掃描的後續例外不得遺失先前已核對的產品 FAIL。
-        _note_case(notes, case_id, f"func-test result inspection failed: {type(exc).__name__}: {exc}")
+        _note_case(notes, case_id, f"func-test result inspection failed: {exception_label(exc)}")
         return product_fail, True
 
 
@@ -281,19 +287,19 @@ def _run_directories(report_dir: Path, case_id: str, notes: list[str]) -> list[P
     except FileNotFoundError:
         entries = []
     except OSError as exc:
-        _note_case(notes, case_id, f"cannot enumerate bridge runs: {type(exc).__name__}: {exc}")
+        _note_case(notes, case_id, f"cannot enumerate bridge runs: {exception_label(exc)}")
         return []
 
     directories: list[Path] = []
     for path in entries:
         if path.is_symlink():
-            _note_case(notes, case_id, f"bridge run entry is a symlink: {path.name}")
+            _note_case(notes, case_id, f"bridge run entry is a symlink: {token_label(path.name)}")
             continue
         if re.fullmatch(r"(?:0|[1-9][0-9]*)", path.name) is None:
-            _note_case(notes, case_id, f"bridge run entry has a non-canonical name: {path.name}")
+            _note_case(notes, case_id, f"bridge run entry has a non-canonical name: {token_label(path.name)}")
             continue
         if not path.is_dir():
-            _note_case(notes, case_id, f"bridge run entry is not a directory: {path.name}")
+            _note_case(notes, case_id, f"bridge run entry is not a directory: {token_label(path.name)}")
             continue
         directories.append(path)
     if not directories:
@@ -306,7 +312,7 @@ def _verify_generation(run_dir: Path, case_id: str, reboot_count: int, notes: li
     try:
         lines = wire_path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
-        _note_case(notes, case_id, f"wire evidence unavailable: {type(exc).__name__}")
+        _note_case(notes, case_id, f"wire evidence unavailable: {exception_label(exc)}")
         return
     generations: list[int] = []
     for line_number, line in enumerate(lines, start=1):
@@ -361,7 +367,7 @@ def _identity_from_reports(
             reboot_count = _case_reboot_count(m.repo_root, case_id, _load_rows(m))
         except Exception as exc:
             reboot_count = 0
-            _note_case(notes, case_id, f"cannot establish DUT reboot allowance: {type(exc).__name__}: {exc}")
+            _note_case(notes, case_id, f"cannot establish DUT reboot allowance: {exception_label(exc)}")
 
         for run_dir in _run_directories(report_dir, case_id, notes):
             bridge = _json_object(run_dir / "bridge-manifest.json")
@@ -415,7 +421,7 @@ def _identity_from_reports(
                 _note_case(notes, case_id, "cli.ndjson missing")
 
     if signatures and any(value != signatures[0][1] for _, value in signatures[1:]):
-        labels = ", ".join(dict.fromkeys(case_id for case_id, _ in signatures))
+        labels = _ids(tuple(dict.fromkeys(case_id for case_id, _ in signatures)))
         notes.append(f"artifact identity differs between L1.5 runs: {labels}")
     return {
         "runs": run_rows,
@@ -475,7 +481,7 @@ def _docker_checks(
         try:
             result = run(argv, env=dict(inst.env), timeout=remaining)
         except Exception as exc:
-            _note_case(notes, case_id, f"docker cleanup query failed for {run_id}: {type(exc).__name__}: {exc}")
+            _note_case(notes, case_id, f"docker cleanup query failed for {run_id}: {exception_label(exc)}")
             continue
         elapsed = _elapsed_value(getattr(result, "elapsed_s", None))
         if elapsed is None:
@@ -489,7 +495,7 @@ def _docker_checks(
             _note_case(notes, case_id, f"docker cleanup query timed out for {run_id}")
             continue
         if isinstance(rc, bool) or not isinstance(rc, int) or rc != 0:
-            _note_case(notes, case_id, f"docker cleanup query rc is not zero for {run_id}: {rc!r}")
+            _note_case(notes, case_id, f"docker cleanup query rc is not zero for {run_id}: {value_label(rc)}")
             continue
         output = getattr(result, "stdout", "")
         if isinstance(output, bytes):
@@ -535,36 +541,36 @@ def _run_impl(
 
     if m.candidate_context is None or m.candidate_context_doc is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"run context unavailable (cases: {', '.join(case_ids)})",))
+                        (f"run context unavailable (cases: {_ids(case_ids)})",))
     if m.platform != "linux":
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"unsupported L1.5 platform in 5B-1: {m.platform} ({', '.join(case_ids)})",))
+                        (f"unsupported L1.5 platform in 5B-1: {m.platform} ({_ids(case_ids)})",))
     if m.dut.kind not in {"local-process", "docker"}:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"unsupported L1.5 DUT kind in 5B-1: {m.dut.kind} ({', '.join(case_ids)})",))
+                        (f"unsupported L1.5 DUT kind in 5B-1: {m.dut.kind} ({_ids(case_ids)})",))
     selftest = m.suite.selftest_report
     if selftest is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"self-test report is not configured ({', '.join(case_ids)})",))
+                        (f"self-test report is not configured ({_ids(case_ids)})",))
     if m.dut.kind == "docker" and (not isinstance(m.dut.image_digest, str) or not m.dut.image_digest):
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"docker image ID is not configured ({', '.join(case_ids)})",))
+                        (f"docker image ID is not configured ({_ids(case_ids)})",))
     budget = _suite_budget(m.suite.timeout_s)
     if budget is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"suite timeout budget is invalid ({', '.join(case_ids)})",))
+                        (f"suite timeout budget is invalid ({_ids(case_ids)})",))
     for token in m.suite.extra_args:
         if token not in {"--verbose", "-v"}:
             return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                            (f"unsupported func-test extra argument: {token}",))
+                            (f"unsupported func-test extra argument: {option_label(token)}",))
     started_at = _clock_value(clock) if started_at is None else _finite_clock_value(started_at)
     if started_at is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"suite timeout clock is invalid ({', '.join(case_ids)})",))
+                        (f"suite timeout clock is invalid ({_ids(case_ids)})",))
     deadline = started_at + budget
     if not math.isfinite(deadline):
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"suite timeout clock is invalid ({', '.join(case_ids)})",))
+                        (f"suite timeout clock is invalid ({_ids(case_ids)})",))
     repo_root = Path(m.repo_root)
     selftest_path = Path(selftest.path)
     if not selftest_path.is_absolute():
@@ -576,7 +582,7 @@ def _run_impl(
         case_rows = _load_rows(m)
     except Exception as exc:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
-                        (f"cannot load frozen cases for {', '.join(case_ids)}: {type(exc).__name__}: {exc}",))
+                        (f"cannot load frozen cases for {_ids(case_ids)}: {exception_label(exc)}",))
 
     stopped_early = False
     for index, case_id in enumerate(case_ids):
@@ -619,7 +625,7 @@ def _run_impl(
             try:
                 _save_root_report(report_dir, case_id)
             except Exception as exc:
-                _note_case(notes, case_id, f"cannot preserve interrupted report: {type(exc).__name__}: {exc}")
+                _note_case(notes, case_id, f"cannot preserve interrupted report: {exception_label(exc)}")
             raise
         except Exception as exc:
             launch_error = exc
@@ -627,7 +633,7 @@ def _run_impl(
             saved_report = _save_root_report(report_dir, case_id)
         except Exception as exc:
             saved_report = None
-            _note_case(notes, case_id, f"cannot preserve func-test report: {type(exc).__name__}: {exc}")
+            _note_case(notes, case_id, f"cannot preserve func-test report: {exception_label(exc)}")
 
         rc = getattr(command_result, "rc", None) if command_result is not None else None
         timed_out = getattr(command_result, "timed_out", None) if command_result is not None else None
@@ -638,7 +644,7 @@ def _run_impl(
         if _guard_state is not None:
             _guard_state["product_fail"] = product_fail
         if launch_error is not None:
-            _note_case(notes, case_id, f"func-test launch failed: {type(launch_error).__name__}: {launch_error}")
+            _note_case(notes, case_id, f"func-test launch failed: {exception_label(launch_error)}")
             for skipped in case_ids[index + 1:]:
                 _note_case(notes, skipped, "case not run after func-test launch failure")
             stopped_early = True
@@ -671,7 +677,7 @@ def _run_impl(
         identity = _identity_from_reports(m, report_dir, case_ids, notes)
     except Exception as exc:
         _note_case(notes, case_ids[0] if case_ids else "suite",
-                   f"cannot inspect L1.5 evidence: {type(exc).__name__}: {exc}")
+                   f"cannot inspect L1.5 evidence: {exception_label(exc)}")
     if _guard_state is not None:
         _guard_state["identity"] = identity
     if m.dut.kind == "docker":
@@ -682,7 +688,7 @@ def _run_impl(
             )
         except Exception as exc:
             _note_case(notes, case_ids[0] if case_ids else "suite",
-                       f"docker cleanup inspection failed: {type(exc).__name__}: {exc}")
+                       f"docker cleanup inspection failed: {exception_label(exc)}")
 
     match_paths = release_match_paths(m, side)
     raw_scan = release_check._safe_probe(
@@ -690,13 +696,13 @@ def _run_impl(
     )
     scan = release_check.validate_exe_scan(raw_scan, not_before=not_before)
     if scan is None:
-        notes.append(f"leaked daemon unknown (cases: {', '.join(case_ids)})")
+        notes.append(f"leaked daemon unknown (cases: {_ids(case_ids)})")
     else:
         leaked = tuple(pid for pid in scan.pids if pid != os.getpid())
         if leaked:
-            notes.append(f"leaked daemon: {leaked!r} (cases: {', '.join(case_ids)})")
+            notes.append(f"leaked daemon: {leaked!r} (cases: {_ids(case_ids)})")
         audit_notes.extend(
-            f"leaked daemon scan excluded: pid={item.pid} comm={item.comm} starttime={item.starttime}"
+            f"leaked daemon scan excluded: pid={item.pid} comm={name_label(item.comm)} starttime={item.starttime}"
             for item in scan.excluded
         )
 
@@ -708,10 +714,10 @@ def _run_impl(
             _note_case(notes, case_ids[-1] if case_ids else "suite", "suite timeout")
     except Exception as exc:
         _note_case(notes, case_ids[-1] if case_ids else "suite",
-                   f"suite timeout clock check failed: {type(exc).__name__}: {exc}")
+                   f"suite timeout clock check failed: {exception_label(exc)}")
 
     if stopped_early and not notes:
-        notes.append(f"suite stopped early (cases: {', '.join(case_ids)})")
+        notes.append(f"suite stopped early (cases: {_ids(case_ids)})")
     rc_result: int | None
     if not rc_values:
         rc_result = None
@@ -765,7 +771,7 @@ def run(
             notes = []
         case_ids_value = guard_state.get("case_ids", tuple(case_ids))
         case_id = case_ids_value[-1] if case_ids_value else "suite"
-        _note_case(notes, str(case_id), f"l15 run: {type(exc).__name__}: {exc}")
+        _note_case(notes, str(case_id), f"l15 run: {exception_label(exc)}")
         identity = guard_state.get("identity")
         if not isinstance(identity, Mapping):
             identity = {"runs": [], "deployed_content": [], "stage3_context": []}

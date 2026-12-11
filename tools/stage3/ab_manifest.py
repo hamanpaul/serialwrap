@@ -18,6 +18,7 @@ from tools.stage3 import required_cases as required_cases_module
 from tools.stage3.jsonio import dumps_compact
 from tools.stage3.proc import Runner, run_cmd
 from tools.stage3.reason_codes import HarnessError
+from tools.stage3.safe_text import exception_label, hex_label, path_label, token_label
 
 LAYER_ADAPTER: Mapping[str, str] = {"l1.5": "l15_functest", "l2": "l2_regression", "l3": "l3_realhw"}
 TEMPLATE_KEYS = frozenset({"cli_exe", "daemon_exe", "bundle_dir", "report_dir", "instance_dir", "seed",
@@ -1497,35 +1498,35 @@ def verify_bundle(
         digest = obj.get("sha256")
         if (not isinstance(raw_path, str) or not raw_path
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-            violations.append(f"release component identity invalid: {label} {component}")
+            violations.append(f"release component identity invalid: {label} {token_label(component)}")
             continue
         if _has_ascii_control(raw_path):
-            violations.append(f"release component path contains ASCII control characters: {label} {component}")
+            violations.append(f"release component path contains ASCII control characters: {label} {token_label(component)}")
             continue
         pure = PurePosixPath(raw_path)
         win = PureWindowsPath(raw_path)
         if pure.is_absolute() or win.is_absolute() or ".." in pure.parts or "\\" in raw_path:
-            violations.append(f"release component path escapes bundle: {label} {component}")
+            violations.append(f"release component path escapes bundle: {label} {token_label(component)}")
             continue
         path = bundle.joinpath(*pure.parts)
         if not _inside(bundle, path):
-            violations.append(f"release component path escapes bundle: {label} {component}")
+            violations.append(f"release component path escapes bundle: {label} {token_label(component)}")
             continue
         try:
             mode = path.lstat().st_mode
         except OSError:
-            violations.append(f"file missing: {path}")
+            violations.append(f"file missing: {label} {token_label(component)}")
             continue
         if not stat.S_ISREG(mode):
-            violations.append(f"release component non-regular file: {label} {component}")
+            violations.append(f"release component non-regular file: {label} {token_label(component)}")
             continue
         try:
             actual = _sha256(path, read_bytes)
         except OSError:
-            violations.append(f"file missing: {path}")
+            violations.append(f"file missing: {label} {token_label(component)}")
             continue
         if actual != digest:
-            violations.append(f"release component sha256 mismatch: {label} {component}")
+            violations.append(f"release component sha256 mismatch: {label} {token_label(component)}")
 
     daemon = components.get("daemon") if isinstance(components.get("daemon"), Mapping) else {}
     package = daemon.get("package") if isinstance(daemon.get("package"), Mapping) else {}
@@ -1536,7 +1537,7 @@ def verify_bundle(
             continue
         root = _package_root(bundle, components, definition)
         if root is None:
-            violations.append(f"release tree mismatch: {label} {component}")
+            violations.append(f"release tree mismatch: {label} {token_label(component)}")
             continue
         try:
             root_key = root.resolve()
@@ -1545,10 +1546,10 @@ def verify_bundle(
                 actual = _python_package_tree_sha256(root, read_bytes=read_bytes)
                 package_tree_digests[root_key] = actual
         except (OSError, HarnessError):
-            violations.append(f"release tree mismatch: {label} {component}")
+            violations.append(f"release tree mismatch: {label} {token_label(component)}")
             continue
         if actual != expected:
-            violations.append(f"release tree mismatch: {label} {component}")
+            violations.append(f"release tree mismatch: {label} {token_label(component)}")
     return violations
 
 
@@ -1669,8 +1670,8 @@ def verify_case_coverage(
         m, repo_root=root, base_revision=base_revision, source_reader=source_reader, read_bytes=reader,
     )
     selected = set(m.case_ids)
-    violations = [f"required case missing: {case_id}" for case_id in sorted(required - selected)]
-    violations.extend(f"unknown case: {case_id}" for case_id in sorted(selected - by_id.keys()))
+    violations = [f"required case missing: {token_label(case_id)}" for case_id in sorted(required - selected)]
+    violations.extend(f"unknown case: {token_label(case_id)}" for case_id in sorted(selected - by_id.keys()))
 
     declared = case_doc.get("invariant_ids", []) if isinstance(case_doc, dict) else []
 
@@ -1705,9 +1706,12 @@ def verify_case_coverage(
         if not isinstance(row, dict) or row.get("destructive") is not True:
             continue
         if auth is None or not auth.allow_destructive or not auth.decision_ref:
-            violations.append(f"destructive case without authorization: {case_id}")
+            violations.append(f"destructive case without authorization: {token_label(case_id)}")
     if auth is not None:
-        violations.extend(f"authorization board not in dut: {board}" for board in auth.boards if board not in m.dut.boards)
+        violations.extend(
+            f"authorization board not in dut: {token_label(board)}"
+            for board in auth.boards if board not in m.dut.boards
+        )
     if m.platform == "windows" and m.dut.transport == "com0com-pair" and not m.test_device_allowlist:
         violations.append("windows com0com instance without test_device_allowlist")
     return violations
@@ -1795,11 +1799,11 @@ def _frozen_repo_paths(
         if item is None:
             return
         if _has_ascii_control(item.path):
-            path_errors.append(f"tool revision path contains ASCII control characters: {item.path!r}")
+            path_errors.append(f"tool revision path contains ASCII control characters: {path_label(item.path)}")
             return
         relative = _repo_relative_path(repo_root, item.path)
         if relative is None:
-            path_errors.append(f"tool revision path outside repo: {label} {item.path}")
+            path_errors.append(f"tool revision path outside repo: {label} {path_label(item.path)}")
             return
         files.add(relative)
 
@@ -1807,7 +1811,7 @@ def _frozen_repo_paths(
         if item is None:
             return
         if _has_ascii_control(item.path):
-            path_errors.append(f"tool revision path contains ASCII control characters: {item.path!r}")
+            path_errors.append(f"tool revision path contains ASCII control characters: {path_label(item.path)}")
             return
         relative = _repo_relative_path(repo_root, item.path)
         if relative is None:
@@ -1821,11 +1825,11 @@ def _frozen_repo_paths(
 
     def add_tree(item: FrozenTree, label: str) -> None:
         if _has_ascii_control(item.path):
-            path_errors.append(f"tool revision path contains ASCII control characters: {item.path!r}")
+            path_errors.append(f"tool revision path contains ASCII control characters: {path_label(item.path)}")
             return
         relative = _repo_relative_path(repo_root, item.path)
         if relative is None:
-            path_errors.append(f"tool revision path outside repo: {label} {item.path}")
+            path_errors.append(f"tool revision path outside repo: {label} {path_label(item.path)}")
             return
         trees.add(relative)
 
@@ -1844,7 +1848,7 @@ def _frozen_repo_paths(
     add_required_file(m.acceptance, "acceptance")
     for item in m.profile_files:
         if _has_ascii_control(item.path):
-            path_errors.append(f"tool revision path contains ASCII control characters: {item.path!r}")
+            path_errors.append(f"tool revision path contains ASCII control characters: {path_label(item.path)}")
             continue
         relative = _repo_relative_path(repo_root, item.path)
         if relative is not None:
@@ -1853,7 +1857,7 @@ def _frozen_repo_paths(
             candidate = _path(repo_root, item.path)
             is_absolute = candidate.is_absolute() or PureWindowsPath(item.path).is_absolute()
             if not is_absolute or _inside(repo_root, candidate):
-                path_errors.append(f"tool revision path outside repo: profile {item.path}")
+                path_errors.append(f"tool revision path outside repo: profile {path_label(item.path)}")
     for item in (m.suite.selftest_report, m.suite.testbed_template, m.suite.realhw_config_template):
         add_execution_file(item)
     for item in m.tools:
@@ -1895,7 +1899,7 @@ def _frozen_repo_paths(
             "docs/rust-refactor/evidence/denominators/source-manifest.json",
         ):
             if _repo_relative_path(repo_root, relative) is None:
-                path_errors.append(f"tool revision path outside repo: Stage 3 input {relative}")
+                path_errors.append(f"tool revision path outside repo: Stage 3 input {path_label(relative)}")
             else:
                 files.add(relative)
         # contract_revision 凍結整個 contracts tree；tool_revision 必須同時錨定其原始檔位元組。
@@ -1911,7 +1915,7 @@ def _frozen_repo_paths(
                 if isinstance(attachment, str):
                     relative = _repo_relative_path(repo_root, f"{evidence_root}/{attachment}")
                     if relative is None:
-                        path_errors.append(f"tool revision path outside repo: seed attachment {attachment}")
+                        path_errors.append(f"tool revision path outside repo: seed attachment {path_label(attachment)}")
                     else:
                         files.add(relative)
 
@@ -2001,12 +2005,13 @@ def _tool_revision_input_errors(
     read_bytes: ReadBytes | None = None,
 ) -> list[str]:
     """統一分類 repo 內身分路徑，再以指定 revision 的原始 blob 比對內容。"""
+    shown = path_label(relative)
     if _has_ascii_control(relative):
-        return [f"tool revision path contains ASCII control characters: {relative!r}"]
+        return [f"tool revision path contains ASCII control characters: {shown}"]
     if not relative.isascii():
         # Windows 檔案系統的 Unicode 大小寫表無法在 Linux 可靠重現；保守拒絕
         # 才不會把非 ASCII 大小寫別名誤認成未追蹤路徑。ASCII 路徑仍走 icase 查詢。
-        return [f"tool revision path contains non-ASCII characters: {relative}"]
+        return [f"tool revision path contains non-ASCII characters: {shown}"]
     path = repo_root.joinpath(*PurePosixPath(relative).parts)
     prefix = "case transport map tool revision" if relative == map_path else "tool revision"
     requested_identity = relative.replace("\\", "/").casefold()
@@ -2018,14 +2023,14 @@ def _tool_revision_input_errors(
                 "git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", "-z", revision,
             ], bytes_output=True)
         except (OSError, TypeError):
-            return [f"tool revision unavailable: {relative}"]
+            return [f"tool revision unavailable: {shown}"]
         if any(result.rc != 0 or result.timed_out for result in (indexed, revision_result)):
-            return [f"tool revision unavailable: {relative}"]
+            return [f"tool revision unavailable: {shown}"]
         try:
             index_paths = set(_parse_git_path_list(indexed.stdout))
             revision_members = set(_parse_git_path_list(revision_result.stdout))
         except (TypeError, UnicodeError, ValueError):
-            return [f"tool revision unavailable: {relative}"]
+            return [f"tool revision unavailable: {shown}"]
     else:
         index_paths, revision_members = path_inventory
     index_matches = {
@@ -2038,45 +2043,45 @@ def _tool_revision_input_errors(
     }
     matches = index_matches | revision_matches
     if len(matches) > 1:
-        return [f"tool revision path case ambiguous: {relative}"]
+        return [f"tool revision path case ambiguous: {shown}"]
     if matches:
         tracked_path = next(iter(matches))
         if tracked_path != relative:
-            return [f"tool revision path case mismatch: {relative} (tracked as {tracked_path})"]
+            return [f"tool revision path case mismatch: {shown} (tracked as {path_label(tracked_path)})"]
     tracked_in_revision = relative in revision_matches
     if execution_artifact and not matches:
         # 只有 index 與指定 revision 都沒有大小寫等價路徑，才是可豁免的未追蹤執行產物。
         return []
     if not tracked_in_revision:
-        return [f"{prefix} mismatch: {relative}"]
+        return [f"{prefix} mismatch: {shown}"]
     try:
         mode = path.lstat().st_mode
     except OSError:
-        return [f"{prefix} mismatch: {relative}"]
+        return [f"{prefix} mismatch: {shown}"]
     if not stat.S_ISREG(mode):
-        return [f"{prefix} mismatch: {relative}"]
+        return [f"{prefix} mismatch: {shown}"]
     try:
         expected = run([
             "git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{revision}:{relative}",
         ])
     except OSError:
-        return [f"{prefix} unavailable: {relative}"]
+        return [f"{prefix} unavailable: {shown}"]
     if expected.timed_out:
-        return [f"{prefix} unavailable: {relative}"]
+        return [f"{prefix} unavailable: {shown}"]
     expected_oid = expected.stdout.strip()
     if expected.rc == 1 and not expected_oid:
-        return [f"{prefix} mismatch: {relative}"]
+        return [f"{prefix} mismatch: {shown}"]
     if expected.rc != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", expected_oid):
-        return [f"{prefix} unavailable: {relative}"]
+        return [f"{prefix} unavailable: {shown}"]
     try:
         raw = _read_bytes(path, read_bytes)
     except OSError:
-        return [f"{prefix} unavailable: {relative}"]
+        return [f"{prefix} unavailable: {shown}"]
     object_hash = hashlib.sha256 if len(expected_oid) == 64 else hashlib.sha1
     header = f"blob {len(raw)}\0".encode("ascii")
     actual_oid = object_hash(header + raw).hexdigest()
     if expected_oid != actual_oid:
-        return [f"{prefix} mismatch: {relative}"]
+        return [f"{prefix} mismatch: {shown}"]
     return []
 
 
@@ -2087,7 +2092,7 @@ def _tool_revision_tree_errors(
 ) -> list[str]:
     """以完整 revision 成員集合和工作樹雙向比較，再逐檔比原始 blob。"""
     root = repo_root.joinpath(*PurePosixPath(tree).parts)
-    prefix = f"tool revision tree mismatch: {tree}"
+    prefix = f"tool revision tree mismatch: {path_label(tree)}"
     try:
         mode = root.lstat().st_mode
     except OSError:
@@ -2106,16 +2111,16 @@ def _tool_revision_tree_errors(
             "--", f":(literal){tree}",
         ], bytes_output=True)
     except (OSError, TypeError):
-        return [f"tool revision unavailable: {tree}"]
+        return [f"tool revision unavailable: {path_label(tree)}"]
     if (tree_oid.rc != 0 or tree_oid.timed_out
             or not re.fullmatch(r"[0-9a-f]{40,64}", tree_oid.stdout.strip())
             or tree_type is None or tree_type.rc != 0 or tree_type.timed_out or tree_type.stdout.strip() != "tree"
             or listed.rc != 0 or listed.timed_out):
-        return [f"tool revision unavailable: {tree}"]
+        return [f"tool revision unavailable: {path_label(tree)}"]
     try:
         listed_paths = _parse_git_path_list(listed.stdout)
     except (TypeError, UnicodeError, ValueError):
-        return [f"tool revision unavailable: {tree}"]
+        return [f"tool revision unavailable: {path_label(tree)}"]
     revision_members = {
         item for item in listed_paths
         if "__pycache__" not in PurePosixPath(item).parts and not item.endswith(".pyc")
@@ -2132,26 +2137,26 @@ def _tool_revision_tree_errors(
             for name in list(dirs):
                 directory = current_path / name
                 if not stat.S_ISDIR(directory.lstat().st_mode):
-                    return [f"{prefix} non-regular file: {directory.relative_to(repo_root).as_posix()}"]
+                    return [f"{prefix} non-regular file: {path_label(directory.relative_to(repo_root).as_posix())}"]
                 if name == "__pycache__":
                     dirs.remove(name)
             for name in names:
                 path = current_path / name
                 if not stat.S_ISREG(path.lstat().st_mode):
-                    return [f"{prefix} non-regular file: {path.relative_to(repo_root).as_posix()}"]
+                    return [f"{prefix} non-regular file: {path_label(path.relative_to(repo_root).as_posix())}"]
                 if path.suffix == ".pyc":
                     continue
                 relative = path.relative_to(repo_root).as_posix()
                 if _has_ascii_control(relative):
-                    return [f"tool revision path contains ASCII control characters: {relative!r}"]
+                    return [f"tool revision path contains ASCII control characters: {path_label(relative)}"]
                 working_members.add(relative)
     except OSError:
         return [f"{prefix} unreadable tree"]
 
     missing = sorted(revision_members - working_members)
     extra = sorted(working_members - revision_members)
-    violations = [f"{prefix} missing {relative}" for relative in missing]
-    violations.extend(f"{prefix} extra {relative}" for relative in extra)
+    violations = [f"{prefix} missing {path_label(relative)}" for relative in missing]
+    violations.extend(f"{prefix} extra {path_label(relative)}" for relative in extra)
     for relative in sorted(revision_members | working_members):
         violations.extend(_tool_revision_input_errors(
             repo_root=repo_root, relative=relative, revision=revision, run=run,
@@ -2172,8 +2177,8 @@ def _tool_revision_frozen_errors(
     path_inventory = _tool_revision_path_inventory(repo_root=repo_root, revision=revision, run=run)
     if path_inventory is None:
         return [
-            *(f"tool revision unavailable: {relative}" for relative in sorted(files | execution_files)),
-            *(f"tool revision unavailable: {tree}" for tree in sorted(trees)),
+            *(f"tool revision unavailable: {path_label(relative)}" for relative in sorted(files | execution_files)),
+            *(f"tool revision unavailable: {path_label(tree)}" for tree in sorted(trees)),
             *path_errors,
         ]
     map_ref = m.platform_settings.get("case_transport_map")
@@ -2284,7 +2289,7 @@ def verify_frozen(
     snapshot = _InputSnapshot()
     root = Path(repo_root).resolve()
     if root != m.repo_root:
-        return [f"manifest repo_root mismatch: loaded {m.repo_root} supplied {root}"]
+        return ["manifest repo_root mismatch"]
     violations: list[str] = []
 
     def loaded_schema_bytes(relative: str, expected_sha256: str | None) -> bytes | None:
@@ -2310,20 +2315,20 @@ def verify_frozen(
     try:
         source_sha256 = snapshot.sha256(m.source_path)
     except OSError:
-        violations.append(f"file missing: {m.source_path}")
+        violations.append("file missing: manifest source")
     else:
         if source_sha256 != m.source_sha256:
-            violations.append(f"manifest sha256 mismatch: {m.source_path}")
+            violations.append("manifest sha256 mismatch: manifest source")
 
     def check_file(item: FrozenFile, prefix: str, loaded_sha256: str | None = None) -> None:
         path = _path(root, item.path)
         try:
             digest = snapshot.sha256(path)
         except OSError:
-            violations.append(f"file missing: {path}")
+            violations.append(f"file missing: {path_label(item.path)}")
             return
         if digest != item.sha256 or (loaded_sha256 is not None and digest != loaded_sha256):
-            violations.append(f"{prefix} sha256 mismatch: {item.path}")
+            violations.append(f"{prefix} sha256 mismatch: {path_label(item.path)}")
 
     check_file(m.case_list, "case_list")
     check_file(m.case_lock, "case_lock")
@@ -2350,7 +2355,7 @@ def verify_frozen(
             except (OSError, HarnessError):
                 actual = None
             if actual != item.tree_sha256:
-                violations.append(f"tool tree mismatch: {item.path}")
+                violations.append(f"tool tree mismatch: {path_label(item.path)}")
 
     violations.extend(_tool_revision_frozen_errors(
         m, repo_root=root, run=run, tool_revision=tool_revision, read_bytes=snapshot.read_bytes,
@@ -2371,7 +2376,7 @@ def verify_frozen(
                     read_bytes=snapshot.read_bytes,
                 )
             except HarnessError as exc:
-                violations.append(f"trusted pair map invalid: {exc.detail}")
+                violations.append(f"trusted pair map invalid: {exception_label(exc)}")
 
     for side in m.sides:
         manifest_path = _path(root, side.release_manifest.path)
@@ -2385,7 +2390,7 @@ def verify_frozen(
             ):
                 violations.append(f"release manifest sha256 mismatch: side {side.label}")
         except OSError:
-            violations.append(f"file missing: {manifest_path}")
+            violations.append(f"file missing: release manifest side {side.label}")
         violations.extend(verify_bundle(
             side.bundle_dir, side.manifest_doc, label=f"side {side.label}",
             read_bytes=snapshot.read_bytes,
@@ -2399,7 +2404,7 @@ def verify_frozen(
             source_manifest_bytes = snapshot.read_bytes(source_manifest_path)
             source_manifest_sha256 = hashlib.sha256(source_manifest_bytes).hexdigest()
         except OSError:
-            violations.append(f"file missing: {source_manifest_path}")
+            violations.append("file missing: docs/rust-refactor/evidence/denominators/source-manifest.json")
         else:
             if source_manifest_sha256 != m.stage3_source_manifest_loaded_sha256:
                 violations.append("stage3 source-manifest sha256 mismatch")
@@ -2415,14 +2420,19 @@ def verify_frozen(
         try:
             catalog_sha = snapshot.sha256(catalog_path)
         except OSError:
-            violations.append(f"file missing: {catalog_path}")
+            violations.append("file missing: tests/acceptance/stage_exits.json")
         else:
             if catalog_sha != m.exit_catalog_sha256:
                 violations.append(f"exit catalog sha256 mismatch: tests/acceptance/stage_exits.json")
-        violations.extend(f"required cases invalid: {detail}" for detail in _stage3_lock_errors(
+        # T1 驗證器回傳的是自由文字（含例外原文與附件路徑）；每個來源錯誤只留序號，細節見 T1 CLI。
+        lock_errors = _stage3_lock_errors(
             m, root, base_revision=base_revision, source_reader=source_reader,
             read_bytes=snapshot.read_bytes,
-        ))
+        )
+        violations.extend(
+            f"required cases invalid: lock validation error {index}"
+            for index, _detail in enumerate(lock_errors, start=1)
+        )
 
     try:
         result = run(["git", "-C", str(root), "rev-parse", "HEAD:contracts"])
@@ -2433,7 +2443,9 @@ def verify_frozen(
     else:
         actual = result.stdout.strip()
         if actual != m.contract_revision:
-            violations.append(f"contract_revision mismatch: manifest {m.contract_revision} repo {actual}")
+            violations.append(
+                f"contract_revision mismatch: manifest {m.contract_revision} repo {hex_label(actual)}"
+            )
 
     if m.dut.kind == "docker":
         if not m.dut.image or not m.dut.image.strip() or not m.dut.image_digest:
@@ -2448,7 +2460,7 @@ def verify_frozen(
             read_bytes=snapshot.read_bytes,
         ))
     except HarnessError as exc:
-        violations.append(f"required cases invalid: {exc.detail}")
+        violations.append(f"required cases invalid: {exception_label(exc)}")
     return violations
 
 

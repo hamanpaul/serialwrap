@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from test_stage3_suites import PLAIN, make_ctx  # noqa: F401
+from test_stage3_suites import PLAIN, _flag, make_ctx  # noqa: F401
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.memory_only]
 
@@ -20,7 +20,7 @@ def test_notes_symlink_bridge_entry_name_is_withheld(make_ctx):
 
     def runner(argv, **kwargs):
         result = real(argv, **kwargs)
-        bridge = Path(ctx.inst("B").report_dir) / PLAIN / "bridge"
+        bridge = Path(_flag(list(argv), "--report-dir") or "") / PLAIN / "bridge"
         if bridge.is_dir():
             (bridge / "ünï secret").symlink_to(bridge / "0", target_is_directory=True)
         return result
