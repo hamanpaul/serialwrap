@@ -42,13 +42,22 @@ def p7_profile_dir(tmp: Path, name: str, timeout_s: int | float | None = None, *
     return tmp
 
 
-def cli_json(args: Sequence[str], env: Mapping[str, str], timeout_s: float = 60.0) -> tuple[int, dict | None]:
-    """``run_cli``＋``json.loads(stdout)``；stdout 非 JSON object 時第二項為 ``None``。"""
+def cli_json(
+    args: Sequence[str],
+    env: Mapping[str, str],
+    timeout_s: float = 60.0,
+    *,
+    observe: bool = True,
+) -> tuple[int, dict | None]:
+    """``run_cli``＋``json.loads(stdout)``；stdout 非 JSON object 時第二項為 ``None``。
+
+    ``observe``（keyword-only）原樣交給 ``run_cli``：此呼叫是否為 Stage 3 A/B 的 CLI 觀測。
+    """
     argv = list(args)
     sock = env.get(SOCKET_ENV)
     if sock and "--socket" not in argv:
         argv = ["--socket", sock, *argv]
-    r = run_cli(argv, env=env, timeout_s=timeout_s)
+    r = run_cli(argv, env=env, timeout_s=timeout_s, observe=observe)
     try:
         obj = json.loads(r.stdout)
     except ValueError:
@@ -56,8 +65,8 @@ def cli_json(args: Sequence[str], env: Mapping[str, str], timeout_s: float = 60.
     return r.rc, obj if isinstance(obj, dict) else None
 
 
-def _session_row(env: Mapping[str, str], sel: str) -> dict | None:
-    _, obj = cli_json(["session", "list"], env)
+def _session_row(env: Mapping[str, str], sel: str, *, observe: bool = True) -> dict | None:
+    _, obj = cli_json(["session", "list"], env, observe=observe)
     for row in (obj or {}).get("sessions", []) or []:
         if sel in (row.get("com"), row.get("alias"), row.get("session_id")):
             return row
@@ -69,7 +78,7 @@ def wait_state(env: Mapping[str, str], sel: str, want: str, timeout_s: float = 3
     deadline = time.monotonic() + timeout_s
     last: dict | None = None
     while time.monotonic() < deadline:
-        last = _session_row(env, sel)
+        last = _session_row(env, sel, observe=False)   # 輪詢：次數取決於時序，不列入 A/B 觀測
         if last is not None and last.get("state") == want:
             return last
         time.sleep(0.2)

@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from bb_faketarget import FakeTarget
-from bb_harness import CliResult, cli_prefix, daemon_prefix, isolated_env, run_cli
+from bb_harness import CliResult, cli_prefix, daemon_prefix, isolated_env, observed_call, run_cli
 
 BY_ID_NAME = "fake-uart0"
 DEVICE_PLACEHOLDER = "__DEVICE_BY_ID__"
@@ -222,15 +222,22 @@ class Slice21Daemon:
     owns_targets: bool = True          # False：FakeTarget 與另一 daemon 共用（share_tty_with），stop 時不關閉
     _rc: int | None = None
 
-    def sw(self, *args: str, timeout: float = 30.0) -> dict:
-        """`serialwrap --socket <endpoint> <args>`；回 stdout JSON 物件＋`_rc`＋`_stderr`。"""
+    def sw(self, *args: str, timeout: float = 30.0, observe: bool = True) -> dict:
+        """`serialwrap --socket <endpoint> <args>`；回 stdout JSON 物件＋`_rc`＋`_stderr`。
+
+        ``observe``（keyword-only）：此呼叫是否為 Stage 3 A/B 的 CLI 觀測；``cli_cmd`` 繞過 ``run_cli`` 的分支
+        同樣經 ``observed_call`` 記錄（設了 ``SW_STAGE3_CLI_LOG`` 才寫，見 bb_harness／cli_observations）。
+        """
         argv = ["--socket", self.endpoint, *args]
         if self.cli_cmd and self.cli_cmd != cli_prefix():
-            p = subprocess.run([*self.cli_cmd, *argv], env=self.env, stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=timeout)
-            r = CliResult(rc=p.returncode, stdout=p.stdout or b"", stderr=p.stderr or b"")
+            cmd = [*self.cli_cmd, *argv]
+            with observed_call(cmd, observe=observe) as call:
+                p = subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=timeout)
+                r = CliResult(rc=p.returncode, stdout=p.stdout or b"", stderr=p.stderr or b"")
+                call.done(r.rc, r.stdout)
         else:
-            r = run_cli(argv, env=self.env, timeout_s=timeout)
+            r = run_cli(argv, env=self.env, timeout_s=timeout, observe=observe)
         text = r.stdout.decode("utf-8", errors="replace").strip()
         try:
             obj = json.loads(text) if text else {}
@@ -245,8 +252,8 @@ class Slice21Daemon:
     def rpc(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
         return rpc_call(self.endpoint, method, params, timeout)
 
-    def _session(self, com: str) -> dict | None:
-        obj = self.sw("session", "list")
+    def _session(self, com: str, *, observe: bool = True) -> dict | None:
+        obj = self.sw("session", "list", observe=observe)
         for row in obj.get("sessions") or []:
             if isinstance(row, dict) and row.get("com") == com:
                 return row
@@ -256,7 +263,7 @@ class Slice21Daemon:
         deadline = time.monotonic() + timeout
         last: dict | None = None
         while time.monotonic() < deadline:
-            last = self._session(com)
+            last = self._session(com, observe=False)      # 輪詢：次數取決於時序，不列入 A/B 觀測
             if last is not None and last.get("state") == state:
                 return last
             if self.proc.poll() is not None:
@@ -268,7 +275,7 @@ class Slice21Daemon:
         deadline = time.monotonic() + timeout
         last: Any = None
         while time.monotonic() < deadline:
-            obj = self.sw("cmd", "status", "--cmd-id", cmd_id)
+            obj = self.sw("cmd", "status", "--cmd-id", cmd_id, observe=False)   # 輪詢：不列入 A/B 觀測
             last = obj.get("command")
             if isinstance(last, dict) and last.get("done_at"):
                 return last

@@ -17,6 +17,35 @@ from typing import Mapping, Sequence
 
 NL: bytes = b"\r\n" if os.name == "nt" else b"\n"
 
+
+def _load_cli_observations():
+    """以固定模組名載入 CLI 觀測寫入端（Stage 3 5B-2），同一行程只有一份寫入端狀態。
+
+    本模組可能以 ``bb_harness`` 或其他名稱被 import；寫入端一律登記為 ``sw_stage3_cli_observations``，
+    讓 ``slice21``／``bb_p7``／``bb_l15`` 的 helper 與 ``tests/resource_report_plugin.py`` 共用同一份計數。
+    """
+    import importlib.util
+
+    name = "sw_stage3_cli_observations"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("cli_observations.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load cli_observations.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+_CLI_OBSERVATIONS = _load_cli_observations()
+observed_call = _CLI_OBSERVATIONS.observed_call
+
 # 本行程內 isolated_env 登記的 (隔離根, env)；conftest 於每個案例 call 階段結束時據以記錄 config_digest
 # （見 config_digest.py）。env 保存同一物件參考，夾具之後的修改會反映在摘要中。
 ISOLATED_ROOTS: list[tuple[Path, dict[str, str]]] = []
@@ -201,24 +230,33 @@ def run_cli(
     timeout_s: float = 60.0,
     merge_stderr: bool = False,
     cwd: Path | None = None,
+    observe: bool = True,
 ) -> CliResult:
+    """執行受測 CLI；設了 ``SW_STAGE3_CLI_LOG`` 且 ``observe`` 為真時記一列 CLI 觀測（見 cli_observations.py）。
+
+    ``observe`` 為 keyword-only：語意是「此呼叫是否為 A/B 比較觀測」；輪詢 helper 內部一律傳 False。
+    未設 env 時回傳值與行為和加入觀測前完全相同。
+    """
     cmd = cli_prefix() + list(args)
     stderr_target = subprocess.STDOUT if merge_stderr else subprocess.PIPE
-    proc = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL if stdin is None else None,
-        input=stdin,
-        env=dict(env),
-        stdout=subprocess.PIPE,
-        stderr=stderr_target,
-        timeout=timeout_s,
-        cwd=str(cwd) if cwd else None,
-    )
-    return CliResult(
-        rc=proc.returncode,
-        stdout=proc.stdout or b"",
-        stderr=b"" if merge_stderr else (proc.stderr or b""),
-    )
+    with observed_call(cmd, observe=observe) as call:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL if stdin is None else None,
+            input=stdin,
+            env=dict(env),
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            timeout=timeout_s,
+            cwd=str(cwd) if cwd else None,
+        )
+        result = CliResult(
+            rc=proc.returncode,
+            stdout=proc.stdout or b"",
+            stderr=b"" if merge_stderr else (proc.stderr or b""),
+        )
+        call.done(result.rc, result.stdout)
+    return result
 
 
 def stdout_lines(r: CliResult) -> list[str]:

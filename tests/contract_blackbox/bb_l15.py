@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bb_harness import ab_env, repo_root
+from bb_harness import ab_env, observed_call, repo_root
 from prepare_v051_ci_thin_bundles import cargo_target_dir, verify_bundle
 
 ROOT = repo_root()
@@ -145,16 +145,25 @@ def run_cli(
     env: dict[str, str],
     *,
     timeout_s: float = 90.0,
+    observe: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(cli), *args],
-        env=env,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    """自行呼叫 ``subprocess.run``（繞過 ``bb_harness.run_cli``），同樣經 ``observed_call`` 記 CLI 觀測。
+
+    ``observe``（keyword-only）：此呼叫是否為 Stage 3 A/B 的 CLI 觀測；設了 ``SW_STAGE3_CLI_LOG`` 才寫。
+    """
+    cmd = [str(cli), *args]
+    with observed_call(cmd, observe=observe) as call:
+        result = subprocess.run(
+            cmd,
+            env=env,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        call.done(result.returncode, result.stdout)
+    return result
 
 
 # ── PID namespace 隔離（pidns_rig）──────────────────────────────────────────
