@@ -1992,6 +1992,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
   - `tools/stage3/ab_diff.py`：新增公開的 `collect_side_findings`（第 3、4 項），只重用既有的 `_load_side` 與 `_collect_failures_and_safety`，不改 `diff_l15` 的語意；
   - `tests/test_stage3_ab_diff.py`：`collect_side_findings` 的紅燈測試。
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_ab_runner.py: {class: core_portable, resources: [memory_only]}`）
+  - 整檔為 `core_portable`，Linux 與 Windows 的 `pytest-windows` 都會執行（CPython 3.12.3）。依 `f_lasti` 事後判定的中斷注入格兩個平台都跑；注入點在 `dut_state._cleanup_run_dir` 內的格，因 `cleanup_instance` 在 `os.name == "nt"` 第一個判斷即返回、注入點不存在，非 POSIX 分支改為斷言該注入點不存在（不觸發深層注入；POSIX 分支行為不變）。
 - Test: `tests/test_stage3_ab_runner.py`
 
 **Interfaces — Consumes:** Task 3、4、5、5B、7、7B（含 T6-1 新增的 `ab_diff.collect_side_findings`）；P2 Task 16 `realhw.acceptance.od09_freeze.{check_frozen_before, register_candidate_start, Od09Error}`（R4-F2：凍結工具屬 Stage 0，本 Task 只呼叫；T6-1 不呼叫）。
@@ -2117,6 +2118,14 @@ def collect_side_findings(report_dir: Path, *, side: str, required_case_ids: set
      - 已驗證的產品 FAIL 與安全違規、主執行區中斷、收尾中斷、附件列冊錯誤、單側收集或比較器錯誤，各自是獨立的候選結果，全部依 `VERDICT_PRECEDENCE` 合併，不互斥；最終 reason_code 取勝出的候選。
      - 必要附件（candidate context 複本、每個執行過側別的 endpoints 檔）缺漏或無法列冊 → `INFRA_ERROR`／`HARNESS_SUITE_INFRA_ERROR` 候選。
      - **報告重試規則**：報告組裝、序列化與原子寫入合計最多嘗試 2 次。第一次遇到任何例外（一般 `Exception` 或非一般例外）都重試一次，並把該例外加為候選（`KeyboardInterrupt` → `ABORTED`，其他 → `INFRA_ERROR`）。第二次仍失敗即停止：曾有非一般例外時，依上一節重拋原例外物件；否則拋帶診斷訊息的 `RuntimeError`。連續兩次失敗時可能沒有報告，這是已知限制。
+     - **已知限制（T6-1；2026-12-11 擁有者裁決接受殘餘風險；PASS 證據必須同時有 PASS 報告與 `run_ab` 正常返回）**：
+       1. 非一般例外在 except 第一個敘述之前到達時，被捕捉的原物件會遺失，但最終不會是 PASS；
+       2. 報告 rename 之後才到的中斷，磁碟上可能留著 PASS 報告而 `run_ab` 拋出例外（本條由 T6-2 的 CLI 與 T14B 的證據留存落實）；
+       3. `jsonio` 未刪除暫存檔時留下 `ab-report.json.<隨機>.tmp`，報告本名只會是 INFRA 或不存在，T14B 只讀本名；
+       4. 同一敘述內的位元組碼時窗；
+       5. 驅動迴圈最外層回邊與離開點的第二個中斷會逸出 `run_ab`；
+       6. 報告兩次嘗試都在寫入前被中斷時沒有報告；
+       7. cleanup 第二次外部呼叫的成因（MY3）：若 `finish_owned` 在 cleanup 以一般例外失敗後，改讓其他段的例外逸出而經共同出口重入，外部 cleanup 會多呼叫一次，現行判斷器放行。此情形只在測試替身出現（正式的 `dut_state.cleanup_instance` 自行接住一般例外）；即使出現，第一次失敗已記為 `INFRA_ERROR`，該輪不會判 PASS；多出的一次只刪除已比對過的暫存 RUN_DIR。T6-2 評估「K／S 延後送達」時一併處理。
    - **例外處理不變式（2026-12-02 編排者裁決「T6-1 例外處理的判定語意與驗收不變式」第 7 項）**：T6 的審查與驗收以下表為準。收斂判準：每條不變式都有測試；事件空間的每一格都對應到測試，或寫明不需要的理由。單一事件的測試以「無 FAIL」為基底，斷言精確的 verdict 與 reason_code，不得只斷言「不為 PASS」。
 
      | # | 不變式 | 依據 |
