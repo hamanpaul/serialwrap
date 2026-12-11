@@ -5,7 +5,7 @@ meta:
   severity: critical
   description: "DUT 重開機但序列埠保持連線，舊上下文未完成輸入不在重開後重播（§15.7.1）"
   scenario:
-    revision: "2026-10-15.1"
+    revision: "2026-12-02.1"
     seed: 1015
     capabilities: [posix_pty, process_rpc]
     timeout_s: 60
@@ -47,25 +47,56 @@ steps:
     marker: "echo L15_HOLD_REB\n"
     observation: "serial_read"
     timeout_s: 10
+  # agent 命令進行中 human 未換行的輸入（deferred），屬重開機前的舊上下文
   - action: console_write
     console_id: "{con1.client_id}"
     input_raw: "echo L15_STALE_HUMAN"
+  # 重開機邊界：op_end（DUT 已重開）之後的 serial_read 不得再出現重開機前的 human 輸入
   - action: op_begin
     op_id: reboot
   - action: dut_control
     action_name: logical_reboot
     params:
       banner_delay_ms: 3000
+  - action: op_end
+    op_id: reboot
   - action: cli
     argv: ["cmd", "submit", "--selector", "COM0", "--source", "agent:l15", "--cmd", "echo L15_DURING_REBOOT"]
     save_as: reb_cmd
-  - action: op_end
-    op_id: reboot
+  # 重開機輸出先出現產品認得的 boot banner（BOOT_BANNER_PATTERNS 的 U-Boot／Hit any key），banner_delay_ms 後才是
+  # `boot done` 與 prompt；fixture 原本只有 `boot done`，daemon 認不出重開機，舊上下文輸入會在重開後送上 wire。
+  - action: dut_control
+    action_name: emit
+    params:
+      payload_b64: "DQpVLUJvb3QgMjAyNC4wMQ0KSGl0IGFueSBrZXkgdG8gc3RvcCBhdXRvYm9vdDogIDAgDQo="
+  - action: wait_wire_marker
+    marker: "Hit any key"
+    observation: "serial_write"
+    timeout_s: 10
+  - action: wait_ready
+    timeout_s: 25
+  # 等待上限＝命令 timeout（10 s）＋重開機 banner 延遲（3 s）＋餘裕
+  - action: wait_command_done
+    cmd_id: "{crb.cmd_id}"
+    timeout_s: 30
+  - action: wait_command_done
+    cmd_id: "{reb_cmd.cmd_id}"
+    timeout_s: 30
+  # 兩筆命令都到終態（deferred 輸入若會回放，此時已送出）後才判定舊上下文輸入未回放
   - action: assert_wire_absent
     marker: "L15_STALE_HUMAN"
     after_op: reboot
-  - action: wait_ready
-    timeout_s: 25
-  - action: wait_command_done
-    cmd_id: "{reb_cmd.cmd_id}"
+  # 重開機期間送出的命令：在 boot banner 後的 boot quiet 內以 AUTOBOOT_QUIET 結束且零 TX（Python 與 Rust 相同）
+  - action: cli
+    argv: ["cmd", "status", "--cmd-id", "{reb_cmd.cmd_id}"]
+    save_as: reb_done
+  - action: assert_value
+    value: "{reb_done.command.status}"
+    equals: error
+  - action: assert_value
+    value: "{reb_done.command.error_code}"
+    equals: AUTOBOOT_QUIET
+  - action: assert_wire_absent
+    marker: "L15_DURING_REBOOT"
+    after_op: reboot
   - action: assert_compare

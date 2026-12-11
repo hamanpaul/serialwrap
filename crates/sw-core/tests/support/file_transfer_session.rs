@@ -315,6 +315,13 @@ pub struct XferRig {
 }
 
 impl XferRig {
+    /// 使用不會由背景等待自行推進的時鐘，並等待實際傳輸回覆。
+    pub fn ready_with_controlled_clock(profile_yaml: &str, caps: ShellCaps) -> XferRig {
+        let rig = ActorRig::new_with_controlled_clock(profile_yaml).ready();
+        let peer = ShellPeer::start(&rig.dev, caps);
+        XferRig { rig, peer, tmp: TempDir::new("rig") }
+    }
+
     /// `profile_yaml` 的 shell session 進 READY 後掛上 peer。
     pub fn ready(profile_yaml: &str, caps: ShellCaps) -> XferRig {
         let rig = ActorRig::new(profile_yaml).ready();

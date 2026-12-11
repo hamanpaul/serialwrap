@@ -398,4 +398,10 @@ impl DeferredBuffer {
     pub fn len_for(&self, client_id: &str) -> usize {
         self.entries.get(client_id).map_or(0, |e| e.bytes.len())
     }
+
+    pub(crate) fn entry_summary_for(&self, client_id: &str) -> Option<(u64, u64, usize)> {
+        self.entries
+            .get(client_id)
+            .map(|entry| (entry.client_lifetime, entry.input_epoch, entry.bytes.len()))
+    }
 }

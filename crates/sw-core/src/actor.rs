@@ -64,6 +64,7 @@ struct ProbeInner {
     data_started: std::collections::VecDeque<u64>,
     log: std::collections::VecDeque<ProbeEntry>,
     pause: Option<ProbePause>,
+    after_send_pause: Option<ProbePause>,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -102,6 +103,32 @@ impl ActorLatencyProbe {
             resume: resume_rx,
         });
         (entered_rx, resume_tx)
+    }
+
+    /// 測試用：暫停下一筆 request 已送入 mailbox、呼叫端開始等待回覆前的交錯點。
+    pub fn pause_after_next_send(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.after_send_pause = Some(ProbePause {
+            label: "Request",
+            entered: entered_tx,
+            resume: resume_rx,
+        });
+        (entered_rx, resume_tx)
+    }
+
+    fn pause_after_send(&self) {
+        let pause = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .after_send_pause
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.recv();
+        }
     }
 
     /// 累計處理的 data item 數。
@@ -293,6 +320,8 @@ impl ActorHandle {
                 return Err(PyErr::value_error("session actor stopped"));
             }
         }
+        #[cfg(feature = "test-fakes")]
+        self.probe.pause_after_send();
         let remaining = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(remaining) {
             Ok(result) => result,
@@ -694,7 +723,12 @@ pub fn try_spawn_actor_with_reaper(
                     if let Some(effects) = seeded {
                         exec.prepare_effects(&effects);
                         for effect in effects {
-                            exec.execute(effect, &thread_control, &thread_safety);
+                            exec.execute_with_feedback(
+                                effect,
+                                &thread_control,
+                                &thread_safety,
+                                &mut immediate_feedback,
+                            );
                         }
                         let _ = reply.try_send(true);
                     } else {

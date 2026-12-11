@@ -16,6 +16,11 @@ OD115_NODE = (
     "tests/contract_blackbox/test_p7_invariants.py::"
     "test_release_during_login_waits_for_handle_close"
 )
+# 2026-12-02 rc.2 裁決（比照 OD-115）：SC-30 rust_only 節點只由 Rust B 輪承擔，Python A selector 精確 deselect。
+SC30_NODE = (
+    "tests/contract_blackbox/test_p7_quiet_reconfirm.py::"
+    "test_rust_quiet_mid_login_aborts_sc30"
+)
 
 
 def _lock() -> dict:
@@ -56,6 +61,16 @@ def test_p7_gate_frozen_nodes_are_collectable() -> None:
         argv = spec["selector"]["argv"]
         deselected = [argv[index + 1] for index, arg in enumerate(argv[:-1]) if arg == "--deselect"]
         assert OD115_NODE in deselected, f"Python selector 未精確排除 {OD115_NODE}: {argv}"
+
+    p7_a = sets["p7_gate:contract-blackbox-p7-a"]["linux"]
+    assert SC30_NODE in rust_set["nodeids"], "SC-30 Rust B 輪必須保留 rust_only 黑箱節點"
+    assert SC30_NODE not in p7_a["nodeids"], "SC-30 rust_only 節點不得留在 Python A 必要集合"
+    a_argv = p7_a["selector"]["argv"]
+    a_deselected = [a_argv[index + 1] for index, arg in enumerate(a_argv[:-1]) if arg == "--deselect"]
+    assert a_deselected == [OD115_NODE, SC30_NODE], f"Python A selector 未精確排除 OD-115 與 SC-30 節點：{a_argv}"
+    run_p7_ab = (ROOT / "scripts/rust/run_p7_ab.sh").read_text(encoding="utf-8")
+    assert f'SC30_NODE="{SC30_NODE}"' in run_p7_ab
+    assert 'P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE" "--deselect" "$SC30_NODE")' in run_p7_ab
 
     owner_sets = {
         f"{set_id}.linux"
@@ -165,3 +180,24 @@ def test_rust_only_console_line_limit_is_owned_by_rust_p7_set() -> None:
     assert 'SERIALWRAP_DAEMON_EXE="$RUST_D"' in gate
     assert "SERIALWRAP_AB_LABEL=rust-p7" in gate
     assert 'SW_RESOURCE_REPORT="$LINE_LIMIT_DIR/l1-results.json"' in gate
+
+    # 2026-12-02 rc.2 裁決：p289 的 3 個 rust_only doctor 節點同樣移出兩個 Python 全套集合，由 Rust 獨立必要集合承擔。
+    doctor_file = "tests/contract_blackbox/test_cli_mgmt_doctor.py"
+    doctor_nodes = [
+        f"{doctor_file}::test_doctor_profile_template_fields_exact_payload",
+        f"{doctor_file}::test_doctor_profile_template_fields_invalid_yaml",
+        f"{doctor_file}::test_doctor_profile_template_fields_not_materialized",
+    ]
+    for set_id in ("p7_gate:python3-m-pytest-q-tests", "s21_gate:pytest_full"):
+        leaked = [node for node in doctor_nodes if node in lock[set_id]["linux"]["nodeids"]]
+        assert not leaked, f"{set_id}.linux 不得要求必定 skip 的 rust_only 節點：{leaked}"
+    doctor_set_id = "p7_gate:rust-only-doctor-profile-template-fields"
+    assert lock[doctor_set_id]["linux"]["nodeids"] == doctor_nodes
+    doctor_argv = ["-q", "-p", "no:cacheprovider", "-m", "rust_only", doctor_file,
+                   "-k", "test_doctor_profile_template_fields"]
+    assert lock[doctor_set_id]["linux"]["selector"] == {
+        "argv": doctor_argv, "paths": [doctor_file], "markexpr": "rust_only",
+    }
+    assert 'run_row "Rust-only doctor profile template fields" rust-only-doctor-profile-template-fields' in gate
+    assert 'SW_RESOURCE_REPORT="$DOCTOR_TEMPLATE_DIR/l1-results.json"' in gate
+    assert f"{doctor_file} -k test_doctor_profile_template_fields" in gate

@@ -42,6 +42,33 @@ sw_win_die() {
   exit 2
 }
 
+# WSL interop 偶發暫時性無法啟動 cmd.exe（hv_sock 配置失敗）；讀 %LOCALAPPDATA% 無副作用，可有界重試：
+# 最多 4 次，次間睡 2、5、10 s（SW_WIN_PROBE_DELAYS 可覆寫，僅供測試）；全失敗時保留最後一次的 stderr 與 rc
+# 印到 stderr，呼叫端之後的失敗訊息與結束碼不變（fail-closed）。不得用於有副作用的 interop 呼叫。
+SW_WIN_PROBE_OUT=""
+sw_win_probe_lad() {
+  local -a delays
+  read -r -a delays <<<"${SW_WIN_PROBE_DELAYS:-2 5 10}"
+  local attempt=1 max=$((${#delays[@]} + 1)) errf out rc err
+  while :; do
+    errf="$(mktemp)" || return 1
+    out="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' 2>"$errf")"
+    rc=$?
+    err="$(cat -- "$errf" 2>/dev/null)"
+    rm -f -- "$errf"
+    SW_WIN_PROBE_OUT="$(printf '%s\n' "$out" | tr -d '\r' | tail -n 1)"
+    # 與重試前一致：只看輸出末行（原 pipeline 的 rc 是 tail 的），有值且非字面量即採用。
+    [[ -n "$SW_WIN_PROBE_OUT" && "$SW_WIN_PROBE_OUT" != '%LOCALAPPDATA%' ]] && return 0
+    if (( attempt >= max )); then
+      printf '%s: LOCALAPPDATA 探測 %d 次皆失敗；最後一次 rc=%s stderr=%s\n' \
+        "${SW_WIN_TOOL:-win-stage}" "$attempt" "$rc" "${err:-<空>}" >&2
+      return 1
+    fi
+    sleep "${delays[$((attempt - 1))]}"
+    attempt=$((attempt + 1))
+  done
+}
+
 # 確認 WSL interop 可用並取得 Windows LOCALAPPDATA 的 WSL 路徑；不可用即結束（證據不足，不得改以 WSL 代跑）。
 sw_win_require_interop() {
   local lad
@@ -49,7 +76,10 @@ sw_win_require_interop() {
     || ! command -v wslpath >/dev/null 2>&1; then
     sw_win_die "需要 WSL interop（cmd.exe、powershell.exe、wslpath）；證據不足"
   fi
-  lad="$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r' | tail -n 1)" || lad=""
+  lad=""
+  if sw_win_probe_lad; then
+    lad="$SW_WIN_PROBE_OUT"
+  fi
   if [[ -z "$lad" || "$lad" == '%LOCALAPPDATA%' ]]; then
     sw_win_die "無法讀取 Windows LOCALAPPDATA；證據不足"
   fi

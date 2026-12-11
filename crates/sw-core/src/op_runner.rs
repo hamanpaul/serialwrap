@@ -23,7 +23,8 @@ use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
-    CompletionEvaluator, CompletionHumanContext, Evaluation as CompletionEvaluation,
+    CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionKind, DecisionMethod,
+    DecisionReason, Evaluation as CompletionEvaluation,
 };
 use crate::file_transfer::{
     pull_file, push_file, OpTransferPort, PullParams, PushParams, RejectReason, StdLocalFiles,
@@ -35,10 +36,12 @@ use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
 use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
-    RunCancel, RxShared, RxSnapshot, SnapshotWaitResult, WaitMatchOutcome, WaitOutcome,
+    LineDecisionObservation, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
+    WaitMatchOutcome,
+    WaitOutcome,
 };
 use crate::tx_writer::SecretTx;
-use crate::wal::{WalAppendReq, WalWriter};
+use crate::wal::{WalAppend, WalAppendReq, WalWriter};
 
 /// 前景 op 的種類（`Effect::StartOp` 內容）。
 pub enum OpSpec {
@@ -158,7 +161,7 @@ impl OpSpec {
     }
 }
 
-fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
+fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, OpSpec)> {
     let (jobs, rx): (Sender<(OpGrant, OpSpec)>, Receiver<(OpGrant, OpSpec)>) =
         crossbeam_channel::unbounded();
     let name = format!("serialwrap-op{lane}-{}", ctx.com);
@@ -166,7 +169,7 @@ fn spawn_lane(ctx: OpCtx, lane: &str) -> Sender<(OpGrant, OpSpec)> {
         .name(name)
         .spawn(move || {
             for (grant, spec) in rx.iter() {
-                let outcome = execute(&ctx, &grant, spec);
+                let outcome = execute(&ctx, &grant, spec, line_quiet_ns);
                 #[cfg(feature = "test-fakes")]
                 ctx.rx.pause_before_op_finished_watermark_for_test();
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
@@ -186,8 +189,11 @@ impl OpRunner {
     /// 前景 lane（命令、interactive、self-test）與並行 lane（[`OpSpec::runs_beside_foreground`]）各一條 thread；
     /// 兩者的 TX 一律經同一 epoch 的 TxWriter（單一寫入者不變）。
     pub fn spawn(ctx: OpCtx) -> OpRunner {
-        let side = spawn_lane(ctx.clone(), "-side");
-        let jobs = spawn_lane(ctx, "");
+        // 每次連線世代建立 runner 時取一次。0.5.1 產品不啟用靜置（值為 0，擁有者決定 2026-12-08）：
+        // 公式 `quiet_ns_for_uart` 與等待機制保留給 0.5.2，測試以 override 注入公式值。
+        let line_quiet_ns = crate::line_quiet::product_quiet_ns_for_uart(&ctx.profile.template.uart);
+        let side = spawn_lane(ctx.clone(), "-side", line_quiet_ns);
+        let jobs = spawn_lane(ctx, "", line_quiet_ns);
         OpRunner { jobs, side }
     }
 
@@ -558,9 +564,9 @@ fn confirmed_of(report: &TxReport) -> usize {
     }
 }
 
-fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec) -> OpOutcome {
+fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec, line_quiet_ns: u64) -> OpOutcome {
     match spec {
-        OpSpec::Command(command) => run_command(ctx, grant, &command),
+        OpSpec::Command(command) => run_command(ctx, grant, &command, line_quiet_ns),
         OpSpec::Recover { timeout_s, .. } => {
             let t = &ctx.profile.template;
             let (pre_offset, capture_start_wal_seq) = ctx.rx.capture_cursor();
@@ -965,7 +971,7 @@ impl Drop for CompletionObservationGuard {
     }
 }
 
-fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
+fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u64) -> OpOutcome {
     let t = &ctx.profile.template;
     let mode = q.req.execution_mode().to_string();
     let command = q.req.command.as_str();
@@ -1013,6 +1019,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         Some(completion_regex.unwrap_or(&t.prompt_regex).to_string())
     };
     let (pre_tx_offset, pre_tx_wal_seq) = ctx.rx.capture_cursor();
+    let line_activity_before_send = ctx.rx.line_activity_generation();
     let human_tx_before_send = ctx.rx.human_tx_state();
     let human_submit_start_before_send = ctx.rx.human_submit_start_count();
     let echo_prompt_re = (!passthrough
@@ -1058,6 +1065,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), cmd_id));
     }
+    let tx_settled_at = ctx.clock.mono_ns();
     let command_boundary = echo_evaluator
         .as_ref()
         .and_then(|_| ctx.rx.command_tx_boundary(grant.op_id.0));
@@ -1074,6 +1082,12 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
         human_submit_start_before_send,
         |boundary| boundary.human_submit_start_count,
     );
+    let human_signal_at_command_start = command_boundary.as_ref().is_some_and(|boundary| {
+        boundary.human_tx_state.pending_human
+            || boundary.human_tx_state.raw_line_open
+            || boundary.human_in_flight > 0
+            || boundary.tx_submit_pending
+    });
     let watermark_before = command_boundary
         .as_ref()
         .map_or_else(|| ctx.rx.watermark(), |boundary| boundary.watermark);
@@ -1101,8 +1115,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
     let mut completion_stdout = None;
     let mut completion_partial = false;
     let mut completion_timeout_snapshot: Option<RxSnapshot> = None;
+    let mut completion_timeout_observation: Option<LineDecisionObservation> = None;
     let mut completion_silence_expired = false;
     let mut timeout_rescue_guard = None;
+    #[cfg(feature = "test-fakes")]
+    let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
+    let line_quiet = (mode == "line" && line_quiet_ns != 0)
+        .then_some((line_quiet_ns, tx_settled_at, line_activity_before_send));
     if let Some(evaluator) = echo_evaluator.as_ref() {
         // 一般命令改用 snapshot evaluator 後，仍讓既有 prompt-wait 屏障看見等待起點。
         #[cfg(feature = "test-fakes")]
@@ -1115,15 +1134,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
             let chunk_ns = secs(silence_limit)
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
+            // 靜默 cutoff 不得在觀察期尚未結束時觸發救援；絕對期限仍優先。
+            let chunk_ns = line_quiet.map_or(chunk_ns, |quiet| chunk_ns.max(quiet.0.saturating_add(1)));
             let wait_deadline = deadline.min(now.saturating_add(chunk_ns));
             let pre_rx = ctx.rx.snapshot_len();
-            match ctx.rx.wait_for_snapshot_until_from(
-                pre_offset,
-                wait_deadline,
-                human_tx_before,
-                watermark_before,
-                &*ctx.clock,
-                |snapshot| {
+            let evaluate = |snapshot: &RxSnapshot| {
                     if completion_identity.is_some_and(|(epoch, prompt_revision)| {
                         snapshot.watermark.0 != epoch
                             || snapshot.prompt_revision != prompt_revision
@@ -1131,57 +1146,102 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         return None;
                     }
                     let human_tx_state = snapshot.human_tx_state;
-                    let human_tx_seen = pending_human_before
+                    let human_tx_seen = human_signal_at_command_start
+                        || pending_human_before
                         || snapshot.human_submit_start_count > human_submit_start_before
                         || human_tx_state.generation > human_tx_before.generation;
                     let human = CompletionHumanContext::new(
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
-                    let (evaluation, observed_prompt) = evaluator.evaluate_snapshot(
-                        &snapshot.text,
-                        human,
-                        human_tx_before.raw_line_open || human_tx_state.raw_line_open,
-                        snapshot
-                            .prompt_evidence
-                            .as_ref()
-                            .map(|evidence| evidence.literal.as_str()),
-                        snapshot.trimmed_before_from,
-                        snapshot.line_prefix_before_from.as_deref(),
-                    );
-                    if let Some(observed_prompt) = observed_prompt {
-                        #[cfg(feature = "test-fakes")]
-                        ctx.rx
-                            .prompt_evidence_before_write_hook_for_test(snapshot);
-                        ctx.rx.remember_prompt_evidence(
-                            observed_prompt,
-                            snapshot.revision,
-                            snapshot.watermark,
-                            snapshot.prompt_revision,
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
+                    let raw_half_line =
+                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                        && command_boundary.is_some()
+                        && !snapshot.trimmed_before_from
+                        && !human_signal_at_command_start
+                        && !raw_half_line
+                        && human.permits_tx_boundary_echo_assumption();
+                    let (evaluation, observed_prompt, decision) = evaluator
+                        .evaluate_snapshot_with_decision(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            snapshot
+                                .prompt_evidence
+                                .as_ref()
+                                .map(|evidence| evidence.literal.as_str()),
+                            snapshot.trimmed_before_from,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                            tx_boundary_echo_eligible,
                         );
-                    }
+                    // 純分類：觀察到的 prompt 只作為提議，由等待器在採用重驗通過後才寫入 evidence。
                     match evaluation {
-                        CompletionEvaluation::Complete { stdout } => Some((stdout, false)),
-                        CompletionEvaluation::Partial { stdout } => Some((stdout, true)),
+                        CompletionEvaluation::Complete { stdout } => {
+                            Some((stdout, false, decision, observed_prompt))
+                        }
+                        CompletionEvaluation::Partial { stdout } => {
+                            Some((stdout, true, decision, observed_prompt))
+                        }
                         CompletionEvaluation::Pending | CompletionEvaluation::Uncertain { .. } => {
-                            None
+                            if mode == "line" {
+                                evaluator.intermediate_candidate(
+                                    &snapshot.text, human, raw_half_line,
+                                    snapshot.prompt_evidence.as_ref().map(|e| e.literal.as_str()),
+                                    snapshot.line_prefix_before_from.as_deref(),
+                                    tx_boundary_echo_eligible,
+                                ).map(|candidate| {
+                                    let decision = line_quiet.map(|_| candidate.decision(true));
+                                    // 中間候選不學 evidence（設計 r2f2d6 不變式 15）。
+                                    (candidate.stdout, true, decision, None)
+                                })
+                            } else { None }
                         }
                     }
-                },
-            ) {
+                };
+            let outcome = ctx.rx.wait_for_command_snapshot_until_from(
+                pre_offset, wait_deadline, human_tx_before, watermark_before,
+                &*ctx.clock, line_quiet, evaluate,
+                |value: &(String, bool, Option<CompletionDecision>, Option<String>)| value.3.as_deref(),
+                || command_op_authority(ctx, grant, cmd_id),
+            );
+            match outcome {
                 SnapshotWaitResult::Matched {
-                    value: (stdout, partial),
-                    ..
+                    snapshot,
+                    value: (stdout, partial, decision, _),
+                    observation,
+                    authorized,
                 } => {
+                    // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。
+                    // 命令已中止（`authorized=false`，BC-22 h4c9）：判定已過期，不寫決策記號；結果照原時機返回。
+                    if let Some(decision) = decision.filter(|_| authorized) {
+                        append_command_prompt_decision_meta(
+                            ctx,
+                            cmd_id,
+                            capture_start_wal_seq,
+                            &snapshot,
+                            &decision,
+                            CommandPromptDecisionCommit {
+                                observation,
+                                kind: DecisionKind::Completed,
+                            },
+                        );
+                    }
                     completion_stdout = Some(stdout);
                     completion_partial = partial;
                     matched = true;
                     break;
                 }
-                SnapshotWaitResult::TimedOut { last_snapshot } => {
+                SnapshotWaitResult::TimedOut {
+                    last_snapshot,
+                    observation,
+                } => {
                     if ctx.clock.mono_ns() >= deadline {
                         completion_timeout_snapshot = last_snapshot;
+                        completion_timeout_observation = observation;
                         break;
                     }
                     let Some(snapshot) = last_snapshot else {
@@ -1197,40 +1257,86 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                         pending_human_before,
                         ctx.clock.mono_ns(),
                     );
-                    let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+                    let human_tx_seen = human_signal_at_command_start
+                        || pending_human_before
+                        || submit_window_has_human_tx;
+                    let human_tx_state = snapshot.human_tx_state;
                     let human = CompletionHumanContext::new(
                         human_tx_seen,
                         snapshot.human_in_flight,
                         snapshot.tx_submit_pending,
-                    );
-                    let human_tx_state = snapshot.human_tx_state;
-                    let raw_half_line =
-                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    )
+                    .with_pending_human(pending_human_before || human_tx_state.pending_human);
                     let prompt_evidence = snapshot
                         .prompt_evidence
                         .as_ref()
                         .map(|evidence| evidence.literal.as_str());
-                    let (timeout_evaluation, _) = evaluator.evaluate_snapshot(
-                        &snapshot.text,
-                        human,
-                        raw_half_line,
-                        prompt_evidence,
-                        snapshot.trimmed_before_from,
-                        snapshot.line_prefix_before_from.as_deref(),
-                    );
+                    let raw_half_line =
+                        human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+                    let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                        && command_boundary.is_some()
+                        && !snapshot.trimmed_before_from
+                        && !human_signal_at_command_start
+                        && !raw_half_line
+                        && human.permits_tx_boundary_echo_assumption();
+                    let (timeout_evaluation, _) = evaluator
+                        .evaluate_snapshot_with_tx_boundary_assumption(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.trimmed_before_from,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                            tx_boundary_echo_eligible,
+                        );
+                    let stale_identity = completion_identity.is_some_and(|(epoch, prompt_revision)| {
+                        snapshot.active_epoch != epoch || snapshot.prompt_revision != prompt_revision
+                    });
+                    let stale_proven_candidate_stdout =
+                        if !human_tx_seen
+                            && !matches!(
+                                timeout_evaluation,
+                                CompletionEvaluation::Uncertain { .. }
+                            )
+                            && stale_identity
+                        {
+                            let active_prompt = snapshot
+                                .active_prompt_regex
+                                .0
+                                .as_deref()
+                                .unwrap_or(evaluator.prompt());
+                            CompletionEvaluator::new(command, active_prompt)
+                                .stale_timeout_proven_candidate_stdout(
+                                    &snapshot.text,
+                                    human,
+                                    raw_half_line,
+                                    prompt_evidence,
+                                    snapshot.line_prefix_before_from.as_deref(),
+                                    snapshot.line_prefix_fresh_for_evidence,
+                                )
+                        } else {
+                            None
+                        };
                     if human_tx_seen
                         || matches!(
                             timeout_evaluation,
                             CompletionEvaluation::Uncertain { .. }
                         )
+                        || stale_proven_candidate_stdout.is_some()
                     {
-                        let stdout = evaluator.partial_stdout(
-                            &snapshot.text,
-                            human,
-                            raw_half_line,
-                            prompt_evidence,
-                            snapshot.line_prefix_before_from.as_deref(),
-                        );
+                        let stdout = stale_proven_candidate_stdout.unwrap_or_else(|| {
+                            evaluator.partial_stdout_with_tx_boundary_assumption(
+                                &snapshot.text,
+                                human,
+                                raw_half_line,
+                                prompt_evidence,
+                                snapshot.trimmed_before_from,
+                                snapshot.line_prefix_before_from.as_deref(),
+                                snapshot.line_prefix_fresh_for_evidence,
+                                tx_boundary_echo_eligible,
+                            )
+                        });
                         let (_, last_rx_wal_seq) =
                             ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                         #[cfg(feature = "test-fakes")]
@@ -1295,41 +1401,151 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand) -> OpOutcome {
                 pending_human_before,
                 ctx.clock.mono_ns(),
             );
-            let human_tx_seen = pending_human_before || submit_window_has_human_tx;
+            let human_tx_seen = human_signal_at_command_start
+                || pending_human_before
+                || submit_window_has_human_tx;
+            let human_tx_state = snapshot.human_tx_state;
             let human = CompletionHumanContext::new(
                 human_tx_seen,
                 snapshot.human_in_flight,
                 snapshot.tx_submit_pending,
-            );
-            let human_tx_state = snapshot.human_tx_state;
-            let raw_half_line =
-                human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+            )
+            .with_pending_human(pending_human_before || human_tx_state.pending_human);
             let prompt_evidence = snapshot
                 .prompt_evidence
                 .as_ref()
                 .map(|evidence| evidence.literal.as_str());
-            let (timeout_evaluation, _) = evaluator.evaluate_snapshot(
+            let raw_half_line =
+                human_tx_before.raw_line_open || human_tx_state.raw_line_open;
+            let tx_boundary_echo_eligible = snapshot.base == pre_offset
+                && command_boundary.is_some()
+                && !snapshot.trimmed_before_from
+                && !human_signal_at_command_start
+                && !raw_half_line
+                && human.permits_tx_boundary_echo_assumption();
+            let (timeout_evaluation, _, timeout_decision) = evaluator
+                .evaluate_snapshot_with_decision(
+                    &snapshot.text,
+                    human,
+                    raw_half_line,
+                    prompt_evidence,
+                    snapshot.trimmed_before_from,
+                    snapshot.line_prefix_before_from.as_deref(),
+                    snapshot.line_prefix_fresh_for_evidence,
+                    tx_boundary_echo_eligible,
+                );
+            #[cfg(feature = "test-fakes")]
+            if mode == "line" {
+                let classified_at = completion_timeout_observation
+                    .map(|observation| observation.decision_mono_ns)
+                    .unwrap_or_else(|| ctx.clock.mono_ns());
+                ctx.rx.emit_line_quiet_event_for_test(
+                    crate::uart_bridge::LineQuietEvent::DeadlineClassified {
+                        at_ns: classified_at,
+                    },
+                );
+            }
+            // 此呼叫只取 partial stdout；即使 snapshot 能匹配 echo/prompt，也不會改判為成功。
+            let stdout = evaluator.partial_stdout_with_tx_boundary_assumption(
                 &snapshot.text,
                 human,
                 raw_half_line,
                 prompt_evidence,
                 snapshot.trimmed_before_from,
                 snapshot.line_prefix_before_from.as_deref(),
+                snapshot.line_prefix_fresh_for_evidence,
+                tx_boundary_echo_eligible,
             );
-            // 此呼叫只取 partial stdout；即使 snapshot 能匹配 echo/prompt，也不會改判為成功。
-            let stdout = evaluator.partial_stdout(
-                &snapshot.text,
-                human,
-                raw_half_line,
-                prompt_evidence,
-                snapshot.line_prefix_before_from.as_deref(),
-            );
+            let stale_identity = completion_identity.is_some_and(|(epoch, prompt_revision)| {
+                snapshot.active_epoch != epoch || snapshot.prompt_revision != prompt_revision
+            });
+            let stale_proven_candidate_stdout =
+                if !human_tx_seen
+                    && !matches!(
+                        timeout_evaluation,
+                        CompletionEvaluation::Uncertain { .. }
+                    )
+                    && stale_identity
+                {
+                    let active_prompt = snapshot
+                        .active_prompt_regex
+                        .0
+                        .as_deref()
+                        .unwrap_or(evaluator.prompt());
+                    CompletionEvaluator::new(command, active_prompt)
+                        .stale_timeout_proven_candidate_stdout(
+                            &snapshot.text,
+                            human,
+                            raw_half_line,
+                            prompt_evidence,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            snapshot.line_prefix_fresh_for_evidence,
+                        )
+                } else {
+                    None
+                };
+            let intermediate_candidate = if mode == "line" && !stale_identity && !human_tx_seen
+                && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
+            {
+                evaluator.intermediate_candidate(
+                    &snapshot.text, human, raw_half_line, prompt_evidence,
+                    snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
+                )
+            } else {
+                None
+            };
+            let intermediate_stdout = intermediate_candidate
+                .as_ref()
+                .map(|candidate| candidate.stdout.clone());
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
                     CompletionEvaluation::Uncertain { .. }
                 )
+                || (mode == "line" && !stale_identity && (
+                    (line_quiet.is_some() && matches!(timeout_evaluation,
+                        CompletionEvaluation::Complete { .. } | CompletionEvaluation::Partial { .. }))
+                    || evaluator.blocked_intermediate_arrow(&snapshot.text)
+                    || intermediate_stdout.is_some()
+                ))
+                || stale_proven_candidate_stdout.is_some()
             {
+                let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();
+                let stdout = stale_proven_candidate_stdout
+                    .or(intermediate_stdout)
+                    .unwrap_or(stdout);
+                if !stale_identity
+                    && !human_tx_seen
+                    && !has_stale_proven_candidate
+                {
+                    let mut decision = intermediate_candidate
+                        .as_ref()
+                        .map(|candidate| candidate.decision(false))
+                        .or(timeout_decision);
+                    if let (Some(observation), Some(decision)) =
+                        (completion_timeout_observation, decision.as_mut())
+                    {
+                        decision.partial = true;
+                        if !decision.reasons.contains(&DecisionReason::QuietNotReached) {
+                            decision.reasons.insert(0, DecisionReason::QuietNotReached);
+                        }
+                        // 命令已中止（BC-22 h4c9）：期限判定同樣視為過期，不寫決策記號。此處已離開 RX／gate 鎖，
+                        // 可阻塞等 fence 鎖；中止與寫入之間的交錯等同「判定已採用之後才中止」，照既有語意保留記號。
+                        if !command_op_aborted(ctx, grant, cmd_id) {
+                            append_command_prompt_decision_meta(
+                                ctx,
+                                cmd_id,
+                                capture_start_wal_seq,
+                                &snapshot,
+                                decision,
+                                CommandPromptDecisionCommit {
+                                    observation: Some(observation),
+                                    kind: DecisionKind::Deadline,
+                                },
+                            );
+                        }
+                    }
+                }
                 let (_, last_rx_wal_seq) =
                     ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
                 #[cfg(feature = "test-fakes")]
@@ -1827,6 +2043,434 @@ fn char_prefix(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 
+/// 寫出前檢查 `CompletionDecision` 與快照座標之跨欄位與規則不變式（V051-5e51be4-4）。
+fn validate_command_prompt_decision_invariants(
+    rx_from: u64,
+    rx_through: u64,
+    wal_after_seq: u64,
+    wal_through_seq: u64,
+    decision: &CompletionDecision,
+    observation: Option<LineDecisionObservation>,
+    decision_kind: DecisionKind,
+) -> Result<(), String> {
+    if rx_from > rx_through {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：rx_from ({rx_from}) > rx_through ({rx_through})"
+        ));
+    }
+    if wal_after_seq > wal_through_seq {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：wal_after_seq ({wal_after_seq}) > wal_through_seq ({wal_through_seq})"
+        ));
+    }
+    if decision.candidate_start > decision.candidate_end {
+        return Err(format!(
+            "command_prompt_decision 跨欄位不變式違規：candidate_start ({}) > candidate_end ({})",
+            decision.candidate_start, decision.candidate_end
+        ));
+    }
+    if let Some(cut) = decision.cut_start {
+        if cut != decision.candidate_start {
+            return Err(format!(
+                "command_prompt_decision 跨欄位不變式違規：cut_start ({cut}) != candidate_start ({})",
+                decision.candidate_start
+            ));
+        }
+    }
+    let has_tx_assumed = decision
+        .reasons
+        .contains(&DecisionReason::TxBoundaryEchoAssumed);
+    let has_unknown_origin = decision.reasons.contains(&DecisionReason::UnknownOrigin);
+    if has_tx_assumed {
+        if decision.method == DecisionMethod::MutualEcho {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 mutual_echo 並存"
+                    .to_string(),
+            );
+        }
+        if has_unknown_origin {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 不得與 unknown_origin 並存"
+                    .to_string(),
+            );
+        }
+        if !decision.heuristic || decision.boundary_proven {
+            return Err(
+                "command_prompt_decision 規則違規：tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"
+                    .to_string(),
+            );
+        }
+    }
+    if decision.method == DecisionMethod::RegexTail
+        && (!decision.heuristic || decision.boundary_proven || decision.reasons.is_empty())
+    {
+        return Err(
+            "command_prompt_decision 規則違規：regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"
+                .to_string(),
+        );
+    }
+    if decision.method == DecisionMethod::MutualEcho && decision.heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：mutual_echo 的 heuristic 必須為 false".to_string(),
+        );
+    }
+    let has_middle_prompt = decision
+        .reasons
+        .contains(&DecisionReason::MiddlePrompt);
+    if decision.method == DecisionMethod::ExactLiteral
+        && !has_tx_assumed
+        && !has_middle_prompt
+        && decision.heuristic
+    {
+        return Err(
+            "command_prompt_decision 規則違規：未含 tx_boundary_echo_assumed 之 exact_literal 的 heuristic 必須為 false"
+                .to_string(),
+        );
+    }
+    let has_boundary_uncertainty = decision.reasons.iter().any(|reason| !matches!(
+        reason,
+        DecisionReason::QuietSettled
+            | DecisionReason::MiddlePrompt
+            | DecisionReason::PostPromptLines
+            | DecisionReason::QuietNotReached
+    ));
+    if decision.boundary_proven
+        && ((!has_middle_prompt && decision.heuristic) || has_boundary_uncertainty)
+    {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=true 只允許靜置原因，且僅 middle 候選可為 heuristic"
+                .to_string(),
+        );
+    }
+    if !decision.boundary_proven && decision.reasons.is_empty() {
+        return Err(
+            "command_prompt_decision 規則違規：boundary_proven=false 時 reasons 不得為空"
+                .to_string(),
+        );
+    }
+    let has_post_prompt_lines = decision
+        .reasons
+        .contains(&DecisionReason::PostPromptLines);
+    let has_quiet_settled = decision.reasons.contains(&DecisionReason::QuietSettled);
+    let has_quiet_not_reached = decision
+        .reasons
+        .contains(&DecisionReason::QuietNotReached);
+    if has_middle_prompt != has_post_prompt_lines {
+        return Err(
+            "command_prompt_decision 規則違規：middle_prompt 與 post_prompt_lines 必須同時出現"
+                .to_string(),
+        );
+    }
+    if (decision.candidate_position
+        == crate::command_completion::CandidatePosition::Middle)
+        != has_middle_prompt
+    {
+        return Err(
+            "command_prompt_decision 規則違規：candidate_position 與 middle_prompt 不一致"
+                .to_string(),
+        );
+    }
+    if has_middle_prompt && !decision.heuristic {
+        return Err(
+            "command_prompt_decision 規則違規：middle_prompt 必須為 heuristic=true".to_string(),
+        );
+    }
+    if has_quiet_settled && has_quiet_not_reached {
+        return Err(
+            "command_prompt_decision 規則違規：quiet_settled 與 quiet_not_reached 不得並存"
+                .to_string(),
+        );
+    }
+    if let Some(observation) = observation {
+        if decision_kind == DecisionKind::Completed
+            && observation.decision_mono_ns
+                < observation
+                    .quiet_anchor_mono_ns
+                    .saturating_add(observation.quiet_required_ns)
+        {
+            return Err(
+                "command_prompt_decision 跨欄位不變式違規：completed 不得早於靜置期限".to_string(),
+            );
+        }
+        if decision_kind == DecisionKind::Deadline && !has_quiet_not_reached {
+            return Err(
+                "command_prompt_decision 規則違規：deadline 必須含 quiet_not_reached".to_string(),
+            );
+        }
+        if decision_kind == DecisionKind::Completed && has_quiet_not_reached {
+            return Err(
+                "command_prompt_decision 規則違規：completed 不得含 quiet_not_reached".to_string(),
+            );
+        }
+        if has_middle_prompt
+            && ((decision_kind == DecisionKind::Completed && !has_quiet_settled)
+                || (decision_kind == DecisionKind::Deadline && !has_quiet_not_reached))
+        {
+            return Err(
+                "command_prompt_decision 規則違規：middle 候選必須符合結算點的靜置原因"
+                    .to_string(),
+            );
+        }
+    } else if decision_kind == DecisionKind::Deadline
+        || has_middle_prompt
+        || has_post_prompt_lines
+        || has_quiet_settled
+        || has_quiet_not_reached
+    {
+        return Err(
+            "command_prompt_decision 規則違規：靜置觀測欄位缺少 line 決策觀測".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// BC-22 h4c9：命令（op）是否已中止——撤銷（`command.cancel`）、連線世代失效（detach／release／stop 的排空、重連），
+/// 或命令紀錄已被終結（`command.cancel` 先改紀錄、fence 稍後才撤銷的 RPC 內部窗口）。
+/// 沿用 TX fence 的授權失效訊號（`Fence::op_revoked`，與 `Fence::admit` 的 epoch／cancelled 同源）。
+/// 單純的停機凍結（`frozen`，停止序 `begin_shutdown`）不算中止：前景命令仍可正常收尾，排空時才由 epoch 失效。
+/// 可能等待 fence 鎖，只能在未持有 RX／gate 鎖時呼叫。
+fn command_op_aborted(ctx: &OpCtx, grant: &OpGrant, cmd_id: &str) -> bool {
+    ctx.tx.op_revoked(grant.op_id, grant.epoch) || ctx.registry.is_terminal(cmd_id)
+}
+
+/// 同 [`command_op_aborted`] 的非阻塞版，作為採用前重驗的第八欄（在 RX 採用臨界區內呼叫）：
+/// fence 鎖被 TX 提交持有時回 [`OpAuthority::Unknown`]，由等待者放鎖稍候重試（鎖序 fence→gate→RX）。
+fn command_op_authority(ctx: &OpCtx, grant: &OpGrant, cmd_id: &str) -> OpAuthority {
+    match ctx.tx.try_op_revoked(grant.op_id, grant.epoch) {
+        None => OpAuthority::Unknown,
+        Some(true) => OpAuthority::Revoked,
+        Some(false) if ctx.registry.is_terminal(cmd_id) => OpAuthority::Revoked,
+        Some(false) => OpAuthority::Valid,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CommandPromptDecisionCommit {
+    observation: Option<LineDecisionObservation>,
+    kind: DecisionKind,
+}
+
+/// BC-22 h2（設計 §3.11）：在有效完成快照線性化採用後、釋放 gate／RX 鎖且結果發布前寫一次
+/// `command_prompt_decision` WAL META；寫出前先檢查跨欄位不變式，違規時拒絕寫入並透過既有
+/// WAL 健康／loss 機制回報，絕不存 prompt 原文、stdout、命令原文或秘密。
+fn append_command_prompt_decision_meta(
+    ctx: &OpCtx,
+    cmd_id: &str,
+    capture_start_wal_seq: u64,
+    snapshot: &RxSnapshot,
+    decision: &CompletionDecision,
+    commit: CommandPromptDecisionCommit,
+) -> WalAppend {
+    append_command_prompt_decision_meta_to_wal(
+        &ctx.wal,
+        &ctx.com,
+        cmd_id,
+        capture_start_wal_seq,
+        snapshot,
+        decision,
+        commit,
+    )
+}
+
+fn append_command_prompt_decision_meta_to_wal(
+    wal: &WalWriter,
+    com: &str,
+    cmd_id: &str,
+    capture_start_wal_seq: u64,
+    snapshot: &RxSnapshot,
+    decision: &CompletionDecision,
+    commit: CommandPromptDecisionCommit,
+) -> WalAppend {
+    let rx_from = snapshot.base;
+    let rx_through = rx_from.saturating_add(snapshot.text.chars().count() as u64);
+    let wal_after_seq = capture_start_wal_seq;
+    let wal_through_seq = snapshot.last_wal_seq.max(wal_after_seq);
+    if let Err(reason) = validate_command_prompt_decision_invariants(
+        rx_from,
+        rx_through,
+        wal_after_seq,
+        wal_through_seq,
+        decision,
+        commit.observation,
+        commit.kind,
+    ) {
+        return wal.record_validation_failure(&reason);
+    }
+    let reasons = decision
+        .reasons
+        .iter()
+        .map(|reason| PyValue::from(reason.as_str()))
+        .collect();
+    let mut meta = PyDict::new();
+    meta.insert("event", PyValue::from("command_prompt_decision"));
+    meta.insert("version", py_int(1));
+    meta.insert("method", PyValue::from(decision.method.as_str()));
+    meta.insert("heuristic", PyValue::Bool(decision.heuristic));
+    meta.insert("boundary_proven", PyValue::Bool(decision.boundary_proven));
+    meta.insert("reasons", PyValue::List(reasons));
+    meta.insert("epoch", py_int(i128::from(snapshot.watermark.0)));
+    meta.insert("prompt_revision", py_int(i128::from(snapshot.prompt_revision)));
+    meta.insert("snapshot_revision", py_int(i128::from(snapshot.revision)));
+    meta.insert("rx_from", py_int(i128::from(rx_from)));
+    meta.insert("rx_through", py_int(i128::from(rx_through)));
+    meta.insert("wal_after_seq", py_int(i128::from(wal_after_seq)));
+    meta.insert("wal_through_seq", py_int(i128::from(wal_through_seq)));
+    meta.insert("candidate_start", py_int(decision.candidate_start as i128));
+    meta.insert("candidate_end", py_int(decision.candidate_end as i128));
+    meta.insert(
+        "cut_start",
+        decision
+            .cut_start
+            .map(|start| py_int(start as i128))
+            .unwrap_or(PyValue::Null),
+    );
+    meta.insert("partial", PyValue::Bool(decision.partial));
+    if let Some(observation) = commit.observation {
+        meta.insert("observation_mode", PyValue::from("line_quiet"));
+        meta.insert(
+            "quiet_required_ns",
+            py_int(i128::from(observation.quiet_required_ns)),
+        );
+        meta.insert(
+            "quiet_anchor_mono_ns",
+            py_int(i128::from(observation.quiet_anchor_mono_ns)),
+        );
+        meta.insert(
+            "decision_mono_ns",
+            py_int(i128::from(observation.decision_mono_ns)),
+        );
+        meta.insert(
+            "rx_activity_generation",
+            py_int(i128::from(observation.rx_activity_generation)),
+        );
+        meta.insert(
+            "candidate_position",
+            PyValue::from(decision.candidate_position.as_str()),
+        );
+        meta.insert(
+            "decision_kind",
+            PyValue::from(commit.kind.as_str()),
+        );
+    }
+    wal.append(WalAppendReq {
+        com,
+        dir: "META",
+        source: "system",
+        payload: b"",
+        cmd_id: Some(cmd_id),
+        loss_flag: false,
+        meta: Some(meta),
+    })
+}
+
 fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::WalConfig;
+    use std::path::PathBuf;
+    use sw_pal::fakes::{FakeClock, FakeWalFs};
+    use sw_pal::WalFs;
+
+    /// V051-5e51be4-4：產品寫出 `command_prompt_decision` META 前須檢查跨欄位關係；
+    /// 違反（如 candidate_start=30, candidate_end=50, cut_start=31）時不得寫出錯誤記號，
+    /// 並沿既有 WAL 健康與 loss 機制回報。
+    #[test]
+    fn bc22_decision_meta_rejects_mismatched_cut_start_and_surfaces_health() {
+        let fs = FakeWalFs::new();
+        let clock: Arc<dyn Clock> = FakeClock::new();
+        let wal = WalWriter::open(
+            WalConfig {
+                dir: PathBuf::from("/wal"),
+                rotate_bytes: 1 << 20,
+            },
+            fs.clone(),
+            clock,
+        );
+        let rx_ok = wal.append(WalAppendReq {
+            com: "COM0",
+            dir: "RX",
+            source: "device",
+            payload: b"cd /new\r\nroot@t:/new# ",
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        });
+        assert!(rx_ok.ok);
+        let seq_before = wal.current_seq();
+
+        let rx = RxShared::new(4096, 0);
+        let snapshot = rx.snapshot_from(0);
+        let bad_decision = CompletionDecision {
+            method: DecisionMethod::RegexTail,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::PromptChanged],
+            candidate_start: 30,
+            candidate_end: 50,
+            cut_start: Some(31),
+            partial: false,
+            candidate_position: crate::command_completion::CandidatePosition::Tail,
+        };
+        let rejected = append_command_prompt_decision_meta_to_wal(
+            &wal,
+            "COM0",
+            "cmd-bad-cut",
+            0,
+            &snapshot,
+            &bad_decision,
+            CommandPromptDecisionCommit {
+                observation: None,
+                kind: DecisionKind::Completed,
+            },
+        );
+        assert!(!rejected.ok && rejected.loss_flag, "{rejected:?}");
+        assert_eq!(wal.current_seq(), seq_before, "違規 META 不得推進 seq");
+        let wal_text = String::from_utf8(
+            fs.read_all(std::path::Path::new("/wal/raw.wal.ndjson"))
+                .expect("read wal")
+                .expect("wal exists"),
+        )
+        .expect("utf8");
+        assert!(
+            !wal_text.contains("command_prompt_decision"),
+            "違規 META 不得落盤：{wal_text}"
+        );
+        let health = wal.health();
+        assert!(!health.healthy);
+        assert_eq!(health.unhealthy_reason, Some("write_failed"));
+        assert_eq!(health.write_failures, 1);
+        assert!(
+            health
+                .last_write_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cut_start"),
+            "{:?}",
+            health.last_write_error
+        );
+
+        // 正例：cut_start == Some(candidate_start) 與 cut_start == None 皆正常寫入
+        let good_decision = CompletionDecision {
+            cut_start: Some(30),
+            ..bad_decision
+        };
+        let written = append_command_prompt_decision_meta_to_wal(
+            &wal,
+            "COM0",
+            "cmd-good-cut",
+            0,
+            &snapshot,
+            &good_decision,
+            CommandPromptDecisionCommit {
+                observation: None,
+                kind: DecisionKind::Completed,
+            },
+        );
+        assert!(written.ok && !written.loss_flag, "{written:?}");
+        assert_eq!(wal.current_seq(), seq_before + 1);
+    }
 }

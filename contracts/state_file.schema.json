@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap state file contract",
-  "x-catalog-revision": 1,
+  "x-catalog-revision": 3,
   "x-serialization": "DISK_STABLE＋\\n",
   "x-no-version-field": true,
   "x-write": "mkstemp(prefix='state.json.tmp.', 0600)→fsync→os.replace→dir fsync（非 Windows）",
@@ -30,9 +30,45 @@
               "updated_at"
             ],
             "properties": {
+              "active": {
+                "type": "boolean",
+                "const": false,
+                "description": "停用標記（選填；BC-18／i281：實作只寫 false，舊名、保留 selector 形狀或被新指派取代的列保留供診斷但不再生效；缺欄視為生效）"
+              },
+              "conflicting_device_by_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true,
+                "description": "另行宣告同名 alias 的裝置 by-id 路徑（選填；BC-18／i281：保留先登錄者並在原列標示衝突）"
+              },
+              "conflicting_session_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true,
+                "description": "另行宣告同名 alias 的 session ID（選填；BC-18／i281：保留先登錄者並在原列標示衝突）"
+              },
+              "device_by_id": {
+                "type": "string",
+                "description": "自訂列綁定的裝置 by-id 路徑（選填；BC-18／i281：dynamic／pin session 自訂 alias 跨 daemon 重啟與 template 切換仍綁定同一裝置）"
+              },
               "session_id": {
                 "type": "string",
                 "description": "目標 session ID"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "automatic",
+                  "session",
+                  "yaml"
+                ],
+                "description": "alias 來源（選填；BC-18：Rust 0.5.1 依 crates/sw-core/src/alias_registry.rs 的 SOURCE_FIELD 寫出，Python 0.4.x 不寫、讀到保留不動）"
               },
               "updated_at": {
                 "type": "string",
@@ -50,6 +86,29 @@
               "updated_at"
             ],
             "properties": {
+              "active": {
+                "type": "boolean",
+                "const": false,
+                "description": "停用標記（選填；BC-18／i281：實作只寫 false，舊名、保留 selector 形狀或被新指派取代的列保留供診斷但不再生效；缺欄視為生效）"
+              },
+              "conflicting_device_by_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true,
+                "description": "另行宣告同名 alias 的裝置 by-id 路徑（選填；BC-18／i281：保留先登錄者並在原列標示衝突）"
+              },
+              "conflicting_session_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true,
+                "description": "另行宣告同名 alias 的 session ID（選填；BC-18／i281：保留先登錄者並在原列標示衝突）"
+              },
               "device_by_id": {
                 "type": "string",
                 "description": "裝置 by-id 路徑"
@@ -57,6 +116,13 @@
               "profile": {
                 "type": "string",
                 "description": "關聯之 profile 名稱（選填）"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "by_id"
+                ],
+                "description": "alias 來源（選填；BC-18／i281：Rust 0.5.1 的 alias assign --by-id 列寫 by_id，Python 0.4.x 不寫、讀到保留不動）"
               },
               "updated_at": {
                 "type": "string",

@@ -16,66 +16,73 @@ END 行，避免 shell 回顯含有字面標記的命令被誤當成執行結果
 ONLCR 產生的多個 CR。呼叫端仍須驗證唯一 payload、BEGIN／END 與實際 RC 值，
 broker 的非 partial 完成不代表 target 命令成功或測試通過。
 
-## Rust 一般 agent 命令的 prompt 身分
+## Rust 一般 agent 命令的 prompt 完成規則（BC-22）
 
-未指定 `completion_regex` 的非 passthrough `line`／`background` agent 命令，
-仍先尋找本命令完整 echo。只有清理後行尾錨定、符合既有單一 BusyBox／readline
-折行規則的 echo 可成為輸出下界；完成判定與 stdout 使用同一份 RX snapshot，
-echo 前的 human 殘餘不進入一般 stdout。
+適用於未指定 `completion_regex`、非 passthrough 的 `line`／`background` agent 命令。只使用本命令 TX 邊界後的有效 RX；完成、stdout 與 evidence 取自同一 snapshot，提交前重驗 epoch、profile、RX revision、human 狀態及期限。舊 prompt 不可完成新命令。下方的靜置觀察期（Q）只適用其中的 `line` 命令，`background` 不等待；0.5.1 產品不啟用靜置（Q＝0）。
 
-- 既有 epoch 字面 evidence 只來自可辨識 READY 結果：probe 輸出另有獨立
-  nonce 行、其後緊接與探針前 prompt 相同的完整行首 prompt、且兩者都終止於
-  snapshot 尾端；probe 命令自身的 echo、舊 prompt 與只符合寬鬆 regex
-  的非同步輸出不算證據。`clear`、換 bridge epoch 與 profile rebind 後舊證據
-  立即失效；證據寫回與完成線性化都會重驗 window
-  revision、profile revision、RX watermark／epoch。profile 切換只推進 completion
-  snapshot revision；不改第 1 項的 human submit 計數、pending tuple、writer
-  guard 或 timeout 消耗規則。
-- 已找到本命令 echo 且 evidence 遺失、被拒或 PS1 與既有 evidence 不同時，
-  echo 前綴固定為「echo 起點所在行的真實行首到 echo 起點」的完整清理字面；
-  不剝除既有 evidence，也不只取後段 suffix。此範圍可跨 command TX 邊界往前，
-  但必須與 TX 同 epoch、仍在 RX window 且沒有被修剪、真實行首可證明。
-  前綴須完整匹配目前 profile regex、至少含一個字母或數字，且 echo 後真實
-  最後一行行首到 snapshot 尾端重現完全相同字面，才可完成並建立 evidence。
-  互證失敗時，已有 evidence 若完整等於 snapshot 尾端仍可完成；否則維持
-  Uncertain。跨 TX 前綴遇 human 訊號時不做互證，沿既有 human 路徑；同一
-  snapshot 的 `human_in_flight > 0` 或 `tx_submit_pending` 亦屬可信在途訊號。
-  在途訊號消失後，revision 改變會再次評估，不新增 TX 閘門。
-  `A => `、只作命令輸出的 `Path => ` 不得只因寬鬆 regex 命中而完成或成為
-  evidence；可信來源證實的 `router => `、`router=> ` 均可辨識。
-- stdout 不以換行結尾時，只有已找到本命令 echo 的情況，才可用已知且至少含
-  一個字母或數字的完整 prompt 字面作同行 suffix。只移除該 suffix，所以
-  `printf abc` 回 `abc`，檔案尾端的 U+0000 仍保留。`> `、`# `、`$ `、`=> `
-  等短 prompt 只能在最後一行行首接受，不能裁切同行 stdout，也不能成為
-  evidence。沒有 echo 時，同行 `abcroot@t:/# ` 仍不得完成。
-- 已知短 prompt 與 stdout 黏在同一行，或尾端 regex 已命中、但 prompt 字面
-  未知／變更而無可靠邊界時，等待原期限後回 `PROMPT_TIMEOUT`、
-  `partial=true`、`recovery_action=NONE`；可用 stdout 保留，不重送命令、
-  不額外送 Ctrl-C／Ctrl-D。可檢驗的「候選」限定為：(1) 清理後最後一行從
-  行首到尾端完整符合 profile prompt regex；或 (2) snapshot 尾端完整等於
-  epoch 內已知 prompt 字面，包含不能安全裁切的同行 suffix；純符號短 suffix
-  只要完整匹配 profile 也仍屬候選。三者皆不成立時才是無候選，無 human
-  訊號的 timeout 沿用基線 rescue 結果與 TX。
-- 沒有 human TX 交錯的無 echo 終端不要求 prompt evidence，也不製造 echo：
-  目前 profile regex 必須從真實最後一行行首完整匹配到 snapshot 尾端，否則
-  不完成。若判斷視窗已修剪掉命令 TX 後的必要早期 RX，回
-  `ok:true`、`partial:true`、不帶 error_code，stdout 只含仍保留的部分；
-  echo 仍在視窗內時維持 `partial=false`。
-- 已知限制：若 echo 前綴所在行首已被 RX window 修剪而無法證明，或 prompt
-  與 echo 不在同一行，該前綴不參與互證，不能恢復 evidence；有候選但身分
-  不足時保留 stdout 回 partial。同一清理行內連續 prompt（例如舊 prompt 後
-  直接接 PS1 新 prompt）仍是 SPEC-GAP，不從後段 suffix 學習。
-- 有 human TX／pending 人類行而找不到可辨識 echo 時，才依既有 human 交錯
-  規則在原等待上限回 partial；一般無 echo 且無 human 訊號不沿用這項判準。
-- silence chunk 與絕對 deadline 兩入口採同一矩陣：無 human 且無候選時維持
-  9af187ca 的 timeout／recover_after_failure 結算與救援 TX 在相同
-  `timeout_recovery_keys` 設定下逐位元組相同；預設鍵集合依 BC-09 為 `[CTRL_C]`。
-  有候選但證據不足時
-  回 `CompletionUncertain`、`PROMPT_TIMEOUT`、`partial=true`、
-  `recovery_action=NONE`、保留輸出且不送救援鍵。human 路徑仍沿用第 1 項
-  已定的線性化與 pending 規則。
+### 靜置觀察期（Q）
 
-`--completion-regex` 的 producer 路徑不要求 echo，也不加入以上 prompt 證據規則。
+**0.5.1 產品不啟用（值為 0，所有鮑率），公式與機制保留，0.5.2 與人機仲裁閘門一起重新設計**（擁有者決定，2026-12-08）。原因：console 持續印 log、間隔短於 Q（115200 約 55.6 ms）時，每次新的 RX 都重新起算靜置，使每筆 `line` 命令等滿期限並回 `PROMPT_TIMEOUT`＋partial。0.5.1 的行為：prompt 符合完成規則時在該次判定即完成，不再等 Q，持續印 log 不會讓命令等到期限；下方其餘完成判定規則（已知字面與 evidence、symbol／regex heuristic、`=>` 結尾不算 prompt、human 保護、中間候選、期限優先與 recovery）不變。以下描述保留的機制與公式，僅在靜置啟用時適用（0.5.1 只有測試以 override 注入公式值驗證；0.5.2 重新決定產品值）。
+
+一般 agent `line` 命令以 profile prompt 完成時（靜置啟用時），prompt 只是候選：須在命令 TX 完整送出，或最後一次非空 raw RX／資料發布之後（取較晚者）再靜置 Q，才做正常完成。期間出現新的 RX（含 ANSI、NUL 與被遮罩資料）或資料發布，先前的靜置與判定即失效並重新起算；已讀到但尚未發布到視窗的 raw RX 不以舊快照採用，發布後依發布時間重新起算。Q 由該 session 的 `UartProfile` 計算：
+
+```text
+每字元位元數 = 1（起始）+ 資料位元數 + 同位位元數（無為 0，有為 1）+ 整數停止位元數
+Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
+```
+
+全程飽和運算，鮑率為 0 或無法取得時第二項為 0（Q＝50 ms）。8N1 在 115200、38400、9600 分別為 55,555,555、66,666,666、116,666,666 ns。Q 在每個連線世代建立命令執行器時，依當時 session 的 UART profile 計算一次並沿用至該世代結束；profile 只能在沒有連線世代時套用（有連線世代、排空或開埠中的 `SetProfile` 回 `SESSION_RECOVERING`），所以重新 attach、重新開埠與換 profile 都產生新世代並重算。50 ms 涵蓋觀測到的主機晚讀，64 是 USB 最大封包位元組數；兩者是擁有者同意試行的常數，**不提供** profile、CLI、RPC 或環境變數設定（測試專用的 Q 覆寫只存在於 `test-fakes` 建置；0.5.1 的產品與 daemon 一律用 0，不採公式值）。
+
+- **適用範圍**：未指定 `completion_regex`、非 passthrough、非 reboot 的一般 agent `line` 命令。`background`、指定 `completion_regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加這項等待，維持各自既有的完成出口。
+- **期限優先**：命令期限與 Q 同時到達時算期限到。期限當下只分類並擷取 partial，不補成正常成功：已有合格候選但未滿 Q 時回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵，session 維持 `READY`；完全沒有候選時沿用原本的 recovery。短於 Q 的 silence cutoff 不得提前結束觀察（絕對期限仍優先）。
+- **採用前重驗**：判定被採用前，在同一臨界區重新檢查 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態、期限與這筆命令是否已中止；前七項任一改變，舊判定不提交、不寫 decision META、不學 prompt evidence，並依新狀態重新判定。
+- **已中止的命令**：命令被 `command.cancel`、detach、`device.release` 或停止序的排空（phase1／drain）中止（授權已撤銷、連線世代已失效，或命令紀錄已是終態）後，舊的靜置等待者之後越過 Q 或期限，其判定視為過期：不寫 decision META、不學 prompt evidence、不改命令紀錄；等待者照原時機結束，前景槽的釋放時機不變（被取消的執行中命令仍於 Q 或期限後釋放）。判定已經採用、META 已寫出之後才中止者，記號保留，命令終態沿用既有的 canceled／`COMMAND_ABORTED_IN_FLIGHT` 語意。單純的停機凍結不算中止：停止序步驟 1a 的 `begin_shutdown` 只凍結 TX fence（不再接受新 TX）並沖刷尚未啟動的命令，不終止目前前景工作，所以凍結之後、排空之前越過 Q 或期限的命令照常結案（`done` 或 `PROMPT_TIMEOUT`）、照常寫 decision META（越過 Q 採用者並學 prompt evidence；期限出口不學 evidence，與未中止時相同）；要到排空使連線世代失效，之後才越過者才算已中止。
+- **中間候選**：沒有 human 訊號時，靜置後也可接受 prompt 之後只有完整行的中間候選。有相等的已知完整字面時只移除該字面、其後各行保留在 stdout；只有 regex 時整個候選行與其後內容都保留。結果為 `done`、`partial=true`，不學 evidence。prompt 後面若還有尚未換行的內容，不屬於中間候選。
+- **控制事件不被阻塞**：靜置等待期間，human 輸入、裝置移除（detach）、`device.release`、manager 停止排空（daemon 停止序的 manager 部分）、`session.list` 與 `command.cancel` 都照常處理，不需等到 Q 或期限（經真 Service／RPC 路徑驗證）。
+
+完成、裁切與學習是獨立判斷，優先序如下：
+
+1. 同 epoch 的已知完整 prompt 字面等於尾端時，優先以其精確裁切；無 human 時無 echo 也可使用同行 suffix，保留前面的 stdout 與 NUL。
+2. 完整 echo 前綴與尾 prompt 相等時可互證；只有來源完整、真實行首可證明的整段同行前綴可作 evidence。clear／修剪窗頭與截取的 suffix 不可充當行首證據；後續真實換行與完整前綴可重新學習。舊前綴與新 prompt 不同只阻止互證，不阻止下列 heuristic。
+3. 保留既有安全的有 echo 純符號同行邊界。其餘依最後尚未換行的尾行，要求非空 regex match，且尾行以 `#`、`$`、`>` 或 `%` 加可選水平空白結尾。match 從行首開始可裁整個尾行；只匹配尾端符號等非行首 match，回 `done`、`partial=true` 並保留整個尾行。heuristic 本身不建立 evidence。
+4. 以文字箭頭 `=>` 結尾的輸出不接受為 heuristic；尾行恰為 `=>` 加水平空白且非空 match 涵蓋整個箭頭時可完成。`=>` 在 cwd 或尾行內部、末尾為其他 prompt 符號時不因箭頭否決。
+
+完整命令緊接換行、原始起點等於 TX 邊界、TX 後 RX 未遺失、起點及命令窗口無 human 訊號時，stdout 可採 **TX 邊界 echo 假設**剝除首行；這是假設而非行首證明，不參與互證、學習、候選分類或 recovery。只遺失 TX 前前綴不因此設 partial；TX 後必要 RX 遺失則保留內容並設 partial。未證明的命令樣式內容若被保留，也設 partial。裝置不回顯而首行輸出恰等於命令，或 TX 後到達的非同步資料恰等於命令時，該行可能被誤剝；rc.1 與 Python 0.4.x 也有此限制。
+
+human pending、submit 在途、in-flight 或 raw 半行不能被 heuristic 當成乾淨 echo；無自身 echo 且 human 在途時不以 heuristic 完成。已有可證明自身 echo 的精確路徑仍依既有資格處理。有效候選受 human 或結尾條件否決時，等待期限並回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不把它當無候選送救援；完全無候選時沿既有 recovery，結果依設定與狀態而異。過期或截止後的 snapshot 不得補成正常成功。
+
+例子（`P` 是已知完整 prompt，假設無額外 human 訊號，實際 stdout 仍受 echo 來源及 RX 修剪影響）：
+
+| 情況 | RX／條件 | 結果 |
+|---|---|---|
+| `cd` 改 cwd | 舊 prompt `root@t:/# ` 後送 `cd /tmp`，echo 後尾端 `root@t:/tmp# `；新尾行符合 profile regex | 可依尾行 heuristic 完成；舊前綴不同不建立互證 evidence |
+| 無 echo | `abcroot@t:/# ` 尾端恰為已知完整 `P` | 精確裁掉 `P`，保留 `abc` |
+| 符號 suffix | 無已知完整字面，尾行 `root@t:/# `，regex 只匹配 `# ` | `done`、`partial=true`，保留整個尾行 |
+| human 在途 | 無自身 echo，收到 `P`；human 訊號持續到期限 | 不因 prompt 解除保護；逾時 uncertain，不送救援鍵 |
+| 提早完成 | 尚未完成的命令輸出尾行恰好像符合規則的 prompt | 0.5.1 在該次判定即可能提早 `done`（`partial` 視候選種類；TX 之後的 RX 有遺失或保留未證明的命令樣式前綴時仍為 `true`）；後來 RX 不回填已提交結果 |
+
+prompt 後的完整非同步行可由上述中間候選保留；未完成的尾行仍可能使結果逾時。先收到並已提交 prompt 後的 RX 不會回填。新 prompt 不符合 profile regex、又無可用字面或明示完成條件時仍可能逾時。若要取得更可靠的命令專屬條件，考慮下方 `--completion-regex` 與唯一 nonce；仍須由呼叫端驗證結果。
+
+### 已知限制與量測範圍
+
+- **提早完成**：命令輸出中途出現符合 prompt 的內容（`cat` 之類印出 prompt 樣式內容）時，可能提早完成（`done`；`partial` 視候選種類：中間候選與保留整個尾行的 regex 候選為 `true`，已知字面或行首 regex 裁切者為 `false`（但 TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 `true`）），後續輸出不回填。這與 0.4.x、rc.1 同類，但範圍略大：rc.2 起有中間候選，prompt 樣式行之後全是完整行時，即使該行不是尾行，也會在該次判定以 `done`、`partial=true` 完成（rc.1 只在該行恰為尾行時完成）；0.5.1 不啟用靜置，持續印 log 不再讓命令等到期限。decision META 與 raw log 可查證。要避開請改用 `--completion-regex` 與唯一 nonce。
+- **1.5 stop bits**：`UartProfile.stop_bits` 是整數，YAML 的 `1.5` 在載入時已被截斷；Q 照載入後的整數值計算，不改設定格式與載入行為。1.5 stop bits 只出現在 5 data bits 的少見設定，此情形 Q 的字元時間略有低估。
+- **量測範圍**（靜置機制保留給 0.5.2）：Q 的兩個常數只依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出，晶片為 115200 的 CP210x 與 38400 的 CH340；CH340 在 115200、FTDI、Linux／WSL usbip 路徑沒有實測。
+- **驗證範圍**：靜置規則以 Linux 的 ActorRig（注入時鐘）與真 Service／RPC 測試在 override 注入公式值下驗證，0.5.1 產品值（Q＝0）以產品 rig 與 e2e 驗證；Windows 原生 COM、實體 UART 與 Stage 3 的真機時序尚未驗證。
+
+## WAL 查證
+
+以 `serialwrap log tail-raw --selector COM0 --from-seq 0 --limit 200` 從適當游標分頁，依外層 `cmd_id` 找 `dir=META`、`meta.event=command_prompt_decision`；此記號在一般 agent 命令的 evaluator 採納成功 snapshot 時寫入；`line` 命令在期限出口以「未滿 Q 的合格候選」結算時也寫一筆（`decision_kind=deadline`）。無候選的 timeout、判定失效或身分過期、producer 命令（指定 `completion_regex`）不寫，所以不是所有 timeout 或命令都有。**命令已中止時也沒有決策記號**：`command.get` 為 `canceled`，或為 `error` 且 `error_code=COMMAND_ABORTED_IN_FLIGHT`／`FLUSHED_BY_*` 的命令，其舊等待者之後越過 Q 或期限不會補寫記號（查證時以命令終態為準，不會看到與終態矛盾的 `decision_kind=completed`／`deadline`）；只有判定已採用並寫出記號之後才中止者，記號仍在；停止序只凍結、尚未排空前正常完成的命令（`done`、`PROMPT_TIMEOUT`）不是已中止，照常有記號（`decision_kind` 分別為 `completed`、`deadline`）。以記號的 `meta.wal_after_seq` 與 `meta.wal_through_seq` 查同 COM 的 `(wal_after_seq, wal_through_seq]`，將該範圍 RX 的 `payload_b64` 解碼；RX 本身沒有 `cmd_id`，不可單憑 cmd_id 搜 RX。若 `truncated=true`，依最後 `seq` 翻頁；輪替後也要涵蓋歸檔。META 另有 `method`、`heuristic`、`boundary_proven`、`reasons`、`partial`；`tx_boundary_echo_assumed` 表示實際用了該假設，並帶 `heuristic=true`、`boundary_proven=false`。
+
+一般 `line` 命令的 META 在靜置啟用時另帶七個靜置觀測欄位（全缺或成套出現，共 24 欄；無此七欄者為 17 欄）。0.5.1 產品不啟用靜置（Q＝0），不寫這七欄（17 欄）；以中間候選完成的命令在 Q＝0 時不寫 `command_prompt_decision`，只能由 raw log 與命令結果的 `partial` 查證；以下欄位只出現在啟用靜置的測試或後續版本：`observation_mode`（固定 `line_quiet`）、`quiet_required_ns`（該筆命令實際使用的 Q）、`quiet_anchor_mono_ns`（採用所用的靜置起算 monotonic 時刻）、`decision_mono_ns`（採用或期限的 monotonic 時刻）、`rx_activity_generation`（該快照採用的 raw 活動世代）、`candidate_position`（`tail`／`middle`）與 `decision_kind`（`completed`／`deadline`）。`reasons` 另可含 `quiet_settled`（滿 Q 後採用）、`quiet_not_reached`（期限先到、未滿 Q，必與 `decision_kind=deadline` 並存）、`middle_prompt` 與 `post_prompt_lines`（中間候選，兩者成對）。`decision_kind=completed` 時 `decision_mono_ns` 不早於 `quiet_anchor_mono_ns + quiet_required_ns`。判定在採用前因新活動而失效、或 epoch／profile 變更使身分過期時不寫記號；晚到的 RX 不回填已提交的 snapshot。META 本身不記命令、prompt 或 stdout 原文，mirror 格式不變。
+
+WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、遺失與查詢分頁都可能使證據不足。秘密依既有規則遮罩，不能保證 raw log 含完整未遮罩輸出。
+
+## BC-16 手動密碼回顯與 prompt 分流
+
+手動密碼輸入的換行確認寫出後，以注入的單調 Clock 設五秒讀空門檻。門檻到期本身不解除窗口；主 reader 或零期限 drain 對同一窗口取得 TimedOut／Data(0) 才可因期限結束。窗口仍開啟時，非空 RX 的外部出口持續遮罩。
+
+若 reader 已依 profile prompt regex 接受完成 prompt，原文只留在內部 RxWindow 供完成判定；WAL、mirror、event、human console、agent log 與 background capture 仍使用遮罩 bytes。有效讀空只結算狀態，不重播 RX 或新增外部資料。
 
 ## CLI／RPC／結果契約
 

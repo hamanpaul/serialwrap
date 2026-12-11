@@ -194,6 +194,31 @@ def test_extractors_match_real_contracts():
     assert extracted == set(universe)
 
 
+def test_bc22_p7_case_maps_open_tail_prefix_regressions():
+    """BC-22 的 Windows P7 case 必須解析到 no-echo 與 echo 的 Rust 回歸節點。"""
+    cc = _module()
+    cases = cc._read_yaml(ROOT / "tests/acceptance/cases.yaml")["cases"]
+    case = next(row for row in cases if row["case_id"] == "cap-windows-com--p7-login-ready")
+    behavior = cc._read_yaml(ROOT / "contracts/behavior_changes.yaml")["changes"]
+    bc22 = next(row for row in behavior if row["id"] == "BC-22")
+    expected_nodes = {
+        "cargo:sw-core::command_exec::i294_r2_no_echo_line_start_prefix_prompt_completes_without_rescue",
+        "cargo:sw-core::command_exec::i294_r2_echo_line_start_prefix_prompt_completes_without_rescue",
+    }
+
+    assert case["case_id"] in bc22["case_ids"]
+    assert "BC-22" in case["behavior_changes"]
+    assert expected_nodes <= set(cc._case_nodes(case))
+
+    universe = cc.universe(
+        ROOT / "contracts",
+        ROOT / "tests/acceptance/cases.yaml",
+        ROOT / "tests/acceptance/cases.lock.json",
+        ROOT / "contracts/coverage_map.yaml",
+    )
+    assert expected_nodes <= set(universe["bc:BC-22"]["nodeids"])
+
+
 def test_empty_cross_phase_map_overrides_derived_case_evidence(tmp_path):
     import yaml
 

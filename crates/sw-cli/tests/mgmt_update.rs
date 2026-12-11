@@ -771,12 +771,12 @@ fn journal_recovery_rejects_missing_or_mismatched_snapshot_without_side_effects(
             let mode = u32::from_str_radix(fingerprint_field(&before, "mode").unwrap(), 8).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(10));
             for mode in [mode ^ 0o100, mode] {
-                let result = std::process::Command::new("chmod")
-                    .arg(format!("{mode:o}"))
-                    .arg(&config_path)
-                    .status()
-                    .expect("run chmod on isolated config fixture");
-                assert!(result.success(), "chmod must update only the isolated config fixture");
+                // 不得 fork 子行程（例如 Command::new("chmod")）：子行程在 exec 前持有本測試行程所有 fd 的複本，
+                // 會讓並行測試剛 close 的 `.install.lock` flock 延後釋放，rollback_twice_rolls_forward 等測試在
+                // FakeClock 下瞬間耗盡取鎖重試而回 install_lock TIMEOUT。改用同行程的 set_permissions（chmod(2)）。
+                sw_pal::fakes::real_fs()
+                    .set_mode(&config_path, mode)
+                    .expect("set_permissions on isolated config fixture");
             }
 
             let after = sw_pal::fs_ops::file_metadata_fingerprint(&config_path, true)

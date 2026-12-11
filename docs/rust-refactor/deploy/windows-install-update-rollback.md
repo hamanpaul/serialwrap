@@ -56,6 +56,37 @@ serialwrap setup --with-com0com
 - **`windows-task`（預設，推薦）**：以使用者排程工作（`schtasks`）常駐執行 `serialwrapd.exe`，設定 `ExecutionTimeLimit=PT0S`（永不逾時），使用者登入時自動啟動，崩潰時自動重啟（`RestartOnFailure`）。
 - **`windows-service`（選用）**：註冊為 Windows 服務（`sc.exe`）。依架構決策 OD-12，多人共用機器（含 `windows-service` bench）在完成多使用者認證／授權（RPC token＋ACL，且 Telnet console 一併納管）前不得部署；`serialwrap setup --windows-service` 僅輸出 `pending_sudo` 指令由管理員手動執行，不自動代為提權安裝。
 
+### com0com 選用元件：用途與設定（實驗性）
+
+**serialwrap 用它做什麼。** Windows 沒有 PTY，每個 session 的 human console 預設是本機的 Telnet listener（`session list` 的 `console_endpoint`），以 TeraTerm 或 PuTTY 連入。com0com 提供另一種接法，稱為 Serial console：daemon 把某個 DUT 的 human console 開在虛擬序列埠對的一端，終端機以 Serial 模式開另一端。只能開 COM 埠的工具可以用這種方式接上 console。**沒有設定時，serialwrap 不會使用 com0com**；只安裝驅動不會改變 console 的行為。
+
+**`serialwrap setup --with-com0com` 做的事。** 安裝驅動，並建立一組虛擬埠對 `COM20`↔`COM21`。它不會修改 `config.yaml`，要使用 Serial console 需自行加上下面的設定。移除用 `serialwrap setup --remove-com0com`。
+
+**設定。** 在 `config.yaml`（預設位於 `%USERPROFILE%\.config\serialwrap\`，或 `SERIALWRAP_CONFIG_DIR` 指定的目錄）加入：
+
+```yaml
+windows:
+  serial_console:
+    COM5:                   # DUT 的實體序列埠（該 session 的 by_id）
+      console_port: COM20   # daemon 開啟的一端
+      peer_port: COM21      # 終端機開啟的一端
+```
+
+修改後重新啟動 daemon。該 session 的連線建立後，daemon 會開啟 `console_port`；終端機以 Serial 模式開啟 `peer_port` 即可操作，`session console-list` 會列出 `serial:<console_port>`。
+
+**行為。**
+
+- `console_port` 與 `peer_port` 會自動從裝置清單排除，不會被當成 DUT。
+- 終端機那一端的鮑率、DTR、RTS 設定不會轉送到 DUT 的實體序列埠。
+- 與 agent 命令的仲裁規則和 Telnet console 相同。
+- `console_port` 開啟失敗時 daemon 只寫 WARNING，session 照常運作；看不到 `serial:<console_port>` 時請查 daemon log。
+- 一組埠對對應一個 DUT。`setup` 只建立一組；需要更多時，以 com0com 自帶的 `setupc` 另行建立（需要系統管理員權限），並使用不與其他裝置衝突的 COM 編號。
+
+**注意。**
+
+- 安裝了驅動但沒有設定 `windows.serial_console` 時，`COM20`、`COM21` 對 daemon 而言是一般的序列埠，會出現在 `device list` 並依動態偵測規則被當成受管序列埠。不使用時，請把它們加進 `windows.exclude_coms`。
+- 這個元件仍屬實驗性（OD-15）：在開啟 HVCI 的機器上，Spike 1 的剩餘項目完成前不保證可用。
+
 ---
 
 ## 3. 安全更新流程（§12.1）

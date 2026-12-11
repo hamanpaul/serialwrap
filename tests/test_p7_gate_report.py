@@ -128,6 +128,11 @@ def test_required_rows_complete(tmp_path):
         "policy_check"}
     assert "Rust-only console line limit" in g.TEST_ROWS
     assert g.expected_set("Rust-only console line limit") == "p7_gate:rust-only-console-line-limit"
+    # 2026-12-02 rc.2 裁決：p289 rust_only doctor 測試由獨立 Rust 必要集合承擔。
+    assert "Rust-only doctor profile template fields" in g.REQUIRED_ROWS
+    assert "Rust-only doctor profile template fields" in g.TEST_ROWS
+    assert (g.expected_set("Rust-only doctor profile template fields")
+            == "p7_gate:rust-only-doctor-profile-template-fields")
     script = (ROOT / "scripts/rust/p7_gate.sh").read_text(encoding="utf-8")
     assert 'run_row "policy_check" policy-check --evidence "$RUN/logs/policy-check.log" -- python3 -m policy_check --repo . --pr-labels "$POLICY_LABEL"' in script
     row = _row("policy_check")

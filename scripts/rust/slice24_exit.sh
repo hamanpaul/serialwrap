@@ -76,7 +76,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "正式流程不帶 --windows-run：BO #5 維持 BLOCKED-OWNER；slice24.md 列出凍結 lock 中各 windows_l1:* 判定，缺段列 EVIDENCE_MISSING。"
   echo "匯入：前置 slice 2.1～2.3 證據；執行 python3 -m tools.contracts check、python3 tests/acceptance/regen_lock.py --check、python3 -m policy_check --repo .。"
   echo "OD-94 長跑於 RC 後以 realhw/acceptance/gate.py 另產 release-gate.json，不匯入 slice24.json。"
-  echo "執行：python3 scripts/rust/slice_breaker.py --freeze tests/acceptance/breaker/slice_2.4.json；python3 scripts/rust/contract_coverage.py <候選 artifact 與前置 slice 輸入>。"
+  echo "執行：python3 scripts/rust/slice_breaker.py evaluate-gate --freeze tests/acceptance/breaker/slice_2.4.json --snapshots tests/acceptance/breaker/slice_2.4.snapshots.ndjson；python3 scripts/rust/contract_coverage.py <候選 artifact 與前置 slice 輸入>。"
   exit 0
 fi
 
@@ -535,10 +535,13 @@ printf 'windows_com_supervisor_runtime\tBLOCKED-OWNER\n' >>"$OWNER_TSV"
 
 run_logged contracts-check python3 -m tools.contracts check
 run_logged regen-lock-check python3 tests/acceptance/regen_lock.py --check
-run_logged slice-breaker python3 scripts/rust/slice_breaker.py \
+# 比照 p7_gate.sh 對 2.3 的做法走 evaluate-gate：保留實際斷路器狀態（輸出 JSON 進本 log 與 breaker.json），
+# 只有凍結修訂中可稽核的 breaker_exemption 才解除 exit 3／1 的阻擋。
+run_logged slice-breaker python3 scripts/rust/slice_breaker.py evaluate-gate \
   --freeze tests/acceptance/breaker/slice_2.4.json \
   --snapshots tests/acceptance/breaker/slice_2.4.snapshots.ndjson \
-  --today "$(date -u +%F)"
+  --today "$(date -u +%F)" \
+  --out "$RUN_DIR/breaker.json"
 POLICY_LABEL="release:$(cat "$ROOT/VERSION")"
 run_logged policy-check python3 -m policy_check --repo . --pr-labels "$POLICY_LABEL"
 
@@ -569,6 +572,7 @@ CONTRACT_COVERAGE_RC="$LAST_RC"
 
 if [[ -f "$JSON_REPORT" ]]; then
   python3 - "$JSON_REPORT" "$MD_REPORT" "$DRIVER_TSV" "$OWNER_TSV" "$RUN_DIR" <<'PY'
+import hashlib
 import json
 import sys
 from collections import Counter
@@ -581,6 +585,15 @@ counts = Counter(report.get("case_verdicts", {}).values())
 cases = yaml.safe_load((Path("tests/acceptance/cases.yaml")).read_text(encoding="utf-8"))["cases"]
 windows_cases = [case for case in cases if "windows" in case.get("platforms", [])]
 windows_counts = Counter(report.get("case_verdicts", {}).get(case["case_id"], "EVIDENCE_MISSING") for case in windows_cases)
+# 斷路器：evaluate-gate 的輸出（--out）原樣保留；報告層必須列出實際狀態，不得只顯示「豁免後 PASS」（OD-87：出口報告寫明缺漏與實際進度）。
+breaker_path = run_dir / "breaker.json"
+breaker = None
+if breaker_path.is_file():
+    try:
+        loaded = json.loads(breaker_path.read_text(encoding="utf-8"))
+        breaker = loaded if isinstance(loaded, dict) else None
+    except ValueError:
+        breaker = None
 lines = [
     "",
     "## Linux gate 命令狀態",
@@ -588,12 +601,44 @@ lines = [
     "| 項目 | exit | 狀態 |",
     "|---|---:|---|",
 ]
+breaker_exit = None
 for row in driver_path.read_text(encoding="utf-8").splitlines():
     if not row.strip():
         continue
     name, code = row.split("\t", 1)
     state = "PASS" if code == "0" else "FAIL"
+    if name == "slice-breaker":
+        breaker_exit = code
+        if code == "0" and breaker is not None and breaker.get("gate_verdict") == "OD-87_EXEMPT":
+            decision = (breaker.get("exemption") or {}).get("decision") if isinstance(breaker.get("exemption"), dict) else None
+            state = f"豁免（{decision}；實際 {breaker.get('actual_verdict')}）"
+        elif code == "0" and breaker is None:
+            state = "FAIL（exit 0 但缺 breaker.json 或內容無法解析，無法確認實際狀態）"
     lines.append(f"| `{name}` | {code} | **{state}** |")
+lines.extend(["", "## 承接率斷路器", ""])
+if breaker is None:
+    lines.append(f"- 評估輸出缺漏：`breaker.json` 不存在或無法解析；slice-breaker exit `{breaker_exit}`（見 logs/slice-breaker.log）。")
+else:
+    assessment = breaker.get("assessment") if isinstance(breaker.get("assessment"), dict) else {}
+    exemption = breaker.get("exemption") if isinstance(breaker.get("exemption"), dict) else None
+    lines.extend([
+        f"- slice: `{breaker.get('slice')}`",
+        f"- 快照數／凍結分母: `{breaker.get('snapshot_count')}`／`{breaker.get('denominator')}`",
+        f"- 實際狀態（actual_verdict）：**{breaker.get('actual_verdict')}**",
+        f"- tripped／insufficient_evidence: `{assessment.get('tripped')}`／`{assessment.get('insufficient_evidence')}`",
+        f"- 窗口累計變化（pp）: `{assessment.get('window_delta_pp')}`",
+    ])
+    if assessment.get("reason"):
+        lines.append(f"- 實際判定原因: {str(assessment['reason']).replace('|', '/')}")
+    lines.append(f"- gate 判定（gate_verdict）：**{breaker.get('gate_verdict')}**")
+    if breaker.get("gate_verdict") == "OD-87_EXEMPT":
+        # 字串值沿用（p7_gate_report／slice21_gate_judge／s22_gate_check 以它判斷）；實際裁決編號與日期在下一行的豁免欄。
+        lines.append("- 註：`OD-87_EXEMPT` 為泛指擁有者豁免的字串值，實際裁決編號與日期見下列「豁免」。")
+    if exemption:
+        lines.append(f"- 豁免：`{exemption.get('decision')}`（{exemption.get('date')}）；{exemption.get('reason')}")
+    else:
+        lines.append("- 豁免：無")
+    lines.append(f"- breaker.json sha256: `{hashlib.sha256(breaker_path.read_bytes()).hexdigest()}`；slice-breaker exit `{breaker_exit}`")
 lines.extend([
     "",
     "## 擁有者證據輸入",

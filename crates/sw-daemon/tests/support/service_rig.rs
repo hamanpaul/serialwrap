@@ -30,6 +30,8 @@ use sw_proto::pypath::PathFlavor;
 
 /// 測試用 profile 目錄（只存在於記憶體 ProfileFs）。
 const PROFILE_DIR: &str = "/fake/profiles";
+/// `RigPathStyle::Native` 在 Windows 主機上的記憶體 profile 目錄（`ntpath` 絕對路徑）。
+const WINDOWS_PROFILE_DIR: &str = r"C:\fake\profiles";
 /// state.json 路徑（只存在於 RigFs）。
 pub const STATE_PATH: &str = "/fake/state/state.json";
 /// WAL 目錄（只存在於 FakeWalFs）。
@@ -54,17 +56,53 @@ pub fn json_string(value: &str) -> String {
 /// shell 模板 `t`（prompt `root@t:`）。
 const TEMPLATES: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n";
 
+/// 記憶體 profile 目錄的路徑格式（只影響 `load_profiles` 解析 YAML 內路徑的 `posixpath`／`ntpath` 語意）。
+///
+/// - `Posix`（預設）：profile 目錄 `/fake/profiles`、`posixpath` 語意；既有測試一律沿用。
+/// - `Native`：依執行主機的 `sw_pal::native().caps.path_flavor` 決定；Windows 主機改用 `ntpath` 與
+///   `C:\fake\profiles`，POSIX 主機與 `Posix` 完全相同。只給把真實暫存路徑（例如 `tempfile` 的 agent
+///   log 目錄）寫進 YAML 的測試使用：Windows 的 `C:\…` 在 `posixpath` 下不是絕對路徑，會被接到
+///   `/fake/profiles` 之後而無法開檔。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigPathStyle {
+    #[default]
+    Posix,
+    Native,
+}
+
+impl RigPathStyle {
+    /// `(路徑語意, 記憶體 profile 目錄)`。
+    fn profile_paths(self) -> (PathFlavor, &'static str) {
+        match self {
+            RigPathStyle::Posix => (PathFlavor::Posix, PROFILE_DIR),
+            RigPathStyle::Native => match sw_pal::native().caps.path_flavor {
+                sw_pal::PalPathFlavor::Posix => (PathFlavor::Posix, PROFILE_DIR),
+                sw_pal::PalPathFlavor::Windows => (PathFlavor::Windows, WINDOWS_PROFILE_DIR),
+            },
+        }
+    }
+}
+
 /// 記憶體 ProfileFs：單一 `profiles.yaml`。
 struct MemProfileFs {
     yaml: String,
+    flavor: PathFlavor,
+    dir: &'static str,
+}
+
+impl MemProfileFs {
+    fn new(yaml: String, paths: RigPathStyle) -> MemProfileFs {
+        let (flavor, dir) = paths.profile_paths();
+        MemProfileFs { yaml, flavor, dir }
+    }
 }
 
 impl ProfileFs for MemProfileFs {
     fn flavor(&self) -> PathFlavor {
-        PathFlavor::Posix
+        self.flavor
     }
     fn is_dir(&self, p: &str) -> bool {
-        p == PROFILE_DIR
+        p == self.dir
     }
     fn list_dir(&self, _p: &str) -> Result<Vec<String>, PyOsError> {
         Ok(vec!["profiles.yaml".to_string()])
@@ -395,6 +433,41 @@ pub fn wait_until_within(what: &str, limit: Duration, mut cond: impl FnMut() -> 
     }
 }
 
+/// 等整段 RX 發布的安全網（不是判定依據）。
+pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(10);
+
+/// 命令送出前 RX 的發布基準（reader 沒有在途發布時的已計數位元組與視窗字元數）。
+pub struct RxBaseline {
+    pub total_bytes: u64,
+    pub window_end: u64,
+}
+
+/// 取發布基準。reader 對一筆 RX 分兩步：先累計 `total_bytes` 並登記在途發布（`record_rx_activity`），
+/// 再把文字追加進視窗並結清（`append_with_time`）；先等沒有在途發布，兩個數字才指的是同一個狀態。
+pub fn rx_baseline(rx: &sw_core::uart_bridge::RxShared) -> RxBaseline {
+    wait_until("RX 沒有在途發布", || rx.raw_publication_pending_for_test() == 0);
+    RxBaseline { total_bytes: rx.total_bytes(), window_end: rx.snapshot_len() }
+}
+
+/// 等「`bytes` 這整段 RX 已發布」：reader 已累計收齊、且文字已追加進視窗（視窗結尾到達預期）。
+///
+/// 產品會對同一筆 raw 兩度推進 line 活動世代：讀到時（anchor＝讀到時刻）與發布進視窗時（anchor＝發布時刻，
+/// 並以此重新武裝靜置，見 `uart_bridge.rs` 的「發布狀態」段）。前者就足以讓等待者發出 `Armed`，
+/// 此時回覆尚未發布；若測試在這之後推進時鐘，reader 才發布時 anchor 會落在推進後的時刻，
+/// 等到的就是第二個 `Armed`（高負載下的排程；rc2fix-1）。因此任何要推進時鐘的測試，
+/// 都要先等整段回覆發布。等的是產品狀態（計數＋視窗），不是實時延遲；`RX_PUBLISH_SAFETY` 只是安全網。
+pub fn wait_reply_published(rx: &sw_core::uart_bridge::RxShared, base: &RxBaseline, bytes: &[u8], what: &str) {
+    let expected_total = base.total_bytes + bytes.len() as u64;
+    // 這些 fixture 的 RX 全是 ASCII、沒有 secret 遮罩：視窗多出的字元數就是 lossy 解碼後的字元數。
+    let expected_end = base.window_end + String::from_utf8_lossy(bytes).chars().count() as u64;
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, RX_PUBLISH_SAFETY),
+        "{what}：reader 未完成位元組計數與視窗追加：total={expected_total}（目前 {}）、end={expected_end}（目前 {}）",
+        rx.total_bytes(),
+        rx.snapshot_len(),
+    );
+}
+
 /// ServiceRig 組裝選項。
 pub struct RigSpec {
     /// profiles.yaml 全文。
@@ -427,6 +500,114 @@ pub struct ServiceRig {
     pub flash: Option<FlashParts>,
 }
 
+/// h4t：`ServiceRig` 收尾的總等待上限（安全網，不是判定依據）。產品停止序加補送 `Shutdown` 共用這一個期限：
+/// 正常收尾只要數毫秒到數十毫秒；刻意卡住的情境（關閉失敗、在途開埠不回）只會吃滿這一次，不會每個階段各吃一次。
+const RIG_TEARDOWN_WAIT: Duration = Duration::from_secs(1);
+/// h4t：呼叫端（測試 thread 的 Drop）最多等 helper thread 收尾多久。正常收尾只要數毫秒到數十毫秒；
+/// 刻意卡住的情境（關閉失敗、在途開埠不回）不讓測試多等一整個 [`RIG_TEARDOWN_WAIT`]：呼叫端先放手，
+/// helper 在背景用自己的期限收完（至多再多活 [`RIG_TEARDOWN_WAIT`]）。
+const RIG_TEARDOWN_CALLER_WAIT: Duration = Duration::from_millis(300);
+/// h4t：對單一 actor 送出 `Shutdown` 的上限。
+const RIG_TEARDOWN_SEND: Duration = Duration::from_millis(200);
+
+impl Drop for ServiceRig {
+    /// h4t：測試結束時收尾（見 [`teardown_manager`]）；否則每個 session 的 actor、rx reader、op lane、human-tx、
+    /// console hub 與 manager 自己的背景 thread 都累積到 test binary 結束。
+    /// 測試本身已先停止 manager 時，再呼叫一次的結果只是「已無 actor 可停」，不影響收尾。
+    fn drop(&mut self) {
+        teardown_manager(&self.mgr);
+    }
+}
+
+/// h4t：目前測試的名稱（診斷訊息用；libtest 以測試名稱命名測試 thread）。
+fn rig_test_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
+/// h4t：收尾 `SessionManager`，等待有硬上限、panic 不外逸。
+///
+/// 實際工作在 helper thread 執行（`teardown_manager_inner`），呼叫端只用 `recv_timeout` 等它：
+/// - 收尾會呼叫產品的 `SessionManager::shutdown`，路徑上有產品的鎖，以及測試以 `*_for_test` 安裝的鉤子；鉤子 panic、
+///   或正在 unwind 的測試 thread 仍握著鉤子等待的東西時，直接在原 thread 執行會讓 Drop 無限等待或 panic
+///   （unwind 中 panic 會 abort 整個 test binary、丟失其他測試的結果）。
+/// - 呼叫端只等 [`RIG_TEARDOWN_CALLER_WAIT`]；helper thread 之後仍在背景用 [`RIG_TEARDOWN_WAIT`] 期限收完
+///   （收不完就多留一條 thread，並印出報告），不拖慢測試。
+///
+/// 建立 helper thread 失敗時略過收尾（只印報告），不得 panic。
+pub fn teardown_manager(mgr: &Arc<SessionManager>) {
+    let test = rig_test_name();
+    let helper_mgr = Arc::clone(mgr);
+    let helper_test = test.clone();
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("serialwrap-rig-teardown".into())
+        .spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                teardown_manager_inner(&helper_mgr, &helper_test);
+            }));
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        eprintln!("h4t: [{test}] 無法建立收尾 thread，略過 SessionManager 收尾");
+        return;
+    }
+    if done_rx.recv_timeout(RIG_TEARDOWN_CALLER_WAIT).is_err() {
+        eprintln!("h4t: [{test}] SessionManager 收尾超過 {RIG_TEARDOWN_CALLER_WAIT:?} 仍未結束，交給背景 thread 收完");
+    }
+}
+
+/// h4t：`teardown_manager` 的實際內容。
+///
+/// 1. 產品停止序 `SessionManager::shutdown`（對每個需 drain 的 session actor 送 Shutdown、等回條、停 reaper／deliverer）。
+/// 2. 產品停止序刻意只對 DETACHED／RELEASED 的 session 送 `ShutdownFlushWaiters`、不結束其 actor（行程結束時一併消失）；
+///    測試行程要常駐到所有測試跑完，這些 actor 連同它們持有的 job queue、StateStore、`Shared` 會累積，
+///    因此補送一次 `Shutdown` 並以回條為屏障。
+///
+/// 兩步共用同一個期限 [`RIG_TEARDOWN_WAIT`]。
+fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
+    let deadline = Instant::now() + RIG_TEARDOWN_WAIT;
+    let stalled: Vec<String> = mgr
+        .shutdown(RIG_TEARDOWN_WAIT)
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+    if !stalled.is_empty() {
+        eprintln!("h4t: [{test}] SessionManager 停止序回報未收斂：{stalled:?}");
+    }
+    let mut waits = Vec::new();
+    for sid in mgr.session_ids() {
+        let Some(control) = mgr.actor_control_for_test(&sid) else {
+            continue;
+        };
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        if control
+            .send_timeout(
+                sw_core::mailbox::ControlEvent::Shutdown { reply },
+                RIG_TEARDOWN_SEND,
+            )
+            .is_ok()
+        {
+            waits.push((sid, rx));
+        }
+    }
+    for (sid, rx) in waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+            eprintln!("h4t: [{test}] session {sid} 的 actor 未在期限內回覆 Shutdown");
+        }
+    }
+}
+
+/// manager 的 line 靜置測試選擇。
+#[derive(Clone, Copy)]
+enum RigLineQuiet {
+    /// 固定覆寫：既有測試台一律 `Fixed(0)`（只消除時間資格）。
+    Fixed(u64),
+    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.1 產品值為 0）。
+    Formula,
+}
+
 struct ServiceRigBuildOptions {
     console: Option<Arc<RigPtyFactory>>,
     code_fingerprint: Option<String>,
@@ -434,6 +615,37 @@ struct ServiceRigBuildOptions {
     serial_backend: Option<Arc<dyn SerialBackend>>,
     loaded: LoadedState,
     env: Option<Arc<FakeEnv>>,
+    paths: RigPathStyle,
+    clock: Option<Arc<FakeClock>>,
+    /// manager 的 line 靜置測試選擇；既有測試台為 `Fixed(0)`。
+    line_quiet_override: RigLineQuiet,
+    /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
+    controlled_clock: bool,
+}
+
+impl ServiceRigBuildOptions {
+    /// 既有測試台的預設：靜置覆寫 0、既有時鐘。
+    fn legacy(
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+    ) -> ServiceRigBuildOptions {
+        ServiceRigBuildOptions {
+            console,
+            code_fingerprint,
+            code_path,
+            serial_backend,
+            loaded,
+            env,
+            paths: RigPathStyle::Posix,
+            clock: None,
+            line_quiet_override: RigLineQuiet::Fixed(0),
+            controlled_clock: false,
+        }
+    }
 }
 
 /// `targets:` 一列。
@@ -508,6 +720,24 @@ impl ServiceRig {
         serial_backend: Arc<dyn SerialBackend>,
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
     ) -> ServiceRig {
+        ServiceRig::build_with_env_serial_console_observers_and_paths(
+            spec,
+            env,
+            serial_backend,
+            observers,
+            RigPathStyle::Posix,
+        )
+    }
+
+    /// 同 `build_with_env_serial_console_observers`，另指定記憶體 profile 目錄的路徑格式；
+    /// YAML 含真實暫存路徑（例如 `defaults.log_dir`）的測試傳 `RigPathStyle::Native`。
+    pub fn build_with_env_serial_console_observers_and_paths(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        paths: RigPathStyle,
+    ) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
             created: Mutex::new(Vec::new()),
@@ -525,6 +755,57 @@ impl ServiceRig {
             LoadedState::default(),
             Some(env),
             observers,
+            paths,
+        )
+    }
+
+    /// 以受控時鐘、自訂 UART、環境、PTY console 與 RX observer 建構 rig。
+    pub fn build_with_env_serial_console_observers_and_clock(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Arc<FakeClock>,
+    ) -> ServiceRig {
+        ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
+            spec,
+            env,
+            serial_backend,
+            observers,
+            clock,
+            RigPathStyle::Posix,
+        )
+    }
+
+    /// 同 `build_with_env_serial_console_observers_and_clock`，另指定記憶體 profile 目錄的路徑格式；
+    /// YAML 含真實暫存路徑（例如 `defaults.log_dir`）的測試傳 `RigPathStyle::Native`。
+    pub fn build_with_env_serial_console_observers_clock_and_paths(
+        spec: RigSpec,
+        env: Arc<FakeEnv>,
+        serial_backend: Arc<dyn SerialBackend>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Arc<FakeClock>,
+        paths: RigPathStyle,
+    ) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_with_code_identity_and_observers_and_clock(
+            spec,
+            Some(console),
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            Some(env),
+            observers,
+            Some(clock),
+            paths,
         )
     }
 
@@ -701,6 +982,44 @@ impl ServiceRig {
         )
     }
 
+    /// 公式 Q 測試台（BC-22 h4c6c）：0.5.1 產品值為 0（擁有者 2026-12-08 決定），本測試台以 manager 的
+    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制；
+    /// 時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
+    /// §5.3 Service／RPC 接線測試使用；既有測試台不受影響。
+    pub fn build_formula_line_quiet(spec: RigSpec) -> ServiceRig {
+        Self::build_formula_line_quiet_with_console(spec, None)
+    }
+
+    /// 同 [`ServiceRig::build_formula_line_quiet`]，另掛 PTY console 替身（human 輸入入口）。
+    pub fn build_formula_line_quiet_with_pty_console(spec: RigSpec) -> ServiceRig {
+        let console = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_formula_line_quiet_with_console(spec, Some(console))
+    }
+
+    fn build_formula_line_quiet_with_console(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+    ) -> ServiceRig {
+        let mut options = ServiceRigBuildOptions::legacy(
+            console,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+        );
+        options.line_quiet_override = RigLineQuiet::Formula;
+        options.controlled_clock = true;
+        Self::build_with_code_identity_and_state_fs(spec, options, Arc::new(RigFs::default()))
+    }
+
     fn build_with_console(spec: RigSpec, console: Option<Arc<RigPtyFactory>>) -> ServiceRig {
         ServiceRig::build_with_code_identity(
             spec,
@@ -765,14 +1084,14 @@ impl ServiceRig {
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs(
             spec,
-            ServiceRigBuildOptions {
+            ServiceRigBuildOptions::legacy(
                 console,
                 code_fingerprint,
                 code_path,
                 serial_backend,
                 loaded,
                 env,
-            },
+            ),
             Arc::new(RigFs::default()),
         )
     }
@@ -783,14 +1102,14 @@ impl ServiceRig {
             .expect("同一 state filesystem 內的 state.json 應可重載");
         Self::build_with_code_identity_and_state_fs(
             spec,
-            ServiceRigBuildOptions {
-                console: None,
-                code_fingerprint: None,
-                code_path: Some("/fake/bundle".to_string()),
-                serial_backend: None,
+            ServiceRigBuildOptions::legacy(
+                None,
+                None,
+                Some("/fake/bundle".to_string()),
+                None,
                 loaded,
-                env: None,
-            },
+                None,
+            ),
             fs,
         )
     }
@@ -817,16 +1136,51 @@ impl ServiceRig {
         loaded: LoadedState,
         env: Option<Arc<FakeEnv>>,
         observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        paths: RigPathStyle,
     ) -> ServiceRig {
         Self::build_with_code_identity_and_state_fs_and_observers(
             spec,
             ServiceRigBuildOptions {
-                console,
-                code_fingerprint,
-                code_path,
-                serial_backend,
-                loaded,
-                env,
+                paths,
+                ..ServiceRigBuildOptions::legacy(
+                    console,
+                    code_fingerprint,
+                    code_path,
+                    serial_backend,
+                    loaded,
+                    env,
+                )
+            },
+            Arc::new(RigFs::default()),
+            observers,
+        )
+    }
+
+    fn build_with_code_identity_and_observers_and_clock(
+        spec: RigSpec,
+        console: Option<Arc<RigPtyFactory>>,
+        code_fingerprint: Option<String>,
+        code_path: Option<String>,
+        serial_backend: Option<Arc<dyn SerialBackend>>,
+        loaded: LoadedState,
+        env: Option<Arc<FakeEnv>>,
+        observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>>,
+        clock: Option<Arc<FakeClock>>,
+        paths: RigPathStyle,
+    ) -> ServiceRig {
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            spec,
+            ServiceRigBuildOptions {
+                clock,
+                paths,
+                ..ServiceRigBuildOptions::legacy(
+                    console,
+                    code_fingerprint,
+                    code_path,
+                    serial_backend,
+                    loaded,
+                    env,
+                )
             },
             Arc::new(RigFs::default()),
             observers,
@@ -846,6 +1200,10 @@ impl ServiceRig {
             serial_backend,
             loaded,
             env,
+            paths,
+            clock,
+            line_quiet_override,
+            controlled_clock,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -863,10 +1221,16 @@ impl ServiceRig {
                 },
             ));
         }
-        let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: spec.yaml })
-            .expect("測試 YAML 應可載入");
+        let profile_fs = MemProfileFs::new(spec.yaml, paths);
+        let load = load_profiles(profile_fs.dir, &profile_fs).expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
-        let clock = FakeClock::new();
+        let clock = clock.unwrap_or_else(|| {
+            if controlled_clock {
+                FakeClock::at(0, 0)
+            } else {
+                FakeClock::new()
+            }
+        });
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from(WAL_DIR),
@@ -907,6 +1271,12 @@ impl ServiceRig {
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
             mgr.add_rx_observer(observer);
+        }
+        // 既有測試台使用可控時鐘；只消除靜置時間資格，保留候選判定語意。
+        // 公式 Q 測試台（`RigLineQuiet::Formula`）須在建立 bridge 前設定。
+        match line_quiet_override {
+            RigLineQuiet::Fixed(value) => mgr.set_line_quiet_override_for_test(Some(value)),
+            RigLineQuiet::Formula => mgr.set_line_quiet_formula_for_test(),
         }
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
@@ -1381,7 +1751,7 @@ impl ServiceRig {
                 },
             ));
         }
-        let load = load_profiles(PROFILE_DIR, &MemProfileFs { yaml: setup.yaml })
+        let load = load_profiles(PROFILE_DIR, &MemProfileFs::new(setup.yaml, RigPathStyle::Posix))
             .expect("測試 YAML 應可載入");
         let explicit_target_count = load.profiles.len();
         let fs = Arc::new(RigFs::default());
@@ -1423,6 +1793,8 @@ impl ServiceRig {
             EndpointShutdown::new(Arc::new(NoWake)),
         );
         let procs = FakeProcScan::new(Vec::new());
+        // 此 flash 測試台同樣使用可控時鐘，必須在建立 bridge 前設定。
+        mgr.set_line_quiet_override_for_test(Some(0));
         mgr.update_devices(&snapshot);
         mgr.bootstrap_attach();
         for (com, state) in &setup.wait_states {

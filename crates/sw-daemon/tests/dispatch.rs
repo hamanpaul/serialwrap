@@ -4031,29 +4031,90 @@ fn i281_two_dynamic_spec() -> RigSpec {
     }
 }
 
+/// JSON Schema 驗證器使用的 Python 直譯器：`SW_TEST_PYTHON`（非空）優先，否則 `python3`。
+///
+/// Windows 原生的 `python3` 通常是 Microsoft Store 別名樁（無法執行 Python），win-runner 會把
+/// `SW_TEST_PYTHON` 轉送給 Windows 端，指向含 jsonschema 的直譯器（例如 release host venv）。
+fn i281_schema_python() -> String {
+    std::env::var("SW_TEST_PYTHON")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
 fn i281_validate_alias_list_schema(response: &PyDict) {
+    i281_validate_alias_list_schema_with(&i281_schema_python(), response);
+}
+
+/// 探測直譯器能否啟動並匯入 jsonschema；不可用時以「直譯器不可用」失敗，不得誤報成 schema 不符。
+fn i281_require_schema_python(python: &str) {
+    const PROBE_OK: &str = "SW_I281_JSONSCHEMA_OK";
+    match std::process::Command::new(python)
+        .arg("-c")
+        .arg(format!("import jsonschema, sys; sys.stdout.write({PROBE_OK:?})"))
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Err(error) => panic!(
+            "JSON Schema 驗證器的直譯器不可用（{python}）：無法啟動（{error}）；請以 SW_TEST_PYTHON 指定含 jsonschema 的 Python 3"
+        ),
+        Ok(probe)
+            if !probe.status.success() || String::from_utf8_lossy(&probe.stdout) != PROBE_OK =>
+        {
+            panic!(
+                "JSON Schema 驗證器的直譯器不可用（{python}）：探測 status={} stdout={:?} stderr={:?}；請以 SW_TEST_PYTHON 指定含 jsonschema 的 Python 3",
+                probe.status,
+                String::from_utf8_lossy(&probe.stdout),
+                String::from_utf8_lossy(&probe.stderr)
+            )
+        }
+        Ok(_) => {}
+    }
+}
+
+/// 以指定直譯器驗證 alias.list 回應。
+///
+/// 先探測直譯器能否啟動並匯入 jsonschema；不可用時回報「直譯器不可用」，不得誤報成 schema 不符。
+/// 驗證本身只有 `jsonschema.ValidationError` 才算「不符合 rpc_schema.json」，其餘例外視為驗證器執行錯誤。
+fn i281_validate_alias_list_schema_with(python: &str, response: &PyDict) {
+    const INVALID_EXIT: i32 = 3;
+    i281_require_schema_python(python);
+
     let schema_path = support::data_root().join("contracts/rpc_schema.json");
     let payload = dumps(&PyValue::Dict(response.clone()), &RPC_WIRE);
-    let script = r#"
+    let script = format!(
+        r#"
 import json, sys, jsonschema
 document = json.load(open(sys.argv[1], encoding="utf-8"))
-schema = {
+schema = {{
     "$schema": document.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
-    "$defs": document.get("$defs", {}),
+    "$defs": document.get("$defs", {{}}),
     **document["x-methods"]["alias.list"]["result"],
-}
-jsonschema.validate(instance=json.loads(sys.argv[2]), schema=schema)
-"#;
-    let output = std::process::Command::new("python3")
+}}
+try:
+    jsonschema.validate(instance=json.loads(sys.argv[2]), schema=schema)
+except jsonschema.ValidationError as error:
+    sys.stderr.write(str(error))
+    sys.exit({INVALID_EXIT})
+"#
+    );
+    let output = std::process::Command::new(python)
         .arg("-c")
         .arg(script)
         .arg(schema_path)
         .arg(payload)
+        .stdin(std::process::Stdio::null())
         .output()
-        .expect("執行 Python JSON Schema 驗證器");
+        .unwrap_or_else(|error| panic!("JSON Schema 驗證器的直譯器不可用（{python}）：無法啟動（{error}）"));
+    assert!(
+        output.status.code() != Some(INVALID_EXIT),
+        "Rust alias.list 實際回應不符合 rpc_schema.json：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         output.status.success(),
-        "Rust alias.list 實際回應不符合 rpc_schema.json：{}",
+        "JSON Schema 驗證器執行錯誤（{python}，非 schema 不符）：status={} stderr={}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -5680,6 +5741,239 @@ fn issue281_rust_alias_list_actual_response_validates_rpc_schema() {
     assert_eq!(assigned.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&assigned));
     let actual = rig.call("alias.list", "{}");
     i281_validate_alias_list_schema(&actual);
+}
+
+/// 以 Python jsonschema 驗證 state.json 位元組是否符合 `contracts/state_file.schema.json`。
+fn i281_validate_state_file_schema(state: &[u8]) {
+    use std::io::Write as _;
+
+    let schema_path = support::data_root().join("contracts/state_file.schema.json");
+    let script = r#"
+import json, sys, jsonschema
+schema = json.load(open(sys.argv[1], encoding="utf-8"))
+instance = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+errors = sorted(jsonschema.Draft202012Validator(schema).iter_errors(instance), key=lambda e: list(e.absolute_path))
+for error in errors:
+    print("/".join(map(str, error.absolute_path)), error.message[:200], file=sys.stderr)
+sys.exit(3 if errors else 0)
+"#;
+    let python = i281_schema_python();
+    i281_require_schema_python(&python);
+    let mut child = std::process::Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(schema_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("執行 Python JSON Schema 驗證器");
+    child
+        .stdin
+        .take()
+        .expect("驗證器 stdin")
+        .write_all(state)
+        .expect("寫入 state.json 內容");
+    let output = child
+        .wait_with_output()
+        .expect("等待 Python JSON Schema 驗證器");
+    assert!(
+        output.status.code() != Some(3),
+        "Rust 實際寫出的 state.json 不符合 state_file.schema.json：\n{}\nstate.json：{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(state)
+    );
+    assert!(
+        output.status.success(),
+        "JSON Schema 驗證器執行錯誤（{python}，非 schema 不符）：status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// BC-18（i281）與 2026-12-02 擁有者「契約跟著實作改」：Rust 經 alias.set／alias.assign、by-id alias 與衝突標記
+/// 實際寫出的 state.json 須通過 `contracts/state_file.schema.json`，且涵蓋 Rust 新增的每一種 alias 列欄位。
+#[test]
+fn issue281_rust_written_state_json_validates_state_file_schema() {
+    let yaml = format!(
+        "{}targets:\n  - {{com: COM0, profile: t, act_no: 1, alias: claimed-name, device_by_id: {BY_ID_A}}}\n",
+        I281_DYNAMIC_TEMPLATES
+    );
+    let mut loaded = LoadedState::default();
+    // 離線裝置已登錄 dynamic session 的自動名稱 t+2：materialize 時保留 owner，by-id 列記錄 conflicting_session_ids。
+    loaded.aliases.insert(
+        "t+2".into(),
+        i281_device_alias_row("/s/by-id/usb-seed", "2026-10-01T00:00:00Z"),
+    );
+    // 舊 state 的 COM 形狀名稱：啟動時停用（active:false）並保留列供診斷。
+    loaded.aliases.insert(
+        "COM7".into(),
+        i281_session_alias_row("t:COM9", "2026-10-01T00:00:00Z"),
+    );
+    let rig = ServiceRig::build_with_loaded_state(
+        RigSpec {
+            yaml,
+            devices: vec![
+                (BY_ID_A.into(), REAL_A.into()),
+                (BY_ID_B.into(), REAL_B.into()),
+            ],
+            explicit_target_count: 1,
+            allowlist: None,
+            wait_ready: vec!["COM0".into()],
+        },
+        loaded,
+    );
+    wait_until("第二個 dynamic session", || {
+        rig.session("COM1").is_some()
+    });
+    let dynamic_sid = s(&rig.session("COM1").expect("dynamic session"), "session_id").to_string();
+    for (method, params) in [
+        // dynamic session 自訂 alias：session 列帶 source:"session" 與 device_by_id；改名後舊列 active:false。
+        (
+            "alias.set",
+            format!(r#"{{"session_id":"{dynamic_sid}","alias":"first-custom"}}"#),
+        ),
+        (
+            "alias.set",
+            format!(r#"{{"session_id":"{dynamic_sid}","alias":"second-custom"}}"#),
+        ),
+        // YAML 已持有名稱：保留 YAML owner 並在列上記錄衝突。
+        (
+            "alias.set",
+            format!(r#"{{"session_id":"{dynamic_sid}","alias":"claimed-name"}}"#),
+        ),
+        (
+            "alias.assign",
+            format!(r#"{{"by_id":"{BY_ID_B}","alias":"claimed-name"}}"#),
+        ),
+        // 離線裝置的 by-id alias：by-id 列帶 source:"by_id" 與 profile。
+        (
+            "alias.assign",
+            r#"{"by_id":"/s/by-id/usb-offline","alias":"offline-by-id","profile":"t"}"#.to_string(),
+        ),
+        // 同一裝置改指派 by-id alias：舊 by-id 列 active:false。
+        (
+            "alias.assign",
+            r#"{"by_id":"/s/by-id/usb-offline","alias":"z-old-offline"}"#.to_string(),
+        ),
+        (
+            "alias.assign",
+            r#"{"by_id":"/s/by-id/usb-offline","alias":"z-new-offline"}"#.to_string(),
+        ),
+        // 另一裝置宣告既有 by-id 名稱：by-id 列記錄 conflicting_device_by_ids。
+        (
+            "alias.assign",
+            r#"{"by_id":"/s/by-id/usb-other","alias":"z-new-offline"}"#.to_string(),
+        ),
+    ] {
+        let response = rig.call(method, &params);
+        assert_eq!(
+            response.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "{method} {params}：{}",
+            j(&response)
+        );
+    }
+    rig.settle();
+
+    let state = rig.fs.bytes(support::STATE_PATH);
+    let text = String::from_utf8(state.clone()).expect("state.json 應為 UTF-8");
+    let parsed = loads(&text).expect("state.json 應可解析");
+    let PyValue::Dict(top) = parsed else {
+        panic!("state.json 頂層應為 dict：{text}")
+    };
+    let Some(PyValue::Dict(aliases)) = top.get("aliases") else {
+        panic!("state.json 缺 aliases：{text}")
+    };
+    let rows: Vec<&PyDict> = aliases
+        .0
+        .values()
+        .map(|row| match row {
+            PyValue::Dict(row) => row,
+            other => panic!("alias 列應為 dict：{other:?}"),
+        })
+        .collect();
+    let has = |pred: &dyn Fn(&PyDict) -> bool| rows.iter().any(|row| pred(row));
+    let source_is =
+        |row: &PyDict, want: &str| row.get("source").and_then(PyValue::as_str) == Some(want);
+    for (what, covered) in [
+        (
+            "YAML target 列 source:\"yaml\"",
+            has(&|row| source_is(row, "yaml")),
+        ),
+        (
+            "自動列 source:\"automatic\"",
+            has(&|row| source_is(row, "automatic")),
+        ),
+        (
+            "session 自訂列 source:\"session\"＋device_by_id",
+            has(&|row| {
+                source_is(row, "session")
+                    && row.get("session_id").is_some()
+                    && row.get("device_by_id").is_some()
+            }),
+        ),
+        (
+            "改名後停用的舊列 active:false",
+            has(&|row| row.get("active") == Some(&PyValue::Bool(false))),
+        ),
+        (
+            "conflicting_session_ids",
+            has(&|row| row.get("conflicting_session_ids").is_some()),
+        ),
+        (
+            "conflicting_device_by_ids",
+            has(&|row| row.get("conflicting_device_by_ids").is_some()),
+        ),
+        (
+            "by-id 列 source:\"by_id\"",
+            has(&|row| source_is(row, "by_id") && row.get("session_id").is_none()),
+        ),
+        (
+            "by-id 列 active:false",
+            has(&|row| source_is(row, "by_id") && row.get("active") == Some(&PyValue::Bool(false))),
+        ),
+        (
+            "by-id 列 conflicting_device_by_ids",
+            has(&|row| source_is(row, "by_id") && row.get("conflicting_device_by_ids").is_some()),
+        ),
+        (
+            "by-id 列 conflicting_session_ids",
+            has(&|row| {
+                row.get("session_id").is_none() && row.get("conflicting_session_ids").is_some()
+            }),
+        ),
+        (
+            "舊 state 保留 selector 名稱停用 active:false",
+            aliases.get("COM7").and_then(|row| match row {
+                PyValue::Dict(row) => row.get("active").cloned(),
+                _ => None,
+            }) == Some(PyValue::Bool(false)),
+        ),
+    ] {
+        assert!(covered, "情境未產生 {what}，無法證明 schema 涵蓋：{text}");
+    }
+    i281_validate_state_file_schema(&state);
+}
+
+/// issue 281 驗證器：直譯器無法啟動時必須回報「直譯器不可用」，不得誤報成 schema 不符
+/// （rc.1 Windows 原生的 `python3` 是 Store 別名樁，曾被報成「不符合 rpc_schema.json」）。
+#[test]
+fn issue281_schema_validator_reports_unavailable_interpreter() {
+    let missing = std::env::temp_dir().join("sw-i281-no-such-python").join("python3-missing");
+    assert!(!missing.exists(), "探測用直譯器路徑不得存在：{}", missing.display());
+    let response = PyDict::new();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i281_validate_alias_list_schema_with(&missing.display().to_string(), &response)
+    }))
+    .expect_err("不存在的直譯器必須使驗證失敗");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("直譯器不可用"), "{message}");
+    assert!(!message.contains("不符合 rpc_schema.json"), "{message}");
 }
 
 #[test]

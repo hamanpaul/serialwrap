@@ -220,11 +220,13 @@ def test_run_p7_ab_uses_locked_directory_selectors_for_slice21_and_slice22():
         "tests/contract_blackbox/test_p7_invariants.py::"
         "test_release_during_login_waits_for_handle_close"
     )
+    sc30_node = "tests/contract_blackbox/test_p7_quiet_reconfirm.py::test_rust_quiet_mid_login_aborts_sc30"
     a_selector = lock["p7_gate:contract-blackbox-p7-a"]["linux"]["selector"]
     b_selector = lock["p7_gate:contract-blackbox-p7-b"]["linux"]["selector"]
-    assert a_selector["argv"][-2:] == ["--deselect", od115_node]
+    assert a_selector["argv"] == ["-q", "-p", "no:cacheprovider", *a_selector["paths"],
+                                  "--deselect", od115_node, "--deselect", sc30_node]
     assert b_selector["argv"] == ["-q", "-p", "no:cacheprovider", *b_selector["paths"]]
-    assert 'P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE")' in script
+    assert 'P7_A_TESTS=("${TESTS[@]}" "--deselect" "$OD115_NODE" "--deselect" "$SC30_NODE")' in script
     assert '--collected-a "$RUN_DIR/collected-a.txt"' in script
 
 

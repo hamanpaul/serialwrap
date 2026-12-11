@@ -46,7 +46,7 @@ and rebuild notes in [docs/architecture/README.md](docs/architecture/README.md).
 ### Linux
 
 Requirements: x86_64, glibc >= 2.39 (Ubuntu 24.04 or later), and
-`/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the 0.5.0
+`/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the current
 bundle still ships a Python runtime tied to this interpreter, so `install.sh`
 checks it. You also need `curl` or `wget` to download the release, plus `jq`
 and `minicom` for human consoles. PyYAML is in the bundle.
@@ -102,7 +102,7 @@ serialwrap.exe doctor            # install root: %LOCALAPPDATA%\Programs\serialw
 
 - `setup --windows-task` selects Task Scheduler supervision; it needs no administrator rights.
 - By default the daemon listens on `tcp://127.0.0.1:48700`. Each session's human console is a loopback Telnet listener (`console_endpoint` in `session list`) that you open with TeraTerm or PuTTY.
-- Install the optional driver with `serialwrap setup --with-com0com`; only the helper requests UAC elevation. It remains experimental while HVCI Spike 1 checks are incomplete. The bundle includes the GPLv2 license, the SourceForge source link, provenance details, and a written source offer.
+- Install the optional driver with `serialwrap setup --with-com0com`; only the helper requests UAC elevation. serialwrap uses it only when you configure `windows.serial_console` in `config.yaml`: the daemon then exposes a DUT's human console on one end of a virtual COM pair, so a terminal can attach in Serial mode instead of Telnet. Installing the driver alone changes nothing; the Windows guide below covers the setting. It remains experimental while HVCI Spike 1 checks are incomplete. The bundle includes the GPLv2 license, the SourceForge source link, provenance details, and a written source offer.
 - Full procedure: [Windows installation, update, and rollback](docs/rust-refactor/deploy/windows-install-update-rollback.md). `serialwrap.exe skill --platform windows` prints the Windows operating guide.
 
 - On Windows, `setup` and updates put the install root's `bin` first in the User PATH and keep the original value in `<install-root>\user-path-original.json`; `setup --rollback` leaves PATH unchanged.
@@ -141,7 +141,14 @@ serialwrap-minicom COM0          # human console through the broker
 - `--source agent:<name>` names the caller and decides what happens on a command timeout; `system` is reserved.
 - `--completion-regex` waits for a command-specific marker on consoles without a reliable prompt; see [command completion](docs/command-completion.md).
 
-- Without `--completion-regex`, a command completes only on a prompt found after its full echo. When the prompt cannot be proven, the result is `partial` instead of an early `done`.
+- For Rust non-passthrough `line`/`background` commands without `--completion-regex`, prompt completion may be heuristic. A regex matching only the final symbol can return `done` with `partial=true`, retaining the whole final line. Human input in flight remains protected. See [completion rules and examples](docs/command-completion.md).
+- The TX-boundary echo rule is an assumption, not proof: a non-echoing device whose first output line equals the command, or asynchronous data arriving after TX with that exact text, can lose that line from stdout. Prompt evidence requires a complete same-line prefix with a provable real line start. A new prompt that does not match the profile regex can time out.
+- The 0.5.1 product does not enable the quiet period (Q = 0 at every baud rate; owner decision 2026-12-08): a matching prompt completes the command as soon as it is judged, and continuous console logging no longer makes commands wait for their deadline. The formula and mechanism are kept and will be redesigned in 0.5.2 together with the human arbitration gate. The next bullets describe the retained mechanism, which applies only when a quiet value is enabled (tests inject the formula value; the 0.5.1 product uses 0). Even with Q = 0 the middle-candidate rule still applies: when a prompt is followed only by complete log lines, the command may return `done` with `partial=true` and those following lines in stdout, depending on timing.
+- For ordinary profile-prompt agent `line` commands with the quiet period enabled, a matching prompt is only a candidate: completion waits until at least Q has passed since the command TX finished or the last nonempty raw RX or data publication, whichever is later. New RX or publication restarts the wait; the command deadline wins over it. `Q_ns = 50_000_000 + floor(64 × bits_per_character × 1_000_000_000 / baud)` with saturating arithmetic, where bits per character are 1 start + data bits + parity bit (0 or 1) + integer stop bits; a zero or unavailable baud makes the second term 0 (Q = 50 ms). At 8N1, Q is 55,555,555 ns at 115200, 66,666,666 ns at 38400 and 116,666,666 ns at 9600. Q is computed from the session's UART profile once per connection generation. The fixed 50 ms covers observed host delay; 64 represents a maximum USB packet in bytes. These two constants are owner-approved trial values and are not configurable (no profile, CLI, RPC or environment setting); the 0.5.1 product uses 0 instead of the formula. `background`, `--completion-regex`, login/ready probe, self-test, recover, file transfer, passthrough, interactive and reboot do not wait for Q.
+- If the deadline arrives before Q has elapsed but a qualified candidate exists, the command returns `PROMPT_TIMEOUT` with `partial=true` and `recovery_action=NONE`, sends no rescue key and leaves the session `READY`; with no candidate at all the original recovery still applies. When no human signal is present, a prompt followed only by complete lines can also complete after Q (a middle candidate): a known literal is removed alone and the following lines stay in stdout, while a regex-only match keeps the candidate line and everything after it; the result is `done` with `partial=true` and no prompt evidence is learned.
+- A command that prints prompt-shaped output mid-way (for example `cat`) can still finish early with `done`, as in 0.4.x and rc.1, and slightly more often than rc.1: a prompt-shaped line followed only by complete lines completes even when it is not the last line (`done`, `partial=true`) (`partial` depends on the candidate kind, and stays `true` when RX after the TX was lost or an unproven command-like prefix was kept); inspect the decision META and the raw log. Continuous logging no longer makes a command wait for its deadline, because 0.5.1 does not enable the quiet period. A command that was aborted (`command.cancel`, detach, release, stop) never gets a decision META afterwards, and its stale waiter does not learn prompt evidence. The existing profile stores stop bits as an integer, so 1.5 stop bits cannot be represented (YAML `1.5` is truncated on load, only seen with 5 data bits); Q uses the loaded integer.
+- The constants are based on about 17.6 minutes of continuous output under high load on one Windows host, using CP210x at 115200 and CH340 at 38400. CH340 at 115200, FTDI, and Linux/WSL usbip paths were not measured. Windows-native COM and physical-UART timing are not yet verified.
+- To investigate, find the `command_prompt_decision` META by `cmd_id` in paged WAL records; inspect RX records in `(wal_after_seq, wal_through_seq]` for that COM. RX records do not carry the command ID. The reason `tx_boundary_echo_assumed` marks use of the echo assumption; with the quiet period enabled (not in the 0.5.1 product) the META of `line` commands also records `quiet_required_ns` (the Q used), the anchor and decision times, `candidate_position` (`tail`/`middle`) and `decision_kind` (`completed`/`deadline`). WAL writes can fail, rotation requires archived records, and secrets may be masked; raw output is not guaranteed complete. See [WAL lookup](docs/command-completion.md#wal-查證).
 - A `background` capture stays open while its command runs and closes `quiet_window_s` after the later of completion and the last RX; reading it with `cmd result-tail` does not change that timing.
 
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
@@ -182,7 +189,7 @@ commands may get a retryable `AUTOBOOT_QUIET` until `READY` is confirmed again.
 - `serialwrap session log-start` / `log-stop` capture plain RX text to `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`.
 
 - Set the top-level `wal_dir` in `config.yaml` to move the WAL to another directory for every launch mode. `serialwrap daemon status` and `serialwrap doctor` show the live path.
-- Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
+- Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. For manual password echo, five seconds is a monotonic threshold: the mask can close only after the same reader observes an idle result. Non-empty RX stays masked, so continuous data can extend masking beyond five seconds. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
 
 ### Remote support
 
@@ -243,7 +250,7 @@ Most documents under `docs/` are in Traditional Chinese.
 | Setup and TCP endpoints | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows install, update, rollback | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent permission model | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
-| 0.5.0 install notes and known issues | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| Install notes and known issues | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
 | Login-failure console recovery | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust refactor specification | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | Contracts governance | [docs/contracts-governance.md](docs/contracts-governance.md) |
@@ -288,7 +295,7 @@ Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/s
 
 ### Linux
 
-系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但 0.5.0 的 bundle 仍內附綁定此直譯器的 Python runtime，所以 `install.sh` 會檢查它。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。
+系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附綁定此直譯器的 Python runtime，所以 `install.sh` 會檢查它。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。
 
 ```bash
 git clone https://github.com/hamanpaul/serialwrap && cd serialwrap
@@ -322,7 +329,7 @@ serialwrap.exe doctor            # 安裝根為 %LOCALAPPDATA%\Programs\serialwr
 
 - `setup --windows-task` 改用 Task Scheduler 監管，不需要系統管理員權限。
 - daemon 預設監聽 `tcp://127.0.0.1:48700`。每個 session 的 human console 是 loopback Telnet listener（`session list` 的 `console_endpoint`），用 TeraTerm 或 PuTTY 連線。
-- 以 `serialwrap setup --with-com0com` 安裝這個選用驅動；只有 helper 會要求 UAC 提權。HVCI Spike 1 尚未完成前仍屬實驗性。bundle 附 GPLv2 授權、SourceForge 原始碼連結、來源資訊與書面原始碼提供聲明。
+- 以 `serialwrap setup --with-com0com` 安裝這個選用驅動；只有 helper 會要求 UAC 提權。只有在 `config.yaml` 設定 `windows.serial_console` 時 serialwrap 才會使用它：daemon 把某個 DUT 的 human console 開在虛擬序列埠對的一端，終端機可用 Serial 模式連入，不必走 Telnet。只安裝驅動不會改變任何行為；設定方式見下方的 Windows 指南。HVCI Spike 1 尚未完成前仍屬實驗性。bundle 附 GPLv2 授權、SourceForge 原始碼連結、來源資訊與書面原始碼提供聲明。
 - 完整程序見 [Windows 安裝、更新與回滾作業指南](docs/rust-refactor/deploy/windows-install-update-rollback.md)。`serialwrap.exe skill --platform windows` 會印出 Windows 操作指南。
 
 - Windows 的 `setup` 與更新會把安裝根的 `bin` 放到使用者 PATH 最前面，原值保存在 `<安裝根>\user-path-original.json`；`setup --rollback` 不會改 PATH。
@@ -361,7 +368,14 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `--source agent:<name>` 標示呼叫者，也決定命令逾時時的處理方式；`system` 為保留值。
 - `--completion-regex` 在沒有可靠 prompt 的 console 上等待命令專屬的完成標記，見[每命令完成條件](docs/command-completion.md)。
 
-- 沒有 `--completion-regex` 時，命令只在完整 echo 之後找到的 prompt 上完成；無法證明是 prompt 時回 `partial`，不會提前回 `done`。
+- Rust 非 passthrough 的 `line`／`background` 命令未指定 `--completion-regex` 時，prompt 完成判定可能是啟發式。regex 只匹配結尾符號時可回 `done`、`partial=true`，並保留完整尾行；human 輸入在途仍受保護。詳見[完成規則與例子](docs/command-completion.md)。
+- TX 邊界 echo 規則是假設，不是證明：裝置不回顯且第一行輸出恰等於命令，或 TX 後到達的非同步資料恰等於命令時，該行可能被從 stdout 剝除。prompt evidence 需要真實行首可證明的完整同行前綴。新 prompt 不符合 profile regex 時可能逾時。
+- 0.5.1 產品不啟用靜置觀察期（所有鮑率 Q = 0；擁有者決定，2026-12-08）：符合的 prompt 在該次判定即完成，console 持續印 log 不再讓命令等到期限。公式與機制保留，0.5.2 與人機仲裁閘門一起重新設計。以下說明保留的機制，僅在啟用靜置時適用（測試以 override 注入公式值，0.5.1 產品值為 0）。即使 Q = 0，中間候選規則仍然成立：prompt 之後只有完整 log 行時，命令可能回 `done`、`partial=true`，且 stdout 帶有後續的 log 行，結果視時序而定。
+- 一般 agent `line` 命令在啟用靜置時，使用 profile prompt 時符合的 prompt 只是候選：須在命令 TX 送完，或最後一次非空 raw RX／資料發布之後（取較晚者）至少靜置 Q 才完成；其間有新 RX 或發布就重新起算，命令期限優先於靜置。`Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)`，採飽和運算；每字元位元數 = 1 起始 + 資料位元 + 同位位元（無為 0、有為 1）+ 整數停止位元；鮑率為 0 或無法取得時第二項為 0（Q = 50 ms）。8N1 在 115200 為 55,555,555 ns、38400 為 66,666,666 ns、9600 為 116,666,666 ns。Q 依 session 的 UART profile 在每個連線世代計算一次。固定的 50 ms 涵蓋觀測到的主機晚讀，64 代表 USB 封包最大位元組數；這兩個常數是擁有者同意試行的值，不可設定（沒有 profile、CLI、RPC 或環境變數設定）；0.5.1 產品不採公式值，一律用 0。`background`、`--completion-regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不等待 Q。
+- 期限先到、未滿 Q 但已有合格候選時，回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵，session 維持 `READY`；完全沒有候選時仍走原本的 recovery。沒有 human 訊號時，prompt 之後只有完整行的情形也可在滿 Q 後完成（中間候選）：已知字面只移除字面、後續行保留在 stdout；只有 regex 時保留候選行與其後全部內容；結果為 `done`、`partial=true`，不學 prompt evidence。
+- `cat` 等命令輸出中途出現 prompt 樣式內容時，仍可能提早回 `done`，與 0.4.x、rc.1 同類，且比 rc.1 略常發生：prompt 樣式行之後全是完整行時，即使不是尾行也會完成（`done`、`partial=true`）（`partial` 視候選種類而定；TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 `true`），可查 decision META 與 raw log；0.5.1 不啟用靜置，持續印 log 不再讓命令等到期限。已被中止（`command.cancel`、detach、release、stop）的命令之後不會再有 decision META，舊等待者也不學 prompt evidence。現有 profile 的停止位元為整數，無法表示 1.5 stop bits（YAML 的 `1.5` 於載入時被截斷，只見於 5 data bits 的少見設定），Q 用載入後的整數值計算。
+- 常數依據是一台 Windows 主機高負載下約 17.6 分鐘連續輸出，晶片為 115200 的 CP210x 與 38400 的 CH340；CH340 在 115200、FTDI 與 Linux／WSL usbip 路徑均未量測。Windows 原生 COM 與實體 UART 的時序尚未驗證。
+- 查證時用 `cmd_id` 在分頁 WAL 紀錄中找 `command_prompt_decision` META，再查同一 COM 的 `(wal_after_seq, wal_through_seq]` 範圍內 RX；RX 紀錄本身沒有命令 ID。原因值 `tx_boundary_echo_assumed` 表示採用了 echo 假設；啟用靜置時（0.5.1 產品不啟用）`line` 命令的 META 另記該筆使用的 `quiet_required_ns`（Q）、起算與決策時間、`candidate_position`（`tail`／`middle`）與 `decision_kind`（`completed`／`deadline`）。WAL 寫入可能失敗、輪替須查歸檔、秘密可能被遮罩，不能保證原始輸出完整。詳見 [WAL 查證](docs/command-completion.md#wal-查證)。
 - `background` 的 capture 在命令執行期間持續開著，於命令完成與最後一筆 RX 兩者較晚者之後再過 `quiet_window_s` 才關閉；用 `cmd result-tail` 讀取不影響這個時間。
 
 會串接重開機或自行重開機的命令（例如 `firstboot -y && reboot`、`sysupgrade`）請用 `cmd submit --expect-reboot`，見[明示 reboot](docs/expect-reboot.md)。
@@ -399,7 +413,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 - `serialwrap session log-start`／`log-stop` 把純文字 RX 擷取到 `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`。
 
 - 在 `config.yaml` 設定頂層的 `wal_dir`，可讓所有啟動方式都把 WAL 寫到另一個目錄；`serialwrap daemon status` 與 `serialwrap doctor` 會顯示 daemon 實際使用的路徑。
-- 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。遮罩規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
+- 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。手動密碼回顯的五秒值是單調時鐘門檻；達到門檻後，還要等同一 reader 觀測到讀空才可結束遮罩。非空 RX 會繼續遮罩，因此資料持續到來時，遮罩可能超過五秒。規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
 
 ### Remote Support
 
@@ -445,7 +459,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 | setup 與既有 TCP endpoint | [docs/setup-tcp-endpoint.md](docs/setup-tcp-endpoint.md) |
 | Windows 安裝、更新與回滾 | [docs/rust-refactor/deploy/windows-install-update-rollback.md](docs/rust-refactor/deploy/windows-install-update-rollback.md) |
 | Agent 權限模型 | [docs/rust-refactor/deploy/agent-permission-model.md](docs/rust-refactor/deploy/agent-permission-model.md) |
-| 0.5.0 安裝說明與已知問題 | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
+| 安裝說明與已知問題 | [docs/rust-refactor/stage2-release-install.md](docs/rust-refactor/stage2-release-install.md) |
 | 登入失敗後的 console 恢復 | [docs/login-failure-console-recovery.md](docs/login-failure-console-recovery.md) |
 | Rust 重構規格 | [docs/rust-refactor/serialwrap-rust-spec-final.md](docs/rust-refactor/serialwrap-rust-spec-final.md) |
 | 契約治理 | [docs/contracts-governance.md](docs/contracts-governance.md) |

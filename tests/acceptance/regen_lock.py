@@ -110,6 +110,17 @@ _OD115_P7_A_NEW_SELECTOR = {
     **_OD115_P7_A_OLD_SELECTOR,
     "argv": [*_OD115_P7_A_OLD_SELECTOR["argv"], "--deselect", _OD115_NODE],
 }
+# 2026-12-02 編排者裁決（rc.2 修正批次，比照 OD-115）：fd830c82 已把 SC-30 的 rust_only 節點移出 p7-a 必要集合，
+# 但 Python A 的 selector 沒有排除它（collect-only 多 1）。p7-a selector 在 OD-115 之後再精確 deselect 該節點，不移除 nodeid。
+_SC30_NODE = (
+    "tests/contract_blackbox/test_p7_quiet_reconfirm.py::"
+    "test_rust_quiet_mid_login_aborts_sc30"
+)
+_SC30_P7_A_OLD_SELECTOR = _OD115_P7_A_NEW_SELECTOR
+_SC30_P7_A_NEW_SELECTOR = {
+    **_SC30_P7_A_OLD_SELECTOR,
+    "argv": [*_SC30_P7_A_OLD_SELECTOR["argv"], "--deselect", _SC30_NODE],
+}
 _OD115_PYTEST_FULL_SETS = _N3_PYTEST_FULL_SETS
 _OD115_PYTEST_OLD_SELECTOR = _N3_NEW_SELECTOR
 _OD115_PYTEST_NEW_SELECTOR = {
@@ -568,6 +579,28 @@ def _od115_selector_migration_allowed(
     return old_selector == _OD115_P7_A_OLD_SELECTOR and new_selector == _OD115_P7_A_NEW_SELECTOR
 
 
+def _sc30_selector_migration_allowed(
+    set_id: str,
+    platform: str,
+    old_selector: dict[str, Any],
+    new_selector: dict[str, Any],
+    removed: set[str],
+    approved: set[str],
+) -> bool:
+    """僅放行 2026-12-02 rc.2 裁決指定的 p7-a selector：OD-115 selector 之後精確 deselect SC-30 節點，不移除任何 nodeid。
+
+    `approved` 不參與判定：CI 的 `--check --base` 清單永久帶有 OD-115 的 p7-a 核准三元組（此時未使用），
+    `--l1-add-only` 另會拒絕未使用的核准。"""
+    del approved
+    return (
+        platform == "linux"
+        and set_id == _OD115_P7_A_SET
+        and not removed
+        and old_selector == _SC30_P7_A_OLD_SELECTOR
+        and new_selector == _SC30_P7_A_NEW_SELECTOR
+    )
+
+
 def _approved_selector_migration_allowed(
     set_id: str,
     platform: str,
@@ -582,6 +615,9 @@ def _approved_selector_migration_allowed(
             set_id, platform, old_selector, new_selector, removed, approved, retained
         )
         or _od115_selector_migration_allowed(
+            set_id, platform, old_selector, new_selector, removed, approved
+        )
+        or _sc30_selector_migration_allowed(
             set_id, platform, old_selector, new_selector, removed, approved
         )
     )
