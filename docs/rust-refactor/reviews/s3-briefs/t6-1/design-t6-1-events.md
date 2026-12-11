@@ -548,9 +548,11 @@ class RunState:
   - 外部實際呼叫最多 `_CLEANUP_CALL_LIMIT = 2` 次（第 14 輪：每組最多呼叫 2 次），包裝嘗試最多 3 次；
   - 第二次外部呼叫只補償「呼叫中被中斷」：一般例外不補做，且 `dut_state.cleanup_instance` 本身吞掉一般例外；
   - 段落入口與迴圈都只看：尚未觀察到返回、已進入次數 < 2、包裝嘗試 < 3；一般例外算一次進入。
-  - 偏離任務書（編排者 12-09 接受）：入口不加「上一次不是一般例外」，否則會改變 1 次中斷的既有格 `test_r12_scan_whole_path_fixed_subset[cleanup-failure]`。所以外部以一般例外失敗之後、該側收尾完成之前被 K／S 打斷時，會再呼叫外部一次，與修前 `4fd0d3a3` 的入口等價，總數仍不超過 2。打斷的位置可能是入冊時、段落重做，或 `finish_owned` 經共同出口重入，例如落在 `progress.finalized = True`。專屬測試：
+  - 偏離任務書（編排者 12-09 接受）：入口不加「上一次不是一般例外」，否則會改變 1 次中斷的既有格 `test_r12_scan_whole_path_fixed_subset[cleanup-failure]`。所以外部以一般例外失敗之後，若有例外（K、S，或 T6 自有的 G）使 `stage_cleanup` 段落重做，或在 finalized 之前使 `finish_owned` 經共同出口重入，就會再呼叫外部一次，總數仍不超過 2。這與修前 `4fd0d3a3` 相同，第 21 輪情況表逐格實跑證實。被其他段的段落迴圈或依賴邊界接住的例外，不會再呼叫。專屬測試：
     - `test_r20_cleanup_general_failure_whose_handling_is_interrupted_keeps_the_head_behavior`（事件 scope 內）；
-    - `test_r20v_cleanup_general_failure_then_interrupt_after_the_event_scope`（3 個 scope 外注入點 × K／S），反例 `test_r20v_judge_relaxation_is_limited_to_general_failure_then_interrupt`、`test_r20v_judge_without_call_outcomes_does_not_relax`（scope 關閉之後；驗證補正 `0d96db3b`）。
+    - `test_r20v_cleanup_general_failure_then_interrupt_after_the_event_scope`（3 個 scope 外注入點 × K／S），反例 `test_r20v_judge_relaxation_is_limited_to_general_failure_then_interrupt`、`test_r20v_judge_without_call_outcomes_does_not_relax`（scope 關閉之後；驗證補正 `0d96db3b`，第 21 輪改以成因斷言）；
+    - 第 21 輪情況表的固定格 `test_r21_cleanup_second_call_is_bounded_by_the_cause`、`test_r21_c5_double_injection_in_the_segment_handler` 等，共 92 格（`40216421`）；情況表見 s3.md 第 21 輪節第 3 項；
+    - 返回值保存窗口：`saved-return-violation` 情況表（s3.md 第 21 輪節第 10 項）的固定格（`a3828e0d`），`_text` 兩行的 K／S 允許 2 次，保存後上限 1。
 - **段落迴圈（D3）**：`finish_owned` 每段最多執行 3 次。兩個中斷都從同一段逸出時，第三次仍完整執行該段。
   - 段落迴圈對一般例外與 K／S 一視同仁：零中斷下同一段連續兩次一般失敗，也由放棄改為第三次執行（`test_finish_stage_candidate_emission_failing_twice_still_reports_and_finishes[g-then-g-*]`）。
   - 模型外的已知限制：三個以上中斷仍會放棄該段，放棄路徑只設旗標，應有的事件與外部呼叫可能遺失。
@@ -565,11 +567,12 @@ class RunState:
   - 生產組態（不替換模組屬性）的真 callee 格（`6d748d06`）：`test_r20_real_callee_row_0_1_*` 4 格、`test_r20_real_callee_row_2_0_*` 16 格、`test_r20_real_callee_row_0_2_*` 4 格、`test_r20_real_callee_control_without_interrupt_*` 1 格；
   - 段落放棄路徑 `test_r20_finish_owned_stage_is_executed_a_third_time_when_both_interrupts_escape_it`；
   - 常數與迴圈稽核 `test_r20_loop_audit_table_and_limit_constants`。
-- 判斷器：`side.cleanup` 的實際呼叫改為記入依賴呼叫紀錄（修前從未記入，上限表對它沒有約束力）。attempt 範圍為 1～3、實際呼叫上限 2。第二次呼叫只在三種情形放寬，其餘上限 1：
-  - 較早那次在外部內被 K／S 打斷；
-  - 注入落在較早那次的 `side.cleanup` 事件 scope 內；
-  - 較早那次以一般例外結束，而且它結束之後、下一次呼叫開始之前，至少有一次 K／S 類注入。這是編排者 12-10 的修訂窗口。12-09 原本寫的「入冊被中斷」比產品的實際窗口窄，verify-r24 的全量掃描因此誤報 19 格。
-  - 結束結果、注入類別與先後都由測試側記錄判定。變異 `r20v-cleanup-retry-general-exception`（零中斷下迴圈重試一般例外）為紅。
+- 判斷器：`side.cleanup` 的實際呼叫改為記入依賴呼叫紀錄（修前從未記入，上限表對它沒有約束力）。attempt 範圍為 1～3、實際呼叫上限 2。第二次呼叫只在兩種情形允許，其餘上限 1（第 21 輪，編排者 12-10 再修訂；歷次界定並列於 s3.md 第 20、21 輪節）：
+  - (a) 第 16 輪返回語意，與 I9 補做下限共用同一組事實：較早那次嘗試在返回值保存之前被 K／S 打斷（`return_attempts` 為 `interrupted=True, saved=False`）。涵蓋兩種情況：外部被呼叫者內被打斷，以及外部返回後、保存前被打斷，例如 `_text` 投影返回值時。保存之後的 K／S 上限 1。第 21 輪（`40216421`）曾把 (a) 收緊為「被呼叫者內」，verify-r26 的 `saved-return-violation` 全量掃描因此誤報 3 格，與 I9 下限矛盾；`a3828e0d` 改回第 16 輪語意（s3.md 第 21 輪節第 10 項）；
+  - (c') 成因：較早那次以一般例外結束，而且包住它的 `stage_cleanup` frame 因例外回捲（段落重做），或包住它的 `finish_owned` frame 因例外回捲（finalized 之前經共同出口重入）。例外類別 K、S、G 都算。
+  - 成因事實以 frame 的結束狀態取得（方案 D）：替身被呼叫時持有這兩個 frame，run 結束後看 `f_code.co_code[f_lasti]` 是否為 `RETURN_VALUE`／`RETURN_CONST`（`dis.opmap.get`）。不用 trace 事件，因為注入由 trace 函式拋出會取消整條執行緒的 trace。
+  - 取不到 frame 或不能判定時，不放寬。依賴方案 D 的格掛 `_frame_end_only`：CPython 3.12 以下 skip。CI（`tests.yml` 的 Linux `pytest` job）是 3.12.3，會執行。
+  - 守門：`r20v-cleanup-retry-general-exception`（零中斷下迴圈重試一般例外）與 `r21-01-mw-merge-cleanup-and-result`（cleanup 與 cleanup_result 合成一段）都為紅。
 
 **逐行注入掃描（2026-12-03 第 12 輪收斂措施）：**
 
@@ -701,6 +704,9 @@ class RunState:
   - slow marker 正式化記在 s3.md 待辦。
   - 全量在送審前與開 PR 前的最終 HEAD 各跑一次。
 - **全量結果**：
+  - 第 21 輪（協調者的送審前完整驗證，2026-12-10～11）：
+    - verify-r26（`40216421`）：`saved-return-violation` 全量 3 格判斷器誤報（(a) 收得過緊，見上），其餘情境與 handler 10 片 0 違反；
+    - verify-r27（`a3828e0d`）：7 個情境與 handler 10 片全部 0 違反（`saved-return-violation` 由 3 降為 0）；整檔 2043 passed、8 skipped；contracts＋markers 170 passed；policy 綠；變異 153 個全紅，4 道基線各 1712 passed、0 失敗。
   - 第 20 輪（協調者在 `0d96db3b` 上的送審前完整驗證，2026-12-09～10）：單注入 16446 格（K 13707、S 2739），違反 0，排除 0。
     - 各情境 K／S 格數：全 PASS 1942／388；單側產品 FAIL 2020／404；比較區 safety FAIL 2036／407；依賴拋 G 2082／416；cleanup 失敗 1926／385；報告第 1 次寫入失敗 2319／463；列冊與 cleanup 第一次返回違規後恢復 1382／276。
     - 雙注入 handler：29957 格，分 10 片，違反 0。
@@ -756,6 +762,13 @@ class RunState:
   - 第 21 輪沿用同一條件（s3.md 第 20 輪第 9 項），另列為必查：
     - cleanup 上限檢查的重試放寬，只在 12-10 修訂的窗口成立：較早那次外部 cleanup 以一般例外結束，而且之後、下一次呼叫之前有 K／S 類注入。不是一般性放寬，一般例外類注入不算；窗口與修前產品等價；
     - 零中斷下兩個一般失敗時，段落第三次執行沒有重複副作用，各外部依賴的實際呼叫次數不超過各自上限。
+  - 第 22 輪沿用同一條件（s3.md 第 21 輪第 8 項），必查：
+    - 情況表每列都有固定格，且在修前與修後兩版產品上結果相同；
+    - MW 為紅；
+    - 判斷器收緊後沒有在別處產生新誤報；
+    - CI 跑這個檔的 Python 版本，以及方案 D 的格在該版本是執行還是 skip；
+    - (a) 與 I9 補做下限共用 `return_attempts`，返回值保存窗口的上下限一致。
+  - 若第 22 輪再出現同一窗口的 Medium，停下來，不開第 4 次修訂，改談是否由產品側提供明確事實。返回值保存窗口同樣適用：再出 Medium 就改談由產品側記錄「返回值已保存」。
 
 **重入路徑稽核（第 19 輪，R19-01；封閉稽核）：**
 
@@ -786,7 +799,7 @@ class RunState:
 - 新增提交點或重入路徑時，必須補進本表並歸類。
 - **第 20 輪（R20-05）起，逐點表在測試檔 `_R20_POINT_AUDIT`，以 AST 雙向核對**：新增未登錄的提交點、note 或外部收尾效果會紅；表列對不到點、類別不合法也會紅。
   - 範圍加上外部收尾效果（`dut_state.cleanup_instance`、`jsonio.atomic_write_text`、`output.rmdir()`），歸 X 類。重入路徑加上 ⑤ `finish_owned` 段落放棄、⑥ 補做被中斷。
-  - 點數以表為準，共 188 點：提交原語 156、notes 29、外部收尾 3。各類：A 25、B 12、C 70、D 5、E 13、F 51、G 1、P 8、X 3。
+  - 點數以表為準，共 188 點：提交原語 156、notes 29、外部收尾 3。各類：A 25、B 12、C 71、D 5、E 13、F 50、G 1、P 8、X 3（第 21 輪 R21-02：`_collect_findings` 那則 note 每側只寫一次，由 F 改歸 C）。
   - 與第 20 輪審查者計得的 157 點同類點數相同；本表另多 31 點（`dependency(` 包裝呼叫 14、`guard(` 8、`_register_side_findings`、`_record_diff_safety`、`_register_t7_rows` 各 2、外部收尾 3）。上表的 155 點當時沒有留下逐點清單，與 157 點之間差的 2 點無法對到點。
   - E 類逐點核對：run 層級的 note 經 `_build_report` 的 `_unique`，側別的 note 經 `_SideProgress.result` 的 `_unique`。報告 notes 重複由判斷器不變式 10 檢查。
 
