@@ -3146,6 +3146,16 @@ def test_verify_frozen_reuses_first_read_for_each_indirect_input(
     manifest = _load(path)
     target = tmp_path / relative
     original = target.read_bytes()
+    # 記錄 T1 驗證器的來源錯誤：回傳文字只留序號，來源細節仍須指出具體原因（保留區分力）
+    source_errors: list[str] = []
+    original_lock_errors = ab_manifest._stage3_lock_errors
+
+    def recording_lock_errors(*args, **kwargs):
+        errors = original_lock_errors(*args, **kwargs)
+        source_errors.extend(errors)
+        return errors
+
+    monkeypatch.setattr(ab_manifest, "_stage3_lock_errors", recording_lock_errors)
     violations, counts = _verify_with_read_tracking(
         manifest, tmp_path, monkeypatch,
         first_read_overrides={target: original + b"\n"},
@@ -3153,6 +3163,11 @@ def test_verify_frozen_reuses_first_read_for_each_indirect_input(
 
     assert counts.get(target.resolve(), 0) == 1
     assert any(error in item for item in violations)
+    if input_kind == "seed-attachment":
+        # 舊斷言為違規字串含「種子附件」；新格式的序號必須對應到來源錯誤中指出種子附件的那一筆
+        seed_indexes = [index for index, item in enumerate(source_errors, start=1) if "種子附件" in item]
+        assert seed_indexes == [1]
+        assert "required cases invalid: lock validation error 1" in violations
 
 
 def test_verify_frozen_reads_each_path_at_most_once(tmp_path, monkeypatch):

@@ -53,6 +53,9 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  N18  SN-40  驗證失敗 × 行程 comm（含路徑、多行）          `leaked daemon scan excluded: pid=501 comm=<withheld> starttime=7000`
  N19  SN-06  驗證失敗 × 凍結 cases.yaml 的 suite 名       `unsupported runner: <withheld> (1 cases): PLAIN`
  N20  SN-08  驗證失敗 × manifest case id（含路徑、多行）   `run_side: ValueError (<withheld>)`
+ N21  SN-19  檔案缺漏 × wire.ndjson 不可讀（OSError；其他型別由 N10 收斂）  `PLAIN: wire evidence unavailable: OSError`
+ N22  SN-34  一般例外／HarnessError × 中斷（KeyboardInterrupt）後保存 report 失敗  `PLAIN: cannot preserve interrupted report: {L}`
+             （中斷會再拋出而沒有 SuiteRun，note 只存在 `_guard_state["notes"]`，故以該狀態斷言）
  （POSIX symlink 項目名列見 tests/test_stage3_no_exception_text_posix.py）
 
 來源＝違規字串（verify_frozen；除另註外為單一故障）
@@ -81,6 +84,7 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  N16  test_notes_non_canonical_bridge_entry_name_is_withheld  N17 test_notes_extra_arg_token_is_withheld、test_notes_extra_arg_option_keeps_only_the_name[*]
  N18  test_notes_excluded_process_comm_is_sanitized           N19 test_notes_unsupported_suite_name_is_withheld
  N20  test_notes_case_id_token_is_withheld
+ N21  …[wire_evidence-*]        N22  test_notes_interrupted_report_preserve_failure_has_label_only[*]
  V01  test_frozen_repo_root_mismatch_has_no_paths             V02/V03 test_frozen_manifest_source_has_no_paths[missing|changed]
  V04  test_frozen_repo_file_missing_uses_repo_relative_path   V05/V06 test_frozen_external_profile_path_is_withheld[changed|missing]
  V07  test_frozen_release_manifest_missing_has_no_paths       V08 test_verify_bundle_missing_component_has_no_paths
@@ -310,6 +314,17 @@ def _inject_enumerate_bridge_runs(ctx, mp, exc):
     mp.setattr(Path, "iterdir", iterdir)
 
 
+def _inject_wire_evidence(ctx, mp, exc):
+    original = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "wire.ndjson":
+            raise exc
+        return original(self, *args, **kwargs)
+
+    mp.setattr(Path, "read_text", read_text)
+
+
 def _inject_reboot_allowance(ctx, mp, exc):
     mp.setattr(_l15_mod(), "_case_reboot_count", _raise(exc))
 
@@ -379,6 +394,11 @@ EXCEPTION_SINKS: dict[str, dict[str, Any]] = {
                                   other_notes=(f"{PLAIN}: func-test result inspection failed: {{L}}",
                                                f"{PLAIN}: cannot inspect L1.5 evidence: {{L}}"),
                                   outcome=("INFRA_ERROR", 0)),
+    # `_verify_generation` 只攔 OSError／UnicodeError；其他例外型別由外層 `_identity_from_reports` 的 sink 收斂。
+    "wire_evidence": dict(inject=_inject_wire_evidence,
+                          note=f"{PLAIN}: wire evidence unavailable: {{L}}", exact=False,
+                          other_notes=(f"{PLAIN}: cannot inspect L1.5 evidence: {{L}}",),
+                          outcome=("INFRA_ERROR", 0)),
     "reboot_allowance": dict(inject=_inject_reboot_allowance,
                              note=f"{PLAIN}: cannot establish DUT reboot allowance: {{L}}", exact=False,
                              outcome=("INFRA_ERROR", 0)),
@@ -465,6 +485,29 @@ def test_exploding_exception_objects_do_not_change_the_outcome(make_ctx, monkeyp
     _inst, result = ctx.run("B")
     assert (result.status, result.rc) == ("INFRA_ERROR", None)
     assert result.notes == (f"run_side: ExplodingCode ({PLAIN})",)
+
+
+@pytest.mark.parametrize("payload_id", PAYLOAD_IDS)
+def test_notes_interrupted_report_preserve_failure_has_label_only(make_ctx, monkeypatch, payload_id):
+    """N22：中斷後保存 report 失敗的 note。中斷（KeyboardInterrupt）會再拋出而沒有 SuiteRun，
+    note 只存在 `_guard_state["notes"]`，因此攔截 `_run_impl` 取得該狀態後斷言精確值。"""
+    exc, label = PAYLOADS[payload_id]
+    ctx = make_ctx(case_ids=(PLAIN,))
+    ctx.runner.raise_on("functest:", KeyboardInterrupt())
+    monkeypatch.setattr(_l15_mod(), "_save_root_report", _raise(exc))
+    captured: dict[str, Any] = {}
+    original = _l15_mod()._run_impl
+
+    def spy(*args: Any, **kwargs: Any):
+        captured["state"] = kwargs["_guard_state"]
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_l15_mod(), "_run_impl", spy)
+    with pytest.raises(KeyboardInterrupt):
+        ctx.run("B")
+    notes = captured["state"]["notes"]
+    assert notes == [f"{PLAIN}: cannot preserve interrupted report: {label}"]
+    _assert_clean(notes)
 
 
 # ---------------------------------------------------------------- notes：非例外輸入（N14～N20）
@@ -843,6 +886,61 @@ def _interpolated_exception_variables(tree: ast.AST) -> list[tuple[str, int, str
     return findings
 
 
+_TEXT_ATTRIBUTES = frozenset({
+    "args", "detail", "message", "msg", "strerror", "filename", "filename2", "__cause__", "__context__",
+    "__str__", "__repr__",
+})
+_TEXT_CALLS = frozenset({"str", "repr", "ascii", "format"})
+
+
+def _exception_text_reads(tree: ast.AST) -> list[tuple[str, int, str]]:
+    """回傳 (函式, 行號, 形式)：在 `raise` 之外以 ``str()``／``repr()``／``%``／``.format()``／``.args``／``.detail``
+    等方式取得例外文字。例外變數與其別名（``x = exc``）都納入；f-string 內插由另一支守門處理。"""
+    findings: list[tuple[str, int, str]] = []
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+
+    def inside_raise(node: ast.AST) -> bool:
+        current: ast.AST | None = parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.Raise):
+                return True
+            current = parents.get(id(current))
+        return False
+
+    def mentions(node: ast.AST, names: set[str]) -> bool:
+        return any(isinstance(inner, ast.Name) and inner.id in names for inner in ast.walk(node))
+
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        names = _bound_exception_names(function)
+        if not names:
+            continue
+        for node in ast.walk(function):
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in names):
+                names |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+        for node in ast.walk(function):
+            if inside_raise(node):
+                continue
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id in _TEXT_CALLS and any(mentions(a, names) for a in node.args):
+                    findings.append((function.name, node.lineno, f"{func.id}()"))
+                elif isinstance(func, ast.Attribute) and func.attr == "format" and (
+                    any(mentions(a, names) for a in node.args) or any(mentions(k.value, names) for k in node.keywords)
+                ):
+                    findings.append((function.name, node.lineno, ".format()"))
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and mentions(node.right, names):
+                findings.append((function.name, node.lineno, "%"))
+            elif (isinstance(node, ast.Attribute) and node.attr in _TEXT_ATTRIBUTES
+                  and isinstance(node.value, ast.Name) and node.value.id in names):
+                findings.append((function.name, node.lineno, f".{node.attr}"))
+    return findings
+
+
 def test_products_never_interpolate_bound_exception_variables():
     """`f"…{exc}"`、`f"…{type(exc).__name__}: {exc}"`、`{exc.detail}` 一律不得出現在回傳文字的產生處（R9）。
 
@@ -856,6 +954,47 @@ def test_products_never_interpolate_bound_exception_variables():
         for function, line, name in _interpolated_exception_variables(tree):
             offenders.append((relative, function, line, name))
     assert offenders == [], offenders
+
+
+def test_products_never_read_exception_text_outside_raise():
+    """`str(exc)`、`repr(exc)`、`'%s' % exc`、`'{}'.format(exc)`、`exc.args`、`exc.detail` 等取文字的方式
+    在回傳文字的產生處一律不得出現（R9，補 f-string 以外的寫法）。"""
+    offenders: list[tuple[str, str, int, str]] = []
+    for relative in ("tools/stage3/suites/__init__.py", "tools/stage3/suites/l15_functest.py",
+                     "tools/stage3/ab_manifest.py"):
+        tree = ast.parse((REPO_ROOT / relative).read_text(encoding="utf-8"))
+        for function, line, form in _exception_text_reads(tree):
+            offenders.append((relative, function, line, form))
+    assert offenders == [], offenders
+
+
+def test_exception_text_guard_detects_non_fstring_leak_shapes():
+    leaking = ast.parse(
+        "def f():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as exc:\n"
+        "        alias = exc\n"
+        "        a = str(exc)\n"
+        "        b = repr(alias)\n"
+        "        c = 'x %s' % exc\n"
+        "        d = 'x {}'.format(exc)\n"
+        "        e = exc.args\n"
+        "        g = alias.detail\n"
+        "        h = 'x {m}'.format(m=exc)\n"
+    )
+    assert [item[2] for item in sorted(_exception_text_reads(leaking), key=lambda item: item[1])] == [
+        "str()", "repr()", "%", ".format()", ".args", ".detail", ".format()",
+    ]
+    clean = ast.parse(
+        "def f():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception as exc:\n"
+        "        a = exception_label(exc)\n"
+        "        raise ValueError(str(exc)) from exc\n"
+    )
+    assert _exception_text_reads(clean) == []
 
 
 def test_ast_guard_detects_the_historical_leak_shapes():
