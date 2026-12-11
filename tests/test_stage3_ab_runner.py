@@ -19070,6 +19070,16 @@ _R20_POST_FIRST = ("cleanup_instance", 'if os.name == "nt":')
 _R20_POST_DEEP = ("_cleanup_run_dir", "record = root / _RUN_DIR_RECORD")
 
 
+def _r20_assert_deep_key_not_reached(cell, reached):
+    """非 POSIX：`dut_state.cleanup_instance` 第一行（`if os.name == "nt": return []`）就返回，
+    不會進 `_cleanup_run_dir`，深層鍵（`_R20_POST_DEEP`）的注入點不存在。
+    這些格不略過（core_portable 不得有平台 skip），改為斷言該注入確實沒有打到：
+    已打到的步驟恰為前面 `reached` 個，沒有任何一次落在 `_cleanup_run_dir`。"""
+    assert cell.scan.next_step == reached, cell.scan.fired
+    assert len(cell.scan.fired) == reached, cell.scan.fired
+    assert all(qualname.rsplit(".", 1)[-1] != "_cleanup_run_dir" for qualname, _line in cell.scan.fired), cell.scan.fired
+
+
 def _r20_cleanup_calls(cell):
     """第一輪 A 側 instance 的外部 cleanup 實際呼叫次數（測試替身在呼叫時記錄，不看產品旗標）。"""
     return cell.flags["cleaned"].count(id(cell.flags["instances"][0]))
@@ -19163,6 +19173,10 @@ def test_r20_cleanup_row_0_1_one_post_entry_interrupt_in_the_real_callee(tmp_pat
     first = KeyboardInterrupt("r20") if first_kind == "K" else SystemExit(5)
     position = {"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[where]
     cell = _r20_run(tmp_path, monkeypatch, [(*position, first)])
+    if where == "dut-deep" and os.name != "posix":
+        _r20_assert_deep_key_not_reached(cell, 0)
+        assert "raised" not in cell.outcome and _r20_cleanup_calls(cell) == 1, (cell.outcome, cell.scan.fired)
+        return
     _r20_assert_cleanup_cell(cell, 2, first)
     exceptions = [row for row in cell.events if row["point"] == "side.cleanup" and row["kind"] == "exception"
                   and row["round"] == 1 and row["side"] == "A"]
@@ -19199,6 +19213,9 @@ def test_r20_cleanup_row_0_2_two_post_entry_interrupts_do_not_call_a_third_time(
     a, b = _r20_pair(order)
     steps = [(*_R20_POST_FIRST, a), (*{"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[second], b)]
     cell = _r20_run(tmp_path, monkeypatch, steps)
+    if second == "dut-deep" and os.name != "posix":
+        _r20_assert_deep_key_not_reached(cell, 1)  # 第一步（cleanup_instance 第一行）照常打到，第二步的深層鍵不存在
+        return
     _r20_assert_cleanup_cell(cell, 2, a)
     derived = [row for row in cell.events if row["point"] == "side.cleanup_result" and row["kind"] == "derived"
                and row["round"] == 1 and row["side"] == "A"]
@@ -20086,6 +20103,10 @@ def test_r20_real_callee_row_0_1_one_post_entry_interrupt_is_entered_and_called_
     first = KeyboardInterrupt("r20") if order == "K" else SystemExit(5)
     position = {"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[where]
     cell = _r20_run(tmp_path, monkeypatch, [(*position, first)], real_callee=True)
+    if where == "dut-deep" and os.name != "posix":
+        _r20_assert_deep_key_not_reached(cell, 0)
+        assert "raised" not in cell.outcome and _r20_real_calls(cell) == 1, (cell.outcome, cell.scan.fired)
+        return
     _r20_assert_real_cell(cell, 2, first)
 
 
@@ -20110,6 +20131,9 @@ def test_r20_real_callee_row_0_2_two_post_entry_interrupts_do_not_call_a_third_t
     a, b = _r20_pair(order)
     steps = [(*_R20_POST_FIRST, a), (*{"dut-first-line": _R20_POST_FIRST, "dut-deep": _R20_POST_DEEP}[second], b)]
     cell = _r20_run(tmp_path, monkeypatch, steps, real_callee=True)
+    if second == "dut-deep" and os.name != "posix":
+        _r20_assert_deep_key_not_reached(cell, 1)  # 第一步（真函式第一行）照常打到，第二步的深層鍵不存在
+        return
     _r20_assert_real_cell(cell, 2, a)
     derived = [row for row in cell.events if row["point"] == "side.cleanup_result" and row["kind"] == "derived"
                and row["round"] == 1 and row["side"] == "A"]
@@ -20535,6 +20559,12 @@ def test_r21b_saved_return_violation_cleanup_call_counts_by_position(tmp_path, m
         flags["output_dir"] = scan.output_dir
         _scan_finalize_security_samples(flags, scan)
         flags["secured_observed"] = flags.get("secured_observed", flags.get("secured_at_injection", False))
+        if key[0] == "_cleanup_run_dir" and os.name != "posix":
+            # 非 POSIX：cleanup_instance 第一行就返回、不進 _cleanup_run_dir，這個注入點不存在（不略過，改斷言沒打到）。
+            assert scan.fired == [], scan.fired
+            assert len([row for row in flags["dependency_calls"] if row[:3] == ("side.cleanup", 1, "A")]) == 1
+            assert [item for item in _dependency_limit_violations(flags) if item[0] == "side.cleanup"] == []
+            return
         assert len(scan.fired) == 1, scan.fired
         found = _scan_violations(outcome, exception, flags, call_log, captured, tmp_path / "out") if kind != "G" else None
     actual = len([row for row in flags["dependency_calls"] if row[:3] == ("side.cleanup", 1, "A")])
