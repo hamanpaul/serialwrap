@@ -735,7 +735,7 @@ def test_l15_run_side_outer_exception_preserves_only_product_fail(make_ctx, monk
 
     def include_unsupported(m):
         rows = dict(original_read(m))
-        rows["unsupported-case"] = {"case_id": "unsupported-case", "suite": "contract-blackbox"}
+        rows["unsupported-case"] = {"case_id": "unsupported-case", "suite": "windows-native"}
         return rows
 
     monkeypatch.setattr(suites, "_read_case_rows", include_unsupported)
@@ -1374,13 +1374,14 @@ def test_l15_run_context_verified_unavailable_context(make_ctx):
 
 
 def test_run_side_unsupported_runner_fails_closed(make_ctx):
+    # 5B-2 起 contract-blackbox 已支援；改以 Windows 出口的 windows-native 案作為「尚未支援」的範例（5B-4）。
     lock = json.loads((REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8"))
-    exit_ids = lock["exits"]["S3-L15-RELEASE-AB-LINUX"]["linux"]["case_ids"]
-    blackbox = fs.cases_with_suite(REPO_ROOT, "contract-blackbox", within=exit_ids)[0]
-    ctx = make_ctx(case_ids=tuple(sorted((PLAIN, blackbox))))
+    exit_ids = lock["exits"]["S3-L15-RELEASE-AB-WINDOWS"]["windows"]["case_ids"]
+    unsupported = fs.cases_with_suite(REPO_ROOT, "windows-native", within=exit_ids)[0]
+    ctx = make_ctx(case_ids=tuple(sorted((PLAIN, unsupported))))
     inst, result = ctx.run("A")
     assert result.status == "INFRA_ERROR"
-    assert _has_note(result, "unsupported runner: contract-blackbox")
+    assert _has_note(result, "unsupported runner: windows-native")
     assert [_flag(call["argv"], "--case") for call in ctx.runner.functest_calls()] == [PLAIN]
     assert (inst.report_dir / PLAIN / "func-test-report.json").is_file()
     assert (inst.report_dir / "endpoints.json").is_file()

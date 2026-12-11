@@ -1,0 +1,460 @@
+"""Task 5B-2（contract-blackbox runner）原始報告產生器與替身。
+
+依 design-5b2 §2（Files）與 §3（紅燈表）：本檔放在獨立新檔，只單向 import ``fakes_suites`` 與
+``fakes_ab_diff``，不動 ``fakes_suites.py`` 主體（避免與 T6-1 分支衝突）。
+
+替身只模擬「被 adapter 啟動的 pytest 子行程」真的會寫的三個原始檔：
+
+- ``SW_RESOURCE_REPORT`` 指向的 ``source/l1-results.json``（``l1-results.v1``，形狀同
+  ``tests/resource_report_plugin.py::pytest_sessionfinish``，含 ``stage3_context`` 與 ``deployed_content``）；
+- ``--junitxml`` 指向的 ``source/junit.xml``；
+- ``SW_STAGE3_CLI_LOG`` 指向的 ``source/cli-observations.ndjson``（``stage3-cli-observations.v1``）。
+
+``source/release-manifest.json`` 複本、``source/invariant-evidence.json``、``runner-observation.json``
+envelope 與 identity 列都屬 adapter 的工作，替身不寫。
+
+路徑一律從 env 與 argv 讀，不自行推算；寫檔前先 ``mkdir(parents=True)``。
+
+本檔只寫合成資料，不啟動 pytest、daemon、PTY 或 docker；不 import ``sw_core``，也不在模組層級 import
+``tools.stage3.suites``（被測模組）。
+
+``test_fakes_suites_blackbox_*`` 為替身自檢（刻意為綠燈，不依賴被測模組），放在
+``tests/test_stage3_suites_blackbox.py``。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import fakes_ab_diff
+import fakes_suites as fs
+import stage3_fakes as fakes
+from tools.stage3.proc import CmdResult
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BLACKBOX_SUITE = "contract-blackbox"
+RUNNER_DIR = "contract-blackbox"
+CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
+REPORT_ENV = "SW_RESOURCE_REPORT"
+CONTEXT_ENV = fs.CONTEXT_ENV
+LINUX_EXIT = "S3-L15-RELEASE-AB-LINUX"
+WINDOWS_EXIT = "S3-L15-RELEASE-AB-WINDOWS"
+
+# 具名案例（皆在 T1 鎖的 Linux L1.5 出口內，suite＝contract-blackbox）。
+PLAIN_BB = "p7-login-creds-fixed-then-attach-ready"
+SECOND_BB = "p7-events-rule-crud-and-reload"
+THIRD_BB = "s24-xfer-push-roundtrip"
+MATRIX_BB = "p7-login-platform-matrix"
+# 這 4 個必要 nodeid 只有 cap_posix_pty、沒有平台 marker：被 ``core_portable or posix_only`` selector 濾掉。
+OUTSIDE_SELECTOR = (
+    "bc02-deferred-context-switch-clear",
+    "bc02-normal-replay-53",
+    "sc16-console-line-reject-log",
+    "sc31-console-stale-context-rust",
+)
+DEFAULT_VARIANTS: Mapping[str, tuple[str, ...]] = {MATRIX_BB: ("shell", "bcm", "prpl")}
+
+# U5：adapter 要求 m.tools 凍結測試碼。凍結清單於紅燈前「未定稿」（design-5b2 U5、s3 2026-12-11 第 2 項），
+# 這裡凍結一個超集：實作只要求其中子集即可通過；若要求超集以外的項目，須同步更新本清單。
+BLACKBOX_TOOL_TREES = ("tests/contract_blackbox",)
+BLACKBOX_TOOL_FILES = (
+    "tests/conftest.py",
+    "tests/resource_report_plugin.py",
+    "tests/liveguard.py",
+    "realhw/deployed_content.py",
+)
+
+PASS_STDOUT = '{"ok":true,"state":"READY"}'
+
+
+# ---------------------------------------------------------------- 分母與案例
+
+
+def lock_case_ids(exit_id: str = LINUX_EXIT, platform: str = "linux") -> list[str]:
+    lock = json.loads((REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json")
+                      .read_text(encoding="utf-8"))
+    return list(lock["exits"][exit_id][platform]["case_ids"])
+
+
+def blackbox_case_ids(exit_id: str = LINUX_EXIT, platform: str = "linux") -> list[str]:
+    return fs.cases_with_suite(REPO_ROOT, BLACKBOX_SUITE, within=lock_case_ids(exit_id, platform))
+
+
+def source_ref_of(case_id: str, repo_root: Path = REPO_ROOT) -> str:
+    return str(fs.case_rows(repo_root)[case_id]["source_ref"])
+
+
+# ---------------------------------------------------------------- 假 repo 與 manifest
+
+
+def _write_blackbox_stubs(repo: Path) -> None:
+    for rel in BLACKBOX_TOOL_TREES:
+        stub = repo / rel / "__init__.py"
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_text("# contract_blackbox 測試替身\n", encoding="utf-8", newline="\n")
+    for rel in BLACKBOX_TOOL_FILES:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {rel} 測試替身\n", encoding="utf-8", newline="\n")
+
+
+def blackbox_manifest(
+    repo: Path,
+    *,
+    case_ids: Sequence[str] | None = None,
+    **overrides: Any,
+) -> tuple[Path, Any]:
+    """建立假 repo 與 L1.5 Linux manifest；``m.tools`` 額外凍結測試碼超集（U5）。
+
+    ``case_ids=None`` 保留 T1 鎖的完整 Linux L1.5 出口集合（bridge 28 案＋contract-blackbox 57 案）。
+    """
+    repo = Path(repo)
+    fakes.write_fake_repo(repo, layer="l1.5")
+    _write_blackbox_stubs(repo)
+    tools: list[dict[str, str]] = [
+        {"path": rel, "tree_sha256": fakes.tree_sha256(repo / rel)}
+        for rel in ("tools/stage3", "tools/uart_stdio_bridge", "func-test", *BLACKBOX_TOOL_TREES)
+    ]
+    tools.extend({"path": rel, "sha256": fakes.sha256_file(repo / rel)} for rel in BLACKBOX_TOOL_FILES)
+    values: dict[str, Any] = {"tools": tools}
+    values.update(overrides)
+    return fs.l15_manifest(repo, case_ids=case_ids, **values)
+
+
+# ---------------------------------------------------------------- pytest 子行程替身
+
+
+@dataclass
+class BlackboxBehavior:
+    """單一 (side, round, case) 的 pytest 子行程替身行為；None／AUTO 表示依 argv／env 產生真實形狀。"""
+
+    outcomes: tuple[str | None, ...] | None = None   # 對應每個 collected nodeid；None 元素＝收集了但沒有結果列
+    variants: tuple[str, ...] | None = None          # 參數化變體；None 取 DEFAULT_VARIANTS
+    collected: tuple[str, ...] | None = None         # 直接覆寫 collected
+    deselected: tuple[str, ...] = ()
+    rc: int | None = None                            # 行程退出碼；None＝報告 exit_code
+    exit_code: int | None = None                     # 報告 exit_code；None＝全 passed 為 0，否則 1
+    timed_out: bool = False                          # True：rc=-1、timed_out，不寫任何檔
+    elapsed_s: float = 0.0
+    clock_advance: float = 0.0                       # 呼叫時把注入的時鐘推進多少秒
+    write_report: bool = True
+    write_junit: bool = True
+    write_cli_log: bool = True
+    finished: bool = True
+    calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status
+    stage3_context: Any = fs.AUTO                    # AUTO：讀 SW_STAGE3_RUN_CONTEXT；None：不寫；dict：原樣寫
+    deployed: Any = fs.AUTO                          # 同 fakes_suites.CaseBehavior.deployed
+    deployed_patch: Callable[[dict[str, Any]], Any] | None = None
+    report_patch: Callable[[dict[str, Any]], Any] | None = None
+    side_effect: Callable[[Mapping[str, str]], None] | None = None   # 呼叫時執行（例如竄改檔案）
+
+
+_PHASES = {
+    "passed": ("passed", "passed", "passed"),
+    "failed": ("passed", "failed", "passed"),
+    "skipped": ("skipped", None, "passed"),
+    "error": ("failed", None, "passed"),
+    "xfailed": ("passed", "skipped", "passed"),
+    "xpassed": ("passed", "passed", "passed"),
+}
+
+
+class BlackboxFake:
+    """``RecordingRunner.on("pytest:", …)`` 的效果函式：依 argv／env 寫 pytest 子行程會寫的原始檔。"""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = Path(repo_root)
+        rows = fs.case_rows(self.repo_root)
+        self.case_by_nodeid = {
+            str(row["source_ref"]): case_id for case_id, row in rows.items()
+            if row.get("suite") == BLACKBOX_SUITE and isinstance(row.get("source_ref"), str)
+        }
+        self.behaviors: dict[tuple[str | None, int | None, str], BlackboxBehavior] = {}
+        self.raises: dict[tuple[str | None, int | None, str], BaseException] = {}
+        self.invocations: list[dict[str, Any]] = []
+        self.written: dict[tuple[str, int, str], dict[str, bytes]] = {}
+        self.last: fs._Outcome | None = None
+        self.clock: Any = None   # 具 ``value`` 屬性的可推進時鐘（測試注入）
+        self._deployed_memo: dict[tuple[str, str], dict[str, Any] | None] = {}
+
+    # -- 設定
+
+    def set(self, case_id: str, *, side: str | None = None, round: int | None = None,
+            **values: Any) -> BlackboxBehavior:
+        behavior = BlackboxBehavior(**values)
+        self.behaviors[(side, round, case_id)] = behavior
+        return behavior
+
+    def raise_on(self, case_id: str, exc: BaseException, *, side: str | None = None,
+                 round: int | None = None) -> None:
+        self.raises[(side, round, case_id)] = exc
+
+    def behavior(self, side: str, round: int, case_id: str) -> BlackboxBehavior:
+        for key in ((side, round, case_id), (side, None, case_id), (None, round, case_id), (None, None, case_id)):
+            if key in self.behaviors:
+                return self.behaviors[key]
+        return BlackboxBehavior()
+
+    def _raise_for(self, side: str, round: int, case_id: str) -> BaseException | None:
+        for key in ((side, round, case_id), (side, None, case_id), (None, round, case_id), (None, None, case_id)):
+            if key in self.raises:
+                return self.raises[key]
+        return None
+
+    # -- 效果
+
+    def __call__(self, argv: list[str], env: Mapping[str, str]) -> None:
+        nodeids = pytest_nodeids(argv)
+        side = env.get("SW_STAGE3_SIDE") or "?"
+        round_ = int(env.get("SW_STAGE3_ROUND") or 1)
+        case_id = next((self.case_by_nodeid[node] for node in nodeids if node in self.case_by_nodeid), None)
+        self.invocations.append({"side": side, "round": round_, "case": case_id, "nodeids": list(nodeids),
+                                 "argv": list(argv)})
+        if case_id is None:
+            self.last = fs._Outcome(rc=4, timed_out=False, elapsed_s=0.0)   # pytest usage error：找不到 nodeid
+            return
+        exc = self._raise_for(side, round_, case_id)
+        if exc is not None:
+            raise exc
+        behavior = self.behavior(side, round_, case_id)
+        if behavior.side_effect is not None:
+            behavior.side_effect(env)
+        if self.clock is not None and behavior.clock_advance:
+            self.clock.value += behavior.clock_advance
+        if behavior.timed_out:
+            self.last = fs._Outcome(rc=-1, timed_out=True, elapsed_s=behavior.elapsed_s)
+            return
+
+        base = nodeids[0]
+        variants = DEFAULT_VARIANTS.get(case_id, ()) if behavior.variants is None else behavior.variants
+        collected = (list(behavior.collected) if behavior.collected is not None
+                     else ([f"{base}[{variant}]" for variant in variants] if variants else [base]))
+        outcomes = list(behavior.outcomes) if behavior.outcomes is not None else ["passed"] * len(collected)
+        outcomes += ["passed"] * (len(collected) - len(outcomes))
+        exit_code = behavior.exit_code if behavior.exit_code is not None else (
+            0 if all(value == "passed" for value in outcomes) else 1)
+        rc = behavior.rc if behavior.rc is not None else exit_code
+        written: dict[str, bytes] = {}
+
+        junit = flag_value(argv, "--junitxml")
+        if junit and behavior.write_junit:
+            failures = sum(1 for value in outcomes if value in {"failed", "error"})
+            text = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                f'<testsuites><testsuite name="pytest" tests="{len(collected)}" failures="{failures}">'
+                + "".join(f'<testcase name="{node}"/>' for node in collected)
+                + "</testsuite></testsuites>\n"
+            )
+            written["junit"] = _write(Path(junit), text.encode("utf-8"))
+
+        report_path = env.get(REPORT_ENV)
+        if report_path and behavior.write_report:
+            report = self._report(argv, env, behavior, case_id=case_id, collected=collected,
+                                  outcomes=outcomes, exit_code=exit_code)
+            if behavior.report_patch is not None:
+                patched = behavior.report_patch(report)
+                report = report if patched is None else patched
+            raw = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            written["l1"] = _write(Path(report_path), raw)
+
+        cli_path = env.get(CLI_LOG_ENV)
+        if cli_path and behavior.write_cli_log:
+            rows = self._cli_rows(env, behavior, case_id)
+            raw = b"".join(fakes_ab_diff._json_bytes(row) for row in rows)
+            written["cli"] = _write(Path(cli_path), raw)
+        self.written[(side, round_, case_id)] = written
+        self.last = fs._Outcome(rc=rc, timed_out=False, elapsed_s=behavior.elapsed_s)
+
+    # -- 內容
+
+    def _report(self, argv: Sequence[str], env: Mapping[str, str], behavior: BlackboxBehavior, *,
+                case_id: str, collected: Sequence[str], outcomes: Sequence[str | None],
+                exit_code: int) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        tally = {"passed": 0, "failed": 0, "skipped": 0}
+        for nodeid, outcome in zip(collected, outcomes):
+            if outcome is None:
+                continue
+            setup, call, teardown = _PHASES[outcome]
+            rows.append({
+                "nodeid": nodeid,
+                "outcome": outcome,
+                "skip_kind": "capability" if outcome in {"skipped", "xfailed"} else None,
+                "phases": {"setup": setup, "call": call, "teardown": teardown},
+            })
+            if outcome in {"passed", "xpassed"}:
+                tally["passed"] += 1
+            elif outcome in {"failed", "error"}:
+                tally["failed"] += 1
+            else:
+                tally["skipped"] += 1
+        context = fs._context_from_env(env) if behavior.stage3_context is fs.AUTO else behavior.stage3_context
+        report: dict[str, Any] = {
+            "schema_version": 2,
+            "format": "l1-results.v1",
+            "runner": "pytest",
+            "platform": "linux",
+            "argv": ["pytest", *list(argv)[3:]],
+            "markexpr": "",
+            "counts": {"all": tally},
+            "resources": {},
+            "uart_kind": "pty-fake",
+            "not_collected_platform": [],
+            "core_portable_platform_skips": [],
+            "collected": list(collected),
+            "deselected": list(behavior.deselected),
+            "results": rows,
+            "exit_code": exit_code,
+            "finished": bool(behavior.finished),
+            "deployed_content": self._deployed(env, behavior),
+        }
+        if isinstance(context, Mapping):
+            report["stage3_context"] = dict(context)
+        return report
+
+    def _deployed(self, env: Mapping[str, str], behavior: BlackboxBehavior) -> dict[str, Any] | None:
+        cli = env.get("SERIALWRAP_CLI_EXE", "")
+        daemon = env.get("SERIALWRAP_DAEMON_EXE", "")
+        spec = fs.CaseBehavior(deployed=behavior.deployed, deployed_patch=behavior.deployed_patch)
+        if behavior.deployed is fs.AUTO and behavior.deployed_patch is None:
+            key = (cli, daemon)
+            if key not in self._deployed_memo:
+                self._deployed_memo[key] = fs._deployed(spec, cli, [daemon])
+            return copy.deepcopy(self._deployed_memo[key])
+        return fs._deployed(spec, cli, [daemon])
+
+    def _cli_rows(self, env: Mapping[str, str], behavior: BlackboxBehavior, case_id: str) -> list[dict[str, Any]]:
+        calls = behavior.calls if behavior.calls is not None else (
+            {"args": ("daemon", "status"), "stdout": PASS_STDOUT},
+        )
+        cli = env.get("SERIALWRAP_CLI_EXE", "serialwrap")
+        default_socket = f"/tmp/sw-bb-{case_id}/run/serialwrapd.sock"
+        rows: list[dict[str, Any]] = []
+        for index, call in enumerate(calls):
+            if "argv" in call:
+                argv = list(call["argv"])
+            else:
+                socket = call.get("socket", default_socket)
+                argv = [cli, *([] if socket is None else ["--socket", socket]), *call["args"]]
+            rows.append({"call_index": index, "argv": argv, "rc": int(call.get("rc", 0)),
+                         "stdout": str(call.get("stdout", PASS_STDOUT))})
+        return rows
+
+
+def _write(path: Path, data: bytes) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return data
+
+
+def flag_value(argv: Sequence[str], name: str) -> str | None:
+    for index, token in enumerate(argv):
+        if token == name and index + 1 < len(argv):
+            return argv[index + 1]
+    return None
+
+
+_VALUE_OPTIONS = {"-p", "--junitxml", "-m", "-k", "--confcutdir", "--basetemp", "-c", "--rootdir"}
+
+
+def pytest_nodeids(argv: Sequence[str]) -> list[str]:
+    """取出 ``python -m pytest …`` argv 中的位置參數（nodeid）；選項值不算。"""
+    start = 3 if list(argv)[1:3] == ["-m", "pytest"] else 1
+    ids: list[str] = []
+    skip = False
+    for token in list(argv)[start:]:
+        if skip:
+            skip = False
+            continue
+        if token in _VALUE_OPTIONS:
+            skip = True
+            continue
+        if token.startswith("-"):
+            continue
+        ids.append(token)
+    return ids
+
+
+class BlackboxRunner(fs.SuitesRunner):
+    """``SuitesRunner`` 加上 pytest 子行程的退出碼／逾時／耗時（行程結果與報告內容分開控制）。"""
+
+    def __init__(self, blackbox: BlackboxFake, functest: fs.FunctestFake | None = None,
+                 script: Mapping[str, list[dict[str, Any]]] | None = None) -> None:
+        super().__init__(functest, script)
+        self.blackbox = blackbox
+        self.on("pytest:", blackbox)
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: Path | None = None,
+        bytes_output: bool = False,
+    ) -> CmdResult:
+        self.blackbox.last = None
+        result = super().__call__(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        if self.calls[-1]["kind"] == "pytest" and self.blackbox.last is not None:
+            outcome = self.blackbox.last
+            out: Any = b"" if bytes_output else ""
+            return CmdResult(rc=outcome.rc, stdout=out, stderr=out, elapsed_s=outcome.elapsed_s,
+                             timed_out=outcome.timed_out)
+        return result
+
+    def pytest_calls(self) -> list[dict[str, Any]]:
+        return [call for call in self.calls if call["kind"] == "pytest"]
+
+
+def combined_runner(repo_root: Path) -> tuple[BlackboxRunner, BlackboxFake, fs.FunctestFake]:
+    """同時模擬 func-test 與 contract-blackbox 兩種子行程的 runner。"""
+    functest = fs.FunctestFake(repo_root)
+    blackbox = BlackboxFake(repo_root)
+    return BlackboxRunner(blackbox, functest), blackbox, functest
+
+
+# ---------------------------------------------------------------- 讀回輔助
+
+
+def run_dir(report_dir: Path, case_id: str, run_index: int = 1) -> Path:
+    return Path(report_dir) / case_id / RUNNER_DIR / str(run_index)
+
+
+def read_envelope(report_dir: Path, case_id: str) -> dict[str, Any]:
+    return fakes_ab_diff.read_json(run_dir(report_dir, case_id) / "runner-observation.json")
+
+
+__all__ = [
+    "BLACKBOX_SUITE",
+    "BLACKBOX_TOOL_FILES",
+    "BLACKBOX_TOOL_TREES",
+    "BlackboxBehavior",
+    "BlackboxFake",
+    "BlackboxRunner",
+    "CLI_LOG_ENV",
+    "CONTEXT_ENV",
+    "DEFAULT_VARIANTS",
+    "LINUX_EXIT",
+    "MATRIX_BB",
+    "OUTSIDE_SELECTOR",
+    "PASS_STDOUT",
+    "PLAIN_BB",
+    "REPORT_ENV",
+    "RUNNER_DIR",
+    "SECOND_BB",
+    "THIRD_BB",
+    "WINDOWS_EXIT",
+    "blackbox_case_ids",
+    "blackbox_manifest",
+    "combined_runner",
+    "flag_value",
+    "lock_case_ids",
+    "pytest_nodeids",
+    "read_envelope",
+    "run_dir",
+    "source_ref_of",
+]
