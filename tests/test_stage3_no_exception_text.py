@@ -129,8 +129,8 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # 哨兵：絕對路徑、換行、非 ASCII、假密碼各出現一次以上。
-SENT_PATH = "/home/sentinel_user/secret dir/cfg.yaml"
-SENT_FORBIDDEN = ("/home/", "sentinel_user", "secret dir", "hunter2", "PASSWORD", "密碼", "パスワード", "ünï", "\n")
+SENT_PATH = "/sentinel_root/secret dir/cfg.yaml"
+SENT_FORBIDDEN = ("/sentinel_root/", "sentinel_root", "secret dir", "hunter2", "PASSWORD", "密碼", "パスワード", "ünï", "\n")
 SENT_DETAIL = f"cannot open {SENT_PATH}\nPASSWORD=hunter2 密碼=パスワード ünï"
 
 PAYLOADS: dict[str, tuple[BaseException, str]] = {
@@ -526,7 +526,7 @@ def test_notes_extra_arg_token_is_withheld(make_ctx):
 @pytest.mark.parametrize(
     ("token", "shown"),
     [
-        ("--selftest-report=/home/sentinel_user/secret dir/r.json", "--selftest-report"),
+        ("--selftest-report=/sentinel_root/secret dir/r.json", "--selftest-report"),
         ("--repeat=5", "--repeat"),
         ("--case", "--case"),
         ("unexpected-token", "unexpected-token"),
