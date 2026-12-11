@@ -66,6 +66,13 @@ BLACKBOX_TOOL_FILES = (
     "tests/resource_report_plugin.py",
     "tests/liveguard.py",
     "realhw/deployed_content.py",
+    # 第 2 輪審查 STAGE3-81fd77b-2：adapter 必要集合補齊執行期依賴後，替身 manifest 同步宣告。
+    "tests/ab_env.py",
+    "tests/resource_report.py",
+    "tests/windows_home_snapshot.py",
+    "scripts/rust/event_latency_measure.py",
+    "scripts/rust/p7_ab_report.py",
+    "scripts/rust/probe_daemon_version.py",
 )
 
 PASS_STDOUT = '{"ok":true,"state":"READY"}'

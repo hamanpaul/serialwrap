@@ -47,13 +47,26 @@ SOURCE_FILES = (SOURCE_RELEASE, SOURCE_L1, SOURCE_JUNIT, SOURCE_CLI, SOURCE_INVA
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
-# U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed。
-FROZEN_TEST_TREES = ("tests/contract_blackbox",)
+# U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed；內容偏離由 T3
+# ``verify_frozen`` 逐項重驗（只驗已宣告項）。清單＝選定案 pytest session 內 import、依路徑載入或以子行程
+# 執行的 repo 內 Python 測試碼（``tests/test_stage3_blackbox_frozen_deps.py`` 以靜態閉包核對）；
+# 產品碼（``sw_core``、``serialwrap.py``、``serialwrapd.py``）與 bundle 建置腳本不在此列（SPEC-GAP）。
+FROZEN_TEST_TREES = (
+    "tests/contract_blackbox",
+    "tools/stage3",                 # resource_report_plugin 載入 candidate_context
+    "tools/uart_stdio_bridge",      # bb_l15 載入 bridge.control
+)
 FROZEN_TEST_FILES = (
     "tests/conftest.py",
-    "tests/resource_report_plugin.py",
+    "tests/ab_env.py",              # 決定 A/B 兩側的 CLI／daemon artifact
     "tests/liveguard.py",
+    "tests/resource_report_plugin.py",
+    "tests/resource_report.py",
+    "tests/windows_home_snapshot.py",
     "realhw/deployed_content.py",
+    "scripts/rust/event_latency_measure.py",   # p7-latency-noise 依路徑載入
+    "scripts/rust/p7_ab_report.py",            # p7-invariants-evidence-insufficient 以子行程執行
+    "scripts/rust/probe_daemon_version.py",    # bb_l15 → prepare_v051_ci_thin_bundles 執行
 )
 
 _SUITE = "contract-blackbox"
