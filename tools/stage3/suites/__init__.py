@@ -28,7 +28,9 @@ RUNNER_BY_SUITE: Mapping[str, str] = {
 }
 
 REPORT_ENDPOINTS = "endpoints.json"
-_SUPPORTED_RUNNERS = frozenset({"bridge"})
+_SUPPORTED_RUNNERS = frozenset({"bridge", "contract-blackbox"})
+# 多 runner 的固定執行順序（U11）：與 T7B ``ab_diff._RUNNERS`` 一致，輸出可重現。
+_RUNNER_ORDER = ("bridge", "contract-blackbox")
 _ENDPOINT_KEYS = ("endpoints", "device_paths", "lock_paths")
 
 
@@ -91,6 +93,41 @@ def _suite_budget(value: Any) -> float | None:
     return converted if converted is not None and converted > 0 else None
 
 
+def _aggregate_rc(values: Sequence[Any]) -> int | None:
+    """彙總各次子程序 rc：任何不在 {0, 1} 的值優先，其次 1，再次 0；沒有合法值時為 None。"""
+    valid = [value for value in values if isinstance(value, int) and not isinstance(value, bool)]
+    if not valid:
+        return None
+    unusual = [value for value in valid if value not in {0, 1}]
+    if unusual:
+        return unusual[0]
+    return 1 if 1 in valid else 0
+
+
+def _merge_runs(report_dir: Path, runs: Sequence[SuiteRun]) -> SuiteRun:
+    """依固定順序合併各 runner 結果：可核對 FAIL ＞ INFRA ＞ PASS；identity 的 runs 取聯集。"""
+    if len(runs) == 1:
+        return runs[0]
+    statuses = [run.status for run in runs]
+    if "FAIL" in statuses:
+        status = "FAIL"
+    elif all(value == "PASS" for value in statuses):
+        status = "PASS"
+    else:
+        status = "INFRA_ERROR"
+    identity: dict[str, Any] = {"runs": [], "deployed_content": [], "stage3_context": []}
+    for run in runs:
+        source = run.identity if isinstance(run.identity, Mapping) else {}
+        for key in ("runs", "deployed_content", "stage3_context"):
+            values = source.get(key)
+            if isinstance(values, list):
+                identity[key].extend(values)
+        if "evidence_layer" not in identity and source.get("evidence_layer") is not None:
+            identity["evidence_layer"] = source.get("evidence_layer")
+    notes = _unique_notes(tuple(note for run in runs for note in run.notes))
+    return SuiteRun(status, _aggregate_rc([run.rc for run in runs]), report_dir, identity, notes)
+
+
 def _write_json(path: Path, value: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -99,7 +136,11 @@ def _write_json(path: Path, value: Mapping[str, Any]) -> None:
 def _endpoint_document(report_dir: Path) -> dict[str, Any]:
     """由引擎實際記錄的 CLI 呼叫收集每案暫存端點。"""
     ephemeral: dict[str, list[str]] = {key: [] for key in _ENDPOINT_KEYS}
-    for cli_path in sorted(report_dir.glob("*/bridge/*/cli.ndjson")):
+    cli_paths = [
+        *report_dir.glob("*/bridge/*/cli.ndjson"),
+        *report_dir.glob("*/contract-blackbox/*/source/cli-observations.ndjson"),
+    ]
+    for cli_path in sorted(cli_paths):
         try:
             lines = cli_path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeError):
@@ -122,7 +163,8 @@ def _endpoint_document(report_dir: Path) -> dict[str, Any]:
                     value = token.partition("=")[2]
                 if release_check._valid_endpoint(value) and value not in ephemeral["endpoints"]:
                     ephemeral["endpoints"].append(value)
-    # 5B-1 的 Linux local-process 與 D1 沒有跨案例保留的端點、裝置或鎖。
+    # 5B-1／5B-2 的 Linux local-process、D1 與 contract-blackbox 都沒有跨案例保留的端點、裝置或鎖；
+    # contract-blackbox 以 env 指定、不在 argv 的 socket 收不到（SPEC-GAP）。
     return {
         "endpoints": [],
         "device_paths": [],
@@ -176,28 +218,38 @@ def run_side(
                     raise ValueError(f"case is missing from frozen cases: {case_id}")
                 grouped[str(row["suite"])].append(case_id)
 
-            bridge_cases: list[str] = []
+            cases_by_runner: dict[str, list[str]] = {name: [] for name in _RUNNER_ORDER}
             for suite, case_ids in grouped.items():
                 runner_name = RUNNER_BY_SUITE.get(suite)
                 if runner_name in _SUPPORTED_RUNNERS:
-                    bridge_cases.extend(case_ids)
+                    cases_by_runner[runner_name].extend(case_ids)
                 else:
                     outer_notes.append(
                         f"unsupported runner: {suite} ({len(case_ids)} cases): {', '.join(case_ids)}"
                     )
 
-            if bridge_cases:
+            # 順序固定 bridge → contract-blackbox，共用同一個 started_at／deadline（U11）。
+            finished_runs: list[SuiteRun] = []
+            for runner_name in _RUNNER_ORDER:
+                runner_cases = cases_by_runner[runner_name]
+                if not runner_cases:
+                    continue
                 if m.layer != "l1.5":
-                    outer_notes.append(f"unsupported layer for bridge runner: {m.layer} ({', '.join(bridge_cases)})")
-                else:
-                    from . import l15_functest
-
-                    result = l15_functest.run(
-                        m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
-                        case_ids=tuple(bridge_cases), not_before=not_before, clock=clock,
-                        started_at=started_at,
+                    outer_notes.append(
+                        f"unsupported layer for {runner_name} runner: {m.layer} ({', '.join(runner_cases)})"
                     )
-            elif not outer_notes:
+                    continue
+                if runner_name == "bridge":
+                    from . import l15_functest as adapter
+                else:
+                    from . import contract_blackbox as adapter
+                finished_runs.append(adapter.run(
+                    m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
+                    case_ids=tuple(runner_cases), not_before=not_before, clock=clock,
+                    started_at=started_at,
+                ))
+                result = _merge_runs(report_dir, finished_runs)
+            if not finished_runs and not outer_notes:
                 outer_notes.append(f"no supported cases (cases: {_case_label(m)})")
 
             if outer_notes:
