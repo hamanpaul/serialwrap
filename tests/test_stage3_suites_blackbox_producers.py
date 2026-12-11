@@ -1,0 +1,667 @@
+# tests/test_stage3_suites_blackbox_producers.py
+"""P9-T5B 子 PR 5B-2：contract-blackbox 產生端（第一批紅燈，只覆蓋產生端）。
+
+兩個產生端，皆以子程序驗證，不啟動 daemon、bridge 或 docker：
+
+1. ``tests/resource_report_plugin.py`` 承接凍結 context（2026-12-01 裁決第 5 項，U7／U8）：
+   - 設 ``SW_STAGE3_RUN_CONTEXT`` 就驗證，不論有沒有 ``SW_RESOURCE_REPORT``；不 pop env；
+   - 驗證失敗 → ``pytest.exit(returncode=2)``，不執行任何案例、不寫報告，且舊報告已被刪除；
+   - 通過 → 報告多一個 ``stage3_context: {"sha256": <檔案原位元組 SHA256>, "context": <七欄>}``；
+   - 未設 env → 行為與現行逐位元組相同（本檔以「設 env 的報告恰多一個鍵」佐證）。
+2. 黑箱 CLI helper 的 ``stage3-cli-observations.v1`` 產生端（``source/cli-observations.ndjson``）：
+   - 每行 ``{call_index, argv, rc, stdout}``，``call_index`` 依「開始順序」自 0 連號，且等於行號減 1；
+   - 設 env 才寫；未設 env 時 helper 的回傳值與現行相同、不建任何檔；
+   - 輪詢呼叫只能由 helper 的**明確參數**排除（``observe=False``），不得依呼叫內容猜測。
+
+本檔由紅燈釘住的、設計文件與裁決「尚未命名」的兩個名稱（見回報）：
+``CLI_LOG_ENV``＝``SW_STAGE3_CLI_LOG``（設計 §4.2 建議名）與 helper 參數 ``observe``（設計 U3 選項 B）。
+
+不碰 ``tests/contract_blackbox/**`` 底下的 nodeid（本檔在 ``tests/`` 根層，不進 ``s3_release_contract`` selector）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_PATH = REPO_ROOT / "tests" / "resource_report_plugin.py"
+SCHEMA_PATH = REPO_ROOT / "tests" / "acceptance" / "l1_results.schema.json"
+L15_SCHEMA_PATH = REPO_ROOT / "tests" / "acceptance" / "l15_manifest.schema.json"
+
+CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
+REPORT_ENV = "SW_RESOURCE_REPORT"
+CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"  # 設計 §4.2 建議名；由本檔紅燈釘住
+
+CONTEXT = {
+    "candidate_round_id": "0" * 31 + "1",
+    "rc_tag": "v1.0.0-rc.1",
+    "platform": "linux",
+    "archive_sha256": "a" * 64,
+    "artifact_id": "b" * 64,
+    "required_cases_sha256": "c" * 64,
+    "run_id": "test-l1-5-linux",
+}
+
+# 子程序一律由乾淨 env 起算：外層（例如 Windows CI）可能已設 SW_RESOURCE_REPORT，
+# 巢狀 pytest 繼承後會刪掉外層報告；A/B 選擇器與 context／CLI log 也不得穿透。
+_SCRUBBED_ENV = (
+    REPORT_ENV, CONTEXT_ENV, CLI_LOG_ENV, "PYTHONPATH",
+    "SERIALWRAP_CLI_EXE", "SERIALWRAP_DAEMON_EXE", "SERIALWRAP_AB_LABEL", "SW_BASELINE_PYTHON",
+    "SW_P7_SOCKET", "SW_BUNDLE",
+)
+
+
+def _clean_env(**extra: str) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in _SCRUBBED_ENV:
+        env.pop(key, None)
+    env.update(extra)
+    return env
+
+
+def _write_context(path: Path, value: Any) -> bytes:
+    """刻意用非正規化排版（縮排 3、CRLF），讓「SHA 為原位元組」不能靠重新序列化湊出來。"""
+    raw = (json.dumps(value, ensure_ascii=False, indent=3) + "\r\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return raw
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 一、plugin 的 context 讀寫（前四列）
+# ──────────────────────────────────────────────────────────────────────────
+
+_CHILD_CONFTEST = '''\
+import importlib.util
+import sys
+
+
+def pytest_configure(config):
+    # 與 tests/contract_blackbox/conftest.py 相同：以路徑載入 plugin，再以具名 plugin 註冊；
+    # 此處不把 repo 根加進 sys.path，plugin 必須自行補（設計 §1.2）。
+    spec = importlib.util.spec_from_file_location("resource_report_plugin", {plugin!r})
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["resource_report_plugin"] = mod
+    spec.loader.exec_module(mod)
+    config.pluginmanager.register(mod, "sw_resource_report")
+'''
+
+_CHILD_TESTS = '''\
+import json
+import os
+import pathlib
+import sys
+
+import pytest
+
+
+def _mark(name):
+    marker_dir = os.environ.get("SW_TEST_MARKER_DIR")
+    if marker_dir:
+        pathlib.Path(marker_dir, name).write_text("ran", encoding="utf-8")
+        pathlib.Path(marker_dir, "probe.json").write_text(json.dumps({
+            "path": [p for p in sys.path if p],
+            "candidate_context_loaded": "tools.stage3.candidate_context" in sys.modules,
+        }), encoding="utf-8")
+
+
+def test_pass():
+    _mark("pass")
+
+
+def test_fail():
+    _mark("fail")
+    assert False, "fixture failure"
+
+
+def test_skip():
+    _mark("skip")
+    pytest.skip("fixture skip")
+'''
+
+
+def _make_child(root: Path) -> Path:
+    """暫存目錄內的最小 pytest 專案（含掛上 plugin 的 conftest）；回傳目錄。"""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (root / "conftest.py").write_text(_CHILD_CONFTEST.format(plugin=str(PLUGIN_PATH)), encoding="utf-8")
+    (root / "test_min.py").write_text(_CHILD_TESTS, encoding="utf-8")
+    return root
+
+
+def _run_child(child: Path, *, select: str | None, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_min.py"]
+    if select:
+        argv += ["-k", select]
+    return subprocess.run(argv, cwd=str(child), env=env, capture_output=True, text=True, timeout=120, check=False)
+
+
+def _load_report(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_resource_report_run_context_recorded(tmp_path: Path):
+    """設 env 且 context 合法 → 報告記 ``stage3_context``（SHA 為檔案原位元組）；schema 明文規範並拒收壞值。"""
+    child = _make_child(tmp_path / "child")
+    context_path = tmp_path / "ctx" / "run-context.json"
+    raw = _write_context(context_path, CONTEXT)
+    report_path = tmp_path / "out" / "l1-results.json"
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+
+    result = _run_child(child, select="test_pass", env=_clean_env(
+        **{REPORT_ENV: str(report_path), CONTEXT_ENV: str(context_path), "SW_TEST_MARKER_DIR": str(marker_dir)}))
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _load_report(report_path)
+    assert report["finished"] is True
+    assert report.get("stage3_context") == {"sha256": hashlib.sha256(raw).hexdigest(), "context": CONTEXT}, \
+        "報告缺少 stage3_context，或 sha256／context 不是檔案原位元組的 SHA256 與七個欄位"
+
+    # schema：選填屬性，嚴格度比照 l15_manifest.schema.json（U8）。
+    import jsonschema
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    l15 = json.loads(L15_SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert "stage3_context" in schema["properties"], "l1_results.schema.json 未宣告 stage3_context"
+    assert "stage3_context" not in schema["required"], "stage3_context 必須是選填"
+    assert schema["properties"]["stage3_context"] == l15["properties"]["stage3_context"]
+    validator = jsonschema.Draft202012Validator(schema)
+    validator.validate(report)
+    for field, value in CONTEXT.items():
+        altered = json.loads(json.dumps(report))
+        altered["stage3_context"]["context"][field] = value + "\n"
+        assert not validator.is_valid(altered), field
+    altered = json.loads(json.dumps(report))
+    altered["stage3_context"]["context"]["extra"] = "x"
+    assert not validator.is_valid(altered), "context 多欄"
+    altered = json.loads(json.dumps(report))
+    altered["stage3_context"]["sha256"] += "\n"
+    assert not validator.is_valid(altered), "stage3_context.sha256"
+
+
+_BAD_CONTEXT_KINDS = [
+    # (kind, 是否同時設 SW_RESOURCE_REPORT)
+    ("missing-file", True),
+    ("directory", True),
+    ("invalid-json", True),
+    ("non-utf8", True),
+    ("extra-field", True),
+    ("missing-field", True),
+    ("empty-value", True),
+    ("newline-value", True),
+    # U7(1)：只設 context、不設 SW_RESOURCE_REPORT 也要驗。
+    ("extra-field", False),
+    ("missing-file", False),
+]
+# 例外文字（來自 candidate_context 與 OS）不得出現在輸出：訊息只放例外型別與受控 code（s3「待辦」第 1 條）。
+_FORBIDDEN_FRAGMENTS = (
+    "must contain exactly", "must match", "64-character", "32 lowercase", "linux or windows", "invalid format",
+    "not valid UTF-8", "No such file", "Is a directory", "Expecting", "codec can't decode",
+)
+
+
+@pytest.mark.parametrize(("kind", "with_report"), _BAD_CONTEXT_KINDS,
+                         ids=[f"{kind}{'' if with_report else '-no-report-env'}" for kind, with_report in _BAD_CONTEXT_KINDS])
+def test_resource_report_invalid_run_context_exits_2(tmp_path: Path, kind: str, with_report: bool):
+    """context 不可讀或不合法 → 退出碼 2；本體未執行、報告不存在（舊報告被刪除），輸出不含例外文字或路徑。"""
+    child = _make_child(tmp_path / "child")
+    context_path = tmp_path / "ctx-secret-dir" / "run-context.json"
+    context_path.parent.mkdir()
+    if kind == "directory":
+        context_path.mkdir()
+    elif kind == "invalid-json":
+        context_path.write_bytes(b"{not json")
+    elif kind == "non-utf8":
+        context_path.write_bytes(b"\xff\xfe\x00")
+    elif kind == "extra-field":
+        _write_context(context_path, {**CONTEXT, "extra": "x"})
+    elif kind == "missing-field":
+        _write_context(context_path, {key: value for key, value in CONTEXT.items() if key != "run_id"})
+    elif kind == "empty-value":
+        _write_context(context_path, {**CONTEXT, "rc_tag": ""})
+    elif kind == "newline-value":
+        _write_context(context_path, {**CONTEXT, "run_id": CONTEXT["run_id"] + "\n"})
+    else:
+        assert kind == "missing-file"
+
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    extra = {CONTEXT_ENV: str(context_path), "SW_TEST_MARKER_DIR": str(marker_dir)}
+    report_path = tmp_path / "out" / "l1-results.json"
+    if with_report:
+        report_path.parent.mkdir()
+        report_path.write_text(json.dumps({"finished": True, "stale": True}), encoding="utf-8")
+        extra[REPORT_ENV] = str(report_path)
+
+    result = _run_child(child, select=None, env=_clean_env(**extra))
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, f"預期退出碼 2，實際 {result.returncode}\n{output}"
+    assert list(marker_dir.iterdir()) == [], "context 無效時不得執行任何案例本體"
+    if with_report:
+        assert not report_path.exists(), "無效 context 不得留下報告（含上一輪的舊報告）"
+    assert "ctx-secret-dir" not in output, "輸出不得含 context 路徑"
+    for fragment in _FORBIDDEN_FRAGMENTS:
+        assert fragment not in output, f"輸出不得含例外文字：{fragment!r}"
+
+
+def _normalized_outcome(report: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in report.items() if key != "stage3_context"}
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", "skip"])
+def test_resource_report_without_run_context_is_unchanged(tmp_path: Path, outcome: str):
+    """未設 env：報告不含 ``stage3_context``、不讀 context、不動 sys.path；設 env 的報告除該鍵外逐欄相同。"""
+    child = _make_child(tmp_path / "child")
+    select = f"test_{outcome}"
+
+    plain_markers = tmp_path / "plain-markers"
+    plain_markers.mkdir()
+    plain_report = tmp_path / "plain" / "l1-results.json"
+    plain = _run_child(child, select=select, env=_clean_env(
+        **{REPORT_ENV: str(plain_report), "SW_TEST_MARKER_DIR": str(plain_markers)}))
+    plain_data = _load_report(plain_report)
+    assert "stage3_context" not in plain_data
+    probe = json.loads((plain_markers / "probe.json").read_text(encoding="utf-8"))
+    assert probe["candidate_context_loaded"] is False, "未設 env 不得 import candidate_context"
+    on_path = {Path(entry).resolve() for entry in probe["path"]}
+    assert REPO_ROOT.resolve() not in on_path, "未設 env 不得把 repo 根加進 sys.path"
+
+    context_path = tmp_path / "ctx" / "run-context.json"
+    raw = _write_context(context_path, CONTEXT)
+    env_markers = tmp_path / "env-markers"
+    env_markers.mkdir()
+    env_report = tmp_path / "with-context" / "l1-results.json"
+    with_context = _run_child(child, select=select, env=_clean_env(
+        **{REPORT_ENV: str(env_report), CONTEXT_ENV: str(context_path), "SW_TEST_MARKER_DIR": str(env_markers)}))
+    env_data = _load_report(env_report)
+
+    # 沒有這個前提，下面的「逐欄相同」在功能不存在時會空洞地成立。
+    assert env_data.get("stage3_context") == {"sha256": hashlib.sha256(raw).hexdigest(), "context": CONTEXT}
+    assert with_context.returncode == plain.returncode
+    assert _normalized_outcome(env_data) == _normalized_outcome(plain_data), "設 env 只能多出 stage3_context"
+    assert plain_data["exit_code"] == plain.returncode
+    assert [row["outcome"] for row in plain_data["results"]] == [{"pass": "passed", "fail": "failed", "skip": "skipped"}[outcome]]
+    assert plain_data["collected"] == [f"test_min.py::test_{outcome}"]
+
+
+@pytest.mark.parametrize("mode", ["root-and-blackbox-conftest", "blackbox-conftest-standalone"])
+def test_resource_report_run_context_under_contract_blackbox_conftest(tmp_path: Path, mode: str):
+    """以 ``tests/contract_blackbox -k <不命中>`` 執行：root conftest 的隔離不吃掉 env，黑箱 conftest 重用同一 plugin。"""
+    context_path = tmp_path / "ctx" / "run-context.json"
+    raw = _write_context(context_path, CONTEXT)
+    report_path = tmp_path / "out" / "l1-results.json"
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={tmp_path / 'basetemp'}"]
+    if mode == "blackbox-conftest-standalone":
+        argv.append("--confcutdir=tests/contract_blackbox")
+    argv += ["tests/contract_blackbox", "-k", "no_such_case_zz_producers"]
+    result = subprocess.run(
+        argv, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=300, check=False,
+        env=_clean_env(**{REPORT_ENV: str(report_path), CONTEXT_ENV: str(context_path)}),
+    )
+    assert result.returncode in (0, 5), f"pytest failed: {result.stdout}\n{result.stderr}"
+    report = _load_report(report_path)
+    assert report["finished"] is True
+    assert report.get("stage3_context") == {"sha256": hashlib.sha256(raw).hexdigest(), "context": CONTEXT}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 二、CLI 觀測產生端（後三列）
+# ──────────────────────────────────────────────────────────────────────────
+
+# 替身 CLI：以 ``SERIALWRAP_CLI_EXE=<stub.py>`` 走 ``[sys.executable, stub]``（可攜）。行為只由 argv 決定，
+# 沒有時序依賴；「第幾次呼叫回什麼」由計數檔（呼叫次數）決定。
+_STUB_SRC = '''\
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "--socket":
+    args = args[2:]
+state_dir = os.environ.get("SW_TEST_STUB_DIR")
+key = " ".join(args[:2])
+count = 0
+if state_dir:
+    counter = os.path.join(state_dir, "count-" + key.replace(" ", "_").replace("/", "_"))
+    count = os.path.getsize(counter) if os.path.exists(counter) else 0
+    with open(counter, "ab") as fp:
+        fp.write(b"x")
+script = {}
+if os.environ.get("SW_TEST_STUB_SCRIPT"):
+    with open(os.environ["SW_TEST_STUB_SCRIPT"], encoding="utf-8") as fp:
+        script = json.load(fp)
+if key in script:
+    items = script[key]
+    print(json.dumps(items[min(count, len(items) - 1)]))
+    sys.exit(0)
+verb = args[0] if args else ""
+if verb == "fail":
+    sys.stderr.write("boom\\n")
+    sys.exit(3)
+if verb == "noisy":
+    sys.stdout.buffer.write(b"out-line\\n")
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(b"err-line\\n")
+    sys.stderr.buffer.flush()
+    sys.exit(0)
+if verb == "bytes":
+    sys.stdout.buffer.write(b"\\xff\\xfe-bytes\\n")
+    sys.exit(0)
+if verb == "hold":
+    open(os.path.join(state_dir, "started-" + args[1]), "w").close()
+    gate = os.path.join(state_dir, "gate-" + args[1])
+    deadline = time.monotonic() + 120
+    while not os.path.exists(gate) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    print(json.dumps({"ok": True, "held": args[1]}))
+    sys.exit(0)
+print(json.dumps({"ok": True, "argv": args}))
+'''
+
+_DRIVER_SRC = '''\
+import inspect
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+ENV = dict(os.environ)
+STUB2 = os.environ["SW_TEST_STUB2"]
+STATE = Path(os.environ["SW_TEST_STUB_DIR"])
+RESULT = {
+    "prefix": bb_harness.cli_prefix(),
+    "has_observe": "observe" in inspect.signature(bb_harness.run_cli).parameters,
+}
+
+
+def _text(data):
+    return data.decode("utf-8", errors="replace")
+
+
+def _count(key):
+    path = STATE / ("count-" + key.replace(" ", "_"))
+    return path.stat().st_size if path.exists() else 0
+
+
+def _daemon():
+    from slice21 import harness as sh
+
+    class Alive:
+        def poll(self):
+            return None
+
+    root = Path(os.environ["SW_TEST_WORKDIR"])
+    return sh.Slice21Daemon(root=root, env=ENV, endpoint=str(root / "d.sock"), state_dir=root / "state",
+                            wal_dir=root / "wal", targets={}, proc=Alive(), cli="stub")
+
+
+def records():
+    calls = [(["session", "list"], {}), (["cmd", "submit", "--cmd", "echo hi"], {}), (["fail", "x"], {}),
+             (["noisy", "y"], {"merge_stderr": True}), (["noisy", "y"], {}), (["bytes", "z"], {})]
+    rows = []
+    for args, kwargs in calls:
+        r = bb_harness.run_cli(args, env=ENV, **kwargs)
+        rows.append({"args": args, "merge_stderr": bool(kwargs), "rc": r.rc, "stdout": r.stdout.hex(),
+                     "stderr": r.stderr.hex()})
+    RESULT["calls"] = rows
+
+
+def slice21_sw():
+    d = _daemon()
+    d.sw("session", "list")                       # cli_cmd 為空：走 run_cli，只能記一次
+    d.cli_cmd = [sys.executable, STUB2]           # 與 cli_prefix() 不同：繞過 run_cli
+    RESULT["bypass"] = d.sw("session", "list")
+
+
+def bb_l15_run_cli():
+    import bb_l15
+
+    r = bb_l15.run_cli(Path(sys.executable), [STUB2, "bl15", "x"], ENV)
+    RESULT["bl15"] = {"rc": r.returncode, "stdout": r.stdout}
+
+
+def shared_sequence():
+    import bb_l15
+
+    bb_harness.run_cli(["first", "a"], env=ENV)
+    d = _daemon()
+    d.cli_cmd = [sys.executable, STUB2]
+    d.sw("second", "b")
+    bb_l15.run_cli(Path(sys.executable), [STUB2, "third", "c"], ENV)
+    bb_harness.run_cli(["fourth", "d"], env=ENV)
+
+
+def polling_bb_p7():
+    import bb_p7
+
+    bb_p7.wait_state(ENV, "COM0", "READY", timeout_s=60.0)         # 3 次輪詢（ATTACHED、ATTACHED、READY）
+    if RESULT["has_observe"]:
+        bb_harness.run_cli(["session", "list"], env=ENV, observe=False)   # 明確排除
+    bb_harness.run_cli(["session", "list"], env=ENV)               # 與輪詢同形、無明確參數：必須記錄
+    bb_harness.run_cli(["fail", "after"], env=ENV)
+    RESULT["session_list_calls"] = _count("session list")
+
+
+def polling_slice21():
+    d = _daemon()
+    d.wait_state("COM0", "READY", timeout=60.0)                    # 3 次輪詢（預設路徑）
+    d.wait_command_done("c-1", timeout=60.0)                       # 2 次輪詢
+    d.cli_cmd = [sys.executable, STUB2]
+    d.wait_state("COM0", "READY", timeout=60.0)                    # 2 次輪詢（繞過 run_cli 的路徑）
+    d.sw("cmd", "submit", "--cmd", "x")                            # 繞過路徑的一般呼叫：記錄
+    d.cli_cmd = []
+    d.sw("session", "list")                                        # 與輪詢同形、無明確參數：記錄
+    RESULT["session_list_calls"] = _count("session list")
+    RESULT["cmd_status_calls"] = _count("cmd status")
+
+
+def many_threads():
+    errors = []
+
+    def worker(tid):
+        try:
+            for i in range(6):
+                bb_harness.run_cli(["ping", f"t{tid}-{i}"], env=ENV)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+
+def start_order():
+    started = STATE / "started-A"
+    holder = threading.Thread(target=lambda: bb_harness.run_cli(["hold", "A"], env=ENV))
+    holder.start()
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():          # 等替身發出「A 已開始」的明確事件
+            assert time.monotonic() < deadline, "A 未開始"
+            time.sleep(0.005)
+        bb_harness.run_cli(["ping", "B"], env=ENV)     # B 在 A 之後開始，卻先完成
+    finally:
+        (STATE / "gate-A").write_text("go", encoding="utf-8")
+        holder.join()
+
+
+SCENARIOS = {f.__name__: f for f in (records, slice21_sw, bb_l15_run_cli, shared_sequence, polling_bb_p7,
+                                     polling_slice21, many_threads, start_order)}
+
+if __name__ == "__main__":
+    SCENARIOS[sys.argv[1]]()
+    print(json.dumps(RESULT))
+'''
+
+_POLL_SCRIPT = {
+    "session list": [
+        {"sessions": [{"com": "COM0", "state": "ATTACHED"}]},
+        {"sessions": [{"com": "COM0", "state": "ATTACHED"}]},
+        {"sessions": [{"com": "COM0", "state": "READY"}]},
+        {"sessions": [{"com": "COM0", "state": "ATTACHED"}]},
+        {"sessions": [{"com": "COM0", "state": "READY"}]},
+    ],
+    "cmd status": [{"command": {}}, {"command": {"done_at": 1}}],
+}
+
+
+class _Run:
+    def __init__(self, result: dict[str, Any], log: Path, logdir: Path, workdir: Path, stub2: Path, stdout: str):
+        self.result = result
+        self.log = log
+        self.logdir = logdir
+        self.workdir = workdir
+        self.stub2 = stub2
+        self.stdout = stdout
+
+
+def _run_driver(root: Path, scenario: str, *, log: bool, script: dict[str, Any] | None = None) -> _Run:
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    stub = bin_dir / "stub-cli.py"
+    stub2 = bin_dir / "stub-cli-other.py"
+    driver = bin_dir / "driver.py"
+    stub.write_text(_STUB_SRC, encoding="utf-8")
+    stub2.write_text(_STUB_SRC, encoding="utf-8")
+    driver.write_text(_DRIVER_SRC, encoding="utf-8")
+    state = root / "stub-state"
+    logdir = root / "logdir"
+    workdir = root / "work"
+    for directory in (state, logdir, workdir):
+        directory.mkdir()
+    env = _clean_env(
+        SERIALWRAP_CLI_EXE=str(stub), SW_TEST_REPO=str(REPO_ROOT), SW_TEST_STUB2=str(stub2),
+        SW_TEST_STUB_DIR=str(state), SW_TEST_WORKDIR=str(workdir),
+    )
+    if script is not None:
+        script_path = root / "script.json"
+        script_path.write_text(json.dumps(script), encoding="utf-8")
+        env["SW_TEST_STUB_SCRIPT"] = str(script_path)
+    log_path = logdir / "cli-observations.ndjson"
+    if log:
+        env[CLI_LOG_ENV] = str(log_path)
+    result = subprocess.run([sys.executable, str(driver), scenario], cwd=str(workdir), env=env,
+                            capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 0, f"driver {scenario} 失敗：\n{result.stdout}\n{result.stderr}"
+    return _Run(json.loads(result.stdout.splitlines()[-1]), log_path, logdir, workdir, stub2, result.stdout)
+
+
+def _rows(log: Path) -> list[dict[str, Any]]:
+    """讀 cli-observations.ndjson，並核對 stage3-cli-observations.v1 的逐行格式。"""
+    assert log.is_file(), f"設了 {CLI_LOG_ENV} 卻沒有產生 CLI 觀測檔"
+    raw = log.read_bytes()
+    assert raw.endswith(b"\n"), "檔尾必須是 LF"
+    lines = raw.decode("utf-8").split("\n")[:-1]
+    rows = []
+    for index, line in enumerate(lines):
+        row = json.loads(line)
+        assert isinstance(row, dict) and set(row) == {"call_index", "argv", "rc", "stdout"}, line
+        assert list(row) == sorted(row), "以 sort_keys 寫出（設計 §4.4）"
+        assert row["call_index"] == index and not isinstance(row["call_index"], bool), \
+            f"call_index 必須等於行號減 1：第 {index + 1} 行為 {row['call_index']!r}"
+        assert isinstance(row["argv"], list) and row["argv"] and all(isinstance(t, str) for t in row["argv"])
+        assert isinstance(row["rc"], int) and not isinstance(row["rc"], bool)
+        assert isinstance(row["stdout"], str)
+        rows.append(row)
+    return rows
+
+
+def test_cli_observation_capture_records_each_call(tmp_path: Path):
+    """設 env 後每次 ``run_cli`` 一行；未設 env 不建檔且回傳值與設 env 時相同。"""
+    plain = _run_driver(tmp_path / "plain", "records", log=False)
+    assert list(plain.logdir.iterdir()) == [] and list(plain.workdir.iterdir()) == [], "未設 env 不得建任何檔"
+    observed = _run_driver(tmp_path / "observed", "records", log=True)
+    assert observed.result["calls"] == plain.result["calls"], "設 env 不得改變 run_cli 的回傳值"
+
+    rows = _rows(observed.log)
+    calls = observed.result["calls"]
+    assert len(rows) == len(calls) == 6
+    prefix = observed.result["prefix"]
+    for row, call in zip(rows, calls):
+        assert row["argv"] == [*prefix, *call["args"]]
+        assert row["rc"] == call["rc"]
+    assert [row["rc"] for row in rows] == [0, 0, 3, 0, 0, 0]
+    # stdout 原樣記錄：merge_stderr 的呼叫含 stderr，否則不含；非 UTF-8 的輸出仍是字串且整檔可解碼。
+    for index in (0, 1, 2):
+        assert rows[index]["stdout"] == bytes.fromhex(calls[index]["stdout"]).decode("utf-8")
+    assert rows[3]["stdout"] == "out-line\nerr-line\n"
+    assert rows[4]["stdout"] == "out-line\n"
+    assert isinstance(rows[5]["stdout"], str) and rows[5]["stdout"].endswith("-bytes\n")
+
+
+@pytest.mark.parametrize("scenario", [
+    "slice21-sw-bypass", "bb-l15-run-cli", "shared-sequence-across-paths",
+    "polling-bb-p7-wait-state", "polling-slice21-waits",
+])
+def test_cli_observation_capture_covers_bypass_paths(tmp_path: Path, scenario: str):
+    """繞過 ``bb_harness.run_cli`` 的呼叫路徑也要寫；輪詢只由 helper 的明確參數排除，不依呼叫內容猜測。"""
+    if scenario == "slice21-sw-bypass":
+        run = _run_driver(tmp_path, "slice21_sw", log=True)
+        rows = _rows(run.log)
+        assert len(rows) == 2, f"預設路徑記一次、繞過路徑記一次，實際 {len(rows)} 行"
+        endpoint = str(run.workdir / "d.sock")
+        assert rows[0]["argv"] == [*run.result["prefix"], "--socket", endpoint, "session", "list"]
+        assert rows[1]["argv"] == [sys.executable, str(run.stub2), "--socket", endpoint, "session", "list"]
+        assert rows[1]["rc"] == 0
+        assert json.loads(rows[1]["stdout"]) == {"ok": True, "argv": ["session", "list"]}
+        assert run.result["bypass"]["_rc"] == 0
+    elif scenario == "bb-l15-run-cli":
+        run = _run_driver(tmp_path, "bb_l15_run_cli", log=True)
+        rows = _rows(run.log)
+        assert len(rows) == 1
+        assert rows[0]["argv"] == [sys.executable, str(run.stub2), "bl15", "x"]
+        assert rows[0]["rc"] == run.result["bl15"]["rc"] == 0
+        assert rows[0]["stdout"] == run.result["bl15"]["stdout"]
+    elif scenario == "shared-sequence-across-paths":
+        run = _run_driver(tmp_path, "shared_sequence", log=True)
+        rows = _rows(run.log)        # call_index 連號由 _rows 核對：三條路徑共用同一個編號
+        assert [row["argv"][-2:] for row in rows] == [["first", "a"], ["second", "b"], ["third", "c"], ["fourth", "d"]]
+    elif scenario == "polling-bb-p7-wait-state":
+        run = _run_driver(tmp_path, "polling_bb_p7", log=True, script=_POLL_SCRIPT)
+        assert run.result["has_observe"], "bb_harness.run_cli 沒有明確的 observe 參數（輪詢排除只能由明確參數決定）"
+        assert run.result["session_list_calls"] == 5, "輪詢 3 次＋明確排除 1 次＋直接 1 次都必須真的呼叫 CLI"
+        rows = _rows(run.log)
+        assert [row["argv"][len(run.result["prefix"]):] for row in rows] == [["session", "list"], ["fail", "after"]], \
+            "輪詢與 observe=False 的呼叫不得記錄、也不得佔用 call_index；與輪詢同形但無明確參數的呼叫必須記錄"
+    else:
+        assert scenario == "polling-slice21-waits"
+        run = _run_driver(tmp_path, "polling_slice21", log=True, script=_POLL_SCRIPT)
+        assert run.result["session_list_calls"] == 6 and run.result["cmd_status_calls"] == 2
+        rows = _rows(run.log)
+        assert [row["argv"][-2:] for row in rows] == [["--cmd", "x"], ["session", "list"]], \
+            "預設與繞過兩條路徑上的輪詢都不得記錄；一般呼叫與同形直接呼叫必須記錄"
+
+
+@pytest.mark.parametrize("scenario", ["concurrent-threads", "start-order"])
+def test_cli_observation_capture_is_append_safe(tmp_path: Path, scenario: str):
+    """多執行緒同時呼叫：每行都是完整 JSON、``call_index`` 不重複不跳號，且依「開始順序」編號。"""
+    if scenario == "concurrent-threads":
+        run = _run_driver(tmp_path, "many_threads", log=True)
+        rows = _rows(run.log)    # 每行完整 JSON、call_index == 行號減 1
+        assert len(rows) == 48
+        assert sorted(row["argv"][-1] for row in rows) == sorted(f"t{t}-{i}" for t in range(8) for i in range(6))
+        assert all(row["argv"][-2] == "ping" and row["rc"] == 0 for row in rows)
+    else:
+        run = _run_driver(tmp_path, "start_order", log=True)
+        rows = _rows(run.log)
+        assert [row["argv"][-2:] for row in rows] == [["hold", "A"], ["ping", "B"]], \
+            "先開始的 A（後完成）必須是 call_index 0；call_index 依開始順序，不是完成順序"
