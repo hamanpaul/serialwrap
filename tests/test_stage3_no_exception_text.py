@@ -94,7 +94,9 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  V14  test_tool_tree_member_names_are_withheld                V15 test_case_coverage_identifier_tokens_are_withheld
  R1/R8 test_sentinel_never_reaches_notes[…]（總檢查，所有例外型 sink × P1～P4）、test_sentinel_never_reaches_violations（V 列）
  R2/R3 test_safe_text_*（單元）、test_exploding_exception_objects_do_not_change_the_outcome
- R9    test_products_never_interpolate_bound_exception_variables
+ R9    test_products_never_interpolate_bound_exception_variables（f-string）、test_products_never_read_exception_text_outside_raise
+       （str()／repr()／`%`／.format()／.args／.detail）及兩支守門自測 test_ast_guard_detects_the_historical_leak_shapes、
+       test_exception_text_guard_detects_non_fstring_leak_shapes
  R6    既有 tests/test_stage3_ab_manifest*.py、tests/test_stage3_suites*.py 的其餘斷言（前綴、固定模板不變）
 """
 from __future__ import annotations
