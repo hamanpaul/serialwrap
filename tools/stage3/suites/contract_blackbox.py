@@ -49,8 +49,9 @@ REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
 # U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed；內容偏離由 T3
 # ``verify_frozen`` 逐項重驗（只驗已宣告項）。清單＝選定案 pytest session 內 import、依路徑載入或以子行程
-# 執行的 repo 內 Python 測試碼（``tests/test_stage3_blackbox_frozen_deps.py`` 以靜態閉包核對）；
-# 產品碼（``sw_core``、``serialwrap.py``、``serialwrapd.py``）與 bundle 建置腳本不在此列（SPEC-GAP）。
+# 執行的 repo 內測試工具碼，含 fixture 以子行程執行的 shell 腳本及其遞移呼叫的 repo 內工具（編排者裁定，不豁免；
+# ``tests/test_stage3_blackbox_frozen_deps.py`` 以靜態閉包核對）。產品碼（``sw_core``、``serialwrap``、
+# ``serialwrap.py``、``serialwrapd.py``）不在此列，由 A/B manifest 的 artifact 身分處理。
 FROZEN_TEST_TREES = (
     "tests/contract_blackbox",
     "tools/stage3",                 # resource_report_plugin 載入 candidate_context
@@ -67,6 +68,12 @@ FROZEN_TEST_FILES = (
     "scripts/rust/event_latency_measure.py",   # p7-latency-noise 依路徑載入
     "scripts/rust/p7_ab_report.py",            # p7-invariants-evidence-insufficient 以子行程執行
     "scripts/rust/probe_daemon_version.py",    # bb_l15 → prepare_v051_ci_thin_bundles 執行
+    # s24-upd-rollback-cross-stage 的 fixture 直接執行；s24-upd-guards 經 bb_l15 → prepare_v051_ci_thin_bundles 執行。
+    "scripts/rust/mkbundle.sh",
+    # 以下三支由 mkbundle.sh 以 python3 執行（--release-bundle／--with-com0com 分支；靜態閉包不評估旗標，一併凍結）。
+    "scripts/rust/check_test_hook_markers.py",
+    "scripts/rust/extract_com0com.py",
+    "scripts/rust/com0com_digest.py",
 )
 
 _SUITE = "contract-blackbox"
