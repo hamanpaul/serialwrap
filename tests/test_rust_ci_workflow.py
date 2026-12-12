@@ -450,6 +450,9 @@ def _assert_tests_pytest_split(doc: dict[str, Any]) -> None:
     # 3. re2：pytest 從頭到尾不裝，pytest-re2 在 pytest 前安裝。
     for step in base_steps:
         text = _step_text_without_name(step)
+        if "regen_lock.py --check --base" in text:
+            # L1 鎖步驟的 --allow-removal 清單是逐名核准的 nodeid，日後可能含 redos／re2 字樣：只掃命令本體與其餘欄位。
+            text = text.split("--allow-removal")[0]
         assert not any(marker in text for marker in RE2_MARKERS), (
             f"pytest（無 re2）不得出現 re2／redos：{step.get('name', step.get('uses'))!r}"
         )
@@ -483,6 +486,17 @@ def _assert_tests_pytest_split(doc: dict[str, Any]) -> None:
         )
     assert any("tools.stage3.evidence_index" in str(step.get("run", "")) for step in base_steps), (
         "Stage 3 證據索引逐提交檢查必須留在 pytest job"
+    )
+
+    # pytest 只允許這七步（依原順序）：checkout、setup-python、證據索引、測試相依、全套 pytest、L1 鎖、Stage 3 分母鎖；
+    # 不得夾帶會改變測試環境或選集的額外步驟（與 pytest-re2 對稱）。
+    base_checkout = next(s for s in base_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    base_setup = next(s for s in base_steps if str(s.get("uses", "")).startswith("actions/setup-python@"))
+    base_evidence = next(s for s in base_steps if "tools.stage3.evidence_index" in str(s.get("run", "")))
+    base_l1 = next(s for s in base_steps if "regen_lock.py --check --base" in str(s.get("run", "")))
+    base_denominator = next(s for s in base_steps if "tools.stage3.required_cases --check" in str(s.get("run", "")))
+    assert base_steps == [base_checkout, base_setup, base_evidence, base_deps, base_pytest, base_l1, base_denominator], (
+        "pytest 的步驟必須恰為：checkout、setup-python、證據索引、測試相依、全套 pytest、L1 鎖、Stage 3 分母鎖"
     )
 
     # pytest-re2 只允許這五步（依序）：checkout、setup-python、測試相依、安裝 google-re2、全套 pytest；
@@ -653,6 +667,31 @@ def _mutate_re2_extra_step_before_pytest(doc):
     steps.insert(_full_pytest_steps(doc["jobs"]["pytest-re2"])[0], {"name": "清掉測試", "run": "rm -rf tests/contract_blackbox"})
 
 
+def _mutate_pytest_extra_step_before_pytest(doc):
+    steps = doc["jobs"]["pytest"]["steps"]
+    steps.insert(_full_pytest_steps(doc["jobs"]["pytest"])[0], {"name": "清掉測試", "run": "rm -rf tests/contract_blackbox"})
+
+
+def _mutate_pytest_extra_step_at_end(doc):
+    doc["jobs"]["pytest"]["steps"].append({"name": "多餘步驟", "run": "echo done"})
+
+
+def _mutate_pytest_steps_reordered(doc):
+    steps = doc["jobs"]["pytest"]["steps"]
+    steps.insert(2, steps.pop(3))  # 測試相依搬到證據索引之前
+
+
+def _mutate_re2_in_both_dependency_installs(doc):
+    for name in ("pytest", "pytest-re2"):
+        next(s for s in doc["jobs"][name]["steps"] if "pip install" in str(s.get("run", "")))["run"] += " google-re2"
+
+
+def _mutate_re2_install_hidden_in_lock_command(doc):
+    step = _guard_step(doc, "regen_lock.py --check --base")
+    step["run"] = step["run"].replace(
+        "python3 tests/acceptance/regen_lock.py --check", "python3 -m pip install google-re2 && python3 tests/acceptance/regen_lock.py --check", 1)
+
+
 def _mutate_job_continue_on_error(doc):
     doc["jobs"]["pytest-re2"]["continue-on-error"] = True
 
@@ -697,6 +736,11 @@ TESTS_SPLIT_MUTATIONS = [
     _mutate_lock_moved_to_re2_job,
     _mutate_lock_duplicated_in_re2_job,
     _mutate_evidence_index_duplicated_in_re2_job,
+    _mutate_pytest_extra_step_before_pytest,
+    _mutate_pytest_extra_step_at_end,
+    _mutate_pytest_steps_reordered,
+    _mutate_re2_in_both_dependency_installs,
+    _mutate_re2_install_hidden_in_lock_command,
     _mutate_re2_job_env_changes_selection,
     _mutate_re2_job_timeout_differs,
     _mutate_re2_deps_step_conditional,
@@ -720,10 +764,20 @@ def test_tests_workflow_split_invariants_reject_mutation(mutation):
         _assert_tests_pytest_split(mutated)
 
 
+def test_tests_workflow_split_invariants_ignore_re2_words_in_allow_removal_list():
+    """反向對照：L1 鎖 `--allow-removal` 的逐名核准清單日後可能含 redos／re2 的 nodeid，不得誤判成 pytest 安裝了 re2。"""
+    doc = _load_yaml(TESTS_YML)
+    step = _guard_step(doc, "regen_lock.py --check --base")
+    step["run"] += "\n'p7_gate:x:linux:crates/sw-proto/tests/redos.rs::re2_linear_engine'\n"
+    _assert_tests_pytest_split(doc)
+
+
 def test_no_continue_on_error():
     """驗證 rust.yml 中任何 job 或 step 皆未設定 continue-on-error: true；
     tests.yml 的 pytest／pytest-re2 兩個平行 job 同樣不得以 continue-on-error 放行（逐項不變式見 `_assert_tests_pytest_split`）。"""
     tests_doc = _load_yaml(TESTS_YML)
+    # 凍結鎖登記的 nodeid 不得變弱：原本在此斷言的「兩遍＋鎖檢查 !cancelled()」改由結構不變式一併檢查。
+    _assert_tests_pytest_split(tests_doc)
     for job_name in ("pytest", "pytest-re2"):
         job = tests_doc["jobs"][job_name]
         assert "continue-on-error" not in job, f"tests.yml 的 {job_name} job 不得設定 continue-on-error"
