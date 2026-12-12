@@ -159,8 +159,23 @@ def _scope_nodes(tree: ast.AST, names: Iterable[str]) -> set[int]:
     return nodes
 
 
+# 以多個參數組路徑的呼叫：``os.path.join(a, "x", "y")``、``base.joinpath("x", "y")``、``Path(a, "x", "y")``。
+_JOIN_CALLS = frozenset({"join", "joinpath", "Path", "PurePath", "PurePosixPath", "PureWindowsPath"})
+
+
+def _join_chain(node: ast.Call) -> list[str]:
+    func = node.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    if name not in _JOIN_CALLS:
+        return []
+    chain = _string_chain(func.value) if name == "joinpath" and isinstance(func, ast.Attribute) else []
+    for arg in node.args:
+        chain += _string_chain(arg)
+    return chain
+
+
 def _path_literals(tree: ast.AST, skip: set[int] = frozenset()) -> set[str]:
-    """以路徑鏈或含 ``/`` 的字串常數表示的候選相對路徑（不限副檔名；是否為腳本由解析後的檔案判定）。"""
+    """以路徑鏈、多參數 join 或含 ``/`` 的字串常數表示的候選相對路徑（不限副檔名；是否為腳本由解析後的檔案判定）。"""
     found: set[str] = set()
     for node in ast.walk(tree):
         if id(node) in skip:
@@ -168,6 +183,8 @@ def _path_literals(tree: ast.AST, skip: set[int] = frozenset()) -> set[str]:
         chain: list[str] = []
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             chain = _string_chain(node)
+        elif isinstance(node, ast.Call):
+            chain = _join_chain(node)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "/" in node.value:
             chain = [node.value]
         candidate = "/".join(part.strip("/") for part in chain if part.strip("/"))
@@ -213,6 +230,12 @@ _SHELL_VAR_PATH = re.compile(
     r"(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\((?:[^()]|\([^()]*\))*\))/([A-Za-z0-9_.+@-][A-Za-z0-9_.+@/-]*)"
 )
 _SHELL_SOURCE = re.compile(r"(?m)^\s*(?:source|\.)\s+[\"']?([A-Za-z0-9_.+@-][A-Za-z0-9_.+@/-]*)")
+# 裸相對路徑的執行：直譯器（可帶旗標）之後，或命令位置（行首、``;``／``&``／``|`` 之後、``$(`` 之內）。
+_SHELL_REL_TOKEN = r"[\"']?(\.{0,2}/?[A-Za-z0-9_.+@-]+(?:/[A-Za-z0-9_.+@-]+)+)"
+_SHELL_INTERPRETER = re.compile(
+    r"(?<![\w./-])(?:python3?(?:\.\d+)?|bash|sh|exec|env)\s+(?:-{1,2}[A-Za-z][\w-]*\s+)*" + _SHELL_REL_TOKEN
+)
+_SHELL_COMMAND = re.compile(r"(?m)(?:^|[;&|]|\$\()\s*" + _SHELL_REL_TOKEN)
 # shell 內嵌 Python（``python3 - <<PY``、``-c '…'``）的 import。
 _SHELL_PY_IMPORT = re.compile(r"\b(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([A-Za-z_][\w.]*))")
 
@@ -241,7 +264,12 @@ def _python_edges(owner: Path, rel: str, root: Path, hash_only: Mapping[str, tup
 def _shell_edges(owner: Path, root: Path) -> set[str]:
     text = owner.read_text(encoding="utf-8", errors="replace")
     edges: set[str] = set()
-    candidates = {*_SHELL_VAR_PATH.findall(text), *_SHELL_SOURCE.findall(text)}
+    candidates = {
+        *_SHELL_VAR_PATH.findall(text),
+        *_SHELL_SOURCE.findall(text),
+        *_SHELL_INTERPRETER.findall(text),
+        *_SHELL_COMMAND.findall(text),
+    }
     for candidate in candidates:
         target = _resolve_path(candidate.rstrip("/"), owner, root)
         if target is not None and _script_kind(root / target) is not None:
