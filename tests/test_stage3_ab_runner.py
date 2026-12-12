@@ -1130,9 +1130,13 @@ def _patch_out_dir_stat(monkeypatch, output: Path, *, mode: int):
     def lstat(path):
         result = original(path)
         if Path(path) == output:
+            # 產品比對 secured.st_uid == os.geteuid()；擁有者要取「產品此刻看到的 euid」才一致：
+            # 套了 _posix_os_proxy() 時為 1000，沒套時為真實 euid（CI runner 不是 1000）。
+            # 沒有 geteuid 的平台（Windows）不走該比對，退回原常數。
+            geteuid = getattr(ab_runner.os, "geteuid", None)
             return SimpleNamespace(
                 st_mode=stat.S_IFDIR | mode,
-                st_uid=1000,
+                st_uid=geteuid() if geteuid is not None else 1000,
                 st_dev=result.st_dev,
                 st_ino=result.st_ino,
             )
