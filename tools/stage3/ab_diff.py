@@ -2166,8 +2166,61 @@ def safety_tokens(report_dir: Path, label: str) -> list[str]:
     return tokens
 
 
+def collect_side_findings(
+    report_dir: Path,
+    *,
+    side: str,
+    required_case_ids: set[str],
+    round: int | None = None,
+    report_ref: str | None = None,
+) -> dict[str, list]:
+    """不依賴另一側報告，依 T7 規則收集本側已核實的 FAIL 與安全違規。
+
+    ``round`` 與 ``report_ref`` 必須同時提供或同時省略。提供時只在 FAIL
+    來源記錄上加上輪次與相對於 A/B 輸出根目錄的報告路徑；差分器既有輸出
+    與判定語意不受影響。
+    """
+    if not isinstance(side, str) or side not in {"a", "b"}:
+        raise _harness("side 必須是小寫 a 或 b")
+    if (not isinstance(required_case_ids, set) or not required_case_ids
+            or any(not isinstance(case_id, str) or not case_id for case_id in required_case_ids)):
+        raise _harness("required_case_ids 必須為非空字串集合")
+    if (round is None) != (report_ref is None):
+        raise _harness("round 與 report_ref 必須同時提供或同時省略")
+    if round is not None:
+        if isinstance(round, bool) or not isinstance(round, int) or round <= 0:
+            raise _harness("round 必須是正整數")
+        if (not isinstance(report_ref, str) or not report_ref or "\\" in report_ref):
+            raise _harness("report_ref 必須是相對 POSIX 路徑")
+        parsed_ref = PurePosixPath(report_ref)
+        if (parsed_ref.is_absolute() or parsed_ref.as_posix() != report_ref
+                or any(part in {"", ".", ".."} for part in parsed_ref.parts)):
+            raise _harness("report_ref 必須是安全的相對 POSIX 路徑")
+
+    try:
+        root = Path(report_dir).resolve()
+        runs = _load_side(root)
+        sides: dict[str, Mapping[str, Sequence[_Run]]] = {"a": {}, "b": {}}
+        sides[side] = runs
+        baseline, product, unverified, safety = _collect_failures_and_safety(sides, required_case_ids)
+        failures = baseline if side == "a" else product
+        if round is not None:
+            failures = [{**row, "round": round, "report_ref": report_ref} for row in failures]
+            unverified = [{**row, "round": round, "report_ref": report_ref} for row in unverified]
+        return {
+            "failures": failures,
+            "unverified_failures": unverified,
+            "safety_violations": safety,
+        }
+    except HarnessError:
+        raise
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
+        raise _harness(f"無法收集單側 A/B 證據：{type(exc).__name__}: {exc}") from exc
+
+
 __all__ = [
     "DIFF_SCHEMA",
+    "collect_side_findings",
     "diff_l15",
     "load_case_runs",
     "load_rules",
