@@ -16200,6 +16200,12 @@ def test_r17_a09_proof_is_observed_at_its_own_store_instruction(tmp_path, monkey
         ("last-line", _r17_cell_keys(record, target, "secured.st_uid == os.geteuid() and stat.S_IMODE(secured.st_mode) == 0o700")),
     ]
     for label, keys in before_proof:
+        if label == "last-line" and os.name != "posix":
+            # 非 POSIX：證明敘述的 `(os.name != "posix" or (...))` 在 os.name 那一行就短路，
+            # st_uid／euid 那一行不會執行、逐行記錄裡沒有這一格。不略過（core_portable 不得有平台 skip），
+            # 改斷言該格確實不存在；allocated／secured／statement 三格在兩個平台都恰有 1 個鍵。
+            assert keys == [], (label, keys)
+            continue
         assert len(keys) == 1, (label, keys)
         violations, seen = _r17_inject_all_pass(tmp_path, monkeypatch, record, keys[0], label)
         assert violations == [], (label, violations)
