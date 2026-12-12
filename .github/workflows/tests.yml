@@ -39,19 +39,16 @@ jobs:
       - name: 執行測試套件（預設安裝，無 re2 → fail-closed 拒絕 ReDoS 類）
         # 覆蓋 #91 預設安裝路徑（無 google-re2）：matcher 走標準 re、schema 對指數＋多項式
         # fail-closed 拒絕；re2 專屬測試以 importorskip 自動跳過。
-        # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
-      - name: 安裝 google-re2（[redos] 可選依賴）
-        # 第一遍紅時仍安裝 re2 並跑第二遍與鎖檢查（PR #278：十輪內第二遍只執行 4 次、鎖檢查 0 次，一輪只露一層）。
-        # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
-        if: ${{ !cancelled() }}
-        run: python3 -m pip install --disable-pip-version-check google-re2
-      - name: 執行測試套件（含 re2 線性引擎）
-        if: ${{ !cancelled() }}
-        # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
+        # 有 re2 的另一遍在平行的 pytest-re2 job（pytest 命令列須與該 job 逐字相同；本 job 從頭到尾不安裝 google-re2）。
+        # 拆成兩個平行 job 的原因：GitHub hosted job 上限 6 小時，兩遍串在同一 job 已實際超時被中止
+        # （擁有者 2026-12-12 裁決）。兩個 job 互不阻擋（無 needs），因此 PR #278 要求的
+        # 「第一遍紅時第二遍仍要跑」自然成立：本步驟紅時 pytest-re2 照跑，下方鎖檢查仍以 `!cancelled()` 執行。
         # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
         run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
       - name: L1 必要集合鎖只增檢查（對 PR base，P2-T13 R5-F3）
+        # PR #278：十輪內鎖檢查 0 次執行，一輪只露一層；測試步驟紅時仍須執行本步驟。
+        # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
+        # 鎖檢查只放在本 job（無 re2），不在 pytest-re2 重複（擁有者 2026-12-12 裁決）。
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         # 基準 rev 的鎖檔中既有的 (set, platform, nodeid) 三元組消失或 selector 改變即失敗；移除須 --allow-removal set_id:platform:nodeid（逐筆）並於 PR 說明。
         # 核准粒度為三元組（收緊，2026-10-23；sol d82d146）：同名 nodeid 於其他集合／平台的核准不相通。
@@ -706,6 +703,34 @@ jobs:
       - name: Stage 3 逐出口案例分母鎖只增檢查（對 PR base）
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: python3 -m tools.stage3.required_cases --check --base "${{ github.event.pull_request.base.sha }}"
+
+  pytest-re2:
+    # 有 google-re2 的整套 pytest（#91 re2 線性引擎路徑），與 pytest job 平行執行、互不等待（不得有 needs）。
+    # 原本與 pytest 串在同一 job 跑兩遍；GitHub hosted job 上限 6 小時，兩遍已實際超時被中止，
+    # 故拆成兩個平行 job（擁有者 2026-12-12 裁決）。覆蓋不變：本 job 與 pytest 的 pytest 命令列逐字相同，只差有無 re2。
+    # 兩個 job 互不阻擋，PR #278 要求的「第一遍紅時第二遍仍要跑」因而自然成立（不是 continue-on-error）。
+    # 證據索引檢查與兩個鎖檢查只放在 pytest job，不在此重複。
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          # 釘 CPython 3.12.3：Stage 1A argparse 相容層的方言基準（arch §7.2、plan §0.7）。
+          python-version: "3.12.3"
+      - name: 安裝測試相依（預設安裝，不含 [redos] extra）
+        # 與 pytest job 的測試相依逐字相同（pyserial、jsonschema 的理由見該 job）；google-re2 於下一步另裝。
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+      - name: 安裝 google-re2（[redos] 可選依賴）
+        run: python3 -m pip install --disable-pip-version-check google-re2
+      - name: 執行測試套件（含 re2 線性引擎）
+        # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
+        # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
   bridge-tools:
     if: github.event.action != 'labeled'

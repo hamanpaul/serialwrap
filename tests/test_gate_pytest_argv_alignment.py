@@ -24,12 +24,18 @@ def _deselected(argv: list[str]) -> list[str]:
 def test_three_stage2_gates_and_preflight_match_ci_deselects():
     """N3／OD-115：pytest_full 與 preflight 精確排除 CI 不承擔的 Python 節點。"""
     workflows = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8"))
-    ci_steps = workflows["jobs"]["pytest"]["steps"]
-    ci_commands = [
-        shlex.split(step["run"])
-        for step in ci_steps
-        if isinstance(step, dict) and "python3 -m pytest -q tests/" in step.get("run", "")
-    ]
+    # 無 re2（pytest）與有 re2（pytest-re2）已拆成兩個平行 job（擁有者 2026-12-12 裁決）：各恰一條全套命令、逐字相同。
+    ci_runs = {}
+    for job_name in ("pytest", "pytest-re2"):
+        runs = [
+            step["run"]
+            for step in workflows["jobs"][job_name]["steps"]
+            if isinstance(step, dict) and "python3 -m pytest -q tests/" in step.get("run", "")
+        ]
+        assert len(runs) == 1, f"{job_name} 必須恰有一條全套 pytest 命令：{runs}"
+        ci_runs[job_name] = runs[0]
+    assert ci_runs["pytest"] == ci_runs["pytest-re2"], "兩個 CI job 的 pytest 命令列必須逐字相同"
+    ci_commands = [shlex.split(run) for run in ci_runs.values()]
     assert len(ci_commands) == 2
     assert all(_deselected(argv) == DESELECT for argv in ci_commands)
 
