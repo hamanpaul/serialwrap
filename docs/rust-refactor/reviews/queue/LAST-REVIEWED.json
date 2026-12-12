@@ -59,6 +59,6 @@
   "fix/v051-rc2-attach-timeout": "348e5be",
   "fix/v051-rc2-console-input": "3636849",
   "feature/v051-rc2": "0f24050",
-  "feature/stage3-t5b-contract-blackbox": "98c11bb",
+  "feature/stage3-t5b-contract-blackbox": "1632ff9",
   "feature/stage3-no-exception-text": "8956d42"
 }
