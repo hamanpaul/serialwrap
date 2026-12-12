@@ -73,6 +73,11 @@ BLACKBOX_TOOL_FILES = (
     "scripts/rust/event_latency_measure.py",
     "scripts/rust/p7_ab_report.py",
     "scripts/rust/probe_daemon_version.py",
+    # 第 3 輪（審查 STAGE3-81fd77b-2 未修項）：選定案 fixture 以子行程執行的 bundle 建置腳本及其呼叫的 repo 內工具。
+    "scripts/rust/mkbundle.sh",
+    "scripts/rust/check_test_hook_markers.py",
+    "scripts/rust/extract_com0com.py",
+    "scripts/rust/com0com_digest.py",
 )
 
 PASS_STDOUT = '{"ok":true,"state":"READY"}'
