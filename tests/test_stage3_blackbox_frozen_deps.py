@@ -387,6 +387,57 @@ def test_closure_scanner_detects_new_unfrozen_subprocess_scripts(tmp_path):
     assert "scripts/rust/hashed_only.sh" in _runtime_closure(root, [start], {})
 
 
+_CONFTEST_HEAD = (
+    "import os, subprocess, sys\n"
+    "from pathlib import Path\n"
+    "ROOT = Path(__file__).resolve().parents[2]\n"
+)
+_OUTER_SHELL = (
+    "import subprocess\n"
+    "from pathlib import Path\n"
+    "ROOT = Path(__file__).resolve().parents[2]\n"
+    "def fixture():\n"
+    "    subprocess.run(['bash', str(ROOT / 'scripts' / 'rust' / 'outer.sh')], check=True)\n"
+)
+
+
+@pytest.mark.parametrize(("start_text", "outer_text", "target"), [
+    pytest.param(
+        _CONFTEST_HEAD + "def f():\n    subprocess.run(['bash', os.path.join(ROOT, 'scripts', 'rust', 'joined.sh')])\n",
+        None, "scripts/rust/joined.sh", id="os-path-join",
+    ),
+    pytest.param(
+        _CONFTEST_HEAD + "def f():\n    subprocess.run(['bash', str(ROOT.joinpath('scripts', 'rust', 'joinpath.sh'))])\n",
+        None, "scripts/rust/joinpath.sh", id="joinpath-multi-arg",
+    ),
+    pytest.param(
+        _CONFTEST_HEAD + "def f():\n    subprocess.run([sys.executable, str(Path(ROOT, 'scripts', 'rust', 'multi.py'))])\n",
+        None, "scripts/rust/multi.py", id="path-multi-arg",
+    ),
+    pytest.param(
+        _OUTER_SHELL,
+        '#!/usr/bin/env bash\ncd "$REPO_ROOT" && python3 -I -B scripts/rust/rel_tool.py --flag\n',
+        "scripts/rust/rel_tool.py", id="shell-python-relative",
+    ),
+    pytest.param(
+        _OUTER_SHELL,
+        '#!/usr/bin/env bash\ncd "$REPO_ROOT" && scripts/rust/cmd_tool.sh --flag\n',
+        "scripts/rust/cmd_tool.sh", id="shell-command-relative",
+    ),
+])
+def test_closure_scanner_detects_alternate_path_spellings(tmp_path, start_text, outer_text, target):
+    """多參數 join／joinpath／Path 與 shell 內的裸相對路徑呼叫，同樣要被當成子行程腳本回報。"""
+    root = tmp_path / "repo"
+    start = "tests/contract_blackbox/conftest.py"
+    _write(root, start, start_text)
+    if outer_text is not None:
+        _write(root, "scripts/rust/outer.sh", outer_text)
+    _write(root, target, "exit 0\n" if target.endswith(".sh") else "import sys\nsys.exit(0)\n")
+    closure = _runtime_closure(root, [start], {})
+    expected = sorted({target, *(("scripts/rust/outer.sh",) if outer_text is not None else ())})
+    assert _uncovered(closure, (BLACKBOX_TREE,), ()) == expected
+
+
 # ---------------------------------------------------------------- 2. 未宣告 → 任何 pytest 前 INFRA
 
 
