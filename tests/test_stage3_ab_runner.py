@@ -9679,8 +9679,11 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
                 attempt_number = kwargs.get("attempt", 1)
                 flags["return_attempts"].append((point, kwargs.get("round"), kwargs.get("side"), attempt_number,
                                                  True, _scan_saved_return_from_frame(point, sys._getframe(1))))
-                flags["dependency_interrupts"].append((point, kwargs.get("round"), kwargs.get("side"),
-                                                       attempt_number))
+                # 第 24 輪 R24-01：dependency_interrupts（列冊、主時間、fallback 的上限放寬）只在返回值保存之前
+                # 寫入，與 I9 下限（interrupted and not saved）同一條件；值一保存就不補做（s3.md 第 16 輪第 1 項）。
+                if not flags["return_attempts"][-1][5]:
+                    flags["dependency_interrupts"].append((point, kwargs.get("round"), kwargs.get("side"),
+                                                           attempt_number))
             raise
         if point in {"run.output_inventory", "run.finished_at", "run.finished_at_fallback", "side.cleanup"}:
             interrupted = (not outcome[0] and isinstance(outcome[1], BaseException)
@@ -12172,7 +12175,7 @@ _HSCAN_CALLER_WINDOW = {
         "reason": "依賴包裝吞掉中斷並返回 (False, 例外, 事件列)；呼叫端解包後到保存結果、設旗標之間的行是第二個中斷的目標",
         "stop_calls": ("_call_dependency", "dependency", "guard"),
         "exit_done": False,
-        # 下一個依賴呼叫行是「補做」本身的進入行；停止行計入視窗（s3.md 第 15 輪第 3 項）：第二個中斷落在補做進入之前就是
+        # 下一個依賴呼叫行是「補做」本身的進入行；停止行計入視窗（s3.md 第 19 輪節第 3 項，依第 15 輪第 3 項）：第二個中斷落在補做進入之前就是
         # 補做被中斷，判斷器改驗 s3.md 第 15 輪第 3 項的衍生結果（見 _scan_missing_redo_violations）。
         "stop_inclusive": True,
     },
@@ -18891,7 +18894,7 @@ def test_r19_01_call_dependency_window_continues_in_the_caller(tmp_path, monkeyp
 @_settrace_only
 @pytest.mark.parametrize("first_kind", ["K", "S"])
 def test_r19_01_redo_interrupted_before_its_entry_requires_the_derived_result(tmp_path, monkeypatch, first_kind):
-    """s3.md 第 15 輪第 3 項：第一個中斷（K 或 S）打斷列冊依賴的第一次呼叫，第二個 K 落在補做
+    """s3.md 第 19 輪節第 3 項（依第 15 輪第 3 項）：第一個中斷（K 或 S）打斷列冊依賴的第一次呼叫，第二個 K 落在補做
     （attempt=2）進入之前（呼叫端 `call_inventory` 的依賴呼叫行，停止行計入視窗）：補做被中斷，判斷器不回
     `9:未補做`，改要求衍生結果成立（`run.output_inventory_incomplete` derived）。條件以實際事實判定
     （第二次注入時依賴呼叫紀錄沒有 attempt=2）。敏感度：變異 r19-03-redo-interrupt-no-derived-event。"""
@@ -20554,7 +20557,8 @@ def _r22_double_cell(tmp_path, monkeypatch, first, second, second_exc):
 @pytest.mark.parametrize("name, second", _R22_ESCAPES, ids=[row[0] for row in _R22_ESCAPES])
 def test_r22_double_interrupt_text_then_escape_allows_the_redo(tmp_path, monkeypatch, name, second, second_kind):
     """第 22 輪 R22-03：第一個 K 在 _text（外部已返回、保存前），第二個 K／S 讓 _call_dependency 返回前逸出：
-    count_dependency 記下逸出的嘗試，I9 補做下限與上限檢查讀同一份 return_attempts：呼叫 2 次，無違反。"""
+    count_dependency 記下逸出的嘗試：(a) 與 I9 下限（另有 return_redos）都讀到那一列 return_attempts，上限檢查允許補做：
+    呼叫 2 次，無違反。"""
     exception = KeyboardInterrupt("r22-2") if second_kind == "K" else SystemExit(9)
     cell = _r22_double_cell(tmp_path, monkeypatch, (_R22_TEXT_FIRST,), second, exception)
     assert cell.scan.next_step == 2, cell.scan.fired
@@ -20575,6 +20579,123 @@ def test_r22_escape_after_the_return_is_saved_keeps_limit_one():
 
     assert over(True) == [(2, 1)]
     assert over(False) == []
+
+
+class _R24Seq(_R20Seq):
+    """第 24 輪：注入行以前綴比對，每一步另帶以 frame 判定的條件（preds[i]；None 不限）。"""
+    preds = ()
+
+    def _local(self, frame, event, _arg):
+        if event != "line" or self.next_step >= len(self.steps):
+            return self._local
+        suffix, text, exception = self.steps[self.next_step]
+        pred = self.preds[self.next_step]
+        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+        if frame.f_code.co_qualname.endswith(suffix) and line.startswith(text) and (pred is None or pred(frame)):
+            self.next_step += 1
+            self.fired.append((frame.f_code.co_qualname, frame.f_lineno))
+            self.injected = True
+            self.injection_frame = frame
+            self.injection_exception = exception
+            if self.on_inject is not None:
+                self.on_inject()
+            raise exception
+        return self._local
+
+
+def _r24_point_pred(point, attempt):
+    """_call_dependency／_event_scope 的 frame 當下處理的是 point（無 round、side）的第 attempt 次。"""
+    def pred(frame):
+        local = frame.f_locals
+        return (local.get("point", local.get("phase")) == point and local.get("attempt") == attempt
+                and local.get("round") is None and local.get("side") is None)
+    return pred
+
+
+def _r24_callee_pred(point, attempt):
+    def pred(_frame):
+        context = ab_runner._EVENT_CONTEXT.get()
+        return context is not None and context[2] == point and context[3] == attempt and context[0] is None
+    return pred
+
+
+# (point, 被呼叫者內的第一注入行)：列冊與主時間（無 round、side）。
+_R24_CALLEES = {
+    "run.output_inventory": (".inventory", "required = _required_output_paths("),
+    "run.finished_at": (".finish_timestamp", 'finished["primary_value"] = _timestamp(now)'),
+}
+_R24_HANDLER_LINES = [
+    ("emit-exception", ("_call_dependency", "event = _emit_exception(")),
+    ("return-line", ("_call_dependency", "return False, exc, event")),
+]
+# 保存後的逸出點：scope 正常出口的 reset，以及 with 區塊之外的 observation 入冊。
+_R24_AFTER_SAVE = [
+    ("post-reset", ("_event_scope", "_EVENT_CONTEXT.reset(token)")),
+    ("post-obs", ("_call_dependency", "event = _emit_observation(")),
+]
+
+
+def _r24_cell(tmp_path, monkeypatch, steps, preds):
+    class Seq(_R24Seq):
+        pass
+
+    Seq.preds = tuple(preds)
+    return _r20_run(tmp_path, monkeypatch, steps, scenario="all-pass", seq_class=Seq)
+
+
+def _r24_counts(cell, point):
+    calls = [row for row in cell.flags["dependency_calls"] if tuple(row[:3]) == (point, None, None)]
+    over = [item for item in _dependency_limit_violations(cell.flags) if item[0] == point]
+    return len(calls), over
+
+
+@_settrace_only
+@pytest.mark.parametrize("second_kind", ["K", "S"])
+@pytest.mark.parametrize("handler, line", _R24_HANDLER_LINES, ids=[row[0] for row in _R24_HANDLER_LINES])
+@pytest.mark.parametrize("point", sorted(_R24_CALLEES))
+def test_r24_escape_before_the_return_is_saved_allows_the_redo(tmp_path, monkeypatch, point, handler, line,
+                                                              second_kind):
+    """第 24 輪 R24-01 正例：第一個 K 在被呼叫者內（值未保存，_call_dependency 接住），第二個 K／S 落在 handler 內讓
+    _call_dependency 返回前逸出：產品補做一次（2 次）。逸出的那一列 saved=False，所以 dependency_interrupts
+    （列冊、主時間的上限來源）與 I9 下限都讀到它；上限檢查與 `_scan_violations` 都無違反。"""
+    suffix, text = _R24_CALLEES[point]
+    second = KeyboardInterrupt("r24-2") if second_kind == "K" else SystemExit(24)
+    steps = [(suffix, text, KeyboardInterrupt("r24-1")), (*line, second)]
+    cell = _r24_cell(tmp_path, monkeypatch, steps, [_r24_callee_pred(point, 1), _r24_point_pred(point, 1)])
+    assert cell.scan.next_step == 2, cell.scan.fired
+    count, over = _r24_counts(cell, point)
+    assert count == 2, count
+    assert over == [], over
+    assert cell.found == [], cell.found
+
+
+@_settrace_only
+@pytest.mark.parametrize("kind", ["K", "S"])
+@pytest.mark.parametrize("name, line", _R24_AFTER_SAVE, ids=[row[0] for row in _R24_AFTER_SAVE])
+def test_r24_escape_after_the_return_is_saved_does_not_redo(tmp_path, monkeypatch, name, line, kind):
+    """第 24 輪 R24-01 反例：主時間的值已保存，K／S 才從 _call_dependency 逸出（scope 出口、observation 入冊）：
+    值一保存就不補做（s3.md 第 16 輪第 1 項），呼叫 1 次，上限仍為 1，無違反。逸出的那一列 saved=True，
+    不寫 dependency_interrupts。"""
+    exception = KeyboardInterrupt("r24") if kind == "K" else SystemExit(24)
+    cell = _r24_cell(tmp_path, monkeypatch, [(*line, exception)], [_r24_point_pred("run.finished_at", 1)])
+    assert cell.scan.next_step == 1, cell.scan.fired
+    count, over = _r24_counts(cell, "run.finished_at")
+    assert count == 1, count
+    assert over == [], over
+    assert cell.found == [], cell.found
+
+
+def test_r24_escape_after_the_return_is_saved_keeps_limit_one_for_the_other_points():
+    """第 24 輪 R24-01 合成反例：return_attempts 為 (1, True, True)（保存後的 K／S），沒有 dependency_interrupts，
+    呼叫 2 次 → 上限 1（列冊、主時間、fallback 各一）；保存前（(1, True, False)＋dependency_interrupts）→ 無違反。"""
+    for point in ("run.output_inventory", "run.finished_at", "run.finished_at_fallback"):
+        calls = [(point, None, None, 1), (point, None, None, 2)]
+        saved = {"dependency_calls": calls, "cleanup_call_log": [], "dependency_interrupts": [],
+                 "return_attempts": [(point, None, None, 1, True, True)]}
+        assert [(item[1], item[2]) for item in _dependency_limit_violations(saved) if item[0] == point] == [(2, 1)]
+        before = {"dependency_calls": calls, "cleanup_call_log": [], "dependency_interrupts": [(point, None, None, 1)],
+                  "return_attempts": [(point, None, None, 1, True, False)]}
+        assert [item for item in _dependency_limit_violations(before) if item[0] == point] == []
 
 
 # 第 21 輪補正（s3.md 第 21 輪節第 10 項，返回值保存窗口）：saved-return-violation 情境、A 側第 1 輪，逐類代表鍵 × K、S、G。
