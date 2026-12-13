@@ -1841,7 +1841,7 @@ def test_workflow_ci_l1_gates() -> None:
     lock_tokens = shlex.split(lock_command)
     allow_index = lock_tokens.index("--allow-removal")
     assert tuple(lock_tokens[allow_index + 1 :]) == allowed_removals
-    for name in ("pytest", "bridge-tools", "bridge-tools-windows", "pytest-windows"):
+    for name in ("pytest", "pytest-re2", "bridge-tools", "bridge-tools-windows", "pytest-windows"):
         assert "labeled" in str(jobs[name].get("if", "")), f"{name} 須排除 labeled 事件"
     com = jobs["windows-com-selfhosted"]
     assert "head.repo.full_name == github.repository" in str(com.get("if", ""))
