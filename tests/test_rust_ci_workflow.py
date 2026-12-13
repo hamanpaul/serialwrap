@@ -848,7 +848,13 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
             f"{name} 對 publish 的 needs 不得改變：{jobs[name].get('needs')!r}"
         )
 
-    # 2. if：逐字相同，必含 push／release／無有效 RC；發布鏈上的 if 都不得有狀態函式。
+    # 2. if：發布鏈上的 if 都不得有狀態函式；publish 釘成原條件 literal，兩個測試 job 與下游 job 的 if 與其逐字相同。
+    # 先查狀態函式，錯誤訊息才會指出是 always()／!cancelled() 這類放行失敗測試的寫法；再釘 literal 擋其他放寬（如 `||`）。
+    for name in ("publish", *RELEASE_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
+        condition = str(jobs[name].get("if", ""))
+        assert not STATUS_FUNCTION.search(condition), (
+            f"{name} 的 if 不得使用狀態函式（always()／!cancelled() 等會讓測試 job 失敗時仍發布；須保持隱含 success()）：{condition!r}"
+        )
     assert publish.get("if") == RELEASE_PUBLISH_IF, (
         f"publish 的 if 必須維持原條件（只在 tag push、正式版、無有效 RC 時執行；補件與 RC 路徑不得發布）：{publish.get('if')!r}"
     )
@@ -856,11 +862,6 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
         assert job.get("if") == publish.get("if"), f"{name} 的 if 必須與 publish 逐字相同：{job.get('if')!r} != {publish.get('if')!r}"
     for name in ("publish-windows-exe", "publish-linux-bundle"):
         assert jobs[name].get("if") == RELEASE_PUBLISH_IF, f"{name} 的 if 不得改變（與 publish 同一條件）：{jobs[name].get('if')!r}"
-    for name in ("publish", *RELEASE_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
-        condition = str(jobs[name].get("if", ""))
-        assert not STATUS_FUNCTION.search(condition), (
-            f"{name} 的 if 不得使用狀態函式（always()／!cancelled() 等會讓測試 job 失敗時仍發布；須保持隱含 success()）：{condition!r}"
-        )
 
     # 3. job 層：鍵集合、runner、權限；步驟序列。
     for name, job in test_jobs:
