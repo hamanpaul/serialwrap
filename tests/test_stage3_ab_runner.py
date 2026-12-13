@@ -20683,11 +20683,14 @@ def test_r24_escape_after_the_return_is_saved_does_not_redo(tmp_path, monkeypatc
     assert count == 1, count
     assert over == [], over
     assert cell.found == [], cell.found
+    _r25_assert_saved_escape_facts(cell, "run.finished_at")
 
 
 def test_r24_escape_after_the_return_is_saved_keeps_limit_one_for_the_other_points():
-    """第 24 輪 R24-01 合成反例：return_attempts 為 (1, True, True)（保存後的 K／S），沒有 dependency_interrupts，
-    呼叫 2 次 → 上限 1（列冊、主時間、fallback 各一）；保存前（(1, True, False)＋dependency_interrupts）→ 無違反。"""
+    """第 24 輪 R24-01 合成反例：沒有 dependency_interrupts、呼叫 2 次 → 上限 1（列冊、主時間、fallback 各一）；
+    有 dependency_interrupts → 無違反。列冊、主時間、fallback 的上限只讀 dependency_interrupts，不讀 return_attempts，
+    所以 return_attempts 那一列只是描述輸入；這一格釘的是「上限只認 dependency_interrupts」，
+    逸出分支「保存後不寫」的條件由 `test_r24_escape_after_*`、`test_r25_*` 的事實斷言釘住。"""
     for point in ("run.output_inventory", "run.finished_at", "run.finished_at_fallback"):
         calls = [(point, None, None, 1), (point, None, None, 2)]
         saved = {"dependency_calls": calls, "cleanup_call_log": [], "dependency_interrupts": [],
@@ -20696,6 +20699,52 @@ def test_r24_escape_after_the_return_is_saved_keeps_limit_one_for_the_other_poin
         before = {"dependency_calls": calls, "cleanup_call_log": [], "dependency_interrupts": [(point, None, None, 1)],
                   "return_attempts": [(point, None, None, 1, True, False)]}
         assert [item for item in _dependency_limit_violations(before) if item[0] == point] == []
+
+
+def _r25_assert_saved_escape_facts(cell, point):
+    """第 25 輪 R25-02：保存後逸出的事實斷言（判斷器若改回「保存後也記中斷」，這裡紅，而不是只靠次數斷言）：
+    逸出的那一列 return_attempts 是 (1, True, True)，而且該嘗試不在 dependency_interrupts。"""
+    rows = [row[3:] for row in cell.flags["return_attempts"] if tuple(row[:3]) == (point, None, None)]
+    assert (1, True, True) in rows, rows
+    interrupts = [row for row in cell.flags["dependency_interrupts"] if tuple(row[:3]) == (point, None, None)]
+    assert interrupts == [], interrupts
+
+
+def _r25_fail_primary_timestamp(patch, _tmp_path):
+    """fallback 前置（同 test_r14_02）：主時間的 _timestamp 在 run.finished_at scope 內拋一般錯誤（依賴自己的故障）。"""
+    original_timestamp = ab_runner._timestamp
+
+    def fail_primary_timestamp(source):
+        context = ab_runner._EVENT_CONTEXT.get()
+        if context is not None and context[2] == "run.finished_at":
+            raise RuntimeError("force fallback timestamp")
+        return original_timestamp(source)
+
+    patch.setattr(ab_runner, "_timestamp", fail_primary_timestamp)
+
+
+@_settrace_only
+@pytest.mark.parametrize("kind", ["K", "S"])
+@pytest.mark.parametrize("name, line", _R24_AFTER_SAVE, ids=[row[0] for row in _R24_AFTER_SAVE])
+def test_r25_fallback_escape_after_the_return_is_saved_does_not_redo(tmp_path, monkeypatch, name, line, kind):
+    """第 25 輪 R25-01：主時間以一般錯誤結束（依賴故障，模型內）後 fallback 的值已保存，K／S 才從 _call_dependency 逸出
+    （scope 出口、observation 入冊）：值一保存就不補做（s3.md 第 16 輪第 1 項），fallback 呼叫 1 次，上限 1，
+    逸出那一列 (1, True, True)、不寫 dependency_interrupts，`_scan_violations` 無違反。"""
+    point = "run.finished_at_fallback"
+    exception = KeyboardInterrupt("r25") if kind == "K" else SystemExit(25)
+
+    class Seq(_R24Seq):
+        pass
+
+    Seq.preds = (_r24_point_pred(point, 1),)
+    cell = _r20_run(tmp_path, monkeypatch, [(*line, exception)], scenario="all-pass",
+                    setup=_r25_fail_primary_timestamp, seq_class=Seq)
+    assert cell.scan.next_step == 1, cell.scan.fired
+    count, over = _r24_counts(cell, point)
+    assert count == 1, count
+    assert over == [], over
+    assert cell.found == [], cell.found
+    _r25_assert_saved_escape_facts(cell, point)
 
 
 # 第 21 輪補正（s3.md 第 21 輪節第 10 項，返回值保存窗口）：saved-return-violation 情境、A 側第 1 輪，逐類代表鍵 × K、S、G。
