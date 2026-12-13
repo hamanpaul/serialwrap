@@ -783,10 +783,11 @@ RELEASE_TEST_JOBS = ("publish-pytest", "publish-pytest-re2")
 RELEASE_GATE_NEEDS = {"project-policy", "classify-tag", "find-rc-assets"}
 # GitHub 的狀態函式不分大小寫；`needs.x.result == 'success'` 不是函式呼叫，不在此列。
 STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.IGNORECASE)
-RELEASE_PUBLISH_IF_NEEDLES = (
-    "github.event_name == 'push'",
-    "needs.classify-tag.outputs.kind == 'release'",
-    "needs.find-rc-assets.outputs.has_rc == 'false'",
+# 發布鏈的觸發條件釘成 literal（與拆分前的 publish 逐字相同）：只在 tag push、tag 為正式版、且無有效 RC 的回退路徑執行。
+# 只比對子字串擋不住 `|| ...` 這類放寬：有效 RC 的正式 tag 會讓 legacy wheel 發布與 promote 同時執行（OD-104）。
+RELEASE_PUBLISH_IF = (
+    "${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' "
+    "&& needs.find-rc-assets.outputs.has_rc == 'false' }}"
 )
 
 
@@ -812,8 +813,8 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
 
     1. publish-pytest／publish-pytest-re2 兩個 job 存在，彼此沒有 `needs`（平行、互不阻擋）；`needs` 精確等於
        發布鏈共同前置；publish 的 `needs` 為該前置加上兩個測試 job；下游 job 對 publish 的 `needs` 不變。
-    2. 兩個測試 job 的 `if` 與 publish 逐字相同，且必含 tag push／kind=release／has_rc=false（workflow_dispatch 補件路徑
-       與 RC 都不觸發）；publish、兩個測試 job 與其下游 job 的 `if` 都不得出現狀態函式（保持隱含 success()，
+    2. 兩個測試 job 的 `if` 與 publish 逐字相同，且 publish 的 `if` 釘成原條件 literal（tag push／kind=release／has_rc=false，
+       workflow_dispatch 補件路徑與 RC 都不觸發；下游 exe／Linux bundle 同一條件）；publish、兩個測試 job 與其下游 job 的 `if` 都不得出現狀態函式（保持隱含 success()，
        任一測試 job 失敗或被略過就不發布）。
     3. 兩個測試 job 的 job 層鍵集合、runner、權限逐字釘死；步驟序列釘死為
        publish-pytest＝checkout、setup-python、測試相依、pytest；publish-pytest-re2＝checkout、setup-python、測試相依、
@@ -848,11 +849,13 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
         )
 
     # 2. if：逐字相同，必含 push／release／無有效 RC；發布鏈上的 if 都不得有狀態函式。
-    publish_if = str(publish.get("if", ""))
-    for needle in RELEASE_PUBLISH_IF_NEEDLES:
-        assert needle in publish_if, f"publish 的 if 必須含 {needle!r}（補件與 RC 路徑不得發布）：{publish_if!r}"
+    assert publish.get("if") == RELEASE_PUBLISH_IF, (
+        f"publish 的 if 必須維持原條件（只在 tag push、正式版、無有效 RC 時執行；補件與 RC 路徑不得發布）：{publish.get('if')!r}"
+    )
     for name, job in test_jobs:
         assert job.get("if") == publish.get("if"), f"{name} 的 if 必須與 publish 逐字相同：{job.get('if')!r} != {publish.get('if')!r}"
+    for name in ("publish-windows-exe", "publish-linux-bundle"):
+        assert jobs[name].get("if") == RELEASE_PUBLISH_IF, f"{name} 的 if 不得改變（與 publish 同一條件）：{jobs[name].get('if')!r}"
     for name in ("publish", *RELEASE_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
         condition = str(jobs[name].get("if", ""))
         assert not STATUS_FUNCTION.search(condition), (
@@ -1013,6 +1016,18 @@ def _rmut_windows_exe_if_always(doc):
 
 def _rmut_linux_bundle_if_not_cancelled(doc):
     _rjob(doc, "publish-linux-bundle")["if"] = _rjob(doc, "publish-linux-bundle")["if"].replace("${{ ", "${{ !cancelled() && ", 1)
+
+
+def _rmut_all_three_ifs_widened_with_or(doc):
+    # 三者仍逐字相同、關鍵字仍在、也沒有狀態函式，但有效 RC 的正式 tag 會讓 legacy wheel 發布與 promote 同時執行（違反 OD-104）。
+    for name in ("publish", *RELEASE_TEST_JOBS):
+        condition = _rjob(doc, name)["if"]
+        _rjob(doc, name)["if"] = condition.replace(" }}", " || needs.find-rc-assets.outputs.has_rc == 'true' }}", 1)
+
+
+def _rmut_windows_exe_if_widened_with_or(doc):
+    condition = _rjob(doc, "publish-windows-exe")["if"]
+    _rjob(doc, "publish-windows-exe")["if"] = condition.replace(" }}", " || github.event_name == 'workflow_dispatch' }}", 1)
 
 
 def _rmut_publish_needs_drops_pytest(doc):
@@ -1289,6 +1304,8 @@ RELEASE_SPLIT_MUTATIONS = [
     _rmut_all_three_ifs_always,
     _rmut_all_three_ifs_uppercase_status_function,
     _rmut_test_job_if_always,
+    _rmut_all_three_ifs_widened_with_or,
+    _rmut_windows_exe_if_widened_with_or,
     _rmut_windows_exe_if_always,
     _rmut_linux_bundle_if_not_cancelled,
     _rmut_publish_needs_drops_pytest,
