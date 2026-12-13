@@ -633,7 +633,12 @@ def test_blackbox_deadline_checked_after_last_case(make_ctx, verdict, expected):
 
 # ---------------------------------------------------------------- 12. 例外收斂與中斷往外拋
 
-_SECRET = "/home/secret-user/key.pem password=hunter2"
+# 哨兵：路徑片段＋憑證片段各一。路徑改用虛構根目錄（R-21 會把 `/home/<名稱>/…` 判為本機路徑）；
+# 例外訊息若外洩，路徑特徵（sentinel_root／secret-user）與憑證特徵（hunter2）都能被抓到。
+_SECRET_PATH = "/sentinel_root/secret-user/key.pem"
+_SECRET_CRED = "password=hunter2"
+_SECRET = f"{_SECRET_PATH} {_SECRET_CRED}"
+_SECRET_MARKERS = ("sentinel_root", "secret-user", "hunter2")
 
 
 def _tree_bytes(root: Path) -> bytes:
@@ -651,9 +656,9 @@ def test_blackbox_exception_converges_and_interrupt_propagates(make_ctx, first, 
     assert result.status == expected, result.notes
     assert not _has_note(result, "unsupported runner")
     assert _has_note(result, "RuntimeError"), "notes 只記例外型別與階段"
-    assert not any("hunter2" in str(note) or "secret-user" in str(note) for note in result.notes)
+    assert not any(marker in str(note) for marker in _SECRET_MARKERS for note in result.notes)
     leaked = _tree_bytes(inst.root)
-    assert b"hunter2" not in leaked and b"secret-user" not in leaked, "寫出的任何檔都不得含例外訊息"
+    assert not any(marker.encode() in leaked for marker in _SECRET_MARKERS), "寫出的任何檔都不得含例外訊息"
     assert _note_for(result, third_case, "not run"), "例外後停止後續案例，並各自留下 note"
     assert len(ctx.runner.pytest_calls()) == 2
     assert fb.run_dir(inst.report_dir, first_case, 1).is_dir()
