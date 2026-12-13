@@ -51,6 +51,21 @@ def test_three_stage2_gates_and_preflight_match_ci_deselects():
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for nodeid in DESELECT:
         assert f"--deselect {nodeid}" in release, f"release workflow 未排除 {nodeid}"
+    # release.yml 的 publish 測試 gate 同樣拆成兩個平行 job（擁有者 2026-12-13 裁決）：各恰一條全套命令，
+    # 與 tests.yml 兩個 job 的命令逐字相同；publish 本身不再跑 pytest。
+    release_jobs = yaml.safe_load(release)["jobs"]
+    for job_name in ("publish-pytest", "publish-pytest-re2"):
+        runs = [
+            step["run"]
+            for step in release_jobs[job_name]["steps"]
+            if isinstance(step, dict) and "python3 -m pytest -q tests/" in step.get("run", "")
+        ]
+        assert len(runs) == 1, f"release.yml 的 {job_name} 必須恰有一條全套 pytest 命令：{runs}"
+        assert runs[0] == ci_runs["pytest"], f"release.yml 的 {job_name} 命令列必須與 tests.yml 逐字相同"
+        assert _deselected(shlex.split(runs[0])) == DESELECT
+    assert not any(
+        "pytest" in str(step.get("run", "")) for step in release_jobs["publish"]["steps"] if isinstance(step, dict)
+    ), "release.yml 的 publish 不得再跑 pytest（已拆到 publish-pytest／publish-pytest-re2）"
 
     sources = {}
     for relative in ("scripts/rust/slice21_gate.sh", "scripts/rust/p7_gate.sh", "scripts/rust/slice24_exit.sh"):
