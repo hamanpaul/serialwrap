@@ -15,6 +15,7 @@ from typing import Any, Callable
 import yaml
 
 from tools.stage3 import release_check
+from tools.stage3.safe_text import exception_label, token_label
 
 
 RUNNER_BY_SUITE: Mapping[str, str] = {
@@ -174,8 +175,9 @@ def _endpoint_document(report_dir: Path) -> dict[str, Any]:
 
 
 def _case_label(m: Any) -> str:
+    """回傳文字中的案例清單；每個 id 都過 ``token_label``（manifest 的 case id 是自由字串）。"""
     case_ids = getattr(m, "case_ids", ())
-    return ",".join(str(value) for value in case_ids) or "suite"
+    return ",".join(token_label(value) for value in case_ids) or "suite"
 
 
 def run_side(
@@ -225,7 +227,8 @@ def run_side(
                     cases_by_runner[runner_name].extend(case_ids)
                 else:
                     outer_notes.append(
-                        f"unsupported runner: {suite} ({len(case_ids)} cases): {', '.join(case_ids)}"
+                        f"unsupported runner: {token_label(suite)} ({len(case_ids)} cases): "
+                        f"{', '.join(token_label(value) for value in case_ids)}"
                     )
 
             # 順序固定 bridge → contract-blackbox，共用同一個 started_at／deadline（U11）。
@@ -236,7 +239,8 @@ def run_side(
                     continue
                 if m.layer != "l1.5":
                     outer_notes.append(
-                        f"unsupported layer for {runner_name} runner: {m.layer} ({', '.join(runner_cases)})"
+                        f"unsupported layer for {runner_name} runner: {m.layer} "
+                        f"({', '.join(token_label(value) for value in runner_cases)})"
                     )
                     continue
                 if runner_name == "bridge":
@@ -265,13 +269,13 @@ def run_side(
             result.rc,
             report_dir,
             result.identity,
-            tuple(dict.fromkeys((*result.notes, f"run_side: {type(exc).__name__}: {exc} ({_case_label(m)})"))),
+            tuple(dict.fromkeys((*result.notes, f"run_side: {exception_label(exc)} ({_case_label(m)})"))),
         )
     finally:
         try:
             _write_json(report_dir / REPORT_ENDPOINTS, _endpoint_document(report_dir))
         except Exception as exc:
-            note = f"endpoints.json write failed: {type(exc).__name__}: {exc} (cases: {_case_label(m)})"
+            note = f"endpoints.json write failed: {exception_label(exc)} (cases: {_case_label(m)})"
             status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
             result = SuiteRun(status, result.rc, report_dir, result.identity,
                               tuple(dict.fromkeys((*result.notes, note))))
