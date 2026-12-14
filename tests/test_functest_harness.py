@@ -201,7 +201,7 @@ def test_artifact_identity_expands_cli_path_before_version_call(tmp_path, monkey
     assert result["cli"]["version_stdout"].startswith("serialwrap ")
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_functest_manifest_records_deployed_bracket(monkeypatch, tmp_path):
     """驗證 runner 於 case 執行前後量測 deployed_content 並寫入 manifest.json。"""
     import realhw.deployed_content
@@ -701,7 +701,7 @@ def _run_bridge_case(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, st
     return {**tr.last_result, "returned_ok": returned_ok, "message": message}
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_compare_none_failed_assert_is_fail_and_not_eligible(tmp_path, monkeypatch):
     res = _run_bridge_case(tmp_path, monkeypatch, [
         {"action": "assert_state", "selector": "COM0", "expect": {"state": "READY"}},
@@ -711,7 +711,7 @@ def test_runner_compare_none_failed_assert_is_fail_and_not_eligible(tmp_path, mo
     assert res["returned_ok"] is False
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_compare_none_passing_asserts_are_eligible(tmp_path, monkeypatch):
     res = _run_bridge_case(tmp_path, monkeypatch, [
         {"action": "assert_state", "selector": "COM0", "expect": {"state": "DETACHED"}},
@@ -721,7 +721,7 @@ def test_runner_compare_none_passing_asserts_are_eligible(tmp_path, monkeypatch)
     assert res["returned_ok"] is True
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_posix_not_applicable_segment_is_not_pass(tmp_path, monkeypatch):
     """POSIX 上 platforms:[windows] 的段記為 not_applicable：整體不得 PASS、不得 gate_eligible。"""
     res = _run_bridge_case(tmp_path, monkeypatch, [
@@ -738,7 +738,7 @@ def test_runner_posix_not_applicable_segment_is_not_pass(tmp_path, monkeypatch):
     assert res["na_only_gap"] is True, res
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_windows_host_runs_segment_and_can_be_eligible(tmp_path, monkeypatch):
     """同一段在 Windows 上實際執行（READY 不成立時 FAIL；成立時 PASS 且 eligible）。"""
     res = _run_bridge_case(tmp_path, monkeypatch, [
@@ -874,7 +874,7 @@ def test_stop_raises_when_daemon_exit_is_unconfirmed(tmp_path):
         shutil.rmtree(leftover, ignore_errors=True)
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_harness_stop_failure_is_insufficient_and_not_eligible(tmp_path, monkeypatch):
     """關閉失敗的案例：原本 PASS 者判為 INSUFFICIENT_EVIDENCE、不得 gate_eligible，失敗原因寫入診斷。"""
     from lib import daemon_harness
@@ -888,7 +888,7 @@ def test_runner_harness_stop_failure_is_insufficient_and_not_eligible(tmp_path, 
     assert [item["kind"] for item in res["harness_diagnostics"]] == ["harness_stop_failed"], res
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_runner_harness_stop_failure_keeps_case_fail(tmp_path, monkeypatch):
     """關閉失敗不得覆寫既有 FAIL：案例判定與訊息保留，失敗原因僅記入診斷。"""
     from lib import daemon_harness

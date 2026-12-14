@@ -6,7 +6,7 @@ import pathlib
 
 import pytest
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable]
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("event_latency_measure", ROOT / "scripts" / "rust" / "event_latency_measure.py")
@@ -32,6 +32,7 @@ def _report(**kw) -> dict:
     return base
 
 
+@pytest.mark.memory_only
 def test_judge_run_limits_and_void():
     assert elm.judge_run([1.0, 49.9], want=2, limit=50, load_before=IDLE, load_after=IDLE, errors=[])["verdict"] == "PASS"
     assert elm.judge_run([1.0, 50.1], want=2, limit=50, load_before=IDLE, load_after=IDLE, errors=[])["verdict"] == "FAIL"
@@ -44,6 +45,7 @@ def test_judge_run_limits_and_void():
     assert elm.judge_run([1.0], want=1, limit=None, load_before=IDLE, load_after=IDLE, errors=[])["verdict"] == "INSUFFICIENT_EVIDENCE"
 
 
+@pytest.mark.memory_only
 def test_overall_verdict_requires_full_coverage_l1_gate_and_freeze():
     assert elm.overall_verdict(_report()) == ("PASS", [])
     rep = _report()
@@ -63,6 +65,7 @@ def test_overall_verdict_requires_full_coverage_l1_gate_and_freeze():
     assert elm.overall_verdict(rep)[0] == "INSUFFICIENT_EVIDENCE"
 
 
+@pytest.mark.memory_only
 def test_l1_gate_status_reads_outcomes_from_l1_results():
     contract = elm.load_contract()
     nids = {n for ev in contract["events"] for n in ev["l1_gate"]}
@@ -73,6 +76,7 @@ def test_l1_gate_status_reads_outcomes_from_l1_results():
     assert set(elm.l1_gate_status(contract, None).values()) == {"missing"}
 
 
+@pytest.mark.memory_only
 def test_only_external_events_are_measured():
     contract = elm.load_contract()
     ext = {e["event"] for e in contract["events"] if e.get("measure") == "external"}
@@ -146,6 +150,7 @@ class _DeadlineClock:
         self.now += 10.001
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_accepted_timeout_reports_stage_and_state(monkeypatch):
     clock = _DeadlineClock()
     monkeypatch.setattr(elm, "time", clock)
@@ -177,6 +182,7 @@ def test_cancel_sample_accepted_timeout_reports_stage_and_state(monkeypatch):
     assert rpc.session_get_calls == 1 and rpc.timed_calls == 0
 
 
+@pytest.mark.memory_only
 def test_cancel_timeout_diagnostic_failure_preserves_original_error(monkeypatch):
     monkeypatch.setattr(elm, "time", _DeadlineClock())
     rpc = _FakeRpc(
@@ -196,6 +202,7 @@ def test_cancel_timeout_diagnostic_failure_preserves_original_error(monkeypatch)
     assert rpc.session_get_calls == 1 and rpc.timed_calls == 0
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_keeps_command_get_failures_distinct(monkeypatch):
     cases = [
         ({"ok": False, "error_code": "RPC_FAILED"}, "command.get 非 ok"),
@@ -215,6 +222,7 @@ def test_cancel_sample_keeps_command_get_failures_distinct(monkeypatch):
         assert rpc.session_get_calls == 0 and rpc.timed_calls == 0
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_rejects_refused_cancel():
     """sol P5-3084388-1：running → 自然完成 → 取消被拒（CMD_NOT_CANCELABLE）不得算有效取消樣本。"""
     with pytest.raises(RuntimeError):
@@ -238,6 +246,7 @@ class _StepClock:
         self.now += seconds
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_does_not_finish_while_foreground_busy(monkeypatch):
     """S2-PAR-fixlat 第 4 項：取消成功與 `done_at` 只代表命令記錄已終結——Python `CommandArbiter.cancel()` 與
     Rust `CommandRegistry::cancel()` 都在回覆前寫入 `done_at`，worker 仍可能在等該命令的 prompt。session 仍 READY、
@@ -253,6 +262,7 @@ def test_cancel_sample_does_not_finish_while_foreground_busy(monkeypatch):
     assert rpc.session_get_calls_after_cancel == len(replies)
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_errors_when_foreground_busy_outlives_deadline(monkeypatch):
     """既有 15 秒期限內 worker 仍未收尾：該樣本記錯（整輪不得 PASS），不延長期限、不重送、不丟棄。"""
     monkeypatch.setattr(elm, "time", _DeadlineClock())
@@ -269,6 +279,7 @@ def test_cancel_sample_errors_when_foreground_busy_outlives_deadline(monkeypatch
     assert rpc.submit_calls == 1 and rpc.timed_calls == 1
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_drain_requires_reported_idle_ready_session(monkeypatch):
     """缺 `foreground_busy` 欄位或 session 已不在 READY，都不能當作 worker 已收尾。"""
     for reply, state, busy in (
@@ -285,6 +296,7 @@ def test_cancel_sample_drain_requires_reported_idle_ready_session(monkeypatch):
         assert f"session.state={state}" in message and f"foreground_busy={busy}" in message, reply
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_drain_rpc_failure_is_distinct(monkeypatch):
     """收尾輪詢的 `session.get_state` 非 ok 立即記錯，不被當成仍忙碌而等到期限。"""
     monkeypatch.setattr(elm, "time", _StepClock())
@@ -299,6 +311,7 @@ def test_cancel_sample_drain_rpc_failure_is_distinct(monkeypatch):
     assert rpc.session_get_calls_after_cancel == 2
 
 
+@pytest.mark.memory_only
 def test_cancel_sample_refused_or_not_canceled_fails_before_drain():
     """取消被拒與最終非 canceled 仍各自明確失敗，不進收尾屏障（也不被屏障的等待取代）。"""
     refused = _FakeRpc({"ok": False, "error_code": "CMD_NOT_CANCELABLE", "cmd_id": "c1"}, "done",
@@ -313,6 +326,7 @@ def test_cancel_sample_refused_or_not_canceled_fails_before_drain():
     assert finished.session_get_calls_after_cancel == 1      # 只有 `_wait_state(READY)`，未進收尾輪詢
 
 
+@pytest.mark.process_rpc
 def test_report_identity_binds_artifact_commit_tool_and_run(tmp_path):
     """sol P5-3084388-2：報告須可追溯受測 artifact（sha256）、來源 commit、工具／契約 revision 與 run ID。"""
     exe = tmp_path / "serialwrapd"
@@ -328,6 +342,7 @@ def test_report_identity_binds_artifact_commit_tool_and_run(tmp_path):
     assert "/" not in ident["daemon"] or not ident["daemon"].startswith("/")   # 不落本機絕對路徑（R-21）
 
 
+@pytest.mark.memory_only
 def test_sha256_file_works_without_hashlib_file_digest(tmp_path, monkeypatch):
     """sol P5-2472f78-1：Python 3.10 沒有 `hashlib.file_digest`；雜湊須以分塊 update 計算。"""
     import hashlib
@@ -338,6 +353,7 @@ def test_sha256_file_works_without_hashlib_file_digest(tmp_path, monkeypatch):
     assert elm._sha256_file(str(f)) == hashlib.sha256(b"a" * 300000).hexdigest()
 
 
+@pytest.mark.process_rpc
 def test_identity_binds_artifact_to_build_report(tmp_path):
     """sol P5-3084388-2（第 3 輪）：來源 commit 須是受測 artifact 的建置來源，不得只取工具工作樹 HEAD。
     以建置紀錄（gate report.json 的 identity.daemon_sha256＋git_revision）核對 artifact sha256；不符或未提供即不得 PASS。"""
@@ -375,6 +391,7 @@ class _EmitTarget:
         self.bytes += len(body)
 
 
+@pytest.mark.memory_only
 def test_flood_emit_failure_is_reported_as_invalid_load():
     """審閱 [High]：flood 送出失敗被吞掉時，量測不得當成有效 flood。"""
     with elm._Flood(_EmitTarget(fail=True), 20000, 256) as fl:
@@ -387,6 +404,7 @@ def test_flood_emit_failure_is_reported_as_invalid_load():
     assert problems and any("送出失敗" in p for p in problems)
 
 
+@pytest.mark.memory_only
 def test_flood_requires_actual_rate_and_duration():
     """審閱 [High]：須驗證實際速率與持續時間（`flood_load.seconds`），不得只看 context 正常結束。"""
     ok = {"sent": 20000 * 30, "seconds": 30.0, "emit_errors": 0, "first_error": None, "thread_alive": True}
@@ -403,6 +421,7 @@ def test_flood_requires_actual_rate_and_duration():
     assert elm.flood_problems(st, bytes_per_s=20000, min_seconds=0.2) == []
 
 
+@pytest.mark.memory_only
 def test_flood_run_judged_insufficient_when_load_invalid_but_over_limit_still_fails():
     """flood 無效 → 證據不足；但有效樣本已超限仍為 FAIL（不得被負載問題降級）。"""
     ok = elm.judge_run([1.0, 2.0], want=2, limit=100, load_before=IDLE, load_after=IDLE, errors=[],
@@ -413,6 +432,7 @@ def test_flood_run_judged_insufficient_when_load_invalid_but_over_limit_still_fa
     assert bad["verdict"] == "FAIL"
 
 
+@pytest.mark.memory_only
 def test_over_limit_sample_is_not_downgraded_by_errors():
     """審閱 [Medium]：有效樣本 80 ms／上限 50 ms 為 FAIL；同輪加一筆取消被拒不得變成 INSUFFICIENT_EVIDENCE。"""
     assert elm.judge_run([80.0], want=1, limit=50, load_before=IDLE, load_after=IDLE, errors=[])["verdict"] == "FAIL"
@@ -440,6 +460,7 @@ class _ReleaseRpc:
         raise AssertionError(method)
 
 
+@pytest.mark.memory_only
 def test_release_timing_is_kept_when_reattach_fails():
     """審閱 [Medium]：已取得 release 耗時後重新 attach 失敗，不得遺失該耗時（另記準備錯誤）。"""
     assert elm._sample_release(_ReleaseRpc(True)) == (7.5, None)
@@ -447,6 +468,7 @@ def test_release_timing_is_kept_when_reattach_fails():
     assert ms == 7.5 and err and "device.attach" in err
 
 
+@pytest.mark.memory_only
 def test_host_void_uses_mid_run_peak_and_missing_monitoring_is_insufficient():
     """審閱 [Medium]：作廢規則須看量測期間取樣的峰值；監測資料缺失時判證據不足，不得 PASS。"""
     r = elm.judge_run([1.0], want=1, limit=50, load_before=IDLE, load_after=IDLE, errors=[],
@@ -464,6 +486,7 @@ def test_host_void_uses_mid_run_peak_and_missing_monitoring_is_insufficient():
     assert len(mon.samples) >= 2
 
 
+@pytest.mark.process_rpc
 def test_identity_requires_build_sha_for_explicit_artifact_source(tmp_path):
     """審閱 [High]：gate 明示來源 commit 時須同時給出建置當下的 artifact sha256；不符（例如建置失敗留下舊 binary）
     或未給即不得綁定來源。"""
@@ -482,6 +505,7 @@ def test_identity_requires_build_sha_for_explicit_artifact_source(tmp_path):
     assert unbound["artifact_source_commit"] is None and unbound["artifact_build_mismatch"]
 
 
+@pytest.mark.memory_only
 def test_contract_applies_od58_release_limits():
     """OD-58：release_request 上限 idle 250／flood 300 ms；stop_request／command_cancel 維持 50／100 ms。"""
     rows = {e["event"]: e for e in elm.load_contract()["events"]}
