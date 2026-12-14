@@ -63,5 +63,5 @@
   "feature/stage3-no-exception-text": "fd28146",
   "fix/ci-pytest-split-jobs": "f224abb",
   "fix/ci-release-pytest-split": "8092a17",
-  "feature/thala-gate-entry": "99b7a06"
+  "feature/thala-gate-entry": "d202a8a"
 }
