@@ -11,7 +11,10 @@
 - ``invariants`` 恆為空清單（U4 已定，SPEC-GAP）：contract-blackbox 不產生 invariant 證據，
   ``safety_violations`` 恆空不代表做過安全檢查。
 - 零 CLI 觀測不由本 adapter 判斷（U2 已定），由 T7B 負責 fail closed。
-- notes、envelope 的 ``reason`` 只記例外型別與受控字串，不含例外訊息與路徑（U9）。
+- notes、envelope 的 ``reason`` 只記例外標籤與受控字串，不含例外訊息與路徑（U9）。例外一律經
+  ``safe_text.exception_label``（型別名稱；``HarnessError`` 加受控 code；型別名稱不是 Python 識別字時為
+  ``Exception``），case id 與行程 comm 經 ``token_label``／``name_label``（小 PR R1～R9，
+  ``tests/test_stage3_no_exception_text.py``）。
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tools.stage3 import release_check
+from tools.stage3.safe_text import exception_label, name_label, token_label
 from . import SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, release_match_paths
 from .l15_functest import _clock_value, _elapsed_value, _remaining_timeout
 
@@ -85,7 +89,12 @@ _NODEID = re.compile(
 
 
 def _note(notes: list[str], case_id: str, detail: str) -> None:
-    notes.append(f"{case_id}: {detail}")
+    notes.append(f"{token_label(case_id)}: {detail}")
+
+
+def _ids(case_ids: Sequence[str]) -> str:
+    """回傳文字中的案例清單；每個 id 都過 ``token_label``（manifest 的 case id 是自由字串）。"""
+    return ", ".join(token_label(value) for value in case_ids)
 
 
 def _strict_int(value: Any) -> int | None:
@@ -175,13 +184,13 @@ def _load_release(m: Any, side: Any) -> tuple[bytes, dict[str, Any]] | str:
     try:
         data = path.read_bytes()
     except OSError as exc:
-        return f"release manifest unreadable: {type(exc).__name__}"
+        return f"release manifest unreadable: {exception_label(exc)}"
     if _sha256(data) != frozen.sha256:
         return "release manifest sha256 differs from the frozen manifest"
     try:
         document = json.loads(data.decode("utf-8"))
     except (UnicodeError, ValueError, RecursionError) as exc:
-        return f"release manifest is invalid: {type(exc).__name__}"
+        return f"release manifest is invalid: {exception_label(exc)}"
     if not isinstance(document, dict):
         return "release manifest is invalid: not an object"
     return data, document
@@ -319,7 +328,7 @@ def _evaluate(
                 "source_ref": f"{case_id}/{RUNNER}/{RUN_INDEX}/{SOURCE_L1}#results[{index}]",
             })
             if outcome == "skipped":
-                ev.problem(f"required case skipped: {case_id}")
+                ev.problem(f"required case skipped: {token_label(case_id)}")
             elif outcome not in _VALID_OUTCOMES:
                 ev.problem("result outcome is not passed or failed")
             if outcome == "failed":
@@ -487,7 +496,7 @@ class _BlackboxRun:
                                    returned=returned)
         except Exception as exc:
             evaluation = _Evaluation()
-            problems.append(f"contract-blackbox result inspection failed: {type(exc).__name__}")
+            problems.append(f"contract-blackbox result inspection failed: {exception_label(exc)}")
         if failure is None:
             problems[:0] = evaluation.problems
 
@@ -497,7 +506,7 @@ class _BlackboxRun:
         try:
             _write_new_json(run_path / SOURCE_INVARIANTS, {"schema_version": INVARIANT_SCHEMA, "invariants": []})
         except OSError as exc:
-            problems.append(f"cannot write invariant evidence: {type(exc).__name__}")
+            problems.append(f"cannot write invariant evidence: {exception_label(exc)}")
         source_rows, missing = _source_files(run_path)
         if failure is None:
             problems.extend(f"source file missing: {relative}" for relative in missing)
@@ -553,7 +562,7 @@ class _BlackboxRun:
         try:
             _write_new_json(run_path / ENVELOPE, envelope)
         except OSError as exc:
-            problems.append(f"cannot write runner observation: {type(exc).__name__}")
+            problems.append(f"cannot write runner observation: {exception_label(exc)}")
 
         for detail in problems:
             _note(self.notes, case_id, detail)
@@ -575,7 +584,7 @@ class _BlackboxRun:
                 with open(run_path / SOURCE_RELEASE, "xb") as handle:
                     handle.write(self.release_bytes)
             except OSError as exc:
-                _note(self.notes, case_id, f"cannot prepare run directory: {type(exc).__name__}")
+                _note(self.notes, case_id, f"cannot prepare run directory: {exception_label(exc)}")
                 if run_path.is_dir() and not run_path.is_symlink():
                     self.finalize(case_id, nodeid, run_path, returned=False, rc=None, timed_out=None,
                                   failure="run directory preparation failed")
@@ -596,7 +605,7 @@ class _BlackboxRun:
             except (KeyboardInterrupt, SystemExit):
                 raise
             except Exception as exc:
-                _note(self.notes, case_id, f"contract-blackbox launch failed: {type(exc).__name__}")
+                _note(self.notes, case_id, f"contract-blackbox launch failed: {exception_label(exc)}")
                 self.finalize(case_id, nodeid, run_path, returned=False, rc=None, timed_out=None,
                               failure="contract-blackbox launch failed")
                 return "case not run after contract-blackbox launch failure", None
@@ -640,7 +649,7 @@ def _run_impl(
 ) -> SuiteRun:
     report_dir = Path(inst.report_dir).resolve()
     case_ids = tuple(case_ids)
-    label = ", ".join(case_ids)
+    label = _ids(case_ids)
     notes: list[str] = []
     audit_notes: list[str] = []
     rc_values: list[int] = []
@@ -677,7 +686,7 @@ def _run_impl(
     try:
         case_rows = _read_case_rows(m)
     except Exception as exc:
-        return infra(f"cannot load frozen cases: {type(exc).__name__} ({label})")
+        return infra(f"cannot load frozen cases: {exception_label(exc)} ({label})")
 
     blackbox = _BlackboxRun(m, side, inst, run, report_dir=report_dir, notes=notes, identity=identity,
                             rc_values=rc_values, guard_state=guard_state)
@@ -720,7 +729,7 @@ def _run_impl(
         if leaked:
             notes.append(f"leaked daemon: {leaked!r} (cases: {label})")
         audit_notes.extend(
-            f"leaked daemon scan excluded: pid={item.pid} comm={item.comm} starttime={item.starttime}"
+            f"leaked daemon scan excluded: pid={item.pid} comm={name_label(item.comm)} starttime={item.starttime}"
             for item in scan.excluded
         )
 
@@ -776,7 +785,7 @@ def run(
             notes = []
         case_ids_value = guard_state.get("case_ids", tuple(case_ids))
         case_id = case_ids_value[-1] if case_ids_value else "suite"
-        _note(notes, str(case_id), f"contract-blackbox run: {type(exc).__name__}")
+        _note(notes, str(case_id), f"contract-blackbox run: {exception_label(exc)}")
         identity = guard_state.get("identity")
         if not isinstance(identity, Mapping):
             identity = {"runs": [], "deployed_content": [], "stage3_context": [], "evidence_layer": "L1.5"}
