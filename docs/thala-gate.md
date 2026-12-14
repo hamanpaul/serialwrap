@@ -1,0 +1,106 @@
+# Thala worktree-exec gate：`pytest-memory`
+
+本文件說明 `.thala/gates/pytest-memory.json` 定義的 gate：它是什麼、測試子集怎麼選、為什麼整段執行不能啟動 python 子行程，以及如何在本機重現。
+
+## 用途
+
+Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入口檔，並把結果當成證據。`pytest-memory` 讓 Thala 在**不需要 systemd、不開 PTY／socket、不碰任何裝置**的環境（例如容器）裡，對 worktree 跑一份行程內的 pytest 子集，作為「Python 基線沒有被改壞」的快速證據。
+
+它**不取代**完整的 `python3 -m pytest -q tests/`：需要子行程、真實 socket／RPC、PTY、systemd 或實體 UART 的測試，仍由 CI 與本機完整跑法負責。
+
+## 檔案
+
+| 檔案 | 角色 |
+|------|------|
+| `.thala/gates/pytest-memory.json` | gate 定義（`id`、`revision`、`how_to_execute`、`required_environment` 等）|
+| `.thala/gates/pytest_memory/run.py` | 入口：只匯入 gate 模組並 `sys.exit(main(sys.argv[1:]))`；入口檔內容在執行前後必須不變 |
+| `.thala/gates/pytest_memory/serialwrap_thala_gate.py` | gate 模組：組出 pytest 參數、在同一行程內執行、把回傳碼對應成 gate 結果 |
+| `tests/test_thala_gate.py` | 定義檔、入口、參數與 exit 5 的單元測試 |
+
+`how_to_execute` 以空白切分且不得含 `; | & < > $ \` ' "`，所以 pytest 的 `-m "…"` 表達式（含空白與引號）不能放在命令列，只寫在 gate 模組內。
+
+## 子集怎麼選
+
+只靠 **marker** 選取，不使用檔名清單：
+
+```text
+-m "memory_only and not process_rpc and not posix_pty and not windows_native
+    and not windows_com and not physical_uart and not supervisor_runtime
+    and not interactive_desktop"
+```
+
+（實際為單行；上面為了閱讀折行。）
+
+- `memory_only` 的定義（見 `tests/conftest.py` 的 `_MARKERS`）是「只用行程內物件與暫存檔；不開 socket、子行程、PTY 或裝置」，正好是不會啟動子行程的測試集合；`tests/test_resource_markers.py` 強制每個測試帶一個平台 marker 與至少一個資源 marker，且 `memory_only` 不得與其他資源 marker 並存。
+- 其餘資源 marker 的排除是第二道防線，萬一 marker 稽核有漏洞也不會把需要子行程／裝置的測試選進來。
+- 參數固定：`-q`、`-p no:cacheprovider`、`--basetemp=<worktree 外的暫存目錄>`、`-m <上述表達式>`、測試路徑 `tests/`。gate 不接受額外參數，避免呼叫端縮小或放大子集。
+- 子集為空（pytest exit 5，沒有收到任何測試）一律判失敗，不會被當成「沒有東西可測所以通過」。pytest 的其他回傳碼原樣作為 gate 結果，0 以外皆失敗。
+
+**新增或修改測試時的規則**：標了 `memory_only` 的測試不得啟動任何子行程——包含 `git`、`bash`、`sh`、`python` 與測試自身用 `sys.executable` 叫起的 CLI。`git` 這類原生執行檔不會讓 Thala 判失敗，但容器內的 worktree 不一定有可解析的 `.git`，依賴 git 歷史的測試也不屬於行程內子集。若測試其實會啟動子行程，應修正它的 marker（改標 `process_rpc`），讓它不在子集內；**不要**在 gate 模組加檔名排除，也不要為了讓 gate 通過而把會啟動子行程的測試改標成 `memory_only`。
+
+資源 marker 不得在模組層與函式層混用：同一檔案裡有些測試會啟動子行程、有些不會時，模組層 `pytestmark` 只留平台 marker，逐支標 `memory_only` 或 `process_rpc`。
+
+測試也不得寫入 repo 目錄（含目前工作目錄）：Thala 的 worktree 可能是唯讀掛載；需要落檔的測試一律用 `tmp_path`，或在測試內切到暫存目錄。
+
+子集內仍有少數「不屬於單一測試的 marker」的原生子行程，gate 允許但需知道來源：測試 session 開始與結束時資源報告外掛會呼叫 `git rev-parse HEAD`／`git status`；收集階段某個 `posix_only` 模組在 import 時會探測 `unshare`；`tools/stage3/ab_runner.py` 以 `platform.platform()` 取得主機描述時，標準函式庫會執行 `uname -p`。三者都是原生執行檔、不是 python 或 shell。
+
+## 為什麼不能有 python 子行程
+
+Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任一情況都會把 gate 判為失敗：
+
+- `os.fork`、`os.forkpty`、`os.system`；
+- `subprocess.Popen`、`os.spawn*`、`os.exec*`、`os.posix_spawn` 啟動的執行檔是 python 直譯器、shell，或**在 PATH 上解析不到**（無法確認不是 python，採 fail-closed）。
+
+原生執行檔（例如 `git`）可以。因此 gate 必須：
+
+1. 用 `pytest.main([...])` 在**同一行程**內跑測試，而不是用 `subprocess` 叫起 `python -m pytest`。
+2. 測試基礎設施本身也不能在容器內啟動解析不到的執行檔。`tests/liveguard.py` 的 live guard 會在 session 開始與結束探測 systemd 狀態；在沒有 `systemctl` 的環境，它先以 `shutil.which("systemctl")` 判斷，找不到就把 systemd 兩個 scope 視為「不可達」，不啟動子行程；有 `systemctl` 的主機行為與原本完全相同。
+
+另外，bootstrap 把 `sys.path[0]` 設為**入口所在目錄**（不是 repo 根），所以 gate 模組會先把 `THALA_GATE_WORKTREE` 插到 `sys.path` 最前面，`sw_core` 與 `tests/` 才會從 worktree 匯入；`required_environment` 宣告的 `package=sw_core`、`package=serialwrap_thala_gate` 都必須由 worktree 載入，否則判失敗。pytest 的 basetemp 建在 worktree 外，gate 結束後清除。
+
+## 在本機重現
+
+前置：安裝與 CI 相同版本的測試相依（見 `.github/workflows/tests.yml`：`pytest`、`PyYAML`、`jsonschema`、`pyserial`），建議用獨立的虛擬環境。以下步驟都在 worktree 根目錄執行。
+
+1. 直接執行 gate（行程內跑 pytest 子集；通過時結束碼為 0）：
+
+   ```bash
+   THALA_GATE_WORKTREE="$PWD" python3 -B .thala/gates/pytest_memory/run.py
+   ```
+
+   未設定 `THALA_GATE_WORKTREE` 時，gate 由自身檔案位置推得 worktree 根目錄。
+
+2. 先單獨確認 gate 自己的契約測試：
+
+   ```bash
+   python3 -m pytest -q tests/test_thala_gate.py tests/test_liveguard.py
+   ```
+
+3. 重現「不得啟動子行程」的判定（近似 Thala bootstrap：以 audit hook 記錄會啟動行程的事件）：
+
+   ```bash
+   env -i PATH="$PATH" HOME="$HOME" THALA_GATE_WORKTREE="$PWD" python3 -B -c '
+   import os, runpy, sys
+   watched = {"subprocess.Popen", "os.system", "os.fork", "os.forkpty", "os.exec", "os.spawn", "os.posix_spawn"}
+   events = []
+   sys.addaudithook(lambda event, args: events.append((event, repr(args[:2]))) if event in watched else None)
+   entry = os.path.realpath(sys.argv[1])
+   sys.argv = [entry]
+   sys.path[0] = os.path.dirname(entry)
+   try:
+       runpy.run_path(entry, run_name="__main__")
+   except SystemExit as exc:
+       print("gate 結束碼:", exc.code)
+   print("子行程事件:", events)
+   ' .thala/gates/pytest_memory/run.py
+   ```
+
+   `子行程事件` 應為空列表。若不為空，逐一對照事件的第一個欄位找出來源（常見是某個測試或 fixture 啟動了子行程）：能在測試基礎設施修掉就修（例如先用 `shutil.which` 檢查）；若是「標成 `memory_only` 卻啟動子行程」的測試，改正它的 marker。要模擬沒有 systemd 的環境，可讓 `PATH` 不含 `systemctl` 所在目錄。
+
+   這個片段只是近似；Thala 實際的判定還包含 PATH 解析、直譯器與 shebang 判斷，以 Thala 的證據為準。
+
+## 變更本 gate 時
+
+- 改動 gate 定義的內容（子集、參數、必要環境）要遞增 `revision`。
+- `implementation_paths` 列出的路徑變動會讓證據失效，需重新執行 gate。
+- 變動 `tests/` 內任何測試的 marker，請同時確認 `tests/test_resource_markers.py` 與 `tests/test_thala_gate.py` 仍通過。
