@@ -142,13 +142,14 @@
   5. 以 `gh release upload` 上傳 `dist/serialwrap.exe` 與 `dist/serialwrapd.exe`（`--clobber`）。
   - 產物是 **one-file PyInstaller exe**，執行時會解壓到 `%TEMP%\_MEIxxxx`（spec §1.2 要消除的正是這個）。
   - 沒有 installer、沒有版本目錄、沒有 manifest、沒有 hash 檔、沒有程式碼簽章。
-- **Linux 發佈**（同 workflow 的 `publish` job）：
+- **Linux 發佈**（同 workflow 的 `publish` job，僅 tag push、tag 為正式版、且無有效 RC 的回退路徑執行）：
   1. 先跑 policy check；
-  2. 檢查 tag 與 `VERSION` 一致；
-  3. 跑兩輪 `pytest`（無 re2、有 re2）；
-  4. `python -m build --wheel`；
-  5. `gh release create --generate-notes`；
-  6. 上傳 `dist/*.whl`。
+  2. 測試 gate 拆成兩個平行 job，互不等待：`publish-pytest`（無 re2）與 `publish-pytest-re2`（先裝 google-re2）；兩者的 pytest 命令列與 `tests.yml` 的 `pytest`／`pytest-re2` 逐字相同。原本兩遍串在 `publish` 內，與 `tests.yml` 同樣有 GitHub hosted 6 小時上限的風險，依擁有者 2026-12-13 裁決拆開；
+  3. `publish` 的 `needs` 含上述兩個測試 job 且不用狀態函式（隱含 `success()`），任一測試 job 失敗就不發布，下游 job 也不執行；
+  4. `publish` job 內檢查 tag 與 `VERSION` 一致；
+  5. `python -m build --wheel`；
+  6. `gh release create --generate-notes`；
+  7. 上傳 `dist/*.whl`。
   - 沒有 sdist，沒有 hash 檔。
 - **本機 Windows 建置**：`scripts/build_windows.ps1`（`-Clean` 選項）。流程為 `pip install pyinstaller>=6` → `PyInstaller serialwrap.spec` → 列出 exe 大小 → 兩支 exe 跑 `--help` smoke test。
 - **PR 打包 CI**：`.github/workflows/package.yml`（ubuntu）。在乾淨 venv 中 `pip install .`；確認 console_scripts `--help` 可執行；在 `cd /` 下確認 `assets.list_profile_files()` 含 `.yaml`、`list_tool_files()` 含 `minicom_router.sh`；再跑 `serialwrap doctor`（容器內無 systemd，走 on-demand）。PR 上沒有 Windows build job。

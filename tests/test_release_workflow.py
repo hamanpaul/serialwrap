@@ -366,7 +366,8 @@ def test_workflow_dispatch_backfills_existing_tag_without_republishing_other_art
     assert isinstance(dispatch, dict), "OD-78：必須支援 workflow_dispatch 對既有 tag 補傳"
     tag_input = dispatch["inputs"]["tag"]
     assert tag_input["required"] is True and tag_input["type"] == "string"
-    for name in ("project-policy", "publish", "publish-windows-exe", JOB):
+    # publish-pytest／publish-pytest-re2 是 publish 的測試 gate（拆分自 publish，擁有者 2026-12-13 裁決）：補傳同樣不得觸發。
+    for name in ("project-policy", "publish", "publish-windows-exe", JOB, "publish-pytest", "publish-pytest-re2"):
         condition = str(doc["jobs"][name].get("if", ""))
         assert "github.event_name == 'push'" in condition, f"{name} 只能由 tag push 執行，補傳不得重發 wheel／exe／Linux bundle"
     env = _win_job()["env"]

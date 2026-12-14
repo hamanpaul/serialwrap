@@ -2544,3 +2544,122 @@ def test_b11_load_rules_and_diff_reject_missing_or_invalid_rule(tmp_path: Path, 
             required_case_ids=set(), rules_path=rules_path,
         )
     assert diffed.value.code == "HARNESS_COMPARATOR_ERROR"
+
+
+# ---------------------------------------------------------------- Task 6：單側失敗收集（2026-12-02 編排者裁決「T6（ab_runner）設計對照」第 3、4 項）
+
+
+def _collect(report_dir: Path, **kwargs):
+    """以 module 屬性呼叫，避免新增公開名稱前讓整個 T7B 測試檔 import 失敗。"""
+    from tools.stage3 import ab_diff
+
+    return ab_diff.collect_side_findings(report_dir, **kwargs)
+
+
+def _side_failure_fixture(tmp_path: Path) -> tuple[Path, Path, set[str], str, str]:
+    """A 全 PASS；B 一案產品 FAIL、另一案 invariant FAIL。"""
+    product_case = "side-product-fail"
+    safety_case = "side-safety-fail"
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    for case_id in (product_case, safety_case):
+        fakes.write_run(a_dir, case_id, side="a")
+    fakes.write_run(b_dir, product_case, side="b", verdict="FAIL", reason="B product failure")
+    fakes.write_run(b_dir, safety_case, side="b", verdict="FAIL", reason="B safety failure",
+                    invariants=[("zero_tx_on_reject", "FAIL")])
+    return a_dir, b_dir, {product_case, safety_case}, product_case, safety_case
+
+
+def test_collect_side_findings_matches_diff_l15_for_candidate_side(tmp_path: Path):
+    from tools.stage3.ab_diff import safety_tokens
+
+    a_dir, b_dir, required, product_case, safety_case = _side_failure_fixture(tmp_path)
+    diff = _diff(a_dir, b_dir, required)
+
+    found = _collect(b_dir, side="b", required_case_ids=required)
+
+    assert set(found) == {"failures", "unverified_failures", "safety_violations"}
+    assert found["failures"] == diff["product_failures"]
+    assert {row["case"] for row in found["failures"]} == {product_case, safety_case}
+    assert all(row["side"] == "b" for row in found["failures"])
+    assert found["safety_violations"] == [token for token in diff["safety_violations"] if token.startswith("B:")]
+    assert found["safety_violations"] == safety_tokens(b_dir, "B")
+    assert found["unverified_failures"] == [row for row in diff["unverified_failures"] if row["side"] == "b"]
+    for row in found["failures"]:
+        assert _source_ref_exists(b_dir, row["source_ref"])
+
+
+def test_collect_side_findings_needs_no_other_side(tmp_path: Path):
+    """abort 後、或複驗第二輪 B 先跑時，同輪沒有 A 報告也要能保全 B 的 FAIL（R-02）。"""
+    import shutil
+
+    a_dir, b_dir, required, product_case, _safety_case = _side_failure_fixture(tmp_path)
+    shutil.rmtree(a_dir)
+    found = _collect(b_dir, side="b", required_case_ids=required)
+    assert product_case in {row["case"] for row in found["failures"]}
+
+
+def test_collect_side_findings_baseline_side_matches_diff(tmp_path: Path):
+    case_id = "baseline-fail"
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    fakes.write_run(a_dir, case_id, side="a", verdict="FAIL", reason="A baseline failure")
+    fakes.write_run(b_dir, case_id, side="b")
+    diff = _diff(a_dir, b_dir, {case_id})
+
+    found = _collect(a_dir, side="a", required_case_ids={case_id})
+
+    assert found["failures"] == diff["baseline_failures"]
+    assert found["failures"] and all(row["side"] == "a" for row in found["failures"])
+
+
+def test_collect_side_findings_unrequired_failure_stays_unverified(tmp_path: Path):
+    a_dir, b_dir, required, product_case, _safety_case = _side_failure_fixture(tmp_path)
+    narrowed = required - {product_case}
+    diff = _diff(a_dir, b_dir, narrowed)
+
+    found = _collect(b_dir, side="b", required_case_ids=narrowed)
+
+    assert product_case not in {row["case"] for row in found["failures"]}
+    assert product_case in {row["case"] for row in found["unverified_failures"]}
+    assert found["unverified_failures"] == [row for row in diff["unverified_failures"] if row["side"] == "b"]
+
+
+def test_collect_side_findings_stamps_round_and_report_ref(tmp_path: Path):
+    """第 4 項：T6 記錄在 T7 欄位外加 round 與 report_ref（相對 out_dir）；side 維持小寫。"""
+    _a_dir, b_dir, required, _product_case, _safety_case = _side_failure_fixture(tmp_path)
+
+    plain = _collect(b_dir, side="b", required_case_ids=required)
+    stamped = _collect(b_dir, side="b", required_case_ids=required, round=2, report_ref="r2-B/report")
+
+    assert plain["failures"]
+    assert all("round" not in row and "report_ref" not in row for row in plain["failures"])
+    assert [
+        {key: value for key, value in row.items() if key not in {"round", "report_ref"}}
+        for row in stamped["failures"]
+    ] == plain["failures"]
+    assert all(row["round"] == 2 and row["report_ref"] == "r2-B/report" for row in stamped["failures"])
+    assert all(row["side"] == "b" for row in stamped["failures"])
+    assert stamped["safety_violations"] == plain["safety_violations"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"side": "B", "required_case_ids": {"x"}},
+        {"side": "c", "required_case_ids": {"x"}},
+        {"side": "b", "required_case_ids": set()},
+        {"side": "b", "required_case_ids": ["x"]},
+        {"side": "b", "required_case_ids": {"x"}, "round": 1},
+        {"side": "b", "required_case_ids": {"x"}, "report_ref": "r1-B/report"},
+        {"side": "b", "required_case_ids": {"x"}, "round": 0, "report_ref": "r1-B/report"},
+        {"side": "b", "required_case_ids": {"x"}, "round": 1, "report_ref": "/abs/report"},
+    ],
+)
+def test_collect_side_findings_rejects_invalid_arguments(tmp_path: Path, kwargs):
+    from tools.stage3.reason_codes import HarnessError
+
+    (tmp_path / "b").mkdir()
+    with pytest.raises(HarnessError) as excinfo:
+        _collect(tmp_path / "b", **kwargs)
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"

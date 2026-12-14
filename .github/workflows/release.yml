@@ -229,12 +229,82 @@ jobs:
             exit 1
           fi
 
-  publish:
-    # OD-104：RC／promote 不走本 job；wheel 只保留無有效 RC 的 legacy fallback。
-    # 0.4.0 release plan §2 明列 wheel 延續發佈、PyInstaller 維持；Stage 2 對 0.5.0 是否移除尚未裁定，先保留。
+  # 整套 pytest 在發布前的測試 gate，拆成 publish-pytest（無 re2）與 publish-pytest-re2（有 re2）兩個平行 job。
+  # 原本兩遍整套 pytest 串在 publish 同一 job 內；GitHub hosted job 上限 6 小時，tests.yml 的同樣結構已實際超時被中止，
+  # 故比照 tests.yml 拆成 pytest／pytest-re2（擁有者 2026-12-12 裁決），release.yml 的 publish 同樣依擁有者 2026-12-13 裁決拆開。
+  # 兩個 job 的 `if` 與 publish 逐字相同（只在 tag push、無有效 RC 的 legacy fallback 路徑執行；workflow_dispatch 補件路徑不觸發），
+  # 互不等待（不得有 needs），pytest 命令列（含全部 --deselect）與 tests.yml 的 pytest／pytest-re2 逐字相同；
+  # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制。
+  # publish 的 needs 含這兩個 job 且不使用任何狀態函式（隱含 success()）：任一測試 job 失敗或被略過，publish 與其下游 job 都不執行。
+  publish-pytest:
+    # 預設安裝、不含 google-re2：matcher 走標準 re、schema 對指數＋多項式 fail-closed 拒絕（#91）；re2 專屬測試以 importorskip 跳過。
+    # 有 re2 的另一遍在平行的 publish-pytest-re2 job（本 job 從頭到尾不安裝 google-re2）。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
     runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest job 相同；ubuntu-latest 沒有釘死的 3.12.3
     needs: [project-policy, classify-tag, find-rc-assets]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Install test dependencies (default install, no re2)
+        # 與 tests.yml 的 pytest job 逐字相同（pyserial、jsonschema 的理由見該 job）。
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+
+      - name: Run test suite (default install, no re2 -> fail-closed)
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+
+  publish-pytest-re2:
+    # 有 google-re2 的整套 pytest（#91 re2 線性引擎路徑），與 publish-pytest 平行執行、互不等待（不得有 needs）。
+    if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
+    runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest-re2 job 相同；ubuntu-latest 沒有釘死的 3.12.3
+    needs: [project-policy, classify-tag, find-rc-assets]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Install test dependencies (same as publish-pytest)
+        # 與 publish-pytest 的測試相依逐字相同；google-re2 於下一步另裝。
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+
+      - name: Install google-re2 (redos extra)
+        run: python3 -m pip install --disable-pip-version-check google-re2
+
+      - name: Run test suite (re2 linear engine)
+        # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+
+  publish:
+    # OD-104：RC／promote 不走本 job；wheel 只保留無有效 RC 的 legacy fallback。
+    # 0.4.0 release plan §2 明列 wheel 延續發佈、PyInstaller 維持；Stage 2 對 0.5.0 是否移除尚未裁定，先保留。
+    # 測試已拆到 publish-pytest／publish-pytest-re2（見上方說明，6 小時上限，擁有者 2026-12-13 裁決）；本 job 只建置與發布。
+    # needs 含兩個測試 job，且 `if` 不得加入 always()／!cancelled() 等狀態函式：保持隱含的 success()，任一測試 job 失敗就不發布。
+    if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
+    runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest job 相同；ubuntu-latest 沒有釘死的 3.12.3
+    needs: [project-policy, classify-tag, find-rc-assets, publish-pytest, publish-pytest-re2]
 
     steps:
       - name: Check out repository
@@ -258,17 +328,8 @@ jobs:
           fi
           echo "release tag ${TAG_NAME} matches VERSION ${file_version}"
 
-      - name: Install test + build dependencies
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel build "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
-
-      - name: Run test suite (default install, no re2 -> fail-closed)
-        # 環境與 deselect 必須跟 tests.yml 的 pytest job 一致；P4 證據測試由出口 driver 強制
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
-
-      - name: Install google-re2 and re-run (re2 linear engine)
-        run: |
-          python3 -m pip install --disable-pip-version-check google-re2
-          python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+      - name: Install build dependencies
+        run: python3 -m pip install --disable-pip-version-check setuptools wheel build
 
       - name: Build wheel
         run: python3 -m build --wheel
