@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
 import subprocess
 
 POLLUTION_MARKERS = ("/tmp/sw-", "test-tpl", '"test:', "fake-uart")
@@ -78,10 +79,15 @@ def snap_daemon() -> DaemonSnap:
     3. 不論 systemd 是否命中，能對 live socket 候選唯讀 RPC 拿到 `session.list` 即
        reachable（on-demand 情境 active=False、main_pid=None）。
     4. systemd 與 RPC 都不可用 → unreachable（CI 情境）。
+
+    systemctl 不在 PATH 上（Thala 容器等無 systemd 環境）時，第 1、2 層直接視為不可達、
+    不啟動任何子行程：Thala worktree-exec gate 把「PATH 解析不到的執行檔」一律記為 python
+    子行程並判 gate 失敗。有 systemctl 的主機行為不變（argv 與 except 處理皆維持）。
     """
     active = False
     main_pid: int | None = None
-    for scope_args in ((), ("--user",)):
+    scopes: tuple[tuple[str, ...], ...] = ((), ("--user",)) if shutil.which("systemctl") else ()
+    for scope_args in scopes:
         try:
             out = subprocess.run(
                 ["systemctl", *scope_args, "show", "-p", "ActiveState,MainPID", "serialwrap"],
