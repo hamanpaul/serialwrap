@@ -32,6 +32,31 @@
     "results": {"type": "array", "items": {"$ref": "#/$defs/row"}},
     "exit_code": {"type": "integer"},
     "finished": {"type": "boolean"},
+    "stage3_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "context"],
+      "properties": {
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "not": {"pattern": "\\n"}},
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "candidate_round_id", "rc_tag", "platform", "archive_sha256", "artifact_id",
+            "required_cases_sha256", "run_id"
+          ],
+          "properties": {
+            "candidate_round_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "not": {"pattern": "\\n"}},
+            "rc_tag": {"type": "string", "pattern": "^v1\\.0\\.0-rc\\.[1-9][0-9]*$", "not": {"pattern": "\\n"}},
+            "platform": {"enum": ["linux", "windows"], "not": {"pattern": "\\n"}},
+            "archive_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "not": {"pattern": "\\n"}},
+            "artifact_id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "not": {"pattern": "\\n"}},
+            "required_cases_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "not": {"pattern": "\\n"}},
+            "run_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$", "not": {"pattern": "\\n"}}
+          }
+        }
+      }
+    },
     "deployed_content": {
       "oneOf": [
         {"type": "null"},

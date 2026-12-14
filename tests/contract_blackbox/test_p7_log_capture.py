@@ -30,7 +30,7 @@ def test_capture_skips_foreground(p7, tmp_path):
     assert rc == 0 and sub["ok"] is True, (rc, sub)
     deadline = time.monotonic() + 15.0
     while True:
-        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"])
+        _, st = p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"], observe=False)
         if (st or {}).get("command", {}).get("done_at"):
             break
         assert time.monotonic() < deadline, st
