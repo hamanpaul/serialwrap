@@ -324,3 +324,28 @@ def test_run_py_exits_with_gate_result_via_runpy(definition, entry_dir, monkeypa
             runpy.run_path(entry, run_name="__main__")
     assert exc.value.code == 5
     assert sys.modules.get(GATE_MODULE) is running_gate_module
+
+
+# ---- 必要依賴缺失不得被轉成 SKIP（第 2 輪 STAGE3-99b7a06-1）----
+
+
+def test_changelog_fragments_requires_policy_engine_not_skip(monkeypatch):
+    """`test_changelog_fragments.py` 缺少 policy engine 時必須在匯入階段失敗，不得整檔 skip。
+
+    該檔列於 p7_gate／s21_gate 的凍結必要集合；缺必要依賴把「收集錯誤」轉成 `pytest.importorskip`
+    的 skip，等於把 FAIL 改成 SKIP。本測試放在不匯入 policy_check 的檔案，才能在引擎缺席時照常執行。
+    `importorskip` 丟出的 `Skipped` 不是 ImportError，必須明確攔下，否則 pytest 會把本測試也記成 SKIPPED。
+    """
+    for name in ("policy_check", "policy_check.changelog"):
+        monkeypatch.setitem(sys.modules, name, None)  # None＝匯入視為失敗；子模組也要封，否則可能取到快取
+    path = ROOT / "tests" / "test_changelog_fragments.py"
+    spec = importlib.util.spec_from_file_location("_sw_changelog_fragments_engine_missing", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except pytest.skip.Exception:
+        pytest.fail("缺少 policy engine 時 test_changelog_fragments.py 被轉成 skip；必要依賴缺失必須維持失敗")
+    except ImportError:
+        return  # 預期：收集階段 ImportError，pytest 會把整份收集記為 error（非零結束碼）
+    pytest.fail("缺少 policy engine 時 test_changelog_fragments.py 竟然匯入成功")

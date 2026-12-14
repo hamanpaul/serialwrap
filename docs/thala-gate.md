@@ -60,7 +60,7 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 
 ## 在本機重現
 
-前置：安裝與 CI 相同版本的測試相依（見 `.github/workflows/tests.yml`：`pytest`、`PyYAML`、`jsonschema`、`pyserial`），建議用獨立的虛擬環境。以下步驟都在 worktree 根目錄執行。
+前置：安裝與 CI 相同版本的測試相依（見 `.github/workflows/tests.yml` 的「安裝測試相依」步驟：`pytest`、`PyYAML`、`jsonschema`、`pyserial`，以及該步驟釘選的 policy engine），建議用獨立的虛擬環境。`tests/test_changelog_fragments.py` 屬於凍結必要集合，對 policy engine 是硬依賴：缺少時收集階段 `ImportError`、整份 pytest 以非零結束，**不會**被轉成 skip；因此 gate 的 Python 環境必須與 CI 一樣安裝 policy engine。以下步驟都在 worktree 根目錄執行。
 
 1. 直接執行 gate（行程內跑 pytest 子集；通過時結束碼為 0）：
 

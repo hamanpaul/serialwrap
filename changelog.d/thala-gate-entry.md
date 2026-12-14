@@ -9,6 +9,6 @@ scope: ci
 
 子集內的 marker 修正（斷言與測試本體不動）：實跑發現 59 支「標 `memory_only` 卻啟動子行程」的測試與 `test_slice21_wal_s1w_import.py` 整檔（模組層 import 時就執行 `git rev-parse HEAD`，整檔依賴 git 歷史）會讓 gate 判失敗或在容器內因沒有可解析的 `.git` 而失敗，已改標 `process_rpc`：`test_docker_upgrade.py`（21 支，以 python 直譯器執行 YAML 探測）、`test_p7_gate_report.py`（14 支，`git`／`bash p7_gate.sh --dry-run`）、`test_functest_harness.py`（7 支，`serialwrap --version`、`regen_lock.py`）、`test_event_latency_measure.py`（3 支）、`test_check_p4_cases.py`（2 支，`python -m pytest --collect-only`）、`test_functest_oracles.py`（2 支，`regen_lock.py`、`git ls-tree`）、`test_p7_ab_report.py`（2 支）、`test_stage0_wal_av_sim.py`（2 支）、`test_rust_ab_blackbox_1b_identity.py`（4 支）、`tests/contract_blackbox/test_mcu_flash_parity.py`（2 支）。模組層原本帶 `memory_only` 的檔案改為模組層只留平台 marker、逐支標註（資源 marker 不得模組層與函式層混用）；`test_p7_gate_report.py` 同時移除已不需要的 `RESOURCE_AUDIT_WAIVERS`。
 
-另外：`test_file_transfer.py::test_pull_default_local_path` 改在暫存目錄內執行（原本會把 `config.txt` 寫進 repo 根目錄，唯讀 worktree 會 `OSError`），並加驗檔案內容；`test_changelog_fragments.py` 在缺少 policy engine（`policy_check`）時整檔 skip，不再讓收集錯誤中止整份 pytest（CI 與本機有安裝 engine，行為不變）。
+另外：`test_file_transfer.py::test_pull_default_local_path` 改在暫存目錄內執行（原本會把 `config.txt` 寫進 repo 根目錄，唯讀 worktree 會 `OSError`），並加驗檔案內容。`test_changelog_fragments.py` 維持對 policy engine（`policy_check`）的硬匯入：它屬於 p7_gate／s21_gate 凍結必要集合，缺必要依賴必須是收集錯誤，不得轉成 skip；`tests/test_thala_gate.py` 新增回歸測試鎖住這點。因此 gate 的 Python 環境必須安裝與 CI 相同的 policy engine（見 `.github/workflows/tests.yml` 的安裝步驟）。
 
 不動 `sw_core/`、`crates/` 與外部可觀察行為。

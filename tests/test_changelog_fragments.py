@@ -5,12 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
-# policy engine 不在 gate 容器 venv 的相依內（只有 pytest、PyYAML、jsonschema、pyserial）：
-# 缺少時整個模組 skip，不讓收集錯誤中止整份 pytest；CI 與本機有安裝 engine，行為不變。
-policy_changelog = pytest.importorskip("policy_check.changelog")
-load_fragments = policy_changelog.load_fragments
-render_section = policy_changelog.render_section
+from policy_check.changelog import load_fragments, render_section
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
