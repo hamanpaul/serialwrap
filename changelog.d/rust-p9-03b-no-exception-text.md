@@ -9,4 +9,6 @@ Stage 3 小 PR「T5B／T3 回傳文字不含例外字串」（s3.md T6-1 第 11 
 
 `verify_frozen`：`manifest repo_root mismatch` 不再附兩個絕對路徑；manifest 本身、release manifest、bundle 元件、source-manifest 與 exit catalog 的 `file missing` 改為定位符或 repo 相對路徑；`trusted pair map invalid`、`required cases invalid` 改記 `HarnessError(<code>)`；T1 鎖驗證器的自由文字清單改為每個來源錯誤一筆 `lock validation error <i>`；`contract_revision mismatch` 的 git 輸出非十六進位時為 `<withheld>`；工具樹成員名與識別字經 `path_label`／`token_label`。冒號前的前綴、違規順序與筆數、判定結果（status、rc、空清單＝已凍結）不變；plan 10 第 3 步的違規格式同步更新並記錄改前與改後。
 
+T6-1 的外洩測試同步改為零容忍（僅測試，不改 `tools/`）：`tests/test_stage3_ab_runner.py` 原把 T5B `SuiteRun.notes` 與 T3 `verify_frozen` 的四個來源列為允許出現的「已知來源」，現已修正，已知來源允許清單對真實產品報告一律為空；判斷函式本體不變，其偵測力改由合成允許清單的測試格守住；R11-02／R12-05／R13-06／R14-03 編號沿用。
+
 這個 PR 合併前，任何 ab-report 都不得進入公開證據，也不得留存正式的實機 A/B 證據；合併後 5B-2 rebase 並沿用 `safe_text` 的標籤。SPEC-GAP：`release_check` 與 retirement 檢查的 `file missing: <絕對路徑>` 類字串不屬本項（非 `verify_frozen`／`SuiteRun.notes`），另列待辦。
