@@ -336,7 +336,13 @@ def test_l15_rejects_unsupported_extra_args_before_functest(make_ctx, token):
     inst, result = ctx.run("A", m=m)
 
     assert result.status == "INFRA_ERROR"
-    assert f"unsupported func-test extra argument: {token}" in result.notes
+    # 回傳文字不含 manifest 自由文字（2026-12-11 s3 待辦）：選項只留名稱、不印 `=` 之後的值
+    shown = {
+        "--repeat=5": "--repeat",
+        "--selftest-report=/other/report.json": "--selftest-report",
+        "--case=other-case": "--case",
+    }.get(token, token)
+    assert f"unsupported func-test extra argument: {shown}" in result.notes
     assert ctx.runner.functest_calls() == []
     assert (inst.report_dir / "endpoints.json").is_file()
 
@@ -618,7 +624,7 @@ def test_l15_repeat_verification_exception_preserves_verified_fail(make_ctx, mon
     _, result = ctx.run("B")
 
     assert result.status == "FAIL", result.notes
-    assert _has_note(result, "RuntimeError: fixture run verification failed")
+    assert _has_note(result, "func-test result inspection failed: RuntimeError")
 
 
 def test_l15_repeat_verification_exception_without_verified_fail_is_infra(make_ctx, monkeypatch):
@@ -633,7 +639,7 @@ def test_l15_repeat_verification_exception_without_verified_fail_is_infra(make_c
     _, result = ctx.run("B")
 
     assert result.status == "INFRA_ERROR", result.notes
-    assert _has_note(result, "RuntimeError: fixture run verification failed")
+    assert _has_note(result, "func-test result inspection failed: RuntimeError")
 
 
 @pytest.mark.parametrize("inconsistency", ["duplicate", "extra-run", "missing-run", "manifest-case"])
@@ -703,7 +709,7 @@ def test_l15_second_case_verdict_exception_preserves_first_product_fail(make_ctx
     _, result = ctx.run("B")
 
     assert result.status == "FAIL", result.notes
-    assert _has_note(result, "RuntimeError: fixture verdict inspection failed")
+    assert _has_note(result, "l15 run: RuntimeError")
 
 
 @pytest.mark.parametrize("stage", ["identity", "release-match-paths"])
@@ -722,7 +728,9 @@ def test_l15_late_inspection_exception_preserves_first_product_fail(make_ctx, mo
     _, result = ctx.run("B")
 
     assert result.status == "FAIL", result.notes
-    assert _has_note(result, "RuntimeError: fixture inspect")
+    # 舊值為 `RuntimeError: fixture inspect`；identity 由證據檢查 sink 接住，release_match_paths 在其外由最外層 `l15 run` 接住
+    expected = "cannot inspect L1.5 evidence: RuntimeError" if stage == "identity" else "l15 run: RuntimeError"
+    assert _has_note(result, expected)
 
 
 @pytest.mark.parametrize("product_verdict, expected", [("FAIL", "FAIL"), ("PASS", "INFRA_ERROR")])
@@ -754,7 +762,7 @@ def test_l15_run_side_outer_exception_preserves_only_product_fail(make_ctx, monk
     inst, result = ctx.run("B", m=m)
 
     assert result.status == expected, result.notes
-    assert _has_note(result, "RuntimeError: fixture outer merge failed")
+    assert _has_note(result, "run_side: RuntimeError")
     assert (inst.report_dir / PLAIN / "func-test-report.json").is_file()
 
 
@@ -848,7 +856,7 @@ def test_l15_verified_complete_fail_survives_runner_infra_paths(make_ctx, failur
 
     assert result.status == "FAIL", result.notes
     assert (inst.report_dir / PLAIN / "func-test-report.json").is_file()
-    assert _has_note(result, "fixture runner failure" if failure_mode == "runner-exception"
+    assert _has_note(result, "func-test launch failed: RuntimeError" if failure_mode == "runner-exception"
                      else "elapsed time is invalid" if failure_mode == "invalid-elapsed"
                      else "returned no command result")
 
