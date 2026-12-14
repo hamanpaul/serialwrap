@@ -1048,3 +1048,309 @@ def test_all_runner_reports_unsupported_runner_is_infra(make_ctx):
     assert _has_note(result, "unsupported runner: windows-native")
     assert not _has_note(result, "unsupported runner: contract-blackbox")
     assert len(ctx.calls_for(BB)) == 1
+
+
+# ---------------------------------------------------------------- 15. 回傳文字不含例外字串（小 PR R1～R9 的 contract-blackbox 版）
+#
+# 規則與情況表在 tests/test_stage3_no_exception_text.py 的 docstring（R1～R9；本節為其「CB」列）。
+# contract-blackbox adapter 的每個例外型 sink 只記受控標籤 ``safe_text.exception_label``：型別名稱，
+# ``HarnessError`` 且 code 屬於原因碼登錄表者為 ``HarnessError(<code>)``；型別名稱不是 Python 識別字時
+# 退回 ``Exception``（R2、R3）。case id、行程 comm 等自由文字走 ``token_label``／``name_label``（R5）。
+# 例外型 sink 只收斂各自攔得到的型別，因此各 sink 帶「家族」：oserror／valueerror／any。
+
+_CB_DETAIL = f"cannot open {_SECRET_PATH}\nPASSWORD=hunter2 密碼=パスワード ünï"
+_CB_FORBIDDEN = ("sentinel_root", "secret-user", "hunter2", "PASSWORD", "密碼", "パスワード", "ünï")
+_CB_WEIRD_NAME = "bad\n/sentinel_root/secret-user hunter2"
+
+
+def _cb_weird(base: type[BaseException]) -> BaseException:
+    """型別名稱含換行、路徑與憑證片段的例外：``type(exc).__name__`` 直接內插會整段外洩（R3）。"""
+    return type(_CB_WEIRD_NAME, (base,), {})(_CB_DETAIL)
+
+
+def _cb_payloads(family: str) -> list[Any]:
+    from tools.stage3.reason_codes import HarnessError
+
+    base = {
+        "oserror": [
+            pytest.param(OSError(f"[Errno 2] No such file or directory: '{_SECRET_PATH}'"), "OSError", id="os-path"),
+            pytest.param(_cb_weird(OSError), "Exception", id="os-weird-type-name"),
+        ],
+        "valueerror": [
+            pytest.param(ValueError(f"first line\n{_SECRET}"), "ValueError", id="value-multiline"),
+            pytest.param(_cb_weird(ValueError), "Exception", id="value-weird-type-name"),
+        ],
+    }
+    if family in base:
+        return base[family]
+    return [
+        pytest.param(OSError(f"[Errno 2] No such file or directory: '{_SECRET_PATH}'"), "OSError", id="os-path"),
+        pytest.param(ValueError(f"first line\n{_SECRET}"), "ValueError", id="value-multiline"),
+        pytest.param(RuntimeError("非 ASCII 密碼=パスワード ünï"), "RuntimeError", id="runtime-non-ascii"),
+        pytest.param(HarnessError("HARNESS_MANIFEST_INVALID", _CB_DETAIL),
+                     "HarnessError(HARNESS_MANIFEST_INVALID)", id="harness-detail"),
+        pytest.param(_cb_weird(Exception), "Exception", id="any-weird-type-name"),
+    ]
+
+
+def _cb_raise(exc: BaseException):
+    def thrower(*_args: Any, **_kwargs: Any):
+        raise exc
+    return thrower
+
+
+def _cb_assert_clean(items: Any) -> None:
+    for item in ([items] if isinstance(items, str) else [str(value) for value in items]):
+        for fragment in (*_CB_FORBIDDEN, "\n"):
+            assert fragment not in item, (fragment, item)
+
+
+def _cb_tree_clean(inst: Any) -> None:
+    leaked = _tree_bytes(inst.root)
+    for fragment in _CB_FORBIDDEN:
+        assert fragment.encode() not in leaked, f"寫出的檔含 {fragment!r}"
+
+
+def _cb_inject_release_read(ctx, mp, exc):
+    target = _adapter()._manifest_path(Path(ctx.m.repo_root), str(ctx.side("B").release_manifest.path))
+    original = Path.read_bytes
+
+    def read_bytes(self):
+        if self == target:
+            raise exc
+        return original(self)
+
+    mp.setattr(Path, "read_bytes", read_bytes)
+
+
+def _cb_inject_release_invalid(ctx, mp, exc):
+    adapter = _adapter()
+    target = adapter._manifest_path(Path(ctx.m.repo_root), str(ctx.side("B").release_manifest.path))
+    text = target.read_bytes().decode("utf-8")
+    real_json = adapter.json
+
+    class _JsonProxy:
+        def loads(self, value, *args, **kwargs):
+            if value == text:
+                raise exc
+            return real_json.loads(value, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_json, name)
+
+    mp.setattr(adapter, "json", _JsonProxy())
+
+
+def _cb_inject_load_rows(ctx, mp, exc):
+    mp.setattr(_adapter(), "_read_case_rows", _cb_raise(exc))
+
+
+def _cb_inject_prepare_dir(ctx, mp, exc):
+    original = Path.mkdir
+
+    def mkdir(self, *args, **kwargs):
+        if self.parts[-3:] == ("contract-blackbox", "1", "source"):
+            raise exc
+        return original(self, *args, **kwargs)
+
+    mp.setattr(Path, "mkdir", mkdir)
+
+
+def _cb_inject_launch(ctx, mp, exc):
+    ctx.bb.raise_on(BB, exc)
+
+
+def _cb_inject_evaluate(ctx, mp, exc):
+    mp.setattr(_adapter(), "_evaluate", _cb_raise(exc))
+
+
+def _cb_selective_write(name: str, mp, exc):
+    adapter = _adapter()
+    original = adapter._write_new_json
+
+    def write(path, value):
+        if Path(path).name == name:
+            raise exc
+        return original(path, value)
+
+    mp.setattr(adapter, "_write_new_json", write)
+
+
+def _cb_inject_invariant_write(ctx, mp, exc):
+    _cb_selective_write("invariant-evidence.json", mp, exc)
+
+
+def _cb_inject_envelope_write(ctx, mp, exc):
+    _cb_selective_write("runner-observation.json", mp, exc)
+
+
+def _cb_inject_outer(ctx, mp, exc):
+    mp.setattr(_adapter(), "_run_impl", _cb_raise(exc))
+
+
+# 每列：id → (家族, 注入函式, 預期 note 模板（{L}＝例外標籤）, 是否為整份 notes 的唯一一筆, 預期 (status, rc))
+_CB_SINKS: dict[str, tuple[str, Any, str, bool, tuple[str, Any]]] = {
+    "release_read": ("oserror", _cb_inject_release_read, f"release manifest unreadable: {{L}} ({BB})", True,
+                     ("INFRA_ERROR", None)),
+    "release_invalid": ("valueerror", _cb_inject_release_invalid, f"release manifest is invalid: {{L}} ({BB})",
+                        True, ("INFRA_ERROR", None)),
+    "load_rows": ("any", _cb_inject_load_rows, f"cannot load frozen cases: {{L}} ({BB})", True,
+                  ("INFRA_ERROR", None)),
+    "prepare_dir": ("oserror", _cb_inject_prepare_dir, f"{BB}: cannot prepare run directory: {{L}}", False,
+                    ("INFRA_ERROR", None)),
+    "launch": ("any", _cb_inject_launch, f"{BB}: contract-blackbox launch failed: {{L}}", False,
+               ("INFRA_ERROR", None)),
+    "inspection": ("any", _cb_inject_evaluate, f"{BB}: contract-blackbox result inspection failed: {{L}}", False,
+                   ("INFRA_ERROR", 0)),
+    "invariant_write": ("oserror", _cb_inject_invariant_write, f"{BB}: cannot write invariant evidence: {{L}}", False,
+                        ("INFRA_ERROR", 0)),
+    "envelope_write": ("oserror", _cb_inject_envelope_write, f"{BB}: cannot write runner observation: {{L}}", False,
+                       ("INFRA_ERROR", 0)),
+    "outer_run": ("any", _cb_inject_outer, f"{BB}: contract-blackbox run: {{L}}", True, ("INFRA_ERROR", None)),
+}
+
+
+def _cb_cases() -> list[Any]:
+    return [
+        pytest.param(sink_id, payload.values[0], payload.values[1], id=f"{sink_id}-{payload.id}")
+        for sink_id, (family, *_rest) in _CB_SINKS.items()
+        for payload in _cb_payloads(family)
+    ]
+
+
+@pytest.mark.parametrize(("sink_id", "exc", "label"), _cb_cases())
+def test_blackbox_exception_sinks_record_only_the_controlled_label(make_ctx, monkeypatch, sink_id, exc, label):
+    """CB01～CB09（R1／R2／R3／R8）：例外 sink 的 note 精確等於受控標籤版本，整份 notes 與寫出的檔不含哨兵。"""
+    _family, inject, template, unique, outcome = _CB_SINKS[sink_id]
+    ctx = make_ctx(case_ids=(BB,))
+    inject(ctx, monkeypatch, exc)
+    inst, result = ctx.run("B")
+    expected = template.replace("{L}", label)
+    assert expected in result.notes, result.notes
+    if unique:
+        assert result.notes == (expected,)
+    assert (result.status, result.rc) == outcome, result.notes
+    _cb_assert_clean(list(result.notes))
+    _cb_tree_clean(inst)
+
+
+@pytest.mark.parametrize("sink_id", ["inspection", "invariant_write", "envelope_write"])
+def test_blackbox_envelope_reason_and_notes_share_the_controlled_label(make_ctx, monkeypatch, sink_id):
+    """CB06～CB08：envelope ``reason`` 取自第一筆 problem，同樣只有受控標籤（寫進報告的文字也不含例外字串）。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    ctx = make_ctx(case_ids=(BB,))
+    exc: BaseException = (HarnessError("HARNESS_MANIFEST_INVALID", _CB_DETAIL) if sink_id == "inspection"
+                          else _cb_weird(OSError))
+    label = "HarnessError(HARNESS_MANIFEST_INVALID)" if sink_id == "inspection" else "Exception"
+    _CB_SINKS[sink_id][1](ctx, monkeypatch, exc)
+    inst, result = ctx.run("B")
+    expected = _CB_SINKS[sink_id][2].replace("{L}", label)
+    assert expected in result.notes, result.notes
+    if sink_id != "envelope_write":   # envelope 寫入失敗時沒有檔可讀；其餘兩列核對寫出的 reason
+        reason = fb.read_envelope(inst.report_dir, BB)["reason"]
+        assert reason == expected.removeprefix(f"{BB}: "), reason
+        _cb_assert_clean(reason)
+    _cb_tree_clean(inst)
+
+
+@pytest.mark.parametrize("where", ["launch", "outer_run"])
+def test_blackbox_exploding_exception_objects_do_not_change_the_outcome(make_ctx, monkeypatch, where):
+    """CB10（R3）：產生標籤時讀屬性就會拋例外的例外物件，不得改變 status／rc 或讓 run_side 拋出。"""
+    from tools.stage3.reason_codes import HarnessError
+
+    class ExplodingCode(HarnessError):
+        def __init__(self) -> None:
+            Exception.__init__(self, _CB_DETAIL)
+
+        @property
+        def code(self):
+            raise RuntimeError(_CB_DETAIL)
+
+        def __str__(self):
+            raise RuntimeError(_CB_DETAIL)
+
+        __repr__ = __str__
+
+    class Meta(type):
+        @property
+        def __name__(cls):  # type: ignore[override]
+            raise RuntimeError(_CB_DETAIL)
+
+    Weird = Meta("Weird", (Exception,), {})
+    for exc, label in ((ExplodingCode(), "ExplodingCode"), (Weird(_CB_DETAIL), "Exception")):
+        ctx = make_ctx(case_ids=(BB,))
+        _CB_SINKS[where][1](ctx, monkeypatch, exc)
+        inst, result = ctx.run("B")
+        assert result.status == "INFRA_ERROR", result.notes
+        expected = _CB_SINKS[where][2].replace("{L}", label)
+        assert expected in result.notes, result.notes
+        _cb_assert_clean(list(result.notes))
+
+
+def test_blackbox_excluded_process_comm_is_sanitized(make_ctx):
+    """CB11（R5）：被排除行程的 comm 只保留有界可印 ASCII，其餘 ``<withheld>``。"""
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(BB,))
+    side = ctx.side("A")
+    excluded = (
+        release_check.ExcludedProcess(501, _CB_DETAIL, 7000),
+        release_check.ExcludedProcess(502, "(sd-pam)", 6000),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _inst, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "PASS", result.notes
+    assert result.notes == (
+        "leaked daemon scan excluded: pid=501 comm=<withheld> starttime=7000",
+        "leaked daemon scan excluded: pid=502 comm=(sd-pam) starttime=6000",
+    )
+
+
+def _cb_direct(ctx: Ctx, m: Any, case_ids: tuple[str, ...]) -> Any:
+    """直接呼叫 adapter：``run_side`` 會先以凍結 cases 擋掉未知 case id，到不了 adapter 內的 case id sink。"""
+    inst = ctx.inst("B")
+    return _adapter().run(m, ctx.side("B"), inst, run=ctx.runner, spawn=None, now=None,
+                          probe=fs.RecordingProbe(), case_ids=case_ids)
+
+
+def test_blackbox_case_id_tokens_are_withheld_in_notes_and_labels(make_ctx):
+    """CB12（R5）：manifest 的 case id 是自由字串；含路徑、換行、非 ASCII 者在 note 前綴與案例清單都是 ``<withheld>``。"""
+    ctx = make_ctx(case_ids=(BB,))
+    result = _cb_direct(ctx, ctx.m, (_CB_DETAIL,))
+    assert result.notes == ("<withheld>: case is not a contract-blackbox suite",)
+    assert (result.status, result.rc) == ("INFRA_ERROR", None)
+    bad_extra = _with_suite(ctx.m, extra_args=("--not-allowed",))
+    result = _cb_direct(ctx, bad_extra, (BB, _CB_DETAIL))
+    assert result.notes == (f"unsupported contract-blackbox extra argument: extra_args[0] ({BB}, <withheld>)",)
+    _cb_assert_clean(list(result.notes))
+
+
+def test_blackbox_outer_exception_note_prefix_withholds_a_free_text_case_id(make_ctx, monkeypatch):
+    """CB12（R5）：外層例外 sink 的 note 前綴也經 token 標籤。"""
+    ctx = make_ctx(case_ids=(BB,))
+    monkeypatch.setattr(_adapter(), "_run_impl", _cb_raise(RuntimeError(_CB_DETAIL)))
+    result = _cb_direct(ctx, ctx.m, (_CB_DETAIL,))
+    assert result.notes == ("<withheld>: contract-blackbox run: RuntimeError",)
+
+
+def test_blackbox_required_case_skipped_note_withholds_a_free_text_case_id(tmp_path):
+    """CB13（R5）：``required case skipped`` 這個 problem 字串經 token 標籤（直接呼叫 ``_evaluate``）。"""
+    base = "tests/contract_blackbox/test_x.py::test_y"
+    report = tmp_path / "l1-results.json"
+    report.write_text(json.dumps({
+        "schema_version": 2, "format": "l1-results.v1", "runner": "pytest", "finished": True, "exit_code": 0,
+        "collected": [base], "deselected": [], "results": [{"nodeid": base, "outcome": "skipped"}],
+    }), encoding="utf-8")
+    evaluation = _adapter()._evaluate(_CB_DETAIL, report, base, rc=0, timed_out=False, returned=True)
+    assert "required case skipped: <withheld>" in evaluation.problems, evaluation.problems
+    _cb_assert_clean(evaluation.problems)
+    plain = _adapter()._evaluate(BB, report, base, rc=0, timed_out=False, returned=True)
+    assert f"required case skipped: {BB}" in plain.problems, plain.problems
+
+
+def test_blackbox_unsupported_platform_note_keeps_the_controlled_template(make_ctx):
+    """CB14：平台不支援的固定模板不變，案例清單走 token 標籤。"""
+    ctx = make_ctx(case_ids=(BB,))
+    result = _cb_direct(ctx, dataclasses.replace(ctx.m, platform="windows"), (BB,))
+    assert result.notes == (f"unsupported contract-blackbox platform in 5B-2: windows ({BB})",)

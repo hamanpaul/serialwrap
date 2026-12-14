@@ -58,6 +58,27 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
              （中斷會再拋出而沒有 SuiteRun，note 只存在 `_guard_state["notes"]`，故以該狀態斷言）
  （POSIX symlink 項目名列見 tests/test_stage3_no_exception_text_posix.py）
 
+來源＝notes／envelope reason（contract-blackbox adapter，5B-2；`BB`＝該測試檔使用的單案 id；測試在 tests/test_stage3_suites_blackbox.py 第 15 節）
+ 例外型 sink 帶「攔得到的型別家族」：oserror（只攔 OSError）、valueerror（UnicodeError／ValueError／RecursionError）、
+ any（Exception）；每個家族另加「型別名稱含換行、路徑、憑證片段」的例外（R3：標籤退回 `Exception`），any 另含 HarnessError
+ （標籤帶受控 code）。標籤規則與 N01～N13 相同。
+ CB01  release manifest 不可讀（oserror）                     `release manifest unreadable: {L} (BB)`
+ CB02  release manifest 不是合法 JSON（valueerror）            `release manifest is invalid: {L} (BB)`
+ CB03  凍結 cases 載入失敗（any）                              `cannot load frozen cases: {L} (BB)`
+ CB04  run 目錄建立失敗（oserror）                             `BB: cannot prepare run directory: {L}`
+ CB05  pytest 子行程啟動失敗（any）                            `BB: contract-blackbox launch failed: {L}`
+ CB06  l1 結果判讀失敗（any；envelope reason 為同一字串）      `BB: contract-blackbox result inspection failed: {L}`
+ CB07  invariant 證據寫入失敗（oserror；reason 為同一字串）    `BB: cannot write invariant evidence: {L}`
+ CB08  envelope 寫入失敗（oserror）                            `BB: cannot write runner observation: {L}`
+ CB09  adapter 最外層例外（any）                               `BB: contract-blackbox run: {L}`
+ CB10  例外物件的屬性讀取即拋例外（R3）× launch／outer_run     標籤仍精確、status 不變、run_side 不拋
+ CB11  驗證失敗 × 行程 comm（含路徑、多行）                     `leaked daemon scan excluded: pid=501 comm=<withheld> starttime=7000`
+ CB12  驗證失敗 × manifest case id（含路徑、多行；note 前綴與案例清單）  `<withheld>: case is not a contract-blackbox suite`、
+                                                              `unsupported contract-blackbox extra argument: extra_args[0] (BB, <withheld>)`、
+                                                              `<withheld>: contract-blackbox run: {L}`
+ CB13  驗證失敗 × case id（`_evaluate` 的 problem 字串）       `required case skipped: <withheld>`
+ CB14  固定模板不變（平台不支援）                              `unsupported contract-blackbox platform in 5B-2: windows (BB)`
+
 來源＝違規字串（verify_frozen；除另註外為單一故障）
  V01  VF-01  驗證失敗 × 路徑      repo_root 不符            `["manifest repo_root mismatch"]`
  V02  VF-03  檔案缺漏 × 路徑      manifest 本身被刪         `file missing: manifest source`
@@ -94,9 +115,19 @@ payload 內容：P1 含路徑；P2 含多行；P3 含非 ASCII；P4 `HarnessErro
  V14  test_tool_tree_member_names_are_withheld                V15 test_case_coverage_identifier_tokens_are_withheld
  R1/R8 test_sentinel_never_reaches_notes[…]（總檢查，所有例外型 sink × P1～P4）、test_sentinel_never_reaches_violations（V 列）
  R2/R3 test_safe_text_*（單元）、test_exploding_exception_objects_do_not_change_the_outcome
+ CB01～CB09  test_stage3_suites_blackbox.py::test_blackbox_exception_sinks_record_only_the_controlled_label[<sink>-<payload>]
+             （note 精確值、status／rc、整份 notes 與寫出的檔不含哨兵；紅燈基準＝型別名稱含哨兵與 HarnessError 的 code 兩類 payload）
+ CB06～CB08  test_stage3_suites_blackbox.py::test_blackbox_envelope_reason_and_notes_share_the_controlled_label
+ CB10        test_stage3_suites_blackbox.py::test_blackbox_exploding_exception_objects_do_not_change_the_outcome
+ CB11        test_stage3_suites_blackbox.py::test_blackbox_excluded_process_comm_is_sanitized
+ CB12        test_stage3_suites_blackbox.py::test_blackbox_case_id_tokens_are_withheld_in_notes_and_labels、
+             test_blackbox_outer_exception_note_prefix_withholds_a_free_text_case_id
+ CB13        test_stage3_suites_blackbox.py::test_blackbox_required_case_skipped_note_withholds_a_free_text_case_id
+ CB14        test_stage3_suites_blackbox.py::test_blackbox_unsupported_platform_note_keeps_the_controlled_template
  R9    test_products_never_interpolate_bound_exception_variables（f-string）、test_products_never_read_exception_text_outside_raise
        （str()／repr()／`%`／.format()／.args／.detail）及兩支守門自測 test_ast_guard_detects_the_historical_leak_shapes、
-       test_exception_text_guard_detects_non_fstring_leak_shapes
+       test_exception_text_guard_detects_non_fstring_leak_shapes；守門對象 GUARDED_PRODUCTS 含 contract_blackbox.py，
+       test_guarded_products_cover_every_suite_adapter 防止新增 adapter 漏列
  R6    既有 tests/test_stage3_ab_manifest*.py、tests/test_stage3_suites*.py 的其餘斷言（前綴、固定模板不變）
 """
 from __future__ import annotations
@@ -943,6 +974,21 @@ def _exception_text_reads(tree: ast.AST) -> list[tuple[str, int, str]]:
     return findings
 
 
+# 回傳文字（notes、envelope reason）的產生處；5B-2 起含 contract-blackbox adapter（CB 列）。
+GUARDED_PRODUCTS = (
+    "tools/stage3/suites/__init__.py",
+    "tools/stage3/suites/l15_functest.py",
+    "tools/stage3/suites/contract_blackbox.py",
+    "tools/stage3/ab_manifest.py",
+)
+
+
+def test_guarded_products_cover_every_suite_adapter():
+    """守門清單不得漏掉任何 suite adapter：``tools/stage3/suites/`` 下的每個模組都要在清單內（新增 adapter 時紅燈）。"""
+    suites = sorted(path.relative_to(REPO_ROOT).as_posix() for path in (REPO_ROOT / "tools/stage3/suites").glob("*.py"))
+    assert set(suites) <= set(GUARDED_PRODUCTS), sorted(set(suites) - set(GUARDED_PRODUCTS))
+
+
 def test_products_never_interpolate_bound_exception_variables():
     """`f"…{exc}"`、`f"…{type(exc).__name__}: {exc}"`、`{exc.detail}` 一律不得出現在回傳文字的產生處（R9）。
 
@@ -950,8 +996,7 @@ def test_products_never_interpolate_bound_exception_variables():
     同樣受規範（以 `except ... as NAME` 的名稱為準）。`raise` 內的例外訊息不在範圍（例外來源，見 R7）。
     """
     offenders: list[tuple[str, str, int, str]] = []
-    for relative in ("tools/stage3/suites/__init__.py", "tools/stage3/suites/l15_functest.py",
-                     "tools/stage3/ab_manifest.py"):
+    for relative in GUARDED_PRODUCTS:
         tree = ast.parse((REPO_ROOT / relative).read_text(encoding="utf-8"))
         for function, line, name in _interpolated_exception_variables(tree):
             offenders.append((relative, function, line, name))
@@ -962,8 +1007,7 @@ def test_products_never_read_exception_text_outside_raise():
     """`str(exc)`、`repr(exc)`、`'%s' % exc`、`'{}'.format(exc)`、`exc.args`、`exc.detail` 等取文字的方式
     在回傳文字的產生處一律不得出現（R9，補 f-string 以外的寫法）。"""
     offenders: list[tuple[str, str, int, str]] = []
-    for relative in ("tools/stage3/suites/__init__.py", "tools/stage3/suites/l15_functest.py",
-                     "tools/stage3/ab_manifest.py"):
+    for relative in GUARDED_PRODUCTS:
         tree = ast.parse((REPO_ROOT / relative).read_text(encoding="utf-8"))
         for function, line, form in _exception_text_reads(tree):
             offenders.append((relative, function, line, form))
