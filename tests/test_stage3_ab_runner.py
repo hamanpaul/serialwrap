@@ -7083,7 +7083,15 @@ def test_r11_report_disk_known_limit_temp_residue_after_both_writes_and_unlinks_
     assert _assert_known_limit_3_disk(tmp_path / "out", 2) == ["INFRA_ERROR", "PASS"]
 
 
-# ---- R11-02：依賴回傳文字的已知缺口（釘住現狀；來源端由後續 PR 修） --------------------------------
+# ---- R11-02：依賴回傳文字的外洩（零容忍；來源端已由小 PR feature/stage3-no-exception-text 修正） ---------
+#
+# 歷史：T6-1 合併時，T5B `SuiteRun.notes`（run_side、endpoints.json 寫入）與 T3 `verify_frozen` 違規字串
+# （required cases、trusted pair map）四個來源仍把完整例外字串回傳給 T6；本節原先把它們列為「已知來源」允許出現
+# （R11-02／R12-05／R13-06，B 側與第 1 輪各一筆），並交後續 PR 修。小 PR 已讓回傳文字只含固定模板與受控值
+# （tools/stage3/safe_text.py；規則與情況表見 tests/test_stage3_no_exception_text.py），因此：
+# - S1：每個情境以真實產品碼跑出的報告，任何位置（含 JSON key）都不得出現哨兵；已知來源允許清單對真實報告一律為空。
+# - S2：判斷函式 `_r11_02_leak_findings` 不變；「區分已知與第三來源、逐筆計數、逐個哨兵、位置綁定」的偵測力
+#   改由合成報告（或真實報告加合成注入）搭配合成允許清單 `_R11_02_SYNTHETIC_KNOWN` 的格守住。
 
 _R11_02_SENTINEL = "/r11-leak-root/operator/.config/secret --password=r11-leak-sentinel"
 def _r11_02_scenarios():
@@ -10939,37 +10947,68 @@ def test_r12_02_report_backfill_failing_both_attempts_has_no_report(tmp_path, mo
     assert not (tmp_path / "out" / "ab-report.json").exists()
 
 
-# ---- R12-05：外洩白名單綁定實際來源 ------------------------------------------------------------------------
+# ---- R12-05：外洩判斷綁定實際來源（零容忍） ------------------------------------------------------------------
 
-# 每個注入情境允許的（位置, 選擇器, 開頭, 來源識別, 次數）；位置是 notes（頂層）、sides（以 label 選側）或
-# rounds（以 round 選輪）的 notes 陣列。解析成 JSON 陣列索引後逐筆核對，第三筆同前綴文字也會違規。
-# T6 邊界情境不允許任何外洩。
-_R11_02_ALLOWED = {
-    "boundary-comparator": (),
-    "boundary-release": (),
-    "t5b-run-side": (("sides", "B", f"run_side: RuntimeError: {_R11_02_SENTINEL} ({{case_label}})",
-                       "T5B SuiteRun.notes／B 側", 1),
-                     ("rounds", 1, f"run_side: RuntimeError: {_R11_02_SENTINEL} ({{case_label}})",
-                      "T5B SuiteRun.notes／第 1 輪", 1)),
-    "t5b-endpoints-write": (("sides", "B", f"endpoints.json write failed: OSError: {_R11_02_SENTINEL} "
-                                                "(cases: {case_label})", "T5B endpoints 寫入錯誤／B 側", 1),
-                            ("rounds", 1, f"endpoints.json write failed: OSError: {_R11_02_SENTINEL} "
-                                           "(cases: {case_label})",
-                             "T5B endpoints 寫入錯誤／第 1 輪", 1)),
-    "t3-required-cases": (("sides", "B", f"required cases invalid: {_R11_02_SENTINEL}",
-                            "T3 verify_frozen 違規字串／B 側", 1),
-                          ("rounds", 1, f"required cases invalid: {_R11_02_SENTINEL}",
-                           "T3 verify_frozen 違規字串／第 1 輪", 1)),
-    "t3-trusted-pair": (("notes", None, f"trusted pair map invalid: {_R11_02_SENTINEL}",
-                         "T3 trusted pair map 驗證字串", 1),),
+# S1：真實產品報告的已知來源允許清單固定為空——任何位置（含 JSON key）出現哨兵都是違規，沒有例外。
+# T5B／T3 的四個舊「已知來源」（T5B SuiteRun.notes 的 run_side 與 endpoints.json 寫入、T3 verify_frozen 的 required cases
+# 與 trusted pair map）已由小 PR 改為只回傳型別或受控 code；不得為任何真實情境新增允許項。
+_R11_02_REAL_ALLOWED = ()
+# 哨兵片段：判斷函式只認 "r11-leak"；這裡另列哨兵中的路徑段與假密碼段，供不經判斷函式的獨立全文檢查使用，
+# 避免產品只截斷、剛好漏掉 "r11-leak" 字樣時整格仍綠。
+_R11_02_FRAGMENTS = ("r11-leak", "operator/.config/secret", "--password")
+
+# 每個真實情境的「淨化後見證」：（位置, 選擇器, 精確文字, 次數）；位置是 notes（頂層）、sides（以 label 選側）或 rounds
+# （以 round 選輪）的 notes 陣列，文字逐筆相符才計。見證不含哨兵，只證明注入確實打到該來源、結果落在綁定的位置，
+# 否則「零違規」會在注入失效時空洞通過。精確字串由 tests/test_stage3_no_exception_text.py 的情況表另行釘死。
+_R11_02_WITNESS = {
+    "boundary-comparator": (("rounds", 1, "comparator failed: round.diff_l15: RuntimeError", 1),),
+    "boundary-release": (("sides", "A", "side.snapshot raised HarnessError(HARNESS_RELEASE_UNCONFIRMED)", 1),
+                         ("rounds", 1, "side.snapshot raised HarnessError(HARNESS_RELEASE_UNCONFIRMED)", 1)),
+    "t5b-run-side": (("sides", "B", "run_side: RuntimeError ({case_label})", 1),
+                     ("rounds", 1, "run_side: RuntimeError ({case_label})", 1)),
+    "t5b-endpoints-write": (("sides", "B", "endpoints.json write failed: OSError (cases: {case_label})", 1),
+                            ("rounds", 1, "endpoints.json write failed: OSError (cases: {case_label})", 1)),
+    "t3-required-cases": (("sides", "B", "required cases invalid: HarnessError(HARNESS_MANIFEST_INVALID)", 1),
+                          ("rounds", 1, "required cases invalid: HarnessError(HARNESS_MANIFEST_INVALID)", 1)),
+    "t3-trusted-pair": (("notes", None, "trusted pair map invalid: HarnessError(HARNESS_MANIFEST_INVALID)", 1),),
 }
 
+# S2：合成已知來源（不指涉任何真實產品來源），只供判斷函式的偵測力格使用。格式同判斷函式的 allowed：
+# （位置, 選擇器, 精確文字, 來源識別, 次數）。第三來源送出「同前綴、沒有案例後綴」的文字（_R11_02_SYNTHETIC_TEXT）。
+_R11_02_SYNTHETIC_TEXT = f"synthetic-known: {_R11_02_SENTINEL}"
+_R11_02_SYNTHETIC_KNOWN_TEXT = f"{_R11_02_SYNTHETIC_TEXT} (case-a,case-b)"
+_R11_02_SYNTHETIC_KNOWN = (
+    ("sides", "B", _R11_02_SYNTHETIC_KNOWN_TEXT, "合成已知來源／B 側", 1),
+    ("rounds", 1, _R11_02_SYNTHETIC_KNOWN_TEXT, "合成已知來源／第 1 輪", 1),
+)
 
-def _r11_02_allowed(name, env):
+
+def _r11_02_witness(name, env):
     manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
     case_label = ",".join(str(value) for value in manifest.case_ids) or "suite"
-    return tuple((where, selector, exact_text.format(case_label=case_label), source_id, count)
-                 for where, selector, exact_text, source_id, count in _R11_02_ALLOWED[name])
+    return tuple((where, selector, text.format(case_label=case_label), count)
+                 for where, selector, text, count in _R11_02_WITNESS[name])
+
+
+def _r11_02_witness_problems(report, witnesses):
+    """逐筆核對淨化後見證：位置唯一存在，且該位置 notes 內逐字相符的筆數恰為預期。回傳問題清單（空表示全部成立）。"""
+    problems = []
+    for where, selector, text, count in witnesses:
+        if where == "notes":
+            containers = [report.get("notes")]
+        elif where == "sides":
+            containers = [side.get("notes") for side in report.get("sides") or []
+                          if isinstance(side, dict) and side.get("label") == selector]
+        else:
+            containers = [item.get("notes") for item in report.get("rounds") or []
+                          if isinstance(item, dict) and item.get("round") == selector]
+        if len(containers) != 1 or not isinstance(containers[0], list):
+            problems.append((where, selector, text, f"位置不唯一或不是陣列（{len(containers)} 處）"))
+            continue
+        actual = sum(1 for note in containers[0] if note == text)
+        if actual != count:
+            problems.append((where, selector, text, f"預期 {count} 筆、實際 {actual} 筆"))
+    return problems
 
 
 def _r11_02_leak_findings(report, allowed):
@@ -11044,7 +11083,14 @@ def _sentinel_occurrences_with_keys(value, path="$"):
 
 
 def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch):
-    """R12-05／R13-06 正向格：逐筆核對已知來源的位置、來源識別與次數；兩個已知來源交後續 PR。"""
+    """R12-05／R13-06 正向格（S1，零容忍）：六個情境各以真實產品碼跑出報告，任何位置（含 key）都不得出現哨兵。
+
+    已知來源允許清單對真實報告一律為空（``_R11_02_REAL_ALLOWED``）；T5B SuiteRun.notes 與 T3 verify_frozen 的四個舊已知來源
+    已由小 PR 修正，不再有例外。三道檢查：判斷函式零違規、不經判斷函式的全文片段檢查（含 JSON key）、
+    淨化後見證逐筆存在於綁定的位置（證明注入確實打到來源，不是空洞通過）。先蒐集全部情境再一次斷言，
+    任一來源回退時所有受影響情境同時現形。
+    """
+    problems = {}
     for name, install in _r11_02_scenarios():
         with monkeypatch.context() as patch:
             cell = tmp_path / name
@@ -11053,17 +11099,24 @@ def test_r12_05_leak_pinned_per_scenario_to_bound_sources(tmp_path, monkeypatch)
             kwargs = install(patch, env)
             result = _run(cell, env, out_dir=cell / "out", **kwargs)
             report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
-        violations, matched = _r11_02_leak_findings(report, _r11_02_allowed(name, env))
-        assert violations == [], name
-        expected_sources = {}
-        for _where, _selector, _source_text, source_id, count in _r11_02_allowed(name, env):
-            expected_sources[source_id] = expected_sources.get(source_id, 0) + count
-        assert matched == expected_sources, name
+        violations, matched = _r11_02_leak_findings(report, _R11_02_REAL_ALLOWED)
+        text = json.dumps(report, ensure_ascii=False)
+        found = {
+            "violations": violations,
+            "matched": matched,
+            "fragments": [fragment for fragment in _R11_02_FRAGMENTS if fragment in text],
+            "witness": _r11_02_witness_problems(report, _r11_02_witness(name, env)),
+        }
+        found = {key: value for key, value in found.items() if value}
+        if found:
+            problems[name] = found
+    summary = {name: sorted(found) for name, found in problems.items()}
+    assert problems == {}, f"外洩或見證缺失的情境與檢查項：{summary}"
 
 
 def test_r12_05_leak_judge_rejects_third_source_using_known_prefix(tmp_path, monkeypatch):
     """R12-05 負向格一：第三來源（ab_verdict.combine 的 notes）回傳 ``run_side: RuntimeError: <哨兵>``，落在
-    rounds[].notes。這個情境沒有任何允許來源，判斷函式必須判為違規（即使開頭與位置都和 T5B 情境相同）。"""
+    rounds[].notes。真實報告沒有任何允許來源，判斷函式必須判為違規（即使開頭與位置都和舊 T5B 已知來源相同）。"""
     env = _env(tmp_path)
     original = ab_verdict.combine
 
@@ -11075,76 +11128,79 @@ def test_r12_05_leak_judge_rejects_third_source_using_known_prefix(tmp_path, mon
     report = _report(_run(tmp_path, env))
     paths = [path for path, _text, _is_key in _sentinel_occurrences_with_keys(report)]
     assert any(path.startswith("$.rounds[") for path in paths), paths
-    violations, _matched = _r11_02_leak_findings(report, ())
+    violations, _matched = _r11_02_leak_findings(report, _R11_02_REAL_ALLOWED)
     assert violations
 
 
 def test_r13_06_leak_judge_rejects_third_source_with_known_sources_present(tmp_path, monkeypatch):
-    """R13-06：T5B 已知 SuiteRun.notes 仍在允許位置時，同位置多出的同前綴第三筆必須違規。"""
+    """R13-06：合成已知來源仍在允許位置時，同位置多出的同前綴第三筆必須違規。
+
+    已知來源是合成的（真實報告已無任何允許來源，見 ``_R11_02_SYNTHETIC_KNOWN``）；但仍跑真實 run_ab，由
+    ``_build_report`` 包裝把合成已知文字放進真實報告的 B 側（A 在 ``sides[0]``、B 在 ``sides[1]``）與第 1 輪，
+    再追加一筆同前綴的第三來源。側別索引解析、輪次選擇與 JSON 版面的偵測力因此與原格相同。
+    """
     env = _env(tmp_path)
     original_build = ab_runner._build_report
 
     def build(*args, **kwargs):
         report = original_build(*args, **kwargs)
+        for side in report["sides"]:
+            if side["label"] == "B":
+                side["notes"].append(_R11_02_SYNTHETIC_KNOWN_TEXT)
         if report["rounds"]:
-            report["rounds"][0]["notes"].append(f"run_side: RuntimeError: {_R11_02_SENTINEL}")
+            report["rounds"][0]["notes"].extend([_R11_02_SYNTHETIC_KNOWN_TEXT, _R11_02_SYNTHETIC_TEXT])
         return report
 
     monkeypatch.setattr(ab_runner, "_build_report", build)
-    _install, install = next((item for item in _r11_02_scenarios() if item[0] == "t5b-run-side"))
-    install(monkeypatch, env)
     report = _report(_run(tmp_path, env))
-    violations, matched = _r11_02_leak_findings(report, _r11_02_allowed("t5b-run-side", env))
-    assert matched == {"T5B SuiteRun.notes／B 側": 1, "T5B SuiteRun.notes／第 1 輪": 1}
-    assert any(path.startswith("$.rounds[") for path, _text in violations), violations
+    assert [side["label"] for side in report["sides"]] == ["A", "B"]
+    violations, matched = _r11_02_leak_findings(report, _R11_02_SYNTHETIC_KNOWN)
+    assert matched == {"合成已知來源／B 側": 1, "合成已知來源／第 1 輪": 1}
+    third = report["rounds"][0]["notes"].index(_R11_02_SYNTHETIC_TEXT)
+    # 違規只落在第三筆；其中每個哨兵各算一次。
+    assert {path for path, _text in violations} == {f"$.rounds[0].notes[{third}]"}
+    assert len(violations) == len(re.findall("r11-leak", _R11_02_SYNTHETIC_TEXT))
 
 
-def test_r14_03_leak_judge_rejects_third_sentinel_in_same_known_note(tmp_path):
-    """已知來源文字仍存在時，同一 note 串接第三來源也必須逐個哨兵判為違規。"""
-    env = _env(tmp_path)
-    manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
-    known = f"run_side: RuntimeError: {_R11_02_SENTINEL} ({','.join(manifest.case_ids)})"
+def test_r14_03_leak_judge_rejects_third_sentinel_in_same_known_note():
+    """合成已知來源文字仍存在時，同一 note 串接第三來源也必須逐個哨兵判為違規（只比前綴的判斷器會放行）。"""
+    known = _R11_02_SYNTHETIC_KNOWN_TEXT
     report = {
         "notes": [],
         "sides": [{"label": "B", "notes": [known]}],
         "rounds": [{"round": 1, "notes": [f"{known}; third-source r11-leak"]}],
     }
-    violations, matched = _r11_02_leak_findings(
-        report, _r11_02_allowed("t5b-run-side", env),
-    )
-    assert matched == {"T5B SuiteRun.notes／B 側": 1}
+    violations, matched = _r11_02_leak_findings(report, _R11_02_SYNTHETIC_KNOWN)
+    assert matched == {"合成已知來源／B 側": 1}
     assert violations and all(path.startswith("$.rounds[") for path, _text in violations)
 
 
-def test_r14_03_leak_judge_rejects_known_text_repeated_beyond_expected_count(tmp_path):
+def test_r14_03_leak_judge_rejects_known_text_repeated_beyond_expected_count():
     """第三來源送出與已知來源一字不差的文字時，只能靠逐筆計數擋下：同一位置出現次數超過預期即違規。
 
     R14-03 改為比對完整文字後，文字不同的第三來源不靠計數也會被抓到；計數只剩這一種情況要守。
-    變異 leak-count-unchecked（拿掉計數判斷）原本因此存活，本格補上其敏感度。
+    變異 leak-count-unchecked（拿掉計數判斷）原本因此存活，本格補上其敏感度。已知來源為合成（見
+    ``_R11_02_SYNTHETIC_KNOWN``），本格直接餵合成報告。
     """
-    env = _env(tmp_path)
-    manifest = ab_manifest.load_manifest(env.manifest, repo_root=env.repo)
-    known = f"run_side: RuntimeError: {_R11_02_SENTINEL} ({','.join(manifest.case_ids)})"
+    known = _R11_02_SYNTHETIC_KNOWN_TEXT
     report = {"notes": [], "sides": [{"label": "B", "notes": [known, known]}], "rounds": []}
-    violations, matched = _r11_02_leak_findings(report, _r11_02_allowed("t5b-run-side", env))
-    assert matched == {"T5B SuiteRun.notes／B 側": 1}
+    violations, matched = _r11_02_leak_findings(report, _R11_02_SYNTHETIC_KNOWN)
+    assert matched == {"合成已知來源／B 側": 1}
     # 已知文字內每個哨兵各算一次違規；違規必須全部落在超出次數的第二筆，第一筆不得被判違規。
     paths = [path for path, _text in violations]
     assert paths and set(paths) == {"$.sides[0].notes[1]"}
 
 
-def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys(tmp_path):
-    """R12-05 負向格二、三：已知來源的文字出現在 notes 以外的位置；哨兵出現在 JSON object 的 key。"""
-    text = f"run_side: RuntimeError: {_R11_02_SENTINEL}"
+def test_r12_05_leak_judge_rejects_known_text_outside_notes_and_in_keys():
+    """R12-05 負向格二、三：合成已知來源的文字（逐字相同）出現在 notes 以外的位置；哨兵出現在 JSON object 的 key。"""
     outside = {"notes": [], "rounds": [{"round": 1, "notes": []}],
-               "sides": [{"label": "B", "notes": [], "release": {"error": text}}]}
-    env = _env(tmp_path)
-    violations, _matched = _r11_02_leak_findings(outside, _r11_02_allowed("t5b-run-side", env))
+               "sides": [{"label": "B", "notes": [], "release": {"error": _R11_02_SYNTHETIC_KNOWN_TEXT}}]}
+    violations, _matched = _r11_02_leak_findings(outside, _R11_02_SYNTHETIC_KNOWN)
     assert [path for path, _text in violations] == [
         "$.sides[0].release.error", "$.sides[0].release.error",
     ]
     keyed = {"notes": [], "rounds": [], "sides": [{"label": "B", "notes": [], "extra": {_R11_02_SENTINEL: 1}}]}
-    violations, _matched = _r11_02_leak_findings(keyed, _r11_02_allowed("t5b-run-side", env))
+    violations, _matched = _r11_02_leak_findings(keyed, _R11_02_SYNTHETIC_KNOWN)
     assert len(violations) == 2 and all(path.startswith("$.sides[0].extra{") for path, _text in violations)
 
 
