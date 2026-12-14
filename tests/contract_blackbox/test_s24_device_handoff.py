@@ -164,7 +164,7 @@ def test_second_daemon_takes_device_then_returns(sw_env, shell_target, throwaway
         assert b_pid is not None
         for args in (("device", "attach", "--selector", "COM0"),
                      ("device", "attach", "--selector", "COM0", "--force")):
-            r = sw_env.cli(*args)
+            r = sw_env.cli(*args, observe=True)
             assert r.exit == 2, (args, r.exit, r.stdout, r.stderr)
             assert _body(r.json) == _still_held(b_pid), args
             assert sw_env.session("COM0")["state"] == "RELEASED"

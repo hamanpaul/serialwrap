@@ -28,8 +28,8 @@ pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process
 BANNER = "\r\nU-Boot 2024.04 (Jan 01 2024 - 00:00:00 +0000)\r\nHit any key to stop autoboot:  3"
 
 
-def _row(p7, sel: str = "COM0") -> dict:
-    rc, j = p7.cli("session", "list")
+def _row(p7, sel: str = "COM0", *, observe: bool = True) -> dict:
+    rc, j = p7.cli("session", "list", observe=observe)
     assert rc == 0 and j, (rc, j)
     return [x for x in j["sessions"] if x["com"] == sel][0]
 
@@ -81,7 +81,7 @@ def _wait_command_done(p7, cmd_id: str, timeout_s: float = 30.0) -> dict:
     deadline = time.monotonic() + timeout_s
     last = None
     while time.monotonic() < deadline:
-        _, status = p7.cli("cmd", "status", "--cmd-id", cmd_id)
+        _, status = p7.cli("cmd", "status", "--cmd-id", cmd_id, observe=False)
         last = (status or {}).get("command")
         if isinstance(last, dict) and last.get("done_at"):
             return last
@@ -108,8 +108,8 @@ def test_login_bytes_not_interleaved_with_agent_or_human(p7, tmp_path):
     p7.start("shell_unresolved", [tgt])
     wait_state(p7.env, "COM0", "ATTACHED", timeout_s=30.0)
     deadline = time.monotonic() + 15.0
-    while _row(p7).get("last_error") != "CREDENTIALS_UNRESOLVED":
-        assert time.monotonic() < deadline, _row(p7)
+    while _row(p7, observe=False).get("last_error") != "CREDENTIALS_UNRESOLVED":
+        assert time.monotonic() < deadline, _row(p7, observe=False)
         time.sleep(0.1)
     console_fd, _ = _attach_human_vtty(p7, "s23-login-window")
     try:
@@ -121,7 +121,7 @@ def test_login_bytes_not_interleaved_with_agent_or_human(p7, tmp_path):
         result: dict = {}
 
         def recover() -> None:
-            result["response"] = p7.cli("session", "recover", "--selector", "COM0", timeout_s=60.0)
+            result["response"] = p7.cli("session", "recover", "--selector", "COM0", timeout_s=60.0, observe=True)
 
         worker = threading.Thread(target=recover, daemon=True)
         worker.start()
@@ -189,7 +189,7 @@ def test_recovery_and_reboot_do_not_replay_stale_input(p7, tmp_path):
         deadline = time.monotonic() + 15.0
         boot_seq = None
         while time.monotonic() < deadline:
-            rows = p7.wal_records("COM0", limit=5000)
+            rows = p7.wal_records("COM0", limit=5000, observe=False)
             boot_rows = [r for r in rows if int(r.get("seq") or 0) > seq_before and r.get("dir") == "RX"
                          and b"fake login:" in base64.b64decode(r.get("payload_b64") or "")]
             if boot_rows:
@@ -226,7 +226,7 @@ def test_rejected_requests_zero_tx(p7, tmp_path):
     time.sleep(1.0)
     _reject_zero_tx(p7, tgt, "AUTOBOOT_QUIET")
     t0 = time.monotonic()
-    while not _row(p7)["ready_reconfirm_failed"]:   # quiet 180 s 結束、D1 判定（慢案）
+    while not _row(p7, observe=False)["ready_reconfirm_failed"]:   # quiet 180 s 結束、D1 判定（慢案）
         assert time.monotonic() - t0 <= 185.0
         time.sleep(1.0)
     _reject_zero_tx(p7, tgt, "READY_UNCONFIRMED")
@@ -358,7 +358,7 @@ def test_no_auto_resend_after_partial_or_timeout(p7, tmp_path):
     rc, sub = p7.cli("cmd", "submit", "--selector", "COM0", "--cmd", "sleep 60", "--cmd-timeout", "2")
     assert sub and sub["ok"] is True, (rc, sub)
     deadline = time.monotonic() + 20.0
-    while not ((p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"])[1] or {}).get("command") or {}).get("done_at"):
+    while not ((p7.cli("cmd", "status", "--cmd-id", sub["cmd_id"], observe=False)[1] or {}).get("command") or {}).get("done_at"):
         assert time.monotonic() < deadline
         time.sleep(0.3)
     time.sleep(10.0)                                          # 救援後不得自動重送

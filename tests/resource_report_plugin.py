@@ -4,6 +4,10 @@
   `l1-results.v1` 報告（`schema_version` 2）；報告同時是 L1 判定的輸入（見 tests/acceptance/l1_judge.py）。
 - `core_portable` 項目若帶平台條件 SKIP，session exit status 升為 1（§11.2）；此閘門與是否寫報告無關。
 - `SERIALWRAP_CLI_EXE` 有值時量測 `deployed_content`（start／end，R5-F4）。
+- Stage 3 5B-2：設了 `SW_STAGE3_RUN_CONTEXT` 就驗證（不論有沒有 `SW_RESOURCE_REPORT`），通過時報告多一個
+  `stage3_context: {sha256, context}`；不合法 → 結束碼 2、不執行案例、不寫報告（舊報告已先刪除）。
+  設了 `SW_STAGE3_CLI_LOG` 而檔案已存在 → 結束碼 2（重來不接續）；sessionfinish flush CLI 觀測寫入端，
+  零呼叫時建立 0 位元組檔。未設這兩個 env 時行為不變。
 
 只 import stdlib、`tests/resource_report.py` 與 `realhw/deployed_content.py`（皆以路徑載入），
 不得 import `sw_core` 或 root conftest。可由 root conftest 或任何 conftest（如 P3 黑箱）以
@@ -11,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -27,6 +32,10 @@ REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_ENV = "SERIALWRAP_CLI_EXE"
 DAEMON_ENV = "SERIALWRAP_DAEMON_EXE"
 PLUGIN_NAME = "sw_resource_report"
+CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
+CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
+# tests/contract_blackbox/cli_observations.py 以此固定名稱登記寫入端（bb_harness 載入）；plugin 不主動 import 它。
+CLI_OBSERVATIONS_MODULE = "sw_stage3_cli_observations"
 FORMAT = "l1-results.v1"
 SCHEMA_VERSION = 2
 
@@ -70,6 +79,7 @@ def _reset() -> None:
         report_path=None,
         deployed_start=None,
         windows_git_start=None,
+        stage3_context=None,
     )
 
 
@@ -183,14 +193,82 @@ def ignore_on_windows(collection_path: pathlib.Path, config: pytest.Config) -> b
     return True
 
 
+def _stage3_exit(code: str) -> None:
+    """Stage 3 env 不合法：結束碼 2。訊息只放受控 code，不放例外文字或路徑（s3「待辦」第 1 條）。"""
+    pytest.exit(f"Stage 3 run rejected: {code}", returncode=2)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """``SW_STAGE3_CLI_LOG`` 已存在 → 結束碼 2：一案一個 session，觀測檔重來、不接續（design-newwork §7.2(6)）。"""
+    log = os.environ.get(CLI_LOG_ENV)
+    if not log or not os.path.lexists(log):
+        return
+    # 結束前移除舊報告：被拒絕的本次執行不得讓上一輪的 finished:true 報告冒充結果（同 sessionstart）。
+    report = os.environ.get(REPORT_ENV)
+    if report:
+        try:
+            pathlib.Path(report).unlink(missing_ok=True)
+        except OSError:
+            pass
+    _stage3_exit("SW_STAGE3_CLI_LOG already exists")
+
+
+def _load_stage3_context(raw_path: str) -> dict[str, Any]:
+    """讀原位元組並以 tools.stage3.candidate_context 驗證七欄；失敗以結束碼 2 中止（U7）。"""
+    try:
+        raw = pathlib.Path(raw_path).read_bytes()
+        # 本 plugin 可能由黑箱 conftest 以路徑載入，repo 根不一定在 sys.path（設計 §1.2、U7）。
+        repo_root = str(_HERE.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.stage3.candidate_context import load_run_context_bytes
+
+        context = dict(load_run_context_bytes(raw))
+    except Exception as exc:
+        error = type(exc).__name__
+    else:
+        return {"sha256": hashlib.sha256(raw).hexdigest(), "context": context}
+    # 在 except 區塊外中止，不把原例外（含路徑與驗證訊息）串進 Exit 的 __context__。
+    _stage3_exit(f"SW_STAGE3_RUN_CONTEXT invalid ({error})")
+    raise AssertionError("unreachable")
+
+
+def _finish_cli_observations(session: pytest.Session) -> None:
+    """flush CLI 觀測寫入端；零呼叫時建立 0 位元組檔；寫入失敗使結束碼非 0（fail closed）。"""
+    log = os.environ.get(CLI_LOG_ENV)
+    if not log:
+        return
+    failure: str | None = None
+    module = sys.modules.get(CLI_OBSERVATIONS_MODULE)
+    if module is not None:
+        try:
+            module.flush()
+            failure = module.write_error()
+        except Exception as exc:
+            failure = type(exc).__name__
+    try:
+        with open(log, "ab"):
+            pass
+    except OSError as exc:
+        failure = failure or type(exc).__name__
+    if failure is not None:
+        print(f"Stage 3 CLI observation log incomplete ({failure})", file=sys.stderr)
+        if session.exitstatus == 0:
+            session.exitstatus = 1
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     _reset()
     path = os.environ.get(REPORT_ENV)
+    if path:
+        _state["report_path"] = path
+        # 先移除上一次執行留下的報告：被 kill 的本次執行不得讓舊的 finished:true 報告冒充結果（P2-T13 審查修正）。
+        pathlib.Path(path).unlink(missing_ok=True)
+    # 設了就驗（不論有沒有 SW_RESOURCE_REPORT）；舊報告已在上面先刪除，驗證失敗不留任何報告（U7）。
+    if CONTEXT_ENV in os.environ:
+        _state["stage3_context"] = _load_stage3_context(os.environ[CONTEXT_ENV])
     if not path:
         return
-    _state["report_path"] = path
-    # 先移除上一次執行留下的報告：被 kill 的本次執行不得讓舊的 finished:true 報告冒充結果（P2-T13 審查修正）。
-    pathlib.Path(path).unlink(missing_ok=True)
     if rr.effective_platform() == "windows":
         _state["windows_git_start"] = _windows_git_snapshot(
             session.config.rootpath, _report_output_paths(session.config, path)
@@ -322,6 +400,7 @@ def _write_report(path: str, report: dict[str, Any]) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    _finish_cli_observations(session)
     summary = rr.summarize(
         _gate_records(),
         ignored=list(_state["not_collected"]),
@@ -364,6 +443,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         "deployed_content": deployed,
         "uart_kind": uart_kind,
     }
+    if _state.get("stage3_context") is not None:
+        report["stage3_context"] = _state["stage3_context"]
     if rr.effective_platform() == "windows":
         git_start = _state.get("windows_git_start") or {"head": None, "clean": False}
         git_end = _windows_git_snapshot(config.rootpath, _report_output_paths(config, path))
