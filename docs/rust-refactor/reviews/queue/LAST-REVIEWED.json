@@ -62,5 +62,6 @@
   "feature/stage3-t5b-contract-blackbox": "25bf4f4",
   "feature/stage3-no-exception-text": "fd28146",
   "fix/ci-pytest-split-jobs": "f224abb",
-  "fix/ci-release-pytest-split": "8092a17"
+  "fix/ci-release-pytest-split": "8092a17",
+  "feature/thala-gate-entry": "99b7a06"
 }
