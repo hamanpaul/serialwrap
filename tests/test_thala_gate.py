@@ -166,45 +166,44 @@ def test_pytest_args_are_fixed_and_correct(gate, tmp_path):
 # ---- 擁有者 2026-12-15 裁定的唯一路徑排除（Stage 3 A/B 工具測試；PR CI 跑全套補驗）----
 
 OWNER_APPROVED_IGNORE_GLOB = "tests/test_stage3_*.py"
-# 與 pytest 相同：--ignore-glob 的相對樣式以 cwd 轉絕對路徑，再以 fnmatch 比對收集到的檔案絕對路徑。
 STAGE3_EXAMPLE = "tests/test_stage3_ab_runner.py"
-NESTED_COLLECT_EXTRA_ARGS = [
-    "--collect-only",
-    # 不載入 tests/conftest.py：它的 pytest_sessionfinish 會清除外層 session 共用的 env 隔離目錄並跑 live guard，
-    # 巢狀 session 結束時不能動到外層 session 的狀態。conftest 只負責平台 skip 與 marker 註冊，不影響收集集合。
-    "--noconftest",
-    "--capture=sys",
-    "-W", "ignore::pytest.PytestUnknownMarkWarning",  # 沒載入 conftest 就沒有 marker 註冊，只是警告
-]
+# 巢狀 session 的額外參數。不載入 conftest：非套件的 conftest 會被 pytest 重新執行其模組層
+# （重設 SERIALWRAP_* 隔離目錄的環境變數），結束時 pytest_sessionfinish 還會清除外層 session 共用的隔離目錄。
+# （改用 --noconftest 後，子目錄 conftest 設定 sys.path 的模組會 import 失敗，所以下面的收集不 import 任何測試模組。）
+NESTED_COLLECT_EXTRA_ARGS = ["--collect-only", "--noconftest", "--capture=sys"]
 
 
-def _collect_nodeids(args: list[str], extra_args: list[str] | None = None) -> tuple[pytest.ExitCode, list[str]]:
-    """在本行程內以 `pytest.main` 做 `--collect-only`，回傳 (結束碼, 最終保留的測試 nodeid)。
+def _collect_module_paths(args: list[str]) -> tuple[pytest.ExitCode, list[Path]]:
+    """在本行程內以 `pytest.main` 做 `--collect-only`，回傳 (結束碼, pytest 實際會收集的測試檔路徑)。
 
-    nodeid 取 `pytest_collection_finish` 時的 `session.items`（`-m` 已套用）。
-    呼叫端須先切好 cwd，並自行還原 sys.path。
+    以 `pytest_make_collect_report` 對每個測試模組回傳空的收集報告：pytest 自己走完目錄遞迴與
+    `pytest_ignore_collect`（`--ignore-glob` 就在這裡生效），但不 import 任何測試模組——沒有 import 副作用、
+    不污染 sys.modules，也不依賴平台。呼叫端須先把 cwd 切到 worktree 根（gate 的 TEST_PATH 與 IGNORE_GLOB 都是相對路徑）。
     """
-    nodeids: list[str] = []
+    modules: list[Path] = []
 
     class _Collector:
-        def pytest_collection_finish(self, session):
-            nodeids.extend(item.nodeid for item in session.items)
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_make_collect_report(self, collector):
+            if isinstance(collector, pytest.Module):
+                modules.append(Path(collector.path))
+                return pytest.CollectReport(collector.nodeid, "passed", None, [])
+            return None
 
-    code = pytest.main([*args, *NESTED_COLLECT_EXTRA_ARGS, *(extra_args or [])], plugins=[_Collector()])
-    return pytest.ExitCode(code), nodeids
-
-
-def _file_part(nodeid: str) -> str:
-    return nodeid.split("::", 1)[0]
+    code = pytest.main([*args, *NESTED_COLLECT_EXTRA_ARGS], plugins=[_Collector()])
+    return pytest.ExitCode(code), modules
 
 
 @pytest.fixture(scope="module")
-def gate_collected(gate, tmp_path_factory):
-    """以 gate 的真實參數對真實 `tests/` 做一次 `--collect-only`（整個模組只做一次）。"""
+def gate_collected_modules(gate, tmp_path_factory):
+    """以 gate 的真實參數、以及拿掉 `--ignore-glob` 的對照組，各對真實 `tests/` 收集一次測試檔清單。"""
+    basetemp = tmp_path_factory.mktemp("collect") / "bt"
+    args = gate.build_pytest_args(basetemp)
+    control_args = [a for a in args if not a.startswith("--ignore-glob=")]
+    assert len(control_args) == len(args) - 1
     with pytest.MonkeyPatch.context() as mp:
-        mp.chdir(ROOT)  # gate 的 TEST_PATH 與 IGNORE_GLOB 都是相對於 worktree 根
-        mp.setattr(sys, "path", list(sys.path))  # 收集時的 import 可能插入 sys.path；結束後還原
-        return _collect_nodeids(gate.build_pytest_args(tmp_path_factory.mktemp("collect") / "bt"))
+        mp.chdir(ROOT)
+        return {"gate": _collect_module_paths(args), "control": _collect_module_paths(control_args)}
 
 
 def test_ignore_glob_is_the_only_path_exclusion_and_matches_owner_ruling(gate, tmp_path):
@@ -225,7 +224,10 @@ def test_ignore_glob_is_the_only_path_exclusion_and_matches_owner_ruling(gate, t
 
 
 def test_ignore_glob_matches_existing_stage3_files_with_pytest_semantics(gate, monkeypatch):
-    """樣式必須比對得到現存檔：改名或搬移後排除會無聲失效，這裡先紅。"""
+    """樣式必須比對得到現存檔：改名或搬移後排除會無聲失效，這裡先紅。
+
+    與 pytest 相同：--ignore-glob 的相對樣式以 cwd 轉絕對路徑，再以 fnmatch 比對收集到的檔案絕對路徑。
+    """
     monkeypatch.chdir(ROOT)
     pattern = os.path.abspath(gate.IGNORE_GLOB)  # pytest 的 absolutepath(x)：相對於 cwd 的絕對路徑
     stage3_files = sorted((ROOT / "tests").glob("test_stage3_*.py"))
@@ -239,46 +241,25 @@ def test_ignore_glob_matches_existing_stage3_files_with_pytest_semantics(gate, m
         assert not fnmatch.fnmatch(str(other), pattern), other
 
 
-def test_ignore_glob_excludes_in_pytest_collection_and_control_includes(gate, tmp_path, monkeypatch):
-    """合成目錄：同樣兩個 memory_only 測試檔，gate 參數只留下非 stage3 檔；拿掉 --ignore-glob 的對照組兩個都收到。
-
-    這是排除機制本身的實測（不依賴 repo 內容）；對照組證明「只收到一個」確實來自 --ignore-glob，不是 marker。
+def test_gate_args_collect_no_stage3_modules_but_keep_all_others(gate_collected_modules):
+    """gate 的真實參數對真實 tests/ 做行程內 --collect-only：pytest 實際收集的測試檔不含任何 test_stage3_ 檔，
+    且其他測試檔都還在；拿掉 --ignore-glob 的對照組則恰好多出現存的全部 test_stage3_*.py（排除確實來自該參數）。
     """
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    body = "import pytest\n\npytestmark = [pytest.mark.memory_only]\n\n\ndef test_ok():\n    pass\n"
-    stage3_name, keep_name = "test_stage3_gate_probe_demo", "test_gate_probe_keep"
-    (tests_dir / f"{stage3_name}.py").write_text(body, encoding="utf-8")
-    (tests_dir / f"{keep_name}.py").write_text(body, encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    root_args = ["--rootdir", str(tmp_path)]
-    args = gate.build_pytest_args(tmp_path / "bt")
-    control_args = [a for a in args if not a.startswith("--ignore-glob=")]
-    assert len(control_args) == len(args) - 1
-    try:
-        code, excluded = _collect_nodeids(args, root_args)
-        for name in (stage3_name, keep_name):
-            sys.modules.pop(name, None)
-        control_code, control = _collect_nodeids(control_args, root_args)
-    finally:
-        for name in (stage3_name, keep_name):
-            sys.modules.pop(name, None)
-    assert code == pytest.ExitCode.OK and control_code == pytest.ExitCode.OK
-    assert excluded == [f"tests/{keep_name}.py::test_ok"]
-    assert sorted(control) == sorted([f"tests/{keep_name}.py::test_ok", f"tests/{stage3_name}.py::test_ok"])
-
-
-def test_gate_collect_only_has_no_stage3_items_but_keeps_other_tests(gate_collected):
-    """gate 的真實參數對真實 tests/ 做行程內 --collect-only：沒有任何 test_stage3_ 開頭的項目，且仍有其他測試。"""
-    code, nodeids = gate_collected
-    assert nodeids, f"gate 參數收不到任何測試（結束碼 {code!r}）"
-    files = {Path(_file_part(n)).name for n in nodeids}
-    assert not [n for n in nodeids if Path(_file_part(n)).name.startswith("test_stage3_")]
-    assert not [n for n in nodeids if "test_stage3_" in n]
-    # 仍有非 stage3 的測試，且包含本檔與另一個無關檔（marker 選取沒有被排除一併弄空）
-    assert {"test_thala_gate.py", "test_state_path_injection.py"} <= files
-    assert any(not name.startswith("test_stage3_") for name in files)
+    code, gated = gate_collected_modules["gate"]
+    control_code, control = gate_collected_modules["control"]
+    for c in (code, control_code):
+        # 沒有 import 任何測試模組所以沒有項目（exit 5）；其餘結束碼代表收集本身出錯（用法錯誤、內部錯誤等）。
+        assert c in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), c
+    stage3_on_disk = {p.resolve() for p in (ROOT / "tests").glob("test_stage3_*.py")}
+    assert stage3_on_disk, "tests/ 下已沒有 test_stage3_*.py"
+    gated_set = {p.resolve() for p in gated}
+    control_set = {p.resolve() for p in control}
+    assert not [p for p in gated if p.name.startswith("test_stage3_")]
+    assert stage3_on_disk <= control_set, "對照組（無 --ignore-glob）應收集到全部 test_stage3_*.py"
+    assert gated_set == control_set - stage3_on_disk, "--ignore-glob 應恰好只排除 test_stage3_*.py，不多不少"
+    # 仍有其他測試檔，包含本檔與一個無關檔（排除沒有把子集一併弄空）
+    assert {ROOT / "tests" / "test_thala_gate.py", ROOT / "tests" / "test_state_path_injection.py"} <= gated_set
+    assert len(gated_set) > 1
 
 
 def test_docs_state_the_ignore_glob(gate):
