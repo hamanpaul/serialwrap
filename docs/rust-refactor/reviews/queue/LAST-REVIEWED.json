@@ -64,5 +64,6 @@
   "fix/ci-pytest-split-jobs": "f224abb",
   "fix/ci-release-pytest-split": "8092a17",
   "feature/thala-gate-entry": "73f8c56",
-  "feature/thala-cargo-gate": "8f65253"
+  "feature/thala-cargo-gate": "8f65253",
+  "fix/thala-gate-short-basetemp": "c83331e"
 }
