@@ -3,7 +3,7 @@ type: feat
 scope: ci
 ---
 
-新增 Thala worktree-exec gate `pytest-memory`（`.thala/gates/pytest-memory.json`、`.thala/gates/pytest_memory/`）：在同一行程內以 `pytest.main` 執行 `memory_only` 測試子集（由 marker 選取，並排除 `process_rpc`、`posix_pty`、`windows_native`、`windows_com`、`physical_uart`、`supervisor_runtime`、`interactive_desktop`；另有擁有者 2026-12-15 裁定的唯一路徑排除 `--ignore-glob=tests/test_stage3_*.py`，寫成單一具名常數 `IGNORE_GLOB`，Stage 3 A/B 工具測試由每張 PR 的 GitHub CI 全套 pytest 補驗），整段不啟動 python 或 shell 子行程；pytest exit 5（子集為空）判失敗，basetemp 建在 worktree 外。說明與本機重現步驟見 `docs/thala-gate.md`，契約測試見 `tests/test_thala_gate.py`（含排除是否實際生效的行程內 `--collect-only` 檢查，與拿掉該參數的合成目錄對照組）。
+新增 Thala worktree-exec gate `pytest-memory`（`.thala/gates/pytest-memory.json`、`.thala/gates/pytest_memory/`）：在同一行程內以 `pytest.main` 執行 `memory_only` 測試子集（由 marker 選取，並排除 `process_rpc`、`posix_pty`、`windows_native`、`windows_com`、`physical_uart`、`supervisor_runtime`、`interactive_desktop`；另有擁有者 2026-12-15 裁定的唯一路徑排除 `--ignore-glob=tests/test_stage3_*.py`，寫成單一具名常數 `IGNORE_GLOB`，Stage 3 A/B 工具測試由每張 PR 的 GitHub CI 全套 pytest 補驗），整段不啟動 python 或 shell 子行程；pytest exit 5（子集為空）判失敗，basetemp 建在 worktree 外。說明與本機重現步驟見 `docs/thala-gate.md`，契約測試見 `tests/test_thala_gate.py`（含以 gate 的真實參數對真實 `tests/` 做行程內 `--collect-only` 的檔案層級檢查，與拿掉該參數的對照組）。
 
 測試基礎設施：`tests/liveguard.py` 的 `snap_daemon()` 在探測 systemd 前先以 `shutil.which("systemctl")` 判斷，找不到 `systemctl`（例如 Thala 容器）時把 system／user 兩個 scope 視為不可達、不啟動子行程；有 `systemctl` 的主機行為與 argv、例外處理完全不變。`tests/test_liveguard.py` 新增三個案例（無 systemctl 不得呼叫 `subprocess.run`、無 systemctl 時 RPC 探測照舊、有 systemctl 時兩個 scope 的呼叫不變），並讓既有四個 `snap_daemon` 測試明確宣告「systemctl 存在」，使其不依賴執行主機是否安裝 systemctl（斷言未改）。
 

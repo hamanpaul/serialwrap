@@ -51,7 +51,7 @@ gate 排除 `tests/test_stage3_*.py`（Rust 重構 Stage 3 的 A/B 工具測試�
 - **依據**：擁有者 2026-12-15 裁定。Thala 承接 0.5.2 產品項目，gate 以 45 分鐘內完成為目標；這批測試項數多，在容器內實測占整個子集耗時的大宗，放進 gate 會讓 gate 無法在目標時間內完成。
 - **補驗**：每張 PR 在 GitHub CI 上仍執行全套 `pytest`，Stage 3 工具測試由 CI 補驗；本機也可用完整跑法 `python3 -m pytest -q tests/` 執行。
 - **只此一條**：除這一條外，子集只靠 marker 選取。新增其他檔名或路徑排除需要另一個擁有者裁定；`tests/test_thala_gate.py` 會檢查參數中恰有一個 `--ignore-glob` 且值等於該常數。
-- **比對方式**：`--ignore-glob` 的相對樣式以呼叫時的 cwd 轉成絕對路徑，再以 fnmatch 比對收集到的檔案絕對路徑（`*` 也會比對 `/`）；gate 的 `main()` 先切到 worktree 根目錄，所以相對樣式有效。`tests/test_thala_gate.py` 以三個檢查防止它無聲失效：樣式必須比對得到現存的 `tests/test_stage3_*.py`（例如 `tests/test_stage3_ab_runner.py`）；在合成目錄以 gate 參數做 `--collect-only`，並用拿掉該參數的對照組證明排除確實來自 `--ignore-glob`；對真實 `tests/` 以 gate 參數做行程內 `--collect-only`，確認沒有任何 `test_stage3_` 開頭的項目、且仍有其他測試。
+- **比對方式**：`--ignore-glob` 的相對樣式以呼叫時的 cwd 轉成絕對路徑，再以 fnmatch 比對收集到的檔案絕對路徑（`*` 也會比對 `/`）；gate 的 `main()` 先切到 worktree 根目錄，所以相對樣式有效。`tests/test_thala_gate.py` 以兩個檢查防止它無聲失效：樣式必須比對得到現存的 `tests/test_stage3_*.py`（例如 `tests/test_stage3_ab_runner.py`）；以 gate 的真實參數對真實 `tests/` 做行程內 `--collect-only`（只收集測試檔、不 import 任何測試模組，也不載入 conftest，避免動到外層 session），確認 pytest 實際收集的測試檔沒有任何 `test_stage3_` 開頭檔、仍有其他測試檔，且與拿掉 `--ignore-glob` 的對照組相比恰好只少了 `test_stage3_*.py`。
 - **自行驗證**：在 worktree 根目錄以 gate 的參數加上 `--collect-only`（`-m` 表達式見上節）執行 `python3 -m pytest`，結果中 `test_stage3_` 項目數應為 0。
 
 ## 為什麼不能有 python 子行程
