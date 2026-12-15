@@ -4,10 +4,11 @@
 （含 PATH 上解析不到的執行檔）一律記為 python 子行程並判 gate 失敗，所以不能 `subprocess`
 叫起 `python -m pytest`，只能 `pytest.main([...])`。
 
-子集只靠 marker 選取（見 MARKER_EXPRESSION），不使用檔名清單：`memory_only` 的定義是
-「只用行程內物件與暫存檔；不開 socket、子行程、PTY 或裝置」（tests/conftest.py 的 `_MARKERS`），
-正好是不會啟動子行程的測試集合。後續若有測試標了 memory_only 卻啟動子行程，應修正它的 marker，
-而不是在這裡加排除。
+子集由 marker 選取（見 MARKER_EXPRESSION），再加上擁有者裁定的一條路徑排除（見 IGNORE_GLOB：
+Stage 3 A/B 工具測試 `tests/test_stage3_*.py`），除此之外不使用任何檔名清單或其他路徑排除：
+`memory_only` 的定義是「只用行程內物件與暫存檔；不開 socket、子行程、PTY 或裝置」
+（tests/conftest.py 的 `_MARKERS`），正好是不會啟動子行程的測試集合。後續若有測試標了
+memory_only 卻啟動子行程，應修正它的 marker，而不是在這裡加排除。
 
 結果判定：pytest 回傳碼原樣作為 gate 結果；0 以外皆失敗，包含 5（沒有收到任何測試）。
 """
@@ -32,6 +33,13 @@ EXCLUDED_MARKERS = (
 )
 MARKER_EXPRESSION = "memory_only and " + " and ".join(f"not {name}" for name in EXCLUDED_MARKERS)
 TEST_PATH = "tests/"
+# 擁有者 2026-12-15 裁定；PR CI 跑全套補驗。
+# 這是 gate 子集在 marker 之外「唯一」允許的路徑排除：Stage 3 A/B 工具測試（tests/test_stage3_*.py）
+# 項數多、耗時占整個子集的約九成，Thala 承接 0.5.2 產品項目的 gate 以 45 分鐘內為目標，所以不放進 gate；
+# 每張 PR 在 GitHub CI 上仍跑全套 pytest。不得在此之外新增其他檔名或路徑排除。
+# 樣式以 pytest 的 `--ignore-glob` 解讀：相對路徑以呼叫時的 cwd 為基準轉成絕對路徑（main() 先 chdir 到
+# worktree），再以 fnmatch 比對收集到的檔案絕對路徑；tests/test_thala_gate.py 以行程內 --collect-only 實測。
+IGNORE_GLOB = "tests/test_stage3_*.py"
 # pytest 回傳碼 5＝NO_TESTS_COLLECTED：子集收不到任何測試代表選取壞了，不可當成通過。
 EXIT_NO_TESTS_COLLECTED = 5
 EXIT_GATE_ERROR = 2
@@ -74,6 +82,7 @@ def build_pytest_args(basetemp: Path) -> list[str]:
         "-q",
         "-p", "no:cacheprovider",
         f"--basetemp={basetemp}",
+        f"--ignore-glob={IGNORE_GLOB}",
         "-m", MARKER_EXPRESSION,
         TEST_PATH,
     ]

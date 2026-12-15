@@ -6,7 +6,7 @@
 
 Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入口檔，並把結果當成證據。`pytest-memory` 讓 Thala 在**不需要 systemd、不開 PTY／socket、不碰任何裝置**的環境（例如容器）裡，對 worktree 跑一份行程內的 pytest 子集，作為「Python 基線沒有被改壞」的快速證據。
 
-它**不取代**完整的 `python3 -m pytest -q tests/`：需要子行程、真實 socket／RPC、PTY、systemd 或實體 UART 的測試，仍由 CI 與本機完整跑法負責。
+它**不取代**完整的 `python3 -m pytest -q tests/`：需要子行程、真實 socket／RPC、PTY、systemd 或實體 UART 的測試，以及 Stage 3（Rust 重構 A/B 工具）測試，仍由 CI 與本機完整跑法負責。
 
 ## 檔案
 
@@ -15,13 +15,13 @@ Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入�
 | `.thala/gates/pytest-memory.json` | gate 定義（`id`、`revision`、`how_to_execute`、`required_environment` 等）|
 | `.thala/gates/pytest_memory/run.py` | 入口：只匯入 gate 模組並 `sys.exit(main(sys.argv[1:]))`；入口檔內容在執行前後必須不變 |
 | `.thala/gates/pytest_memory/serialwrap_thala_gate.py` | gate 模組：組出 pytest 參數、在同一行程內執行、把回傳碼對應成 gate 結果 |
-| `tests/test_thala_gate.py` | 定義檔、入口、參數與 exit 5 的單元測試 |
+| `tests/test_thala_gate.py` | 定義檔、入口、參數、路徑排除是否實際生效（行程內 `--collect-only`）與 exit 5 的單元測試 |
 
 `how_to_execute` 以空白切分且不得含 `; | & < > $ \` ' "`，所以 pytest 的 `-m "…"` 表達式（含空白與引號）不能放在命令列，只寫在 gate 模組內。
 
 ## 子集怎麼選
 
-只靠 **marker** 選取，不使用檔名清單：
+由 **marker** 選取，再加上擁有者裁定的**一條**路徑排除（見下節）；除此之外不使用檔名清單或其他路徑排除：
 
 ```text
 -m "memory_only and not process_rpc and not posix_pty and not windows_native
@@ -33,16 +33,26 @@ Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入�
 
 - `memory_only` 的定義（見 `tests/conftest.py` 的 `_MARKERS`）是「只用行程內物件與暫存檔；不開 socket、子行程、PTY 或裝置」，正好是不會啟動子行程的測試集合；`tests/test_resource_markers.py` 強制每個測試帶一個平台 marker 與至少一個資源 marker，且 `memory_only` 不得與其他資源 marker 並存。
 - 其餘資源 marker 的排除是第二道防線，萬一 marker 稽核有漏洞也不會把需要子行程／裝置的測試選進來。
-- 參數固定：`-q`、`-p no:cacheprovider`、`--basetemp=<worktree 外的暫存目錄>`、`-m <上述表達式>`、測試路徑 `tests/`。gate 不接受額外參數，避免呼叫端縮小或放大子集。
+- 參數固定：`-q`、`-p no:cacheprovider`、`--basetemp=<worktree 外的暫存目錄>`、`--ignore-glob=tests/test_stage3_*.py`、`-m <上述表達式>`、測試路徑 `tests/`。gate 不接受額外參數，避免呼叫端縮小或放大子集。
 - 子集為空（pytest exit 5，沒有收到任何測試）一律判失敗，不會被當成「沒有東西可測所以通過」。pytest 的其他回傳碼原樣作為 gate 結果，0 以外皆失敗。
 
-**新增或修改測試時的規則**：標了 `memory_only` 的測試不得啟動任何子行程——包含 `git`、`bash`、`sh`、`python` 與測試自身用 `sys.executable` 叫起的 CLI。`git` 這類原生執行檔不會讓 Thala 判失敗，但容器內的 worktree 不一定有可解析的 `.git`，依賴 git 歷史的測試也不屬於行程內子集。若測試其實會啟動子行程，應修正它的 marker（改標 `process_rpc`），讓它不在子集內；**不要**在 gate 模組加檔名排除，也不要為了讓 gate 通過而把會啟動子行程的測試改標成 `memory_only`。
+**新增或修改測試時的規則**：標了 `memory_only` 的測試不得啟動任何子行程——包含 `git`、`bash`、`sh`、`python` 與測試自身用 `sys.executable` 叫起的 CLI。`git` 這類原生執行檔不會讓 Thala 判失敗，但容器內的 worktree 不一定有可解析的 `.git`，依賴 git 歷史的測試也不屬於行程內子集。若測試其實會啟動子行程，應修正它的 marker（改標 `process_rpc`），讓它不在子集內；**不要**在 gate 模組加檔名排除（下節擁有者裁定的 Stage 3 排除是唯一例外），也不要為了讓 gate 通過而把會啟動子行程的測試改標成 `memory_only`。
 
 資源 marker 不得在模組層與函式層混用：同一檔案裡有些測試會啟動子行程、有些不會時，模組層 `pytestmark` 只留平台 marker，逐支標 `memory_only` 或 `process_rpc`。
 
 測試也不得寫入 repo 目錄（含目前工作目錄）：Thala 的 worktree 可能是唯讀掛載；需要落檔的測試一律用 `tmp_path`，或在測試內切到暫存目錄。
 
 子集內仍有少數「不屬於單一測試的 marker」的原生子行程，gate 允許但需知道來源：測試 session 開始與結束時資源報告外掛會呼叫 `git rev-parse HEAD`／`git status`；收集階段某個 `posix_only` 模組在 import 時會探測 `unshare`；`tools/stage3/ab_runner.py` 以 `platform.platform()` 取得主機描述時，標準函式庫會執行 `uname -p`。三者都是原生執行檔、不是 python 或 shell。
+
+## 唯一的路徑排除：Stage 3 工具測試
+
+gate 排除 `tests/test_stage3_*.py`（Rust 重構 Stage 3 的 A/B 工具測試），以 pytest 的 `--ignore-glob` 實作，樣式寫成 `serialwrap_thala_gate.py` 的單一具名常數 `IGNORE_GLOB`。
+
+- **依據**：擁有者 2026-12-15 裁定。Thala 承接 0.5.2 產品項目，gate 以 45 分鐘內完成為目標；這批測試項數多，在容器內實測占整個子集耗時的大宗，放進 gate 會讓 gate 無法在目標時間內完成。
+- **補驗**：每張 PR 在 GitHub CI 上仍執行全套 `pytest`，Stage 3 工具測試由 CI 補驗；本機也可用完整跑法 `python3 -m pytest -q tests/` 執行。
+- **只此一條**：除這一條外，子集只靠 marker 選取。新增其他檔名或路徑排除需要另一個擁有者裁定；`tests/test_thala_gate.py` 會檢查參數中恰有一個 `--ignore-glob` 且值等於該常數。
+- **比對方式**：`--ignore-glob` 的相對樣式以呼叫時的 cwd 轉成絕對路徑，再以 fnmatch 比對收集到的檔案絕對路徑（`*` 也會比對 `/`）；gate 的 `main()` 先切到 worktree 根目錄，所以相對樣式有效。`tests/test_thala_gate.py` 以三個檢查防止它無聲失效：樣式必須比對得到現存的 `tests/test_stage3_*.py`（例如 `tests/test_stage3_ab_runner.py`）；在合成目錄以 gate 參數做 `--collect-only`，並用拿掉該參數的對照組證明排除確實來自 `--ignore-glob`；對真實 `tests/` 以 gate 參數做行程內 `--collect-only`，確認沒有任何 `test_stage3_` 開頭的項目、且仍有其他測試。
+- **自行驗證**：在 worktree 根目錄以 gate 的參數加上 `--collect-only`（`-m` 表達式見上節）執行 `python3 -m pytest`，結果中 `test_stage3_` 項目數應為 0。
 
 ## 為什麼不能有 python 子行程
 
@@ -101,6 +111,6 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 
 ## 變更本 gate 時
 
-- 改動 gate 定義的內容（子集、參數、必要環境）要遞增 `revision`。
+- 改動 gate 定義的內容（子集、參數、必要環境）要遞增 `revision`。路徑排除只有擁有者裁定的 Stage 3 一條，不得自行增加。
 - `implementation_paths` 列出的路徑變動會讓證據失效，需重新執行 gate。
 - 變動 `tests/` 內任何測試的 marker，請同時確認 `tests/test_resource_markers.py` 與 `tests/test_thala_gate.py` 仍通過。
