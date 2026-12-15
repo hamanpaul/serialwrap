@@ -42,7 +42,7 @@ Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入�
 
 測試也不得寫入 repo 目錄（含目前工作目錄）：Thala 的 worktree 可能是唯讀掛載；需要落檔的測試一律用 `tmp_path`，或在測試內切到暫存目錄。
 
-子集內仍有少數「不屬於單一測試的 marker」的原生子行程，gate 允許但需知道來源：測試 session 開始與結束時資源報告外掛會呼叫 `git rev-parse HEAD`／`git status`；收集階段某個 `posix_only` 模組在 import 時會探測 `unshare`；`tools/stage3/ab_runner.py` 以 `platform.platform()` 取得主機描述時，標準函式庫會執行 `uname -p`。三者都是原生執行檔、不是 python 或 shell。
+子集內仍有少數「不屬於單一測試的 marker」的原生子行程，gate 允許但需知道來源：測試 session 開始與結束時資源報告外掛會呼叫 `git rev-parse HEAD`／`git status`；收集階段某個 `posix_only` 模組在 import 時會探測 `unshare`。兩者都是原生執行檔、不是 python 或 shell。（`tools/stage3/ab_runner.py` 取得主機描述時會執行 `uname -p`，但它的測試屬於上節排除的 Stage 3 工具測試，不在 gate 子集內。）
 
 ## 唯一的路徑排除：Stage 3 工具測試
 
