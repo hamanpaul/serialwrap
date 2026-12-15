@@ -1,0 +1,9 @@
+{
+  "id": "cargo-unit",
+  "revision": 1,
+  "how_to_execute": "cargo test --locked --all-features --no-fail-fast --tests -- --skip handoff_then_successor_never_double_held --skip default_cli_update_scope_cannot_bypass_foreign_daemon --skip uds_mode_0660_baseline --skip resolve_tcp_gai_matches_python --skip tcp_refused_and_gai_and_timeout0_match_python --skip non_root_holder_scan_permission_does_not_block_open",
+  "required_environment": "runner=cargo-test\nscope=changed-crates\nSW_TEST_PYTHON=/opt/serialwrap-gate/venv/bin/python3",
+  "evidence_surfaces": ["work_diff", "spec"],
+  "ship_required": false,
+  "implementation_paths": [".thala/gates/cargo-unit.json"]
+}
