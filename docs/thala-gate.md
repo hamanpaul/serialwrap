@@ -1,6 +1,11 @@
-# Thala worktree-exec gate：`pytest-memory`
+# Thala gate：`pytest-memory` 與 `cargo-unit`
 
-本文件說明 `.thala/gates/pytest-memory.json` 定義的 gate：它是什麼、測試子集怎麼選、為什麼整段執行不能啟動 python 子行程，以及如何在本機重現。
+本文件說明 `.thala/gates/` 下的兩個 gate：
+
+- `pytest-memory`（`.thala/gates/pytest-memory.json`，`runner=worktree-exec`，必要）：它是什麼、測試子集怎麼選、為什麼整段執行不能啟動 python 子行程，以及如何在本機重現；
+- `cargo-unit`（`.thala/gates/cargo-unit.json`，`runner=cargo-test`，非必要）：見文末〈`cargo-unit`：Rust 單元／整合測試 gate〉。
+
+除非特別標明 `cargo-unit`，以下各節（到「變更本 gate 時」為止）都只說明 `pytest-memory`。
 
 ## 用途
 
@@ -16,6 +21,8 @@ Thala 的 `worktree-exec` 執行器會在 worktree 內直接執行 gate 的入�
 | `.thala/gates/pytest_memory/run.py` | 入口：只匯入 gate 模組並 `sys.exit(main(sys.argv[1:]))`；入口檔內容在執行前後必須不變 |
 | `.thala/gates/pytest_memory/serialwrap_thala_gate.py` | gate 模組：組出 pytest 參數、在同一行程內執行、把回傳碼對應成 gate 結果 |
 | `tests/test_thala_gate.py` | 定義檔、入口、參數、路徑排除是否實際生效（行程內 `--collect-only`）與 exit 5 的單元測試 |
+| `.thala/gates/cargo-unit.json` | `cargo-unit` gate 定義（`runner=cargo-test`；只有定義檔，沒有入口程式）|
+| `tests/test_thala_cargo_gate.py` | `cargo-unit` 定義檔的契約測試：欄位、建置參數、`--skip` 清單與具名對照表、skip 名稱在 `crates/` 中的唯一性、`required_environment`（只讀檔，不啟動子行程）|
 
 `how_to_execute` 以空白切分且不得含 `; | & < > $ \` ' "`，所以 pytest 的 `-m "…"` 表達式（含空白與引號）不能放在命令列，只寫在 gate 模組內。
 
@@ -114,3 +121,98 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 - 改動 gate 定義的內容（子集、參數、必要環境）要遞增 `revision`。路徑排除只有擁有者裁定的 Stage 3 一條，不得自行增加。
 - `implementation_paths` 列出的路徑變動會讓證據失效，需重新執行 gate。
 - 變動 `tests/` 內任何測試的 marker，請同時確認 `tests/test_resource_markers.py` 與 `tests/test_thala_gate.py` 仍通過。
+
+## `cargo-unit`：Rust 單元／整合測試 gate
+
+### 用途
+
+`cargo-unit` 讓 Thala 的 `cargo-test` 執行器（`runner=cargo-test`）對**有改動的 Rust crate** 跑 `cargo test`，作為「Rust 實作沒有被改壞」的證據。它與 `pytest-memory` 互補：`pytest-memory` 只涵蓋 Python 基線的行程內子集，`cargo-unit` 涵蓋 `crates/` 下的 Rust 測試。
+
+定義檔只有 `.thala/gates/cargo-unit.json`，沒有入口程式：Thala 依 `how_to_execute` 自行呼叫 cargo。
+
+### 非必要：由 claim 的 spec 引用才會跑
+
+定義檔的 `ship_required` 是 `false`。Thala 不會對每個變更都跑它；只有「改了 Rust 的 claim」在它的 spec 中引用 `cargo-unit` 時才會執行（`evidence_surfaces` 為 `work_diff` 與 `spec`）。純 Python／文件變更不需要、也不應引用它。`pytest-memory` 則是必要的（`ship_required: true`）。
+
+### 怎麼執行
+
+`cargo-test` 執行器分兩段：
+
+1. 先執行 `cargo test --no-run --message-format=json <建置參數>`，取得每個 test executable；
+2. 再逐一直接執行這些 executable，`--` 之後的參數原樣交給每個 executable。
+
+`how_to_execute` 的建置參數固定為 `--locked --all-features --no-fail-fast --tests`：
+
+- `--all-features`：必要。`test-fakes` feature 提供測試替身，不開會缺測試或無法編譯；
+- `--tests`：而不是 `--lib`。`sw-com0com-helper` 只有 bin target，`--lib` 會失敗；
+- `--locked`：不得在 gate 內更新 `Cargo.lock`；
+- `--no-fail-fast`：一個 executable 失敗不中斷其餘，證據裡才看得到完整失敗清單。
+
+定義檔**不得**自帶 `-p`、`--workspace` 或 `--lib`：範圍由執行器依 `scope=changed-crates` 決定（見下節）。`tests/test_thala_cargo_gate.py` 會鎖住這幾點。
+
+`required_environment` 逐行為：
+
+| 行 | 意義 |
+|----|------|
+| `runner=cargo-test` | 使用 `cargo-test` 執行器 |
+| `scope=changed-crates` | 範圍規則（見下節）|
+| `SW_TEST_PYTHON=/opt/serialwrap-gate/venv/bin/python3` | 其餘 `KEY=VALUE`（`runner=`、`scope=` 以外）成為子行程環境。`SW_TEST_PYTHON` 是 `crates/sw-daemon/tests/dispatch.rs` 的 JSON Schema 驗證器使用的 python 直譯器；該路徑是容器內的虛擬環境，已裝 `jsonschema` |
+
+### `scope=changed-crates`：只測有改動的 crate，必要時退回全 workspace
+
+- 預設只建置、測試**有改動的 package**（等同對每個改動的 crate 加 `-p <crate>`）；依賴它的其他 crate 不會一併測試，跨 crate 的影響由 PR CI 的完整測試補驗。
+- 只要有任何一個改動檔案**不在 `crates/<crate>/` 之下**（例如根目錄的 `Cargo.toml`、`Cargo.lock`、`docs/`、`tests/`、`.thala/`），就**退回 `--workspace`**，整個 workspace 都建置與測試，耗時明顯較長。
+- 容器內每個 job 有行程／執行緒數量上限（每個 job 的 thread 上限為 640）；測試不得假設可以無限開執行緒。
+
+### 為什麼有 6 個 `--skip`
+
+下列測試在 Thala 容器內一定或可能失敗，所以在 `how_to_execute` 的 `--` 之後以 `--skip <函式名>` 跳過。**它們在 PR CI 與一般 Linux 主機仍會執行**，覆蓋沒有因此消失：
+
+| 測試（函式名） | 檔案 | 原因 |
+|----------------|------|------|
+| `handoff_then_successor_never_double_held` | `crates/sw-daemon/tests/handoff_stop.rs` | 需要 CI 先建好的 bundle |
+| `default_cli_update_scope_cannot_bypass_foreign_daemon` | `crates/sw-daemon/tests/handoff_stop.rs` | 需要 CI 先建好的 bundle |
+| `uds_mode_0660_baseline` | `crates/sw-pal/tests/rpc_listener.rs` | 需要可 chgrp 的附加群組；Thala gate job 會清除附加群組 |
+| `resolve_tcp_gai_matches_python` | `crates/sw-pal/tests/rpc_client_conformance.rs` | 結果取決於外部 DNS 對不存在名稱的回應；gate job 沒有獨立網路 namespace |
+| `tcp_refused_and_gai_and_timeout0_match_python` | `crates/sw-pal/tests/rpc_client_conformance.rs` | 結果取決於外部 DNS 對不存在名稱的回應；gate job 沒有獨立網路 namespace |
+| `non_root_holder_scan_permission_does_not_block_open` | `crates/sw-daemon/tests/daemon_process.rs` | 容器內實測失敗（daemon 10 秒內沒有輸出 holder 警告），原因未明；Linux 主機與 CI 會跑 |
+
+libtest 的 `--skip` 是**子字串比對**，所以 `tests/test_thala_cargo_gate.py` 做了兩層鎖定：
+
+1. 定義檔的 skip 名稱集合必須**恰好等於**測試檔內的具名對照表 `SKIP_REASONS`（名稱 → 原因）；改 skip 清單必須同時改這張表，並同步更新上面的表格（測試也會檢查本節有列出每個名稱與原因）；
+2. 每個名稱在 `crates/**/*.rs` 中，函式名包含該字串的 `fn` 定義必須**恰好一個**，且其上方有 `#[test]`。這同時防止「測試改名後 skip 悄悄失效」與「子字串誤 skip 到其他測試」。
+
+新增、改名或刪除上述測試時，必須同時更新定義檔、對照表與本節，並遞增 `revision`。
+
+### 離線：改動 `Cargo.lock` 後需要更新 Thala 的 image
+
+Thala 容器內 cargo 強制離線（沒有網路、不能下載相依套件）；本 repo 的 cargo 相依已以離線 vendor 的方式併入容器 image。因此：**只要改動 `Cargo.lock`（新增、升級或移除相依），就必須先更新 Thala 的 image，否則這個 gate 會因找不到相依套件而在建置階段失敗**，與程式碼本身是否正確無關。`--locked` 也代表 gate 不會自行改 `Cargo.lock`。
+
+### 在本機重現
+
+在 worktree 根目錄執行（本機需能取得 cargo 相依；`SW_TEST_PYTHON` 指向任何裝有 `jsonschema` 的 python3）：
+
+```bash
+# 範圍 = 只改了某個 crate（以 sw-cli 為例）
+SW_TEST_PYTHON=python3 cargo test --locked --all-features --no-fail-fast --tests -p sw-cli -- \
+  --skip handoff_then_successor_never_double_held \
+  --skip default_cli_update_scope_cannot_bypass_foreign_daemon \
+  --skip uds_mode_0660_baseline \
+  --skip resolve_tcp_gai_matches_python \
+  --skip tcp_refused_and_gai_and_timeout0_match_python \
+  --skip non_root_holder_scan_permission_does_not_block_open
+
+# 範圍 = 退回全 workspace：把 `-p sw-cli` 換成 `--workspace`
+```
+
+這與 Thala 的差別：Thala 容器內 cargo 離線、gate job 的附加群組被清除；本機沒有這兩個限制，所以本機通過不保證容器內通過，反之亦然。要確認定義檔本身（欄位、skip 清單、名稱唯一性）沒被改壞，只需：
+
+```bash
+python3 -m pytest -q tests/test_thala_cargo_gate.py
+```
+
+### 變更本 gate 時
+
+- 改動定義內容（建置參數、skip 清單、必要環境）要遞增 `revision`，並同步 `tests/test_thala_cargo_gate.py` 的對照表與本節。
+- `--all-features` 與 `--tests` 不得更動（理由見「怎麼執行」）；不得在定義檔加 `-p`、`--workspace`、`--lib`。
+- `implementation_paths` 為 `.thala/gates/cargo-unit.json`，它變動會讓證據失效，需重新執行 gate。
