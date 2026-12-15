@@ -67,7 +67,7 @@ def test_v032_wrapper_runs_tagged_daemon_and_reports_032_version(tmp_path, monke
         sw.close()
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_mcu_flash_diff_tool_requires_and_renders_attribution(tmp_path):
     """逐 case/field 比對三輪；未歸因差異須失敗，具來源的裁決可通過。"""
     assert _DIFF_TOOL.is_file(), f"缺少 MCU A/B 差異比對工具：{_DIFF_TOOL}"
@@ -259,7 +259,7 @@ def test_mcu_flash_diff_two_round_mode_rejects_unknown_difference_and_missing_ob
     assert row in str(exc.value)
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_mcu_flash_diff_bundle_accepts_omitted_python_main(tmp_path):
     python032 = tmp_path / "python032.ndjson"
     rust = tmp_path / "rust.ndjson"

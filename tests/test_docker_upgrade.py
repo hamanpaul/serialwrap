@@ -639,7 +639,7 @@ def test_fake_driver_setup_without_symlink_permission(request, monkeypatch):
 
 
 @pytest.mark.posix_only
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 @pytest.mark.parametrize(("phase", "mode", "scenario", "cli_version", "policy_key", "expected_phase"), [
     ("upgrade", "on-demand", "upgrade", NEW_VERSION, "new", "migrated"),
     ("upgrade-missing-timeout", "on-demand", "upgrade", NEW_VERSION, "new", "migrated"),
@@ -797,7 +797,7 @@ def _row(driver: Any, check_id: str) -> dict[str, Any]:
 
 # 替身為 Linux 容器 driver 的行為模型（runuser／pipx／systemd 流程），只在 POSIX 上有意義。
 @pytest.mark.posix_only
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 @pytest.mark.parametrize("phase,check_id,cli", [
     ("phase_seed", "seed_user_data", "0.3.2"),
     ("phase_upgrade_after_stop", "upgrade_after_stop", "0.3.2"),
@@ -822,7 +822,7 @@ def test_driver_waits_for_old_daemon_exit_before_next_start(fake_driver, phase, 
 
 
 @pytest.mark.posix_only
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 @pytest.mark.parametrize("phase,check_id,cli", [
     ("phase_seed", "seed_user_data", "0.3.2"),
     ("phase_reupgrade", "reupgrade", "0.3.2"),
@@ -860,7 +860,7 @@ def _with_baseline_fingerprint(fake, driver):
 
 
 @pytest.mark.posix_only
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_reupgrade_identifies_0_4_0_when_version_line_has_baseline_fingerprint(fake_driver):
     """#241 之後 `--version` 為 `serialwrap <新版> (code <12 hex>)`。重新升級仍須指認新版，
     不得把基線指紋後綴當成版本不符。"""
@@ -1317,7 +1317,7 @@ def test_doctor_profile_expectation_policy_p290_phases():
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_template_field_scanner_ignores_multiline_quoted_value(fake_driver):
     """YAML 多行 scalar 內的欄位文字不可被當成 prpl-template 的實際 key。"""
     import yaml
@@ -1353,7 +1353,7 @@ def test_profile_template_field_scanner_ignores_multiline_quoted_value(fake_driv
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_template_field_scanner_accepts_quoted_mapping_key(fake_driver):
     """YAML quoted key 仍是 template 的實際頂層欄位。"""
     import yaml
@@ -1387,7 +1387,7 @@ def test_profile_template_field_scanner_accepts_quoted_mapping_key(fake_driver):
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_template_migration_accepts_merged_mapping_key(fake_driver):
     """YAML merge key 合併出的 template 欄位須由解析器正確辨識。"""
     import yaml
@@ -1425,7 +1425,7 @@ def test_profile_template_migration_accepts_merged_mapping_key(fake_driver):
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_rejects_candidate_cli_without_embedded_p290_asset(fake_driver, tmp_path):
     """bundle 副本和 live profile 有 p290 欄位，不可掩蓋候選 CLI 內嵌舊資產。"""
     import shutil
@@ -1472,7 +1472,7 @@ def test_upgrade_rejects_candidate_cli_without_embedded_p290_asset(fake_driver, 
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_rejects_nested_flow_sequence_as_candidate_profile_field(fake_driver):
     """候選 YAML 的巢狀 flow key 不得掩蓋候選 CLI 與 live profile 的版本差異。"""
     driver, _fake = fake_driver(cli_version=NEW_VERSION)
@@ -1515,7 +1515,7 @@ def test_upgrade_rejects_nested_flow_sequence_as_candidate_profile_field(fake_dr
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_rejects_alternate_nested_flow_layout_as_candidate_profile_field(fake_driver):
     """另一種合法的 flow sequence 換行也不能把巢狀文字當成 template 欄位。"""
     driver, _fake = fake_driver(cli_version=NEW_VERSION)
@@ -1626,7 +1626,7 @@ def test_candidate_cli_missing_path_returns_configured_path_evidence(fake_driver
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_prefers_candidate_runtime_for_profile_yaml_probe(fake_driver):
     """候選 bundle runtime 有 PyYAML 時，profile gate 應使用並記錄該直譯器。"""
     driver, _fake = fake_driver(cli_version=NEW_VERSION)
@@ -1647,7 +1647,7 @@ def test_upgrade_prefers_candidate_runtime_for_profile_yaml_probe(fake_driver):
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_falls_back_when_candidate_runtime_lacks_pyyaml(fake_driver, monkeypatch):
     """候選 runtime 缺 PyYAML 時改用舊版 venv，並記錄兩次解析器選擇。"""
     driver, _fake = fake_driver(cli_version=NEW_VERSION)
@@ -1683,7 +1683,7 @@ def test_upgrade_falls_back_when_candidate_runtime_lacks_pyyaml(fake_driver, mon
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_yaml_probe_fails_closed_on_invalid_input_or_missing_parser(fake_driver):
     """YAML 解析錯誤、非 mapping、template 不存在及缺解析器都必須回結構化 FAIL。"""
     driver, _fake = fake_driver(cli_version=NEW_VERSION)
@@ -1737,7 +1737,7 @@ def test_profile_yaml_probe_fails_closed_on_invalid_input_or_missing_parser(fake
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_template_migration_accepts_bracket_in_plain_scalar(fake_driver, monkeypatch):
     """正式 driver 的遷移判定不可讓 plain scalar 內的 bracket 遮蔽真實欄位。"""
     import yaml
@@ -1769,7 +1769,7 @@ def test_profile_template_migration_accepts_bracket_in_plain_scalar(fake_driver,
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_profile_template_migration_decodes_escaped_quoted_key(fake_driver, monkeypatch):
     """正式 driver 依 YAML 解碼後的 quoted key 判定目標欄位。"""
     import yaml
@@ -1799,7 +1799,7 @@ def test_profile_template_migration_decodes_escaped_quoted_key(fake_driver, monk
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_accepts_installed_copy_of_candidate_cli(fake_driver, tmp_path, monkeypatch):
     """安裝後 CLI 位於版本目錄副本時，須驗證副本後再執行內嵌資產 probe。"""
     import shutil
@@ -1909,7 +1909,7 @@ def test_upgrade_accepts_installed_copy_of_candidate_cli(fake_driver, tmp_path, 
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_upgrade_rejects_stale_embedded_asset_in_installed_copy(fake_driver, tmp_path):
     """bundle 副本雖新，安裝中的候選 CLI 若是舊內嵌資產仍須 FAIL。"""
     import shutil
@@ -2180,7 +2180,7 @@ def test_system_driver_keeps_managed_profiles_in_snapshot():
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_p290_migration_preservation_is_exact():
     """p290 只核准 prpl template 缺欄位到 `[CTRL_C]` 的插入；其他 bytes 與已有值嚴格保留。"""
     import hashlib
@@ -2249,7 +2249,7 @@ def test_p290_migration_preservation_is_exact():
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_p290_system_profile_accepts_exact_migration_with_expected_asset():
     """expected_overwrites 不得遮蔽合法的缺欄精確遷移。"""
     import hashlib
@@ -2274,7 +2274,7 @@ def test_p290_system_profile_accepts_exact_migration_with_expected_asset():
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_p290_system_profile_rejects_full_asset_overwrite_of_explicit_values():
     """套件資產 hash 命中也不能授權整檔覆寫既有 [] 或 null。"""
     import hashlib
@@ -2321,7 +2321,7 @@ def test_p290_system_profile_overwrite_without_bytes_is_insufficient():
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_p290_long_comment_profile_comparison_is_iterative(monkeypatch):
     """超過 Python 遞迴上限的合法插入與非法改寫都要得到結構化判定。"""
     import hashlib

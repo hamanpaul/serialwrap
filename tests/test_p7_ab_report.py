@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts/rust"))
 import p7_ab_report as ab  # noqa: E402
 import p7_case_coverage as cov  # noqa: E402
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable]
 
 
 def _junit(path: pathlib.Path, rows: dict[str, str]) -> None:
@@ -86,6 +86,7 @@ FROZEN = ["tests/a.py::t1", "tests/a.py::t2[shell]", "tests/a.py::t2[prpl]"]
 ALL_PASS = {n: "passed" for n in FROZEN}
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("rows,rc,frozen,want", [
     (ALL_PASS, 0, FROZEN, "PASS"),
     ({**ALL_PASS, "tests/a.py::t1": "failed"}, 1, FROZEN, "FAIL"),
@@ -111,6 +112,7 @@ def test_regression_phase_status(tmp_path, rows, rc, frozen, want):
     assert ab.judge_phase(_phase(tmp_path, "slice21-b", rows, rc), frozen)[0] == want
 
 
+@pytest.mark.memory_only
 def test_regression_phase_duplicate_node_is_not_pass(tmp_path):
     d = _phase(tmp_path, "slice21-b", ALL_PASS)
     xml = (d / "junit.xml").read_text(encoding="utf-8")
@@ -119,12 +121,14 @@ def test_regression_phase_duplicate_node_is_not_pass(tmp_path):
     assert ab.judge_phase(d, FROZEN)[0] == "INCOMPLETE"
 
 
+@pytest.mark.memory_only
 def test_regression_phase_blocked_upstream_is_not_pass(tmp_path):
     d = _phase(tmp_path, "slice22-b", None, None)
     (d / "blocked").write_text("BLOCKED-UPSTREAM：P6", encoding="utf-8")
     assert ab.judge_phase(d, FROZEN)[0] == "BLOCKED-UPSTREAM"
 
 
+@pytest.mark.memory_only
 def test_slice22_report_checks_the_registered_frozen_nodes(tmp_path):
     """P6 黑箱目錄存在時，A/B 報告須以其 L1 凍結節點逐項判定。"""
     lock_path = ROOT / "tests/acceptance/l1_required.lock.json"
@@ -135,6 +139,7 @@ def test_slice22_report_checks_the_registered_frozen_nodes(tmp_path):
     assert ab.judge_phase(_phase(tmp_path, "slice22-b", rows), frozen)[0] == "PASS"
 
 
+@pytest.mark.memory_only
 def test_slice21_report_accepts_od72_skips_and_l1_selector_matches(tmp_path):
     """slice21 的 8 個 OD-72 節點只可作目錄收集的 skip，L1 selector 仍須逐字相同。"""
     import tests.acceptance.l1_judge as l1_judge
@@ -174,6 +179,7 @@ def test_slice21_report_accepts_od72_skips_and_l1_selector_matches(tmp_path):
     assert ab.judge_phase(duplicate_phase, frozen, allowed_skipped_extra=od72_skips)[0] == "INCOMPLETE"
 
 
+@pytest.mark.memory_only
 def test_slice22_report_uses_locked_selector(tmp_path):
     """P6 黑箱目錄存在時，slice22 報告與 L1 都以凍結 selector／nodeid 判定。"""
     import tests.acceptance.l1_judge as l1_judge
@@ -189,6 +195,7 @@ def test_slice22_report_uses_locked_selector(tmp_path):
     assert verdict["verdict"] == "PASS", verdict
 
 
+@pytest.mark.memory_only
 def test_run_p7_ab_passes_relative_slice22_selector():
     """slice22 必須把 lock 內的相對目錄原樣交給 pytest。"""
     script = (ROOT / "scripts/rust/run_p7_ab.sh").read_text(encoding="utf-8")
@@ -200,6 +207,7 @@ def test_run_p7_ab_passes_relative_slice22_selector():
     assert 'run_phase slice22-b "${RUST_ENV[@]}" SERIALWRAP_AB_LABEL=rust-s22 -- "$S22_DIR/"' in script
 
 
+@pytest.mark.memory_only
 def test_run_p7_ab_uses_locked_directory_selectors_for_slice21_and_slice22():
     """slice21／22 runner argv 必須與 L1 凍結 selector 一致，且缺少 slice22 目錄才 BLOCKED。"""
     script = (ROOT / "scripts/rust/run_p7_ab.sh").read_text(encoding="utf-8")
@@ -230,6 +238,7 @@ def test_run_p7_ab_uses_locked_directory_selectors_for_slice21_and_slice22():
     assert '--collected-a "$RUN_DIR/collected-a.txt"' in script
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("verdict,rc,want", [("PASS", 0, "PASS"), ("FAIL", 1, "FAIL"), ("PASS", 3, "INCOMPLETE"),
                                              (None, 3, "INCOMPLETE"), (None, 1, "FAIL")])
 def test_func_phase_status(tmp_path, verdict, rc, want):
@@ -266,6 +275,7 @@ def _report_args(tmp: pathlib.Path, regression_dir: pathlib.Path | None) -> list
     return args
 
 
+@pytest.mark.process_rpc
 def test_report_exit_code_follows_regression_phases(tmp_path):
     assert ab.main(_report_args(tmp_path, None)) == 0
     reg = tmp_path / "run"
@@ -299,6 +309,7 @@ def _cov_fixture(tmp: pathlib.Path, cases: list[dict]) -> tuple[pathlib.Path, ..
     return cy, lk, bc, l1
 
 
+@pytest.mark.memory_only
 def test_coverage_requires_pass_or_numbered_owner_block(tmp_path):
     ref = "tests/contract_blackbox/test_p7_x.py::test_a"
     sc30 = "tests/contract_blackbox/test_p7_x.py::test_sc30"
@@ -385,6 +396,7 @@ def test_coverage_requires_pass_or_numbered_owner_block(tmp_path):
     assert {r["case_id"]: r["status"] for r in rep["rows"]}["p7-a"] == "GAP"
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("a_xml", [None, "<testsuites><testsuite>"], ids=["missing", "malformed"])
 def test_coverage_rust_only_deselected_reports_unreadable_a_junit(tmp_path, a_xml):
     sc30 = "tests/contract_blackbox/test_p7_x.py::test_sc30"
@@ -419,6 +431,7 @@ def test_coverage_rust_only_deselected_reports_unreadable_a_junit(tmp_path, a_xm
     assert rep["gaps"] == 1
 
 
+@pytest.mark.memory_only
 def test_external_evidence_path_is_locatable(tmp_path, monkeypatch):
     """審查 P7-7bb9cfd-1：repo 外的證據不得只記 basename——`--run-dir` 內記 `$RUN_DIR/<相對>`，其外記完整路徑
     （去掉開頭 `/`，不留主機絕對路徑前綴，R-21）。"""
@@ -431,6 +444,7 @@ def test_external_evidence_path_is_locatable(tmp_path, monkeypatch):
     assert ab._rel(ROOT / "scripts/rust/p7_ab_report.py") == "scripts/rust/p7_ab_report.py"
 
 
+@pytest.mark.memory_only
 def test_coverage_crate_sourced_case_uses_cargo_l1(tmp_path):
     """source_ref 在 crates/ 的案例以 gate 的 cargo L1 報告判定：恰一列 passed 才 PASS；缺報告、缺列、失敗皆缺漏。"""
     cases = [{"case_id": "df18-x", "suite": "contract-blackbox",
@@ -448,6 +462,7 @@ def test_coverage_crate_sourced_case_uses_cargo_l1(tmp_path):
     assert cov.build(tmp_path / "ab", *fx)["rows"][0]["status"] == "GAP"     # 未提供 cargo 報告
 
 
+@pytest.mark.process_rpc
 def test_report_header_run_dir_is_restorable(tmp_path):
     """審查 P7-7bb9cfd-1（第三輪）：repo 外 run 的表頭須記下可還原的 run_dir 基準（不得為 `$RUN_DIR/.`）。"""
     run = tmp_path / "ext-run"
@@ -459,6 +474,7 @@ def test_report_header_run_dir_is_restorable(tmp_path):
     assert "$RUN_DIR/." not in md
 
 
+@pytest.mark.memory_only
 def test_coverage_b_numbers_for_prior_slice_regression_families(tmp_path):
     """rulings/p7.md SPEC-GAP #4 (i)：F1～F6、F8、F12 依 08 BLOCKED-OWNER 總表 B-09～B-16 記 BLOCKED-OWNER。"""
     want = {"F1": "B-09", "F2": "B-10", "F3": "B-11", "F4": "B-12", "F5": "B-13", "F6": "B-14", "F8": "B-15", "F12": "B-16"}
@@ -508,6 +524,7 @@ def _s22_gate(tmp: pathlib.Path, cases: list[dict], head: str | None = HEAD, dae
     return p
 
 
+@pytest.mark.memory_only
 def test_coverage_prior_slice_cases_use_imported_slice_gate_evidence(tmp_path):
     """rulings/p7.md SPEC-GAP #4 (ii)：2.1／2.2 先前切片案例不在本 gate 重跑，以 slice21 gate（run 目錄的
     `case_verdicts.json`）與 s22 gate 輸出逐案判定——須為 PASS；缺檔、缺列、非 PASS、重複列皆缺漏。本 gate 另有同案
@@ -553,6 +570,7 @@ def test_coverage_prior_slice_cases_use_imported_slice_gate_evidence(tmp_path):
     assert rep["prior_sources"]["2.1"]["git_revision"] == HEAD and rep["prior_sources"]["2.1"]["accepted"] is True
 
 
+@pytest.mark.memory_only
 def test_coverage_prior_slice_evidence_must_match_p7_head_and_artifact(tmp_path):
     """審查 P7-38c150c-3：匯入的先前切片證據須綁定本 gate——來源 commit 等於 P7 `results.json` 的 git_head、受測
     daemon sha256 等於 P7 快照；手寫 verdicts、其他 commit 或其他 artifact 的輸出、缺 P7 results 或缺身分欄位一律
@@ -591,6 +609,7 @@ def test_coverage_prior_slice_evidence_must_match_p7_head_and_artifact(tmp_path)
     assert {r["case_id"]: r["status"] for r in rep["rows"]}["sm-01"] == "GAP"
 
 
+@pytest.mark.memory_only
 def test_coverage_prior_slice_evidence_binds_to_p7_release_artifact(tmp_path):
     """slice21 release 與 P7 debug SHA 不同時，須以 P7 專用 release 快照綁定來源。"""
     debug_sha, release_sha = "d" * 64, "e" * 64
@@ -605,6 +624,7 @@ def test_coverage_prior_slice_evidence_binds_to_p7_release_artifact(tmp_path):
     assert rep["rows"] == [{"case_id": "sm-01", "status": "PASS", "detail": "slice21 gate case_verdicts PASS"}]
 
 
+@pytest.mark.memory_only
 def test_od59_coverage_requires_dedicated_contract_500x3_evidence(tmp_path):
     """pytest 預設的小樣本 A/B 只作快檢；slice_2.3 覆蓋須由 OD-59 專屬 500×3 A/B 列判定。"""
     ref = "tests/contract_blackbox/test_p7_latency_noise.py::test_control_latency_under_flood_with_events"

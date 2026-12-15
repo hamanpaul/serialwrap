@@ -13,7 +13,7 @@ from xml.sax.saxutils import quoteattr
 import pytest
 import yaml
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GATE_PATH = REPO_ROOT / "scripts" / "rust" / "check_p4_cases.py"
@@ -92,6 +92,7 @@ def _write_evidence(mod, case_id: str, records: list[dict]) -> None:
     (mod.EVIDENCE_DIR / f"{case_id}.json").write_text(json.dumps({"records": records}), encoding="utf-8")
 
 
+@pytest.mark.memory_only
 def test_freeze_then_check_passes_with_valid_evidence(gate) -> None:
     _write_map(gate, [_case("sc-a")])
     assert gate.freeze(add_only=False) == 0
@@ -99,12 +100,14 @@ def test_freeze_then_check_passes_with_valid_evidence(gate) -> None:
     assert gate.check() == 0
 
 
+@pytest.mark.memory_only
 def test_freeze_refuses_to_overwrite_existing_lock(gate) -> None:
     _write_map(gate, [_case("sc-a")])
     assert gate.freeze(add_only=False) == 0
     assert gate.freeze(add_only=False) == 1
 
 
+@pytest.mark.memory_only
 def test_rust_round_skip_is_rejected_even_when_registered(gate) -> None:
     _write_map(gate, [_case("sc-a", skip_registered={"python": "rust-only"})])
     assert gate.freeze(add_only=False) == 0
@@ -124,6 +127,7 @@ def _py_skip(case_id: str) -> dict:
     }
 
 
+@pytest.mark.memory_only
 def test_python_skip_is_accepted_when_registered(gate) -> None:
     _write_map(gate, [_case("sc-a", skip_registered={"python": "rust-only"})])
     assert gate.freeze(add_only=False) == 0
@@ -131,6 +135,7 @@ def test_python_skip_is_accepted_when_registered(gate) -> None:
     assert gate.check() == 0
 
 
+@pytest.mark.memory_only
 def test_python_skip_is_rejected_when_not_registered(gate) -> None:
     _write_map(gate, [_case("sc-b")])
     assert gate.freeze(add_only=False) == 0
@@ -138,6 +143,7 @@ def test_python_skip_is_rejected_when_not_registered(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_stale_commit_does_not_satisfy_required_pass(gate) -> None:
     _write_map(gate, [_case("sc-a")])
     assert gate.freeze(add_only=False) == 0
@@ -145,6 +151,7 @@ def test_stale_commit_does_not_satisfy_required_pass(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_pass_requires_matching_artifact_digest(gate) -> None:
     _write_map(gate, [_case("sc-a")])
     assert gate.freeze(add_only=False) == 0
@@ -152,6 +159,7 @@ def test_pass_requires_matching_artifact_digest(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_pass_record_for_every_platform_is_required(gate) -> None:
     _write_map(gate, [_case("sc-a", platforms=["linux", "windows"])])
     assert gate.freeze(add_only=False) == 0
@@ -159,6 +167,7 @@ def test_pass_record_for_every_platform_is_required(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_unfrozen_required_case_fails_check(gate) -> None:
     _write_map(gate, [_case("sc-a")])
     assert gate.freeze(add_only=False) == 0
@@ -170,6 +179,7 @@ def test_unfrozen_required_case_fails_check(gate) -> None:
     assert gate.check() == 0
 
 
+@pytest.mark.memory_only
 def test_add_only_rejects_removed_or_downgraded_case(gate) -> None:
     _write_map(gate, [_case("sc-a"), _case("sc-b")])
     assert gate.freeze(add_only=False) == 0
@@ -179,6 +189,7 @@ def test_add_only_rejects_removed_or_downgraded_case(gate) -> None:
     assert gate.freeze(add_only=True) == 1
 
 
+@pytest.mark.memory_only
 def test_placeholder_only_case_is_not_evidence(gate) -> None:
     _write_map(gate, [_case("sc-a", tests=["sw-cli::p4_case_placeholders::sc_a"])])
     assert gate.freeze(add_only=False) == 0
@@ -192,6 +203,7 @@ POSIX_NODE = "sw-pal::process_tunnel::posix_terminate_kills_whole_group_includin
 UNSELECTED_NODE = "tests/contract_blackbox/test_cli_no_delegation.py::test_every_mgmt_group_is_native[--help]"
 
 
+@pytest.mark.memory_only
 def test_pass_on_platform_outside_cargo_selector_does_not_count(gate) -> None:
     """平台適用性（G4-(e)）：cfg posix 節點的 windows PASS 不計入；linux PASS 足以放行 linux。"""
     _write_map(gate, [_case("sc-a", platforms=["linux", "windows"], tests=[POSIX_NODE])])
@@ -203,6 +215,7 @@ def test_pass_on_platform_outside_cargo_selector_does_not_count(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_pass_on_applicable_platform_only_is_accepted(gate) -> None:
     _write_map(gate, [_case("sc-a", platforms=["linux"], tests=[POSIX_NODE])])
     assert gate.freeze(add_only=False) == 0
@@ -210,6 +223,7 @@ def test_pass_on_applicable_platform_only_is_accepted(gate) -> None:
     assert gate.check() == 0
 
 
+@pytest.mark.process_rpc
 def test_pass_for_node_outside_every_selector_is_rejected(gate) -> None:
     """兩個平台的凍結 selector 都不收集的 contract_blackbox 節點即使有 PASS 亦 FAIL。"""
     _write_map(gate, [_case("sc-a", platforms=["linux"], tests=[UNSELECTED_NODE])])
@@ -218,6 +232,7 @@ def test_pass_for_node_outside_every_selector_is_rejected(gate) -> None:
     assert gate.check() == 1
 
 
+@pytest.mark.memory_only
 def test_junit_counts_are_testcase_level_not_suite_attributes(tmp_path) -> None:
     """P4 junit 計數與 P2 `check_evidence_index._junit_counts`、stage1a gate 同一慣例：tests 屬性含 subtests（6）
     但 testcase 元素僅 3 個 → 合計 3；failure／skipped 依 testcase 子元素計算。"""
@@ -257,6 +272,7 @@ def _bc05_case(**over) -> dict:
     return base
 
 
+@pytest.mark.memory_only
 def test_od18_approval_list_is_the_fifteen_listed_rows(gate) -> None:
     """OD-18 (1)(2) 對帳：核准清單恰為 CHG-S1X-P4-APPL-01 逐列之 15 列（含 sc20／bc05 windows 與 sc36 六筆）。"""
     rows = gate.APPROVED_NOT_APPLICABLE
@@ -266,6 +282,7 @@ def test_od18_approval_list_is_the_fifteen_listed_rows(gate) -> None:
     assert len([r for r in rows if r[0] == "sc36-win-installer-com0com-optional"]) == 6
 
 
+@pytest.mark.memory_only
 def test_od18_bc05_windows_not_required_when_node_only_applies_to_linux(gate) -> None:
     """OD-18 (1)：bc05-three-topologies 唯一節點僅適用 linux，windows 不要求 rust PASS（已核准列）。
 
@@ -280,6 +297,7 @@ def test_od18_bc05_windows_not_required_when_node_only_applies_to_linux(gate) ->
     assert [r["platform"] for r in passing] == ["linux"]
 
 
+@pytest.mark.memory_only
 def test_od18_skip_requires_each_pair_to_be_approved(gate, monkeypatch) -> None:
     """未列入核准清單的 (案例, 平台, 節點) 不得略過該平台 rust PASS 要求（fail-closed）。"""
     monkeypatch.setattr(gate, "APPROVED_NOT_APPLICABLE", frozenset())
@@ -292,6 +310,7 @@ def test_od18_skip_requires_each_pair_to_be_approved(gate, monkeypatch) -> None:
     assert any("windows" in p and "缺少" in p for p in problems), problems
 
 
+@pytest.mark.memory_only
 def test_od18_skip_refused_when_node_absent_from_applicability(gate) -> None:
     """適用性未對節點計算（例如收集失敗回傳空 dict）時不得視為不適用而略過（guard，fail-closed）。"""
     case = _bc05_case()
@@ -302,6 +321,7 @@ def test_od18_skip_refused_when_node_absent_from_applicability(gate) -> None:
     assert any("windows" in p for p in problems), problems
 
 
+@pytest.mark.memory_only
 def test_od18_node_not_applicable_on_any_platform_still_fails(gate) -> None:
     """兩平台皆不適用的節點不在核准清單內，任一平台皆不得放行（guard）。"""
     case = _bc05_case()
@@ -314,6 +334,7 @@ def test_od18_node_not_applicable_on_any_platform_still_fails(gate) -> None:
     assert any("缺少 linux 的 rust 輪 PASS" in p for p in problems), problems
 
 
+@pytest.mark.memory_only
 def test_od18_all_platforms_skipped_still_requires_a_rust_pass(gate, monkeypatch) -> None:
     """所有平台皆經核准略過時，仍須至少一個平台有 rust PASS（另加檢查；無任一 PASS 即 FAIL）。"""
     monkeypatch.setattr(gate, "APPROVED_NOT_APPLICABLE", frozenset({
@@ -329,6 +350,7 @@ def test_od18_all_platforms_skipped_still_requires_a_rust_pass(gate, monkeypatch
     assert any("無任一平台" in p for p in problems), problems
 
 
+@pytest.mark.memory_only
 def test_od18_not_applicable_row_with_record_is_rejected(gate) -> None:
     """不適用組合不產生紀錄；若仍出現 windows PASS 紀錄，不計入且 FAIL（guard）。"""
     case = _bc05_case()
@@ -343,6 +365,7 @@ def test_od18_not_applicable_row_with_record_is_rejected(gate) -> None:
     assert any("不適用於 windows" in p for p in problems), problems
 
 
+@pytest.mark.memory_only
 def test_od18_unapproved_or_missing_not_applicable_row_is_owner_pending(gate) -> None:
     """實算 not_applicable 與核准清單不一致（新增或缺少任一列）一律 FAIL，訊息為待擁有者核准。"""
     cases = [_bc05_case()]
@@ -366,6 +389,7 @@ def _patch_applicability(gate, monkeypatch, mapping: dict[str, frozenset[str]]) 
     )
 
 
+@pytest.mark.memory_only
 def test_od18_check_passes_with_bc05_windows_not_applicable(gate, monkeypatch) -> None:
     """整體 gate：bc05-three-topologies 僅 linux PASS、windows 為核准之不適用列 → 本案例通過。"""
     _write_map(gate, [_bc05_case()])
@@ -376,6 +400,7 @@ def test_od18_check_passes_with_bc05_windows_not_applicable(gate, monkeypatch) -
     assert gate.check() == 0
 
 
+@pytest.mark.memory_only
 def test_od18_check_fails_when_a_not_applicable_row_is_unapproved(gate, monkeypatch, capsys) -> None:
     """整體 gate：核准清單缺少 bc05 windows 列時，實算之不適用列未核准 → FAIL，訊息為待擁有者核准。"""
     _write_map(gate, [_bc05_case()])
@@ -424,6 +449,7 @@ def _summary_status(gate, case_id: str) -> list[str]:
     return [c["status"] for c in summary["cases"] if c["case_id"] == case_id]
 
 
+@pytest.mark.memory_only
 def test_judge_spike2_case_without_evidence_is_blocked_owner_exit_2(gate, capsys) -> None:
     """p1-rst-daemon 證據檔缺席 → BLOCKED-OWNER、exit 2，且列於 BLOCKED-OWNER 清單（不得判為 FAIL）。"""
     _write_map(gate, [_p1_rst_case()])
@@ -437,6 +463,7 @@ def test_judge_spike2_case_without_evidence_is_blocked_owner_exit_2(gate, capsys
     assert summary["overall"] == "BLOCKED-OWNER"
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("bad_result", ["FAIL", "INSUFFICIENT_EVIDENCE"])
 def test_judge_spike2_case_with_fail_or_invalid_evidence_stays_fail_exit_1(gate, bad_result) -> None:
     """judge 判 FAIL，或紀錄為 INSUFFICIENT_EVIDENCE（非合法 result，屬無效紀錄）→ 仍為 FAIL、exit 1，不得轉為 BLOCKED-OWNER。"""
@@ -448,6 +475,7 @@ def test_judge_spike2_case_with_fail_or_invalid_evidence_stays_fail_exit_1(gate,
     assert _summary_status(gate, P1_RST_CASE) == ["FAIL"]
 
 
+@pytest.mark.memory_only
 def test_judge_spike2_case_with_only_stale_evidence_is_blocked_owner_exit_2(gate) -> None:
     """證據檔存在但僅有非受測 HEAD 的 PASS：與其他 owner 案例相同，視為待擁有者補證（BLOCKED-OWNER），不因過期而 FAIL。"""
     _write_map(gate, [_p1_rst_case()])
@@ -458,6 +486,7 @@ def test_judge_spike2_case_with_only_stale_evidence_is_blocked_owner_exit_2(gate
     assert _summary_status(gate, P1_RST_CASE) == ["BLOCKED-OWNER"]
 
 
+@pytest.mark.memory_only
 def test_non_judge_l15_case_without_evidence_still_fails_exit_1(gate) -> None:
     """非 judge_spike2 的 L1.5 案例缺證據 → FAIL、exit 1（owner 分類不得擴及一般 L1.5）。"""
     _write_map(gate, [_case(
@@ -472,6 +501,7 @@ def test_non_judge_l15_case_without_evidence_still_fails_exit_1(gate) -> None:
     assert _summary_status(gate, "sc-l15-example") == ["FAIL"]
 
 
+@pytest.mark.memory_only
 def test_judge_spike2_case_set_is_one_shared_constant_with_register(gate) -> None:
     """JUDGE_SPIKE2_CASES 為 check 與 register 共用之單一常數：兩支腳本對 judge 案例的 owner 判定必須一致。"""
     spec = importlib.util.spec_from_file_location(
@@ -536,6 +566,7 @@ def _write_pytest_l1(l1_dir: Path, platform: str, *, declared_failures: str = "0
     )
 
 
+@pytest.mark.memory_only
 def test_junit_counts_suite_declared_failures_above_testcase_level_is_invalid(gate, tmp_path) -> None:
     """suite 宣告 failures=1 但 testcase 無 failure 子元素（例如 subtests 失敗未留 testcase）→ 計數拋出 ValueError（fail-closed）。"""
     path = tmp_path / "junit.xml"
@@ -549,6 +580,7 @@ def test_junit_counts_suite_declared_failures_above_testcase_level_is_invalid(ga
         gate._junit_counts(path)
 
 
+@pytest.mark.process_rpc
 def test_check_l1_junit_suite_inconsistency_is_invalid_and_missing_junit_insufficient(tmp_path) -> None:
     """P4 selector 維持來源樹相對 nodeid；suite 計數矛盾 → INVALID，junit 缺席 → INSUFFICIENT。
 

@@ -872,7 +872,7 @@ def test_spike3_main_helper_start_failure_records_not_requested_oplock(tmp_path)
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_spike3_writes_insufficient_evidence_when_schema_validation_fails(monkeypatch, tmp_path):
     """證據 schema 驗證異常須留下 INSUFFICIENT_EVIDENCE 檔供診斷。"""
     import importlib.util
@@ -934,7 +934,7 @@ def test_spike3_writes_insufficient_evidence_when_schema_validation_fails(monkey
 
 
 @pytest.mark.core_portable
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_spike3_oplock_variant_exception_still_writes_evidence(monkeypatch, tmp_path):
     """oplock 子變體的 prefill 失敗時，run_case 仍須落下不足證據 JSON。"""
     import importlib.util

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 import yaml
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FUNC_TEST_DIR = REPO_ROOT / "func-test"
@@ -20,6 +20,7 @@ if str(FUNC_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(FUNC_TEST_DIR))
 
 
+@pytest.mark.memory_only
 def test_mode_stats_separate():
     """驗證 runner 統計獨立案例數與不同模式（pty 與 bridge）的執行次數分開計算。"""
     import runner
@@ -44,6 +45,7 @@ def test_mode_stats_separate():
     assert report["started_at"] == started_at
 
 
+@pytest.mark.memory_only
 def test_unqualified_bridge_never_pass(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     """驗證未核准或不合格的 bridge 自測報告絕不會得到 PASS，改記 INSUFFICIENT_EVIDENCE。"""
     import runner
@@ -75,6 +77,7 @@ def test_unqualified_bridge_never_pass(tmp_path: pathlib.Path, monkeypatch: pyte
     assert calls[0]["approved"] == {"tree_sha256": "approved"}
 
 
+@pytest.mark.memory_only
 def test_cases_yaml_digest_requires_matching_freeze_lock(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -103,6 +106,7 @@ def test_cases_yaml_digest_requires_matching_freeze_lock(
     assert tr._acceptance_cases_info() == (digest, True)
 
 
+@pytest.mark.memory_only
 def test_full_bridge_comparison_uses_final_settle_marker(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
     """驗證 full 比較窗口固定在最終 __settle_end__ marker。"""
     import runner
@@ -137,6 +141,7 @@ def test_full_bridge_comparison_uses_final_settle_marker(monkeypatch: pytest.Mon
     assert captured["until_op"] == "__settle_end__"
 
 
+@pytest.mark.memory_only
 def test_comparison_insufficient_evidence_stays_insufficient():
     """驗證比較器的 INSUFFICIENT_EVIDENCE 不會被折成產品 FAIL。"""
     import runner
@@ -150,6 +155,7 @@ def test_comparison_insufficient_evidence_stays_insufficient():
     assert tr._final_verdict(ok=False) == "INSUFFICIENT_EVIDENCE"
 
 
+@pytest.mark.memory_only
 def test_settle_marker_records_unsettled_evidence():
     """驗證 settle marker 未達 settled 時會將本次 run 降為證據不足。"""
     import runner
@@ -173,6 +179,7 @@ def test_settle_marker_records_unsettled_evidence():
     assert tr._final_verdict(ok=True) == "INSUFFICIENT_EVIDENCE"
 
 
+@pytest.mark.memory_only
 def test_bridge_shutdown_failure_downgrades_pass():
     """驗證 bridge shutdown 不乾淨時即使步驟與比較器通過仍屬證據不足。"""
     import runner
@@ -187,6 +194,7 @@ def test_bridge_shutdown_failure_downgrades_pass():
     assert tr._final_verdict(ok=True) == "INSUFFICIENT_EVIDENCE"
 
 
+@pytest.mark.memory_only
 def test_has_interactive_computed_from_console_list():
     """驗證 has_interactive 依 session console-list 結果動態計算 interactive_owner。"""
     import runner
@@ -197,6 +205,7 @@ def test_has_interactive_computed_from_console_list():
     assert runner.compute_has_interactive([{"interactive_owner": False}]) is False
 
 
+@pytest.mark.memory_only
 def test_input_raw_latin1_bytes():
     """驗證 console_write.input_raw 支援 Latin-1 範圍 bytes，非 Latin-1 字元拋出 StepError。"""
     import runner
@@ -208,6 +217,7 @@ def test_input_raw_latin1_bytes():
         runner.parse_input_raw("中")
 
 
+@pytest.mark.memory_only
 def test_any_tx_contains_raw_list_and_prefix():
     """驗證 assert_wal.any_tx_contains_raw 支援 list 模式並以 tx_source_prefix 過濾來源。"""
     import runner
@@ -220,6 +230,7 @@ def test_any_tx_contains_raw_list_and_prefix():
     assert runner.check_wal_tx_contains_raw(records, ["\t"], tx_source_prefix="human:") is False
 
 
+@pytest.mark.process_rpc
 def test_case_yaml_ids_and_descriptions_unchanged():
     """驗證 13 個 case 的 ID、描述、分類、嚴重度與基線一致，且 hk-01 不再含有重複 key。
 
@@ -266,6 +277,7 @@ def test_case_yaml_ids_and_descriptions_unchanged():
     yaml.load(hk01_path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
 
 
+@pytest.mark.memory_only
 def test_all_cases_declare_bridge_block():
     """驗證 13 個 case 皆宣告 bridge 區塊，且 compare 設定合法。"""
     cases_dir = FUNC_TEST_DIR / "cases"
@@ -280,6 +292,7 @@ def test_all_cases_declare_bridge_block():
         )
 
 
+@pytest.mark.memory_only
 def test_runner_knows_all_case_actions():
     """驗證 13 個 case 所使用的 action 全受 runner 支援，且 cli cmd 不再有 get 子命令。"""
     valid_actions = {
@@ -303,6 +316,7 @@ def test_runner_knows_all_case_actions():
                     )
 
 
+@pytest.mark.memory_only
 def test_cowork01_ready_reachable():
     """驗證 cowork-01 的 boot_banner 能匹配 prompt_regex，且壞命令與後續命令之間含有 wait_ready。"""
     case_path = FUNC_TEST_DIR / "cases" / "cowork-01-agent-bad-cmd.yaml"
@@ -334,6 +348,7 @@ def test_cowork01_ready_reachable():
     assert has_wait_ready is True, "壞命令與下一個 submit 命令之間缺少 wait_ready"
 
 
+@pytest.mark.memory_only
 def test_brcm_secret_from_env_file(monkeypatch: pytest.MonkeyPatch):
     """驗證 brcm-01 的 secrets_from_env_file 從 case 的 env_files 解析出機密 bytes，不依賴 runner 環境變數。"""
     import runner
@@ -348,6 +363,7 @@ def test_brcm_secret_from_env_file(monkeypatch: pytest.MonkeyPatch):
     assert b"admin" in extracted
 
 
+@pytest.mark.memory_only
 def test_bridge_secrets_from_environment_are_resolved(monkeypatch: pytest.MonkeyPatch):
     """驗證 bridge.secrets_from_env 的環境變數值會以 bytes 傳入遮蔽清單。"""
     import runner
@@ -356,6 +372,7 @@ def test_bridge_secrets_from_environment_are_resolved(monkeypatch: pytest.Monkey
     assert runner.resolve_secrets_from_env(["FUNC_TEST_SECRET", "MISSING_SECRET"]) == [b"secret-value"]
 
 
+@pytest.mark.memory_only
 def test_expand_in_shell_and_wait_for_file(tmp_path: pathlib.Path):
     """驗證 runner 的變數展開支援 {run.root}，並套用至 shell.cmd、wait_for_file.path 與 write_file.path。"""
     import runner
@@ -381,6 +398,7 @@ def test_expand_in_shell_and_wait_for_file(tmp_path: pathlib.Path):
     tr._step_wait_for_file({"path": "{run.root}/ready", "timeout_s": 0.1}, 0)
 
 
+@pytest.mark.memory_only
 def test_write_file_expands_json_values_without_breaking_windows_paths(tmp_path: pathlib.Path):
     """驗證 JSON 內容先解析再展開，可保留 Windows 路徑反斜線。"""
     import runner
@@ -404,6 +422,7 @@ def test_write_file_expands_json_values_without_breaking_windows_paths(tmp_path:
     }
 
 
+@pytest.mark.memory_only
 def test_parallel_captures_non_step_exceptions():
     """驗證 parallel 子步驟拋出的非 StepError 會向上回報。"""
     import runner
@@ -416,6 +435,7 @@ def test_parallel_captures_non_step_exceptions():
         tr._step_parallel({"steps": [{"action": "sleep", "seconds": "abc"}]}, 1)
 
 
+@pytest.mark.memory_only
 def test_main_list_prints_every_case(capsys: pytest.CaptureFixture[str]):
     """驗證 --list 會輸出所有案例，不在第一筆提早返回。"""
     import runner
@@ -426,6 +446,7 @@ def test_main_list_prints_every_case(capsys: pytest.CaptureFixture[str]):
     assert "sm-04-device-unplug" in output
 
 
+@pytest.mark.memory_only
 def test_scenarios_option_fails_until_task_11(monkeypatch: pytest.MonkeyPatch):
     """驗證尚未支援的 --scenarios 不會被解析後靜默忽略。"""
     import runner
@@ -436,6 +457,7 @@ def test_scenarios_option_fails_until_task_11(monkeypatch: pytest.MonkeyPatch):
     assert exc_info.value.code == 2
 
 
+@pytest.mark.memory_only
 def test_bridge_mode_skips_inapplicable_case_without_starting_harness(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ):
@@ -477,6 +499,7 @@ def test_bridge_mode_skips_inapplicable_case_without_starting_harness(
     assert report["modes"]["bridge"]["skip"] == 1
 
 
+@pytest.mark.process_rpc
 def test_bridge_run_args_reach_harness_config(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
     """驗證 case bridge.run_args 由 runner 傳入 HarnessConfig。"""
     import runner
@@ -525,6 +548,7 @@ def test_bridge_run_args_reach_harness_config(monkeypatch: pytest.MonkeyPatch, t
     assert captured["config"].bridge_run_args == ("--read-chunk", "64")
 
 
+@pytest.mark.memory_only
 def test_report_never_embeds_payload():
     """驗證 func-test-report.json 與 comparison.json 絕不內嵌 payload_b64 或機密文字。"""
     import runner

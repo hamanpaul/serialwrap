@@ -86,14 +86,23 @@ def test_relative_state_path_writes_in_cwd(tmp_path, monkeypatch):
 
 
 def test_empty_state_path_does_not_fallback(tmp_path, monkeypatch):
-    """state_path="" 視為明確輸入；可報錯，但不得 fallback 寫回模組層 STATE_PATH。"""
+    """state_path="" 視為明確輸入；可報錯，但不得 fallback 寫回模組層 STATE_PATH。
+
+    空 dirname 會以 cwd 建暫存檔，所以測試必須把 cwd 切到 tmp_path 下的專用目錄：
+    不依賴 cwd 可寫（唯讀掛載的 worktree 會是 OSError 而非 FileNotFoundError），
+    也不在 repo 根目錄建立任何檔案。
+    """
     import sw_core.session_manager as sm
 
     module_level = tmp_path / "module" / "state.json"
     monkeypatch.setattr(sm, "STATE_PATH", str(module_level))
+    sandbox_cwd = tmp_path / "cwd"
+    sandbox_cwd.mkdir()
+    monkeypatch.chdir(sandbox_cwd)
     with pytest.raises(FileNotFoundError):
         _mk_manager(state_path="")
     assert not module_level.exists()
+    assert list(sandbox_cwd.iterdir()) == []  # 失敗後不得在 cwd 殘留暫存檔
 
 
 def test_corrupt_backup_follows_injected_path(tmp_path, monkeypatch):

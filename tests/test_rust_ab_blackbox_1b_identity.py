@@ -21,10 +21,7 @@ from types import ModuleType
 
 import pytest
 
-pytestmark = [
-    pytest.mark.core_portable,
-    pytest.mark.memory_only,
-]
+pytestmark = [pytest.mark.core_portable]
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIGEST = ROOT / "tests" / "contract_blackbox" / "config_digest.py"
@@ -70,6 +67,7 @@ def _env_for(root: Path, **extra: str) -> dict[str, str]:
 # ── config_digest 模組 ──────────────────────────────────────────────────────
 
 
+@pytest.mark.memory_only
 def test_digest_differs_when_config_yaml_differs(tmp_path: Path) -> None:
     """兩個夾具的 config.yaml 內容不同 → 摘要必須不同。"""
     cd = _cd()
@@ -79,6 +77,7 @@ def test_digest_differs_when_config_yaml_differs(tmp_path: Path) -> None:
     assert cd.fixture_digest(one, _env_for(one))["digest"] != cd.fixture_digest(two, _env_for(two))["digest"]
 
 
+@pytest.mark.memory_only
 def test_digest_is_equal_for_same_setting_in_different_roots(tmp_path: Path) -> None:
     """同一設定（含指向隔離根的絕對路徑）於不同 tmp 根 → 摘要相同（根路徑已正規化）。"""
     cd = _cd()
@@ -88,6 +87,7 @@ def test_digest_is_equal_for_same_setting_in_different_roots(tmp_path: Path) -> 
     assert cd.fixture_digest(one, _env_for(one))["digest"] == cd.fixture_digest(two, _env_for(two))["digest"]
 
 
+@pytest.mark.memory_only
 def test_digest_differs_when_profile_yaml_differs(tmp_path: Path) -> None:
     """profiles 內容不同 → 摘要必須不同；相同則相同。"""
     cd = _cd()
@@ -100,6 +100,7 @@ def test_digest_differs_when_profile_yaml_differs(tmp_path: Path) -> None:
     assert digest_one == cd.fixture_digest(same, _env_for(same))["digest"]
 
 
+@pytest.mark.memory_only
 def test_env_setting_changes_digest_but_selector_env_does_not(tmp_path: Path) -> None:
     """測試控制的 env 設定進入摘要；A／B 選擇器與證據路徑（由身分欄位另行記錄）不進入摘要。"""
     cd = _cd()
@@ -119,6 +120,7 @@ def test_env_setting_changes_digest_but_selector_env_does_not(tmp_path: Path) ->
     assert cd.fixture_digest(root, selectors_a)["digest"] == cd.fixture_digest(root, selectors_b)["digest"]
 
 
+@pytest.mark.memory_only
 def test_secret_env_values_never_reach_the_record(tmp_path: Path) -> None:
     """認證類 env 值不得寫入紀錄檔（只保留存在與否）。"""
     cd = _cd()
@@ -132,6 +134,7 @@ def test_secret_env_values_never_reach_the_record(tmp_path: Path) -> None:
     assert "hunter2-value" not in text
 
 
+@pytest.mark.memory_only
 def test_record_keeps_per_case_summaries_for_each_fixture(tmp_path: Path) -> None:
     """多個夾具（隔離根）逐案例保存摘要：每個案例的 fixtures 清單對應各自的摘要。"""
     cd = _cd()
@@ -154,6 +157,7 @@ def test_record_keeps_per_case_summaries_for_each_fixture(tmp_path: Path) -> Non
     assert len(agg["cases"][node_two]["fixtures"]) == 1
 
 
+@pytest.mark.memory_only
 def test_aggregate_digest_follows_any_fixture_change(tmp_path: Path) -> None:
     """任一夾具的設定改變 → 彙整摘要改變；設定相同 → 彙整摘要相同。"""
     cd = _cd()
@@ -169,6 +173,7 @@ def test_aggregate_digest_follows_any_fixture_change(tmp_path: Path) -> None:
     assert build("base", "5") != build("changed", "6")
 
 
+@pytest.mark.memory_only
 def test_record_is_inert_without_log_path(tmp_path: Path) -> None:
     """未設定紀錄路徑（一般 pytest 執行）時不寫任何檔案。"""
     cd = _cd()
@@ -178,6 +183,7 @@ def test_record_is_inert_without_log_path(tmp_path: Path) -> None:
     assert not any(tmp_path.glob("*.jsonl"))
 
 
+@pytest.mark.memory_only
 def test_aggregate_fails_closed_without_records(tmp_path: Path) -> None:
     """紀錄缺失或為空 → ValueError（不得以空摘要放行）。"""
     cd = _cd()
@@ -189,6 +195,7 @@ def test_aggregate_fails_closed_without_records(tmp_path: Path) -> None:
         cd.aggregate(empty)
 
 
+@pytest.mark.memory_only
 def test_isolated_env_registers_roots_for_the_record_hook(tmp_path: Path) -> None:
     """bb_harness.isolated_env 登記隔離根與其 env，供 conftest 於 call 階段結束時逐案例紀錄。"""
     harness = _load("bb_harness_registry_under_test", BB_HARNESS)
@@ -243,6 +250,7 @@ def _bundle_cli(tmp_path: Path) -> Path:
     return cli
 
 
+@pytest.mark.process_rpc
 def test_identity_builders_reference_config_digest_and_keep_lock_applicability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -364,6 +372,7 @@ def _execute_harness(
     return executor, out, rc
 
 
+@pytest.mark.process_rpc
 def test_execute_wires_each_round_config_log_into_its_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -390,6 +399,7 @@ def test_execute_wires_each_round_config_log_into_its_identity(
     assert set(per_case) == {"t_cfg.py::test_one"}
 
 
+@pytest.mark.process_rpc
 def test_execute_records_missing_config_logs_as_failure_without_raising(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -403,6 +413,7 @@ def test_execute_records_missing_config_logs_as_failure_without_raising(
     assert not (out / "summary.error.json").exists()
 
 
+@pytest.mark.process_rpc
 def test_execute_records_runner_environment_when_all_a_nodes_are_approved_rust_only_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -424,6 +435,7 @@ def test_execute_records_runner_environment_when_all_a_nodes_are_approved_rust_o
     assert len(log_rows) == 1 and log_rows[0]["nodeid"] == "__runner_environment__:approved-rust-only-skips"
 
 
+@pytest.mark.memory_only
 def test_1a_identity_uses_config_records_instead_of_bundle_directory() -> None:
     """1A ab_blackbox.sh：A／B pytest 皆設定 SW_AB_CONFIGLOG，config_digest 由紀錄彙整而來，不再雜湊 bundle 目錄。"""
     text = SHELL_EXECUTOR.read_text(encoding="utf-8")

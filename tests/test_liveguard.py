@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import types
 
 import liveguard
@@ -291,6 +292,13 @@ def _fake_systemctl(system_out=None, user_out=None):
     return run
 
 
+def _pretend_systemctl_installed(monkeypatch):
+    """既有 snap_daemon 測試假設主機有 systemctl（以 subprocess.run 假件取代其輸出）；
+    在沒有 systemctl 的環境（Thala 容器）`shutil.which` 會讓 systemd 兩層直接不可達，
+    故明確宣告「systemctl 存在」，使這些測試在任何主機上都釘住同一條路徑。"""
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/systemctl")
+
+
 _RPC_OK = {"ok": True, "sessions": [
     {"session_id": "prpl-template:COM0", "last_tx_at": None,
      "bridge_generation": 1, "state": "READY"}]}
@@ -300,6 +308,7 @@ def test_snap_daemon_rpc_error_returns_unreachable(monkeypatch):
     """rpc_call 在 socket error/timeout 不丟例外、回 {"ok": False}——必須判 unreachable，
     不得回 reachable+空 sessions（post 瞬時 timeout 會產生假 FAIL、pre 失敗會沉默停擺偵測）。"""
     import sw_core.client
+    _pretend_systemctl_installed(monkeypatch)
 
     monkeypatch.setattr(
         liveguard.subprocess, "run",
@@ -313,6 +322,7 @@ def test_snap_daemon_rpc_error_returns_unreachable(monkeypatch):
 def test_snap_daemon_system_scope(monkeypatch):
     """system scope 命中：active=True、MainPID 取 system unit 的值（#121 F1）。"""
     import sw_core.client
+    _pretend_systemctl_installed(monkeypatch)
 
     monkeypatch.setattr(
         liveguard.subprocess, "run",
@@ -328,6 +338,7 @@ def test_snap_daemon_system_scope(monkeypatch):
 def test_snap_daemon_user_scope_fallback(monkeypatch):
     """system scope 未命中 → fallback 到 systemd-user scope（#121 F1）。"""
     import sw_core.client
+    _pretend_systemctl_installed(monkeypatch)
 
     monkeypatch.setattr(
         liveguard.subprocess, "run",
@@ -343,6 +354,7 @@ def test_snap_daemon_user_scope_fallback(monkeypatch):
 def test_snap_daemon_ondemand_rpc_only(monkeypatch):
     """systemd 兩 scope 皆不可用、RPC 可達 → reachable=True/active=False/pid=None（on-demand，#121 F1）。"""
     import sw_core.client
+    _pretend_systemctl_installed(monkeypatch)
 
     monkeypatch.setattr(liveguard.subprocess, "run", _fake_systemctl())  # 兩 scope 都 raise
     monkeypatch.setattr(sw_core.client, "rpc_call", lambda *a, **k: dict(_RPC_OK))
@@ -351,3 +363,75 @@ def test_snap_daemon_ondemand_rpc_only(monkeypatch):
     assert snap.active is False
     assert snap.main_pid is None
     assert "prpl-template:COM0" in snap.sessions
+
+
+# ---- systemctl 不存在（Thala 容器）：不得啟動任何子行程 ----
+
+def _fail_if_spawned(calls):
+    """subprocess.run 假件：一被呼叫就記錄並以 pytest.fail（BaseException，不被 except Exception 吞掉）讓測試失敗。"""
+    def run(argv, **kw):
+        calls.append(list(argv))
+        pytest.fail(f"systemctl 不存在時不得啟動子行程，卻呼叫了 subprocess.run({argv!r})")
+    return run
+
+
+def test_snap_daemon_without_systemctl_spawns_no_subprocess(monkeypatch):
+    """`shutil.which("systemctl")` 找不到時，system／user 兩個 scope 都視為不可達，不得呼叫 subprocess.run。
+
+    Thala worktree-exec gate 的 bootstrap 把「PATH 解析不到的執行檔」一律記為 python 子行程並判 gate 失敗；
+    容器內沒有 systemctl，過去 session 開始與結束各探測 system／user 兩個 scope 共 4 次。
+    """
+    import sw_core.client
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    monkeypatch.setattr(liveguard.subprocess, "run", _fail_if_spawned(calls))
+    monkeypatch.setattr(sw_core.client, "rpc_call", lambda *a, **k: {"ok": False, "error_code": "NO_DAEMON"})
+    snap = liveguard.snap_daemon()
+    assert calls == []
+    assert snap.reachable is False
+    assert snap.active is False
+    assert snap.main_pid is None
+
+
+def test_snap_daemon_without_systemctl_still_probes_rpc(monkeypatch):
+    """沒有 systemctl 只讓 systemd 兩層「不可達」，RPC 唯讀探測不受影響（on-demand 情境）。"""
+    import sw_core.client
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    monkeypatch.setattr(liveguard.subprocess, "run", _fail_if_spawned(calls))
+    monkeypatch.setattr(sw_core.client, "rpc_call", lambda *a, **k: dict(_RPC_OK))
+    snap = liveguard.snap_daemon()
+    assert calls == []
+    assert snap.reachable is True
+    assert snap.active is False
+    assert snap.main_pid is None
+    assert "prpl-template:COM0" in snap.sessions
+
+
+def test_snap_daemon_with_systemctl_calls_both_scopes_as_before(monkeypatch):
+    """`shutil.which` 找得到 systemctl 時行為與改動前相同：argv 逐字不變、system 先 user 後、
+    兩 scope 都未命中就探測兩次；子行程丟例外仍視為該 scope 不可用（本測試改動前後皆綠，釘住「不變」）。"""
+    import sw_core.client
+
+    calls: list[list[str]] = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        assert kw.get("capture_output") is True and kw.get("text") is True and kw.get("timeout") == 5
+        if "--user" in argv:
+            raise OSError("user bus 不可用")
+        return types.SimpleNamespace(stdout="ActiveState=inactive\nMainPID=0\n")
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/systemctl")
+    monkeypatch.setattr(liveguard.subprocess, "run", run)
+    monkeypatch.setattr(sw_core.client, "rpc_call", lambda *a, **k: dict(_RPC_OK))
+    snap = liveguard.snap_daemon()
+    assert calls == [
+        ["systemctl", "show", "-p", "ActiveState,MainPID", "serialwrap"],
+        ["systemctl", "--user", "show", "-p", "ActiveState,MainPID", "serialwrap"],
+    ]
+    assert snap.reachable is True
+    assert snap.active is False
+    assert snap.main_pid is None

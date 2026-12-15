@@ -268,17 +268,23 @@ class TestPullFileSuccess(unittest.TestCase):
         )
         bridge.enqueue_rx(f"{md5}  /etc/config.txt\r\n{_PROMPT}")
 
-        # pull_file 會用 basename("config.txt") 作為 local_path
-        result = pull_file(
-            bridge, "/etc/config.txt",
-            timeout_s=5.0,
-            prompt_regex=_PROMPT_REGEX,
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["local_path"], "config.txt")
-        # 清理
-        if os.path.exists("config.txt"):
-            os.unlink("config.txt")
+        # pull_file 會用 basename("config.txt") 作為 local_path（相對 cwd）。
+        # 在暫存目錄內執行：不得寫進 repo 根（worktree 唯讀時會 OSError，也會弄髒工作樹）。
+        with tempfile.TemporaryDirectory() as workdir:
+            previous_cwd = os.getcwd()
+            os.chdir(workdir)
+            try:
+                result = pull_file(
+                    bridge, "/etc/config.txt",
+                    timeout_s=5.0,
+                    prompt_regex=_PROMPT_REGEX,
+                )
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["local_path"], "config.txt")
+                with open(os.path.join(workdir, "config.txt"), "rb") as f:
+                    self.assertEqual(f.read(), data)
+            finally:
+                os.chdir(previous_cwd)
 
     def test_pull_with_ansi_contamination(self) -> None:
         """pull_file should work with ANSI-contaminated base64 output."""
