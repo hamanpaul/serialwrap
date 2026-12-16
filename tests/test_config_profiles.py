@@ -231,7 +231,7 @@ class TestConfigProfiles(unittest.TestCase):
                       op3-template:
                         platform: shell
                         prompt_regex: ".*[$#] $"
-                        login_regex: '(?mi)^.*login:\s*$'
+                        login_regex: '(?mi)^.*login:\\s*$'
                         user_env: "SW_OPI_U"
                         pass_env: "SW_OPI_P"
                         ready_probe: "echo __READY__${nonce}"
