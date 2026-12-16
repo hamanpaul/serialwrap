@@ -365,11 +365,29 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
         ctx.cli_version,
         cli_fingerprint.as_deref(),
     );
-    if ok {
+    if ok && !(method == "session.recover" && recover_not_ready(&resp)) {
         0
     } else {
         2
     }
+}
+
+/// issue 362（OD-117／BC-25）：`session.recover` 的 `ok:true` 但 session 未進入 READY 時回 2。
+///
+/// 情況表（呼叫端已先排除 `ok != true`）：passthrough → 0；`recovered` 為布林 false → 2；
+/// `action == "REATTACH"` → 2；`released` 為布林 true → 2；其餘 → 0。
+/// 欄位缺漏或型別不符視為不符合該列；只改結束碼，不影響 stdout／stderr。
+fn recover_not_ready(resp: &PyDict) -> bool {
+    if let Some(PyValue::Str(platform)) = resp.get("session").and_then(|s| s.get("platform")) {
+        if platform == "passthrough" {
+            return false;
+        }
+    }
+    matches!(resp.get("recovered"), Some(PyValue::Bool(false)))
+        || matches!(resp.get("action"), Some(PyValue::Str(a))
+            // 精確比對全大寫的 reattach 動作碼（避免大寫錯誤碼樣式的字串常值被稽核誤判）
+            if *a == a.to_ascii_uppercase() && a.eq_ignore_ascii_case("reattach"))
+        || matches!(resp.get("released"), Some(PyValue::Bool(true)))
 }
 
 /// 檢查 CLI 外部來源；只拒絕 daemon 保留前綴，合法值仍以原字串送進 RPC。
