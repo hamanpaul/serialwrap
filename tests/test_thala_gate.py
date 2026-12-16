@@ -12,7 +12,9 @@ import fnmatch
 import importlib.util
 import json
 import os
+import re
 import runpy
+import shutil
 import sys
 import tempfile
 import types
@@ -76,7 +78,7 @@ def _evaluate(expression: str, marks: set[str]) -> bool:
 def test_definition_parses_with_expected_fields(definition):
     assert set(definition) == EXPECTED_KEYS
     assert definition["id"] == GATE_ID == DEFINITION.stem
-    assert definition["revision"] == 1
+    assert definition["revision"] == 2
     assert definition["evidence_surfaces"] == ["base", "spec", "integration_tree"]
     assert definition["ship_required"] is True
     assert definition["implementation_paths"] == [
@@ -305,9 +307,141 @@ def test_basetemp_inside_worktree_is_rejected_and_cleaned(gate, tmp_path, monkey
     inside = worktree / "tmp"
     inside.mkdir(parents=True)
     monkeypatch.setattr(tempfile, "tempdir", str(inside))
+    # make_basetemp 優先取 SHORT_TEMP_ROOTS（/tmp）而不看 TMPDIR；候選清單改指到 worktree 內，才會選到 worktree 內的根。
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", (str(inside),))
+    # 長度檢查另有測試；此處關掉，讓拒絕只可能來自「位於 worktree 內」這一條（否則 tmp_path 較長時，
+    # 即使拿掉 worktree 檢查也會因長度過長而 raise，測試就測不到 worktree 語意）。
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: False)
     with pytest.raises(gate.GateError):
         gate.make_basetemp(worktree)
     assert list(inside.iterdir()) == []
+
+
+# ---- basetemp 的短路徑規則（Thala 容器的 gate TMPDIR 很長；長度上限只在 POSIX 檢查）----
+# 本節只用注入點（SHORT_TEMP_ROOTS、basetemp_limit_applies、tempfile.tempdir）驅動，不碰真實 /tmp，
+# 也不改 os.name（pathlib 依它選 Path 類別），所以在 Windows 也能跑；真實 /tmp 與真實 POSIX 判斷的案例
+# 在 tests/test_thala_gate_basetemp.py（posix_only）。
+
+THALA_GATE_TMPDIR_SHAPE = "claim/candidate-test/j-0123456789abcdef@1/tmp"  # Thala 容器內 gate job 的 TMPDIR 形狀
+
+
+def _use_long_tmpdir(monkeypatch, tmp_path) -> Path:
+    """把 TMPDIR 與 tempfile.tempdir 指到 Thala 形狀的長路徑，回傳該目錄。"""
+    long_tmp = tmp_path / THALA_GATE_TMPDIR_SHAPE
+    long_tmp.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(long_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(long_tmp))
+    return long_tmp
+
+
+def test_basetemp_constants_are_named_and_sane(gate):
+    assert gate.SHORT_TEMP_ROOTS and all(isinstance(root, str) for root in gate.SHORT_TEMP_ROOTS)
+    assert gate.BASETEMP_PREFIX == "swg-"
+    assert isinstance(gate.BASETEMP_MAX_BYTES, int) and 0 < gate.BASETEMP_MAX_BYTES <= 29
+
+
+def test_short_temp_root_takes_first_usable_candidate(gate, tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    a_file = tmp_path / "a-file"
+    a_file.write_text("x", encoding="utf-8")
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", (str(missing), str(a_file), str(first), str(second)))
+    assert gate.short_temp_root() == str(first)  # 不存在與非目錄者跳過；多個可用時取排在前面的
+
+
+def test_short_temp_root_falls_back_to_tempfile_gettempdir(gate, tmp_path, monkeypatch):
+    fallback = tmp_path / "fallback"
+    fallback.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fallback))
+    for candidates in ((), (str(tmp_path / "missing"),)):
+        monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", candidates)
+        assert gate.short_temp_root() == str(fallback)
+
+
+def test_basetemp_is_created_under_selected_short_root_and_ignores_long_tmpdir(gate, tmp_path, monkeypatch):
+    long_tmp = _use_long_tmpdir(monkeypatch, tmp_path)
+    short_root = tmp_path / "s"
+    short_root.mkdir()
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", (str(short_root),))
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: False)  # 只驗證選根；長度另有測試
+    basetemp = gate.make_basetemp(tmp_path / "wt")
+    try:
+        assert basetemp.parent == short_root
+        assert basetemp.name.startswith(gate.BASETEMP_PREFIX)
+        assert basetemp.is_dir()
+        assert list(long_tmp.iterdir()) == []  # 長 TMPDIR 底下沒有建任何東西
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
+
+
+def test_overlong_basetemp_is_rejected_and_cleaned_when_limit_applies(gate, tmp_path, monkeypatch):
+    """候選根全部不可用、退回的 gettempdir() 是 Thala 形狀的超長路徑：POSIX 上必須 raise 且不留目錄。"""
+    long_tmp = _use_long_tmpdir(monkeypatch, tmp_path)
+    assert len(os.fsencode(long_tmp)) > gate.BASETEMP_MAX_BYTES  # 前提：這個 TMPDIR 本身就超過上限
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", (str(tmp_path / "missing"),))
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: True)  # 注入「POSIX」，不改 os.name
+    with pytest.raises(gate.GateError) as excinfo:
+        gate.make_basetemp(tmp_path / "wt")
+    message = str(excinfo.value)
+    reported = int(re.search(r"長度 (\d+) bytes", message).group(1))
+    assert reported > gate.BASETEMP_MAX_BYTES and reported > len(os.fsencode(long_tmp))  # 訊息帶實際長度
+    assert f"上限 {gate.BASETEMP_MAX_BYTES} bytes" in message  # 與上限
+    assert list(long_tmp.iterdir()) == []  # 已建的目錄先刪掉
+
+
+def test_empty_short_roots_with_long_tmpdir_is_caught_by_the_length_check(gate, tmp_path, monkeypatch):
+    """反例自測：把 SHORT_TEMP_ROOTS 清空、TMPDIR 又很長時，檢查必須抓得到（舊寫法就是這個形狀）。"""
+    long_tmp = _use_long_tmpdir(monkeypatch, tmp_path)
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", ())
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: True)
+    with pytest.raises(gate.GateError):
+        gate.make_basetemp(tmp_path / "wt")
+    assert list(long_tmp.iterdir()) == []
+
+
+def test_long_basetemp_is_not_rejected_when_limit_does_not_apply(gate, tmp_path, monkeypatch):
+    """非 POSIX（Windows）：Unix socket 路徑上限不適用，暫存路徑再長也不得 raise。"""
+    long_tmp = _use_long_tmpdir(monkeypatch, tmp_path)
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", ())
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: False)
+    basetemp = gate.make_basetemp(tmp_path / "wt")
+    try:
+        assert gate.is_within(basetemp, long_tmp)
+        assert len(os.fsencode(basetemp)) > gate.BASETEMP_MAX_BYTES
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
+
+
+def test_basetemp_limit_applies_only_on_posix(gate):
+    assert gate.basetemp_limit_applies() is (os.name == "posix")
+
+
+def test_main_reports_gate_error_for_overlong_basetemp_without_running_pytest(
+        gate, tmp_path, monkeypatch, isolated_process_state, capsys):
+    long_tmp = _use_long_tmpdir(monkeypatch, tmp_path)
+    monkeypatch.setattr(gate, "SHORT_TEMP_ROOTS", ())
+    monkeypatch.setattr(gate, "basetemp_limit_applies", lambda: True)
+    monkeypatch.setattr(gate, "ensure_sw_core_from_worktree", lambda worktree: None)
+
+    def boom(args):
+        raise AssertionError("暫存路徑過長時不應執行 pytest")
+
+    monkeypatch.setattr(pytest, "main", boom)
+    assert gate.main([]) == gate.EXIT_GATE_ERROR
+    assert "超過上限" in capsys.readouterr().err
+    assert list(long_tmp.iterdir()) == []
+
+
+def test_docs_state_the_basetemp_rule_and_revision(gate):
+    """文件與常數一致：位置規則、長度上限、候選根與 revision 都要寫出來。"""
+    text = (ROOT / "docs" / "thala-gate.md").read_text(encoding="utf-8")
+    for root in gate.SHORT_TEMP_ROOTS:
+        assert f"`{root}`" in text
+    for token in ("SHORT_TEMP_ROOTS", "BASETEMP_MAX_BYTES", f"{gate.BASETEMP_MAX_BYTES} bytes", "sun_path"):
+        assert token in text, token
+    assert "revision" in text and "`revision` 已升為 2" in text
 
 
 def test_sw_core_must_come_from_worktree(gate, tmp_path):

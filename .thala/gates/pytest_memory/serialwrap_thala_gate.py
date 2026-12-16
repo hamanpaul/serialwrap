@@ -11,6 +11,14 @@ Stage 3 A/B 工具測試 `tests/test_stage3_*.py`），除此之外不使用任�
 memory_only 卻啟動子行程，應修正它的 marker，而不是在這裡加排除。
 
 結果判定：pytest 回傳碼原樣作為 gate 結果；0 以外皆失敗，包含 5（沒有收到任何測試）。
+
+為什麼 basetemp 要建在短路徑：Thala 容器部署下 gate job 的 `TMPDIR` 形如
+`/claim/candidate-test/j-<16 位 hex>@<n>/tmp`（46 bytes），若沿用 `TMPDIR` 當 basetemp 的父目錄，
+pytest 的 `tmp_path`（`<basetemp>/<測試名前 30 字元><流水號>`）會超過 100 bytes，而 Unix socket 的
+`sun_path` 上限只有 108 bytes（含結尾 NUL），測試要在 `tmp_path` 底下再建 socket 路徑就放不下；
+`tests/test_stage0_handoff_stop.py::test_pytest_tmp_path_stays_short_for_unix_socket_children`
+因此要求 `tmp_path` 小於 64 bytes（該測試不得修改，修正只能在 gate 入口）。所以 basetemp 優先建在
+`SHORT_TEMP_ROOTS`（`/tmp`，容器內是人人可寫的 tmpfs），並在 POSIX 上以 `BASETEMP_MAX_BYTES` 把關。
 """
 from __future__ import annotations
 
@@ -43,6 +51,15 @@ IGNORE_GLOB = "tests/test_stage3_*.py"
 # pytest 回傳碼 5＝NO_TESTS_COLLECTED：子集收不到任何測試代表選取壞了，不可當成通過。
 EXIT_NO_TESTS_COLLECTED = 5
 EXIT_GATE_ERROR = 2
+# basetemp 的父目錄候選，依序取第一個可用者（目錄、不是 symlink、可寫可進入）；都不可用才退回
+# `tempfile.gettempdir()`。寫成模組層常數，測試可 monkeypatch，不寫死在函式裡。
+SHORT_TEMP_ROOTS = ("/tmp",)
+# basetemp 目錄名前綴：`swg-` 加 `tempfile.mkdtemp` 的 8 個隨機字元，搭配 `/tmp` 約 17 bytes。
+BASETEMP_PREFIX = "swg-"
+# basetemp 長度上限（bytes，`os.fsencode` 計）。pytest 的 tmp_path 為 `<basetemp>/<測試名前 30 字元><流水號>`，
+# 所以 basetemp + 1（斜線）+ 30 + 流水號（至多 3 位數）必須小於 `test_stage0_handoff_stop` 要求的 64 bytes：
+# 24 + 1 + 30 + 3 = 58 < 64，留有餘裕；上限不得大於 29（29 + 1 + 30 + 3 = 63）。
+BASETEMP_MAX_BYTES = 24
 
 
 class GateError(RuntimeError):
@@ -67,12 +84,40 @@ def is_within(path: Path, root: Path) -> bool:
     return True
 
 
+def short_temp_root() -> str:
+    """basetemp 的父目錄：優先取 `SHORT_TEMP_ROOTS` 中第一個可用者，否則退回 `tempfile.gettempdir()`。
+
+    「可用」＝是目錄、不是 symlink、可寫且可進入（`os.access(W_OK | X_OK)`）。
+    """
+    for candidate in SHORT_TEMP_ROOTS:
+        if (os.path.isdir(candidate) and not os.path.islink(candidate)
+                and os.access(candidate, os.W_OK | os.X_OK)):
+            return candidate
+    return tempfile.gettempdir()
+
+
+def basetemp_limit_applies() -> bool:
+    """長度上限只在 POSIX 檢查：Unix socket 的 `sun_path` 上限是 POSIX 的問題；
+    Windows CI 也會跑這份契約測試，不能因為暫存路徑較長而失敗。獨立成函式，讓測試可注入而不必改 `os.name`。"""
+    return os.name == "posix"
+
+
 def make_basetemp(worktree: Path) -> Path:
-    """建立 pytest basetemp：必在 worktree 外，避免測試暫存檔弄髒 worktree。"""
-    basetemp = Path(tempfile.mkdtemp(prefix="sw-thala-gate-"))
+    """建立 pytest basetemp：必在 worktree 外（避免測試暫存檔弄髒 worktree），且在 POSIX 上必須夠短。
+
+    任一條件不成立都先刪除已建的目錄再 `raise GateError`，不留殘骸。
+    """
+    basetemp = Path(tempfile.mkdtemp(prefix=BASETEMP_PREFIX, dir=short_temp_root()))
     if is_within(basetemp, worktree):
         shutil.rmtree(basetemp, ignore_errors=True)
         raise GateError(f"暫存目錄 {basetemp} 位於 worktree 內；請把 TMPDIR 指到 worktree 外")
+    length = len(os.fsencode(basetemp.resolve()))
+    if basetemp_limit_applies() and length > BASETEMP_MAX_BYTES:
+        shutil.rmtree(basetemp, ignore_errors=True)
+        raise GateError(
+            f"暫存目錄 {basetemp} 長度 {length} bytes，超過上限 {BASETEMP_MAX_BYTES} bytes"
+            "（pytest 的 tmp_path 須小於 64 bytes 才容得下 Unix socket 路徑）；"
+            f"請讓 {' 或 '.join(SHORT_TEMP_ROOTS) or 'SHORT_TEMP_ROOTS'} 可用，或把 TMPDIR 指到更短的路徑")
     return basetemp
 
 

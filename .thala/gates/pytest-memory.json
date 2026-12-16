@@ -1,6 +1,6 @@
 {
   "id": "pytest-memory",
-  "revision": 1,
+  "revision": 2,
   "how_to_execute": ".thala/gates/pytest_memory/run.py",
   "required_environment": "runner=worktree-exec\npackage=sw_core\npackage=serialwrap_thala_gate",
   "evidence_surfaces": ["base", "spec", "integration_tree"],
