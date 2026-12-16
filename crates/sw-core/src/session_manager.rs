@@ -6451,6 +6451,7 @@ impl ManagerExec {
                             client_lifetime,
                             label,
                             pair,
+                            close_generation: hub.close_generation(),
                         })
                         .is_ok();
                     if sent {

@@ -92,6 +92,7 @@
 8. **人機仲裁閘門排在 0.5.2**：human 正在輸入時 agent 命令的排隊規則尚未加入。
 9. **detach 時延後的 human 輸入**（#355）：排在 0.5.2。
 10. **console 在被接管前就關閉時的競態**（#354）。
+    - **0.5.2 已修正**：PTY console 在 ConsoleHub 收養前就被 detach 或 close-all（例如 `device release` 緊接在 attach 之後）時，hub 現在會丟棄該 console 並釋放 PTY，不再事後收養；行為與 Python 基線一致。
 11. **YAML 設定的 alias**：YAML target 上用 `alias.set` 改名後，改成動態再釘選會失去名稱。
 12. **命令相等的輸出可能被當成回顯剝除**：裝置不回顯、而輸出第一行恰好等於命令時，那一行會被剝除；raw log 可查。
 13. **Windows Task Scheduler 在 daemon 以非零結束時不會依 `RestartOnFailure` 自動重啟**（OD-83）。
