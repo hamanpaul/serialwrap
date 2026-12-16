@@ -917,6 +917,18 @@ entries:
     # (3) 0.5.2 待辦：讓 contract_coverage.py 支援單一節點的平台限定後，把引用加回 BC-24。
     # (4) 出處：rulings v051 2026-12-09 編排者裁決（BC-24 Windows 專屬節點）；依 OD-112，擁有者可推翻。
     owner_phase: P4
+  bc:BC-25:
+    nodeids:
+    - cargo:sw-cli::recover_exit::bc25_missing_fields_follow_defaults
+    - cargo:sw-cli::recover_exit::bc25_ok_false_exits_2
+    - cargo:sw-cli::recover_exit::bc25_other_commands_unaffected
+    - cargo:sw-cli::recover_exit::bc25_passthrough_ok_true_exits_0
+    - cargo:sw-cli::recover_exit::bc25_reattach_exits_2
+    - cargo:sw-cli::recover_exit::bc25_recovered_or_rescued_exits_0
+    - cargo:sw-cli::recover_exit::bc25_released_exits_2
+    - cargo:sw-cli::recover_exit::bc25_reprobe_not_recovered_exits_2
+    - cargo:sw-cli::recover_exit::bc25_stdout_stderr_unchanged
+    owner_phase: P3
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3560,6 +3572,7 @@ l1_only_approvals:
   "bc:BC-22": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-22 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-23": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-23 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-24": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-24 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-25": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-25 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
