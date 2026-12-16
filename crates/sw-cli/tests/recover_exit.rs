@@ -79,8 +79,8 @@ fn bc25_recovered_or_rescued_exits_0() {
     for resp in [
         r#"{"ok":true,"action":"REPROBE","recovered":true,"session":{"platform":"shell"}}"#,
         r#"{"ok":true,"action":"FORCE_CLEAR_REATTACH","recovered":true,"session":{"platform":"shell"}}"#,
-        r#"{"ok":true,"action":"PROMPT_TIMEOUT_RECOVERED","session":{"platform":"shell"}}"#,
-        r#"{"ok":true,"action":"PROMPT_TIMEOUT_FORCE_RECOVERED","session":{"platform":"shell"}}"#,
+        r#"{"ok":true,"error_code":"PROMPT_TIMEOUT_RECOVERED","stdout":"x","partial":true,"recovery_action":"CTRL_C"}"#,
+        r#"{"ok":true,"error_code":"PROMPT_TIMEOUT_FORCE_RECOVERED","partial":true,"recovery_action":"FORCE_CLEAR_REATTACH","session":{"platform":"shell"}}"#,
     ] {
         assert_eq!(rc(resp), 0, "{resp}");
     }
