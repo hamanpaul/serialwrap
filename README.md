@@ -167,7 +167,7 @@ For chained or self-rebooting commands such as `firstboot -y && reboot` or
 
 ### Diagnostics and recovery
 
-- `serialwrap session self-test --selector COM0` classifies the session (`OK`, `DEVICE_MISSING`, `TARGET_UNRESPONSIVE`, `LOGIN_REQUIRED`, `AUTOBOOT_QUIET`, ...) and returns a `recommended_action`; see [self-test](docs/self-test.md). `serialwrap session recover --selector COM0` re-probes, sends control keys, or re-attaches.
+- `serialwrap session self-test --selector COM0` classifies the session (`OK`, `DEVICE_MISSING`, `TARGET_UNRESPONSIVE`, `LOGIN_REQUIRED`, `AUTOBOOT_QUIET`, ...) and returns a `recommended_action`; see [self-test](docs/self-test.md). `serialwrap session recover --selector COM0` re-probes, sends control keys, or re-attaches. Since 0.5.2 (issue 362), when the RPC returns `ok:true` but the session did not reach `READY` (`recovered:false`, `action=REATTACH`, or `released:true`), the CLI exits with code `2`; `platform=passthrough` sessions keep exit code `0` for every `ok:true` response.
 - When a session does not reach `READY`, read `last_error` and `last_error_detail` (in `session list` and in attach or recover errors) before retrying. Do not retry terminal values such as `CREDENTIALS_UNRESOLVED` or `BOOTLOADER_STUCK` blindly.
 - **Where the credentials file goes:** a relative `env_file` in a profile is resolved against the daemon's profile directory, not your own config directory (`/etc/serialwrap/profiles/` for a systemd-system install, `~/.config/serialwrap/profiles/` for an XDG install).
 - `serialwrap doctor` checks the installation. `serialwrap daemon status` also reports a second daemon or tty holder on the same machine (`multi_open`).
@@ -393,7 +393,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 
 ### 診斷與恢復
 
-- `serialwrap session self-test --selector COM0` 判別 session 狀態（`OK`、`DEVICE_MISSING`、`TARGET_UNRESPONSIVE`、`LOGIN_REQUIRED`、`AUTOBOOT_QUIET` 等）並回 `recommended_action`，見 [Self-test 行為與回應](docs/self-test.md)。`serialwrap session recover --selector COM0` 依序重探、送控制鍵或重新 attach。
+- `serialwrap session self-test --selector COM0` 判別 session 狀態（`OK`、`DEVICE_MISSING`、`TARGET_UNRESPONSIVE`、`LOGIN_REQUIRED`、`AUTOBOOT_QUIET` 等）並回 `recommended_action`，見 [Self-test 行為與回應](docs/self-test.md)。`serialwrap session recover --selector COM0` 依序重探、送控制鍵或重新 attach。0.5.2 起（issue 362），RPC 回 `ok:true` 但 session 未進入 `READY`（`recovered:false`、`action=REATTACH` 或 `released:true`）時，CLI 結束碼為 `2`；`platform=passthrough` 的 session 其所有 `ok:true` 回應結束碼維持 `0`。
 - session 進不了 `READY` 時，先看 `last_error` 與 `last_error_detail`（`session list` 與 attach／recover 的錯誤回應都有）再決定是否重試。`CREDENTIALS_UNRESOLVED`、`BOOTLOADER_STUCK` 這類終態不要盲目重試。
 - **關鍵排查點——帳密檔要放哪**：profile 內的相對 `env_file` 依 daemon 的 profile-dir 解析，不是你自己的設定目錄（systemd-system 安裝為 `/etc/serialwrap/profiles/`，XDG 安裝為 `~/.config/serialwrap/profiles/`）。
 - `serialwrap doctor` 檢查安裝。`serialwrap daemon status` 也會回報同機的第二個 daemon 或 tty 持有者（`multi_open`）。

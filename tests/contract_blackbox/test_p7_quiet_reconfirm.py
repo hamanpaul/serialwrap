@@ -114,7 +114,7 @@ def test_attach_during_quiet_zero_tx(p7, tmp_path):
     assert (j["ok"], j["error_code"], j["last_error"]) == (False, "SESSION_NOT_READY", "PROMPT_UNAVAILABLE"), j
     assert "last_error_detail" in j and j["last_error_detail"] is None, j
     rc, j = p7.cli("session", "recover", "--selector", "COM0")
-    assert rc == 0, (rc, j)
+    assert rc == (2 if is_rust() else 0), (rc, j)
     assert (j["ok"], j["action"], j["recovered"], j["error_code"], j["last_error"]) == (
         True, "REPROBE", False, "SESSION_NOT_READY", "PROMPT_UNAVAILABLE"), j
     time.sleep(2.0)
@@ -169,7 +169,7 @@ def test_attached_bootloader_probe_sets_stuck(p7, tmp_path):
     assert s["boot_quiet_remaining_s"] is None, s
     assert (s["state"], s["last_error_detail"], s["reprobe_exhausted"]) == ("ATTACHED", "matched_prompt=^=> $", True), s
     rc, j = p7.cli("session", "recover", "--selector", "COM0")
-    assert rc == 0, (rc, j)
+    assert rc == (2 if is_rust() else 0), (rc, j)
     assert (j["ok"], j["action"], j["recovered"], j["error_code"]) == (True, "REPROBE", False, "SESSION_NOT_READY"), j
     assert (j["classification"], j["matched_prompt"], j["recommended_action"]) == (
         "BOOTLOADER", "^=> $", "recover_interactive"), j
