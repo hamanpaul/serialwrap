@@ -365,7 +365,13 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
         ctx.cli_version,
         cli_fingerprint.as_deref(),
     );
-    if ok && !(method == "session.recover" && recover_not_ready(&resp)) {
+    let exit_ok = if method == "session.recover" {
+        // 第 1 列：ok 必須是布林 true；其他值（字串、數字、清單）一律視為非 true
+        matches!(resp.get("ok"), Some(PyValue::Bool(true))) && !recover_not_ready(&resp)
+    } else {
+        ok
+    };
+    if exit_ok {
         0
     } else {
         2

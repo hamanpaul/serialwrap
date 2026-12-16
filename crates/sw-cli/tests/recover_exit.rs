@@ -36,6 +36,15 @@ fn bc25_ok_false_exits_2() {
         rc(r#"{"ok":false,"error_code":"X","session":{"platform":"passthrough"}}"#),
         2
     );
+    // ok 不是布林 true（字串、數字、清單）一律 2，即使帶 passthrough
+    for ok in [r#""false""#, "1", "[false]", r#""true""#] {
+        assert_eq!(rc(&format!(r#"{{"ok":{ok}}}"#)), 2, "{ok}");
+        assert_eq!(
+            rc(&format!(r#"{{"ok":{ok},"session":{{"platform":"passthrough"}}}}"#)),
+            2,
+            "{ok}"
+        );
+    }
 }
 
 #[test]
