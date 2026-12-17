@@ -3215,9 +3215,10 @@ def test_n1a_anomaly_keeps_independent_product_difference(
     for side in problem_sides:
         assert _has_problem(result, side, problem.format(case=case_id)), (side, result["integrity_problems"])
         assert result["integrity"][side] is False
-    # 路徑差異（由根證據異常造成）未核實；與根路徑無關的 state 差異維持原判（核實）。
-    verified = {item["path"]: item["verified"] for item in result["differences"]}
-    assert verified == {"call[0].state": True, "call[0].tmp": False}, result["differences"]
+    # N1a-12 第 7 點：同一呼叫有獨立差異（state）時，只回報一筆 verified 差異；與根有關的 tmp 差異不另列。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].state", True)], (
+        result["differences"]
+    )
     assert result["ok"] is False
     assert _n1a_verdict(result) == ("FAIL", None)
 
@@ -3344,7 +3345,11 @@ def _n1a_device_call(root: str, device: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem", _N1A_ANOMALIES)
+# 兩側 roots 文件都已知的三種異常；roots 文件缺少（一側未知）依 N1a-12 第 5 點另測（見 ``..._on_unknown_side_...``）。
+_N1A_KNOWN_SIDE_ANOMALIES = [item for item in _N1A_ANOMALIES if item.id != "roots-file-missing"]
+
+
+@pytest.mark.parametrize("a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem", _N1A_KNOWN_SIDE_ANOMALIES)
 def test_n1a_anomaly_unrelated_path_difference_stays_verified(
     tmp_path: Path, a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem,
 ):
@@ -3358,10 +3363,30 @@ def test_n1a_anomaly_unrelated_path_difference_stays_verified(
 
     for side in problem_sides:
         assert _has_problem(result, side, problem.format(case=case_id)), (side, result["integrity_problems"])
-    # by-id 不是任何一側宣告過的根：照原樣比較、維持核實；只有根路徑造成的 tmp 差異改判未核實。
-    verified = {item["path"]: item["verified"] for item in result["differences"]}
-    assert verified == {"call[0].device_by_id": True, "call[0].tmp": False}, result["differences"]
+    # by-id 不是任何一側列過的根：維持核實；與根有關的 tmp 差異不另列（N1a-12 第 7 點）。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].device_by_id", True)], (
+        result["differences"]
+    )
     assert _n1a_verdict(result) == ("FAIL", None)
+
+
+def test_n1a_anomaly_unrelated_path_difference_on_unknown_side_is_root_related(tmp_path: Path):
+    """N1a-12 第 5 點 (i)：一側 roots 文件缺少（未知）時，該側含 ``/`` 的字串都可能是根，路徑型差異算與根有關。
+
+    原本（第 2 輪）期望 device_by_id 維持核實；本裁決明定未知側以第一個 ``/`` 截斷，所以兩側的 device_by_id、
+    tmp 差異都與根有關：同一呼叫沒有獨立差異，回報一筆未核實差異並判 INFRA。state 不同才是獨立差異（T13）。
+    """
+    case_id = "n1a-anomaly-unrelated-unknown"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("basetemp", "/tmp/x-a")], b_roots=None,
+        a_calls=[_n1a_device_call("/tmp/x-a", "usb-A")], b_calls=[_n1a_device_call("/tmp/x-b", "usb-B")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    assert [item["verified"] for item in result["differences"]] == [False], result["differences"]
+    assert _n1a_verdict(result) == _N1A_INFRA
 
 
 def test_n1a_anomaly_unrelated_path_argv_difference_stays_verified(tmp_path: Path):
@@ -3380,8 +3405,13 @@ def test_n1a_anomaly_unrelated_path_argv_difference_stays_verified(tmp_path: Pat
     assert _n1a_verdict(result) == ("FAIL", None)
 
 
-def test_n1a_anomaly_same_string_other_text_difference_stays_independent(tmp_path: Path):
-    """字串內含根占位符時才抹除；抹除後其餘文字不同仍是獨立差異（路徑指向該字串）。"""
+def test_n1a_anomaly_text_after_untrusted_root_is_discarded(tmp_path: Path):
+    """N1a-12 第 5 點：已知側命中不可信根（U）時寫入 ``<U>`` 並截斷，之後的字元全部捨棄。
+
+    第 2 輪原本期望「根之後的 by-id 差異」維持核實；本裁決明定截斷後的尾段不比較，所以這筆差異與根有關
+    （A 截斷、B 在 p＝空字串之後緊接 ``<ROOT``），未核實並判 INFRA。根「之前」的文字不同才是獨立差異，
+    見 ``test_n1a_anomaly_embedded_path_does_not_hide_other_text_difference``。
+    """
     case_id = "n1a-anomaly-gated-string"
 
     def call(root: str, device: str) -> dict:
@@ -3395,5 +3425,439 @@ def test_n1a_anomaly_same_string_other_text_difference_stays_independent(tmp_pat
 
     result = _diff(a_dir, b_dir, {case_id})
 
-    # 路徑部分（根占位符與其尾段）可抹除，by-id 部分不是根，抹除後仍不同。
-    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].note", True)]
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].note", False)]
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+# ---------------------------------------------------------------------------
+# N1a-12（編排者裁決 2026-12-17）：根證據不可信時，哪些差異仍算 verified。情況表 T1～T33，每列一支測試。
+#
+# 共同前提：兩側 suite status 皆 PASS、逐案 verdict 皆 PASS、``registered={}``；差異只來自 CLI 觀測。
+# 每支測試都斷言 ``differences[*].verified`` 與 ``combine("l1.5", …)`` 的 verdict／reason code
+# （FAIL 的 reason 為 None、INFRA 為 HARNESS_COMPARATOR_ERROR）。只用 ``diff_l15`` 與 ``ab_verdict.combine``，
+# 不碰比較器內部名稱。
+# ---------------------------------------------------------------------------
+
+_N12_FAIL = ("FAIL", None)
+_N12_PASS = ("PASS", None)
+_N12_ROOTS_A = [("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")]  # T3 的 A：多一個只有單側才有的 label
+_N12_ROOTS_B = [("basetemp", "/tmp/x-b")]
+
+
+def _n12_run(
+    tmp_path: Path, a_roots, b_roots, a_value=None, b_value=None, *,
+    a_argv=None, b_argv=None, a_response=None, b_response=None, runner: str = "contract-blackbox",
+    tamper_b: bool = False,
+):
+    """建一對只有一個呼叫的 run 並比較。``a_roots``／``b_roots`` 為 ``None`` 表示 roots 文件缺少。"""
+    case_id = "n1a12-case"
+    default_argv = ["serialwrap", "session", "list"]
+    a_response = a_response if a_response is not None else {"ok": True, "v": a_value}
+    b_response = b_response if b_response is not None else {"ok": True, "v": b_value}
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_call(a_argv or default_argv, a_response)],
+        b_calls=[_call(b_argv or default_argv, b_response)],
+        runner=runner,
+    )
+    if tamper_b:
+        roots_file = fakes.source_path(b_dir, case_id, runner, 1, _N1A_ROOTS_REL)
+        roots_file.write_bytes(fakes.instance_roots_bytes([("basetemp", "/tmp/evil")]))
+    return _diff(a_dir, b_dir, {case_id})
+
+
+def _n12_check(result, verified: list[bool], verdict: tuple[str, str | None], paths: list[str] | None = None):
+    assert [row["verified"] for row in result["differences"]] == verified, result["differences"]
+    if paths is not None:
+        assert [row["path"] for row in result["differences"]] == paths, result["differences"]
+    assert _n1a_verdict(result) == verdict, (result["differences"], result["integrity_problems"])
+
+
+def test_n1a12_t01_trusted_same_label_no_difference(tmp_path: Path):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp/x-b")], "/tmp/x-a/log", "/tmp/x-b/log")
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    _n12_check(result, [], _N12_PASS)
+
+
+def test_n1a12_t02_trusted_tail_difference_is_verified(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp/x-b")], "/tmp/x-a/log1", "/tmp/x-b/log2",
+    )
+    _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
+
+
+def test_n1a12_t03_trusted_label_tail_difference_verified_when_labels_differ(tmp_path: Path):
+    # basetemp 兩側都可信：帶根槽的值連尾段一起被吸收是 High STAGE3-fbb805e-1 的根因，尾段不同必須核實。
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "/tmp/x-a/raw.wal.ndjson", "/tmp/x-b/raw.mirror.log",
+    )
+    for side in ("a", "b"):
+        assert _has_problem(result, side, "instance root labels differ: n1a12-case"), result["integrity_problems"]
+    _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
+
+
+def test_n1a12_t04_untrusted_literal_difference_is_unverified(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "/tmp/x-a-iso/f", "/tmp/x-b/f")
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_t05_unrelated_state_difference_is_verified(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "READY", "DETACHED")
+    _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
+
+
+def test_n1a12_t06_untrusted_without_difference_is_infra_by_integrity(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "same", "same")
+    assert result["integrity"] == {"a": False, "b": False}
+    _n12_check(result, [], _N1A_INFRA)
+
+
+def test_n1a12_t07_space_in_invalid_root_value_is_unverified(tmp_path: Path):
+    # B 的 label 不合法、path 含空白：字面比對（不用正規式猜路徑形狀）才不會被空白截斷（Medium STAGE3-0a92ea7-1）。
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], [("BAD", "/tmp/x b")], "/tmp/x-a/log", "/tmp/x b/log")
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_t08_space_in_invalid_root_argv_is_unverified(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a")], [("BAD", "/tmp/x b")],
+        a_argv=["serialwrap", "session", "attach", "--path=/tmp/x-a/log"],
+        b_argv=["serialwrap", "session", "attach", "--path=/tmp/x b/log"],
+        a_response={"ok": True}, b_response={"ok": True},
+    )
+    assert [row["kind"] for row in result["differences"]] == ["argv"]
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value, verified, verdict",
+    [
+        pytest.param("/tmp/x a/log", "/tmp/x b/log", [], _N12_PASS, id="same-tail-no-difference"),
+        pytest.param("/tmp/x a/log1", "/tmp/x b/log2", [True], _N12_FAIL, id="different-tail-verified"),
+    ],
+)
+def test_n1a12_t09_trusted_root_with_space(tmp_path: Path, a_value, b_value, verified, verdict):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x a")], [("basetemp", "/tmp/x b")], a_value, b_value)
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    _n12_check(result, verified, verdict)
+
+
+def test_n1a12_t10_rejected_wide_root_difference_is_unverified(tmp_path: Path):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp")], "/tmp/x-a/log", "/tmp/x-b/log")
+    assert _has_problem(result, "b", "instance root invalid: basetemp"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_t11_rejected_wide_root_state_difference_is_verified(tmp_path: Path):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp")], "READY", "DETACHED")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_t12_missing_roots_document_path_difference_is_unverified(tmp_path: Path):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], None, "/tmp/x-a/log", "/tmp/x-b/log")
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_t13_missing_roots_document_state_difference_is_verified(tmp_path: Path):
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], None, "READY", "DETACHED")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value, verified, verdict",
+    [
+        pytest.param("/tmp/x-a/log", "/tmp/x-b/log", [False], _N1A_INFRA, id="path-difference-unverified"),
+        pytest.param("READY", "DETACHED", [True], _N12_FAIL, id="state-difference-verified"),
+    ],
+)
+def test_n1a12_t14_hash_mismatch_roots_document_behaves_like_missing(
+    tmp_path: Path, a_value, b_value, verified, verdict,
+):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp/x-b")], a_value, b_value, tamper_b=True,
+    )
+    assert _has_problem(result, "b", f"source hash mismatch: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, verified, verdict)
+
+
+def test_n1a12_t15_left_boundary_not_met_is_independent(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "/var/tmp/x-a-iso/f", "/tmp/x-b/f")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_t16_right_boundary_not_met_is_independent(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "/tmp/x-a-isoz/f", "/tmp/x-b/f")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_t17_duplicate_label_makes_every_entry_untrusted(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a"), ("basetemp", "/tmp/x-a2")], [("basetemp", "/tmp/x-b")],
+        "/tmp/x-a/f", "/tmp/x-b/f",
+    )
+    # 重複 label 不可信，連帶對側同 label 也不可信：值不被替換，兩側都命中不可信根而截斷。
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def _n12_t18_pair(tmp_path: Path, kind: str, a_roots, b_roots):
+    case_id = "n1a12-t18"
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    call = _call(["serialwrap", "session", "list"], {"ok": True, "v": "same"})
+    a_calls = [call]
+    b_calls = [call]
+    b_kwargs: dict = {}
+    if kind == "call_count":
+        b_calls = [call, _call(["serialwrap", "session", "list"], {"ok": True, "v": "extra"})]
+    elif kind == "rc":
+        b_calls = [_call(["serialwrap", "session", "list"], {"ok": True, "v": "same"}, rc=1)]
+    elif kind == "verdict":
+        b_kwargs = {"verdict": "FAIL", "reason": "B product failure"}
+    fakes.write_run(a_dir, case_id, side="a", runner="contract-blackbox", calls=a_calls, instance_roots=a_roots)
+    fakes.write_run(b_dir, case_id, side="b", runner="contract-blackbox", calls=b_calls, instance_roots=b_roots, **b_kwargs)
+    return _diff(a_dir, b_dir, {case_id})
+
+
+@pytest.mark.parametrize("kind", ["verdict", "call_count", "rc"])
+def test_n1a12_t18_other_kinds_keep_trusted_verdict(tmp_path: Path, kind: str):
+    """非 argv／value 的差異「維持原判」＝同一組輸入把兩側 roots 改成可信時 verified 是多少，這裡就是多少。"""
+    trusted = _n12_t18_pair(
+        tmp_path / "trusted", kind, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp/x-b")],
+    )
+    untrusted = _n12_t18_pair(tmp_path / "untrusted", kind, _N12_ROOTS_A, _N12_ROOTS_B)
+
+    assert [row["kind"] for row in trusted["differences"]] == [kind]
+    assert [row["kind"] for row in untrusted["differences"]] == [kind]
+    assert [row["verified"] for row in untrusted["differences"]] == [row["verified"] for row in trusted["differences"]]
+    assert [row["verified"] for row in untrusted["differences"]] == [True]
+    assert _n1a_verdict(untrusted) == _n1a_verdict(trusted) == _N12_FAIL
+
+
+@pytest.mark.parametrize(
+    "a_items, b_items",
+    [
+        pytest.param(["same"], ["same", "extra"], id="length-only"),
+        pytest.param(["/tmp/x-a-iso/f"], ["/tmp/x-b/f", "extra"], id="length-with-root-related-element"),
+    ],
+)
+def test_n1a12_t19_list_length_difference_is_structural(tmp_path: Path, a_items, b_items):
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, a_response={"ok": True, "items": a_items},
+        b_response={"ok": True, "items": b_items},
+    )
+    _n12_check(result, [True], _N12_FAIL)
+
+
+@pytest.mark.parametrize(
+    "a_response, b_response, path",
+    [
+        pytest.param(
+            {"p": "/tmp/x-a-iso/f", "state": "READY"}, {"p": "/tmp/x-b/f", "state": "DETACHED"},
+            "call[0].state", id="two-top-level-keys",
+        ),
+        pytest.param(
+            {"items": [{"log": "/tmp/x-a-iso/f", "state": "READY"}]},
+            {"items": [{"log": "/tmp/x-b/f", "state": "DETACHED"}]},
+            "call[0].items.0.state", id="same-top-level-key",
+        ),
+    ],
+)
+def test_n1a12_t20_one_independent_difference_reports_one_verified_row(tmp_path: Path, a_response, b_response, path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, a_response=a_response, b_response=b_response)
+    _n12_check(result, [True], _N12_FAIL, [path])
+
+
+@pytest.mark.parametrize(
+    "a_response, b_response, a_argv, b_argv",
+    [
+        pytest.param(
+            {"p": "/tmp/x-a-iso/f", "q": "/tmp/x-a-iso/g"}, {"p": "/tmp/x-b/f", "q": "/tmp/x-b/g"},
+            None, None, id="two-top-level-keys",
+        ),
+        pytest.param(
+            {"items": [{"log": "/tmp/x-a-iso/f", "tmp": "/tmp/x-a-iso/g"}]},
+            {"items": [{"log": "/tmp/x-b/f", "tmp": "/tmp/x-b/g"}]},
+            None, None, id="same-top-level-key",
+        ),
+        pytest.param(
+            {"p": "/tmp/x-a-iso/f"}, {"p": "/tmp/x-b/f"},
+            ["serialwrap", "session", "attach", "--out=/tmp/x-a-iso/o"],
+            ["serialwrap", "session", "attach", "--out=/tmp/x-b/o"], id="argv-and-value",
+        ),
+    ],
+)
+def test_n1a12_t21_all_root_related_differences_report_one_unverified_row(
+    tmp_path: Path, a_response, b_response, a_argv, b_argv,
+):
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, a_response=a_response, b_response=b_response,
+        a_argv=a_argv, b_argv=b_argv,
+    )
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_t22_windows_space_in_invalid_root_is_unverified(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, [("basetemp", "C:\\w\\a")], [("BAD", "C:\\w b")], "C:\\w\\a\\log", "C:\\w b\\log",
+        runner="windows-native",
+    )
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_t23_backslash_spelling_counts_as_occurrence(tmp_path: Path):
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "\\tmp\\x-a-iso\\f", "/tmp/x-b/f")
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+@pytest.mark.parametrize(
+    "a_argv_tail, b_argv_tail",
+    [
+        pytest.param(["--config=/tmp/x-a-iso/f"], ["--out=/tmp/x-b/f"], id="single-token"),
+        pytest.param(["--config", "/tmp/x-a-iso/f"], ["--out", "/tmp/x-b/f"], id="two-tokens"),
+    ],
+)
+def test_n1a12_t24_option_name_difference_is_independent(tmp_path: Path, a_argv_tail, b_argv_tail):
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        a_argv=["serialwrap", "session", "attach", *a_argv_tail],
+        b_argv=["serialwrap", "session", "attach", *b_argv_tail],
+        a_response={"ok": True}, b_response={"ok": True},
+    )
+    assert [row["kind"] for row in result["differences"]] == ["argv"]
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_t25_text_after_equals_difference_is_independent(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        a_argv=["serialwrap", "session", "attach", "--x=/tmp/x-a-iso/f"],
+        b_argv=["serialwrap", "session", "attach", "--x=READY"],
+        a_response={"ok": True}, b_response={"ok": True},
+    )
+    assert [row["kind"] for row in result["differences"]] == ["argv"]
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_t26_non_absolute_invalid_root_never_masks_non_path_text(tmp_path: Path):
+    # 相對路徑與非路徑字串（READY）不收進不可信集合：它們不可能以根的身分出現在值裡。
+    result = _n12_run(tmp_path, [("basetemp", "READY")], [("basetemp", "/tmp/x-b")], "READY", "DETACHED")
+    assert _has_problem(result, "a", "instance root invalid: basetemp"), result["integrity_problems"]
+    _n12_check(result, [True], _N12_FAIL)
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value, verified, verdict",
+    [
+        pytest.param("/tmp/x-a/log1", "/tmp/x-b/log2", [True], _N12_FAIL, id="longest-trusted-root-wins-tail-verified"),
+        pytest.param("/tmp/other/f", "/tmp/x-b/f", [False], _N1A_INFRA, id="wide-rejected-root-hit-unverified"),
+    ],
+)
+def test_n1a12_t27_longest_match_decides_between_trusted_and_untrusted(
+    tmp_path: Path, a_value, b_value, verified, verdict,
+):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a"), ("extra", "/tmp")], [("basetemp", "/tmp/x-b")], a_value, b_value,
+    )
+    _n12_check(result, verified, verdict)
+
+
+@pytest.mark.parametrize(
+    "a_roots, b_roots, a_value, b_value, verified, verdict",
+    [
+        pytest.param(
+            [("basetemp", "C:\\w\\a")], [("BAD", "C:\\w b")], "c:\\w\\a\\log", "C:\\w b\\log",
+            [False], _N1A_INFRA, id="drive-letter-case-untrusted-literal",
+        ),
+        pytest.param(
+            [("basetemp", "C:\\w\\a")], [("basetemp", "C:\\w\\b")], "c:\\w\\a\\log", "c:\\w\\b\\log",
+            [], _N12_PASS, id="drive-letter-case-trusted-substitution",
+        ),
+    ],
+)
+def test_n1a12_t28_windows_drive_letter_is_case_insensitive(
+    tmp_path: Path, a_roots, b_roots, a_value, b_value, verified, verdict,
+):
+    result = _n12_run(tmp_path, a_roots, b_roots, a_value, b_value, runner="windows-native")
+    _n12_check(result, verified, verdict)
+
+
+_N12_T29_B = [("basetemp", "/tmp/b"), ("junk", "/tmp/k")]
+
+
+@pytest.mark.parametrize(
+    "a_roots, verified, verdict",
+    [
+        pytest.param(
+            [("basetemp", "rel"), ("basetemp", "/tmp/a"), ("junk", "/tmp/j")], [False], _N1A_INFRA,
+            id="a1-invalid-duplicate-basetemp-counts",
+        ),
+        pytest.param(
+            [("junk", "rel"), ("basetemp", "/tmp/a"), ("junk", "/tmp/j")], [True], _N12_FAIL,
+            id="a2-duplicate-junk-keeps-basetemp-trusted",
+        ),
+    ],
+)
+def test_n1a12_t29_invalid_entries_count_toward_label_multiplicity(tmp_path: Path, a_roots, verified, verdict):
+    result = _n12_run(tmp_path, a_roots, _N12_T29_B, "/tmp/a/f", "/tmp/b/g")
+    assert result["integrity"]["a"] is False
+    _n12_check(result, verified, verdict)
+
+
+def test_n1a12_t30_marker_follows_g2_sorted_element(tmp_path: Path):
+    # event reload 的 ``added`` 是 G2 集合欄位：正規化後兩側都把路徑元素排到 ``same`` 之前，
+    # 差異位置是索引 0，但原始串列的索引 0 是 ``same``。與根有關的標記必須隨元素移動，不能用索引回查原樹。
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        a_argv=["serialwrap", "event", "reload"], b_argv=["serialwrap", "event", "reload"],
+        a_response={"ok": True, "added": ["same", "/tmp/x-a-iso/f"]},
+        b_response={"ok": True, "added": ["same", "/tmp/x-b/f"]},
+    )
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_t31_declared_untrusted_root_wins_over_derived_root(tmp_path: Path):
+    def call(base: str) -> list[str]:
+        return ["serialwrap", f"--endpoint={base}/iso/run/serialwrapd.sock", "session", "list"]
+
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/a"), ("iso-0", "/tmp/a/iso")], [("basetemp", "/tmp/b")],
+        "/tmp/a/iso/f", "/tmp/b/iso/g", a_argv=call("/tmp/a"), b_argv=call("/tmp/b"),
+    )
+    # A 的 ``/tmp/a/iso`` 同時是宣告根（不可信）與推導根：以宣告根為準，命中不可信根而截斷。
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value, verified, verdict",
+    [
+        pytest.param("/tmp/x-a/f", "/tmp/x-b/g", [False], _N1A_INFRA, id="path-difference-unverified"),
+        pytest.param("READY", "DETACHED", [True], _N12_FAIL, id="state-difference-verified"),
+    ],
+)
+def test_n1a12_t32_both_roots_documents_missing(tmp_path: Path, a_value, b_value, verified, verdict):
+    result = _n12_run(tmp_path, None, None, a_value, b_value)
+    for side in ("a", "b"):
+        assert _has_problem(result, side, f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, verified, verdict)
+
+
+def test_n1a12_t33_empty_roots_behave_as_before(tmp_path: Path):
+    rules = _n1a_rules()
+    response = {"state_path": "/instance/a/state.json", "tmp": "/tmp/x-a/t"}
+    assert normalize_response(response, rules=rules, instance_root="/instance/a", roots=()) == {
+        "state_path": "<ROOT>/state.json", "tmp": "/tmp/x-a/t",
+    }
+
+    def argv(inst: str) -> list[str]:
+        return ["serialwrap", f"--endpoint={inst}/run/serialwrapd.sock", "session", "list"]
+
+    result = _n12_run(
+        tmp_path, [], [],
+        a_argv=argv("/instance/a"), b_argv=argv("/instance/b"),
+        a_response={"ok": True, "state_path": "/instance/a/state.json", "tmp": "/tmp/x-a/t"},
+        b_response={"ok": True, "state_path": "/instance/b/state.json", "tmp": "/tmp/x-b/t"},
+    )
+    # roots: []：沒有問題；推導根照舊替換成 <ROOT>；未宣告的暫存路徑差異照原判核實（N1a-11）。
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    _n12_check(result, [True], _N12_FAIL, ["call[0].tmp"])
