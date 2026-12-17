@@ -20,6 +20,7 @@ stdlib＋pytest＋PyYAML，不得 import sw_core／serialwrap／serialwrapd。
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import inspect
 import json
 import os
@@ -183,13 +184,74 @@ def _expected_exe(prefix: list[str]) -> tuple[str, str | None]:
     return os.path.realpath(first), None
 
 
-def check_artifact_identity(pid: int, prefix: list[str]) -> None:
+PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
+
+
+def _pair_identity_failure(proc_dir: Path, prefix: list[str], manifest_path: str) -> str | None:
+    """P-11：A 配對包（同 CLI＋repo 凍結的 Python daemon）的 daemon 身分規則；回傳受控的失敗原因或 None。
+
+    只看 manifest 宣告的角色（不看 label）：prefix[0] 在該 manifest 目錄的 bin/ 下、daemon 實作為 python、
+    `/proc/<pid>/exe` 等於 runtime 的 realpath 且 SHA256 相符、cmdline[1:] 以 entry[1:] 解析後的 argv 開頭
+    （`.py` 項以 realpath 比較）。訊息不含路徑、exe 或 cmdline。
+    """
+    try:
+        with open(manifest_path, "rb") as handle:
+            manifest = json.loads(handle.read().decode("utf-8"))
+        daemon = manifest["components"]["daemon"]
+        bundle = os.path.realpath(os.path.dirname(os.path.realpath(manifest_path)))
+        entry = daemon["entry"]
+        runtime = daemon["runtime"]
+        runtime_exe = os.path.realpath(os.path.join(bundle, runtime["path"]))
+        runtime_sha = runtime["sha256"]
+        implementation = daemon["implementation"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "配對 manifest 無法讀取或欄位不完整"
+    if implementation != "python":
+        return "配對 manifest 的 daemon 實作不是 python"
+    if not prefix or not os.path.realpath(prefix[0]).startswith(os.path.join(bundle, "bin") + os.sep):
+        return "daemon prefix 不在配對包的 bin/ 下"
+    exe = os.path.realpath(proc_dir / "exe")
+    if exe != runtime_exe:
+        return "daemon 行程的 exe 不是配對包的 runtime"
+    try:
+        with open(exe, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return "無法讀取 daemon 行程的 exe"
+    if digest != runtime_sha:
+        return "daemon 行程的 exe 位元組與 manifest 的 runtime.sha256 不符"
+    try:
+        wanted = [os.path.realpath(os.path.join(bundle, item)) if str(item).endswith(".py") else item
+                  for item in entry[1:]]
+        argv = (proc_dir / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+    except (OSError, TypeError):
+        return "無法讀取 daemon 行程的 cmdline"
+    if argv and argv[-1] == "":
+        argv = argv[:-1]
+    actual = [os.path.realpath(arg) if arg.endswith(".py") else arg for arg in argv[1:1 + len(wanted)]]
+    if actual != wanted:
+        return "daemon 行程的 cmdline 不是配對包 manifest 的 entry"
+    return None
+
+
+def check_artifact_identity(pid: int, prefix: list[str], *, proc_root: str = "/proc") -> None:
     """斷言 pid 實際執行的是所選 daemon artifact（防止 Rust 輪靜默跑 Python）。
 
     Linux 讀 `/proc/<pid>/exe`；無 /proc 的平台（Windows）不檢查（LOCAL-WINDOWS-TODO：QueryFullProcessImageName）。
+
+    設了環境變數 `SW_STAGE3_DAEMON_PAIR_MANIFEST`（A/B 的 baseline 側由 adapter 設，P-11）時改走 A 配對包規則；
+    未設時行為與先前完全相同（P-12，B 側不放寬）。`proc_root` 只供測試注入合成的 /proc 根。
     """
-    proc_dir = Path(f"/proc/{pid}")
+    proc_dir = Path(proc_root) / str(pid)
     if not proc_dir.is_dir():
+        return
+    pair_manifest = os.environ.get(PAIR_MANIFEST_ENV)
+    if pair_manifest is not None:
+        failure = _pair_identity_failure(proc_dir, prefix, pair_manifest)
+        if failure is not None:
+            import pytest
+
+            pytest.fail(f"daemon artifact 身分不符（A 配對包）：{failure}")
         return
     exe = os.path.realpath(proc_dir / "exe")
     want, script = _expected_exe(prefix)
