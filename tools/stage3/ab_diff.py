@@ -38,6 +38,7 @@ _RUNNER_FILES: dict[str, tuple[str, ...]] = {
         "source/junit.xml",
         "source/cli-observations.ndjson",
         "source/invariant-evidence.json",
+        "source/instance-roots.json",
     ),
     "windows-native": (
         "source/release-manifest.json",
@@ -46,6 +47,7 @@ _RUNNER_FILES: dict[str, tuple[str, ...]] = {
         "source/windows-transport-context.json",
         "source/cli-observations.ndjson",
         "source/invariant-evidence.json",
+        "source/instance-roots.json",
     ),
     "rust-l1": (
         "source/release-manifest.json",
@@ -55,6 +57,14 @@ _RUNNER_FILES: dict[str, tuple[str, ...]] = {
         "source/invariant-evidence.json",
     ),
 }
+# N1a（design-newwork §2.2）：非 bridge runner 的實例根由產生端宣告在 source/instance-roots.json。
+_ROOTS_RELATIVE = "source/instance-roots.json"
+_ROOTS_SCHEMA = "stage3-instance-roots.v1"
+_ROOTS_RUNNERS = frozenset({"contract-blackbox", "windows-native"})
+_ROOT_LABEL_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_WINDOWS_ROOT_RE = re.compile(r"[A-Za-z]:[\\/]")
+# N1a-4：這些路徑一律拒收（太寬，替換會吃掉無關路徑）。
+_ROOT_FORBIDDEN = frozenset({"/", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/run", "/var"})
 _VALID_VERDICTS = frozenset({"PASS", "FAIL"})
 _VALID_RUNNER_OUTCOMES = frozenset({"passed", "failed"})
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -116,6 +126,12 @@ class _Run:
     l1_document: dict[str, Any] | None = None
     l1_report_valid: bool = False
     instance_roots: tuple[str, ...] = ()
+    # N1a：產生端宣告的實例根 (label, path)，只含通過 N1a-3／N1a-4 的項目；占位符 <ROOT:label>。
+    declared_roots: tuple[tuple[str, str], ...] = ()
+    # 宣告根的 label 集合（含不合法項目的 label）；None＝roots 檔缺少、未通過雜湊核對或格式不符，無法比較。
+    declared_labels: frozenset[str] | None = None
+    # False＝本 run 的 roots 證據不可信（缺少、竄改、格式或內容不合法）；與對側比較的差異一律不得核實。
+    roots_comparable: bool = True
     identity_verified: bool = False
     case_identity_verified: bool = False
     verified_sources: set[str] = field(default_factory=set)
@@ -915,6 +931,90 @@ def _instance_roots(run: _Run) -> tuple[str, ...]:
     return tuple(sorted(roots, key=lambda root: (-len(root), root)))
 
 
+def _root_path_valid(path: Any, report_root: Path) -> bool:
+    """N1a-4：宣告根必須是絕對、已正規化、不含 ``..``、不以分隔符結尾，且不在拒收清單內。
+
+    只做字串判斷，不碰檔案系統，也不用 ``Path``／``os.path`` 的平台語意（比較器可在任一平台判讀另一平台的報告）。
+    POSIX 與 Windows 磁碟機路徑（``C:\\...``、``C:/...``）都接受；其餘（相對路徑、UNC 等）一律拒收。
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    windows = _WINDOWS_ROOT_RE.match(path) is not None
+    if windows:
+        parts = re.split(r"[\\/]", path[3:])
+        # 磁碟機根與單一路徑段（例如 ``C:\Temp``）過寬，與 POSIX 的「只有 1 個路徑段」同理。
+        if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
+            return False
+        normalized = path.replace("\\", "/").casefold()
+        report = str(report_root).replace("\\", "/").casefold()
+    elif path.startswith("/"):
+        if path in _ROOT_FORBIDDEN or "\\" in path or str(PurePosixPath(path)) != path:
+            return False
+        parts = path[1:].split("/")
+        if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
+            return False
+        normalized = path
+        report = str(report_root).replace("\\", "/")
+    else:
+        return False
+    # 是該側 report dir 的祖先或等於它：替換會吃掉報告本身的路徑。
+    return not (report == normalized or report.startswith(normalized + "/"))
+
+
+def _load_instance_roots(run: _Run) -> None:
+    """讀 ``source/instance-roots.json``（N1a-1～N1a-4）；只採用已通過雜湊核對的檔案（fail closed）。
+
+    缺少或雜湊不符的問題已由 ``_source_file_map``／``_ensure_required_files`` 記錄，這裡只標記不可比較。
+    """
+    if run.runner not in _ROOTS_RUNNERS:
+        return
+    run.roots_comparable = False
+    if _ROOTS_RELATIVE not in run.verified_sources:
+        return
+    document = _json_object(run.path / _ROOTS_RELATIVE, run, _ROOTS_RELATIVE)
+    if document is None:
+        return
+    roots = document.get("roots")
+    if (
+        set(document) != {"schema_version", "roots"}
+        or document.get("schema_version") != _ROOTS_SCHEMA
+        or not isinstance(roots, list)
+    ):
+        _add_problem(run.problems, f"invalid instance roots document: {_ROOTS_RELATIVE}")
+        return
+    valid: list[tuple[str, str]] = []
+    labels: set[str] = set()
+    seen_labels: set[str] = set()
+    seen_paths: set[str] = set()
+    comparable = True
+    for index, entry in enumerate(roots):
+        label = entry.get("label") if isinstance(entry, Mapping) else None
+        path = entry.get("path") if isinstance(entry, Mapping) else None
+        label_ok = isinstance(label, str) and _ROOT_LABEL_RE.fullmatch(label) is not None
+        if isinstance(label, str):
+            labels.add(label)
+        # 問題字串只放通過正規式的 label；否則用位置，避免把檔案內容原樣帶進報告。
+        shown = label if label_ok else f"roots[{index}]"
+        path_key = path.replace("\\", "/") if isinstance(path, str) else None
+        if (
+            not isinstance(entry, Mapping)
+            or set(entry) != {"label", "path"}
+            or not label_ok
+            or not _root_path_valid(path, run.report_root)
+            or label in seen_labels
+            or path_key in seen_paths
+        ):
+            _add_problem(run.problems, f"instance root invalid: {shown}")
+            comparable = False
+            continue
+        seen_labels.add(label)
+        seen_paths.add(path_key)
+        valid.append((label, path))
+    run.declared_roots = tuple(valid)
+    run.declared_labels = frozenset(labels)
+    run.roots_comparable = comparable
+
+
 def _load_l1_report(run: _Run) -> None:
     relative = "source/l1-results.json"
     document = _json_object(run.path / relative, run, relative)
@@ -1272,6 +1372,7 @@ def _load_runner_run(run: _Run) -> None:
     run.identity_verified = False
 
     source_hashes = _source_file_map(run, envelope)
+    _load_instance_roots(run)
     release_path = run.path / "source/release-manifest.json"
     release = _json_object(release_path, run, "source/release-manifest.json")
     release_digest = ""
@@ -1463,13 +1564,61 @@ def _root_substitute(value: str, root: str, placeholder: str) -> str:
     return value
 
 
+def _root_key(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+class _RootPlan:
+    """一側的實例根替換計畫：推導根（占位符 ``<ROOT>``）加上產生端宣告根（占位符 ``<ROOT:label>``）。
+
+    - 沒有宣告根時，值與鍵都走原本逐根依序替換的程式碼路徑，行為與 N1a 之前完全相同（N1a-9）。
+    - 有宣告根時，值以「單次掃描、由長到短」替換（N1a-7）：占位符不會製造新的路徑段邊界，
+      較長的根先比對；根的前一字元與後一字元都在原字串上判斷。
+    - 推導根與宣告根是同一路徑時以宣告根為準（N1a-8）。
+    - 物件的鍵只替換推導根（N1a-6）；宣告根不替換鍵。
+    """
+
+    def __init__(self, derived: Sequence[str], declared: Sequence[tuple[str, str]], placeholder: str) -> None:
+        declared_keys = {_root_key(path) for _label, path in declared}
+        self._placeholder = placeholder
+        self._derived = tuple(root for root in derived if root)
+        self._key_roots = tuple(root for root in self._derived if _root_key(root) not in declared_keys)
+        self._declared = tuple(declared)
+        self._pattern: re.Pattern[str] | None = None
+        self._table: dict[str, str] = {}
+        if self._declared:
+            for root in self._key_roots:
+                self._add_variants(root, placeholder)
+            for label, path in self._declared:
+                self._add_variants(path, f"<ROOT:{label}>")
+            alternatives = sorted(self._table, key=lambda item: (-len(item), item))
+            self._pattern = re.compile(
+                rf"(?<![{_ROOT_SEGMENT_CHARS}])(?:{'|'.join(re.escape(item) for item in alternatives)})(?=[/\\]|\Z)"
+            )
+
+    def _add_variants(self, root: str, replacement: str) -> None:
+        for variant in (root, root.replace("/", "\\"), root.replace("\\", "/")):
+            self._table.setdefault(variant, replacement)
+
+    def value(self, text: str) -> str:
+        if self._pattern is None:
+            for root in self._derived:
+                text = _root_substitute(text, root, self._placeholder)
+            return text
+        return self._pattern.sub(lambda match: self._table[match.group(0)], text)
+
+    def key(self, text: str) -> str:
+        for root in self._key_roots:
+            text = _root_substitute(text, root, self._placeholder)
+        return text
+
+
 def _normalize_tree(
     value: Any,
     *,
     volatile: frozenset[str],
     g1: bool,
-    roots: Sequence[str],
-    placeholder: str,
+    plan: _RootPlan,
     foreign_holders_key: str,
 ) -> Any:
     if isinstance(value, Mapping):
@@ -1483,8 +1632,7 @@ def _normalize_tree(
             new_key = key
             preserve_holder_subtree = key == foreign_holders_key
             if isinstance(key, str) and not preserve_holder_subtree:
-                for root in roots:
-                    new_key = _root_substitute(new_key, root, placeholder)
+                new_key = plan.key(new_key)
             if preserve_holder_subtree:
                 normalized_child = _copy_json(child)
             else:
@@ -1492,8 +1640,7 @@ def _normalize_tree(
                     child,
                     volatile=volatile,
                     g1=g1,
-                    roots=roots,
-                    placeholder=placeholder,
+                    plan=plan,
                     foreign_holders_key=foreign_holders_key,
                 )
             grouped.setdefault(new_key, []).append(normalized_child)
@@ -1507,25 +1654,38 @@ def _normalize_tree(
                 child,
                 volatile=volatile,
                 g1=g1,
-                roots=roots,
-                placeholder=placeholder,
+                plan=plan,
                 foreign_holders_key=foreign_holders_key,
             )
             for child in value
         ]
     if isinstance(value, str):
-        for root in roots:
-            value = _root_substitute(value, root, placeholder)
-        return value
+        return plan.value(value)
     return value
 
 
-def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str) -> Any:
-    """套用 G1、G2、volatile 欄位與實例根目錄替換規則。"""
+def normalize_response(
+    obj: Any,
+    *,
+    rules: Mapping[str, Any],
+    instance_root: str,
+    roots: Sequence[tuple[str, str]] = (),
+) -> Any:
+    """套用 G1、G2、volatile 欄位與實例根目錄替換規則。
+
+    ``instance_root`` 是推導出的單一實例根（占位符 ``<ROOT>``）；``roots`` 是產生端宣告的
+    ``(label, path)``（N1a，占位符 ``<ROOT:label>``，只替換字串值、不替換物件的鍵）。
+    """
     if not isinstance(rules, Mapping):
         raise _harness("normalize_response 的 rules 必須為對映")
     if not isinstance(instance_root, str):
         raise _harness("normalize_response 的 instance_root 必須為字串")
+    if isinstance(roots, (str, bytes)) or not all(
+        isinstance(item, (tuple, list)) and len(item) == 2
+        and all(isinstance(part, str) and part for part in item)
+        for item in roots
+    ):
+        raise _harness("normalize_response 的 roots 必須為 (label, path) 字串序列")
     try:
         _validate_rules(rules)
     except ValueError as exc:
@@ -1536,8 +1696,7 @@ def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str
         obj,
         volatile=volatile,
         g1=bool(rules.get("g1_exception_message", False)),
-        roots=(instance_root,) if instance_root else (),
-        placeholder=placeholder,
+        plan=_RootPlan((instance_root,) if instance_root else (), [(item[0], item[1]) for item in roots], placeholder),
         foreign_holders_key=rules[_B11_RULE_KEY]["key"],
     )
     for _, json_path in _g2_entries(rules):
@@ -1547,6 +1706,7 @@ def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str
 
 def _logical_argv(
     argv: Sequence[str], *, roots: Sequence[str] = (), placeholder: str = "<ROOT>",
+    declared: Sequence[tuple[str, str]] = (),
 ) -> tuple[str, ...]:
     """依 root parser 邊界移除 CLI 路徑及實例路由選項，保留其餘 token。"""
     tokens = _argv_without_cli_path(argv)
@@ -1587,13 +1747,8 @@ def _logical_argv(
         # root parser 在第一個位置參數處進入子命令；後續 token 都由子命令解析。
         output.extend(tokens[index:])
         break
-    normalized: list[str] = []
-    for token in output:
-        value = token
-        for root in roots:
-            value = _root_substitute(value, root, placeholder)
-        normalized.append(value)
-    return tuple(normalized)
+    plan = _RootPlan(roots, declared, placeholder)
+    return tuple(plan.value(token) for token in output)
 
 
 def _argv_without_cli_path(argv: Sequence[str]) -> list[str]:
@@ -1641,10 +1796,11 @@ def _has_logical_command(argv: Sequence[str]) -> bool:
 def _rules_for_calls(
     rules: Mapping[str, Any], left: _Call, right: _Call,
     roots_a: Sequence[str] = (), roots_b: Sequence[str] = (),
+    declared_a: Sequence[tuple[str, str]] = (), declared_b: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
     placeholder = rules.get("instance_root_placeholder", "<ROOT>")
-    left_command = _logical_argv(left.argv, roots=roots_a, placeholder=placeholder)
-    right_command = _logical_argv(right.argv, roots=roots_b, placeholder=placeholder)
+    left_command = _logical_argv(left.argv, roots=roots_a, placeholder=placeholder, declared=declared_a)
+    right_command = _logical_argv(right.argv, roots=roots_b, placeholder=placeholder, declared=declared_b)
     if left_command != right_command:
         return {**rules, "g2_set_paths": []}
     selected = [
@@ -1950,9 +2106,11 @@ def _compare_run_pair(
     left_logical: list[tuple[str, ...]] = []
     right_logical: list[tuple[str, ...]] = []
     for call in run_a.calls:
-        left_logical.append(_logical_argv(call.argv, roots=run_a.instance_roots, placeholder=placeholder))
+        left_logical.append(_logical_argv(
+            call.argv, roots=run_a.instance_roots, placeholder=placeholder, declared=run_a.declared_roots))
     for call in run_b.calls:
-        right_logical.append(_logical_argv(call.argv, roots=run_b.instance_roots, placeholder=placeholder))
+        right_logical.append(_logical_argv(
+            call.argv, roots=run_b.instance_roots, placeholder=placeholder, declared=run_b.declared_roots))
 
     paired_count = min(len(run_a.calls), len(run_b.calls))
     for index in range(paired_count, max(len(run_a.calls), len(run_b.calls))):
@@ -1981,14 +2139,17 @@ def _compare_run_pair(
             continue
         call_rules = _rules_for_calls(
             rules, call_a, call_b, run_a.instance_roots, run_b.instance_roots,
+            run_a.declared_roots, run_b.declared_roots,
         )
         left = normalize_response(
             _call_response(call_a, rules), rules=call_rules,
             instance_root=run_a.instance_roots[0] if run_a.instance_roots else "",
+            roots=run_a.declared_roots,
         )
         right = normalize_response(
             _call_response(call_b, rules), rules=call_rules,
             instance_root=run_b.instance_roots[0] if run_b.instance_roots else "",
+            roots=run_b.declared_roots,
         )
         value_paths = _top_level_differences(left, right, f"call[{index}]")
         for value_path in value_paths:
@@ -2077,12 +2238,29 @@ def diff_l15(
             if cli_match is False:
                 _add_problem(problems["b"], "artifact identity mismatch: artifacts.cli.sha256")
                 _add_problem(run_b.problems, "artifact identity mismatch: artifacts.cli.sha256")
-            differences.extend(_compare_run_pair(
+            pair_differences = _compare_run_pair(
                 run_a,
                 run_b,
                 rules=rules,
                 case_changes=case_changes,
-            ))
+            )
+            # N1a-5：兩側宣告根的 label 集合不同 → 證據不可比（harness 問題，不是產品差異），兩側都記。
+            labels_differ = (
+                run_a.runner in _ROOTS_RUNNERS
+                and run_a.declared_labels is not None
+                and run_b.declared_labels is not None
+                and run_a.declared_labels != run_b.declared_labels
+            )
+            if labels_differ:
+                for side in ("a", "b"):
+                    _add_problem(problems[side], f"instance root labels differ: {case_id}")
+            # 任一側的實例根證據不可信或兩側 label 不同時，兩側的占位符不對稱：依路徑替換得出的差異（argv、value）
+            # 不得核實為產品 FAIL，改由完整性問題判 INFRA（N1a-4、N1a-5）；與路徑替換無關的差異維持原判。
+            if labels_differ or not (run_a.roots_comparable and run_b.roots_comparable):
+                for difference in pair_differences:
+                    if difference["kind"] in {"argv", "value"}:
+                        difference["verified"] = False
+            differences.extend(pair_differences)
 
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         for case_runs in runs_by_case.values():
