@@ -71,14 +71,6 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
 _EXCEPTION = "EXCEPTION"
 _ROOT_SEGMENT_CHARS = "A-Za-z0-9._-"
-# N1a 第 2 輪：實例根證據異常（label 集合不同或任一側宣告根不可信）時，只有「由根路徑造成」的差異改判未核實。
-# 字串先切成「路徑 token」（根占位符連同其後的路徑尾段、POSIX 至少兩段的絕對路徑、Windows 磁碟機路徑）與其間的其餘文字；
-# 兩側的其餘文字與路徑 token 數必須完全相同，路徑 token 配對後只有「至少一側帶根槽」的才允許不同。
-# 根槽＝根占位符（``<ROOT``），或該側 roots 文件列過的根路徑（含被拒收的項目，在路徑段邊界上比對）。
-_PATH_TOKEN_RE = re.compile(
-    r"<ROOT(?::[a-z][a-z0-9_-]{0,31})?>(?:[/\\][^\s\"'<>,;]*)?"
-    r"|(?<![\w.~-])(?:[A-Za-z]:[\\/][^\s\"'<>,;]+|/[^\s\"'<>,;/]+/[^\s\"'<>,;]*)"
-)
 _INSTANCE_ENDPOINT_FLAGS = frozenset({"--socket", "--endpoint", "--bench"})
 _ENDPOINT_PATH_FLAGS = frozenset({"--socket", "--endpoint"})
 _ROOT_VALUE_OPTIONS = frozenset({"--timeout", "--retries"})
@@ -105,6 +97,39 @@ _B11_EXPECTED_RULE = {
     "device_prefix": "/dev/",
     "value": "response_top_level_pid",
 }
+
+
+@dataclass(frozen=True)
+class _RootEntry:
+    """roots 文件的一個項目（含不合法的）：N1a-12 要用「label 出現幾次」與「path 是否重複」判斷可信。"""
+
+    label: str | None  # 非字串的 label 記為 None
+    path: str | None  # 非字串的 path 記為 None
+    ok: bool  # 通過 N1a-3（鍵、label 正規式）與 N1a-4（path 規則）；不含 label／path 重複的判斷
+
+
+@dataclass(frozen=True)
+class _SideRoots:
+    """一側在 N1a-12 下的根證據：是否已知、可信根 T_s（label, path）與不可信字面值 U_s。"""
+
+    known: bool
+    trusted: tuple[tuple[str, str], ...] = ()
+    untrusted: tuple[str, ...] = ()
+
+
+class _Leaf(str):
+    """正規化後的字串葉；``raw`` 是替換之前的原始字串。
+
+    N1a-12 第 5 點要求「與根有關」在原始葉上判斷，標記必須跟著正規化結果（含 G2 排序後的元素）一起走，
+    不得用差異索引回查原樹。這個 ``str`` 子類與一般字串相等、可雜湊、可序列化，所以排序與比較完全不受影響。
+    """
+
+    raw: str
+
+    def __new__(cls, value: str, raw: str) -> "_Leaf":
+        leaf = super().__new__(cls, value)
+        leaf.raw = raw
+        return leaf
 
 
 @dataclass
@@ -134,14 +159,12 @@ class _Run:
     l1_document: dict[str, Any] | None = None
     l1_report_valid: bool = False
     instance_roots: tuple[str, ...] = ()
-    # N1a：產生端宣告的實例根 (label, path)，只含通過 N1a-3／N1a-4 的項目；占位符 <ROOT:label>。
-    declared_roots: tuple[tuple[str, str], ...] = ()
-    # 宣告根的 label 集合（含不合法項目的 label）；None＝roots 檔缺少、未通過雜湊核對或格式不符，無法比較。
+    # 宣告根的 label 集合（含不合法項目的 label）；None＝roots 檔缺少、未通過雜湊核對或格式不符，無法比較（N1a-5）。
     declared_labels: frozenset[str] | None = None
-    # roots 文件列出的全部 path 字串（含被拒收的項目）：只用來判斷「差異是否由根路徑造成」，不用於替換。
-    listed_root_paths: tuple[str, ...] = ()
-    # False＝本 run 的 roots 證據不可信（缺少、竄改、格式或內容不合法）；與對側比較的差異一律不得核實。
-    roots_comparable: bool = True
+    # N1a-12 第 1 點：roots 文件是否「已知」（存在、雜湊相符、可讀、文件本身 schema 合法）。
+    roots_known: bool = False
+    # N1a-12 第 2 點補註：roots 文件的每個項目（含不合法的）都保留 label、path 與合法與否，依文件順序。
+    root_entries: tuple["_RootEntry", ...] = ()
     identity_verified: bool = False
     case_identity_verified: bool = False
     verified_sources: set[str] = field(default_factory=set)
@@ -974,22 +997,18 @@ def _root_path_valid(path: Any, report_root: Path) -> bool:
 def _load_instance_roots(run: _Run) -> None:
     """讀 ``source/instance-roots.json``（N1a-1～N1a-4）；只採用已通過雜湊核對的檔案（fail closed）。
 
-    缺少或雜湊不符的問題已由 ``_source_file_map``／``_ensure_required_files`` 記錄，這裡只標記不可比較。
+    缺少或雜湊不符的問題已由 ``_source_file_map``／``_ensure_required_files`` 記錄，這裡只讓本側維持「未知」
+    （``roots_known`` 為假）。文件本身的 schema 不合法也記為未知。已知側保留每個項目的 label、path 與合法與否
+    （包括不合法的項目），N1a-12 以此判斷哪些根可信、哪些字面值不可信。
     """
     if run.runner not in _ROOTS_RUNNERS:
         return
-    run.roots_comparable = False
     if _ROOTS_RELATIVE not in run.verified_sources:
         return
     document = _json_object(run.path / _ROOTS_RELATIVE, run, _ROOTS_RELATIVE)
     if document is None:
         return
     roots = document.get("roots")
-    if isinstance(roots, list):
-        run.listed_root_paths = tuple(
-            entry["path"] for entry in roots
-            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str) and entry["path"]
-        )
     if (
         set(document) != {"schema_version", "roots"}
         or document.get("schema_version") != _ROOTS_SCHEMA
@@ -997,11 +1016,10 @@ def _load_instance_roots(run: _Run) -> None:
     ):
         _add_problem(run.problems, f"invalid instance roots document: {_ROOTS_RELATIVE}")
         return
-    valid: list[tuple[str, str]] = []
+    entries: list[_RootEntry] = []
     labels: set[str] = set()
     seen_labels: set[str] = set()
     seen_paths: set[str] = set()
-    comparable = True
     for index, entry in enumerate(roots):
         label = entry.get("label") if isinstance(entry, Mapping) else None
         path = entry.get("path") if isinstance(entry, Mapping) else None
@@ -1011,23 +1029,25 @@ def _load_instance_roots(run: _Run) -> None:
         # 問題字串只放通過正規式的 label；否則用位置，避免把檔案內容原樣帶進報告。
         shown = label if label_ok else f"roots[{index}]"
         path_key = path.replace("\\", "/") if isinstance(path, str) else None
-        if (
-            not isinstance(entry, Mapping)
-            or set(entry) != {"label", "path"}
-            or not label_ok
-            or not _root_path_valid(path, run.report_root)
-            or label in seen_labels
-            or path_key in seen_paths
-        ):
+        format_ok = (
+            isinstance(entry, Mapping)
+            and set(entry) == {"label", "path"}
+            and label_ok
+            and _root_path_valid(path, run.report_root)
+        )
+        entries.append(_RootEntry(
+            label if isinstance(label, str) else None,
+            path if isinstance(path, str) else None,
+            format_ok,
+        ))
+        if not format_ok or label in seen_labels or path_key in seen_paths:
             _add_problem(run.problems, f"instance root invalid: {shown}")
-            comparable = False
             continue
         seen_labels.add(label)
         seen_paths.add(path_key)
-        valid.append((label, path))
-    run.declared_roots = tuple(valid)
+    run.root_entries = tuple(entries)
     run.declared_labels = frozenset(labels)
-    run.roots_comparable = comparable
+    run.roots_known = True
 
 
 def _load_l1_report(run: _Run) -> None:
@@ -1584,43 +1604,90 @@ def _root_key(path: str) -> str:
 
 
 class _RootPlan:
-    """一側的實例根替換計畫：推導根（占位符 ``<ROOT>``）加上產生端宣告根（占位符 ``<ROOT:label>``）。
+    """一側的實例根替換計畫：推導根（占位符 ``<ROOT>``）、可信宣告根（``<ROOT:label>``）與不可信字面值。
 
-    - 沒有宣告根時，值與鍵都走原本逐根依序替換的程式碼路徑，行為與 N1a 之前完全相同（N1a-9）。
-    - 有宣告根時，值以「單次掃描、由長到短」替換（N1a-7）：占位符不會製造新的路徑段邊界，
-      較長的根先比對；根的前一字元與後一字元都在原字串上判斷。
-    - 推導根與宣告根是同一路徑時以宣告根為準（N1a-8）。
+    - 沒有宣告根也沒有不可信字面值時，值與鍵都走原本逐根依序替換的程式碼路徑，行為與 N1a 之前完全相同（N1a-9）。
+    - 否則值以「單次掃描、由長到短」替換（N1a-7、N1a-12 第 4 點）：占位符不會製造新的路徑段邊界，
+      每個位置取成立的最長字面值，根的前一字元與後一字元都在原字串上判斷，選定的區段不再重複計算。
+    - 不可信字面值（N1a-12 第 3 點）只參與掃描：命中時保留原字串、不替換，用來讓較長的不可信根蓋過較短的可信根；
+      ``mask`` 命中時改寫成 ``<U>`` 並截斷。
+    - 推導根與宣告根（可信或不可信）是同一路徑時以宣告根為準（N1a-8）。
     - 物件的鍵只替換推導根（N1a-6）；宣告根不替換鍵。
+    - Windows 磁碟機字母不分大小寫（N1a-12 第 4 點補充）；路徑其餘部分照字面比對。
+    - ``track`` 為真時，``value`` 回傳帶原始字串的 ``_Leaf``（N1a-12 第 5 點）。
     """
 
-    def __init__(self, derived: Sequence[str], declared: Sequence[tuple[str, str]], placeholder: str) -> None:
-        declared_keys = {_root_key(path) for _label, path in declared}
+    def __init__(
+        self,
+        derived: Sequence[str],
+        declared: Sequence[tuple[str, str]],
+        placeholder: str,
+        untrusted: Sequence[str] = (),
+        *,
+        track: bool = False,
+    ) -> None:
+        declared_keys = {_root_key(path) for _label, path in declared} | {_root_key(path) for path in untrusted}
         self._placeholder = placeholder
+        self._track = track
         self._derived = tuple(root for root in derived if root)
         self._key_roots = tuple(root for root in self._derived if _root_key(root) not in declared_keys)
-        self._declared = tuple(declared)
         self._pattern: re.Pattern[str] | None = None
-        self._table: dict[str, str] = {}
-        if self._declared:
+        # 值為 None 表示不可信字面值：命中時保留原字串（value）或截斷（mask）。
+        self._table: dict[str, str | None] = {}
+        if declared or untrusted:
             for root in self._key_roots:
                 self._add_variants(root, placeholder)
-            for label, path in self._declared:
-                self._add_variants(path, f"<ROOT:{label}>")
+            for label, path in declared:
+                self._add_variants(path, f"<ROOT:{label}>", fold_drive=True)
+            for path in untrusted:
+                self._add_variants(path, None, fold_drive=True)
             alternatives = sorted(self._table, key=lambda item: (-len(item), item))
             self._pattern = re.compile(
                 rf"(?<![{_ROOT_SEGMENT_CHARS}])(?:{'|'.join(re.escape(item) for item in alternatives)})(?=[/\\]|\Z)"
             )
 
-    def _add_variants(self, root: str, replacement: str) -> None:
-        for variant in (root, root.replace("/", "\\"), root.replace("\\", "/")):
+    def _add_variants(self, root: str, replacement: str | None, *, fold_drive: bool = False) -> None:
+        variants = {root, root.replace("/", "\\"), root.replace("\\", "/")}
+        if fold_drive and _WINDOWS_ROOT_RE.match(root):
+            variants |= {item[0].upper() + item[1:] for item in variants}
+            variants |= {item[0].lower() + item[1:] for item in variants}
+        for variant in sorted(variants):
             self._table.setdefault(variant, replacement)
 
-    def value(self, text: str) -> str:
+    def _substitute(self, text: str) -> str:
         if self._pattern is None:
             for root in self._derived:
                 text = _root_substitute(text, root, self._placeholder)
             return text
-        return self._pattern.sub(lambda match: self._table[match.group(0)], text)
+
+        def replace(match: re.Match[str]) -> str:
+            replacement = self._table[match.group(0)]
+            return match.group(0) if replacement is None else replacement
+
+        return self._pattern.sub(replace, text)
+
+    def value(self, text: str) -> str:
+        result = self._substitute(text)
+        return _Leaf(result, text) if self._track else result
+
+    def mask(self, text: str) -> tuple[str, bool]:
+        """N1a-12 第 5 點的遮罩（已知側）：可信根與推導根改寫成占位符，命中不可信字面值就截斷。
+
+        回傳 ``(截斷前的文字, 是否截斷)``；截斷時文字不含 ``<U>`` 標記本身，之後的字元全部捨棄。
+        """
+        if self._pattern is None:
+            return self._substitute(text), False
+        parts: list[str] = []
+        position = 0
+        for match in self._pattern.finditer(text):
+            parts.append(text[position:match.start()])
+            replacement = self._table[match.group(0)]
+            if replacement is None:
+                return "".join(parts), True
+            parts.append(replacement)
+            position = match.end()
+        parts.append(text[position:])
+        return "".join(parts), False
 
     def key(self, text: str) -> str:
         for root in self._key_roots:
@@ -1701,17 +1768,25 @@ def normalize_response(
         for item in roots
     ):
         raise _harness("normalize_response 的 roots 必須為 (label, path) 字串序列")
+    placeholder = rules.get("instance_root_placeholder", "<ROOT>")
+    return _normalize_with_plan(
+        obj, rules=rules,
+        plan=_RootPlan((instance_root,) if instance_root else (), [(item[0], item[1]) for item in roots], placeholder),
+    )
+
+
+def _normalize_with_plan(obj: Any, *, rules: Mapping[str, Any], plan: _RootPlan) -> Any:
+    """驗證規則後以指定的替換計畫正規化；``plan`` 為追蹤計畫時，字串葉帶原始字串（``_Leaf``）。"""
     try:
         _validate_rules(rules)
     except ValueError as exc:
         raise _harness(f"A/B 正規化規則無效：{exc}") from exc
     volatile = frozenset(_str_list(rules.get("volatile_keys"), "volatile_keys"))
-    placeholder = rules.get("instance_root_placeholder", "<ROOT>")
     normalized = _normalize_tree(
         obj,
         volatile=volatile,
         g1=bool(rules.get("g1_exception_message", False)),
-        plan=_RootPlan((instance_root,) if instance_root else (), [(item[0], item[1]) for item in roots], placeholder),
+        plan=plan,
         foreign_holders_key=rules[_B11_RULE_KEY]["key"],
     )
     for _, json_path in _g2_entries(rules):
@@ -1723,7 +1798,13 @@ def _logical_argv(
     argv: Sequence[str], *, roots: Sequence[str] = (), placeholder: str = "<ROOT>",
     declared: Sequence[tuple[str, str]] = (),
 ) -> tuple[str, ...]:
-    """依 root parser 邊界移除 CLI 路徑及實例路由選項，保留其餘 token。"""
+    """依 root parser 邊界移除 CLI 路徑及實例路由選項，保留其餘 token，並替換實例根。"""
+    plan = _RootPlan(roots, declared, placeholder)
+    return tuple(plan.value(token) for token in _logical_tokens(argv))
+
+
+def _logical_tokens(argv: Sequence[str]) -> list[str]:
+    """依 root parser 邊界移除 CLI 路徑及實例路由選項，回傳尚未替換的 token（N1a-12 的「原始葉」）。"""
     tokens = _argv_without_cli_path(argv)
     output: list[str] = []
     index = 0
@@ -1762,8 +1843,7 @@ def _logical_argv(
         # root parser 在第一個位置參數處進入子命令；後續 token 都由子命令解析。
         output.extend(tokens[index:])
         break
-    plan = _RootPlan(roots, declared, placeholder)
-    return tuple(plan.value(token) for token in output)
+    return output
 
 
 def _argv_without_cli_path(argv: Sequence[str]) -> list[str]:
@@ -1809,14 +1889,9 @@ def _has_logical_command(argv: Sequence[str]) -> bool:
 
 
 def _rules_for_calls(
-    rules: Mapping[str, Any], left: _Call, right: _Call,
-    roots_a: Sequence[str] = (), roots_b: Sequence[str] = (),
-    declared_a: Sequence[tuple[str, str]] = (), declared_b: Sequence[tuple[str, str]] = (),
+    rules: Mapping[str, Any], left_command: Sequence[str], right_command: Sequence[str],
 ) -> dict[str, Any]:
-    placeholder = rules.get("instance_root_placeholder", "<ROOT>")
-    left_command = _logical_argv(left.argv, roots=roots_a, placeholder=placeholder, declared=declared_a)
-    right_command = _logical_argv(right.argv, roots=roots_b, placeholder=placeholder, declared=declared_b)
-    if left_command != right_command:
+    if tuple(left_command) != tuple(right_command):
         return {**rules, "g2_set_paths": []}
     selected = [
         item for item in rules.get("g2_set_paths", [])
@@ -1892,105 +1967,180 @@ def _first_difference(left: Any, right: Any, path: str) -> str | None:
     return None if _canonical(left) == _canonical(right) else path
 
 
-_RootSlot = Callable[[str], bool]
+# ---------------------------------------------------------------------------
+# N1a-12：根證據不可信時，一筆差異何時仍算 verified（編排者裁決 2026-12-17）。
+#
+# 只用 roots 文件列出的字面值判斷「與根有關」，不用正規式猜路徑形狀（N1a-11）：
+# - 可信 label 集合 T、不可信字面值 U 見 ``_pair_side_roots``；
+# - 一處差異與根有關＝兩側原始葉字串的遮罩比較（``_mask_related``）；
+# - 其餘差異（獨立差異）維持原判；同一呼叫只要有一處獨立差異就只回報獨立差異，全部與根有關才回報一筆未核實差異。
+# ---------------------------------------------------------------------------
 
 
-def _root_slot_predicate(listed_paths: Sequence[str]) -> _RootSlot:
-    """回傳判斷「路徑 token 是否帶根槽」的函式：含根占位符，或在路徑段邊界上含該側 roots 文件列過的根路徑。"""
-    variants: set[str] = set()
-    for path in listed_paths:
-        stripped = path.rstrip("/\\")
-        if stripped:
-            variants.update({stripped, stripped.replace("/", "\\"), stripped.replace("\\", "/")})
-    pattern: re.Pattern[str] | None = None
-    if variants:
-        alternatives = "|".join(re.escape(item) for item in sorted(variants, key=lambda item: (-len(item), item)))
-        pattern = re.compile(rf"(?<![{_ROOT_SEGMENT_CHARS}])(?:{alternatives})(?=[/\\]|\Z)")
-
-    def has_slot(token: str) -> bool:
-        return "<ROOT" in token or (pattern is not None and pattern.search(token) is not None)
-
-    return has_slot
+def _is_absolute_root_path(path: str) -> bool:
+    """N1a-12 第 3 點：POSIX 以 ``/`` 開頭；Windows 為 ``X:\\`` 或 ``X:/`` 開頭。相對路徑與非路徑字串不算。"""
+    return path.startswith("/") or _WINDOWS_ROOT_RE.match(path) is not None
 
 
-def _root_text_only_difference(left: str, right: str, slots: tuple[_RootSlot, _RootSlot]) -> bool:
-    """兩個不同的字串是否只在「帶根槽的路徑 token」上不同（其餘文字、token 數與不帶根槽的 token 都相同）。"""
-    left_tokens = list(_PATH_TOKEN_RE.finditer(left))
-    right_tokens = list(_PATH_TOKEN_RE.finditer(right))
-    if len(left_tokens) != len(right_tokens):
+def _sole_valid_entries(run: _Run) -> dict[str, _RootEntry]:
+    """label 在該側文件恰好出現一次、通過 N1a-3／N1a-4、且 path 沒有與同側其他項目重複的項目（依 label）。"""
+    label_counts: dict[str, int] = {}
+    path_counts: dict[str, int] = {}
+    for entry in run.root_entries:
+        if entry.label is not None:
+            label_counts[entry.label] = label_counts.get(entry.label, 0) + 1
+        if entry.path is not None:
+            key = _root_key(entry.path)
+            path_counts[key] = path_counts.get(key, 0) + 1
+    return {
+        entry.label: entry
+        for entry in run.root_entries
+        if entry.ok and entry.label is not None and entry.path is not None
+        and label_counts[entry.label] == 1 and path_counts[_root_key(entry.path)] == 1
+    }
+
+
+def _pair_side_roots(run_a: _Run, run_b: _Run) -> tuple[_SideRoots, _SideRoots]:
+    """N1a-12 第 1～3 點：兩側的側狀態、可信 label 集合 T 與各側不可信字面值 U_s。
+
+    非 ``contract-blackbox``／``windows-native`` 的 run pair 不適用：兩側皆視為已知、T 與 U 皆空。
+    """
+    if run_a.runner not in _ROOTS_RUNNERS or run_b.runner not in _ROOTS_RUNNERS:
+        return _SideRoots(True), _SideRoots(True)
+    trusted_labels: frozenset[str] = frozenset()
+    if run_a.roots_known and run_b.roots_known:
+        trusted_labels = frozenset(_sole_valid_entries(run_a)) & frozenset(_sole_valid_entries(run_b))
+
+    def side(run: _Run) -> _SideRoots:
+        if not run.roots_known:
+            return _SideRoots(False)
+        trusted = tuple(
+            (entry.label, entry.path) for entry in run.root_entries
+            if entry.label in trusted_labels and entry.path is not None
+        )
+        untrusted = tuple(dict.fromkeys(
+            entry.path for entry in run.root_entries
+            if entry.label not in trusted_labels and entry.path and _is_absolute_root_path(entry.path)
+        ))
+        return _SideRoots(True, trusted, untrusted)
+
+    return side(run_a), side(run_b)
+
+
+def _roots_untrusted(side_a: _SideRoots, side_b: _SideRoots) -> bool:
+    """任一側未知，或任一側有不可信字面值；否則（U 為空）行為與可信路徑完全相同（N1a-12 第 8 點）。"""
+    return not (side_a.known and side_b.known) or bool(side_a.untrusted or side_b.untrusted)
+
+
+def _raw_leaf(leaf: str) -> str:
+    return leaf.raw if isinstance(leaf, _Leaf) else str(leaf)
+
+
+def _side_mask(side: _SideRoots, plan: _RootPlan, leaf: str) -> tuple[str, bool]:
+    """N1a-12 第 5 點的遮罩：已知側依 ``plan.mask``；未知側在第一個 ``/`` 或 ``\\`` 截斷。"""
+    raw = _raw_leaf(leaf)
+    if side.known:
+        return plan.mask(raw)
+    for index, char in enumerate(raw):
+        if char in "/\\":
+            return raw[:index], True
+    return raw, False
+
+
+def _mask_related(mask_a: tuple[str, bool], mask_b: tuple[str, bool]) -> bool:
+    """兩側遮罩後的葉字串是否「與根有關」（至少一側被截斷，且符合下列之一）：
+
+    - 兩側都截斷：截斷前的部分完全相同；
+    - 只有一側截斷，截斷前的部分為 p：另一側的遮罩字串以 p 開頭，且 p 之後緊接 ``<ROOT``、``/`` 或 ``\\``。
+    """
+    (text_a, cut_a), (text_b, cut_b) = mask_a, mask_b
+    if cut_a and cut_b:
+        return text_a == text_b
+    if not (cut_a or cut_b):
         return False
-    left_pos = right_pos = 0
-    for a, b in zip(left_tokens, right_tokens):
-        if left[left_pos:a.start()] != right[right_pos:b.start()]:
-            return False
-        if a.group(0) != b.group(0) and not (slots[0](a.group(0)) or slots[1](b.group(0))):
-            return False
-        left_pos, right_pos = a.end(), b.end()
-    return left[left_pos:] == right[right_pos:]
+    prefix, other = (text_a, text_b) if cut_a else (text_b, text_a)
+    return other.startswith(prefix) and other[len(prefix):].startswith(("<ROOT", "/", "\\"))
 
 
-def _argv_only_root_difference(
-    left: Sequence[str], right: Sequence[str], slots: tuple[_RootSlot, _RootSlot],
-) -> bool:
-    """argv 逐 token 版本：token 數相同，且不同的 token 都只在帶根槽的路徑 token 上不同。"""
+_LeafRelated = Callable[[str, str], bool]
+
+
+def _leaf_related(side_a: _SideRoots, plan_a: _RootPlan, side_b: _SideRoots, plan_b: _RootPlan) -> _LeafRelated:
+    def related(leaf_a: str, leaf_b: str) -> bool:
+        return _mask_related(_side_mask(side_a, plan_a, leaf_a), _side_mask(side_b, plan_b, leaf_b))
+
+    return related
+
+
+def _argv_root_related(left: Sequence[str], right: Sequence[str], related: _LeafRelated) -> bool:
+    """argv 逐 token（每個 token 是一個葉）：token 數相同，且每個不同的 token 都與根有關。"""
     return len(left) == len(right) and all(
-        a == b or _root_text_only_difference(a, b, slots) for a, b in zip(left, right)
+        related(a, b) for a, b in zip(left, right) if a != b
     )
 
 
-def _first_independent_difference(left: Any, right: Any, path: str, slots: tuple[_RootSlot, _RootSlot]) -> str | None:
-    """同 ``_first_difference``，但字串葉節點若只在帶根槽的路徑 token 上不同，視為由根路徑造成而略過。"""
+def _collect_differences(
+    left: Any, right: Any, path: str, found: list[tuple[str, tuple[str, str] | None]],
+) -> None:
+    """依 ``_first_difference`` 的走法列出全部差異。字串葉對字串葉回傳 ``(左, 右)``；其餘（結構差異、型別不同、
+    鍵集合不同、串列長度不同、非字串葉）回傳 ``None``，一律是獨立差異。"""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         for key in sorted(set(left) | set(right), key=str):
             child_path = f"{path}.{key}"
             if key not in left or key not in right:
-                return child_path
-            difference = _first_independent_difference(left[key], right[key], child_path, slots)
-            if difference is not None:
-                return difference
-        return None
+                found.append((child_path, None))
+                continue
+            _collect_differences(left[key], right[key], child_path, found)
+        return
     if isinstance(left, list) and isinstance(right, list):
         for index, (a_item, b_item) in enumerate(zip(left, right)):
-            difference = _first_independent_difference(a_item, b_item, f"{path}.{index}", slots)
-            if difference is not None:
-                return difference
-        return None if len(left) == len(right) else path
+            _collect_differences(a_item, b_item, f"{path}.{index}", found)
+        if len(left) != len(right):
+            found.append((path, None))
+        return
     if _canonical(left) == _canonical(right):
-        return None
-    if isinstance(left, str) and isinstance(right, str) and _root_text_only_difference(left, right, slots):
-        return None
-    return path
+        return
+    found.append((path, (left, right) if isinstance(left, str) and isinstance(right, str) else None))
 
 
-def _top_level_difference_rows(
-    left: Any, right: Any, path: str, *, slots: tuple[_RootSlot, _RootSlot] | None,
+def _field_difference_row(
+    left: Any, right: Any, path: str, related: _LeafRelated,
 ) -> list[tuple[str, bool]]:
-    """回傳 ``(差異路徑, 是否維持原判)``，每個頂層欄位一列。
+    """一個頂層欄位的差異列 ``(路徑, 是否只與根有關)``：有獨立差異就指向第一個獨立差異，否則指向第一個差異。"""
+    found: list[tuple[str, tuple[str, str] | None]] = []
+    _collect_differences(left, right, path, found)
+    if not found:
+        return []
+    for difference_path, pair in found:
+        if pair is None or not related(pair[0], pair[1]):
+            return [(difference_path, False)]
+    return [(found[0][0], True)]
 
-    ``slots`` 不為 ``None``（兩側實例根證據不可比）時，每個差異的頂層欄位逐葉判斷：只在帶根槽的路徑 token 上不同的葉節點
-    由根路徑造成，略過；仍有其他葉節點不同，表示欄位內有與根路徑無關的獨立差異，路徑改指向第一個獨立差異（不被排在前面的
-    路徑差異遮住）並維持原判；全部略過則路徑照原本，標為不維持原判（呼叫端改判未核實）。
-    """
-    if slots is None:
-        return [(item, True) for item in _top_level_differences(left, right, path)]
+
+def _guarded_value_rows(left: Any, right: Any, path: str, related: _LeafRelated) -> list[tuple[str, bool]]:
+    """根證據不可信時的值差異：每個頂層欄位一列（同可信路徑的粒度），標記該列是否只與根有關。"""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         rows: list[tuple[str, bool]] = []
         for key in sorted(set(left) | set(right), key=str):
             child_path = f"{path}.{key}"
             if key not in left or key not in right:
-                rows.append((child_path, True))
+                rows.append((child_path, False))
                 continue
-            rows.extend(_untrusted_difference_row(left[key], right[key], child_path, slots))
+            rows.extend(_field_difference_row(left[key], right[key], child_path, related))
         return rows
-    return _untrusted_difference_row(left, right, path, slots)
+    return _field_difference_row(left, right, path, related)
 
 
-def _untrusted_difference_row(left: Any, right: Any, path: str, slots: tuple[_RootSlot, _RootSlot]) -> list[tuple[str, bool]]:
-    raw = _first_difference(left, right, path)
-    if raw is None:
+def _settle_call_rows(rows: list[tuple[dict[str, Any], bool]]) -> list[dict[str, Any]]:
+    """N1a-12 第 7 點：同一呼叫的差異列。有獨立差異就只回報獨立差異；全部只與根有關才回報一筆未核實差異。"""
+    independent = [row for row, root_related in rows if not root_related]
+    if independent:
+        return independent
+    if not rows:
         return []
-    independent = _first_independent_difference(left, right, path, slots)
-    return [(independent, True)] if independent is not None else [(raw, False)]
+    first = rows[0][0]
+    first["verified"] = False
+    return [first]
 
 
 def _top_level_differences(left: Any, right: Any, path: str) -> list[str]:
@@ -2209,21 +2359,18 @@ def _compare_run_pair(
     *,
     rules: Mapping[str, Any],
     case_changes: Mapping[str, str],
-    roots_untrusted: bool = False,
 ) -> list[dict[str, Any]]:
     """逐呼叫比較一對 run。
 
-    ``roots_untrusted``（N1a）：兩側實例根證據不可比（label 集合不同或任一側宣告根不可信）時為真。此時兩側的
-    根占位符不對稱，argv 與值的差異若只在「帶根槽的路徑 token」上不同（根占位符，或該側 roots 文件列過的根路徑），
-    就是占位符不對稱造成的假差異，標為未核實；其餘差異（含與根無關的路徑型欄位）維持原判，不因根證據異常而被吸收，
-    也不會因此放行成 PASS：異常側的完整性必為假。
+    兩側 roots 文件都已知、label 集合相同、全部合法時（不可信字面值 U 為空），行為與 N1a 之前的可信路徑完全相同。
+    否則（N1a-12）兩側的根占位符不對稱或根證據缺失：``argv``／``value`` 的差異若與根有關（遮罩比較，見
+    ``_mask_related``）就標為未核實；其餘差異維持原判。同一呼叫只要有一處獨立差異就只回報獨立差異，
+    全部與根有關才回報一筆未核實差異。根證據異常的一側完整性必為假，所以不會因此放行成 PASS。
     """
     differences: list[dict[str, Any]] = []
     case_id = run_a.case_id
-    slots = (
-        (_root_slot_predicate(run_a.listed_root_paths), _root_slot_predicate(run_b.listed_root_paths))
-        if roots_untrusted else None
-    )
+    side_a, side_b = _pair_side_roots(run_a, run_b)
+    guarded = _roots_untrusted(side_a, side_b)
     if run_a.verdict != run_b.verdict:
         differences.append(_difference(
             run_a, run_b, case_id, "comparison.verdict", "verdict", case_changes,
@@ -2231,14 +2378,21 @@ def _compare_run_pair(
             run_b.verdict_ref or run_b.ref("comparison.json"),
         ))
     placeholder = rules.get("instance_root_placeholder", "<ROOT>")
-    left_logical: list[tuple[str, ...]] = []
-    right_logical: list[tuple[str, ...]] = []
-    for call in run_a.calls:
-        left_logical.append(_logical_argv(
-            call.argv, roots=run_a.instance_roots, placeholder=placeholder, declared=run_a.declared_roots))
-    for call in run_b.calls:
-        right_logical.append(_logical_argv(
-            call.argv, roots=run_b.instance_roots, placeholder=placeholder, declared=run_b.declared_roots))
+
+    def plans(run: _Run, side: _SideRoots) -> tuple[_RootPlan, _RootPlan]:
+        # argv 的每個 token 替換全部推導根；回應的字串值只替換第一個推導根（既有行為）。
+        argv_plan = _RootPlan(run.instance_roots, side.trusted, placeholder, side.untrusted, track=guarded)
+        value_plan = _RootPlan(
+            run.instance_roots[:1], side.trusted, placeholder, side.untrusted, track=guarded,
+        )
+        return argv_plan, value_plan
+
+    argv_plan_a, value_plan_a = plans(run_a, side_a)
+    argv_plan_b, value_plan_b = plans(run_b, side_b)
+    left_logical = [tuple(argv_plan_a.value(token) for token in _logical_tokens(call.argv)) for call in run_a.calls]
+    right_logical = [tuple(argv_plan_b.value(token) for token in _logical_tokens(call.argv)) for call in run_b.calls]
+    argv_related = _leaf_related(side_a, argv_plan_a, side_b, argv_plan_b)
+    value_related = _leaf_related(side_a, value_plan_a, side_b, value_plan_b)
 
     paired_count = min(len(run_a.calls), len(run_b.calls))
     for index in range(paired_count, max(len(run_a.calls), len(run_b.calls))):
@@ -2253,45 +2407,41 @@ def _compare_run_pair(
     for index in range(paired_count):
         call_a = run_a.calls[index]
         call_b = run_b.calls[index]
+        # (差異列, 是否只與根有關)；rc 與其他 kind 一律是獨立差異（N1a-12 第 6 點）。
+        rows: list[tuple[dict[str, Any], bool]] = []
         if left_logical[index] != right_logical[index]:
-            argv_difference = _difference(
-                run_a, run_b, case_id, f"call[{index}].argv", "argv", case_changes,
-                call_a.source_ref, call_b.source_ref,
-            )
-            if slots is not None and _argv_only_root_difference(left_logical[index], right_logical[index], slots):
-                argv_difference["verified"] = False
-            differences.append(argv_difference)
-        if call_a.rc != call_b.rc:
-            differences.append(_difference(
-                run_a, run_b, case_id, f"call[{index}].rc", "rc", case_changes,
-                call_a.source_ref, call_b.source_ref,
+            rows.append((
+                _difference(
+                    run_a, run_b, case_id, f"call[{index}].argv", "argv", case_changes,
+                    call_a.source_ref, call_b.source_ref,
+                ),
+                guarded and _argv_root_related(left_logical[index], right_logical[index], argv_related),
             ))
-        if not call_a.response_valid or not call_b.response_valid:
-            continue
-        call_rules = _rules_for_calls(
-            rules, call_a, call_b, run_a.instance_roots, run_b.instance_roots,
-            run_a.declared_roots, run_b.declared_roots,
-        )
-        left = normalize_response(
-            _call_response(call_a, rules), rules=call_rules,
-            instance_root=run_a.instance_roots[0] if run_a.instance_roots else "",
-            roots=run_a.declared_roots,
-        )
-        right = normalize_response(
-            _call_response(call_b, rules), rules=call_rules,
-            instance_root=run_b.instance_roots[0] if run_b.instance_roots else "",
-            roots=run_b.declared_roots,
-        )
-        for value_path, keeps_verdict in _top_level_difference_rows(
-            left, right, f"call[{index}]", slots=slots,
-        ):
-            value_difference = _difference(
-                run_a, run_b, case_id, value_path, "value", case_changes,
-                call_a.source_ref, call_b.source_ref,
-            )
-            if not keeps_verdict:
-                value_difference["verified"] = False
-            differences.append(value_difference)
+        if call_a.rc != call_b.rc:
+            rows.append((
+                _difference(
+                    run_a, run_b, case_id, f"call[{index}].rc", "rc", case_changes,
+                    call_a.source_ref, call_b.source_ref,
+                ),
+                False,
+            ))
+        if call_a.response_valid and call_b.response_valid:
+            call_rules = _rules_for_calls(rules, left_logical[index], right_logical[index])
+            left = _normalize_with_plan(_call_response(call_a, rules), rules=call_rules, plan=value_plan_a)
+            right = _normalize_with_plan(_call_response(call_b, rules), rules=call_rules, plan=value_plan_b)
+            if guarded:
+                value_rows = _guarded_value_rows(left, right, f"call[{index}]", value_related)
+            else:
+                value_rows = [(item, False) for item in _top_level_differences(left, right, f"call[{index}]")]
+            for value_path, root_related in value_rows:
+                rows.append((
+                    _difference(
+                        run_a, run_b, case_id, value_path, "value", case_changes,
+                        call_a.source_ref, call_b.source_ref,
+                    ),
+                    root_related,
+                ))
+        differences.extend(_settle_call_rows(rows))
     return differences
 
 
@@ -2383,15 +2533,9 @@ def diff_l15(
             if labels_differ:
                 for side in ("a", "b"):
                     _add_problem(problems[side], f"instance root labels differ: {case_id}")
-            # 任一側的實例根證據不可信或兩側 label 不同時，兩側的占位符不對稱：只由根路徑造成的差異（argv、value）
-            # 不得核實為產品 FAIL，改由完整性問題判 INFRA（N1a-4、N1a-5）；與根路徑無關的獨立差異維持原判。
-            pair_differences = _compare_run_pair(
-                run_a,
-                run_b,
-                rules=rules,
-                case_changes=case_changes,
-                roots_untrusted=labels_differ or not (run_a.roots_comparable and run_b.roots_comparable),
-            )
+            # 根證據不可信（任一側未知、兩側 label 不同或有不合法項目）時，只由根造成的差異（argv、value）
+            # 不得核實為產品 FAIL，改由完整性問題判 INFRA；獨立差異維持原判（N1a-12）。
+            pair_differences = _compare_run_pair(run_a, run_b, rules=rules, case_changes=case_changes)
             differences.extend(pair_differences)
 
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
