@@ -72,6 +72,9 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
 _EXCEPTION = "EXCEPTION"
 _ROOT_SEGMENT_CHARS = "A-Za-z0-9._-"
+# N1a-12 補充三：字串中的磁碟機路徑起點（``X:\``、``X:/``）。磁碟機字母須符合規則 4 的左邊界：位於字串開頭，
+# 或前一個字元不屬於路徑段字元；不符合時 ``X:`` 只是一般文字（例如 ``file:/`` 的 ``e:/``）。
+_DRIVE_PATH_START_RE = re.compile(rf"(?<![{_ROOT_SEGMENT_CHARS}])[A-Za-z]:[\\/]")
 _INSTANCE_ENDPOINT_FLAGS = frozenset({"--socket", "--endpoint", "--bench"})
 _ENDPOINT_PATH_FLAGS = frozenset({"--socket", "--endpoint"})
 _ROOT_VALUE_OPTIONS = frozenset({"--timeout", "--retries"})
@@ -2055,16 +2058,15 @@ def _raw_leaf(leaf: str) -> str:
 
 
 def _unknown_side_cut(raw: str) -> int | None:
-    """N1a-12 補充二第 2 點：未知側的截斷點＝第一個絕對路徑的起點；沒有絕對路徑時回 ``None``。
+    """N1a-12 補充二第 2 點、補充三：未知側的截斷點＝第一個絕對路徑的起點；沒有絕對路徑時回 ``None``。
 
     ``X:\\``、``X:/`` 之前截在磁碟機字母上（否則截在第一個分隔符會多留下 ``X:``，與已知側命中不可信根的截斷點對不齊）；
-    其餘截在第一個 ``/`` 或 ``\\``。磁碟機字母一定在它自己的分隔符之前，所以取兩者較小的位置即可。
-
-    照條文字面：磁碟機字母前面沒有邊界條件（裁決沒有寫）。``http://`` 的 ``p:/`` 因此也會被當成磁碟機；
-    這是否符合裁決原意列在回報的 SPEC-GAPS，待編排者裁決。
+    其餘截在第一個 ``/`` 或 ``\\``。補充三：磁碟機字母須符合規則 4 的左邊界（``_DRIVE_PATH_START_RE``），
+    不符合的 ``X:``（例如 ``file:/`` 的 ``e:/``）只是一般文字，改截在其後的第一個分隔符。
+    磁碟機字母一定在它自己的分隔符之前，所以取兩者較小的位置即可。
     """
     separator = next((index for index, char in enumerate(raw) if char in "/\\"), None)
-    drive = _WINDOWS_ROOT_RE.search(raw)
+    drive = _DRIVE_PATH_START_RE.search(raw)
     candidates = [index for index in (separator, drive.start() if drive else None) if index is not None]
     return min(candidates, default=None)
 
@@ -2082,7 +2084,11 @@ def _mask_related(mask_a: tuple[str, bool], mask_b: tuple[str, bool]) -> bool:
     """兩側遮罩後的葉字串是否「與根有關」（至少一側被截斷，且符合下列之一）：
 
     - 兩側都截斷：截斷前的部分完全相同；
-    - 只有一側截斷，截斷前的部分為 p：另一側的遮罩字串以 p 開頭，且 p 之後緊接 ``<ROOT``、``/`` 或 ``\\``。
+    - 只有一側截斷，截斷前的部分為 p：另一側的遮罩字串以 p 開頭，且 p 之後緊接 ``<ROOT``、``/``、``\\``，
+      或符合左邊界的 ``X:\\``／``X:/``（補充三，``_DRIVE_PATH_START_RE``）。
+
+    左邊界要看 p 的最後一個字元，所以比對用 ``match(other, len(prefix))``（lookbehind 看得到 ``pos`` 之前的字元），
+    不能先把字串切掉 p 再比對：切片後每個位置都變成字串開頭，左邊界就形同虛設。
     """
     (text_a, cut_a), (text_b, cut_b) = mask_a, mask_b
     if cut_a and cut_b:
@@ -2090,7 +2096,11 @@ def _mask_related(mask_a: tuple[str, bool], mask_b: tuple[str, bool]) -> bool:
     if not (cut_a or cut_b):
         return False
     prefix, other = (text_a, text_b) if cut_a else (text_b, text_a)
-    return other.startswith(prefix) and other[len(prefix):].startswith(("<ROOT", "/", "\\"))
+    if not other.startswith(prefix):
+        return False
+    if other.startswith(("<ROOT", "/", "\\"), len(prefix)):
+        return True
+    return _DRIVE_PATH_START_RE.match(other, len(prefix)) is not None
 
 
 _LeafRelated = Callable[[str, str], bool]
