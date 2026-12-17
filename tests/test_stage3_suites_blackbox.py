@@ -961,7 +961,22 @@ def test_adapter_reports_follow_t7b_observation_contract_blackbox(make_ctx):
         assert basetemp and Path(basetemp).is_absolute(), (side, call["argv"])
         run = fb.run_dir(report_dir, BB)
         assert _json(run / "source" / "instance-roots.json")["roots"] == [{"label": "basetemp", "path": basetemp}]
-        assert basetemp in (run / "source" / "cli-observations.ndjson").read_text(encoding="utf-8")
+        # 觀測檔是 NDJSON，stdout 又是一層 JSON；Windows 路徑的反斜線在原文中會被跳脫，
+        # 所以解析後再比對 argv token 與 stdout 內的字串值，不對原文做子字串比對。
+        observations = [
+            json.loads(line)
+            for line in (run / "source" / "cli-observations.ndjson").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        argv_tokens = [token for obs in observations for token in obs.get("argv", ())]
+        stdout_values = [
+            value
+            for obs in observations
+            if isinstance(obs.get("stdout"), str) and obs["stdout"].lstrip().startswith("{")
+            for value in json.loads(obs["stdout"]).values()
+        ]
+        assert f"--config={basetemp}/cfg.yaml" in argv_tokens, (side, argv_tokens)
+        assert f"{basetemp}/state.json" in stdout_values, (side, stdout_values)
         roots[side] = basetemp
     assert roots["A"] != roots["B"], "兩側 run 必須各自有暫存根，否則這個情境沒有意義"
     result = _diff(a_dir, b_dir, required)
