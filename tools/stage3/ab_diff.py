@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -71,10 +71,11 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
 _EXCEPTION = "EXCEPTION"
 _ROOT_SEGMENT_CHARS = "A-Za-z0-9._-"
-# N1a 第 2 輪：實例根證據異常時，判斷某個差異是否「只由根路徑造成」。把兩側字串裡的根占位符（含其後的路徑尾段）
-# 與絕對路徑（POSIX 至少兩段、Windows 磁碟機路徑）抹成同一個記號後再比對；抹除後仍不同的差異與根路徑無關。
-_ROOT_TEXT_ERASED = "<P>"
-_ROOT_TEXT_RE = re.compile(
+# N1a 第 2 輪：實例根證據異常（label 集合不同或任一側宣告根不可信）時，只有「由根路徑造成」的差異改判未核實。
+# 字串先切成「路徑 token」（根占位符連同其後的路徑尾段、POSIX 至少兩段的絕對路徑、Windows 磁碟機路徑）與其間的其餘文字；
+# 兩側的其餘文字與路徑 token 數必須完全相同，路徑 token 配對後只有「至少一側帶根槽」的才允許不同。
+# 根槽＝根占位符（``<ROOT``），或該側 roots 文件列過的根路徑（含被拒收的項目，在路徑段邊界上比對）。
+_PATH_TOKEN_RE = re.compile(
     r"<ROOT(?::[a-z][a-z0-9_-]{0,31})?>(?:[/\\][^\s\"'<>,;]*)?"
     r"|(?<![\w.~-])(?:[A-Za-z]:[\\/][^\s\"'<>,;]+|/[^\s\"'<>,;/]+/[^\s\"'<>,;]*)"
 )
@@ -137,6 +138,8 @@ class _Run:
     declared_roots: tuple[tuple[str, str], ...] = ()
     # 宣告根的 label 集合（含不合法項目的 label）；None＝roots 檔缺少、未通過雜湊核對或格式不符，無法比較。
     declared_labels: frozenset[str] | None = None
+    # roots 文件列出的全部 path 字串（含被拒收的項目）：只用來判斷「差異是否由根路徑造成」，不用於替換。
+    listed_root_paths: tuple[str, ...] = ()
     # False＝本 run 的 roots 證據不可信（缺少、竄改、格式或內容不合法）；與對側比較的差異一律不得核實。
     roots_comparable: bool = True
     identity_verified: bool = False
@@ -982,6 +985,11 @@ def _load_instance_roots(run: _Run) -> None:
     if document is None:
         return
     roots = document.get("roots")
+    if isinstance(roots, list):
+        run.listed_root_paths = tuple(
+            entry["path"] for entry in roots
+            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str) and entry["path"]
+        )
     if (
         set(document) != {"schema_version", "roots"}
         or document.get("schema_version") != _ROOTS_SCHEMA
@@ -1884,25 +1892,86 @@ def _first_difference(left: Any, right: Any, path: str) -> str | None:
     return None if _canonical(left) == _canonical(right) else path
 
 
-def _erase_root_text(value: Any) -> Any:
-    """把樹中所有字串值裡的根占位符與絕對路徑抹成同一個記號（物件的鍵不動）。"""
-    if isinstance(value, Mapping):
-        return {key: _erase_root_text(child) for key, child in value.items()}
-    if isinstance(value, list):
-        return [_erase_root_text(child) for child in value]
-    if isinstance(value, str):
-        return _ROOT_TEXT_RE.sub(_ROOT_TEXT_ERASED, value)
-    return value
+_RootSlot = Callable[[str], bool]
 
 
-def _top_level_difference_rows(left: Any, right: Any, path: str, *, roots_untrusted: bool) -> list[tuple[str, bool]]:
+def _root_slot_predicate(listed_paths: Sequence[str]) -> _RootSlot:
+    """回傳判斷「路徑 token 是否帶根槽」的函式：含根占位符，或在路徑段邊界上含該側 roots 文件列過的根路徑。"""
+    variants: set[str] = set()
+    for path in listed_paths:
+        stripped = path.rstrip("/\\")
+        if stripped:
+            variants.update({stripped, stripped.replace("/", "\\"), stripped.replace("\\", "/")})
+    pattern: re.Pattern[str] | None = None
+    if variants:
+        alternatives = "|".join(re.escape(item) for item in sorted(variants, key=lambda item: (-len(item), item)))
+        pattern = re.compile(rf"(?<![{_ROOT_SEGMENT_CHARS}])(?:{alternatives})(?=[/\\]|\Z)")
+
+    def has_slot(token: str) -> bool:
+        return "<ROOT" in token or (pattern is not None and pattern.search(token) is not None)
+
+    return has_slot
+
+
+def _root_text_only_difference(left: str, right: str, slots: tuple[_RootSlot, _RootSlot]) -> bool:
+    """兩個不同的字串是否只在「帶根槽的路徑 token」上不同（其餘文字、token 數與不帶根槽的 token 都相同）。"""
+    left_tokens = list(_PATH_TOKEN_RE.finditer(left))
+    right_tokens = list(_PATH_TOKEN_RE.finditer(right))
+    if len(left_tokens) != len(right_tokens):
+        return False
+    left_pos = right_pos = 0
+    for a, b in zip(left_tokens, right_tokens):
+        if left[left_pos:a.start()] != right[right_pos:b.start()]:
+            return False
+        if a.group(0) != b.group(0) and not (slots[0](a.group(0)) or slots[1](b.group(0))):
+            return False
+        left_pos, right_pos = a.end(), b.end()
+    return left[left_pos:] == right[right_pos:]
+
+
+def _argv_only_root_difference(
+    left: Sequence[str], right: Sequence[str], slots: tuple[_RootSlot, _RootSlot],
+) -> bool:
+    """argv 逐 token 版本：token 數相同，且不同的 token 都只在帶根槽的路徑 token 上不同。"""
+    return len(left) == len(right) and all(
+        a == b or _root_text_only_difference(a, b, slots) for a, b in zip(left, right)
+    )
+
+
+def _first_independent_difference(left: Any, right: Any, path: str, slots: tuple[_RootSlot, _RootSlot]) -> str | None:
+    """同 ``_first_difference``，但字串葉節點若只在帶根槽的路徑 token 上不同，視為由根路徑造成而略過。"""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        for key in sorted(set(left) | set(right), key=str):
+            child_path = f"{path}.{key}"
+            if key not in left or key not in right:
+                return child_path
+            difference = _first_independent_difference(left[key], right[key], child_path, slots)
+            if difference is not None:
+                return difference
+        return None
+    if isinstance(left, list) and isinstance(right, list):
+        for index, (a_item, b_item) in enumerate(zip(left, right)):
+            difference = _first_independent_difference(a_item, b_item, f"{path}.{index}", slots)
+            if difference is not None:
+                return difference
+        return None if len(left) == len(right) else path
+    if _canonical(left) == _canonical(right):
+        return None
+    if isinstance(left, str) and isinstance(right, str) and _root_text_only_difference(left, right, slots):
+        return None
+    return path
+
+
+def _top_level_difference_rows(
+    left: Any, right: Any, path: str, *, slots: tuple[_RootSlot, _RootSlot] | None,
+) -> list[tuple[str, bool]]:
     """回傳 ``(差異路徑, 是否維持原判)``，每個頂層欄位一列。
 
-    ``roots_untrusted`` 為真（兩側實例根證據不可比）時，每個差異的頂層欄位子樹先抹除根路徑文字再比對：
-    抹除後仍不同，表示欄位內有與根路徑無關的獨立差異，路徑改指向它（不被排在前面的路徑差異遮住）並維持原判；
-    抹除後相同，表示差異只由根路徑造成，路徑照原本，標為不維持原判（呼叫端改判未核實）。
+    ``slots`` 不為 ``None``（兩側實例根證據不可比）時，每個差異的頂層欄位逐葉判斷：只在帶根槽的路徑 token 上不同的葉節點
+    由根路徑造成，略過；仍有其他葉節點不同，表示欄位內有與根路徑無關的獨立差異，路徑改指向第一個獨立差異（不被排在前面的
+    路徑差異遮住）並維持原判；全部略過則路徑照原本，標為不維持原判（呼叫端改判未核實）。
     """
-    if not roots_untrusted:
+    if slots is None:
         return [(item, True) for item in _top_level_differences(left, right, path)]
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         rows: list[tuple[str, bool]] = []
@@ -1911,16 +1980,16 @@ def _top_level_difference_rows(left: Any, right: Any, path: str, *, roots_untrus
             if key not in left or key not in right:
                 rows.append((child_path, True))
                 continue
-            rows.extend(_untrusted_difference_row(left[key], right[key], child_path))
+            rows.extend(_untrusted_difference_row(left[key], right[key], child_path, slots))
         return rows
-    return _untrusted_difference_row(left, right, path)
+    return _untrusted_difference_row(left, right, path, slots)
 
 
-def _untrusted_difference_row(left: Any, right: Any, path: str) -> list[tuple[str, bool]]:
+def _untrusted_difference_row(left: Any, right: Any, path: str, slots: tuple[_RootSlot, _RootSlot]) -> list[tuple[str, bool]]:
     raw = _first_difference(left, right, path)
     if raw is None:
         return []
-    independent = _first_difference(_erase_root_text(left), _erase_root_text(right), path)
+    independent = _first_independent_difference(left, right, path, slots)
     return [(independent, True)] if independent is not None else [(raw, False)]
 
 
@@ -2145,11 +2214,16 @@ def _compare_run_pair(
     """逐呼叫比較一對 run。
 
     ``roots_untrusted``（N1a）：兩側實例根證據不可比（label 集合不同或任一側宣告根不可信）時為真。此時兩側的
-    根占位符不對稱，argv 與值的差異若「抹除根路徑文字後相同」就是占位符不對稱造成的假差異，標為未核實；
-    抹除後仍不同的獨立差異維持原判（不因根證據異常而被吸收，也不會因此放行成 PASS：異常側的完整性必為假）。
+    根占位符不對稱，argv 與值的差異若只在「帶根槽的路徑 token」上不同（根占位符，或該側 roots 文件列過的根路徑），
+    就是占位符不對稱造成的假差異，標為未核實；其餘差異（含與根無關的路徑型欄位）維持原判，不因根證據異常而被吸收，
+    也不會因此放行成 PASS：異常側的完整性必為假。
     """
     differences: list[dict[str, Any]] = []
     case_id = run_a.case_id
+    slots = (
+        (_root_slot_predicate(run_a.listed_root_paths), _root_slot_predicate(run_b.listed_root_paths))
+        if roots_untrusted else None
+    )
     if run_a.verdict != run_b.verdict:
         differences.append(_difference(
             run_a, run_b, case_id, "comparison.verdict", "verdict", case_changes,
@@ -2184,7 +2258,7 @@ def _compare_run_pair(
                 run_a, run_b, case_id, f"call[{index}].argv", "argv", case_changes,
                 call_a.source_ref, call_b.source_ref,
             )
-            if roots_untrusted and _erase_root_text(list(left_logical[index])) == _erase_root_text(list(right_logical[index])):
+            if slots is not None and _argv_only_root_difference(left_logical[index], right_logical[index], slots):
                 argv_difference["verified"] = False
             differences.append(argv_difference)
         if call_a.rc != call_b.rc:
@@ -2209,7 +2283,7 @@ def _compare_run_pair(
             roots=run_b.declared_roots,
         )
         for value_path, keeps_verdict in _top_level_difference_rows(
-            left, right, f"call[{index}]", roots_untrusted=roots_untrusted,
+            left, right, f"call[{index}]", slots=slots,
         ):
             value_difference = _difference(
                 run_a, run_b, case_id, value_path, "value", case_changes,
