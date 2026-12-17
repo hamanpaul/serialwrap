@@ -1973,7 +1973,7 @@ def _first_difference(left: Any, right: Any, path: str) -> str | None:
 # 只用 roots 文件列出的字面值判斷「與根有關」，不用正規式猜路徑形狀（N1a-11）：
 # - 可信 label 集合 T、不可信字面值 U 見 ``_pair_side_roots``；
 # - 一處差異與根有關＝兩側原始葉字串的遮罩比較（``_mask_related``）；
-# - 其餘差異（獨立差異）維持原判；同一呼叫只要有一處獨立差異就只回報獨立差異，全部與根有關才回報一筆未核實差異。
+# - 其餘差異（獨立差異）維持原判；同一呼叫只要有一處獨立差異就回報一筆 verified 差異，全部與根有關才回報一筆未核實差異。
 # ---------------------------------------------------------------------------
 
 
@@ -2131,11 +2131,17 @@ def _guarded_value_rows(left: Any, right: Any, path: str, related: _LeafRelated)
     return _field_difference_row(left, right, path, related)
 
 
-def _settle_call_rows(rows: list[tuple[dict[str, Any], bool]]) -> list[dict[str, Any]]:
-    """N1a-12 第 7 點：同一呼叫的差異列。有獨立差異就只回報獨立差異；全部只與根有關才回報一筆未核實差異。"""
-    independent = [row for row, root_related in rows if not root_related]
-    if independent:
-        return independent
+def _settle_call_rows(rows: list[tuple[dict[str, Any], bool]], guarded: bool) -> list[dict[str, Any]]:
+    """N1a-12 第 7 點：根證據不可信時，同一呼叫只回報一筆差異。
+
+    只要有一處獨立差異，就回報一筆 verified 差異（第一個獨立差異）；全部只與根有關，才回報一筆未核實差異。
+    根證據可信時（``guarded`` 為假）行為與 N1a 之前相同，逐列回報。
+    """
+    if not guarded:
+        return [row for row, _ in rows]
+    for row, root_related in rows:
+        if not root_related:
+            return [row]
     if not rows:
         return []
     first = rows[0][0]
@@ -2364,7 +2370,7 @@ def _compare_run_pair(
 
     兩側 roots 文件都已知、label 集合相同、全部合法時（不可信字面值 U 為空），行為與 N1a 之前的可信路徑完全相同。
     否則（N1a-12）兩側的根占位符不對稱或根證據缺失：``argv``／``value`` 的差異若與根有關（遮罩比較，見
-    ``_mask_related``）就標為未核實；其餘差異維持原判。同一呼叫只要有一處獨立差異就只回報獨立差異，
+    ``_mask_related``）就標為未核實；其餘差異維持原判。同一呼叫只要有一處獨立差異就回報一筆 verified 差異，
     全部與根有關才回報一筆未核實差異。根證據異常的一側完整性必為假，所以不會因此放行成 PASS。
     """
     differences: list[dict[str, Any]] = []
@@ -2441,7 +2447,7 @@ def _compare_run_pair(
                     ),
                     root_related,
                 ))
-        differences.extend(_settle_call_rows(rows))
+        differences.extend(_settle_call_rows(rows, guarded))
     return differences
 
 
