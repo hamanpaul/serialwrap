@@ -3861,3 +3861,87 @@ def test_n1a12_t33_empty_roots_behave_as_before(tmp_path: Path):
     # roots: []：沒有問題；推導根照舊替換成 <ROOT>；未宣告的暫存路徑差異照原判核實（N1a-11）。
     assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
     _n12_check(result, [True], _N12_FAIL, ["call[0].tmp"])
+
+
+# ---------------------------------------------------------------------------
+# N1a-12 補強（情況表以外，突變檢查找出的缺口）：規則 5 的遮罩比較與規則 1、3 的邊角。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value, verified, verdict",
+    [
+        pytest.param("READY /tmp/x-a/f", "READY /tmp/x-b/g", [False], _N1A_INFRA, id="same-text-before-root"),
+        pytest.param("READY /tmp/x-a/f", "DETACHED /tmp/x-b/f", [True], _N12_FAIL, id="different-text-before-root"),
+    ],
+)
+def test_n1a12_extra_both_sides_truncated_need_same_text_before_root(
+    tmp_path: Path, a_value, b_value, verified, verdict,
+):
+    # A 的 basetemp 因對側 `/tmp` 被拒收而不可信；兩側都命中不可信字面值而截斷：截斷前的部分必須完全相同。
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp")], a_value, b_value)
+    _n12_check(result, verified, verdict)
+
+
+def test_n1a12_extra_both_sides_truncated_option_name_difference_is_independent(tmp_path: Path):
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a")], [("basetemp", "/tmp")],
+        a_argv=["serialwrap", "session", "attach", "--config=/tmp/x-a/f"],
+        b_argv=["serialwrap", "session", "attach", "--out=/tmp/x-b/f"],
+        a_response={"ok": True}, b_response={"ok": True},
+    )
+    assert [row["kind"] for row in result["differences"]] == ["argv"]
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_extra_relative_invalid_root_is_not_an_untrusted_literal(tmp_path: Path):
+    # A 的 basetemp 是相對路徑（不合法）：不收進不可信集合，所以 `READY` 不會被當成根而截斷。
+    # B 的 `/tmp/x-b` 是不可信字面值（A 的 basetemp 不合法，B 的 basetemp 也不可信），單側截斷後 `READY` 不接 `<ROOT`／斜線。
+    result = _n12_run(tmp_path, [("basetemp", "READY")], [("basetemp", "/tmp/x-b")], "READY", "/tmp/x-b/f")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"schema_version": "stage3-instance-roots.v0", "roots": []}, id="schema-version"),
+        pytest.param({"schema_version": "stage3-instance-roots.v1", "roots": {}}, id="roots-not-list"),
+    ],
+)
+def test_n1a12_extra_invalid_document_schema_makes_the_side_unknown(tmp_path: Path, document: dict):
+    case_id = "n1a12-case"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("basetemp", "/tmp/x-a")], b_roots=[],
+        a_calls=[_call(["serialwrap", "session", "list"], {"ok": True, "v": "/dev/serial/by-id/usb-A"})],
+        b_calls=[_call(["serialwrap", "session", "list"], {"ok": True, "v": "/dev/serial/by-id/usb-B"})],
+    )
+    roots_file = fakes.source_path(b_dir, case_id, "contract-blackbox", 1, _N1A_ROOTS_REL)
+    raw = fakes._json_bytes(document)
+    roots_file.write_bytes(raw)
+    envelope_path = roots_file.parent.parent / "runner-observation.json"
+    envelope = fakes.read_json(envelope_path)
+    for row in envelope["source_files"]:
+        if row["path"] == _N1A_ROOTS_REL:
+            row["sha256"] = fakes._sha256(raw)
+    envelope_path.write_bytes(fakes._json_bytes(envelope))
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "b", f"invalid instance roots document: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    # B 未知：它含 `/` 的字串都可能是根，所以 by-id 路徑差異與根有關（若 B 被當成「已知、沒有根」就會核實成 FAIL）。
+    _n12_check(result, [False], _N1A_INFRA)
+
+
+def test_n1a12_extra_one_side_truncated_other_side_must_start_with_the_text_before_root(tmp_path: Path):
+    # A 在根之前有 `ab `，B 在根之前是 `xy `：另一側的遮罩字串必須「以 p 開頭」，只在同一偏移之後接 `<ROOT` 不算與根有關。
+    result = _n12_run(tmp_path, _N12_ROOTS_A, _N12_ROOTS_B, "ab /tmp/x-a-iso/f", "xy /tmp/x-b/f")
+    _n12_check(result, [True], _N12_FAIL)
+
+
+def test_n1a12_extra_duplicate_path_makes_both_labels_untrusted(tmp_path: Path):
+    # A 的兩個 label 共用同一個 path：兩項都不可信（連帶對側同 label 也不可信），值不被替換，兩側都命中不可信根而截斷。
+    result = _n12_run(
+        tmp_path, [("one", "/tmp/dup-a"), ("two", "/tmp/dup-a")], [("one", "/tmp/dup-b1"), ("two", "/tmp/dup-b2")],
+        "/tmp/dup-a/f", "/tmp/dup-b1/f",
+    )
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
