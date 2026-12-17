@@ -2905,6 +2905,18 @@ def test_n1a_duplicate_label_or_path_rejected(tmp_path: Path):
             [("one", "/tmp/dup-b1")],
             {"one"},
         ),
+        # 同一 Windows path 只差磁碟機字母大小寫：替換不分大小寫（N1a-12 第 4 點補充），重複判斷也必須一致
+        "same-windows-path-drive-case": (
+            [("one", r"C:\Temp\dup\a"), ("two", r"c:\Temp\dup\a")],
+            [("one", r"C:\Temp\dup\b1"), ("two", r"C:\Temp\dup\b2")],
+            {"one", "two"},
+        ),
+        # 同一 Windows path 只差分隔符
+        "same-windows-path-separator": (
+            [("one", r"C:\Temp\dup\a"), ("two", "C:/Temp/dup/a")],
+            [("one", r"C:\Temp\dup\b1"), ("two", r"C:\Temp\dup\b2")],
+            {"one", "two"},
+        ),
     }
     for name, (a_roots, b_roots, labels) in scenarios.items():
         case_id = f"n1a-duplicate-{name}"
@@ -2933,6 +2945,12 @@ def test_n1a_declared_wins_over_derived(tmp_path: Path):
         "p": "<ROOT:inst>/state.json",
     }
     assert normalize_response(response, rules=rules, instance_root=root) == {"p": "<ROOT>/state.json"}
+    # Windows：推導根與宣告根只差磁碟機字母大小寫時仍是同一路徑，兩種寫法都以宣告根的 label 為準。
+    win_derived, win_declared = "c:/Temp/inst", r"C:\Temp\inst"
+    assert normalize_response(
+        {"p": f"{win_derived}/state.json", "q": f"{win_declared}\\state.json"},
+        rules=rules, instance_root=win_derived, roots=[("inst", win_declared)],
+    ) == {"p": "<ROOT:inst>/state.json", "q": "<ROOT:inst>\\state.json"}
 
     def call(inst: str, placeholder: str, legacy: str) -> dict:
         return _call(

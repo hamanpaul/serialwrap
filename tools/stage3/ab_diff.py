@@ -1032,7 +1032,7 @@ def _load_instance_roots(run: _Run) -> None:
             labels.add(label)
         # 問題字串只放通過正規式的 label；否則用位置，避免把檔案內容原樣帶進報告。
         shown = label if label_ok else f"roots[{index}]"
-        path_key = path.replace("\\", "/") if isinstance(path, str) else None
+        path_key = _root_key(path) if isinstance(path, str) else None
         format_ok = (
             isinstance(entry, Mapping)
             and set(entry) == {"label", "path"}
@@ -1604,7 +1604,11 @@ def _root_substitute(value: str, root: str, placeholder: str) -> str:
 
 
 def _root_key(path: str) -> str:
-    return path.replace("\\", "/")
+    """判斷「同一路徑」用的鍵：分隔符統一為 ``/``，Windows 磁碟機字母不分大小寫（與替換一致，N1a-12 第 4 點補充）。"""
+    key = path.replace("\\", "/")
+    if _WINDOWS_ROOT_RE.match(key):
+        key = key[0].upper() + key[1:]
+    return key
 
 
 class _RootPlan:
