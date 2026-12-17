@@ -985,6 +985,21 @@ def test_adapter_reports_follow_t7b_observation_contract_blackbox(make_ctx):
     assert result["ok"] is True
 
 
+def test_fake_basetemp_fill_keeps_json_stdout_valid_for_windows_paths():
+    # 上一個測試的宣告根情境在 hosted Windows 跑：basetemp 是含反斜線的磁碟機路徑。
+    # 替身若把路徑原樣填進已序列化的 JSON stdout，stdout 就不是合法 JSON，觀測斷言與比較都會失真。
+    win = r"C:\Users\runneradmin\AppData\Local\Temp\sw3bt-ab12"
+    stdout = json.dumps({"ok": True, "state_path": "<<BASETEMP>>/state.json"})
+    with pytest.raises(ValueError):
+        json.loads(stdout.replace(fb.BASETEMP_TOKEN, win))   # 舊寫法：原文替換
+    assert json.loads(fb.fill_basetemp_stdout(stdout, win)) == {"ok": True, "state_path": f"{win}/state.json"}
+    posix = "/tmp/sw3bt-ab12"
+    assert fb.fill_basetemp_stdout(stdout, posix) == stdout.replace(fb.BASETEMP_TOKEN, posix)
+    assert fb.fill_basetemp_stdout(f"plain {fb.BASETEMP_TOKEN}/x", win) == f"plain {win}/x"
+    assert fb.fill_basetemp_stdout(stdout.replace(fb.BASETEMP_TOKEN, "/fixed"), win) == stdout.replace(
+        fb.BASETEMP_TOKEN, "/fixed")
+
+
 @pytest.mark.parametrize("rel", SOURCE_FILES)
 def test_adapter_reports_t7b_missing_source_file_breaks_integrity(make_ctx, rel):
     ctx = make_ctx(case_ids=(BB,))

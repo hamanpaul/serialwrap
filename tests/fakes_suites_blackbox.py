@@ -368,8 +368,23 @@ class BlackboxFake:
                 argv = [cli, *([] if socket is None else ["--socket", socket]), *call["args"]]
             rows.append({"call_index": index, "argv": [token.replace(BASETEMP_TOKEN, basetemp) for token in argv],
                          "rc": int(call.get("rc", 0)),
-                         "stdout": str(call.get("stdout", PASS_STDOUT)).replace(BASETEMP_TOKEN, basetemp)})
+                         "stdout": fill_basetemp_stdout(str(call.get("stdout", PASS_STDOUT)), basetemp)})
         return rows
+
+
+def fill_basetemp_stdout(stdout: str, basetemp: str) -> str:
+    """把 stdout 中的 ``<<BASETEMP>>`` 換成 basetemp。
+
+    stdout 是 JSON 時，佔位符只會出現在字串常值內，所以填入 JSON 跳脫後的路徑：Windows 路徑的反斜線若原樣填入，
+    stdout 會變成不合法的 JSON（``\\U`` 不是合法跳脫，``\\r`` 則會被解成歸位字元）。其餘 stdout 照原文替換。
+    """
+    if BASETEMP_TOKEN not in stdout:
+        return stdout
+    try:
+        json.loads(stdout)
+    except ValueError:
+        return stdout.replace(BASETEMP_TOKEN, basetemp)
+    return stdout.replace(BASETEMP_TOKEN, json.dumps(basetemp, ensure_ascii=False)[1:-1])
 
 
 def _write(path: Path, data: bytes) -> bytes:
@@ -492,6 +507,7 @@ __all__ = [
     "blackbox_case_ids",
     "blackbox_manifest",
     "combined_runner",
+    "fill_basetemp_stdout",
     "flag_value",
     "lock_case_ids",
     "pytest_nodeids",
