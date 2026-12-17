@@ -1354,3 +1354,28 @@ def test_blackbox_unsupported_platform_note_keeps_the_controlled_template(make_c
     ctx = make_ctx(case_ids=(BB,))
     result = _cb_direct(ctx, dataclasses.replace(ctx.m, platform="windows"), (BB,))
     assert result.notes == (f"unsupported contract-blackbox platform in 5B-2: windows ({BB})",)
+
+
+# ---------------------------------------------------------------- N2：A 配對包的身分環境變數（design-newwork §5.2 P-11、§7.4）
+
+
+PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
+
+
+def test_blackbox_pair_env_only_on_baseline_side(make_ctx):
+    """N2／P-11：只有 baseline 側的 pytest env 含 ``SW_STAGE3_DAEMON_PAIR_MANIFEST``（A 包 manifest 的絕對路徑）。
+
+    A、B 兩側的 label 都以 ``rust`` 開頭（plan 1634-1636），所以不能用 label 判斷是哪一側；依 manifest 角色判斷。"""
+    ctx = make_ctx(case_ids=(BB,))
+    a_inst, _ = _pass(ctx, "A")
+    b_inst, _ = _pass(ctx, "B")
+    labels = [str(inst.env["SERIALWRAP_AB_LABEL"]) for inst in (a_inst, b_inst)]
+    assert all(label.startswith("rust") for label in labels), labels
+    assert (ctx.side("A").role, ctx.side("B").role) == ("baseline", "candidate")
+    env_by_side = {str(call["side"]): call["env"] for call in ctx.runner.pytest_calls()}
+    assert set(env_by_side) == {"A", "B"}
+    value = env_by_side["A"].get(PAIR_MANIFEST_ENV)
+    assert value, "baseline 側（A）的 pytest env 必須帶 SW_STAGE3_DAEMON_PAIR_MANIFEST"
+    assert Path(value).is_absolute()
+    assert Path(value).resolve() == (ctx.side("A").bundle_dir / "release-manifest.json").resolve()
+    assert PAIR_MANIFEST_ENV not in env_by_side["B"], "candidate 側（B）不得帶這個環境變數（B 側不放寬，P-12）"
