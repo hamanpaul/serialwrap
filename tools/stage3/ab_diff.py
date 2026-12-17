@@ -71,6 +71,13 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
 _EXCEPTION = "EXCEPTION"
 _ROOT_SEGMENT_CHARS = "A-Za-z0-9._-"
+# N1a 第 2 輪：實例根證據異常時，判斷某個差異是否「只由根路徑造成」。把兩側字串裡的根占位符（含其後的路徑尾段）
+# 與絕對路徑（POSIX 至少兩段、Windows 磁碟機路徑）抹成同一個記號後再比對；抹除後仍不同的差異與根路徑無關。
+_ROOT_TEXT_ERASED = "<P>"
+_ROOT_TEXT_RE = re.compile(
+    r"<ROOT(?::[a-z][a-z0-9_-]{0,31})?>(?:[/\\][^\s\"'<>,;]*)?"
+    r"|(?<![\w.~-])(?:[A-Za-z]:[\\/][^\s\"'<>,;]+|/[^\s\"'<>,;/]+/[^\s\"'<>,;]*)"
+)
 _INSTANCE_ENDPOINT_FLAGS = frozenset({"--socket", "--endpoint", "--bench"})
 _ENDPOINT_PATH_FLAGS = frozenset({"--socket", "--endpoint"})
 _ROOT_VALUE_OPTIONS = frozenset({"--timeout", "--retries"})
@@ -1877,6 +1884,46 @@ def _first_difference(left: Any, right: Any, path: str) -> str | None:
     return None if _canonical(left) == _canonical(right) else path
 
 
+def _erase_root_text(value: Any) -> Any:
+    """把樹中所有字串值裡的根占位符與絕對路徑抹成同一個記號（物件的鍵不動）。"""
+    if isinstance(value, Mapping):
+        return {key: _erase_root_text(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_erase_root_text(child) for child in value]
+    if isinstance(value, str):
+        return _ROOT_TEXT_RE.sub(_ROOT_TEXT_ERASED, value)
+    return value
+
+
+def _top_level_difference_rows(left: Any, right: Any, path: str, *, roots_untrusted: bool) -> list[tuple[str, bool]]:
+    """回傳 ``(差異路徑, 是否維持原判)``，每個頂層欄位一列。
+
+    ``roots_untrusted`` 為真（兩側實例根證據不可比）時，每個差異的頂層欄位子樹先抹除根路徑文字再比對：
+    抹除後仍不同，表示欄位內有與根路徑無關的獨立差異，路徑改指向它（不被排在前面的路徑差異遮住）並維持原判；
+    抹除後相同，表示差異只由根路徑造成，路徑照原本，標為不維持原判（呼叫端改判未核實）。
+    """
+    if not roots_untrusted:
+        return [(item, True) for item in _top_level_differences(left, right, path)]
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        rows: list[tuple[str, bool]] = []
+        for key in sorted(set(left) | set(right), key=str):
+            child_path = f"{path}.{key}"
+            if key not in left or key not in right:
+                rows.append((child_path, True))
+                continue
+            rows.extend(_untrusted_difference_row(left[key], right[key], child_path))
+        return rows
+    return _untrusted_difference_row(left, right, path)
+
+
+def _untrusted_difference_row(left: Any, right: Any, path: str) -> list[tuple[str, bool]]:
+    raw = _first_difference(left, right, path)
+    if raw is None:
+        return []
+    independent = _first_difference(_erase_root_text(left), _erase_root_text(right), path)
+    return [(independent, True)] if independent is not None else [(raw, False)]
+
+
 def _top_level_differences(left: Any, right: Any, path: str) -> list[str]:
     """回傳各頂層欄位的第一個差異路徑，保留同一回應內彼此獨立的差異。"""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
@@ -2093,7 +2140,14 @@ def _compare_run_pair(
     *,
     rules: Mapping[str, Any],
     case_changes: Mapping[str, str],
+    roots_untrusted: bool = False,
 ) -> list[dict[str, Any]]:
+    """逐呼叫比較一對 run。
+
+    ``roots_untrusted``（N1a）：兩側實例根證據不可比（label 集合不同或任一側宣告根不可信）時為真。此時兩側的
+    根占位符不對稱，argv 與值的差異若「抹除根路徑文字後相同」就是占位符不對稱造成的假差異，標為未核實；
+    抹除後仍不同的獨立差異維持原判（不因根證據異常而被吸收，也不會因此放行成 PASS：異常側的完整性必為假）。
+    """
     differences: list[dict[str, Any]] = []
     case_id = run_a.case_id
     if run_a.verdict != run_b.verdict:
@@ -2126,10 +2180,13 @@ def _compare_run_pair(
         call_a = run_a.calls[index]
         call_b = run_b.calls[index]
         if left_logical[index] != right_logical[index]:
-            differences.append(_difference(
+            argv_difference = _difference(
                 run_a, run_b, case_id, f"call[{index}].argv", "argv", case_changes,
                 call_a.source_ref, call_b.source_ref,
-            ))
+            )
+            if roots_untrusted and _erase_root_text(list(left_logical[index])) == _erase_root_text(list(right_logical[index])):
+                argv_difference["verified"] = False
+            differences.append(argv_difference)
         if call_a.rc != call_b.rc:
             differences.append(_difference(
                 run_a, run_b, case_id, f"call[{index}].rc", "rc", case_changes,
@@ -2151,12 +2208,16 @@ def _compare_run_pair(
             instance_root=run_b.instance_roots[0] if run_b.instance_roots else "",
             roots=run_b.declared_roots,
         )
-        value_paths = _top_level_differences(left, right, f"call[{index}]")
-        for value_path in value_paths:
-            differences.append(_difference(
+        for value_path, keeps_verdict in _top_level_difference_rows(
+            left, right, f"call[{index}]", roots_untrusted=roots_untrusted,
+        ):
+            value_difference = _difference(
                 run_a, run_b, case_id, value_path, "value", case_changes,
                 call_a.source_ref, call_b.source_ref,
-            ))
+            )
+            if not keeps_verdict:
+                value_difference["verified"] = False
+            differences.append(value_difference)
     return differences
 
 
@@ -2238,12 +2299,6 @@ def diff_l15(
             if cli_match is False:
                 _add_problem(problems["b"], "artifact identity mismatch: artifacts.cli.sha256")
                 _add_problem(run_b.problems, "artifact identity mismatch: artifacts.cli.sha256")
-            pair_differences = _compare_run_pair(
-                run_a,
-                run_b,
-                rules=rules,
-                case_changes=case_changes,
-            )
             # N1a-5：兩側宣告根的 label 集合不同 → 證據不可比（harness 問題，不是產品差異），兩側都記。
             labels_differ = (
                 run_a.runner in _ROOTS_RUNNERS
@@ -2254,12 +2309,15 @@ def diff_l15(
             if labels_differ:
                 for side in ("a", "b"):
                     _add_problem(problems[side], f"instance root labels differ: {case_id}")
-            # 任一側的實例根證據不可信或兩側 label 不同時，兩側的占位符不對稱：依路徑替換得出的差異（argv、value）
-            # 不得核實為產品 FAIL，改由完整性問題判 INFRA（N1a-4、N1a-5）；與路徑替換無關的差異維持原判。
-            if labels_differ or not (run_a.roots_comparable and run_b.roots_comparable):
-                for difference in pair_differences:
-                    if difference["kind"] in {"argv", "value"}:
-                        difference["verified"] = False
+            # 任一側的實例根證據不可信或兩側 label 不同時，兩側的占位符不對稱：只由根路徑造成的差異（argv、value）
+            # 不得核實為產品 FAIL，改由完整性問題判 INFRA（N1a-4、N1a-5）；與根路徑無關的獨立差異維持原判。
+            pair_differences = _compare_run_pair(
+                run_a,
+                run_b,
+                rules=rules,
+                case_changes=case_changes,
+                roots_untrusted=labels_differ or not (run_a.roots_comparable and run_b.roots_comparable),
+            )
             differences.extend(pair_differences)
 
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
