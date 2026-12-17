@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping
 import pytest
 
 from bb_daemon import PyDaemon
-from bb_harness import ab_label, daemon_prefix, isolated_env, run_cli
+from bb_harness import ab_label, daemon_prefix, isolated_env, register_instance_root, run_cli
 from extholder import ExternalHolder, ExternalHolderOpenError
 from fakeflasher import FakeFlasher
 from fakemcu import FakeMcu
@@ -211,6 +211,7 @@ class SwEnv:
             self.socket = self.run_dir / "serialwrapd.endpoint-unused"
         else:
             self._sock_root = Path(tempfile.mkdtemp(prefix="swp8-"))
+            register_instance_root(self._sock_root, "p8")   # Stage 3 N1a：未設 SW_STAGE3_INSTANCE_ROOTS 時不動作
             self.socket = self._sock_root / "d.sock"
             self.endpoint = str(self.socket)
         self._daemon: PyDaemon | None = None

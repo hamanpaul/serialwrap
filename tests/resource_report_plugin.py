@@ -8,6 +8,9 @@
   `stage3_context: {sha256, context}`；不合法 → 結束碼 2、不執行案例、不寫報告（舊報告已先刪除）。
   設了 `SW_STAGE3_CLI_LOG` 而檔案已存在 → 結束碼 2（重來不接續）；sessionfinish flush CLI 觀測寫入端，
   零呼叫時建立 0 位元組檔。未設這兩個 env 時行為不變。
+- Stage 3 N1a：設了 `SW_STAGE3_INSTANCE_ROOTS=<path>` 時，sessionfinish 把 `--basetemp`（label `basetemp`）與
+  黑箱 helper 經 `bb_harness.register_instance_root` 登記的暫存根（label `<種類>-<序號>`）寫成
+  `stage3-instance-roots.v1`；寫入失敗使結束碼非 0。未設時完全不動作。
 
 只 import stdlib、`tests/resource_report.py` 與 `realhw/deployed_content.py`（皆以路徑載入），
 不得 import `sw_core` 或 root conftest。可由 root conftest 或任何 conftest（如 P3 黑箱）以
@@ -36,6 +39,10 @@ CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
 # tests/contract_blackbox/cli_observations.py 以此固定名稱登記寫入端（bb_harness 載入）；plugin 不主動 import 它。
 CLI_OBSERVATIONS_MODULE = "sw_stage3_cli_observations"
+ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+# tests/contract_blackbox/instance_roots.py 以此固定名稱登記登記表（bb_harness 載入）；plugin 不主動 import 它。
+INSTANCE_ROOTS_MODULE = "sw_stage3_instance_roots"
+INSTANCE_ROOTS_SCHEMA = "stage3-instance-roots.v1"
 FORMAT = "l1-results.v1"
 SCHEMA_VERSION = 2
 
@@ -257,6 +264,46 @@ def _finish_cli_observations(session: pytest.Session) -> None:
             session.exitstatus = 1
 
 
+def _finish_instance_roots(session: pytest.Session) -> None:
+    """寫出 ``SW_STAGE3_INSTANCE_ROOTS`` 指向的 roots 檔（N1a-10）；未設 env 時完全不動作。
+
+    順序：``basetemp``（若有 ``--basetemp``）在前，其後是登記順序；已出現的路徑不重複列出（N1a-3 不允許重複 path）。
+    不呼叫 ``getbasetemp()``：指定 ``--basetemp`` 時它的第一次呼叫會先刪除再重建該目錄。
+    """
+    target = os.environ.get(ROOTS_ENV)
+    if not target:
+        return
+    failure: str | None = None
+    try:
+        roots: list[tuple[str, str]] = []
+        given = session.config.option.basetemp
+        if given:
+            roots.append(("basetemp", str((session.config.invocation_params.dir / str(given)).resolve())))
+        module = sys.modules.get(INSTANCE_ROOTS_MODULE)
+        if module is not None:
+            roots.extend(module.registered())
+        seen: set[str] = set()
+        rows: list[dict[str, str]] = []
+        for label, path in roots:
+            key = os.path.normcase(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"label": label, "path": path})
+        text = json.dumps({"schema_version": INSTANCE_ROOTS_SCHEMA, "roots": rows},
+                          ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        out = pathlib.Path(target)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+    except Exception as exc:
+        failure = type(exc).__name__
+    if failure is not None:
+        print(f"Stage 3 instance roots file incomplete ({failure})", file=sys.stderr)
+        if session.exitstatus == 0:
+            session.exitstatus = 1
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     _reset()
     path = os.environ.get(REPORT_ENV)
@@ -401,6 +448,7 @@ def _write_report(path: str, report: dict[str, Any]) -> None:
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     _finish_cli_observations(session)
+    _finish_instance_roots(session)
     summary = rr.summarize(
         _gate_records(),
         ignored=list(_state["not_collected"]),
