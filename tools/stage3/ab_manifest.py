@@ -735,6 +735,10 @@ def load_manifest(
             raise _invalid("Stage 2+ CLI implementation must match")
         if _component(sides[0].manifest_doc, "cli").get("sha256") != _component(sides[1].manifest_doc, "cli").get("sha256"):
             raise _invalid("Stage 2+ CLI sha256 must match")
+        # N2 縱深防禦（design §5.5）：A 側（Python daemon 的配對包）不得是退役形狀，也不得自稱 stage 3；
+        # 退役標記與 stage 3 只屬候選 B。
+        if sides[0].manifest_doc.get("stage") == "3" or "retirement" in sides[0].manifest_doc:
+            raise _invalid("A side must not carry the Stage 3 retirement shape")
     if stage == "3":
         candidate = sides[1].manifest_doc
         if candidate.get("stage") != "3" or candidate.get("retirement") != {"python_daemon": "removed"}:
