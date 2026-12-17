@@ -63,6 +63,10 @@ _ROOTS_SCHEMA = "stage3-instance-roots.v1"
 _ROOTS_RUNNERS = frozenset({"contract-blackbox", "windows-native"})
 _ROOT_LABEL_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _WINDOWS_ROOT_RE = re.compile(r"[A-Za-z]:[\\/]")
+# N1a-12 補充二第 2 點：未知側的截斷點是「第一個絕對路徑的起點」。Windows 路徑（``X:\``、``X:/``）截在磁碟機字母上；
+# 左邊界與出現（N1a-12 第 4 點）相同：前一字元不在路徑段字元集，才不會把 ``http://`` 的 ``p:/`` 當成磁碟機。
+_DRIVE_PATH_START_RE = re.compile(r"(?<![A-Za-z0-9._-])[A-Za-z]:[\\/]")
+_DRIVE_ONLY_RE = re.compile(r"[A-Za-z]:")
 # N1a-4：這些路徑一律拒收（太寬，替換會吃掉無關路徑）。
 _ROOT_FORBIDDEN = frozenset({"/", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/run", "/var"})
 _VALID_VERDICTS = frozenset({"PASS", "FAIL"})
@@ -1890,14 +1894,19 @@ def _has_logical_command(argv: Sequence[str]) -> bool:
 
 def _rules_for_calls(
     rules: Mapping[str, Any], left_command: Sequence[str], right_command: Sequence[str],
+    *, root_related: bool = False,
 ) -> dict[str, Any]:
-    if tuple(left_command) != tuple(right_command):
+    """兩側 argv 相等時才套用 G2。``root_related`` 為真（兩側 argv 只有與根有關的差異，N1a-12 補充二第 4 點）視為相等；
+    該 argv 差異本身仍是一筆與根有關的差異（由呼叫端記錄），這裡只決定 G2 是否照常套用。
+    """
+    if tuple(left_command) != tuple(right_command) and not root_related:
         return {**rules, "g2_set_paths": []}
     selected = [
         item for item in rules.get("g2_set_paths", [])
         if isinstance(item, Mapping)
         and isinstance(item.get("command"), list)
         and tuple(left_command[:len(item["command"])]) == tuple(item["command"])
+        and tuple(right_command[:len(item["command"])]) == tuple(item["command"])
     ]
     return {**rules, "g2_set_paths": selected}
 
@@ -1982,6 +1991,18 @@ def _is_absolute_root_path(path: str) -> bool:
     return path.startswith("/") or _WINDOWS_ROOT_RE.match(path) is not None
 
 
+def _untrusted_literal(path: str) -> str:
+    """N1a-12 補充二第 3 點：建立 U 時，字面值先去掉結尾的 ``/`` 與 ``\\``。
+
+    不合法的根（例如帶尾端分隔符）仍以去掉分隔符的形式出現在值裡，不去掉的話右邊界（後一字元須為分隔符或字串結尾）不成立。
+    去掉後成為空字串或只剩 ``X:`` 時保留原值（``/``、``C:\\`` 本身不能變成空字串或磁碟機字母）。
+    """
+    stripped = path.rstrip("/\\")
+    if not stripped or _DRIVE_ONLY_RE.fullmatch(stripped):
+        return path
+    return stripped
+
+
 def _sole_valid_entries(run: _Run) -> dict[str, _RootEntry]:
     """label 在該側文件恰好出現一次、通過 N1a-3／N1a-4、且 path 沒有與同側其他項目重複的項目（依 label）。"""
     label_counts: dict[str, int] = {}
@@ -2019,7 +2040,7 @@ def _pair_side_roots(run_a: _Run, run_b: _Run) -> tuple[_SideRoots, _SideRoots]:
             if entry.label in trusted_labels and entry.path is not None
         )
         untrusted = tuple(dict.fromkeys(
-            entry.path for entry in run.root_entries
+            _untrusted_literal(entry.path) for entry in run.root_entries
             if entry.label not in trusted_labels and entry.path and _is_absolute_root_path(entry.path)
         ))
         return _SideRoots(True, trusted, untrusted)
@@ -2036,15 +2057,25 @@ def _raw_leaf(leaf: str) -> str:
     return leaf.raw if isinstance(leaf, _Leaf) else str(leaf)
 
 
+def _unknown_side_cut(raw: str) -> int | None:
+    """N1a-12 補充二第 2 點：未知側的截斷點＝第一個絕對路徑的起點；沒有絕對路徑時回 ``None``。
+
+    ``X:\\``、``X:/`` 之前截在磁碟機字母上（否則截在第一個分隔符會多留下 ``X:``，與已知側命中不可信根的截斷點對不齊）；
+    其餘截在第一個 ``/`` 或 ``\\``。磁碟機字母一定在它自己的分隔符之前，所以取兩者較小的位置即可。
+    """
+    separator = next((index for index, char in enumerate(raw) if char in "/\\"), None)
+    drive = _DRIVE_PATH_START_RE.search(raw)
+    candidates = [index for index in (separator, drive.start() if drive else None) if index is not None]
+    return min(candidates, default=None)
+
+
 def _side_mask(side: _SideRoots, plan: _RootPlan, leaf: str) -> tuple[str, bool]:
-    """N1a-12 第 5 點的遮罩：已知側依 ``plan.mask``；未知側在第一個 ``/`` 或 ``\\`` 截斷。"""
+    """N1a-12 第 5 點的遮罩：已知側依 ``plan.mask``；未知側在第一個絕對路徑的起點截斷（補充二第 2 點）。"""
     raw = _raw_leaf(leaf)
     if side.known:
         return plan.mask(raw)
-    for index, char in enumerate(raw):
-        if char in "/\\":
-            return raw[:index], True
-    return raw, False
+    cut = _unknown_side_cut(raw)
+    return (raw, False) if cut is None else (raw[:cut], True)
 
 
 def _mask_related(mask_a: tuple[str, bool], mask_b: tuple[str, bool]) -> bool:
@@ -2415,13 +2446,15 @@ def _compare_run_pair(
         call_b = run_b.calls[index]
         # (差異列, 是否只與根有關)；rc 與其他 kind 一律是獨立差異（N1a-12 第 6 點）。
         rows: list[tuple[dict[str, Any], bool]] = []
+        argv_root_related = False
         if left_logical[index] != right_logical[index]:
+            argv_root_related = guarded and _argv_root_related(left_logical[index], right_logical[index], argv_related)
             rows.append((
                 _difference(
                     run_a, run_b, case_id, f"call[{index}].argv", "argv", case_changes,
                     call_a.source_ref, call_b.source_ref,
                 ),
-                guarded and _argv_root_related(left_logical[index], right_logical[index], argv_related),
+                argv_root_related,
             ))
         if call_a.rc != call_b.rc:
             rows.append((
@@ -2432,7 +2465,9 @@ def _compare_run_pair(
                 False,
             ))
         if call_a.response_valid and call_b.response_valid:
-            call_rules = _rules_for_calls(rules, left_logical[index], right_logical[index])
+            call_rules = _rules_for_calls(
+                rules, left_logical[index], right_logical[index], root_related=argv_root_related,
+            )
             left = _normalize_with_plan(_call_response(call_a, rules), rules=call_rules, plan=value_plan_a)
             right = _normalize_with_plan(_call_response(call_b, rules), rules=call_rules, plan=value_plan_b)
             if guarded:

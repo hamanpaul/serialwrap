@@ -4066,3 +4066,32 @@ def test_n1a12_t38_root_related_argv_difference_counts_as_equal_for_g2(tmp_path:
     )
     assert [row["kind"] for row in result["differences"]] == ["argv"], result["differences"]
     _n12_check(result, [False], _N1A_INFRA, ["call[0].argv"])
+
+
+# ---------------------------------------------------------------------------
+# N1a-12 補充二的表外補強：第 3 點的例外（去掉結尾分隔符後成為空字串或只剩 ``X:`` 時保留原值）。
+# 表列 T37 只涵蓋一般情形；這兩個子案守住例外，改成「一律去掉」會讓 ``/`` 變成空字串、``C:\`` 變成 ``C:``。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "a_roots, b_roots, a_value, b_value, runner",
+    [
+        pytest.param(
+            [("basetemp", "/tmp/x-a"), ("wide", "/")], [("basetemp", "/tmp/x-b")],
+            "READY /x", "READY /y", "contract-blackbox", id="posix-root-slash-keeps-original",
+        ),
+        pytest.param(
+            [("basetemp", "C:\\w\\a"), ("wide", "C:\\")], [("basetemp", "C:\\w\\b")],
+            "C:\\x\\a", "C:\\w\\b\\log", "windows-native", id="drive-root-keeps-original",
+        ),
+    ],
+)
+def test_n1a12_extra_untrusted_literal_keeps_original_when_stripping_would_leave_nothing(
+    tmp_path: Path, a_roots, b_roots, a_value, b_value, runner,
+):
+    # ``/``、``C:\`` 只在後面緊接分隔符或字串結尾時才算出現；值裡沒有這種出現，所以 A 不截斷，與 B 的可信根占位符對不上就是獨立差異。
+    # 若改成「一律去掉結尾分隔符」，``C:`` 會在 ``C:\x\a`` 命中而截斷，被誤判成與根有關（posix 子案同理）。
+    result = _n12_run(tmp_path, a_roots, b_roots, a_value, b_value, runner=runner)
+    assert _has_problem(result, "a", "instance root invalid: wide"), result["integrity_problems"]
+    _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
