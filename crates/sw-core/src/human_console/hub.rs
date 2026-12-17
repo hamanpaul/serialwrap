@@ -50,6 +50,8 @@ pub enum HubCmd {
         client_lifetime: u64,
         label: String,
         pair: PtyPair,
+        /// close-all 世代快照（送出端以 `close_generation()` 取值）；早於 close-all 排入的收養不得越過它。
+        close_generation: u64,
     },
     /// TcpTelnet：bridge 起來時。
     StartListener,
@@ -110,6 +112,9 @@ pub struct HubStatus {
     /// 測試用：累計送入 hub queue 的 com0com 開埠命令。
     #[cfg(feature = "test-fakes")]
     pub open_com0com_enqueued: AtomicU64,
+    /// 測試用：目前「收養前已關閉」標記數（issue 354）。
+    #[cfg(feature = "test-fakes")]
+    pub closed_markers: std::sync::atomic::AtomicUsize,
     /// 測試用：已成功送入 session data lane 的 TCP／console human input bytes。
     #[cfg(feature = "test-fakes")]
     pub console_input_bytes_enqueued: AtomicU64,
@@ -163,6 +168,8 @@ impl HubStatus {
             loops: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             open_com0com_enqueued: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            closed_markers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-fakes")]
             console_input_bytes_enqueued: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
@@ -366,6 +373,7 @@ pub fn spawn_hub_with(
         input_epoch: Arc::clone(&input_epoch),
         clients: BTreeMap::new(),
         by_cid: HashMap::new(),
+        closed_before_adopt: VecDeque::new(),
         active_serial_consoles: HashMap::new(),
         listener: None,
         parked_listener: None,
@@ -429,6 +437,10 @@ struct Hub {
     input_epoch: Arc<AtomicU64>,
     clients: BTreeMap<MuxId, HubClient>,
     by_cid: HashMap<String, MuxId>,
+    /// 「收養前已關閉」標記（issue 354）：critical close 的 client id 不在 `by_cid`（PTY 尚未收養）時記入，
+    /// 之後同 id 的 `AdoptPty` 命中即丟棄並移除。容量固定為 `CONSOLE_HUB_CTRL_QUEUE`：在途的 `AdoptPty`
+    /// 不會超過控制佇列容量，故最舊標記對應的收養必已處理完；滿時淘汰最舊一筆。
+    closed_before_adopt: VecDeque<String>,
     /// 實際已加入 mux 的 com0com console；close_all/remove_client 時同步移除。
     active_serial_consoles: HashMap<MuxId, String>,
     listener: Option<MuxId>,
@@ -576,8 +588,17 @@ impl Hub {
         for cid in taken.close {
             if let Some(id) = self.by_cid.get(&cid).copied() {
                 self.remove_client(id, false);
+            } else {
+                if self.closed_before_adopt.len() >= CONSOLE_HUB_CTRL_QUEUE {
+                    self.closed_before_adopt.pop_front();
+                }
+                self.closed_before_adopt.push_back(cid);
             }
         }
+        #[cfg(feature = "test-fakes")]
+        self.status
+            .closed_markers
+            .store(self.closed_before_adopt.len(), Ordering::Release);
         false
     }
 
@@ -651,7 +672,28 @@ impl Hub {
                 client_lifetime,
                 label: _,
                 pair,
+                close_generation,
             } => {
+                // 先套用已到達的 critical（close／close-all），再核對世代與標記；丟棄＝drop 整個 PtyPair，靜默。
+                if self.process_critical() {
+                    return;
+                }
+                let requested_generation = self
+                    .critical
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_generation;
+                if close_generation != self.close_gen || close_generation != requested_generation {
+                    return;
+                }
+                if let Some(pos) = self.closed_before_adopt.iter().position(|c| c == &client_id) {
+                    self.closed_before_adopt.remove(pos);
+                    #[cfg(feature = "test-fakes")]
+                    self.status
+                        .closed_markers
+                        .store(self.closed_before_adopt.len(), Ordering::Release);
+                    return;
+                }
                 let id = self.alloc_id();
                 let PtyPair {
                     master,

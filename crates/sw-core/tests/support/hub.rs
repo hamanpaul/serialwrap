@@ -146,6 +146,7 @@ impl HubHarness {
                 client_lifetime: n,
                 label: cid,
                 pair,
+                close_generation: self.hub.close_generation(),
             })
             .unwrap_or_else(|_| panic!("AdoptPty 送出失敗"));
         self.hub.waker.wake();

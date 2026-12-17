@@ -32,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.stage3 import release_check
+from tools.stage3 import ab_pair_tree, release_check
 from tools.stage3.safe_text import exception_label, name_label, token_label
 from . import SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, release_match_paths
 from .l15_functest import _clock_value, _elapsed_value, _remaining_timeout
@@ -55,6 +55,8 @@ CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
 ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+# N2／P-11：A 配對包的 daemon 身分規則只在 baseline 側生效；env 指向 A 包的 release-manifest.json 絕對路徑。
+PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
 # U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed；內容偏離由 T3
 # ``verify_frozen`` 逐項重驗（只驗已宣告項）。清單＝選定案 pytest session 內 import、依路徑載入或以子行程
 # 執行的 repo 內測試工具碼，含 fixture 以子行程執行的 shell 腳本及其遞移呼叫的 repo 內工具（編排者裁定，不豁免；
@@ -395,6 +397,32 @@ def _cli_observations(case_id: str, path: Path) -> list[dict[str, Any]]:
     return observations
 
 
+def _is_pair_side(side: Any) -> bool:
+    """baseline 側的 release manifest（載入時已凍結）宣告為 A 配對包（``stage == "ab-pair"``）時才做 P-15 清點。"""
+    document = getattr(side, "manifest_doc", None)
+    return (getattr(side, "role", None) == "baseline" and isinstance(document, Mapping)
+            and (document.get("stage") == ab_pair_tree.STAGE or "ab_pair" in document))
+
+
+def _pair_problem(side: Any, when: str) -> str | None:
+    """A 配對包的 V-1～V-6 與標準函式庫樹雜湊重算（P-15）；通過回傳 ``None``，否則回傳只含受控字串的 note。
+
+    錨點取自 A/B manifest 凍結的 ``side.release_manifest.sha256``（builder stdout 的 ``manifest_sha256``）；
+    manifest 的雜湊由 ``verify_pair_bundle`` 以當下從磁碟讀到的位元組重算，不沿用載入時的值。
+    """
+    try:
+        bundle = Path(side.bundle_dir)
+        verdict = ab_pair_tree.verify_pair_bundle(bundle, anchor_sha256=side.release_manifest.sha256)
+        if not verdict.ok:
+            return f"A pair bundle inventory failed {when} the cases at {token_label(str(verdict.step))}"
+        stdlib = ab_pair_tree.verify_stdlib_tree(bundle)
+        if not stdlib.ok:
+            return f"A pair bundle stdlib tree changed {when} the cases"
+    except Exception as exc:
+        return f"A pair bundle inventory could not run {when} the cases: {exception_label(exc)}"
+    return None
+
+
 def _source_files(run_path: Path) -> tuple[list[dict[str, str]], list[str]]:
     rows: list[dict[str, str]] = []
     missing: list[str] = []
@@ -615,6 +643,11 @@ class _BlackboxRun:
             child_env[CLI_LOG_ENV] = str(run_path / SOURCE_CLI)
             child_env[ROOTS_ENV] = str(run_path / SOURCE_ROOTS)
             child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            # 依 manifest 角色判斷（A、B 的 label 都以 rust 開頭，不能用 label）；B 側不放寬，一律移除這個變數。
+            if self.side.role == "baseline":
+                child_env[PAIR_MANIFEST_ENV] = str(Path(self.side.bundle_dir) / "release-manifest.json")
+            else:
+                child_env.pop(PAIR_MANIFEST_ENV, None)
             try:
                 result = self.runner(argv, env=child_env, timeout=remaining, cwd=self.repo_root)
             except (KeyboardInterrupt, SystemExit):
@@ -697,6 +730,13 @@ def _run_impl(
     deadline = started + budget
     if not math.isfinite(deadline):
         return infra(f"suite timeout clock is invalid ({label})")
+    # N2／P-15：A 配對包在啟動 A daemon 前先清點（V-1～V-6＋標準函式庫樹雜湊）；不符整側 INFRA、不啟動 pytest。
+    # 必須在 _load_release 之前：manifest 在載入後被改寫時，要由清點停在 V-2，而不是只得到雜湊不符的泛用訊息。
+    pair_side = _is_pair_side(side)
+    if pair_side:
+        problem = _pair_problem(side, "before")
+        if problem is not None:
+            return infra(f"{problem} ({label})")
     release = _load_release(m, side)
     if isinstance(release, str):
         return infra(f"{release} ({label})")
@@ -735,6 +775,11 @@ def _run_impl(
             for skipped in case_ids[index + 1:]:
                 _note(notes, skipped, stop)
             break
+
+    if pair_side:
+        problem = _pair_problem(side, "after")
+        if problem is not None:
+            notes.append(f"{problem} (cases: {label})")
 
     match_paths = release_match_paths(m, side)
     raw_scan = release_check._safe_probe(probe, "scan_by_exe", match_paths, not_before=not_before)
