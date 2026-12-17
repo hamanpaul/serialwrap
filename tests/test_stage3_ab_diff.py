@@ -4095,3 +4095,49 @@ def test_n1a12_extra_untrusted_literal_keeps_original_when_stripping_would_leave
     result = _n12_run(tmp_path, a_roots, b_roots, a_value, b_value, runner=runner)
     assert _has_problem(result, "a", "instance root invalid: wide"), result["integrity_problems"]
     _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
+
+
+# ---------------------------------------------------------------------------
+# N1a-12 補充三（編排者裁決 2026-12-17 晚，n1a-fix2 審查後）：情況表 T39（三個子案參數化）。
+# 磁碟機字母要符合規則 4 的左邊界（字串開頭，或前一個字元不屬於 ``[A-Za-z0-9._-]``）才算絕對路徑的起點；
+# 否則 ``X:`` 只是一般文字。共同前提與斷言同 T1～T38。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "a_roots, runner, a_value, b_value",
+    [
+        pytest.param(
+            [("basetemp", "/tmp/x-a")], "contract-blackbox", "file:/tmp/x-a/log", "file:/tmp/x-b/log",
+            id="file-scheme-colon-slash-is-not-a-drive",
+        ),
+        pytest.param(
+            [("basetemp", "C:\\w\\a")], "windows-native", "C:\\w\\a\\log", "C:\\w\\b\\log",
+            id="drive-path-at-string-start-keeps-t36",
+        ),
+        pytest.param(
+            [("basetemp", "/tmp/x-a")], "contract-blackbox", "C:\\w\\a\\log", "C:\\w\\b\\log",
+            id="only-unknown-side-cuts-at-drive-path",
+        ),
+    ],
+)
+def test_n1a12_t39_drive_letter_needs_left_boundary_to_start_an_absolute_path(
+    tmp_path: Path, a_roots, runner, a_value, b_value,
+):
+    # 三個子案共同：B 的 roots 文件缺少（未知側），差異只在根底下的路徑，應為未核實（INFRA），不是 FAIL。
+    # 子案一：``file:/`` 的 ``e:/`` 前一個字元是 ``l``，不符合左邊界，``e:`` 只是一般文字，B 要截在其後的第一個 ``/``，
+    #         才會和 A 命中不可信根 ``/tmp/x-a`` 的截斷點（``file:`` 之後）對齊。
+    # 子案二：T36 維持；``C:\`` 在字串開頭，符合左邊界。
+    # 子案三：A 沒有命中任何根、不截斷，只有 B 在開頭的磁碟機路徑截斷；p 為空字串，A 的遮罩字串在 p 之後接的是符合左邊界的 ``C:\``。
+    result = _n12_run(tmp_path, a_roots, None, a_value, b_value, runner=runner)
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_extra_single_side_cut_does_not_treat_drive_without_left_boundary_as_a_path(tmp_path: Path):
+    # 表外補強：單側截斷條件的「p 之後緊接 X:\」同樣要符合左邊界。B（未知側）在第一個 ``/`` 截斷，p＝``file``；
+    # A（已知、沒有命中任何根）的遮罩字串在 p 之後接 ``C:\``，但 ``C`` 前一個字元是 ``e``，不符合左邊界，不算路徑起點。
+    # 所以這是一般文字的差異，維持 verified／FAIL；若實作把比較字串切掉 p 再比對，這支會變成未核實而轉紅。
+    result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], None, "fileC:\\x\\log", "file/x/log")
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
