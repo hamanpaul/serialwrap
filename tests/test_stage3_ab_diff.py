@@ -3328,3 +3328,72 @@ def test_n1a_trusted_roots_difference_unchanged(tmp_path: Path):
     assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
     assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].tmp", True)]
     assert _n1a_verdict(result) == ("FAIL", None)
+
+
+# ---------------------------------------------------------------------------
+# N1a 第 2 輪（STAGE3-fbb805e-1 收窄）：抹除只套用在「含根占位符，或含該側 roots 文件列過的根路徑」的字串對；
+# 與根無關的路徑型欄位（device_by_id、socket、selector 等）的差異維持原判，不因根證據異常而被吸收，
+# 也不在比較器端猜測哪些路徑是暫存根（N1a-11）。
+# ---------------------------------------------------------------------------
+
+
+def _n1a_device_call(root: str, device: str) -> dict:
+    return _call(
+        ["serialwrap", "session", "list"],
+        {"ok": True, "state": "READY", "device_by_id": f"/dev/serial/by-id/{device}", "tmp": f"{root}/t"},
+    )
+
+
+@pytest.mark.parametrize("a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem", _N1A_ANOMALIES)
+def test_n1a_anomaly_unrelated_path_difference_stays_verified(
+    tmp_path: Path, a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem,
+):
+    case_id = "n1a-anomaly-unrelated-path"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_n1a_device_call(a_tmp, "usb-A")], b_calls=[_n1a_device_call(b_tmp, "usb-B")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    for side in problem_sides:
+        assert _has_problem(result, side, problem.format(case=case_id)), (side, result["integrity_problems"])
+    # by-id 不是任何一側宣告過的根：照原樣比較、維持核實；只有根路徑造成的 tmp 差異改判未核實。
+    verified = {item["path"]: item["verified"] for item in result["differences"]}
+    assert verified == {"call[0].device_by_id": True, "call[0].tmp": False}, result["differences"]
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+
+def test_n1a_anomaly_unrelated_path_argv_difference_stays_verified(tmp_path: Path):
+    case_id = "n1a-anomaly-unrelated-argv"
+    response = {"ok": True}
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_call(["serialwrap", "session", "attach", "--selector", "/dev/serial/by-id/usb-A", "--out", "/tmp/x-a-iso/o"], response)],
+        b_calls=[_call(["serialwrap", "session", "attach", "--selector", "/dev/serial/by-id/usb-B", "--out", "/tmp/x-b/o"], response)],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert [(item["kind"], item["verified"]) for item in result["differences"]] == [("argv", True)]
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+
+def test_n1a_anomaly_same_string_other_text_difference_stays_independent(tmp_path: Path):
+    """字串內含根占位符時才抹除；抹除後其餘文字不同仍是獨立差異（路徑指向該字串）。"""
+    case_id = "n1a-anomaly-gated-string"
+
+    def call(root: str, device: str) -> dict:
+        return _call(["serialwrap", "session", "list"], {"note": f"{root}/l uses /dev/serial/by-id/{device}"})
+
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/tmp/x-a-iso", "usb-A")], b_calls=[call("/tmp/x-b", "usb-B")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 路徑部分（根占位符與其尾段）可抹除，by-id 部分不是根，抹除後仍不同。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].note", True)]
