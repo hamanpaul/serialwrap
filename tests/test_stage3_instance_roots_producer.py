@@ -243,7 +243,13 @@ def test_instance_roots_absent_without_env(tmp_path: Path):
 
 
 def test_instance_roots_shared_fixtures_register(tmp_path: Path):
-    """替身 driver 走 bb_p7、p8_fixtures、slice21 harness 建根的路徑 → 依序登記為 p7-0、p8-0、s21-0。"""
+    """替身 driver 走 bb_p7、p8_fixtures、slice21 harness 建根的路徑 → 依序登記為 p7-0、p8-0、s21-0。
+
+    平台差異（本檔整檔 ``core_portable``，原生 Windows 也要跑、不得以 SKIP 避開）：``bb_p7.P7Rig`` 在兩個平台都建
+    ``swp7-`` 短根；``p8_fixtures.SwEnv`` 與 slice21 ``start_daemon`` 在 POSIX 才建 ``swp8-``／``sw21-``（AF_UNIX
+    路徑上限），``os.name == "nt"`` 走 TCP loopback、不建這兩個目錄。所以只斷言「實際建立的根」都被登記、沒建的不得有
+    宣告；``basetemp`` 與三個 ``iso-*`` 的順序與路徑兩個平台都一樣。
+    """
     child = _make_child(tmp_path / "child", _CHILD_SHARED_TESTS)
     base = _real(tmp_path / "base")
     basetemp = _real(tmp_path / "basetemp")
@@ -261,20 +267,27 @@ def test_instance_roots_shared_fixtures_register(tmp_path: Path):
     by_prefix: dict[str, list[str]] = {}
     for item in created:
         by_prefix.setdefault(item["prefix"], []).append(item["path"])
-    # 三個共用 fixture 各建一個短路徑根（AF_UNIX 路徑上限，socket 不放在隔離根下）。
+    # POSIX：三個共用 fixture 各建一個短路徑根（AF_UNIX 路徑上限，socket 不放在隔離根下）；
+    # 原生 Windows：只有 P7Rig 建 swp7-，SwEnv 與 slice21 走 TCP、不建 swp8-／sw21-。
+    on_windows = os.name == "nt"
+    expected_short = [("swp7-", "p7-0")] if on_windows else [("swp7-", "p7-0"), ("swp8-", "p8-0"), ("sw21-", "s21-0")]
     for prefix in ("swp7-", "swp8-", "sw21-"):
-        assert len(by_prefix.get(prefix, [])) == 1, (prefix, created)
+        want = 1 if prefix in dict(expected_short) else 0
+        assert len(by_prefix.get(prefix, [])) == want, (prefix, want, created)
 
     raw, document = _load_roots(roots_file)
     roots = _check_document(raw, document)
     labels = [root["label"] for root in roots]
     paths = dict(zip(labels, (root["path"] for root in roots)))
     # 這三個 rig 的建構也會呼叫 isolated_env，所以其間夾有 iso-N；只比對非 iso 的標籤與順序。
-    assert [label for label in labels if not label.startswith("iso-")] == ["basetemp", "p7-0", "p8-0", "s21-0"]
-    assert labels.index("p7-0") < labels.index("p8-0") < labels.index("s21-0")
-    assert paths["p7-0"] == by_prefix["swp7-"][0]
-    assert paths["p8-0"] == by_prefix["swp8-"][0]
-    assert paths["s21-0"] == by_prefix["sw21-"][0]
+    short_labels = [label for _prefix, label in expected_short]
+    assert [label for label in labels if not label.startswith("iso-")] == ["basetemp", *short_labels]
+    assert [labels.index(label) for label in short_labels] == sorted(labels.index(label) for label in short_labels)
+    for prefix, label in expected_short:
+        assert paths[label] == by_prefix[prefix][0], (prefix, label)
+    if on_windows:
+        # 沒建的根不得憑空宣告（N1a-11：沒有登記到的路徑照原樣比較）。
+        assert "p8-0" not in labels and "s21-0" not in labels, labels
     iso = [root for root in roots if root["label"].startswith("iso-")]
     assert [root["label"] for root in iso] == ["iso-0", "iso-1", "iso-2"]
     assert [root["path"] for root in iso] == [str(base / "p7" / "env"), str(base / "p8"), str(base / "s21")]
