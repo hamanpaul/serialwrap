@@ -3945,3 +3945,52 @@ def test_n1a12_extra_duplicate_path_makes_both_labels_untrusted(tmp_path: Path):
         "/tmp/dup-a/f", "/tmp/dup-b1/f",
     )
     _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+@pytest.mark.parametrize(
+    "a_response, b_response, a_argv, b_argv, a_rc, b_rc",
+    [
+        pytest.param(
+            {"p": "/tmp/x-a-iso/f", "state": "READY", "mode": "a"},
+            {"p": "/tmp/x-b/f", "state": "DETACHED", "mode": "b"},
+            None, None, 0, 0, id="two-independent-value-fields-and-one-root-related",
+        ),
+        pytest.param(
+            {"state": "READY"}, {"state": "DETACHED"},
+            ["serialwrap", "session", "attach", "--selector", "COM0"],
+            ["serialwrap", "session", "attach", "--selector", "COM1"], 0, 0, id="independent-argv-and-independent-value",
+        ),
+        pytest.param(
+            {"state": "READY"}, {"state": "DETACHED"}, None, None, 0, 1, id="independent-rc-and-independent-value",
+        ),
+    ],
+)
+def test_n1a12_extra_several_independent_differences_report_one_verified_row(
+    tmp_path: Path, a_response, b_response, a_argv, b_argv, a_rc, b_rc,
+):
+    # N1a-12 第 7 點：同一呼叫「只要有一處獨立差異，就回報一筆 verified 差異」。
+    case_id = "n1a12-case"
+    default_argv = ["serialwrap", "session", "list"]
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=_N12_ROOTS_A, b_roots=_N12_ROOTS_B,
+        a_calls=[_call(a_argv or default_argv, {"ok": True, **a_response}, rc=a_rc)],
+        b_calls=[_call(b_argv or default_argv, {"ok": True, **b_response}, rc=b_rc)],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    _n12_check(result, [True], _N12_FAIL)
+
+
+@pytest.mark.parametrize(
+    "a_response, b_response",
+    [
+        pytest.param({"p": "/tmp/x-a-iso/f"}, {"q": "/tmp/x-b/f"}, id="key-sets-differ"),
+        pytest.param({"p": "/tmp/x-a-iso/f"}, {"p": {"k": "/tmp/x-b/f"}}, id="string-versus-object"),
+        pytest.param({"p": "/tmp/x-a-iso/f"}, {"p": 5}, id="string-versus-number"),
+    ],
+)
+def test_n1a12_extra_key_set_and_type_differences_are_structural(tmp_path: Path, a_response, b_response):
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        a_response={"ok": True, **a_response}, b_response={"ok": True, **b_response},
+    )
+    _n12_check(result, [True], _N12_FAIL)
