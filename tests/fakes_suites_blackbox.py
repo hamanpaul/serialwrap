@@ -9,6 +9,10 @@
   ``tests/resource_report_plugin.py::pytest_sessionfinish``，含 ``stage3_context`` 與 ``deployed_content``）；
 - ``--junitxml`` 指向的 ``source/junit.xml``；
 - ``SW_STAGE3_CLI_LOG`` 指向的 ``source/cli-observations.ndjson``（``stage3-cli-observations.v1``）。
+- ``SW_STAGE3_INSTANCE_ROOTS`` 指向的 ``source/instance-roots.json``（``stage3-instance-roots.v1``，Stage 3 N1a）：
+  只有設了 env 才寫；``--basetemp <dir>`` 在 argv 中時宣告 ``basetemp`` 一個根，否則 ``roots: []``。
+  CLI 觀測列中的字串可含 ``<<BASETEMP>>``，替身會換成該次呼叫的 ``--basetemp``（沒有 ``--basetemp`` 時換成每個
+  side／round 各自不同的後備路徑），讓測試描述「觀測內容含各自的暫存根」而不必先知道 adapter 選的目錄。
 
 ``source/release-manifest.json`` 複本、``source/invariant-evidence.json``、``runner-observation.json``
 envelope 與 identity 列都屬 adapter 的工作，替身不寫。
@@ -39,6 +43,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BLACKBOX_SUITE = "contract-blackbox"
 RUNNER_DIR = "contract-blackbox"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
+INSTANCE_ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+BASETEMP_TOKEN = "<<BASETEMP>>"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CONTEXT_ENV = fs.CONTEXT_ENV
 LINUX_EXIT = "S3-L15-RELEASE-AB-LINUX"
@@ -156,6 +162,7 @@ class BlackboxBehavior:
     write_report: bool = True
     write_junit: bool = True
     write_cli_log: bool = True
+    write_instance_roots: bool = True
     finished: bool = True
     calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status
     stage3_context: Any = fs.AUTO                    # AUTO：讀 SW_STAGE3_RUN_CONTEXT；None：不寫；dict：原樣寫
@@ -273,11 +280,17 @@ class BlackboxFake:
             raw = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
             written["l1"] = _write(Path(report_path), raw)
 
+        basetemp = basetemp_of(argv)
         cli_path = env.get(CLI_LOG_ENV)
         if cli_path and behavior.write_cli_log:
-            rows = self._cli_rows(env, behavior, case_id)
+            fallback = f"/tmp/sw-nobasetemp-{side}-{round_}"
+            rows = self._cli_rows(env, behavior, case_id, basetemp or fallback)
             raw = b"".join(fakes_ab_diff._json_bytes(row) for row in rows)
             written["cli"] = _write(Path(cli_path), raw)
+        roots_path = env.get(INSTANCE_ROOTS_ENV)
+        if roots_path and behavior.write_instance_roots:
+            raw = fakes_ab_diff.instance_roots_bytes([("basetemp", basetemp)] if basetemp else [])
+            written["roots"] = _write(Path(roots_path), raw)
         self.written[(side, round_, case_id)] = written
         self.last = fs._Outcome(rc=rc, timed_out=False, elapsed_s=behavior.elapsed_s)
 
@@ -339,7 +352,8 @@ class BlackboxFake:
             return copy.deepcopy(self._deployed_memo[key])
         return fs._deployed(spec, cli, [daemon])
 
-    def _cli_rows(self, env: Mapping[str, str], behavior: BlackboxBehavior, case_id: str) -> list[dict[str, Any]]:
+    def _cli_rows(self, env: Mapping[str, str], behavior: BlackboxBehavior, case_id: str,
+                  basetemp: str = "") -> list[dict[str, Any]]:
         calls = behavior.calls if behavior.calls is not None else (
             {"args": ("daemon", "status"), "stdout": PASS_STDOUT},
         )
@@ -352,8 +366,9 @@ class BlackboxFake:
             else:
                 socket = call.get("socket", default_socket)
                 argv = [cli, *([] if socket is None else ["--socket", socket]), *call["args"]]
-            rows.append({"call_index": index, "argv": argv, "rc": int(call.get("rc", 0)),
-                         "stdout": str(call.get("stdout", PASS_STDOUT))})
+            rows.append({"call_index": index, "argv": [token.replace(BASETEMP_TOKEN, basetemp) for token in argv],
+                         "rc": int(call.get("rc", 0)),
+                         "stdout": str(call.get("stdout", PASS_STDOUT)).replace(BASETEMP_TOKEN, basetemp)})
         return rows
 
 
@@ -367,6 +382,17 @@ def flag_value(argv: Sequence[str], name: str) -> str | None:
     for index, token in enumerate(argv):
         if token == name and index + 1 < len(argv):
             return argv[index + 1]
+    return None
+
+
+def basetemp_of(argv: Sequence[str]) -> str | None:
+    """argv 中 ``--basetemp <dir>`` 或 ``--basetemp=<dir>`` 的值；沒有則 None。"""
+    value = flag_value(argv, "--basetemp")
+    if value is not None:
+        return value
+    for token in argv:
+        if token.startswith("--basetemp="):
+            return token.partition("=")[2]
     return None
 
 
@@ -441,6 +467,7 @@ def read_envelope(report_dir: Path, case_id: str) -> dict[str, Any]:
 
 
 __all__ = [
+    "BASETEMP_TOKEN",
     "BLACKBOX_SUITE",
     "BLACKBOX_TOOL_FILES",
     "BLACKBOX_TOOL_TREES",
@@ -450,6 +477,7 @@ __all__ = [
     "CLI_LOG_ENV",
     "CONTEXT_ENV",
     "DEFAULT_VARIANTS",
+    "INSTANCE_ROOTS_ENV",
     "LINUX_EXIT",
     "MATRIX_BB",
     "OUTSIDE_SELECTOR",
@@ -460,6 +488,7 @@ __all__ = [
     "SECOND_BB",
     "THIRD_BB",
     "WINDOWS_EXIT",
+    "basetemp_of",
     "blackbox_case_ids",
     "blackbox_manifest",
     "combined_runner",

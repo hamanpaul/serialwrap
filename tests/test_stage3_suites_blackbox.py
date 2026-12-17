@@ -410,7 +410,8 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert envelope["runner"] == "contract-blackbox" and envelope["case_id"] == case_id
         assert envelope["run_index"] == 1
         rows = envelope["source_files"]
-        assert sorted(row["path"] for row in rows) == sorted(SOURCE_FILES)
+        # N1a：第 6 個來源檔 instance-roots.json（design-newwork §7.4；N1a-1、N1a-10）。
+        assert sorted(row["path"] for row in rows) == sorted((*SOURCE_FILES, "source/instance-roots.json"))
         for row in rows:
             assert row["sha256"] == _sha256((run / row["path"]).read_bytes()), row["path"]
         # 原始報告位元組保持原樣（adapter 不改寫 pytest 子行程寫的檔）。
@@ -418,6 +419,16 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert (run / "source" / "l1-results.json").read_bytes() == written["l1"]
         assert (run / "source" / "junit.xml").read_bytes() == written["junit"]
         assert (run / "source" / "cli-observations.ndjson").read_bytes() == written["cli"]
+        assert (run / "source" / "instance-roots.json").read_bytes() == written["roots"]
+        # adapter 以 SW_STAGE3_INSTANCE_ROOTS 指向本 run 的 roots 檔（絕對路徑），並以 --basetemp 指定 basetemp 根。
+        call = ctx.calls_for(case_id)[0]
+        env_path = Path(call["env"][fb.INSTANCE_ROOTS_ENV])
+        assert env_path.is_absolute() and env_path.resolve() == (run / "source" / "instance-roots.json").resolve()
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute()
+        assert _json(run / "source" / "instance-roots.json") == {
+            "schema_version": "stage3-instance-roots.v1", "roots": [{"label": "basetemp", "path": basetemp}],
+        }
 
 
 # ---------------------------------------------------------------- 6. release manifest 複本
@@ -934,6 +945,29 @@ def test_adapter_reports_follow_t7b_observation_contract_blackbox(make_ctx):
     assert path == f"{BB}/contract-blackbox/1/source/l1-results.json" and marker == "results[0]"
     raw = _json(b_dir / path)
     assert raw["results"][0]["outcome"] == "failed"
+
+    # (3) 宣告根（N1a，design-newwork §7.4）：兩側各自的 basetemp 不同，觀測內容含各自的暫存路徑；
+    # adapter 實際產生的 roots 檔經 T7B 讀取後替換成 <ROOT:basetemp>，完整相同的觀測仍可比較。
+    declared = make_ctx(case_ids=cases)
+    declared.bb.set(BB, calls=({
+        "args": ("event", "reload", "--config=<<BASETEMP>>/cfg.yaml"), "socket": None,
+        "stdout": json.dumps({"ok": True, "state_path": "<<BASETEMP>>/state.json"}),
+    },))
+    a_dir, b_dir = _run_ab(declared)
+    roots = {}
+    for side, report_dir in (("A", a_dir), ("B", b_dir)):
+        call = next(call for call in declared.calls_for(BB) if call["env"]["SW_STAGE3_SIDE"] == side)
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute(), (side, call["argv"])
+        run = fb.run_dir(report_dir, BB)
+        assert _json(run / "source" / "instance-roots.json")["roots"] == [{"label": "basetemp", "path": basetemp}]
+        assert basetemp in (run / "source" / "cli-observations.ndjson").read_text(encoding="utf-8")
+        roots[side] = basetemp
+    assert roots["A"] != roots["B"], "兩側 run 必須各自有暫存根，否則這個情境沒有意義"
+    result = _diff(a_dir, b_dir, required)
+    assert result["differences"] == []
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["ok"] is True
 
 
 @pytest.mark.parametrize("rel", SOURCE_FILES)

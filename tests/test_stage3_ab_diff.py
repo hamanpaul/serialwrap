@@ -2663,3 +2663,376 @@ def test_collect_side_findings_rejects_invalid_arguments(tmp_path: Path, kwargs)
     with pytest.raises(HarnessError) as excinfo:
         _collect(tmp_path / "b", **kwargs)
     assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 N1a：非 bridge runner 的實例根（design-newwork §2.2 規則 N1a-1～N1a-11、§2.3 情況表）
+#
+# 產生端把 harness 自建的暫存根宣告在 ``source/instance-roots.json``；比較端讀進來，把 argv 與回應字串值
+# 中的宣告根替換成 ``<ROOT:label>``。本段所有測試只用 ``diff_l15``、``normalize_response``（新增的
+# ``roots`` keyword）與 ``ab_verdict.combine``，不碰 ``_instance_roots`` 等內部名稱。
+#
+# 判別條件（避免「現況不寫實作也會綠」）：現行比較器對 source_files 已逐檔核對雜湊與存在，所以
+# 「roots 檔缺少」必須用「不寫也不列入 source_files」模擬（``instance_roots=None``），不能用
+# ``missing=``；其餘回溯相容的列（空 roots、bridge 不變、雜湊核對）都先放一個需要新功能才會成立的
+# 正向前提，再斷言本列的期望。
+# ---------------------------------------------------------------------------
+
+_N1A_ROOTS_REL = "source/instance-roots.json"
+_N1A_INFRA = ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+
+
+def _n1a_pair(base: Path, case_id: str, *, a_roots, b_roots, a_calls, b_calls, runner: str = "contract-blackbox"):
+    a_dir = base / "a"
+    b_dir = base / "b"
+    fakes.write_run(a_dir, case_id, side="a", runner=runner, calls=a_calls, instance_roots=a_roots)
+    fakes.write_run(b_dir, case_id, side="b", runner=runner, calls=b_calls, instance_roots=b_roots)
+    return a_dir, b_dir
+
+
+def _n1a_verdict(result) -> tuple[str, str | None]:
+    from tools.stage3 import ab_verdict
+
+    verdict, reason, _notes = ab_verdict.combine(
+        "l1.5", a_status="PASS", b_status="PASS", diff=result, registered={},
+    )
+    return verdict, reason
+
+
+def _n1a_rules() -> dict:
+    return yaml.safe_load(RULES_PATH.read_bytes())
+
+
+def _n1a_plain_call() -> dict:
+    """不含任何根路徑的呼叫：判定只靠完整性訊號，不與差異優先序（FAIL > INFRA）混在一起。"""
+    return _call(["serialwrap", "session", "list"], {"ok": True, "items": []})
+
+
+def test_n1a_declared_roots_substituted_in_argv_and_values(tmp_path: Path):
+    def call(root: str) -> dict:
+        return _call(
+            ["serialwrap", "event", "reload", f"--config={root}/cfg/client.yaml", "--out", f"{root}/out", root],
+            {
+                "ok": True,
+                "state_path": f"{root}/state.json",
+                "root": root,
+                "nested": {"items": [f"{root}/a", {"deep": f"{root}/b/c"}], "note": f"log under {root}/log"},
+                "count": 1,
+            },
+        )
+
+    # N1a-1：contract-blackbox 與 windows-native 兩種 runner 都適用（不拆成參數化列，維持情況表的 nodeid 數）。
+    for runner in ("contract-blackbox", "windows-native"):
+        case_id = f"n1a-declared-{runner}"
+        a_dir, b_dir = _n1a_pair(
+            tmp_path / runner, case_id,
+            a_roots=[("basetemp", "/tmp/x-a")], b_roots=[("basetemp", "/tmp/x-b")],
+            a_calls=[call("/tmp/x-a")], b_calls=[call("/tmp/x-b")], runner=runner,
+        )
+
+        result = _diff(a_dir, b_dir, {case_id})
+
+        assert result["differences"] == [], runner
+        assert result["integrity"] == {"a": True, "b": True}, (runner, result["integrity_problems"])
+        assert result["ok"] is True, runner
+        assert _n1a_verdict(result) == ("PASS", None), runner
+
+
+def test_n1a_missing_roots_file_breaks_integrity(tmp_path: Path):
+    # N1a-1：contract-blackbox 與 windows-native 每個 run 都必須有 roots 檔。
+    # 「產生端根本沒產生」＝不寫檔，也不列入 source_files（用 ``missing=`` 會讓檔仍列在 source_files，
+    # 現行的逐檔核對已經會報缺檔，測試就與新功能無關）。
+    for runner in ("contract-blackbox", "windows-native"):
+        case_id = f"n1a-missing-{runner}"
+        base = tmp_path / runner
+        a_dir = base / "a"
+        b_dir = base / "b"
+        fakes.write_run(a_dir, case_id, side="a", runner=runner, calls=[_n1a_plain_call()])
+        fakes.write_run(b_dir, case_id, side="b", runner=runner, calls=[_n1a_plain_call()], instance_roots=None)
+        run_dir = b_dir / case_id / runner / "1"
+        assert not (run_dir / _N1A_ROOTS_REL).exists()
+        assert _N1A_ROOTS_REL not in {row["path"] for row in fakes.read_json(run_dir / "runner-observation.json")["source_files"]}
+
+        result = _diff(a_dir, b_dir, {case_id})
+
+        assert result["integrity"]["a"] is True, (runner, result["integrity_problems"])
+        assert result["integrity"]["b"] is False, runner
+        assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), (runner, result["integrity_problems"])
+        assert result["ok"] is False
+        assert _n1a_verdict(result) == _N1A_INFRA, runner
+
+    # rust-l1 不受此規則約束：沒有 roots 檔仍然完整。
+    case_id = "n1a-rust-l1-without-roots"
+    a_dir, b_dir = _pair(tmp_path / "rust", case_id, runner="rust-l1")
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert not _has_problem(result, "a", "instance-roots") and not _has_problem(result, "b", "instance-roots")
+
+
+def test_n1a_empty_roots_keep_derived_root(tmp_path: Path):
+    rules = _n1a_rules()
+    assert rules.get("instance_root_placeholder") == "<ROOT>"
+    response = {"state_path": "/instance/a/state.json", "tmp": "/tmp/x-a/t"}
+    expected = {"state_path": "<ROOT>/state.json", "tmp": "/tmp/x-a/t"}
+    # 單元層：roots 為空時只替換推導根，占位符維持 <ROOT>；沒有宣告的暫存路徑照原樣保留（N1a-11）。
+    assert normalize_response(response, rules=rules, instance_root="/instance/a", roots=()) == expected
+    assert normalize_response(response, rules=rules, instance_root="/instance/a") == expected
+
+    def call(inst: str, tmp_root: str) -> dict:
+        return _call(
+            ["serialwrap", f"--endpoint={inst}/run/serialwrapd.sock", "session", "list"],
+            {"ok": True, "state_path": f"{inst}/state.json", "tmp": f"{tmp_root}/t"},
+        )
+
+    # S1：roots: []。沒有問題，推導根照舊替換；未宣告的暫存路徑（/tmp/x-a ≠ /tmp/x-b）留作差異，比較器不猜。
+    case_id = "n1a-empty-roots"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "empty", case_id, a_roots=[], b_roots=[],
+        a_calls=[call("/instance/a", "/tmp/x-a")], b_calls=[call("/instance/b", "/tmp/x-b")],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert [item["path"] for item in result["differences"]] == ["call[0].tmp"]
+
+    # S2：同樣的輸入，兩側各宣告 basetemp。推導根（<ROOT>）與宣告根（<ROOT:basetemp>）並存，差異歸零。
+    case_id = "n1a-empty-roots-contrast"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "declared", case_id, a_roots=[("basetemp", "/tmp/x-a")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/instance/a", "/tmp/x-a")], b_calls=[call("/instance/b", "/tmp/x-b")],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+
+_N1A_INVALID_ROOTS = [
+    pytest.param("/", id="slash"),
+    pytest.param("/tmp", id="tmp"),
+    pytest.param("/var/tmp", id="var-tmp"),
+    pytest.param("/dev/shm", id="dev-shm"),
+    pytest.param("/home", id="home"),
+    pytest.param("relative/root", id="relative"),
+    pytest.param("/tmp/x-a/../x-b", id="dotdot"),
+    pytest.param("/tmp/x-a/", id="trailing-slash"),
+    pytest.param("<report-dir-ancestor>", id="report-dir-ancestor"),
+]
+
+
+@pytest.mark.parametrize("bad_path", _N1A_INVALID_ROOTS)
+def test_n1a_root_invalid_rejected(tmp_path: Path, bad_path: str):
+    case_id = "n1a-root-invalid"
+    a_dir = tmp_path / "a"
+    # 「該側 report dir 的祖先」：取 A 側報告目錄的上一層（同時也是 run 目錄的祖先），本身是合法形狀的絕對路徑。
+    path = str(a_dir.parent) if bad_path == "<report-dir-ancestor>" else bad_path
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("basetemp", path)], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "a", "instance root invalid: basetemp"), (path, result["integrity_problems"])
+    assert result["integrity"]["a"] is False
+    # 只有宣告了不合法根的那一側記問題；B 側的根合法、label 集合相同。
+    assert result["integrity"]["b"] is True, result["integrity_problems"]
+    assert not _has_problem(result, "b", "instance root")
+    assert result["ok"] is False
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+def test_n1a_label_sets_differ_is_integrity(tmp_path: Path):
+    case_id = "n1a-label-sets-differ"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 兩側都記，因為證據不可比不屬於任何一側（N1a-5）；判 INFRA，不判產品 FAIL。
+    for side in ("a", "b"):
+        assert _has_problem(result, side, f"instance root labels differ: {case_id}"), (side, result["integrity_problems"])
+        assert result["integrity"][side] is False
+        assert not _has_problem(result, side, "instance root invalid")
+    assert result["ok"] is False
+    assert result["product_failures"] == []
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+def test_n1a_longest_first_and_segment_boundary(tmp_path: Path):
+    rules = _n1a_rules()
+    roots = [("r", "/tmp/r"), ("sub", "/tmp/r/sub")]
+    response = {
+        "nested": "/tmp/r/sub/x",      # 較長的根先換：<ROOT:sub>/x，而不是 <ROOT:r>/sub/x
+        "exact": "/tmp/r/sub",         # 字串結尾也是路徑段邊界
+        "outer": "/tmp/r/other",
+        "boundary": "/tmp/rx/y",       # 根之後不是 / 或字串結尾：不是路徑段邊界，不替換
+    }
+    expected = {
+        "nested": "<ROOT:sub>/x", "exact": "<ROOT:sub>", "outer": "<ROOT:r>/other", "boundary": "/tmp/rx/y",
+    }
+    # 單元層：結果與宣告順序無關（依根的長度由長到短）。
+    assert normalize_response(response, rules=rules, instance_root="", roots=roots) == expected
+    assert normalize_response(response, rules=rules, instance_root="", roots=list(reversed(roots))) == expected
+
+    # 差異層：B 側直接帶占位符字面值當作預期的正規化形狀。A 的 nested 必須換成 <ROOT:sub>/x 才會與 B 相等；
+    # boundary 不得被替換，所以 A 的 /tmp/rx/y 與 B 的字面值 <ROOT:r>x/y 必須保留為差異（A、B 不同時保留）。
+    case_id = "n1a-longest-first"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=roots, b_roots=roots,
+        a_calls=[_call(["serialwrap", "event", "reload", "--out", "/tmp/r/sub/x"],
+                       {"ok": True, "nested": "/tmp/r/sub/x", "boundary": "/tmp/rx/y"})],
+        b_calls=[_call(["serialwrap", "event", "reload", "--out", "<ROOT:sub>/x"],
+                       {"ok": True, "nested": "<ROOT:sub>/x", "boundary": "<ROOT:r>x/y"})],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert [item["path"] for item in result["differences"]] == ["call[0].boundary"]
+
+
+def test_n1a_duplicate_label_or_path_rejected(tmp_path: Path):
+    scenarios = {
+        # 同一 path 給兩個 label
+        "same-path": (
+            [("one", "/tmp/dup-a"), ("two", "/tmp/dup-a")],
+            [("one", "/tmp/dup-b1"), ("two", "/tmp/dup-b2")],
+            {"one", "two"},
+        ),
+        # 同一 label 給兩個 path
+        "same-label": (
+            [("one", "/tmp/dup-a1"), ("one", "/tmp/dup-a2")],
+            [("one", "/tmp/dup-b1")],
+            {"one"},
+        ),
+    }
+    for name, (a_roots, b_roots, labels) in scenarios.items():
+        case_id = f"n1a-duplicate-{name}"
+        a_dir, b_dir = _n1a_pair(
+            tmp_path / name, case_id, a_roots=a_roots, b_roots=b_roots,
+            a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()],
+        )
+
+        result = _diff(a_dir, b_dir, {case_id})
+
+        invalid = [problem for problem in result["integrity_problems"]["a"]
+                   if str(problem).startswith("instance root invalid: ")]
+        assert invalid, (name, result["integrity_problems"])
+        assert all(str(problem).split(": ", 1)[1] in labels for problem in invalid), (name, invalid)
+        assert result["integrity"]["a"] is False, name
+        assert result["integrity"]["b"] is True, (name, result["integrity_problems"])
+        assert _n1a_verdict(result) == _N1A_INFRA, name
+
+
+def test_n1a_declared_wins_over_derived(tmp_path: Path):
+    rules = _n1a_rules()
+    root = "/instance/a"
+    response = {"p": f"{root}/state.json"}
+    # 單元層：宣告根與推導根是同一路徑時以宣告根的 label 為準；沒有宣告時仍是舊的 <ROOT>。
+    assert normalize_response(response, rules=rules, instance_root=root, roots=[("inst", root)]) == {
+        "p": "<ROOT:inst>/state.json",
+    }
+    assert normalize_response(response, rules=rules, instance_root=root) == {"p": "<ROOT>/state.json"}
+
+    def call(inst: str, placeholder: str, legacy: str) -> dict:
+        return _call(
+            ["serialwrap", f"--endpoint={inst}/run/serialwrapd.sock", "event", "reload", f"--cfg={inst}/c.yaml"],
+            {"ok": True, "state": f"{inst}/state.json", "placeholder": placeholder, "legacy": legacy},
+        )
+
+    # 差異層：B 側的字面值當作預期形狀。A 的 /instance/a/p 必須變成 <ROOT:inst>/p 才與 B 的字面值相等（兩側都用
+    # 宣告 label）；A 的 /instance/a/q 不得變成舊的 <ROOT>/q，所以與 B 的字面值 <ROOT>/q 必須保留為差異（不混用）。
+    case_id = "n1a-declared-wins"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("inst", "/instance/a")], b_roots=[("inst", "/instance/b")],
+        a_calls=[call("/instance/a", "/instance/a/p", "/instance/a/q")],
+        b_calls=[call("/instance/b", "<ROOT:inst>/p", "<ROOT>/q")],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert [item["path"] for item in result["differences"]] == ["call[0].legacy"]
+
+    # 兩側都是真實路徑時沒有差異：兩側一致使用 <ROOT:inst>。
+    case_id = "n1a-declared-wins-symmetric"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "symmetric", case_id, a_roots=[("inst", "/instance/a")], b_roots=[("inst", "/instance/b")],
+        a_calls=[call("/instance/a", "/instance/a/p", "/instance/a/q")],
+        b_calls=[call("/instance/b", "/instance/b/p", "/instance/b/q")],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["differences"] == []
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+
+
+def test_n1a_bridge_runner_unchanged(tmp_path: Path):
+    bridge_case = "n1a-bridge-case"
+    blackbox_case = "n1a-blackbox-case"
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    # bridge：沒有 roots 檔，推導根與 <ROOT> 占位符照舊（fixture 的 bridge argv 帶 A_INSTANCE_ROOT／B_INSTANCE_ROOT）。
+    for side, out in (("a", a_dir), ("b", b_dir)):
+        fakes.write_run(out, bridge_case, side=side, runner="bridge", calls=[_call(
+            ["session", "list"], {"ok": True, "state_path": f"{side.upper()}_INSTANCE_ROOT/state.json"})])
+    # 同一組報告放一個需要新功能才會成立的前提：contract-blackbox 案帶宣告根、兩側暫存路徑不同。
+    for side, out, root in (("a", a_dir, "/tmp/x-a"), ("b", b_dir, "/tmp/x-b")):
+        fakes.write_run(out, blackbox_case, side=side, runner="contract-blackbox",
+                        calls=[_call(["serialwrap", "session", "list"], {"ok": True, "tmp": f"{root}/t"})],
+                        instance_roots=[("basetemp", root)])
+    assert not (a_dir / bridge_case / "bridge" / "1" / _N1A_ROOTS_REL).exists()
+    assert not (b_dir / bridge_case / "bridge" / "1" / _N1A_ROOTS_REL).exists()
+
+    result = _diff(a_dir, b_dir, {bridge_case, blackbox_case})
+
+    assert result["differences"] == []
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["ok"] is True
+    assert _n1a_verdict(result) == ("PASS", None)
+
+
+def test_n1a_roots_file_hash_verified(tmp_path: Path):
+    case_id = "n1a-roots-hash"
+
+    def call(root: str) -> dict:
+        return _call(["serialwrap", "session", "list"], {"ok": True, "tmp": f"{root}/t"})
+
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("basetemp", "/tmp/x-a")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/tmp/x-a")], b_calls=[call("/tmp/x-b")],
+    )
+    # 正向前提：未竄改時宣告根生效，兩側完整且沒有差異。
+    baseline = _diff(a_dir, b_dir, {case_id})
+    assert baseline["integrity"] == {"a": True, "b": True}, baseline["integrity_problems"]
+    assert baseline["differences"] == []
+
+    roots_file = fakes.source_path(a_dir, case_id, "contract-blackbox", 1, _N1A_ROOTS_REL)
+    roots_file.write_bytes(fakes.instance_roots_bytes([("basetemp", "/tmp/evil")]))
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity"]["a"] is False
+    assert _has_problem(result, "a", f"source hash mismatch: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    assert result["integrity"]["b"] is True, result["integrity_problems"]
+    assert result["ok"] is False
+
+
+def test_n1a_keys_not_substituted(tmp_path: Path):
+    rules = _n1a_rules()
+    roots = [("basetemp", "/tmp/x-a")]
+    # 單元層：物件的鍵不替換（含巢狀），值替換。
+    assert normalize_response(
+        {"/tmp/x-a/key": "/tmp/x-a/val", "plain": {"/tmp/x-a/inner": ["/tmp/x-a/v2"]}},
+        rules=rules, instance_root="", roots=roots,
+    ) == {"/tmp/x-a/key": "<ROOT:basetemp>/val", "plain": {"/tmp/x-a/inner": ["<ROOT:basetemp>/v2"]}}
+
+    # 差異層：B 的根是 /tmp/x-b，所以 B 回應中的 /tmp/x-a/key 原樣保留。A 的鍵若被替換就與它不同；
+    # A 的值必須換成 <ROOT:basetemp>/val 才與 B 的字面值相等。
+    case_id = "n1a-keys-not-substituted"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=roots, b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_call(["serialwrap", "session", "list"], {"ok": True, "files": {"/tmp/x-a/key": "/tmp/x-a/val"}})],
+        b_calls=[_call(["serialwrap", "session", "list"], {"ok": True, "files": {"/tmp/x-a/key": "<ROOT:basetemp>/val"}})],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []

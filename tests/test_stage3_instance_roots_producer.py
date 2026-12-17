@@ -1,0 +1,280 @@
+# tests/test_stage3_instance_roots_producer.py
+"""Stage 3 N1a：非 bridge runner 的實例根產生端（design-newwork §2.2 N1a-10、§2.3 的 NP 三列）。
+
+產生端把 harness 自建的暫存根宣告在 ``source/instance-roots.json``（``stage3-instance-roots.v1``）：
+
+- adapter 以 ``--basetemp <暫存目錄>`` 指定 basetemp，label 為 ``basetemp``；
+- 測試期間經登記 helper（``bb_harness.register_instance_root(path, kind)``）加入的根，label 為
+  ``<種類>-<登記序號>``（``iso-0``、``p7-0``、``p8-0``、``s21-0``…；序號依種類各自自 0 起算，依測試碼的執行順序）；
+- 只有設了環境變數 ``SW_STAGE3_INSTANCE_ROOTS=<run>/source/instance-roots.json`` 才寫檔（在 pytest session 結束時）；
+  未設時任何行為都不變。
+
+與 5B-2 的 ``tests/test_stage3_suites_blackbox_producers.py`` 同一套做法：每個情境都是子程序 pytest，子程序的
+conftest 以路徑載入 ``tests/resource_report_plugin.py``（與 ``tests/contract_blackbox/conftest.py`` 的載入方式相同），
+子程序測試本體 import ``bb_harness`` 等黑箱 helper。本檔不啟動 daemon、PTY 或 docker，也不實跑任何
+``tests/contract_blackbox/`` 測試（只 import 它們的 helper 模組）。
+
+本檔假設（見回報 SPEC-GAPS）：寫檔者與 CLI 觀測的 flush 同處，也就是 ``resource_report_plugin.py`` 的
+``pytest_sessionfinish``（設計 §2.4 寫「conftest 或 plugin」，並註明位置與 5B-2 相同）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_PATH = REPO_ROOT / "tests" / "resource_report_plugin.py"
+
+ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+REPORT_ENV = "SW_RESOURCE_REPORT"
+SCHEMA_VERSION = "stage3-instance-roots.v1"
+_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+# 子程序一律由乾淨 env 起算：外層（例如 Windows CI 或 A/B 執行）已設的 Stage 3／報告 env 不得穿透，
+# 否則巢狀 pytest 會寫到外層的檔案或刪掉外層報告。
+_SCRUBBED_ENV = (
+    ROOTS_ENV, REPORT_ENV, "SW_STAGE3_RUN_CONTEXT", "SW_STAGE3_CLI_LOG", "SW_AB_CONFIGLOG", "PYTHONPATH",
+    "SERIALWRAP_CLI_EXE", "SERIALWRAP_DAEMON_EXE", "SERIALWRAP_AB_LABEL", "SW_BASELINE_PYTHON",
+    "SW_P7_SOCKET", "SW_BUNDLE",
+)
+
+
+def _clean_env(**extra: str) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in _SCRUBBED_ENV:
+        env.pop(key, None)
+    env.update(extra)
+    return env
+
+
+_CHILD_CONFTEST = '''\
+import importlib.util
+import sys
+
+
+def pytest_configure(config):
+    # 與 tests/contract_blackbox/conftest.py 相同：以路徑載入 plugin，再以具名 plugin 註冊。
+    spec = importlib.util.spec_from_file_location("resource_report_plugin", {plugin!r})
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["resource_report_plugin"] = mod
+    spec.loader.exec_module(mod)
+    config.pluginmanager.register(mod, "sw_resource_report")
+'''
+
+# 測試內呼叫兩次 isolated_env；路徑由外層經 env 指定（絕對、已正規化），讓外層能比對精確路徑。
+_CHILD_ISO_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+def test_two_isolated_envs():
+    for key in ("SW_TEST_ISO_A", "SW_TEST_ISO_B"):
+        bb_harness.isolated_env(Path(os.environ[key]))
+'''
+
+# 以替身 driver 走 bb_p7／p8_fixtures／slice21 harness 各自「建暫存根」的路徑：P7Rig 與 SwEnv 的建構子、
+# slice21 的 start_daemon（FakeTarget 換成不開 PTY 的替身、daemon 換成立即結束的行程，所以只會走到
+# 「建 sw21- 根、isolated_env、起行程、發現行程已結束」就拋 DaemonStartError）。不啟動任何 daemon。
+_CHILD_SHARED_TESTS = '''\
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+
+
+class _NoPtyTarget:
+    def start(self, by_id_dir, name):
+        link = Path(by_id_dir) / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        return link
+
+    def stop(self):
+        return None
+
+
+def test_shared_fixtures_create_roots(monkeypatch):
+    base = Path(os.environ["SW_TEST_BASE"])
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def spy(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        prefix = kwargs.get("prefix", args[1] if len(args) > 1 else "")
+        created.append({"prefix": prefix, "path": path})
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", spy)
+    try:
+        import p8_fixtures
+        from bb_p7 import P7Rig
+        from slice21 import harness as s21
+
+        monkeypatch.setattr(s21, "_make_target", lambda workdir, **kwargs: _NoPtyTarget())
+        P7Rig(base / "p7")
+        p8_fixtures.SwEnv(base / "p8")
+        with pytest.raises(s21.DaemonStartError):
+            s21.start_daemon(
+                base / "s21",
+                daemon=[sys.executable, "-c", "import sys; sys.exit(3)"],
+                cli=[sys.executable, "-c", "pass"],
+                ready_timeout=30.0,
+            )
+    finally:
+        Path(os.environ["SW_TEST_OUT"]).write_text(json.dumps(created), encoding="utf-8")
+        for item in created:
+            shutil.rmtree(item["path"], ignore_errors=True)
+'''
+
+
+def _make_child(root: Path, test_source: str) -> Path:
+    """暫存目錄內的最小 pytest 專案（conftest 以路徑掛上 plugin）；回傳目錄。"""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (root / "conftest.py").write_text(_CHILD_CONFTEST.format(plugin=str(PLUGIN_PATH)), encoding="utf-8")
+    (root / "test_roots.py").write_text(test_source, encoding="utf-8")
+    return root
+
+
+def _run_child(child: Path, *, basetemp: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={basetemp}", "test_roots.py"]
+    return subprocess.run(argv, cwd=str(child), env=env, capture_output=True, text=True, timeout=300, check=False)
+
+
+def _real(path: Path) -> Path:
+    """絕對、已正規化的路徑（不含 ``..``、符號連結已解開）。"""
+    return Path(os.path.realpath(path))
+
+
+def _load_roots(path: Path) -> tuple[bytes, dict[str, Any]]:
+    assert path.is_file(), "設了 SW_STAGE3_INSTANCE_ROOTS，pytest session 結束時必須寫出 roots 檔"
+    raw = path.read_bytes()
+    document = json.loads(raw.decode("utf-8"))
+    assert isinstance(document, dict)
+    return raw, document
+
+
+def _check_document(raw: bytes, document: dict[str, Any]) -> list[dict[str, str]]:
+    """N1a-2、N1a-3 的格式：schema_version、roots、label 正規式、路徑為絕對；檔尾為單一 LF。"""
+    assert raw.endswith(b"\n") and not raw.endswith(b"\r\n") and b"\r" not in raw
+    assert set(document) == {"schema_version", "roots"}
+    assert document["schema_version"] == SCHEMA_VERSION
+    roots = document["roots"]
+    assert isinstance(roots, list)
+    for root in roots:
+        assert set(root) == {"label", "path"}, root
+        assert _LABEL_RE.fullmatch(root["label"]), root
+        assert os.path.isabs(root["path"]), root
+    assert len({root["label"] for root in roots}) == len(roots), "同一 run 內 label 不得重複"
+    assert len({root["path"] for root in roots}) == len(roots), "同一 run 內 path 不得重複"
+    return roots
+
+
+def test_instance_roots_written_in_registration_order(tmp_path: Path):
+    """子程序 pytest 設 env；測試內呼叫兩次 isolated_env → roots 依序為 basetemp、iso-0、iso-1。"""
+    child = _make_child(tmp_path / "child", _CHILD_ISO_TESTS)
+    iso_a = _real(tmp_path / "iso-a")
+    iso_b = _real(tmp_path / "iso-b")
+    basetemp = _real(tmp_path / "basetemp")
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+
+    result = _run_child(child, basetemp=basetemp, env=_clean_env(**{
+        ROOTS_ENV: str(roots_file), REPORT_ENV: str(tmp_path / "out" / "l1-results.json"),
+        "SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_ISO_A": str(iso_a), "SW_TEST_ISO_B": str(iso_b),
+    }))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw, document = _load_roots(roots_file)
+    roots = _check_document(raw, document)
+    assert [root["label"] for root in roots] == ["basetemp", "iso-0", "iso-1"]
+    assert [root["path"] for root in roots] == [str(basetemp), str(iso_a), str(iso_b)]
+
+
+def test_instance_roots_absent_without_env(tmp_path: Path):
+    """未設 env：不建檔，報告與現行相同（設 env 的報告逐欄相同）；先證明設了 env 會建檔，避免空洞成立。"""
+    child = _make_child(tmp_path / "child", _CHILD_ISO_TESTS)
+    iso_a = _real(tmp_path / "iso-a")
+    iso_b = _real(tmp_path / "iso-b")
+    basetemp = _real(tmp_path / "basetemp")
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    extra = {"SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_ISO_A": str(iso_a), "SW_TEST_ISO_B": str(iso_b)}
+
+    plain_report = tmp_path / "plain" / "l1-results.json"
+    plain = _run_child(child, basetemp=basetemp, env=_clean_env(**{REPORT_ENV: str(plain_report), **extra}))
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    assert not roots_file.exists()
+    assert list(tmp_path.rglob("instance-roots.json")) == [], "未設 env 時不得在任何位置建立 roots 檔"
+    plain_data = json.loads(plain_report.read_text(encoding="utf-8"))
+    assert plain_data["finished"] is True and plain_data["exit_code"] == 0
+
+    roots_file.parent.mkdir(parents=True)
+    with_report = tmp_path / "with-env" / "l1-results.json"
+    with_env = _run_child(child, basetemp=basetemp, env=_clean_env(
+        **{REPORT_ENV: str(with_report), ROOTS_ENV: str(roots_file), **extra}))
+    assert with_env.returncode == 0, with_env.stdout + with_env.stderr
+    # 沒有這個前提，下面的「報告相同」在功能不存在時會空洞地成立。
+    raw, document = _load_roots(roots_file)
+    assert [root["label"] for root in _check_document(raw, document)] == ["basetemp", "iso-0", "iso-1"]
+
+    with_data = json.loads(with_report.read_text(encoding="utf-8"))
+    assert with_env.returncode == plain.returncode
+    assert with_data == plain_data, "設 env 不得改變 L1 報告"
+
+
+def test_instance_roots_shared_fixtures_register(tmp_path: Path):
+    """替身 driver 走 bb_p7、p8_fixtures、slice21 harness 建根的路徑 → 依序登記為 p7-0、p8-0、s21-0。"""
+    child = _make_child(tmp_path / "child", _CHILD_SHARED_TESTS)
+    base = _real(tmp_path / "base")
+    basetemp = _real(tmp_path / "basetemp")
+    out = tmp_path / "created.json"
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+
+    result = _run_child(child, basetemp=basetemp, env=_clean_env(**{
+        ROOTS_ENV: str(roots_file), REPORT_ENV: str(tmp_path / "out" / "l1-results.json"),
+        "SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_BASE": str(base), "SW_TEST_OUT": str(out),
+    }))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    created = json.loads(out.read_text(encoding="utf-8"))
+    by_prefix: dict[str, list[str]] = {}
+    for item in created:
+        by_prefix.setdefault(item["prefix"], []).append(item["path"])
+    # 三個共用 fixture 各建一個短路徑根（AF_UNIX 路徑上限，socket 不放在隔離根下）。
+    for prefix in ("swp7-", "swp8-", "sw21-"):
+        assert len(by_prefix.get(prefix, [])) == 1, (prefix, created)
+
+    raw, document = _load_roots(roots_file)
+    roots = _check_document(raw, document)
+    labels = [root["label"] for root in roots]
+    paths = dict(zip(labels, (root["path"] for root in roots)))
+    # 這三個 rig 的建構也會呼叫 isolated_env，所以其間夾有 iso-N；只比對非 iso 的標籤與順序。
+    assert [label for label in labels if not label.startswith("iso-")] == ["basetemp", "p7-0", "p8-0", "s21-0"]
+    assert labels.index("p7-0") < labels.index("p8-0") < labels.index("s21-0")
+    assert paths["p7-0"] == by_prefix["swp7-"][0]
+    assert paths["p8-0"] == by_prefix["swp8-"][0]
+    assert paths["s21-0"] == by_prefix["sw21-"][0]
+    iso = [root for root in roots if root["label"].startswith("iso-")]
+    assert [root["label"] for root in iso] == ["iso-0", "iso-1", "iso-2"]
+    assert [root["path"] for root in iso] == [str(base / "p7" / "env"), str(base / "p8"), str(base / "s21")]
