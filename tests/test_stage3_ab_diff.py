@@ -3036,3 +3036,131 @@ def test_n1a_keys_not_substituted(tmp_path: Path):
     result = _diff(a_dir, b_dir, {case_id})
     assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
     assert result["differences"] == []
+
+
+# ---------------------------------------------------------------------------
+# N1a 補強（design-newwork §2.2；實作時自查補列，不改動上方既有列）：label 正規式、roots 檔格式、
+# 單次掃描不重配、label 不一致時差異不得核實為產品 FAIL、Windows 磁碟機根。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_label", [
+    pytest.param("Bad", id="uppercase"),
+    pytest.param("1x", id="digit-first"),
+    pytest.param("a b", id="space"),
+    pytest.param("x" * 33, id="too-long"),
+    pytest.param("", id="empty"),
+])
+def test_n1a_label_regex_enforced(tmp_path: Path, bad_label: str):
+    case_id = "n1a-label-regex"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[(bad_label, "/tmp/x-a")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 不合法的 label 不原樣放進問題字串（避免把檔案內容帶進報告），改用位置。
+    assert _has_problem(result, "a", "instance root invalid: roots[0]"), result["integrity_problems"]
+    assert not any(bad_label and bad_label in str(problem) for problem in result["integrity_problems"]["a"])
+    assert result["integrity"]["a"] is False
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+@pytest.mark.parametrize("document", [
+    pytest.param({"schema_version": "stage3-instance-roots.v0", "roots": []}, id="schema"),
+    pytest.param({"schema_version": "stage3-instance-roots.v1", "roots": {}}, id="roots-not-list"),
+    pytest.param({"schema_version": "stage3-instance-roots.v1", "roots": [], "extra": 1}, id="extra-key"),
+    pytest.param({"roots": []}, id="no-schema"),
+])
+def test_n1a_roots_document_invalid_is_integrity(tmp_path: Path, document: dict):
+    case_id = "n1a-document-invalid"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[], b_roots=[],
+        a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()],
+    )
+    roots_file = fakes.source_path(a_dir, case_id, "contract-blackbox", 1, _N1A_ROOTS_REL)
+    raw = fakes._json_bytes(document)
+    roots_file.write_bytes(raw)
+    # 檔案本身改了就要連同 source_files 的雜湊一起更新，否則只會測到雜湊不符。
+    envelope_path = roots_file.parent.parent / "runner-observation.json"
+    envelope = fakes.read_json(envelope_path)
+    for row in envelope["source_files"]:
+        if row["path"] == _N1A_ROOTS_REL:
+            row["sha256"] = fakes._sha256(raw)
+    envelope_path.write_bytes(fakes._json_bytes(envelope))
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "a", f"invalid instance roots document: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    assert not _has_problem(result, "a", "source hash mismatch")
+    assert result["integrity"] == {"a": False, "b": True}
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+def test_n1a_single_pass_does_not_rematch_after_placeholder():
+    rules = _n1a_rules()
+    roots = [("a", "/tmp/a"), ("b", "/tmp/b")]
+    # 第二個 /tmp/b 之前是 a（路徑段字元），不是路徑段邊界；逐根依序替換時，/tmp/a 換成占位符後
+    # 它前面變成 `>`，會被誤換成 <ROOT:b>。單次掃描只看原字串。
+    assert normalize_response({"p": "/tmp/a/tmp/b", "q": "/tmp/b/x /tmp/a"}, rules=rules, instance_root="", roots=roots) == {
+        "p": "<ROOT:a>/tmp/b", "q": "<ROOT:b>/x <ROOT:a>",
+    }
+
+
+def test_n1a_derived_root_keys_still_substituted_with_declared_roots():
+    rules = _n1a_rules()
+    # 推導根（N1a-9 的既有行為）仍替換物件的鍵；宣告根不替換鍵（N1a-6）。
+    assert normalize_response(
+        {"/instance/a/k": "/instance/a/v", "/tmp/x-a/k": "/tmp/x-a/v"},
+        rules=rules, instance_root="/instance/a", roots=[("basetemp", "/tmp/x-a")],
+    ) == {"<ROOT>/k": "<ROOT>/v", "/tmp/x-a/k": "<ROOT:basetemp>/v"}
+
+
+def test_n1a_labels_differ_does_not_verify_path_differences(tmp_path: Path):
+    from tools.stage3 import ab_verdict
+
+    case_id = "n1a-labels-differ-unverified"
+
+    def call(root: str) -> dict:
+        return _call(["serialwrap", "session", "list"], {"ok": True, "tmp": f"{root}/t"})
+
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/tmp/x-a-iso")], b_calls=[call("/tmp/x-b")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 占位符不對稱（A 是 <ROOT:iso-0>、B 是 <ROOT:basetemp>）造成的路徑差異不得核實為產品 FAIL。
+    assert [item["path"] for item in result["differences"]] == ["call[0].tmp"]
+    assert all(item["verified"] is False for item in result["differences"])
+    verdict, reason, _notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=result, registered={})
+    assert (verdict, reason) == _N1A_INFRA
+
+
+def test_n1a_windows_drive_roots(tmp_path: Path):
+    rules = _n1a_rules()
+    roots = [("basetemp", "C:\\Temp\\x-a")]
+    assert normalize_response(
+        {"p": "C:\\Temp\\x-a\\state.json", "q": "C:/Temp/x-a/log", "r": "C:\\Temp\\x-ab\\f"},
+        rules=rules, instance_root="", roots=roots,
+    ) == {"p": "<ROOT:basetemp>\\state.json", "q": "<ROOT:basetemp>/log", "r": "C:\\Temp\\x-ab\\f"}
+
+    # 磁碟機路徑可作宣告根；只有 1 個路徑段（C:\Temp）與磁碟機根一律拒收；UNC 與相對路徑不接受。
+    case_id = "n1a-windows-roots"
+    for name, path, valid in (
+        ("ok", "C:\\Temp\\x-a", True),
+        ("one-segment", "C:\\Temp", False),
+        ("drive-root", "C:\\", False),
+        ("dotdot", "C:\\Temp\\x\\..\\y", False),
+        ("unc", "\\\\host\\share\\x", False),
+    ):
+        a_dir, b_dir = _n1a_pair(
+            tmp_path / name, case_id, a_roots=[("basetemp", path)], b_roots=[("basetemp", "/tmp/x-b")],
+            a_calls=[_n1a_plain_call()], b_calls=[_n1a_plain_call()], runner="windows-native",
+        )
+        result = _diff(a_dir, b_dir, {case_id})
+        assert result["integrity"]["a"] is valid, (name, result["integrity_problems"])
+        assert _has_problem(result, "a", "instance root invalid: basetemp") is (not valid), name

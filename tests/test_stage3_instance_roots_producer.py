@@ -291,3 +291,110 @@ def test_instance_roots_shared_fixtures_register(tmp_path: Path):
     iso = [root for root in roots if root["label"].startswith("iso-")]
     assert [root["label"] for root in iso] == ["iso-0", "iso-1", "iso-2"]
     assert [root["path"] for root in iso] == [str(base / "p7" / "env"), str(base / "p8"), str(base / "s21")]
+
+
+# ---------------------------------------------------------------------------
+# 補強（實作時自查補列）：同一路徑只登記一次、未設 env 時完全不動作、不合法的 kind 在設了 env 時才拒收。
+# ---------------------------------------------------------------------------
+
+_CHILD_DEDUPE_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+def test_same_root_registered_once():
+    a = Path(os.environ["SW_TEST_ISO_A"])
+    b = Path(os.environ["SW_TEST_ISO_B"])
+    bb_harness.isolated_env(a)      # 例：prepare_root 之後 start_daemon(reuse_dirs=True) 會對同一個根再呼叫一次
+    bb_harness.isolated_env(a)
+    bb_harness.isolated_env(b)
+    assert bb_harness.register_instance_root(a, "iso") == "iso-0"
+    assert bb_harness.register_instance_root(os.path.join(str(a), "."), "p7") == "iso-0"   # 正規化後同一路徑
+    assert bb_harness.register_instance_root(b, "p8") == "iso-1"
+'''
+
+_CHILD_NOOP_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+def test_register_is_noop_without_env():
+    assert "SW_STAGE3_INSTANCE_ROOTS" not in os.environ
+    assert bb_harness.register_instance_root(Path(os.environ["SW_TEST_ISO_A"]), "iso") is None
+    assert bb_harness.register_instance_root("relative/path", "BAD KIND!") is None   # 未設 env：連參數都不驗證
+    bb_harness.isolated_env(Path(os.environ["SW_TEST_ISO_A"]))
+    assert "sw_stage3_instance_roots" not in sys.modules, "未設 env 時不得載入登記表模組"
+'''
+
+_CHILD_BAD_KIND_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+@pytest.mark.parametrize("kind", ["Bad", "a-b", "1x", "", "x" * 40])
+def test_bad_kind_rejected(kind):
+    with pytest.raises(ValueError):
+        bb_harness.register_instance_root(Path(os.environ["SW_TEST_ISO_A"]), kind)
+'''
+
+
+def _child_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    return _clean_env(**{
+        "SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_ISO_A": str(_real(tmp_path / "iso-a")),
+        "SW_TEST_ISO_B": str(_real(tmp_path / "iso-b")), **extra,
+    })
+
+
+def test_instance_roots_same_path_registered_once(tmp_path: Path):
+    child = _make_child(tmp_path / "child", _CHILD_DEDUPE_TESTS)
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+
+    result = _run_child(child, basetemp=_real(tmp_path / "basetemp"), env=_child_env(
+        tmp_path, **{ROOTS_ENV: str(roots_file), REPORT_ENV: str(tmp_path / "out" / "l1-results.json")}))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw, document = _load_roots(roots_file)
+    roots = _check_document(raw, document)
+    assert [root["label"] for root in roots] == ["basetemp", "iso-0", "iso-1"]
+    assert [root["path"] for root in roots[1:]] == [str(_real(tmp_path / "iso-a")), str(_real(tmp_path / "iso-b"))]
+
+
+def test_instance_roots_register_is_noop_without_env(tmp_path: Path):
+    child = _make_child(tmp_path / "child", _CHILD_NOOP_TESTS)
+
+    result = _run_child(child, basetemp=_real(tmp_path / "basetemp"), env=_child_env(
+        tmp_path, **{REPORT_ENV: str(tmp_path / "out" / "l1-results.json")}))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(tmp_path.rglob("instance-roots.json")) == []
+
+
+def test_instance_roots_bad_kind_rejected_when_enabled(tmp_path: Path):
+    child = _make_child(tmp_path / "child", _CHILD_BAD_KIND_TESTS)
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+
+    result = _run_child(child, basetemp=_real(tmp_path / "basetemp"), env=_child_env(
+        tmp_path, **{ROOTS_ENV: str(roots_file), REPORT_ENV: str(tmp_path / "out" / "l1-results.json")}))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw, document = _load_roots(roots_file)
+    assert [root["label"] for root in _check_document(raw, document)] == ["basetemp"]

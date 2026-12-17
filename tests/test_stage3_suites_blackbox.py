@@ -1388,3 +1388,23 @@ def test_blackbox_unsupported_platform_note_keeps_the_controlled_template(make_c
     ctx = make_ctx(case_ids=(BB,))
     result = _cb_direct(ctx, dataclasses.replace(ctx.m, platform="windows"), (BB,))
     assert result.notes == (f"unsupported contract-blackbox platform in 5B-2: windows ({BB})",)
+
+
+# ---------------------------------------------------------------- N1a 補強：每案獨立的 --basetemp
+
+
+def test_blackbox_basetemp_per_case_outside_report_dir_and_removed(make_ctx):
+    ctx = make_ctx(case_ids=(BB, BB2))
+    inst, _ = _pass(ctx)
+    report_dir = inst.report_dir.resolve()
+    seen = []
+    for case_id in ctx.m.case_ids:
+        call = ctx.calls_for(case_id)[0]
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute(), call["argv"]
+        path = Path(basetemp)
+        # 不在報告目錄內，也不是它的祖先或等於它：roots 檔宣告它時不會被 N1a-4 拒收。
+        assert path != report_dir and report_dir not in path.parents and path not in report_dir.parents
+        assert not path.exists(), "案例結束後 adapter 必須移除該案的 basetemp"
+        seen.append(basetemp)
+    assert len(set(seen)) == len(seen), "每案必須使用各自的 basetemp"
