@@ -63,9 +63,6 @@ _ROOTS_SCHEMA = "stage3-instance-roots.v1"
 _ROOTS_RUNNERS = frozenset({"contract-blackbox", "windows-native"})
 _ROOT_LABEL_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _WINDOWS_ROOT_RE = re.compile(r"[A-Za-z]:[\\/]")
-# N1a-12 補充二第 2 點：未知側的截斷點是「第一個絕對路徑的起點」。Windows 路徑（``X:\``、``X:/``）截在磁碟機字母上；
-# 左邊界與出現（N1a-12 第 4 點）相同：前一字元不在路徑段字元集，才不會把 ``http://`` 的 ``p:/`` 當成磁碟機。
-_DRIVE_PATH_START_RE = re.compile(r"(?<![A-Za-z0-9._-])[A-Za-z]:[\\/]")
 _DRIVE_ONLY_RE = re.compile(r"[A-Za-z]:")
 # N1a-4：這些路徑一律拒收（太寬，替換會吃掉無關路徑）。
 _ROOT_FORBIDDEN = frozenset({"/", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/run", "/var"})
@@ -2062,9 +2059,12 @@ def _unknown_side_cut(raw: str) -> int | None:
 
     ``X:\\``、``X:/`` 之前截在磁碟機字母上（否則截在第一個分隔符會多留下 ``X:``，與已知側命中不可信根的截斷點對不齊）；
     其餘截在第一個 ``/`` 或 ``\\``。磁碟機字母一定在它自己的分隔符之前，所以取兩者較小的位置即可。
+
+    照條文字面：磁碟機字母前面沒有邊界條件（裁決沒有寫）。``http://`` 的 ``p:/`` 因此也會被當成磁碟機；
+    這是否符合裁決原意列在回報的 SPEC-GAPS，待編排者裁決。
     """
     separator = next((index for index, char in enumerate(raw) if char in "/\\"), None)
-    drive = _DRIVE_PATH_START_RE.search(raw)
+    drive = _WINDOWS_ROOT_RE.search(raw)
     candidates = [index for index in (separator, drive.start() if drive else None) if index is not None]
     return min(candidates, default=None)
 
