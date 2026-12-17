@@ -158,6 +158,7 @@ For chained or self-rebooting commands such as `firstboot -y && reboot` or
 
 - The first human console on an `ATTACHED` or `READY` session gets raw interactive ownership, so arrow keys, Tab, and escape sequences work as in plain minicom. Later consoles use the line buffer.
 - When an agent submits a command, the daemon suspends the human raw mode, runs the command, then resumes the console and replays the keys typed meanwhile. The agent does not wait for the human to quit minicom.
+- Known limitation (issue 264): a half-typed line the human has not yet submitted is already sent to the board in raw mode, so the agent's command is appended to it and the board runs them as one line. Python 0.4.x may still report `done`. Rust 0.5.x reports `PROMPT_TIMEOUT` with `partial=true` for non-passthrough `line`/`background` commands without `--completion-regex` (BC-22), but the board has already run the joined line. Press Enter or Ctrl-U before letting the agent send a command.
 
 ### Device handoff and MCU firmware
 
@@ -384,6 +385,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 
 - `ATTACHED` 或 `READY` 的 session 上，第一個 human console 取得 raw interactive ownership，方向鍵、Tab 與 escape 序列都和直接開 minicom 一樣。之後加入的 console 走 line buffer。
 - agent 送命令時，daemon 暫停 human 的 raw 模式、執行命令，再恢復 console 並補送期間累積的按鍵。agent 不必等 human 關掉 minicom。
+- 已知限制（issue 264）：human 在 raw 模式下已打、尚未按 Enter 的半行早已送到板端，agent 的命令會接在它後面，被板端當成同一行執行。Python 0.4.x 可能仍回 `done`。Rust 0.5.x 對非 passthrough、未指定 `--completion-regex` 的 `line`／`background` 命令會回 `PROMPT_TIMEOUT`、`partial=true`（BC-22），但板端已經執行了黏接後的那一行。讓 agent 送命令前，請先按 Enter 或用 Ctrl-U 清掉半行。
 
 ### 裝置交接與 MCU 韌體
 
