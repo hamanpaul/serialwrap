@@ -81,8 +81,10 @@ def _run_daemon(pack: Path, root: Path, monkeypatch: pytest.MonkeyPatch) -> dict
     pid = daemon.proc.pid
     try:
         exe = os.path.realpath(f"/proc/{pid}/exe")
+        health = daemon.rpc("health.status", {})
         checks = _doctor_checks(daemon)
         checks["_exe"] = {"exe": exe}
+        checks["_health"] = {"version": health.get("version"), "code_path": health.get("code_path")}
         return checks
     finally:
         daemon.stop()
@@ -101,12 +103,32 @@ def test_pair_doctor_pairing_and_code_current_ok(tmp_path, tmp_path_factory, mon
     assert checks["_exe"]["exe"] == os.path.realpath(pack / "py" / "bin" / "python3"), "daemon 行程必須是 A 包 runtime"
 
 
+def _daemon_version_files(pack: Path) -> list[Path]:
+    """daemon 版本的兩份來源。
+
+    ``sw_core/version.py`` 的 ``resolve_version()`` 讀 ``sw_core/../VERSION``；A 包的 runtime（``-I -B``）從 venv 的
+    ``site-packages`` 載入 ``sw_core``，所以 daemon 回報的版本來自 ``site-packages/VERSION``，不是 ``py/VERSION``。
+    ``mkbundle.sh`` 兩處都寫同一個版本，竄改版本必須同步改兩份，否則 daemon 仍回報原版本、配對檢查不會紅。
+    """
+    sites = sorted((pack / "py" / "lib").glob("python*/site-packages/VERSION"))
+    assert len(sites) == 1, f"A 包的 site-packages/VERSION 必須恰有一份：{[str(p) for p in sites]}"
+    return [pack / "py" / "VERSION", sites[0]]
+
+
 def test_pair_doctor_detects_tampered_version(tmp_path, tmp_path_factory, monkeypatch):
     pack = _real_pack(tmp_path_factory)
     tampered = tmp_path / "tampered-pack"
     shutil.copytree(pack, tampered, symlinks=True)
-    original = (tampered / "py" / "VERSION").read_text(encoding="utf-8")
-    (tampered / "py" / "VERSION").write_text("9.9.9\n", encoding="utf-8")
-    assert original != "9.9.9\n"
+    version_files = _daemon_version_files(tampered)
+    for path in version_files:
+        assert path.read_text(encoding="utf-8") != "9.9.9\n"
+        path.write_text("9.9.9\n", encoding="utf-8")
     checks = _run_daemon(tampered, tmp_path / "inst", monkeypatch)
-    assert checks["version_pairing"]["ok"] is not True, checks["version_pairing"]
+    # 前置：竄改確實到達 daemon 的版本來源（只改 py/VERSION 時 daemon 仍回報原版本，下面兩項斷言會因此誤判）。
+    health = checks["_health"]
+    assert health["version"] == "9.9.9", f"daemon 必須回報被竄改的版本：{health}"
+    loaded = (Path(str(health["code_path"])).parent / "VERSION").resolve()
+    assert loaded in {path.resolve() for path in version_files}, f"daemon 讀的 VERSION 不在被竄改的檔案內：{health}"
+    pairing = checks["version_pairing"]
+    assert pairing["ok"] is not True, pairing
+    assert "daemon_version" in (pairing.get("mismatches") or []), pairing
