@@ -68,5 +68,5 @@
   "fix/thala-gate-short-basetemp": "c83331e",
   "fix/ci-windows-pytest-timeout": "71f173e",
   "feature/stage3-n2-ab-pair-builder": "27c3b2e",
-  "feature/stage3-n1a-instance-roots": "0a92ea7"
+  "feature/stage3-n1a-instance-roots": "967f184"
 }
