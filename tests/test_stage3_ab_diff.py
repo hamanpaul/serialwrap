@@ -3994,3 +3994,75 @@ def test_n1a12_extra_key_set_and_type_differences_are_structural(tmp_path: Path,
         a_response={"ok": True, **a_response}, b_response={"ok": True, **b_response},
     )
     _n12_check(result, [True], _N12_FAIL)
+
+
+# ---------------------------------------------------------------------------
+# N1a-12 補充二（編排者裁決 2026-12-17 晚）：情況表 T34～T38，每列一支測試（T36 兩個子案參數化）。
+# 共同前提與斷言同 T1～T33：只用 ``diff_l15`` 與 ``ab_verdict.combine``，斷言 ``differences[*].verified`` 與
+# verdict／reason code。
+# ---------------------------------------------------------------------------
+
+
+def test_n1a12_t34_untrusted_root_discards_text_after_it_even_with_more_paths(tmp_path: Path):
+    # 不可信根（A 的 iso-0）之後的尾段全部捨棄，包含尾段裡另一個含 ``/`` 的 by-id 路徑；
+    # 根證據不可信時無法對齊根之後的文字，這一次的差異報成未核實（不是 FAIL）。
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        "/tmp/x-a-iso/f device=/dev/serial/by-id/usb-A", "/tmp/x-b/f device=/dev/serial/by-id/usb-B",
+    )
+    for side in ("a", "b"):
+        assert _has_problem(result, side, "instance root labels differ: n1a12-case"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_t35_unknown_side_makes_path_difference_root_related(tmp_path: Path):
+    # B 的 roots 文件缺少（未知側）：含 ``/`` 的值都可能是根，路徑型差異算與根有關，未核實；B 另報缺檔。
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a")], None,
+        "/dev/serial/by-id/usb-A", "/dev/serial/by-id/usb-B",
+    )
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    assert result["integrity"]["b"] is False
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+@pytest.mark.parametrize(
+    "a_value, b_value",
+    [
+        pytest.param("C:\\w\\a\\log", "C:\\w\\b\\log", id="drive-path-at-string-start"),
+        pytest.param("id=C:\\w\\a\\log", "id=C:\\w\\b\\log", id="drive-path-after-text"),
+    ],
+)
+def test_n1a12_t36_unknown_side_cuts_at_drive_letter_of_first_absolute_path(tmp_path: Path, a_value, b_value):
+    # 未知側（B 缺 roots 文件）的截斷點是「第一個絕對路徑的起點」：Windows 路徑截在磁碟機字母上，
+    # 才會和已知側 A 命中不可信根 ``C:\w\a`` 的截斷點對齊；截在第一個反斜線會多留下 ``C:``，兩側截斷前的部分不同。
+    result = _n12_run(
+        tmp_path, [("basetemp", "C:\\w\\a")], None, a_value, b_value, runner="windows-native",
+    )
+    assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_t37_invalid_root_trailing_separator_is_stripped_in_untrusted_literal(tmp_path: Path):
+    # A 的 junk 根帶尾端分隔符（不合法），建立不可信字面值時先去掉結尾的 ``/``：
+    # 否則 ``/tmp/x-a-j/`` 後面緊接 ``l`` 不成立右邊界，值不被截斷，兩側文字變成獨立差異。
+    result = _n12_run(
+        tmp_path, [("basetemp", "/tmp/x-a"), ("junk", "/tmp/x-a-j/")], [("basetemp", "/tmp/x-b")],
+        "/tmp/x-a-j/log", "/tmp/x-b/log",
+    )
+    assert _has_problem(result, "a", "instance root invalid: junk"), result["integrity_problems"]
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].v"])
+
+
+def test_n1a12_t38_root_related_argv_difference_counts_as_equal_for_g2(tmp_path: Path):
+    # argv 只有與根有關的差異（``--config`` 的值落在不可信根上）時，G2 判斷 argv 相等，照常套用：
+    # ``added`` 的值只有順序不同，排序後相同，不另列差異；只剩那筆未核實的 argv 差異。
+    result = _n12_run(
+        tmp_path, _N12_ROOTS_A, _N12_ROOTS_B,
+        a_argv=["serialwrap", "event", "reload", "--config=/tmp/x-a-iso/c.yaml"],
+        b_argv=["serialwrap", "event", "reload", "--config=/tmp/x-b/c.yaml"],
+        a_response={"ok": True, "added": ["alpha", "beta"]},
+        b_response={"ok": True, "added": ["beta", "alpha"]},
+    )
+    assert [row["kind"] for row in result["differences"]] == ["argv"], result["differences"]
+    _n12_check(result, [False], _N1A_INFRA, ["call[0].argv"])
