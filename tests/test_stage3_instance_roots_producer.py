@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_PATH = REPO_ROOT / "tests" / "resource_report_plugin.py"
 
 ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+PARTS_ENV = "SW_STAGE3_INSTANCE_ROOTS_PARTS"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 SCHEMA_VERSION = "stage3-instance-roots.v1"
 _LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -42,7 +43,7 @@ _LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # 子程序一律由乾淨 env 起算：外層（例如 Windows CI 或 A/B 執行）已設的 Stage 3／報告 env 不得穿透，
 # 否則巢狀 pytest 會寫到外層的檔案或刪掉外層報告。
 _SCRUBBED_ENV = (
-    ROOTS_ENV, REPORT_ENV, "SW_STAGE3_RUN_CONTEXT", "SW_STAGE3_CLI_LOG", "SW_AB_CONFIGLOG", "PYTHONPATH",
+    ROOTS_ENV, PARTS_ENV, REPORT_ENV, "SW_STAGE3_RUN_CONTEXT", "SW_STAGE3_CLI_LOG", "SW_AB_CONFIGLOG", "PYTHONPATH",
     "SERIALWRAP_CLI_EXE", "SERIALWRAP_DAEMON_EXE", "SERIALWRAP_AB_LABEL", "SW_BASELINE_PYTHON",
     "SW_P7_SOCKET", "SW_BUNDLE",
 )
@@ -398,3 +399,158 @@ def test_instance_roots_bad_kind_rejected_when_enabled(tmp_path: Path):
     assert result.returncode == 0, result.stdout + result.stderr
     raw, document = _load_roots(roots_file)
     assert [root["label"] for root in _check_document(raw, document)] == ["basetemp"]
+
+
+# ---------------------------------------------------------------------------
+# 第 2 輪（STAGE3-fbb805e-2）：巢狀 pytest。``bb_l15.run_nodeid_in_pidns`` 會把 env 傳進子 pytest（子行程一樣載入
+# plugin、一樣設了 SW_STAGE3_INSTANCE_ROOTS），子 session 結束時不得被外層 session 的覆寫蓋掉：外層是唯一寫目標檔的人，
+# 子 session 各寫自己的 part 檔，外層結束時按啟動順序合併（label 依種類接續外層計數、同一路徑只留第一次）。
+# 巢狀行程皆為前景、循序：外層測試以 subprocess.run 阻塞等待子 pytest，同一時間只有一條在跑測試。
+# ---------------------------------------------------------------------------
+
+_CHILD_NESTED_INNER_TESTS = '''\
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+def test_inner_two_isolated_envs():
+    for key in ("SW_TEST_INNER_ISO_A", "SW_TEST_INNER_ISO_B"):
+        bb_harness.isolated_env(Path(os.environ[key]))
+'''
+
+_CHILD_NESTED_OUTER_TESTS = '''\
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests" / "contract_blackbox")]
+import bb_harness  # noqa: E402
+
+
+def test_outer_runs_nested_pytest():
+    bb_harness.isolated_env(Path(os.environ["SW_TEST_ISO_A"]))
+    Path(os.environ["SW_TEST_PARTS_OUT"]).write_text(os.environ.get("SW_STAGE3_INSTANCE_ROOTS_PARTS", ""), encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("SW_RESOURCE_REPORT", None)  # 與 bb_l15 相同：不覆寫外層的 L1 報告
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if os.environ.get("SW_TEST_INNER_BASETEMP"):
+        argv.append("--basetemp=" + os.environ["SW_TEST_INNER_BASETEMP"])
+    argv.append("test_roots.py")
+    result = subprocess.run(argv, cwd=os.environ["SW_TEST_INNER_DIR"], env=env, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+'''
+
+_CHILD_NESTED_TMP_PATH_TESTS = '''\
+import os
+from pathlib import Path
+
+
+def test_inner_uses_default_basetemp(tmp_path):
+    Path(os.environ["SW_TEST_INNER_OUT"]).write_text(str(tmp_path.parent), encoding="utf-8")
+'''
+
+
+def _run_nested(base: Path, *, inner_source: str = _CHILD_NESTED_INNER_TESTS, inner_basetemp: bool = True) -> dict[str, Any]:
+    """外層 pytest session（有 ``--basetemp``、呼叫一次 ``isolated_env``）內再以阻塞的 subprocess 起一個巢狀 pytest。"""
+    outer = _make_child(base / "outer", _CHILD_NESTED_OUTER_TESTS)
+    inner = _make_child(base / "inner", inner_source)
+    names = ("bt-outer", "bt-inner", "iso-outer", "iso-in-a", "iso-in-b")
+    paths = {name: _real(base / name) for name in names}
+    roots_file = base / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+    parts_out = base / "parts.txt"
+    extra = {
+        ROOTS_ENV: str(roots_file), REPORT_ENV: str(base / "out" / "l1-results.json"),
+        "SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_ISO_A": str(paths["iso-outer"]),
+        "SW_TEST_INNER_ISO_A": str(paths["iso-in-a"]), "SW_TEST_INNER_ISO_B": str(paths["iso-in-b"]),
+        "SW_TEST_INNER_DIR": str(inner), "SW_TEST_PARTS_OUT": str(parts_out),
+        "SW_TEST_INNER_OUT": str(base / "inner-basetemp.txt"), "PYTEST_DEBUG_TEMPROOT": str(base / "temproot"),
+    }
+    if inner_basetemp:
+        extra["SW_TEST_INNER_BASETEMP"] = str(paths["bt-inner"])
+    (base / "temproot").mkdir()
+    result = _run_child(outer, basetemp=paths["bt-outer"], env=_clean_env(**extra))
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw, document = _load_roots(roots_file)
+    return {"roots": _check_document(raw, document), "paths": paths, "parts_out": parts_out, "base": base}
+
+
+def test_instance_roots_nested_pytest_merged(tmp_path: Path):
+    """外層一次 isolated_env、巢狀 pytest 兩次 isolated_env：外層結束後根仍完整，且 A、B 兩次的 label 序列相同。"""
+    runs = {side: _run_nested(tmp_path / side) for side in ("a", "b")}
+
+    for side, run in runs.items():
+        p = run["paths"]
+        roots = run["roots"]
+        # 外層的 basetemp、外層登記在前；巢狀 session 的根依啟動順序接在後面，label 依種類接續外層計數（iso-0 已被外層使用），
+        # 巢狀的 basetemp 用獨立種類 child_basetemp，不與外層的 basetemp 衝突。
+        assert [root["label"] for root in roots] == [
+            "basetemp", "iso-0", "child_basetemp-0", "iso-1", "iso-2",
+        ], (side, roots)
+        assert [root["path"] for root in roots] == [
+            str(p["bt-outer"]), str(p["iso-outer"]), str(p["bt-inner"]), str(p["iso-in-a"]), str(p["iso-in-b"]),
+        ], side
+        # part 檔的暫存目錄由外層宣告、結束時移除；外層測試執行當下 env 有指向它。
+        parts_dir = run["parts_out"].read_text(encoding="utf-8")
+        assert parts_dir, "外層 session 應在 env 宣告 part 檔目錄供巢狀行程繼承"
+        assert not os.path.exists(parts_dir), "part 檔目錄在外層結束後必須移除"
+
+    # 同一情境、不同路徑：label 序列相同（A/B 兩側 label 集合相同才可比，N1a-5），路徑各自不同。
+    labels = {side: [root["label"] for root in run["roots"]] for side, run in runs.items()}
+    assert labels["a"] == labels["b"]
+    assert not {root["path"] for root in runs["a"]["roots"]} & {root["path"] for root in runs["b"]["roots"]}
+
+    # 兩側觀測各含自己的所有根路徑 → 以各自的宣告根替換後完全相同（含巢狀 session 的根）。
+    import yaml
+
+    from tools.stage3.ab_diff import normalize_response
+
+    rules = yaml.safe_load((REPO_ROOT / "contracts" / "ab_normalization.yaml").read_bytes())
+    normalized = {}
+    for side, run in runs.items():
+        response = {root["label"]: f"{root['path']}/x" for root in run["roots"]}
+        normalized[side] = normalize_response(
+            response, rules=rules, instance_root="", roots=[(root["label"], root["path"]) for root in run["roots"]])
+    assert normalized["a"] == normalized["b"]
+    assert normalized["a"] == {label: f"<ROOT:{label}>/x" for label in labels["a"]}
+
+
+def test_instance_roots_nested_default_basetemp_registered(tmp_path: Path):
+    """巢狀 session 沒給 ``--basetemp`` 但用了 tmp_path：它實際使用的 basetemp 也要宣告（只讀已存在的，不為了宣告而建立）。"""
+    run = _run_nested(tmp_path, inner_source=_CHILD_NESTED_TMP_PATH_TESTS, inner_basetemp=False)
+
+    inner_basetemp = _real(Path((tmp_path / "inner-basetemp.txt").read_text(encoding="utf-8")))
+    assert [(root["label"], root["path"]) for root in run["roots"]] == [
+        ("basetemp", str(run["paths"]["bt-outer"])),
+        ("iso-0", str(run["paths"]["iso-outer"])),
+        ("child_basetemp-0", str(inner_basetemp)),
+    ]
+
+
+def test_instance_roots_stale_parts_env_is_ignored(tmp_path: Path):
+    """env 殘留一個已不存在的 part 檔目錄（上一次異常結束留下）：當成外層 session，照常寫出目標檔。"""
+    child = _make_child(tmp_path / "child", _CHILD_ISO_TESTS)
+    roots_file = tmp_path / "run" / "source" / "instance-roots.json"
+    roots_file.parent.mkdir(parents=True)
+    iso_a = _real(tmp_path / "iso-a")
+    iso_b = _real(tmp_path / "iso-b")
+    basetemp = _real(tmp_path / "basetemp")
+
+    result = _run_child(child, basetemp=basetemp, env=_clean_env(**{
+        ROOTS_ENV: str(roots_file), PARTS_ENV: str(tmp_path / "gone"), REPORT_ENV: str(tmp_path / "out" / "l1-results.json"),
+        "SW_TEST_REPO": str(REPO_ROOT), "SW_TEST_ISO_A": str(iso_a), "SW_TEST_ISO_B": str(iso_b),
+    }))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw, document = _load_roots(roots_file)
+    roots = _check_document(raw, document)
+    assert [(root["label"], root["path"]) for root in roots] == [
+        ("basetemp", str(basetemp)), ("iso-0", str(iso_a)), ("iso-1", str(iso_b)),
+    ]
