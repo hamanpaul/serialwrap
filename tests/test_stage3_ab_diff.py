@@ -3164,3 +3164,167 @@ def test_n1a_windows_drive_roots(tmp_path: Path):
         result = _diff(a_dir, b_dir, {case_id})
         assert result["integrity"]["a"] is valid, (name, result["integrity_problems"])
         assert _has_problem(result, "a", "instance root invalid: basetemp") is (not valid), name
+
+
+# ---------------------------------------------------------------------------
+# N1a 第 2 輪（STAGE3-fbb805e-1）：實例根證據異常時，只有「確實由根路徑造成」的差異改判未核實，
+# 與根路徑無關的獨立產品差異維持原判（combine 為 FAIL）。
+# ---------------------------------------------------------------------------
+
+_N1A_ANOMALIES = [
+    pytest.param(
+        [("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], [("basetemp", "/tmp/x-b")],
+        "/tmp/x-a-iso", "/tmp/x-b", ("a", "b"), "instance root labels differ: {case}",
+        id="labels-differ",
+    ),
+    pytest.param(
+        [("basetemp", "/tmp")], [("basetemp", "/tmp/x-b")],
+        "/tmp/x-a", "/tmp/x-b", ("a",), "instance root invalid: basetemp",
+        id="invalid-root-one-side",
+    ),
+    pytest.param(
+        [("basetemp", "/tmp")], [("basetemp", "/tmp")],
+        "/tmp/x-a", "/tmp/x-b", ("a", "b"), "instance root invalid: basetemp",
+        id="invalid-root-both-sides",
+    ),
+    pytest.param(
+        [("basetemp", "/tmp/x-a")], None,
+        "/tmp/x-a", "/tmp/x-b", ("b",), f"missing source file: {_N1A_ROOTS_REL}",
+        id="roots-file-missing",
+    ),
+]
+
+
+def _n1a_state_call(root: str, state: str) -> dict:
+    return _call(["serialwrap", "session", "list"], {"ok": True, "state": state, "tmp": f"{root}/t"})
+
+
+@pytest.mark.parametrize("a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem", _N1A_ANOMALIES)
+def test_n1a_anomaly_keeps_independent_product_difference(
+    tmp_path: Path, a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem,
+):
+    case_id = "n1a-anomaly-independent"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_n1a_state_call(a_tmp, "READY")], b_calls=[_n1a_state_call(b_tmp, "DETACHED")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 異常本身仍記在對應側（完整性為假），不因此被吸收。
+    for side in problem_sides:
+        assert _has_problem(result, side, problem.format(case=case_id)), (side, result["integrity_problems"])
+        assert result["integrity"][side] is False
+    # 路徑差異（由根證據異常造成）未核實；與根路徑無關的 state 差異維持原判（核實）。
+    verified = {item["path"]: item["verified"] for item in result["differences"]}
+    assert verified == {"call[0].state": True, "call[0].tmp": False}, result["differences"]
+    assert result["ok"] is False
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+
+def test_n1a_anomaly_same_top_level_key_reports_independent_difference_path(tmp_path: Path):
+    case_id = "n1a-anomaly-same-key"
+
+    def call(root: str, state: str) -> dict:
+        # ``log`` 排在 ``state`` 之前：只看「頂層鍵的第一個差異」會被路徑差異遮住 state。
+        return _call(["serialwrap", "session", "list"], {"items": [{"log": f"{root}/l", "state": state}]})
+
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/tmp/x-a-iso", "READY")], b_calls=[call("/tmp/x-b", "DETACHED")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 每個頂層鍵仍只有一列；該列回報的 path 指到獨立的 state 差異，且維持核實。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].items.0.state", True)]
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+
+@pytest.mark.parametrize("a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem", _N1A_ANOMALIES)
+def test_n1a_anomaly_path_only_difference_stays_unverified(
+    tmp_path: Path, a_roots, b_roots, a_tmp, b_tmp, problem_sides, problem,
+):
+    case_id = "n1a-anomaly-path-only"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_n1a_state_call(a_tmp, "READY")], b_calls=[_n1a_state_call(b_tmp, "READY")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 只有根路徑造成的差異：不核實成產品 FAIL，仍判 INFRA。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].tmp", False)]
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+def test_n1a_anomaly_argv_keeps_non_path_difference(tmp_path: Path):
+    case_id = "n1a-anomaly-argv"
+    a_roots = [("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")]
+    b_roots = [("basetemp", "/tmp/x-b")]
+    response = {"ok": True}
+
+    # 路徑 token 之外還有獨立的 token 差異（COM0 對 COM1）：argv 差異維持原判。
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "independent", case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_call(["serialwrap", "session", "attach", "--selector", "COM0", "--out", "/tmp/x-a-iso/o"], response)],
+        b_calls=[_call(["serialwrap", "session", "attach", "--selector", "COM1", "--out", "/tmp/x-b/o"], response)],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert [(item["kind"], item["verified"]) for item in result["differences"]] == [("argv", True)]
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+    # token 數不同屬結構差異：維持原判。
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "structural", case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_call(["serialwrap", "session", "attach", "--out", "/tmp/x-a-iso/o"], response)],
+        b_calls=[_call(["serialwrap", "session", "attach", "--out", "/tmp/x-b/o", "--force"], response)],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert [(item["kind"], item["verified"]) for item in result["differences"]] == [("argv", True)]
+
+    # 只有路徑 token 不同（占位符不對稱造成）：未核實，判 INFRA。
+    a_dir, b_dir = _n1a_pair(
+        tmp_path / "path-only", case_id, a_roots=a_roots, b_roots=b_roots,
+        a_calls=[_call(["serialwrap", "session", "attach", "--out=/tmp/x-a-iso/o"], response)],
+        b_calls=[_call(["serialwrap", "session", "attach", "--out=/tmp/x-b/o"], response)],
+    )
+    result = _diff(a_dir, b_dir, {case_id})
+    assert [(item["kind"], item["verified"]) for item in result["differences"]] == [("argv", False)]
+    assert _n1a_verdict(result) == _N1A_INFRA
+
+
+def test_n1a_anomaly_embedded_path_does_not_hide_other_text_difference(tmp_path: Path):
+    case_id = "n1a-anomaly-embedded"
+
+    def call(root: str, state: str) -> dict:
+        return _call(["serialwrap", "session", "list"], {"note": f"{state} log under {root}/l (retry)"})
+
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id,
+        a_roots=[("basetemp", "/tmp/x-a"), ("iso-0", "/tmp/x-a-iso")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[call("/tmp/x-a-iso", "READY")], b_calls=[call("/tmp/x-b", "DETACHED")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    # 同一個字串內：路徑部分抹除後仍有 READY／DETACHED 的差異，所以是獨立的產品差異。
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].note", True)]
+    assert _n1a_verdict(result) == ("FAIL", None)
+
+
+def test_n1a_trusted_roots_difference_unchanged(tmp_path: Path):
+    """兩側根證據都可信時不進改判：未登記的暫存路徑差異照原樣核實（N1a-11）。"""
+    case_id = "n1a-trusted-unchanged"
+    a_dir, b_dir = _n1a_pair(
+        tmp_path, case_id, a_roots=[("basetemp", "/tmp/x-a")], b_roots=[("basetemp", "/tmp/x-b")],
+        a_calls=[_n1a_state_call("/tmp/unregistered-a", "READY")],
+        b_calls=[_n1a_state_call("/tmp/unregistered-b", "READY")],
+    )
+
+    result = _diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert [(item["path"], item["verified"]) for item in result["differences"]] == [("call[0].tmp", True)]
+    assert _n1a_verdict(result) == ("FAIL", None)
