@@ -366,8 +366,7 @@ impl<'a> CompletionEvaluator<'a> {
         line_prefix_before_from: Option<&str>,
         tx_boundary_echo_eligible: bool,
     ) -> Option<IntermediateCandidate> {
-        // 與分類器共用同一條 human 規則；先行判斷只為省去 echo 搜尋，不改變結果。
-        if !middle_candidates_admissible(human, raw_half_line) {
+        if raw_half_line || !human.permits_tx_boundary_echo_assumption() {
             return None;
         }
         let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
@@ -388,18 +387,53 @@ impl<'a> CompletionEvaluator<'a> {
                 });
         let output_start = if echo_proven { echo.as_ref().map_or(0, |e| e.after_line) } else { 0 };
         let chars: Vec<char> = cleaned.chars().collect();
-        let classification = classify_prompt_candidates(&PromptClassifierInput {
-            raw,
-            prompt: self.prompt,
-            prompt_evidence,
-            observed_prompt: None,
-            human,
-            raw_half_line,
-            from: output_start,
-            line_scan: PromptLineScan::Full,
-        });
-        let middle = classification.middle?;
-        let (candidate, exact_literal) = (middle.range, middle.exact_literal);
+        let mut latest: Option<(Range<usize>, bool)> = None;
+        let mut start = 0;
+        for end in 0..chars.len() {
+            if chars[end] != '\n' { continue; }
+            if end < output_start { start = end + 1; continue; }
+            let line: String = chars[start..end].iter().collect();
+            if let Some(literal) = prompt_evidence.filter(|s| !s.is_empty()) {
+                for (byte, _) in line.match_indices(literal) {
+                    let pos = start + line[..byte].chars().count();
+                    if pos >= output_start {
+                        let range = pos..pos + literal.chars().count();
+                        if latest.as_ref().is_none_or(|(previous, _)| pos >= previous.start) {
+                            latest = Some((range, true));
+                        }
+                    }
+                }
+            }
+            let mut segments = vec![line.chars().count()];
+            let line_chars: Vec<char> = line.chars().collect();
+            for i in 0..line_chars.len() {
+                if matches!(line_chars[i], '#' | '$' | '>' | '%')
+                    && i + 1 < line_chars.len() && matches!(line_chars[i + 1], ' ' | '\t')
+                {
+                    let mut after = i + 1;
+                    while after < line_chars.len() && matches!(line_chars[after], ' ' | '\t') { after += 1; }
+                    if after < line_chars.len() { segments.push(after); break; }
+                }
+            }
+            for segment_end in segments {
+                let fragment: String = line_chars[..segment_end].iter().collect();
+                if let Some(matched) = self.prompt.search(&fragment) {
+                    let candidate = RegexTailPromptPrefix {
+                        line: start..start + segment_end,
+                        matched: start + matched.start..start + matched.end,
+                    };
+                    let pos = candidate.line.start;
+                    if matched.end > matched.start && candidate.line.start >= output_start
+                        && prefix_prompt_is_complete(&cleaned, &candidate)
+                        && latest.as_ref().is_none_or(|(previous, _)| pos > previous.start)
+                    {
+                        latest = Some((candidate.line, false));
+                    }
+                }
+            }
+            start = end + 1;
+        }
+        let (candidate, exact_literal) = latest?;
         let mut literal_range = exact_literal.then(|| candidate.clone());
         let assumed_echo = !echo_proven && tx_boundary_echo_eligible
             && raw_command_starts_complete_line(raw, self.command)
@@ -435,18 +469,24 @@ impl<'a> CompletionEvaluator<'a> {
         let wraps = WrapEvidence::from_raw(raw, &cleaned, &ranges);
         let after_echo = find_command_echo(&cleaned, self.command, self.prompt, &wraps,
             &mut EchoSearchMetrics::default()).map_or(0, |echo| echo.after_line);
-        // 箭頭否決與 human 脈絡無關；只掃描否決，不計算中間候選。
-        classify_prompt_candidates(&PromptClassifierInput {
-            raw,
-            prompt: self.prompt,
-            prompt_evidence: None,
-            observed_prompt: None,
-            human: CompletionHumanContext::new(false, 0, false),
-            raw_half_line: false,
-            from: after_echo,
-            line_scan: PromptLineScan::ArrowVetoOnly,
+        let suffix = char_slice(&cleaned, after_echo..cleaned.chars().count());
+        suffix.split_terminator('\n').any(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            let mut end = chars.len();
+            for i in 0..chars.len() {
+                if matches!(chars[i], '#' | '$' | '>' | '%') && i + 1 < chars.len()
+                    && matches!(chars[i + 1], ' ' | '\t')
+                {
+                    let mut after = i + 1;
+                    while after < chars.len() && matches!(chars[after], ' ' | '\t') { after += 1; }
+                    if after < chars.len() { end = after; break; }
+                }
+            }
+            let fragment: String = chars[..end].iter().collect();
+            let text = fragment.trim_end_matches([' ', '\t']);
+            text.ends_with("=>") && text != "=>"
+                && self.prompt.search(&fragment).is_some_and(|m| m.end > m.start)
         })
-        .arrow_line_vetoed
     }
 
     /// 逾時快照因 epoch／profile 變更而過期無法提交時，依當下生效的 profile 判斷：
@@ -571,18 +611,16 @@ impl<'a> CompletionEvaluator<'a> {
             .flatten();
         let mut echo = raw_echo;
         let mut echo_cleaned = cleaned.clone();
-        // 與 `echo_cleaned` 對應的原文（併入邊界前同行前綴時為合併後原文），交給分類器重算同一份清理後文字。
-        let mut echo_raw = std::borrow::Cow::Borrowed(raw);
         let mut echo_start_proven = false;
         let mut may_observe_prefix = false;
         let mut allow_prefix_heuristic = false;
         if echo.as_ref().is_some_and(|echo| echo.line_start == 0) {
             if let Some(prefix) = line_prefix_before_from {
-                let combined_raw = format!("{prefix}{raw}");
+                let echo_raw = format!("{prefix}{raw}");
                 let (combined_cleaned, combined_ranges) =
-                    clean_text_with_source_ranges(&combined_raw);
+                    clean_text_with_source_ranges(&echo_raw);
                 let combined_wraps =
-                    WrapEvidence::from_raw(&combined_raw, &combined_cleaned, &combined_ranges);
+                    WrapEvidence::from_raw(&echo_raw, &combined_cleaned, &combined_ranges);
                 let combined_echo = find_command_echo(
                     &combined_cleaned,
                     self.command,
@@ -594,7 +632,6 @@ impl<'a> CompletionEvaluator<'a> {
                 if let Some(combined_echo) = combined_echo {
                     echo = Some(combined_echo);
                     echo_cleaned = combined_cleaned;
-                    echo_raw = std::borrow::Cow::Owned(combined_raw);
                     echo_start_proven = true;
                     may_observe_prefix = !human.cross_tx_prefix_blocked
                         && !human.prefix_evidence_blocked
@@ -629,24 +666,23 @@ impl<'a> CompletionEvaluator<'a> {
                 };
                 let observed_prompt =
                     observed_literal.and_then(|literal| validate_echo_prompt_prefix(literal, self.prompt));
-                let TailPromptCandidates {
-                    evidence: existing_range,
-                    observed: observed_range,
-                    symbol_only: short_line_prompt,
-                    regex: tail_candidate,
-                    regex_complete: tail_candidate_complete,
-                    prompt_like: has_candidate,
-                } = classify_prompt_candidates(&PromptClassifierInput {
-                    raw: &echo_raw,
-                    prompt: self.prompt,
-                    prompt_evidence,
-                    observed_prompt: observed_prompt.as_deref(),
-                    human,
-                    raw_half_line,
-                    from: echo.after_line,
-                    line_scan: PromptLineScan::Off,
-                })
-                .tail;
+                let observed_range =
+                    prompt_evidence_line_start_tail_range(
+                        &echo_cleaned,
+                        observed_prompt.as_deref(),
+                    )
+                        .filter(|prompt| prompt.start >= echo.after_line);
+                let existing_range = prompt_evidence_tail_range(&echo_cleaned, prompt_evidence)
+                    .filter(|prompt| prompt.start >= echo.after_line);
+                let tail_candidate = regex_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                    .filter(|prompt| prompt.line.start >= echo.after_line);
+                let short_line_prompt = (observed_prompt.is_none())
+                    .then(|| {
+                        echo_tail_prompt_range(&echo_cleaned, self.prompt).filter(|prompt| {
+                            prompt_is_symbol_only(&char_slice(&echo_cleaned, prompt.clone()))
+                        })
+                    })
+                    .flatten();
                 let exact_boundary = if let Some(boundary) = existing_range.clone() {
                     Some((DecisionMethod::ExactLiteral, boundary))
                 } else if let Some(boundary) = observed_range.clone() {
@@ -733,7 +769,7 @@ impl<'a> CompletionEvaluator<'a> {
                 if let Some(candidate) = tail_candidate {
                     let body_start = output_start;
                     let body_end = echo_cleaned_len;
-                    if !tail_candidate_complete {
+                    if !prefix_prompt_is_complete(&echo_cleaned, &candidate) {
                         return ClassifiedSnapshot {
                             evaluation: Evaluation::Uncertain {
                                 stdout: char_slice(&echo_cleaned, body_start..body_end)
@@ -821,6 +857,12 @@ impl<'a> CompletionEvaluator<'a> {
                     };
                 }
 
+                let has_candidate = echo_tail_prompt_candidate_range(&echo_cleaned, self.prompt)
+                    .is_some()
+                    || short_prompt_suffix_range(&echo_cleaned, self.prompt).is_some()
+                    || prompt_evidence_suffix_range(&echo_cleaned, observed_prompt.as_deref())
+                        .is_some()
+                    || prompt_evidence_suffix_range(&echo_cleaned, prompt_evidence).is_some();
                 if !has_candidate {
                     return ClassifiedSnapshot {
                         evaluation: Evaluation::Pending,
@@ -847,28 +889,9 @@ impl<'a> CompletionEvaluator<'a> {
             }
         }
 
-        // 無可用 echo 邊界：候選以整份 snapshot 為範圍（無互證字面）。
-        let TailPromptCandidates {
-            evidence: evidence_tail,
-            regex: regex_prompt,
-            regex_complete,
-            prompt_like,
-            ..
-        } = classify_prompt_candidates(&PromptClassifierInput {
-            raw,
-            prompt: self.prompt,
-            prompt_evidence,
-            observed_prompt: None,
-            human,
-            raw_half_line,
-            from: 0,
-            line_scan: PromptLineScan::Off,
-        })
-        .tail;
-
         if human.cross_tx_prefix_blocked || human.prefix_evidence_blocked || raw_half_line {
             // human 否決完成；已知字面仍可獨立界定 stdout。
-            let stdout = evidence_tail
+            let stdout = prompt_evidence_tail_range(&cleaned, prompt_evidence)
                 .map(|prompt| char_slice(&cleaned, 0..prompt.start).trim_matches('\n').to_string())
                 .unwrap_or_else(|| cleaned.clone());
             return ClassifiedSnapshot {
@@ -883,7 +906,7 @@ impl<'a> CompletionEvaluator<'a> {
         let retained_unproven_command_like_prefix = untrusted_multiwrapped_echo
             || starts_with_interrupted_command_echo(&cleaned, self.command);
 
-        if let Some(prompt) = evidence_tail {
+        if let Some(prompt) = prompt_evidence_tail_range(&cleaned, prompt_evidence) {
             let stdout = char_slice(&cleaned, 0..prompt.start)
                 .trim_matches('\n')
                 .to_string();
@@ -911,8 +934,9 @@ impl<'a> CompletionEvaluator<'a> {
             };
         }
 
+        let regex_prompt = regex_tail_prompt_candidate_range(&cleaned, self.prompt);
         let (evaluation, decision) = match regex_prompt {
-            Some(_) if !regex_complete => (
+            Some(prompt) if !prefix_prompt_is_complete(&cleaned, &prompt) => (
                 Evaluation::Uncertain {
                     stdout: cleaned.trim_matches('\n').to_string(),
                 },
@@ -962,8 +986,9 @@ impl<'a> CompletionEvaluator<'a> {
                 );
                 (evaluation, Some(decision))
             }
-            // 無互證字面且無 regex 尾行時，`prompt_like` 只剩符號 suffix 與 evidence suffix 兩項。
-            None if prompt_like => {
+            None if short_prompt_suffix_range(&cleaned, self.prompt).is_some()
+                || prompt_evidence_suffix_range(&cleaned, prompt_evidence).is_some() =>
+            {
                 (
                     Evaluation::Uncertain {
                         stdout: cleaned.trim_matches('\n').to_string(),
@@ -1455,7 +1480,7 @@ fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<us
 }
 
 /// 只觀測尚未換行的最後一行，保存整行範圍及 regex 的實際 match 範圍。
-pub(crate) struct RegexTailPromptPrefix {
+struct RegexTailPromptPrefix {
     line: Range<usize>,
     matched: Range<usize>,
 }
@@ -1593,275 +1618,6 @@ fn build_decision(
         cut_start,
         partial,
         candidate_position: CandidatePosition::Tail,
-    }
-}
-
-/// prompt 候選分類器的輸出位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptCandidateSite {
-    /// 候選位於 snapshot 尚未換行的尾行。
-    Tail,
-    /// 候選位於已換行的完整行（prompt 之後同一批又夾帶 log）。
-    Middle,
-    /// 沒有可用候選。
-    None,
-}
-
-/// prompt 候選的種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptCandidateKind {
-    /// 與已知 prompt evidence 字面（或 echo 前綴互證的字面）相同。
-    Literal,
-    /// 不含英數的純符號 prompt（例如 `~ # `）。
-    SymbolOnly,
-    /// 沒有字面佐證、只由寬鬆 regex 命中的 heuristic 候選。
-    RegexHeuristic,
-}
-
-/// 完整行掃描範圍（中間候選與 `=>` 行否決只看已換行的完整行）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptLineScan {
-    /// 只分類尾行。
-    Off,
-    /// 只判斷完整行是否有以 `=>` 結尾（含後面黏 log）的 regex 命中。
-    ArrowVetoOnly,
-    /// 同時找出最新的中間候選與 `=>` 行否決。
-    Full,
-}
-
-/// prompt 候選分類器輸入：全為呼叫端提供的資料，分類器不讀時鐘、不做 I/O、不碰 RX 視窗或 rig 狀態。
-#[derive(Clone, Copy)]
-pub(crate) struct PromptClassifierInput<'a> {
-    /// 邊界之後的 RX 原文快照（呼叫端併入邊界前同行前綴時，傳入合併後的原文）。
-    pub(crate) raw: &'a str,
-    pub(crate) prompt: &'a PyRegex,
-    /// 已知的 prompt evidence 字面。
-    pub(crate) prompt_evidence: Option<&'a str>,
-    /// 由命令 echo 前綴互證的 prompt 字面；有值時不採用純符號尾行候選。
-    pub(crate) observed_prompt: Option<&'a str>,
-    pub(crate) human: CompletionHumanContext,
-    /// human raw 模式仍有未送出換行的半行。
-    pub(crate) raw_half_line: bool,
-    /// 候選必須落在清理後文字此字元位置（含）之後，通常是命令 echo 行之後的第一個字元。
-    pub(crate) from: usize,
-    pub(crate) line_scan: PromptLineScan,
-}
-
-/// 尾行候選（清理後文字座標）。
-pub(crate) struct TailPromptCandidates {
-    /// 尾端恰為 prompt evidence 字面（行首，或字面本身含英數）。
-    pub(crate) evidence: Option<Range<usize>>,
-    /// 尾端恰為行首的互證字面。
-    pub(crate) observed: Option<Range<usize>>,
-    /// 純符號 prompt 尾行（僅在沒有互證字面時判斷）。
-    pub(crate) symbol_only: Option<Range<usize>>,
-    /// 寬鬆 regex 命中的尾行。
-    pub(crate) regex: Option<RegexTailPromptPrefix>,
-    /// `regex` 尾行是否以 prompt 符號結尾且不是 `=>` 箭頭行（不成立時只能視為不確定）。
-    pub(crate) regex_complete: bool,
-    /// 尾行有 prompt 樣式（含無法安全界定的符號 suffix 與字面 suffix）。
-    pub(crate) prompt_like: bool,
-}
-
-/// 已換行完整行上的最新候選。
-pub(crate) struct MiddlePromptCandidate {
-    pub(crate) range: Range<usize>,
-    pub(crate) exact_literal: bool,
-    pub(crate) kind: PromptCandidateKind,
-}
-
-/// prompt 候選分類結果。
-pub(crate) struct PromptClassification {
-    pub(crate) tail: TailPromptCandidates,
-    /// 最新的中間候選；human 脈絡不允許、snapshot 未以換行結尾或未要求完整掃描時為 `None`。
-    pub(crate) middle: Option<MiddlePromptCandidate>,
-    /// 有完整行以 `=>` 結尾（含 `=>` 後面黏 log）且 regex 命中；這種行不得當成 prompt。
-    pub(crate) arrow_line_vetoed: bool,
-}
-
-#[cfg_attr(not(test), allow(dead_code))] // 後續批次的 human 行結案判斷會使用摘要。
-impl PromptClassification {
-    /// 候選位置：尾行優先，其次中間候選。
-    pub(crate) fn position(&self) -> PromptCandidateSite {
-        if self.tail_kind().is_some() {
-            PromptCandidateSite::Tail
-        } else if self.middle.is_some() {
-            PromptCandidateSite::Middle
-        } else {
-            PromptCandidateSite::None
-        }
-    }
-
-    /// 選中候選的種類。
-    pub(crate) fn kind(&self) -> Option<PromptCandidateKind> {
-        self.tail_kind().or_else(|| self.middle.as_ref().map(|middle| middle.kind))
-    }
-
-    fn tail_kind(&self) -> Option<PromptCandidateKind> {
-        let tail = &self.tail;
-        if tail.evidence.is_some() || tail.observed.is_some() {
-            Some(PromptCandidateKind::Literal)
-        } else if tail.symbol_only.is_some() {
-            Some(PromptCandidateKind::SymbolOnly)
-        } else if tail.regex.is_some() && tail.regex_complete {
-            Some(PromptCandidateKind::RegexHeuristic)
-        } else {
-            None
-        }
-    }
-}
-
-/// 中間候選不得跨越任何 human 訊號（含 raw 半行）。
-fn middle_candidates_admissible(human: CompletionHumanContext, raw_half_line: bool) -> bool {
-    !raw_half_line && human.permits_tx_boundary_echo_assumption()
-}
-
-/// 完整行內第一個「prompt 符號＋空白＋非空白」的切點（prompt 之後同一行黏著 log）。
-fn prompt_symbol_split(line: &[char]) -> Option<usize> {
-    for i in 0..line.len() {
-        if matches!(line[i], '#' | '$' | '>' | '%')
-            && i + 1 < line.len()
-            && matches!(line[i + 1], ' ' | '\t')
-        {
-            let mut after = i + 1;
-            while after < line.len() && matches!(line[after], ' ' | '\t') {
-                after += 1;
-            }
-            if after < line.len() {
-                return Some(after);
-            }
-        }
-    }
-    None
-}
-
-/// prompt 候選分類器（純函式）：依邊界後 RX 原文、prompt regex、可選字面與 human 脈絡，
-/// 找出尾端候選、中間候選（prompt 後同一批夾帶 log）、`=>` 行否決，以及純符號 prompt 與寬鬆 regex 候選。
-pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> PromptClassification {
-    let cleaned = clean_text(input.raw);
-    let prompt = input.prompt;
-    let from = input.from;
-
-    let evidence =
-        prompt_evidence_tail_range(&cleaned, input.prompt_evidence).filter(|range| range.start >= from);
-    let observed = prompt_evidence_line_start_tail_range(&cleaned, input.observed_prompt)
-        .filter(|range| range.start >= from);
-    let symbol_only = input
-        .observed_prompt
-        .is_none()
-        .then(|| {
-            echo_tail_prompt_range(&cleaned, prompt)
-                .filter(|range| prompt_is_symbol_only(&char_slice(&cleaned, range.clone())))
-        })
-        .flatten();
-    let regex = regex_tail_prompt_candidate_range(&cleaned, prompt)
-        .filter(|candidate| candidate.line.start >= from);
-    let regex_complete = regex
-        .as_ref()
-        .is_some_and(|candidate| prefix_prompt_is_complete(&cleaned, candidate));
-    let prompt_like = echo_tail_prompt_candidate_range(&cleaned, prompt).is_some()
-        || short_prompt_suffix_range(&cleaned, prompt).is_some()
-        || prompt_evidence_suffix_range(&cleaned, input.observed_prompt).is_some()
-        || prompt_evidence_suffix_range(&cleaned, input.prompt_evidence).is_some();
-    let tail = TailPromptCandidates {
-        evidence,
-        observed,
-        symbol_only,
-        regex,
-        regex_complete,
-        prompt_like,
-    };
-
-    let mut middle: Option<(Range<usize>, bool)> = None;
-    let mut arrow_line_vetoed = false;
-    if input.line_scan != PromptLineScan::Off && cleaned.ends_with('\n') {
-        let find_middle = input.line_scan == PromptLineScan::Full
-            && middle_candidates_admissible(input.human, input.raw_half_line);
-        let chars: Vec<char> = cleaned.chars().collect();
-        let mut start = 0;
-        for end in 0..chars.len() {
-            if chars[end] != '\n' {
-                continue;
-            }
-            if end < from {
-                start = end + 1;
-                continue;
-            }
-            let line_chars = &chars[start..end];
-            let line: String = line_chars.iter().collect();
-            if find_middle {
-                if let Some(literal) = input.prompt_evidence.filter(|s| !s.is_empty()) {
-                    for (byte, _) in line.match_indices(literal) {
-                        let pos = start + line[..byte].chars().count();
-                        if pos >= from {
-                            let range = pos..pos + literal.chars().count();
-                            if middle.as_ref().is_none_or(|(previous, _)| pos >= previous.start) {
-                                middle = Some((range, true));
-                            }
-                        }
-                    }
-                }
-            }
-            let split = prompt_symbol_split(line_chars);
-            // 先完整行、後切點；否決只看最後一段（有切點時為切點前，否則為完整行）。
-            let mut segments = vec![line_chars.len()];
-            segments.extend(split);
-            let last = segments.len() - 1;
-            for (index, segment_end) in segments.into_iter().enumerate() {
-                let is_veto_segment = index == last;
-                if !find_middle && !is_veto_segment {
-                    continue;
-                }
-                let fragment: String = line_chars[..segment_end].iter().collect();
-                let matched = prompt.search(&fragment);
-                if is_veto_segment {
-                    let text = fragment.trim_end_matches([' ', '\t']);
-                    if text.ends_with("=>")
-                        && text != "=>"
-                        && matched.as_ref().is_some_and(|m| m.end > m.start)
-                    {
-                        arrow_line_vetoed = true;
-                    }
-                }
-                if !find_middle {
-                    continue;
-                }
-                if let Some(matched) = matched {
-                    let candidate = RegexTailPromptPrefix {
-                        line: start..start + segment_end,
-                        matched: start + matched.start..start + matched.end,
-                    };
-                    let pos = candidate.line.start;
-                    if matched.end > matched.start
-                        && candidate.line.start >= from
-                        && prefix_prompt_is_complete(&cleaned, &candidate)
-                        && middle.as_ref().is_none_or(|(previous, _)| pos > previous.start)
-                    {
-                        middle = Some((candidate.line, false));
-                    }
-                }
-            }
-            start = end + 1;
-        }
-    }
-    let middle = middle.map(|(range, exact_literal)| {
-        let kind = if exact_literal {
-            PromptCandidateKind::Literal
-        } else if prompt_is_symbol_only(&char_slice(&cleaned, range.clone())) {
-            PromptCandidateKind::SymbolOnly
-        } else {
-            PromptCandidateKind::RegexHeuristic
-        };
-        MiddlePromptCandidate {
-            range,
-            exact_literal,
-            kind,
-        }
-    });
-    PromptClassification {
-        tail,
-        middle,
-        arrow_line_vetoed,
     }
 }
 
@@ -2801,139 +2557,4 @@ mod tests {
         assert!(d.partial);
     }
 
-
-    fn classify(
-        raw: &str,
-        prompt: &str,
-        prompt_evidence: Option<&str>,
-        from: usize,
-        raw_half_line: bool,
-    ) -> PromptClassification {
-        let prompt = compile(prompt, PyFlags(0)).expect("prompt regex");
-        classify_prompt_candidates(&PromptClassifierInput {
-            raw,
-            prompt: &prompt,
-            prompt_evidence,
-            observed_prompt: None,
-            human: CompletionHumanContext::new(false, 0, false),
-            raw_half_line,
-            from,
-            line_scan: PromptLineScan::Full,
-        })
-    }
-
-    #[test]
-    fn classifier_tail_literal_candidate() {
-        // `printf X\n` 共 9 字元，echo 之後才算候選。
-        let c = classify("printf X\r\nX\r\nroot@t:/# ", r"(?m)^root@t:.*# ", Some("root@t:/# "), 9, false);
-        assert_eq!(c.position(), PromptCandidateSite::Tail);
-        assert_eq!(c.kind(), Some(PromptCandidateKind::Literal));
-        assert_eq!(c.tail.evidence, Some(11..21));
-        assert!(c.middle.is_none());
-        assert!(!c.arrow_line_vetoed);
-    }
-
-    #[test]
-    fn classifier_middle_candidate_followed_by_log() {
-        let raw = "printf X\r\nX\r\nroot@t:/# KDBG:tick:0\r\nKDBG:tick:1\r\n";
-        let c = classify(raw, r"(?m)^root@t:.*# ", Some("root@t:/# "), 9, false);
-        assert_eq!(c.position(), PromptCandidateSite::Middle);
-        assert_eq!(c.kind(), Some(PromptCandidateKind::Literal));
-        let middle = c.middle.as_ref().expect("中間候選");
-        assert_eq!(middle.range, 11..21);
-        assert!(middle.exact_literal);
-        assert!(!c.arrow_line_vetoed);
-
-        // 沒有字面時，prompt 符號後的切點仍可由寬鬆 regex 認出中間候選。
-        let c = classify(raw, r"(?m)^root@t:.*# ", None, 9, false);
-        assert_eq!(c.position(), PromptCandidateSite::Middle);
-        assert_eq!(c.kind(), Some(PromptCandidateKind::RegexHeuristic));
-        assert_eq!(c.middle.as_ref().map(|m| m.range.clone()), Some(11..21));
-
-        // 中間候選不得跨越 human 訊號（raw 半行）。
-        let c = classify(raw, r"(?m)^root@t:.*# ", Some("root@t:/# "), 9, true);
-        assert_eq!(c.position(), PromptCandidateSite::None);
-        assert!(c.middle.is_none());
-    }
-
-    #[test]
-    fn classifier_arrow_line_is_vetoed() {
-        let c = classify("get X\r\nX.Timeout => \r\n", r"(?m)[>#]\s*$", None, 6, false);
-        assert!(c.arrow_line_vetoed, "以 `=>` 結尾的完整行不得當成 prompt");
-        assert!(c.middle.is_none());
-        assert_eq!(c.position(), PromptCandidateSite::None);
-        assert_eq!(c.kind(), None);
-
-        // 尚未換行的 `=>` 尾行：regex 命中但不完整，不構成尾端候選。
-        let c = classify("get X\r\nX.Timeout => ", r"(?m)[>#]\s*$", None, 6, false);
-        assert!(c.tail.regex.is_some());
-        assert!(!c.tail.regex_complete);
-        assert_eq!(c.position(), PromptCandidateSite::None);
-    }
-
-    #[test]
-    fn classifier_arrow_with_glued_log_is_still_vetoed() {
-        let c = classify(
-            "get X\r\nX.Timeout => 0\r\nX.DNSServer => KDBG:tick:0\r\n",
-            r"(?m)[>#]\s*$",
-            None,
-            6,
-            false,
-        );
-        assert!(c.arrow_line_vetoed, "`=>` 後面黏 log 的行仍不得當成 prompt");
-        assert!(c.middle.is_none());
-        assert_eq!(c.position(), PromptCandidateSite::None);
-
-        // 只掃描否決時結果相同，且不計算中間候選。
-        let prompt = compile(r"(?m)[>#]\s*$", PyFlags(0)).expect("prompt regex");
-        let veto_only = classify_prompt_candidates(&PromptClassifierInput {
-            raw: "get X\r\nX.DNSServer => KDBG:tick:0\r\n",
-            prompt: &prompt,
-            prompt_evidence: None,
-            observed_prompt: None,
-            human: CompletionHumanContext::new(false, 0, false),
-            raw_half_line: false,
-            from: 6,
-            line_scan: PromptLineScan::ArrowVetoOnly,
-        });
-        assert!(veto_only.arrow_line_vetoed);
-        assert!(veto_only.middle.is_none());
-    }
-
-    #[test]
-    fn classifier_symbol_only_prompt() {
-        let c = classify("ls\r\nout\r\n~ # ", r"(?m)[>#]\s*$", None, 3, false);
-        assert_eq!(c.position(), PromptCandidateSite::Tail);
-        assert_eq!(c.kind(), Some(PromptCandidateKind::SymbolOnly));
-        assert_eq!(c.tail.symbol_only, Some(9..11));
-        assert!(c.tail.evidence.is_none());
-    }
-
-    #[test]
-    fn classifier_loose_regex_without_literal() {
-        let c = classify("ls\r\nout\r\nuser@host:~$ ", r".*[$#] $", None, 3, false);
-        assert_eq!(c.position(), PromptCandidateSite::Tail);
-        assert_eq!(c.kind(), Some(PromptCandidateKind::RegexHeuristic));
-        assert!(c.tail.evidence.is_none());
-        assert!(c.tail.symbol_only.is_none());
-        let regex = c.tail.regex.as_ref().expect("寬鬆 regex 尾行");
-        assert_eq!(regex.line, 7..20);
-        assert!(c.tail.regex_complete);
-    }
-
-    #[test]
-    fn classifier_no_candidate() {
-        let c = classify(
-            "printf X\r\nX\r\nKDBG:tick:0\r\n",
-            r"(?m)^root@t:.*# ",
-            Some("root@t:/# "),
-            9,
-            false,
-        );
-        assert_eq!(c.position(), PromptCandidateSite::None);
-        assert_eq!(c.kind(), None);
-        assert!(c.middle.is_none());
-        assert!(!c.arrow_line_vetoed);
-        assert!(!c.tail.prompt_like);
-    }
 }
