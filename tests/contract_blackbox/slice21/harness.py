@@ -35,6 +35,7 @@ from typing import Any
 
 from bb_faketarget import FakeTarget
 from bb_harness import CliResult, cli_prefix, daemon_prefix, isolated_env, observed_call, run_cli
+from bb_harness import register_instance_root   # Stage 3 N1a
 
 BY_ID_NAME = "fake-uart0"
 DEVICE_PLACEHOLDER = "__DEVICE_BY_ID__"
@@ -438,6 +439,7 @@ def start_daemon(
         endpoint = f"tcp://127.0.0.1:{port}"
     else:
         run_dir = Path(tempfile.mkdtemp(prefix="sw21-", dir="/tmp" if os.path.isdir("/tmp") else None))
+        register_instance_root(run_dir, "s21")   # Stage 3 N1a：未設 SW_STAGE3_INSTANCE_ROOTS 時不動作
         overrides["SERIALWRAP_RUN_DIR"] = str(run_dir)
         endpoint = str(run_dir / "serialwrapd.sock")
     if share_tty_with is not None:

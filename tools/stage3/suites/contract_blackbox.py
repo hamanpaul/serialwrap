@@ -24,7 +24,9 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -46,11 +48,13 @@ SOURCE_L1 = "source/l1-results.json"
 SOURCE_JUNIT = "source/junit.xml"
 SOURCE_CLI = "source/cli-observations.ndjson"
 SOURCE_INVARIANTS = "source/invariant-evidence.json"
-# 與 T7B ``ab_diff._RUNNER_FILES["contract-blackbox"]`` 同一組五個必要來源檔。
-SOURCE_FILES = (SOURCE_RELEASE, SOURCE_L1, SOURCE_JUNIT, SOURCE_CLI, SOURCE_INVARIANTS)
+SOURCE_ROOTS = "source/instance-roots.json"
+# 與 T7B ``ab_diff._RUNNER_FILES["contract-blackbox"]`` 同一組六個必要來源檔（N1a 加入 instance-roots.json）。
+SOURCE_FILES = (SOURCE_RELEASE, SOURCE_L1, SOURCE_JUNIT, SOURCE_CLI, SOURCE_INVARIANTS, SOURCE_ROOTS)
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
+ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
 # N2／P-11：A 配對包的 daemon 身分規則只在 baseline 側生效；env 指向 A 包的 release-manifest.json 絕對路徑。
 PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
 # U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed；內容偏離由 T3
@@ -618,15 +622,26 @@ class _BlackboxRun:
                                   failure="run directory preparation failed")
                 return None, 0.0
 
+            # N1a：每案一個獨立的 pytest basetemp（系統暫存目錄下的短路徑，不在報告目錄內；A、B 兩側各自不同），
+            # 登記為 roots 檔的 ``basetemp`` 根；案例結束後移除。
+            try:
+                basetemp = os.path.realpath(tempfile.mkdtemp(prefix="sw3bt-"))
+            except OSError as exc:
+                _note(self.notes, case_id, f"cannot prepare pytest basetemp: {exception_label(exc)}")
+                self.finalize(case_id, nodeid, run_path, returned=False, rc=None, timed_out=None,
+                              failure="pytest basetemp preparation failed")
+                return None, 0.0
             argv = [
                 sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                 "--junitxml", str(run_path / SOURCE_JUNIT),
+                "--basetemp", basetemp,
                 nodeid,
             ]
             child_env = dict(self.inst.env)
             child_env[CONTEXT_ENV] = str(self.context_path)
             child_env[REPORT_ENV] = str(run_path / SOURCE_L1)
             child_env[CLI_LOG_ENV] = str(run_path / SOURCE_CLI)
+            child_env[ROOTS_ENV] = str(run_path / SOURCE_ROOTS)
             child_env["PYTHONDONTWRITEBYTECODE"] = "1"
             # 依 manifest 角色判斷（A、B 的 label 都以 rust 開頭，不能用 label）；B 側不放寬，一律移除這個變數。
             if self.side.role == "baseline":
@@ -642,6 +657,8 @@ class _BlackboxRun:
                 self.finalize(case_id, nodeid, run_path, returned=False, rc=None, timed_out=None,
                               failure="contract-blackbox launch failed")
                 return "case not run after contract-blackbox launch failure", None
+            finally:
+                shutil.rmtree(basetemp, ignore_errors=True)
 
             rc = getattr(result, "rc", None)
             timed_out = getattr(result, "timed_out", None)

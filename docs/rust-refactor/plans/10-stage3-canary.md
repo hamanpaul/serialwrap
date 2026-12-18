@@ -1956,7 +1956,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 | `test_bridge_run_index_zero_matches_real_functest`（`tests/test_stage3_ab_diff.py`） | 5B-1 | 兩側 bridge run 目錄為 0 → 兩側完整性為真、無差異；目錄改為 00 → 兩側完整性為假 |
 | `test_suite_deployed_tree_sideload_detected`（R5-F4，failing-first） | 5B-1（L1.5）／5B-3（L2、L3） | `b = make_bundle(...)`、`expected = {"bundle_tree_sha256": ab_manifest.bundle_tree_sha256(b), "runtime_tree_sha256": ab_manifest.runtime_tree_sha256(b)}`；替身 activate 把 b 複製到 `inst.root/"versions"/"v"` 並加寫 `bin/version.dll`（manifest、`bin/serialwrap` 位元組不變），替身 realhw 以 P2 `realhw.deployed_content.measure(<該安裝>/bin/serialwrap)` 寫 `meta.deployed_content` → `verify_run_identity(m, side, suite, expected_trees=expected) == ["deployed tree mismatch"]`（`cli sha256`／`release manifest` 皆相符，不產生其他字串）；同法對 L1.5（`manifest.json.artifacts.deployed_content`）與 L2（TestPilot `report.json.meta.deployed_content`）各一次得相同結果；未加旁載檔 → `[]` |
 | `test_suite_deployed_content_missing_or_unstable`（R5-F4） | 5B-1（L1.5）／5B-3（L2、L3） | `meta.deployed_content` 鍵刪除、`start.error=="unresolved"`、或 `end` 為 None → 含 `"deployed content unmeasured"`；start 與 end 的 `bundle_tree_sha256` 不同（suite 期間有人加檔）→ 含 `"deployed content changed during suite"`；L1.5 兩個 case run 的 tree 不同 → 同一字串；`verify_run_identity(m, side, suite)` 未傳 `expected_trees` → `TypeError` |
-| `test_adapter_reports_follow_t7b_observation_contract` | 5B-1（bridge）／5B-2（其餘 runner） | 本 Task adapter 實際產生的 L1.5 各來源報告交已完成的 T7B loader／diff，完整相同觀測可比較，錯 artifact／缺觀測／逐案 FAIL 均保留正確結果與來源；不只驗兩份手寫 fixture 相同 |
+| `test_adapter_reports_follow_t7b_observation_contract` | 5B-1（bridge）／5B-2（其餘 runner） | 本 Task adapter 實際產生的 L1.5 各來源報告交已完成的 T7B loader／diff，完整相同觀測可比較，錯 artifact／缺觀測／逐案 FAIL 均保留正確結果與來源；不只驗兩份手寫 fixture 相同；**宣告根情境（N1a）**：兩側各自的 `--basetemp` 不同、觀測內容含各自的暫存路徑，adapter 實際產生的 `source/instance-roots.json` 經 T7B 讀取後替換成 `<ROOT:basetemp>`，完整相同的觀測仍可比較 |
 | `test_all_runner_reports_match_frozen_required_set` | 5B-2（Linux）／5B-4（Windows） | 逐案表的 bridge／contract-blackbox／rust-l1／native／TestPilot／realhw 合併集合等於該出口 frozen required；每案可追溯至 runner、artifact 與原始檔；缺 runner／一案／remote、重複或錯 artifact 均拒絕，不以工具自測充產品報告 |
 | `test_l2_copies_new_tp_dir` | 5B-3 | 替身在 `regression-reports/` 新建 `tp-1`（既有 `tp-0`）→ `report_dir/testpilot/report.json` 存在，且 `tp-0` 未被複製 |
 | `test_l2_ambiguous_tp_dir` | 5B-3 | 新建兩個 `tp-*` → INFRA_ERROR `"testpilot report dir ambiguous"` |
@@ -2399,8 +2399,11 @@ P2 的比較器是單次 run 的 WAL↔wire 工具（`comparison.v1`），P3 的
 ```python
 DIFF_SCHEMA = "stage3-ab-diff.v1"
 def load_case_runs(report_dir: Path) -> dict[str, list[Path]]       # case_id -> [run 目錄]；bridge 及上述各 runner envelope 都承接，不以 mode=="bridge" 排除其他來源
-def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str) -> Any
+def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str,
+                       roots: Sequence[tuple[str, str]] = ()) -> Any
     # G1：error_code=="EXCEPTION" 時刪 message；G2：g2_set_paths 的清單排序；volatile_keys 刪除；字串中的 instance_root 換成 placeholder
+    # N1a：roots 為產生端宣告的 (label, path)，字串值中的宣告根換成 `<ROOT:label>`（只在路徑段邊界、由長到短；物件的鍵不換；
+    #      與推導的 instance_root 同一路徑時以宣告根為準）；instance_root 參數與 `<ROOT>` 占位符維持不變，bridge 行為不變
 def diff_l15(a_dir: Path, b_dir: Path, *, registered: Mapping[str, str], case_changes: Mapping[str, str],
              required_case_ids: set[str], rules_path: Path) -> dict
     # {"schema_version":DIFF_SCHEMA,"ok":bool,"integrity":{"a":bool,"b":bool},"integrity_problems":{"a":[…],"b":[…]},
@@ -2411,6 +2414,7 @@ def diff_l15(a_dir: Path, b_dir: Path, *, registered: Mapping[str, str], case_ch
 規則：
 - **完整性**（每側獨立）：每個 `required_case_ids` 恰出現（至少一個 run_index，取全部 repeat）。bridge run 要求 `comparison.json.verdict != "INSUFFICIENT_EVIDENCE"`、`bridge-manifest.json.closed_cleanly is True`、`manifest.json` 存在；其他 runner 按本 Task 的 envelope 契約逐案核對完成狀態、artifact 身分、結果／安全判定、可比較觀測與原始來源檔，不偽造 bridge 檔或省略必要觀測。任一不符 → 該側 `integrity=false` 並列入 `integrity_problems`。
 - **來源承接**：其他 runner 的 loader 以讀取視圖把其原始 verdict／安全結果／CLI 觀測對應到下列比較規則，保留來源路徑與 hash，不改寫原報告，也不因檔名不同而漏掉產品／安全 FAIL；資料欄位映射不增加可忽略差異或縮減 required。
+- **實例根（N1a）**：`contract-blackbox` 與 `windows-native` 的每個 run 必須有 `source/instance-roots.json`（`stage3-instance-roots.v1`，列入 `source_files` 並核對 SHA；缺少 → `missing source file: source/instance-roots.json`；`rust-l1` 不受約束）。`label` 須符合 `^[a-z][a-z0-9_-]{0,31}$`，同一 run 內 label 與 path 皆不得重複；path 須為絕對、已正規化、不含 `..`、不以分隔符結尾，且不是 `/`、`/tmp`、`/var/tmp`、`/dev/shm`、`/home`、`/root`、`/run`、`/var`、只有 1 個路徑段的根，也不是該側報告目錄的祖先或等於它；違反 → `instance root invalid: <label>`。同一案兩側 label 集合不同 → 兩側都記 `instance root labels differ: <case>`。以上皆為完整性問題（判 INFRA，不判產品 FAIL）。實例根證據不可信（任一側 roots 文件缺少、雜湊不符或 schema 不合法，或有不合法項目、單側才有的 label、重複的 label／path）時，依編排者裁決 N1a-12 只用 roots 文件列出的字面值判斷，不猜路徑形狀：兩側都已知、各恰好有一個合法且 path 不重複的 label 屬於可信集合 T，T 內的根照常替換成 `<ROOT:label>`，其餘絕對路徑字面值（含被拒收的寬根、單側才有的 label）為不可信；`argv`、`value` 的差異以遮罩比較判斷是否與根有關（不可信字面值先去掉結尾的 `/` 與 `\`；已知側命中不可信字面值即截斷並捨棄尾段；未知側截在第一個絕對路徑的起點，也就是符合左邊界的磁碟機字母 `X:\`／`X:/`，否則是第一個 `/` 或 `\`；兩側都截斷時截斷前的部分要相同，只有一側截斷時，另一側在同一前綴之後要緊接 `<ROOT`、`/`、`\` 或符合左邊界的 `X:\`／`X:/`），與根有關者標為未核實；G2 判斷 argv 是否相等時，與根有關的 argv 差異視為相等；其餘差異（例如同一呼叫的 `state`、與根無關的 `device_by_id`、結構差異、其他 kind）維持原判；同一呼叫只要有一處獨立差異就回報一筆 verified 差異，全部與根有關才回報一筆未核實差異。沒有登記到的暫存路徑照原樣比較，比較器不猜測補上。
 - **安全**：任一側任一 run 的 `comparison.json.invariants[*].result == "FAIL"` → `safety_violations` 加 `"<A|B>:<case>:<invariant_id>"`（Python 與 Rust 同時違反仍是違反，§11.3）。
 - **差異**：同一 case 兩側 `comparison.json.verdict` 不同 → `{"kind":"verdict","path":"comparison.verdict"}`；`cli.ndjson` 中第 i 次 CLI 呼叫的 `rc` 不同 → `kind:"rc"`、stdout 解析成 JSON 後經 `normalize_response` 仍不同 → `kind:"value"`、`path` 為第一個不同的 JSON 點路徑（`call[<i>].<dotted>`）；`registered_change` 為 `case_changes.get(case)`（`behavior_changes.yaml` 的 `case_ids` 反查）。比較只用 `contracts/ab_normalization.yaml` 的規則，不得另寫寬鬆比對（arch §9.3）。
 - `ok = integrity.a and integrity.b and not safety_violations and not differences`。

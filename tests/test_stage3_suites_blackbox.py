@@ -410,7 +410,8 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert envelope["runner"] == "contract-blackbox" and envelope["case_id"] == case_id
         assert envelope["run_index"] == 1
         rows = envelope["source_files"]
-        assert sorted(row["path"] for row in rows) == sorted(SOURCE_FILES)
+        # N1a：第 6 個來源檔 instance-roots.json（design-newwork §7.4；N1a-1、N1a-10）。
+        assert sorted(row["path"] for row in rows) == sorted((*SOURCE_FILES, "source/instance-roots.json"))
         for row in rows:
             assert row["sha256"] == _sha256((run / row["path"]).read_bytes()), row["path"]
         # 原始報告位元組保持原樣（adapter 不改寫 pytest 子行程寫的檔）。
@@ -418,6 +419,16 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert (run / "source" / "l1-results.json").read_bytes() == written["l1"]
         assert (run / "source" / "junit.xml").read_bytes() == written["junit"]
         assert (run / "source" / "cli-observations.ndjson").read_bytes() == written["cli"]
+        assert (run / "source" / "instance-roots.json").read_bytes() == written["roots"]
+        # adapter 以 SW_STAGE3_INSTANCE_ROOTS 指向本 run 的 roots 檔（絕對路徑），並以 --basetemp 指定 basetemp 根。
+        call = ctx.calls_for(case_id)[0]
+        env_path = Path(call["env"][fb.INSTANCE_ROOTS_ENV])
+        assert env_path.is_absolute() and env_path.resolve() == (run / "source" / "instance-roots.json").resolve()
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute()
+        assert _json(run / "source" / "instance-roots.json") == {
+            "schema_version": "stage3-instance-roots.v1", "roots": [{"label": "basetemp", "path": basetemp}],
+        }
 
 
 # ---------------------------------------------------------------- 6. release manifest 複本
@@ -935,6 +946,59 @@ def test_adapter_reports_follow_t7b_observation_contract_blackbox(make_ctx):
     raw = _json(b_dir / path)
     assert raw["results"][0]["outcome"] == "failed"
 
+    # (3) 宣告根（N1a，design-newwork §7.4）：兩側各自的 basetemp 不同，觀測內容含各自的暫存路徑；
+    # adapter 實際產生的 roots 檔經 T7B 讀取後替換成 <ROOT:basetemp>，完整相同的觀測仍可比較。
+    declared = make_ctx(case_ids=cases)
+    declared.bb.set(BB, calls=({
+        "args": ("event", "reload", "--config=<<BASETEMP>>/cfg.yaml"), "socket": None,
+        "stdout": json.dumps({"ok": True, "state_path": "<<BASETEMP>>/state.json"}),
+    },))
+    a_dir, b_dir = _run_ab(declared)
+    roots = {}
+    for side, report_dir in (("A", a_dir), ("B", b_dir)):
+        call = next(call for call in declared.calls_for(BB) if call["env"]["SW_STAGE3_SIDE"] == side)
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute(), (side, call["argv"])
+        run = fb.run_dir(report_dir, BB)
+        assert _json(run / "source" / "instance-roots.json")["roots"] == [{"label": "basetemp", "path": basetemp}]
+        # 觀測檔是 NDJSON，stdout 又是一層 JSON；Windows 路徑的反斜線在原文中會被跳脫，
+        # 所以解析後再比對 argv token 與 stdout 內的字串值，不對原文做子字串比對。
+        observations = [
+            json.loads(line)
+            for line in (run / "source" / "cli-observations.ndjson").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        argv_tokens = [token for obs in observations for token in obs.get("argv", ())]
+        stdout_values = [
+            value
+            for obs in observations
+            if isinstance(obs.get("stdout"), str) and obs["stdout"].lstrip().startswith("{")
+            for value in json.loads(obs["stdout"]).values()
+        ]
+        assert f"--config={basetemp}/cfg.yaml" in argv_tokens, (side, argv_tokens)
+        assert f"{basetemp}/state.json" in stdout_values, (side, stdout_values)
+        roots[side] = basetemp
+    assert roots["A"] != roots["B"], "兩側 run 必須各自有暫存根，否則這個情境沒有意義"
+    result = _diff(a_dir, b_dir, required)
+    assert result["differences"] == []
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["ok"] is True
+
+
+def test_fake_basetemp_fill_keeps_json_stdout_valid_for_windows_paths():
+    # 上一個測試的宣告根情境在 hosted Windows 跑：basetemp 是含反斜線的磁碟機路徑。
+    # 替身若把路徑原樣填進已序列化的 JSON stdout，stdout 就不是合法 JSON，觀測斷言與比較都會失真。
+    win = r"C:\Users\runneradmin\AppData\Local\Temp\sw3bt-ab12"
+    stdout = json.dumps({"ok": True, "state_path": "<<BASETEMP>>/state.json"})
+    with pytest.raises(ValueError):
+        json.loads(stdout.replace(fb.BASETEMP_TOKEN, win))   # 舊寫法：原文替換
+    assert json.loads(fb.fill_basetemp_stdout(stdout, win)) == {"ok": True, "state_path": f"{win}/state.json"}
+    posix = "/tmp/sw3bt-ab12"
+    assert fb.fill_basetemp_stdout(stdout, posix) == stdout.replace(fb.BASETEMP_TOKEN, posix)
+    assert fb.fill_basetemp_stdout(f"plain {fb.BASETEMP_TOKEN}/x", win) == f"plain {win}/x"
+    assert fb.fill_basetemp_stdout(stdout.replace(fb.BASETEMP_TOKEN, "/fixed"), win) == stdout.replace(
+        fb.BASETEMP_TOKEN, "/fixed")
+
 
 @pytest.mark.parametrize("rel", SOURCE_FILES)
 def test_adapter_reports_t7b_missing_source_file_breaks_integrity(make_ctx, rel):
@@ -1354,6 +1418,26 @@ def test_blackbox_unsupported_platform_note_keeps_the_controlled_template(make_c
     ctx = make_ctx(case_ids=(BB,))
     result = _cb_direct(ctx, dataclasses.replace(ctx.m, platform="windows"), (BB,))
     assert result.notes == (f"unsupported contract-blackbox platform in 5B-2: windows ({BB})",)
+
+
+# ---------------------------------------------------------------- N1a 補強：每案獨立的 --basetemp
+
+
+def test_blackbox_basetemp_per_case_outside_report_dir_and_removed(make_ctx):
+    ctx = make_ctx(case_ids=(BB, BB2))
+    inst, _ = _pass(ctx)
+    report_dir = inst.report_dir.resolve()
+    seen = []
+    for case_id in ctx.m.case_ids:
+        call = ctx.calls_for(case_id)[0]
+        basetemp = fb.basetemp_of(call["argv"])
+        assert basetemp and Path(basetemp).is_absolute(), call["argv"]
+        path = Path(basetemp)
+        # 不在報告目錄內，也不是它的祖先或等於它：roots 檔宣告它時不會被 N1a-4 拒收。
+        assert path != report_dir and report_dir not in path.parents and path not in report_dir.parents
+        assert not path.exists(), "案例結束後 adapter 必須移除該案的 basetemp"
+        seen.append(basetemp)
+    assert len(set(seen)) == len(seen), "每案必須使用各自的 basetemp"
 
 
 # ---------------------------------------------------------------- N2：A 配對包的身分環境變數（design-newwork §5.2 P-11、§7.4）

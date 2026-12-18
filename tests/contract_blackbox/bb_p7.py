@@ -18,7 +18,7 @@ from typing import Mapping, Sequence
 
 from bb_daemon import PyDaemon
 from bb_faketarget import FakeTarget
-from bb_harness import isolated_env, run_cli
+from bb_harness import isolated_env, register_instance_root, run_cli
 
 PROFILE_DIR = Path(__file__).resolve().parent / "p7_profiles"
 SOCKET_ENV = "SW_P7_SOCKET"
@@ -92,6 +92,7 @@ class P7Rig:
         self.tmp = Path(tmp)
         self.env: dict[str, str] = isolated_env(self.tmp / "env")
         self._sock_root = Path(tempfile.mkdtemp(prefix="swp7-"))   # AF_UNIX 路徑上限，socket 放短路徑
+        register_instance_root(self._sock_root, "p7")   # Stage 3 N1a：未設 SW_STAGE3_INSTANCE_ROOTS 時不動作
         self.env[SOCKET_ENV] = str(self._sock_root / "d.sock")
         self.daemon: PyDaemon | None = None
         self.targets: list[FakeTarget] = []

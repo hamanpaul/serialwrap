@@ -46,6 +46,35 @@ def _load_cli_observations():
 _CLI_OBSERVATIONS = _load_cli_observations()
 observed_call = _CLI_OBSERVATIONS.observed_call
 
+_INSTANCE_ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
+
+
+def register_instance_root(path: str | os.PathLike[str], kind: str) -> str | None:
+    """登記 harness 自建的暫存根（Stage 3 N1a；label 為 ``<kind>-<序號>``，見 instance_roots.py）。
+
+    未設 ``SW_STAGE3_INSTANCE_ROOTS`` 時什麼都不做（連登記表模組都不載入）並回傳 ``None``；
+    設了才以固定模組名 ``sw_stage3_instance_roots`` 載入登記表，使同一行程內所有 helper 與
+    ``tests/resource_report_plugin.py`` 共用同一份登記。
+    """
+    if not os.environ.get(_INSTANCE_ROOTS_ENV):
+        return None
+    import importlib.util
+
+    name = "sw_stage3_instance_roots"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("instance_roots.py"))
+        if spec is None or spec.loader is None:
+            raise ImportError("cannot load instance_roots.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return module.register_instance_root(path, kind)
+
 # 本行程內 isolated_env 登記的 (隔離根, env)；conftest 於每個案例 call 階段結束時據以記錄 config_digest
 # （見 config_digest.py）。env 保存同一物件參考，夾具之後的修改會反映在摘要中。
 ISOLATED_ROOTS: list[tuple[Path, dict[str, str]]] = []
@@ -219,6 +248,7 @@ def isolated_env(tmp: Path, **overrides: str | None) -> dict[str, str]:
         else:
             e[k] = str(v)
     ISOLATED_ROOTS.append((tmp, e))
+    register_instance_root(tmp, "iso")
     return e
 
 

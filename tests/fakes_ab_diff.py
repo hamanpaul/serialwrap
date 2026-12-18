@@ -273,6 +273,8 @@ RUNNERS = ("bridge", "contract-blackbox", "windows-native", "rust-l1")
 OBSERVATION_SCHEMA = "stage3-runner-observation.v1"
 CLI_OBSERVATIONS_SCHEMA = "stage3-cli-observations.v1"
 CASE_ID = "l15-fixture-case"
+INSTANCE_ROOTS_REL = "source/instance-roots.json"
+INSTANCE_ROOTS_SCHEMA = "stage3-instance-roots.v1"
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -292,6 +294,33 @@ def _write_json(path: Path, value: Any) -> Path:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+class _DefaultRoots:
+    """``write_run(instance_roots=…)`` 的預設哨兵：依 runner 決定要不要寫 roots 檔。"""
+
+    def __repr__(self) -> str:  # pragma: no cover - 只供除錯顯示
+        return "<default instance roots>"
+
+
+_DEFAULT_ROOTS = _DefaultRoots()
+_ROOTS_REQUIRED_RUNNERS = frozenset({"contract-blackbox", "windows-native"})
+
+
+def instance_roots_bytes(roots: Iterable[Mapping[str, str] | tuple[str, str]] = ()) -> bytes:
+    """N1a 的 ``source/instance-roots.json`` 位元組（design-newwork §2.2 N1a-2）。
+
+    每個根可以是 ``(label, path)`` 或 ``{"label":…, "path":…}``；本函式不驗證內容，
+    測試因此可以產生不合法的根（相對路徑、``..``、重複 label…）。
+    """
+    rows: list[dict[str, str]] = []
+    for root in roots:
+        if isinstance(root, Mapping):
+            rows.append({"label": root["label"], "path": root["path"]})
+        else:
+            label, path = root
+            rows.append({"label": label, "path": path})
+    return _json_bytes({"schema_version": INSTANCE_ROOTS_SCHEMA, "roots": rows})
 
 
 def _artifact_identity(side: str) -> dict[str, Any]:
@@ -410,6 +439,7 @@ def _source_specs(
     source_invariants: Iterable[Mapping[str, Any]] | None,
     release_manifest: bytes,
     runner_exit_code: int | None,
+    instance_roots: bytes | None = None,
 ) -> dict[str, bytes]:
     outcome = "failed" if verdict == "FAIL" else "passed"
     if not complete:
@@ -504,6 +534,8 @@ def _source_specs(
             "opened": True,
             "candidate_context_sha256": "7" * 64,
         })
+    if instance_roots is not None:
+        specs[INSTANCE_ROOTS_REL] = instance_roots
     if runner == "rust-l1":
         specs["source/libtest.stdout.txt"] = (
             b"test fixture_node ... FAILED\n" if verdict == "FAIL" else b"test fixture_node ... ok\n"
@@ -539,8 +571,17 @@ def write_run(
     case_results: Iterable[Mapping[str, str]] | None = None,
     case_map: Mapping[str, Any] | None = None,
     source_invariants: Iterable[Mapping[str, Any]] | None = None,
+    instance_roots: Iterable[Mapping[str, str] | tuple[str, str]] | None | _DefaultRoots = _DEFAULT_ROOTS,
 ) -> Path:
-    """在 report_dir 建立一筆 run；missing 使用 run 內相對路徑。"""
+    """在 report_dir 建立一筆 run；missing 使用 run 內相對路徑。
+
+    ``instance_roots``（Stage 3 N1a，design-newwork §2.2）：
+    - 預設：``contract-blackbox``／``windows-native`` 寫 ``roots: []`` 並列入 ``source_files``，其餘 runner 不寫；
+    - ``None``：產生端「根本沒產生」該檔——不寫檔，也不列入 ``source_files``（與 ``missing=`` 不同：
+      ``missing`` 仍會把檔列在 ``source_files``，現行比較器的逐檔核對已經會報缺檔）；
+    - 可迭代的 ``(label, path)``／``{"label","path"}``：以該內容寫檔並列入 ``source_files``。
+    bridge 沒有 source_files，傳入明確的根會 ``ValueError``。
+    """
     if runner not in RUNNERS:
         raise ValueError(f"不支援的 fixture runner：{runner}")
     if verdict not in {"PASS", "FAIL", "INSUFFICIENT_EVIDENCE"}:
@@ -580,6 +621,8 @@ def write_run(
     if observations is not None:
         call_rows = [dict(row) for row in observations]
 
+    if runner == "bridge" and instance_roots is not _DEFAULT_ROOTS and instance_roots is not None:
+        raise ValueError("bridge run 沒有 source/instance-roots.json")
     if runner == "bridge":
         run_dir.mkdir(parents=True, exist_ok=True)
         bridge_calls: list[dict[str, Any]] = []
@@ -681,6 +724,12 @@ def write_run(
     release_manifest = _release_manifest_bytes(identity)
     if "release_manifest_sha256" in identity:
         identity["release_manifest_sha256"] = _sha256(release_manifest)
+    if instance_roots is None:
+        roots_bytes: bytes | None = None
+    elif instance_roots is _DEFAULT_ROOTS:
+        roots_bytes = instance_roots_bytes() if runner in _ROOTS_REQUIRED_RUNNERS else None
+    else:
+        roots_bytes = instance_roots_bytes(instance_roots)
     source_specs = _source_specs(
         runner,
         complete=complete,
@@ -689,6 +738,7 @@ def write_run(
         source_invariants=source_invariants,
         release_manifest=release_manifest,
         runner_exit_code=runner_exit_code,
+        instance_roots=roots_bytes,
     )
     case_nodeids: list[str] = []
     if runner in {"contract-blackbox", "windows-native"}:
@@ -798,8 +848,11 @@ def source_sha256(path: Path) -> str:
 __all__ = [
     "CASE_ID",
     "CLI_OBSERVATIONS_SCHEMA",
+    "INSTANCE_ROOTS_REL",
+    "INSTANCE_ROOTS_SCHEMA",
     "OBSERVATION_SCHEMA",
     "RUNNERS",
+    "instance_roots_bytes",
     "read_json",
     "source_path",
     "source_sha256",
