@@ -6,8 +6,8 @@
 //!   （`wait_tx`、`inject_rx_reader_processed`、`LineQuietEvent`），不以牆鐘 sleep 等待。
 //! - 後續批次會改變完成的確切時刻，因此本檔**不斷言完成的確切時刻**；要等完成時一律先把時鐘推進到
 //!   回應批發布時刻 tP 加 900 ms 以上再斷言。
-//! - human 測試需要 ConsoleHub，只能使用 `ActorRig::new_with_hub`（該測試台沒有受控時鐘的變體）；
-//!   該列不推進時鐘，只等 TX 與 RX 的明確事件。
+//! - human 列同樣使用受控時鐘；該測試台沒有 ConsoleHub，故以 `SessionRequest::ConsoleAttach` 登記 console，
+//!   並直接投遞 hub 會產生的 `DataEvent::ConsoleInputBytes`。
 
 #![cfg(feature = "test-fakes")]
 
@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::*;
-use sw_core::mailbox::ControlEvent;
-use sw_core::session_core::SessionRequest;
+use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::session_core::{PtyInfo, SessionRequest};
 use sw_core::uart_bridge::LineQuietEvent;
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::{PyDict, PyValue};
@@ -269,31 +269,65 @@ fn i363_guard_arrow_tail_with_glued_log_not_prompt() {
 }
 
 /// ⑥ human 已閒置（其命令已回 prompt）時，agent 命令不需等待任何仲裁即送出並完成。
+///
+/// 受控時鐘測試台沒有 ConsoleHub，因此以 `SessionRequest::ConsoleAttach` 登記 PTY console（core 授予 raw
+/// interactive ownership；ConsoleAdopt 效果在無 hub 時忽略），human 按鍵則直接投遞 hub 的 `push_input`
+/// 會產生的同一個 `DataEvent::ConsoleInputBytes`。時鐘只由本測試以 `clock.advance` 加 `Tick` 推進。
 #[test]
 fn i364_guard_no_wait_when_human_idle() {
-    let h = ActorRig::new_with_hub(SHELL_PROFILE).ready_with_prompt(READY_PROMPT.as_bytes());
-    let console = h.attach_pty_console("i364-guard-human-idle");
+    const CID: &str = "i364-guard-human-idle";
+    let h = ActorRig::new_with_controlled_clock(SHELL_PROFILE)
+        .ready_with_prompt(READY_PROMPT.as_bytes());
+    let attach = h.request(SessionRequest::ConsoleAttach {
+        label: None,
+        pty: Some(PtyInfo {
+            token: 1,
+            slave_path: "/dev/pts/364".into(),
+            client_id: CID.into(),
+        }),
+    });
+    assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "console attach：{attach:?}");
+    assert_eq!(
+        attach.get("interactive_owner"),
+        Some(&PyValue::Bool(true)),
+        "第一個 console 應為 raw owner：{attach:?}"
+    );
+
     let tx_count = h.wal_tx_payloads().len();
-    console.push_input(b"echo H\r");
+    let input_epoch = h.fence.with(|f| f.input_epoch);
+    h.data_sender()
+        .send(DataEvent::ConsoleInputBytes {
+            client_id: CID.into(),
+            // 本測試台沒有哨兵 console，此為第一個配發的 lifetime。
+            client_lifetime: 1,
+            input_epoch,
+            bytes: b"echo H\r".to_vec(),
+        })
+        .expect("data lane 可送");
     h.wait_for("raw owner 的 human TX 已寫出", |h| {
         wal_tx_bytes_since(h, tx_count)
             .windows(b"echo H\r".len())
             .any(|w| w == b"echo H\r")
     });
     h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
-    h.advance(Duration::from_secs(1));
+    advance_tick(&h, Duration::from_secs(1));
 
     let agent_tx_count = h.wal_tx_payloads().len();
+    let before_submit = h.clock.mono_ns();
     let id = h.submit_ok("printf X");
     // 不推進時鐘：agent TX 必須直接送出。
     wait_tx(&h, b"printf X\n");
+    assert_eq!(h.clock.mono_ns(), before_submit, "agent 送出前時鐘不得被推進");
     let arbitration: Vec<PyDict> = h
         .wal_meta_events()
         .into_iter()
         .filter(|meta| meta.get("event").and_then(PyValue::as_str) == Some("command_human_arbitration"))
         .collect();
     assert!(arbitration.is_empty(), "human 閒置時不得有仲裁 META：{arbitration:?}");
+    let t_p = h.clock.mono_ns();
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    advance_tick(&h, Duration::from_millis(900));
+    assert!(h.clock.mono_ns() >= t_p + 900_000_000);
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
     assert_eq!(result["stdout"], PyValue::from("X"), "{result:?}");
