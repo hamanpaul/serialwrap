@@ -14,7 +14,10 @@
 
 第三批（design-newwork §7.4）補上：``invariants: []``（U4 已定，SPEC-GAP）、零 CLI 案寫出 0 位元組觀測檔（U2 已定：
 adapter 不判斷零觀測，交給 T7B）、參數化案例折疊成單一 verdict（§7.3）。
-不在本批：N1a／N1b／N3 的列（含「宣告根」「NA」「verdict-only」情境）。
+N1a 補上「宣告根」情境（§7.4）。Stage 3 N3（design-newwork §4.2 NA-10～NA-13、§4.3、§4.4 檔案欄為 BB 的 9 列、
+§7.4「延到後續 PR」的 N3 列）補上：A（baseline）側對 ``not_applicable.a_side``、兩側對 ``both_sides`` 清單案不啟動
+pytest、改寫 NOT_APPLICABLE 紀錄；清單依 ``m.tools`` 以單檔項目凍結的 ``contracts/ab_normalization.yaml``；
+NA 案沒有身分列；G1 的 A/B（草稿規則）與 B/B 兩條串接。plan 1937 的 contract-blackbox 版加 NA 與 verdict-only 情境。
 adapter 不依賴 ``SW_STAGE3_CLI_LOG`` 的寫入端（由 ``tests/test_stage3_suites_blackbox_producers.py`` 釘住）；
 本檔以 ``fakes_suites_blackbox`` 替身代寫 pytest 子行程的三個原始檔。
 
@@ -34,11 +37,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import fakes_ab_diff
 import fakes_suites as fs
 import fakes_suites_blackbox as fb
-from tools.stage3 import ab_manifest
+import stage3_fakes
+from tools.stage3 import ab_manifest, ab_verdict
 from tools.stage3.ab_diff import diff_l15, load_case_runs
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
@@ -51,6 +56,9 @@ BB = fb.PLAIN_BB               # contract-blackbox 案
 BB2 = fb.SECOND_BB
 BB3 = fb.THIRD_BB
 MATRIX = fb.MATRIX_BB
+A_SIDE = fb.A_SIDE_BB          # l15_case_scope.not_applicable.a_side（N3）
+BOTH = fb.BOTH_SIDES_BB        # l15_case_scope.not_applicable.both_sides（U2，#9）
+VO = fb.VERDICT_ONLY_BB        # l15_case_scope.verdict_only（零 CLI）
 SOURCE_FILES = (
     "source/cli-observations.ndjson",
     "source/invariant-evidence.json",
@@ -208,6 +216,19 @@ def test_fakes_suites_blackbox_manifest_freezes_test_code(make_ctx):
     ctx = make_ctx()
     frozen = {item.path for item in ctx.m.tools}
     assert {"tools/stage3", *fb.BLACKBOX_TOOL_TREES, *fb.BLACKBOX_TOOL_FILES} <= frozen
+    # N3（design-newwork §4.1 第 3 點）：規則檔以單檔項目凍結，內容是 repo 規則檔的位元組複本，
+    # 所以假 repo 的 l15_case_scope 與 repo 規則檔相同；具名常數確實在對應清單內。
+    rules_items = [item for item in ctx.m.tools if item.path == fb.RULES_REL]
+    assert len(rules_items) == 1 and isinstance(rules_items[0], ab_manifest.FrozenFile)
+    copied = Path(ctx.m.repo_root) / fb.RULES_REL
+    assert copied.read_bytes() == RULES_PATH.read_bytes()
+    assert rules_items[0].sha256 == _sha256(copied.read_bytes())
+    scope = fb.case_scope(copied)
+    assert scope == fb.case_scope(RULES_PATH)
+    assert A_SIDE in scope["not_applicable"]["a_side"]
+    assert BOTH in scope["not_applicable"]["both_sides"]
+    assert VO in scope["verdict_only"]
+    assert {A_SIDE, BOTH, VO} <= set(fb.blackbox_case_ids())
 
 
 def test_fakes_suites_blackbox_effect_writes_the_three_raw_files(make_ctx):
@@ -984,6 +1005,48 @@ def test_adapter_reports_follow_t7b_observation_contract_blackbox(make_ctx):
     assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
     assert result["ok"] is True
 
+    # (4) NA（a_side，design-newwork §4.3「adapter（A 側）不執行，寫 NA 紀錄；B 側照常執行」、§7.4 N3 列）：
+    # adapter 實際寫出的兩側目錄交給 T7B：A 側 NA 被接受、不進 a_cases；B 側照常執行並進 b_cases。
+    listed = make_ctx(case_ids=(BB, A_SIDE))
+    a_dir, b_dir = _run_ab(listed)
+    assert [call["side"] for call in listed.calls_for(A_SIDE)] == ["B"], "a_side 案只在 B 側執行一次"
+    assert fb.read_envelope(a_dir, A_SIDE) == fb.not_applicable_record(A_SIDE, "a_side")
+    result = _diff(a_dir, b_dir, {BB, A_SIDE})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["not_applicable"] == {"a": {A_SIDE: "a_side"}, "b": {}}
+    assert A_SIDE not in result["a_cases"] and result["b_cases"][A_SIDE] == "PASS"
+    assert result["differences"] == []
+    assert result["ok"] is True
+
+    # (5) NA（both_sides，U2 工具自測 #9）：兩側都不執行、都寫 NA 紀錄；兩側 cases 都沒有它。
+    both = make_ctx(case_ids=(BB, BOTH))
+    a_dir, b_dir = _run_ab(both)
+    assert both.calls_for(BOTH) == [], "both_sides 案兩側都零次 pytest 呼叫"
+    for report_dir in (a_dir, b_dir):
+        assert fb.read_envelope(report_dir, BOTH) == fb.not_applicable_record(BOTH, "both_sides")
+    result = _diff(a_dir, b_dir, {BB, BOTH})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["not_applicable"] == {"a": {BOTH: "both_sides"}, "b": {BOTH: "both_sides"}}
+    assert BOTH not in result["a_cases"] and BOTH not in result["b_cases"]
+    assert result["ok"] is True
+
+    # (6) verdict-only（§4.3「照常執行，寫 0 位元組觀測檔」）：兩側都執行；零觀測不被 adapter 判 INFRA，
+    # T7B 依清單只比 verdict（V-1、V-5）。
+    verdict_only = make_ctx(case_ids=(BB, VO))
+    verdict_only.bb.set(VO, calls=())                     # 清單案在真實 pytest 中不產生任何 CLI 觀測
+    a_dir, b_dir = _run_ab(verdict_only)
+    assert [call["side"] for call in verdict_only.calls_for(VO)] == ["A", "B"], "verdict-only 案兩側照常執行"
+    for report_dir in (a_dir, b_dir):
+        assert (fb.run_dir(report_dir, VO) / "source" / "cli-observations.ndjson").read_bytes() == b""
+        envelope = fb.read_envelope(report_dir, VO)
+        assert envelope["verdict"] == "PASS" and envelope["cli_observations"] == []
+    result = _diff(a_dir, b_dir, {BB, VO})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["verdict_only_cases"] == [VO]
+    assert result["a_cases"][VO] == "PASS" and result["b_cases"][VO] == "PASS"
+    assert result["not_applicable"] == {"a": {}, "b": {}}
+    assert result["ok"] is True
+
 
 def test_fake_basetemp_fill_keeps_json_stdout_valid_for_windows_paths():
     # 上一個測試的宣告根情境在 hosted Windows 跑：basetemp 是含反斜線的磁碟機路徑。
@@ -1463,3 +1526,276 @@ def test_blackbox_pair_env_only_on_baseline_side(make_ctx):
     assert Path(value).is_absolute()
     assert Path(value).resolve() == (ctx.side("A").bundle_dir / "release-manifest.json").resolve()
     assert PAIR_MANIFEST_ENV not in env_by_side["B"], "candidate 側（B）不得帶這個環境變數（B 側不放寬，P-12）"
+
+
+# ---------------------------------------------------------------- N3：contract-blackbox adapter 的 NOT_APPLICABLE（design-newwork §4）
+#
+# 規則：NA-1（紀錄形狀）、NA-2（清單 SHA 只算 l15_case_scope 節）、NA-10（A＝baseline 側跳過 a_side 與 both_sides，
+# B＝candidate 側只跳過 both_sides；依 manifest 角色，不依 label）、NA-11（suite 狀態只由實際執行的案彙總）、
+# NA-12（NA 案沒有身分列，verify_run_identity 不因此報錯）、NA-13 的 adapter 對應（B/B 量測兩次都以 candidate 角色產生）、
+# §4.1 第 3 點（規則檔必須以單檔項目凍結在 m.tools，缺少時整側 fail closed）。
+# 每列都先確認非清單案照常執行（正向前提），避免「adapter 什麼都沒跑」造成假綠。
+
+
+def _assert_na_record(ctx: Ctx, report_dir: Path, case_id: str, list_name: str) -> None:
+    """NA-1：本案只有 ``contract-blackbox/1/runner-observation.json`` 一個檔，內容恰為規定的鍵與值。
+
+    清單 SHA（NA-2）以 ``m.tools`` 凍結的規則檔計算；替身自檢已核對它與 repo 規則檔位元組相同。
+    """
+    case_dir = Path(report_dir) / case_id
+    assert case_dir.is_dir(), f"{case_id} 必須寫出 NA 紀錄"
+    assert sorted(path.name for path in case_dir.iterdir()) == [fb.RUNNER_DIR]
+    run = fb.run_dir(report_dir, case_id)
+    assert sorted(path.name for path in run.parent.iterdir()) == ["1"]
+    assert sorted(path.name for path in run.iterdir()) == ["runner-observation.json"], (
+        "NA-1：NA 紀錄不得有 source/ 或其他項目")
+    expected = fb.not_applicable_record(case_id, list_name, Path(ctx.m.repo_root) / fb.RULES_REL)
+    assert _json(run / "runner-observation.json") == expected
+
+
+def _side_calls(ctx: Ctx, case_id: str) -> list[str]:
+    """該案每次 pytest 呼叫的側別標記（``SW_STAGE3_SIDE``），依呼叫順序。"""
+    return [str(call["side"]) for call in ctx.calls_for(case_id)]
+
+
+def _identity_cases(result: Any) -> list[str]:
+    return [str(row["case_id"]) for row in result.identity["runs"]]
+
+
+def _combine(a_status: str, b_status: str, diff: dict[str, Any]) -> tuple[str, str | None, list[str]]:
+    return ab_verdict.combine("l1.5", a_status=a_status, b_status=b_status, diff=diff, registered={})
+
+
+def test_blackbox_a_side_skips_listed_cases(make_ctx):
+    """NA-10、NA-11：A（baseline）側對 a_side 清單案零次 pytest 呼叫、直接寫 NA 紀錄；A 的 suite 狀態不含該案。
+
+    a_side 案在替身中設為 failed：若 adapter 仍執行它，A 會判 FAIL、rc 為 1；A 為 PASS、rc 為 0 才證明 suite 狀態不含該案。
+    """
+    ctx = make_ctx(case_ids=(BB, A_SIDE))
+    ctx.bb.set(A_SIDE, outcomes=("failed",))
+    inst, result = ctx.run("A")
+    assert ctx.side("A").role == "baseline"
+    assert _side_calls(ctx, BB) == ["A"], "非清單案照常執行（正向前提）"
+    assert _side_calls(ctx, A_SIDE) == [], "a_side 清單案在 A 側不得啟動 pytest"
+    _assert_na_record(ctx, inst.report_dir, A_SIDE, "a_side")
+    assert result.status == "PASS", result.notes
+    assert result.rc == 0
+    assert not any(A_SIDE in str(note) for note in result.notes), result.notes
+
+
+def test_blackbox_b_side_runs_a_side_listed_cases(make_ctx):
+    """NA-10、NA-6：B（candidate）側不套 a_side 清單，同樣的輸入照常呼叫一次 pytest、寫一般的已執行 envelope。
+
+    正向前提：同一 fixture、同一輸入下 A 側確實跳過該案並寫 NA 紀錄。現行 adapter 本來就照跑每一案，
+    沒有這個前提時本列不能證明「只在 baseline 側跳過」。
+    """
+    ctx = make_ctx(case_ids=(BB, A_SIDE))
+    a_inst, _ = ctx.run("A")
+    assert _side_calls(ctx, A_SIDE) == [], "前提：A 側跳過 a_side 案"
+    _assert_na_record(ctx, a_inst.report_dir, A_SIDE, "a_side")
+
+    b_inst, b_result = ctx.run("B")
+    assert ctx.side("B").role == "candidate"
+    assert _side_calls(ctx, A_SIDE) == ["B"], "B 側對 a_side 案照常呼叫一次 pytest"
+    assert b_result.status == "PASS", b_result.notes
+    envelope = fb.read_envelope(b_inst.report_dir, A_SIDE)
+    assert envelope["verdict"] == "PASS" and "not_applicable" not in envelope
+    assert (fb.run_dir(b_inst.report_dir, A_SIDE) / "source" / "l1-results.json").is_file()
+    assert sorted(_identity_cases(b_result)) == sorted([BB, A_SIDE])
+
+
+def test_blackbox_both_sides_skip_tool_selftest(make_ctx):
+    """NA-10、NA-7：#9（both_sides，U2 工具自測）兩側都零次 pytest 呼叫、都寫 NA 紀錄；兩側 suite 狀態都不含它。"""
+    ctx = make_ctx(case_ids=(BB, BOTH))
+    ctx.bb.set(BOTH, outcomes=("failed",))
+    for label in ("A", "B"):
+        inst, result = ctx.run(label)
+        _assert_na_record(ctx, inst.report_dir, BOTH, "both_sides")
+        assert result.status == "PASS", (label, result.notes)
+        assert BOTH not in _identity_cases(result)
+    assert _side_calls(ctx, BB) == ["A", "B"], "非清單案兩側照常執行（正向前提）"
+    assert _side_calls(ctx, BOTH) == [], "both_sides 案兩側都不得啟動 pytest"
+
+
+@pytest.mark.parametrize("variant", ["missing", "tree-only"])
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_blackbox_na_requires_frozen_rules_file(make_ctx, label, variant):
+    """§4.1 第 3 點：``m.tools`` 沒有 ``contracts/ab_normalization.yaml`` 的單檔凍結項 → 整側 INFRA，零次 pytest 呼叫。
+
+    ``tree-only``：只以涵蓋 ``contracts`` 的樹項目凍結，仍不是設計要求的單檔項目 ``{path, sha256}``。
+    正向前提：同一輸入、凍結項齊全時該側為 PASS。
+    """
+    cases = (BB, A_SIDE, BOTH)
+    _pass(make_ctx(case_ids=cases), label)
+
+    ctx = make_ctx(case_ids=cases)
+    assert sum(1 for item in ctx.m.tools
+               if item.path == fb.RULES_REL and isinstance(item, ab_manifest.FrozenFile)) == 1
+    tools = tuple(item for item in ctx.m.tools if item.path != fb.RULES_REL)
+    if variant == "tree-only":
+        tree = Path(ctx.m.repo_root) / "contracts"
+        tools += (ab_manifest.FrozenTree(path="contracts", tree_sha256=stage3_fakes.tree_sha256(tree)),)
+    _, result = ctx.run(label, m=dataclasses.replace(ctx.m, tools=tools))
+    assert result.status == "INFRA_ERROR", result.notes
+    assert ctx.runner.pytest_calls() == [], "規則檔未凍結時不得啟動任何 pytest"
+
+
+@pytest.mark.parametrize("labels", [("zz-arbitrary-baseline", "B"), ("B", "A")], ids=["arbitrary", "swapped"])
+def test_blackbox_na_side_from_manifest_role(make_ctx, labels):
+    """NA-10：A、B 依 manifest 的 side 角色判定（baseline／candidate），不依 label 字串。
+
+    載入後以 ``dataclasses.replace`` 改 label（schema 只允許 A／B，所以在載入後替換）：baseline 側改成任意字串，
+    或兩側 label 對調；NA 仍只套在 baseline 側，candidate 側照常執行 a_side 案。
+    """
+    ctx = make_ctx(case_ids=(BB, A_SIDE))
+    baseline = dataclasses.replace(ctx.side("A"), label=labels[0])
+    candidate = dataclasses.replace(ctx.side("B"), label=labels[1])
+    assert (baseline.role, candidate.role) == ("baseline", "candidate")
+    m = dataclasses.replace(ctx.m, sides=(baseline, candidate))
+    _adapter()
+    results = {}
+    for side in (baseline, candidate):
+        inst = fs.make_instance(m, side, round=1, base_dir=ctx.tmp / "role-out")
+        result = _suites().run_side(m, side, inst, run=ctx.runner, spawn=ctx.runner.spawn, now=lambda: NOW,
+                                    probe=fs.RecordingProbe())
+        results[side.role] = (inst, result)
+        assert result.status == "PASS", (side.role, side.label, result.notes)
+    assert _side_calls(ctx, BB) == [labels[0], labels[1]], "非清單案兩側照常執行（正向前提）"
+    assert _side_calls(ctx, A_SIDE) == [labels[1]], "a_side 案只在 candidate 側執行"
+    _assert_na_record(ctx, results["baseline"][0].report_dir, A_SIDE, "a_side")
+    assert fb.read_envelope(results["candidate"][0].report_dir, A_SIDE)["verdict"] == "PASS"
+
+
+def _without_identity_rows(result: Any, drop: set[str]) -> Any:
+    """拿掉指定案的身分列（``runs``、``deployed_content``、``stage3_context`` 三份平行清單一起拿）。"""
+    identity = dict(result.identity)
+    keep = [index for index, row in enumerate(identity["runs"]) if row["case_id"] not in drop]
+    for key in ("runs", "deployed_content", "stage3_context"):
+        identity[key] = [result.identity[key][index] for index in keep]
+    return dataclasses.replace(result, identity=identity)
+
+
+def test_blackbox_na_case_has_no_identity_row(make_ctx):
+    """NA-12：身分列只列實際執行的 run；A 側的 a_side 清單案沒有 ``identity["runs"]`` 列，``verify_run_identity == []``。
+
+    判斷依據是同一份凍結清單，不依「缺身分列」推斷：非清單案缺身分列時仍報錯——
+    其中一個非清單案的列被拿掉（其餘非清單案的列還在），以及全部非清單案的列都被拿掉（只剩免列的 NA 案）兩種情境。
+    """
+    ctx = make_ctx(case_ids=(BB, BB2, A_SIDE))
+    _, result = ctx.run("A")
+    assert result.status == "PASS", result.notes
+    assert sorted(_identity_cases(result)) == sorted([BB, BB2]), "NA 案不得有身分列"
+    rows = result.identity["runs"]
+    assert len(result.identity["deployed_content"]) == len(rows) == len(result.identity["stage3_context"])
+    assert ctx.verify("A", result) == []
+
+    assert ctx.verify("A", _without_identity_rows(result, {BB2})) != [], "非清單案缺身分列時仍須報錯"
+    assert ctx.verify("A", _without_identity_rows(result, {BB, BB2})) != [], "只剩 NA 案時，非清單案缺列仍須報錯"
+
+
+def test_adapter_na_reports_follow_t7b_contract(make_ctx):
+    """adapter 實際寫出的兩側目錄交給 ``diff_l15``：結果與 ``test_na_a_side_listed_case_ok``（D）相同。
+
+    沒有問題；``not_applicable == {"a": {case: "a_side"}, "b": {}}``；NA 案不進 ``a_cases``、``b_cases`` 為 PASS；
+    combine（以 adapter 回傳的兩側 suite 狀態）為 PASS。必要集合另放一個非清單案作正向前提。
+    """
+    ctx = make_ctx(case_ids=(BB, A_SIDE))
+    a_inst, a_result = ctx.run("A")
+    b_inst, b_result = ctx.run("B")
+    result = _diff(a_inst.report_dir, b_inst.report_dir, {BB, A_SIDE})
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["not_applicable"] == {"a": {A_SIDE: "a_side"}, "b": {}}
+    assert A_SIDE not in result["a_cases"]
+    assert result["b_cases"][A_SIDE] == "PASS"
+    assert result["differences"] == []
+    assert (a_result.status, b_result.status) == ("PASS", "PASS"), (a_result.notes, b_result.notes)
+    assert _combine(a_result.status, b_result.status, result)[:2] == ("PASS", None)
+
+
+_DRAFT_MAPPING = {
+    "field": "rx_age_s", "kind": "key", "apply_to": "non_null_number", "placeholder": "<AGE_S>",
+    "reason": "N3 G1 串接測試用的草稿映射（暫存副本，不提交）",
+}
+
+
+def _draft_rules(path: Path) -> Path:
+    """G1 的草稿規則檔：repo 規則檔加上草稿映射，``l15_case_scope`` 一字不改（design-newwork §9.1 G1）。"""
+    rules = yaml.safe_load(RULES_PATH.read_bytes())
+    rules["mappings"] = [*rules["mappings"], dict(_DRAFT_MAPPING)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(yaml.safe_dump(rules, allow_unicode=True, sort_keys=False).encode("utf-8"))
+    return path
+
+
+def test_g1_ab_chain_with_draft_rules(make_ctx):
+    """（審查 M6）adapter 以 repo 規則檔產生 A（baseline）與 B（candidate）→ ``diff_l15(mode="ab", rules_path=草稿檔)``
+    → ``combine``：NA 紀錄被接受；草稿映射生效；與同輸入、改用 repo 規則檔時的差異只在草稿映射處理的欄位。
+    """
+    ctx = make_ctx(case_ids=(BB, A_SIDE))
+    for side, age in (("A", 1.5), ("B", 2.5)):
+        ctx.bb.set(BB, side=side, calls=({"args": ("daemon", "status"),
+                                          "stdout": json.dumps({"ok": True, "rx_age_s": age})},))
+    a_inst, a_result = ctx.run("A")
+    b_inst, b_result = ctx.run("B")
+    assert (ctx.side("A").role, ctx.side("B").role) == ("baseline", "candidate")
+    assert (a_result.status, b_result.status) == ("PASS", "PASS"), (a_result.notes, b_result.notes)
+    draft = _draft_rules(ctx.tmp / "draft" / "ab_normalization.yaml")
+    assert fb.case_scope(draft) == fb.case_scope(RULES_PATH), "草稿檔的 l15_case_scope 必須一字不改"
+
+    def compare(rules_path: Path) -> dict[str, Any]:
+        return diff_l15(a_inst.report_dir, b_inst.report_dir, registered={}, case_changes={},
+                        required_case_ids={BB, A_SIDE}, rules_path=rules_path, mode="ab")
+
+    repo_result = compare(RULES_PATH)
+    draft_result = compare(draft)
+    for result in (repo_result, draft_result):
+        assert result["mode"] == "ab"
+        assert result["integrity_problems"] == {"a": [], "b": []}
+        assert result["not_applicable"] == {"a": {A_SIDE: "a_side"}, "b": {}}, "NA 紀錄被接受（NA-2）"
+        assert result["b_cases"][A_SIDE] == "PASS"
+    assert repo_result["l15_case_scope_sha256"] == draft_result["l15_case_scope_sha256"]
+
+    mapped = [item for item in repo_result["differences"] if item["path"].rsplit(".", 1)[-1] == "rx_age_s"]
+    assert mapped and all(item["case"] == BB for item in mapped), repo_result["differences"]
+    assert [item for item in repo_result["differences"] if item not in mapped] == draft_result["differences"]
+    assert draft_result["differences"] == [], "草稿映射生效"
+    assert set(repo_result) == set(draft_result)
+    changed = {key for key in repo_result if repo_result[key] != draft_result[key]}
+    assert changed <= {"differences", "ok", "rules_sha256"}, changed
+
+    repo_verdict = _combine(a_result.status, b_result.status, repo_result)
+    draft_verdict = _combine(a_result.status, b_result.status, draft_result)
+    assert draft_verdict[:2] == ("PASS", None), draft_verdict
+    assert repo_verdict[0] == "FAIL", repo_verdict
+    assert repo_verdict[2] and all("rx_age_s" in note for note in repo_verdict[2]), repo_verdict[2]
+
+
+def test_g1_bb_chain(make_ctx):
+    """NA-13 的 adapter 對應：B/B 量測兩次都以 candidate 角色產生 → ``diff_l15(mode="bb")`` → ``combine``。
+
+    a_side 案兩側都有執行結果並逐案比較（第 2 次注入一個值差異）；both_sides（#9）兩側都是 NA；
+    combine 為 ``INFRA_ERROR``，note 含 ``bb-mode diff is measurement only``（量測專用）。
+    """
+    cases = (BB, A_SIDE, BOTH)
+    ctx = make_ctx(case_ids=cases)
+    ctx.bb.set(A_SIDE, side="B", round=2, calls=({"args": ("daemon", "status"),
+                                                   "stdout": json.dumps({"ok": True, "state": "ATTACHED"})},))
+    assert ctx.side("B").role == "candidate"
+    first_inst, first = ctx.run("B", round=1)
+    second_inst, second = ctx.run("B", round=2)
+    assert (first.status, second.status) == ("PASS", "PASS"), (first.notes, second.notes)
+    assert [call["round"] for call in ctx.calls_for(A_SIDE)] == ["1", "2"], "a_side 案在 candidate 角色兩次都執行"
+    assert ctx.calls_for(BOTH) == [], "both_sides 案兩次都不執行"
+    for inst in (first_inst, second_inst):
+        _assert_na_record(ctx, inst.report_dir, BOTH, "both_sides")
+
+    result = diff_l15(first_inst.report_dir, second_inst.report_dir, registered={}, case_changes={},
+                      required_case_ids=set(cases), rules_path=RULES_PATH, mode="bb")
+    assert result["mode"] == "bb"
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["not_applicable"] == {"a": {BOTH: "both_sides"}, "b": {BOTH: "both_sides"}}
+    assert result["a_cases"][A_SIDE] == "PASS" and result["b_cases"][A_SIDE] == "PASS"
+    assert [(item["case"], item["path"]) for item in result["differences"]] == [(A_SIDE, "call[0].state")]
+    verdict = _combine(first.status, second.status, result)
+    assert verdict[0] == "INFRA_ERROR", verdict
+    assert any("bb-mode diff is measurement only" in note for note in verdict[2]), verdict

@@ -15,7 +15,11 @@
   side／round 各自不同的後備路徑），讓測試描述「觀測內容含各自的暫存根」而不必先知道 adapter 選的目錄。
 
 ``source/release-manifest.json`` 複本、``source/invariant-evidence.json``、``runner-observation.json``
-envelope 與 identity 列都屬 adapter 的工作，替身不寫。
+envelope 與 identity 列都屬 adapter 的工作，替身不寫。NOT_APPLICABLE 紀錄（Stage 3 N3，design-newwork §4.2
+NA-1、NA-10）同樣由 adapter 寫；本檔只提供期望值 ``not_applicable_record``，以假 repo 凍結的規則檔計算清單 SHA。
+
+假 repo 的 ``contracts/ab_normalization.yaml`` 是 repo 規則檔的位元組複本，並以單檔項目凍結在 ``m.tools``
+（design-newwork §4.1 第 3 點：adapter 依這份凍結檔判定 NA 清單，缺少時整側 fail closed）。
 
 路徑一律從 env 與 argv 讀，不自行推算；寫檔前先 ``mkdir(parents=True)``。
 
@@ -33,6 +37,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+import yaml
 
 import fakes_ab_diff
 import fakes_suites as fs
@@ -63,6 +69,14 @@ OUTSIDE_SELECTOR = (
     "sc31-console-stale-context-rust",
 )
 DEFAULT_VARIANTS: Mapping[str, tuple[str, ...]] = {MATRIX_BB: ("shell", "bcm", "prpl")}
+
+# Stage 3 N3（design-newwork §4.1）：``contracts/ab_normalization.yaml`` 的 ``l15_case_scope`` 具名清單各取一案。
+# 替身自檢核對這三案確實在 repo 規則檔的對應清單內（清單只能由擁有者裁決改動）。
+A_SIDE_BB = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"   # not_applicable.a_side（#10）
+BOTH_SIDES_BB = "p7-invariants-evidence-insufficient-is-not-pass"             # not_applicable.both_sides（#9，U2）
+VERDICT_ONLY_BB = "s24-flash-baud-mirror"                                     # verdict_only（零 CLI）
+RULES_REL = "contracts/ab_normalization.yaml"
+REPO_RULES = REPO_ROOT / RULES_REL
 
 # U5：adapter 要求 m.tools 凍結測試碼。凍結清單於紅燈前「未定稿」（design-5b2 U5、s3 2026-12-11 第 2 項），
 # 這裡凍結一個超集：實作只要求其中子集即可通過；若要求超集以外的項目，須同步更新本清單。
@@ -126,18 +140,23 @@ def blackbox_manifest(
     case_ids: Sequence[str] | None = None,
     **overrides: Any,
 ) -> tuple[Path, Any]:
-    """建立假 repo 與 L1.5 Linux manifest；``m.tools`` 額外凍結測試碼超集（U5）。
+    """建立假 repo 與 L1.5 Linux manifest；``m.tools`` 額外凍結測試碼超集（U5）與規則檔單檔項目（N3）。
 
     ``case_ids=None`` 保留 T1 鎖的完整 Linux L1.5 出口集合（bridge 28 案＋contract-blackbox 57 案）。
+    規則檔先放入 repo 規則檔的位元組複本再計算 SHA（不可列入 ``BLACKBOX_TOOL_FILES``：那份清單會被寫成單行替身）。
     """
     repo = Path(repo)
     fakes.write_fake_repo(repo, layer="l1.5")
     _write_blackbox_stubs(repo)
+    rules = repo / RULES_REL
+    rules.parent.mkdir(parents=True, exist_ok=True)
+    rules.write_bytes(REPO_RULES.read_bytes())
     tools: list[dict[str, str]] = [
         {"path": rel, "tree_sha256": fakes.tree_sha256(repo / rel)}
         for rel in ("tools/stage3", "tools/uart_stdio_bridge", "func-test", *BLACKBOX_TOOL_TREES)
     ]
     tools.extend({"path": rel, "sha256": fakes.sha256_file(repo / rel)} for rel in BLACKBOX_TOOL_FILES)
+    tools.append({"path": RULES_REL, "sha256": fakes.sha256_file(rules)})
     values: dict[str, Any] = {"tools": tools}
     values.update(overrides)
     return fs.l15_manifest(repo, case_ids=case_ids, **values)
@@ -481,11 +500,28 @@ def read_envelope(report_dir: Path, case_id: str) -> dict[str, Any]:
     return fakes_ab_diff.read_json(run_dir(report_dir, case_id) / "runner-observation.json")
 
 
+def case_scope(rules_path: Path = REPO_RULES) -> dict[str, Any]:
+    """規則檔的 ``l15_case_scope`` 節（``yaml.safe_load`` 讀出的值）。"""
+    scope = yaml.safe_load(Path(rules_path).read_bytes()).get("l15_case_scope")
+    if not isinstance(scope, dict):
+        raise ValueError(f"規則檔沒有 l15_case_scope：{rules_path}")
+    return scope
+
+
+def not_applicable_record(case_id: str, list_name: str, rules_path: Path = REPO_RULES) -> dict[str, Any]:
+    """design-newwork §4.2 NA-1 的 NA 紀錄期望值；清單 SHA 依 NA-2 只算 ``rules_path`` 的 ``l15_case_scope`` 節。"""
+    return fakes_ab_diff.not_applicable_record(
+        case_id, list_name=list_name, scope_sha256=fakes_ab_diff.l15_case_scope_sha256(case_scope(rules_path)),
+    )
+
+
 __all__ = [
+    "A_SIDE_BB",
     "BASETEMP_TOKEN",
     "BLACKBOX_SUITE",
     "BLACKBOX_TOOL_FILES",
     "BLACKBOX_TOOL_TREES",
+    "BOTH_SIDES_BB",
     "BlackboxBehavior",
     "BlackboxFake",
     "BlackboxRunner",
@@ -499,17 +535,22 @@ __all__ = [
     "PASS_STDOUT",
     "PLAIN_BB",
     "REPORT_ENV",
+    "REPO_RULES",
+    "RULES_REL",
     "RUNNER_DIR",
     "SECOND_BB",
     "THIRD_BB",
+    "VERDICT_ONLY_BB",
     "WINDOWS_EXIT",
     "basetemp_of",
     "blackbox_case_ids",
     "blackbox_manifest",
+    "case_scope",
     "combined_runner",
     "fill_basetemp_stdout",
     "flag_value",
     "lock_case_ids",
+    "not_applicable_record",
     "pytest_nodeids",
     "read_envelope",
     "run_dir",
