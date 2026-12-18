@@ -179,6 +179,11 @@ def combine(
     notes = _unique([*_diagnostic_notes(diff, a_status, b_status), *shape_errors])
     if a_status == INFRA_ERROR or b_status == INFRA_ERROR:
         notes = _unique([*notes, "suite reported INFRA_ERROR"])
+    if layer == "l1.5" and isinstance(diff, Mapping) and "mode" in diff and diff.get("mode") != "ab":
+        # design-newwork §4.2 NA-13：B 對 B（mode="bb"）的 diff 只供量測，一律不得成為驗收判定。
+        # 判定表本身不改；不明的 mode 同樣不可當成正式驗收的 diff。
+        note = "bb-mode diff is measurement only" if diff.get("mode") == "bb" else "L1.5 diff mode 不明"
+        return INFRA_ERROR, _COMPARATOR, _unique([*notes, note])
     difference_notes: list[str] = []
     difference_errors: list[str] = []
     if layer == "l1.5" and isinstance(diff, Mapping):

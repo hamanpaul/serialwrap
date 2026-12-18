@@ -6,8 +6,12 @@ runner、daemon、P2 bridge 或測試模組。
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import re
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -88,7 +92,67 @@ _ALLOWED_RULE_KEYS = frozenset({
     "volatile_keys",
     "instance_root_placeholder",
     "b11_foreign_holders_self_snapshot",
+    # Stage 3 N1b-1a（design-newwork §3.3 R-M7）：
+    "argv_value_options",
+    "value_transforms",
+    "identity_values",
+    "l15_case_scope",
 })
+
+# ---------------------------------------------------------------------------
+# Stage 3 N1b-1a：規則套用（design-newwork §3.3 R-M1～R-M8 (a)、§3.2 F-14）
+# ---------------------------------------------------------------------------
+# R-M1／R-M2：mappings 的 kind 與 apply_to（封閉列舉）。
+_MAPPING_KINDS = frozenset({"key", "key_suffix"})
+_MAPPING_APPLY_TO = frozenset({
+    "non_null_string", "non_null_int", "non_null_number", "int_list_elements", "loopback_endpoint",
+})
+_MAPPING_REQUIRED_KEYS = frozenset({"field", "kind", "apply_to", "placeholder", "reason"})
+_MAPPING_OPTIONAL_KEYS = frozenset({"consistent"})
+# consistent 的占位符以 ``:n>`` 結尾，``n`` 換成同一 run 內依首次出現順序的編號（R-M3）。
+_CONSISTENT_SUFFIX = ":n>"
+_LOOPBACK_ENDPOINT_RE = re.compile(r"127\.0\.0\.1:([0-9]{1,5})")
+# R-M5：具名轉換（封閉列舉；yaml 只能選名稱，不能寫 regex，§6.5）。
+_VALUE_TRANSFORMS = frozenset({"embedded_decimal", "log_filename_timestamp", "wal_ready_nonce", "human_source_client"})
+_EMBEDDED_DECIMAL_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_LOG_FILENAME_TS_RE = re.compile(r"_[0-9]{6}-[0-9]{6}\.log\Z")
+_READY_NONCE_RE = re.compile(rb"__READY__[0-9a-f]+")
+_HUMAN_SOURCE_CLIENT_RE = re.compile(r"human:([0-9a-f]{12})")
+_HUMAN_CLIENT_TEMPLATE = "<HUMAN_CLIENT:n>"
+_IDENTITY_SOURCE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+# F-14：WAL 記錄欄位（contracts/wal_record.schema.json 的 properties）上只允許既有已核准的三條映射，
+# 以及只綁 payload_b64 的 wal_ready_nonce、只綁 source 的 human_source_client。比較器不在執行期讀 schema
+# （12-12 裁決第 1 項：不新增 schema 執行期依賴），所以這裡逐字列出 13 個鍵。
+_WAL_RECORD_FIELDS = frozenset({
+    "cmd_id", "com", "crc32", "dir", "len", "loss_flag", "meta", "mono_ts_ns", "payload_b64",
+    "rotation_failed", "seq", "source", "wall_ts",
+})
+_APPROVED_WAL_MAPPINGS: dict[str, tuple[str, str, str, bool]] = {
+    # field: (kind, apply_to, placeholder, consistent)；approved_revision 4 已核准的內容。
+    "wall_ts": ("key", "non_null_string", "<WALL_TS>", False),
+    "mono_ts_ns": ("key", "non_null_int", "<MONO_TS_NS>", False),
+    "cmd_id": ("key", "non_null_string", "<CMD_ID:n>", True),
+}
+_TRANSFORM_BOUND_FIELD = {"wal_ready_nonce": "payload_b64", "human_source_client": "source"}
+# R-M8 (a)、U-27：只作用於 ``log tail-raw`` 回應的 ``records``。
+_TAIL_RAW_COMMAND = ("log", "tail-raw")
+_CRC32_RE = re.compile(r"[0-9a-f]{8}")
+# T-1～T-4（design-newwork §3.5、§7.2 第 3 點）：原始觀測列的形狀。
+_RAW_ROW_KEYS = frozenset({"argv", "call_index", "rc", "stdout"})
+_TIMEOUT_ROW_KEYS = _RAW_ROW_KEYS | {"timeout"}
+_ERROR_LABEL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# §3.4、§4.1：l15_case_scope 的形狀；verdict_only_observed（§3.4.1）延到 N1b-2，本版不接受（fail closed）。
+_CASE_SCOPE_KEYS = frozenset({"decision_ref", "verdict_only", "not_applicable"})
+_NOT_APPLICABLE_LISTS = ("a_side", "both_sides")
+# NA-1：NOT_APPLICABLE 紀錄恰為這些鍵，只出現在 contract-blackbox 的第 1 個 run。
+_NOT_APPLICABLE_VERDICT = "NOT_APPLICABLE"
+_RUNNER_OBSERVATION = "runner-observation.json"
+_RUNNER_OBSERVATION_SCHEMA = "stage3-runner-observation.v1"
+_NOT_APPLICABLE_RECORD_KEYS = frozenset({
+    "schema_version", "case_id", "runner", "run_index", "verdict", "not_applicable",
+})
+_NOT_APPLICABLE_RUNNER = "contract-blackbox"
+_DIFF_MODES = frozenset({"ab", "bb"})
 
 # B11 依 `rulings/s3.md` 2026-11-28 擁有者追認；以下期望值只驗證契約未偏離追認內容。
 # 比對時一律讀取契約內的值，不以這份期望值作為預設值。
@@ -145,6 +209,12 @@ class _Call:
     response_valid: bool = False
     source_ref: str = ""
     source_verified: bool = False
+    # T-1：合法逾時列記為 rc=None、timed_out=True。
+    timed_out: bool = False
+    # R-M8 (a)：log tail-raw 回應中完整性驗證不通過的記錄索引（該筆不做任何轉換，差異不得核實）。
+    tainted_records: set[int] = field(default_factory=set)
+    # U-27：log tail-raw 回應中 mono_ts_ns 不是 ≥ 0 整數（或為 bool）的記錄索引。
+    mono_format_bad: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -185,6 +255,15 @@ class _Run:
     invariant_failures: list[dict[str, Any]] = field(default_factory=list)
     unverified_invariant_failures: list[dict[str, Any]] = field(default_factory=list)
     case_map: dict[str, str] | None = None
+    # N1b-1a NA-1：runner-observation.json 的 verdict 為 NOT_APPLICABLE 時保存原文件與 run 目錄項目名；
+    # 這種 run 不走一般載入，是否合法由 diff_l15 依 l15_case_scope 判定（NA-1～NA-8）。
+    na_record: dict[str, Any] | None = None
+    na_entries: tuple[str, ...] = ()
+    # N1b-1a V-1／V-2：本 run 所屬案是否為本次適用的 verdict-only 案，以及是否帶任何 CLI 觀測。
+    verdict_only: bool = False
+    observations_present: bool = False
+    # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）。
+    release_manifest: dict[str, Any] | None = None
 
     @property
     def run_index(self) -> str:
@@ -357,6 +436,10 @@ def _read_ndjson(path: Path, run: _Run, relative: str) -> list[tuple[int, dict[s
         run.invalid_ndjson_sources.add(relative)
         return []
     rows: list[tuple[int, dict[str, Any]]] = []
+    if not raw:
+        # 0 位元組的 NDJSON 是零列（與 `_ndjson_line_count(b"") == 0` 一致），
+        # 不是一列空白；是否允許零列由呼叫端依案件清單判定（V-1／V-3）。
+        return rows
     raw_lines = raw.split(b"\n")
     for line_number, raw_line in enumerate(raw_lines, start=1):
         if not raw_line.strip():
@@ -462,6 +545,7 @@ def _parse_bridge_calls(run: _Run) -> None:
         ))
     if not rows:
         _add_problem(run.problems, "missing required observation: cli.ndjson")
+    run.observations_present = line_count > 0
     run.cli_collection_verified = complete and all(call.source_verified for call in run.calls)
     run.instance_roots = _instance_roots(run)
 
@@ -808,7 +892,37 @@ def _validate_cli_source_line(
         _add_problem(run.problems, f"source observation index mismatch: {relative}#L{line_number}")
 
 
-def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any]) -> None:
+def _raw_row_kind(row: Mapping[str, Any] | None) -> str:
+    """原始觀測列的種類（design-newwork §3.5、§7.2 第 3 點）。
+
+    - ``error``：帶 ``error`` 鍵（harness 沒能啟動 CLI，T-3）；
+    - ``timeout``：恰為 ``{argv, call_index, rc:null, stdout:null, timeout:true}``（T-1）；
+    - ``timeout_malformed``：帶 ``timeout`` 但不符 T-1 形狀（T-4）；
+    - ``normal``：其他（照既有規則檢查）。
+    """
+    if row is None:
+        return "normal"
+    if "error" in row:
+        return "error"
+    if "timeout" in row:
+        legal = (
+            set(row) == _TIMEOUT_ROW_KEYS
+            and row.get("timeout") is True
+            and row.get("rc") is None
+            and row.get("stdout") is None
+        )
+        return "timeout" if legal else "timeout_malformed"
+    return "normal"
+
+
+def _error_label(value: Any) -> str:
+    """T-3 的 ``<type>``：只收例外型別名稱樣式的字串（§7.2 只記型別名），其他值不帶進報告。"""
+    if isinstance(value, str) and _ERROR_LABEL_RE.fullmatch(value):
+        return value
+    return "<withheld>"
+
+
+def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any], *, verdict_only: bool = False) -> None:
     observations = envelope.get("cli_observations")
     raw_relative = "source/cli-observations.ndjson"
     raw_path = run.path / raw_relative
@@ -819,10 +933,21 @@ def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any]) -> None:
     except OSError:
         raw_bytes = b""
     raw_line_count = _ndjson_line_count(raw_bytes)
+    observations_valid = isinstance(observations, list)
     if not isinstance(observations, list):
         _add_problem(run.problems, "missing required observation: cli_observations")
         observations = []
-    if not observations:
+    # V-1／V-2：任何一筆 envelope 觀測或原始列都算「有觀測」。
+    run.verdict_only = verdict_only
+    run.observations_present = bool(observations) or bool(raw_bytes)
+    verdict_only_empty = (
+        verdict_only
+        and observations_valid
+        and not run.observations_present
+        and raw_path.is_file()
+        and raw_relative in run.verified_sources
+    )
+    if not observations and not verdict_only_empty:
         _add_problem(run.problems, "missing required observation: cli_observations[0]")
     if len(observations) != raw_line_count:
         _add_problem(run.problems, "source observation count mismatch: source/cli-observations.ndjson")
@@ -848,6 +973,16 @@ def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any]) -> None:
         )
         if not self_argv_valid:
             _add_problem(run.problems, f"missing required observation: cli_observations[{index}].argv")
+        raw_kind = _raw_row_kind(expected_raw)
+        if raw_kind == "error":
+            # T-3：錯誤列的 rc／stdout 本來就是 null，問題由原始列記 cli observation error。
+            continue
+        if raw_kind == "timeout":
+            # T-1：對應合法逾時列時，envelope 也必須帶 rc 與 stdout，且兩者都是 null。
+            for field_name, value in (("rc", self_rc), ("stdout", self_stdout)):
+                if field_name not in observation or value is not None:
+                    _add_problem(run.problems, f"missing required observation: cli_observations[{index}].{field_name}")
+            continue
         if not isinstance(self_rc, int) or isinstance(self_rc, bool):
             _add_problem(run.problems, f"missing required observation: cli_observations[{index}].rc")
         if not isinstance(self_stdout, str):
@@ -876,19 +1011,29 @@ def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any]) -> None:
         rc = row.get("rc")
         stdout = row.get("stdout")
         call_index = row.get("call_index")
+        raw_kind = _raw_row_kind(row)
+        timed_out = raw_kind == "timeout"
         argv_valid = isinstance(argv, list) and all(isinstance(token, str) for token in argv)
         argv_valid = argv_valid and bool(argv) and _has_logical_command(argv)
-        rc_valid = isinstance(rc, int) and not isinstance(rc, bool)
-        stdout_valid = isinstance(stdout, str)
+        # T-1：合法逾時列的 rc 與 stdout 為 null，仍是合法觀測。
+        rc_valid = timed_out or (isinstance(rc, int) and not isinstance(rc, bool))
+        stdout_valid = timed_out or isinstance(stdout, str)
         index_valid = call_index == line_number - 1 and not isinstance(call_index, bool)
         if not index_valid:
             _add_problem(run.problems, f"source observation index mismatch: {raw_relative}#L{line_number}")
         if not argv_valid:
             _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].argv")
-        if not rc_valid:
-            _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].rc")
-        if not stdout_valid:
-            _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].stdout")
+        if raw_kind == "error":
+            # T-3：harness 沒能啟動 CLI，不是產品行為；只記型別名（§7.2），判 INFRA。
+            _add_problem(run.problems, f"cli observation error: {_error_label(row.get('error'))}")
+        else:
+            if not rc_valid:
+                _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].rc")
+            if not stdout_valid:
+                _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].stdout")
+        if raw_kind == "timeout_malformed":
+            # T-4：不符 T-1 形狀的逾時列不是合法觀測（rc 或 stdout 非 null、帶多餘鍵、timeout 不是 true）。
+            _add_problem(run.problems, f"missing required observation: source cli_observations[{index}].timeout")
         if not isinstance(observation, Mapping):
             _add_problem(run.problems, f"missing required observation: cli_observations[{index}]")
         elif observation.get("source_ref") != source_ref:
@@ -897,18 +1042,20 @@ def _parse_runner_calls(run: _Run, envelope: Mapping[str, Any]) -> None:
             raw_relative in run.verified_sources
             and line_number not in run.invalid_ndjson_lines.get(raw_relative, set())
             and index_valid and argv_valid and rc_valid and stdout_valid
+            and raw_kind in {"normal", "timeout"}
         )
         if row_verified:
             run.verified_cli_lines.add(source_ref)
         response, response_valid = _parse_stdout(run, stdout, source_ref)
         run.calls.append(_Call(
             argv=list(argv) if argv_valid else [],
-            rc=rc if rc_valid else None,
+            rc=rc if rc_valid and not timed_out else None,
             stdout=stdout if isinstance(stdout, str) else None,
             response=response,
             response_valid=response_valid,
             source_ref=source_ref,
             source_verified=row_verified,
+            timed_out=timed_out,
         ))
     raw_indices = [row.get("call_index") for _line, row in raw_rows_list]
     run.cli_collection_verified = (
@@ -1377,7 +1524,7 @@ def _valid_cargo_provenance(provenance: Any, report: Mapping[str, Any] | None) -
     return True
 
 
-def _load_runner_run(run: _Run) -> None:
+def _load_runner_run(run: _Run, *, verdict_only: bool = False) -> None:
     _ensure_required_files(run, ("runner-observation.json", *_RUNNER_FILES[run.runner]))
     envelope = _json_object(run.path / "runner-observation.json", run, "runner-observation.json")
     _load_l1_report(run)
@@ -1435,11 +1582,12 @@ def _load_runner_run(run: _Run) -> None:
         fields_valid = _check_identity_fields(run)
         identity_matches = _release_identity(run, release, release_digest)
         run.identity_verified = fields_valid and identity_matches
+        run.release_manifest = dict(release)
     else:
         _add_problem(run.problems, "artifact identity source unverified: source/release-manifest.json")
 
     _load_runner_invariants(run, envelope)
-    _parse_runner_calls(run, envelope)
+    _parse_runner_calls(run, envelope, verdict_only=verdict_only)
     _load_runner_case_results(run, envelope)
     _runner_completion(run, envelope)
 
@@ -1471,17 +1619,101 @@ def _load_runner_run(run: _Run) -> None:
                 _add_problem(run.problems, "missing Windows transport context field: candidate_context_sha256")
 
 
-def _load_run(case_id: str, path: Path, report_root: Path) -> _Run:
+def _not_applicable_document(path: Path) -> dict[str, Any] | None:
+    """NA-1：``runner-observation.json`` 的 verdict 為 ``NOT_APPLICABLE`` 時回傳該文件，否則 ``None``。
+
+    讀不到或不是 JSON 物件時回傳 ``None``，交給一般載入路徑記既有的問題。
+    """
+    try:
+        document = json.loads(_read_bytes(path / _RUNNER_OBSERVATION).decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+        return None
+    if isinstance(document, dict) and document.get("verdict") == _NOT_APPLICABLE_VERDICT:
+        return document
+    return None
+
+
+def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool = False) -> _Run:
     runner = _runner_for_path(path)
     run = _Run(case_id=case_id, runner=runner, path=path, report_root=report_root)
     try:
         if runner == "bridge":
             _load_bridge_run(run)
         else:
-            _load_runner_run(run)
+            na_document = _not_applicable_document(path)
+            if na_document is not None:
+                # NA 紀錄不走一般載入；形狀與清單由 diff_l15 判定（NA-1～NA-8）。
+                run.na_record = na_document
+                run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
+                return run
+            _load_runner_run(run, verdict_only=verdict_only)
+        _check_tail_raw_records(run)
     except Exception as exc:
         _add_problem(run.problems, f"invalid report data: {type(exc).__name__}")
     return run
+
+
+def _record_integrity_failures(record: Any) -> list[str]:
+    """R-M8 (a)：嚴格 base64 解碼、``len`` 等於解碼後位元組數、``crc32`` 為 8 位小寫十六進位且等於其 CRC32。
+
+    base64 不通過時 ``len``／``crc32`` 無從核對，只回報 base64。依據：``sw_core/wal.py`` 與
+    ``crates/sw-core/src/wal.rs`` 的寫入規則。
+    """
+    payload = record.get("payload_b64") if isinstance(record, Mapping) else None
+    if not isinstance(payload, str):
+        return ["base64"]
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return ["base64"]
+    failures: list[str] = []
+    length = record.get("len")
+    if type(length) is not int or length != len(data):
+        failures.append("len")
+    crc = record.get("crc32")
+    if not (
+        isinstance(crc, str)
+        and _CRC32_RE.fullmatch(crc) is not None
+        and int(crc, 16) == zlib.crc32(data) & 0xFFFFFFFF
+    ):
+        failures.append("crc32")
+    return failures
+
+
+def _is_tail_raw(tokens: Sequence[str]) -> bool:
+    return tuple(tokens[:len(_TAIL_RAW_COMMAND)]) == _TAIL_RAW_COMMAND
+
+
+def _check_tail_raw_records(run: _Run) -> None:
+    """R-M8 (a) 與 U-27：``log tail-raw`` 回應的每一筆記錄，在任何映射與具名轉換之前先驗。
+
+    - (a) 不通過：該側記 ``wal record integrity: <case> call[i].records[j] <base64|len|crc32>``（判 INFRA），
+      該筆標為不可信（不做任何轉換，差異不得核實）。
+    - U-27：``mono_ts_ns`` 必須是 ≥ 0 的整數且不是 bool；違反者先記下索引，由 diff_l15 依側別判定
+      （B 側 FAIL、A 側 INFRA）。只檢查 ``mono_ts_ns``，``wall_ts``、``cmd_id`` 不在本規則內。
+    """
+    for index, call in enumerate(run.calls):
+        if not call.response_valid or not isinstance(call.response, Mapping):
+            continue
+        if not _is_tail_raw(_logical_tokens(call.argv)):
+            continue
+        records = call.response.get("records")
+        if not isinstance(records, list):
+            continue
+        for record_index, record in enumerate(records):
+            failures = _record_integrity_failures(record)
+            for failure in failures:
+                _add_problem(
+                    run.problems,
+                    f"wal record integrity: {run.case_id} call[{index}].records[{record_index}] {failure}",
+                )
+            if failures:
+                call.tainted_records.add(record_index)
+            if not isinstance(record, Mapping):
+                continue
+            mono = record.get("mono_ts_ns")
+            if type(mono) is not int or mono < 0:
+                call.mono_format_bad.append(record_index)
 
 
 def _str_list(value: Any, name: str) -> list[str]:
@@ -1521,6 +1753,235 @@ def _validate_rules(rules: Mapping[str, Any]) -> None:
     if "instance_root_placeholder" in rules and not isinstance(rules["instance_root_placeholder"], str):
         raise ValueError("instance_root_placeholder 必須為字串")
     _validate_b11_rule(rules.get(_B11_RULE_KEY))
+    _mapping_rules(rules)
+    _argv_option_rules(rules)
+    _transform_rules(rules)
+    _identity_rules(rules)
+    _case_scope(rules)
+
+
+@dataclass(frozen=True)
+class _MappingRule:
+    """R-M1／R-M2：一條具名映射。``suffix`` 為真時 ``field`` 是 ``*<後綴>``。"""
+
+    field: str
+    suffix: bool
+    apply_to: str
+    placeholder: str
+    consistent: bool
+
+    def matches(self, key: str) -> bool:
+        return key.endswith(self.field[1:]) if self.suffix else key == self.field
+
+
+@dataclass(frozen=True)
+class _ArgvOptionRule:
+    """R-M4：只作用於 ``option`` 的下一個 token 或 ``=`` 後的值。"""
+
+    option: str
+    placeholder: str
+    consistent: bool
+
+
+@dataclass(frozen=True)
+class _TransformRule:
+    """R-M5：具名轉換綁定的欄位與可選的命令前綴（``None``＝不限命令）。"""
+
+    name: str
+    field: str
+    commands: tuple[tuple[str, ...], ...] | None
+
+    def applies_to(self, command: Sequence[str]) -> bool:
+        if self.commands is None:
+            return True
+        return any(tuple(command[:len(prefix)]) == prefix for prefix in self.commands)
+
+
+@dataclass(frozen=True)
+class _IdentityRule:
+    """R-M6：值等於該側已核實 release manifest 的 ``source`` 宣告值時換成 ``<FIELD>``。"""
+
+    field: str
+    source: tuple[str, ...]
+
+    @property
+    def placeholder(self) -> str:
+        return f"<{self.field.upper()}>"
+
+
+def _rule_items(rules: Mapping[str, Any], name: str) -> list[Mapping[str, Any]]:
+    value = rules.get(name)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, Mapping) for item in value):
+        raise ValueError(f"{name} 必須為對映清單")
+    return list(value)
+
+
+def _check_rule_keys(item: Mapping[str, Any], name: str, required: frozenset[str], optional: frozenset[str]) -> None:
+    keys = set(item)
+    if not required <= keys or not keys <= required | optional:
+        raise ValueError(f"{name} 項目的欄位集合不符")
+
+
+def _check_placeholder(value: Any, consistent: Any, name: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name}.placeholder 必須為非空字串")
+    if not isinstance(consistent, bool):
+        raise ValueError(f"{name}.consistent 必須為布林值")
+    if consistent and (not value.endswith(_CONSISTENT_SUFFIX) or len(value) <= len(_CONSISTENT_SUFFIX) + 1):
+        raise ValueError(f"{name}.placeholder 在 consistent 時必須以 {_CONSISTENT_SUFFIX} 結尾")
+
+
+def _mapping_rules(rules: Mapping[str, Any]) -> tuple[_MappingRule, ...]:
+    """驗證並解析 mappings（R-M1、R-M2、F-14）。"""
+    parsed: list[_MappingRule] = []
+    for item in _rule_items(rules, "mappings"):
+        _check_rule_keys(item, "mappings", _MAPPING_REQUIRED_KEYS, _MAPPING_OPTIONAL_KEYS)
+        field_name = item.get("field")
+        kind = item.get("kind")
+        apply_to = item.get("apply_to")
+        consistent = item.get("consistent", False)
+        if kind not in _MAPPING_KINDS:
+            raise ValueError("mappings.kind 不在允許清單")
+        if apply_to not in _MAPPING_APPLY_TO:
+            raise ValueError("mappings.apply_to 不在允許清單")
+        if not isinstance(item.get("reason"), str) or not item["reason"]:
+            raise ValueError("mappings.reason 必須為非空字串")
+        _check_placeholder(item.get("placeholder"), consistent, "mappings")
+        suffix = kind == "key_suffix"
+        if not isinstance(field_name, str) or not field_name:
+            raise ValueError("mappings.field 必須為非空字串")
+        if suffix and (not field_name.startswith("*") or len(field_name) < 2 or "*" in field_name[1:]):
+            raise ValueError("mappings.field 在 key_suffix 時必須為 *<後綴>")
+        if not suffix and "*" in field_name:
+            raise ValueError("mappings.field 在 key 時不得含 *")
+        rule = _MappingRule(field_name, suffix, apply_to, item["placeholder"], consistent)
+        # F-14：WAL 記錄欄位上只允許既有已核准的三條映射（內容逐項相同）。
+        wal_hits = {key for key in _WAL_RECORD_FIELDS if rule.matches(key)}
+        if wal_hits:
+            approved = _APPROVED_WAL_MAPPINGS.get(field_name)
+            if suffix or approved is None or approved != (kind, apply_to, rule.placeholder, consistent):
+                raise ValueError("mappings 不得新增或改寫 WAL 記錄欄位上的映射（F-14）")
+        parsed.append(rule)
+    return tuple(parsed)
+
+
+def _argv_option_rules(rules: Mapping[str, Any]) -> tuple[_ArgvOptionRule, ...]:
+    """驗證並解析 argv_value_options（R-M4）。"""
+    parsed: list[_ArgvOptionRule] = []
+    seen: set[str] = set()
+    for item in _rule_items(rules, "argv_value_options"):
+        _check_rule_keys(item, "argv_value_options", frozenset({"option", "placeholder"}), frozenset({"consistent"}))
+        option = item.get("option")
+        consistent = item.get("consistent", False)
+        if (
+            not isinstance(option, str)
+            or re.fullmatch(r"--[A-Za-z0-9][A-Za-z0-9-]*", option) is None
+            or option in seen
+        ):
+            raise ValueError("argv_value_options.option 必須為不重複的長選項名稱")
+        _check_placeholder(item.get("placeholder"), consistent, "argv_value_options")
+        seen.add(option)
+        parsed.append(_ArgvOptionRule(option, item["placeholder"], consistent))
+    return tuple(parsed)
+
+
+def _transform_rules(rules: Mapping[str, Any]) -> tuple[_TransformRule, ...]:
+    """驗證並解析 value_transforms（R-M5、F-14）。"""
+    parsed: list[_TransformRule] = []
+    for item in _rule_items(rules, "value_transforms"):
+        _check_rule_keys(item, "value_transforms", frozenset({"name", "field"}), frozenset({"commands"}))
+        name = item.get("name")
+        field_name = item.get("field")
+        if name not in _VALUE_TRANSFORMS:
+            raise ValueError("value_transforms.name 不在具名轉換清單")
+        if not isinstance(field_name, str) or not field_name or "*" in field_name:
+            raise ValueError("value_transforms.field 必須為具名欄位")
+        bound = _TRANSFORM_BOUND_FIELD.get(name)
+        # F-14：wal_ready_nonce 只綁 payload_b64、human_source_client 只綁 source；其他轉換不得綁 WAL 記錄欄位。
+        if (bound is not None and field_name != bound) or (bound is None and field_name in _WAL_RECORD_FIELDS):
+            raise ValueError("value_transforms 綁定的欄位不符 F-14")
+        commands: tuple[tuple[str, ...], ...] | None = None
+        if "commands" in item:
+            raw_commands = item["commands"]
+            if (
+                not isinstance(raw_commands, list)
+                or not raw_commands
+                or not all(
+                    isinstance(command, list) and command and all(isinstance(token, str) and token for token in command)
+                    for command in raw_commands
+                )
+            ):
+                raise ValueError("value_transforms.commands 必須為非空字串清單的清單")
+            commands = tuple(tuple(command) for command in raw_commands)
+        parsed.append(_TransformRule(name, field_name, commands))
+    return tuple(parsed)
+
+
+def _identity_rules(rules: Mapping[str, Any]) -> tuple[_IdentityRule, ...]:
+    """驗證並解析 identity_values（R-M6；F-14：不得綁 WAL 記錄欄位）。"""
+    parsed: list[_IdentityRule] = []
+    seen: set[str] = set()
+    for item in _rule_items(rules, "identity_values"):
+        _check_rule_keys(item, "identity_values", frozenset({"field", "source"}), frozenset())
+        field_name = item.get("field")
+        source = item.get("source")
+        if (
+            not isinstance(field_name, str)
+            or re.fullmatch(r"[a-z][a-z0-9_]*", field_name) is None
+            or field_name in _WAL_RECORD_FIELDS
+            or field_name in seen
+        ):
+            raise ValueError("identity_values.field 必須為不重複、非 WAL 記錄欄位的具名欄位")
+        if not isinstance(source, str) or _IDENTITY_SOURCE_RE.fullmatch(source) is None:
+            raise ValueError("identity_values.source 必須為點路徑")
+        seen.add(field_name)
+        parsed.append(_IdentityRule(field_name, tuple(source.split("."))))
+    return tuple(parsed)
+
+
+def _case_scope(rules: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """驗證並解析 l15_case_scope（§3.4 V-6a、§4.1）。
+
+    回傳 ``{"verdict_only", "a_side", "both_sides"}`` 三份清單；規則檔沒有這一節時三份都是空的。
+    每份清單是不重複的字串清單，且兩兩不相交；不符時拋 ``ValueError``（呼叫端轉成 ``_harness``）。
+    """
+    if "l15_case_scope" not in rules:
+        return {"verdict_only": (), "a_side": (), "both_sides": ()}
+    scope = rules["l15_case_scope"]
+    if not isinstance(scope, Mapping) or set(scope) != _CASE_SCOPE_KEYS:
+        raise ValueError("l15_case_scope 的欄位集合不符")
+    if not isinstance(scope.get("decision_ref"), str) or not scope["decision_ref"]:
+        raise ValueError("l15_case_scope.decision_ref 必須為非空字串")
+    not_applicable = scope.get("not_applicable")
+    if not isinstance(not_applicable, Mapping) or set(not_applicable) != set(_NOT_APPLICABLE_LISTS):
+        raise ValueError("l15_case_scope.not_applicable 的欄位集合不符")
+    lists = {
+        "verdict_only": scope.get("verdict_only"),
+        "a_side": not_applicable.get("a_side"),
+        "both_sides": not_applicable.get("both_sides"),
+    }
+    parsed: dict[str, tuple[str, ...]] = {}
+    seen: set[str] = set()
+    for name, cases in lists.items():
+        if not isinstance(cases, list) or not all(isinstance(case, str) and case for case in cases):
+            raise ValueError(f"l15_case_scope 的 {name} 必須為非空字串清單")
+        if len(set(cases)) != len(cases):
+            raise ValueError(f"l15_case_scope 的 {name} 有重複案例")
+        if seen & set(cases):
+            raise ValueError("l15_case_scope 的清單兩兩不得相交")
+        seen |= set(cases)
+        parsed[name] = tuple(cases)
+    return parsed
+
+
+def _case_scope_sha256(rules: Mapping[str, Any]) -> str | None:
+    """NA-2：只算 ``l15_case_scope`` 這一節的 SHA256；規則檔沒有這一節時回傳 ``None``。"""
+    if "l15_case_scope" not in rules:
+        return None
+    encoded = json.dumps(rules["l15_case_scope"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _validate_b11_rule(rule: Any) -> None:
@@ -1552,8 +2013,8 @@ def _validate_b11_rule(rule: Any) -> None:
             raise ValueError(f"{_B11_RULE_KEY}.{field_name} 不符已追認值")
 
 
-def load_rules(rules_path: Path) -> dict[str, Any]:
-    """以 bytes 讀取並驗證 A/B 正規化契約。"""
+def _load_rules_bytes(rules_path: Path) -> tuple[dict[str, Any], bytes]:
+    """以 bytes 讀取並驗證 A/B 正規化契約，同時回傳實際讀到的位元組（§4.1 第 4 點的 ``rules_sha256``）。"""
     try:
         raw = _read_bytes(Path(rules_path))
         document = yaml.safe_load(raw.decode("utf-8"))
@@ -1562,7 +2023,12 @@ def load_rules(rules_path: Path) -> dict[str, Any]:
         _validate_rules(document)
     except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
         raise _harness(f"A/B 正規化規則無法載入：{exc}") from exc
-    return dict(document)
+    return dict(document), raw
+
+
+def load_rules(rules_path: Path) -> dict[str, Any]:
+    """以 bytes 讀取並驗證 A/B 正規化契約。"""
+    return _load_rules_bytes(rules_path)[0]
 
 
 def _canonical(value: Any) -> str:
@@ -1703,55 +2169,237 @@ class _RootPlan:
         return text
 
 
-def _normalize_tree(
-    value: Any,
-    *,
-    volatile: frozenset[str],
-    g1: bool,
-    plan: _RootPlan,
-    foreign_holders_key: str,
-) -> Any:
-    if isinstance(value, Mapping):
-        exception_message = g1 and value.get("error_code") == _EXCEPTION
-        grouped: dict[Any, list[Any]] = {}
-        for key, child in value.items():
-            if isinstance(key, str) and key in volatile:
-                continue
-            if exception_message and key == "message":
-                continue
-            new_key = key
-            preserve_holder_subtree = key == foreign_holders_key
-            if isinstance(key, str) and not preserve_holder_subtree:
-                new_key = plan.key(new_key)
-            if preserve_holder_subtree:
-                normalized_child = _copy_json(child)
+_UNMAPPED = object()
+
+
+class _Verbatim:
+    """R-M8 (a) 不通過的記錄：比較時保留原值、不做任何轉換（只登錄 consistent 計數器，讓編號與另一側對齊）。"""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+class _Numbering:
+    """R-M3：consistent 占位符依「首次出現順序」在同一 run 內編號；同一占位符樣板共用一個計數器。"""
+
+    def __init__(self) -> None:
+        self._tables: dict[str, dict[str, int]] = {}
+
+    def number(self, template: str, value: Any) -> str:
+        table = self._tables.setdefault(template, {})
+        key = _canonical(value)
+        if key not in table:
+            table[key] = len(table) + 1
+        return f"{template[:-len(_CONSISTENT_SUFFIX)]}:{table[key]}>"
+
+
+def _with_raw(text: str, original: str) -> str:
+    """保留 N1a-12 的原始葉：``original`` 是 ``_Leaf`` 時，轉換結果也帶同一個原始字串。"""
+    return _Leaf(text, original.raw) if isinstance(original, _Leaf) else text
+
+
+class _SideNormalizer:
+    """一側 run 的正規化器（design-newwork §3.3、F-3 第 2 步）。
+
+    依序處理每個呼叫的 argv 與回應，argv 與回應共用同一組 consistent 計數器（R-M3、R-M4）。回應依序套用：
+    volatile（刪除前先登錄 consistent 值）、G1、mappings（R-M1／R-M2）、identity_values（R-M6）、具名轉換（R-M5）、
+    N1a 根替換。G2 排序依配對結果另行套用（``_apply_g2``）。foreign_holders 子樹照舊原樣保留（B11）。
+    ``log tail-raw`` 回應中 R-M8 (a) 不通過的記錄不做任何轉換；``wal_ready_nonce`` 只作用於通過 R-M8 (a) 的記錄。
+    """
+
+    def __init__(
+        self,
+        rules: Mapping[str, Any],
+        *,
+        argv_plan: _RootPlan,
+        value_plan: _RootPlan,
+        release_manifest: Mapping[str, Any] | None = None,
+        track: bool = False,
+    ) -> None:
+        self._volatile = frozenset(_str_list(rules.get("volatile_keys"), "volatile_keys"))
+        self._g1 = bool(rules.get("g1_exception_message", False))
+        self._foreign_key = rules[_B11_RULE_KEY]["key"]
+        self._mappings = _mapping_rules(rules)
+        self._argv_options = _argv_option_rules(rules)
+        self._transforms = _transform_rules(rules)
+        self._argv_plan = argv_plan
+        self._value_plan = value_plan
+        self._track = track
+        self._numbering = _Numbering()
+        # R-M6：只採用該側已核實 release manifest 的非空字串宣告值。
+        self._identity: dict[str, tuple[str, str]] = {}
+        for rule in _identity_rules(rules):
+            declared = _nested(release_manifest, *rule.source) if release_manifest is not None else None
+            if isinstance(declared, str) and declared:
+                self._identity[rule.field] = (declared, rule.placeholder)
+
+    def _placeholder(self, template: str, consistent: bool, value: Any) -> str:
+        return self._numbering.number(template, value) if consistent else template
+
+    # --- argv（R-M4） --------------------------------------------------------
+
+    def argv(self, argv: Sequence[str]) -> tuple[str, ...]:
+        tokens = _logical_tokens(argv)
+        replaced: dict[int, str] = {}
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token == "--":
+                break
+            for rule in self._argv_options:
+                if token == rule.option and index + 1 < len(tokens):
+                    replaced[index + 1] = self._placeholder(rule.placeholder, rule.consistent, tokens[index + 1])
+                    index += 1
+                    break
+                if token.startswith(f"{rule.option}="):
+                    value = token[len(rule.option) + 1:]
+                    replaced[index] = f"{rule.option}={self._placeholder(rule.placeholder, rule.consistent, value)}"
+                    break
+            index += 1
+        result: list[str] = []
+        for position, token in enumerate(tokens):
+            if position in replaced:
+                result.append(_Leaf(replaced[position], token) if self._track else replaced[position])
             else:
-                normalized_child = _normalize_tree(
-                    child,
-                    volatile=volatile,
-                    g1=g1,
-                    plan=plan,
-                    foreign_holders_key=foreign_holders_key,
-                )
-            grouped.setdefault(new_key, []).append(normalized_child)
-        return {
-            key: values[0] if len(values) == 1 else sorted(values, key=_canonical)
-            for key, values in grouped.items()
-        }
-    if isinstance(value, list):
-        return [
-            _normalize_tree(
-                child,
-                volatile=volatile,
-                g1=g1,
-                plan=plan,
-                foreign_holders_key=foreign_holders_key,
-            )
-            for child in value
-        ]
-    if isinstance(value, str):
-        return plan.value(value)
-    return value
+                result.append(self._argv_plan.value(token))
+        return tuple(result)
+
+    # --- 回應 ----------------------------------------------------------------
+
+    def response(self, response: Any, command: Sequence[str], *, tainted: Iterable[int] = ()) -> Any:
+        transforms: dict[str, list[_TransformRule]] = {}
+        nonce = False
+        for rule in self._transforms:
+            if not rule.applies_to(command):
+                continue
+            if rule.name == "wal_ready_nonce":
+                nonce = True
+            else:
+                transforms.setdefault(rule.field, []).append(rule)
+        tainted_set = frozenset(tainted)
+        if _is_tail_raw(command) and isinstance(response, Mapping) and isinstance(response.get("records"), list):
+            records: list[Any] = []
+            for record_index, record in enumerate(response["records"]):
+                if record_index in tainted_set:
+                    records.append(_Verbatim(record))
+                elif nonce and isinstance(record, Mapping):
+                    records.append(_ready_nonce_record(record))
+                else:
+                    records.append(record)
+            response = {**response, "records": records}
+        return self._walk(response, transforms)
+
+    def _walk(self, value: Any, transforms: Mapping[str, list[_TransformRule]]) -> Any:
+        if isinstance(value, _Verbatim):
+            self._walk(value.value, transforms)  # 只為登錄 consistent 計數器（R-M3），結果不用
+            return _copy_json(value.value)
+        if isinstance(value, Mapping):
+            exception_message = self._g1 and value.get("error_code") == _EXCEPTION
+            grouped: dict[Any, list[Any]] = {}
+            for key, child in value.items():
+                if isinstance(key, str) and key in self._volatile:
+                    # R-M3：volatile 鍵整鍵刪除，但 consistent 映射的值要在刪除前先登錄。
+                    self._mapped(key, child)
+                    continue
+                if exception_message and key == "message":
+                    continue
+                if key == self._foreign_key:
+                    grouped.setdefault(key, []).append(_copy_json(child))
+                    continue
+                new_key = self._value_plan.key(key) if isinstance(key, str) else key
+                grouped.setdefault(new_key, []).append(self._child(key, child, transforms))
+            return {
+                key: values[0] if len(values) == 1 else sorted(values, key=_canonical)
+                for key, values in grouped.items()
+            }
+        if isinstance(value, list):
+            return [self._walk(child, transforms) for child in value]
+        if isinstance(value, str):
+            return self._value_plan.value(value)
+        return value
+
+    def _child(self, key: Any, child: Any, transforms: Mapping[str, list[_TransformRule]]) -> Any:
+        if isinstance(key, str):
+            mapped = self._mapped(key, child)
+            if mapped is not _UNMAPPED:
+                return mapped
+            identity = self._identity.get(key)
+            if identity is not None and isinstance(child, str) and child == identity[0]:
+                return identity[1]
+            rules = transforms.get(key)
+            if rules and isinstance(child, str):
+                text = self._value_plan.value(child)
+                for rule in rules:
+                    text = self._transform(rule.name, child, text)
+                return text
+        return self._walk(child, transforms)
+
+    def _transform(self, name: str, original: str, text: str) -> str:
+        if name == "embedded_decimal":
+            return _with_raw(_EMBEDDED_DECIMAL_RE.sub("<NUM>", text), text)
+        if name == "log_filename_timestamp":
+            return _with_raw(_LOG_FILENAME_TS_RE.sub("_<LOG_TS>.log", text), text)
+        if name == "human_source_client":
+            # F-14：只在原值完全符合 ^human:[0-9a-f]{12}$ 時轉換；其他值照常比較。
+            match = _HUMAN_SOURCE_CLIENT_RE.fullmatch(original)
+            if match is None:
+                return text
+            return _with_raw(f"human:{self._numbering.number(_HUMAN_CLIENT_TEMPLATE, match.group(1))}", text)
+        return text
+
+    def _mapped(self, key: str, value: Any) -> Any:
+        """R-M1／R-M2：第一條欄位相符且 apply_to 接受該值的映射；沒有時回傳 ``_UNMAPPED``（保留原值照常比較）。"""
+        for rule in self._mappings:
+            if not rule.matches(key):
+                continue
+            result = self._apply_mapping(rule, value)
+            if result is not _UNMAPPED:
+                return result
+        return _UNMAPPED
+
+    def _apply_mapping(self, rule: _MappingRule, value: Any) -> Any:
+        apply_to = rule.apply_to
+        if apply_to == "non_null_string":
+            accepted = isinstance(value, str)
+        elif apply_to == "non_null_int":
+            accepted = type(value) is int
+        elif apply_to == "non_null_number":
+            accepted = type(value) in (int, float)
+        elif apply_to == "loopback_endpoint":
+            match = _LOOPBACK_ENDPOINT_RE.fullmatch(value) if isinstance(value, str) else None
+            accepted = match is not None and int(match.group(1)) <= 65535
+        elif apply_to == "int_list_elements":
+            if not isinstance(value, list) or not all(type(item) is int for item in value):
+                return _UNMAPPED
+            return [self._placeholder(rule.placeholder, rule.consistent, item) for item in value]
+        else:  # pragma: no cover - _mapping_rules 已限定 apply_to
+            accepted = False
+        if not accepted:
+            return _UNMAPPED
+        return self._placeholder(rule.placeholder, rule.consistent, value)
+
+
+def _ready_nonce_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """R-M5 wal_ready_nonce：記錄已通過 R-M8 (a)；解碼內容的 ``__READY__<hex>`` 換成 ``__READY__<NONCE>``，
+    並把 ``crc32``、``len`` 換成占位符。內容沒有 nonce 時不轉換。"""
+    data = base64.b64decode(record["payload_b64"], validate=True)
+    replaced, count = _READY_NONCE_RE.subn(b"__READY__<NONCE>", data)
+    if not count:
+        return record
+    return {
+        **record,
+        "payload_b64": base64.b64encode(replaced).decode("ascii"),
+        "crc32": "<CRC32>",
+        "len": "<LEN>",
+    }
+
+
+def _apply_g2(normalized: Any, rules: Mapping[str, Any]) -> Any:
+    for _, json_path in _g2_entries(rules):
+        normalized = _sort_json_path(normalized, json_path.split("."))
+    return normalized
 
 
 def normalize_response(
@@ -1761,10 +2409,11 @@ def normalize_response(
     instance_root: str,
     roots: Sequence[tuple[str, str]] = (),
 ) -> Any:
-    """套用 G1、G2、volatile 欄位與實例根目錄替換規則。
+    """套用 G1、G2、volatile 欄位、具名映射（R-M1／R-M2）、不限命令的具名轉換與實例根目錄替換規則。
 
     ``instance_root`` 是推導出的單一實例根（占位符 ``<ROOT>``）；``roots`` 是產生端宣告的
     ``(label, path)``（N1a，占位符 ``<ROOT:label>``，只替換字串值、不替換物件的鍵）。
+    單一回應沒有命令與 release manifest，所以限定命令的具名轉換與 identity_values 不適用；consistent 編號只在這次呼叫內。
     """
     if not isinstance(rules, Mapping):
         raise _harness("normalize_response 的 rules 必須為對映")
@@ -1776,30 +2425,14 @@ def normalize_response(
         for item in roots
     ):
         raise _harness("normalize_response 的 roots 必須為 (label, path) 字串序列")
-    placeholder = rules.get("instance_root_placeholder", "<ROOT>")
-    return _normalize_with_plan(
-        obj, rules=rules,
-        plan=_RootPlan((instance_root,) if instance_root else (), [(item[0], item[1]) for item in roots], placeholder),
-    )
-
-
-def _normalize_with_plan(obj: Any, *, rules: Mapping[str, Any], plan: _RootPlan) -> Any:
-    """驗證規則後以指定的替換計畫正規化；``plan`` 為追蹤計畫時，字串葉帶原始字串（``_Leaf``）。"""
     try:
         _validate_rules(rules)
     except ValueError as exc:
         raise _harness(f"A/B 正規化規則無效：{exc}") from exc
-    volatile = frozenset(_str_list(rules.get("volatile_keys"), "volatile_keys"))
-    normalized = _normalize_tree(
-        obj,
-        volatile=volatile,
-        g1=bool(rules.get("g1_exception_message", False)),
-        plan=plan,
-        foreign_holders_key=rules[_B11_RULE_KEY]["key"],
-    )
-    for _, json_path in _g2_entries(rules):
-        normalized = _sort_json_path(normalized, json_path.split("."))
-    return normalized
+    placeholder = rules.get("instance_root_placeholder", "<ROOT>")
+    plan = _RootPlan((instance_root,) if instance_root else (), [(item[0], item[1]) for item in roots], placeholder)
+    normalizer = _SideNormalizer(rules, argv_plan=plan, value_plan=plan)
+    return _apply_g2(normalizer.response(obj, ()), rules)
 
 
 def _logical_argv(
@@ -2148,22 +2781,30 @@ def _collect_differences(
     found.append((path, (left, right) if isinstance(left, str) and isinstance(right, str) else None))
 
 
+# (差異路徑, 字串葉對或 None) → 是否不可核實。
+_Dependent = Callable[[str, Any], bool]
+
+
 def _field_difference_row(
-    left: Any, right: Any, path: str, related: _LeafRelated,
+    left: Any, right: Any, path: str, dependent: _Dependent,
 ) -> list[tuple[str, bool]]:
-    """一個頂層欄位的差異列 ``(路徑, 是否只與根有關)``：有獨立差異就指向第一個獨立差異，否則指向第一個差異。"""
+    """一個頂層欄位的差異列 ``(路徑, 是否不可核實)``：有獨立差異就指向第一個獨立差異，否則指向第一個差異。
+
+    ``dependent(路徑, 葉字串對)`` 判斷一處差異是否不可核實：與根有關（N1a-12），或落在 R-M8 (a)／U-27 標為
+    不可信的 WAL 記錄欄位內（N1b-1a）。
+    """
     found: list[tuple[str, tuple[str, str] | None]] = []
     _collect_differences(left, right, path, found)
     if not found:
         return []
     for difference_path, pair in found:
-        if pair is None or not related(pair[0], pair[1]):
+        if not dependent(difference_path, pair):
             return [(difference_path, False)]
     return [(found[0][0], True)]
 
 
-def _guarded_value_rows(left: Any, right: Any, path: str, related: _LeafRelated) -> list[tuple[str, bool]]:
-    """根證據不可信時的值差異：每個頂層欄位一列（同可信路徑的粒度），標記該列是否只與根有關。"""
+def _guarded_value_rows(left: Any, right: Any, path: str, dependent: _Dependent) -> list[tuple[str, bool]]:
+    """根證據不可信或有不可信 WAL 記錄時的值差異：每個頂層欄位一列（同可信路徑的粒度），標記該列是否不可核實。"""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
         rows: list[tuple[str, bool]] = []
         for key in sorted(set(left) | set(right), key=str):
@@ -2171,9 +2812,25 @@ def _guarded_value_rows(left: Any, right: Any, path: str, related: _LeafRelated)
             if key not in left or key not in right:
                 rows.append((child_path, False))
                 continue
-            rows.extend(_field_difference_row(left[key], right[key], child_path, related))
+            rows.extend(_field_difference_row(left[key], right[key], child_path, dependent))
         return rows
-    return _field_difference_row(left, right, path, related)
+    return _field_difference_row(left, right, path, dependent)
+
+
+def _under_any(path: str, prefixes: Iterable[str]) -> bool:
+    return any(path == prefix or path.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _untrusted_record_paths(call_a: _Call, call_b: _Call, index: int) -> frozenset[str]:
+    """同一呼叫中不可核實的 WAL 記錄路徑。
+
+    - R-M8 (a) 不通過（任一側）：整筆記錄 ``call[i].records.j``（位元組不可信，判 INFRA）；
+    - U-27 違反在 A 側：``call[i].records.j.mono_ts_ns``（A 側壞掉表示基準不可用，判 INFRA）。
+      B 側違反直接記產品 FAIL（``_mono_format_findings``），不在此列。
+    """
+    prefixes = {f"call[{index}].records.{record}" for record in call_a.tainted_records | call_b.tainted_records}
+    prefixes |= {f"call[{index}].records.{record}.mono_ts_ns" for record in call_a.mono_format_bad}
+    return frozenset(prefixes)
 
 
 def _settle_call_rows(rows: list[tuple[dict[str, Any], bool]], guarded: bool) -> list[dict[str, Any]]:
@@ -2404,12 +3061,27 @@ def _verdict_source_verified(run: _Run, source_ref: str | None) -> bool:
     )
 
 
+def _normalized_calls(run: _Run, normalizer: _SideNormalizer, rules: Mapping[str, Any]) -> list[tuple[tuple[str, ...], Any]]:
+    """依呼叫順序正規化一側的 argv 與回應（尚未套用 G2）；argv 先於同一呼叫的回應，讓 consistent 編號依首次出現順序。"""
+    normalized: list[tuple[tuple[str, ...], Any]] = []
+    for call in run.calls:
+        argv = normalizer.argv(call.argv)
+        response = None
+        if call.response_valid:
+            response = normalizer.response(
+                _call_response(call, rules), _logical_tokens(call.argv), tainted=call.tainted_records,
+            )
+        normalized.append((argv, response))
+    return normalized
+
+
 def _compare_run_pair(
     run_a: _Run,
     run_b: _Run,
     *,
     rules: Mapping[str, Any],
     case_changes: Mapping[str, str],
+    compare_calls: bool = True,
 ) -> list[dict[str, Any]]:
     """逐呼叫比較一對 run。
 
@@ -2417,6 +3089,9 @@ def _compare_run_pair(
     否則（N1a-12）兩側的根占位符不對稱或根證據缺失：``argv``／``value`` 的差異若與根有關（遮罩比較，見
     ``_mask_related``）就標為未核實；其餘差異維持原判。同一呼叫只要有一處獨立差異就回報一筆 verified 差異，
     全部與根有關才回報一筆未核實差異。根證據異常的一側完整性必為假，所以不會因此放行成 PASS。
+
+    N1b-1a：正規化依 F-3 第 2 步套用 mappings、volatile、具名轉換與 identity_values；落在 R-M8 (a) 不通過的記錄、
+    或 A 側 U-27 違反欄位上的值差異不得核實。``compare_calls`` 為假（verdict-only 案，V-4）時只比 verdict。
     """
     differences: list[dict[str, Any]] = []
     case_id = run_a.case_id
@@ -2428,6 +3103,8 @@ def _compare_run_pair(
             run_a.verdict_ref or run_a.ref("comparison.json"),
             run_b.verdict_ref or run_b.ref("comparison.json"),
         ))
+    if not compare_calls:
+        return differences
     placeholder = rules.get("instance_root_placeholder", "<ROOT>")
 
     def plans(run: _Run, side: _SideRoots) -> tuple[_RootPlan, _RootPlan]:
@@ -2440,8 +3117,14 @@ def _compare_run_pair(
 
     argv_plan_a, value_plan_a = plans(run_a, side_a)
     argv_plan_b, value_plan_b = plans(run_b, side_b)
-    left_logical = [tuple(argv_plan_a.value(token) for token in _logical_tokens(call.argv)) for call in run_a.calls]
-    right_logical = [tuple(argv_plan_b.value(token) for token in _logical_tokens(call.argv)) for call in run_b.calls]
+    normalized_a = _normalized_calls(run_a, _SideNormalizer(
+        rules, argv_plan=argv_plan_a, value_plan=value_plan_a, release_manifest=run_a.release_manifest, track=guarded,
+    ), rules)
+    normalized_b = _normalized_calls(run_b, _SideNormalizer(
+        rules, argv_plan=argv_plan_b, value_plan=value_plan_b, release_manifest=run_b.release_manifest, track=guarded,
+    ), rules)
+    left_logical = [argv for argv, _response in normalized_a]
+    right_logical = [argv for argv, _response in normalized_b]
     argv_related = _leaf_related(side_a, argv_plan_a, side_b, argv_plan_b)
     value_related = _leaf_related(side_a, value_plan_a, side_b, value_plan_b)
 
@@ -2470,7 +3153,8 @@ def _compare_run_pair(
                 ),
                 argv_root_related,
             ))
-        if call_a.rc != call_b.rc:
+        # T-2：逾時列記為 rc=None、timed_out=True；只有一側逾時時是已核實的 rc 差異。
+        if (call_a.rc, call_a.timed_out) != (call_b.rc, call_b.timed_out):
             rows.append((
                 _difference(
                     run_a, run_b, case_id, f"call[{index}].rc", "rc", case_changes,
@@ -2482,29 +3166,135 @@ def _compare_run_pair(
             call_rules = _rules_for_calls(
                 rules, left_logical[index], right_logical[index], root_related=argv_root_related,
             )
-            left = _normalize_with_plan(_call_response(call_a, rules), rules=call_rules, plan=value_plan_a)
-            right = _normalize_with_plan(_call_response(call_b, rules), rules=call_rules, plan=value_plan_b)
-            if guarded:
-                value_rows = _guarded_value_rows(left, right, f"call[{index}]", value_related)
+            left = _apply_g2(normalized_a[index][1], call_rules)
+            right = _apply_g2(normalized_b[index][1], call_rules)
+            untrusted_paths = _untrusted_record_paths(call_a, call_b, index)
+
+            def dependent(path: str, pair: Any, untrusted_paths: frozenset[str] = untrusted_paths) -> bool:
+                if _under_any(path, untrusted_paths):
+                    return True
+                return guarded and pair is not None and value_related(pair[0], pair[1])
+
+            if guarded or untrusted_paths:
+                value_rows = _guarded_value_rows(left, right, f"call[{index}]", dependent)
             else:
                 value_rows = [(item, False) for item in _top_level_differences(left, right, f"call[{index}]")]
-            for value_path, root_related in value_rows:
-                rows.append((
-                    _difference(
-                        run_a, run_b, case_id, value_path, "value", case_changes,
-                        call_a.source_ref, call_b.source_ref,
-                    ),
-                    root_related,
-                ))
+            for value_path, not_verifiable in value_rows:
+                row = _difference(
+                    run_a, run_b, case_id, value_path, "value", case_changes,
+                    call_a.source_ref, call_b.source_ref,
+                )
+                if not_verifiable and not guarded:
+                    # 根證據可信時逐列回報；落在不可信 WAL 記錄內的差異不得核實（R-M8 (a)、U-27 A 側）。
+                    row["verified"] = False
+                rows.append((row, not_verifiable))
         differences.extend(_settle_call_rows(rows, guarded))
     return differences
 
 
-def _load_side(report_root: Path) -> dict[str, list[_Run]]:
+def _load_side(report_root: Path, verdict_only: Iterable[str] = ()) -> dict[str, list[_Run]]:
+    verdict_only_cases = frozenset(verdict_only)
     loaded: dict[str, list[_Run]] = {}
     for case_id, paths in load_case_runs(report_root).items():
-        loaded[case_id] = [_load_run(case_id, path, report_root) for path in paths]
+        loaded[case_id] = [
+            _load_run(case_id, path, report_root, verdict_only=case_id in verdict_only_cases) for path in paths
+        ]
     return loaded
+
+
+def _executed(runs: Sequence[_Run]) -> list[_Run]:
+    """NA 紀錄以外的 run（實際執行過的結果）。"""
+    return [run for run in runs if run.na_record is None]
+
+
+def _na_record_valid(run: _Run, list_name: str, scope_sha256: str | None) -> bool:
+    """NA-1／NA-2：紀錄恰為規定的鍵與值、run 目錄只有 runner-observation.json，且清單 SHA 等於實際讀到的那一節。"""
+    document = run.na_record
+    if document is None or scope_sha256 is None:
+        return False
+    marker = document.get("not_applicable")
+    run_index = document.get("run_index")
+    return (
+        set(document) == _NOT_APPLICABLE_RECORD_KEYS
+        and document.get("schema_version") == _RUNNER_OBSERVATION_SCHEMA
+        and document.get("case_id") == run.case_id
+        and document.get("runner") == run.runner == _NOT_APPLICABLE_RUNNER
+        and type(run_index) is int and run_index == 1 and run.run_index == "1"
+        and document.get("verdict") == _NOT_APPLICABLE_VERDICT
+        and isinstance(marker, Mapping)
+        and set(marker) == {"list", "l15_case_scope_sha256"}
+        and marker.get("list") == list_name
+        and marker.get("l15_case_scope_sha256") == scope_sha256
+        and run.na_entries == (_RUNNER_OBSERVATION,)
+    )
+
+
+def _classify_not_applicable(
+    side: str,
+    runs_by_case: Mapping[str, Sequence[_Run]],
+    listed: Mapping[str, str],
+    scope_sha256: str | None,
+    problems: list[str],
+) -> dict[str, str]:
+    """NA-3～NA-8：依本次適用的清單判定一側的 NA 紀錄；回傳被接受的 ``{case: 清單名}``（NA-9）。
+
+    - 清單案在本側出現已執行結果 → ``listed not-applicable case executed``（NA-3、NA-7）；
+    - 清單案的 NA 紀錄不合法 → ``not-applicable record invalid``（NA-1、NA-2）；
+    - 非清單案出現 NA 紀錄 → ``unlisted not-applicable``（NA-4、NA-5）；
+    - 清單案在本側沒有任何 run → 既有的 ``missing required case``（NA-8，由呼叫端記錄）。
+    """
+    accepted: dict[str, str] = {}
+    for case_id, runs in sorted(runs_by_case.items()):
+        na_runs = [run for run in runs if run.na_record is not None]
+        executed = _executed(runs)
+        list_name = listed.get(case_id)
+        if list_name is None:
+            if na_runs:
+                _add_problem(problems, f"unlisted not-applicable: {side} {case_id}")
+            continue
+        if executed:
+            _add_problem(problems, f"listed not-applicable case executed: {side} {case_id}")
+        if na_runs and not all(_na_record_valid(run, list_name, scope_sha256) for run in na_runs):
+            _add_problem(problems, f"not-applicable record invalid: {case_id}")
+        elif na_runs and not executed:
+            accepted[case_id] = list_name
+    return accepted
+
+
+def _mono_format_findings(
+    side: str,
+    run: _Run,
+    required_case_ids: set[str],
+    problems: Mapping[str, list[str]],
+    product_failures: list[dict[str, str]],
+    unverified_failures: list[dict[str, Any]],
+) -> None:
+    """U-27（編排者裁定 2026-12-12 第 2 項）：一側一個已執行 run 的 log tail-raw 記錄 ``mono_ts_ns`` 格式違反。
+
+    逐側、逐 run 判定，不依賴 A/B 配對（第 1 輪審查 STAGE3-0bdcffa-1：A 側 NA、配對失敗等不配對的情境
+    也不得漏掉 B 側違反）。
+    A 側違反表示基準不可用：記 A 側完整性問題（INFRA），配對時該欄位的值差異不得核實（``_untrusted_record_paths``）。
+    B 側違反是產品輸出不合契約：來源已核實時記產品 FAIL（不經 BC 吸收）；來源未核實時記未核實 FAIL 與完整性問題。
+    """
+    for index, call in enumerate(run.calls):
+        for record_index in call.mono_format_bad:
+            reason = f"wal record format: {run.case_id} call[{index}].records[{record_index}] mono_ts_ns"
+            if side == "a":
+                _add_problem(problems["a"], reason)
+                continue
+            row = {"side": "b", "case": run.case_id, "source_ref": call.source_ref, "reason": reason}
+            verified = (
+                run.identity_verified
+                and run.case_identity_verified
+                and call.source_verified
+                and run.case_id in required_case_ids
+            )
+            if verified:
+                if row not in product_failures:
+                    product_failures.append(row)
+                continue
+            _add_problem(problems["b"], f"unverified failure source: {call.source_ref}")
+            unverified_failures.append({**row, "problems": list(dict.fromkeys([*run.problems, reason]))})
 
 
 def diff_l15(
@@ -2515,12 +3305,22 @@ def diff_l15(
     case_changes: Mapping[str, str],
     required_case_ids: set[str],
     rules_path: Path,
+    mode: str = "ab",
 ) -> dict[str, Any]:
-    """比較 A/B 報告；完整性、產品 FAIL 與安全 FAIL 同時收集。"""
+    """比較 A/B 報告；完整性、產品 FAIL 與安全 FAIL 同時收集。
+
+    ``mode``（design-newwork §4.2 NA-13）：``"ab"`` 為正式驗收（T6 不傳此參數）；``"bb"`` 只供 G1 的 B 對 B 量測，
+    ``a_side`` 清單不適用、``registered`` 必須為空，輸出交給 ``combine`` 一律判 INFRA_ERROR。
+    """
+    if not isinstance(mode, str) or mode not in _DIFF_MODES:
+        raise _harness("mode 必須是 ab 或 bb")
     if not isinstance(registered, Mapping) or not all(isinstance(key, str) and isinstance(value, str) for key, value in registered.items()):
         raise _harness("registered 必須為字串對映")
     if not isinstance(case_changes, Mapping) or not all(isinstance(key, str) and isinstance(value, str) for key, value in case_changes.items()):
         raise _harness("case_changes 必須為字串對映")
+    if mode == "bb" and registered:
+        # NA-13：BC 描述的是 A→B 的行為變更，B 對 B 量測不得套用。
+        raise _harness("bb 模式不得帶 registered 行為變更")
     if not isinstance(required_case_ids, set) or not all(isinstance(case, str) and case for case in required_case_ids):
         raise _harness("required_case_ids 必須為非空字串集合")
     try:
@@ -2531,11 +3331,20 @@ def diff_l15(
         raise _harness(f"A/B 報告或規則路徑無效：{exc}") from exc
     if a_root == b_root or a_root in b_root.parents or b_root in a_root.parents:
         raise _harness("A、B 報告目錄相同或互為祖先")
-    rules = load_rules(rules_file)
+    rules, rules_raw = _load_rules_bytes(rules_file)
+    # V-6b：本次適用的清單案＝清單 ∩ required_case_ids；其餘清單案一律忽略、不報錯。
+    scope = _case_scope(rules)
+    scope_sha256 = _case_scope_sha256(rules)
+    verdict_only_cases = frozenset(scope["verdict_only"]) & required_case_ids
+    listed_na: dict[str, dict[str, str]] = {"a": {}, "b": {}}
+    if mode == "ab":
+        listed_na["a"].update((case, "a_side") for case in scope["a_side"] if case in required_case_ids)
+    for side in ("a", "b"):
+        listed_na[side].update((case, "both_sides") for case in scope["both_sides"] if case in required_case_ids)
 
     try:
-        runs_a = _load_side(a_root)
-        runs_b = _load_side(b_root)
+        runs_a = _load_side(a_root, verdict_only_cases)
+        runs_b = _load_side(b_root, verdict_only_cases)
     except OSError as exc:
         raise _harness(f"無法讀取 A/B 報告目錄：{exc}") from exc
 
@@ -2552,14 +3361,37 @@ def diff_l15(
             if not runs_by_case.get(case_id):
                 _add_problem(problems[side], f"missing required case: {case_id}")
 
+    # NA-1～NA-9：NA 紀錄只在本次適用的清單內被接受；NA 案不配對、不進該側 cases。
+    not_applicable = {
+        side: _classify_not_applicable(side, runs_by_case, listed_na[side], scope_sha256, problems[side])
+        for side, runs_by_case in (("a", runs_a), ("b", runs_b))
+    }
+    # V-2：verdict-only 案任一側帶 CLI 觀測，表示清單已過時，必須回到擁有者改清單。
+    for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
+        for case_id in sorted(verdict_only_cases):
+            if any(run.observations_present for run in _executed(runs_by_case.get(case_id, []))):
+                _add_problem(problems[side], f"verdict-only case has cli observations: {side} {case_id}")
+
     baseline_failures, product_failures, unverified_failures, safety_violations = _collect_failures_and_safety(
         {"a": runs_a, "b": runs_b}, required_case_ids,
     )
+    # U-27：逐側、逐個已執行 run 判定 mono_ts_ns 格式，不依賴 A/B 配對；NA 清單案、配對失敗與 verdict-only 案的
+    # 已執行 run 一樣檢查（比照 _collect_failures_and_safety 對逐案 verdict 的收集）。
+    for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
+        for case_id, case_runs in sorted(runs_by_case.items()):
+            for run in _executed(case_runs):
+                _mono_format_findings(side, run, required_case_ids, problems, product_failures, unverified_failures)
     differences: list[dict[str, Any]] = []
     cli_pairing: list[dict[str, Any]] = []
     for case_id in sorted(set(runs_a) | set(runs_b)):
         a_runs = runs_a.get(case_id, [])
         b_runs = runs_b.get(case_id, [])
+        if (
+            case_id in listed_na["a"] or case_id in listed_na["b"]
+            or len(_executed(a_runs)) != len(a_runs) or len(_executed(b_runs)) != len(b_runs)
+        ):
+            # NA 清單案或帶 NA 紀錄的案不做呼叫比較（NA-3～NA-6）；B 側的絕對判定經 product_failures 進入 combine。
+            continue
         pairs = _pair_problems(a_runs, b_runs, problems, case_id)
         for run_a, run_b in pairs:
             cli_a = _nested(run_a.artifacts, "cli", "sha256")
@@ -2590,7 +3422,11 @@ def diff_l15(
                     _add_problem(problems[side], f"instance root labels differ: {case_id}")
             # 根證據不可信（任一側未知、兩側 label 不同或有不合法項目）時，只由根造成的差異（argv、value）
             # 不得核實為產品 FAIL，改由完整性問題判 INFRA；獨立差異維持原判（N1a-12）。
-            pair_differences = _compare_run_pair(run_a, run_b, rules=rules, case_changes=case_changes)
+            # verdict-only 案（V-4）只比 verdict，不比呼叫。
+            compare_calls = case_id not in verdict_only_cases
+            pair_differences = _compare_run_pair(
+                run_a, run_b, rules=rules, case_changes=case_changes, compare_calls=compare_calls,
+            )
             differences.extend(pair_differences)
 
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
@@ -2601,12 +3437,14 @@ def diff_l15(
 
     integrity = {"a": not problems["a"], "b": not problems["b"]}
     a_cases = {
-        case_id: _aggregate_verdict(case_runs)
+        case_id: _aggregate_verdict(_executed(case_runs))
         for case_id, case_runs in sorted(runs_a.items())
+        if _executed(case_runs)
     }
     b_cases = {
-        case_id: _aggregate_verdict(case_runs)
+        case_id: _aggregate_verdict(_executed(case_runs))
         for case_id, case_runs in sorted(runs_b.items())
+        if _executed(case_runs)
     }
     ok = (
         integrity["a"]
@@ -2618,12 +3456,21 @@ def diff_l15(
     return {
         "schema_version": DIFF_SCHEMA,
         "ok": bool(ok),
+        # NA-13：比較模式；T6 不傳 mode，正式驗收恆為 "ab"。
+        "mode": mode,
+        # §4.1 第 4 點：整個規則檔與 l15_case_scope 那一節（NA-2）的 SHA256，供報告核對。
+        "rules_sha256": hashlib.sha256(rules_raw).hexdigest(),
+        "l15_case_scope_sha256": scope_sha256,
         "integrity": integrity,
         "integrity_problems": {"a": problems["a"], "b": problems["b"]},
         "safety_violations": safety_violations,
         "differences": differences,
         "a_cases": a_cases,
         "b_cases": b_cases,
+        # V-5：本次適用的 verdict-only 案（清單 ∩ required_case_ids），依 case_id 排序。
+        "verdict_only_cases": sorted(verdict_only_cases),
+        # NA-9：被接受的 NA 紀錄（{side: {case: 清單名}}）。
+        "not_applicable": {side: dict(sorted(not_applicable[side].items())) for side in ("a", "b")},
         "baseline_failures": baseline_failures,
         "unverified_failures": unverified_failures,
         "product_failures": product_failures,
@@ -2638,7 +3485,7 @@ def diff_l15(
             }
             for side, runs_by_case in (("a", runs_a), ("b", runs_b))
             for case_id, case_runs in sorted(runs_by_case.items())
-            for run in case_runs
+            for run in _executed(case_runs)
         ],
         "cli_pairing": cli_pairing,
         "case_maps": [

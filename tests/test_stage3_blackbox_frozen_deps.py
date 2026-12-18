@@ -607,6 +607,11 @@ def _declared(m: Any) -> set[str]:
     return {item.path for item in m.tools}
 
 
+# Stage 3 N3：替身 manifest 另以單檔項目凍結規則檔（design-newwork §4.1 第 3 點）；它不是測試碼、不屬 U5 必要集合，
+# 但同在 ``m.tools``，所以「宣告集合恰為…」的前提要一併列入。
+_RULES_FROZEN = (fb.RULES_REL,)
+
+
 def test_pre_fix_required_set_only_reports_exact_missing_scripts(blackbox_template, tmp_path):
     """只宣告修正前的必要集合時，adapter 在 pytest 前拒絕，並依序回報全部新增的子行程腳本。"""
     repo = tmp_path / "repo"
@@ -614,7 +619,7 @@ def test_pre_fix_required_set_only_reports_exact_missing_scripts(blackbox_templa
     for rel in _SUBPROCESS_SCRIPTS:
         _write(repo, rel, _script_body(rel, 1))
     result, runner, m = _run_with_tools(repo, tmp_path / "out", lambda path: path not in _SUBPROCESS_SCRIPTS)
-    assert _declared(m) == {*_PRE_FIX_TREES, *_PRE_FIX_FILES, "func-test"}, "反例前提：只宣告修正前的必要集合"
+    assert _declared(m) == {*_PRE_FIX_TREES, *_PRE_FIX_FILES, "func-test", *_RULES_FROZEN}, "反例前提：只宣告修正前的必要集合"
     assert _adapter()._missing_frozen_code(m) == list(_SUBPROCESS_SCRIPTS)
     assert result.status == "INFRA_ERROR", result.notes
     assert runner.pytest_calls() == [], "未凍結的子行程腳本必須在任何 pytest 啟動前拒絕"
@@ -641,7 +646,7 @@ def test_subprocess_script_exit1_drift_outside_declared_set_rejected_before_pyte
     _write(repo, script, _script_body(script, 1))  # 未宣告項：偏離後的內容即執行時內容
     result, runner, m = _run_with_tools(repo, tmp_path / "out", lambda path: path != script)
     others = set(_SUBPROCESS_SCRIPTS) - {script}
-    assert _declared(m) == {*_PRE_FIX_TREES, *_PRE_FIX_FILES, "func-test", *others}
+    assert _declared(m) == {*_PRE_FIX_TREES, *_PRE_FIX_FILES, "func-test", *_RULES_FROZEN, *others}
     assert _adapter()._missing_frozen_code(m) == [script]
     assert result.status == "INFRA_ERROR", result.notes
     assert runner.pytest_calls() == [], "未凍結的子行程腳本必須在任何 pytest 啟動前拒絕"

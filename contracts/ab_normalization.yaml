@@ -13,8 +13,11 @@
 # - P2 bridge 比較器的 APPROVED_RULES（tools/uart_stdio_bridge/.../compare/rules.py）不受本檔影響。
 # - 本檔屬測試資產（§10.4）：任何變更須非實作者獨立審閱，變更即提升 approved_revision；
 #   P9-T7B（10-stage3-canary.md Task 7B）只追加鍵，不改既有映射。
-approved_revision: 4
-reviewed_by: [codex-gpt-6.1-terra-xhigh]  # approved_revision 4 的非實作者獨立審閱（B11 第 1～2 輪，第 2 輪 0/0/0）；approved_revision 3 為 T7B 第 1～5 輪
+approved_revision: 5
+reviewed_by:
+  - codex-gpt-6.1-terra-xhigh  # approved_revision 4 的非實作者獨立審閱（B11 第 1～2 輪，第 2 輪 0/0/0）；approved_revision 3 為 T7B 第 1～5 輪
+  - codex-gpt-6-astra  # approved_revision 5（Stage 3 N1b-1a：新增 l15_case_scope）的非實作者獨立審閱（N1b-1a 與 N3 各段審查，最終輪可放行）；
+  # 實作者識別 claude-opus-5-5 記在 changelog.d/rust-p9-n1b1a-l15-normalization.md（design-newwork §6.6）。
 mappings:
   - field: wall_ts
     kind: key
@@ -96,6 +99,35 @@ volatile_keys:
   - last_ready_at
   - detached_at
 instance_root_placeholder: "<ROOT>"
+
+# Stage 3 L1.5 的具名案例清單（design-newwork §3.4、§4.1；N1b-1a）。只有擁有者裁決可以改：改動要帶 decision_ref、
+# 前進 approved_revision、經非實作者審閱，並更新 tests/test_stage3_ab_contract_scope.py 核對的內容；實作者與審查者都不得自行增刪。
+# - verdict_only：零 CLI 觀測的產品案，A/B 只比 PASS／FAIL（V-1～V-6）；
+# - not_applicable.a_side：A 側記 NOT_APPLICABLE、B 側照跑絕對判定；not_applicable.both_sides：兩側都記 NOT_APPLICABLE（NA-1～NA-13）。
+# 三份清單兩兩不相交；比較時只適用本次 required_case_ids 內的案（V-6b）。NA 紀錄綁本節的 SHA256（NA-2），本節一改舊紀錄一律失效。
+# verdict_only_observed（§3.4.1）依編排者裁定 2026-12-12 第 1 項延到 N1b-2，本版比較器不接受這個鍵。
+l15_case_scope:
+  decision_ref: "rulings/s3.md 2026-12-11「5B-2 實測後的四項擁有者裁決」第 3、4 項；2026-12-12「新工作設計放行後的三項擁有者裁決」第 2 項（a_side 加入 #54、#56）；2026-12-12「零 CLI 具名清單增列一案」"
+  verdict_only:
+    - p7-latency-noise-login-with-delay-and-noise
+    - s24-flash-baud-mirror
+    - s24-flash-holder-gone
+    - s24-flash-silent-unbridged
+    - s24-flash-sync-replay
+    - s24-xfer-abort-on-release
+    - s24-xfer-session-gates
+  not_applicable:
+    a_side:
+      - p7-invariants-login-bytes-not-interleaved-with-agent-or-human
+      - p7-invariants-release-during-login-waits-for-handle-close
+      - p7-selftest-recover-recover-force-on-ready-runs-keys-first
+      - p7-selftest-recover-recover-force-timeout-attached
+      - p7-selftest-recover-selftest-classifications
+      - sc30-quiet-mid-login-aborts
+      - sc28-console-backend-env
+      - sc31-console-stale-context-rust
+    both_sides:
+      - p7-invariants-evidence-insufficient-is-not-pass
 
 # 擁有者 2026-11-28 追認（rulings/s3.md B11）。
 b11_foreign_holders_self_snapshot:

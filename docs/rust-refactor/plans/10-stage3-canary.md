@@ -1800,6 +1800,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
       - `l1-results.v1` 記錄 commit 與 tree sha，5B 核對它與 release manifest 一致；
       - A 側記為 NOT_APPLICABLE，不算進差分；
       - 不把 P7 三案改寫為黑箱。
+    - （Stage 3 N3 加註）Linux 出口的 contract-blackbox 案比照上列 cargo 先例：`contracts/ab_normalization.yaml` 的 `l15_case_scope.not_applicable.a_side`（擁有者 2026-12-11 裁決第 3 項、2026-12-12 裁決第 2 項）在 A（baseline）側記 NOT_APPLICABLE、B 側照跑絕對判定；`both_sides`（工具自測 `p7-invariants-evidence-insufficient-is-not-pass`，2026-12-11 裁決第 4 項）兩側都記 NOT_APPLICABLE。adapter 依 manifest 角色與 `m.tools` 單檔凍結的規則檔判定，不啟動 pytest、只寫 NA 紀錄；NA 案不算進差分、不影響 suite 狀態、沒有身分列（design-newwork §4.2 NA-10～NA-12；比較器端見 T7B 的 NOT_APPLICABLE 規則）。
     - WAL 防毒／索引服務 4 案（`win-wal-av-reader-handle`、`win-wal-av-rotate`、`win-wal-av-unlink`、`win-wal-f12-progress`）：
       - 以外部程序用不同 share mode 持有或刪除 WAL 來模擬，A、B 兩側都跑；
       - F12 一案放在 serialwrap_regression，用同樣的外部 handle 模擬；
@@ -2390,7 +2391,7 @@ P2 的比較器是單次 run 的 WAL↔wire 工具（`comparison.v1`），P3 的
 **Files:**
 - Create: `tools/stage3/ab_diff.py`
 - Create: `tests/fakes_ab_diff.py`（本 Task 自帶純報告 fixture，依上述資料契約寫 manifest／comparison／CLI 觀測、bridge 檔或其他 runner envelope 及其原始來源檔；可逐案／逐側指定 verdict、安全結果、觀測與缺檔。fixture 不呼叫 adapter、ingest 或實機，T7B 的紅燈／綠燈測試不依賴 T5B）
-- Modify: `contracts/ab_normalization.yaml`（P5 06 Task 20 已建立〔具名映射、`approved_revision`、`reviewed_by`〕；本 Task 只追加下列鍵、不改既有映射，變更需獨立審閱：`g1_exception_message: true`；`g2_set_paths`：依 `spec-reconciliation.md` 標為 G2 的條目列出順序未定義的 JSON 路徑（例：`event.reload` 回傳清單）；`volatile_keys: [pid, cmd_id, wall_ts, elapsed_ms, socket, created_at, started_at, finished_at, last_rx_at, last_tx_at, last_probe_at, last_state_change_at, last_ready_at, detached_at]`；`instance_root_placeholder: "<ROOT>"`；新增前需審閱，變更即改變 `contract_revision`）
+- Modify: `contracts/ab_normalization.yaml`（P5 06 Task 20 已建立〔具名映射、`approved_revision`、`reviewed_by`〕；本 Task 只追加下列鍵、不改既有映射，變更需獨立審閱：`g1_exception_message: true`；`g2_set_paths`：依 `spec-reconciliation.md` 標為 G2 的條目列出順序未定義的 JSON 路徑（例：`event.reload` 回傳清單）；`volatile_keys: [pid, cmd_id, wall_ts, elapsed_ms, socket, created_at, started_at, finished_at, last_rx_at, last_tx_at, last_probe_at, last_state_change_at, last_ready_at, detached_at]`；`instance_root_placeholder: "<ROOT>"`；新增前需審閱，變更即改變 `contract_revision`。**N1b-1a**：追加 `l15_case_scope`（`decision_ref`、`verdict_only`、`not_applicable.{a_side,both_sides}` 三份擁有者點名的案清單，互不相交；`verdict_only_observed` 隨 N1b-2），`approved_revision` 4 → 5，`reviewed_by` 追加非實作者審查者）
 - Marker（P0 T14 檔內 `pytestmark`，非 YAML 登錄）：（`test_stage3_ab_diff.py: {class: core_portable, resources: [memory_only]}`）
 - Test: `tests/test_stage3_ab_diff.py`
 
@@ -2404,17 +2405,25 @@ def normalize_response(obj: Any, *, rules: Mapping[str, Any], instance_root: str
     # G1：error_code=="EXCEPTION" 時刪 message；G2：g2_set_paths 的清單排序；volatile_keys 刪除；字串中的 instance_root 換成 placeholder
     # N1a：roots 為產生端宣告的 (label, path)，字串值中的宣告根換成 `<ROOT:label>`（只在路徑段邊界、由長到短；物件的鍵不換；
     #      與推導的 instance_root 同一路徑時以宣告根為準）；instance_root 參數與 `<ROOT>` 占位符維持不變，bridge 行為不變
+    # N1b-1a：另套用 `mappings`（R-M1～R-M3）、`identity_values`、`value_transforms`（具名轉換）；
+    #         單獨呼叫時不知道命令，只套用不帶 `commands` 限定的轉換
 def diff_l15(a_dir: Path, b_dir: Path, *, registered: Mapping[str, str], case_changes: Mapping[str, str],
-             required_case_ids: set[str], rules_path: Path) -> dict
+             required_case_ids: set[str], rules_path: Path, mode: str = "ab") -> dict
     # {"schema_version":DIFF_SCHEMA,"ok":bool,"integrity":{"a":bool,"b":bool},"integrity_problems":{"a":[…],"b":[…]},
     #  "safety_violations":[str],"differences":[{"case","path","kind","registered_change"}],
-    #  "a_cases":{case: verdict},"b_cases":{case: verdict},"product_failures":[…]}
+    #  "a_cases":{case: verdict},"b_cases":{case: verdict},"product_failures":[…],
+    #  N1b-1a 追加："mode","rules_sha256","l15_case_scope_sha256","verdict_only_cases":[…],"not_applicable":{"a":{case: list},"b":{case: list}}}
 ```
 
 規則：
 - **完整性**（每側獨立）：每個 `required_case_ids` 恰出現（至少一個 run_index，取全部 repeat）。bridge run 要求 `comparison.json.verdict != "INSUFFICIENT_EVIDENCE"`、`bridge-manifest.json.closed_cleanly is True`、`manifest.json` 存在；其他 runner 按本 Task 的 envelope 契約逐案核對完成狀態、artifact 身分、結果／安全判定、可比較觀測與原始來源檔，不偽造 bridge 檔或省略必要觀測。任一不符 → 該側 `integrity=false` 並列入 `integrity_problems`。
 - **來源承接**：其他 runner 的 loader 以讀取視圖把其原始 verdict／安全結果／CLI 觀測對應到下列比較規則，保留來源路徑與 hash，不改寫原報告，也不因檔名不同而漏掉產品／安全 FAIL；資料欄位映射不增加可忽略差異或縮減 required。
 - **實例根（N1a）**：`contract-blackbox` 與 `windows-native` 的每個 run 必須有 `source/instance-roots.json`（`stage3-instance-roots.v1`，列入 `source_files` 並核對 SHA；缺少 → `missing source file: source/instance-roots.json`；`rust-l1` 不受約束）。`label` 須符合 `^[a-z][a-z0-9_-]{0,31}$`，同一 run 內 label 與 path 皆不得重複；path 須為絕對、已正規化、不含 `..`、不以分隔符結尾，且不是 `/`、`/tmp`、`/var/tmp`、`/dev/shm`、`/home`、`/root`、`/run`、`/var`、只有 1 個路徑段的根，也不是該側報告目錄的祖先或等於它；違反 → `instance root invalid: <label>`。同一案兩側 label 集合不同 → 兩側都記 `instance root labels differ: <case>`。以上皆為完整性問題（判 INFRA，不判產品 FAIL）。實例根證據不可信（任一側 roots 文件缺少、雜湊不符或 schema 不合法，或有不合法項目、單側才有的 label、重複的 label／path）時，依編排者裁決 N1a-12 只用 roots 文件列出的字面值判斷，不猜路徑形狀：兩側都已知、各恰好有一個合法且 path 不重複的 label 屬於可信集合 T，T 內的根照常替換成 `<ROOT:label>`，其餘絕對路徑字面值（含被拒收的寬根、單側才有的 label）為不可信；`argv`、`value` 的差異以遮罩比較判斷是否與根有關（不可信字面值先去掉結尾的 `/` 與 `\`；已知側命中不可信字面值即截斷並捨棄尾段；未知側截在第一個絕對路徑的起點，也就是符合左邊界的磁碟機字母 `X:\`／`X:/`，否則是第一個 `/` 或 `\`；兩側都截斷時截斷前的部分要相同，只有一側截斷時，另一側在同一前綴之後要緊接 `<ROOT`、`/`、`\` 或符合左邊界的 `X:\`／`X:/`），與根有關者標為未核實；G2 判斷 argv 是否相等時，與根有關的 argv 差異視為相等；其餘差異（例如同一呼叫的 `state`、與根無關的 `device_by_id`、結構差異、其他 kind）維持原判；同一呼叫只要有一處獨立差異就回報一筆 verified 差異，全部與根有關才回報一筆未核實差異。沒有登記到的暫存路徑照原樣比較，比較器不猜測補上。
+- **正規化規則套用（N1b-1a，R-M1～R-M7）**：順序固定為 R-M8 (a) 完整性 → 實例根替換、`mappings`、`volatile_keys`、`identity_values`、具名轉換 → 比較。`mappings` 的 `apply_to` 為封閉集合（`non_null_string`／`non_null_int`／`non_null_number`／`int_list_elements`／`loopback_endpoint`），型別不符的值原樣比較（null 對值仍是差異）；`consistent` 映射的占位符以 `:n>` 結尾，同側依首次出現的值編號，保留值之間的關聯；`argv_value_options` 列出的選項值（如 `--cmd-id`）與回應共用同一組編號。`identity_values` 只在值等於該側已核實 release manifest 的宣告值時換成 `<FIELD>`。`value_transforms` 只能選用內建的 4 個具名轉換（`embedded_decimal`、`log_filename_timestamp`、`wal_ready_nonce`、`human_source_client`），各自綁定欄位，可另加命令前綴。WAL 記錄的 13 個欄位只准既有的 `wall_ts`、`mono_ts_ns`、`cmd_id` 三條映射，`wal_ready_nonce` 只綁 `payload_b64`、`human_source_client` 只綁 `source`（F-14）；規則檔有未知鍵或違反上述限制 → `HarnessError`。
+- **WAL 記錄完整性（N1b-1a，R-M8 (a)）**：`log tail-raw` 回應的每一筆 `records` 都在 nonce 轉換之前驗證 `payload_b64`（嚴格 base64）、`len`、`crc32`；不符 → 該側完整性問題 `wal record integrity: <case> call[i].records[j] <base64|len|crc32>`（INFRA），該筆記錄原樣保留、不套轉換，它的差異不得核實。`mono_ts_ns` 在套用映射之前須為非負整數且不是 bool，逐側、逐個已執行 run 判定，不依賴 A/B 配對（A 側 NA、配對失敗的 run 也檢查）（U-27，編排者 2026-12-12 裁定第 2 項）：B 側違反記產品 FAIL `wal record format: <case> call[i].records[j] mono_ts_ns`（來源未核實時為未核實 FAIL），A 側違反記 A 側完整性問題（INFRA）。
+- **只比通過與否（N1b-1a，V-1～V-6）**：`l15_case_scope.verdict_only` 與 `required_case_ids` 的交集只比 `verdict`；該案的 `source/cli-observations.ndjson` 必須存在、0 位元組且 SHA 已核實。清單案有任何 CLI 觀測 → `verdict-only case has cli observations: <side> <case>`（完整性）；B 側 FAIL 照常是產品 FAIL，A 側 FAIL 照既有基線規則；清單外的零觀測案照舊記 `missing required observation`。
+- **逾時與錯誤列（N1b-1a，T-1～T-4）**：原始觀測列 `{"argv","call_index","rc":null,"stdout":null,"timeout":true}` 是逾時列，兩側同一呼叫皆逾時視為相同，逾時對有 rc → `kind:"rc"` 差異；逾時列形狀不合 → `missing required observation: source cli_observations[i].timeout`；帶 `error` 的列 → `cli observation error: <型別名>`（完整性，判 INFRA）。
+- **NOT_APPLICABLE（N1b-1a 比較器端，NA-1～NA-9、NA-13）**：`l15_case_scope.not_applicable` 的 `a_side` 只適用 A 側，`both_sides` 適用兩側（皆與 `required_case_ids` 取交集）。清單案在該側以 `<case>/contract-blackbox/1/runner-observation.json`（`stage3-runner-observation.v1`、`verdict:"NOT_APPLICABLE"`、`not_applicable.{list,l15_case_scope_sha256}`，SHA 綁本次規則檔的清單內容，run 目錄只含此檔）表示未執行；NA 案不配對、不產生差異，記入輸出的 `not_applicable`。非清單案出現 NA 紀錄 → `unlisted not-applicable: <side> <case>`；清單案有執行結果 → `listed not-applicable case executed: <side> <case>`；紀錄不合法或清單 SHA 不符 → `not-applicable record invalid: <case>`；清單案沒有 run → 既有的 `missing required case`。以上皆為完整性問題。`mode="bb"` 只供 B 對 B 量測：`a_side` 不適用（兩側都必須執行），`both_sides` 與 `verdict_only` 照常；`registered` 非空 → `HarnessError`（`case_changes` 的欄位範圍檢查隨 N1b-1b）；`combine` 收到 `mode` 不為 `"ab"` 的 diff 一律 INFRA_ERROR。T6 不傳 `mode`，正式驗收恆為 `"ab"`。
 - **安全**：任一側任一 run 的 `comparison.json.invariants[*].result == "FAIL"` → `safety_violations` 加 `"<A|B>:<case>:<invariant_id>"`（Python 與 Rust 同時違反仍是違反，§11.3）。
 - **差異**：同一 case 兩側 `comparison.json.verdict` 不同 → `{"kind":"verdict","path":"comparison.verdict"}`；`cli.ndjson` 中第 i 次 CLI 呼叫的 `rc` 不同 → `kind:"rc"`、stdout 解析成 JSON 後經 `normalize_response` 仍不同 → `kind:"value"`、`path` 為第一個不同的 JSON 點路徑（`call[<i>].<dotted>`）；`registered_change` 為 `case_changes.get(case)`（`behavior_changes.yaml` 的 `case_ids` 反查）。比較只用 `contracts/ab_normalization.yaml` 的規則，不得另寫寬鬆比對（arch §9.3）。
 - `ok = integrity.a and integrity.b and not safety_violations and not differences`。
@@ -2482,6 +2491,7 @@ def compare_l3(a_gate_path: Path, b_gate_path: Path) -> dict
 
 | 條件 | verdict | reason_code |
 |---|---|---|
+| `layer=="l1.5"` 且 `diff.mode` 存在且不為 `"ab"`（N1b-1a，NA-13 防呆） | INFRA_ERROR | `HARNESS_COMPARATOR_ERROR`（notes `"bb-mode diff is measurement only"`；B 對 B 量測不得當成驗收判定） |
 | `diff.safety_violations` 非空 | FAIL | None（notes 列出違規） |
 | `diff.product_failures` 非空（含逐案比較已成立的 `b_failures`／失效 sentinel／未核准差異） | FAIL | None（notes 同時列出失敗來源與全部完整性／INFRA 診斷） |
 | `a_status == "INFRA_ERROR"` 或 `b_status == "INFRA_ERROR"` | INFRA_ERROR | `HARNESS_SUITE_INFRA_ERROR` |

@@ -12,7 +12,9 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 import yaml
 
 import fakes_ab_diff as fakes
-from tools.stage3.ab_diff import DIFF_SCHEMA, diff_l15, normalize_response
+from stage3_fakes import wal_record
+from tools.stage3.ab_diff import DIFF_SCHEMA, diff_l15, load_rules, normalize_response
+from tools.stage3.reason_codes import HarnessError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2365,7 +2367,8 @@ def test_b11_contract_key_matches_owner_ratified_rule():
         "device_prefix": "/dev/",
         "value": "response_top_level_pid",
     }
-    assert rules["approved_revision"] == 4
+    # N1b-1a 加入 `l15_case_scope` 時依設計 §6.6 前進 4 → 5；B11 內容不變。
+    assert rules["approved_revision"] == 5
 
 
 @pytest.mark.parametrize("argv", [["daemon", "status"], ["health.status"]], ids=["daemon-status", "health-status"])
@@ -4159,3 +4162,1259 @@ def test_n1a12_extra_single_side_cut_does_not_treat_drive_without_left_boundary_
     result = _n12_run(tmp_path, [("basetemp", "/tmp/x-a")], None, "fileC:\\x\\log", "file/x/log")
     assert _has_problem(result, "b", f"missing source file: {_N1A_ROOTS_REL}"), result["integrity_problems"]
     _n12_check(result, [True], _N12_FAIL, ["call[0].v"])
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 N1b-1a：規則套用、只比通過與否、逾時列與 NA 比較器
+# （design-newwork §3.3～§3.6、§4.2～§4.4；編排者裁定 2026-12-12 第 1、2、5 項）
+#
+# 本段只用公開介面與設計文件明定的介面：
+# - ``diff_l15``（含 NA-13 新增的 keyword-only ``mode``）、``load_rules``、``ab_verdict.combine``；
+# - 規則檔鍵：``mappings`` 的新 ``apply_to``（R-M2）、``argv_value_options``（R-M4）、``value_transforms``（R-M5）、
+#   ``identity_values``（R-M6）、``l15_case_scope``（§3.4、§4.1）；
+# - 輸出鍵：``verdict_only_cases``（V-5）、``not_applicable``（NA-9）、``mode``（NA-13）；
+# - 字串：R-M8 (a)、U-27、V-2、T-3、NA-1～NA-8 與 NA-13 的原文。
+#
+# 判別條件（避免「現況不寫實作也會綠」）：現行比較器本來就會得到相同結果的列（null 對值本來就不同、未知鍵本來就
+# 拒收、零觀測本來就記 missing、B FAIL 本來就是產品 FAIL…），都先放一個需要新功能才會成立的正向前提，再斷言本列的期望。
+#
+# 範圍：``verdict_only_observed``（§3.4.1，VO-1～VO-6）依編排者裁定第 1 項延到 N1b-2，本段的規則檔一律不放這個鍵；
+# 欄位層級（§3.1、§3.2 的 ``CaseChanges``／``ab_fields``）屬 N1b-1b，本段只有 F-14 的 2 列；adapter 端（§4.4 的 BB 列）屬 N3。
+# 「D＋V」列只寫一支測試，放在本檔，同時斷言 diff 輸出與 ``ab_verdict.combine``（比照 N1a 的 ``_n1a_verdict``）。
+# ---------------------------------------------------------------------------
+
+# 擁有者具名清單：12-11 裁決第 3、4 項；12-12 裁決第 2 項（a_side 加入 #54、#56）；12-12「零 CLI 具名清單增列一案」。
+_N1B_VERDICT_ONLY = (
+    "p7-latency-noise-login-with-delay-and-noise",
+    "s24-flash-baud-mirror",
+    "s24-flash-holder-gone",
+    "s24-flash-silent-unbridged",
+    "s24-flash-sync-replay",
+    "s24-xfer-abort-on-release",
+    "s24-xfer-session-gates",
+)
+_N1B_A_SIDE = (
+    "p7-invariants-login-bytes-not-interleaved-with-agent-or-human",
+    "p7-invariants-release-during-login-waits-for-handle-close",
+    "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
+    "p7-selftest-recover-recover-force-timeout-attached",
+    "p7-selftest-recover-selftest-classifications",
+    "sc30-quiet-mid-login-aborts",
+    "sc28-console-backend-env",
+    "sc31-console-stale-context-rust",
+)
+_N1B_BOTH_SIDES = ("p7-invariants-evidence-insufficient-is-not-pass",)
+_N1B_DECISION_REF = (
+    "rulings/s3.md 2026-12-11「5B-2 實測後的四項擁有者裁決」；2026-12-12 裁決第 2 項（a_side 加入 #54、#56）；"
+    "2026-12-12「零 CLI 具名清單增列一案」"
+)
+_N1B_VO_CASE = "s24-flash-baud-mirror"
+_N1B_A_SIDE_CASE = _N1B_A_SIDE[0]
+_N1B_BOTH_CASE = _N1B_BOTH_SIDES[0]
+_N1B_UNLISTED_CASE = "n1b1a-unlisted-case"
+_N1B_INFRA = ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+_N1B_KEEP = object()
+_N1B_LIST = ["serialwrap", "session", "list"]
+_N1B_TAIL_RAW = ["serialwrap", "log", "tail-raw", "--selector", "COM0"]
+_N1B_NONCE_RULES = {
+    "value_transforms": [{"name": "wal_ready_nonce", "field": "payload_b64", "commands": [["log", "tail-raw"]]}],
+}
+_N1B_HUMAN_RULES = {
+    "value_transforms": [{"name": "human_source_client", "field": "source", "commands": [["log", "tail-raw"]]}],
+}
+
+
+def _n1b_scope(*, verdict_only=None, a_side=None, both_sides=None) -> dict:
+    """測試用的 ``l15_case_scope``：預設等於擁有者具名清單（不含已延到 N1b-2 的 ``verdict_only_observed``）。"""
+    return {
+        "decision_ref": _N1B_DECISION_REF,
+        "verdict_only": list(_N1B_VERDICT_ONLY if verdict_only is None else verdict_only),
+        "not_applicable": {
+            "a_side": list(_N1B_A_SIDE if a_side is None else a_side),
+            "both_sides": list(_N1B_BOTH_SIDES if both_sides is None else both_sides),
+        },
+    }
+
+
+def _n1b_rules_file(path: Path, *, scope=_N1B_KEEP, mappings=(), **keys) -> Path:
+    """以 repo 規則檔為底寫暫存規則檔。
+
+    - ``scope``：預設沿用 repo 檔現有的 ``l15_case_scope``（有就留、沒有就不加）；傳入值則替換成該值。
+    - ``mappings``：追加在既有 mappings 之後，既有映射不改（比照檔頭「只追加」）。
+    - 其他 keyword：設為頂層鍵（例如 ``value_transforms``、``argv_value_options``、``identity_values``、未知鍵）。
+    B11 段原樣保留。
+    """
+    rules = yaml.safe_load(RULES_PATH.read_bytes())
+    if scope is not _N1B_KEEP:
+        rules["l15_case_scope"] = scope
+    if mappings:
+        rules["mappings"] = [*rules["mappings"], *mappings]
+    rules.update(keys)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(yaml.safe_dump(rules, allow_unicode=True, sort_keys=False).encode("utf-8"))
+    return path
+
+
+def _n1b_scope_rules(tmp_path: Path, scope=None) -> tuple[Path, dict]:
+    scope = _n1b_scope() if scope is None else scope
+    return _n1b_rules_file(tmp_path / "scope-rules.yaml", scope=scope), scope
+
+
+def _n1b_mapping(field: str, apply_to: str, placeholder: str, *, consistent: bool = False) -> dict:
+    mapping = {
+        "field": field, "kind": "key", "apply_to": apply_to, "placeholder": placeholder,
+        "reason": "N1b-1a 紅燈測試用的映射",
+    }
+    if consistent:
+        mapping["consistent"] = True
+    return mapping
+
+
+def _n1b_diff(a_dir: Path, b_dir: Path, required: set[str], *, rules_path: Path = RULES_PATH,
+              registered=None, case_changes=None, **kwargs):
+    return diff_l15(
+        a_dir,
+        b_dir,
+        registered=registered or {},
+        case_changes=case_changes or {},
+        required_case_ids=required,
+        rules_path=rules_path,
+        **kwargs,
+    )
+
+
+def _n1b_combine(result, *, a_status: str = "PASS", b_status: str = "PASS", registered=None):
+    from tools.stage3 import ab_verdict
+
+    return ab_verdict.combine("l1.5", a_status=a_status, b_status=b_status, diff=result, registered=registered or {})
+
+
+def _n1b_run(report_dir: Path, case_id: str, side: str, *, calls, **kwargs) -> Path:
+    return fakes.write_run(report_dir, case_id, side=side, runner="contract-blackbox", calls=calls, **kwargs)
+
+
+def _n1b_pair(base: Path, case_id: str, *, a_calls, b_calls, a_kwargs=None, b_kwargs=None):
+    a_dir = base / "a"
+    b_dir = base / "b"
+    _n1b_run(a_dir, case_id, "a", calls=a_calls, **(a_kwargs or {}))
+    _n1b_run(b_dir, case_id, "b", calls=b_calls, **(b_kwargs or {}))
+    return a_dir, b_dir
+
+
+def _n1b_na(report_dir: Path, case_id: str, list_name: str, scope, **kwargs) -> Path:
+    return fakes.write_not_applicable_run(
+        report_dir, case_id, list_name=list_name, scope_sha256=fakes.l15_case_scope_sha256(scope), **kwargs,
+    )
+
+
+def _n1b_problems(result) -> list[str]:
+    return [str(item) for side in ("a", "b") for item in result["integrity_problems"][side]]
+
+
+def _n1b_text(result, notes=()) -> str:
+    """diff 輸出與 combine notes 的全文，供只規定「差異或原因字串」而未規定欄位的斷言搜尋。"""
+    return json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n" + "\n".join(str(note) for note in notes)
+
+
+def _n1b_paths(result) -> list[str]:
+    return [item["path"] for item in result["differences"]]
+
+
+def _n1b_plain() -> dict:
+    return _call(_N1B_LIST, {"ok": True, "sessions": []})
+
+
+def _n1b_tail_raw(records) -> dict:
+    records = list(records)
+    return _call(_N1B_TAIL_RAW, {"ok": True, "records": records, "returned": len(records)})
+
+
+def _n1b_nonce_payload(nonce: str, extra: str = "") -> bytes:
+    return f"__READY__{nonce}{extra}\r\n".encode("ascii")
+
+
+def _n1b_break(record: dict, damage: str) -> dict:
+    """R-M8 (a) 的三種損壞：crc32 算錯、len 多 1、payload_b64 不是合法 base64。"""
+    broken = dict(record)
+    if damage == "crc32":
+        broken["crc32"] = f"{int(record['crc32'], 16) ^ 0x1:08x}"
+    elif damage == "len":
+        broken["len"] = record["len"] + 1
+    elif damage == "base64":
+        broken["payload_b64"] = "!!not*base64!!"
+    else:
+        raise ValueError(damage)
+    return broken
+
+
+def _n1b_timeout_row(**overrides) -> dict:
+    """§7.2 第 3 點的產生端逾時列；``overrides`` 用來造 T-4 的不合法形狀。"""
+    row = {"argv": list(_N1B_LIST), "rc": None, "stdout": None, "timeout": True}
+    row.update(overrides)
+    return row
+
+
+# --- §3.6「欄位層級」中屬 N1b-1a 的 F-14 兩列 ---------------------------------
+
+
+@pytest.mark.parametrize("variant", ["transform_on_com", "new_mapping_on_source", "nonce_on_meta"])
+def test_rules_reject_normalization_on_wal_fields(tmp_path: Path, variant: str):
+    # F-14：WAL 記錄欄位（wal_record.schema.json properties 的 13 個鍵）上只允許既有映射 wall_ts／mono_ts_ns／cmd_id，
+    # 以及 wal_ready_nonce→payload_b64、human_source_client→source；其他綁定在規則載入時以 _harness 中止。
+    # 正向前提：同一種規則綁到合法欄位時必須能載入（現行比較器不認得 value_transforms，前提本身就會失敗）。
+    tail_raw = [["log", "tail-raw"]]
+    legal, illegal = {
+        "transform_on_com": (
+            {"value_transforms": [{"name": "embedded_decimal", "field": "hint"}]},
+            {"value_transforms": [{"name": "embedded_decimal", "field": "com"}]},
+        ),
+        "new_mapping_on_source": (
+            {"mappings": [_n1b_mapping("client_id", "non_null_string", "<CLIENT_ID:n>", consistent=True)]},
+            {"mappings": [_n1b_mapping("source", "non_null_string", "<SOURCE>")]},
+        ),
+        "nonce_on_meta": (
+            {"value_transforms": [{"name": "wal_ready_nonce", "field": "payload_b64", "commands": tail_raw}]},
+            {"value_transforms": [{"name": "wal_ready_nonce", "field": "meta", "commands": tail_raw}]},
+        ),
+    }[variant]
+
+    load_rules(_n1b_rules_file(tmp_path / "legal.yaml", **legal))
+    with pytest.raises(HarnessError) as excinfo:
+        load_rules(_n1b_rules_file(tmp_path / "illegal.yaml", **illegal))
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("a_source", "kept"),
+    [
+        pytest.param("human:abc", True, id="short_id"),
+        pytest.param("human:hunter2-secret", True, id="secret_text"),
+        pytest.param("human:0123456789ab", False, id="valid"),
+    ],
+)
+def test_human_source_client_only_product_format(tmp_path: Path, a_source: str, kept: bool):
+    # F-14：human_source_client 只在值完全符合 ^human:[0-9a-f]{12}$ 時轉換，其他值不轉換、照常比較。
+    # 第 0 筆兩側都是合法、不同的 12 位十六進位 id，轉換後必須相等（正向前提；現行沒有轉換，會在第 0 筆就報差異）。
+    # 第 1 筆 A 為本列的值、B 為另一個合法 id；兩側依首次出現順序編號，所以合法時第 1 筆也相等。
+    case_id = "n1b1a-human-source-format"
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", **_N1B_HUMAN_RULES)
+    a_dir, b_dir = _n1b_pair(
+        tmp_path,
+        case_id,
+        a_calls=[_n1b_tail_raw([wal_record(1, source="human:1111111111aa"), wal_record(2, source=a_source)])],
+        b_calls=[_n1b_tail_raw([wal_record(1, source="human:2222222222bb"), wal_record(2, source="human:3333333333cc")])],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b_paths(result) == (["call[0].records.1.source"] if kept else [])
+
+
+# --- §3.6「規則套用（R）」 ------------------------------------------------------
+
+
+def test_existing_mappings_applied(tmp_path: Path):
+    # R-M1：套用既有 mappings（``*_at`` 後綴、mono_ts_ns、interactive_id（consistent）、vtty），兩側值不同也沒有差異。
+    # §3.3 末尾：non_null_int 是否排除 bool 由本列釘住——true 對 false 不得被映射抹平。
+    def response(ts, mono, interactive, vtty):
+        return {"ok": True, "sessions": [{
+            "com": "COM0", "last_probe_done_at": ts, "mono_ts_ns": mono, "interactive_id": interactive, "vtty": vtty,
+        }]}
+
+    case_id = "n1b1a-existing-mappings"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "values",
+        case_id,
+        a_calls=[_call(_N1B_LIST, response("2026-12-11T10:00:00+00:00", 1_000, "ia-a1", "/dev/pts/3"))],
+        b_calls=[_call(_N1B_LIST, response("2026-12-11T10:00:07+00:00", 9_999_999, "ia-b7", "/dev/pts/9"))],
+    )
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+    bool_case = "n1b1a-existing-mappings-bool"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "bool",
+        bool_case,
+        a_calls=[_call(_N1B_LIST, {"ok": True, "mono_ts_ns": True})],
+        b_calls=[_call(_N1B_LIST, {"ok": True, "mono_ts_ns": False})],
+    )
+    result = _n1b_diff(a_dir, b_dir, {bool_case})
+    assert _n1b_paths(result) == ["call[0].mono_ts_ns"]
+
+
+def test_mappings_keep_null_vs_value(tmp_path: Path):
+    # 檔頭原則（ab_normalization.yaml 的 apply_to 說明）：值為 null 時保留原值；一邊 null、一邊有值仍是差異。
+    # 正向前提：第 0 筆兩側都是不同的非 null 值，套用映射後必須相等（現行沒有套用 mappings，前提就會失敗）。
+    # 第 1 筆 A 全為 null，B 沿用第 0 筆的值（interactive_id 是 consistent，沿用同一值才不會混入編號不同的差異）。
+    case_id = "n1b1a-null-vs-value"
+    fields = ("interactive_id", "last_probe_done_at", "mono_ts_ns", "vtty")
+    a_values = {"interactive_id": "ia-a1", "last_probe_done_at": "2026-12-11T10:00:00+00:00",
+                "mono_ts_ns": 1_000, "vtty": "/dev/pts/3"}
+    b_values = {"interactive_id": "ia-b7", "last_probe_done_at": "2026-12-11T10:00:07+00:00",
+                "mono_ts_ns": 9_999_999, "vtty": "/dev/pts/9"}
+    a_dir, b_dir = _n1b_pair(
+        tmp_path,
+        case_id,
+        a_calls=[_call(_N1B_LIST, {"ok": True, **a_values}), _call(_N1B_LIST, {"ok": True, **{f: None for f in fields}})],
+        b_calls=[_call(_N1B_LIST, {"ok": True, **b_values}), _call(_N1B_LIST, {"ok": True, **b_values})],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert sorted(_n1b_paths(result)) == [f"call[1].{field}" for field in fields]
+    assert all(item["kind"] == "value" for item in result["differences"])
+
+
+def test_non_null_number_mapping(tmp_path: Path):
+    # R-M2 non_null_number：JSON 數字（不含 bool）換成占位符；null 對數值保留差異。
+    case_id = "n1b1a-non-null-number"
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml", mappings=[_n1b_mapping("last_tx_age_s", "non_null_number", "<AGE_S>")],
+    )
+
+    def call(value):
+        return _call(_N1B_LIST, {"ok": True, "last_tx_age_s": value})
+
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id, a_calls=[call(1.5), call(None), call(True)], b_calls=[call(2.0), call(1.5), call(1.5)],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b_paths(result) == ["call[1].last_tx_age_s", "call[2].last_tx_age_s"]
+
+
+def test_consistent_mapping_preserves_relation(tmp_path: Path):
+    # R-M3：consistent 映射依「首次出現順序」在同一 run 內編號，保留「是否同一 ID」的關係（以既有的 interactive_id）。
+    # 計數器以 run 為單位，兩組分在不同案、不同報告目錄。
+    def response(ids):
+        return {"ok": True, "leases": [{"interactive_id": item} for item in ids]}
+
+    same = "n1b1a-consistent-same-relation"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "same", same,
+        a_calls=[_call(_N1B_LIST, response(["x", "x", "y"]))],
+        b_calls=[_call(_N1B_LIST, response(["p", "p", "q"]))],
+    )
+    assert _n1b_diff(a_dir, b_dir, {same})["differences"] == []
+
+    broken = "n1b1a-consistent-broken-relation"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "broken", broken,
+        a_calls=[_call(_N1B_LIST, response(["x", "x"]))],
+        b_calls=[_call(_N1B_LIST, response(["p", "q"]))],
+    )
+    assert _n1b_paths(_n1b_diff(a_dir, b_dir, {broken})) == ["call[0].leases.1.interactive_id"]
+
+
+def test_int_list_elements_mapping(tmp_path: Path):
+    # R-M2 int_list_elements：整數清單逐元素替換；清單長度照常比較。
+    case_id = "n1b1a-int-list-elements"
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", mappings=[_n1b_mapping("pids", "int_list_elements", "<PID>")])
+
+    def call(pids):
+        return _call(_N1B_LIST, {"ok": True, "pids": pids})
+
+    a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[call([11, 12]), call([11])], b_calls=[call([21, 22]), call([21, 22])])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b_paths(result) == ["call[1].pids"]
+
+
+def test_argv_cmd_id_consistent_with_response(tmp_path: Path):
+    # R-M3／R-M4（§11 U-19）：argv 的 ``--cmd-id`` 值與回應的 cmd_id 共用同一個 consistent 計數器；計數器在 cmd_id 依
+    # volatile 刪除之前先登錄回應值。引用自己剛拿到的 id 時兩側相等；B 引用了不同的 id 時產生 argv 差異。
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml",
+        argv_value_options=[{"option": "--cmd-id", "placeholder": "<CMD_ID:n>", "consistent": True}],
+    )
+
+    def calls(returned: str, referenced: str) -> list[dict]:
+        return [
+            _call(["serialwrap", "command", "submit", "--selector", "COM0", "--cmd", "uname -a"],
+                  {"ok": True, "cmd_id": returned}),
+            _call(["serialwrap", "command", "get", "--cmd-id", referenced], {"ok": True, "state": "done"}),
+        ]
+
+    same = "n1b1a-cmd-id-same"
+    a_dir, b_dir = _n1b_pair(tmp_path / "same", same, a_calls=calls("a1", "a1"), b_calls=calls("b1", "b1"))
+    assert _n1b_diff(a_dir, b_dir, {same}, rules_path=rules_path)["differences"] == []
+
+    wrong = "n1b1a-cmd-id-wrong-reference"
+    a_dir, b_dir = _n1b_pair(tmp_path / "wrong", wrong, a_calls=calls("a1", "a1"), b_calls=calls("b1", "b9"))
+    result = _n1b_diff(a_dir, b_dir, {wrong}, rules_path=rules_path)
+    assert [(item["path"], item["kind"]) for item in result["differences"]] == [("call[1].argv", "argv")]
+
+
+def test_value_transform_embedded_decimal(tmp_path: Path):
+    # R-M5 embedded_decimal：綁定欄位的字串內，十進位數字換成 <NUM>；其他文字照常比較。
+    case_id = "n1b1a-embedded-decimal"
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", value_transforms=[{"name": "embedded_decimal", "field": "hint"}])
+
+    def call(text: str):
+        return _call(_N1B_LIST, {"ok": True, "transport_health": {"hint": text}})
+
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[call("零 RX 57.1 秒"), call("零 RX 3 秒")],
+        b_calls=[call("零 RX 3 秒"), call("無 RX 3 秒")],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b_paths(result) == ["call[1].transport_health.hint"]
+
+
+def test_value_transform_log_filename_timestamp(tmp_path: Path):
+    # R-M5 log_filename_timestamp：只認 ``_YYMMDD-HHMMSS.log`` 結尾；COM 名稱與目錄照常比較。
+    case_id = "n1b1a-log-filename-timestamp"
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml", value_transforms=[{"name": "log_filename_timestamp", "field": "log_path"}],
+    )
+
+    def call(path: str):
+        return _call(_N1B_LIST, {"ok": True, "log_path": path})
+
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[call("logs/COM0_261211-101010.log"), call("logs/COM0_261211-101010.log")],
+        b_calls=[call("logs/COM0_261211-101011.log"), call("logs/COM1_261211-101010.log")],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b_paths(result) == ["call[1].log_path"]
+
+
+def test_value_transform_wal_ready_nonce(tmp_path: Path):
+    # R-M5 wal_ready_nonce：該筆先通過 R-M8 (a)，再把解碼內容的 __READY__<hex> 換成 __READY__<NONCE>，crc32／len 換成占位符。
+    # 兩側 nonce 長度不同（8 對 12 個十六進位字元），所以 len 與 crc32 都不同；兩側相等即證明兩者都已換成占位符。
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", **_N1B_NONCE_RULES)
+
+    same = "n1b1a-nonce-only"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "same", same,
+        a_calls=[_n1b_tail_raw([wal_record(1, dir="RX", payload=_n1b_nonce_payload("0f1e2d3c"))])],
+        b_calls=[_n1b_tail_raw([wal_record(1, dir="RX", payload=_n1b_nonce_payload("a1b2c3d4e5f6"))])],
+    )
+    result = _n1b_diff(a_dir, b_dir, {same}, rules_path=rules_path)
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+    other = "n1b1a-nonce-plus-text"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "other", other,
+        a_calls=[_n1b_tail_raw([wal_record(1, dir="RX", payload=_n1b_nonce_payload("0f1e2d3c"))])],
+        b_calls=[_n1b_tail_raw([wal_record(1, dir="RX", payload=_n1b_nonce_payload("a1b2c3d4e5f6", " login-noise"))])],
+    )
+    result = _n1b_diff(a_dir, b_dir, {other}, rules_path=rules_path)
+    assert result["differences"], "nonce 以外多了其他文字必須保留差異"
+    assert all(path.startswith("call[0].records") for path in _n1b_paths(result)), _n1b_paths(result)
+
+
+@pytest.mark.parametrize("damage", ["crc32", "len", "base64"])
+def test_wal_integrity_checked_before_nonce_transform(tmp_path: Path, damage: str):
+    # 審查 H2 反例（R-M8 (a)）：兩側 payload 只差 nonce，B 該筆的 crc32 算錯／len 多 1／payload_b64 不是合法 base64。
+    # R-M8 在任何映射與具名轉換之前驗；不通過時該側記完整性問題、判 INFRA，該筆不轉換（若先轉換，crc32／len 會被
+    # 占位符蓋掉，壞掉的位元組就會被當成相等而放行）。
+    case_id = "n1b1a-integrity-before-nonce"
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", **_N1B_NONCE_RULES)
+    good_b = wal_record(1, dir="RX", payload=_n1b_nonce_payload("a1b2c3d4e5f6"))
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw([wal_record(1, dir="RX", payload=_n1b_nonce_payload("0f1e2d3c"))])],
+        b_calls=[_n1b_tail_raw([_n1b_break(good_b, damage)])],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, "b", f"wal record integrity: {case_id} call[0].records[0] {damage}"), (
+        result["integrity_problems"]
+    )
+    assert result["integrity"]["b"] is False
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_wal_integrity_applies_to_every_tail_raw_record(tmp_path: Path):
+    # R-M8 (a) 對 log tail-raw 回應的每一筆記錄都驗，不只在 nonce 轉換時；這裡用 repo 規則檔（沒有任何具名轉換）。
+    case_id = "n1b1a-integrity-plain-record"
+    records = [wal_record(1, payload=b"uname -a\n"), wal_record(2, payload=b"ls\n")]
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw(records)],
+        b_calls=[_n1b_tail_raw([records[0], _n1b_break(records[1], "crc32")])],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "b", f"wal record integrity: {case_id} call[0].records[1] crc32"), (
+        result["integrity_problems"]
+    )
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_wal_integrity_a_side(tmp_path: Path):
+    # R-M8 (a) 兩側都驗：錯誤出在 A 側時記 A 側完整性問題（位元組不可信，基準不可用），判 INFRA。
+    case_id = "n1b1a-integrity-a-side"
+    record = wal_record(1, payload=b"uname -a\n")
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw([_n1b_break(record, "crc32")])],
+        b_calls=[_n1b_tail_raw([record])],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "a", f"wal record integrity: {case_id} call[0].records[0] crc32"), (
+        result["integrity_problems"]
+    )
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_value_transform_human_source_client(tmp_path: Path):
+    # R-M5 human_source_client：human:<id> 的 id 依 consistent 規則編號，兩側不同的產品 client id 視為相等。
+    # 設計表此列的輸入寫 human:c1／human:z9，那是 F-14（只轉 ^human:[0-9a-f]{12}$）之前的簡寫，z9 也不是十六進位；
+    # 照字面會與 test_human_source_client_only_product_format[short_id] 互相矛盾，這裡改用兩個不同的 12 位十六進位 id。
+    case_id = "n1b1a-human-source-client"
+    rules_path = _n1b_rules_file(tmp_path / "rules.yaml", **_N1B_HUMAN_RULES)
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw([wal_record(1, source="human:0123456789ab")])],
+        b_calls=[_n1b_tail_raw([wal_record(1, source="human:fedcba987654")])],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+
+def test_code_fingerprint_identity_value(tmp_path: Path):
+    # R-M6：code_fingerprint 等於「該側已核實 source/release-manifest.json 的 components.daemon.code_fingerprint」時換成
+    # <CODE_FINGERPRINT>；不相等時保留原值、照常產生差異。
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml",
+        identity_values=[{"field": "code_fingerprint", "source": "components.daemon.code_fingerprint"}],
+    )
+    fp_a, fp_b = "1a" * 32, "2b" * 32
+
+    def manifest(fingerprint: str) -> dict:
+        return {"release_manifest_overrides": {"components": {"daemon": {"code_fingerprint": fingerprint}}}}
+
+    def call(fingerprint: str):
+        return _call(["serialwrap", "daemon", "status"], {"ok": True, "code_fingerprint": fingerprint, "state": "READY"})
+
+    declared = "n1b1a-code-fingerprint-declared"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "declared", declared,
+        a_calls=[call(fp_a)], b_calls=[call(fp_b)], a_kwargs=manifest(fp_a), b_kwargs=manifest(fp_b),
+    )
+    result = _n1b_diff(a_dir, b_dir, {declared}, rules_path=rules_path)
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+    mismatch = "n1b1a-code-fingerprint-mismatch"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "mismatch", mismatch,
+        a_calls=[call("3c" * 32)], b_calls=[call(fp_b)], a_kwargs=manifest(fp_a), b_kwargs=manifest(fp_b),
+    )
+    result = _n1b_diff(a_dir, b_dir, {mismatch}, rules_path=rules_path)
+    assert _n1b_paths(result) == ["call[0].code_fingerprint"]
+
+
+def test_loopback_endpoint_only(tmp_path: Path):
+    # R-M2 loopback_endpoint：只替換 ``127.0.0.1:<port>`` 形狀的字串；socket 路徑不動，交給 N1a 的宣告根處理。
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml",
+        mappings=[_n1b_mapping("console_endpoint", "loopback_endpoint", "<LOOPBACK_ENDPOINT:n>", consistent=True)],
+    )
+
+    def call(value: str):
+        return _call(_N1B_LIST, {"ok": True, "console_endpoint": value})
+
+    loopback = "n1b1a-loopback-port"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "loopback", loopback, a_calls=[call("127.0.0.1:4001")], b_calls=[call("127.0.0.1:4002")],
+    )
+    result = _n1b_diff(a_dir, b_dir, {loopback}, rules_path=rules_path)
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+
+    # socket 路徑在宣告根之下：由 N1a 換成 <ROOT:basetemp>，兩側相等。
+    under_roots = "n1b1a-socket-under-roots"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "under-roots", under_roots,
+        a_calls=[call("/tmp/n1b1a-a/run/console.sock")], b_calls=[call("/tmp/n1b1a-b/run/console.sock")],
+        a_kwargs={"instance_roots": [("basetemp", "/tmp/n1b1a-a")]},
+        b_kwargs={"instance_roots": [("basetemp", "/tmp/n1b1a-b")]},
+    )
+    assert _n1b_diff(a_dir, b_dir, {under_roots}, rules_path=rules_path)["differences"] == []
+
+    # 不在任何根之下的 socket 路徑：loopback_endpoint 不得替換，差異保留。
+    outside = "n1b1a-socket-outside-roots"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "outside", outside,
+        a_calls=[call("/srv/n1b1a/a/console.sock")], b_calls=[call("/srv/n1b1a/b/console.sock")],
+    )
+    assert _n1b_paths(_n1b_diff(a_dir, b_dir, {outside}, rules_path=rules_path)) == ["call[0].console_endpoint"]
+
+
+def test_rules_unknown_key_rejected(tmp_path: Path):
+    # R-M7：_ALLOWED_RULE_KEYS 加入 argv_value_options、value_transforms、identity_values、l15_case_scope；未知鍵維持拒收。
+    # 正向前提：帶齊四個新鍵的規則檔必須能載入（現行比較器把它們都當未知鍵，前提本身就會失敗）。
+    new_keys = {
+        "argv_value_options": [{"option": "--cmd-id", "placeholder": "<CMD_ID:n>", "consistent": True}],
+        "value_transforms": [{"name": "embedded_decimal", "field": "hint"}],
+        "identity_values": [{"field": "code_fingerprint", "source": "components.daemon.code_fingerprint"}],
+    }
+    load_rules(_n1b_rules_file(tmp_path / "known.yaml", scope=_n1b_scope(), **new_keys))
+
+    with pytest.raises(HarnessError) as excinfo:
+        load_rules(_n1b_rules_file(tmp_path / "unknown.yaml", scope=_n1b_scope(), n1b1a_unlisted_key=True, **new_keys))
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+
+# --- §3.6「只比通過與否（V）與逾時（T）」 ----------------------------------------
+
+
+def test_verdict_only_zero_observations_ok(tmp_path: Path):
+    # V-1、V-5：清單案兩側 cli_observations 都是 []、觀測檔存在且 0 位元組、SHA 已核實時，不記
+    # missing required observation；該案列在 verdict_only_cases；只比 verdict，兩側 PASS 時 combine 為 PASS。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    a_dir, b_dir = _n1b_pair(tmp_path, _N1B_VO_CASE, a_calls=[], b_calls=[])
+    for report_dir in (a_dir, b_dir):
+        raw = fakes.source_path(report_dir, _N1B_VO_CASE, "contract-blackbox", 1, "source/cli-observations.ndjson")
+        assert raw.is_file() and raw.read_bytes() == b""  # 替身前提：0 位元組觀測檔
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_VO_CASE}, rules_path=rules_path)
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["differences"] == []
+    assert result["verdict_only_cases"] == [_N1B_VO_CASE]
+    assert _n1b_combine(result)[:2] == ("PASS", None)
+
+
+def test_verdict_only_b_fail_is_product_fail(tmp_path: Path):
+    # V-4：清單案 B FAIL → product_failures 有該案，combine 為 FAIL。
+    # 正向前提：該案確實走 verdict-only（列在 verdict_only_cases、沒有 missing required observation）；
+    # 否則現行比較器本來就會把已核實的 B FAIL 收成產品失敗，本列會在沒有實作時通過。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    a_dir, b_dir = _n1b_pair(tmp_path, _N1B_VO_CASE, a_calls=[], b_calls=[], b_kwargs={"verdict": "FAIL"})
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_VO_CASE}, rules_path=rules_path)
+
+    assert result["verdict_only_cases"] == [_N1B_VO_CASE]
+    assert not any("missing required observation" in item for item in _n1b_problems(result)), result["integrity_problems"]
+    assert any(row["side"] == "b" and row["case"] == _N1B_VO_CASE for row in result["product_failures"])
+    assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"
+
+
+def test_verdict_only_a_fail_is_infra(tmp_path: Path):
+    # V-4：A FAIL（結束碼 1）、B PASS → A 記 runner exit code nonzero（integrity 為假）；verdict-only 案不比呼叫，
+    # 沒有值差異能形成產品失敗，combine 走到完整性檢查，判 INFRA（現行規則，明文釘住）。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    a_dir, b_dir = _n1b_pair(tmp_path, _N1B_VO_CASE, a_calls=[], b_calls=[], a_kwargs={"verdict": "FAIL"})
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_VO_CASE}, rules_path=rules_path)
+
+    assert result["verdict_only_cases"] == [_N1B_VO_CASE]
+    assert _has_problem(result, "a", "runner exit code nonzero"), result["integrity_problems"]
+    assert not any("missing required observation" in item for item in result["integrity_problems"]["a"])
+    assert result["integrity_problems"]["b"] == []
+    verdict, reason, notes = _n1b_combine(result, a_status="FAIL")
+    assert (verdict, reason) == _N1B_INFRA
+    assert "證據不足：比較器完整性未通過" in notes
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_verdict_only_with_observation_is_integrity(tmp_path: Path, side: str):
+    # V-2：清單案任一側出現 ≥1 筆觀測，表示清單已過時，記 verdict-only case has cli observations: <side> <case>，判 INFRA。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    calls = {"a": [], "b": []}
+    calls[side] = [_n1b_plain()]
+    a_dir, b_dir = _n1b_pair(tmp_path, _N1B_VO_CASE, a_calls=calls["a"], b_calls=calls["b"])
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_VO_CASE}, rules_path=rules_path)
+
+    expected = f"verdict-only case has cli observations: {side} {_N1B_VO_CASE}"
+    assert any(expected in item for item in _n1b_problems(result)), result["integrity_problems"]
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_unlisted_zero_observation_still_missing(tmp_path: Path):
+    # V-3（行為不變）：非清單案零觀測照舊記 missing required observation: cli_observations[0]。
+    # 這個字串不帶案名，所以正向前提用另一個 diff：同樣零觀測的清單案不得記這個問題（現行比較器兩者都會記）。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+
+    a_dir, b_dir = _n1b_pair(tmp_path / "listed", _N1B_VO_CASE, a_calls=[], b_calls=[])
+    listed = _n1b_diff(a_dir, b_dir, {_N1B_VO_CASE}, rules_path=rules_path)
+    assert not any("missing required observation" in item for item in _n1b_problems(listed)), listed["integrity_problems"]
+
+    a_dir, b_dir = _n1b_pair(tmp_path / "unlisted", _N1B_UNLISTED_CASE, a_calls=[], b_calls=[])
+    unlisted = _n1b_diff(a_dir, b_dir, {_N1B_UNLISTED_CASE}, rules_path=rules_path)
+    for side in ("a", "b"):
+        assert _has_problem(unlisted, side, "missing required observation: cli_observations[0]"), side
+    assert unlisted["verdict_only_cases"] == []
+
+
+@pytest.mark.parametrize("defect", ["overlap", "duplicate", "non_string"])
+def test_case_scope_lists_validated(tmp_path: Path, defect: str):
+    # V-6a：三份清單（verdict_only、not_applicable.a_side、not_applicable.both_sides；verdict_only_observed 已延到 N1b-2）
+    # 都是不重複的字串清單，且兩兩不相交；不符時以 _harness（HARNESS_COMPARATOR_ERROR）中止 diff_l15。
+    # 每次比較都驗，與本次 required_case_ids 有沒有清單案無關（required 只放一個非清單案）。每個缺陷在三份清單各試一次。
+    # 正向前提：合法清單的比較正常完成（現行比較器不認得 l15_case_scope，前提本身就會失敗）。
+    a_dir, b_dir = _n1b_pair(tmp_path / "reports", _N1B_UNLISTED_CASE, a_calls=[_n1b_plain()], b_calls=[_n1b_plain()])
+    valid = _n1b_diff(
+        a_dir, b_dir, {_N1B_UNLISTED_CASE}, rules_path=_n1b_rules_file(tmp_path / "valid.yaml", scope=_n1b_scope()),
+    )
+    assert valid["integrity"] == {"a": True, "b": True}, valid["integrity_problems"]
+
+    bad_scopes = {
+        "overlap": [
+            _n1b_scope(verdict_only=[*_N1B_VERDICT_ONLY, _N1B_A_SIDE_CASE]),
+            _n1b_scope(a_side=[*_N1B_A_SIDE, _N1B_BOTH_CASE]),
+            _n1b_scope(both_sides=[*_N1B_BOTH_SIDES, _N1B_VO_CASE]),
+        ],
+        "duplicate": [
+            _n1b_scope(verdict_only=[*_N1B_VERDICT_ONLY, _N1B_VO_CASE]),
+            _n1b_scope(a_side=[*_N1B_A_SIDE, _N1B_A_SIDE_CASE]),
+            _n1b_scope(both_sides=[_N1B_BOTH_CASE, _N1B_BOTH_CASE]),
+        ],
+        "non_string": [
+            _n1b_scope(verdict_only=[*_N1B_VERDICT_ONLY, 35]),
+            _n1b_scope(a_side=[*_N1B_A_SIDE, None]),
+            _n1b_scope(both_sides=[{"case": _N1B_BOTH_CASE}]),
+        ],
+    }[defect]
+    for index, scope in enumerate(bad_scopes):
+        with pytest.raises(HarnessError) as excinfo:
+            _n1b_diff(
+                a_dir, b_dir, {_N1B_UNLISTED_CASE},
+                rules_path=_n1b_rules_file(tmp_path / f"bad-{index}.yaml", scope=scope),
+            )
+        assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR", index
+
+
+def _n1b_emptied(value):
+    """把 ``l15_case_scope`` 內所有清單清空、其他值（例如 decision_ref）保留。"""
+    if isinstance(value, dict):
+        return {key: _n1b_emptied(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return []
+    return value
+
+
+@pytest.mark.parametrize(
+    ("runner", "cases"),
+    [
+        pytest.param("windows-native", ("win-com-txrx-bridge", "sm-01-attach-to-ready"), id="windows"),
+        pytest.param("bridge", ("l15-half-prompt",), id="bridge_only"),
+        pytest.param("contract-blackbox", ("l15-delayed-reply",), id="single_case"),
+    ],
+)
+def test_case_scope_ignores_cases_outside_required(tmp_path: Path, runner: str, cases: tuple[str, ...]):
+    # V-6b（審查 M4）：本次適用的清單案＝清單 ∩ required_case_ids；不在本次必要集合的清單案一律忽略、不報錯
+    # （例如 Windows 的必要集合沒有 flash、p7 這些 Linux 案）。用 repo 規則檔（三份清單都要有內容；
+    # verdict_only_observed 已延到 N1b-2），結果必須與「同一規則檔、清單全部清空」時相同；
+    # 只排除兩份規則檔本來就不同的雜湊輸出（鍵名以 ``_sha256`` 結尾，例如 §4.1 的 rules_sha256、l15_case_scope_sha256）。
+    scope = yaml.safe_load(RULES_PATH.read_bytes()).get("l15_case_scope")
+    assert isinstance(scope, dict), "repo 規則檔必須帶 l15_case_scope（N1b-1a）"
+    listed = {*scope["verdict_only"], *scope["not_applicable"]["a_side"], *scope["not_applicable"]["both_sides"]}
+    assert scope["verdict_only"] and scope["not_applicable"]["a_side"] and scope["not_applicable"]["both_sides"]
+    assert not listed & set(cases)
+    empty_rules = _n1b_rules_file(tmp_path / "empty-lists.yaml", scope=_n1b_emptied(scope))
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    for case_id in cases:
+        fakes.write_run(a_dir, case_id, side="a", runner=runner)
+        fakes.write_run(b_dir, case_id, side="b", runner=runner)
+
+    with_lists = _n1b_diff(a_dir, b_dir, set(cases))
+    without_lists = _n1b_diff(a_dir, b_dir, set(cases), rules_path=empty_rules)
+
+    def comparable(result):
+        return {key: value for key, value in result.items() if not key.endswith("_sha256")}
+
+    assert comparable(with_lists) == comparable(without_lists)
+    problems = _n1b_problems(with_lists)
+    assert not any(case in item for item in problems for case in listed), problems
+    assert not any(marker in item for item in problems for marker in ("verdict-only", "not-applicable")), problems
+
+
+def test_timeout_rows_both_sides_equal(tmp_path: Path):
+    # T-1／T-2：timeout:true、rc 與 stdout 皆為 null、沒有其他多餘鍵的列是合法觀測；同一索引兩側都逾時不產生差異。
+    case_id = "n1b1a-timeout-both"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id, a_calls=[_n1b_plain(), _n1b_timeout_row()], b_calls=[_n1b_plain(), _n1b_timeout_row()],
+    )
+    raw = fakes.source_path(a_dir, case_id, "contract-blackbox", 1, "source/cli-observations.ndjson").read_bytes()
+    # 替身前提：原始列與 §7.2 第 3 點的產生端格式相同。
+    assert json.loads(raw.splitlines()[1]) == {
+        "argv": _N1B_LIST, "call_index": 1, "rc": None, "stdout": None, "timeout": True,
+    }
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["differences"] == []
+
+
+def test_timeout_vs_rc_is_difference(tmp_path: Path):
+    # T-2：只有一側逾時時，產生 kind:"rc"、path:"call[i].rc" 的已核實差異；combine 判 FAIL（未登記）。
+    case_id = "n1b1a-timeout-vs-rc"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id, a_calls=[_n1b_plain(), _n1b_timeout_row()], b_calls=[_n1b_plain(), _n1b_plain()],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity_problems"]["a"] == []
+    rc_rows = [row for row in result["differences"] if row["kind"] == "rc"]
+    assert [(row["path"], row["verified"]) for row in rc_rows] == [("call[1].rc", True)]
+    verdict, reason, notes = _n1b_combine(result)
+    assert (verdict, reason) == ("FAIL", None)
+    assert f"unregistered difference: {case_id} call[1].rc" in notes
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        pytest.param({"rc": 0}, id="rc_not_null"),
+        pytest.param({"stdout": "partial output"}, id="stdout_not_null"),
+        pytest.param({"raw_extra": {"elapsed_s": 6.0}}, id="extra_key"),
+    ],
+)
+def test_timeout_row_shape_strict(tmp_path: Path, malformed: dict):
+    # T-4：不符 T-1 形狀的逾時列（rc 非 null、stdout 非 null、帶多餘鍵）照現行規則記 missing required observation。
+    # 正向前提：形狀合法的逾時列不得記任何問題（現行比較器對 rc:null 一律記 missing，前提本身就會失敗）。
+    legal = "n1b1a-timeout-legal"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "legal", legal,
+        a_calls=[_n1b_plain(), _n1b_timeout_row()], b_calls=[_n1b_plain(), _n1b_timeout_row()],
+    )
+    assert _n1b_diff(a_dir, b_dir, {legal})["integrity_problems"] == {"a": [], "b": []}
+
+    case_id = "n1b1a-timeout-malformed"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path / "malformed", case_id,
+        a_calls=[_n1b_plain(), _n1b_timeout_row()], b_calls=[_n1b_plain(), _n1b_timeout_row(**malformed)],
+    )
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+    assert any(item.startswith("missing required observation") for item in result["integrity_problems"]["b"]), (
+        result["integrity_problems"]
+    )
+
+
+def test_error_row_is_integrity(tmp_path: Path):
+    # T-3：觀測列帶 "error": <型別名>（harness 沒能啟動 CLI，不是產品行為）→ 記 cli observation error: <type>，判 INFRA。
+    case_id = "n1b1a-error-row"
+    error_row = {"argv": list(_N1B_LIST), "error": "FileNotFoundError", "rc": None, "stdout": None}
+    a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[_n1b_plain(), _n1b_plain()], b_calls=[_n1b_plain(), error_row])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "b", "cli observation error: FileNotFoundError"), result["integrity_problems"]
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+# --- §4.4 NOT_APPLICABLE 的比較器各列（D、D＋V） -----------------------------------
+
+
+def test_na_a_side_listed_case_ok(tmp_path: Path):
+    # NA-1、NA-6、NA-9：a_side 清單案 A 為 NA 紀錄、B 已執行 PASS → 沒有問題；not_applicable 記 A 側；
+    # NA 案不進 a_cases，b_cases 照常為 PASS；combine 為 PASS（NA-11：A 的 suite 狀態只由實際執行的案彙總）。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope)
+    _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["not_applicable"] == {"a": {case_id: "a_side"}, "b": {}}
+    assert case_id not in result["a_cases"]
+    assert result["b_cases"][case_id] == "PASS"
+    assert result["differences"] == []
+    assert _n1b_combine(result)[:2] == ("PASS", None)
+
+
+def test_na_a_side_b_fail_is_product_fail(tmp_path: Path):
+    # NA-6：a_side 清單案的 B 側照常判絕對結果；B FAIL 已核實 → product_failures 有該案，combine 為 FAIL。
+    # 正向前提：A 側 NA 紀錄被接受（A 沒有完整性問題、not_applicable 記 A 側）；否則現行比較器本來就會把已核實的
+    # B FAIL 收成產品失敗，本列會在沒有實作時通過。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope)
+    _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()], verdict="FAIL")
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity_problems"]["a"] == []
+    assert result["not_applicable"] == {"a": {case_id: "a_side"}, "b": {}}
+    assert any(row["side"] == "b" and row["case"] == case_id for row in result["product_failures"])
+    assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"
+
+
+def test_na_a_side_executed_on_a_is_integrity(tmp_path: Path):
+    # NA-3：清單案在應記 NA 的一側出現已執行結果 → A 記 listed not-applicable case executed: a <case>，判 INFRA。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[_n1b_plain()], b_calls=[_n1b_plain()])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, "a", f"listed not-applicable case executed: a {case_id}"), result["integrity_problems"]
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_na_unlisted_record_is_integrity(tmp_path: Path, side: str):
+    # NA-4：非清單案任一側出現 NA 紀錄 → unlisted not-applicable: <side> <case>，判 INFRA。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_UNLISTED_CASE
+    dirs = {"a": tmp_path / "a", "b": tmp_path / "b"}
+    other = "b" if side == "a" else "a"
+    _n1b_na(dirs[side], case_id, "a_side", scope)
+    _n1b_run(dirs[other], case_id, other, calls=[_n1b_plain()])
+
+    result = _n1b_diff(dirs["a"], dirs["b"], {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, side, f"unlisted not-applicable: {side} {case_id}"), result["integrity_problems"]
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_na_a_side_record_on_b_is_integrity(tmp_path: Path):
+    # NA-5：a_side 清單案的 B 側出現 NA 紀錄時適用 NA-4（B 側不在清單內）。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope)
+    _n1b_na(b_dir, case_id, "a_side", scope)
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, "b", f"unlisted not-applicable: b {case_id}"), result["integrity_problems"]
+
+
+def test_na_both_sides_ok(tmp_path: Path):
+    # NA-7、NA-9：both_sides 清單案（U2 工具自測 #9）兩側都是 NA 紀錄 → 沒有問題；兩側 cases 都不含它；
+    # 不產生任何判定輸入，combine 為 PASS。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_BOTH_CASE
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "both_sides", scope)
+    _n1b_na(b_dir, case_id, "both_sides", scope)
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["not_applicable"] == {"a": {case_id: "both_sides"}, "b": {case_id: "both_sides"}}
+    assert case_id not in result["a_cases"]
+    assert case_id not in result["b_cases"]
+    assert result["differences"] == []
+    assert _n1b_combine(result)[:2] == ("PASS", None)
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_na_both_sides_executed_is_integrity(tmp_path: Path, side: str):
+    # NA-7、NA-3：both_sides 清單案某一側執行了 → listed not-applicable case executed: <side> <case>，判 INFRA。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_BOTH_CASE
+    dirs = {"a": tmp_path / "a", "b": tmp_path / "b"}
+    other = "b" if side == "a" else "a"
+    _n1b_run(dirs[side], case_id, side, calls=[_n1b_plain()])
+    _n1b_na(dirs[other], case_id, "both_sides", scope)
+
+    result = _n1b_diff(dirs["a"], dirs["b"], {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, side, f"listed not-applicable case executed: {side} {case_id}"), (
+        result["integrity_problems"]
+    )
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+_N1B_NA_SHAPE_DEFECTS = {
+    "scope_sha256_wrong": {"not_applicable_overrides": {"l15_case_scope_sha256": "0" * 64}},
+    "legacy_rules_sha256": {"not_applicable_overrides": {"rules_sha256": "f" * 64}},
+    "list_name_wrong": {"not_applicable_overrides": {"list": "b_side"}},
+    "source_dir": {"extra_files": {"source/l1-results.json": b"{}\n"}},
+    "cli_observations": {"record_overrides": {"cli_observations": []}},
+    "run_index_2": {"record_overrides": {"run_index": 2}},
+}
+
+
+@pytest.mark.parametrize("defect", list(_N1B_NA_SHAPE_DEFECTS))
+def test_na_record_shape_strict(tmp_path: Path, defect: str):
+    # NA-1／NA-2：NA 紀錄恰為規定的鍵。清單 SHA 不等於實際讀到的 l15_case_scope 那一節、帶舊鍵 rules_sha256、
+    # 清單名稱錯、多了 source/、多了 cli_observations、run_index 為 2，一律記 not-applicable record invalid: <case>。
+    # 正向前提：形狀正確的紀錄被接受（現行比較器把 NA 紀錄當成缺檔的 run，前提本身就會失敗）。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    good_a, good_b = tmp_path / "good" / "a", tmp_path / "good" / "b"
+    _n1b_na(good_a, case_id, "a_side", scope)
+    _n1b_run(good_b, case_id, "b", calls=[_n1b_plain()])
+    good = _n1b_diff(good_a, good_b, {case_id}, rules_path=rules_path)
+    assert good["integrity_problems"]["a"] == []
+
+    a_dir, b_dir = tmp_path / "bad" / "a", tmp_path / "bad" / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope, **_N1B_NA_SHAPE_DEFECTS[defect])
+    _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()])
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+
+    assert _has_problem(result, "a", f"not-applicable record invalid: {case_id}"), result["integrity_problems"]
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def _n1b_repo_scope() -> dict:
+    scope = yaml.safe_load(RULES_PATH.read_bytes()).get("l15_case_scope")
+    assert isinstance(scope, dict), "repo 規則檔必須帶 l15_case_scope（N1b-1a）"
+    return scope
+
+
+def test_na_record_survives_normalization_only_rule_change(tmp_path: Path):
+    # NA-2（審查 M6）：NA 紀錄綁的是 l15_case_scope 那一節的 SHA，不是整個規則檔。NA 紀錄依 repo 規則檔產生；
+    # 比較時改用「repo 規則檔＋新增 mappings」的草稿檔、l15_case_scope 一字不改 → 沒有 NA 相關問題。
+    scope = _n1b_repo_scope()
+    case_id = _N1B_A_SIDE_CASE
+    assert case_id in scope["not_applicable"]["a_side"]
+    draft = _n1b_rules_file(tmp_path / "draft.yaml", mappings=[_n1b_mapping("rx_age_s", "non_null_number", "<AGE_S>")])
+    assert yaml.safe_load(draft.read_bytes())["l15_case_scope"] == scope
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope)
+    _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=draft)
+
+    assert not any("not-applicable" in item for item in _n1b_problems(result)), result["integrity_problems"]
+    assert result["integrity_problems"]["a"] == []
+    assert result["not_applicable"] == {"a": {case_id: "a_side"}, "b": {}}
+
+
+def test_na_record_invalid_after_scope_change(tmp_path: Path):
+    # NA-2：清單一改，l15_case_scope 的 SHA 就變，舊 NA 紀錄一律失效。草稿檔的 l15_case_scope 多一案（不在本次必要集合），
+    # 依 repo 規則檔產生的 NA 紀錄（A 的 a_side 案、兩側的 both_sides 案）全部記 not-applicable record invalid。
+    scope = _n1b_repo_scope()
+    draft_scope = json.loads(json.dumps(scope))
+    draft_scope["not_applicable"]["a_side"].append(_N1B_UNLISTED_CASE)
+    draft = _n1b_rules_file(tmp_path / "draft.yaml", scope=draft_scope)
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, _N1B_A_SIDE_CASE, "a_side", scope)
+    _n1b_run(b_dir, _N1B_A_SIDE_CASE, "b", calls=[_n1b_plain()])
+    _n1b_na(a_dir, _N1B_BOTH_CASE, "both_sides", scope)
+    _n1b_na(b_dir, _N1B_BOTH_CASE, "both_sides", scope)
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_A_SIDE_CASE, _N1B_BOTH_CASE}, rules_path=draft)
+
+    for side, case_id in (("a", _N1B_A_SIDE_CASE), ("a", _N1B_BOTH_CASE), ("b", _N1B_BOTH_CASE)):
+        assert _has_problem(result, side, f"not-applicable record invalid: {case_id}"), (side, result["integrity_problems"])
+
+
+def test_bb_mode_requires_a_side_cases_executed(tmp_path: Path):
+    # NA-13：mode="bb"（G1 的 B 對 B 量測）時 a_side 清單不適用：兩側都執行 a_side 案時沒有 NA 相關問題，且照常逐呼叫比較。
+    rules_path, _scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_call(_N1B_LIST, {"ok": True, "state": "READY"})],
+        b_calls=[_call(_N1B_LIST, {"ok": True, "state": "ATTACHED"})],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path, mode="bb")
+
+    assert result["mode"] == "bb"
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert not any("not-applicable" in item for item in _n1b_problems(result))
+    assert result["not_applicable"] == {"a": {}, "b": {}}
+    assert _n1b_paths(result) == ["call[0].state"]
+
+
+def test_bb_mode_rejects_a_side_na_record(tmp_path: Path):
+    # NA-13：bb 模式下任一側出現 a_side 的 NA 紀錄就適用 NA-4 → unlisted not-applicable: <side> <case>。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_na(a_dir, case_id, "a_side", scope)
+    _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()])
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path, mode="bb")
+
+    assert _has_problem(result, "a", f"unlisted not-applicable: a {case_id}"), result["integrity_problems"]
+
+
+def test_bb_mode_keeps_both_sides_and_verdict_only(tmp_path: Path):
+    # NA-13：bb 模式下 both_sides 與 verdict_only 清單照常適用：#9 兩側為 NA、verdict-only 案零觀測 → 沒有問題。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    for report_dir, side in ((a_dir, "a"), (b_dir, "b")):
+        _n1b_na(report_dir, _N1B_BOTH_CASE, "both_sides", scope)
+        _n1b_run(report_dir, _N1B_VO_CASE, side, calls=[])
+
+    result = _n1b_diff(a_dir, b_dir, {_N1B_BOTH_CASE, _N1B_VO_CASE}, rules_path=rules_path, mode="bb")
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["not_applicable"] == {"a": {_N1B_BOTH_CASE: "both_sides"}, "b": {_N1B_BOTH_CASE: "both_sides"}}
+    assert result["verdict_only_cases"] == [_N1B_VO_CASE]
+    assert result["differences"] == []
+
+
+def test_bb_mode_rejects_field_scopes(tmp_path: Path):
+    # NA-13：bb 模式下 registered 必須為空、case_changes 不得帶欄位範圍，否則 _harness（B/B 不套 BC 範圍）。
+    # 帶 field_scopes 的 CaseChanges 屬 N1b-1b（§3.1），本項只驗 registered 非空這一半（見回報 SPEC-GAPS）。
+    # 正向前提：同樣的輸入、registered 為空時 bb 模式正常比較。
+    case_id = _N1B_UNLISTED_CASE
+    a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[_n1b_plain()], b_calls=[_n1b_plain()])
+    assert _n1b_diff(a_dir, b_dir, {case_id}, mode="bb")["mode"] == "bb"
+
+    with pytest.raises(HarnessError) as excinfo:
+        _n1b_diff(a_dir, b_dir, {case_id}, mode="bb", registered={"BC-06": "absolute_only"})
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+
+def test_default_mode_is_ab_and_bb_diff_not_a_verdict(tmp_path: Path):
+    # NA-13：不傳 mode 時為 "ab"（T6 的呼叫不變，正式驗收恆為 ab）；mode="bb" 的 diff 交給 combine 一律 INFRA_ERROR，
+    # note 含 bb-mode diff is measurement only，量測結果不能當成驗收判定。reason code 設計未寫死，不斷言。
+    case_id = _N1B_UNLISTED_CASE
+    a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[_n1b_plain()], b_calls=[_n1b_plain()])
+
+    ab = _n1b_diff(a_dir, b_dir, {case_id})
+    assert ab["mode"] == "ab"
+    assert _n1b_combine(ab)[:2] == ("PASS", None)
+
+    bb = _n1b_diff(a_dir, b_dir, {case_id}, mode="bb")
+    assert bb["mode"] == "bb"
+    verdict, _reason, notes = _n1b_combine(bb)
+    assert verdict == "INFRA_ERROR"
+    assert any("bb-mode diff is measurement only" in note for note in notes), notes
+
+
+def test_na_missing_record(tmp_path: Path):
+    # NA-8：清單案在應記 NA 的一側沒有目錄 → missing required case: <case>（沿用既有字串）。
+    # 正向前提：同一案 A 側有 NA 紀錄時 A 沒有任何問題（現行比較器把 NA 紀錄當成缺檔的 run，前提本身就會失敗）。
+    rules_path, scope = _n1b_scope_rules(tmp_path)
+    case_id = _N1B_A_SIDE_CASE
+    present_a, present_b = tmp_path / "present" / "a", tmp_path / "present" / "b"
+    _n1b_na(present_a, case_id, "a_side", scope)
+    _n1b_run(present_b, case_id, "b", calls=[_n1b_plain()])
+    assert _n1b_diff(present_a, present_b, {case_id}, rules_path=rules_path)["integrity_problems"]["a"] == []
+
+    missing_a, missing_b = tmp_path / "missing" / "a", tmp_path / "missing" / "b"
+    missing_a.mkdir(parents=True)
+    _n1b_run(missing_b, case_id, "b", calls=[_n1b_plain()])
+    result = _n1b_diff(missing_a, missing_b, {case_id}, rules_path=rules_path)
+    assert _has_problem(result, "a", f"missing required case: {case_id}"), result["integrity_problems"]
+
+
+# --- U-27 補充（編排者裁定 2026-12-12 第 2 項，採 (ii)） --------------------------
+
+
+def _n1b_u27_records(first_mono, second_mono) -> list[dict]:
+    first = wal_record(1, payload=b"uname -a\n")
+    second = wal_record(2, payload=b"ls\n")
+    first["mono_ts_ns"] = first_mono
+    second["mono_ts_ns"] = second_mono
+    return [first, second]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(True, id="bool"),
+        pytest.param(1.5, id="float"),
+        pytest.param("1", id="string"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_u27_mono_ts_ns_format_violation_b_is_fail(tmp_path: Path, value):
+    # U-27：比較 log tail-raw 的 WAL 記錄時，在套用既有 mono_ts_ns 映射（apply_to: non_null_int）之前，先檢查 mono_ts_ns
+    # 是 ≥ 0 的整數且不是 bool。B 側違反判 FAIL，差異或原因字串為 wal record format: <case> call[i].records[j] mono_ts_ns。
+    # 只斷言 FAIL 不夠：這些值與 A 的合法值本來就不同，現行比較器也判 FAIL；本列以字串釘住新規則。
+    case_id = "n1b1a-u27-b-side"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw(_n1b_u27_records(1_000_000_000, 2_000_000_000))],
+        b_calls=[_n1b_tail_raw(_n1b_u27_records(1_000_000_000, value))],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+    verdict, _reason, notes = _n1b_combine(result)
+
+    assert verdict == "FAIL"
+    assert f"wal record format: {case_id} call[0].records[1] mono_ts_ns" in _n1b_text(result, notes)
+
+
+def test_u27_mono_ts_ns_format_violation_a_is_infra(tmp_path: Path):
+    # U-27：A 側違反時判 INFRA（比照 test_wal_integrity_a_side：A 側壞掉表示基準不可用），記 A 側完整性問題。
+    case_id = "n1b1a-u27-a-side"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw(_n1b_u27_records(1_000_000_000, -1))],
+        b_calls=[_n1b_tail_raw(_n1b_u27_records(1_000_000_000, 2_000_000_000))],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert _has_problem(result, "a", f"wal record format: {case_id} call[0].records[1] mono_ts_ns"), (
+        result["integrity_problems"]
+    )
+    assert _n1b_combine(result)[:2] == _N1B_INFRA
+
+
+def test_u27_mono_ts_ns_valid_int_masked(tmp_path: Path):
+    # U-27：合格的值（含 0）照舊被既有 mono_ts_ns 映射遮罩；兩側為不同的非負整數時沒有差異（R-M1 實作後轉綠）。
+    case_id = "n1b1a-u27-valid"
+    a_dir, b_dir = _n1b_pair(
+        tmp_path, case_id,
+        a_calls=[_n1b_tail_raw(_n1b_u27_records(1_000_000_000, 2_000_000_000))],
+        b_calls=[_n1b_tail_raw(_n1b_u27_records(0, 7_000_000_000))],
+    )
+
+    result = _n1b_diff(a_dir, b_dir, {case_id})
+
+    assert result["integrity_problems"] == {"a": [], "b": []}
+    assert result["differences"] == []
+
+
+@pytest.mark.parametrize("layout", ["a_side_na", "unpaired_b_run"])
+def test_u27_mono_ts_ns_violation_b_is_fail_outside_pairing(tmp_path: Path, layout: str):
+    # 第 1 輪審查 STAGE3-0bdcffa-1 的回歸：U-27 的 B 側判定不得依賴 A/B 配對。
+    # - a_side_na：a_side 清單案 A 為合法 NA 紀錄（不配對），B 已執行且 log tail-raw 有 mono_ts_ns=-1；
+    # - unpaired_b_run：B 多出一個沒有 A 對應的 run，該 run 的 log tail-raw 有 mono_ts_ns=-1。
+    # 兩者 B 側的格式違反都必須記為產品 FAIL（原因字串比照 U-27），combine 為 FAIL，不得因沒有配對而漏掉。
+    bad = _n1b_tail_raw(_n1b_u27_records(1_000_000_000, -1))
+    if layout == "a_side_na":
+        rules_path, scope = _n1b_scope_rules(tmp_path)
+        case_id = _N1B_A_SIDE_CASE
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        _n1b_na(a_dir, case_id, "a_side", scope)
+        _n1b_run(b_dir, case_id, "b", calls=[bad])
+    else:
+        rules_path = RULES_PATH
+        case_id = "n1b1a-u27-unpaired"
+        good = _n1b_tail_raw(_n1b_u27_records(1_000_000_000, 2_000_000_000))
+        a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[good], b_calls=[good])
+        _n1b_run(b_dir, case_id, "b", calls=[bad], run_index=2)
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+    reason = f"wal record format: {case_id} call[0].records[1] mono_ts_ns"
+
+    if layout == "a_side_na":
+        # 正向前提：A 側 NA 紀錄被接受；否則 A 側完整性問題本身就會讓結果不是 PASS。
+        assert result["integrity_problems"]["a"] == []
+        assert result["not_applicable"] == {"a": {case_id: "a_side"}, "b": {}}
+    assert [
+        row for row in result["product_failures"] if row["side"] == "b" and row["case"] == case_id and row["reason"] == reason
+    ], result["product_failures"]
+    verdict, _reason, notes = _n1b_combine(result)
+    assert verdict == "FAIL"
+    assert reason in _n1b_text(result, notes)
