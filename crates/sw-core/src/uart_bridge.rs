@@ -6750,6 +6750,59 @@ impl RxShared {
         }
     }
 
+    /// 只給登入流程用的等待（issue 356，BC-26）：等待、取消與喚醒邏輯同 [`Self::wait_for_regex_cancellable`]，
+    /// 命中判斷改為先比 `clean_text(window.text_from(from))`、再比原文，任一命中即命中；清理只作用在起點之後的視窗文字。
+    pub fn wait_for_regex_cleaned_first_cancellable(
+        &self,
+        re: &PyRegex,
+        from: Option<u64>,
+        timeout: Duration,
+        clock: &dyn Clock,
+        cancel: &RunCancel,
+    ) -> WaitOutcome {
+        let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        let deadline = clock.mono_ns().saturating_add(timeout_ns);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        self.wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(wake_tx);
+        loop {
+            if cancel.is_triggered() {
+                return WaitOutcome::Cancelled;
+            }
+            let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
+            let effective_from = from.unwrap_or(0);
+            let (snapshot, revision) = {
+                let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                (
+                    window.text_from(effective_from).to_string(),
+                    window.revision,
+                )
+            };
+            if re.search(&clean_text(&snapshot)).is_some() || re.search(&snapshot).is_some() {
+                return WaitOutcome::Matched;
+            }
+            if clock.mono_ns() >= deadline {
+                return WaitOutcome::TimedOut;
+            }
+            while wake_rx.try_recv().is_ok() {}
+            let changed = self
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .revision
+                != revision;
+            if changed
+                || self.secret_echo_revision.load(Ordering::Acquire) != secret_revision
+                || cancel.is_triggered()
+            {
+                continue;
+            }
+            clock.wait_until_or_cancel(deadline, &wake_rx);
+        }
+    }
+
     /// 從絕對偏移等待 regex，並只監看本 bridge 的單向 Shutdown 取消狀態。
     /// 此介面刻意不使用 [`RunCancel`]，以免改變 login／file-transfer 既有取消範圍。
     pub fn wait_for_regex_from_shutdown_cancellable(

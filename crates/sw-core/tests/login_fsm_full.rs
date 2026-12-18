@@ -150,6 +150,15 @@ fn outcome(code: &str, probe: bool) -> LoginOutcome {
 const S4R: &str = "\r\nroot@Speedport Smart 4 Typ A:~# ";
 const PRPL: &str = "\r\nroot@prplOS:~# ";
 
+/// issue 356（BC-26）：Rust 0.5.2 起登入流程的等待先比清理後文字再比原文，因此與 Python golden 不同的列。
+/// 每列：(row id, Rust 實際結果 `(ok, 錯誤碼)`, TX 序列 `(source, payload, log)`, 虛擬耗時秒)。
+///
+/// - `login_fsm_scenarios:046`：probe 收到 `\r\nBDK>\r\nLogin: `，初次 probe 的 prompt 等待在清理後文字
+///   （`BDK>` 為完整一行）命中，原文的 `>` 後面接 `\r` 而比不到，Python 因此等滿 15.0 秒才進 login 判斷；
+///   Rust 立即命中（0.0 秒）。其後 post_login guard 看到尾端為 `Login:` 仍回 `LOGIN_REQUIRED`，結果與 TX 序列不變。
+const BC26_DIVERGENT_ROWS: &[(&str, (bool, &str), &[(&str, &[u8], bool)], f64)] =
+    &[("login_fsm_scenarios:046", (false, "LOGIN_REQUIRED"), &[("system", b"\n", true)], 0.0)];
+
 #[test] // 混合：shell／prpl 列為回歸鎖定，bcm／post_login_cmd／console unlock／flood／raised／detect 列為 RED
 fn every_python_scenario_produces_identical_tx_and_result() {
     let templates = default_templates();
@@ -201,10 +210,26 @@ fn every_python_scenario_produces_identical_tx_and_result() {
             }
             other => panic!("unknown entry {other}"),
         }
-        assert_eq!(rig.sent_triples(), sent_triples(&row), "case {} TX 序列", row.id());
-        let want = match &row["virtual_elapsed_s"] {
-            PyValue::Float(f) => *f,
-            v => v.as_i64().unwrap() as f64,
+        let divergent = BC26_DIVERGENT_ROWS.iter().find(|r| r.0 == row.id());
+        if let Some((id, (ok, code), tx, _)) = divergent {
+            // BC-26 列：結果與 TX 改比 Rust 預期（此列的結果與 TX 實際上與 golden 相同，先確認這點）。
+            let result = row["result"].as_array().expect("result");
+            assert_eq!(result[0].as_bool(), Some(*ok), "case {id} 結果");
+            assert_eq!(result[1].as_str(), Some(*code), "case {id} 錯誤碼");
+            let want_tx: Vec<(String, Vec<u8>, bool)> = tx
+                .iter()
+                .map(|(s, p, l)| (s.to_string(), p.to_vec(), *l))
+                .collect();
+            assert_eq!(rig.sent_triples(), want_tx, "case {id} TX 序列");
+        } else {
+            assert_eq!(rig.sent_triples(), sent_triples(&row), "case {} TX 序列", row.id());
+        }
+        let want = match divergent {
+            Some(r) => r.3,
+            None => match &row["virtual_elapsed_s"] {
+                PyValue::Float(f) => *f,
+                v => v.as_i64().unwrap() as f64,
+            },
         };
         assert!(
             (rig.virtual_elapsed_s() - want).abs() < 1e-6,
