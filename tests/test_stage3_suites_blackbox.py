@@ -1144,7 +1144,9 @@ def test_all_runner_reports_match_frozen_required_set(make_ctx):
         for case_id in required:
             runners = {path.name for path in (inst.report_dir / case_id).iterdir() if path.is_dir()}
             assert runners == {runner_of[case_id]}, (label, case_id, runners)
-        assert {row["case_id"] for row in result.identity["runs"]} == set(required)
+        na_lists = ("a_side", "both_sides") if ctx.side(label).role == "baseline" else ("both_sides",)
+        na = {case for name in na_lists for case in fb.case_scope()["not_applicable"][name]} & set(required)
+        assert {row["case_id"] for row in result.identity["runs"]} == set(required) - na
     result = _diff(dirs["A"], dirs["B"], set(required))
     assert result["ok"] is True, result["integrity_problems"]
     assert result["integrity"]["a"] is True and result["integrity"]["b"] is True
