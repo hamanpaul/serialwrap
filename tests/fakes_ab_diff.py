@@ -159,11 +159,19 @@
    B 側 integrity 失敗，但不降級當側已核實的產品或安全 FAIL。
 
 4. ``scope: "rust_only"`` 且 ``ab_participation: "absolute_only"`` 的 BC
-   仍由 T7B 保留差異與 ``registered_change``；T7 依 ``absolute_only`` 處理，
-   B 側 FAIL 仍須保留。現行依據是
-   ``contracts/behavior_changes.yaml`` 的 ``changes[]`` 欄位
-   ``scope``、``ab_participation``、``case_ids``；例如 BC-06 為 rust_only /
-   absolute_only，且列出 ``bc06-shutdown-self-test-flush``。
+   不再整案吸收差異（N1b-1b，design-newwork §3.2 F-6）：``case_ids`` 只用來決定
+   ``diff`` BC 的 ``registered_change``（``both`` scope 的案沿用該 change，reason 仍為
+   ``both-scope change differs``），absolute_only BC 的案一律不指派 ``registered_change``。
+   absolute_only BC 只能以選填的 ``ab_fields``（欄位層級登記）吸收差異：T7B 依
+   ``ab_verdict.case_changes()`` 回傳的 ``CaseChanges.field_scopes``，在正規化之後、比較之前
+   把命中的欄位從兩側遮罩，其餘欄位照常比較；命中記錄輸出為 ``waivers_applied``，
+   從未命中的範圍與被 WAL 記錄形狀擋下的範圍記入 ``field_scope_notes``。未被遮罩的差異是
+   未登記差異；B 側 FAIL 仍須保留。依據是 ``contracts/behavior_changes.yaml`` 的
+   ``changes[]`` 欄位 ``scope``、``ab_participation``、``case_ids``、``ab_fields``；
+   例如 BC-06 為 rust_only / absolute_only，且列出 ``bc06-shutdown-self-test-flush``
+   （repo 檔在 N1b-3 之前沒有任何 ``ab_fields``）。測試要取得帶欄位範圍的 ``CaseChanges``
+   時，寫 tmp 的 BC 檔再走 ``ab_verdict.load_registered_changes``／``ab_verdict.case_changes``
+   公開介面，不直接建構 ``CaseChanges``。
 
 5. CLI 呼叫以序號逐筆配對並比較 logical argv。移除 argv[0] 的 CLI 執行檔
    （Python parser 的 ``prog="serialwrap"`` 定義於 ``sw_core/cli.py:2148-2150``；
