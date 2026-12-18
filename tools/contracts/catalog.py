@@ -132,6 +132,16 @@ _BC_REQUIRED: Final = frozenset({
     "reconciliation_refs", "scope", "ab_participation", "phases", "case_ids",
     "compatibility_impact", "approval_conditions", "related_decisions",
 })
+# Stage 3 N1b-1b（design-newwork §3.2、§6.1）：選填的欄位層級登記；schema_version 維持 1（舊檔照樣合法）。
+_BC_OPTIONAL: Final = frozenset({"ab_fields"})
+# F-9：``ab_fields`` 每一項的封閉鍵集；``match`` 只接受 F-4 的三個值（含已撤回的 ``drop_elements`` 一律拒收）。
+_AB_FIELD_REQUIRED: Final = frozenset({"cases", "match", "path", "reason"})
+_AB_FIELD_OPTIONAL: Final = frozenset({"commands"})
+AB_FIELD_MATCHES: Final[tuple[str, ...]] = ("any", "present_only_in_a", "present_only_in_b")
+# 回應根起算的點分路徑：每段為 ``[A-Za-z0-9_]+`` 或 ``*``（只比對清單索引）；不接受 ``call[i]`` 前綴、空段、``**``、regex。
+_AB_FIELD_SEGMENT_RE: Final = re.compile(r"[A-Za-z0-9_]+")
+# F-13 靜態：WAL 記錄只出現在 ``records`` 之下，``any``／``present_only_*`` 的路徑首段不得為它。
+_AB_FIELD_WAL_ROOT: Final = "records"
 _APPROVAL_KEYS: Final = frozenset({"owner", "date", "decision_ref", "basis"})
 _APPLIES_TO_KEYS: Final = frozenset({"python", "rust"})
 _PENDING_KEYS: Final = frozenset({"item", "topic", "refs", "default", "affects"})
@@ -223,6 +233,18 @@ class Approval:
 
 
 @dataclass(frozen=True)
+class AbField:
+    """``ab_fields`` 的一項：本 BC 在 ``cases`` 內、（有 ``commands`` 時）限定命令前綴的呼叫，回應 ``path`` 的欄位可被吸收。"""
+
+    cases: tuple[str, ...]
+    match: str
+    path: str
+    reason: str
+    # None＝沒有 commands 鍵（對全部命令生效）；有鍵時（含空清單）只對邏輯 argv 以其中一個前綴開頭的呼叫生效。
+    commands: tuple[tuple[str, ...], ...] | None = None
+
+
+@dataclass(frozen=True)
 class BehaviorChange:
     id: str
     kind: str
@@ -244,6 +266,8 @@ class BehaviorChange:
     compatibility_impact: str
     approval_conditions: str
     related_decisions: tuple[str, ...]
+    # N1b-1b：選填，只允許 ab_participation == absolute_only；沒有時為空 tuple。
+    ab_fields: tuple[AbField, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -768,7 +792,7 @@ def _check_changes(p: _Problems, changes: list[Any], file_rev: int | None) -> No
         loc = f"changes[{i}]({_label(raw, 'id', i)})"
         if not _require_mapping(p, loc, raw):
             continue
-        _check_closed(p, loc, raw, _BC_REQUIRED)
+        _check_closed(p, loc, raw, _BC_REQUIRED, _BC_OPTIONAL)
         cid = raw.get("id")
         kind = raw.get("kind")
         if "id" in raw and _check_str(p, f"{loc}.id", cid):
@@ -835,6 +859,66 @@ def _check_changes(p: _Problems, changes: list[Any], file_rev: int | None) -> No
                 _check_str(p, f"{loc}.{key}", raw[key])
         if "related_decisions" in raw:
             _check_str_list(p, f"{loc}.related_decisions", raw["related_decisions"])
+        if "ab_fields" in raw:
+            _check_ab_fields(p, f"{loc}.ab_fields", raw["ab_fields"], ab)
+
+
+def _check_ab_fields(p: _Problems, loc: str, value: object, participation: object) -> None:
+    """N1b-1b F-1、F-9、F-13（靜態）：``ab_fields`` 只允許 absolute_only；每一項為封閉鍵集。
+
+    問題位置一律在 ``<BC 位置>.ab_fields`` 之下（``.ab_fields[i]``、``.ab_fields[i].path`` …）。
+    ``ab_fields[].cases`` 與 ``case_ids`` 彼此獨立：這裡不做全檔唯一性檢查（一案多 BC，F-7）。
+    """
+    if participation != "absolute_only":
+        p.add(loc, f"ab_fields 只允許 ab_participation 為 absolute_only 的條目（實際為 {participation!r}）")
+    if not isinstance(value, list):
+        p.add(loc, f"必須為 list，實際為 {_type_name(value)}")
+        return
+    for j, item in enumerate(value):
+        iloc = f"{loc}[{j}]"
+        if not _require_mapping(p, iloc, item):
+            continue
+        assert isinstance(item, dict)
+        _check_closed(p, iloc, item, _AB_FIELD_REQUIRED, _AB_FIELD_OPTIONAL)
+        if "cases" in item:
+            cases = item["cases"]
+            if _check_str_list(p, f"{iloc}.cases", cases, nonempty=True,
+                               pattern=_CASE_ID_RE, pattern_desc="^[a-z0-9][a-z0-9-]*$"):
+                seen_cases: set[str] = set()
+                for k, case_id in enumerate(cases):
+                    if case_id in seen_cases:
+                        p.add(f"{iloc}.cases[{k}]", f"cases 內重複: {case_id}")
+                    seen_cases.add(case_id)
+        match = item.get("match")
+        if "match" in item:
+            _check_enum(p, f"{iloc}.match", match, AB_FIELD_MATCHES)
+        if "path" in item:
+            _check_ab_field_path(p, f"{iloc}.path", item["path"], match)
+        if "reason" in item:
+            _check_str(p, f"{iloc}.reason", item["reason"])
+        if "commands" in item:
+            _check_ab_field_commands(p, f"{iloc}.commands", item["commands"])
+
+
+def _check_ab_field_path(p: _Problems, loc: str, path: object, match: object) -> None:
+    if not _check_str(p, loc, path):
+        return
+    assert isinstance(path, str)
+    segments = path.split(".")
+    bad = [seg for seg in segments if seg != "*" and _AB_FIELD_SEGMENT_RE.fullmatch(seg) is None]
+    if bad:
+        p.add(loc, f"路徑文法不符（以 . 分段，每段 [A-Za-z0-9_]+ 或 *；不得含空段、**、call[i] 前綴或其他字元）: {path!r}")
+        return
+    if segments[0] == _AB_FIELD_WAL_ROOT and match in ("any", "present_only_in_a", "present_only_in_b"):
+        p.add(loc, f"路徑首段不得為 {_AB_FIELD_WAL_ROOT}：WAL records 不得被欄位範圍吸收（F-13）: {path!r}")
+
+
+def _check_ab_field_commands(p: _Problems, loc: str, commands: object) -> None:
+    if not isinstance(commands, list):
+        p.add(loc, f"必須為 list，實際為 {_type_name(commands)}")
+        return
+    for k, command in enumerate(commands):
+        _check_str_list(p, f"{loc}[{k}]", command, nonempty=True)
 
 
 def bc_decision_ref(cid: object) -> str:
@@ -1217,6 +1301,16 @@ def _build_behavior_changes(
             compatibility_impact=c["compatibility_impact"],
             approval_conditions=c["approval_conditions"],
             related_decisions=tuple(c["related_decisions"]),
+            ab_fields=tuple(
+                AbField(
+                    cases=tuple(f["cases"]),
+                    match=f["match"],
+                    path=f["path"],
+                    reason=f["reason"],
+                    commands=tuple(tuple(command) for command in f["commands"]) if "commands" in f else None,
+                )
+                for f in c.get("ab_fields", ())
+            ),
         ))
     confirmations = tuple(
         OwnerConfirmation(

@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
 
@@ -2851,6 +2852,199 @@ def _settle_call_rows(rows: list[tuple[dict[str, Any], bool]], guarded: bool) ->
     return [first]
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 N1b-1b：欄位層級登記（design-newwork §3.2 F-2～F-8、F-13）
+#
+# BC 的 ``ab_fields`` 只遮罩已登記的欄位，同一回應的其他葉節點照常比較；整案吸收已移除（F-6）。
+# 處理順序（F-3）：R-M8 (a) 完整性驗證 → 正規化（根替換、mappings、volatile、具名轉換、G2）→ 欄位範圍遮罩 → 比較。
+# 不能「比較後才略過第一個差異」：``_top_level_differences`` 每個頂層鍵只回報第一個差異，會藏住同一子樹後面的差異。
+# 只有 ``kind == "value"`` 的差異能被吸收（F-2）：遮罩只作用在回應內容，argv、rc、call_count、verdict 不經過這裡。
+# ---------------------------------------------------------------------------
+
+# 回應裡「這一側沒有該節點」；與 JSON null 分開（present_only_* 兩者都視為缺，F-4）。
+_ABSENT = object()
+_WAL_RECORD_SHAPE_KEYS = ("payload_b64", "crc32")
+
+
+@dataclass(frozen=True)
+class _ScopePlan:
+    """一筆已驗證的欄位範圍（``FieldScope`` 加上它所屬的 change 與索引）。"""
+
+    change: str
+    index: int
+    cases: frozenset[str]
+    commands: tuple[tuple[str, ...], ...] | None
+    match: str
+    segments: tuple[str, ...]
+
+
+class _ScopeLedger:
+    """一次 ``diff_l15`` 內全部欄位範圍的命中紀錄：``waivers_applied`` 與 ``field_scope_notes`` 由它產生。"""
+
+    def __init__(self, plans: Iterable[_ScopePlan]) -> None:
+        self.plans = tuple(plans)
+        self._matched: dict[tuple[str, int, str], int] = {}
+        self._blocked: set[tuple[str, int]] = set()
+
+    def hit(self, plan: _ScopePlan, case_id: str) -> None:
+        key = (plan.change, plan.index, case_id)
+        self._matched[key] = self._matched.get(key, 0) + 1
+
+    def blocked(self, plan: _ScopePlan) -> None:
+        self._blocked.add((plan.change, plan.index))
+
+    def waivers(self) -> dict[str, list[dict[str, Any]]]:
+        """``{case: [{"change", "scope", "matched"}]}``：只列實際遮罩過節點的範圍，依 (change, scope) 排序（F-8）。"""
+        by_case: dict[str, list[dict[str, Any]]] = {}
+        for (change, index, case_id), matched in sorted(self._matched.items(), key=lambda item: (item[0][2], item[0][0], item[0][1])):
+            by_case.setdefault(case_id, []).append({"change": change, "scope": index, "matched": matched})
+        return by_case
+
+    def notes(self) -> list[str]:
+        """F-8：從未命中的範圍記 ``unused field scope``；F-13：被 WAL 記錄形狀擋下的範圍記 ``cannot waive``。只作診斷。"""
+        used = {(change, index) for change, index, _case in self._matched}
+        notes: list[str] = []
+        for plan in self.plans:
+            label = f"{plan.change}[{plan.index}]"
+            if (plan.change, plan.index) in self._blocked:
+                notes.append(f"field scope cannot waive WAL records: {label}")
+            if (plan.change, plan.index) not in used and (plan.change, plan.index) not in self._blocked:
+                notes.append(f"unused field scope: {label}")
+        return notes
+
+
+def _scope_plans(changes: Mapping[str, tuple[FieldScope, ...]]) -> list[_ScopePlan]:
+    plans: list[_ScopePlan] = []
+    for change_id, scopes in sorted(changes.items()):
+        for index, scope in enumerate(scopes):
+            plans.append(_ScopePlan(
+                change=change_id,
+                index=index,
+                cases=frozenset(scope.cases),
+                commands=None if scope.commands is None else tuple(tuple(command) for command in scope.commands),
+                match=scope.match,
+                segments=tuple(scope.path.split(".")),
+            ))
+    return plans
+
+
+def _is_wal_record_shape(node: Any) -> bool:
+    """WAL 記錄形狀：同時帶 ``payload_b64`` 與 ``crc32`` 鍵的物件（F-13 執行期；不靠路徑名稱判斷）。"""
+    return isinstance(node, Mapping) and all(key in node for key in _WAL_RECORD_SHAPE_KEYS)
+
+
+def _contains_wal_record(node: Any) -> bool:
+    if _is_wal_record_shape(node):
+        return True
+    if isinstance(node, Mapping):
+        return any(_contains_wal_record(child) for child in node.values())
+    if isinstance(node, list):
+        return any(_contains_wal_record(child) for child in node)
+    return False
+
+
+def _scope_targets(
+    segments: Sequence[str], left: Any, right: Any, path: tuple[Any, ...], through_record: bool,
+    found: list[tuple[tuple[Any, ...], Any, Any, bool]],
+) -> None:
+    """依路徑文法同時走兩棵樹，列出範圍涵蓋的每個節點 ``(具體路徑, A 節點, B 節點, 是否經過 WAL 記錄)``。
+
+    ``*`` 只走清單（比對每個索引，較短的一側為 ``_ABSENT``）；字面段只走物件鍵，不比對清單索引。
+    任一側的節點在這一層不存在時以 ``_ABSENT`` 代表；兩側都不存在則不產生節點。
+    """
+    if not segments:
+        found.append((path, left, right, through_record))
+        return
+    head, rest = segments[0], segments[1:]
+    through_record = through_record or _is_wal_record_shape(left) or _is_wal_record_shape(right)
+    if head == "*":
+        list_left = left if isinstance(left, list) else None
+        list_right = right if isinstance(right, list) else None
+        if list_left is None and list_right is None:
+            return
+        for index in range(max(len(list_left or ()), len(list_right or ()))):
+            child_left = list_left[index] if list_left is not None and index < len(list_left) else _ABSENT
+            child_right = list_right[index] if list_right is not None and index < len(list_right) else _ABSENT
+            _scope_targets(rest, child_left, child_right, (*path, index), through_record, found)
+        return
+    map_left = left if isinstance(left, Mapping) else None
+    map_right = right if isinstance(right, Mapping) else None
+    if map_left is None and map_right is None:
+        return
+    child_left = map_left[head] if map_left is not None and head in map_left else _ABSENT
+    child_right = map_right[head] if map_right is not None and head in map_right else _ABSENT
+    if child_left is _ABSENT and child_right is _ABSENT:
+        return
+    _scope_targets(rest, child_left, child_right, (*path, head), through_record, found)
+
+
+def _scope_selects(match: str, left: Any, right: Any) -> bool:
+    """F-4：``any`` 只要任一側有該節點；``present_only_in_b`` 只在 A 缺（或 null）而 B 有且非 null；``present_only_in_a`` 對稱。"""
+    left_has = left is not _ABSENT and left is not None
+    right_has = right is not _ABSENT and right is not None
+    if match == "any":
+        return left is not _ABSENT or right is not _ABSENT
+    if match == "present_only_in_b":
+        return right_has and not left_has
+    if match == "present_only_in_a":
+        return left_has and not right_has
+    return False
+
+
+def _delete_path(tree: Any, path: Sequence[Any]) -> None:
+    node = tree
+    for key in path[:-1]:
+        if isinstance(node, dict) and key in node:
+            node = node[key]
+        elif isinstance(node, list) and isinstance(key, int) and 0 <= key < len(node):
+            node = node[key]
+        else:
+            return
+    if isinstance(node, dict) and path[-1] in node:
+        del node[path[-1]]
+
+
+def _scope_command_applies(plan: _ScopePlan, argv_a: Sequence[str], argv_b: Sequence[str]) -> bool:
+    """F-5：沒有 ``commands`` 鍵時對全部呼叫生效；有時（含空清單，等於沒有任何前綴可符合）兩側的邏輯 argv 都必須以其中一個前綴開頭。"""
+    if plan.commands is None:
+        return True
+    return all(
+        any(tuple(tokens[:len(prefix)]) == prefix for prefix in plan.commands)
+        for tokens in (argv_a, argv_b)
+    )
+
+
+def _apply_field_scopes(
+    left: Any, right: Any, plans: Sequence[_ScopePlan], ledger: _ScopeLedger, case_id: str,
+) -> tuple[Any, Any]:
+    """F-3 第 3 步：對一個呼叫的兩側已正規化回應套用適用的欄位範圍，回傳遮罩後的兩棵新樹。
+
+    - 所有範圍的命中位置都先在**未遮罩**的樹上算完，最後才一次移除聯集：多個 BC 的範圍重疊同一路徑時都算命中（F-7）。
+    - 被遮罩的節點從兩側整個移除（``present_only_*`` 在兩側都移除）；其餘葉節點不動。
+    - F-13：命中節點的子樹含 WAL 記錄形狀，或路徑穿過 WAL 記錄形狀的物件時，這個遮罩不生效、不計命中，差異照常產生，
+      該範圍記 ``cannot waive``。
+    - 路徑最後一段是 ``*``（清單元素）的位置不處理：移除元素會移動索引，等於 drop_elements（12-12 裁決第 1 項不做）。
+    """
+    left = _copy_json(left)
+    right = _copy_json(right)
+    masked: set[tuple[Any, ...]] = set()
+    for plan in plans:
+        targets: list[tuple[tuple[Any, ...], Any, Any, bool]] = []
+        _scope_targets(plan.segments, left, right, (), False, targets)
+        for path, node_left, node_right, through_record in targets:
+            if not path or isinstance(path[-1], int) or not _scope_selects(plan.match, node_left, node_right):
+                continue
+            if through_record or _contains_wal_record(node_left) or _contains_wal_record(node_right):
+                ledger.blocked(plan)
+                continue
+            ledger.hit(plan, case_id)
+            masked.add(path)
+    for path in sorted(masked, key=len):
+        _delete_path(left, path)
+        _delete_path(right, path)
+    return left, right
+
+
 def _top_level_differences(left: Any, right: Any, path: str) -> list[str]:
     """回傳各頂層欄位的第一個差異路徑，保留同一回應內彼此獨立的差異。"""
     if isinstance(left, Mapping) and isinstance(right, Mapping):
@@ -3082,6 +3276,8 @@ def _compare_run_pair(
     rules: Mapping[str, Any],
     case_changes: Mapping[str, str],
     compare_calls: bool = True,
+    scopes: Sequence[_ScopePlan] = (),
+    ledger: _ScopeLedger | None = None,
 ) -> list[dict[str, Any]]:
     """逐呼叫比較一對 run。
 
@@ -3092,6 +3288,9 @@ def _compare_run_pair(
 
     N1b-1a：正規化依 F-3 第 2 步套用 mappings、volatile、具名轉換與 identity_values；落在 R-M8 (a) 不通過的記錄、
     或 A 側 U-27 違反欄位上的值差異不得核實。``compare_calls`` 為假（verdict-only 案，V-4）時只比 verdict。
+
+    N1b-1b：``scopes`` 是 absolute_only BC 的欄位範圍；對每個呼叫的兩側回應，在正規化與 G2 之後、比較之前遮罩（F-3）。
+    ``case_changes`` 在這裡只含 ``diff`` BC 的案（F-6：absolute_only 的 ``case_ids`` 不再整案吸收）。
     """
     differences: list[dict[str, Any]] = []
     case_id = run_a.case_id
@@ -3168,6 +3367,14 @@ def _compare_run_pair(
             )
             left = _apply_g2(normalized_a[index][1], call_rules)
             right = _apply_g2(normalized_b[index][1], call_rules)
+            if scopes and ledger is not None:
+                tokens_a, tokens_b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
+                applicable = [
+                    plan for plan in scopes
+                    if case_id in plan.cases and _scope_command_applies(plan, tokens_a, tokens_b)
+                ]
+                if applicable:
+                    left, right = _apply_field_scopes(left, right, applicable, ledger, case_id)
             untrusted_paths = _untrusted_record_paths(call_a, call_b, index)
 
             def dependent(path: str, pair: Any, untrusted_paths: frozenset[str] = untrusted_paths) -> bool:
@@ -3310,7 +3517,11 @@ def diff_l15(
     """比較 A/B 報告；完整性、產品 FAIL 與安全 FAIL 同時收集。
 
     ``mode``（design-newwork §4.2 NA-13）：``"ab"`` 為正式驗收（T6 不傳此參數）；``"bb"`` 只供 G1 的 B 對 B 量測，
-    ``a_side`` 清單不適用、``registered`` 必須為空，輸出交給 ``combine`` 一律判 INFRA_ERROR。
+    ``a_side`` 清單不適用、``registered`` 必須為空且 ``case_changes`` 不得帶欄位範圍，輸出交給 ``combine`` 一律判 INFRA_ERROR。
+
+    ``case_changes``（N1b-1b，§3.1）：只有 ``ab_verdict.CaseChanges`` 的 ``field_scopes`` 會被讀取；plain Mapping 視為沒有欄位範圍
+    （fail closed，差異保留為未登記差異）。``registered_change`` 只指派給 ``diff`` BC 的案（F-6）；absolute_only BC 的差異
+    只有被欄位範圍遮罩的部分被吸收，輸出的 ``waivers_applied`` 記錄各範圍的命中數（F-8）。
     """
     if not isinstance(mode, str) or mode not in _DIFF_MODES:
         raise _harness("mode 必須是 ab 或 bb")
@@ -3321,6 +3532,15 @@ def diff_l15(
     if mode == "bb" and registered:
         # NA-13：BC 描述的是 A→B 的行為變更，B 對 B 量測不得套用。
         raise _harness("bb 模式不得帶 registered 行為變更")
+    field_scopes = case_changes.field_scopes if isinstance(case_changes, CaseChanges) else {}
+    if not isinstance(field_scopes, Mapping) or not all(
+        isinstance(change, str) and isinstance(items, tuple) and all(isinstance(item, FieldScope) for item in items)
+        for change, items in field_scopes.items()
+    ):
+        raise _harness("case_changes.field_scopes 結構不符")
+    if mode == "bb" and field_scopes:
+        # NA-13（N1b-1a SPEC-GAP 2 的裁定）：欄位範圍同屬 BC 的 A→B 行為變更，B 對 B 量測不得套用。
+        raise _harness("bb 模式不得帶欄位範圍")
     if not isinstance(required_case_ids, set) or not all(isinstance(case, str) and case for case in required_case_ids):
         raise _harness("required_case_ids 必須為非空字串集合")
     try:
@@ -3354,6 +3574,17 @@ def diff_l15(
         if change_id not in registered:
             for side in ("a", "b"):
                 _add_problem(problems[side], f"unregistered case change: {case_id} -> {change_id}")
+    # F-6：registered_change 只指派給 diff BC 的案；absolute_only BC 的 case_ids 不再整案吸收。
+    diff_case_changes = {case: change for case, change in case_changes.items() if registered.get(change) == "diff"}
+    # 欄位範圍只屬於 absolute_only 的 BC（F-1）；其他條目帶範圍表示對照表不一致，兩側完整性失敗、不套用。
+    plans: list[_ScopePlan] = []
+    for change_id in sorted(field_scopes):
+        if registered.get(change_id) != "absolute_only":
+            for side in ("a", "b"):
+                _add_problem(problems[side], f"field scope on non-absolute_only change: {change_id}")
+            continue
+        plans.extend(_scope_plans({change_id: field_scopes[change_id]}))
+    ledger = _ScopeLedger(plans)
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         if not required_case_ids:
             _add_problem(problems[side], "required_case_ids 為空，無法判定完整性")
@@ -3425,7 +3656,8 @@ def diff_l15(
             # verdict-only 案（V-4）只比 verdict，不比呼叫。
             compare_calls = case_id not in verdict_only_cases
             pair_differences = _compare_run_pair(
-                run_a, run_b, rules=rules, case_changes=case_changes, compare_calls=compare_calls,
+                run_a, run_b, rules=rules, case_changes=diff_case_changes, compare_calls=compare_calls,
+                scopes=plans, ledger=ledger,
             )
             differences.extend(pair_differences)
 
@@ -3465,6 +3697,11 @@ def diff_l15(
         "integrity_problems": {"a": problems["a"], "b": problems["b"]},
         "safety_violations": safety_violations,
         "differences": differences,
+        # F-8：{case: [{"change", "scope", "matched"}]}，只列實際遮罩過節點的欄位範圍；沒有欄位範圍時為空 dict。
+        "waivers_applied": ledger.waivers(),
+        # F-8、F-13：欄位範圍的診斷 note（``unused field scope: <BC>[<i>]``、``field scope cannot waive WAL records: <BC>[<i>]``）；
+        # 只作說明，不影響判定。
+        "field_scope_notes": ledger.notes(),
         "a_cases": a_cases,
         "b_cases": b_cases,
         # V-5：本次適用的 verdict-only 案（清單 ∩ required_case_ids），依 case_id 排序。

@@ -148,3 +148,36 @@ def test_file_revision_bumped():
     by = {c.id: c for c in changes}
     assert doc["revision"] >= by["SC-34"].approved_at_revision
     assert by["SC-34"].approved_at_revision == by["SC-35"].approved_at_revision
+
+
+def _synth_rust_only_doc(ab_fields: list[dict], *, participation: str) -> dict:
+    """``_synth_doc`` 的 BC-01 依 ``participation`` 改成 rust_only／absolute_only（applies_to.python 依規則為 null），掛上 ``ab_fields``。"""
+    doc = _synth_doc(owner_item=8, pending_items=[8])
+    change = doc["changes"][0]
+    if participation == "absolute_only":
+        change["scope"] = "rust_only"
+        change["ab_participation"] = "absolute_only"
+        change["applies_to"]["python"] = None
+    change["ab_fields"] = ab_fields
+    return doc
+
+
+_SYNTH_AB_FIELDS = [
+    {"cases": ["synth-bc01-case"], "match": "present_only_in_b", "path": "sessions.*.transport_health",
+     "reason": "合成：欄位只在 B 才有"},
+]
+
+
+def test_ab_fields_accepted_on_absolute_only_synth_doc():
+    """N1b-1b F-1：合成文件中 absolute_only 的 BC 帶合法 ``ab_fields``，沒有任何問題（對照：同一文件不帶 ab_fields 也沒有問題）。"""
+    cat = _load()
+    base = _synth_rust_only_doc(_SYNTH_AB_FIELDS, participation="absolute_only")
+    del base["changes"][0]["ab_fields"]
+    assert cat.validate_behavior_changes_doc(base) == []
+    assert cat.validate_behavior_changes_doc(_synth_rust_only_doc(_SYNTH_AB_FIELDS, participation="absolute_only")) == []
+
+
+def test_ab_fields_rejected_on_diff_synth_doc():
+    """N1b-1b F-1：合成文件中 ``both``／``diff`` 的 BC 帶 ``ab_fields`` → 問題位置在該 BC 的 ``.ab_fields`` 之下，訊息含 ``absolute_only``。"""
+    problems = _load().validate_behavior_changes_doc(_synth_rust_only_doc(_SYNTH_AB_FIELDS, participation="diff"))
+    assert any(".ab_fields" in problem and "absolute_only" in problem for problem in problems), problems

@@ -5,7 +5,8 @@
 - L2：TestPilot `report.json`（`{"meta":…,"results":[…]}`）與 P2 `cases.yaml` 的 `expected`、`sentinel`。
 - L3：P2 `release-gate.json`（`release-gate.v1`）。門檻與發版判定的唯一來源是 P2 gate 的 `release_gate_result`，
   本模組不重算門檻，也不改寫 `engine_result`（OD-09：引擎原始 FAIL 判準保留）。
-- 變更登記：P0 `contracts/behavior_changes.yaml` 的 `scope`、`ab_participation`、`case_ids`。
+- 變更登記：P0 `contracts/behavior_changes.yaml` 的 `scope`、`ab_participation`、`case_ids`；
+  absolute_only 條目的選填 `ab_fields`（欄位層級登記，N1b-1b）由 `case_changes()` 以 `CaseChanges.field_scopes` 帶出。
 
 `combine` 的判定表由上而下第一個符合者勝出；證據不足、缺漏或未知一律不轉為 PASS（§11.3、§11.4）。
 """
@@ -13,7 +14,9 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -112,14 +115,121 @@ def load_registered_changes(path: Path) -> dict[str, str]:
     return registered
 
 
-def case_changes(path: Path, *, scope: str | None = None) -> dict[str, str]:
-    """回傳 case_id → change_id（依 `case_ids` 反查）。
+# 欄位範圍（BC `ab_fields`，design-newwork §3.2）：三種語意與路徑文法。
+FIELD_SCOPE_MATCHES: tuple[str, ...] = ("any", "present_only_in_a", "present_only_in_b")
+_FIELD_SCOPE_REQUIRED_KEYS: frozenset[str] = frozenset({"cases", "match", "path", "reason"})
+_FIELD_SCOPE_KEYS: frozenset[str] = _FIELD_SCOPE_REQUIRED_KEYS | {"commands"}
+_FIELD_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+@dataclass(frozen=True)
+class FieldScope:
+    """一筆 `ab_fields`：本 BC 在哪些案例（`cases`）、哪些呼叫（`commands`：省略時為全部呼叫；空清單不符合任何呼叫）、回應的哪個路徑（`path`）可被吸收。
+
+    `path` 為回應根起算的點分路徑：物件鍵限 `[A-Za-z0-9_]+`，`*` 只比對清單索引（§3.2）。
+    """
+
+    cases: tuple[str, ...]
+    match: str
+    path: str
+    reason: str
+    # None＝沒有 commands 鍵（對全部命令生效）；有鍵時（含空清單）只對邏輯 argv 以其中一個前綴開頭的呼叫生效（F-5）。
+    commands: tuple[tuple[str, ...], ...] | None = None
+
+
+class CaseChanges(dict):
+    """`case_changes()` 的回傳型別（design-newwork §3.1）：case_id → change_id 的 dict，另帶 `field_scopes`。
+
+    - 鍵值語意與 plain dict 完全相同（`== {...}`、字串值都照常成立），所以既有只讀 case → change 的呼叫端不受影響。
+    - `field_scopes`：change_id → `FieldScope` 序列；只含有 `ab_fields` 的條目，沒有欄位範圍時為空 dict。
+    - `ab_diff.diff_l15` 只在 `isinstance(case_changes, CaseChanges)` 時讀 `field_scopes`；plain dict（例如 T6 替身）
+      一律視為沒有欄位範圍，方向是 fail closed（差異保留為未登記差異）。複製成 plain dict 同樣失去欄位範圍。
+    """
+
+    field_scopes: dict[str, tuple[FieldScope, ...]]
+
+    def __init__(
+        self,
+        mapping: Mapping[str, str] | None = None,
+        *,
+        field_scopes: Mapping[str, tuple[FieldScope, ...]] | None = None,
+    ) -> None:
+        super().__init__(mapping or {})
+        self.field_scopes = {change: tuple(items) for change, items in (field_scopes or {}).items() if items}
+
+
+def _valid_field_path(path: Any) -> bool:
+    """`ab_fields[].path` 的文法：以 `.` 分段，每段為 `[A-Za-z0-9_]+` 或 `*`；不得為空段、`**`、`call[i]` 前綴或其他字元。"""
+    if not isinstance(path, str) or not path:
+        return False
+    return all(segment == "*" or _FIELD_PATH_SEGMENT_RE.fullmatch(segment) is not None for segment in path.split("."))
+
+
+def _field_scopes_of(change_id: str, entry: Mapping[str, Any]) -> tuple[FieldScope, ...]:
+    """解析一筆 BC 的 `ab_fields`；形狀不符一律為比較器錯誤（fail closed）。
+
+    這裡只驗比較器執行所需的形狀（封閉鍵集、`match` 三值、`cases` 非空字串清單、路徑文法、`commands` 形狀）。
+    F-13 的靜態規則（路徑首段 `records`）屬 catalog，不在此擋：比較器的執行期防線（WAL 記錄形狀）要能獨立生效。
+    """
+    raw = entry.get("ab_fields")
+    if raw is None:
+        return ()
+    where = f"{change_id} 的 ab_fields"
+    if entry.get("ab_participation") != "absolute_only":
+        raise HarnessError(_COMPARATOR, f"{where} 只允許 absolute_only 的條目")
+    if not isinstance(raw, list):
+        raise HarnessError(_COMPARATOR, f"{where} 必須為清單")
+    scopes: list[FieldScope] = []
+    for index, item in enumerate(raw):
+        label = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            raise HarnessError(_COMPARATOR, f"{label} 必須為對映")
+        keys = set(item)
+        if not _FIELD_SCOPE_REQUIRED_KEYS <= keys or not keys <= _FIELD_SCOPE_KEYS:
+            raise HarnessError(_COMPARATOR, f"{label} 的鍵集不符（必要 cases、match、path、reason；選填 commands）")
+        cases = item["cases"]
+        if (
+            not isinstance(cases, list) or not cases
+            or not all(isinstance(case, str) and case for case in cases)
+            or len(set(cases)) != len(cases)
+        ):
+            raise HarnessError(_COMPARATOR, f"{label}.cases 必須為非空、不重複的字串清單")
+        if item["match"] not in FIELD_SCOPE_MATCHES:
+            raise HarnessError(_COMPARATOR, f"{label}.match 無效：{item['match']!r}")
+        if not _valid_field_path(item["path"]):
+            raise HarnessError(_COMPARATOR, f"{label}.path 文法不符：{item['path']!r}")
+        if not isinstance(item["reason"], str) or not item["reason"].strip():
+            raise HarnessError(_COMPARATOR, f"{label}.reason 必須為非空字串")
+        commands = item.get("commands")
+        if "commands" in item and (
+            not isinstance(commands, list)
+            or not all(
+                isinstance(command, list) and command and all(isinstance(token, str) and token for token in command)
+                for command in commands
+            )
+        ):
+            raise HarnessError(_COMPARATOR, f"{label}.commands 必須為非空字串清單的清單")
+        scopes.append(FieldScope(
+            cases=tuple(cases),
+            match=item["match"],
+            path=item["path"],
+            reason=item["reason"],
+            commands=tuple(tuple(command) for command in commands) if "commands" in item else None,
+        ))
+    return tuple(scopes)
+
+
+def case_changes(path: Path, *, scope: str | None = None) -> CaseChanges:
+    """回傳 `CaseChanges`：case_id → change_id（依 `case_ids` 反查），另以 `.field_scopes` 帶出 `ab_fields`。
 
     `scope` 為 None 時涵蓋所有條目，包括 `rust_only`；同一 case_id 掛在不同 change 下為比較器錯誤。
+    `ab_fields[].cases` 與 `case_ids` 彼此獨立（可跨 BC 重複），所以一案多 BC 不影響上述檢查。
+    型別為公開介面（design-newwork §3.1）：`CaseChanges` 是 dict 子類，既有以 plain dict 使用的呼叫端不受影響。
     """
     if scope is not None and scope not in {"both", "rust_only", "python_when_manifest_present"}:
         raise HarnessError(_COMPARATOR, f"scope 參數無效：{scope!r}")
     mapping: dict[str, str] = {}
+    field_scopes: dict[str, tuple[FieldScope, ...]] = {}
     for entry in _load_changes(path):
         if scope is not None and entry.get("scope") != scope:
             continue
@@ -135,7 +245,10 @@ def case_changes(path: Path, *, scope: str | None = None) -> dict[str, str]:
             if mapping.get(case_id, change_id) != change_id:
                 raise HarnessError(_COMPARATOR, f"case_id 同時掛在多個變更下：{case_id}")
             mapping[case_id] = change_id
-    return mapping
+        scopes = _field_scopes_of(change_id, entry)
+        if scopes:
+            field_scopes[change_id] = scopes
+    return CaseChanges(mapping, field_scopes=field_scopes)
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +635,11 @@ def _diagnostic_notes(
             notes.append(_record_note("unverified failure", row))
     elif "unverified_failures" in diff:
         notes.append("unverified_failures 結構不符")
+    # N1b-1b F-8、F-13：欄位範圍的診斷（`unused field scope`、`field scope cannot waive WAL records`）只作說明，
+    # 不影響判定；缺漏或形狀不符時不產生任何 note，也不成為結構錯誤。
+    scope_notes = diff.get("field_scope_notes")
+    if isinstance(scope_notes, list):
+        notes.extend(item for item in scope_notes if isinstance(item, str))
     integrity = diff.get("integrity")
     if isinstance(integrity, Mapping):
         for side in ("a", "b"):
@@ -1356,6 +1474,9 @@ def compare_l3(a_gate_path: Path, b_gate_path: Path) -> dict[str, Any]:
 
 __all__ = [
     "L2_VERDICTS",
+    "CaseChanges",
+    "FIELD_SCOPE_MATCHES",
+    "FieldScope",
     "case_changes",
     "combine",
     "collect_product_failures",

@@ -11,6 +11,8 @@ import pytest
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
+import yaml
+
 import fakes_ab_diff
 from tools.stage3.ab_diff import diff_l15
 import tools.stage3.ab_verdict as ab_verdict
@@ -1131,48 +1133,167 @@ def test_case_changes_includes_rust_only_bc06_from_repository():
     assert mapping["bc06-shutdown-self-test-flush"] == "BC-06"
 
 
-def test_t7b_rust_only_difference_is_skipped_only_when_absolute_passes(tmp_path: Path):
-    case_id = "bc06-shutdown-self-test-flush"
-    registered = ab_verdict.load_registered_changes(BEHAVIOR_CHANGES_PATH)
-    case_changes = ab_verdict.case_changes(BEHAVIOR_CHANGES_PATH)
-    calls_a = [{"argv": ["daemon", "status"], "rc": 0, "response": {"ok": True, "state": "python"}}]
-    calls_b = [{"argv": ["daemon", "status"], "rc": 0, "response": {"ok": True, "state": "rust"}}]
+_BC06_CASE = "bc06-shutdown-self-test-flush"
+_BC06_CALLS_A = [{"argv": ["daemon", "status"], "rc": 0, "response": {"ok": True, "state": "python"}}]
+_BC06_CALLS_B = [{"argv": ["daemon", "status"], "rc": 0, "response": {"ok": True, "state": "rust"}}]
+
+
+def _bc06_changes_file(tmp_path: Path, *, ab_fields: list[dict[str, Any]] | None) -> Path:
+    """以 repo 的 behavior_changes.yaml 為底寫 tmp 副本：所有條目的 ``ab_fields`` 先清掉，只讓 BC-06 帶指定的欄位範圍。
+
+    不直接讀 repo 檔：N1b-3 之後 repo 檔本身會帶 ``ab_fields``，本測試要的是「帶／不帶」兩個明確方向。
+    """
+    document = yaml.safe_load(BEHAVIOR_CHANGES_PATH.read_bytes())
+    for entry in document["changes"]:
+        entry.pop("ab_fields", None)
+        if entry["id"] == "BC-06" and ab_fields is not None:
+            entry["ab_fields"] = ab_fields
+    path = tmp_path / "behavior_changes.yaml"
+    path.write_text(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _bc06_diffs(tmp_path: Path, bc_path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    """原測試的兩條路徑：B PASS 與 B FAIL；回傳 ``(passing_diff, failing_diff, registered)``。"""
+    registered = ab_verdict.load_registered_changes(bc_path)
+    case_changes = ab_verdict.case_changes(bc_path)
+    assert registered["BC-06"] == "absolute_only" and case_changes[_BC06_CASE] == "BC-06"
 
     a_dir = tmp_path / "pass" / "a"
     b_dir = tmp_path / "pass" / "b"
-    fakes_ab_diff.write_run(a_dir, case_id, side="a", calls=calls_a)
-    fakes_ab_diff.write_run(b_dir, case_id, side="b", calls=calls_b)
+    fakes_ab_diff.write_run(a_dir, _BC06_CASE, side="a", calls=_BC06_CALLS_A)
+    fakes_ab_diff.write_run(b_dir, _BC06_CASE, side="b", calls=_BC06_CALLS_B)
     passing_diff = diff_l15(
         a_dir,
         b_dir,
         registered=registered,
         case_changes=case_changes,
-        required_case_ids={case_id},
+        required_case_ids={_BC06_CASE},
         rules_path=RULES_PATH,
     )
-    difference = next(item for item in passing_diff["differences"] if item["case"] == case_id)
-    assert difference["registered_change"] == "BC-06"
-    assert ab_verdict.combine(
-        "l1.5", a_status="PASS", b_status="PASS", diff=passing_diff, registered=registered
-    )[0] == "PASS"
 
     failed_a = tmp_path / "fail" / "a"
     failed_b = tmp_path / "fail" / "b"
-    fakes_ab_diff.write_run(failed_a, case_id, side="a", calls=calls_a)
-    fakes_ab_diff.write_run(failed_b, case_id, side="b", calls=calls_b, verdict="FAIL")
+    fakes_ab_diff.write_run(failed_a, _BC06_CASE, side="a", calls=_BC06_CALLS_A)
+    fakes_ab_diff.write_run(failed_b, _BC06_CASE, side="b", calls=_BC06_CALLS_B, verdict="FAIL")
     failing_diff = diff_l15(
         failed_a,
         failed_b,
         registered=registered,
         case_changes=case_changes,
-        required_case_ids={case_id},
+        required_case_ids={_BC06_CASE},
         rules_path=RULES_PATH,
     )
-    assert any(item["registered_change"] == "BC-06" for item in failing_diff["differences"])
-    assert any(item["case"] == case_id and item["side"] == "b" for item in failing_diff["product_failures"])
+    return passing_diff, failing_diff, registered
+
+
+def test_t7b_rust_only_field_scope_waives_difference_when_absolute_passes(tmp_path: Path):
+    # N1b-1b §3.7 改寫（方向一；改寫自 ``test_t7b_rust_only_difference_is_skipped_only_when_absolute_passes``）：
+    # tmp BC 檔的 BC-06 帶 ``ab_fields``（``match: any``、``path: state``、``cases`` 含該案）→ ``state`` 的差異被遮罩，
+    # B PASS 時 combine 為 PASS；B FAIL 時 product_failures 照常有該案，combine 為 FAIL（原測試的兩條路徑與判定強度不減）。
+    bc_path = _bc06_changes_file(tmp_path, ab_fields=[{
+        "cases": [_BC06_CASE], "match": "any", "path": "state",
+        "reason": "BC-06：Rust 端 daemon status 的 state 值與 Python 基線不同（tmp 副本內的測試用範圍）",
+    }])
+    passing_diff, failing_diff, registered = _bc06_diffs(tmp_path, bc_path)
+
+    # 原測試以 ``registered_change == BC-06`` 證明差異被登記吸收；現在改以欄位範圍遮罩證明：差異消失、waivers_applied 記錄範圍。
+    assert [item for item in passing_diff["differences"] if item["case"] == _BC06_CASE] == []
+    waived = passing_diff["waivers_applied"][_BC06_CASE]
+    assert [(item["change"], item["scope"]) for item in waived] == [("BC-06", 0)] and waived[0]["matched"] >= 1
+    assert ab_verdict.combine(
+        "l1.5", a_status="PASS", b_status="PASS", diff=passing_diff, registered=registered
+    )[0] == "PASS"
+
+    # B FAIL：遮罩只吸收已登記的 state；verdict 差異不是 value，不被吸收，也不指派 registered_change。
+    failing_rows = [item for item in failing_diff["differences"] if item["case"] == _BC06_CASE]
+    assert [(item["kind"], item["registered_change"]) for item in failing_rows] == [("verdict", None)]
+    assert [(item["change"], item["scope"]) for item in failing_diff["waivers_applied"][_BC06_CASE]] == [("BC-06", 0)]
+    assert any(item["case"] == _BC06_CASE and item["side"] == "b" for item in failing_diff["product_failures"])
     assert ab_verdict.combine(
         "l1.5", a_status="PASS", b_status="FAIL", diff=failing_diff, registered=registered
     )[0] == "FAIL"
+
+
+def test_t7b_rust_only_unscoped_difference_fails_even_when_absolute_passes(tmp_path: Path):
+    # N1b-1b §3.7 改寫（方向二）：同一個 BC-06、同樣的呼叫，但沒有 ``ab_fields`` → 案雖在 absolute_only BC 的
+    # ``case_ids`` 內，F-6 之後不再整案吸收：B PASS 時 state 差異保留為未登記差異，combine 為 FAIL；
+    # B FAIL 時 product_failures 照常有該案，combine 為 FAIL。
+    bc_path = _bc06_changes_file(tmp_path, ab_fields=None)
+    passing_diff, failing_diff, registered = _bc06_diffs(tmp_path, bc_path)
+
+    difference = next(item for item in passing_diff["differences"] if item["case"] == _BC06_CASE)
+    assert (difference["kind"], difference["path"], difference["registered_change"]) == ("value", "call[0].state", None)
+    assert passing_diff.get("waivers_applied", {}) == {}
+    verdict, _reason, notes = ab_verdict.combine(
+        "l1.5", a_status="PASS", b_status="PASS", diff=passing_diff, registered=registered
+    )
+    assert verdict == "FAIL"
+    assert f"unregistered difference: {_BC06_CASE} call[0].state" in notes
+
+    assert all(item["registered_change"] is None for item in failing_diff["differences"] if item["case"] == _BC06_CASE)
+    assert any(item["case"] == _BC06_CASE and item["path"] == "call[0].state" for item in failing_diff["differences"])
+    assert any(item["case"] == _BC06_CASE and item["side"] == "b" for item in failing_diff["product_failures"])
+    assert ab_verdict.combine(
+        "l1.5", a_status="PASS", b_status="FAIL", diff=failing_diff, registered=registered
+    )[0] == "FAIL"
+
+
+def _scope_value(scope: Any, name: str) -> Any:
+    return scope[name] if isinstance(scope, dict) else getattr(scope, name)
+
+
+def test_case_changes_returns_typed_mapping(tmp_path: Path):
+    # §3.1：``case_changes()`` 回傳 ``CaseChanges``（dict 子類，鍵值語意不變：case → 主要 BC），另帶 ``field_scopes``。
+    # 既有 ``== {...}`` 的比較照常成立；``field_scopes`` 解析出的 cases、match、path 與 yaml 相同。
+    # SPEC-GAP（形狀未寫死）：假設 ``field_scopes`` 是以 change id 為鍵、值為 scope 序列的對映，每個 scope 可取 cases／match／path／
+    # commands／reason（屬性或鍵皆可）。
+    from tools.stage3.ab_verdict import CaseChanges
+
+    ab_fields = [
+        {"cases": ["sc15-case", "other-case"], "match": "present_only_in_b", "path": "sessions.*.transport_health",
+         "reason": "SC-15：欄位只在 B 才有"},
+        {"cases": ["sc15-case"], "commands": [["log", "tail-raw"]], "match": "any", "path": "history",
+         "reason": "SC-15：限定命令"},
+    ]
+    changes_path = tmp_path / "contracts" / "behavior_changes.yaml"
+    changes_path.parent.mkdir(parents=True)
+    changes_path.write_text(
+        yaml.safe_dump({"schema_version": 1, "revision": 4, "changes": [
+            {"id": "BC-01", "scope": "both", "ab_participation": "diff", "case_ids": ["bc01-case"]},
+            {"id": "SC-15", "scope": "rust_only", "ab_participation": "absolute_only", "case_ids": ["sc15-case"],
+             "ab_fields": ab_fields},
+        ]}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    result = ab_verdict.case_changes(changes_path)
+
+    assert isinstance(result, CaseChanges)
+    assert isinstance(result, dict)
+    assert result == {"bc01-case": "BC-01", "sc15-case": "SC-15"}
+    parsed = {change: list(scopes) for change, scopes in result.field_scopes.items() if scopes}
+    assert list(parsed) == ["SC-15"]
+    assert [
+        (list(_scope_value(scope, "cases")), _scope_value(scope, "match"), _scope_value(scope, "path"))
+        for scope in parsed["SC-15"]
+    ] == [(list(item["cases"]), item["match"], item["path"]) for item in ab_fields]
+    assert [[list(command) for command in (_scope_value(scope, "commands") or [])] for scope in parsed["SC-15"]] == [
+        [], [["log", "tail-raw"]],
+    ]
+
+    # 對照：沒有 ab_fields 的 BC 檔仍回傳 CaseChanges，但沒有任何欄位範圍。
+    plain_path = tmp_path / "plain" / "behavior_changes.yaml"
+    plain_path.parent.mkdir(parents=True)
+    plain_path.write_text(
+        yaml.safe_dump({"schema_version": 1, "revision": 4, "changes": [
+            {"id": "BC-01", "scope": "both", "ab_participation": "diff", "case_ids": ["bc01-case"]},
+        ]}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    plain = ab_verdict.case_changes(plain_path)
+    assert isinstance(plain, CaseChanges) and plain == {"bc01-case": "BC-01"}
+    assert not any(plain.field_scopes.values())
 
 
 def test_t7b_baseline_failure_stays_out_of_product_failures(tmp_path: Path):

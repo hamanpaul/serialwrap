@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import importlib
 import json
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -204,6 +206,54 @@ GOOD_AUX = textwrap.dedent("""\
       - value: REATTACH
         meaning: 意義
     """)
+
+
+# --- Stage 3 N1b-1b：BC ``ab_fields``（design-newwork §3.2 F-1、F-9、F-13）的測試用文件 -------------------------
+
+_AB_FIELDS_REASON = "BC-01：Rust 端 transport_health 只在 B 才有（引用該 BC 的文字）"
+# 問題位置：現行 catalog 的定位字串是 ``changes[{i}]({id})``，所以 ``ab_fields`` 之下的問題長得像
+# ``behavior_changes.yaml:changes[0](BC-01).ab_fields[0].path: …``（SPEC-GAP：標籤括號依 catalog 既有慣例）。
+# 現況把 ``ab_fields`` 當未知鍵，只會記 ``changes[0](BC-01): 未知鍵 'ab_fields'``，不會命中這個位置。
+AB_FIELDS_LOC = re.compile(r"changes\[\d+\]\([^)]*\)\.ab_fields")
+
+
+def _valid_ab_fields() -> list[dict[str, Any]]:
+    """三種語意（any、present_only_in_a／present_only_in_b）、帶與不帶 ``commands`` 的合法 ``ab_fields``。"""
+    return [
+        {"cases": ["bc01-case-1"], "match": "any", "path": "sessions.*.state", "reason": _AB_FIELDS_REASON},
+        {
+            "cases": ["bc01-case-1", "other-case-2"],
+            "commands": [["session", "list"], ["log", "tail-raw"]],
+            "match": "present_only_in_b",
+            "path": "sessions.*.transport_health",
+            "reason": _AB_FIELDS_REASON,
+        },
+        {"cases": ["bc01-case-1"], "match": "present_only_in_a", "path": "a.b_c.D9", "reason": _AB_FIELDS_REASON},
+    ]
+
+
+def _bc_doc_with_ab_fields(ab_fields: object, *, participation: str = "absolute_only") -> dict[str, Any]:
+    """以 GOOD_BC 為底：BC-01 依 ``participation`` 改成 rust_only／absolute_only（applies_to.python 依規則為 null）或維持 both／diff，
+    再掛上 ``ab_fields``（傳 ``None`` 表示不帶）。基底本身必須沒有任何問題。"""
+    doc = yaml.safe_load(GOOD_BC)
+    change = doc["changes"][0]
+    if participation == "absolute_only":
+        change["scope"] = "rust_only"
+        change["ab_participation"] = "absolute_only"
+        change["applies_to"]["python"] = None
+    if ab_fields is not None:
+        change["ab_fields"] = ab_fields
+    return doc
+
+
+def _bc_text_with_ab_fields(ab_fields: object, *, participation: str = "absolute_only") -> str:
+    return yaml.safe_dump(_bc_doc_with_ab_fields(ab_fields, participation=participation), allow_unicode=True, sort_keys=False)
+
+
+def _ab_fields_problems(problems: list[str]) -> list[str]:
+    """位置在 ``changes[i](id).ab_fields`` 之下的問題。"""
+    return [problem for problem in problems if AB_FIELDS_LOC.search(problem)]
+
 
 
 def test_good_error_codes_doc_has_no_problems():
@@ -870,6 +920,21 @@ STRUCTURAL_CASES = [
         GOOD_AUX.replace("recommended_actions: [retry]", 'recommended_actions: ["attach／recover"]'),
         ".recommended_actions",
         id="aux_classification_action_unknown",
+    ),
+    # Stage 3 N1b-1b：BC ab_fields 的封閉鍵集與 F-1（新增的非法例；合法例見 test_catalog_ab_fields_accepted_on_absolute_only）
+    pytest.param(
+        "bc_ab_fields_on_diff_rejected",
+        "behavior_change",
+        _bc_text_with_ab_fields(_valid_ab_fields(), participation="diff"),
+        "absolute_only",
+        id="bc_ab_fields_on_diff_rejected",
+    ),
+    pytest.param(
+        "bc_ab_fields_unknown_key",
+        "behavior_change",
+        _bc_text_with_ab_fields([{**_valid_ab_fields()[0], "where": {"x": 1}}]),
+        "ab_fields[0]",
+        id="bc_ab_fields_unknown_key",
     ),
 ]
 
@@ -1847,3 +1912,108 @@ def test_bc_real_reference_format_guard() -> None:
             assert c.approval.decision_ref.startswith("serialwrap-rust-spec-final.md "), (
                 f"{c.id} spec_final decision_ref 格式錯誤: {c.approval.decision_ref!r}"
             )
+
+
+# ==============================================================================
+# Stage 3 N1b-1b：BC ``ab_fields``（design-newwork §3.2；欄位層級（F）的 catalog 列）
+#
+# 判別條件：main 的封閉鍵檢查現在就會把 ``ab_fields`` 記成未知鍵（位置是 ``changes[i](id)``，不在 ``.ab_fields`` 之下），
+# 所以「有問題」不夠；每一列都要斷言問題位置在 ``changes[i](id).ab_fields`` 之下，並配一個合法 ``ab_fields`` 零問題的對照。
+# ==============================================================================
+
+
+def test_catalog_ab_fields_accepted_on_absolute_only() -> None:
+    """absolute_only（rust_only）的 BC 帶合法 ``ab_fields``（三種 match、帶與不帶 commands）→ 沒有任何問題。"""
+    cat = _load()
+    # 基底（不帶 ab_fields）本身必須零問題，否則下面的零問題對照無法歸因於 ab_fields。
+    assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(None)) == []
+    assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(_valid_ab_fields())) == []
+
+
+def test_catalog_ab_fields_rejected_on_diff() -> None:
+    """F-1：``both``／``diff`` 的 BC 帶 ``ab_fields`` → 問題位置 ``changes[i].ab_fields``，訊息含 ``absolute_only``。"""
+    cat = _load()
+    assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(None, participation="diff")) == []
+    problems = cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(_valid_ab_fields(), participation="diff"))
+    located = [problem for problem in _ab_fields_problems(problems) if "absolute_only" in problem]
+    assert located, f"期望 changes[0](BC-01).ab_fields 之下有含 absolute_only 的問題，實際問題清單為: {problems}"
+    # 對照：同樣的 ab_fields 掛在 absolute_only 的 BC 上沒有問題。
+    assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(_valid_ab_fields())) == []
+
+
+def _shape_case(name: str, ab_fields: object, needle: str) -> Any:
+    return pytest.param(ab_fields, needle, id=name)
+
+
+def _without(entry: dict[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k != key}
+
+
+_AB_BASE = {"cases": ["bc01-case-1"], "match": "any", "path": "sessions.*.state", "reason": _AB_FIELDS_REASON}
+
+
+@pytest.mark.parametrize(
+    ("ab_fields", "needle"),
+    [
+        _shape_case("missing_cases", [_without(_AB_BASE, "cases")], "cases"),
+        _shape_case("empty_cases", [{**_AB_BASE, "cases": []}], "cases"),
+        _shape_case("unknown_key", [{**_AB_BASE, "bogus": 1}], "bogus"),
+        _shape_case("path_call_prefix", [{**_AB_BASE, "path": "call[0].x"}], "path"),
+        _shape_case("path_double_dot", [{**_AB_BASE, "path": "a..b"}], "path"),
+        _shape_case("path_double_star", [{**_AB_BASE, "path": "a.**"}], "path"),
+        _shape_case("path_hyphen", [{**_AB_BASE, "path": "a.b-c"}], "path"),
+        _shape_case("match_drop_elements", [{**_AB_BASE, "match": "drop_elements"}], "match"),
+        _shape_case("key_where", [{**_AB_BASE, "where": {"x": 1}}], "where"),
+        _shape_case("key_side", [{**_AB_BASE, "side": "b"}], "side"),
+        _shape_case("key_element_contract", [{**_AB_BASE, "element_contract": "wal_tx"}], "element_contract"),
+        _shape_case("key_adjust", [{**_AB_BASE, "adjust": {"seq": "-1"}}], "adjust"),
+    ],
+)
+def test_catalog_ab_fields_shape(ab_fields: object, needle: str) -> None:
+    """F-9：封閉鍵集（cases、commands、match、path、reason）、cases 非空、路徑文法、match 三值；每一列都記問題，
+    位置在 ``changes[i].ab_fields`` 之下且點名出問題的鍵；同一個 BC 換成合法內容時沒有任何問題。"""
+    cat = _load()
+    problems = cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields(ab_fields))
+    located = [problem for problem in _ab_fields_problems(problems) if needle in problem]
+    assert located, f"期望 changes[0](BC-01).ab_fields 之下有點名 '{needle}' 的問題，實際問題清單為: {problems}"
+    # 合法對照：同一個 BC 換成合法的 ab_fields 沒有任何問題。
+    assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields([copy.deepcopy(_AB_BASE)])) == []
+
+
+def test_catalog_ab_fields_does_not_relax_case_ids_uniqueness() -> None:
+    """``ab_fields[].cases`` 與 ``case_ids`` 彼此獨立：兩個 BC 的 ``case_ids`` 重複照舊記 ``case_ids 全檔重複``；
+    兩個 BC 的 ``ab_fields.cases`` 重複則沒有任何問題（一案多 BC 不必放寬 case_ids 的唯一性）。"""
+    cat = _load()
+    duplicated = yaml.safe_load(GOOD_BC)
+    duplicated["changes"][1]["case_ids"] = list(duplicated["changes"][0]["case_ids"])
+    problems = cat.validate_behavior_changes_doc(duplicated)
+    assert any("case_ids 全檔重複" in problem for problem in problems), problems
+
+    shared = _bc_doc_with_ab_fields(_valid_ab_fields())
+    second = copy.deepcopy(shared["changes"][0])
+    second["id"] = "BC-02"
+    second["case_ids"] = ["bc02-case-1"]
+    shared["changes"].insert(1, second)
+    assert shared["changes"][0]["ab_fields"][0]["cases"] == second["ab_fields"][0]["cases"]
+    assert cat.validate_behavior_changes_doc(shared) == []
+
+
+@pytest.mark.parametrize("layer", ["static"], ids=["static"])
+def test_field_scope_cannot_waive_wal_records(layer: str) -> None:
+    """F-13 靜態（C＋D 列的 static 半：runtime 半在 tests/test_stage3_ab_diff.py，同名、同為單一參數）：
+    ``any``、``present_only_*`` 的路徑首段是 ``records`` 時 catalog 記問題；位置在 ``changes[i].ab_fields`` 之下。
+    對照：``records`` 不在首段（sessions.*.records）或其他路徑（history）是合法的。"""
+    cat = _load()
+    for match, path in (
+        ("any", "records.*.meta"),
+        ("any", "records"),
+        ("present_only_in_a", "records.*.seq"),
+        ("present_only_in_b", "records.*.payload_b64"),
+    ):
+        scope = {**_AB_BASE, "match": match, "path": path}
+        problems = cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields([scope]))
+        located = [problem for problem in _ab_fields_problems(problems) if "records" in problem or "WAL" in problem]
+        assert located, f"{match} {path}: 期望 changes[0](BC-01).ab_fields 之下有 WAL records 的問題，實際為 {problems}"
+    for match, path in (("any", "sessions.*.records"), ("any", "history"), ("present_only_in_b", "recordset.*.meta")):
+        scope = {**_AB_BASE, "match": match, "path": path}
+        assert cat.validate_behavior_changes_doc(_bc_doc_with_ab_fields([scope])) == [], (match, path)
