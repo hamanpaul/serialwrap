@@ -5383,3 +5383,38 @@ def test_u27_mono_ts_ns_valid_int_masked(tmp_path: Path):
 
     assert result["integrity_problems"] == {"a": [], "b": []}
     assert result["differences"] == []
+
+
+@pytest.mark.parametrize("layout", ["a_side_na", "unpaired_b_run"])
+def test_u27_mono_ts_ns_violation_b_is_fail_outside_pairing(tmp_path: Path, layout: str):
+    # 第 1 輪審查 STAGE3-0bdcffa-1 的回歸：U-27 的 B 側判定不得依賴 A/B 配對。
+    # - a_side_na：a_side 清單案 A 為合法 NA 紀錄（不配對），B 已執行且 log tail-raw 有 mono_ts_ns=-1；
+    # - unpaired_b_run：B 多出一個沒有 A 對應的 run，該 run 的 log tail-raw 有 mono_ts_ns=-1。
+    # 兩者 B 側的格式違反都必須記為產品 FAIL（原因字串比照 U-27），combine 為 FAIL，不得因沒有配對而漏掉。
+    bad = _n1b_tail_raw(_n1b_u27_records(1_000_000_000, -1))
+    if layout == "a_side_na":
+        rules_path, scope = _n1b_scope_rules(tmp_path)
+        case_id = _N1B_A_SIDE_CASE
+        a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+        _n1b_na(a_dir, case_id, "a_side", scope)
+        _n1b_run(b_dir, case_id, "b", calls=[bad])
+    else:
+        rules_path = RULES_PATH
+        case_id = "n1b1a-u27-unpaired"
+        good = _n1b_tail_raw(_n1b_u27_records(1_000_000_000, 2_000_000_000))
+        a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[good], b_calls=[good])
+        _n1b_run(b_dir, case_id, "b", calls=[bad], run_index=2)
+
+    result = _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path)
+    reason = f"wal record format: {case_id} call[0].records[1] mono_ts_ns"
+
+    if layout == "a_side_na":
+        # 正向前提：A 側 NA 紀錄被接受；否則 A 側完整性問題本身就會讓結果不是 PASS。
+        assert result["integrity_problems"]["a"] == []
+        assert result["not_applicable"] == {"a": {case_id: "a_side"}, "b": {}}
+    assert [
+        row for row in result["product_failures"] if row["side"] == "b" and row["case"] == case_id and row["reason"] == reason
+    ], result["product_failures"]
+    verdict, _reason, notes = _n1b_combine(result)
+    assert verdict == "FAIL"
+    assert reason in _n1b_text(result, notes)
