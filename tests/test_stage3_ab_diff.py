@@ -5894,34 +5894,54 @@ def test_diff_participation_case_reason_kept(tmp_path: Path):
 @pytest.mark.parametrize("kind", ["verdict", "call_count", "argv", "rc"])
 def test_structural_kinds_not_waivable(tmp_path: Path, kind: str):
     # F-2：只有 kind == "value" 的差異能被欄位範圍吸收；verdict、call_count、argv、rc 不能。
-    # 每個參數的呼叫都有一處被範圍遮罩的 value 差異（state；正向前提：範圍確實命中），
-    # 同一案另有結構類差異：必須保留，且不得指派 registered_change（F-6）。
+    # 範圍 [0] ``any state`` 遮罩一處 value 差異（正向前提：範圍確實命中）。
+    # 範圍 [1] 的路徑與結構類差異的路徑（去掉 ``call[i].`` 前綴）同名：回應內刻意帶同名的鍵（rc、argv、comparison.verdict）、
+    # 兩側值不同，所以範圍 [1] 命中那個 value 節點；但同名的結構類差異（call[0].rc、call[0].argv、comparison.verdict）必須保留，
+    # 且不得指派 registered_change（F-6）。若實作以差異路徑字串去比對範圍而不看 kind，這裡會被吸收。
+    # call_count 的差異路徑 ``call[1]`` 去掉前綴後是空字串，沒有合法的範圍路徑可以同名，只驗範圍 [0]（SPEC-GAP）。
     case_id = f"n1b1b-structural-{kind.replace('_', '-')}"
-    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
-        _n1b1b_scope([case_id], "any", "state"),
-    ]))
-    a_calls = [_call(_N1B_LIST, {"ok": True, "state": "python"})]
-    b_calls = [_call(_N1B_LIST, {"ok": True, "state": "rust"})]
+    same_name_path = {"verdict": "comparison.verdict", "argv": "argv", "rc": "rc"}.get(kind)
+    scopes = [_n1b1b_scope([case_id], "any", "state")]
+    if same_name_path is not None:
+        scopes.append(_n1b1b_scope([case_id], "any", same_name_path))
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=scopes))
+
+    def response(value: str) -> dict:
+        body: dict = {"ok": True, "state": value}
+        if kind == "rc":
+            body["rc"] = value
+        elif kind == "argv":
+            body["argv"] = value
+        elif kind == "verdict":
+            body["comparison"] = {"verdict": value}
+        return body
+
+    a_calls = [_call(_N1B_LIST, response("python"))]
+    b_calls = [_call(_N1B_LIST, response("rust"))]
     b_kwargs: dict = {}
     if kind == "verdict":
         b_kwargs = {"verdict": "FAIL", "reason": "candidate command failed"}
     elif kind == "call_count":
         b_calls = [*b_calls, _n1b_plain()]
     elif kind == "argv":
-        b_calls = [_call(["serialwrap", "session", "status"], {"ok": True, "state": "rust"})]
+        b_calls = [_call(["serialwrap", "session", "status"], response("rust"))]
     elif kind == "rc":
-        b_calls = [_call(_N1B_LIST, {"ok": True, "state": "rust"}, rc=1)]
+        b_calls = [_call(_N1B_LIST, response("rust"), rc=1)]
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     _n1b_run(a_dir, case_id, "a", calls=a_calls)
     _n1b_run(b_dir, case_id, "b", calls=b_calls, **b_kwargs)
 
     result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
 
-    assert [item for item in result["differences"] if item["kind"] == "value"] == []
-    assert _n1b1b_waived_ids(result, case_id) == [("BC-21", 0)]
+    assert [item for item in result["differences"] if item["case"] == case_id and item["kind"] == "value"] == []
+    expected_scopes = [("BC-21", index) for index in range(len(scopes))]
+    assert _n1b1b_waived_ids(result, case_id) == expected_scopes
     kept = [item for item in result["differences"] if item["case"] == case_id and item["kind"] == kind]
     assert len(kept) == 1, result["differences"]
     assert kept[0]["registered_change"] is None
+    assert kept[0]["path"] == {
+        "verdict": "comparison.verdict", "call_count": "call[1]", "argv": "call[0].argv", "rc": "call[0].rc",
+    }[kind]
     verdict, _reason, _notes = _n1b_combine(result, registered=registered, b_status="FAIL" if kind == "verdict" else "PASS")
     assert verdict == "FAIL"
 
