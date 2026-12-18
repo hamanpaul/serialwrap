@@ -240,7 +240,8 @@ class AbField:
     match: str
     path: str
     reason: str
-    commands: tuple[tuple[str, ...], ...] = ()
+    # None＝沒有 commands 鍵（對全部命令生效）；有鍵時（含空清單）只對邏輯 argv 以其中一個前綴開頭的呼叫生效。
+    commands: tuple[tuple[str, ...], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -908,8 +909,6 @@ def _check_ab_field_path(p: _Problems, loc: str, path: object, match: object) ->
     if bad:
         p.add(loc, f"路徑文法不符（以 . 分段，每段 [A-Za-z0-9_]+ 或 *；不得含空段、**、call[i] 前綴或其他字元）: {path!r}")
         return
-    if segments[-1] == "*":
-        p.add(loc, f"路徑不得以 * 結尾（欄位範圍只遮罩物件欄位，不移除清單元素；不做 drop_elements）: {path!r}")
     if segments[0] == _AB_FIELD_WAL_ROOT and match in ("any", "present_only_in_a", "present_only_in_b"):
         p.add(loc, f"路徑首段不得為 {_AB_FIELD_WAL_ROOT}：WAL records 不得被欄位範圍吸收（F-13）: {path!r}")
 
@@ -918,8 +917,6 @@ def _check_ab_field_commands(p: _Problems, loc: str, commands: object) -> None:
     if not isinstance(commands, list):
         p.add(loc, f"必須為 list，實際為 {_type_name(commands)}")
         return
-    if not commands:
-        p.add(loc, "不得為空 list（不限命令時省略此鍵）")
     for k, command in enumerate(commands):
         _check_str_list(p, f"{loc}[{k}]", command, nonempty=True)
 
@@ -1310,7 +1307,7 @@ def _build_behavior_changes(
                     match=f["match"],
                     path=f["path"],
                     reason=f["reason"],
-                    commands=tuple(tuple(command) for command in f.get("commands", ())),
+                    commands=tuple(tuple(command) for command in f["commands"]) if "commands" in f else None,
                 )
                 for f in c.get("ab_fields", ())
             ),

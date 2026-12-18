@@ -2873,7 +2873,7 @@ class _ScopePlan:
     change: str
     index: int
     cases: frozenset[str]
-    commands: tuple[tuple[str, ...], ...]
+    commands: tuple[tuple[str, ...], ...] | None
     match: str
     segments: tuple[str, ...]
 
@@ -2921,7 +2921,7 @@ def _scope_plans(changes: Mapping[str, tuple[FieldScope, ...]]) -> list[_ScopePl
                 change=change_id,
                 index=index,
                 cases=frozenset(scope.cases),
-                commands=tuple(tuple(command) for command in scope.commands),
+                commands=None if scope.commands is None else tuple(tuple(command) for command in scope.commands),
                 match=scope.match,
                 segments=tuple(scope.path.split(".")),
             ))
@@ -3005,8 +3005,8 @@ def _delete_path(tree: Any, path: Sequence[Any]) -> None:
 
 
 def _scope_command_applies(plan: _ScopePlan, argv_a: Sequence[str], argv_b: Sequence[str]) -> bool:
-    """F-5：沒有 ``commands`` 時對全部呼叫生效；有時兩側的邏輯 argv 都必須以其中一個前綴開頭。"""
-    if not plan.commands:
+    """F-5：沒有 ``commands`` 鍵時對全部呼叫生效；有時（含空清單，等於沒有任何前綴可符合）兩側的邏輯 argv 都必須以其中一個前綴開頭。"""
+    if plan.commands is None:
         return True
     return all(
         any(tuple(tokens[:len(prefix)]) == prefix for prefix in plan.commands)

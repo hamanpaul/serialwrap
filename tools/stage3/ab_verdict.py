@@ -133,7 +133,8 @@ class FieldScope:
     match: str
     path: str
     reason: str
-    commands: tuple[tuple[str, ...], ...] = ()
+    # None＝沒有 commands 鍵（對全部命令生效）；有鍵時（含空清單）只對邏輯 argv 以其中一個前綴開頭的呼叫生效（F-5）。
+    commands: tuple[tuple[str, ...], ...] | None = None
 
 
 class CaseChanges(dict):
@@ -199,8 +200,8 @@ def _field_scopes_of(change_id: str, entry: Mapping[str, Any]) -> tuple[FieldSco
             raise HarnessError(_COMPARATOR, f"{label}.path 文法不符：{item['path']!r}")
         if not isinstance(item["reason"], str) or not item["reason"].strip():
             raise HarnessError(_COMPARATOR, f"{label}.reason 必須為非空字串")
-        commands = item.get("commands", [])
-        if (
+        commands = item.get("commands")
+        if "commands" in item and (
             not isinstance(commands, list)
             or not all(
                 isinstance(command, list) and command and all(isinstance(token, str) and token for token in command)
@@ -213,7 +214,7 @@ def _field_scopes_of(change_id: str, entry: Mapping[str, Any]) -> tuple[FieldSco
             match=item["match"],
             path=item["path"],
             reason=item["reason"],
-            commands=tuple(tuple(command) for command in commands),
+            commands=tuple(tuple(command) for command in commands) if "commands" in item else None,
         ))
     return tuple(scopes)
 
