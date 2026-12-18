@@ -1800,6 +1800,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
       - `l1-results.v1` 記錄 commit 與 tree sha，5B 核對它與 release manifest 一致；
       - A 側記為 NOT_APPLICABLE，不算進差分；
       - 不把 P7 三案改寫為黑箱。
+    - （Stage 3 N3 加註）Linux 出口的 contract-blackbox 案比照上列 cargo 先例：`contracts/ab_normalization.yaml` 的 `l15_case_scope.not_applicable.a_side`（擁有者 2026-12-11 裁決第 3 項、2026-12-12 裁決第 2 項）在 A（baseline）側記 NOT_APPLICABLE、B 側照跑絕對判定；`both_sides`（工具自測 `p7-invariants-evidence-insufficient-is-not-pass`，2026-12-11 裁決第 4 項）兩側都記 NOT_APPLICABLE。adapter 依 manifest 角色與 `m.tools` 單檔凍結的規則檔判定，不啟動 pytest、只寫 NA 紀錄；NA 案不算進差分、不影響 suite 狀態、沒有身分列（design-newwork §4.2 NA-10～NA-12；比較器端見 T7B 的 NOT_APPLICABLE 規則）。
     - WAL 防毒／索引服務 4 案（`win-wal-av-reader-handle`、`win-wal-av-rotate`、`win-wal-av-unlink`、`win-wal-f12-progress`）：
       - 以外部程序用不同 share mode 持有或刪除 WAL 來模擬，A、B 兩側都跑；
       - F12 一案放在 serialwrap_regression，用同樣的外部 handle 模擬；

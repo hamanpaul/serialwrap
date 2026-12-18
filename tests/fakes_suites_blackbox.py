@@ -9,6 +9,8 @@
   ``tests/resource_report_plugin.py::pytest_sessionfinish``，含 ``stage3_context`` 與 ``deployed_content``）；
 - ``--junitxml`` 指向的 ``source/junit.xml``；
 - ``SW_STAGE3_CLI_LOG`` 指向的 ``source/cli-observations.ndjson``（``stage3-cli-observations.v1``）。
+  預設一筆 ``daemon status``；假 repo 規則檔 ``l15_case_scope.verdict_only`` 清單內的零 CLI 案預設零筆，
+  也就是 0 位元組的檔（Stage 3 N3，design-newwork §4.3：真實 pytest 跑這些案不會有任何 CLI 呼叫）。
 - ``SW_STAGE3_INSTANCE_ROOTS`` 指向的 ``source/instance-roots.json``（``stage3-instance-roots.v1``，Stage 3 N1a）：
   只有設了 env 才寫；``--basetemp <dir>`` 在 argv 中時宣告 ``basetemp`` 一個根，否則 ``roots: []``。
   CLI 觀測列中的字串可含 ``<<BASETEMP>>``，替身會換成該次呼叫的 ``--basetemp``（沒有 ``--basetemp`` 時換成每個
@@ -183,7 +185,7 @@ class BlackboxBehavior:
     write_cli_log: bool = True
     write_instance_roots: bool = True
     finished: bool = True
-    calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status
+    calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status（verdict_only 清單案為零筆）
     stage3_context: Any = fs.AUTO                    # AUTO：讀 SW_STAGE3_RUN_CONTEXT；None：不寫；dict：原樣寫
     deployed: Any = fs.AUTO                          # 同 fakes_suites.CaseBehavior.deployed
     deployed_patch: Callable[[dict[str, Any]], Any] | None = None
@@ -218,6 +220,8 @@ class BlackboxFake:
         self.last: fs._Outcome | None = None
         self.clock: Any = None   # 具 ``value`` 屬性的可推進時鐘（測試注入）
         self._deployed_memo: dict[tuple[str, str], dict[str, Any] | None] = {}
+        # N3：零 CLI 案（``verdict_only``）預設不產生觀測，與真實 pytest 一致；清單取自假 repo 的規則檔複本。
+        self.verdict_only = _verdict_only_cases(self.repo_root)
 
     # -- 設定
 
@@ -373,9 +377,12 @@ class BlackboxFake:
 
     def _cli_rows(self, env: Mapping[str, str], behavior: BlackboxBehavior, case_id: str,
                   basetemp: str = "") -> list[dict[str, Any]]:
-        calls = behavior.calls if behavior.calls is not None else (
-            {"args": ("daemon", "status"), "stdout": PASS_STDOUT},
-        )
+        if behavior.calls is not None:
+            calls = behavior.calls
+        elif case_id in self.verdict_only:
+            calls = ()
+        else:
+            calls = ({"args": ("daemon", "status"), "stdout": PASS_STDOUT},)
         cli = env.get("SERIALWRAP_CLI_EXE", "serialwrap")
         default_socket = f"/tmp/sw-bb-{case_id}/run/serialwrapd.sock"
         rows: list[dict[str, Any]] = []
@@ -506,6 +513,14 @@ def case_scope(rules_path: Path = REPO_RULES) -> dict[str, Any]:
     if not isinstance(scope, dict):
         raise ValueError(f"規則檔沒有 l15_case_scope：{rules_path}")
     return scope
+
+
+def _verdict_only_cases(repo_root: Path) -> frozenset[str]:
+    """假 repo 規則檔的 ``l15_case_scope.verdict_only``；沒有規則檔時為空集合（舊形狀的假 repo）。"""
+    rules = Path(repo_root) / RULES_REL
+    if not rules.is_file():
+        return frozenset()
+    return frozenset(case_scope(rules).get("verdict_only", ()))
 
 
 def not_applicable_record(case_id: str, list_name: str, rules_path: Path = REPO_RULES) -> dict[str, Any]:

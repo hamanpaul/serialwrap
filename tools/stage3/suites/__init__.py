@@ -106,7 +106,11 @@ def _aggregate_rc(values: Sequence[Any]) -> int | None:
 
 
 def _merge_runs(report_dir: Path, runs: Sequence[SuiteRun]) -> SuiteRun:
-    """依固定順序合併各 runner 結果：可核對 FAIL ＞ INFRA ＞ PASS；identity 的 runs 取聯集。"""
+    """依固定順序合併各 runner 結果：可核對 FAIL ＞ INFRA ＞ PASS；identity 的 runs 取聯集。
+
+    NOT_APPLICABLE 案（Stage 3 N3）由 contract-blackbox adapter 只寫 NA 紀錄，不產生 status、rc、notes 或身分列，
+    所以各 runner 的 status 與這裡的彙總只涵蓋實際執行的案（design-newwork §4.2 NA-11）。
+    """
     if len(runs) == 1:
         return runs[0]
     statuses = [run.status for run in runs]
@@ -352,6 +356,41 @@ def _deployed_brackets(identity: Mapping[str, Any], rows: Sequence[Mapping[str, 
     return value if isinstance(value, list) else [value]
 
 
+def _blackbox_identity_gaps(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """NA-12（design-newwork §4.2、§11 U-13）：L1.5 contract-blackbox 每個應實際執行的案都要有身分列。
+
+    免列的只有本側依 manifest 角色適用的 NOT_APPLICABLE 清單案，清單取自 ``m.tools`` 凍結的規則檔，與 adapter
+    跳過時用的是同一份（``contract_blackbox.not_applicable_cases``）；不依「缺 run 目錄」或 identity 自報推斷。
+    清單無法確立時不排除任何案（fail closed）。bridge 案維持 5B-1 的判定（身分列逐 run 產生、缺 run 由 adapter
+    記 note），不在此逐案檢查。所有案都有身分列時不讀任何檔。
+    """
+    if getattr(m, "layer", None) != "l1.5":
+        return []
+    present = {row.get("case_id") for row in rows if isinstance(row.get("case_id"), str)}
+    absent = [case_id for case_id in getattr(m, "case_ids", ()) or () if case_id not in present]
+    if not absent:
+        return []
+    try:
+        case_rows = _read_case_rows(m)
+    except Exception:
+        return ["run identity unverifiable: frozen cases unreadable"]
+    blackbox = [
+        case_id for case_id in absent
+        if RUNNER_BY_SUITE.get(str(case_rows[case_id].get("suite")) if case_id in case_rows else "")
+        == "contract-blackbox"
+    ]
+    if not blackbox:
+        return []
+    from . import contract_blackbox
+
+    listed = contract_blackbox.not_applicable_cases(m, side)
+    return [
+        f"run identity missing: {token_label(case_id)}"
+        for case_id in blackbox
+        if listed is None or case_id not in listed
+    ]
+
+
 def verify_run_identity(
     m: Any,
     side: Any,
@@ -359,7 +398,11 @@ def verify_run_identity(
     *,
     expected_trees: Mapping[str, str],
 ) -> list[str]:
-    """核對原始 runner 報告中的 artifact、context 與實際部署樹。"""
+    """核對原始 runner 報告中的 artifact、context 與實際部署樹。
+
+    身分列只列實際執行的 run（NA-12）：本側依凍結清單不執行的 NOT_APPLICABLE 案沒有身分列，不因此報錯；
+    其他 contract-blackbox 案缺身分列時記 ``run identity missing: <case>``。
+    """
     violations: list[str] = []
     identity = run.identity if isinstance(run.identity, Mapping) else {}
     rows = _run_rows(identity)
@@ -377,6 +420,8 @@ def verify_run_identity(
             _append_once(violations, "run context missing")
         else:
             _append_once(violations, "cli not pinned")
+    for gap in _blackbox_identity_gaps(m, side, rows):
+        _append_once(violations, gap)
 
     context_expected = None
     if m.candidate_context is not None and isinstance(m.candidate_context_doc, Mapping):

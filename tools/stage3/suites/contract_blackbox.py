@@ -10,7 +10,15 @@
   由 ``verify_run_identity`` 證明實際跑的就是那個 release。
 - ``invariants`` 恆為空清單（U4 已定，SPEC-GAP）：contract-blackbox 不產生 invariant 證據，
   ``safety_violations`` 恆空不代表做過安全檢查。
-- 零 CLI 觀測不由本 adapter 判斷（U2 已定），由 T7B 負責 fail closed。
+- 零 CLI 觀測不由本 adapter 判斷（U2 已定），由 T7B 負責 fail closed；``verdict_only`` 清單案照常執行，
+  pytest 沒有任何 CLI 呼叫時觀測檔就是 0 位元組，原樣保存（design-newwork §4.3）。
+- NOT_APPLICABLE（Stage 3 N3，design-newwork §4.1、§4.2 NA-1、NA-2、NA-10～NA-13）：清單只取自 ``m.tools``
+  以單檔項目凍結的 ``contracts/ab_normalization.yaml``（讀一次位元組、核對凍結 SHA 後才解析），缺少或不符時整側
+  INFRA、不啟動任何 pytest。依 manifest 的 side 角色（不依 label）：``baseline`` 跳過 ``not_applicable.a_side``
+  與 ``both_sides`` 清單案，``candidate`` 只跳過 ``both_sides``；跳過的案不啟動 pytest，只寫
+  ``<case>/contract-blackbox/1/runner-observation.json`` 的 NA 紀錄（清單 SHA 只算 ``l15_case_scope`` 這一節），
+  不產生 notes、rc、身分列，所以 suite 狀態只由實際執行的案彙總（NA-11、NA-12）。B 對 B 量測兩次都以
+  ``candidate`` 角色產生，``a_side`` 案兩次都照常執行（NA-13 的 adapter 對應）。
 - notes、envelope 的 ``reason`` 只記例外標籤與受控字串，不含例外訊息與路徑（U9）。例外一律經
   ``safe_text.exception_label``（型別名稱；``HarnessError`` 加受控 code；型別名稱不是 Python 識別字時為
   ``Exception``），case id 與行程 comm 經 ``token_label``／``name_label``（小 PR R1～R9，
@@ -32,7 +40,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.stage3 import ab_pair_tree, release_check
+import yaml
+
+from tools.stage3 import ab_diff, ab_pair_tree, release_check
 from tools.stage3.safe_text import exception_label, name_label, token_label
 from . import SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, release_match_paths
 from .l15_functest import _clock_value, _elapsed_value, _remaining_timeout
@@ -85,6 +95,16 @@ FROZEN_TEST_FILES = (
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
 )
+
+# Stage 3 N3（design-newwork §4.1 第 3 點）：NA 清單所在的規則檔，必須以單檔項目 ``{path, sha256}`` 凍結在
+# ``m.tools``；只被樹項目涵蓋不算。它不是測試碼，不列入 ``FROZEN_TEST_FILES``（U5 測試碼集合）。
+RULES_FILE = "contracts/ab_normalization.yaml"
+NOT_APPLICABLE = "NOT_APPLICABLE"
+# NA-10：依 manifest 的 side 角色決定適用的清單（``ab_manifest`` 只允許這兩種角色）。
+_NA_LISTS_BY_ROLE: Mapping[str, tuple[str, ...]] = {
+    "baseline": ("a_side", "both_sides"),
+    "candidate": ("both_sides",),
+}
 
 _SUITE = "contract-blackbox"
 _ALLOWED_EXTRA_ARGS = frozenset({"--verbose", "-v"})
@@ -181,6 +201,84 @@ def _missing_frozen_code(m: Any) -> list[str]:
         if target not in files and not covered_by_tree(target):
             missing.append(rel)
     return missing
+
+
+def _frozen_rules_item(m: Any) -> Any | None:
+    """``m.tools`` 中指向規則檔的單檔項目（帶 ``sha256``）；沒有或多於一個時回傳 ``None``。
+
+    只被樹項目（``tree_sha256``）涵蓋不算：design-newwork §4.1 第 3 點要求單檔項目。
+    """
+    repo_root = Path(m.repo_root).resolve()
+    target = (repo_root / RULES_FILE).resolve()
+    found: list[Any] = []
+    for item in getattr(m, "tools", ()) or ():
+        path_value = getattr(item, "path", None)
+        if not isinstance(path_value, str) or not path_value or not isinstance(getattr(item, "sha256", None), str):
+            continue
+        try:
+            resolved = _manifest_path(repo_root, path_value).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved == target:
+            found.append(item)
+    return found[0] if len(found) == 1 else None
+
+
+def _frozen_case_scope(m: Any) -> tuple[dict[str, tuple[str, ...]], str | None] | str:
+    """讀 ``m.tools`` 凍結的規則檔，回傳（``l15_case_scope`` 三份清單, 清單 SHA）或受控 note。
+
+    只讀一次位元組，SHA 等於凍結值才解析。清單形狀與清單 SHA（NA-2：只算 ``l15_case_scope`` 這一節）沿用
+    比較器的同一組函式，兩端對同一份凍結檔必然得到相同的清單與 SHA。規則檔沒有 ``l15_case_scope`` 時三份清單
+    皆空、SHA 為 ``None``（與比較器一致：此時不承認任何 NA）。
+    """
+    item = _frozen_rules_item(m)
+    if item is None:
+        return f"normalization rules are not frozen as a single file: {RULES_FILE}"
+    try:
+        data = _manifest_path(Path(m.repo_root), str(item.path)).read_bytes()
+    except OSError as exc:
+        return f"normalization rules unreadable: {exception_label(exc)}"
+    if _sha256(data) != item.sha256:
+        return "normalization rules sha256 differs from the frozen file"
+    try:
+        document = yaml.safe_load(data.decode("utf-8"))
+    except (UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        return f"normalization rules are invalid: {exception_label(exc)}"
+    if not isinstance(document, Mapping):
+        return "normalization rules are invalid: not a mapping"
+    try:
+        scope = ab_diff._case_scope(document)
+    except ValueError as exc:
+        return f"normalization rules are invalid: {exception_label(exc)}"
+    return scope, ab_diff._case_scope_sha256(document)
+
+
+def _side_scope(m: Any, side: Any) -> tuple[dict[str, str], str | None] | str:
+    """NA-10：本側依 manifest 角色（不依 label）適用的清單案 ``{case: 清單名}`` 與清單 SHA；無法確立時回傳受控 note。"""
+    role = getattr(side, "role", None)
+    lists = _NA_LISTS_BY_ROLE.get(role) if isinstance(role, str) else None
+    if lists is None:
+        return "side role is not baseline or candidate"
+    loaded = _frozen_case_scope(m)
+    if isinstance(loaded, str):
+        return loaded
+    scope, scope_sha256 = loaded
+    listed: dict[str, str] = {}
+    for name in lists:
+        listed.update((case_id, name) for case_id in scope[name])
+    return listed, scope_sha256
+
+
+def not_applicable_cases(m: Any, side: Any) -> dict[str, str] | None:
+    """本側不執行、只寫 NA 紀錄的清單案 ``{case: 清單名}``；清單無法確立時回傳 ``None``（呼叫端須 fail closed）。
+
+    供 ``verify_run_identity`` 判斷哪些案免身分列（NA-12）：與 adapter 依同一份凍結清單，不依「缺 run 目錄」推斷。
+    """
+    try:
+        scope = _side_scope(m, side)
+    except Exception:
+        return None
+    return None if isinstance(scope, str) else dict(scope[0])
 
 
 def _load_release(m: Any, side: Any) -> tuple[bytes, dict[str, Any]] | str:
@@ -602,6 +700,30 @@ class _BlackboxRun:
             self.product_fail = True
             self.guard_state["product_fail"] = True
 
+    def write_not_applicable(self, case_id: str, list_name: str, scope_sha256: str) -> None:
+        """NA-1、NA-10：清單案不啟動 pytest，run 目錄只寫 NOT_APPLICABLE 紀錄這一個檔。
+
+        不寫 ``source/``、不產生身分列、rc 或 notes（NA-11、NA-12）；寫入失敗才記受控 note（整側 INFRA）。
+        """
+        run_path = self.report_dir / case_id / RUNNER / str(RUN_INDEX)
+        if (run_path.parent.parent.is_symlink() or run_path.parent.is_symlink()
+                or os.path.lexists(run_path)):
+            _note(self.notes, case_id, "run directory already exists or is a link")
+            return
+        record = {
+            "schema_version": ENVELOPE_SCHEMA,
+            "case_id": case_id,
+            "runner": RUNNER,
+            "run_index": RUN_INDEX,
+            "verdict": NOT_APPLICABLE,
+            "not_applicable": {"list": list_name, "l15_case_scope_sha256": scope_sha256},
+        }
+        try:
+            run_path.mkdir(parents=True)
+            _write_new_json(run_path / ENVELOPE, record)
+        except OSError as exc:
+            _note(self.notes, case_id, f"cannot write not-applicable record: {exception_label(exc)}")
+
     def run_case(self, case_id: str, nodeid: str, remaining: float) -> tuple[str | None, float | None]:
         """執行單案；回傳 (停止後續案例的 note 或 None, 子程序 elapsed 或 None)。"""
         run_path = self.report_dir / case_id / RUNNER / str(RUN_INDEX)
@@ -724,7 +846,13 @@ def _run_impl(
     missing = _missing_frozen_code(m)
     if missing:
         return infra(f"contract-blackbox test code is not frozen: {', '.join(missing)} ({label})")
-    started = _clock_value(clock) if started_at is None else _finite_clock_value(started_at)
+    # N3（design-newwork §4.1 第 3 點、NA-10）：NA 清單只取自 m.tools 以單檔項目凍結的規則檔；缺少、雜湊不符或
+    # 形狀不合時整側 INFRA，不啟動任何 pytest。角色依 manifest（baseline／candidate），不依 label。
+    side_scope = _side_scope(m, side)
+    if isinstance(side_scope, str):
+        return infra(f"{side_scope} ({label})")
+    listed, scope_sha256 = side_scope
+    started =_clock_value(clock) if started_at is None else _finite_clock_value(started_at)
     if started is None:
         return infra(f"suite timeout clock is invalid ({label})")
     deadline = started + budget
@@ -761,6 +889,11 @@ def _run_impl(
         row = case_rows.get(case_id)
         if row is None or row.get("suite") != _SUITE:
             _note(notes, case_id, "case is not a contract-blackbox suite")
+            continue
+        list_name = listed.get(case_id)
+        if list_name is not None and scope_sha256 is not None:
+            # NA-10：本側適用的清單案不啟動 pytest，只寫 NA 紀錄（不耗用 suite 期限、不影響 suite 狀態）。
+            blackbox.write_not_applicable(case_id, list_name, scope_sha256)
             continue
         nodeid = _case_nodeid(blackbox.repo_root, row)
         if nodeid is None:
@@ -855,4 +988,5 @@ def run(
         return SuiteRun(status, guard_state.get("rc"), report_dir, identity, tuple(dict.fromkeys(notes)))
 
 
-__all__ = ["FROZEN_TEST_FILES", "FROZEN_TEST_TREES", "RUNNER", "SOURCE_FILES", "run"]
+__all__ = ["FROZEN_TEST_FILES", "FROZEN_TEST_TREES", "NOT_APPLICABLE", "RULES_FILE", "RUNNER", "SOURCE_FILES",
+           "not_applicable_cases", "run"]
