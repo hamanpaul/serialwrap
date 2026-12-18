@@ -124,7 +124,7 @@ _FIELD_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+")
 
 @dataclass(frozen=True)
 class FieldScope:
-    """一筆 `ab_fields`：本 BC 在哪些案例（`cases`）、哪些呼叫（`commands`，空為全部）、回應的哪個路徑（`path`）可被吸收。
+    """一筆 `ab_fields`：本 BC 在哪些案例（`cases`）、哪些呼叫（`commands`：省略時為全部呼叫；空清單不符合任何呼叫）、回應的哪個路徑（`path`）可被吸收。
 
     `path` 為回應根起算的點分路徑：物件鍵限 `[A-Za-z0-9_]+`，`*` 只比對清單索引（§3.2）。
     """
