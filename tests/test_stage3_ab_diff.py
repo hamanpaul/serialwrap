@@ -469,7 +469,10 @@ def test_product_failure_survives_other_side_integrity_problem(tmp_path: Path):
 
 
 @pytest.mark.parametrize("b_verdict", ["PASS", "FAIL"], ids=["absolute-pass", "absolute-fail"])
-def test_rust_only_uses_absolute_acceptance_and_keeps_b_failure(tmp_path: Path, b_verdict: str):
+def test_rust_only_without_field_scope_keeps_differences_and_b_failure(tmp_path: Path, b_verdict: str):
+    # N1b-1b §3.7（編排者補充第 3 點；改寫自 ``test_rust_only_uses_absolute_acceptance_and_keeps_b_failure``，方向一）：
+    # 案雖在 absolute_only BC 的 case_ids 內，但 case_changes 是 plain dict（沒有欄位範圍）時，F-6 之後不再整案吸收：
+    # 差異照實保留、``registered_change`` 不指派（未登記），B 側 FAIL 仍進 product_failures。
     case_id = "bc06-shutdown-self-test-flush"
     change_id = "BC-06"
     a_dir = tmp_path / "a"
@@ -482,11 +485,45 @@ def test_rust_only_uses_absolute_acceptance_and_keeps_b_failure(tmp_path: Path, 
     result = _diff(a_dir, b_dir, {case_id}, registered={change_id: "absolute_only"},
                    case_changes={case_id: change_id})
 
-    # T7B 不過濾 absolute_only 差異：照實列出並標註 registered_change，
-    # 由 T7 combine 依 registered 的 absolute_only 略過差異並以 B 側絕對 verdict 判定。
+    # absolute_only 案的差異不再因 case_ids 而整案吸收（F-6）：每一筆差異都是未登記差異。
     case_differences = [item for item in result["differences"] if item["case"] == case_id]
-    assert case_differences
-    assert all(item["registered_change"] == change_id for item in case_differences)
+    assert [item["path"] for item in case_differences if item["kind"] == "value"] == ["call[0].result"]
+    assert all(item["registered_change"] is None for item in case_differences), case_differences
+    assert result.get("waivers_applied", {}) == {}
+    if b_verdict == "FAIL":
+        failure = next(item for item in result["product_failures"] if item["case"] == case_id)
+        assert failure["side"] == "b"
+        assert failure["reason"] == "Rust absolute contract failed"
+        assert _source_ref_exists(b_dir, failure["source_ref"])
+    else:
+        assert result["product_failures"] == []
+
+
+@pytest.mark.parametrize("b_verdict", ["PASS", "FAIL"], ids=["absolute-pass", "absolute-fail"])
+def test_rust_only_field_scope_masks_difference_and_keeps_b_failure(tmp_path: Path, b_verdict: str):
+    # N1b-1b §3.7（編排者補充第 3 點；改寫自 ``test_rust_only_uses_absolute_acceptance_and_keeps_b_failure``，方向二）：
+    # BC-06 以 ``match: any``、``path: result`` 登記欄位範圍、cases 含該案時，該差異被遮罩並記入 ``waivers_applied``；
+    # 同一案的其他差異（B FAIL 時的 verdict）仍保留，B 側 FAIL 進 product_failures 的斷言與原測試相同。
+    case_id = "bc06-shutdown-self-test-flush"
+    change_id = "BC-06"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change(
+        change_id, cases=[case_id], ab_fields=[_n1b1b_scope([case_id], "any", "result")],
+    ))
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    fakes.write_run(a_dir, case_id, side="a", calls=[_call(["session", "self-test"], {"result": "python-only"})])
+    fakes.write_run(b_dir, case_id, side="b", verdict=b_verdict,
+                    reason="Rust absolute contract failed" if b_verdict == "FAIL" else "fixture result",
+                    calls=[_call(["session", "self-test"], {"result": "rust-implementation"})])
+
+    result, _registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    case_differences = [item for item in result["differences"] if item["case"] == case_id]
+    assert [item for item in case_differences if item["kind"] == "value"] == []
+    # 欄位範圍只遮罩已登記的欄位；其餘差異（verdict）不被吸收，也不指派 registered_change。
+    assert all(item["registered_change"] is None for item in case_differences), case_differences
+    assert [item["kind"] for item in case_differences] == (["verdict"] if b_verdict == "FAIL" else [])
+    assert _n1b1b_waived_ids(result, case_id) == [(change_id, 0)]
     if b_verdict == "FAIL":
         failure = next(item for item in result["product_failures"] if item["case"] == case_id)
         assert failure["side"] == "b"
@@ -5269,8 +5306,8 @@ def test_bb_mode_keeps_both_sides_and_verdict_only(tmp_path: Path):
 
 def test_bb_mode_rejects_field_scopes(tmp_path: Path):
     # NA-13：bb 模式下 registered 必須為空、case_changes 不得帶欄位範圍，否則 _harness（B/B 不套 BC 範圍）。
-    # 帶 field_scopes 的 CaseChanges 屬 N1b-1b（§3.1），本項只驗 registered 非空這一半（見回報 SPEC-GAPS）。
-    # 正向前提：同樣的輸入、registered 為空時 bb 模式正常比較。
+    # 兩半：(1) registered 非空；(2) registered 為空、case_changes 是帶 field_scopes 的 CaseChanges（N1b-1a 實作者 SPEC-GAP 2 的裁定）。
+    # 正向前提：同樣的輸入、registered 為空且沒有欄位範圍時 bb 模式正常比較。
     case_id = _N1B_UNLISTED_CASE
     a_dir, b_dir = _n1b_pair(tmp_path, case_id, a_calls=[_n1b_plain()], b_calls=[_n1b_plain()])
     assert _n1b_diff(a_dir, b_dir, {case_id}, mode="bb")["mode"] == "bb"
@@ -5278,6 +5315,27 @@ def test_bb_mode_rejects_field_scopes(tmp_path: Path):
     with pytest.raises(HarnessError) as excinfo:
         _n1b_diff(a_dir, b_dir, {case_id}, mode="bb", registered={"BC-06": "absolute_only"})
     assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+    # (2) case_ids 留空，使 case_changes 的 case → BC 對映為空；bb 模式被拒收的唯一原因就是 field_scopes。
+    from tools.stage3.ab_verdict import CaseChanges, case_changes
+
+    scoped_path = _n1b1b_bc_file(tmp_path, _n1b1b_change(
+        "BC-06", cases=[], ab_fields=[_n1b1b_scope([case_id], "any", "state")],
+    ), name="scoped.yaml")
+    scoped = case_changes(scoped_path)
+    assert isinstance(scoped, CaseChanges) and scoped.field_scopes, "前提：帶 ab_fields 的 BC 檔必須解析出欄位範圍"
+    with pytest.raises(HarnessError) as excinfo:
+        diff_l15(a_dir, b_dir, registered={}, case_changes=scoped, required_case_ids={case_id},
+                 rules_path=RULES_PATH, mode="bb")
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR"
+
+    # 對照：同樣的 BC 檔去掉 ab_fields，CaseChanges 沒有欄位範圍，bb 模式照常比較。
+    plain_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-06", cases=[]), name="plain.yaml")
+    unscoped = case_changes(plain_path)
+    assert isinstance(unscoped, CaseChanges) and not unscoped.field_scopes
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes=unscoped, required_case_ids={case_id},
+                      rules_path=RULES_PATH, mode="bb")
+    assert result["mode"] == "bb"
 
 
 def test_default_mode_is_ab_and_bb_diff_not_a_verdict(tmp_path: Path):
@@ -5418,3 +5476,558 @@ def test_u27_mono_ts_ns_violation_b_is_fail_outside_pairing(tmp_path: Path, layo
     verdict, _reason, notes = _n1b_combine(result)
     assert verdict == "FAIL"
     assert reason in _n1b_text(result, notes)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 N1b-1b 紅燈：欄位層級登記（design-newwork §3.1、§3.2 F-1～F-10／F-13、§3.6「欄位層級（F）」、§3.7）
+#
+# 取得 ``CaseChanges`` 一律走公開介面：寫 tmp 的 behavior_changes.yaml（只放 ``id``／``scope``／``ab_participation``／
+# ``case_ids``／``ab_fields``），再以 ``ab_verdict.load_registered_changes``、``ab_verdict.case_changes`` 取得兩個參數餵給
+# ``diff_l15``。不猜 ``CaseChanges(...)`` 的建構子；新符號（``CaseChanges``、``field_scopes``）只在函式內取用。
+#
+# 判別條件（避免「現況不寫實作也會綠」）：現況 absolute_only BC 的 ``case_ids`` 會整案吸收，所以
+# - 測試案一律同時放進 absolute_only BC 的 ``case_ids`` 與 ``ab_fields[].cases``，「期望 FAIL／差異保留」的列現況才不成立；
+# - 期望本來就會成立的列（範圍限制、命令前綴、萬用字元、結構類差異…）都先放「同一範圍對匹配的變體確實吸收」的正向前提。
+# 「D＋V」列只寫一支測試，放在本檔，同時斷言 diff 輸出與 ``ab_verdict.combine``（比照 N1b-1a 的 N1b 區段）；
+# V 檔的 §3.7 改寫另有專屬測試。
+# note 字串（``unused field scope: …``、``field scope cannot waive WAL records: …``）設計沒指定是 diff 輸出的哪個鍵，
+# 一律以 ``_n1b_text`` 搜尋 diff 全文加 combine notes（SPEC-GAP）。
+# ---------------------------------------------------------------------------
+
+_N1B1B_CASE = "n1b1b-transport-health-case"
+_N1B1B_REASON = "BC-21：N1b-1b 紅燈測試用的欄位範圍（引用該 BC 的文字）"
+
+
+def _n1b1b_change(change_id: str, *, cases=(), ab_fields=None, participation: str = "absolute_only") -> dict:
+    """tmp BC 檔的一筆條目；只放比較器讀的鍵（不經 catalog 驗證，所以可以直接帶 WAL 路徑等 catalog 會拒收的範圍）。"""
+    entry = {
+        "id": change_id,
+        "scope": "both" if participation == "diff" else "rust_only",
+        "ab_participation": participation,
+        "case_ids": list(cases),
+    }
+    if ab_fields is not None:
+        entry["ab_fields"] = ab_fields
+    return entry
+
+
+def _n1b1b_scope(cases, match: str, path: str, *, commands=None) -> dict:
+    scope = {"cases": list(cases), "match": match, "path": path, "reason": _N1B1B_REASON}
+    if commands is not None:
+        scope["commands"] = [list(command) for command in commands]
+    return scope
+
+
+def _n1b1b_bc_file(tmp_path: Path, *changes: dict, name: str = "behavior_changes.yaml") -> Path:
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {"schema_version": 1, "revision": 1, "changes": list(changes)}
+    path.write_text(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _n1b1b_load(bc_path: Path):
+    """回傳 ``(registered, case_changes)``：與 T6 取得這兩個參數的公開介面相同。"""
+    from tools.stage3 import ab_verdict
+
+    return ab_verdict.load_registered_changes(bc_path), ab_verdict.case_changes(bc_path)
+
+
+def _n1b1b_diff(a_dir: Path, b_dir: Path, required: set[str], bc_path: Path, **kwargs):
+    """直接呼叫 ``diff_l15``：``_n1b_diff`` 的 ``case_changes or {}`` 會把空的 ``CaseChanges`` 換成 plain dict，丟掉型別。"""
+    registered, loaded = _n1b1b_load(bc_path)
+    kwargs.setdefault("case_changes", loaded)
+    result = diff_l15(a_dir, b_dir, registered=registered, required_case_ids=required, rules_path=RULES_PATH, **kwargs)
+    return result, registered
+
+
+def _n1b1b_pair(base: Path, cases: dict) -> tuple[Path, Path]:
+    """``cases``：case_id → ``(a_calls, b_calls)``；每案各寫 A、B 一筆 contract-blackbox run。"""
+    a_dir, b_dir = base / "a", base / "b"
+    for case_id, (a_calls, b_calls) in cases.items():
+        _n1b_run(a_dir, case_id, "a", calls=a_calls)
+        _n1b_run(b_dir, case_id, "b", calls=b_calls)
+    return a_dir, b_dir
+
+
+def _n1b1b_list_call(sessions) -> dict:
+    return _call(_N1B_LIST, {"ok": True, "sessions": sessions})
+
+
+def _n1b1b_waivers(result, case_id: str) -> list:
+    return result["waivers_applied"].get(case_id, [])
+
+
+def _n1b1b_waived_ids(result, case_id: str) -> list[tuple[str, int]]:
+    """該案被記錄命中的 ``(change, scope)``（排序）；``matched`` 必須 ≥ 1。"""
+    waivers = _n1b1b_waivers(result, case_id)
+    assert all(item["matched"] >= 1 for item in waivers), waivers
+    return sorted((item["change"], item["scope"]) for item in waivers)
+
+
+def _n1b1b_case_paths(result, case_id: str) -> list[str]:
+    return [item["path"] for item in result["differences"] if item["case"] == case_id]
+
+
+def _n1b1b_unregistered(case_id: str, path: str) -> str:
+    return f"unregistered difference: {case_id} {path}"
+
+
+def test_field_scope_waives_only_registered_field(tmp_path: Path):
+    # F-3、F-4：present_only_in_b 登記 sessions.*.transport_health；A 缺、B 有；state 兩側也不同；B PASS。
+    # 只遮罩已登記的欄位，同一回應的其他欄位照常比較；整案吸收已移除（F-6），所以剩下的差異是未登記差異。
+    case_id = _N1B1B_CASE
+    guard_case = "n1b1b-masked-key-sorts-first"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id, guard_case], ab_fields=[
+        _n1b1b_scope([case_id, guard_case], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        case_id: (
+            [_n1b1b_list_call([{"state": "ATTACHED"}])],
+            [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+        ),
+        # F-3 的理由：_top_level_differences 每個頂層鍵只回報第一個差異。被遮罩的 transport_health 排序在未遮罩的
+        # zone_state 之前；若「比較後才略過第一個差異」，zone_state 會被藏住。
+        guard_case: (
+            [_n1b1b_list_call([{"zone_state": "up"}])],
+            [_n1b1b_list_call([{"transport_health": {"status": "ok"}, "zone_state": "down"}])],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id, guard_case}, bc_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b1b_case_paths(result, case_id) == ["call[0].sessions.0.state"]
+    assert _n1b1b_case_paths(result, guard_case) == ["call[0].sessions.0.zone_state"]
+    assert all(item["registered_change"] is None for item in result["differences"]), result["differences"]
+    assert _n1b1b_waivers(result, case_id) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    assert _n1b1b_waivers(result, guard_case) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(case_id, "call[0].sessions.0.state") in notes
+    assert _n1b1b_unregistered(guard_case, "call[0].sessions.0.zone_state") in notes
+
+
+def test_field_scope_all_registered_passes(tmp_path: Path):
+    # 只有 transport_health 的差異（A 缺、B 有）：全部被遮罩，沒有差異；waivers_applied 記錄範圍；combine 為 PASS。
+    case_id = _N1B1B_CASE
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_n1b1b_list_call([{"state": "READY"}])],
+        [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert result["differences"] == []
+    assert result["ok"] is True
+    assert result["waivers_applied"] == {case_id: [{"change": "BC-21", "scope": 0, "matched": 1}]}
+    assert _n1b_combine(result, registered=registered)[:2] == ("PASS", None)
+
+
+def test_present_only_in_b_keeps_value_change(tmp_path: Path):
+    # F-4：兩側都有非 null 的 transport_health、status 不同 → 不是「只在 B 才有」，照常比較；差異保留，判 FAIL。
+    # 正向前提：同一範圍對 A 缺、B 有的變體確實吸收（現況整案吸收，這個前提不成立）。
+    keep_case, absorbed_case = "n1b1b-both-have-health", "n1b1b-only-b-has-health"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[keep_case, absorbed_case], ab_fields=[
+        _n1b1b_scope([keep_case, absorbed_case], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        keep_case: (
+            [_n1b1b_list_call([{"transport_health": {"status": "ok"}}])],
+            [_n1b1b_list_call([{"transport_health": {"status": "degraded"}}])],
+        ),
+        absorbed_case: (
+            [_n1b1b_list_call([{"state": "READY"}])],
+            [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {keep_case, absorbed_case}, bc_path)
+
+    assert _n1b1b_case_paths(result, absorbed_case) == []
+    assert _n1b1b_waivers(result, absorbed_case) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    assert _n1b1b_case_paths(result, keep_case) == ["call[0].sessions.0.transport_health.status"]
+    assert [item["registered_change"] for item in result["differences"]] == [None]
+    assert _n1b1b_waivers(result, keep_case) == []
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(keep_case, "call[0].sessions.0.transport_health.status") in notes
+
+
+def test_present_only_null_counts_as_absent(tmp_path: Path):
+    # F-4：A 為 null、B 為物件 → 視同 A 缺該節點，吸收。方向對照：A 為物件、B 為 null → A 非 null，不是「只在 B 才有」，保留差異。
+    absorbed_case, keep_case = "n1b1b-a-null-b-object", "n1b1b-a-object-b-null"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[absorbed_case, keep_case], ab_fields=[
+        _n1b1b_scope([absorbed_case, keep_case], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    health = {"status": "ok"}
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        absorbed_case: (
+            [_n1b1b_list_call([{"transport_health": None}])],
+            [_n1b1b_list_call([{"transport_health": health}])],
+        ),
+        keep_case: (
+            [_n1b1b_list_call([{"transport_health": health}])],
+            [_n1b1b_list_call([{"transport_health": None}])],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {absorbed_case, keep_case}, bc_path)
+
+    assert _n1b1b_case_paths(result, absorbed_case) == []
+    assert _n1b1b_waivers(result, absorbed_case) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    assert _n1b1b_case_paths(result, keep_case) == ["call[0].sessions.0.transport_health"]
+    assert [item["registered_change"] for item in result["differences"]] == [None]
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(keep_case, "call[0].sessions.0.transport_health") in notes
+
+
+def test_present_only_in_a_symmetric(tmp_path: Path):
+    # 編排者補充列（F-4 的 present_only_in_a 與 present_only_in_b 對稱）：
+    # B 缺該節點或為 null、A 有且非 null → 吸收；兩側都有非 null 值且不同 → 差異保留；
+    # 方向對照：A 缺、B 有（那是 present_only_in_b 的情形）→ present_only_in_a 不吸收。
+    absorbed = {"b-missing": "n1b1b-pa-b-missing", "b-null": "n1b1b-pa-b-null"}
+    keep_both, keep_reverse = "n1b1b-pa-both-values", "n1b1b-pa-a-missing"
+    cases = [*absorbed.values(), keep_both, keep_reverse]
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=cases, ab_fields=[
+        _n1b1b_scope(cases, "present_only_in_a", "sessions.*.transport_health"),
+    ]))
+    health = {"status": "ok"}
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        absorbed["b-missing"]: (
+            [_n1b1b_list_call([{"state": "READY", "transport_health": health}])],
+            [_n1b1b_list_call([{"state": "READY"}])],
+        ),
+        absorbed["b-null"]: (
+            [_n1b1b_list_call([{"state": "READY", "transport_health": health}])],
+            [_n1b1b_list_call([{"state": "READY", "transport_health": None}])],
+        ),
+        keep_both: (
+            [_n1b1b_list_call([{"transport_health": {"status": "ok"}}])],
+            [_n1b1b_list_call([{"transport_health": {"status": "degraded"}}])],
+        ),
+        keep_reverse: (
+            [_n1b1b_list_call([{"state": "READY"}])],
+            [_n1b1b_list_call([{"state": "READY", "transport_health": health}])],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, set(cases), bc_path)
+
+    for case_id in absorbed.values():
+        assert _n1b1b_case_paths(result, case_id) == [], case_id
+        assert _n1b1b_waivers(result, case_id) == [{"change": "BC-21", "scope": 0, "matched": 1}], case_id
+    assert _n1b1b_case_paths(result, keep_both) == ["call[0].sessions.0.transport_health.status"]
+    assert _n1b1b_case_paths(result, keep_reverse) == ["call[0].sessions.0.transport_health"]
+    assert all(item["registered_change"] is None for item in result["differences"])
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(keep_both, "call[0].sessions.0.transport_health.status") in notes
+    assert _n1b1b_unregistered(keep_reverse, "call[0].sessions.0.transport_health") in notes
+
+
+@pytest.mark.parametrize("layer", ["runtime"], ids=["runtime"])
+def test_field_scope_cannot_waive_wal_records(tmp_path: Path, layer: str):
+    # F-13 執行期（C＋D 列的 runtime 半：static 半在 tests/test_contracts_catalog.py，同名、同為單一參數）：
+    # ``any`` 遮罩路徑 history，其子樹含 WAL 記錄形狀（同時帶 payload_b64 與 crc32 鍵）的物件且兩側不同 → 這個遮罩對該子樹不生效，
+    # 差異保留並記 note ``field scope cannot waive WAL records: <BC>[<i>]``。
+    # 範圍以 loader 直接注入（繞過 catalog，catalog 的靜態檢查只擋路徑首段 records）。
+    # 正向前提：同一範圍對不含 WAL 記錄形狀的 history 子樹確實吸收。
+    wal_case, plain_case = "n1b1b-history-wal-records", "n1b1b-history-plain"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[wal_case, plain_case], ab_fields=[
+        _n1b1b_scope([wal_case, plain_case], "any", "history"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        wal_case: (
+            [_call(_N1B_LIST, {"ok": True, "history": [wal_record(1, payload=b"alpha")]})],
+            [_call(_N1B_LIST, {"ok": True, "history": [wal_record(1, payload=b"bravo")]})],
+        ),
+        plain_case: (
+            [_call(_N1B_LIST, {"ok": True, "history": [{"seq": 1, "note": "alpha"}]})],
+            [_call(_N1B_LIST, {"ok": True, "history": [{"seq": 1, "note": "bravo"}]})],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {wal_case, plain_case}, bc_path)
+
+    assert _n1b1b_case_paths(result, plain_case) == []
+    assert _n1b1b_waived_ids(result, plain_case) == [("BC-21", 0)]
+    wal_paths = _n1b1b_case_paths(result, wal_case)
+    assert wal_paths and all(path.startswith("call[0].history.0.") for path in wal_paths), wal_paths
+    assert all(item["registered_change"] is None for item in result["differences"])
+    assert _n1b1b_waivers(result, wal_case) == []
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert "field scope cannot waive WAL records: BC-21[0]" in _n1b_text(result, notes)
+    assert any(note.startswith(f"unregistered difference: {wal_case} call[0].history.0.") for note in notes), notes
+
+
+def test_scope_limited_to_listed_cases(tmp_path: Path):
+    # F-5：範圍只對 ``cases`` 內的案生效。兩案都在 BC 的 case_ids 內、差異相同，但只有一案列在 ab_fields.cases
+    # （證明決定是否吸收的是 ``cases``，不是 ``case_ids``）。不在 cases 內的案 → FAIL，未登記。
+    listed_case, unlisted_case = "n1b1b-listed-case", "n1b1b-unlisted-case"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[listed_case, unlisted_case], ab_fields=[
+        _n1b1b_scope([listed_case], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    pair = (
+        [_n1b1b_list_call([{"state": "READY"}])],
+        [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+    )
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {listed_case: pair, unlisted_case: pair})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {listed_case, unlisted_case}, bc_path)
+
+    assert _n1b1b_case_paths(result, listed_case) == []
+    assert _n1b1b_waivers(result, listed_case) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    assert _n1b1b_case_paths(result, unlisted_case) == ["call[0].sessions.0.transport_health"]
+    assert [item["registered_change"] for item in result["differences"]] == [None]
+    assert _n1b1b_waivers(result, unlisted_case) == []
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(unlisted_case, "call[0].sessions.0.transport_health") in notes
+
+
+def test_scope_limited_by_command_prefix(tmp_path: Path):
+    # F-5：範圍帶 ``commands: [[log, tail-raw]]`` 時，只對邏輯 argv 以該前綴開頭的呼叫生效。
+    # 同一案兩個呼叫都有同樣的 transport_health 差異：``log tail-raw`` 那筆吸收（正向前提），``session list`` 那筆 FAIL。
+    case_id = _N1B1B_CASE
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "present_only_in_b", "transport_health", commands=[["log", "tail-raw"]]),
+    ]))
+    health = {"status": "ok"}
+    list_a = _call(_N1B_LIST, {"ok": True})
+    list_b = _call(_N1B_LIST, {"ok": True, "transport_health": health})
+    tail_a = _call(_N1B_TAIL_RAW, {"ok": True, "records": [], "returned": 0})
+    tail_b = _call(_N1B_TAIL_RAW, {"ok": True, "records": [], "returned": 0, "transport_health": health})
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: ([list_a, tail_a], [list_b, tail_b])})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert _n1b1b_case_paths(result, case_id) == ["call[0].transport_health"]
+    assert [item["registered_change"] for item in result["differences"]] == [None]
+    assert _n1b1b_waivers(result, case_id) == [{"change": "BC-21", "scope": 0, "matched": 1}]
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(case_id, "call[0].transport_health") in notes
+
+
+def test_wildcard_matches_list_index_only(tmp_path: Path):
+    # 路徑表示法：``*`` 只比對清單索引，不比對物件鍵。範圍 sessions.*.x 對 ``sessions`` 為清單的回應吸收（正向前提），
+    # 對 ``sessions.foo.x``（物件鍵）不吸收。
+    list_case, object_case = "n1b1b-sessions-list", "n1b1b-sessions-object"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[list_case, object_case], ab_fields=[
+        _n1b1b_scope([list_case, object_case], "any", "sessions.*.x"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {
+        list_case: (
+            [_n1b1b_list_call([{"x": "a1"}])],
+            [_n1b1b_list_call([{"x": "b1"}])],
+        ),
+        object_case: (
+            [_n1b1b_list_call({"foo": {"x": "a1"}})],
+            [_n1b1b_list_call({"foo": {"x": "b1"}})],
+        ),
+    })
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {list_case, object_case}, bc_path)
+
+    assert _n1b1b_case_paths(result, list_case) == []
+    assert _n1b1b_waived_ids(result, list_case) == [("BC-21", 0)]
+    assert _n1b1b_case_paths(result, object_case) == ["call[0].sessions.foo.x"]
+    assert [item["registered_change"] for item in result["differences"]] == [None]
+    assert _n1b1b_waivers(result, object_case) == []
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(object_case, "call[0].sessions.foo.x") in notes
+
+
+def test_case_level_absolute_only_no_longer_absorbs(tmp_path: Path):
+    # F-6（D＋V，一支測試同時驗兩層；取代既有 V 檔「整案吸收」的舊預期，見該檔的 §3.7 改寫）：
+    # 案在 absolute_only BC 的 case_ids 內、沒有 ab_fields，有值差異，B PASS → 不再指派 registered_change，
+    # diff 保留該差異，combine 判 FAIL，notes 為 ``unregistered difference``。
+    case_id = "n1b1b-case-level-only"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-06", cases=[case_id]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_call(_N1B_LIST, {"ok": True, "state": "python"})],
+        [_call(_N1B_LIST, {"ok": True, "state": "rust"})],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert registered == {"BC-06": "absolute_only"}
+    assert [(item["path"], item["kind"], item["registered_change"]) for item in result["differences"]] == [
+        ("call[0].state", "value", None),
+    ]
+    assert result.get("waivers_applied", {}) == {}
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(case_id, "call[0].state") in notes
+
+
+def test_diff_participation_case_reason_kept(tmp_path: Path):
+    # F-6（D＋V，行為不變）：案在 diff BC 的 case_ids 內、有值差異 → 沿用該 change（registered_change=BC-01），
+    # combine 判 FAIL，notes 為 ``both-scope change differs: <BC> <case>``。
+    # 本列在紅燈 commit 就是綠的：它釘住 F-6 移除整案吸收時不得動到 diff 參與方式（不為了變紅而加無關斷言）。
+    case_id = "n1b1b-diff-participation"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-01", cases=[case_id], participation="diff"))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_call(_N1B_LIST, {"ok": True, "state": "python"})],
+        [_call(_N1B_LIST, {"ok": True, "state": "rust"})],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert registered == {"BC-01": "diff"}
+    assert [(item["path"], item["kind"], item["registered_change"]) for item in result["differences"]] == [
+        ("call[0].state", "value", "BC-01"),
+    ]
+    verdict, _reason, notes = _n1b_combine(result, registered=registered)
+    assert verdict == "FAIL"
+    assert f"both-scope change differs: BC-01 {case_id}" in notes
+
+
+@pytest.mark.parametrize("kind", ["verdict", "call_count", "argv", "rc"])
+def test_structural_kinds_not_waivable(tmp_path: Path, kind: str):
+    # F-2：只有 kind == "value" 的差異能被欄位範圍吸收；verdict、call_count、argv、rc 不能。
+    # 每個參數的呼叫都有一處被範圍遮罩的 value 差異（state；正向前提：範圍確實命中），
+    # 同一案另有結構類差異：必須保留，且不得指派 registered_change（F-6）。
+    case_id = f"n1b1b-structural-{kind.replace('_', '-')}"
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "any", "state"),
+    ]))
+    a_calls = [_call(_N1B_LIST, {"ok": True, "state": "python"})]
+    b_calls = [_call(_N1B_LIST, {"ok": True, "state": "rust"})]
+    b_kwargs: dict = {}
+    if kind == "verdict":
+        b_kwargs = {"verdict": "FAIL", "reason": "candidate command failed"}
+    elif kind == "call_count":
+        b_calls = [*b_calls, _n1b_plain()]
+    elif kind == "argv":
+        b_calls = [_call(["serialwrap", "session", "status"], {"ok": True, "state": "rust"})]
+    elif kind == "rc":
+        b_calls = [_call(_N1B_LIST, {"ok": True, "state": "rust"}, rc=1)]
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_run(a_dir, case_id, "a", calls=a_calls)
+    _n1b_run(b_dir, case_id, "b", calls=b_calls, **b_kwargs)
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert [item for item in result["differences"] if item["kind"] == "value"] == []
+    assert _n1b1b_waived_ids(result, case_id) == [("BC-21", 0)]
+    kept = [item for item in result["differences"] if item["case"] == case_id and item["kind"] == kind]
+    assert len(kept) == 1, result["differences"]
+    assert kept[0]["registered_change"] is None
+    verdict, _reason, _notes = _n1b_combine(result, registered=registered, b_status="FAIL" if kind == "verdict" else "PASS")
+    assert verdict == "FAIL"
+
+
+def test_multiple_bcs_scope_same_case(tmp_path: Path):
+    # F-7：兩個 absolute_only 的替身 BC 各自登記同一案的不同欄位（alpha／beta），另有重疊路徑 shared（兩個 BC 都登記）。
+    # 全部吸收；重疊處的 waivers_applied 列出兩個 change。案例只掛在 BC-A 的 case_ids（catalog 規定 case_ids 全檔唯一，
+    # ab_fields.cases 與 case_ids 彼此獨立，可以跨 BC 重複）。
+    case_id = "n1b1b-multi-bc-case"
+    bc_path = _n1b1b_bc_file(
+        tmp_path,
+        _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+            _n1b1b_scope([case_id], "any", "sessions.*.alpha"),
+            _n1b1b_scope([case_id], "any", "sessions.*.shared"),
+        ]),
+        _n1b1b_change("BC-22", cases=[], ab_fields=[
+            _n1b1b_scope([case_id], "any", "sessions.*.shared"),
+            _n1b1b_scope([case_id], "any", "sessions.*.beta"),
+        ]),
+    )
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_n1b1b_list_call([{"alpha": 1, "beta": 1, "shared": 1}])],
+        [_n1b1b_list_call([{"alpha": 2, "beta": 2, "shared": 2}])],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert result["differences"] == []
+    assert _n1b1b_waived_ids(result, case_id) == [("BC-21", 0), ("BC-21", 1), ("BC-22", 0), ("BC-22", 1)]
+    assert _n1b_combine(result, registered=registered)[:2] == ("PASS", None)
+
+
+def test_plain_mapping_case_changes_fail_closed(tmp_path: Path):
+    # §3.1：``diff_l15`` 只在 ``isinstance(case_changes, CaseChanges)`` 時讀 field_scopes；其他 Mapping 一律視為沒有欄位範圍
+    # （T6 替身回傳 plain dict 時 fail closed）。輸入同 ``test_field_scope_all_registered_passes``，但 case_changes 改傳 plain dict：
+    # FAIL，未登記。正向前提：同樣的輸入傳 loader 的 ``CaseChanges`` 時全部吸收、PASS。
+    case_id = _N1B1B_CASE
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "present_only_in_b", "sessions.*.transport_health"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_n1b1b_list_call([{"state": "READY"}])],
+        [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+    )})
+
+    scoped, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+    assert scoped["differences"] == []
+    assert _n1b_combine(scoped, registered=registered)[:2] == ("PASS", None)
+
+    plain, _registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path, case_changes={case_id: "BC-21"})
+
+    assert [(item["path"], item["registered_change"]) for item in plain["differences"]] == [
+        ("call[0].sessions.0.transport_health", None),
+    ]
+    assert plain.get("waivers_applied", {}) == {}
+    verdict, _reason, notes = _n1b_combine(plain, registered=registered)
+    assert verdict == "FAIL"
+    assert _n1b1b_unregistered(case_id, "call[0].sessions.0.transport_health") in notes
+
+
+def test_unused_scope_is_note_only(tmp_path: Path):
+    # F-8（D＋V，一支測試同時驗兩層）：從未命中的範圍記 note ``unused field scope: <BC>[<index>]``，不影響判定。
+    # 範圍 [0] 命中（A 缺、B 有 transport_health）、範圍 [1] 的路徑從未出現：只有 [1] 記 note；沒有差異、combine 仍為 PASS。
+    case_id = _N1B1B_CASE
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "present_only_in_b", "sessions.*.transport_health"),
+        _n1b1b_scope([case_id], "any", "sessions.*.never_present"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_n1b1b_list_call([{"state": "READY"}])],
+        [_n1b1b_list_call([{"state": "READY", "transport_health": {"status": "ok"}}])],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert result["differences"] == []
+    assert result["waivers_applied"] == {case_id: [{"change": "BC-21", "scope": 0, "matched": 1}]}
+    verdict, reason, notes = _n1b_combine(result, registered=registered)
+    assert (verdict, reason) == ("PASS", None)
+    text = _n1b_text(result, notes)
+    assert "unused field scope: BC-21[1]" in text
+    assert "unused field scope: BC-21[0]" not in text
+
+
+def test_scope_applies_after_normalization(tmp_path: Path):
+    # F-3：每個回應依序 R-M8 (a) → 正規化（根替換、mappings、volatile、具名轉換）→ 欄位範圍遮罩 → 比較。
+    # 被遮罩的子樹 transport_health 內有 volatile 鍵（last_rx_at，正規化時刪除）與非 volatile 且兩側不同的 status；
+    # 未遮罩的 interactive_id 要靠 mapping 才相等。結果沒有差異；範圍命中（正規化之後 transport_health 仍存在）。
+    case_id = _N1B1B_CASE
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-21", cases=[case_id], ab_fields=[
+        _n1b1b_scope([case_id], "any", "sessions.*.transport_health"),
+    ]))
+    a_dir, b_dir = _n1b1b_pair(tmp_path, {case_id: (
+        [_n1b1b_list_call([{
+            "interactive_id": "ia-a1",
+            "transport_health": {"last_rx_at": "2026-12-01T00:00:00+00:00", "status": "ok"},
+        }])],
+        [_n1b1b_list_call([{
+            "interactive_id": "ia-b7",
+            "transport_health": {"last_rx_at": "2026-12-01T00:00:09+00:00", "status": "degraded"},
+        }])],
+    )})
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {case_id}, bc_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["differences"] == []
+    assert _n1b1b_waived_ids(result, case_id) == [("BC-21", 0)]
+    assert _n1b_combine(result, registered=registered)[:2] == ("PASS", None)
