@@ -2367,7 +2367,8 @@ def test_b11_contract_key_matches_owner_ratified_rule():
         "device_prefix": "/dev/",
         "value": "response_top_level_pid",
     }
-    assert rules["approved_revision"] == 4
+    # N1b-1a 加入 `l15_case_scope` 時依設計 §6.6 前進 4 → 5；B11 內容不變。
+    assert rules["approved_revision"] == 5
 
 
 @pytest.mark.parametrize("argv", [["daemon", "status"], ["health.status"]], ids=["daemon-status", "health-status"])
