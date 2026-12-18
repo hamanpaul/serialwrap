@@ -275,6 +275,12 @@ CLI_OBSERVATIONS_SCHEMA = "stage3-cli-observations.v1"
 CASE_ID = "l15-fixture-case"
 INSTANCE_ROOTS_REL = "source/instance-roots.json"
 INSTANCE_ROOTS_SCHEMA = "stage3-instance-roots.v1"
+# Stage 3 N1b-1a（design-newwork §4.2 NA-1）：NOT_APPLICABLE 紀錄的 verdict 值與合法清單名稱。
+NOT_APPLICABLE_VERDICT = "NOT_APPLICABLE"
+NOT_APPLICABLE_LISTS = ("a_side", "both_sides")
+# Stage 3 N1b-1a（design-newwork §3.5、§7.2 第 3 點）：只出現在原始觀測列、不搬進 envelope 的鍵。
+# adapter 的 ``_cli_observations`` 只搬 argv／rc／stdout，逾時列與錯誤列的 ``timeout``／``error`` 只留在原始列。
+_RAW_ONLY_KEYS = ("timeout", "error")
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -367,10 +373,22 @@ def _deployed_content(identity: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _release_manifest_bytes(identity: Mapping[str, Any]) -> bytes:
+def _release_manifest_bytes(identity: Mapping[str, Any], overrides: Mapping[str, Any] | None = None) -> bytes:
+    """當側 ``source/release-manifest.json`` 的位元組。
+
+    ``overrides``（N1b-1a，R-M6）以巢狀合併加在 manifest 上，例如
+    ``{"components": {"daemon": {"code_fingerprint": …}}}``；未提供時位元組與 N1b-1a 之前完全相同。
+    """
+    manifest = _release_manifest_value(identity)
+    if overrides:
+        _merge_mapping(manifest, overrides)
+    return _json_bytes(manifest)
+
+
+def _release_manifest_value(identity: Mapping[str, Any]) -> dict[str, Any]:
     cli = identity.get("cli", {})
     daemon = identity.get("daemon", {})
-    return _json_bytes({
+    return {
         "schema_version": 1,
         "bundle_version": "0.5.1",
         "stage": "3",
@@ -405,7 +423,7 @@ def _release_manifest_bytes(identity: Mapping[str, Any]) -> bytes:
             "supervisor": {"default_mode": "on-demand", "definition_sha256": "d" * 64},
         },
         "pairing": {"rule": "exact", "cli_version": "0.5.1", "daemon_version": "0.5.1"},
-    })
+    }
 
 
 def _default_call(side: str) -> dict[str, Any]:
@@ -427,7 +445,26 @@ def _as_call(call: Mapping[str, Any], side: str) -> dict[str, Any]:
     record.setdefault("stderr", "")
     if "mono_start_ns" in call:
         record["mono_start_ns"] = call["mono_start_ns"]
+    for key in _RAW_ONLY_KEYS:
+        if key in call:
+            record[key] = call[key]
+    if "raw_extra" in call:
+        record["raw_extra"] = dict(call["raw_extra"])
     return record
+
+
+def _raw_extras(row: Mapping[str, Any]) -> dict[str, Any]:
+    """原始觀測列在 argv／rc／stdout 之外的鍵（N1b-1a 逾時列、錯誤列與形狀錯誤的多餘鍵）。
+
+    呼叫可帶 ``timeout``／``error``（§7.2 第 3 點的產生端格式），以及任意的 ``raw_extra`` 對映（原樣併入原始列，
+    供 T-4 的「帶多餘鍵」使用）。這些鍵只寫進原始列；envelope 的 ``cli_observations`` 仍只有 argv／rc／stdout，
+    與 adapter 的 ``_cli_observations`` 一致。未帶這些鍵時回傳空對映，既有輸出位元組不變。
+    """
+    extras = {key: row[key] for key in _RAW_ONLY_KEYS if key in row}
+    raw_extra = row.get("raw_extra")
+    if isinstance(raw_extra, Mapping):
+        extras.update(raw_extra)
+    return extras
 
 
 def _source_specs(
@@ -572,6 +609,7 @@ def write_run(
     case_map: Mapping[str, Any] | None = None,
     source_invariants: Iterable[Mapping[str, Any]] | None = None,
     instance_roots: Iterable[Mapping[str, str] | tuple[str, str]] | None | _DefaultRoots = _DEFAULT_ROOTS,
+    release_manifest_overrides: Mapping[str, Any] | None = None,
 ) -> Path:
     """在 report_dir 建立一筆 run；missing 使用 run 內相對路徑。
 
@@ -581,6 +619,13 @@ def write_run(
       ``missing`` 仍會把檔列在 ``source_files``，現行比較器的逐檔核對已經會報缺檔）；
     - 可迭代的 ``(label, path)``／``{"label","path"}``：以該內容寫檔並列入 ``source_files``。
     bridge 沒有 source_files，傳入明確的根會 ``ValueError``。
+
+    ``release_manifest_overrides``（Stage 3 N1b-1a，design-newwork §3.3 R-M6）：以巢狀合併加在當側
+    ``source/release-manifest.json`` 上（例如 ``components.daemon.code_fingerprint``），envelope 的
+    ``artifacts.release_manifest_sha256`` 隨之依實際位元組計算。bridge 沒有原始 release manifest，傳入會 ``ValueError``。
+
+    ``calls`` 的每一項另可帶 ``timeout``、``error`` 與 ``raw_extra``（Stage 3 N1b-1a，design-newwork §3.5、§7.2 第 3 點）：
+    這些鍵只寫進原始 ``source/cli-observations.ndjson`` 列，envelope 仍只搬 argv／rc／stdout。
     """
     if runner not in RUNNERS:
         raise ValueError(f"不支援的 fixture runner：{runner}")
@@ -623,6 +668,8 @@ def write_run(
 
     if runner == "bridge" and instance_roots is not _DEFAULT_ROOTS and instance_roots is not None:
         raise ValueError("bridge run 沒有 source/instance-roots.json")
+    if runner == "bridge" and release_manifest_overrides:
+        raise ValueError("bridge run 沒有 source/release-manifest.json")
     if runner == "bridge":
         run_dir.mkdir(parents=True, exist_ok=True)
         bridge_calls: list[dict[str, Any]] = []
@@ -630,7 +677,8 @@ def write_run(
             if "argv" in row:
                 argv = list(row["argv"])
                 full_argv = ["serialwrap", "--endpoint", f"{side.upper()}_INSTANCE_ROOT/run/serialwrapd.sock", *argv]
-                bridge_calls.append({**row, "argv": full_argv})
+                plain = {key: value for key, value in row.items() if key != "raw_extra"}
+                bridge_calls.append({**plain, **_raw_extras(row), "argv": full_argv})
             else:
                 bridge_calls.append(dict(row))
         cli_bytes = b"".join(_json_bytes(row) for row in bridge_calls)
@@ -721,7 +769,7 @@ def write_run(
         return run_dir
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    release_manifest = _release_manifest_bytes(identity)
+    release_manifest = _release_manifest_bytes(identity, release_manifest_overrides)
     if "release_manifest_sha256" in identity:
         identity["release_manifest_sha256"] = _sha256(release_manifest)
     if instance_roots is None:
@@ -769,6 +817,7 @@ def write_run(
             **({"argv": row["argv"]} if "argv" in row else {}),
             **({"rc": row["rc"]} if "rc" in row else {}),
             **({"stdout": row["stdout"]} if "stdout" in row else {}),
+            **_raw_extras(row),
         }
         for index, row in enumerate(call_rows)
     ]
@@ -845,17 +894,86 @@ def source_sha256(path: Path) -> str:
     return sha256_file(Path(path))
 
 
+def l15_case_scope_sha256(scope: Any) -> str:
+    """design-newwork §4.2 NA-2：只算規則檔 ``l15_case_scope`` 這一節的 SHA256。
+
+    ``sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))``，
+    不含檔尾換行；``scope`` 是 ``yaml.safe_load`` 讀出的值。
+    """
+    return _sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def not_applicable_record(
+    case_id: str,
+    *,
+    list_name: str,
+    scope_sha256: str,
+    runner: str = "contract-blackbox",
+    run_index: int = 1,
+) -> dict[str, Any]:
+    """design-newwork §4.2 NA-1 的 NOT_APPLICABLE 紀錄內容（恰為這些鍵）。"""
+    return {
+        "schema_version": OBSERVATION_SCHEMA,
+        "case_id": case_id,
+        "runner": runner,
+        "run_index": run_index,
+        "verdict": NOT_APPLICABLE_VERDICT,
+        "not_applicable": {"list": list_name, "l15_case_scope_sha256": scope_sha256},
+    }
+
+
+def write_not_applicable_run(
+    report_dir: Path,
+    case_id: str,
+    *,
+    list_name: str,
+    scope_sha256: str,
+    runner: str = "contract-blackbox",
+    run_index: int = 1,
+    record_overrides: Mapping[str, Any] | None = None,
+    not_applicable_overrides: Mapping[str, Any] | None = None,
+    extra_files: Mapping[str, bytes] | None = None,
+) -> Path:
+    """在 ``<report-dir>/<case>/<runner>/<run_index>/runner-observation.json`` 寫一筆 NA 紀錄（Stage 3 N1b-1a）。
+
+    本函式不驗證內容，測試因此可以產生 NA-1 不允許的形狀：
+    - ``record_overrides``：覆寫或新增頂層鍵（例如 ``{"run_index": 2}``、``{"cli_observations": []}``）；
+    - ``not_applicable_overrides``：覆寫或新增 ``not_applicable`` 內的鍵（例如錯的清單名稱、舊鍵 ``rules_sha256``）；
+    - ``extra_files``：在 run 目錄下另寫檔案（例如 ``{"source/l1-results.json": b"{}\\n"}``，NA-1 不得有 ``source/``）。
+    不寫 ``source/``、``case_results``、``cli_observations``、``artifacts``、``completion``，除非經上述參數明示加入。
+    """
+    if runner not in RUNNERS or runner == "bridge":
+        raise ValueError(f"NA 紀錄只用於非 bridge runner：{runner}")
+    run_dir = Path(report_dir) / case_id / runner / str(run_index)
+    record = not_applicable_record(
+        case_id, list_name=list_name, scope_sha256=scope_sha256, runner=runner, run_index=run_index,
+    )
+    if not_applicable_overrides:
+        record["not_applicable"].update(not_applicable_overrides)
+    if record_overrides:
+        record.update(record_overrides)
+    _write_json(run_dir / "runner-observation.json", record)
+    for rel, data in (extra_files or {}).items():
+        _write_bytes(run_dir / rel, data)
+    return run_dir
+
+
 __all__ = [
     "CASE_ID",
     "CLI_OBSERVATIONS_SCHEMA",
     "INSTANCE_ROOTS_REL",
     "INSTANCE_ROOTS_SCHEMA",
+    "NOT_APPLICABLE_LISTS",
+    "NOT_APPLICABLE_VERDICT",
     "OBSERVATION_SCHEMA",
     "RUNNERS",
     "instance_roots_bytes",
+    "l15_case_scope_sha256",
+    "not_applicable_record",
     "read_json",
     "source_path",
     "source_sha256",
     "write_json",
+    "write_not_applicable_run",
     "write_run",
 ]
