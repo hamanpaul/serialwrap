@@ -3262,37 +3262,39 @@ def _classify_not_applicable(
 
 
 def _mono_format_findings(
-    run_a: _Run,
-    run_b: _Run,
+    side: str,
+    run: _Run,
     required_case_ids: set[str],
     problems: Mapping[str, list[str]],
     product_failures: list[dict[str, str]],
     unverified_failures: list[dict[str, Any]],
 ) -> None:
-    """U-27（編排者裁定 2026-12-12 第 2 項）：log tail-raw 記錄的 ``mono_ts_ns`` 格式違反。
+    """U-27（編排者裁定 2026-12-12 第 2 項）：一側一個已執行 run 的 log tail-raw 記錄 ``mono_ts_ns`` 格式違反。
 
-    A 側違反表示基準不可用：記 A 側完整性問題（INFRA），該欄位的值差異不得核實（``_untrusted_record_paths``）。
+    逐側、逐 run 判定，不依賴 A/B 配對（第 1 輪審查 STAGE3-0bdcffa-1：A 側 NA、配對失敗等不配對的情境
+    也不得漏掉 B 側違反）。
+    A 側違反表示基準不可用：記 A 側完整性問題（INFRA），配對時該欄位的值差異不得核實（``_untrusted_record_paths``）。
     B 側違反是產品輸出不合契約：來源已核實時記產品 FAIL（不經 BC 吸收）；來源未核實時記未核實 FAIL 與完整性問題。
     """
-    for index, call in enumerate(run_a.calls):
+    for index, call in enumerate(run.calls):
         for record_index in call.mono_format_bad:
-            _add_problem(problems["a"], f"wal record format: {run_a.case_id} call[{index}].records[{record_index}] mono_ts_ns")
-    for index, call in enumerate(run_b.calls):
-        for record_index in call.mono_format_bad:
-            reason = f"wal record format: {run_b.case_id} call[{index}].records[{record_index}] mono_ts_ns"
-            row = {"side": "b", "case": run_b.case_id, "source_ref": call.source_ref, "reason": reason}
+            reason = f"wal record format: {run.case_id} call[{index}].records[{record_index}] mono_ts_ns"
+            if side == "a":
+                _add_problem(problems["a"], reason)
+                continue
+            row = {"side": "b", "case": run.case_id, "source_ref": call.source_ref, "reason": reason}
             verified = (
-                run_b.identity_verified
-                and run_b.case_identity_verified
+                run.identity_verified
+                and run.case_identity_verified
                 and call.source_verified
-                and run_b.case_id in required_case_ids
+                and run.case_id in required_case_ids
             )
             if verified:
                 if row not in product_failures:
                     product_failures.append(row)
                 continue
             _add_problem(problems["b"], f"unverified failure source: {call.source_ref}")
-            unverified_failures.append({**row, "problems": list(dict.fromkeys([*run_b.problems, reason]))})
+            unverified_failures.append({**row, "problems": list(dict.fromkeys([*run.problems, reason]))})
 
 
 def diff_l15(
@@ -3373,6 +3375,12 @@ def diff_l15(
     baseline_failures, product_failures, unverified_failures, safety_violations = _collect_failures_and_safety(
         {"a": runs_a, "b": runs_b}, required_case_ids,
     )
+    # U-27：逐側、逐個已執行 run 判定 mono_ts_ns 格式，不依賴 A/B 配對；NA 清單案、配對失敗與 verdict-only 案的
+    # 已執行 run 一樣檢查（比照 _collect_failures_and_safety 對逐案 verdict 的收集）。
+    for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
+        for case_id, case_runs in sorted(runs_by_case.items()):
+            for run in _executed(case_runs):
+                _mono_format_findings(side, run, required_case_ids, problems, product_failures, unverified_failures)
     differences: list[dict[str, Any]] = []
     cli_pairing: list[dict[str, Any]] = []
     for case_id in sorted(set(runs_a) | set(runs_b)):
@@ -3420,8 +3428,6 @@ def diff_l15(
                 run_a, run_b, rules=rules, case_changes=case_changes, compare_calls=compare_calls,
             )
             differences.extend(pair_differences)
-            if compare_calls:
-                _mono_format_findings(run_a, run_b, required_case_ids, problems, product_failures, unverified_failures)
 
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         for case_runs in runs_by_case.values():
