@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "bundle_version": "1.0.0",
+  "stage": "3",
+  "created_at": "2026-12-19T00:00:00+00:00",
+  "target": "x86_64-unknown-linux-gnu",
+  "git_revision": "0000000000000000000000000000000000000000",
+  "contract_revision": "1111111111111111111111111111111111111111",
+  "components": {
+    "cli": {
+      "implementation": "rust",
+      "version": "1.0.0",
+      "git_revision": "0000000000000000000000000000000000000000",
+      "path": "bin/serialwrap",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "daemon": {
+      "implementation": "rust",
+      "version": "1.0.0",
+      "git_revision": "0000000000000000000000000000000000000000",
+      "launcher": {
+        "path": "bin/serialwrapd",
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "entry": [
+        "bin/serialwrapd"
+      ],
+      "runtime": {
+        "path": "py/bin/python3",
+        "python_version": "3.12.7",
+        "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "package": {
+        "name": "serialwrap",
+        "version": "1.0.0",
+        "wheel_sha256": null,
+        "tree_sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+      }
+    },
+    "assets": {
+      "skill_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "skill_windows_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "profiles_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "supervisor": {
+      "default_mode": "systemd-user",
+      "definition_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "task_xml_template_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    "python_cli_delegate": {
+      "entry": [
+        "py/bin/python3",
+        "-I",
+        "-B",
+        "-m",
+        "sw_core.cli"
+      ],
+      "tree_sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+    }
+  },
+  "pairing": {
+    "rule": "exact",
+    "cli_version": "1.0.0",
+    "daemon_version": "1.0.0"
+  }
+}
