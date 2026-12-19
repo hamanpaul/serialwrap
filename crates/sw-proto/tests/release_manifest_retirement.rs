@@ -175,3 +175,47 @@ fn unretired_manifest_still_requires_delegate_entry() {
         ])
     );
 }
+
+/// 頂層 `dev_build` 是選填布林（`contracts/release_manifest.schema.json`，D11 (b)）。
+/// 規則：不帶此鍵、`true`、`false` 都可解析；帶了但不是 JSON 布林就是 `Schema` 錯誤。
+/// 退役與未退役 manifest 一體適用。是否拒收 dev 建置屬 T3（`ab_manifest.py`），不在解析器。
+#[test]
+fn dev_build_must_be_boolean_when_present() {
+    // 未退役基準：stage1b fixture 補上 delegate（同 unretired_manifest_still_requires_delegate_entry 的對照列）。
+    let base_manifest = |base: &str| -> PyDict {
+        let mut dict = fixture_dict(base);
+        if base == "stage1b_missing_delegate.json" {
+            child(&mut dict, "components").insert("python_cli_delegate", unretired_delegate());
+        }
+        dict
+    };
+    let bases = [
+        ("stage3_retired_rust.json", true),
+        ("stage1b_missing_delegate.json", false),
+    ];
+    for (base, retired) in bases {
+        for value in [PyValue::Bool(true), PyValue::Bool(false)] {
+            let mut manifest = base_manifest(base);
+            manifest.insert("dev_build", value.clone());
+            let m = parse_both(&text(&manifest)).unwrap_or_else(|error| {
+                panic!("{base} 帶 dev_build={value:?} 必須可解析：{error:?}")
+            });
+            assert_eq!(m.python_daemon_retired(), retired, "{base}");
+        }
+        for value in [
+            PyValue::Str("yes".to_string()),
+            PyValue::Str("true".to_string()),
+            PyValue::Int(pyjson::PyInt::Small(1)),
+            PyValue::Null,
+            PyValue::List(vec![PyValue::Bool(true)]),
+        ] {
+            let mut manifest = base_manifest(base);
+            manifest.insert("dev_build", value.clone());
+            let result = parse_both(&text(&manifest));
+            assert!(
+                matches!(result, Err(ManifestError::Schema(_))),
+                "{base} 帶非布林 dev_build={value:?} 必須是 Schema 錯誤；實際 {result:?}"
+            );
+        }
+    }
+}
