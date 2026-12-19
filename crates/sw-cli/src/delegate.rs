@@ -243,7 +243,13 @@ pub fn resolve_target(
     })?;
 
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new(""));
-    let entry_raw = &manifest.python_cli_delegate_entry[0];
+    // Stage 3 退役 manifest 沒有 python_cli_delegate（T16A-5）：走既有 INTERNAL_ERROR 路徑，不新增錯誤碼。
+    let Some(delegate_entry) = manifest.python_cli_delegate_entry.as_ref() else {
+        return Err(DelegateError::Unavailable(
+            "release manifest has no python_cli_delegate (python daemon retired)".to_string(),
+        ));
+    };
+    let entry_raw = &delegate_entry[0];
     let entry_path = if Path::new(entry_raw).is_absolute() {
         PathBuf::from(entry_raw)
     } else {
@@ -256,22 +262,10 @@ pub fn resolve_target(
         )));
     }
 
-    let mut argv = Vec::with_capacity(
-        manifest
-            .python_cli_delegate_entry
-            .len()
-            .saturating_add(argv_tail.len()),
-    );
+    let mut argv = Vec::with_capacity(delegate_entry.len().saturating_add(argv_tail.len()));
     argv.push(entry_path.into_os_string());
-    argv.extend(
-        manifest
-            .python_cli_delegate_entry
-            .iter()
-            .skip(1)
-            .map(OsString::from),
-    );
-    if !manifest
-        .python_cli_delegate_entry
+    argv.extend(delegate_entry.iter().skip(1).map(OsString::from));
+    if !delegate_entry
         .iter()
         .skip(1)
         .any(|argument| argument == "-B")
@@ -348,5 +342,8 @@ fn manifest_error_detail(error: sw_proto::release_manifest::ManifestError) -> St
     match error {
         sw_proto::release_manifest::ManifestError::InvalidJson(detail)
         | sw_proto::release_manifest::ManifestError::Schema(detail) => detail,
+        sw_proto::release_manifest::ManifestError::RetirementInconsistent(reason) => {
+            reason.to_string()
+        }
     }
 }

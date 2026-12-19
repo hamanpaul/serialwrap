@@ -279,6 +279,121 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Stage 3 T16-a1（design-5b3-t16a §4 T16A-8、§12 D2 (a)、BC-29）：退役 manifest 下 Rust doctor 的
+# python／pyyaml 為 advisory 通過；項目名稱、數量、順序不變。
+_RETIRED_RUNTIME_DETAIL = "python daemon retired"
+
+
+def _retired_runtime_payload(name: str) -> dict:
+    return {
+        "advisory": True,
+        "check": name,
+        "detail": _RETIRED_RUNTIME_DETAIL,
+        "fix": "",
+        "ok": True,
+    }
+
+
+def _artifact_is_retired(bundle_root: Path) -> bool:
+    """受測 artifact 的 release manifest 是否帶 Python daemon 退役標記（Stage 3 B）。"""
+    try:
+        data = json.loads((bundle_root / "release-manifest.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and "retirement" in data
+
+
+def _retired_tree_sha256(root: Path) -> str:
+    """與 `sw_core.release_manifest` 相同的樹摘要（相對路徑 NUL 檔案 SHA-256 換行，依位元組序）。"""
+    rows = []
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if not path.is_file() or "__pycache__" in relative.split("/") or relative.endswith(".pyc"):
+            continue
+        rows.append((relative.encode("utf-8"), f"{relative}\0{_sha256(path)}\n"))
+    rows.sort()
+    return hashlib.sha256("".join(row for _, row in rows).encode("utf-8")).hexdigest()
+
+
+def _assemble_retired_artifact(dest: Path, source_bin: Path) -> Path:
+    """T16-a1 的 T-05 B 替身：在 ``dest`` 組出 Stage 3 退役形狀的版本根並回傳。
+
+    T16-a1 還不能以 ``mkbundle.sh --stage 3`` 建包（屬 T16-a2）；本 helper 只供以退役 artifact 驗證本節點時
+    組出測試輸入，T16-a2 起改用真正建出的 B。組法：
+    - ``bin/serialwrap``、``bin/serialwrapd`` 複製自 ``source_bin``（本分支 cargo 建出的 CLI 與 daemon）；
+    - 資產依 D4 (a) 放 ``assets/skill/SKILL.md``、``assets/skill/SKILL_WINDOWS.md``、``assets/profiles/**``，
+      內容取自本 checkout 的 ``sw_core/assets``；
+    - ``release-manifest.json`` 依 ``contracts/release_manifest.schema.json`` 手寫：``stage:"3"``、退役標記、
+      daemon 只有 Rust launcher 與 ``code_fingerprint``（launcher SHA-256 前 12 碼），不帶 delegate、
+      entry／runtime／package；``bundle_version`` 取 ``VERSION``（與 dev 建置的 CLI／daemon 版本相同）；
+      ``supervisor.definition_sha256`` 依原算法取 ``sw_core/systemd_units.py``，但不出貨該檔（D4 (a)）；
+    - ``SHA256SUMS`` 列出版本根內全部一般檔（不含根目錄的 manifest 與 SHA256SUMS）。
+    """
+    repo = repo_root()
+    version = (repo / "VERSION").read_text(encoding="utf-8").strip()
+    revision = "0" * 40
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "bin").mkdir(exist_ok=True)
+    for name in ("serialwrap", "serialwrapd"):
+        shutil.copy2(source_bin / name, dest / "bin" / name)
+    assets = repo / "sw_core" / "assets"
+    shutil.copytree(assets / "skill", dest / "assets" / "skill", dirs_exist_ok=True)
+    shutil.copytree(
+        assets / "profiles",
+        dest / "assets" / "profiles",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    launcher_sha = _sha256(dest / "bin" / "serialwrapd")
+    manifest = {
+        "schema_version": 1,
+        "bundle_version": version,
+        "stage": "3",
+        "created_at": "2026-12-19T00:00:00+00:00",
+        "target": "x86_64-unknown-linux-gnu",
+        "git_revision": revision,
+        "contract_revision": revision,
+        "retirement": {"python_daemon": "removed"},
+        "components": {
+            "cli": {
+                "implementation": "rust",
+                "version": version,
+                "git_revision": revision,
+                "path": "bin/serialwrap",
+                "sha256": _sha256(dest / "bin" / "serialwrap"),
+            },
+            "daemon": {
+                "implementation": "rust",
+                "version": version,
+                "git_revision": revision,
+                "launcher": {"path": "bin/serialwrapd", "sha256": launcher_sha},
+                "code_fingerprint": launcher_sha[:12],
+            },
+            "assets": {
+                "skill_sha256": _sha256(dest / "assets" / "skill" / "SKILL.md"),
+                "skill_windows_sha256": _sha256(dest / "assets" / "skill" / "SKILL_WINDOWS.md"),
+                "profiles_sha256": _retired_tree_sha256(dest / "assets" / "profiles"),
+            },
+            "supervisor": {
+                "default_mode": "on-demand",
+                "definition_sha256": _sha256(repo / "sw_core" / "systemd_units.py"),
+            },
+        },
+        "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
+    }
+    (dest / "release-manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    rows = []
+    for path in dest.rglob("*"):
+        relative = path.relative_to(dest).as_posix()
+        if path.is_file() and relative not in ("release-manifest.json", "SHA256SUMS"):
+            rows.append((relative.encode("utf-8"), f"{_sha256(path)}  {relative}\n"))
+    rows.sort()
+    (dest / "SHA256SUMS").write_text("".join(row for _, row in rows), encoding="utf-8")
+    return dest
+
+
 def _full_bundle_version_dir(tmp_path: Path) -> Path:
     """`mkbundle.sh --dev`（非 sentinel）的自含 bundle：`versions/<V>/` 內含 CLI、daemon launcher、py runtime 與 manifest。
 
@@ -568,6 +683,9 @@ def test_doctor_ab_version_pairing_in_bundle(tmp_path: Path) -> None:
     evidence = _require_artifact(bundle_root)
     rust_cli = str(bundle_root / "bin" / "serialwrap")
     manifest = str(bundle_root / "release-manifest.json")
+    # 退役 artifact（Stage 3 B）：python／pyyaml 依 D2 (a) 為 advisory 通過、version_pairing 不與 Python 比
+    # （凍結的 Python loader 不接受退役 manifest）；未退役 artifact 的判定逐字不變。
+    retired = _artifact_is_retired(bundle_root)
 
     # Python oracle：自含 bundle 內的 py（P1 T18，`-I -m sw_core.cli`）；sentinel artifact 的 py 不含 sw_core，
     # 則以凍結的 Python 基線對同一份 manifest 與檔案執行（version_pairing 只比對 manifest 目錄內的檔案）。
@@ -635,6 +753,16 @@ def test_doctor_ab_version_pairing_in_bundle(tmp_path: Path) -> None:
                     _assert_doctor_check_payload(py_item, expected, f"{state}: Python")
                     _assert_doctor_check_payload(rust_item, expected, f"{state}: Rust")
                 continue
+            if retired and name in _RUNTIME_CHECK_NAMES:
+                # D2 (a)／BC-29：Python 基線檢查自己的 interpreter，Rust 在退役 manifest 下為 advisory 通過；
+                # 兩邊刻意不同，Python 側只比名稱與順序（上方已比）。
+                _assert_doctor_check_payload(rust_item, _retired_runtime_payload(name), f"{state}: Rust")
+                continue
+            if retired and name == "version_pairing":
+                # 凍結的 Python loader 拒絕退役 manifest（design T16A-4）；Rust 的期望值於各狀態另行斷言。
+                assert py_item["ok"] is False, f"{state}: Python 不應接受退役 manifest：{py_item}"
+                assert str(py_item["detail"]).startswith("invalid release manifest: "), py_item
+                continue
             if not full_oracle and name in _RUNTIME_CHECK_NAMES:
                 # 基線 interpreter 與 artifact 內的 runtime 可能不同，只比名稱與 advisory。
                 assert rust_item["advisory"] == py_item["advisory"], f"{state}: check={name} advisory mismatch"
@@ -652,6 +780,9 @@ def test_doctor_ab_version_pairing_in_bundle(tmp_path: Path) -> None:
     rust_vp1 = next(c for c in rust_checks1 if c["check"] == "version_pairing")
     assert rust_vp1["ok"] is False, rust_vp1
     assert "daemon_unreachable" in rust_vp1["mismatches"], rust_vp1
+    if retired:
+        # 退役 manifest 的配對排除 runtime／package／delegate：daemon 未跑時只剩 daemon_unreachable。
+        assert rust_vp1["mismatches"] == ["daemon_unreachable"], rust_vp1
 
     # 狀態 2：daemon 執行中（以隔離 RUN_DIR 的預設 socket 啟動真 Python daemon，health.status 回報其版本）。
     # RUN_DIR 取短路徑，避免 AF_UNIX socket 路徑超過上限。
@@ -668,7 +799,15 @@ def test_doctor_ab_version_pairing_in_bundle(tmp_path: Path) -> None:
     from bb_daemon import PyDaemon
 
     # A 輪以 Python daemon、B 輪以候選 daemon；daemon_code_current 是依實作指紋判定的 advisory。
-    daemon = PyDaemon(env2, profile_dir=profile2, socket=str(run2 / "serialwrapd.sock"), lock=work2 / "daemon.lock")
+    # 退役 artifact 的 daemon 必須是該 artifact 自己的 launcher（Rust daemon），不得回落到 Python daemon。
+    daemon_command = [str(bundle_root / "bin" / "serialwrapd")] if retired else None
+    daemon = PyDaemon(
+        env2,
+        profile_dir=profile2,
+        socket=str(run2 / "serialwrapd.sock"),
+        lock=work2 / "daemon.lock",
+        daemon_command=daemon_command,
+    )
     daemon.start()
     try:
         py_checks2, rust_checks2 = _pair(env2)

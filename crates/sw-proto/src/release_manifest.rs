@@ -1,6 +1,10 @@
 //! Release manifest 與 current-release 解析（P3-T7／P4-T11；arch §10.1）。
 //!
 //! 保留 manifest 完整欄位供下游檢查，同時驗證必要結構及 P4 新增的 optional metadata 型別。
+//!
+//! Stage 3（T16-a1，plan Task 16、design-5b3-t16a T16A-5）起另驗 Python daemon 退役一致性
+//! （`validate_retirement`）：退役 manifest 不帶 `python_cli_delegate`，`python_cli_delegate_entry` 為 `None`；
+//! 不一致的退役形狀一律是解析錯誤，不降級為「當成未退役」。
 
 use crate::pyjson::{self, PyDict, PyInt, PyValue};
 use std::fmt::{self, Display, Formatter};
@@ -13,16 +17,31 @@ pub struct ReleaseManifest {
     pub stage: String,
     pub target: String,
     pub git_revision: String,
-    pub python_cli_delegate_entry: Vec<String>,
+    /// `components.python_cli_delegate.entry`；Python daemon 退役的 Stage 3 manifest 為 `None`。
+    pub python_cli_delegate_entry: Option<Vec<String>>,
     /// Python daemon 的狀態格式版本；舊 manifest 可省略。
     pub state_schema: Option<String>,
     /// 同 bundle 內 Python daemon 的 `sw_core` 程式碼指紋；舊 manifest 可省略。
     pub code_fingerprint: Option<String>,
     /// Task Scheduler XML 未代入樣板的 SHA-256；舊 manifest 可省略。
     pub task_xml_template_sha256: Option<String>,
+    /// Python daemon 退役標記（頂層 `retirement`）；未退役 manifest 為 `None`。
+    pub retirement: Option<Retirement>,
     /// 頂層物件的完整內容（保留未知欄位）。
     pub raw: PyDict,
 }
+
+/// Python daemon 退役標記（Stage 3，arch §10.1）：只接受 `{"python_daemon":"removed"}`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retirement {
+    pub python_daemon: String,
+}
+
+/// 退役標記加 `components.daemon.implementation == "python"` 的不一致原因。
+///
+/// launcher 以此判定「被竄改成退役標記加 python」的 manifest，改印
+/// `serialwrapd: INTERNAL_ERROR: python daemon retired by release manifest`（plan Task 16）。
+pub const RETIRED_PYTHON_DAEMON: &str = "python daemon retired by release manifest";
 
 /// `current-release.json` 的內容。
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +57,8 @@ pub enum ManifestError {
     InvalidJson(String),
     /// JSON 合法但不符合結構（內容為說明）。
     Schema(String),
+    /// Python daemon 退役形狀不一致（內容為固定說明；見 `validate_retirement`）。
+    RetirementInconsistent(&'static str),
 }
 
 impl Display for ManifestError {
@@ -45,6 +66,9 @@ impl Display for ManifestError {
         match self {
             ManifestError::InvalidJson(message) => write!(f, "manifest JSON 無效：{message}"),
             ManifestError::Schema(message) => write!(f, "manifest 結構無效：{message}"),
+            ManifestError::RetirementInconsistent(reason) => {
+                write!(f, "manifest 退役形狀不一致：{reason}")
+            }
         }
     }
 }
@@ -102,8 +126,102 @@ fn is_code_fingerprint(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-/// 解析並驗證 release manifest（JSON 文字）。
+/// 頂層 `retirement`：缺席為未退役；存在時只接受 `{"python_daemon":"removed"}`，其餘一律為結構錯誤。
+fn parse_retirement(root: &PyDict) -> Result<Option<Retirement>, ManifestError> {
+    let Some(value) = root.get("retirement") else {
+        return Ok(None);
+    };
+    let PyValue::Dict(marker) = value else {
+        return Err(schema_err("欄位 retirement 必須為物件"));
+    };
+    if marker.0.len() != 1 {
+        return Err(schema_err("欄位 retirement 只能有 python_daemon 一鍵"));
+    }
+    match marker.get("python_daemon") {
+        Some(PyValue::Str(value)) if value == "removed" => Ok(Some(Retirement {
+            python_daemon: value.clone(),
+        })),
+        _ => Err(schema_err("欄位 retirement.python_daemon 必須為 removed")),
+    }
+}
+
+/// 解析並驗證 release manifest（JSON 文字）；解析成功後呼叫 `validate_retirement`。
 pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, ManifestError> {
+    let manifest = parse_manifest_fields(text)?;
+    validate_retirement(&manifest)?;
+    Ok(manifest)
+}
+
+/// 退役一致性規則（plan Task 16 Interfaces）：
+/// - retired ⇒ `stage == "3"`、`components.daemon.implementation == "rust"`、沒有
+///   `components.python_cli_delegate`、daemon 沒有 `entry`／`runtime`／`package`；
+/// - `stage == "3"` ⇒ retired；
+/// - `python_cli_delegate_entry` 為 `None` ⇒ retired（否則 `Schema`，維持 P3 行為）。
+///
+/// 退役標記加 python daemon 最先判定，回 `RETIRED_PYTHON_DAEMON`（launcher 依此輸出固定訊息）。
+pub fn validate_retirement(m: &ReleaseManifest) -> Result<(), ManifestError> {
+    let components = match m.raw.get("components") {
+        Some(PyValue::Dict(components)) => Some(components),
+        _ => None,
+    };
+    let daemon = components.and_then(|components| match components.get("daemon") {
+        Some(PyValue::Dict(daemon)) => Some(daemon),
+        _ => None,
+    });
+    let implementation = daemon.and_then(|daemon| match daemon.get("implementation") {
+        Some(PyValue::Str(value)) => Some(value.as_str()),
+        _ => None,
+    });
+    if !m.python_daemon_retired() {
+        if m.raw.get("retirement").is_some() {
+            return Err(ManifestError::RetirementInconsistent(
+                "retirement 標記與解析結果不一致",
+            ));
+        }
+        if m.stage == "3" {
+            return Err(ManifestError::RetirementInconsistent(
+                "stage \"3\" 必須帶 Python daemon 退役標記",
+            ));
+        }
+        if m.python_cli_delegate_entry.is_none() {
+            return Err(schema_err("缺少 components.python_cli_delegate 物件"));
+        }
+        return Ok(());
+    }
+    if implementation == Some("python") {
+        return Err(ManifestError::RetirementInconsistent(RETIRED_PYTHON_DAEMON));
+    }
+    if m.stage != "3" {
+        return Err(ManifestError::RetirementInconsistent(
+            "Python daemon 退役標記只適用於 stage \"3\"",
+        ));
+    }
+    if implementation != Some("rust") {
+        return Err(ManifestError::RetirementInconsistent(
+            "退役 manifest 的 components.daemon.implementation 必須為 rust",
+        ));
+    }
+    if m.python_cli_delegate_entry.is_some()
+        || components.is_some_and(|components| components.get("python_cli_delegate").is_some())
+    {
+        return Err(ManifestError::RetirementInconsistent(
+            "退役 manifest 不得帶 components.python_cli_delegate",
+        ));
+    }
+    if daemon.is_some_and(|daemon| {
+        ["entry", "runtime", "package"]
+            .iter()
+            .any(|key| daemon.get(key).is_some())
+    }) {
+        return Err(ManifestError::RetirementInconsistent(
+            "退役 manifest 的 components.daemon 不得帶 entry／runtime／package",
+        ));
+    }
+    Ok(())
+}
+
+/// 結構解析（不含退役一致性）；只供 `parse_manifest` 使用。
+fn parse_manifest_fields(text: &str) -> Result<ReleaseManifest, ManifestError> {
     let root = parse_json_object(text)?;
 
     let schema_version = match root.get("schema_version") {
@@ -162,6 +280,36 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, ManifestError> {
         Some(PyValue::Dict(d)) => d,
         _ => return Err(schema_err("缺少 components 物件")),
     };
+    let retirement = parse_retirement(&root)?;
+    // 頂層 `dev_build` 是選填布林（schema、D11 (b)）；解析器只驗型別，拒收 dev 建置屬 T3。
+    match root.get("dev_build") {
+        None | Some(PyValue::Bool(_)) => {}
+        Some(_) => return Err(schema_err("欄位 dev_build 必須為布林")),
+    }
+    // 退役 manifest 不解析 delegate（是否夾帶由 validate_retirement 以原始鍵判定）；
+    // 未退役 manifest 照 P3 既有規則必填。
+    let python_cli_delegate_entry = match retirement {
+        Some(_) => None,
+        None => Some(parse_delegate_entry(components)?),
+    };
+
+    Ok(ReleaseManifest {
+        schema_version,
+        bundle_version,
+        stage,
+        target,
+        git_revision,
+        python_cli_delegate_entry,
+        state_schema,
+        code_fingerprint,
+        task_xml_template_sha256,
+        retirement,
+        raw: root,
+    })
+}
+
+/// `components.python_cli_delegate.entry`（P3 既有規則與錯誤訊息，逐字保留）。
+fn parse_delegate_entry(components: &PyDict) -> Result<Vec<String>, ManifestError> {
     let delegate = match components.get("python_cli_delegate") {
         Some(PyValue::Dict(d)) => d,
         _ => return Err(schema_err("缺少 components.python_cli_delegate 物件")),
@@ -189,19 +337,7 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, ManifestError> {
             }
         }
     }
-
-    Ok(ReleaseManifest {
-        schema_version,
-        bundle_version,
-        stage,
-        target,
-        git_revision,
-        python_cli_delegate_entry,
-        state_schema,
-        code_fingerprint,
-        task_xml_template_sha256,
-        raw: root,
-    })
+    Ok(python_cli_delegate_entry)
 }
 
 /// 解析 `current-release.json`（欄位 `bundle_version`、`dir`，皆為字串）。
@@ -361,6 +497,23 @@ fn parse_com0com(d: &PyDict) -> Result<Com0comComponent, ManifestError> {
 }
 
 impl ReleaseManifest {
+    /// 解析並驗證 release manifest（與 `parse_manifest` 相同，含 `validate_retirement`）。
+    pub fn parse(text: &str) -> Result<ReleaseManifest, ManifestError> {
+        parse_manifest(text)
+    }
+
+    /// 取得 Python daemon 退役標記；未退役 manifest 回傳 `None`。
+    pub fn retirement(&self) -> Option<&Retirement> {
+        self.retirement.as_ref()
+    }
+
+    /// `retirement.python_daemon == "removed"`。
+    pub fn python_daemon_retired(&self) -> bool {
+        self.retirement
+            .as_ref()
+            .is_some_and(|retirement| retirement.python_daemon == "removed")
+    }
+
     /// 取得 `components.daemon.state_schema`；舊 manifest 回傳 `None`。
     pub fn state_schema(&self) -> Option<&str> {
         self.state_schema.as_deref()

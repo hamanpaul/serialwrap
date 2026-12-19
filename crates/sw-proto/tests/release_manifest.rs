@@ -36,15 +36,16 @@ fn test_parse_manifest_fixture_normal() {
             stage: "1A".into(),
             target: "x86_64-unknown-linux-gnu".into(),
             git_revision: "abcdef0123456789".into(),
-            python_cli_delegate_entry: vec![
+            python_cli_delegate_entry: Some(vec![
                 "py/python".into(),
                 "-I".into(),
                 "-m".into(),
                 "sw_core.cli".into(),
-            ],
+            ]),
             state_schema: None,
             code_fingerprint: None,
             task_xml_template_sha256: None,
+            retirement: None,
             raw: manifest.raw.clone(),
         }
     );
