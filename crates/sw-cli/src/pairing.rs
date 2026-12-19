@@ -207,6 +207,15 @@ fn package_tree_sha256(manifest_dir: &Path) -> std::io::Result<String> {
     .map_err(|message| IoError::new(ErrorKind::Other, message))
 }
 
+/// 退役 bundle 的 `assets/profiles/**` 樹摘要；算法與安裝驗證（`install_layout` 的 `tree_sha256:profiles`）相同。
+fn retired_profiles_tree_sha256(manifest_dir: &Path) -> Result<String, String> {
+    let mut root = manifest_dir.to_path_buf();
+    for segment in RETIRED_PROFILES_DIR.split('/') {
+        root.push(segment);
+    }
+    crate::tree_digest::digest_tree(&crate::tree_digest::NativeTreeSource, &root, "", true)
+}
+
 fn com0com_component_sha256(manifest_dir: &Path, m: &ReleaseManifest) -> Option<String> {
     let component = m.com0com()?;
     let root = manifest_dir.join(component.path.trim_end_matches('/'));
@@ -244,7 +253,8 @@ fn valid_sha256(value: Option<&str>) -> bool {
 /// daemon 不可達時 `daemon_version` 為 `None`。
 ///
 /// Python daemon 退役 manifest（T16A-8）：期望摘要與差異清單排除 runtime、package tree 與 delegate tree，
-/// 資產改核對版本根的 `assets/skill/…`（D4 (a)）；未退役 manifest 的判定與順序不變。
+/// 資產改核對版本根的 `assets/skill/…`，並以實檔樹摘要核對 `assets/profiles/**`（差異名 `profiles_sha256`，
+/// 位於 `skill_windows_sha256` 之後；D4 (a)）；未退役 manifest 的判定與順序不變。
 pub fn pairing_item(
     m: &ReleaseManifest,
     manifest_dir: &Path,
@@ -349,6 +359,17 @@ pub fn pairing_item(
             .is_some_and(|(expected, body)| sha256_hex(&body) == expected);
         if !matches {
             mismatches.push(mismatch.to_string());
+        }
+    }
+    // 退役 bundle 另核對 profiles 實檔（D4 (a)）；缺目錄、讀取失敗或摘要不同皆為差異。未退役維持只驗格式。
+    if retired {
+        let declared = string(m, "components.assets.profiles_sha256");
+        let matches = matches!(
+            (retired_profiles_tree_sha256(manifest_dir), declared),
+            (Ok(actual), Some(expected)) if actual == expected
+        );
+        if !matches {
+            mismatches.push("profiles_sha256".to_string());
         }
     }
     if !valid_sha256(string(m, "components.assets.profiles_sha256")) {
