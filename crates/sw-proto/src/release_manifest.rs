@@ -281,6 +281,11 @@ fn parse_manifest_fields(text: &str) -> Result<ReleaseManifest, ManifestError> {
         _ => return Err(schema_err("缺少 components 物件")),
     };
     let retirement = parse_retirement(&root)?;
+    // 頂層 `dev_build` 是選填布林（schema、D11 (b)）；解析器只驗型別，拒收 dev 建置屬 T3。
+    match root.get("dev_build") {
+        None | Some(PyValue::Bool(_)) => {}
+        Some(_) => return Err(schema_err("欄位 dev_build 必須為布林")),
+    }
     // 退役 manifest 不解析 delegate（是否夾帶由 validate_retirement 以原始鍵判定）；
     // 未退役 manifest 照 P3 既有規則必填。
     let python_cli_delegate_entry = match retirement {
